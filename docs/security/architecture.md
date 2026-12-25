@@ -289,8 +289,6 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `certificate:revoke` | `POST /api/v1/certificates/{serial}/revoke` |
 | `rbac:delete-role` | `DELETE /api/v1/rbac/roles/{id}` |
 | `rbac:revoke-role` | `DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}` |
-| `rbac:list-query-sets` | `GET /api/v1/rbac/query-sets`, `GET /api/v1/rbac/query-sets/kinds` |
-| `rbac:read-query-set` | `GET /api/v1/rbac/query-sets/{id}` |
 | `api-key:delete` | `DELETE /api/v1/api-keys/{id}` |
 | `registration:create-token` | `POST /api/v1/registration/tokens` |
 | `registration:delete-token` | `DELETE /api/v1/registration/tokens/{token}` |
@@ -372,11 +370,8 @@ The table lists every presence-gated permission. A route in the third column is 
 | `cert-binding:rotate` | `POST /api/v1/accounts/{username}/certs/rotate/{old_serial}` | — | `403` |
 | `api-key:create` | `POST /api/v1/api-keys` | — | `403` |
 | `rbac:create-role` | `POST /api/v1/rbac/roles` | — | `403` |
-| `rbac:update-role` | `PUT /api/v1/rbac/roles/{id}`, `PUT /api/v1/rbac/roles/{id}/query-set` | — | `403` |
+| `rbac:update-role` | `PUT /api/v1/rbac/roles/{id}` | — | `403` |
 | `rbac:assign-role` | `POST /api/v1/rbac/subjects/{id}/roles` | — | `403` |
-| `rbac:create-query-set` | `POST /api/v1/rbac/query-sets` | — | `403` |
-| `rbac:update-query-set` | `PUT /api/v1/rbac/query-sets/{id}` | — | `403` |
-| `rbac:delete-query-set` | `DELETE /api/v1/rbac/query-sets/{id}` | — | `403` |
 | `role:write` | `POST /api/v1/roles` | `DELETE /api/v1/roles/{name}` | `403` |
 | `signing-credential:request` | `POST /api/v1/signing-credential/request` | — | `403` |
 | `credential-request:approve` | `POST /api/v1/credential-requests/{id}/approve` | — | `403` |

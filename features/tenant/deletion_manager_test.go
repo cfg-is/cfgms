@@ -11,7 +11,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/api/proto/common"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgmstesting "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -378,45 +377,4 @@ func TestDeleteTenant_HasChildrenGuardPreserved(t *testing.T) {
 	err = m.DeleteTenant(ctx, parent.ID)
 	require.Error(t, err)
 	assert.ErrorIs(t, err, ErrTenantHasChildren)
-}
-
-// Both ways to delete a tenant remove its query sets and the roles the store holds.
-func TestDeletedTenant_LosesQuerySetsAndStoredRoles(t *testing.T) {
-	ctx := context.Background()
-	rbacManager := cfgmstesting.SetupTestRBACManager(t)
-	m := setupRealTenantManager(t, rbacManager)
-	store := rbacManager.GetRBACStore()
-	seed := func(tenantID string) {
-		t.Helper()
-		require.NoError(t, store.StoreQuerySet(ctx, &business.QuerySet{ID: "set-" + tenantID, TenantID: tenantID, Name: "mine", Version: 1}))
-		// Another node made this role: it is in the store and not in this node's memory.
-		require.NoError(t, store.StoreRole(ctx, &common.Role{Id: "role-" + tenantID, Name: "desk", TenantId: tenantID, QuerySetId: "set-" + tenantID}))
-	}
-	gone := func(tenantID string) {
-		t.Helper()
-		sets, err := store.ListQuerySets(ctx, tenantID)
-		require.NoError(t, err)
-		assert.Empty(t, sets, tenantID)
-		roles, err := store.ListRoles(ctx, tenantID)
-		require.NoError(t, err)
-		for _, role := range roles {
-			assert.True(t, role.IsSystemRole, "%s keeps role %s", tenantID, role.Id)
-		}
-	}
-
-	direct, err := m.CreateTenant(ctx, &TenantRequest{Name: "Direct", ParentID: testRootTenantID})
-	require.NoError(t, err)
-	seed(direct.ID)
-	require.NoError(t, m.DeleteTenant(ctx, direct.ID))
-	gone(direct.ID)
-
-	rootID, childID, _ := makeSuspendedSubtree(t, m)
-	seed(rootID)
-	seed(childID)
-	_, err = m.RequestTenantDeletion(ctx, rootID, "alice", -time.Hour)
-	require.NoError(t, err)
-	_, err = m.ApproveTenantDeletion(ctx, rootID, "bob", true)
-	require.NoError(t, err)
-	gone(rootID)
-	gone(childID)
 }

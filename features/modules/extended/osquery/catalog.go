@@ -1,72 +1,47 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
 
-// Package osquery: catalog.go defines the query registry for
-// the ad-hoc osquery RPC path (Issue #3566, Epic #2855).
+// Package osquery: catalog.go defines the named queries of the REST route
+// POST /api/v1/osquery/query.
 //
 // # Governance
 //
-// The catalog is Go code that is compiled into the controller. It is not
-// runtime-configurable: adding a query requires a code change and a new
-// controller build. The signed osquery module bundle does not hold the catalog.
+// The catalog is compiled into the controller and is not runtime-configurable:
+// adding a query is a code change. A steward does not know the catalog. It gets
+// the query text and checks it again with CheckQuery.
 //
-// # Parameter types
+// # Parameters
 //
-// Each parameter in a catalog entry declares one of the following types:
-//
-//   - ParamTypeEnum: the value must exactly match one of a closed set of literals.
-//     No SQL metacharacter check is needed; the value never reaches string
-//     substitution unless it is already a known literal.
-//   - ParamTypeCharset: the value is a charset-restricted string (path, username,
-//     etc.). SQL metacharacters (', --, ;, UNION) are always rejected, and the
-//     value must additionally match the declared character whitelist pattern.
-//
-// Enum is always preferred when the use case allows a closed set of literals.
-// Charset is used only when a genuinely open-ended string (a filesystem path, a
-// username) is required, with the narrowest allowable character set.
+// The value of a parameter must be one of a closed list (ParamTypeEnum). So no text
+// that a caller writes becomes part of a query.
 package osquery
 
 import (
 	"fmt"
-	"regexp"
+	"slices"
 	"sort"
 	"strings"
 )
 
-// ParamType enumerates the validation strategies for catalog query parameters.
+// ParamType names how the value of a catalog parameter is validated.
 type ParamType int
 
-const (
-	// ParamTypeEnum requires the value to match exactly one entry in an explicit
-	// closed set. SQL metacharacter checking is unnecessary — non-literal values
-	// are rejected by the set membership check before reaching query construction.
-	ParamTypeEnum ParamType = iota
-
-	// ParamTypeCharset allows any value that matches the declared character
-	// whitelist AND does not contain SQL metacharacters. Use only when a closed
-	// enum is not feasible (e.g. arbitrary filesystem paths, arbitrary usernames).
-	ParamTypeCharset
-)
+// ParamTypeEnum requires the value to be exactly one of a closed list.
+const ParamTypeEnum ParamType = iota
 
 // ParamSchema describes the validation rule for one catalog query parameter.
 type ParamSchema struct {
-	// Type selects the validation strategy (enum or charset).
 	Type ParamType
 
-	// AllowedValues is the closed set of accepted literal values for ParamTypeEnum.
-	// Ignored for ParamTypeCharset.
+	// AllowedValues is the closed list of accepted values.
 	AllowedValues []string
-
-	// CharsetPattern is a compiled regexp that accepted values must fully match for
-	// ParamTypeCharset. Nil means no charset restriction beyond the SQL metacharacter
-	// block. Ignored for ParamTypeEnum.
-	CharsetPattern *regexp.Regexp
 }
 
-// CatalogEntry is one named entry in the bundle-embedded catalog registry.
-// SQL text is derived here at build time, never accepted from the wire.
+// CatalogEntry is one named entry in the catalog registry.
+// A caller of the REST API names an entry and never sends SQL. The SQL that the
+// controller builds from the entry goes to the steward, which checks it again.
 type CatalogEntry struct {
-	// ID is the stable, human-readable name used in OsqueryQueryRequest.catalog_id.
+	// ID is the stable, human-readable name a caller of the REST API gives.
 	ID string
 
 	// query is the SQL template that BuildQuery fills with the
@@ -77,53 +52,55 @@ type CatalogEntry struct {
 
 	// Params maps each parameter name to its validation schema.
 	Params map[string]ParamSchema
+
+	// Platforms names the platforms (GOOS values) the entry exists for. Empty
+	// means every steward platform.
+	Platforms []string
 }
 
-// sqlMetacharacters is the set of SQL metacharacter fragments that are always
-// rejected in ParamTypeCharset parameter values. These never appear in legitimate
-// path or username values and are the root cause of SQL injection in template
-// substitution paths.
-var sqlMetacharacters = []string{"'", "--", ";", "UNION"}
+// allPlatforms are the platforms of an entry that names none.
+var allPlatforms = []string{"darwin", "linux", "windows"}
 
-// Validate checks that values satisfies the schema for the named parameter.
+// platforms returns the platforms the entry exists for, sorted.
+func (e *CatalogEntry) platforms() []string {
+	if len(e.Platforms) == 0 {
+		return slices.Clone(allPlatforms)
+	}
+	return slices.Clone(e.Platforms)
+}
+
+// Check fills the entry with params and returns the checked query for a platform
+// (a GOOS value). Like BuildQuery it expects params that passed ValidateParams.
+func (e *CatalogEntry) Check(platform string, params map[string]string) (*CheckedQuery, error) {
+	if !slices.Contains(allPlatforms, platform) {
+		return nil, refuse("queries are not supported on this platform")
+	}
+	if platforms := e.platforms(); !slices.Contains(platforms, platform) {
+		return nil, refuse("the catalog query %s exists only for %s", e.ID, strings.Join(platforms, ", "))
+	}
+	return CheckQuery(platform, TablesForPlatform(platform), e.BuildQuery(params))
+}
+
+// Validate checks that value satisfies the schema for the named parameter.
 // Returns a non-nil error if the value is rejected; the error message is safe
 // to include in a log entry after wrapping with logging.SanitizeLogValue.
 func (s ParamSchema) Validate(name, value string) error {
-	switch s.Type {
-	case ParamTypeEnum:
-		for _, allowed := range s.AllowedValues {
-			if value == allowed {
-				return nil
-			}
-		}
-		return fmt.Errorf("parameter %q: value is not in the allowed set", name)
-
-	case ParamTypeCharset:
-		// SQL metacharacter check always applies to charset parameters.
-		upperValue := strings.ToUpper(value)
-		for _, meta := range sqlMetacharacters {
-			if strings.Contains(upperValue, strings.ToUpper(meta)) {
-				return fmt.Errorf("parameter %q: value contains SQL metacharacter %q", name, meta)
-			}
-		}
-		// Charset pattern check (if declared).
-		if s.CharsetPattern != nil && !s.CharsetPattern.MatchString(value) {
-			return fmt.Errorf("parameter %q: value does not match allowed character set", name)
-		}
-		return nil
-
-	default:
+	if s.Type != ParamTypeEnum {
 		return fmt.Errorf("parameter %q: unknown param type %d", name, s.Type)
 	}
+	if !slices.Contains(s.AllowedValues, value) {
+		return fmt.Errorf("parameter %q: value is not in the allowed set", name)
+	}
+	return nil
 }
 
 // BuildQuery substitutes validated parameters into the query template and
 // returns the final SQL string. That text still has to pass CheckQuery before a
 // Runner accepts it.
 //
-// BuildQuery must only be called after all parameters have been validated via
-// Validate — it performs no validation itself. Callers (the RPC handler's
-// admission step) enforce this sequencing contract.
+// BuildQuery must only be called after all parameters have been validated with
+// ValidateParams: it performs no validation itself. The REST handler of the
+// controller does that before it uses an entry.
 func (e *CatalogEntry) BuildQuery(params map[string]string) string {
 	q := e.query
 	for k, v := range params {
@@ -132,28 +109,31 @@ func (e *CatalogEntry) BuildQuery(params map[string]string) string {
 	return q
 }
 
-// catalogRegistry is the fixed set of named osquery queries. To add a new query,
-// add an entry here.
-//
-// The closed set documented here ships with pinnedVersion (5.24.1). host_info,
-// process_list, listening_ports, and file_info query cross-platform osquery
-// tables present since v4.x. installed_packages queries Linux-only tables
-// (deb_packages, rpm_packages) and must only be dispatched to Linux stewards.
+// catalogRegistry is the fixed set of named queries. Every entry must pass
+// CheckQuery on each platform it names; a test runs them all against the schema of
+// the pinned release. The entries have no LIMIT on lists: the runner cuts a long
+// answer and marks it partial, a LIMIT would cut it silently.
 var catalogRegistry = map[string]*CatalogEntry{
-	// host_info: point-in-time OS and hardware identity facts. No parameters.
+	// host_info: point-in-time OS and hardware identity facts. No parameters. The
+	// kernel version is a subquery, because a device without a readable kernel
+	// image has no row in kernel_info and would lose its whole answer in a join.
 	"host_info": {
-		ID:    "host_info",
-		query: "SELECT hostname, os_name, platform, platform_like, version, build, kernel_version, arch FROM os_version LIMIT 1",
+		ID: "host_info",
+		query: "SELECT system_info.hostname, os_version.name AS os_name, os_version.platform, " +
+			"os_version.platform_like, os_version.version, os_version.build, os_version.arch, " +
+			"(SELECT kernel_info.version FROM kernel_info) AS kernel_version " +
+			"FROM os_version, system_info LIMIT 1",
 	},
 
 	// process_list: running processes visible to osquery. Requires a name_prefix
 	// enum parameter to limit output to a declared set of process name prefixes.
 	// The caller must always supply name_prefix; callers that need all processes
-	// should use separate catalog entries per prefix.
+	// should use separate catalog entries per prefix. It has no path column:
+	// no query may read it on Windows (tables.go).
 	"process_list": {
 		ID: "process_list",
-		query: "SELECT pid, name, path, cmdline, uid, state, resident_size " +
-			"FROM processes WHERE name LIKE '{{name_prefix}}%' ORDER BY name LIMIT 500",
+		query: "SELECT pid, name, cmdline, uid, state, resident_size " +
+			"FROM processes WHERE name LIKE '{{name_prefix}}%' ORDER BY name",
 		Params: map[string]ParamSchema{
 			"name_prefix": {
 				Type: ParamTypeEnum,
@@ -173,8 +153,8 @@ var catalogRegistry = map[string]*CatalogEntry{
 	// IANA protocol number (RFC 790), not a name string.
 	"listening_ports": {
 		ID: "listening_ports",
-		query: "SELECT pid, port, protocol, family, address, net_namespace " +
-			"FROM listening_ports WHERE protocol = {{protocol_num}} ORDER BY port LIMIT 1000",
+		query: "SELECT pid, port, protocol, family, address " +
+			"FROM listening_ports WHERE protocol = {{protocol_num}} ORDER BY port",
 		Params: map[string]ParamSchema{
 			// osquery listening_ports.protocol is numeric: 6=TCP, 17=UDP (RFC 790).
 			"protocol_num": {
@@ -184,31 +164,12 @@ var catalogRegistry = map[string]*CatalogEntry{
 		},
 	},
 
-	// installed_packages: installed software packages (Linux only — queries
-	// deb_packages and rpm_packages, which are absent on macOS and Windows).
-	// Callers must only dispatch this catalog ID to Linux stewards.
-	// No parameters; returns all known packages up to the 5000-row limit.
+	// installed_packages: the packages of the system package manager. No
+	// parameters.
 	"installed_packages": {
-		ID:    "installed_packages",
-		query: "SELECT name, version, source, arch FROM deb_packages UNION SELECT name, version, source, arch FROM rpm_packages ORDER BY name LIMIT 5000",
-	},
-
-	// file_info: metadata for a specific absolute file path. The path parameter
-	// is charset-restricted to safe filesystem characters; SQL metacharacters are
-	// always rejected. Use only for declared monitoring paths, not user-supplied.
-	"file_info": {
-		ID: "file_info",
-		// path is a parameter declared in the WHERE clause, not appended to the
-		// query string via concatenation — the substituted value is the predicate.
-		query: "SELECT path, filename, size, type, mode, uid, gid, mtime, sha256 FROM file WHERE path = '{{path}}' LIMIT 1",
-		Params: map[string]ParamSchema{
-			"path": {
-				Type: ParamTypeCharset,
-				// Absolute POSIX/Windows paths: slash, backslash, colon, dot,
-				// dash, alphanumeric, underscore. No quotes, semicolons, or spaces.
-				CharsetPattern: regexp.MustCompile(`^[a-zA-Z0-9/_\\.:\-]+$`),
-			},
-		},
+		ID:        "installed_packages",
+		Platforms: []string{"linux"},
+		query:     "SELECT name, version, source, arch FROM deb_packages UNION SELECT name, version, source, arch FROM rpm_packages ORDER BY name",
 	},
 }
 
@@ -254,14 +215,15 @@ func ValidateParams(entry *CatalogEntry, params map[string]string) error {
 }
 
 // CatalogSummary is the admin-facing description of one catalog entry: its id
-// and parameter schema. The SQL text and charset regexps are never exposed.
+// and parameter schema. The SQL text is never exposed.
 type CatalogSummary struct {
 	ID     string         `json:"id"`
 	Params []ParamSummary `json:"params"`
+	// Platforms names the platforms (GOOS values) the entry exists for.
+	Platforms []string `json:"platforms"`
 }
 
-// ParamSummary describes one catalog parameter. Type is "enum" or "charset";
-// AllowedValues is set for enum parameters only.
+// ParamSummary describes one catalog parameter. Type is always "enum".
 type ParamSummary struct {
 	Name          string   `json:"name"`
 	Type          string   `json:"type"`
@@ -273,17 +235,9 @@ type ParamSummary struct {
 func ListCatalog() []CatalogSummary {
 	out := make([]CatalogSummary, 0, len(catalogRegistry))
 	for _, entry := range catalogRegistry {
-		sum := CatalogSummary{ID: entry.ID, Params: make([]ParamSummary, 0, len(entry.Params))}
+		sum := CatalogSummary{ID: entry.ID, Params: make([]ParamSummary, 0, len(entry.Params)), Platforms: entry.platforms()}
 		for name, schema := range entry.Params {
-			ps := ParamSummary{Name: name}
-			switch schema.Type {
-			case ParamTypeEnum:
-				ps.Type = "enum"
-				ps.AllowedValues = append([]string(nil), schema.AllowedValues...)
-			case ParamTypeCharset:
-				ps.Type = "charset"
-			}
-			sum.Params = append(sum.Params, ps)
+			sum.Params = append(sum.Params, ParamSummary{Name: name, Type: "enum", AllowedValues: slices.Clone(schema.AllowedValues)})
 		}
 		sort.Slice(sum.Params, func(i, j int) bool { return sum.Params[i].Name < sum.Params[j].Name })
 		out = append(out, sum)

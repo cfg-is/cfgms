@@ -28,7 +28,6 @@ message Role {
   string parent_role_id = 9;        // Parent role ID for inheritance (optional)
   repeated string child_role_ids = 10; // Child role IDs for hierarchy traversal
   RoleInheritanceType inheritance_type = 11; // How this role inherits from parent
-  string query_set_id = 12;         // Query set of the role; never empty once stored
 }
 
 // Subject represents an entity that can have roles assigned

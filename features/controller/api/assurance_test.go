@@ -423,9 +423,6 @@ func TestPermissionAssurance_NonCatastrophicNoUserPresence(t *testing.T) {
 		"rbac:create-role":            true,
 		"rbac:update-role":            true,
 		"rbac:assign-role":            true,
-		"rbac:create-query-set":       true, // A query set says what may be asked of devices: a tap to create, change or delete one
-		"rbac:update-query-set":       true,
-		"rbac:delete-query-set":       true,
 		"role:write":                  true,
 		"tenant:crossing-break-glass": true,
 	}

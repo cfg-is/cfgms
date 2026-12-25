@@ -298,7 +298,6 @@ type Role struct {
 	ParentRoleId    string                 `protobuf:"bytes,9,opt,name=parent_role_id,json=parentRoleId,proto3" json:"parent_role_id,omitempty"`                                                    // Parent role ID for inheritance (optional)
 	ChildRoleIds    []string               `protobuf:"bytes,10,rep,name=child_role_ids,json=childRoleIds,proto3" json:"child_role_ids,omitempty"`                                                   // Child role IDs for hierarchy traversal
 	InheritanceType RoleInheritanceType    `protobuf:"varint,11,opt,name=inheritance_type,json=inheritanceType,proto3,enum=cfgms.api.common.RoleInheritanceType" json:"inheritance_type,omitempty"` // How this role inherits from parent
-	QuerySetId      string                 `protobuf:"bytes,12,opt,name=query_set_id,json=querySetId,proto3" json:"query_set_id,omitempty"`                                                         // Query set of the role; never empty once stored
 	unknownFields   protoimpl.UnknownFields
 	sizeCache       protoimpl.SizeCache
 }
@@ -408,13 +407,6 @@ func (x *Role) GetInheritanceType() RoleInheritanceType {
 		return x.InheritanceType
 	}
 	return RoleInheritanceType_ROLE_INHERITANCE_NONE
-}
-
-func (x *Role) GetQuerySetId() string {
-	if x != nil {
-		return x.QuerySetId
-	}
-	return ""
 }
 
 // Subject represents an entity that can have roles assigned
@@ -1451,7 +1443,7 @@ const file_common_rbac_proto_rawDesc = "" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
 	"\vdescription\x18\x03 \x01(\tR\vdescription\x12#\n" +
 	"\rresource_type\x18\x04 \x01(\tR\fresourceType\x12\x18\n" +
-	"\aactions\x18\x05 \x03(\tR\aactions\"\xb4\x03\n" +
+	"\aactions\x18\x05 \x03(\tR\aactions\"\x92\x03\n" +
 	"\x04Role\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12 \n" +
@@ -1466,9 +1458,7 @@ const file_common_rbac_proto_rawDesc = "" +
 	"\x0eparent_role_id\x18\t \x01(\tR\fparentRoleId\x12$\n" +
 	"\x0echild_role_ids\x18\n" +
 	" \x03(\tR\fchildRoleIds\x12P\n" +
-	"\x10inheritance_type\x18\v \x01(\x0e2%.cfgms.api.common.RoleInheritanceTypeR\x0finheritanceType\x12 \n" +
-	"\fquery_set_id\x18\f \x01(\tR\n" +
-	"querySetId\"\x8c\x03\n" +
+	"\x10inheritance_type\x18\v \x01(\x0e2%.cfgms.api.common.RoleInheritanceTypeR\x0finheritanceType\"\x8c\x03\n" +
 	"\aSubject\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x121\n" +
 	"\x04type\x18\x02 \x01(\x0e2\x1d.cfgms.api.common.SubjectTypeR\x04type\x12!\n" +

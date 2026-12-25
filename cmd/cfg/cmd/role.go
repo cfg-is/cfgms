@@ -74,10 +74,9 @@ A role config couples a selector expression with a StewardConfig fragment.
 During config resolution (S4) matching stewards receive the fragment merged
 into their effective config.
 
-assign, revoke and assigned manage the RBAC roles of an account, and set-query-set
-sets the query set of an RBAC role (see their help).
+assign, revoke and assigned manage the RBAC roles of an account (see their help).
 
-Supported sub-commands: create, ls, show, delete, assign, revoke, assigned, set-query-set`,
+Supported sub-commands: create, ls, show, delete, assign, revoke, assigned`,
 }
 
 // roleCreateCmd implements cfg role create <name> --selector <expr> --config <file>.

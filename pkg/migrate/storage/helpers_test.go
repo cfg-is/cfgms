@@ -388,16 +388,7 @@ func seedOSSManager(t *testing.T, mgr *interfaces.StorageManager) {
 		Name:          "seed-role",
 		Description:   "Seed role for migration tests",
 		PermissionIds: []string{"perm-seed-1"},
-		QuerySetId:    "query-set-seed-1",
 	}))
-	// Version 3: the import has to reach a version above the one a store creates.
-	for _, version := range []int64{1, 3} {
-		require.NoError(t, rbac.StoreQuerySet(ctx, &business.QuerySet{
-			ID: "query-set-seed-1", TenantID: "tenant-seed-1", Name: "seed-set",
-			FactKinds: []string{"processes"}, Tables: []string{"processes"}, Version: version,
-			CreatedAt: time.Now().UTC(), UpdatedAt: time.Now().UTC(),
-		}))
-	}
 	require.NoError(t, rbac.StoreSubject(ctx, &common.Subject{
 		Id:          "subject-seed-1",
 		Type:        common.SubjectType_SUBJECT_TYPE_USER,

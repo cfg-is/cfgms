@@ -3,19 +3,15 @@
 package memory
 
 import (
-	"cmp"
 	"context"
 	"fmt"
-	"slices"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
-	"google.golang.org/protobuf/proto"
 
 	"github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/rbac/ports"
-	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Import the actual protobuf types
@@ -141,7 +137,6 @@ func (s *Store) LoadRoles(roles []*common.Role) {
 			ChildRoleIds:    append([]string{}, role.ChildRoleIds...),
 			InheritanceType: role.InheritanceType,
 			IsSystemRole:    role.IsSystemRole,
-			QuerySetId:      s.loadedQuerySetID(role),
 			CreatedAt:       now,
 			UpdatedAt:       now,
 		}
@@ -159,13 +154,6 @@ func (s *Store) LoadRoles(roles []*common.Role) {
 			}
 		}
 	}
-}
-
-// loadedQuerySetID is the set of a role that LoadRoles takes over. A role that
-// is already loaded keeps its set, so that loading the default roles does not
-// replace a chosen one. The caller holds s.mu.
-func (s *Store) loadedQuerySetID(role *common.Role) string {
-	return cmp.Or(s.roles[role.Id].GetQuerySetId(), role.QuerySetId, business.DefaultQuerySetID)
 }
 
 // Permission Store Implementation
@@ -245,7 +233,6 @@ func (s *Store) CreateRole(ctx context.Context, role *common.Role) error {
 	now := time.Now().Unix()
 	role.CreatedAt = now
 	role.UpdatedAt = now
-	role.QuerySetId = cmp.Or(role.QuerySetId, business.DefaultQuerySetID)
 	s.roles[role.Id] = role
 	return nil
 }
@@ -277,20 +264,13 @@ func (s *Store) ListRoles(ctx context.Context, tenantID string) ([]*common.Role,
 	return roles, nil
 }
 
-// CheckRoleUpdate returns the error UpdateRole would return for role, and changes
-// nothing. The caller that writes the durable store first asks it before that.
-func (s *Store) CheckRoleUpdate(role *common.Role) error {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	_, err := s.updatableRole(role)
-	return err
-}
+func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-// updatableRole returns the loaded role that role may replace. s.mu must be held.
-func (s *Store) updatableRole(role *common.Role) (*common.Role, error) {
 	existing, exists := s.roles[role.Id]
 	if !exists {
-		return nil, fmt.Errorf("role %s not found", role.Id)
+		return fmt.Errorf("role %s not found", role.Id)
 	}
 
 	// An update is a whole-record replacement, so tenant scope and system-role
@@ -299,21 +279,10 @@ func (s *Store) updatableRole(role *common.Role) (*common.Role, error) {
 	// IsSystemRole would make a tenant-owned role visible to every tenant.
 	// Callers that need to move a role delete and recreate it.
 	if role.TenantId != existing.TenantId {
-		return nil, fmt.Errorf("role %s tenant cannot be changed", role.Id)
+		return fmt.Errorf("role %s tenant cannot be changed", role.Id)
 	}
 	if role.IsSystemRole != existing.IsSystemRole {
-		return nil, fmt.Errorf("role %s system-role status cannot be changed", role.Id)
-	}
-	return existing, nil
-}
-
-func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	existing, err := s.updatableRole(role)
-	if err != nil {
-		return err
+		return fmt.Errorf("role %s system-role status cannot be changed", role.Id)
 	}
 
 	// Preserve the creation timestamp when the caller supplies a partial record.
@@ -322,13 +291,7 @@ func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
 	}
 
 	role.UpdatedAt = time.Now().Unix()
-	// A role that names no set keeps the current one.
-	stored := role
-	if role.QuerySetId == "" {
-		stored = proto.Clone(role).(*common.Role)
-		stored.QuerySetId = existing.QuerySetId
-	}
-	s.roles[role.Id] = stored
+	s.roles[role.Id] = role
 	return nil
 }
 
@@ -451,18 +414,6 @@ func (s *Store) deleteAssignmentsOf(subjectID string) {
 func (s *Store) ReplaceRole(role *common.Role) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.replaceRole(role)
-}
-
-// replaceRole is ReplaceRole for a caller that holds s.mu. The hierarchy of a role this
-// store holds stays as it is: SetRoleParent changes it here only, so the durable record
-// does not know it.
-func (s *Store) replaceRole(role *common.Role) {
-	if held := s.roles[role.Id]; held != nil {
-		role.ParentRoleId = held.ParentRoleId
-		role.InheritanceType = held.InheritanceType
-		role.ChildRoleIds = slices.Clone(held.ChildRoleIds)
-	}
 	s.roles[role.Id] = role
 }
 
@@ -481,7 +432,7 @@ func (s *Store) ReplaceSubject(subjectID string, subject *common.Subject, assign
 			delete(s.roles, id)
 			continue
 		}
-		s.replaceRole(role)
+		s.roles[id] = role
 	}
 	if subject == nil {
 		delete(s.subjects, subjectID)

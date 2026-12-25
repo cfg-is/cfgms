@@ -176,16 +176,13 @@ type CertificateProvisionResult struct {
 
 // RoleInfo represents role information
 type RoleInfo struct {
-	ID          string   `json:"id"`
-	Name        string   `json:"name"`
-	Description string   `json:"description"`
-	Permissions []string `json:"permissions"`
-	TenantID    string   `json:"tenant_id"`
-	// QuerySetID is the query set of the role. Omitted in a create it is the
-	// minimal technician set; omitted in an update the set is kept.
-	QuerySetID string    `json:"query_set_id,omitempty"`
-	CreatedAt  time.Time `json:"created_at"`
-	UpdatedAt  time.Time `json:"updated_at"`
+	ID          string    `json:"id"`
+	Name        string    `json:"name"`
+	Description string    `json:"description"`
+	Permissions []string  `json:"permissions"`
+	TenantID    string    `json:"tenant_id"`
+	CreatedAt   time.Time `json:"created_at"`
+	UpdatedAt   time.Time `json:"updated_at"`
 }
 
 // SubjectInfo represents subject information

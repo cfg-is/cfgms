@@ -143,58 +143,6 @@ func TestReloadRole_LoadsARoleCreatedOnAnotherNode(t *testing.T) {
 	require.NoError(t, reader.ReloadRole(syncCtx(), "no-such-role"))
 }
 
-// SetRoleParent changes the node's memory only: a reload must not undo it.
-func TestReload_KeepsTheParentOfARole(t *testing.T) {
-	node := startNode(t, sharedStore(t))
-	makeSubjectWithRole(t, node)
-	require.NoError(t, node.CreateRole(syncCtx(), &common.Role{
-		Id: "sync-parent", Name: "Parent", TenantId: "t1", PermissionIds: []string{"steward.read"}}))
-	require.NoError(t, node.SetRoleParent(syncCtx(), "sync-role", "sync-parent", common.RoleInheritanceType_ROLE_INHERITANCE_ADDITIVE))
-
-	linked := func(after string) {
-		t.Helper()
-		role, err := node.GetRole(syncCtx(), "sync-role")
-		require.NoError(t, err)
-		assert.Equal(t, "sync-parent", role.ParentRoleId, after)
-		assert.Equal(t, common.RoleInheritanceType_ROLE_INHERITANCE_ADDITIVE, role.InheritanceType, after)
-		parent, err := node.GetRole(syncCtx(), "sync-parent")
-		require.NoError(t, err)
-		assert.Equal(t, []string{"sync-role"}, parent.ChildRoleIds, after)
-	}
-	require.NoError(t, node.ReloadRole(syncCtx(), "sync-role"))
-	require.NoError(t, node.ReloadRole(syncCtx(), "sync-parent"))
-	linked("reload of the roles")
-	require.NoError(t, node.ReloadSubject(syncCtx(), "sync-subject"))
-	linked("reload of a subject that holds the role")
-}
-
-// Of equal assignments that run at the same time one is stored, and only that one gets an ID.
-func TestAssignRole_OnlyAStoredAssignmentGetsAnID(t *testing.T) {
-	storage := sharedStore(t)
-	node := startNode(t, storage)
-	require.NoError(t, node.CreateRole(syncCtx(), &common.Role{Id: "sync-role", Name: "Sync", TenantId: "t1"}))
-	require.NoError(t, node.CreateSubject(syncCtx(), &common.Subject{Id: "sync-subject", TenantId: "t1", IsActive: true}))
-
-	assignments := make([]*common.RoleAssignment, 8)
-	var wg sync.WaitGroup
-	for i := range assignments {
-		assignments[i] = &common.RoleAssignment{SubjectId: "sync-subject", RoleId: "sync-role", TenantId: "t1"}
-		wg.Go(func() { assert.NoError(t, node.AssignRole(syncCtx(), assignments[i])) })
-	}
-	wg.Wait()
-
-	var ids []string
-	for _, a := range assignments {
-		if a.Id != "" {
-			ids = append(ids, a.Id)
-		}
-	}
-	stored, err := storage.GetRBACStore().ListRoleAssignments(syncCtx(), "sync-subject", "", "")
-	require.NoError(t, err)
-	require.Len(t, stored, 1)
-	assert.Equal(t, []string{stored[0].Id}, ids)
-}
-
 func TestReload_FailsWhenTheStoreCannotBeRead(t *testing.T) {
 	storage := sharedStore(t)
 	node := startNode(t, storage)

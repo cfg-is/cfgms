@@ -268,7 +268,6 @@ var rootReadSweepRoutes = map[string]rootReadSweepRoute{
 	"/api/v1/audit/entries":                                     {Query: "tenant_id=" + sweepClient},
 	"/api/v1/software-authenticator/eligibility":                {Query: "tenant_id=" + sweepClient},
 	"/api/v1/rbac/roles/{id}":                                   {Vars: map[string]string{"id": "role-sweep"}},
-	"/api/v1/rbac/query-sets/{id}":                              {Vars: map[string]string{"id": "set-unseeded"}},
 	"/api/v1/rbac/subjects/{id}/roles":                          {Vars: map[string]string{"id": "subject-sweep"}},
 	"/api/v1/api-keys/{id}":                                     {Vars: map[string]string{"id": "key-sweep"}},
 	"/api/v1/configs/{id}/deployments":                          {Vars: map[string]string{"id": "cfg-" + sweepMarker}},

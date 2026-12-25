@@ -39,7 +39,7 @@ func TestCharacterization_ExportImportRoundTripEveryType(t *testing.T) {
 
 	allKinds := []string{
 		"tenant", "config", "audit",
-		"rbac_permission", "rbac_role", "rbac_subject", "rbac_role_assignment", "rbac_query_set",
+		"rbac_permission", "rbac_role", "rbac_subject", "rbac_role_assignment",
 		"registration_token", "session", "steward", "command", "trigger", "push",
 		"ip_trust", "refresh_policy", "pending_refresh", "pending_registration",
 	}
@@ -63,14 +63,6 @@ func TestCharacterization_ExportImportRoundTripEveryType(t *testing.T) {
 		assert.ElementsMatch(t, srcIDs[kind], dstIDs[kind], "kind %q IDs after round trip", kind)
 		assert.Len(t, dstIDs[kind], len(srcIDs[kind]), "kind %q count after round trip", kind)
 	}
-
-	set, err := dst.GetRBACStore().GetQuerySet(ctx, "query-set-seed-1")
-	require.NoError(t, err)
-	assert.Equal(t, int64(3), set.Version)
-	assert.Equal(t, []string{"processes"}, set.Tables)
-	role, err := dst.GetRBACStore().GetRole(ctx, "role-seed-1")
-	require.NoError(t, err)
-	assert.Equal(t, "query-set-seed-1", role.QuerySetId)
 }
 
 // TestCharacterization_ImportStoreUnavailableText pins the per-kind error text
@@ -84,7 +76,6 @@ func TestCharacterization_ImportStoreUnavailableText(t *testing.T) {
 		"rbac_role":            "RBAC store not available",
 		"rbac_subject":         "RBAC store not available",
 		"rbac_role_assignment": "RBAC store not available",
-		"rbac_query_set":       "RBAC store not available",
 		"registration_token":   "registration token store not available",
 		"session":              "session store not available",
 		"steward":              "steward store not available",
@@ -110,7 +101,6 @@ func TestCharacterization_ImportMalformedText(t *testing.T) {
 		"rbac_role":            "unmarshal role",
 		"rbac_subject":         "unmarshal subject",
 		"rbac_role_assignment": "unmarshal role assignment",
-		"rbac_query_set":       "unmarshal query set",
 		"registration_token":   "unmarshal registration token",
 		"session":              "unmarshal session",
 		"steward":              "unmarshal steward",

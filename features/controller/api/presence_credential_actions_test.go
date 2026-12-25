@@ -46,10 +46,6 @@ var tappedRoutes = []presenceRouteCase{
 	{http.MethodPost, "/api/v1/rbac/roles", "/api/v1/rbac/roles", `{"name":"r"}`, "rbac:create-role"},
 	{http.MethodPut, "/api/v1/rbac/roles/{id}", "/api/v1/rbac/roles/r1", `{"name":"r"}`, "rbac:update-role"},
 	{http.MethodPost, "/api/v1/rbac/subjects/{id}/roles", "/api/v1/rbac/subjects/s1/roles", `{"role_id":"r1"}`, "rbac:assign-role"},
-	{http.MethodPut, "/api/v1/rbac/roles/{id}/query-set", "/api/v1/rbac/roles/r1/query-set", `{"query_set_id":"all"}`, "rbac:update-role"},
-	{http.MethodPost, "/api/v1/rbac/query-sets", "/api/v1/rbac/query-sets", `{"name":"q"}`, "rbac:create-query-set"},
-	{http.MethodPut, "/api/v1/rbac/query-sets/{id}", "/api/v1/rbac/query-sets/q1", `{"name":"q"}`, "rbac:update-query-set"},
-	{http.MethodDelete, "/api/v1/rbac/query-sets/{id}", "/api/v1/rbac/query-sets/q1", ``, "rbac:delete-query-set"},
 	{http.MethodPost, "/api/v1/roles", "/api/v1/roles", `{"name":"r"}`, "role:write"},
 	{http.MethodPost, "/api/v1/tenants/{id}/break-glass", "/api/v1/tenants/test-tenant/break-glass", `{"reason_category":"account_recovery"}`, "tenant:crossing-break-glass"},
 }
@@ -165,7 +161,6 @@ func TestPresenceCredentialActions_RegistryEntries(t *testing.T) {
 	for _, id := range []string{
 		"account:create", "account:update", "webauthn:register", "cert-binding:bind", "cert-binding:rotate",
 		"api-key:create", "rbac:create-role", "rbac:update-role", "rbac:assign-role", "role:write",
-		"rbac:create-query-set", "rbac:update-query-set", "rbac:delete-query-set",
 		"tenant:crossing-break-glass",
 	} {
 		req, ok := permissionAssurance[id]

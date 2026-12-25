@@ -48,7 +48,6 @@ config_history 1
 configs 1
 pending_refresh_requests 1
 rbac_permissions 1
-rbac_query_sets 5
 rbac_role_assignments 1
 rbac_roles 1
 rbac_subjects 1

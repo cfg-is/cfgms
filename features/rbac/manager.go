@@ -7,9 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"sync"
-	"time"
 
 	"google.golang.org/protobuf/proto"
 
@@ -273,32 +271,22 @@ func (m *Manager) loadDefaultRoles(ctx context.Context) error {
 }
 
 // CreateTenantDefaultRoles creates default roles for a new tenant.
-// Internal path: bypasses ValidateSensitiveOperation by writing the stores directly.
-//
-// The tenant is new, so what the stores hold under its ID was left by a deleted tenant
-// and does not come back: its query sets are removed, and each default role is stored
-// whole, with the query set of its template (StoreBulkRoles would keep the stored one).
+// Internal path: bypasses ValidateSensitiveOperation by calling store.LoadRoles directly.
 func (m *Manager) CreateTenantDefaultRoles(ctx context.Context, tenantID string) error {
-	// Controller-wide work: the caller was authorized for the new tenant, which is not
-	// the caller's own.
-	ctx = ctxkeys.WithSystem(ctx)
-	if err := m.DeleteQuerySetsByTenant(ctx, tenantID); err != nil {
-		return err
-	}
-	m.syncMu.Lock()
-	defer m.syncMu.Unlock()
-	now := time.Now().Unix()
+	tenantRoles := make([]*common.Role, 0)
 	for _, template := range GetTenantRoleTemplates() {
-		role := CreateTenantRole(template, tenantID)
-		role.PermissionIds = slices.Clone(role.PermissionIds)
-		role.CreatedAt, role.UpdatedAt = now, now
-		if m.rbacStore != nil {
-			if err := m.rbacStore.StoreRole(ctx, role); err != nil {
-				return fmt.Errorf("failed to persist tenant default roles for %s: %w", tenantID, err)
-			}
-		}
-		m.store.ReplaceRole(role)
+		tenantRole := CreateTenantRole(template, tenantID)
+		tenantRoles = append(tenantRoles, tenantRole)
 	}
+
+	m.store.LoadRoles(tenantRoles)
+
+	if m.rbacStore != nil {
+		if err := m.rbacStore.StoreBulkRoles(ctx, tenantRoles); err != nil {
+			return fmt.Errorf("failed to persist tenant default roles for %s: %w", tenantID, err)
+		}
+	}
+
 	return nil
 }
 
@@ -516,13 +504,6 @@ func (m *Manager) ListRoles(ctx context.Context, tenantID string) ([]*common.Rol
 }
 
 func (m *Manager) UpdateRole(ctx context.Context, role *common.Role) error {
-	return m.updateRole(ctx, role, func() error { return m.rbacStore.UpdateRole(ctx, role) })
-}
-
-// updateRole checks, stores with persist, and audits a role update. The durable
-// store is written first: a refused update leaves nothing in this node's memory,
-// from which permission checks read.
-func (m *Manager) updateRole(ctx context.Context, role *common.Role, persist func() error) error {
 	// A reload of single records must not read the role while it changes.
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
@@ -548,30 +529,22 @@ func (m *Manager) updateRole(ctx context.Context, role *common.Role, persist fun
 		oldRole, _ = m.store.GetRole(ctx, role.Id) // Ignore error for audit purposes
 	}
 
-	if err := m.store.CheckRoleUpdate(role); err != nil {
+	// Write-through: persist to both ephemeral and persistent storage
+	err := m.store.UpdateRole(ctx, role)
+	if err != nil {
 		m.auditRoleFailure(ctx, role.TenantId, role.Id, role.Name, "update_role", "RBAC_UPDATE_ROLE_FAILED", err)
 		return err
 	}
 
 	// Persist to storage provider
 	if m.rbacStore != nil {
-		if persistErr := persist(); persistErr != nil {
+		if persistErr := m.rbacStore.UpdateRole(ctx, role); persistErr != nil {
 			m.auditRoleFailure(ctx, role.TenantId, role.Id, role.Name, "update_role", "RBAC_UPDATE_ROLE_PERSISTENCE_FAILED", persistErr)
 			return fmt.Errorf("failed to persist role update: %w", persistErr)
 		}
 	}
-	if err := m.store.UpdateRole(ctx, role); err != nil {
-		// The change is made; the next reload of the role brings it into memory.
-		slog.Warn("rbac: failed to load an updated role",
-			"role_id", logging.SanitizeLogValue(role.Id),
-			"error", logging.SanitizeLogValue(err.Error()))
-	}
-	m.auditRoleUpdate(ctx, oldRole, role)
-	return nil
-}
 
-// auditRoleUpdate records a role update that was made, with what changed.
-func (m *Manager) auditRoleUpdate(ctx context.Context, oldRole, role *common.Role) {
+	// Record successful audit event with change tracking
 	if m.auditManager != nil {
 		event := audit.UserManagementEvent(role.TenantId, "system", role.Id, "update_role").
 			Resource("role", role.Id, role.Name).
@@ -614,6 +587,8 @@ func (m *Manager) auditRoleUpdate(ctx context.Context, oldRole, role *common.Rol
 			slog.Warn("rbac: failed to record audit event", "error", auditErr)
 		}
 	}
+
+	return nil
 }
 
 func (m *Manager) DeleteRole(ctx context.Context, id string) error {
@@ -845,16 +820,6 @@ func (m *Manager) DeleteSubjectsByTenant(ctx context.Context, tenantID string) e
 	return nil
 }
 
-// ListStoredRoles lists a tenant's roles and the system roles as the durable store holds
-// them now, with the changes of every node; without a durable store, from memory. The
-// caller decides who may see them.
-func (m *Manager) ListStoredRoles(ctx context.Context, tenantID string) ([]*common.Role, error) {
-	if m.rbacStore == nil {
-		return m.ListRoles(ctx, tenantID)
-	}
-	return m.rbacStore.ListRoles(ctxkeys.WithSystem(ctx), tenantID)
-}
-
 // DeleteRolesByTenant removes all non-system roles scoped to a tenant.
 // System roles are global and are never touched by this operation.
 // Failures on individual deletes are logged and the loop continues (best-effort).
@@ -863,21 +828,18 @@ func (m *Manager) DeleteRolesByTenant(ctx context.Context, tenantID string) erro
 	if tenantID == "" {
 		return fmt.Errorf("tenantID must not be empty")
 	}
-	roles, err := m.ListStoredRoles(ctx, tenantID)
+	roles, err := m.ListRoles(ctx, tenantID)
 	if err != nil {
 		return fmt.Errorf("failed to list roles for tenant %s: %w", tenantID, err)
 	}
-	// The cascade is controller-wide work of an authorized delete, as in
-	// DeleteSubjectsByTenant.
-	ctxWithJustification := WithSensitiveOperationJustification(ctxkeys.WithSystem(ctx), "tenant deletion cascade: removing all roles scoped to deleted tenant")
+	ctxWithJustification := WithSensitiveOperationJustification(ctx, "tenant deletion cascade: removing all roles scoped to deleted tenant")
 	for _, role := range roles {
 		// ListRoles includes system roles; never delete those during tenant cleanup.
 		if role.IsSystemRole || role.TenantId != tenantID {
 			continue
 		}
-		// A role another node made is not in memory yet, where DeleteRole looks for it.
 		// DeleteRole enforces ValidateSensitiveOperation; ctxWithJustification satisfies the gate.
-		if delErr := errors.Join(m.ReloadRole(ctxWithJustification, role.Id), m.DeleteRole(ctxWithJustification, role.Id)); delErr != nil {
+		if delErr := m.DeleteRole(ctxWithJustification, role.Id); delErr != nil {
 			slog.Warn("rbac: failed to delete role during tenant cascade cleanup",
 				"tenant_id", tenantID,
 				"role_id", role.Id,
@@ -906,9 +868,6 @@ func (m *Manager) GetSubjectRoles(ctx context.Context, subjectID string, tenantI
 }
 
 // Role Assignment Store Methods
-// AssignRole gives the subject the role. An assignment without an ID gets one when it is
-// stored. It stays without one when the subject already holds the role in the tenant with
-// no expiry and no condition: then nothing is stored.
 func (m *Manager) AssignRole(ctx context.Context, assignment *common.RoleAssignment) error {
 	// M-AUTH-2: Validate justification for sensitive operation (security audit finding)
 	justification := GetSensitiveOperationJustification(ctx)

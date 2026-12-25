@@ -586,24 +586,8 @@ func (s *mockRBACStore) GetRole(_ context.Context, _ string) (*common.Role, erro
 func (s *mockRBACStore) ListRoles(_ context.Context, _ string) ([]*common.Role, error) {
 	return nil, nil
 }
-func (s *mockRBACStore) UpdateRole(_ context.Context, _ *common.Role) error { return nil }
-func (s *mockRBACStore) DeleteRole(_ context.Context, _ string) error       { return nil }
-func (s *mockRBACStore) SetRoleQuerySet(_ context.Context, _, _, _ string) error {
-	return nil
-}
-func (s *mockRBACStore) UpdateRoleAndQuerySet(_ context.Context, _ *common.Role, _ string) error {
-	return nil
-}
-func (s *mockRBACStore) StoreQuerySet(_ context.Context, _ *business.QuerySet) error {
-	return nil
-}
-func (s *mockRBACStore) GetQuerySet(_ context.Context, _ string) (*business.QuerySet, error) {
-	return nil, business.ErrQuerySetNotFound
-}
-func (s *mockRBACStore) ListQuerySets(_ context.Context, _ string) ([]*business.QuerySet, error) {
-	return nil, nil
-}
-func (s *mockRBACStore) DeleteQuerySet(_ context.Context, _ string) error        { return nil }
+func (s *mockRBACStore) UpdateRole(_ context.Context, _ *common.Role) error      { return nil }
+func (s *mockRBACStore) DeleteRole(_ context.Context, _ string) error            { return nil }
 func (s *mockRBACStore) StoreSubject(_ context.Context, _ *common.Subject) error { return nil }
 func (s *mockRBACStore) GetSubject(_ context.Context, _ string) (*common.Subject, error) {
 	return nil, nil

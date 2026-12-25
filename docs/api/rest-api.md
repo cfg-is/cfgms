@@ -1225,25 +1225,29 @@ What an action does:
 #### GET /api/v1/osquery/catalog
 
 Lists the catalog queries a fleet query may run, sorted by `id`, each with its parameter
-schema sorted by name. The query text is never returned.
+schema sorted by name and the platforms it exists for. The query text is never returned.
 
 **Required permission:** `osquery:list-catalog`
 
 Response (excerpt):
 
 ```json
-{"data": [{"id": "host_info", "params": []},
-          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}]}],
+{"data": [{"id": "host_info", "params": [], "platforms": ["darwin", "linux", "windows"]},
+          {"id": "installed_packages", "params": [], "platforms": ["linux"]},
+          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}],
+           "platforms": ["darwin", "linux", "windows"]}],
  "timestamp": "2026-11-22T14:03:05Z"}
 ```
 
-A parameter's `type` is `enum` or `charset`; `allowed_values` is present for `enum` parameters only.
+A parameter's `type` is `enum`: its value must be one of `allowed_values`.
 
 #### POST /api/v1/osquery/query
 
 Runs one catalog query on every steward the `selector` matches, except a deregistered or
 revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
-responding. The query is dispatched from the controller node that serves the request.
+responding. A steward has 10 seconds to answer. The query is dispatched from the controller node that serves the request.
+One node answers at most 8 of these requests at a time; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
+The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
 **Required permission:** `osquery:execute` (strong assurance with a presence tap: an
@@ -1256,11 +1260,12 @@ subtree is used).
 
 ```json
 {"data": {
-  "summary": {"matched": 3, "answered": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
+  "summary": {"matched": 4, "answered": 1, "partial": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
   "results": [
     {"steward_id": "s-1", "rows": [{"hostname": "h"}], "outcome": "answered"},
     {"steward_id": "s-2", "error": "osquery: steward not connected to osquery stream", "outcome": "not_connected", "last_seen": "2026-11-22T13:40:00Z"},
-    {"steward_id": "s-3", "error": "...", "outcome": "failed"}
+    {"steward_id": "s-3", "error": "osquery: not available on the steward: osquery is not installed on this device", "outcome": "failed"},
+    {"steward_id": "s-4", "rows": [{"hostname": "h"}], "reason": "the device cut the answer: row limit of 5000 rows reached", "outcome": "partial"}
   ]},
  "timestamp": "2026-11-22T14:03:06Z"}
 ```
@@ -1271,11 +1276,12 @@ subtree is used).
 |-------|---------|
 | `matched` | Number of stewards the selector matched, without the deregistered and revoked ones; equals the number of entries in `results` |
 | `answered` | Number of results with outcome `answered` |
+| `partial` | Number of results with outcome `partial` |
 | `not_connected` | Number of results with outcome `not_connected` |
 | `failed` | Number of results with outcome `failed` |
 | `queried_at` | UTC time the controller dispatched the query |
 
-`answered + not_connected + failed == matched` always holds. A selector that matches no
+`answered + partial + not_connected + failed == matched` always holds. A selector that matches no
 steward returns 200 with all counts `0`, `queried_at` set, and `results` an empty array.
 
 Result fields (one entry per matched steward):
@@ -1284,17 +1290,19 @@ Result fields (one entry per matched steward):
 |-------|---------|
 | `steward_id` | The steward |
 | `rows` | Result rows, each a map of column name to value; omitted when there are none |
-| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` |
-| `outcome` | Always present: `answered`, `not_connected` or `failed` |
-| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on `answered` and `failed` results |
+| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` and `partial` |
+| `reason` | Why the rows of a `partial` result are not complete; omitted on every other result |
+| `outcome` | Always present: `answered`, `partial`, `not_connected` or `failed` |
+| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on every other result |
 
 `outcome` values:
 
 | Value | Set when |
 |-------|----------|
-| `answered` | The steward returned a result; `rows` may be empty |
+| `answered` | The steward returned the whole result; `rows` may be empty |
+| `partial` | The steward returned an answer, but not all rows. `reason` says why: the device cut it at its row limit (5000) or size limit (4 MiB), or the controller cut it at the limit for one device (8 MiB) or for all devices of the whole question (32 MiB). `rows` is absent when no row fitted |
 | `not_connected` | The steward has no open query stream on the controller node that served the request, so nothing was sent to it. `error` is set. `last_seen` is the time of its last heartbeat in the fleet record; it is absent when the steward has never checked in |
-| `failed` | Any other dispatch error: the controller refused to send the query to the steward (for example a locked-down steward), could not send it, or the query ended in an error. `error` has the text |
+| `failed` | Any other end. The controller sent no query: the steward is locked down, its operating system is not known yet, or the catalog query does not exist for its platform. Or the steward gave no rows: it refused the query, was busy, has no osquery that it may run, stopped the query, sent an answer in a wrong form, or did not answer in time. `error` has the text |
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1309,6 +1317,7 @@ Result fields (one entry per matched steward):
 | 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
 | 404 | `STEWARD_NOT_FOUND` | A matched steward is in a tenant the caller may not act on, or has no tenant |
 | 500 | `INTERNAL_ERROR` | The fleet selector could not be resolved |
+| 503 | `LIVE_QUERY_BUSY` | This node already answers 8 live queries; no steward was asked. Try again in a few seconds |
 | 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
 
 ### Steward Service and Process Actions
@@ -1977,8 +1986,6 @@ when present it must equal the session tenant, otherwise the request is rejected
 **Validation:** `name` is required, at most 128 characters; `description` at most 512
 characters; neither may contain control characters.
 
-**Query set:** `query_set_id` is optional; a role created without it has
-`minimal-technician`. See [Query sets](#query-sets).
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
@@ -2020,8 +2027,7 @@ through an update. Tenant scope, system-role status, hierarchy links and creatio
 time are carried over from the stored role.
 
 **Request Body:** `name`, `description` and `permissions`, validated as for
-POST /api/v1/rbac/roles, and optionally `query_set_id`. Without `query_set_id`, or with an
-empty one, the role keeps its query set.
+POST /api/v1/rbac/roles.
 
 #### DELETE /api/v1/rbac/roles/{id}
 
@@ -2036,78 +2042,6 @@ Delete a role owned by the authenticated caller's tenant.
 
 **Tenant scope:** a role owned by another tenant returns `404 ROLE_NOT_FOUND`; a
 system role returns `403 SYSTEM_ROLE_IMMUTABLE`.
-
-#### Query sets
-
-A query set names the fact kinds and osquery tables a caller may ask for, and whether a
-person may write a raw query with it. Every role has one (`query_set_id` in the role
-create, read, list and update bodies). The set is stored and managed now; the query
-workspace that follows enforces it. It does not change who may run `osquery:execute`.
-
-| Route | Permission | Assurance |
-|---|---|---|
-| `GET /api/v1/rbac/query-sets` | `rbac:list-query-sets` | Strong |
-| `GET /api/v1/rbac/query-sets/kinds` | `rbac:list-query-sets` | Strong |
-| `GET /api/v1/rbac/query-sets/{id}` | `rbac:read-query-set` | Strong |
-| `POST /api/v1/rbac/query-sets` | `rbac:create-query-set` | Strong and a presence tap |
-| `PUT /api/v1/rbac/query-sets/{id}` | `rbac:update-query-set` | Strong and a presence tap |
-| `DELETE /api/v1/rbac/query-sets/{id}` | `rbac:delete-query-set` | Strong and a presence tap |
-
-**Shipped sets** are `minimal-technician`, `agent-default` and `all`. They are computed by
-the controller from the reviewed table list, are marked `read_only`, and a change is
-`403 SHIPPED_QUERY_SET_IMMUTABLE`. Fact kinds marked `private` (they return command lines,
-arguments or script text) are in `all` only, among the shipped sets. In the catalogue of
-`/query-sets/kinds`, `command_lines` marks a table that is not private but shows command
-lines or script text, where people put passwords: a set with raw queries opens them.
-
-**Custom sets** belong to a tenant. The body of a create or update holds `name`,
-`description`, `fact_kinds`, `tables`, `allow_raw`, and on create optionally `tenant_id`
-(default: the session tenant, for a root caller the root tenant). The server assigns the ID.
-A `name` holds ASCII letters, digits, space, `-`, `_` and `.`, and starts with a letter or a
-digit. It is unique in its tenant, ignoring letter case (`409 QUERY_SET_NAME_TAKEN`). A
-tenant holds at most 200 sets (`409 QUERY_SET_LIMIT`). An update replaces the whole set
-and carries the `version` it was made from; a different stored version is
-`409 VERSION_CONFLICT`. An unknown body field is refused. A save is refused with
-`400 INVALID_QUERY_SET` for a shipped name or one that differs from it only in letter case,
-spaces, `_`, `.` or `-`, an unknown fact kind, a table that is not
-reviewed or is blocked, or a fact kind whose tables are not all in the set. A read shows
-what the set grants now: a table that a later version blocks, and each fact kind that
-needs it, are left out.
-
-**Tenant scope:** as for roles. A set outside the caller's subtree that the list does not show is
-`404 QUERY_SET_NOT_FOUND`, and a client tenant's set needs a tenant crossing from a root
-caller. The list holds the shipped sets, the sets of the caller's tenant and the sets of
-tenants under an active crossing. It also holds the sets of the tenants above the caller's,
-because a role may name them: these are `read_only` and show only `id`, `tenant_id`, `name`,
-`description`, `fact_kinds`, `tables` and `allow_raw`. `GET /api/v1/rbac/query-sets/{id}`
-returns such a set in the same form; a change or delete of it is `404 QUERY_SET_NOT_FOUND`. A role may name a shipped set, or a custom set of its own
-tenant or of a tenant above it; any other ID is `400 INVALID_QUERY_SET`, with the same text
-as an ID that does not exist. A set that a role uses is not deleted
-(`409 QUERY_SET_IN_USE`). Deleting a tenant deletes its sets.
-
-**People only:** a script relay run and every other automation caller is refused with
-`403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set or changes the set
-of a role, whatever its permission list says.
-
-**Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
-`role.query_set_change` are stored before the change, and a failure record follows when the
-change is not made. A set's record lists its fact kinds and tables, and for an update also
-what was added and removed and the previous `allow_raw`. A role's record holds the previous
-set, the new set and the justification. When
-the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
-changes.
-
-**`PUT /api/v1/rbac/roles/{id}/query-set`** changes the query set of a role and nothing
-else, with the body `{"query_set_id": "<set-id>"}`. It takes `rbac:update-role` with a
-presence tap, the tenant rules of a role update and the `role.query_set_change` audit record.
-`X-Justification` (10 to 1000 characters) is required here, and in a role create or update
-that names a new set: without it the answer is `400 JUSTIFICATION_REQUIRED`. When the set was
-changed by someone else in between, the answer is `409 VERSION_CONFLICT` and nothing changes.
-Use it to change the set, so that a permission change made at the same time is not
-overwritten.
-
-With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
-`cfg role set-query-set <role-id> --query-set <set-id> --justification <text>`.
 
 ### API Key Management
 

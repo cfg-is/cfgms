@@ -296,6 +296,25 @@ func TestApplyConfiguration_PullsMissingRequiredModule(t *testing.T) {
 	assert.Equal(t, "OK", report.Status)
 }
 
+// Monitor mode reports drift and changes no resource. The modules that the
+// configuration requires are still installed: without them there is nothing to read.
+func TestApplyConfiguration_MonitorModeInstallsRequiredModules(t *testing.T) {
+	f := newRMFixture(t)
+	f.publish("acme-corp", "widget", "1.0.0")
+	req := stewardtypes.RequiredModule{Name: "acme-corp/widget", Version: "1.0.0"}
+	ex := newRMExecutor(t, stewardtypes.ModuleTrustModeController, f.installer(stewardtypes.ModuleTrustModeController))
+	ex.SetDriftMode(stewardtypes.DriftModeMonitor)
+	sibling := filepath.Join(t.TempDir(), "sibling")
+
+	report, err := ex.ApplyConfiguration(context.Background(), rmConfig(t, sibling, "widget", req), "v1")
+	require.NoError(t, err)
+	assert.Equal(t, int32(1), f.fetches.Load(), "the missing module is fetched")
+	assert.FileExists(t, filepath.Join(f.root, "widget", "module.yaml"), "the fetched module is installed")
+	require.Contains(t, report.Modules, "widget")
+	assert.NotEqual(t, "ERROR", report.Modules["widget"].Status, "the installed module is loaded: %v", report.Modules["widget"].Details)
+	assert.NoDirExists(t, sibling, "monitor mode changes no resource")
+}
+
 func TestApplyConfiguration_FailedPullFailsOnlyDependentResources(t *testing.T) {
 	f := newRMFixture(t)
 	f.publish("acme-corp", "widget", "1.0.0")
