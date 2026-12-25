@@ -285,14 +285,20 @@ func (s *stewardLog) Bind(owner string) error {
 		errs = append(errs, s.reader.Bind(owner))
 	}
 	err := errors.Join(errs...)
-	// The loss of another steward is not shown either.
-	if errors.Is(err, logoutbox.ErrDiscarded) || (s.gap != nil && s.gapOwner != "" && s.gapOwner != owner) {
+	s.bindGap(errors.Is(err, logoutbox.ErrDiscarded), from)
+	_ = s.updateMark()
+	return err
+}
+
+// bindGap makes gap one of the new owner. The loss of another steward is not shown to
+// him, as little as the log that was discarded.
+func (s *stewardLog) bindGap(discarded bool, from time.Time) {
+	foreign := s.gap != nil && s.gapOwner != "" && s.gapOwner != s.owner
+	if discarded || foreign {
 		s.lastGap = nil
 		s.noteDiscard(from)
 	}
-	s.gapOwner = owner
-	_ = s.updateMark()
-	return err
+	s.gapOwner = s.owner
 }
 
 // bindStored binds the log to the steward whose identity is stored on this host. It
