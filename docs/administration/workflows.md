@@ -484,6 +484,66 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 
 `--bundle`, `--no-bundle` and `--tls-insecure` cannot be combined with `--authenticator`.
 
+### Publishing a script version
+
+`cfg script publish` stores a file as one immutable version of a script in the script library
+of your own tenant (`POST /api/v1/scripts/{id}/versions`). It needs `script:publish` and one
+tap.
+
+```bash
+cfg script publish cleanup.sh --id disk-cleanup --version 1.2.0 --shell bash --platform linux,darwin
+
+# Signed, with a parameter
+cfg script sign cleanup.sh --key signing-key.pem --algorithm ecdsa-sha256
+cfg script publish cleanup.sh --id disk-cleanup --version 1.3.0 --shell bash --platform linux \
+  --parameter '{"name":"level","type":"string","default":"low","allowed_values":["low","high"]}' \
+  --signature cleanup.sh.sig --public-key signing-key.pub --algorithm ecdsa-sha256
+```
+
+| Flag | Meaning |
+|---|---|
+| `--id`, `--version`, `--shell`, `--platform` | Required. `--version` is `MAJOR.MINOR.PATCH` with an optional `-prerelease`; `--platform` is one or more of `windows`, `linux`, `darwin` |
+| `--name`, `--description`, `--author`, `--category`, `--tags` | Shown with the script. `--name` is the id when not given |
+| `--timeout`, `--idempotent` | Execution timeout (`10m`), and whether the script is safe to run more than once |
+| `--parameter` | One parameter as a JSON object with `name`, `type` and optionally `required`, `description`, `default`, `allowed_values`, `dna_path`. Repeat it for more |
+| `--parameters-file` | Every parameter as one JSON array in a file, instead of `--parameter`. Use it in Windows PowerShell 5.1, which removes the double quotes from an argument |
+| `--signature`, `--public-key`, `--algorithm` | The `.sig` file `cfg script sign` wrote, the PEM public key or certificate, and one of `rsa-sha256` (the default), `rsa-sha512`, `ecdsa-sha256` or `ecdsa-sha384` |
+
+Before the tap cfg prints what you confirm: the file, the script id, version, shell, platforms,
+parameters, content size, whether it is signed, and the SHA-256 of the request body. The
+confirmation page in the browser shows the same digest next to **Body**. The script content
+and the signature are never printed.
+
+The file is stored byte for byte. cfg refuses a file that is empty, is not valid UTF-8 or is
+larger than 1 MiB, one of `--signature` and `--public-key` without the other, any other
+algorithm, and a signature that does not verify over the file with that key, before it sends
+anything.
+
+The result names the content hash and the approval hash. The same publish again says that the
+version was already published and nothing changed, and exits 0: the stored version stays as it
+is, and your publish of it is recorded, which lets a version that git sync stored run now.
+Other content, other metadata or another signature under a stored version is refused
+(`VERSION_EXISTS`): publish it under a new version. An ECDSA signature differs each time a
+file is signed, so keep the `.sig` file you published with. After `PUBLISH_INCOMPLETE` or
+`PUBLISH_OUTCOME_UNKNOWN`, run the same command again with the same files to finish the
+publish. With `--output json` the controller's answer is JSON on stdout and the text goes to
+stderr.
+
+What a version needs before it runs:
+
+- **A signature.** A steward that is not locked runs a library script only with a detached
+  signature from a key in its `trusted_keys`. The controller checks the signature against the
+  key you gave, not that your stewards trust that key. A PowerShell file signed only with
+  Authenticode, which is what `cfg script sign` does on Windows, counts as unsigned: sign it
+  with `cfg script sign` on Linux or macOS to get a detached signature. See the
+  [signing guide](../guides/script-signing-ci.md).
+- **API permissions, when the script calls the API.** A new version gets the script basic set
+  only; permissions are set per version and are not copied from an earlier one. Set them with
+  `cfg script permissions set <id> --version <version>`.
+- **A person's publish.** [Run now](#running-a-library-script-now) needs a version that a
+  person's account published, or that a person approved. A publish with an admin certificate
+  that is bound to no account stores the version and does not count as a person's publish.
+
 ### Running a library script now
 
 A library script runs only as a step of a workflow run: the controller has no other route
@@ -497,8 +557,8 @@ version declares) are given with each run; they are never part of the workflow.
 
 The one-step workflow is never saved or published: it adds nothing to the script version,
 so the controller builds it from the script version whenever it is run. It runs only while
-a person published the script version with a tap (`POST /api/v1/scripts/{id}/versions`,
-`script:publish`, a tap) or approved it with a tap (`content-approval:approve`, the script
+a person published the script version with a tap (`cfg script publish`, which calls
+`POST /api/v1/scripts/{id}/versions`; `script:publish`, a tap) or approved it with a tap (`content-approval:approve`, the script
 approvals of the web console), and that person's account exists or, after it was deleted, the controller holds that person's deleted-account record. A person deleted with no such record (an account removed as an earlier release did) leaves nothing that stands. As for a workflow
 publication, that person being disabled or no longer holding the permission does not stop
 the version; a revocation of what the person set up does, for a publish or approval made
@@ -597,7 +657,8 @@ During a rolling upgrade a controller node that predates this step fails the run
 
 `cfg steward run-script --script <id> --version <version> --target <selector>
 [--param name=value ...] [--tenant <tenant>] [--origin <tenant>] [--wait]` runs one script version now. It
-reads whether the version runs now first; when it is not `published` it runs nothing.
+reads whether the version runs now first; when it is not `published` it runs nothing and
+names [`cfg script publish`](#publishing-a-script-version).
 Otherwise it confirms the matched stewards (`--yes` for more than one), runs
 the workflow at that exact version with `--target` as `targets` and each `--param` as
 `param_<name>`, waits at most a minute for the execution to name its run, and
