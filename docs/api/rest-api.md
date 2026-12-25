@@ -1977,6 +1977,8 @@ when present it must equal the session tenant, otherwise the request is rejected
 **Validation:** `name` is required, at most 128 characters; `description` at most 512
 characters; neither may contain control characters.
 
+**Query set:** `query_set_id` is optional; a role created without it has
+`minimal-technician`. See [Query sets](#query-sets).
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
@@ -2018,7 +2020,8 @@ through an update. Tenant scope, system-role status, hierarchy links and creatio
 time are carried over from the stored role.
 
 **Request Body:** `name`, `description` and `permissions`, validated as for
-POST /api/v1/rbac/roles.
+POST /api/v1/rbac/roles, and optionally `query_set_id`. Without `query_set_id`, or with an
+empty one, the role keeps its query set.
 
 #### DELETE /api/v1/rbac/roles/{id}
 
@@ -2033,6 +2036,78 @@ Delete a role owned by the authenticated caller's tenant.
 
 **Tenant scope:** a role owned by another tenant returns `404 ROLE_NOT_FOUND`; a
 system role returns `403 SYSTEM_ROLE_IMMUTABLE`.
+
+#### Query sets
+
+A query set names the fact kinds and osquery tables a caller may ask for, and whether a
+person may write a raw query with it. Every role has one (`query_set_id` in the role
+create, read, list and update bodies). The set is stored and managed now; the query
+workspace that follows enforces it. It does not change who may run `osquery:execute`.
+
+| Route | Permission | Assurance |
+|---|---|---|
+| `GET /api/v1/rbac/query-sets` | `rbac:list-query-sets` | Strong |
+| `GET /api/v1/rbac/query-sets/kinds` | `rbac:list-query-sets` | Strong |
+| `GET /api/v1/rbac/query-sets/{id}` | `rbac:read-query-set` | Strong |
+| `POST /api/v1/rbac/query-sets` | `rbac:create-query-set` | Strong and a presence tap |
+| `PUT /api/v1/rbac/query-sets/{id}` | `rbac:update-query-set` | Strong and a presence tap |
+| `DELETE /api/v1/rbac/query-sets/{id}` | `rbac:delete-query-set` | Strong and a presence tap |
+
+**Shipped sets** are `minimal-technician`, `agent-default` and `all`. They are computed by
+the controller from the reviewed table list, are marked `read_only`, and a change is
+`403 SHIPPED_QUERY_SET_IMMUTABLE`. Fact kinds marked `private` (they return command lines,
+arguments or script text) are in `all` only, among the shipped sets. In the catalogue of
+`/query-sets/kinds`, `command_lines` marks a table that is not private but shows command
+lines or script text, where people put passwords: a set with raw queries opens them.
+
+**Custom sets** belong to a tenant. The body of a create or update holds `name`,
+`description`, `fact_kinds`, `tables`, `allow_raw`, and on create optionally `tenant_id`
+(default: the session tenant, for a root caller the root tenant). The server assigns the ID.
+A `name` holds ASCII letters, digits, space, `-`, `_` and `.`, and starts with a letter or a
+digit. It is unique in its tenant, ignoring letter case (`409 QUERY_SET_NAME_TAKEN`). A
+tenant holds at most 200 sets (`409 QUERY_SET_LIMIT`). An update replaces the whole set
+and carries the `version` it was made from; a different stored version is
+`409 VERSION_CONFLICT`. An unknown body field is refused. A save is refused with
+`400 INVALID_QUERY_SET` for a shipped name or one that differs from it only in letter case,
+spaces, `_`, `.` or `-`, an unknown fact kind, a table that is not
+reviewed or is blocked, or a fact kind whose tables are not all in the set. A read shows
+what the set grants now: a table that a later version blocks, and each fact kind that
+needs it, are left out.
+
+**Tenant scope:** as for roles. A set outside the caller's subtree that the list does not show is
+`404 QUERY_SET_NOT_FOUND`, and a client tenant's set needs a tenant crossing from a root
+caller. The list holds the shipped sets, the sets of the caller's tenant and the sets of
+tenants under an active crossing. It also holds the sets of the tenants above the caller's,
+because a role may name them: these are `read_only` and show only `id`, `tenant_id`, `name`,
+`description`, `fact_kinds`, `tables` and `allow_raw`. `GET /api/v1/rbac/query-sets/{id}`
+returns such a set in the same form; a change or delete of it is `404 QUERY_SET_NOT_FOUND`. A role may name a shipped set, or a custom set of its own
+tenant or of a tenant above it; any other ID is `400 INVALID_QUERY_SET`, with the same text
+as an ID that does not exist. A set that a role uses is not deleted
+(`409 QUERY_SET_IN_USE`). Deleting a tenant deletes its sets.
+
+**People only:** a script relay run and every other automation caller is refused with
+`403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set or changes the set
+of a role, whatever its permission list says.
+
+**Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
+`role.query_set_change` are stored before the change, and a failure record follows when the
+change is not made. A set's record lists its fact kinds and tables, and for an update also
+what was added and removed and the previous `allow_raw`. A role's record holds the previous
+set, the new set and the justification. When
+the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
+changes.
+
+**`PUT /api/v1/rbac/roles/{id}/query-set`** changes the query set of a role and nothing
+else, with the body `{"query_set_id": "<set-id>"}`. It takes `rbac:update-role` with a
+presence tap, the tenant rules of a role update and the `role.query_set_change` audit record.
+`X-Justification` (10 to 1000 characters) is required here, and in a role create or update
+that names a new set: without it the answer is `400 JUSTIFICATION_REQUIRED`. When the set was
+changed by someone else in between, the answer is `409 VERSION_CONFLICT` and nothing changes.
+Use it to change the set, so that a permission change made at the same time is not
+overwritten.
+
+With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
+`cfg role set-query-set <role-id> --query-set <set-id> --justification <text>`.
 
 ### API Key Management
 

@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
+  whether a person may write a raw query with it. `minimal-technician`, `agent-default` and
+  `all` ship read-only; a tenant can add its own with `/api/v1/rbac/query-sets` or
+  `cfg query-set`. Every role names a set (`query_set_id`, `minimal-technician` unless an
+  operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
+  and changing a role's set need a presence tap and are audited, changing a role's set needs
+  a justification, and automation can do none of them. The set is stored and managed now; the
+  query workspace that follows enforces it.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
   (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
