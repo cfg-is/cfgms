@@ -77,6 +77,7 @@ func (s *FlatFileStewardStore) readSteward(stewardID string) (*business.StewardR
 	if err := json.Unmarshal(raw, &record); err != nil {
 		return nil, fmt.Errorf("flatfile: failed to unmarshal steward record: %w", err)
 	}
+	record.LastRun = record.LastRun.ForTenant(record.TenantID)
 	return &record, nil
 }
 
@@ -281,6 +282,7 @@ func (s *FlatFileStewardStore) readAllStewards() ([]*business.StewardRecord, err
 		if err := json.Unmarshal(raw, &record); err != nil {
 			continue // skip malformed files
 		}
+		record.LastRun = record.LastRun.ForTenant(record.TenantID)
 		records = append(records, &record)
 	}
 	return records, nil
@@ -446,10 +448,11 @@ func (s *FlatFileStewardStore) RecordRun(_ context.Context, stewardID string, ru
 	if err != nil {
 		return false, err
 	}
-	if !business.StewardRunSupersedes(record.LastRun, run) {
+	next := business.NextStewardRun(record.LastRun, record.TenantID, run)
+	if next == nil {
 		return false, nil
 	}
-	record.LastRun = run.Clone()
+	record.LastRun = next
 	if err := s.writeSteward(record); err != nil {
 		return false, err
 	}

@@ -611,7 +611,8 @@ func TestStewardStoreContract_LauncherIdentity(t *testing.T) {
 // GetSteward and by every list path and changes nothing else on the record, a
 // later report replaces it, an older report is refused while the stored one was
 // received less than 10 minutes before and applies after that, RegisterSteward
-// persists a result, UpdateStewardTenant strips its details and an unknown
+// persists a result, UpdateStewardTenant strips its details, a report after it keeps
+// them only for a configuration of the new tenant, and an unknown
 // steward reports ErrStewardNotFound.
 func assertStewardRunRoundTrip(t *testing.T, store business.StewardStore) {
 	t.Helper()
@@ -629,7 +630,7 @@ func assertStewardRunRoundTrip(t *testing.T, store business.StewardStore) {
 	failed := business.StewardRunResult{
 		ReportedAt: base, ReceivedAt: base.Add(time.Second), ConfigVersion: "v7", Status: "ERROR",
 		NotApplied:        []business.StewardResourceNotApplied{{Resource: "motd", Module: "file", Reason: "no such directory"}},
-		NotAppliedOmitted: 3,
+		NotAppliedOmitted: 3, TenantID: tenant,
 	}
 	record := func(run business.StewardRunResult) bool {
 		applied, err := store.RecordRun(ctx, id, run)
@@ -671,7 +672,7 @@ func assertStewardRunRoundTrip(t *testing.T, store business.StewardStore) {
 		assert.True(t, found, name)
 	}
 
-	clean := business.StewardRunResult{ReportedAt: base.Add(time.Minute), ReceivedAt: base.Add(time.Minute), Status: "OK"}
+	clean := business.StewardRunResult{ReportedAt: base.Add(time.Minute), ReceivedAt: base.Add(time.Minute), Status: "OK", TenantID: tenant}
 	require.True(t, record(clean))
 	assert.Equal(t, &clean, stored())
 
@@ -698,11 +699,57 @@ func assertStewardRunRoundTrip(t *testing.T, store business.StewardStore) {
 	require.NoError(t, err)
 	assert.Equal(t, movedTo, got.TenantID)
 	assert.Equal(t, &business.StewardRunResult{ReportedAt: failed.ReportedAt, ReceivedAt: failed.ReceivedAt,
-		Status: "ERROR", NotAppliedOmitted: 4}, got.LastRun)
+		Status: "ERROR", NotAppliedOmitted: 4, Moved: true}, got.LastRun)
 	assert.True(t, got.LastRun.Incomplete())
+	assertRunsAfterMove(t, store, given.ID, tenant, movedTo, failed)
+
+	// A steward that moves before its first report has still moved.
+	fresh := contractStewardRec("steward-run-fresh-"+suffix, tenant, "dev-run3-"+suffix)
+	require.NoError(t, store.RegisterSteward(ctx, fresh))
+	require.NoError(t, store.UpdateStewardTenant(ctx, fresh.ID, tenant, movedTo))
+	got, err = store.GetSteward(ctx, fresh.ID)
+	require.NoError(t, err)
+	assert.False(t, got.LastRun.Incomplete())
+	assertRunsAfterMove(t, store, fresh.ID, tenant, movedTo, failed)
 
 	_, err = store.RecordRun(ctx, "ghost-"+suffix, clean)
 	assert.ErrorIs(t, err, business.ErrStewardNotFound)
+}
+
+// assertRunsAfterMove requires that a steward that moved from tenant from to tenant
+// to keeps the details of a report only when it is of a configuration of to, in any
+// order of the reports.
+func assertRunsAfterMove(t *testing.T, store business.StewardStore, id, from, to string, run business.StewardRunResult) {
+	t.Helper()
+	at := run.ReportedAt
+	for _, step := range []struct {
+		name, configID string
+		named          bool
+	}{
+		{"queued run of the previous tenant", business.StewardConfigID(from, "c1"), false},
+		{"steward that names no configuration", "", false},
+		{"identifier without a tenant", "c1", false},
+		{"run of the new tenant", business.StewardConfigID(to, "c1"), true},
+		{"late run of the previous tenant", business.StewardConfigID(from, "c1"), false},
+		{"next run of the new tenant", business.StewardConfigID(to, "c2"), true},
+	} {
+		at = at.Add(time.Minute)
+		run.ReportedAt, run.ReceivedAt, run.ConfigID = at, at, step.configID
+		applied, err := store.RecordRun(context.Background(), id, run)
+		require.NoError(t, err)
+		require.True(t, applied, step.name)
+		got, err := store.GetSteward(context.Background(), id)
+		require.NoError(t, err)
+
+		want := business.StewardRunResult{ReportedAt: at, ReceivedAt: at, Status: run.Status,
+			NotAppliedOmitted: len(run.NotApplied) + run.NotAppliedOmitted, Moved: true}
+		if step.named {
+			want = run
+			want.ConfigID, want.Moved = "", true
+		}
+		want.TenantID = to
+		assert.Equal(t, &want, got.LastRun, step.name)
+	}
 }
 
 func TestStewardStoreContract_LastRun(t *testing.T) {
@@ -723,9 +770,9 @@ func TestStewardRunResult_Incomplete(t *testing.T) {
 }
 
 func TestDecodeStewardRun_UnreadableIsNotCompliantUntilTheNextReport(t *testing.T) {
-	assert.Nil(t, business.DecodeStewardRun(""))
+	assert.Nil(t, business.DecodeStewardRun("", "t"))
 	for _, stored := range []string{"not json", "{}", "null"} {
-		run := business.DecodeStewardRun(stored)
+		run := business.DecodeStewardRun(stored, "t")
 		assert.True(t, run.Incomplete(), stored)
 		assert.True(t, business.StewardRunSupersedes(run, business.StewardRunResult{ReportedAt: time.Now(), Status: "OK"}), stored)
 	}
@@ -733,11 +780,37 @@ func TestDecodeStewardRun_UnreadableIsNotCompliantUntilTheNextReport(t *testing.
 
 func TestEncodeStewardRun_DoesNotGrowMarkup(t *testing.T) {
 	reason := strings.Repeat("<&>", 100)
-	run := &business.StewardRunResult{Status: "ERROR", NotApplied: []business.StewardResourceNotApplied{{Resource: "r", Reason: reason}}}
+	run := &business.StewardRunResult{Status: "ERROR", TenantID: "t", NotApplied: []business.StewardResourceNotApplied{{Resource: "r", Reason: reason}}}
 	encoded, err := business.EncodeStewardRun(run)
 	require.NoError(t, err)
 	assert.Contains(t, encoded, reason)
-	assert.Equal(t, run, business.DecodeStewardRun(encoded))
+	assert.Equal(t, run, business.DecodeStewardRun(encoded, "t"))
+}
+
+// A controller version that does not know the last run moves a steward without
+// changing the stored result.
+func TestStewardRun_OfAnotherTenantHasNoDetails(t *testing.T) {
+	run := business.StewardRunResult{Status: "ERROR", ReceivedAt: time.Now(),
+		NotApplied: []business.StewardResourceNotApplied{{Resource: "r", Module: "file", Reason: "x"}}}
+	encoded, applied, err := business.ApplyStewardRun("", "from", run)
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Len(t, business.DecodeStewardRun(encoded, "from").NotApplied, 1)
+
+	stored := business.DecodeStewardRun(encoded, "to")
+	assert.Empty(t, stored.NotApplied)
+	assert.Equal(t, 1, stored.NotAppliedOmitted)
+	assert.True(t, stored.Moved)
+
+	// The next report of the steward is one after a move.
+	encoded, _, err = business.ApplyStewardRun(encoded, "to", run)
+	require.NoError(t, err)
+	assert.Empty(t, business.DecodeStewardRun(encoded, "to").NotApplied)
+
+	// Without a stored result the identifier alone tells whose configuration it was.
+	run.ConfigID = business.StewardConfigID("from", "c1")
+	assert.Empty(t, business.NextStewardRun(nil, "to", run).NotApplied)
+	assert.Len(t, business.NextStewardRun(nil, "from", run).NotApplied, 1)
 }
 
 // assertRebindStewardIdentityIf is the Issue #5722 contract: the compare-and-swap

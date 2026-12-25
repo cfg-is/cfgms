@@ -59,8 +59,8 @@ export interface PatchPolicy {
 }
 
 export interface UnappliedResource {
-  resource: string
-  module: string
+  resource: string // empty for a required module that no resource uses
+  module: string   // empty too for a run that failed as a whole
   reason: string
 }
 
@@ -140,8 +140,8 @@ function ResourcesNotApplied({
           <tbody>
             {resources.map((r, i) => (
               <tr key={i}>
-                <td className="wrap">{r.resource}</td>
-                <td>{r.module}</td>
+                <td className="wrap">{r.resource || '—'}</td>
+                <td>{r.module || '—'}</td>
                 <td className="wrap">{r.reason}</td>
               </tr>
             ))}

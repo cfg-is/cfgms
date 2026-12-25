@@ -1003,6 +1003,8 @@ Each row of `GET /api/v1/runs/{run_id}/jobs` returns the same `script_version` a
 
 A run of a library script is started by the script step of a workflow execution ([Run now of a library script](#run-now-of-a-library-script)) and also returns `workflow_execution_id` and `workflow_name`; both are absent on an ad-hoc command run and a steward action run.
 
+A person's run now of a library script, which carries that person's signature ([A person's run signature](#a-persons-run-signature)), also returns `signature_kind` and `signed_by`. `signature_kind` is `passkey` for a WebAuthn proof or `certificate` for an X.509 proof. `signed_by` is the account that signed the run, which is the run's `created_by`: the controller accepts only a signature made with the starter's own credential. The run stores the kind only, never the signature. Both fields are absent on every other run (a run a trigger or an API key started, an inline command run and a steward action run) and on a run created before the fields existed. `GET /api/v1/runs` returns both fields on each run in the same way.
+
 **Permissions of one run.** `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` take `steward:read-scripts`, and `DELETE /api/v1/runs/{run_id}` takes `steward:execute-scripts`, as before. A caller that holds neither but holds `workflow:read` (the reads) or `workflow:execute` (the cancel) passes that permission's gate instead (its own assurance requirement; the cancel takes no tap under either permission) and reaches only a run a workflow execution started, in a tenant the caller may act in; any other run answers `404` `NOT_FOUND`, as a run of another tenant does. `GET /api/v1/runs` (the list) is unchanged.
 
 ### Run now of a library script
@@ -1062,12 +1064,13 @@ A signature that expired before the run reached its steward, locked or not, is n
     "state": "published",
     "workflow_id": "script-run-patch-probe",
     "workflow_version": "1.0.0",
-    "content_hash": "<canonical hash of the one-step workflow the script version builds>"
+    "content_hash": "<canonical hash of the one-step workflow the script version builds>",
+    "run_tenant": "acme-corp"
   }
 }
 ```
 
-`state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account exists or, once deleted, the controller holds their deleted-account record, and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
+`run_tenant` is the ID of the tenant the request acts in, the tenant an execute with the same `?tenant=` runs in: the tenant `?tenant=` names, otherwise the caller's own tenant (the root tenant for a root-scoped caller). A run now selects devices of that tenant only, never of the tenants below it. `state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account exists or, once deleted, the controller holds their deleted-account record, and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1395,7 +1398,11 @@ A job also carries `note` `ran without cfg API access (steward locked)` when its
 the result of a script it ran (`completed` or `failed`, with no `result_code`) from a command
 that left out the cfg API access the script version declares because the steward was locked.
 The note follows the command that reported: when an entry was sent more than once, a result
-from a send with access has no note. A command the steward reports it could not run (for
+from a send with access has no note. The job keeps only the commands of its last two sends without
+API access, so after a third such send a result from the command of the first has no note. An
+attempt without API access that was not sent has its record undone, but the undo does not restore
+the older of two commands the job kept before that attempt, so a result from that command then
+has no note. A command the steward reports it could not run (for
 example no logged-in user, invalid parameters, a relay or process that could not start) has
 no note; a script that started and then failed (for example on its timeout) has the note when
 its steward reports that it started (`script_started` on its `command_failed` event); a
@@ -2530,7 +2537,11 @@ stored result that is not readable counts as a run that was not complete. When
 the steward's configuration is removed, the result of its last run stays until a
 later run reports. When the steward moves to another tenant, the verdict stays
 and the names and reasons are removed: the report then only gives their number in
-`resources_not_applied_omitted`.
+`resources_not_applied_omitted`. This also holds for a run of the previous
+tenant's configuration that is reported after the move. Names and reasons are
+back with the first report of a run of the new tenant's configuration. A steward
+version that does not report which configuration it ran gives only the number
+after a move, until the steward is updated.
 
 #### GET /api/v1/stewards/{id}/compliance
 
@@ -2573,8 +2584,8 @@ Full compliance report for a specific steward.
 **Response fields:**
 
 - `status`: compliance status from the drift signal and the last configuration run — same semantics as the `/compliance` endpoint.
-- `resources_not_applied`: the resources the last run did not apply, one `{resource, module, reason}` per resource and module. Always an array; empty when there are none, also when the run status alone makes the device `warning`. At most 100 entries; `resource` is at most 256 bytes, `module` 128 and `reason` 512. The values come from the steward, with control characters replaced and text direction characters removed.
-- `resources_not_applied_omitted`: the number of resources that the list does not show: those beyond 100, and all of them after a move to another tenant until the next run reports. Absent when zero.
+- `resources_not_applied`: the resources the last run did not apply, one `{resource, module, reason}` per resource and module. A required module that could not be installed and that no resource uses is an entry with an empty `resource`; when the run failed and its report names no resource and no module, there is one entry with only a `reason`, the message of the run if it has one. Always an array; empty when there is nothing to name. At most 100 entries; `resource` is at most 256 bytes, `module` 128 and `reason` 512. The values come from the steward, with control characters replaced and text direction characters removed.
+- `resources_not_applied_omitted`: the number of entries that the list does not show: those beyond 100, and, after a move to another tenant, all of them until a run of the new tenant's configuration reports. Absent when zero.
 - `connection_status`: liveness/connectivity state, with the same values and rule as in the compliance status above (see [`status` and `lost`](#steward-status)). Separate from `status`, never used to compute it.
 - `missing_patches`, `days_until_breach`: reserved for future patch module integration; currently empty/zero.
 

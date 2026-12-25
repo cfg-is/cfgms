@@ -602,9 +602,28 @@ Otherwise it confirms the matched stewards (`--yes` for more than one), runs
 the workflow at that exact version with `--target` as `targets` and each `--param` as
 `param_<name>`, waits at most a minute for the execution to name its run, and
 prints the run ID. `cfg steward run-status`, `run-result` and `run-cancel` then read and
-cancel that run as any other; `run-status` also names the workflow execution. `--target`
+cancel that run as any other; `run-status` also names the workflow execution. For a
+person's signed run now, `run-status` and `run-result` (above its job table) print
+`Signed by <account> with a passkey` (a WebAuthn signature) or `Signed by <account> with a
+certificate` (an X.509 signature), and the web run detail shows the same line; neither shows
+such a line for any other run. `--target`
 selects devices inside the run tenant only; name a child tenant with `--tenant`, never
-in the selector. When more than one library of the run tenant's chain holds the script id,
+in the selector. The run tenant is the tenant the controller names on the state read
+(`run_tenant`): the `--tenant` tenant, otherwise the caller's own. The preview, the
+confirm count, the stewards `cfg` signs for and the `--json` entries are that tenant's
+stewards only. Matched stewards of other tenants are left out: `cfg` prints on stderr how
+many, and that `--tenant <tenant>` runs the script there. When no steward of the run
+tenant matches, `cfg` refuses before anything runs, with the same hint. A device of
+another tenant that `--target` names by id (`id:`, or a bare steward ID) is not left
+out: the controller refuses a run that names one, so `cfg` refuses it before the confirm
+and before anything runs, says how many named devices belong to another tenant, and that
+`--tenant <tenant>`, or leaving them out of `--target`, runs it. `cfg` counts only the
+devices it can run on: a named device of another tenant that is deregistered or revoked
+is dropped before the preview, so `cfg` does not refuse it, and the controller refuses
+the run instead, before anything runs.
+Against a controller
+that does not name the run tenant, `cfg` filters and refuses only with `--tenant`, on the
+value as given. When more than one library of the run tenant's chain holds the script id,
 the read is refused (`409` `WORKFLOW_NAME_AMBIGUOUS`): `cfg` prints the holders and the
 `--origin <tenant>` that picks one, and nothing runs. `--origin` is sent on the read and on
 the run. `--skip-offline` is not available for a library script. `cfg` signs the run before
@@ -639,6 +658,27 @@ workflow in the run list and the run detail. Inline commands (Run command) stay
 outside workflows. When more than one library of the chain holds the script, the panel
 lists the holders in a Library select; the one you pick is sent as `?origin=` on the read
 and on the run, and nothing runs until you pick.
+
+A Run in select offers your own tenant, the default, and the tenants below it that the
+console lists for you (active tenants you can open). It is not shown when there are none: a
+root-scoped person and a person of the root tenant run in their own tenant. The script runs
+in the tenant you pick, on that tenant's devices only. A tenant below yours is sent as
+`?tenant=<id>` on the read of whether the version runs now, on the sign begin, on the run
+and on the reads of its execution; your own tenant is sent as no `?tenant=`, as `cfg` sends
+it only with `--tenant`. Resolve targets counts only the matched stewards of the run tenant
+(by each steward's tenant). For a selector that names devices by ID (an `id:` term or a
+bare steward ID), a named device of another tenant is not left out: the controller refuses
+the whole run, so the panel says how many named devices belong to another tenant and that
+picking their tenant in Run in (when it is offered) or leaving them out of the selector
+runs it, and Run script stays disabled. For any other selector the panel says how many
+matched stewards of other tenants are left out and, when Run in is offered, that picking
+their tenant there runs the script on them. The confirm step names the tenant the run runs
+in and shows the number of stewards in the signed run. Run in and the Run script / Run
+command switch are disabled from Run script until the panel shows the started run or says
+that it started, or until nothing was run. Picking another tenant clears the count and the
+Library pick. When the tenants below yours cannot be listed, Run in is not offered and the
+script runs in your own tenant; a root-scoped person then gets no count, and the confirm
+step shows the number of stewards in the signed run.
 
 A person who holds `workflow:execute` and `operator-payload:sign` (the run is signed) and not
 `script:admin` picks and runs a script in the same panel: the library table loads the run-pick view (name, description, shell, version,
@@ -686,7 +726,20 @@ comes from the version's permission list.
 - **Web UI:** in the script run panel, once the script version is published, Schedule
   (a name, a cron expression and an optional time zone) or On event (a name, a webhook
   path; set-up only, as no inbound route delivers events yet) creates the trigger with the target selector and parameter values the panel holds
-  (a tap). The panel lists the triggers of that workflow, with when they fire, the pinned
+  (a tap). The trigger is set up in your own tenant, and the form's "Runs in" sets where it
+  runs, as `--scope` and `--tenants` do in `cfg`: this tenant (the default, no `scope`
+  sent), all client tenants (`scope` mode `clients`) or chosen tenants below yours (`scope`
+  mode `tenants` with their IDs). To have the trigger run in a client tenant, choose that
+  tenant there. When you open the form with a tenant below yours picked in the panel's
+  Run in, the form starts with that tenant as the one it runs in. A trigger resolves the
+  script in your own tenant's library chain and names no library, so Schedule and On event
+  are offered from your own tenant's read of the script version (no `?tenant=`, no
+  `?origin=`), whatever Run in and the Library pick say, and changing those does not close
+  or reset a form being filled in. When more than one library of your tenant's chain holds
+  the script, or the version is not published from your own tenant, they are not offered
+  and the panel says why. "Runs as" binds an
+  automation grant, as `--grant` does. A root-scoped person and a person of the root tenant
+  set a trigger up that runs only in their own tenant. The panel lists the triggers of that workflow, with when they fire, the pinned
   version and their status; manage them in the workflow's Schedule tab or with
   `cfg workflow trigger`.
 

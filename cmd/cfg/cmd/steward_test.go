@@ -2228,6 +2228,15 @@ func TestStewardStatus_Compliance(t *testing.T) {
 		assert.JSONEq(t, unappliedReport, got)
 	})
 
+	t.Run("a module without a resource and a run without either", func(t *testing.T) {
+		out, err := runStatusWithReports(t, one, false, reportBody(http.StatusOK, `{"status":"warning","resources_not_applied":[`+
+			`{"resource":"","module":"widget","reason":"could not be installed"},{"resource":"","module":"gadget","reason":""},`+
+			`{"resource":"","module":"","reason":"Configuration parsing failed"}]}`))
+		require.NoError(t, err)
+		assert.Contains(t, out, "Resources not applied:\n  - module widget: could not be installed\n"+
+			"  - module gadget\n  - Configuration parsing failed\n")
+	})
+
 	t.Run("only a count", func(t *testing.T) {
 		out, err := runStatusWithReports(t, one, false, reportBody(http.StatusOK,
 			`{"status":"warning","resources_not_applied":[],"resources_not_applied_omitted":2}`))

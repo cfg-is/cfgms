@@ -25,6 +25,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	dataplaneTypes "github.com/cfgis/cfgms/pkg/dataplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // ConfigSyncStreamID is the stream ID for configuration synchronization.
@@ -103,14 +104,14 @@ func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigS
 		return err
 	}
 
-	configResp, err := h.effectiveConfig(ctx, stewardID)
+	configResp, tenantID, err := h.effectiveConfig(ctx, stewardID)
 	if err != nil {
 		return err
 	}
 	if h.signer == nil {
 		return status.Error(codes.FailedPrecondition, "configuration signing service unavailable")
 	}
-	contentID, err := configContentID(configResp.Config.Config)
+	contentID, err := configContentID(tenantID, configResp.Config.Config)
 	if err != nil {
 		h.logger.Error("Failed to identify configuration content",
 			"steward_id", logging.SanitizeLogValue(stewardID),
@@ -148,9 +149,10 @@ func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigS
 	return nil
 }
 
-// effectiveConfig returns the configuration the controller serves stewardID, or
-// the gRPC status error the steward receives instead.
-func (h *ConfigHandler) effectiveConfig(ctx context.Context, stewardID string) (*controller.ConfigResponse, error) {
+// effectiveConfig returns the configuration the controller serves stewardID and the
+// tenant that delivers it, "" when that is not known, or the gRPC status error the
+// steward receives instead.
+func (h *ConfigHandler) effectiveConfig(ctx context.Context, stewardID string) (resp *controller.ConfigResponse, tenantID string, err error) {
 	// Inject the steward's authenticated tenant ID from the fleet registry into the
 	// request context before calling GetConfiguration. The mTLS data-plane sync path
 	// carries no tenant context value, so without this injection extractTenantID(ctx)
@@ -163,7 +165,8 @@ func (h *ConfigHandler) effectiveConfig(ctx context.Context, stewardID string) (
 	ctx = ctxkeys.WithSystem(ctx)
 	if h.controllerSvc != nil {
 		if info, ok := h.controllerSvc.GetStewardInfo(stewardID); ok && info.TenantID != "" {
-			ctx = context.WithValue(ctx, ctxkeys.TenantID, info.TenantID)
+			tenantID = info.TenantID
+			ctx = context.WithValue(ctx, ctxkeys.TenantID, tenantID)
 		}
 	}
 
@@ -175,23 +178,26 @@ func (h *ConfigHandler) effectiveConfig(ctx context.Context, stewardID string) (
 		// A storage or cascade fault: report it as Internal with a fixed message.
 		// Wrapping err would forward its text to the steward and could re-expose
 		// a wrapped gRPC NotFound, which the steward reads as "no configuration".
-		return nil, status.Error(codes.Internal, "failed to get configuration")
+		return nil, "", status.Error(codes.Internal, "failed to get configuration")
 	}
 	if configResp.Status.Code != common.Status_OK {
-		return nil, h.configStatusError(stewardID, configResp.Status)
+		return nil, "", h.configStatusError(stewardID, configResp.Status)
 	}
-	return configResp, nil
+	return configResp, tenantID, nil
 }
 
-// configContentID identifies the content of a configuration as it is delivered:
-// the SHA-256 of its deterministic encoding, before any signature or timestamp.
-// It depends on nothing else, so every controller node computes the same one.
-func configContentID(cfg *controller.StewardConfig) (string, error) {
+// configContentID identifies the content of a configuration as tenantID delivers it:
+// by the tenant and by the SHA-256 of its deterministic encoding, before any
+// signature or timestamp. It depends on nothing else, so every controller node
+// computes the same one. The tenant is part of it, because the steward returns it
+// with its run reports and those of a moved steward are told apart by it
+// (business.NextStewardRun).
+func configContentID(tenantID string, cfg *controller.StewardConfig) (string, error) {
 	content, err := proto.MarshalOptions{Deterministic: true}.Marshal(cfg)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal configuration content: %w", err)
 	}
-	return fmt.Sprintf("%x", sha256.Sum256(content)), nil
+	return business.StewardConfigID(tenantID, fmt.Sprintf("%x", sha256.Sum256(content))), nil
 }
 
 // signedTransfer signs the configuration in configResp and builds the transfer

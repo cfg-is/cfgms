@@ -6,6 +6,7 @@ package business
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -394,8 +395,9 @@ const (
 )
 
 // StewardResourceNotApplied names one resource a configuration run did not
-// apply. Values originate from the steward and are bounded by the controller
-// before they reach the store.
+// apply. Resource is empty for a required module that no resource uses, and
+// Module too for a run that failed as a whole. Values originate from the steward
+// and are bounded by the controller before they reach the store.
 type StewardResourceNotApplied struct {
 	Resource string `json:"resource"`
 	Module   string `json:"module"`
@@ -415,6 +417,29 @@ type StewardRunResult struct {
 	// counts those left out of the list because of its size limit.
 	NotApplied        []StewardResourceNotApplied `json:"not_applied,omitempty"`
 	NotAppliedOmitted int                         `json:"not_applied_omitted,omitempty"`
+	// TenantID is the steward's tenant when RecordRun stored the result; only that
+	// tenant reads the details (ForTenant).
+	TenantID string `json:"tenant_id,omitempty"`
+	// Moved says that the steward has changed its tenant, so a report may be of a
+	// run of a previous tenant's configuration. RecordRun keeps it.
+	Moved bool `json:"moved,omitempty"`
+	// ConfigID is the identifier (StewardConfigID) of the configuration the run
+	// applied, as the steward reports it. RecordRun reads it and does not store it.
+	ConfigID string `json:"-"`
+}
+
+// StewardConfigID identifies a configuration tenantID delivers, by the tenant and
+// by contentDigest. The steward returns it with the report of a run, which so tells
+// whose configuration the run applied.
+func StewardConfigID(tenantID, contentDigest string) string {
+	return fmt.Sprintf("%x.%s", sha256.Sum256([]byte(tenantID)), contentDigest)
+}
+
+// configOwner reports whether configID names a tenant, which a controller of an
+// earlier version does not do, and whether that tenant is tenantID.
+func configOwner(configID, tenantID string) (known, same bool) {
+	_, digest, known := strings.Cut(configID, ".")
+	return known, known && configID == StewardConfigID(tenantID, digest)
 }
 
 // Incomplete reports whether the run left the configuration not fully applied.
@@ -430,16 +455,29 @@ func (r *StewardRunResult) Incomplete() bool {
 // WithoutDetails returns the result as it is kept when the steward moves to
 // another tenant: whether the run was incomplete stays, and what the previous
 // tenant's configuration contained goes. The resources are counted as omitted.
+// Without a run the result says only that the steward has moved.
 func (r *StewardRunResult) WithoutDetails() *StewardRunResult {
 	if r == nil {
-		return nil
+		return &StewardRunResult{Moved: true}
 	}
 	return &StewardRunResult{
+		Moved:             true,
 		ReportedAt:        r.ReportedAt,
 		ReceivedAt:        r.ReceivedAt,
 		Status:            r.Status,
 		NotAppliedOmitted: len(r.NotApplied) + r.NotAppliedOmitted,
 	}
+}
+
+// ForTenant returns the result as tenantID, the steward's tenant, reads it: without
+// details when it was stored under another one. UpdateStewardTenant has removed them
+// already, except in a move made by a controller version that does not know this
+// result, which can run beside this one during an upgrade.
+func (r *StewardRunResult) ForTenant(tenantID string) *StewardRunResult {
+	if r == nil || r.TenantID == tenantID {
+		return r
+	}
+	return r.WithoutDetails()
 }
 
 // Clone returns a deep copy of the result, or nil for a nil receiver.
@@ -468,13 +506,36 @@ func StewardRunSupersedes(existing *StewardRunResult, run StewardRunResult) bool
 		run.ReceivedAt.Sub(existing.ReceivedAt) >= stewardRunOrderPeriod
 }
 
-// ApplyStewardRun is the compare step of RecordRun for the providers that store
-// the result as JSON: applied=false means the stored value must stay unchanged.
-func ApplyStewardRun(existingJSON string, run StewardRunResult) (encoded string, applied bool, err error) {
-	if !StewardRunSupersedes(DecodeStewardRun(existingJSON), run) {
+// NextStewardRun returns the result to store for a steward of tenantID that
+// reported run, or nil when existing must stay (StewardRunSupersedes).
+//
+// After a move the steward still delivers reports of runs of its previous
+// tenant's configuration: queued ones, and those of the runs until it has the new
+// configuration. The new tenant must not read what that configuration contained,
+// so a report keeps its details only when run.ConfigID names a configuration of
+// tenantID, or names no tenant and the steward has not moved.
+func NextStewardRun(existing *StewardRunResult, tenantID string, run StewardRunResult) *StewardRunResult {
+	if !StewardRunSupersedes(existing, run) {
+		return nil
+	}
+	next := run.Clone()
+	existing = existing.ForTenant(tenantID)
+	moved := existing != nil && existing.Moved
+	if known, same := configOwner(run.ConfigID, tenantID); !same && (known || moved) {
+		next, moved = next.WithoutDetails(), true
+	}
+	next.TenantID, next.Moved, next.ConfigID = tenantID, moved, ""
+	return next
+}
+
+// ApplyStewardRun is NextStewardRun for the providers that store the result as
+// JSON: applied=false means the stored value must stay unchanged.
+func ApplyStewardRun(existingJSON, tenantID string, run StewardRunResult) (encoded string, applied bool, err error) {
+	next := NextStewardRun(DecodeStewardRun(existingJSON, tenantID), tenantID, run)
+	if next == nil {
 		return "", false, nil
 	}
-	encoded, err = EncodeStewardRun(&run)
+	encoded, err = EncodeStewardRun(next)
 	if err != nil {
 		return "", false, err
 	}
@@ -484,7 +545,7 @@ func ApplyStewardRun(existingJSON string, run StewardRunResult) (encoded string,
 // MovedStewardRun is the stored value of existingJSON after the steward moved to
 // another tenant (StewardRunResult.WithoutDetails).
 func MovedStewardRun(existingJSON string) (string, error) {
-	return EncodeStewardRun(DecodeStewardRun(existingJSON).WithoutDetails())
+	return EncodeStewardRun(DecodeStewardRun(existingJSON, "").WithoutDetails())
 }
 
 // EncodeStewardRun serialises a run result as JSON for the SQL providers; a nil
@@ -504,18 +565,20 @@ func EncodeStewardRun(r *StewardRunResult) (string, error) {
 	return strings.TrimSuffix(b.String(), "\n"), nil
 }
 
-// DecodeStewardRun parses the stored JSON; "" is absent (nil). A value that
+// DecodeStewardRun parses the stored JSON of a steward of tenantID (ForTenant); "" is
+// absent (nil). A value that
 // cannot be read is an incomplete run without details, so that the steward does
-// not read as compliant, and its zero times let the next report replace it.
-func DecodeStewardRun(s string) *StewardRunResult {
+// not read as compliant, and its zero times let the next report replace it. It
+// counts as moved, because the lost value may have said so.
+func DecodeStewardRun(s, tenantID string) *StewardRunResult {
 	if s == "" {
 		return nil
 	}
 	var r StewardRunResult
-	if err := json.Unmarshal([]byte(s), &r); err != nil || r.Status == "" {
-		return &StewardRunResult{Status: stewardRunStatusError}
+	if err := json.Unmarshal([]byte(s), &r); err != nil || (r.Status == "" && !r.Moved) {
+		return &StewardRunResult{Status: stewardRunStatusError, Moved: true}
 	}
-	return &r
+	return r.ForTenant(tenantID)
 }
 
 // HealthReasonRecord is one persisted health reason. Values originate from the
@@ -652,7 +715,9 @@ type StewardStore interface {
 	// RecordRun replaces the steward's LastRun with run, evaluated atomically
 	// with the write. It touches only that field (not last_seen). It returns
 	// applied=false with a nil error, leaving the record unchanged, when
-	// StewardRunSupersedes refuses run as older than the stored result. Returns
+	// StewardRunSupersedes refuses run as older than the stored result. It does not
+	// store the details of a run of another tenant's configuration
+	// (NextStewardRun). Returns
 	// ErrStewardNotFound if no record exists.
 	RecordRun(ctx context.Context, stewardID string, run StewardRunResult) (applied bool, err error)
 

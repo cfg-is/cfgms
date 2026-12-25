@@ -5,6 +5,8 @@ package service
 import (
 	"context"
 	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -24,6 +26,7 @@ const (
 	maxRunReasonLen           = 512
 	maxRunConfigVersionLen    = 128
 	maxRunStatusLen           = 32
+	maxRunConfigIDLen         = 256
 )
 
 // RecordStewardRun keeps the result of the configuration run a config_applied
@@ -72,38 +75,89 @@ func stewardRunResult(event *controlplaneTypes.Event, now time.Time) (business.S
 		ReceivedAt:    now,
 		ConfigVersion: boundedRunText(event.Details["config_version"], maxRunConfigVersionLen),
 		Status:        status,
+		ConfigID:      boundedRunText(event.Details["config_id"], maxRunConfigIDLen),
 	}
-	run.NotApplied, run.NotAppliedOmitted = resourcesNotApplied(event.Details["apply_outcomes"])
+	unapplied := unappliedList{seen: make(map[business.StewardResourceNotApplied]bool)}
+	unapplied.addResources(event.Details["apply_outcomes"])
+	unapplied.addModules(event.Details["modules"])
+	if len(unapplied.entries) == 0 && run.Incomplete() {
+		// The run failed and its report names no resource and no module.
+		unapplied.addRun(event.Details["message"])
+	}
+	run.NotApplied, run.NotAppliedOmitted = unapplied.entries, unapplied.omitted
 	return run, true
 }
 
-// resourcesNotApplied lists each resource and module pair that has a failed or
-// retry_exhausted outcome, and counts the pairs left out of the list.
-func resourcesNotApplied(raw interface{}) (list []business.StewardResourceNotApplied, omitted int) {
+// unappliedList collects what a run did not apply, up to maxRunResourcesNotApplied
+// entries, and counts the rest.
+type unappliedList struct {
+	entries []business.StewardResourceNotApplied
+	omitted int
+	// seen holds the resource and module of every entry, also of the omitted ones.
+	seen map[business.StewardResourceNotApplied]bool
+}
+
+func (l *unappliedList) add(entry business.StewardResourceNotApplied) {
+	key := business.StewardResourceNotApplied{Resource: entry.Resource, Module: entry.Module}
+	if l.seen[key] {
+		return
+	}
+	l.seen[key] = true
+	if len(l.entries) == maxRunResourcesNotApplied {
+		l.omitted++
+		return
+	}
+	l.entries = append(l.entries, entry)
+}
+
+// addResources adds each resource with a failed or retry_exhausted outcome.
+func (l *unappliedList) addResources(raw interface{}) {
 	outcomes, _ := raw.([]interface{})
-	seen := make(map[[2]string]bool)
 	for _, o := range outcomes {
 		rec, _ := o.(map[string]interface{})
 		if status, _ := rec["status"].(string); status != "failed" && status != "retry_exhausted" {
 			continue
 		}
-		entry := business.StewardResourceNotApplied{
+		l.add(business.StewardResourceNotApplied{
 			Resource: boundedRunText(rec["resource_id"], maxRunResourceLen),
 			Module:   boundedRunText(rec["module_name"], maxRunModuleLen),
 			Reason:   boundedRunText(rec["error"], maxRunReasonLen),
-		}
-		key := [2]string{entry.Resource, entry.Module}
-		if seen[key] {
-			continue
-		}
-		seen[key] = true
-		if len(list) == maxRunResourcesNotApplied {
-			omitted++
-			continue
-		}
-		list = append(list, entry)
+		})
 	}
-	return list, omitted
+}
+
+// addModules adds each module with the status ERROR that no resource added so far
+// uses, in the order of the names: a required module that could not be installed.
+// Call it after addResources. A module that could not be installed has the name of
+// its bundle, and one that resources use has the name they give: "bundle" or
+// "bundle.function".
+func (l *unappliedList) addModules(raw interface{}) {
+	used := make(map[string]bool, len(l.seen))
+	for key := range l.seen {
+		used[moduleBundle(key.Module)] = true
+	}
+	modules, _ := raw.(map[string]interface{})
+	for _, name := range slices.Sorted(maps.Keys(modules)) {
+		module, _ := modules[name].(map[string]interface{})
+		bounded := boundedRunText(name, maxRunModuleLen)
+		if status, _ := module["status"].(string); status != "ERROR" || used[moduleBundle(bounded)] {
+			continue
+		}
+		l.add(business.StewardResourceNotApplied{Module: bounded, Reason: boundedRunText(module["message"], maxRunReasonLen)})
+	}
+}
+
+// moduleBundle returns the bundle of the module reference "bundle" or "bundle.function".
+func moduleBundle(module string) string {
+	bundle, _, _ := strings.Cut(module, ".")
+	return bundle
+}
+
+// addRun adds the message of the run itself, when it has one.
+func (l *unappliedList) addRun(message interface{}) {
+	if reason := boundedRunText(message, maxRunReasonLen); reason != "" {
+		l.add(business.StewardResourceNotApplied{Reason: reason})
+	}
 }
 
 // boundedRunText returns v, when it is a string, as valid UTF-8 without control
