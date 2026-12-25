@@ -21,6 +21,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // A command an operator signed can reach a new connection before the client has fetched
@@ -78,7 +79,7 @@ type signedCommandHarness struct {
 	client           *TransportClient
 }
 
-func newSignedCommandHarness(t *testing.T) *signedCommandHarness {
+func newSignedCommandHarness(t *testing.T, mutate ...func(*TransportConfig)) *signedCommandHarness {
 	t.Helper()
 	h := &signedCommandHarness{ctl: newReportOnlyController(t)}
 	var err error
@@ -89,6 +90,9 @@ func newSignedCommandHarness(t *testing.T) *signedCommandHarness {
 	h.client = newRestartClient(t, h.ctl, string(h.signer.CertificatePEM), func(cfg *TransportConfig) {
 		cfg.ControllerHTTPSBaseURL = h.manifests.srv.URL
 		cfg.ModuleTrustMode = stewardtypes.ModuleTrustModeStrict
+		for _, m := range mutate {
+			m(cfg)
+		}
 	})
 	h.client.upgradeHTTPClient = h.manifests.srv.Client()
 	require.NoError(t, h.client.Connect(t.Context()))
@@ -206,6 +210,32 @@ func TestSignedCommand_HeldBeforeTheSubscription_DoesNotDelayTheOnesBehindIt(t *
 	h.requireWaiting(t, 1)
 	h.manifests.release()
 	assert.True(t, h.ran(20*time.Second, "held"))
+}
+
+func TestSignedCommand_PanicBesideTheQueue_IsRecoveredAndReported(t *testing.T) {
+	log := logging.NewCapturingLogger()
+	h := newSignedCommandHarness(t, func(cfg *TransportConfig) {
+		cfg.Logger = panicInfoLogger{CapturingLogger: log, on: "Command waits for the revocation manifest"}
+	})
+	h.sendScript(t, "panics", 0)
+
+	require.Eventually(t, func() bool { return len(h.client.HealthReasons()) == 1 }, 10*time.Second, 5*time.Millisecond)
+	reason := h.client.HealthReasons()[0]
+	assert.Equal(t, componentCommandHandle, reason.Component)
+	assertFixedPanicReason(t, &reason, componentCommandHandle, panicSecret)
+	var refused logging.LogEntry
+	require.Eventually(t, func() bool {
+		var logged bool
+		refused, logged = log.FindError("command handler error")
+		return logged
+	}, 5*time.Second, 5*time.Millisecond)
+	assert.Equal(t, "panics", refused["command_id"])
+	h.requireWaiting(t, 0)
+
+	// The client goes on: the next command runs and clears the reason.
+	h.sendSync(t, "sync", 0)
+	require.True(t, h.received("sync", 5*time.Second))
+	require.Eventually(t, func() bool { return len(h.client.HealthReasons()) == 0 }, 10*time.Second, 5*time.Millisecond)
 }
 
 func TestSignedCommand_NotOfTheControllerForThisSteward_DoesNotWaitForTheManifest(t *testing.T) {

@@ -4206,7 +4206,8 @@ check every run passes.
   earlier release, or on a node that does not know the schedule's time zone. An update
   with a schedule that runs repairs it. A trigger stored with another
   status than `active` is not set up to fire, so it carries neither the reason nor the
-  marker, and enabling it is refused (see
+  marker, even when its schedule cannot run. Enabling it is refused in that case; a
+  trigger whose schedule runs is not refused for this (see
   [enable](#post-apiv1triggersidenable)). One exception: when a node cannot read
   the changed record of a trigger it already knows, it does not fire that trigger and
   answers `error`, the marker and the general sentence, whatever the stored status is, until
@@ -4284,9 +4285,30 @@ check every run passes.
     changed schedule may not run at that moment: it is not `enabled`, `start_time` is still to
     come, `end_time` has passed, or `max_runs` is reached.
   - From the change on, only the times that the changed schedule names are due, and a time it
-    names from before the change is not run late.
+    names from before the change is not run late. The node that runs the schedules takes over a
+    change made through another node within about 15 seconds; until then it can still start a
+    run at a time that the change removed.
   - A trigger that is disabled and enabled again starts from the moment it is enabled: a time
     that was due before that is not run.
+
+  Three cases are outside this. In each of them a run that seems to be missing can still start
+  late, so do not start it by hand at once. First let the nodes list the stored triggers again,
+  or finish the upgrade; a few minutes after that (longer with a `jitter`), look at the runs of
+  the trigger (`GET /api/v1/triggers/{id}/executions`).
+  - Every 15 seconds a node takes over the changes that other nodes made. When it takes over
+    two changes of the schedule at once (also `enabled` off and on again), it sees only the
+    last one. A time between the two then follows the schedule from before both: the node can
+    start a run at a time that the first change had removed, and starts none at a time that
+    only the first change had named.
+  - A node that cannot list the stored triggers does not take over the changes of other nodes.
+    While it runs the schedules, it keeps to each schedule as it last took it over: it can
+    start a run at a time that a change removed, and a time that only the changed schedule
+    names starts its run late, when the node can list the triggers again, or not at all when
+    the node restarts before that. When a trigger that another node changed is changed again
+    through this node, any time of the trigger that is due shortly before that, or before the
+    node can list the triggers again, can start its run late or not at all.
+  - During an upgrade, a node that still runs an earlier release can lose a time that was due
+    just before a change.
 
   `scheduled_at` is when the schedule was set: at the create, or at the last update that
   changed when it is due (its expression, time zone, start, end or `enabled`). It is absent on

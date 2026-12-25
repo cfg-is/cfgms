@@ -436,28 +436,48 @@ so from the background conversion, `ListUnsealedText` pages through the other te
 SQLite has one controller and always allows them; the database store answers from the
 contract floor, as for the queue.
 
-## Run Signatures in Stored Executions
+## Nonce Store Entries
+
+A nonce store must not interpret an entry. A wrapper in `features/controller/run`
+encrypts the pending records that `api.SealedNonceKeyPrefixes` names, with a key derived
+from the execution queue's controller secret (see
+[Pending Signature Records](controller-operating-model.md#pending-signature-records)).
+
+`business.NonceStore.RemoveNoncesExpiredBefore` removes entries that expired and were
+never consumed; the controller calls it in the background, for every provider. The
+database store also implements `business.SealedNonceStore`: `SealedNoncesAllowed` is true
+while no live node has a `SchemaVersion` below 6. It asks at each write and raises no
+floor, because an entry lives for minutes. A store without the interface is given
+encrypted entries only.
+
+## Cleanup of Stored Executions
 
 A workflow execution payload can hold a person's run signature (the key `run_signature`
 in `run_origin`, and in its nested `by`). The controller removes it in the background from
-the records of every tenant and status. Nothing else in a record changes. A pass runs when
-the controller starts, then every hour, and 5 minutes after a pass that failed. A payload
-in which the record, `run_origin` or a `by` is not a JSON object is not written by the
-controller; one that contains the key is left as it is, and each pass fails on it and
-logs a warning.
+the records of every tenant and status. It also shortens older error texts there: in the
+error fields of a run and of its steps and retries, at any depth, a text is cut after each
+of `business.StoredErrorValueMarkers`, and of a failed for loop only the number is removed.
+Error texts written now name a condition or a template as the workflow's author wrote it,
+and count the passes of a for loop from 1. Nothing else in a record changes. A pass runs
+when the controller starts, then every hour, and 5 minutes after a pass that failed. A
+payload that contains the key or a marker and is not readable JSON, or whose `run_origin`
+or nested `by` is no JSON object while the key is looked for, is left as it is; each pass
+fails on it and logs a warning. The controller writes no such payload.
 
 The SQLite and the database workflow execution store implement
 `business.WorkflowExecutionCleanupStore`: `ListExecutionsContaining` pages through the
-payloads that contain the bytes `"run_signature"`, and `ReplaceExecutionPayload`
+payloads that contain the bytes `"run_signature"` or a marker, and `ReplaceExecutionPayload`
 overwrites a payload only while it has not changed since it was read.
 
-A cluster needs no schema version for this, because the field is optional. A later pass
-removes what an older node still writes.
+A cluster needs no schema version for this, because the field is optional and an error is
+free text. A later pass removes what an older node still writes.
 
 On SQLite, SQL triggers on `workflow_executions` record in `script_run_text_erase` that the
 database file has to be compacted when a payload that contains those bytes in its run
-origin is changed or deleted, by whatever write: the cleanup, a later state of the
-execution, or pruning. The script run store compacts the file afterwards.
+origin, or a marker in its errors, is changed or deleted, by whatever write: the
+cleanup, a later state of the execution, or pruning. The first open of an older database
+(schema version 5 of the SQLite provider) records it too. The script run store compacts
+the file afterwards.
 
 ## Trigger Store Configuration
 
@@ -475,8 +495,7 @@ trigger ID, and `ReplaceConfig` overwrites one that has not changed since it was
 leaves `updated_at` and every other column alone. SQLite has one controller and always
 allows them. SQL triggers on its table record in `script_run_text_erase` that the
 database file has to be compacted when a configuration that is not encrypted is replaced
-or deleted, and so does the first open of an older database (schema version 4 of the
-SQLite provider). The database store answers from the contract floor
+or deleted. The database store answers from the contract floor
 (`min_node_version` at 4 or above). A store without the interface is given encrypted
 configurations only.
 
@@ -530,7 +549,8 @@ matching numbers in the single-row table `cfgms_schema_version`:
 or write a new stored format, so that a build can tell when every node reads it.
 Version 2 reads encrypted execution queue entries and encrypted command texts in the
 script run store, and version 3 writes both. Version 4 reads encrypted trigger
-configurations, and version 5 writes them (Issue #7273).
+configurations, and version 5 writes them. Version 6 reads encrypted nonce store entries,
+and writes them while no node below it is live (Issue #7273).
 
 Each node also reports its own `SchemaVersion` and `MinToleratedSchemaVersion` in the
 shared node registry (`cfgms_node_registry.schema_required` and
@@ -692,7 +712,9 @@ only when the change that adds it records it at a `SchemaVersion` above 1.
 
 A marker is refused once `SchemaVersion` rises above its `since`. The change that raises
 `SchemaVersion` brings each marked statement to its online form; the lock-hazard baseline
-is not a way around that, because it may only shrink. In a store constructor the online
+is not a way around that, because it may only shrink. A unique index that the store
+depends on becomes a named constraint in `CREATE TABLE` instead, under the same name, so
+that a new table has it from the start and an existing one keeps its index. In a store constructor the online
 form of an index is a `CREATE INDEX CONCURRENTLY` statement in the online phase of
 `createSchemaUnderAdvisoryLockThenOnline`. The build runs after the store's create
 phase and holds the store's schema advisory lock, which the helper takes by polling, so

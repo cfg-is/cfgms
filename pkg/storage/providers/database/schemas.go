@@ -624,7 +624,10 @@ func (s DatabaseSchemas) AddRBACRolesQuerySetColumn(ctx context.Context, db sche
 }
 
 // CreateRBACQuerySetsTable creates the rbac_query_sets table with RLS: the
-// custom query sets. Idempotent. Migration 023 documents this schema.
+// custom query sets. Idempotent. Migration 023 documents this schema. The unique
+// name is part of the table, because the store depends on it and an index of the
+// online phase can be missing for a time. A table without name_key, from the first
+// build that had it, has a unique index of the same name on lower(name).
 func (s DatabaseSchemas) CreateRBACQuerySetsTable(ctx context.Context, db schemaExecutor) error {
 	db = lockSafe(db)
 	if _, err := db.ExecContext(ctx, `
@@ -639,15 +642,11 @@ func (s DatabaseSchemas) CreateRBACQuerySetsTable(ctx context.Context, db schema
 			version     BIGINT NOT NULL,
 			created_at  TIMESTAMP WITH TIME ZONE NOT NULL,
 			updated_at  TIMESTAMP WITH TIME ZONE NOT NULL,
-			CONSTRAINT rbac_query_sets_tenant_key UNIQUE (tenant_id, id)
+			name_key    TEXT GENERATED ALWAYS AS (lower(name)) STORED,
+			CONSTRAINT rbac_query_sets_tenant_key UNIQUE (tenant_id, id),
+			CONSTRAINT idx_rbac_query_sets_tenant_name UNIQUE (tenant_id, name_key)
 		);`); err != nil {
 		return fmt.Errorf("failed to create rbac_query_sets table: %w", err)
-	}
-	if _, err := db.ExecContext(ctx,
-		// schema:new-table rbac_query_sets since=5
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_rbac_query_sets_tenant_name ON rbac_query_sets (tenant_id, lower(name))`,
-	); err != nil {
-		return fmt.Errorf("failed to create the name index of rbac_query_sets: %w", err)
 	}
 	return applyTenantRLSVia(ctx, db, "rbac_query_sets", standardTenantPolicies())
 }

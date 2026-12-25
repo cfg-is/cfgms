@@ -2027,6 +2027,7 @@ func TestStewardGet_PrintsEveryReason(t *testing.T) {
 
 func TestSanitizeTerminal_StripsControlCharacters(t *testing.T) {
 	assert.Equal(t, "a?[31mb?c", sanitizeTerminal("a\x1b[31mb\nc"))
+	assert.Equal(t, "a?b?c?d", sanitizeTerminal("a\tb\u202ec\u2066d"), "a tab and the bidirectional controls")
 	assert.Equal(t, "disk.low +1", formatReasonsColumn([]stewardHealthReason{{Code: "disk.low"}, {Code: "x"}}))
 	assert.NotContains(t, formatReasonsColumn([]stewardHealthReason{{Code: "bad\x1b[2Jcode"}}), "\x1b")
 }

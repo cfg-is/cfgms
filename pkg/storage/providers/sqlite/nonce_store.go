@@ -65,3 +65,12 @@ func (s *SQLiteNonceStore) GetAndConsumeNonce(ctx context.Context, key string) (
 	}
 	return entry, true, nil
 }
+
+// RemoveNoncesExpiredBefore implements business.NonceStore.
+func (s *SQLiteNonceStore) RemoveNoncesExpiredBefore(ctx context.Context, before time.Time) (int64, error) {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM refresh_nonces WHERE expires_at < ?`, formatTime(before.UTC()))
+	if err != nil {
+		return 0, fmt.Errorf("sqlite: failed to remove expired nonces: %w", err)
+	}
+	return res.RowsAffected()
+}

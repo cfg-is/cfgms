@@ -140,8 +140,7 @@ func applyNestedOutputMappings(logger *logging.ModuleLogger, mappings map[string
 		execution.SetVariable(currentVar, value)
 		logger.Debug("Mapped output variable",
 			"current_var", currentVar,
-			"nested_var", nestedVar,
-			"value", logging.SanitizeLogValue(fmt.Sprint(value)))
+			"nested_var", nestedVar)
 	}
 }
 
