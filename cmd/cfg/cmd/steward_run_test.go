@@ -557,6 +557,7 @@ func TestStewardRunResult_PrintsVersionAndHashColumns(t *testing.T) {
 	output := captureStdout(t, func() {
 		require.NoError(t, runRunResult(stewardRunResultCmd, []string{"run-result-id"}))
 	})
+	output = runResultTable(t, output)
 
 	lines := strings.Split(strings.TrimSpace(output), "\n")
 	require.Len(t, lines, 5)
@@ -582,6 +583,7 @@ func TestStewardRunResult_WithoutVersionsPrintsNoVersionColumns(t *testing.T) {
 	output := captureStdout(t, func() {
 		require.NoError(t, runRunResult(stewardRunResultCmd, []string{"run-result-id"}))
 	})
+	output = runResultTable(t, output)
 
 	var legacy bytes.Buffer
 	w := tabwriter.NewWriter(&legacy, 0, 0, 2, ' ', 0)

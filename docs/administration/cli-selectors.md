@@ -321,7 +321,7 @@ The `payload` field is verb-specific:
 | `move` | `steward_id`, `tenant_id`, `previous_tenant`, `status` |
 | `decommission` | `status: "decommissioned"` |
 | `upgrade`, `run-command` | `upgrade_id` or `run_id` (dispatch ID shared across all targets). A steward that `run-command --skip-offline` left out has no payload ([below](#run-command---skip-offline)) |
-| `run-script` | `run_id` (shared across all targets) and `execution_id` (the workflow execution that started the run) |
+| `run-script` | `run_id` (shared across all targets) and `execution_id` (the workflow execution that started the run). With `--wait` also the job's `exit_code` (`null` when the script reported none: the job has a `result_code`, was cancelled or has not ended, or the script timed out or did not start), `output`, `stderr`, `status`, `result_code`, `result_detail` and, when it has one, `note`; `success` is true only for a job that ended `completed`, a device `cfg` could not list has its steward ID as `key`, and a matched steward the run has no job for has an `error` and no `payload` |
 
 ### Exit status of `exec` and `--wait`
 
@@ -342,9 +342,16 @@ return and tab replaced by `?`.
 
 `cfg steward run-command --wait` and `cfg steward run-script --wait` exit
 non-zero when the run does not end `completed` with every job completed; the
-`Status:` and `Jobs:` lines are printed first. `run-script --json`, and
-`run-command --json` with `--target`, print the run ID and return at once without
-waiting, so their exit status does not reflect the run.
+`Status:` and `Jobs:` lines are printed first. `run-script --wait` then prints each
+device's exit code, output and error text as `cfg steward run-result` does, and also
+exits non-zero when the run has no job for a steward it matched. With `--json` it prints
+the results as JSON when the run has ended, its progress goes to stderr, and the exit
+status is the same. When the run has not ended within `--wait-timeout`, it prints no
+results and exits non-zero; the run goes on.
+
+`run-script --json` without `--wait`, and `run-command --json` with `--target`, print
+the run ID and return at once without waiting, so their exit status does not reflect
+the run.
 
 ### `run-command --skip-offline`
 

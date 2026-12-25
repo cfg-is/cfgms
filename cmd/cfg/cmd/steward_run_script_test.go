@@ -62,6 +62,11 @@ type runWorkflowController struct {
 	tenantIDs map[string]string
 	// noRunTenant models a controller that does not send run_tenant on the run-workflow read.
 	noRunTenant bool
+	// jobs are the job records GET /api/v1/runs/{id}/jobs answers; nil answers one
+	// completed job for each match.
+	jobs []map[string]any
+	// jobsStatus, when set, refuses the jobs read.
+	jobsStatus int
 
 	requests     []string // "METHOD path?query"
 	executeQuery string
@@ -151,9 +156,26 @@ func (c *runWorkflowController) serve(w http.ResponseWriter, r *http.Request) {
 		writeRunAPIResponse(w, map[string]any{"run_id": rwRunID, "status": status, "job_count": 1,
 			"completed_jobs": map[bool]int{true: 1}[status == "completed"], "failed_jobs": 0,
 			"workflow_execution_id": rwExecID, "workflow_name": wfID})
+	case r.Method == http.MethodGet && path == "/api/v1/runs/"+rwRunID+"/jobs":
+		c.serveJobs(w)
 	default:
 		w.WriteHeader(http.StatusNotFound)
 	}
+}
+
+// serveJobs answers the jobs read of the run.
+func (c *runWorkflowController) serveJobs(w http.ResponseWriter) {
+	if c.jobsStatus != 0 {
+		writeTriggerJSON(c.t, w, c.jobsStatus, map[string]any{"error": "the store is busy"})
+		return
+	}
+	jobs := c.jobs
+	if jobs == nil {
+		for _, m := range c.matches {
+			jobs = append(jobs, map[string]any{"job_id": "job-" + m["id"].(string), "device_id": m["id"], "status": "completed"})
+		}
+	}
+	writeRunAPIResponse(w, jobs)
 }
 
 // runTenant is the run tenant of r as the controller resolves it: the stored ID of the

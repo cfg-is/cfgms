@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfg steward run-result` shows each device's exit code, output and error text under the job
+  table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
+  device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB
+  is cut with a line that says so. A script that failed without an exit code (it timed out, for
+  example) says that; the web run detail showed `0` for it and now shows no exit code.
+- A run a person signed names the signer by username beside the account ID, in `cfg steward
+  run-status`, `run-result` and the web run detail (Epic #6900). `GET /api/v1/runs/{run_id}`
+  carries it as `signed_by_name`, only for the signer and for a caller who may read the account.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
   (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
@@ -256,6 +264,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `cfg steward run-script --wait` ends with the results `cfg steward run-result` shows, and
+  `run-script --wait --json` now waits for the run and prints its results (Epic #6900).
+  **Action for scripts:** with both flags cfg returned at once with the run ID; leave out `--wait`
+  to keep that. The exit status now reflects the run, and is also non-zero when the run has no
+  job for a matched steward.
 - A refused manual workflow start (`POST /api/v1/workflows/{id}/execute`, including a script's run
   now and a start a script asks through the relay) answers each definite reason of the one start
   check with its own status and code: `403 START_NOT_PERMITTED`, `409 SHARED_VERSION_NOT_VERIFIED`,
