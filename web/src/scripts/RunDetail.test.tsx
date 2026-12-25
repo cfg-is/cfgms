@@ -232,6 +232,18 @@ describe('RunDetail — results', () => {
     expect(screen.queryByTestId('run-signed-by')).not.toBeInTheDocument()
   })
 
+  it('names the signer with the account id when the controller sends the name', async () => {
+    fetchMock.mockImplementation((input) => {
+      const path = String(input)
+      if (path.endsWith('/jobs')) return Promise.resolve(json({ data: [] }))
+      return Promise.resolve(
+        json({ data: makeRun('run-signed', 'completed', { signature_kind: 'passkey', signed_by: 'acct-1', signed_by_name: 'alice' }) }),
+      )
+    })
+    renderDetail('run-signed')
+    expect(await screen.findByTestId('run-signed-by')).toHaveTextContent('Signed by alice (acct-1) with a passkey')
+  })
+
   it('renders an HTML-looking signer as text', async () => {
     fetchMock.mockImplementation((input) => {
       const path = String(input)

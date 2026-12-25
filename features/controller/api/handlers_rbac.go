@@ -186,7 +186,7 @@ func (s *Server) writeRoleWriteError(w http.ResponseWriter, message, roleID stri
 	s.logger.Error(message, "role_id", logging.SanitizeLogValue(roleID), "error", logging.SanitizeLogValue(err.Error()))
 	if errors.Is(err, rbac.ErrJustificationRequired) || errors.Is(err, rbac.ErrJustificationLength) {
 		s.writeErrorResponse(w, http.StatusBadRequest,
-			"The X-Justification header is required (10-1000 characters)", "JUSTIFICATION_REQUIRED")
+			"The X-Justification header is required (10-1000 bytes)", "JUSTIFICATION_REQUIRED")
 		return
 	}
 	s.writeErrorResponse(w, http.StatusInternalServerError, message, "INTERNAL_ERROR")

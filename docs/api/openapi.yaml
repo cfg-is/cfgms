@@ -1551,6 +1551,12 @@ paths:
         proof) and signed_by, the account that signed the run, which is the run's
         created_by. The run stores the kind only, never the signature. Both are
         absent on every other run and on a run created before the fields existed.
+        signed_by_name, the username of that account, is present only for a caller
+        who may read the account: the signer, or a caller that holds account:get,
+        meets its assurance requirement without a step-up or a tap, and has the
+        account in its scope as GET /accounts/{username} decides it. It is absent
+        when the account no longer exists or could not be read, and GET /runs never
+        carries it.
         Requires steward:read-scripts; a
         caller without it that holds workflow:read reaches only a run a workflow
         execution started (any other run is a 404).

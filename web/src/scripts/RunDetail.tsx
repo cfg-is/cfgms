@@ -9,7 +9,7 @@
  * (run now of a library script) also names that workflow and execution, and a
  * run a person signed says who signed it and with which kind of signature.
  *
- * Security A9.1: run IDs, device IDs, statuses, signed_by, result_detail, note, output, stderr,
+ * Security A9.1: run IDs, device IDs, statuses, signed_by, signed_by_name, result_detail, note, output, stderr,
  * and server error messages are untrusted-origin data — rendered as JSX text
  * nodes only, never dangerouslySetInnerHTML, and never placed in an attribute
  * other than a React key.
@@ -33,9 +33,10 @@ function runStatusTone(status: string): string {
   }
 }
 
-// runSignedText is the line for a run a person signed: "Signed by <account> with a
-// passkey" or "... with a certificate", the same words as cfg steward run-status. A
-// kind this panel does not know is shown quoted. null for every other run.
+// runSignedText is the line for a run a person signed: "Signed by <username> (<account
+// id>) with a passkey" or "... with a certificate", with the account ID alone when the
+// controller sent no name; the same words as cfg steward run-status. A kind this panel
+// does not know is shown quoted. null for every other run.
 function runSignedText(run: RunRecord): string | null {
   if (run.signature_kind === '' || run.signed_by === '') return null
   let withWhat: string
@@ -49,7 +50,8 @@ function runSignedText(run: RunRecord): string | null {
     default:
       withWhat = `a signature of kind "${run.signature_kind}"`
   }
-  return `Signed by ${run.signed_by} with ${withWhat}`
+  const signer = run.signed_by_name === '' ? run.signed_by : `${run.signed_by_name} (${run.signed_by})`
+  return `Signed by ${signer} with ${withWhat}`
 }
 
 interface RunDetailProps {
