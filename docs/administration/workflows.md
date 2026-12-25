@@ -617,7 +617,11 @@ tenant matches, `cfg` refuses before anything runs, with the same hint. A device
 another tenant that `--target` names by id (`id:`, or a bare steward ID) is not left
 out: the controller refuses a run that names one, so `cfg` refuses it before the confirm
 and before anything runs, says how many named devices belong to another tenant, and that
-`--tenant <tenant>`, or leaving them out of `--target`, runs it. Against a controller
+`--tenant <tenant>`, or leaving them out of `--target`, runs it. `cfg` counts only the
+devices it can run on: a named device of another tenant that is deregistered or revoked
+is dropped before the preview, so `cfg` does not refuse it, and the controller refuses
+the run instead, before anything runs.
+Against a controller
 that does not name the run tenant, `cfg` filters and refuses only with `--tenant`, on the
 value as given. When more than one library of the run tenant's chain holds the script id,
 the read is refused (`409` `WORKFLOW_NAME_AMBIGUOUS`): `cfg` prints the holders and the
