@@ -481,7 +481,7 @@ func TestStewardRunResult_PrintsJobInfo(t *testing.T) {
 	var requestPath string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestPath = r.URL.Path
-		writeRunAPIResponse(w, []map[string]interface{}{
+		writeRunResultAPI(w, r, nil, []map[string]interface{}{
 			{
 				"job_id":       "job-001",
 				"run_id":       "run-result-id",
@@ -518,7 +518,7 @@ func TestStewardRunResult_PrintsJobInfo(t *testing.T) {
 
 func TestStewardRunResult_DeviceFilterShowsOnlyMatchingJobs(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeRunAPIResponse(w, []map[string]interface{}{
+		writeRunResultAPI(w, r, nil, []map[string]interface{}{
 			{"job_id": "job-001", "device_id": "device-alpha", "status": "completed"},
 			{"job_id": "job-002", "device_id": "device-beta", "status": "running"},
 		})
@@ -541,7 +541,7 @@ func TestStewardRunResult_DeviceFilterShowsOnlyMatchingJobs(t *testing.T) {
 
 func TestStewardRunResult_PrintsVersionAndHashColumns(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeRunAPIResponse(w, []map[string]interface{}{
+		writeRunResultAPI(w, r, nil, []map[string]interface{}{
 			{"job_id": "job-001", "device_id": "device-alpha", "status": "completed", "script_version": "1.2.0", "script_hash": "1a3c5e7f9b0d2f4a6c8e0a2c4e6f8b1d3f5a7c9e1b3d5f7a9c0e2a4c6e8f0b2d"},
 			{"job_id": "job-002", "device_id": "device-beta", "status": "pending"},
 			{"job_id": "job-003", "device_id": "device-gamma", "status": "completed", "script_version": "1.1.0", "script_hash": "2b4d6f8a0c1e3a5b7d9f1c3e5a7b9d0f2a4c6e8b0d1f3a5c7e9a1c3e5b7d9f0a"},
@@ -568,7 +568,7 @@ func TestStewardRunResult_PrintsVersionAndHashColumns(t *testing.T) {
 
 func TestStewardRunResult_WithoutVersionsPrintsNoVersionColumns(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeRunAPIResponse(w, []map[string]interface{}{
+		writeRunResultAPI(w, r, nil, []map[string]interface{}{
 			{"job_id": "job-001", "device_id": "device-alpha", "execution_id": "exec-111", "status": "completed"},
 		})
 	}))
@@ -653,7 +653,7 @@ func TestStewardRunResult_DeviceFilterDecidesResultColumn(t *testing.T) {
 		{"job_id": "job-002", "device_id": "device-beta", "execution_id": "exec-222", "status": "expired", "result_detail": "expired, not run"},
 	}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeRunAPIResponse(w, jobs)
+		writeRunResultAPI(w, r, nil, jobs)
 	}))
 	defer server.Close()
 
