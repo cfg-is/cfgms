@@ -209,6 +209,17 @@ func (s *testTransportServer) SyncConfig(req *transportpb.ConfigSyncRequest, str
 		WithControllerService(s.endpoint.controllerSvc).HandleGRPC(stream.Context(), req, stream)
 }
 
+// LogStream holds its stream open without an answer while silentLogs is set, as when
+// the controller's log store stalls. Otherwise the endpoint takes no logs.
+func (s *testTransportServer) LogStream(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
+	if !s.endpoint.silentLogs.Load() {
+		return s.UnimplementedStewardTransportServer.LogStream(stream)
+	}
+	s.endpoint.silentStreams.Add(1)
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
 func peerSerial(ctx context.Context) (string, error) {
 	p, ok := peer.FromContext(ctx)
 	if !ok {
@@ -227,6 +238,8 @@ type testEndpoint struct {
 	controllerSvc *service.ControllerService
 	configSvc     *service.ConfigurationServiceV2
 	refusePulls   atomic.Bool // SyncConfig answers with the typed lockdown refusal
+	silentLogs    atomic.Bool // LogStream holds its stream open and answers nothing
+	silentStreams atomic.Int64
 
 	mu        sync.Mutex
 	signer    signature.Signer // nil until a configuration is assigned

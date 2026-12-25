@@ -170,7 +170,8 @@ below. Moving the floor is a support-window change; see ADR-037 §8.
 
 1. Complete any in-progress resource operations
 2. Flush queued reports (to controller if connected, otherwise ensure local logs are written)
-3. Disconnect from controller cleanly (gRPC-over-QUIC transport close)
+3. Disconnect from controller cleanly (gRPC-over-QUIC transport close). The flush over the
+   log stream is bounded: see [Convergence Event Emitter](#convergence-event-emitter-adr-012)
 4. Exit
 
 ### Operator Actions on a Detected Clone (Issue #4951, ADR-034 §5)
@@ -294,6 +295,8 @@ Before any resource runs, `ApplyConfiguration` checks the applied configuration'
 ### Convergence Event Emitter (ADR-012)
 
 For every resource check that reaches the drift-comparison step, the execution engine emits a correlated detection+outcome event pair over an out-of-band `LogStream` channel to the controller. The emitter runs on its own goroutine, independent of the module-execution goroutine; the convergence loop enqueues events via a non-blocking call and never waits for the send to complete. When the buffer is full, entries are dropped and counted. The emitter reconnects automatically with exponential back-off if the `LogStream` RPC fails.
+
+When a client disconnects, at shutdown or before the steward changes to or from its report-only link, the emitter first sends what is queued over its open stream and waits for the controller to acknowledge it. The wait ends with the time the disconnect was given, at most 15 seconds, and is never shorter than 2 seconds. A controller that is connected but does not acknowledge the stream therefore does not keep a steward from its next connection. The stream is then cancelled, and the entries that were not acknowledged are given up. They and the entries queued while no stream was open are counted as lost and reported with one `WARN` that gives their number.
 
 **Detection event** — enqueued immediately before `module.Get()`, carrying a newly generated `correlation_id`, the `resource_id`, and the active `drift_mode`. A detection event with no matching outcome event signals that convergence hung inside a module (ADR-012 §2 crash-isolation).
 

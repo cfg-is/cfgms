@@ -905,6 +905,27 @@ func TestTamperAlarm_LockedAfterFullConnect_RestoreReconnectsInTheSameProcess(t 
 	s.requireWorks(t, before+1)
 }
 
+// The controller can stop answering the log stream while the steward stays connected.
+// The steward closes its full connection and later the link of the alarm in that time.
+func TestTamperAlarm_LockAndRestoreWhileTheLogStreamGetsNoAnswer_ReconnectsInTheSameProcess(t *testing.T) {
+	limit := disconnectLimit
+	disconnectLimit = time.Second
+	t.Cleanup(func() { disconnectLimit = limit })
+
+	s := startSameProcessSteward(t, func(h *lifecycleHarness) { h.endpoint.silentLogs.Store(true) })
+	s.requireWorks(t, 1)
+	require.Eventually(t, func() bool { return s.endpoint.silentStreams.Load() == 1 }, 10*time.Second, 20*time.Millisecond)
+
+	s.sendState(t, true)
+	s.requireReports(t, tamperReasonComponent, client.ReasonTamperLocked)
+	require.Eventually(t, func() bool { return s.endpoint.silentStreams.Load() == 2 }, 10*time.Second, 20*time.Millisecond)
+	before := len(s.endpoint.appliedVersions())
+
+	s.sendState(t, false)
+	requireLatchReleased(t, s.latchPath)
+	s.requireWorks(t, before+1)
+}
+
 // The lock signal of a tampered steward got lost, so a refused pull is all the
 // steward knows of the lock, and it has no latch. The restore brings it back in the
 // same process as well.
