@@ -624,7 +624,10 @@ func (s DatabaseSchemas) AddRBACRolesQuerySetColumn(ctx context.Context, db sche
 }
 
 // CreateRBACQuerySetsTable creates the rbac_query_sets table with RLS: the
-// custom query sets. Idempotent. Migration 023 documents this schema.
+// custom query sets. Idempotent. Migration 023 documents this schema. The unique
+// name is part of the table, because the store depends on it and an index of the
+// online phase can be missing for a time. A table without name_key, from the first
+// build that had it, has a unique index of the same name on lower(name).
 func (s DatabaseSchemas) CreateRBACQuerySetsTable(ctx context.Context, db schemaExecutor) error {
 	db = lockSafe(db)
 	if _, err := db.ExecContext(ctx, `
@@ -639,15 +642,11 @@ func (s DatabaseSchemas) CreateRBACQuerySetsTable(ctx context.Context, db schema
 			version     BIGINT NOT NULL,
 			created_at  TIMESTAMP WITH TIME ZONE NOT NULL,
 			updated_at  TIMESTAMP WITH TIME ZONE NOT NULL,
-			CONSTRAINT rbac_query_sets_tenant_key UNIQUE (tenant_id, id)
+			name_key    TEXT GENERATED ALWAYS AS (lower(name)) STORED,
+			CONSTRAINT rbac_query_sets_tenant_key UNIQUE (tenant_id, id),
+			CONSTRAINT idx_rbac_query_sets_tenant_name UNIQUE (tenant_id, name_key)
 		);`); err != nil {
 		return fmt.Errorf("failed to create rbac_query_sets table: %w", err)
-	}
-	if _, err := db.ExecContext(ctx,
-		// schema:new-table rbac_query_sets since=5
-		`CREATE UNIQUE INDEX IF NOT EXISTS idx_rbac_query_sets_tenant_name ON rbac_query_sets (tenant_id, lower(name))`,
-	); err != nil {
-		return fmt.Errorf("failed to create the name index of rbac_query_sets: %w", err)
 	}
 	return applyTenantRLSVia(ctx, db, "rbac_query_sets", standardTenantPolicies())
 }
@@ -1627,7 +1626,8 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 			launcher_change_version TEXT NOT NULL DEFAULT '',
 			launcher_declared_version TEXT NOT NULL DEFAULT '',
 			launcher_placement_state  TEXT NOT NULL DEFAULT '',
-			launcher_placement_error  TEXT NOT NULL DEFAULT ''
+			launcher_placement_error  TEXT NOT NULL DEFAULT '',
+			last_run             TEXT NOT NULL DEFAULT ''
 		);`
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("failed to create steward_records table: %w", err)
@@ -1649,6 +1649,7 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 		{"launcher_declared_version", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_declared_version TEXT NOT NULL DEFAULT '';`},
 		{"launcher_placement_state", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_placement_state TEXT NOT NULL DEFAULT '';`},
 		{"launcher_placement_error", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_placement_error TEXT NOT NULL DEFAULT '';`},
+		{"last_run", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS last_run TEXT NOT NULL DEFAULT '';`},
 	}
 	for _, col := range addedColumns {
 		if _, err := db.ExecContext(ctx, col.ddl); err != nil {

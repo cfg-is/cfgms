@@ -328,23 +328,33 @@ func (s *Server) getAccount(ctx context.Context, username string) (*account, err
 // principal. A username that has been deleted and recreated resolves to a
 // different principal, which must never inherit the requesting session's identity.
 func (s *Server) getAccountByID(ctx context.Context, principalID string) (*account, error) {
+	acct, _, err := s.lookupAccountByID(ctx, principalID)
+	return acct, err
+}
+
+// cachedAccountByID is the account this node caches for principalID, or nil.
+func (s *Server) cachedAccountByID(principalID string) *account {
 	s.mu.RLock()
-	var cached *account
+	defer s.mu.RUnlock()
 	for _, acct := range s.accounts {
 		if acct != nil && acct.ID == principalID {
-			cached = acct
-			break
+			return acct
 		}
 	}
-	s.mu.RUnlock()
+	return nil
+}
 
-	if cached != nil {
+// lookupAccountByID is getAccountByID and reports whether the durable store holds the
+// account it returns. That is false for a cached account with no store record, for
+// example one deleted through another controller node.
+func (s *Server) lookupAccountByID(ctx context.Context, principalID string) (*account, bool, error) {
+	if cached := s.cachedAccountByID(principalID); cached != nil {
 		// Issue #3311: Re-verify from the durable store on every cache hit.
 		// Issue #3347: Scope the first lookup to the cached account's tenant so only
 		// that tenant's secrets are decrypted (the hot path).
 		fresh, err := s.loadAccountFromStore(ctx, cached.Username, accountStorageTenant(cached.TenantID))
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if fresh == nil {
 			// Scoped lookup returned nil. Two causes are possible:
@@ -358,16 +368,16 @@ func (s *Server) getAccountByID(ctx context.Context, principalID string) (*accou
 			// through to the identity check below (case b).
 			fresh, err = s.loadAccountFromStore(ctx, cached.Username, "")
 			if err != nil {
-				return nil, err
+				return nil, false, err
 			}
 			if fresh == nil {
 				// Truly absent: return the cached account (e.g. test-injected or deleted).
-				return cached, nil
+				return cached, false, nil
 			}
 			// fresh != nil means the account moved to a different tenant; identity check follows.
 		}
 		if fresh.ID == principalID {
-			return fresh, nil
+			return fresh, true, nil
 		}
 		// Identity guard: the cache is keyed by username, but this lookup is by
 		// principal ID, and IDs are minted fresh on every create (uuid.New). A
@@ -381,9 +391,10 @@ func (s *Server) getAccountByID(ctx context.Context, principalID string) (*accou
 	}
 
 	if s.secretStore == nil {
-		return nil, nil
+		return nil, false, nil
 	}
-	return s.storedAccountByID(ctx, principalID)
+	acct, err := s.storedAccountByID(ctx, principalID)
+	return acct, acct != nil, err
 }
 
 // errAccountStoreUnavailable is returned by loadAccountByIDFresh when no durable account

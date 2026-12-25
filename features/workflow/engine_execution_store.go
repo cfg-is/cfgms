@@ -3,11 +3,14 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -191,6 +194,94 @@ func originWithoutSignature(origin json.RawMessage) (json.RawMessage, bool, erro
 		return origin, false, errUnreadableStoredPayload
 	}
 	return cleaned, true, nil
+}
+
+// WithoutStoredErrorValues returns the stored execution payload with the texts of its
+// errors shortened at business.StoredErrorValueMarkers: the errors of the run and those of
+// its steps and their retries, at any depth. Every other field stays, one that this build
+// does not know too. changed is false, and cleaned is payload itself, when there is
+// nothing to cut.
+func WithoutStoredErrorValues(payload []byte) (cleaned []byte, changed bool, err error) {
+	if len(payload) == 0 {
+		return payload, false, nil
+	}
+	if !json.Valid(payload) {
+		return payload, false, errUnreadableStoredPayload
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.UseNumber() // keeps every digit
+	var record map[string]any
+	if err := decoder.Decode(&record); err != nil {
+		return payload, false, errUnreadableStoredPayload
+	}
+	changed = shortenErrorFields(record)
+	steps, _ := record["step_results"].(map[string]any)
+	for _, step := range steps {
+		if fields, ok := step.(map[string]any); ok && shortenErrorFields(fields) {
+			changed = true
+		}
+	}
+	if !changed {
+		return payload, false, nil
+	}
+	if cleaned, err = json.Marshal(record); err != nil {
+		return payload, false, errUnreadableStoredPayload
+	}
+	return cleaned, true, nil
+}
+
+// shortenErrorFields shortens the texts in the error fields of a run or a step result.
+func shortenErrorFields(fields map[string]any) (changed bool) {
+	for _, name := range []string{"error", "error_details", "retry_attempts"} {
+		if value, ok := shortenTexts(fields[name]); ok {
+			fields[name], changed = value, true
+		}
+	}
+	return changed
+}
+
+// numberedForLoop is the older text that names a for loop's pass by its loop variable. Only
+// the number is removed, because the error of the step in the loop follows it.
+var numberedForLoop = regexp.MustCompile(`for loop iteration -?\d+ failed`)
+
+// withoutErrorValue returns text without the values that follow
+// business.StoredErrorValueMarkers, and whether text has one. What follows a marker is
+// removed to the end of text, except for a for loop.
+func withoutErrorValue(text string) (shortened string, cut bool) {
+	if numberedForLoop.MatchString(text) {
+		text, cut = numberedForLoop.ReplaceAllString(text, "for loop failed"), true
+	}
+	for _, marker := range business.StoredErrorValueMarkers {
+		if !strings.HasSuffix(marker, ": ") {
+			continue
+		}
+		if before, _, found := strings.Cut(text, marker); found {
+			text, cut = before+strings.TrimSuffix(marker, ": "), true
+		}
+	}
+	return text, cut
+}
+
+// shortenTexts returns value with every string in it cut by withoutErrorValue, and whether
+// one was.
+func shortenTexts(value any) (shortened any, changed bool) {
+	switch v := value.(type) {
+	case string:
+		return withoutErrorValue(v)
+	case map[string]any:
+		for key, item := range v {
+			if s, ok := shortenTexts(item); ok {
+				v[key], changed = s, true
+			}
+		}
+	case []any:
+		for i, item := range v {
+			if s, ok := shortenTexts(item); ok {
+				v[i], changed = s, true
+			}
+		}
+	}
+	return value, changed
 }
 
 // buildExecutionRecord snapshots execution through its thread-safe getters.

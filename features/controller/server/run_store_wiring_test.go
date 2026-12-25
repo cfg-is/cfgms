@@ -251,8 +251,8 @@ func TestServer_TriggerConversionEndsWithoutAStart(t *testing.T) {
 	assert.Eventually(t, func() bool { return conversionLoops() == loops }, 5*time.Second, time.Millisecond)
 }
 
-// A started controller removes the person's run signature from a stored execution, and
-// stopping the controller ends the cleanup.
+// A started controller removes the person's run signature and the values in older error
+// texts from a stored execution, and stopping the controller ends the cleanup.
 func TestServer_StoredExecutionLosesTheRunSignature(t *testing.T) {
 	const value = "execution-cleanup-wiring-value"
 	ctx := context.Background()
@@ -264,7 +264,9 @@ func TestServer_StoredExecutionLosesTheRunSignature(t *testing.T) {
 	require.NoError(t, before.GetWorkflowExecutionStore().Save(ctx, &business.WorkflowExecutionRecord{
 		TenantID: "tenant-x", ExecutionID: "stored", WorkflowName: "wf", Status: "completed",
 		StartTime: time.Now().UTC(), EndTime: time.Now().UTC(),
-		Payload: []byte(`{"run_origin":{"kind":"person","run_signature":{"nonce":"` + value + `"}}}`),
+		Payload: []byte(`{"run_origin":{"kind":"person","run_signature":{"nonce":"` + value + `"}},` +
+			`"error":"` + business.StoredErrorValueMarkers[0] + value + `",` +
+			`"step_results":{"a":{"error":"` + business.StoredErrorValueMarkers[1] + value + `"}}}`),
 	}))
 	require.NoError(t, before.Close())
 	srv, stop := relayWiringStart(t, cfg)
@@ -277,7 +279,44 @@ func TestServer_StoredExecutionLosesTheRunSignature(t *testing.T) {
 	}, 30*time.Second, 20*time.Millisecond)
 	got, err := store.Get(ctx, "tenant-x", "stored")
 	require.NoError(t, err)
-	assert.JSONEq(t, `{"run_origin":{"kind":"person"}}`, string(got.Payload))
+	assert.JSONEq(t, `{"run_origin":{"kind":"person"},"error":"unable to parse expression",`+
+		`"step_results":{"a":{"error":"index out of range"}}}`, string(got.Payload))
+
+	stop()
+	assert.Eventually(t, func() bool { return conversionLoops() == loops }, 5*time.Second, time.Millisecond,
+		"no cleanup outlives the controller")
+}
+
+// A controller encrypts the pending signature record in the shared nonce store, removes
+// what has expired there, and ends that with the controller.
+func TestServer_PendingSignatureRecordFollowsTheAtRestRule(t *testing.T) {
+	const value = "pending-record-wiring-value"
+	ctx := context.Background()
+	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
+	loops := steadyConversionLoops()
+	cfg := relayWiringConfig(t)
+	before, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
+	require.NoError(t, err)
+	require.NoError(t, before.GetNonceStore().PutNonce(ctx, "expired", []byte(value), -time.Hour))
+	require.NoError(t, before.Close())
+	expired := filepath.Join(cfg.Storage.FlatfileRoot, "nonces", "refresh_nonces.json")
+	stored, err := os.ReadFile(expired)
+	require.NoError(t, err)
+	require.Contains(t, string(stored), `"expired"`)
+
+	srv, stop := relayWiringStart(t, cfg)
+	require.Eventually(t, func() bool {
+		stored, err := os.ReadFile(expired)
+		return err == nil && !strings.Contains(string(stored), `"expired"`)
+	}, 30*time.Second, 20*time.Millisecond)
+	require.NotEmpty(t, api.SealedNonceKeyPrefixes())
+	for _, prefix := range api.SealedNonceKeyPrefixes() {
+		require.NoError(t, srv.httpServer.NonceStore().PutNonce(ctx, prefix+"s1", []byte(value), time.Minute))
+		entry, found, err := srv.storageManager.GetNonceStore().GetAndConsumeNonce(ctx, prefix+"s1")
+		require.NoError(t, err)
+		require.True(t, found)
+		assert.NotContains(t, string(entry), value)
+	}
 
 	stop()
 	assert.Eventually(t, func() bool { return conversionLoops() == loops }, 5*time.Second, time.Millisecond,

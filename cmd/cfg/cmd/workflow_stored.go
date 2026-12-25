@@ -16,7 +16,6 @@ import (
 	"strings"
 	"text/tabwriter"
 	"time"
-	"unicode/utf8"
 
 	"github.com/spf13/cobra"
 )
@@ -304,7 +303,7 @@ func publicationMessage(p *publicationStateView) string {
 	if p == nil || p.Verifies {
 		return ""
 	}
-	return escapeControl(truncateRunes(p.Message, maxWorkflowErrorText))
+	return escapeControl(cutText(p.Message, maxWorkflowErrorText))
 }
 
 // workflowFieldError is one input the engine refused.
@@ -325,10 +324,10 @@ func parseWorkflowAPIError(status int, body []byte) workflowAPIError {
 		Publication *publicationStateView `json:"publication"`
 	}
 	if err := json.Unmarshal(body, &raw); err != nil {
-		e.message = truncateRunes(strings.TrimSpace(string(body)), maxWorkflowErrorText)
+		e.message = cutText(strings.TrimSpace(string(body)), maxWorkflowErrorText)
 		return e
 	}
-	e.code, e.holders, e.fields, e.publication = truncateRunes(raw.Code, maxWorkflowErrorText), raw.Holders, raw.Fields, raw.Publication
+	e.code, e.holders, e.fields, e.publication = cutText(raw.Code, maxWorkflowErrorText), raw.Holders, raw.Fields, raw.Publication
 	var nested struct {
 		Code    string `json:"code"`
 		Message string `json:"message"`
@@ -337,29 +336,17 @@ func parseWorkflowAPIError(status int, body []byte) workflowAPIError {
 		} `json:"details"`
 	}
 	if json.Unmarshal(raw.Error, &nested) == nil && (nested.Code != "" || nested.Message != "") {
-		e.code, e.message = truncateRunes(nested.Code, maxWorkflowErrorText), truncateRunes(nested.Message, maxWorkflowErrorText)
+		e.code, e.message = cutText(nested.Code, maxWorkflowErrorText), cutText(nested.Message, maxWorkflowErrorText)
 		e.publication = nested.Details.Publication
 		return e
 	}
 	_ = json.Unmarshal(raw.Error, &e.message)
-	e.message = truncateRunes(e.message, maxWorkflowErrorText)
+	e.message = cutText(e.message, maxWorkflowErrorText)
 	return e
 }
 
 // maxWorkflowErrorText bounds the controller text an error carries, in bytes.
 const maxWorkflowErrorText = 512
-
-// truncateRunes cuts s to at most max bytes without splitting a UTF-8 sequence.
-func truncateRunes(s string, max int) string {
-	if len(s) <= max {
-		return s
-	}
-	cut := max
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
-}
 
 // workflowCodeSentences gives each refusal a controller code can carry one clear sentence.
 var workflowCodeSentences = map[string]string{

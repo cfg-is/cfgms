@@ -314,7 +314,7 @@ The `payload` field is verb-specific:
 
 | Verb | `payload` fields |
 |------|-----------------|
-| `status` | Full steward status record |
+| `status` | `data`: full steward status record. `compliance`: `status`, `resources_not_applied` and `resources_not_applied_omitted` of the compliance report, or `error` when the report cannot be read, for example without `steward:read-compliance` |
 | `dna` | DNA snapshot record |
 | `modules` | Module list: the modules that own at least one resource on the steward, derived from DNA fragment authorities |
 | `exec` | `exit_code`, `output`, `stderr`, `status`, `result_code`, `result_detail` — all six on every entry with a job record. `result_code` and `result_detail` are empty for a job whose steward reported a result; a non-empty `result_code` marks an outcome the controller assigned itself. With `deduplicated` nothing was queued for the job. With `refused`, `rejected` or `not_delivered` the delivery was refused and did not start the command. With `no_result` it may have run and the controller holds no result; with `expired` it waited in the queue until it expired and the controller has no record that it was sent. `result_detail` is the controller's text for the code when it has one (otherwise the reason, if any, is in `stderr`). Strings are as the controller returned them, not truncated |
@@ -338,7 +338,7 @@ result, or `Result:` with the same text as `cfg steward run-result` for a job th
 controller ended or that was cancelled. A job's stderr
 goes to cfg's stderr stream under `=== <key> stderr ===`, capped at 64 KB with a
 truncation warning, with every control character other than newline, carriage
-return and tab replaced by `?`.
+return and tab, and every Unicode bidirectional control, replaced by `?`.
 
 `cfg steward run-command --wait` and `cfg steward run-script --wait` exit
 non-zero when the run does not end `completed` with every job completed; the

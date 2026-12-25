@@ -2631,17 +2631,41 @@ List of all cluster nodes and their state.
 
 ### Compliance
 
-Compliance status is derived from real drift/convergence signal (DNA delta
-detection), not from agent liveness. A rendered "94% compliant" means "94% of
-fleet DNA matches desired state," not "94% of agents are currently connected."
-Liveness/connectivity is exposed as a separate `connection_status` field on
-per-steward responses so operators can distinguish "drifted but connected"
+Compliance status follows two things: the drift signal (DNA delta detection) and
+the result of the steward's last configuration run. A rendered "94% compliant"
+means that 94% of the devices match their desired state, not that 94% of the
+agents are connected. Liveness/connectivity is exposed as a separate `connection_status` field
+on per-steward responses so operators can distinguish "drifted but connected"
 from "lost."
 
-Compliance buckets map from `DeviceStats.RiskLevel` (computed by the reports
+The drift verdict maps from `DeviceStats.RiskLevel` (computed by the reports
 engine): `low` → compliant, `medium` → warning, `high`/`critical` → critical.
 `RiskLevel` includes a critical-event override (`criticalCount > 0` forces
 Critical regardless of aggregate score) that score-only thresholds would drop.
+
+**Last configuration run.** A device that drift calls compliant is `warning`
+when its last run report has the status `ERROR` or `RETRY_EXHAUSTED`, or has a
+resource with the outcome `failed` or `retry_exhausted`. A `critical` drift
+verdict stays `critical`. The status, report, summary and tenant device list
+endpoints use this rule. It clears when a later run report has none of these.
+The controller keeps the result of the last run in the steward's durable record,
+so it survives a controller restart, and an offline steward keeps the result of
+its last run. A steward that has reported no run has the drift verdict. A report
+older than the stored one is ignored for 10 minutes after the stored one was
+received. When the steward store cannot be read, the request fails with `500`; a
+stored result that is not readable counts as a run that was not complete. When
+the steward's configuration is removed, the result of its last run stays until a
+later run reports.
+
+Names and reasons are shown only for a run of a configuration that the steward's
+present tenant delivered, which the steward's report states. For any other run the
+verdict is the same and `resources_not_applied` is empty;
+`resources_not_applied_omitted` then gives the number. This is so:
+
+- after the steward moves to another tenant, until a run of the new tenant's configuration reports;
+- for a steward version whose reports do not state the configuration, until the steward is updated;
+- for a configuration that an earlier controller version delivered, until the steward gets one from this version;
+- for a steward whose record names no tenant.
 
 #### GET /api/v1/stewards/{id}/compliance
 
@@ -2658,7 +2682,7 @@ Compliance status for a specific steward.
 
 **Response fields:**
 
-- `status`: compliance status derived from drift signal — `"compliant"`, `"warning"`, or `"critical"`.
+- `status`: compliance status from the drift signal and the last configuration run — `"compliant"`, `"warning"`, or `"critical"`.
 - `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
 - `last_checked`: ISO 8601 timestamp of the most recent DNA snapshot, or the last heartbeat if no snapshot exists.
@@ -2683,7 +2707,9 @@ Full compliance report for a specific steward.
 
 **Response fields:**
 
-- `status`: compliance status derived from drift signal — same semantics as the `/compliance` endpoint.
+- `status`: compliance status from the drift signal and the last configuration run — same semantics as the `/compliance` endpoint.
+- `resources_not_applied`: the resources the last run did not apply, one `{resource, module, reason}` per resource and module. A required module that could not be installed and that no resource uses is an entry with an empty `resource`; when the run failed and its report names no resource and no module, there is one entry with only a `reason`, the message of the run if it has one. Always an array; empty when there is nothing to name. At most 100 entries; `resource` is at most 256 bytes, `module` 128 and `reason` 512. The values come from the steward, with control characters replaced and text direction characters removed.
+- `resources_not_applied_omitted`: the number of entries that the list does not show: those beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant. Absent when zero.
 - `connection_status`: liveness/connectivity state, with the same values and rule as in the compliance status above (see [`status` and `lost`](#steward-status)). Separate from `status`, never used to compute it.
 - `missing_patches`, `days_until_breach`: reserved for future patch module integration; currently empty/zero.
 
@@ -2702,8 +2728,8 @@ Fleet-wide compliance summary across all stewards.
 
 **Response fields:**
 
-- `compliant_devices`, `warning_devices`, `critical_devices`: counts derived from drift signal, not liveness. An offline steward with no detected drift is counted as compliant.
-- `by_tenant`: per-tenant breakdown using the same drift-based buckets.
+- `compliant_devices`, `warning_devices`, `critical_devices`: counts from the drift signal and each steward's last configuration run, not liveness. An offline steward with no detected drift and a complete last run is counted as compliant.
+- `by_tenant`: per-tenant breakdown using the same buckets.
 
 **Error responses:**
 
@@ -2724,7 +2750,7 @@ Per-device compliance list for one tenant — the drill-down behind a By-tenant 
 
 **Response fields:**
 
-- `devices`: array of `{steward_id, hostname, status}` sorted by steward ID. `status` is `compliant`, `warning` or `critical`, derived from the drift signal exactly as in the summary.
+- `devices`: array of `{steward_id, hostname, status}` sorted by steward ID. `status` is `compliant`, `warning` or `critical`, from the drift signal and the last configuration run exactly as in the summary.
 - `total`, `limit`, `offset`: pagination envelope; `total` is the tenant's full device count.
 
 Per-device policy deadlines and outstanding patches are on the steward's Compliance tab, not here.
@@ -4189,7 +4215,8 @@ check every run passes.
   earlier release, or on a node that does not know the schedule's time zone. An update
   with a schedule that runs repairs it. A trigger stored with another
   status than `active` is not set up to fire, so it carries neither the reason nor the
-  marker, and enabling it is refused (see
+  marker, even when its schedule cannot run. Enabling it is refused in that case; a
+  trigger whose schedule runs is not refused for this (see
   [enable](#post-apiv1triggersidenable)). One exception: when a node cannot read
   the changed record of a trigger it already knows, it does not fire that trigger and
   answers `error`, the marker and the general sentence, whatever the stored status is, until
@@ -4267,9 +4294,30 @@ check every run passes.
     changed schedule may not run at that moment: it is not `enabled`, `start_time` is still to
     come, `end_time` has passed, or `max_runs` is reached.
   - From the change on, only the times that the changed schedule names are due, and a time it
-    names from before the change is not run late.
+    names from before the change is not run late. The node that runs the schedules takes over a
+    change made through another node within about 15 seconds; until then it can still start a
+    run at a time that the change removed.
   - A trigger that is disabled and enabled again starts from the moment it is enabled: a time
     that was due before that is not run.
+
+  Three cases are outside this. In each of them a run that seems to be missing can still start
+  late, so do not start it by hand at once. First let the nodes list the stored triggers again,
+  or finish the upgrade; a few minutes after that (longer with a `jitter`), look at the runs of
+  the trigger (`GET /api/v1/triggers/{id}/executions`).
+  - Every 15 seconds a node takes over the changes that other nodes made. When it takes over
+    two changes of the schedule at once (also `enabled` off and on again), it sees only the
+    last one. A time between the two then follows the schedule from before both: the node can
+    start a run at a time that the first change had removed, and starts none at a time that
+    only the first change had named.
+  - A node that cannot list the stored triggers does not take over the changes of other nodes.
+    While it runs the schedules, it keeps to each schedule as it last took it over: it can
+    start a run at a time that a change removed, and a time that only the changed schedule
+    names starts its run late, when the node can list the triggers again, or not at all when
+    the node restarts before that. When a trigger that another node changed is changed again
+    through this node, any time of the trigger that is due shortly before that, or before the
+    node can list the triggers again, can start its run late or not at all.
+  - During an upgrade, a node that still runs an earlier release can lose a time that was due
+    just before a change.
 
   `scheduled_at` is when the schedule was set: at the create, or at the last update that
   changed when it is due (its expression, time zone, start, end or `enabled`). It is absent on

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/steward/modules/install"
@@ -21,8 +22,12 @@ func locatedStandin(t *testing.T) (r *Runner, modulesRoot string, installBundle 
 	t.Helper()
 	content := standinBinary(t)
 	modulesRoot, workRoot := t.TempDir(), t.TempDir()
-	if err := install.EnsureProtectedDir(workRoot); err != nil {
-		t.Fatal(err)
+	// On Windows a bundle inherits the rights of the module folder, which the
+	// steward protects before it installs.
+	for _, dir := range []string{modulesRoot, workRoot} {
+		if err := install.EnsureProtectedDir(dir); err != nil {
+			t.Fatal(err)
+		}
 	}
 	r = NewLocatedRunner(func() (Installation, error) {
 		b, root, err := FindInstalled(modulesRoot)
@@ -32,6 +37,7 @@ func locatedStandin(t *testing.T) (r *Runner, modulesRoot string, installBundle 
 		}, err
 	})
 	r.pin = sha256Hex(content)
+	r.limits.Timeout = time.Minute // as in standinRunner
 	return r, modulesRoot, func() {
 		source := filepath.Join(t.TempDir(), binaryFileName())
 		if err := os.WriteFile(source, content, 0o600); err != nil {
@@ -48,6 +54,20 @@ func locatedStandin(t *testing.T) (r *Runner, modulesRoot string, installBundle 
 			t.Fatal(err)
 		}
 	}
+}
+
+// whenClosed runs change until it succeeds: on Windows a binary can stay open for a
+// moment after its process ended (runDir.remove).
+func whenClosed(t *testing.T, change func() error) {
+	t.Helper()
+	var err error
+	for range 100 {
+		if err = change(); err == nil {
+			return
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	t.Fatal(err)
 }
 
 // TestLocatedRunner_LooksBeforeEachRun covers an install after the start of the
@@ -67,15 +87,11 @@ func TestLocatedRunner_LooksBeforeEachRun(t *testing.T) {
 	}
 	root := filepath.Join(modulesRoot, moduleName)
 	bin := filepath.Join(root, binaryFileName())
-	if err := os.WriteFile(bin, []byte("changed"), 0o700); err != nil { // #nosec G302 G306 -- a binary
-		t.Fatal(err)
-	}
+	whenClosed(t, func() error { return os.WriteFile(bin, []byte("changed"), 0o700) }) // #nosec G302 G306 -- a binary
 	if err := run(); !errors.Is(err, ErrBinaryRefused) {
 		t.Fatalf("with a changed binary = %v, want ErrBinaryRefused", err)
 	}
-	if err := os.RemoveAll(root); err != nil {
-		t.Fatal(err)
-	}
+	whenClosed(t, func() error { return os.RemoveAll(root) })
 	if err := run(); !errors.Is(err, ErrNoVerifiedInstallation) {
 		t.Fatalf("after the removal = %v, want ErrNoVerifiedInstallation", err)
 	}

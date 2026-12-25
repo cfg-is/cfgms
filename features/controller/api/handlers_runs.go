@@ -4,7 +4,6 @@ package api
 
 import (
 	"context"
-	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
@@ -820,7 +819,7 @@ func (s *Server) verifyRunCommandProof(w http.ResponseWriter, ctx context.Contex
 				"principal_id", logging.SanitizeLogValue(principal.ID),
 				"error", logging.SanitizeLogValue(err.Error()))
 			if reason := operatorCertBindingReason(err); reason != "" {
-				s.emitOperatorPayloadDispatchAudit(ctx, tenantID, principal.ID, string(inlineContent),
+				s.emitOperatorPayloadDispatchAudit(ctx, tenantID, principal.ID, auditedPayload{content: inlineContent},
 					serial, req.Targets, "", business.AuditResultDenied, reason)
 			}
 			s.writeErrorResponse(w, http.StatusBadRequest, "invalid operator signature", "INVALID_SIGNATURE")
@@ -837,7 +836,7 @@ func (s *Server) auditRunProofFailure(ctx context.Context, principalID, tenantID
 	if err != nil || acct == nil {
 		return
 	}
-	s.auditDispatchCredentialFailure(ctx, acct, tenantID, principalID, string(inlineContent), req.WebAuthn.CredentialID, req.Targets)
+	s.auditDispatchCredentialFailure(ctx, acct, tenantID, principalID, auditedPayload{content: inlineContent}, req.WebAuthn.CredentialID, req.Targets)
 }
 
 // enforceRunBlastRadius applies the blast-radius bound (Issue #3698): a hard reject
@@ -848,7 +847,7 @@ func (s *Server) auditRunProofFailure(ctx context.Context, principalID, tenantID
 // UI-trust gap, not a defense against forgery. It writes the response and returns
 // ok=false on refusal.
 func (s *Server) enforceRunBlastRadius(w http.ResponseWriter, ctx context.Context, principal *Principal, tenantID string, req *postRunCommandRequest, inlineContent []byte, credentialID string) bool {
-	refusal, ok := s.checkTargetBound(ctx, principal, tenantID, req.Targets, inlineContent, credentialID)
+	refusal, ok := s.checkTargetBound(ctx, principal, tenantID, req.Targets, auditedPayload{content: inlineContent}, credentialID)
 	if !ok {
 		s.writeErrorResponse(w, http.StatusBadRequest, refusal, errCodeBlastRadiusExceeded)
 	}
@@ -860,16 +859,16 @@ func (s *Server) enforceRunBlastRadius(w http.ResponseWriter, ctx context.Contex
 const errCodeBlastRadiusExceeded = "BLAST_RADIUS_EXCEEDED"
 
 // checkTargetBound applies the per-tenant target bound (Issue #3698,
-// resolveMaxTargetsForTenant) to the signed targets of content: within it, it returns
+// resolveMaxTargetsForTenant) to the signed targets of payload: within it, it returns
 // true. Over it, it records the denied operator_payload.dispatch audit event and
 // returns the refusal text and false. The inline run route (enforceRunBlastRadius)
 // and the run signature of a run now (admitRunSignature) share it.
-func (s *Server) checkTargetBound(ctx context.Context, principal *Principal, tenantID string, targets []string, content []byte, credentialID string) (string, bool) {
+func (s *Server) checkTargetBound(ctx context.Context, principal *Principal, tenantID string, targets []string, payload auditedPayload, credentialID string) (string, bool) {
 	maxTargets := s.resolveMaxTargetsForTenant(ctx, tenantID)
 	if len(targets) <= maxTargets {
 		return "", true
 	}
-	s.emitOperatorPayloadDispatchAudit(ctx, tenantID, principal.ID, string(content),
+	s.emitOperatorPayloadDispatchAudit(ctx, tenantID, principal.ID, payload,
 		credentialID, targets, "", business.AuditResultDenied,
 		fmt.Sprintf("resolved target count %d exceeds tenant bound of %d", len(targets), maxTargets))
 	return fmt.Sprintf("resolved target count %d exceeds the maximum of %d targets allowed for this tenant", len(targets), maxTargets), false
@@ -910,11 +909,13 @@ func runCommandSignature(req *postRunCommandRequest) *controllerrun.CommandSigna
 	return commandSignature
 }
 
-// admitRunCommandPayload applies the blast-radius bound and then the banned-pattern
-// check, in that order, to a command whose proof has already verified. It writes
-// the response and returns ok=false on refusal.
-func (s *Server) admitRunCommandPayload(w http.ResponseWriter, ctx context.Context, principal *Principal, tenantID string, req *postRunCommandRequest, inlineContent []byte, credentialID string) bool {
-	return s.enforceRunBlastRadius(w, ctx, principal, tenantID, req, inlineContent, credentialID) &&
+// verifyAndAdmitRunCommand verifies the command's operator proof and then applies the
+// blast-radius bound and the banned-pattern check, in that order. It returns the signing
+// credential id; on refusal it writes the response and returns ok=false.
+func (s *Server) verifyAndAdmitRunCommand(w http.ResponseWriter, ctx context.Context, principal *Principal, tenantID string, req *postRunCommandRequest, inlineContent []byte, expiresAt time.Time) (credentialID string, ok bool) {
+	credentialID, ok = s.verifyRunCommandProof(w, ctx, principal, tenantID, req, inlineContent, expiresAt)
+	return credentialID, ok &&
+		s.enforceRunBlastRadius(w, ctx, principal, tenantID, req, inlineContent, credentialID) &&
 		s.rejectBannedRunPattern(w, inlineContent)
 }
 
@@ -992,7 +993,7 @@ func (s *Server) buildRunWebAuthnManifests(w http.ResponseWriter, ctx context.Co
 			s.logger.Error("Run command not queued: WebAuthn manifest unavailable",
 				"steward_id", logging.SanitizeLogValue(device.ID),
 				"error", logging.SanitizeLogValue(err.Error()))
-			s.emitOperatorPayloadDispatchAudit(ctx, tenantID, principal.ID, string(inlineContent),
+			s.emitOperatorPayloadDispatchAudit(ctx, tenantID, principal.ID, auditedPayload{content: inlineContent},
 				credentialID, req.Targets, "", business.AuditResultError, "webauthn manifest unavailable")
 			s.writeErrorResponse(w, http.StatusServiceUnavailable, "Operator credential manifest not available", "MANIFEST_UNAVAILABLE")
 			return nil, false
@@ -1040,11 +1041,8 @@ func (s *Server) handlePostRunCommand(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	credentialID, ok := s.verifyRunCommandProof(w, r.Context(), principal, tenantID, &req, inlineContent, expiresAt)
+	credentialID, ok := s.verifyAndAdmitRunCommand(w, r.Context(), principal, tenantID, &req, inlineContent, expiresAt)
 	if !ok {
-		return
-	}
-	if !s.admitRunCommandPayload(w, r.Context(), principal, tenantID, &req, inlineContent, credentialID) {
 		return
 	}
 
@@ -1085,9 +1083,9 @@ func (s *Server) handlePostRunCommand(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Audit every accepted dispatch (Issue #3698) — literal payload text, the full
+	// Audit every accepted dispatch (Issue #3698) — the payload's keyed digest, the full
 	// operator-signed target list, the signing credential id, and the caller identity.
-	s.emitOperatorPayloadDispatchAudit(r.Context(), tenantID, principal.ID, string(inlineContent),
+	s.emitOperatorPayloadDispatchAudit(r.Context(), tenantID, principal.ID, auditedPayload{content: inlineContent},
 		credentialID, req.Targets, runID, business.AuditResultSuccess, "", targets.auditDetails()...)
 
 	s.writeSuccessResponse(w, runCommandResponse{RunID: runID, SkippedOffline: targets.skippedOffline})
@@ -1169,10 +1167,11 @@ func newRunView(run *controllerrun.RunRecord) runView {
 // runSignerName is the username of the account that signed run, for a caller who could
 // learn it without this read: the signer, or a caller GET /api/v1/accounts/{username}
 // would answer for that account (mayReadAccountsNow, accountReadableBy). It is empty for
-// every other caller, for a run no person signed, for an account that no longer exists
-// and when the account could not be read; the run read itself never fails on it. Clients
-// poll this read, so the account is read as the session check reads it (getAccountByID:
-// one tenant's records when the account is cached), not from the whole store.
+// every other caller, for a run no person signed, for an account the durable store no
+// longer holds (also when this node still caches it) and when the account could not be
+// read; the run read itself never fails on it. Clients poll this read, so the account is
+// read as the session check reads it (lookupAccountByID: one tenant's records when the
+// account is cached), not from the whole store.
 func (s *Server) runSignerName(r *http.Request, run *controllerrun.RunRecord) string {
 	const route = "GET /api/v1/runs/{run_id}"
 	signer := run.SignedBy()
@@ -1184,13 +1183,13 @@ func (s *Server) runSignerName(r *http.Request, run *controllerrun.RunRecord) st
 	if !self && !s.mayReadAccountsNow(r, principal) {
 		return ""
 	}
-	acct, err := s.getAccountByID(r.Context(), signer)
+	acct, stored, err := s.lookupAccountByID(r.Context(), signer)
 	if err != nil {
 		s.logger.Warn("Signer's account could not be read; the run is returned without the name",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return ""
 	}
-	if acct == nil || (!self && !s.accountReadableBy(r, acct, route)) {
+	if acct == nil || !stored || (!self && !s.accountReadableBy(r, acct, route)) {
 		return ""
 	}
 	return acct.Username
@@ -1564,27 +1563,57 @@ func (s *Server) resolveMaxTargetsForTenant(ctx context.Context, tenantID string
 // auditDetail is an extra key/value detail appended to the operator_payload.dispatch event.
 type auditDetail struct{ Key, Value string }
 
+// auditedPayload is a signed payload as a dispatch event names it.
+type auditedPayload struct {
+	content    []byte
+	libraryRun bool // content is an operatorpayload.LibraryRunContent
+}
+
+// payloadOf returns the payload that envelope signs.
+func payloadOf(envelope operatorpayload.Envelope) auditedPayload {
+	return auditedPayload{content: envelope.Content, libraryRun: envelope.Shell == operatorpayload.LibraryRunShell}
+}
+
+// payloadDigestUnavailable is recorded in place of a digest while its key cannot be loaded.
+const payloadDigestUnavailable = "unavailable"
+
+// payloadAuditDetails returns the fields that name the payload in an event of tenantID: a digest
+// keyed with a controller secret, the identifier of that secret, and the length of an
+// inline payload.
+func (s *Server) payloadAuditDetails(ctx context.Context, tenantID string, payload auditedPayload) map[string]interface{} {
+	digest, keyID, err := s.payloadDigester.Digest(ctx, tenantID, payload.content)
+	if err != nil {
+		s.logger.Warn("Operator payload dispatch audit event has no payload digest",
+			"error", logging.SanitizeLogValue(err.Error()))
+		digest = payloadDigestUnavailable
+	}
+	details := map[string]interface{}{"payload_hmac_sha256": digest}
+	if keyID != "" {
+		details["payload_key_id"] = keyID
+	}
+	if !payload.libraryRun {
+		details["payload_bytes"] = strconv.Itoa(len(payload.content))
+	}
+	return details
+}
+
 // emitOperatorPayloadDispatchAudit records an operator payload dispatch attempt —
 // accepted or rejected, either credential path — via audit.NewEventBuilder, mirroring
 // emitOsqueryAudit's field shape (handlers_osquery.go). It is a no-op when auditManager
 // is nil.
 //
-// The payload is recorded as a SHA-256 digest and a byte length, never as literal
-// text. Issue #3698 makes the blast-radius bound and this audit trail the compensating
-// controls for the epic's accepted UI-trust residual risk (a compromised controller
-// could show an operator one payload and sign another), and a digest discharges that:
-// an investigator holding a candidate payload can prove or disprove that it is the one
-// dispatched. Storing the text itself cannot be reconciled with the project rule against
-// writing secrets to disk — an operator payload is arbitrary operator-authored script
-// text and routinely carries credentials inline. Redaction was attempted and rejected:
-// a filter over free-form script text in any shell leaks on the shapes it does not
-// model, so the digest is the enforced form rather than a best-effort scrub.
+// The payload is recorded as a digest keyed with a controller secret, never as literal
+// text (payloadAuditDetails). An operator payload is arbitrary operator-authored script
+// text and routinely carries credentials inline, and a filter over free-form text misses
+// the shapes it does not model. While the key cannot be loaded the event is recorded with
+// payloadDigestUnavailable in place of the digest. ADR-004 and ADR-021 say what the audit
+// trail establishes and what it does not.
 //
 // Every steward reference in targets is already a cfg-declared resource id (steward ID),
 // never a live hostname. Target entries beyond the first 10 are counted but not
 // individually recorded, to keep audit record size bounded — the same cap
 // emitOsqueryAudit applies.
-func (s *Server) emitOperatorPayloadDispatchAudit(ctx context.Context, tenantID, callerID, payloadText, credentialID string, targets []string, runID string, result business.AuditResult, rejectionReason string, extra ...auditDetail) {
+func (s *Server) emitOperatorPayloadDispatchAudit(ctx context.Context, tenantID, callerID string, payload auditedPayload, credentialID string, targets []string, runID string, result business.AuditResult, rejectionReason string, extra ...auditDetail) {
 	if s.auditManager == nil {
 		return
 	}
@@ -1598,12 +1627,6 @@ func (s *Server) emitOperatorPayloadDispatchAudit(ctx context.Context, tenantID,
 	if result != business.AuditResultSuccess {
 		severity = business.AuditSeverityCritical
 	}
-
-	// The payload is identified by digest, never stored. hex.EncodeToString of a
-	// sha256 sum is fixed-width and contains no operator-supplied bytes, so it needs
-	// no sanitizing before it reaches the audit record.
-	digest := sha256.Sum256([]byte(payloadText))
-	payloadDigest := hex.EncodeToString(digest[:])
 
 	// AuditEntry.ResourceID is a required, non-empty field (Manager.validateEntry) — but
 	// the WebAuthn path's begin-time blast-radius rejection has no credential yet (the
@@ -1625,8 +1648,7 @@ func (s *Server) emitOperatorPayloadDispatchAudit(ctx context.Context, tenantID,
 		Resource("operator_credential", logging.SanitizeLogValue(resourceID), "").
 		Result(result).
 		Severity(severity).
-		Detail("payload_sha256", payloadDigest).
-		Detail("payload_bytes", fmt.Sprintf("%d", len(payloadText))).
+		Details(s.payloadAuditDetails(ctx, auditTenantID, payload)).
 		Detail("credential_id", logging.SanitizeLogValue(credentialID)).
 		Detail("target_count", fmt.Sprintf("%d", len(targets))).
 		Detail("run_id", runID)
@@ -1682,7 +1704,7 @@ func (s *Server) dispatchCredentialAuditDetails(ctx context.Context, callerID, c
 // when the credential it named is a CFGMS software authenticator: denied when the policy
 // refuses the credential, failed otherwise. A failed proof by any other credential records
 // nothing here, as before. acct is the full record of the caller's account.
-func (s *Server) auditDispatchCredentialFailure(ctx context.Context, acct *account, tenantID, callerID, payloadText string, credentialID []byte, targets []string, extra ...auditDetail) {
+func (s *Server) auditDispatchCredentialFailure(ctx context.Context, acct *account, tenantID, callerID string, payload auditedPayload, credentialID []byte, targets []string, extra ...auditDetail) {
 	result, _, software := s.softwareAuthenticatorFailedUse(ctx, acct, credentialID)
 	if !software {
 		return
@@ -1691,7 +1713,7 @@ func (s *Server) auditDispatchCredentialFailure(ctx context.Context, acct *accou
 	if result == business.AuditResultDenied {
 		reason = "software authenticator policy refused the credential"
 	}
-	s.emitOperatorPayloadDispatchAudit(ctx, tenantID, callerID, payloadText,
+	s.emitOperatorPayloadDispatchAudit(ctx, tenantID, callerID, payload,
 		hex.EncodeToString(credentialID), targets, "", result, reason, extra...)
 }
 
