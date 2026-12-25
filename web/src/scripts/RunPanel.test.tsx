@@ -21,6 +21,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-li
 import { MemoryRouter } from 'react-router'
 import { AuthProvider } from '../auth/AuthContext.tsx'
 import RunPanel from './RunPanel.tsx'
+import ScriptsView from './ScriptsView.tsx'
 import type { ScriptMetadata } from './useScripts.ts'
 import { withSessionProbe, type SessionProbePrincipal } from '../test/sessionProbe.ts'
 
@@ -751,6 +752,33 @@ describe('RunPanel — the run tenant [REQUIRED]', () => {
     const reads = urlsOf(`/executions/${EXEC_ID}`)
     expect(reads.length).toBeGreaterThan(0)
     expect(reads.every((u) => u.endsWith(`/executions/${EXEC_ID}?tenant=client-1`))).toBe(true)
+  })
+
+  it('Run history opens on the tenant of the last run', async () => {
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock, MSP_PRINCIPAL))
+    installScriptRoutes({ tenants: MSP_TENANTS, stewards: MSP_STEWARDS })
+    const inner = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input)
+      if (url === '/api/v1/scripts') return Promise.resolve(jsonResponse([makeScript()]))
+      if (url.startsWith('/api/v1/runs?') || url === '/api/v1/jobs') return Promise.resolve(jsonResponse([]))
+      return inner(input, init)
+    })
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <ScriptsView />
+        </AuthProvider>
+      </MemoryRouter>,
+    )
+    fireEvent.click(await screen.findByTestId('script-row'))
+    fireEvent.change(await screen.findByTestId('run-tenant'), { target: { value: 'client-1' } })
+    await resolveIn()
+    await runAndConfirm()
+    fireEvent.click(screen.getByTestId('toggle-history-btn'))
+    expect(await screen.findByTestId('runs-tenant')).toHaveValue('client-1')
+    await waitFor(() => expect(urlsOf('/api/v1/runs?')).toHaveLength(1))
+    expect(urlsOf('/api/v1/runs?')[0]).toContain('tenant=client-1')
   })
 
   it('counts only the stewards of the run tenant and says how many of other tenants are left out', async () => {
