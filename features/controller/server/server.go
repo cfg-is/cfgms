@@ -242,6 +242,7 @@ type Server struct {
 	dnaStorageManager       *dnaStorage.Manager                      // Reports engine DNA storage (must be closed on Stop)
 	triggerManager          *workflowtrigger.TriggerManagerImpl      // Issue #414: Workflow trigger manager
 	triggerStore            business.TriggerStore                    // The trigger manager's store over the storage manager's; its background conversion must end before the storage manager closes
+	stopExecutionCleanup    func()                                   // Ends the background cleanup of stored executions; must run before the storage manager closes
 	workflowEngine          *workflow.Engine                         // Issue #4609: owns approval-gate recovery; shut down on Stop
 	gitSyncer               *gitsync.Syncer                          // Issue #666: git-sync write-through component
 	webhookHandler          *gitsync.WebhookHandler                  // Issue #681: drain in-flight webhook syncs on shutdown
@@ -2761,6 +2762,15 @@ func (w *apiWiring) wireWorkflow() error {
 		controllerrun.StopTriggerConversion(s.triggerStore)
 		return nil
 	})
+	// Stored executions lose the person's run signature in the background. It ends
+	// before the storage manager closes, like the conversion above.
+	stopCleanup := controllerrun.StartExecutionCleanup(s.storageManager.GetWorkflowExecutionStore(),
+		business.StoredRunSignatureMarker, workflow.WithoutStoredRunSignature, logger)
+	s.stopExecutionCleanup = stopCleanup
+	w.openedStores.add(func() error {
+		stopCleanup()
+		return nil
+	})
 	workflowHandler, triggerMgr, workflowEngine, workflowModuleFactory := initializeWorkflowHandler(s.storageManager, s.triggerStore, w.moduleCache, workflowModuleRuntime, logger, secrets, s.configService, workflowScriptDeps{
 		Queue:   s.executionQueue,
 		Monitor: w.scriptMonitor,
@@ -4260,7 +4270,8 @@ func (s *Server) stopApprovalAndSessions() {
 }
 
 // stopWorkflowEngineAndTriggers stops approval recovery, the workflow trigger
-// manager and the background conversion of its store.
+// manager, the background conversion of its store and the cleanup of stored
+// executions.
 func (s *Server) stopWorkflowEngineAndTriggers() {
 	// Stop approval recovery and cancel runs resumed from approvals; their
 	// claims lapse and another engine finishes them (Issue #4609).
@@ -4276,8 +4287,11 @@ func (s *Server) stopWorkflowEngineAndTriggers() {
 			s.logger.Warn("Failed to stop trigger manager", "error", err)
 		}
 	}
-	// It runs from New on, also when the trigger manager was never started.
+	// Both run from New on, also when the trigger manager was never started.
 	controllerrun.StopTriggerConversion(s.triggerStore)
+	if s.stopExecutionCleanup != nil {
+		s.stopExecutionCleanup()
+	}
 }
 
 // stopDispatchFallbackAndHA closes the dispatch fallback's peer connections and

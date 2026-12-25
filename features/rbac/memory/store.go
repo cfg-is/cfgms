@@ -239,7 +239,7 @@ func (s *Store) CreateRole(ctx context.Context, role *common.Role) error {
 	defer s.mu.Unlock()
 
 	if _, exists := s.roles[role.Id]; exists {
-		return fmt.Errorf("role %s already exists", role.Id)
+		return fmt.Errorf("role already exists: %s", role.Id)
 	}
 
 	now := time.Now().Unix()

@@ -17,6 +17,10 @@ import (
 var (
 	// ErrJustificationRequired is returned when a sensitive operation lacks justification
 	ErrJustificationRequired = errors.New("justification required for sensitive operation")
+
+	// ErrJustificationLength is returned when a justification is present but shorter or
+	// longer than allowed
+	ErrJustificationLength = errors.New("justification length not allowed")
 )
 
 // M-AUTH-2: Sensitive operation tracking (security audit finding)
@@ -89,14 +93,14 @@ func ValidateSensitiveOperation(opCtx *SensitiveOperationContext) error {
 
 	// M-AUTH-2: Minimum justification length (prevent empty/trivial justifications)
 	if len(trimmed) < 10 {
-		return fmt.Errorf("justification too short (minimum 10 characters): operation '%s'",
-			opCtx.OperationType)
+		return fmt.Errorf("%w: too short (minimum 10 characters): operation '%s'",
+			ErrJustificationLength, opCtx.OperationType)
 	}
 
 	// M-AUTH-2: Maximum justification length (prevent abuse)
 	if len(opCtx.Justification) > 1000 {
-		return fmt.Errorf("justification too long (maximum 1000 characters): operation '%s'",
-			opCtx.OperationType)
+		return fmt.Errorf("%w: too long (maximum 1000 characters): operation '%s'",
+			ErrJustificationLength, opCtx.OperationType)
 	}
 
 	return nil

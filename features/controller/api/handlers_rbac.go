@@ -20,6 +20,7 @@ import (
 	"github.com/cfgis/cfgms/features/rbac"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // isWithinTenantScope is defined in middleware.go and shared across RBAC and
@@ -135,6 +136,60 @@ func (s *Server) loadRoleForWrite(w http.ResponseWriter, r *http.Request, roleID
 	}
 
 	return resp.Role, true
+}
+
+// permissionsListed reports whether the controller lists every ID in permissionIDs, the
+// catalog of handleListPermissions. It answers 400 with the first ID that is not listed.
+func (s *Server) permissionsListed(w http.ResponseWriter, r *http.Request, permissionIDs []string) bool {
+	// The validation middleware sees only the exact key of a JSON content type.
+	if len(permissionIDs) > maxRolePermissions {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			fmt.Sprintf("A role holds at most %d permissions", maxRolePermissions), "VALIDATION_ERROR")
+		return false
+	}
+	resp, err := s.rbacService.ListPermissions(r.Context(), &controller.ListPermissionsRequest{})
+	if err != nil {
+		s.logger.Error("Failed to list permissions", "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to check the permissions", "INTERNAL_ERROR")
+		return false
+	}
+	listed := make(map[string]bool, len(resp.Permissions))
+	for _, perm := range resp.Permissions {
+		listed[perm.Id] = true
+	}
+	for _, id := range permissionIDs {
+		if !listed[id] {
+			s.writeErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("Unknown permission ID %q", id[:min(len(id), maxPermissionIDBytes)]), "UNKNOWN_PERMISSION")
+			return false
+		}
+	}
+	return true
+}
+
+// roleWriteContext is the context of a role write in tenantID, which the handler has
+// authorised for the caller. It carries the M-AUTH-2 justification of the request.
+func roleWriteContext(r *http.Request, tenantID string) context.Context {
+	ctx := rbac.WithRoleTenant(r.Context(), tenantID)
+	if justification := r.Header.Get("X-Justification"); justification != "" {
+		ctx = rbac.WithSensitiveOperationJustification(ctx, justification)
+	}
+	return ctx
+}
+
+// writeRoleWriteError answers a role create, update or delete the RBAC service refused
+// or failed: 409 when the role's query set was changed in between.
+func (s *Server) writeRoleWriteError(w http.ResponseWriter, message, roleID string, err error) {
+	if errors.Is(err, business.ErrRoleQuerySetChanged) {
+		s.writeErrorResponse(w, http.StatusConflict, "The query set of the role was changed; read the role again", "VERSION_CONFLICT")
+		return
+	}
+	s.logger.Error(message, "role_id", logging.SanitizeLogValue(roleID), "error", logging.SanitizeLogValue(err.Error()))
+	if errors.Is(err, rbac.ErrJustificationRequired) || errors.Is(err, rbac.ErrJustificationLength) {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"The X-Justification header is required (10-1000 characters)", "JUSTIFICATION_REQUIRED")
+		return
+	}
+	s.writeErrorResponse(w, http.StatusInternalServerError, message, "INTERNAL_ERROR")
 }
 
 // handleListPermissions handles GET /api/v1/rbac/permissions
@@ -309,15 +364,6 @@ func roleInfoOf(role *common.Role, querySetID string) RoleInfo {
 	}
 }
 
-// withRequestJustification carries the X-Justification header of a role change
-// to the RBAC manager (M-AUTH-2).
-func withRequestJustification(r *http.Request) context.Context {
-	if justification := r.Header.Get("X-Justification"); justification != "" {
-		return rbac.WithSensitiveOperationJustification(r.Context(), justification)
-	}
-	return r.Context()
-}
-
 // decodeRole reads the body of a role create or update, limited in size, and checks
 // and trims its name and description. It writes 400 and returns false otherwise.
 func (s *Server) decodeRole(w http.ResponseWriter, r *http.Request) (RoleInfo, bool) {
@@ -334,6 +380,15 @@ func (s *Server) decodeRole(w http.ResponseWriter, r *http.Request) (RoleInfo, b
 	return role, true
 }
 
+// newRoleTenant is the tenant of a new role that names requested: a tenant caller that
+// names no tenant means its own.
+func newRoleTenant(scope ctxkeys.TenantScope, requested string) string {
+	if requested == "" && scope.IsTenant() {
+		return scope.Path()
+	}
+	return requested
+}
+
 // handleCreateRole handles POST /api/v1/rbac/roles
 func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
 	if s.rbacService == nil {
@@ -346,12 +401,14 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	roleInfo.TenantID = newRoleTenant(scope, roleInfo.TenantID)
+
 	// Validate that the request body's TenantId is within the caller's subtree.
 	// 400 (not 404): there is no existing resource whose existence to conceal.
 	// A root caller subject to the ADR-025 boundary needs a crossing to create a
 	// role in a tenant below root (Issue #4665).
 	callerTenant := callerTenantFilter(r.Context())
-	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
 	if access := s.tenantAccessForScope(r.Context(), scope, roleInfo.TenantID, "POST /api/v1/rbac/roles"); access != tenantAuthAllowed {
 		if !s.writeTenantCrossingIfNeeded(w, access, roleInfo.TenantID) {
 			s.logger.Info("Cross-tenant role create refused",
@@ -359,6 +416,10 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
 				"caller_tenant", logging.SanitizeLogValue(callerTenant))
 			s.writeErrorResponse(w, http.StatusBadRequest, "TenantId is outside caller's scope", "TENANT_SCOPE_VIOLATION")
 		}
+		return
+	}
+
+	if !s.permissionsListed(w, r, roleInfo.Permissions) {
 		return
 	}
 
@@ -397,8 +458,7 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		s.logger.Error("Failed to create role", "name", logging.SanitizeLogValue(roleInfo.Name), "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to create role", "INTERNAL_ERROR")
+		s.writeRoleWriteError(w, "Failed to create role", roleID, err)
 		return
 	}
 
@@ -478,6 +538,20 @@ func (s *Server) authorizeRoleSetChange(w http.ResponseWriter, r *http.Request, 
 	return previous, next == previous || s.authorizeRoleQuerySet(w, r, next, role.TenantId)
 }
 
+// authorizeRoleUpdate checks the permissions and the query set an update gives role. It
+// returns the set role has and the one to write: empty when that is the same, because the
+// store keeps the one it holds.
+func (s *Server) authorizeRoleUpdate(w http.ResponseWriter, r *http.Request, role *common.Role, update RoleInfo) (previous, next string, ok bool) {
+	if !s.permissionsListed(w, r, update.Permissions) {
+		return "", "", false
+	}
+	previous, ok = s.authorizeRoleSetChange(w, r, role, update.QuerySetID)
+	if update.QuerySetID != previous {
+		next = update.QuerySetID
+	}
+	return previous, next, ok
+}
+
 // handleUpdateRole handles PUT /api/v1/rbac/roles/{id}
 func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 	if s.rbacService == nil {
@@ -516,14 +590,9 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	previousSet, ok := s.authorizeRoleSetChange(w, r, existing, roleInfo.QuerySetID)
+	previousSet, newSet, ok := s.authorizeRoleUpdate(w, r, existing, roleInfo)
 	if !ok {
 		return
-	}
-	// The set the role has already is not written: the store keeps the one it holds.
-	newSet := roleInfo.QuerySetID
-	if newSet == previousSet {
-		newSet = ""
 	}
 
 	// UpdateRole is a whole-record replacement, so every field the API does not
@@ -577,7 +646,8 @@ func (s *Server) handleDeleteRole(w http.ResponseWriter, r *http.Request) {
 	// Tenant scoping: only a role inside the caller's subtree (or an unscoped admin)
 	// may be deleted, and system roles may never be deleted.
 	callerTenant := callerTenantFilter(r.Context())
-	if _, ok := s.loadRoleForWrite(w, r, roleID, callerTenant, "deleted"); !ok {
+	existing, ok := s.loadRoleForWrite(w, r, roleID, callerTenant, "deleted")
+	if !ok {
 		return
 	}
 
@@ -586,19 +656,13 @@ func (s *Server) handleDeleteRole(w http.ResponseWriter, r *http.Request) {
 		RoleId: roleID,
 	}
 
-	// As for the other role writes: the store compares only with the caller's own tenant,
-	// and loadRoleForWrite has judged a role below it.
-	ctx, cancel := roleChangeContext(r)
-	defer cancel()
-
 	// Call gRPC service. RBACService.DeleteRole signals failure exclusively through
 	// its error return; DeleteRoleResponse.Success is set to true on every non-error
 	// path (features/controller/service/rbac_service.go). A `!resp.Success` branch
 	// here would therefore be unreachable, so the error return is the only outcome
 	// this handler distinguishes.
-	if _, err := s.rbacService.DeleteRole(ctx, req); err != nil {
-		s.logger.Error("Failed to delete role", "role_id", logging.SanitizeLogValue(roleID), "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to delete role", "INTERNAL_ERROR")
+	if _, err := s.rbacService.DeleteRole(roleWriteContext(r, existing.TenantId), req); err != nil {
+		s.writeRoleWriteError(w, "Failed to delete role", roleID, err)
 		return
 	}
 

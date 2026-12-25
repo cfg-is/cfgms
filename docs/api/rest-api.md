@@ -739,6 +739,8 @@ Publishes a version; the script id is `metadata.id`. The script is created when 
 
 Publishes a version; the script id is the path `{id}`. When `metadata.id` is present and differs from `{id}`, the request is refused with `400` `ID_MISMATCH`; when it is empty, the path id is used. This is the route clients use, because it needs no read first.
 
+CLI: `cfg script publish <file> --id <id> --version <v> --shell <shell> --platform <platform>` ([flags](../administration/workflows.md#publishing-a-script-version)).
+
 **Authentication:** Required, human channels only: a web session cookie, a `cfg` session bearer or an mTLS channel. An API key or an automation grant principal is refused with `403`.  
 **Required permission:** `script:publish` (the implicit administrator holds it; no default role holds it, and any other account holds it only when an operator grants it explicitly)  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="script:publish"` in the challenge. The token is bound to the exact request body.
@@ -1228,25 +1230,29 @@ What an action does:
 #### GET /api/v1/osquery/catalog
 
 Lists the catalog queries a fleet query may run, sorted by `id`, each with its parameter
-schema sorted by name. The query text is never returned.
+schema sorted by name and the platforms it exists for. The query text is never returned.
 
 **Required permission:** `osquery:list-catalog`
 
 Response (excerpt):
 
 ```json
-{"data": [{"id": "host_info", "params": []},
-          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}]}],
+{"data": [{"id": "host_info", "params": [], "platforms": ["darwin", "linux", "windows"]},
+          {"id": "installed_packages", "params": [], "platforms": ["linux"]},
+          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}],
+           "platforms": ["darwin", "linux", "windows"]}],
  "timestamp": "2026-11-22T14:03:05Z"}
 ```
 
-A parameter's `type` is `enum` or `charset`; `allowed_values` is present for `enum` parameters only.
+A parameter's `type` is `enum`: its value must be one of `allowed_values`.
 
 #### POST /api/v1/osquery/query
 
 Runs one catalog query on every steward the `selector` matches, except a deregistered or
 revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
-responding. The query is dispatched from the controller node that serves the request.
+responding. A steward has 10 seconds to answer. The query is dispatched from the controller node that serves the request.
+One node answers at most 8 of these requests at a time; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
+The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
 **Required permission:** `osquery:execute` (strong assurance with a presence tap: an
@@ -1259,11 +1265,12 @@ subtree is used).
 
 ```json
 {"data": {
-  "summary": {"matched": 3, "answered": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
+  "summary": {"matched": 4, "answered": 1, "partial": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
   "results": [
     {"steward_id": "s-1", "rows": [{"hostname": "h"}], "outcome": "answered"},
     {"steward_id": "s-2", "error": "osquery: steward not connected to osquery stream", "outcome": "not_connected", "last_seen": "2026-11-22T13:40:00Z"},
-    {"steward_id": "s-3", "error": "...", "outcome": "failed"}
+    {"steward_id": "s-3", "error": "osquery: not available on the steward: osquery is not installed on this device", "outcome": "failed"},
+    {"steward_id": "s-4", "rows": [{"hostname": "h"}], "reason": "the device cut the answer: row limit of 5000 rows reached", "outcome": "partial"}
   ]},
  "timestamp": "2026-11-22T14:03:06Z"}
 ```
@@ -1274,11 +1281,12 @@ subtree is used).
 |-------|---------|
 | `matched` | Number of stewards the selector matched, without the deregistered and revoked ones; equals the number of entries in `results` |
 | `answered` | Number of results with outcome `answered` |
+| `partial` | Number of results with outcome `partial` |
 | `not_connected` | Number of results with outcome `not_connected` |
 | `failed` | Number of results with outcome `failed` |
 | `queried_at` | UTC time the controller dispatched the query |
 
-`answered + not_connected + failed == matched` always holds. A selector that matches no
+`answered + partial + not_connected + failed == matched` always holds. A selector that matches no
 steward returns 200 with all counts `0`, `queried_at` set, and `results` an empty array.
 
 Result fields (one entry per matched steward):
@@ -1287,17 +1295,19 @@ Result fields (one entry per matched steward):
 |-------|---------|
 | `steward_id` | The steward |
 | `rows` | Result rows, each a map of column name to value; omitted when there are none |
-| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` |
-| `outcome` | Always present: `answered`, `not_connected` or `failed` |
-| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on `answered` and `failed` results |
+| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` and `partial` |
+| `reason` | Why the rows of a `partial` result are not complete; omitted on every other result |
+| `outcome` | Always present: `answered`, `partial`, `not_connected` or `failed` |
+| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on every other result |
 
 `outcome` values:
 
 | Value | Set when |
 |-------|----------|
-| `answered` | The steward returned a result; `rows` may be empty |
+| `answered` | The steward returned the whole result; `rows` may be empty |
+| `partial` | The steward returned an answer, but not all rows. `reason` says why: the device cut it at its row limit (5000) or size limit (4 MiB), or the controller cut it at the limit for one device (8 MiB) or for all devices of the whole question (32 MiB). `rows` is absent when no row fitted |
 | `not_connected` | The steward has no open query stream on the controller node that served the request, so nothing was sent to it. `error` is set. `last_seen` is the time of its last heartbeat in the fleet record; it is absent when the steward has never checked in |
-| `failed` | Any other dispatch error: the controller refused to send the query to the steward (for example a locked-down steward), could not send it, or the query ended in an error. `error` has the text |
+| `failed` | Any other end. The controller sent no query: the steward is locked down, its operating system is not known yet, or the catalog query does not exist for its platform. Or the steward gave no rows: it refused the query, was busy, has no osquery that it may run, stopped the query, sent an answer in a wrong form, or did not answer in time. `error` has the text |
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1312,6 +1322,7 @@ Result fields (one entry per matched steward):
 | 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
 | 404 | `STEWARD_NOT_FOUND` | A matched steward is in a tenant the caller may not act on, or has no tenant |
 | 500 | `INTERNAL_ERROR` | The fleet selector could not be resolved |
+| 503 | `LIVE_QUERY_BUSY` | This node already answers 8 live queries; no steward was asked. Try again in a few seconds |
 | 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
 
 ### Steward Service and Process Actions
@@ -1944,7 +1955,9 @@ Get a specific permission by ID.
 
 **Parameters:**
 
-- `id` (path): Permission ID
+- `id` (path): Permission ID, as `GET /api/v1/rbac/permissions` lists it (for example
+  `steward.read`): letters, digits, `-`, `_` and `.`, at most 255 bytes. Any other form is
+  refused with `400 VALIDATION_ERROR`
 
 #### GET /api/v1/rbac/roles
 
@@ -1962,7 +1975,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/rbac/roles
 
-Create a new role in the authenticated caller's tenant.
+Create a new role in the caller's own tenant or a tenant below it.
 
 **Authentication:** Required  
 **Required permission:** `rbac:create-role`  
@@ -1976,16 +1989,29 @@ tenant-scoped accounts included, for a target in its own tenant or a tenant belo
 permission: an account without `rbac:create-role` is refused with `403 INSUFFICIENT_PERMISSIONS`,
 and so is an API key on this route.
 
-**Tenant scope:** derived from the authenticated session. `tenant_id` may be omitted;
-when present it must equal the session tenant, otherwise the request is rejected with
-`403 TENANT_MISMATCH`. The role `id` is server-assigned (tenant-prefixed) — a body
-`id` is ignored.
+**Justification:** the `X-Justification` header is required, 10-1000 bytes. A request
+without it, or with one of another length, is refused with `400 JUSTIFICATION_REQUIRED`.
+
+**Tenant scope:** `tenant_id` is the caller's own tenant or a tenant below it. A tenant account
+may omit it: the role is then created in the account's own tenant. Any other tenant, a parent or
+a sibling included, is refused with `400 TENANT_SCOPE_VIOLATION`. A root caller needs a tenant
+crossing for a client tenant (`401` with the crossing challenge) and names the tenant itself: a
+role it creates without `tenant_id` belongs to no tenant. The role `id` is assigned by the
+server; a body `id` is ignored.
+
+**Permissions:** `permissions` holds at most 100 IDs that `GET /api/v1/rbac/permissions` lists,
+for example `steward.read`. An ID that is not listed is refused with `400 UNKNOWN_PERMISSION`,
+and the message names it.
 
 **Validation:** `name` is required, at most 128 characters; `description` at most 512
-characters; neither may contain control characters.
+characters; neither may contain control characters (`400 INVALID_ROLE`). A malformed permission
+ID or a list of more than 100 is refused with `400 VALIDATION_ERROR`. An empty or omitted
+`permissions` makes a role with no permission.
 
 **Query set:** `query_set_id` is optional; a role created without it has
 `minimal-technician`. See [Query sets](#query-sets).
+
+A refused request stores nothing.
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
@@ -1998,15 +2024,21 @@ Get a specific role by ID.
 
 **Parameters:**
 
-- `id` (path): Role ID
+- `id` (path): Role ID, as `GET /api/v1/rbac/roles` lists it (for example `steward.service` or
+  `<tenant>.tenant.viewer`): letters, digits, `-`, `_` and `.`, at most 255 bytes. Any other
+  form is refused with `400 VALIDATION_ERROR`
 
-**Tenant scope:** readable roles are the session tenant's own roles plus system
-roles. Another tenant's role returns `404 ROLE_NOT_FOUND` (the response does not
-confirm that it exists).
+**Tenant scope:** readable roles are those of the caller's own tenant and the tenants below it,
+plus system roles. Another tenant's role returns `404 ROLE_NOT_FOUND` (the response does not
+confirm that it exists), or, for a root caller without a tenant crossing, `401` with the
+crossing challenge.
+
+`permissions` is what the role holds as stored, also when the controller does not list one of
+the IDs.
 
 #### PUT /api/v1/rbac/roles/{id}
 
-Update an existing role owned by the authenticated caller's tenant.
+Update an existing role of the caller's own tenant or a tenant below it.
 
 **Authentication:** Required  
 **Required permission:** `rbac:update-role`  
@@ -2018,31 +2050,40 @@ request
 
 **Parameters:**
 
-- `id` (path): Role ID
+- `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
+  and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
+  read-only
 
-**Tenant scope:** a role owned by another tenant returns `404 ROLE_NOT_FOUND`; a
-system role returns `403 SYSTEM_ROLE_IMMUTABLE`. A `tenant_id` that differs from the
-session tenant returns `403 TENANT_MISMATCH` — a role's tenant cannot be reassigned
+**Justification:** as for `POST /api/v1/rbac/roles`.
+
+**Tenant scope:** a role of any other tenant returns `404 ROLE_NOT_FOUND`, or, for a root
+caller without a tenant crossing, `401` with the crossing challenge. `tenant_id` may be
+omitted; one that differs from the role's tenant returns `400 TENANT_IMMUTABLE` — a role's tenant cannot be reassigned
 through an update. Tenant scope, system-role status, hierarchy links and creation
 time are carried over from the stored role.
 
 **Request Body:** `name`, `description` and `permissions`, validated as for
-POST /api/v1/rbac/roles, and optionally `query_set_id`. Without `query_set_id`, or with an
-empty one, the role keeps its query set.
+POST /api/v1/rbac/roles, and optionally `query_set_id`. They replace the stored values. An ID
+that is not listed is refused also when the role already holds it: leave it out to remove it.
+Without `query_set_id`, or with an empty one, the role keeps its query set.
 
 #### DELETE /api/v1/rbac/roles/{id}
 
-Delete a role owned by the authenticated caller's tenant.
+Delete a role of the caller's own tenant or a tenant below it.
 
 **Authentication:** Required  
 **Required permission:** `rbac:delete-role`
 
 **Parameters:**
 
-- `id` (path): Role ID
+- `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
+  and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
+  read-only
 
-**Tenant scope:** a role owned by another tenant returns `404 ROLE_NOT_FOUND`; a
-system role returns `403 SYSTEM_ROLE_IMMUTABLE`.
+**Justification:** as for `POST /api/v1/rbac/roles`.
+
+**Tenant scope:** a role of any other tenant returns `404 ROLE_NOT_FOUND`, or, for a root
+caller without a tenant crossing, `401` with the crossing challenge.
 
 #### Query sets
 
@@ -4144,8 +4185,13 @@ check every run passes.
   date that never comes`; for anything else a general sentence, and the controller log has
   the detail. A set-up refuses such a schedule, so it is met on a trigger stored by an
   earlier release, or on a node that does not know the schedule's time zone. An update
-  with a schedule that runs repairs it. A trigger that is not `active` carries neither the
-  reason nor the marker; enabling it is refused with the reason.
+  with a schedule that runs repairs it. A trigger stored with another
+  status than `active` is not set up to fire, so it carries neither the reason nor the
+  marker, and enabling it is refused (see
+  [enable](#post-apiv1triggersidenable)). One exception: when a node cannot read
+  the changed record of a trigger it already knows, it does not fire that trigger and
+  answers `error`, the marker and the general sentence, whatever the stored status is, until
+  it can read the record.
 - `stopped` — `{"reason": ..., "at": ..., "by": ...}` when the trigger was stopped: by a
   fire (`owner_deleted`, `grant_revoked`, `grant_expired`, `grant_unavailable`; no `by`), or
   by an administrator who revoked what its owner set up (`owner_access_revoked`, `by` the
@@ -4206,10 +4252,31 @@ check every run passes.
   the schedule runs next at the following time it names. A time that a clock change repeats
   (01:30 on the day the clocks go back from 02:00 to 01:00) comes twice, and the schedule
   runs both times. A schedule in UTC, the default, meets neither.
+
+  The controller looks for due schedules once a minute, so a run can start up to about a
+  minute after the time the schedule names, and several times that have passed since the last
+  look start one run. A `cron_expression` with 6 fields begins with the seconds, but it does
+  not run more often than that: `*/20 * * * * *` runs once a minute.
+
+  A change to an `active` trigger does not lose a run, on whichever node the change is made
+  and whichever node runs the schedule:
+  - A time that was due before the change and has not started a run yet starts one, once, with
+    the trigger as changed. That also holds for a change of the schedule itself, unless the
+    changed schedule may not run at that moment: it is not `enabled`, `start_time` is still to
+    come, `end_time` has passed, or `max_runs` is reached.
+  - From the change on, only the times that the changed schedule names are due, and a time it
+    names from before the change is not run late.
+  - A trigger that is disabled and enabled again starts from the moment it is enabled: a time
+    that was due before that is not run.
+
+  `scheduled_at` is when the schedule was set: at the create, or at the last update that
+  changed when it is due (its expression, time zone, start, end or `enabled`). It is absent on
+  a trigger without a schedule, and on one that an earlier release stored and whose schedule
+  has not been changed since.
 - `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
   now do not count), from the stored fire history, which keeps the last 50 fires.
 
-A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`,
+A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`, `scheduled_at`,
 `attention`, `status_reason`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
 history behind `recent_fires` is read with `GET /api/v1/triggers/{id}/executions`.
 
@@ -4475,6 +4542,11 @@ fields or has a value a field does not take, `timezone` is not known, or the exp
 names a date that never comes (`0 0 31 2 *`). `PUT /api/v1/triggers/{id}` and
 `POST /api/v1/triggers/{id}/enable` refuse it in the same way.
 
+`timezone` is an IANA time zone name (`Europe/Berlin`, `UTC`). A create, and an update that
+changes the time zone, refuse `Local` (also `localtime` and `posixrules`) with
+`schedule_invalid`: it is the time zone of whichever controller node runs the schedule. A
+trigger that an earlier release stored with it still runs that way; change it to a named one.
+
 **Request Body:**
 
 ```json
@@ -4640,8 +4712,10 @@ Enable a previously disabled trigger. Enabling clears a fire's `stopped` and kee
 trigger an admin disabled inactive. A trigger revoked with its owner's access
 (`stopped.reason` `owner_access_revoked`) is not enabled: the request answers `409` with
 code `TRIGGER_REVOKED` (audited as a denied `trigger.enable`), and only a claim resumes it.
-A trigger whose stored schedule cannot run is not enabled either: `400` with code
-`schedule_invalid` and the reason (audited the same way). A disable keeps such a trigger revoked.
+A disable keeps such a trigger revoked.
+
+Any other trigger whose stored schedule cannot run is not enabled either: the request answers `400`
+with code `schedule_invalid` and the reason (audited the same way).
 
 **Authentication:** Required  
 **Required permission:** `trigger:manage`  

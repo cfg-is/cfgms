@@ -117,42 +117,15 @@ func (t *TelemetryStream) Close() {
 // streamLoop opens TelemetryStream RPCs with exponential back-off, reconnecting
 // after any failure. stop is closed by Close().
 func (t *TelemetryStream) streamLoop(ctx context.Context, stop <-chan struct{}) {
-	attempt := 0
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-stop:
-			return
-		default:
-		}
-		err := recoverToError(t.logger, componentTelemetry, t.onPanic, func() error {
+	runWithReconnect(ctx, stop, func() error {
+		return recoverToError(t.logger, componentTelemetry, t.onPanic, func() error {
 			return t.runStream(ctx, stop)
 		})
-		if err != nil {
-			select {
-			case <-ctx.Done():
-				return
-			case <-stop:
-				return
-			default:
-			}
-			t.logger.Warn("TelemetryStream: stream failed, reconnecting",
-				"error", err, "attempt", attempt)
-			delay := emitterBackoff(attempt)
-			attempt++
-			select {
-			case <-ctx.Done():
-				return
-			case <-stop:
-				return
-			case <-time.After(delay):
-			}
-			continue
-		}
-		// runStream returned nil — stop or ctx was signalled; exit cleanly.
-		return
-	}
+	}, func(err error, attempt int) int {
+		t.logger.Warn("TelemetryStream: stream failed, reconnecting",
+			"error", logging.SanitizeLogValue(err.Error()), "attempt", attempt)
+		return attempt
+	})
 }
 
 // runStream opens one TelemetryStream RPC, drives the subscription lifecycle,

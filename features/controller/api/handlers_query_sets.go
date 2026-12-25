@@ -405,11 +405,9 @@ func (s *Server) recordQuerySetAudit(r *http.Request, principal *Principal, ev q
 
 // roleChangeContext is the context of a store write that the handler has authorized. It
 // does not end with the request, so that the outcome is known and the audit trail is
-// true. It is a system context: the caller may act on a tenant below its own, and the
-// store compares only with the caller's own tenant.
-func roleChangeContext(r *http.Request) (context.Context, context.CancelFunc) {
-	ctx := context.WithoutCancel(withRequestJustification(r))
-	return context.WithTimeout(ctxkeys.WithSystem(ctx), roleChangeTimeout)
+// true. As for every role write it acts in tenantID, which may be below the caller's own.
+func roleChangeContext(r *http.Request, tenantID string) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(context.WithoutCancel(roleWriteContext(r, tenantID)), roleChangeTimeout)
 }
 
 // auditedChange stores the audit event and then makes the change, with the context of
@@ -428,7 +426,7 @@ func (s *Server) auditedChange(w http.ResponseWriter, r *http.Request, ev queryS
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Audit trail unavailable; nothing was changed", "AUDIT_UNAVAILABLE")
 		return false, nil
 	}
-	ctx, cancel := roleChangeContext(r)
+	ctx, cancel := roleChangeContext(r, ev.tenantID)
 	defer cancel()
 	err := change(ctx)
 	if err != nil {
@@ -690,7 +688,7 @@ func (s *Server) changeRole(w http.ResponseWriter, r *http.Request, message stri
 	write func(context.Context) error) bool {
 	made, err := s.writeRoleWithQuerySet(w, r, role.TenantId, role.Id, previous, next, write)
 	if made && err != nil {
-		s.writeRoleFailure(w, message, role.Id, err)
+		s.writeRoleWriteError(w, message, role.Id, err)
 	}
 	return made && err == nil
 }
@@ -715,7 +713,7 @@ func (s *Server) requireRoleJustification(w http.ResponseWriter, r *http.Request
 func (s *Server) writeRoleWithQuerySet(w http.ResponseWriter, r *http.Request, tenantID, roleID, previous, next string,
 	write func(context.Context) error) (bool, error) {
 	if next == "" || next == previous {
-		ctx, cancel := roleChangeContext(r)
+		ctx, cancel := roleChangeContext(r, tenantID)
 		defer cancel()
 		return true, write(ctx)
 	}
@@ -730,15 +728,4 @@ func (s *Server) writeRoleWithQuerySet(w http.ResponseWriter, r *http.Request, t
 	return s.auditedChange(w, r, querySetAuditEvent{roleQuerySetAudit, tenantID, "role", roleID, map[string]any{
 		"previous_query_set": previous, "new_query_set": next, "justification": justification,
 	}}, write)
-}
-
-// writeRoleFailure answers a role change that was not made: 409 when the role's query
-// set was changed in between, otherwise 500 with message.
-func (s *Server) writeRoleFailure(w http.ResponseWriter, message, roleID string, err error) {
-	if errors.Is(err, business.ErrRoleQuerySetChanged) {
-		s.writeErrorResponse(w, http.StatusConflict, "The query set of the role was changed; read the role again", "VERSION_CONFLICT")
-		return
-	}
-	s.logger.Error(message, "role_id", logging.SanitizeLogValue(roleID), "error", logging.SanitizeLogValue(err.Error()))
-	s.writeErrorResponse(w, http.StatusInternalServerError, message, "INTERNAL_ERROR")
 }

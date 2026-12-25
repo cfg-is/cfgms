@@ -9,6 +9,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The osquery module checks every query against a review of all 295 osquery tables and runs it
+  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
+  (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
+  files, output and rows, and starts only the pinned osquery binary. `go run
+  ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
+- A Windows device reports its installed software as DNA, in a new fragment `host:software`
+  (name, version and publisher of the programs installed for the whole machine; store apps and
+  programs installed for one user are not included). The steward no longer reports the
+  attributes `installed_program_count` and `installed_programs_sample`.
+- Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
+  open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
+  /api/v1/osquery/query`, `cfg osquery query` and the web page show the rows. Before, no steward
+  opened the stream and every steward was `not_connected`. A steward runs one query at a time and at
+  most 30 in a minute, and ends its stream after 120 requests in a minute. An answer over 5000 rows or
+  4 MiB is cut and has the new outcome `partial` with a `reason`, and the summary has a `partial`
+  count. The rows of all devices of one question share 32 MiB, 8 MiB for one device; what does not
+  fit is left out and those devices are `partial`. A controller node answers at most 8 live questions
+  at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. A device whose certificate is revoked
+  loses its query stream, and a device in report-only mode has none. The catalog names the platforms of
+  each query; `installed_packages` exists only for Linux. The path was run with the real osquery on
+  Linux; Windows and macOS are built and unit-tested only.
 - Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
   whether it allows raw queries: with such a set a person and an agent account alike may write
   one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
@@ -18,17 +39,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and changing a role's set need a presence tap and are audited, changing a role's set needs
   a justification, and automation can do none of them. The set is stored and managed now; the
   query workspace that follows enforces it.
-- The osquery module checks every query against a review of all 295 osquery tables and runs it
-  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
-  (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
-  files, output and rows, and starts only the pinned osquery binary. `go run
-  ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
-  Nothing uses the check and the runner yet: no steward contains the module, and live queries
-  still reach no steward.
-- A Windows device reports its installed software as DNA, in a new fragment `host:software`
-  (name, version and publisher of the programs installed for the whole machine; store apps and
-  programs installed for one user are not included). The steward no longer reports the
-  attributes `installed_program_count` and `installed_programs_sample`.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -49,7 +59,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that cannot run answered `500` with no reason; it now answers `400` `schedule_invalid` with
   the reason, which `cfg` and the web show. An enable was accepted before, and the trigger
   showed `active` and never fired. A stored trigger with such a schedule shows the reason in
-  the new `status_reason` and the new `attention` value `cannot_run`.
+  the new `status_reason` and the new `attention` value `cannot_run`; `cfg workflow trigger
+  claim` and `set` print the reason too.
+- A change to an active schedule trigger no longer loses a run that is due (Epic #6490). Each
+  controller node armed the schedule again from the moment it took the change over, so a time
+  that had passed by then, and had not started its run yet, was dropped. Such a run now starts
+  once, with the trigger as changed, also when the change is to the schedule (unless the
+  changed schedule may not run then); from the change on only the new schedule's times are due. The first run of a new trigger, or of one made
+  active, is kept in the same way. A trigger answers when its schedule was set
+  (`scheduled_at`).
+- A create, and an update that changes the time zone, refuse `Local` (`400`
+  `schedule_invalid`): it was the time zone of whichever node ran the schedule (Epic #6490). A
+  stored one still runs that way.
+- `cfg workflow trigger create --cron ""` names `--cron` in its error, not `--webhook-path`.
+- The trigger form of the web console has a time zone for a schedule (Epic #6490), so a trigger
+  whose time zone is not known can be repaired there. Empty means UTC.
 - Editing a trigger in the web console no longer stops it (Epic #6490). The edit sends no
   `status`, and the controller stored none, so an active trigger did not fire again. An
   update whose body has no `status`, or has `error`, now keeps the stored one. **Action for
@@ -670,9 +694,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web trigger form creates a schedule or webhook with `"enabled": true` (Epic #6900): a
   schedule created there was stored disabled and never fired, and a webhook trigger answered
   every event as disabled. An edit in the form, a full replace, now sends the stored
-  `variables`, schedule and webhook back whole (time zone, authentication, allowed IPs,
-  methods, payload validation, rate limit and `enabled` as stored) with only the edited cron
-  expression or path; before, it sent only the expression or path and lost the rest.
+  `variables`, schedule and webhook back whole (authentication, allowed IPs, methods,
+  payload validation, rate limit and `enabled` as stored) with only the edited cron
+  expression, time zone or path; before, it sent only the expression or path and lost the rest.
 
 - `GET /api/v1/stewards/{id}/dna` gives the same DNA on every controller node of a cluster: the DNA
   that was stored last for the steward (Issue #7367). Before, a node without the steward answered
@@ -687,6 +711,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is `500`, never an older answer.
 
 ### Removed
+
+- The catalog query `file_info` is removed from the osquery catalog, the web page and the
+  documents (Epic #6542). It read a path that the caller chose, which the review of the osquery
+  tables blocks. It never gave an answer, because no steward opened the query stream.
 
 - **Breaking:** the external public API certificate source is removed (Issue #7294). Stewards and
   `cfg` trust only the controller CA, so they could not use a listener with a certificate from

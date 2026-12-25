@@ -2569,7 +2569,7 @@ paths:
             schema:
               $ref: '#/components/schemas/RoleRequest'
       responses:
-        '200':
+        '201':
           description: Role created successfully
           content:
             application/json:
@@ -6780,7 +6780,6 @@ components:
       type: object
       required:
         - name
-        - permissions
       properties:
         name:
           type: string

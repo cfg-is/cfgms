@@ -2,9 +2,9 @@
 
 This guide explains how to configure automated script signing in your MSP
 script repository using the CFGMS `sign-scripts` GitHub Action.  After setup,
-every script change merged to your main branch is automatically signed, and
-CFGMS stewards enforce those signatures before executing anything on managed
-endpoints.
+every script change merged to your main branch is automatically signed, a person
+can publish the signed file into the tenant's script library, and CFGMS stewards
+enforce those signatures before executing anything on managed endpoints.
 
 ## Overview
 
@@ -136,7 +136,37 @@ openssl pkey -in signing-key.pub -pubin -outform DER \
 
 Copy the hex output as the `thumbprint` value.
 
-## Step 5: Verify end-to-end
+## Step 5: Publish a signed script into the library
+
+`cfg script publish` puts one version of a signed script into the script library of your
+own tenant. It takes one passkey tap by a person who holds `script:publish`, so a CI job
+cannot do it alone: the job signs, a person publishes.
+
+```bash
+cfg script publish scripts/disk-cleanup.sh \
+  --id disk-cleanup --version 1.2.0 --shell bash --platform linux,darwin \
+  --signature scripts/disk-cleanup.sh.sig --public-key signing-key.pub --algorithm rsa-sha256
+```
+
+- `--signature` is the `.sig` file as `cfg script sign` wrote it (raw bytes, not base64),
+  `--public-key` the PEM public key or certificate, and `--algorithm` the algorithm the file
+  was signed with. cfg sends only the public key block of that file.
+- cfg checks the signature over the file before it sends anything, and the controller checks
+  it again against the key you give. Neither checks that your stewards trust that key: that
+  is Step 4.
+- The signature covers the exact bytes of the file. Publish the file from the same checkout
+  that was signed; a changed line ending makes the signature invalid.
+- **A PowerShell file signed only with Authenticode counts as unsigned for a library run.**
+  The library takes a detached signature only. See [Windows runners](#windows-runners).
+- A version with no signature is stored too, but a steward that is not locked refuses to run
+  it.
+
+Before the tap cfg prints what you confirm, with the SHA-256 of the request. The browser
+page shows the first 16 characters of the same SHA-256. See
+[Publishing a script version](../administration/workflows.md#publishing-a-script-version)
+for every flag, and for what a version needs before it runs.
+
+## Step 6: Verify end-to-end
 
 1. Add a test script to your repository and push to `main`.
 2. Confirm the signing workflow runs and a corresponding `.sig` file appears
@@ -166,6 +196,10 @@ Copy the hex output as the `thumbprint` value.
 | `rsa-sha512` | RSA ≥ 2048 | Higher hash strength |
 | `ecdsa-sha256` | ECDSA P-256 | Compact signatures |
 | `ecdsa-sha384` | ECDSA P-384 | Higher security margin |
+
+These four are the algorithms `cfg script publish` and the script library accept.
+`cfg script sign` can also write `rsa-sha384` and `ecdsa-sha512`; a version signed with one
+of those cannot be published.
 
 The algorithm value must match what is configured in the steward
 `script_signing` block that will verify the signatures.
@@ -201,10 +235,15 @@ signing incrementally before raising the fleet-wide floor.
 
 ## Windows runners
 
-The action supports `windows-latest` runners out of the box.  PowerShell
-scripts (`.ps1`) on Windows runners are signed via `cfg script sign` using a
-detached signature, not Windows Authenticode.  Stewards on Windows endpoints
-verify the detached `.sig` sidecar.
+The action supports `windows-latest` runners.  On Windows, `cfg script sign` signs
+PowerShell files (`.ps1`, `.psm1`, `.psd1`) with Authenticode, using a code-signing
+certificate from the runner's certificate store: it does not use `signing-key`,
+and it writes no `.sig` file.  A PowerShell file signed only that way counts as
+unsigned for a library run.
+
+**Sign PowerShell scripts for the script library on `ubuntu-latest`**, where
+`cfg script sign` writes the detached `.sig` file for every script type.  Every other
+script type gets a `.sig` file on Windows runners too.
 
 To run on both Linux and Windows in a matrix:
 
@@ -226,7 +265,7 @@ jobs:
 
 Running on both platforms in a matrix is useful when you want to validate that
 signing works on both OSes; for most MSPs a single `ubuntu-latest` job is
-sufficient because signature verification is platform-independent.
+sufficient because a detached signature verifies the same way on every platform.
 
 ## Rotating signing keys
 
