@@ -93,6 +93,8 @@ import {
 interface RunPanelProps {
   script: ScriptMetadata
   onClose: () => void
+  /** Called when a run has started, with the tenant below the person's own it runs in; '' for their own. */
+  onStarted?: (tenant: string) => void
 }
 
 interface ConfirmState {
@@ -250,7 +252,7 @@ function utf8ToBase64(text: string): string {
   return btoa(binary)
 }
 
-export default function RunPanel({ script, onClose }: RunPanelProps) {
+export default function RunPanel({ script, onClose, onStarted }: RunPanelProps) {
   const [mode, setMode] = useState<'script' | 'command'>('script')
   const [commandText, setCommandText] = useState('')
   const [commandShell, setCommandShell] = useState('bash')
@@ -481,6 +483,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       )
       const execId = await startScriptRun(wf, targets, runParams, proof, target)
       setStartedExecId(execId)
+      onStarted?.(request.tenant)
       setActiveRunId(await awaitScriptRunId(wf.workflow_id, execId, request.tenant))
     } catch (cause: unknown) {
       if (cause instanceof ExecutionReadRefusedError) {
@@ -540,6 +543,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       const result = (await response.json()) as Record<string, unknown>
       const data = result?.data as Record<string, unknown> | undefined
       setActiveRunId((data?.run_id as string) || null)
+      onStarted?.('')
     } catch (cause: unknown) {
       if (cause instanceof SignCancelledError) {
         setRunError('Passkey prompt cancelled — nothing was run')

@@ -20,6 +20,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A run a person signed names the signer by username beside the account ID, in `cfg steward
   run-status`, `run-result` and the web run detail (Epic #6900). `GET /api/v1/runs/{run_id}`
   carries it as `signed_by_name`, only for the signer and for a caller who may read the account.
+- The run list reaches the runs of a client tenant and more than the newest 50 (Epic #6900).
+  `cfg steward run-list` is new and takes `--tenant`, `--limit` and `--offset`; Run history in the
+  web UI has a Runs of select, opens on the tenant of the last run and has pages; `GET /api/v1/runs`
+  takes `?tenant=`. Without a tenant the list is the same as before. `cfg steward run-result
+  --device` with a device the run has no job for is now an error.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
   (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary

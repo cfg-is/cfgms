@@ -44,7 +44,8 @@ const (
 	// refused for its ?tenant=.
 	workflowTargetRefusedAuditAction = "workflow.target_refused"
 
-	// workflowTargetRoute names the workflow routes in tenant-access denial logs.
+	// workflowTargetRoute names the workflow routes in a tenant-access denial log of a
+	// request no route was matched for.
 	workflowTargetRoute = "/api/v1/workflows"
 )
 
@@ -905,7 +906,7 @@ func (h *WorkflowHandler) recordWorkflowAudit(ctx context.Context, action, tenan
 }
 
 // selectWorkflowTargetTenant resolves the ?tenant= a tenant-scoped caller names on a
-// workflow read or run route and returns the stored tenant ID and the ceiling of its
+// workflow read or run route, or on the run list, and returns the stored tenant ID and the ceiling of its
 // name-resolution chain. It first decides whether the caller lives in the root tenant
 // (callerInRootTenant); when that cannot be decided it fails closed with 503 and
 // reads nothing else. The target decision is workflowTargetDecision's. Allowed: the
@@ -1001,7 +1002,11 @@ func (s *Server) workflowTargetDecision(r *http.Request, inRoot bool, target str
 		}
 		return s.authorizeRootScopedTenantAccess(ctx, principalID, target)
 	}
-	return s.tenantAccessForScope(ctx, callerTenantScope(r), target, workflowTargetRoute)
+	route := matchedRouteTemplate(r)
+	if route == "" {
+		route = workflowTargetRoute
+	}
+	return s.tenantAccessForScope(ctx, callerTenantScope(r), target, route)
 }
 
 // workflowChainCeiling is the tenant a target's name-resolution chain stops at: the

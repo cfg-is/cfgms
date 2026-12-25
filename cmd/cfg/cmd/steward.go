@@ -417,7 +417,8 @@ of the exit code, a script that failed without an exit code (it timed out, for
 example) shows "Failed with no exit code", and a job that has not ended shows "No
 result yet:" and its status.
 
-Use --device to filter output to a single steward.
+Use --device to filter output to a single steward; a device the run has no job for is
+an error.
 
 The output and the error text are indented by two spaces. Windows line ends are shown
 as plain ones, and every other control character except newline and tab, and every
@@ -915,7 +916,7 @@ func init() {
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunSkipOffline, "skip-offline", false, "Not available for a library script (refused)")
 	_ = stewardRunScriptCmd.Flags().MarkHidden("skip-offline")
 	stewardRunScriptCmd.Flags().DurationVar(&stewardRunWaitTimeout, "wait-timeout", 5*time.Minute, "Maximum time to wait when --wait is set")
-	stewardRunScriptCmd.Flags().StringVar(&stewardRunTenant, "tenant", "", "Tenant to run in (root-scoped callers)")
+	stewardRunScriptCmd.Flags().StringVar(&stewardRunTenant, "tenant", "", "Tenant to run in: your own (the default) or one below it")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunOrigin, "origin", "", "Tenant whose script library is meant, when more than one library of the chain holds the script")
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunScriptJSONOutput, "json", false, "Emit keyed-by-steward JSON: the run ID, and with --wait the results of the run")
 
@@ -2689,6 +2690,9 @@ func runRunResult(_ *cobra.Command, args []string) error {
 		return err
 	}
 	jobs = filterJobsByDevice(jobs, stewardRunResultDevice)
+	if stewardRunResultDevice != "" && len(jobs) == 0 {
+		return fmt.Errorf("run %s has no job for device %q", runID, stewardRunResultDevice)
+	}
 
 	if reportJSONOutput() {
 		return printRunResultJSON(os.Stdout, runID, run, jobs)

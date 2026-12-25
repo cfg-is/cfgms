@@ -94,6 +94,8 @@ export default function ScriptsView() {
   const { scripts, loading, error, retry } = useScriptList()
   const [selectedScript, setSelectedScript] = useState<ScriptMetadata | null>(null)
   const [showHistory, setShowHistory] = useState(false)
+  // The tenant of the last run started here: Run history opens on it.
+  const [lastRunTenant, setLastRunTenant] = useState('')
   const [showApprovals, setShowApprovals] = useState(false)
   // A person with workflow:execute and not script:admin reads the run-pick view: they pick and run a
   // script, and the administrator's panels (approvals, privilege and permission list) are not offered.
@@ -141,7 +143,7 @@ export default function ScriptsView() {
           )}
         </div>
 
-        {showHistory && <RunsView />}
+        {showHistory && <RunsView initialTenant={lastRunTenant} />}
 
         {loading ? (
           <LoadingRows />
@@ -178,6 +180,7 @@ export default function ScriptsView() {
         <RunPanel
           script={selectedScript}
           onClose={() => setSelectedScript(null)}
+          onStarted={setLastRunTenant}
         />
       )}
 
