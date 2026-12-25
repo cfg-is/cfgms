@@ -3,6 +3,7 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/cfgis/cfgms/features/rbac"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // isWithinTenantScope is defined in middleware.go and shared across RBAC and
@@ -175,8 +177,12 @@ func roleWriteContext(r *http.Request, tenantID string) context.Context {
 }
 
 // writeRoleWriteError answers a role create, update or delete the RBAC service refused
-// or failed.
+// or failed: 409 when the role's query set was changed in between.
 func (s *Server) writeRoleWriteError(w http.ResponseWriter, message, roleID string, err error) {
+	if errors.Is(err, business.ErrRoleQuerySetChanged) {
+		s.writeErrorResponse(w, http.StatusConflict, "The query set of the role was changed; read the role again", "VERSION_CONFLICT")
+		return
+	}
 	s.logger.Error(message, "role_id", logging.SanitizeLogValue(roleID), "error", logging.SanitizeLogValue(err.Error()))
 	if errors.Is(err, rbac.ErrJustificationRequired) || errors.Is(err, rbac.ErrJustificationLength) {
 		s.writeErrorResponse(w, http.StatusBadRequest,
@@ -301,23 +307,11 @@ func (s *Server) handleListRoles(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	var listed []*common.Role
-	seenRoles := make(map[string]struct{})
-	for _, listTenant := range listTenants {
-		// Call gRPC service
-		resp, err := s.rbacService.ListRoles(r.Context(), &controller.ListRolesRequest{TenantId: listTenant})
-		if err != nil {
-			s.logger.Error("Failed to list roles", "error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to list roles", "INTERNAL_ERROR")
-			return
-		}
-		for _, role := range resp.Roles {
-			if _, dup := seenRoles[role.Id]; dup {
-				continue
-			}
-			seenRoles[role.Id] = struct{}{}
-			listed = append(listed, role)
-		}
+	listed, err := s.listRolesOfTenants(r.Context(), listTenants)
+	if err != nil {
+		s.logger.Error("Failed to list roles", "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to list roles", "INTERNAL_ERROR")
+		return
 	}
 
 	// Convert to API response
@@ -326,18 +320,73 @@ func (s *Server) handleListRoles(w http.ResponseWriter, r *http.Request) {
 		if !role.IsSystemRole && readScope.Skips(role.TenantId) {
 			continue
 		}
-		roles = append(roles, RoleInfo{
-			ID:          role.Id,
-			Name:        role.Name,
-			Description: role.Description,
-			Permissions: role.PermissionIds, // Use permission_ids
-			TenantID:    role.TenantId,
-			CreatedAt:   time.Unix(role.CreatedAt, 0),
-			UpdatedAt:   time.Unix(role.UpdatedAt, 0),
-		})
+		roles = append(roles, roleInfoOf(role, role.QuerySetId))
 	}
 
 	s.writeSuccessResponse(w, roles)
+}
+
+// listRolesOfTenants returns the roles of the tenants, each once, as the durable store
+// holds them now: this node's memory misses what another node changed.
+func (s *Server) listRolesOfTenants(ctx context.Context, tenants []string) ([]*common.Role, error) {
+	if s.rbacManager == nil {
+		return nil, errors.New("no RBAC manager")
+	}
+	var listed []*common.Role
+	seen := make(map[string]struct{})
+	for _, tenantID := range tenants {
+		roles, err := s.rbacManager.ListStoredRoles(ctx, tenantID)
+		if err != nil {
+			return nil, err
+		}
+		for _, role := range roles {
+			if _, dup := seen[role.Id]; dup {
+				continue
+			}
+			seen[role.Id] = struct{}{}
+			listed = append(listed, role)
+		}
+	}
+	return listed, nil
+}
+
+// roleInfoOf is a role as the API shows it, with the query set it holds now.
+func roleInfoOf(role *common.Role, querySetID string) RoleInfo {
+	return RoleInfo{
+		ID:          role.Id,
+		Name:        role.Name,
+		Description: role.Description,
+		Permissions: role.PermissionIds, // Use permission_ids
+		TenantID:    role.TenantId,
+		QuerySetID:  querySetID,
+		CreatedAt:   time.Unix(role.CreatedAt, 0),
+		UpdatedAt:   time.Unix(role.UpdatedAt, 0),
+	}
+}
+
+// decodeRole reads the body of a role create or update, limited in size, and checks
+// and trims its name and description. It writes 400 and returns false otherwise.
+func (s *Server) decodeRole(w http.ResponseWriter, r *http.Request) (RoleInfo, bool) {
+	var role RoleInfo
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, querySetMaxBody)).Decode(&role); err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
+		return role, false
+	}
+	var err error
+	if role.Name, role.Description, err = validateRoleFields(role.Name, role.Description); err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_ROLE")
+		return role, false
+	}
+	return role, true
+}
+
+// newRoleTenant is the tenant of a new role that names requested: a tenant caller that
+// names no tenant means its own.
+func newRoleTenant(scope ctxkeys.TenantScope, requested string) string {
+	if requested == "" && scope.IsTenant() {
+		return scope.Path()
+	}
+	return requested
 }
 
 // handleCreateRole handles POST /api/v1/rbac/roles
@@ -347,25 +396,13 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse request body
-	var roleInfo RoleInfo
-	if err := json.NewDecoder(r.Body).Decode(&roleInfo); err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
+	roleInfo, ok := s.decodeRole(w, r)
+	if !ok {
 		return
 	}
 
-	// Validate operator-supplied fields
-	name, description, err := validateRoleFields(roleInfo.Name, roleInfo.Description)
-	if err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_ROLE")
-		return
-	}
-
-	// A tenant caller that names no tenant means its own.
 	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if roleInfo.TenantID == "" && scope.IsTenant() {
-		roleInfo.TenantID = scope.Path()
-	}
+	roleInfo.TenantID = newRoleTenant(scope, roleInfo.TenantID)
 
 	// Validate that the request body's TenantId is within the caller's subtree.
 	// 400 (not 404): there is no existing resource whose existence to conceal.
@@ -394,36 +431,38 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
 	// contract assigns IDs server-side, so any client-supplied "id" is ignored.
 	roleID := uuid.New().String()
 
+	if !s.authorizeRoleQuerySet(w, r, roleInfo.QuerySetID, roleInfo.TenantID) {
+		return
+	}
+
 	// Create gRPC request
 	req := &controller.CreateRoleRequest{
 		Role: &common.Role{
 			Id:            roleID,
-			Name:          name,
-			Description:   description,
+			Name:          roleInfo.Name,
+			Description:   roleInfo.Description,
 			PermissionIds: roleInfo.Permissions, // Use permission_ids
 			TenantId:      roleInfo.TenantID,
+			QuerySetId:    roleInfo.QuerySetID,
 		},
 	}
 
 	// Call gRPC service
-	resp, err := s.rbacService.CreateRole(roleWriteContext(r, roleInfo.TenantID), req)
+	var resp *controller.CreateRoleResponse
+	made, err := s.writeRoleWithQuerySet(w, r, roleInfo.TenantID, roleID, "", roleInfo.QuerySetID, func(ctx context.Context) error {
+		var createErr error
+		resp, createErr = s.rbacService.CreateRole(ctx, req)
+		return createErr
+	})
+	if !made {
+		return
+	}
 	if err != nil {
 		s.writeRoleWriteError(w, "Failed to create role", roleID, err)
 		return
 	}
 
-	// Convert to API response
-	createdRole := RoleInfo{
-		ID:          resp.Role.Id,
-		Name:        resp.Role.Name,
-		Description: resp.Role.Description,
-		Permissions: resp.Role.PermissionIds, // Use permission_ids
-		TenantID:    resp.Role.TenantId,
-		CreatedAt:   time.Unix(resp.Role.CreatedAt, 0),
-		UpdatedAt:   time.Unix(resp.Role.UpdatedAt, 0),
-	}
-
-	s.writeResponse(w, http.StatusCreated, createdRole)
+	s.writeResponse(w, http.StatusCreated, roleInfoOf(resp.Role, resp.Role.QuerySetId))
 }
 
 // handleGetRole handles GET /api/v1/rbac/roles/{id}
@@ -441,13 +480,13 @@ func (s *Server) handleGetRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Create gRPC request
-	req := &controller.GetRoleRequest{
-		RoleId: roleID,
+	resp, err, storeErr := s.getStoredRole(r.Context(), roleID)
+	if storeErr != nil {
+		s.logger.Error("Failed to read the role from the store", "role_id", logging.SanitizeLogValue(roleID),
+			"error", logging.SanitizeLogValue(storeErr.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up role", "STORE_ERROR")
+		return
 	}
-
-	// Call gRPC service
-	resp, err := s.rbacService.GetRole(r.Context(), req)
 	if err != nil {
 		s.logger.Error("Failed to get role", "role_id", logging.SanitizeLogValue(roleID), "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusNotFound, "Role not found", "ROLE_NOT_FOUND")
@@ -475,18 +514,42 @@ func (s *Server) handleGetRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Convert to API response
-	role := RoleInfo{
-		ID:          resp.Role.Id,
-		Name:        resp.Role.Name,
-		Description: resp.Role.Description,
-		Permissions: resp.Role.PermissionIds, // Use permission_ids
-		TenantID:    resp.Role.TenantId,
-		CreatedAt:   time.Unix(resp.Role.CreatedAt, 0),
-		UpdatedAt:   time.Unix(resp.Role.UpdatedAt, 0),
-	}
+	s.writeSuccessResponse(w, roleInfoOf(resp.Role, resp.Role.QuerySetId))
+}
 
-	s.writeSuccessResponse(w, role)
+// refuseRoleTenantChange writes 400 and reports true when a role update names
+// another tenant than the role's own.
+func (s *Server) refuseRoleTenantChange(w http.ResponseWriter, current, requested string) bool {
+	if requested == "" || requested == current {
+		return false
+	}
+	s.logger.Info("Role tenant relocation refused",
+		"role_tenant", logging.SanitizeLogValue(current),
+		"requested_tenant", logging.SanitizeLogValue(requested))
+	s.writeErrorResponse(w, http.StatusBadRequest, "TenantId cannot be changed", "TENANT_IMMUTABLE")
+	return true
+}
+
+// authorizeRoleSetChange returns the set of role, which the caller read from the
+// store (loadRoleForWrite), and reports whether
+// the role may be given next: empty or the same set keeps it.
+func (s *Server) authorizeRoleSetChange(w http.ResponseWriter, r *http.Request, role *common.Role, next string) (string, bool) {
+	previous := role.QuerySetId
+	return previous, next == previous || s.authorizeRoleQuerySet(w, r, next, role.TenantId)
+}
+
+// authorizeRoleUpdate checks the permissions and the query set an update gives role. It
+// returns the set role has and the one to write: empty when that is the same, because the
+// store keeps the one it holds.
+func (s *Server) authorizeRoleUpdate(w http.ResponseWriter, r *http.Request, role *common.Role, update RoleInfo) (previous, next string, ok bool) {
+	if !s.permissionsListed(w, r, update.Permissions) {
+		return "", "", false
+	}
+	previous, ok = s.authorizeRoleSetChange(w, r, role, update.QuerySetID)
+	if update.QuerySetID != previous {
+		next = update.QuerySetID
+	}
+	return previous, next, ok
 }
 
 // handleUpdateRole handles PUT /api/v1/rbac/roles/{id}
@@ -504,16 +567,8 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Parse request body
-	var roleInfo RoleInfo
-	if err := json.NewDecoder(r.Body).Decode(&roleInfo); err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
-		return
-	}
-
-	name, description, err := validateRoleFields(roleInfo.Name, roleInfo.Description)
-	if err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_ROLE")
+	roleInfo, ok := s.decodeRole(w, r)
+	if !ok {
 		return
 	}
 
@@ -531,15 +586,12 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 	// caller-chosen permission IDs — into another tenant's namespace, and an omitted
 	// TenantId would blank it out of every ListRoles result. Reject an explicit
 	// relocation attempt; otherwise carry the stored tenant forward.
-	if roleInfo.TenantID != "" && roleInfo.TenantID != existing.TenantId {
-		s.logger.Info("Role tenant relocation refused",
-			"role_tenant", logging.SanitizeLogValue(existing.TenantId),
-			"requested_tenant", logging.SanitizeLogValue(roleInfo.TenantID))
-		s.writeErrorResponse(w, http.StatusBadRequest, "TenantId cannot be changed", "TENANT_IMMUTABLE")
+	if s.refuseRoleTenantChange(w, existing.TenantId, roleInfo.TenantID) {
 		return
 	}
 
-	if !s.permissionsListed(w, r, roleInfo.Permissions) {
+	previousSet, newSet, ok := s.authorizeRoleUpdate(w, r, existing, roleInfo)
+	if !ok {
 		return
 	}
 
@@ -549,8 +601,8 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 	req := &controller.UpdateRoleRequest{
 		Role: &common.Role{
 			Id:              roleID,
-			Name:            name,
-			Description:     description,
+			Name:            roleInfo.Name,
+			Description:     roleInfo.Description,
 			PermissionIds:   roleInfo.Permissions, // Use permission_ids
 			TenantId:        existing.TenantId,
 			IsSystemRole:    existing.IsSystemRole,
@@ -558,28 +610,22 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 			ChildRoleIds:    existing.ChildRoleIds,
 			InheritanceType: existing.InheritanceType,
 			CreatedAt:       existing.CreatedAt,
+			// Empty keeps the stored set.
+			QuerySetId: newSet,
 		},
 	}
 
-	// Call gRPC service
-	resp, err := s.rbacService.UpdateRole(roleWriteContext(r, existing.TenantId), req)
-	if err != nil {
-		s.writeRoleWriteError(w, "Failed to update role", roleID, err)
+	if !s.changeRole(w, r, "Failed to update role", existing, previousSet, newSet, func(ctx context.Context) error {
+		if newSet != "" {
+			return s.rbacManager.UpdateRoleAndQuerySet(ctx, req.Role, previousSet)
+		}
+		_, updateErr := s.rbacService.UpdateRole(ctx, req)
+		return updateErr
+	}) {
 		return
 	}
 
-	// Convert to API response
-	updatedRole := RoleInfo{
-		ID:          resp.Role.Id,
-		Name:        resp.Role.Name,
-		Description: resp.Role.Description,
-		Permissions: resp.Role.PermissionIds, // Use permission_ids
-		TenantID:    resp.Role.TenantId,
-		CreatedAt:   time.Unix(resp.Role.CreatedAt, 0),
-		UpdatedAt:   time.Unix(resp.Role.UpdatedAt, 0),
-	}
-
-	s.writeSuccessResponse(w, updatedRole)
+	s.writeSuccessResponse(w, roleInfoOf(req.Role, cmp.Or(newSet, previousSet)))
 }
 
 // handleDeleteRole handles DELETE /api/v1/rbac/roles/{id}

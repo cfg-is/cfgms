@@ -20,6 +20,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (name, version and publisher of the programs installed for the whole machine; store apps and
   programs installed for one user are not included). The steward no longer reports the
   attributes `installed_program_count` and `installed_programs_sample`.
+- Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
+  whether it allows raw queries: with such a set a person and an agent account alike may write
+  one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
+  read-only; a tenant can add its own with `/api/v1/rbac/query-sets` or
+  `cfg query-set`. Every role names a set (`query_set_id`, `minimal-technician` unless an
+  operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
+  and changing a role's set need a presence tap and are audited, changing a role's set needs
+  a justification, and automation can do none of them. The set is stored and managed now; the
+  query workspace that follows enforces it.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.

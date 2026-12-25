@@ -3,10 +3,11 @@
 
 package osquery
 
+import "slices"
+
 // This file is the safe-table review: one entry for every table of the pinned
 // osquery release. CheckQuery refuses a table with no entry.
-// Private and Minimal are recorded for query sets, which do not exist yet: today
-// no code reads the two marks.
+// Private and Minimal decide which tables the shipped query sets hold.
 //
 // Rules of the review:
 //   - Blocked: the table sends a request, needs a path or address the caller
@@ -16,10 +17,12 @@ package osquery
 //     filled only by event collection, which stays off.
 //   - Private: safe, but shows what a person did or keeps, or text in which
 //     people put secrets: command lines, script text, URLs that can hold a
-//     password. Meant to stay out of a set for agents. processes, launchd and
-//     services show command lines too and are not marked, because basic facts
-//     need them.
-//   - Minimal: basic facts of a device, meant for the smallest set of a technician.
+//     password. Not in the agent set. processes, launchd and services show
+//     command lines too and are not marked, because basic facts need them. A set
+//     without the raw query reaches them only through a fact kind, and a fact
+//     kind that returns a command line is itself private. commandLineTables names
+//     every such table, for the person who builds a set with raw queries.
+//   - Minimal: basic facts of a device, in the smallest set of a technician.
 //   - NoName: columns that steer what the table reads. They may be visible in
 //     a result, but a query that uses the table may not name them.
 //   - NoRead: columns that make osquery open a path a local user chooses. It does
@@ -384,3 +387,15 @@ func reviewFor(platform, table string) (TableReview, bool) {
 	review, ok := tableReviews[table]
 	return review, ok
 }
+
+// commandLineTables are the safe tables that show command lines or script text and are
+// not marked Private: a raw query reads what people put into them, passwords included.
+var commandLineTables = []string{
+	"launchd",   // program_arguments
+	"processes", // cmdline
+	"services",  // path holds the arguments of the service too
+}
+
+// ShowsCommandLines reports whether a safe table that is not marked Private shows
+// command lines or script text.
+func ShowsCommandLines(table string) bool { return slices.Contains(commandLineTables, table) }
