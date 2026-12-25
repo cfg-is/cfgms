@@ -134,19 +134,6 @@ export async function countRunTenantStewards(
   }
 }
 
-/**
- * The number of stewards `selector` matches, of every tenant the steward list answers,
- * read from the total of one page of one steward: an inline command runs on every match.
- * 'refused' when the person may not list stewards (403).
- */
-export async function countMatchedStewards(selector: string, signal?: AbortSignal): Promise<number | 'refused'> {
-  const qp = new URLSearchParams({ limit: '1', q: selector })
-  const response = await apiFetch(`/api/v1/stewards?${qp.toString()}`, { signal })
-  if (response.status === 403) return 'refused'
-  if (!response.ok) throw new Error(`Fleet query failed — ${response.status}`)
-  return readPage(await response.json().catch(() => null)).total
-}
-
 /*
  * A bare token shaped like a steward ID is an id: term, as the controller's selector
  * reads it (stewardIDPattern in features/controller/fleet/selector/selector.go).

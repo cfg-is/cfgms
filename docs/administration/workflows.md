@@ -617,7 +617,12 @@ tenant matches, `cfg` refuses before anything runs, with the same hint. A device
 another tenant that `--target` names by id (`id:`, or a bare steward ID) is not left
 out: the controller refuses a run that names one, so `cfg` refuses it before the confirm
 and before anything runs, says how many named devices belong to another tenant, and that
-`--tenant <tenant>`, or leaving them out of `--target`, runs it. Against a controller
+`--tenant <tenant>`, or leaving them out of `--target`, runs it. `cfg` counts only the
+devices it can run on: a named device of another tenant that is deregistered or revoked
+is dropped before the preview and is not counted as named. When no other match is left,
+or what is left is refused as above, `cfg` refuses; when `cfg` goes ahead with the run
+tenant's other matches (or without a preview, when it may not list stewards), the
+controller refuses the run instead, before anything runs. Against a controller
 that does not name the run tenant, `cfg` filters and refuses only with `--tenant`, on the
 value as given. When more than one library of the run tenant's chain holds the script id,
 the read is refused (`409` `WORKFLOW_NAME_AMBIGUOUS`): `cfg` prints the holders and the
@@ -733,9 +738,7 @@ comes from the version's permission list.
   `?origin=`), whatever Run in and the Library pick say, and changing those does not close
   or reset a form being filled in. When more than one library of your tenant's chain holds
   the script, or the version is not published from your own tenant, they are not offered
-  and the panel says why. When reading the script in your own tenant fails while a tenant
-  below or a library is picked, they are not offered and the panel says so with the read's
-  error and a Retry that reads it again. "Runs as" binds an
+  and the panel says why. "Runs as" binds an
   automation grant, as `--grant` does. A root-scoped person and a person of the root tenant
   set a trigger up that runs only in their own tenant. The panel lists the triggers of that workflow, with when they fire, the pinned
   version and their status; manage them in the workflow's Schedule tab or with
