@@ -67,6 +67,37 @@ func TestRun_LimitThatCannotBeApplied(t *testing.T) {
 	assertNothingLeft(t, r)
 }
 
+// TestRun_EndingProcessNamesItsLimit has a process that cannot be measured any
+// more for some time before the file limit ends it. The error must name the limit, not
+// the failed measurement. Root can measure every process and gets here another way.
+func TestRun_EndingProcessNamesItsLimit(t *testing.T) {
+	r := standinRunner(t)
+	if _, err := r.Run(context.Background(), standinQuery("ending")); !errors.Is(err, ErrTempLimit) {
+		t.Errorf("Run = %v, want ErrTempLimit", err)
+	}
+	assertNothingLeft(t, r)
+}
+
+// TestRun_StopsProcessThatCannotBeMeasured has a process that runs on and cannot
+// be measured any more. Root can measure every process, so there it is the time limit.
+func TestRun_StopsProcessThatCannotBeMeasured(t *testing.T) {
+	r := standinRunner(t)
+	want := ErrLimitNotApplied
+	if os.Geteuid() == 0 {
+		r.limits.Timeout, want = 5*time.Second, ErrTimeLimit
+	}
+	before := childProcesses(t)
+	if _, err := r.Run(context.Background(), standinQuery("unmeasured")); !errors.Is(err, want) {
+		t.Errorf("Run = %v, want %v", err, want)
+	}
+	for _, pid := range childProcesses(t) {
+		if !slices.Contains(before, pid) {
+			t.Errorf("process %s was not killed and reaped", pid)
+		}
+	}
+	assertNothingLeft(t, r)
+}
+
 // childProcesses returns the children of this process, ended ones that nobody
 // waited for included.
 func childProcesses(t *testing.T) []string {
