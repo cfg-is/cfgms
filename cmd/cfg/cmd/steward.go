@@ -233,19 +233,26 @@ matched stewards cannot be listed for the confirm: pass --yes to run without the
 preview, or cfg refuses before anything runs. cfg then signs for the devices the
 controller resolved and prints how many. Reading the run's execution for its run ID needs
 workflow:read; without it cfg prints the execution ID and says the run started
-(exit 0; --json gives an empty run_id), and --wait returns an error that says the
-run started and that following it needs workflow:read.
+(exit 0; --json gives an empty run_id), and --wait, with --json too, prints no results
+and returns an error that says the run started and that following it needs workflow:read.
 
---json prints an array with one entry per matched steward ({"key", "success",
+--json without --wait prints an array with one entry per matched steward ({"key", "success",
 "payload": {"run_id", "execution_id"}}). When the stewards could not be listed,
 the array has one entry whose key is the --target selector as given.
 'cfg script list' lists the library for picking with workflow:execute or script:admin.
 
-Exits immediately (async) by default. Use --wait to block until completion;
-with --wait (and without --json, which prints the run ID and returns at once) the
-exit status is 0 only when the run ends completed with every job completed, and
-non-zero otherwise (a failed or cancelled run, or a job that did not complete),
-after the status lines are printed.
+Exits immediately (async) by default. Use --wait to block until the run ends and
+print its results as 'cfg steward run-result' does: who signed the run, the job
+table, and per device the exit code, the output and the error text. With --wait
+--json the progress goes to stderr and the array is printed when the run has ended,
+with one entry per job: its payload also has exit_code (null when the script reported
+none), output, stderr, status, result_code, result_detail and, when there is one,
+note. A device cfg could not list has its ID as key, and a matched steward the run
+has no job for has an error and no payload.
+With --wait the exit status is 0 only when the run ends completed with every job
+completed and a job for every matched steward, and non-zero otherwise, after the
+results are printed. When the run has not ended within --wait-timeout, cfg prints no
+results and the error names the run; the run goes on.
 
 Examples:
   # Exact hostname target (bare token, no quotes needed)
@@ -267,7 +274,10 @@ Examples:
   cfg steward run-script --target os:linux --script my-script --version 1.2.0 --param env=prod
 
   # Wait for completion with a custom timeout
-  cfg steward run-script --target 'os:linux tag:prod' --script my-script --version 1.2.0 --wait --wait-timeout 10m`,
+  cfg steward run-script --target 'os:linux tag:prod' --script my-script --version 1.2.0 --wait --wait-timeout 10m
+
+  # Wait, and read the results as JSON
+  cfg steward run-script --target web-01 --script my-script --version 1.2.0 --wait --json`,
 	RunE: runRunScript,
 }
 
@@ -398,17 +408,33 @@ Examples:
 
 var stewardRunResultCmd = &cobra.Command{
 	Use:   "run-result <run-id>",
-	Short: "Show job output for a run",
-	Long: `Display per-steward job details for a completed or in-progress run.
+	Short: "Show the result, output and error text of each job of a run",
+	Long: `Display per-steward job details for a completed or in-progress run: who signed a
+person's run, a table of the jobs, and then one block per device with its exit code,
+its output and its error text. A job with a result code (the controller refused it, for
+example, or it expired) or that was cancelled shows "Result:" and the reason in place
+of the exit code, a script that failed without an exit code (it timed out, for
+example) shows "Failed with no exit code", and a job that has not ended shows "No
+result yet:" and its status.
 
 Use --device to filter output to a single steward.
+
+The output and the error text are indented by two spaces. Windows line ends are shown
+as plain ones, and every other control character except newline and tab, and every
+Unicode bidirectional control, is shown as '?'. Each text is cut at 64 KB, and a line
+then says how much is shown. -o json prints one object with the run and its jobs, and
+holds both texts unaltered and as long as the controller has them (exit_code is null
+when the script reported none). The steward itself keeps at most 1 MB of a script's
+output and error text together, the output first: the text it cut ends with "[output
+truncated at 1 MB]", and when that is the output, the error text is not kept.
 
 The RESULT column shows the controller's text for a job's outcome when it sends
 one (for example "expired, not run"), else the CLI's words for the result code.
 
 Examples:
   cfg steward run-result 550e8400-e29b-41d4-a716-446655440000
-  cfg steward run-result 550e8400-e29b-41d4-a716-446655440000 --device steward-abc`,
+  cfg steward run-result 550e8400-e29b-41d4-a716-446655440000 --device steward-abc
+  cfg steward run-result 550e8400-e29b-41d4-a716-446655440000 -o json`,
 	Args: cobra.ExactArgs(1),
 	RunE: runRunResult,
 }
@@ -885,13 +911,13 @@ func init() {
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunScript, "script", "", "Script ID from the controller library")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunVersion, "version", "", "Exact script version to run (required)")
 	stewardRunScriptCmd.Flags().StringArrayVar(&stewardRunParams, "param", nil, "Parameter key=value (repeatable)")
-	stewardRunScriptCmd.Flags().BoolVar(&stewardRunWait, "wait", false, "Block until all jobs reach terminal state")
+	stewardRunScriptCmd.Flags().BoolVar(&stewardRunWait, "wait", false, "Block until the run ends and print its results")
 	stewardRunScriptCmd.Flags().BoolVar(&stewardRunSkipOffline, "skip-offline", false, "Not available for a library script (refused)")
 	_ = stewardRunScriptCmd.Flags().MarkHidden("skip-offline")
 	stewardRunScriptCmd.Flags().DurationVar(&stewardRunWaitTimeout, "wait-timeout", 5*time.Minute, "Maximum time to wait when --wait is set")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunTenant, "tenant", "", "Tenant to run in (root-scoped callers)")
 	stewardRunScriptCmd.Flags().StringVar(&stewardRunOrigin, "origin", "", "Tenant whose script library is meant, when more than one library of the chain holds the script")
-	stewardRunScriptCmd.Flags().BoolVar(&stewardRunScriptJSONOutput, "json", false, "Emit keyed-by-steward JSON dispatch results (requires --target)")
+	stewardRunScriptCmd.Flags().BoolVar(&stewardRunScriptJSONOutput, "json", false, "Emit keyed-by-steward JSON: the run ID, and with --wait the results of the run")
 
 	// run-command flags
 	stewardRunCommandCmd.Flags().StringVar(&signingCredentialSelector, "signing-credential", "", signingCredentialFlagUsage)
@@ -1831,10 +1857,14 @@ type runRecord struct {
 	// other run.
 	SignatureKind string `json:"signature_kind"`
 	SignedBy      string `json:"signed_by"`
+	// SignedByName is the username of that account; empty when the controller did not
+	// send it (the caller may not read the account, or it no longer exists).
+	SignedByName string `json:"signed_by_name"`
 }
 
 // runSignedLine is the line run-status and run-result print for a run a person
-// signed: "Signed by <account> with a passkey" or "... with a certificate". A
+// signed: "Signed by <username> (<account id>) with a passkey" or "... with a
+// certificate", with the account ID alone when the controller sent no name. A
 // kind this CLI does not know is printed quoted. It is empty for every other run.
 func runSignedLine(run *runRecord) string {
 	if run.SignatureKind == "" || run.SignedBy == "" {
@@ -1849,7 +1879,11 @@ func runSignedLine(run *runRecord) string {
 	default:
 		with = fmt.Sprintf("a signature of kind %q", run.SignatureKind)
 	}
-	return fmt.Sprintf("Signed by %s with %s", escapeControl(run.SignedBy), with)
+	signer := escapeControl(run.SignedBy)
+	if run.SignedByName != "" {
+		signer = fmt.Sprintf("%s (%s)", escapeControl(run.SignedByName), signer)
+	}
+	return fmt.Sprintf("Signed by %s with %s", signer, with)
 }
 
 // runJobRecord mirrors the fields returned by GET /api/v1/runs/{run_id}/jobs.
@@ -1955,8 +1989,8 @@ func runRunScript(_ *cobra.Command, _ []string) error {
 	return reportRunScript(ctx, client, matches, execID, runID, err)
 }
 
-// reportRunScript prints the outcome of a run now: the run ID (or the JSON, or the wait for the
-// run), or the error that kept the run ID from being learned.
+// reportRunScript prints the outcome of a run now: the run ID (or the JSON), with --wait the
+// results of the run once it ended, or the error that kept the run ID from being learned.
 func reportRunScript(ctx context.Context, client *APIClient, matches []StewardInfo, execID, runID string, awaitErr error) error {
 	if _, unfollowable := runStartedUnfollowable(awaitErr); unfollowable {
 		return reportRunStartedUnfollowed(matches, execID)
@@ -1965,14 +1999,12 @@ func reportRunScript(ctx context.Context, client *APIClient, matches []StewardIn
 		return awaitErr
 	}
 
-	if stewardRunScriptJSONOutput {
-		return emitRunScriptJSON(matches, stewardRunTarget, runID, execID)
+	if stewardRunWait {
+		return waitAndReportRunScript(ctx, client, matches, execID, runID)
 	}
 
-	if stewardRunWait {
-		fmt.Printf("Run ID: %s\n", runID)
-		fmt.Printf("Execution ID: %s\n", execID)
-		return waitForRunOutcome(ctx, client, runID, stewardRunWaitTimeout, os.Stdout)
+	if stewardRunScriptJSONOutput {
+		return emitRunScriptJSON(matches, stewardRunTarget, runID, execID)
 	}
 
 	fmt.Println(runID)
@@ -2519,14 +2551,10 @@ func runRunResult(_ *cobra.Command, args []string) error {
 	}
 	jobs = filterJobsByDevice(jobs, stewardRunResultDevice)
 
-	if line := runSignedLine(run); line != "" {
-		fmt.Println(line)
+	if reportJSONOutput() {
+		return printRunResultJSON(os.Stdout, runID, run, jobs)
 	}
-	if len(jobs) == 0 {
-		fmt.Println("No jobs found.")
-		return nil
-	}
-	return printRunJobsTable(os.Stdout, jobs)
+	return printRunReport(os.Stdout, runID, run, jobs, nil)
 }
 
 func fetchRunJobs(ctx context.Context, client *APIClient, runID string) ([]runJobRecord, error) {
@@ -2924,7 +2952,7 @@ func waitForRunRecord(ctx context.Context, client *APIClient, runID string, time
 
 // waitForRunOutcome waits for the run like waitForRun and then returns
 // runOutcomeError: an error when the run did not end with every job completed.
-// It is the --wait of run-command and run-script.
+// It is the --wait of run-command.
 func waitForRunOutcome(ctx context.Context, client *APIClient, runID string, timeout time.Duration, progressW io.Writer) error {
 	run, err := waitForRunRecord(ctx, client, runID, timeout, progressW)
 	if err != nil {

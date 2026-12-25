@@ -666,9 +666,33 @@ the workflow at that exact version with `--target` as `targets` and each `--para
 prints the run ID. `cfg steward run-status`, `run-result` and `run-cancel` then read and
 cancel that run as any other; `run-status` also names the workflow execution. For a
 person's signed run now, `run-status` and `run-result` (above its job table) print
-`Signed by <account> with a passkey` (a WebAuthn signature) or `Signed by <account> with a
-certificate` (an X.509 signature), and the web run detail shows the same line; neither shows
-such a line for any other run. `--target`
+`Signed by <username> (<account id>) with a passkey` (a WebAuthn signature) or the same line
+`with a certificate` (an X.509 signature), and the web run detail shows the same line; neither shows
+such a line for any other run. The username is there while the account exists, for the signer
+and for a reader who may read that account now (`account:get`, with the assurance it asks for
+and without a tap, in a tenant the reader may read); otherwise the line has the account ID
+alone.
+
+`run-result` shows, under its job table, one block per device with the script's exit code,
+its output and its error text. A job with a result code (the controller refused it, for
+example, or it expired) or that was cancelled shows `Result:` and the reason in place of the
+exit code; a script that failed without an exit code (it timed out, for example, or did not
+start) shows `Failed with no exit code` and the reason as its error text, without what the
+script printed before, which the steward does not report; a job that has not ended shows `No result yet:` and
+its status. `--device <steward id>` shows one device. The texts come from the device, so each
+line is indented, Windows line ends are shown as plain ones, and every other control character
+except newline and tab, and every Unicode bidirectional control, is shown as `?`. A terminal
+may still wrap a long line, and the next row then starts with the device's own text: use
+`--device` or `-o json` when it matters which device said what. Each text is cut at 64 KB and
+a line then says so; `-o json` holds both texts unaltered and as long as the controller has
+them. The steward itself keeps at most 1 MB of a script's output and error text together, the
+output first: the text it cut ends with `[output truncated at 1 MB]`, and when that is the
+output, the error text is not kept. `run-script --wait` ends with the same report, with the
+hostname after the steward ID where `cfg` could list the steward and its hostname has only
+letters, digits, `.`, `_` and `-`. `run-script --wait --json` waits and then prints the same
+results as JSON, one entry per device ([fields](cli-selectors.md#--json-output)).
+
+`--target`
 selects devices inside the run tenant only; name a child tenant with `--tenant`, never
 in the selector. The run tenant is the tenant the controller names on the state read
 (`run_tenant`): the `--tenant` tenant, otherwise the caller's own. The preview, the
