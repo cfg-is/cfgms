@@ -14,11 +14,11 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
-// currentSchemaVersion is the version recordSchemaVersion writes. Version 4 records that
+// currentSchemaVersion is the version recordSchemaVersion writes. Version 5 records that
 // a database that an earlier version wrote was marked for compaction once. An earlier
-// version has no triggers on workflow_executions, so a payload with a run signature may
-// have left bytes in the file without a mark.
-const currentSchemaVersion = 4
+// version has fewer or no triggers on workflow_executions (executionEraseTriggersDDL), so
+// a payload that was changed or deleted may have left bytes in the file without a mark.
+const currentSchemaVersion = 5
 
 // tableExists reports whether the named table is present in the SQLite catalog.
 func tableExists(ctx context.Context, db *sql.DB, name string) (bool, error) {
@@ -1377,8 +1377,7 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 
 	statements = append(statements, sessionProofIDsDDL, sqlitefile.EraseTablesDDL)
 	statements = append(statements, sqlitefile.EraseTriggersDDL("triggers", "id", "payload", business.SealedTriggerConfigPrefix)...)
-	statements = append(statements, sqlitefile.EraseMarkedTriggersDDL("workflow_executions",
-		[]string{"tenant_id", "execution_id"}, "payload", "$.run_origin", business.StoredRunSignatureMarker)...)
+	statements = append(statements, executionEraseTriggersDDL()...)
 	create := func(conn sqlConn) error { return createSchema(ctx, conn, statements) }
 
 	// A database that has the schema is only read, so it opens while another connection
@@ -1391,6 +1390,28 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 		})
 	}
 	return err
+}
+
+// executionEraseTriggersDDL returns the SQL triggers for what the background cleanup
+// removes from a stored execution: a run signature in the run origin, and what follows
+// each of business.StoredErrorValueMarkers in the errors of the run and of its steps.
+func executionEraseTriggersDDL() []string {
+	const table = "workflow_executions"
+	key := []string{"tenant_id", "execution_id"}
+	errorsOf := func(json string) string {
+		return sqlitefile.JSONFields(json, "error", "error_details", "retry_attempts")
+	}
+	withErrors := func(json string) string {
+		return errorsOf(json) + " || coalesce((SELECT group_concat(" + errorsOf("step.value") +
+			") FROM json_each(" + json + ", '$.step_results') AS step WHERE step.type = 'object'), '')"
+	}
+	statements := sqlitefile.EraseMarkedTriggersDDL(table, table, key, "payload", business.StoredRunSignatureMarker,
+		func(json string) string { return sqlitefile.JSONFields(json, "run_origin") })
+	for i, marker := range business.StoredErrorValueMarkers {
+		name := fmt.Sprintf("%s_error%d", table, i)
+		statements = append(statements, sqlitefile.EraseMarkedTriggersDDL(name, table, key, "payload", marker, withErrors)...)
+	}
+	return statements
 }
 
 // sqlConn is what createSchema uses of a transaction and of a connection in one.

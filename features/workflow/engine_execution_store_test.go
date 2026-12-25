@@ -168,6 +168,34 @@ func TestExecutionStoreDoesNotPersistVariables(t *testing.T) {
 	assert.True(t, json.Valid(rec.Payload))
 }
 
+// The error of a condition that cannot be evaluated names the expression as the workflow
+// has it, not with the values of the run in it.
+func TestExecutionStoreKeepsConditionErrorsWithoutValues(t *testing.T) {
+	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	e := newExecutionStoreEngine(t, store)
+	for name, expression := range map[string]string{
+		"placeholder": "${zone}", "template": "{{ .zone }}", "part": "!${zone} && true",
+	} {
+		t.Run(name, func(t *testing.T) {
+			exec := runToCompletion(t, e, execStoreCtx(executionTestTenant), Workflow{
+				Name:      "condition-error-" + name,
+				Variables: map[string]interface{}{"zone": "sentinel-parameter-value"},
+				Steps: []Step{{Name: "check", Type: StepTypeConditional,
+					Condition: &Condition{Type: ConditionTypeExpression, Expression: expression},
+					Steps:     []Step{{Name: "wait", Type: StepTypeDelay, Delay: &DelayConfig{Duration: time.Millisecond}}}}},
+			})
+			require.Equal(t, StatusFailed, exec.GetStatus())
+
+			rec, err := store.Get(context.Background(), executionTestTenant, exec.ID)
+			require.NoError(t, err)
+			assert.NotContains(t, string(rec.Payload), "sentinel-parameter-value")
+			back, err := executionFromRecord(rec)
+			require.NoError(t, err)
+			assert.Contains(t, back.GetError(), "unable to parse expression as written: "+expression)
+		})
+	}
+}
+
 // A person's signature over a run names the parameter values of the run. The stored
 // execution keeps the origin without the signature; the live run keeps it, because the
 // script step that queues the run reads it.

@@ -97,6 +97,47 @@ func TestCreateRBACTables_UpgradesRolesWithoutAQuerySet(t *testing.T) {
 	assert.Equal(t, business.DefaultQuerySetID, set("new-old-role"))
 }
 
+// A name is unique in its tenant whatever its case, in a new table and in one that has a
+// separate index for it, which stays as it is.
+func TestCreateRBACQuerySetsTable_NameIsUnique(t *testing.T) {
+	skipInKeepSchemaMode(t, "replaces the rbac_query_sets table of the applied schema")
+	ctx := ctxkeys.WithSystem(context.Background())
+	for name, earlier := range map[string][]string{
+		"new table": nil,
+		"table with a separate index": {
+			`CREATE TABLE rbac_query_sets (
+				id TEXT NOT NULL PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL,
+				description TEXT NOT NULL DEFAULT '', fact_kinds JSONB NOT NULL DEFAULT '[]',
+				table_names JSONB NOT NULL DEFAULT '[]', allow_raw BOOLEAN NOT NULL DEFAULT FALSE,
+				version BIGINT NOT NULL, created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+				updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+				CONSTRAINT rbac_query_sets_tenant_key UNIQUE (tenant_id, id))`,
+			`CREATE UNIQUE INDEX idx_rbac_query_sets_tenant_name ON rbac_query_sets (tenant_id, lower(name))`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newDeleteRoleTestStore(t)
+			require.NoError(t, dropTableForTest(ctx, store.db, "rbac_query_sets"))
+			t.Cleanup(func() { _ = dropTableForTest(context.Background(), store.db, "rbac_query_sets") })
+			for _, statement := range earlier {
+				_, err := store.db.ExecContext(ctx, statement)
+				require.NoError(t, err)
+			}
+			schemas := NewDatabaseSchemas()
+			require.NoError(t, schemas.CreateRBACQuerySetsTable(ctx, store.db))
+			require.NoError(t, schemas.CreateRBACQuerySetsTable(ctx, store.db), "a second start")
+
+			now := time.Now().UTC()
+			set := func(id, tenant, name string) *business.QuerySet {
+				return &business.QuerySet{ID: id, TenantID: tenant, Name: name, Version: 1, CreatedAt: now, UpdatedAt: now}
+			}
+			require.NoError(t, store.StoreQuerySet(ctx, set("one", "tenant-a", "Desk")))
+			assert.ErrorIs(t, store.StoreQuerySet(ctx, set("two", "tenant-a", "dESK")), business.ErrQuerySetNameTaken)
+			assert.NoError(t, store.StoreQuerySet(ctx, set("three", "tenant-b", "desk")))
+		})
+	}
+}
+
 func TestRLSQuerySets(t *testing.T) {
 	owner := newDeleteRoleTestStore(t)
 	const role = "cfgms_query_set_probe"
