@@ -307,6 +307,10 @@ func TestRBACStore_GetSubjectRoles(t *testing.T) {
 	assert.Equal(t, "r-1", roles[0].Id)
 }
 
+func TestRBACStore_QuerySetContract(t *testing.T) {
+	business.QuerySetContract(t, context.Background(), newRBACStore(t))
+}
+
 // common.Role times are Unix seconds, whoever set them: the caller or the store.
 func TestRBACStore_RoleTimesAreUnixSeconds(t *testing.T) {
 	store := newRBACStore(t)

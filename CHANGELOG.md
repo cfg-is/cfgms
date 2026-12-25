@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfg steward run-result` shows each device's exit code, output and error text under the job
+  table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
+  device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB
+  is cut with a line that says so. A script that failed without an exit code (it timed out, for
+  example) says that; the web run detail showed `0` for it and now shows no exit code.
+- A run a person signed names the signer by username beside the account ID, in `cfg steward
+  run-status`, `run-result` and the web run detail (Epic #6900). `GET /api/v1/runs/{run_id}`
+  carries it as `signed_by_name`, only for the signer and for a caller who may read the account.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
   (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
@@ -20,6 +28,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (name, version and publisher of the programs installed for the whole machine; store apps and
   programs installed for one user are not included). The steward no longer reports the
   attributes `installed_program_count` and `installed_programs_sample`.
+- Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
+  whether it allows raw queries: with such a set a person and an agent account alike may write
+  one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
+  read-only; a tenant can add its own with `/api/v1/rbac/query-sets` or
+  `cfg query-set`. Every role names a set (`query_set_id`, `minimal-technician` unless an
+  operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
+  and changing a role's set need a presence tap and are audited, changing a role's set needs
+  a justification, and automation can do none of them. The set is stored and managed now; the
+  query workspace that follows enforces it.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -256,6 +273,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `cfg steward run-script --wait` ends with the results `cfg steward run-result` shows, and
+  `run-script --wait --json` now waits for the run and prints its results (Epic #6900).
+  **Action for scripts:** with both flags cfg returned at once with the run ID; leave out `--wait`
+  to keep that. The exit status now reflects the run, and is also non-zero when the run has no
+  job for a matched steward.
 - A refused manual workflow start (`POST /api/v1/workflows/{id}/execute`, including a script's run
   now and a start a script asks through the relay) answers each definite reason of the one start
   check with its own status and code: `403 START_NOT_PERMITTED`, `409 SHARED_VERSION_NOT_VERIFIED`,
