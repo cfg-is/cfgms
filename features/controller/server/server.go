@@ -752,7 +752,8 @@ type tamperAlarmFunc func(stewardID string, reasons []controlplaneTypes.HealthRe
 type tamperAlarmRelay struct {
 	target atomic.Pointer[api.Server]
 	// lockdown, when set, is told about a steward that the alarm just moved to
-	// tampered so a connected steward learns without reconnecting (Issue #5664).
+	// tampered so a connected steward learns without reconnecting (Issue #5664), and
+	// about every report, so one restored by another node learns too (Issue #7483).
 	lockdown *controllerFleet.Lockdown
 	logger   logging.Logger
 }
@@ -781,15 +782,21 @@ func (r *tamperAlarmRelay) Handle(stewardID string, reasons []controlplaneTypes.
 		wasLocked, _ = r.lockdown.IsLockedDown(ctx, stewardID)
 	}
 	s.HandleStewardTamperAlarm(ctx, stewardID, reasons)
-	if wasLocked {
+	if r.lockdown == nil {
 		return
 	}
-	if locked, _ := r.lockdown.IsLockedDown(ctx, stewardID); locked {
-		if err := r.lockdown.NotifyTransition(ctx, stewardID); err != nil && r.logger != nil {
-			r.logger.Warn("tamper state not delivered to connected steward",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
+	nowLocked := wasLocked
+	if !wasLocked {
+		nowLocked, _ = r.lockdown.IsLockedDown(ctx, stewardID)
+	}
+	tell := func() error { return r.lockdown.OnReport(ctx, stewardID, reasons) }
+	if nowLocked != wasLocked {
+		tell = func() error { return r.lockdown.NotifyLocked(ctx, stewardID) }
+	}
+	if err := tell(); err != nil && r.logger != nil {
+		r.logger.Warn("tamper state not delivered to connected steward",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 

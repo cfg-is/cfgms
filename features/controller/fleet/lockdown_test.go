@@ -18,6 +18,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
+	"github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -282,4 +283,189 @@ func TestTamperStateSentOnConnect_StoreErrorCountsAsLocked(t *testing.T) {
 	connect(t, pki, server, reg, "s1", rec)
 	require.Eventually(t, func() bool { return len(rec.snapshot()) == 1 }, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, []bool{true}, rec.snapshot())
+}
+
+// sentStates is a TamperStateSender that keeps what it is given, or fails.
+type sentStates struct {
+	got []bool
+	err error
+}
+
+func (s *sentStates) SendTamperState(_ context.Context, _ string, locked bool) error {
+	if s.err != nil {
+		return s.err
+	}
+	s.got = append(s.got, locked)
+	return nil
+}
+
+type movableClock struct{ at time.Time }
+
+func (c *movableClock) Now() time.Time { return c.at }
+
+var (
+	reportsLocked  = []types.HealthReason{{Component: "report_only", Code: types.ReasonCodeTamperLocked}}
+	reportsRefused = []types.HealthReason{{Component: "report_only", Code: interfaces.LockedDownReason}}
+)
+
+// Only a steward that reports the lock while its status is active or registered is told
+// that it is not locked.
+func TestOnReport_WhoIsTold(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status   business.StewardStatus
+		reasons  []types.HealthReason
+		failRead bool
+		want     []bool
+		wantErr  bool
+	}{
+		"active, reports locked":       {status: business.StewardStatusActive, reasons: reportsLocked, want: []bool{false}},
+		"active, reports a refusal":    {status: business.StewardStatusActive, reasons: reportsRefused, want: []bool{false}},
+		"registered, reports locked":   {status: business.StewardStatusRegistered, reasons: reportsLocked, want: []bool{false}},
+		"active, reports nothing":      {status: business.StewardStatusActive},
+		"active, another reason":       {status: business.StewardStatusActive, reasons: []types.HealthReason{{Component: "config", Code: "config.invalid"}}},
+		"tampered, reports locked":     {status: business.StewardStatusTampered, reasons: reportsLocked},
+		"revoked, reports locked":      {status: business.StewardStatusRevoked, reasons: reportsLocked},
+		"deregistered, reports locked": {status: business.StewardStatusDeregistered, reasons: reportsLocked},
+		"store error":                  {status: business.StewardStatusActive, reasons: reportsLocked, failRead: true, wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newStewardStore(t)
+			registerSteward(t, store, "s1", tc.status)
+			if tc.failRead {
+				store = failingReadStore{store}
+			}
+			ld, sender := fleet.NewLockdown(store, logging.NewNoopLogger()), &sentStates{}
+			ld.SetSender(sender)
+			err := ld.OnReport(context.Background(), "s1", tc.reasons)
+			assert.Equal(t, tc.wantErr, err != nil, "error: %v", err)
+			assert.Equal(t, tc.want, sender.got)
+		})
+	}
+}
+
+// A steward that keeps reporting the lock is told again only after the interval of
+// what it reports, also when it reported nothing in between. A new lock ends the wait.
+func TestOnReport_Pace(t *testing.T) {
+	for name, tc := range map[string]struct {
+		reasons []types.HealthReason
+		repeat  time.Duration
+	}{
+		"locked":         {reportsLocked, fleet.ReleaseRepeatInterval},
+		"refused a pull": {reportsRefused, fleet.RefusalReleaseRepeatInterval},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newStewardStore(t)
+			registerSteward(t, store, "s1", business.StewardStatusActive)
+			clock := &movableClock{at: time.Now()}
+			ld, sender := fleet.NewLockdownWithClock(store, clock), &sentStates{err: errors.New("not connected")}
+			ld.SetSender(sender)
+			report := func(want int, reasons []types.HealthReason, msg string) {
+				t.Helper()
+				require.NoError(t, ld.OnReport(context.Background(), "s1", reasons))
+				require.Len(t, sender.got, want, msg)
+			}
+
+			require.Error(t, ld.OnReport(context.Background(), "s1", tc.reasons))
+			sender.err = nil
+			report(1, tc.reasons, "a failed send does not count")
+			report(1, nil, "nothing to say to a steward that works")
+			report(1, tc.reasons, "told already")
+			clock.at = clock.at.Add(tc.repeat - time.Second)
+			report(1, tc.reasons, "still inside the interval")
+			clock.at = clock.at.Add(2 * time.Second)
+			report(2, tc.reasons, "the interval has passed")
+
+			setStatus(t, store, "s1", business.StewardStatusTampered, business.StewardStatusActive)
+			report(2, tc.reasons, "locked")
+			setStatus(t, store, "s1", business.StewardStatusActive, business.StewardStatusTampered)
+			report(3, tc.reasons, "restored once more")
+		})
+	}
+}
+
+// OnReport ends only a lock that is on record.
+func TestOnReport_EndsOnlyALockOnRecord(t *testing.T) {
+	for name, send := range map[string]func(*fleet.Lockdown, context.Context, string) error{
+		"on connect":        (*fleet.Lockdown).OnConnect,
+		"on the alarm path": (*fleet.Lockdown).NotifyLocked,
+	} {
+		t.Run(name, func(t *testing.T) { checkLockOnRecord(t, send) })
+	}
+}
+
+func checkLockOnRecord(t *testing.T, send func(*fleet.Lockdown, context.Context, string) error) {
+	t.Helper()
+	ctx := context.Background()
+	store := newStewardStore(t)
+	registerSteward(t, store, "s1", business.StewardStatusActive)
+	flaky := &flakyReadStore{StewardStore: store, fail: true}
+	ld, sender := fleet.NewLockdown(flaky, logging.NewNoopLogger()), &sentStates{}
+	ld.SetSender(sender)
+	require.NoError(t, send(ld, ctx, "s1"))
+	require.Equal(t, []bool{true}, sender.got)
+
+	flaky.fail = false
+	require.NoError(t, ld.OnReport(ctx, "s1", reportsLocked))
+	require.Equal(t, []bool{true}, sender.got)
+
+	setStatus(t, store, "s1", business.StewardStatusTampered, business.StewardStatusActive)
+	require.NoError(t, ld.OnReport(ctx, "s1", reportsLocked))
+	setStatus(t, store, "s1", business.StewardStatusActive, business.StewardStatusTampered)
+	require.NoError(t, ld.OnReport(ctx, "s1", reportsLocked))
+	assert.Equal(t, []bool{true, false}, sender.got)
+}
+
+// The pace of one reason does not hold back the other.
+func TestOnReport_PaceIsPerReason(t *testing.T) {
+	store := newStewardStore(t)
+	registerSteward(t, store, "s1", business.StewardStatusActive)
+	ld, sender := fleet.NewLockdown(store, logging.NewNoopLogger()), &sentStates{}
+	ld.SetSender(sender)
+	for range 2 {
+		require.NoError(t, ld.OnReport(context.Background(), "s1", reportsLocked))
+		require.NoError(t, ld.OnReport(context.Background(), "s1", reportsRefused))
+	}
+	assert.Equal(t, []bool{false, false}, sender.got)
+}
+
+// The alarm path tells a steward of a lock, also when the status cannot be read, and
+// never of the end of one.
+func TestNotifyLocked(t *testing.T) {
+	for name, tc := range map[string]struct {
+		status   business.StewardStatus
+		failRead bool
+		want     []bool
+	}{
+		"tampered":       {status: business.StewardStatusTampered, want: []bool{true}},
+		"not locked":     {status: business.StewardStatusActive},
+		"cannot be read": {status: business.StewardStatusTampered, failRead: true, want: []bool{true}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newStewardStore(t)
+			registerSteward(t, store, "s1", tc.status)
+			ld, sender := fleet.NewLockdown(&flakyReadStore{StewardStore: store, fail: tc.failRead}, logging.NewNoopLogger()), &sentStates{}
+			ld.SetSender(sender)
+			require.NoError(t, ld.NotifyLocked(context.Background(), "s1"))
+			assert.Equal(t, tc.want, sender.got)
+		})
+	}
+}
+
+// flakyReadStore is a real StewardStore whose reads fail while fail is set.
+type flakyReadStore struct {
+	business.StewardStore
+	fail bool
+}
+
+func (s *flakyReadStore) GetSteward(ctx context.Context, id string) (*business.StewardRecord, error) {
+	if s.fail {
+		return nil, errors.New("store unavailable")
+	}
+	return s.StewardStore.GetSteward(ctx, id)
+}
+
+func TestOnReport_NoSender(t *testing.T) {
+	store := newStewardStore(t)
+	registerSteward(t, store, "s1", business.StewardStatusActive)
+	require.Error(t, fleet.NewLockdown(store, logging.NewNoopLogger()).OnReport(context.Background(), "s1", reportsLocked))
 }

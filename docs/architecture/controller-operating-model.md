@@ -1128,6 +1128,16 @@ The controller sends `TamperState{locked}` as each control stream registers and 
 on every transition (restore, return to trusted, entering `tampered`); a lookup error
 is sent as locked. An offline steward learns on its next connect.
 
+A restore handled by a node that does not hold the steward's control stream reaches
+the steward at its next heartbeat, with no message between the nodes. A heartbeat that
+reports `tamper.locked` or `controller.locked_down` makes the node that holds the stream
+compare the report with the durable status (`Lockdown.OnReport`). When the status was
+read and is `active` or `registered`, that node sends `TamperState{locked: false}`. It
+repeats that at most once an hour while the steward keeps reporting `tamper.locked`, and
+at most every 5 minutes for `controller.locked_down`. A read error, or any other status
+such as `revoked`, sends nothing. This ends only a lock that is on record; any other
+lock is settled at the next connect.
+
 #### What `tampered` Blocks and Allows
 
 | Traffic | While `tampered` |
