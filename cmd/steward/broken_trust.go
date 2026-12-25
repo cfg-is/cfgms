@@ -449,19 +449,18 @@ func (c connectParams) settleRegisteredMarker(marker *cloneMarker, storedID *Ste
 	return nil
 }
 
-// afterConnected says what the steward loop does after a connected run: again
-// is false when the loop returns err; keepToken is true when the next connect
-// reuses the registration token (the device key became unusable).
-func afterConnected(relatch, rekey bool, err error) (again, keepToken bool) {
+// afterConnected says what the steward loop does after a connected run: again is
+// false when the loop returns err. next is the registration token of the next connect:
+// regToken when the device key became unusable, or when no latch holds because the
+// controller lifted the refusal of a pull; else none.
+func afterConnected(relatch, rekey, latched bool, err error, regToken string) (again bool, next string) {
 	switch {
 	case err != nil:
-		return false, false
-	case rekey:
-		return true, true
-	case relatch:
-		return true, false
+		return false, ""
+	case rekey, relatch && !latched:
+		return true, regToken
 	}
-	return false, false
+	return relatch, ""
 }
 
 // clearPendingUnlessStopped discards the pending registration state after a
