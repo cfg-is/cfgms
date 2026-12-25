@@ -94,6 +94,10 @@ type testLogStreamServer struct {
 	// refuse, when set, makes the next received entry fail the stream, as a
 	// controller that cannot take logs would.
 	refuse atomic.Bool
+	// refuseAfter is the number of entries a refusing stream takes first.
+	refuseAfter int
+	// hold, when non-nil, keeps a stream open with nothing read from it until it is closed.
+	hold chan struct{}
 	// silent, when set, makes the next streams stay open: nothing is read from them and
 	// they are not answered, as when the controller's log store stalls.
 	silent atomic.Bool
@@ -117,7 +121,14 @@ func (s *testLogStreamServer) LogStream(
 		<-stream.Context().Done()
 		return stream.Context().Err()
 	}
-	for {
+	if s.hold != nil {
+		select {
+		case <-s.hold:
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		}
+	}
+	for taken := 0; ; taken++ {
 		entry, err := stream.Recv()
 		if err == io.EOF {
 			break
@@ -125,7 +136,7 @@ func (s *testLogStreamServer) LogStream(
 		if err != nil {
 			return err
 		}
-		if s.refuse.Load() {
+		if s.refuse.Load() && taken >= s.refuseAfter {
 			return status.Error(codes.Unavailable, "log stream refused")
 		}
 		s.mu.Lock()
@@ -190,7 +201,9 @@ func newEmitterTestEnv(t *testing.T) *emitterTestEnv {
 	serverCreds, clientCreds := emitterMTLSCreds(t)
 
 	srv := &testLogStreamServer{ready: make(chan struct{})}
-	grpcSrv := grpc.NewServer(grpc.Creds(serverCreds))
+	// A fixed window: otherwise it grows, and a send that must block for a test does not.
+	grpcSrv := grpc.NewServer(grpc.Creds(serverCreds),
+		grpc.StaticStreamWindowSize(64*1024), grpc.StaticConnWindowSize(64*1024))
 	transportpb.RegisterStewardTransportServer(grpcSrv, srv)
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
