@@ -347,24 +347,59 @@ func TestRunList_TenantParameter(t *testing.T) {
 }
 
 // TestRunList_TenantParameterRecordsGrantUse: reading a client tenant's run list by name
-// under an MSP's grant tells the MSP who read it, as the list without a tenant does.
+// under an MSP's grant tells the MSP who read it, once for each caller: a root-scoped
+// operator, and an API key and an account bound to the root tenant. A read that needs no
+// grant records none.
 func TestRunList_TenantParameterRecordsGrantUse(t *testing.T) {
 	f := setupOpsReadFixture(t)
-	putCrossing(t, f.server, grantOn("run-list-grant", opsMSP))
-	op := boundRootOperator("ops-run-grant")
-	rec := httptest.NewRecorder()
-	f.server.handleListRuns(rec, rootOperatorCaller(op)(httptest.NewRequest(http.MethodGet, "/x?tenant="+opsClient, nil), nil))
-	assert.Equal(t, []string{"run-client"}, listIDs(t, rec, "run_id"))
-
 	ctx := context.Background()
-	require.NoError(t, f.server.auditManager.Flush(ctx))
-	entries, err := f.server.auditManager.QueryEntries(ctx, &business.AuditFilter{TenantID: opsMSP})
-	require.NoError(t, err)
-	var actors []any
-	for _, e := range entries {
-		if e.Action == auditActionCrossingGrantUsed {
-			actors = append(actors, e.Details["actor"])
+	inRootTenant := func(p *Principal) opsCaller {
+		return func(req *http.Request, _ map[string]string) *http.Request {
+			c := context.WithValue(req.Context(), ctxkeys.TenantID, testRootTenantID)
+			c = context.WithValue(c, principalContextKey, p)
+			return req.WithContext(context.WithValue(c, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope(testRootTenantID)))
 		}
 	}
-	assert.Equal(t, []any{op.ID}, actors)
+	list := func(caller opsCaller, tenantID string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		f.server.handleListRuns(rec, caller(httptest.NewRequest(http.MethodGet, "/x?tenant="+tenantID, nil), nil))
+		return rec
+	}
+	recorded := func() []any {
+		require.NoError(t, f.server.auditManager.Flush(ctx))
+		entries, err := f.server.auditManager.QueryEntries(ctx, &business.AuditFilter{TenantID: opsMSP})
+		require.NoError(t, err)
+		actors := []any{}
+		for _, e := range entries {
+			if e.Action == auditActionCrossingGrantUsed {
+				actors = append(actors, e.Details["actor"])
+			}
+		}
+		return actors
+	}
+	operator := boundRootOperator("ops-run-grant")
+	callers := map[string]opsCaller{operator.ID: rootOperatorCaller(operator)}
+	for _, p := range rootTenantCallers() {
+		callers[p.ID] = inRootTenant(p)
+	}
+	for id, caller := range callers {
+		assertCrossingChallenge(t, list(caller, opsClient), opsMSP)
+		assert.ElementsMatch(t, []string{"run-root", "run-span"}, listIDs(t, list(caller, testRootTenantID), "run_id"), id)
+	}
+	breakGlass := &Principal{ID: "root-tenant-bg", Assurance: 3, TenantID: testRootTenantID, AccountBound: true}
+	putCrossing(t, f.server, breakGlassFor("run-list-bg", opsMSP, breakGlass.ID))
+	putCrossing(t, f.server, grantOn("run-list-grant", opsMSP))
+	for name, caller := range map[string]opsCaller{"own break-glass": inRootTenant(breakGlass), "MSP admin": mspAdminCaller()} {
+		assert.Equal(t, []string{"run-client"}, listIDs(t, list(caller, opsClient), "run_id"), name)
+	}
+	assert.Empty(t, recorded(), "none of these reads used the grant")
+
+	want := []any{}
+	for id, caller := range callers {
+		for range 2 {
+			assert.Equal(t, []string{"run-client"}, listIDs(t, list(caller, opsClient), "run_id"), id)
+		}
+		want = append(want, id)
+	}
+	assert.ElementsMatch(t, want, recorded(), "one entry for each caller the grant admitted")
 }

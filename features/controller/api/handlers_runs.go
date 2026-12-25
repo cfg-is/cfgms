@@ -1107,7 +1107,7 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	selected, ok := s.selectRunListTenant(w, r)
+	selected, ok := s.selectRunListTenant(w, r, "GET /api/v1/runs")
 	if !ok {
 		s.logger.Info("Run list refused for the tenant the request names",
 			"principal_id", logging.SanitizeLogValue(principal.ID))
@@ -1120,12 +1120,6 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	limit, offset := runListPage(r)
 
 	readScope := s.tenantReadScope(r, "GET /api/v1/runs")
-	// The read scope decides the named tenant too: it records the use of an MSP's grant,
-	// as it does for the list without a tenant.
-	if selected != "" && !readScope.Allows(selected) {
-		s.writeTenantNotFound(w)
-		return
-	}
 	var runs []*controllerrun.RunRecord
 	var err error
 	if selected == "" && readScope.boundarySubject() {
@@ -1165,9 +1159,10 @@ func runListPage(r *http.Request) (limit, offset int) {
 // (selectWorkflowTargetTenant); a root-scoped caller names the root tenant or one its
 // ADR-025 crossing covers (selectAuthorizedTenant). Any other tenant, an empty value and
 // a repeated parameter get the 404 of an unknown tenant, a missing crossing its
-// challenge, and 503 answers when the tenants cannot be resolved. It writes the
+// challenge, and 503 answers when the tenants cannot be resolved. A read that only an
+// MSP's grant admits is recorded for that MSP (selectedTenantReadAllowed). It writes the
 // response and returns ok=false on refusal.
-func (s *Server) selectRunListTenant(w http.ResponseWriter, r *http.Request) (tenantID string, ok bool) {
+func (s *Server) selectRunListTenant(w http.ResponseWriter, r *http.Request, route string) (tenantID string, ok bool) {
 	values, named := r.URL.Query()["tenant"]
 	if !named {
 		return "", true
@@ -1178,17 +1173,24 @@ func (s *Server) selectRunListTenant(w http.ResponseWriter, r *http.Request) (te
 		s.writeTenantNotFound(w)
 		return "", false
 	case scope.IsRoot(): //architecture:allow-root-scope -- a root caller names one tenant, which passes the ADR-025 crossing
-		return s.selectAuthorizedTenant(w, r, values[0])
+		tenantID, ok = s.selectAuthorizedTenant(w, r, values[0])
 	case scope.IsTenant() && scope.Path() != "":
 		if values[0] == scope.Path() {
 			return scope.Path(), true
 		}
 		tenantID, _, ok = s.selectWorkflowTargetTenant(w, r, values[0])
-		return tenantID, ok
 	default:
 		s.writeTenantNotFound(w)
 		return "", false
 	}
+	if !ok {
+		return "", false
+	}
+	if !s.selectedTenantReadAllowed(r, tenantID, route) {
+		s.writeTenantNotFound(w)
+		return "", false
+	}
+	return tenantID, true
 }
 
 // runView is a run as GET /runs and GET /runs/{run_id} return it: the stored record
