@@ -1046,7 +1046,7 @@ func (s *Server) handleProvisionCertificate(w http.ResponseWriter, r *http.Reque
 		provisionReq.CommonName = provisionReq.StewardID // Default to steward ID
 	}
 
-	if !s.stampProvisionIdentity(w, &provisionReq) || s.refuseRetiredProvision(w, r, provisionReq.StewardID, provisionReq.CommonName) {
+	if !s.stampProvisionIdentity(w, &provisionReq) || s.refuseProvisionByStatus(w, r, provisionReq.StewardID, provisionReq.CommonName) {
 		return
 	}
 
@@ -1199,27 +1199,25 @@ func (s *Server) stampProvisionIdentity(w http.ResponseWriter, provisionReq *Cer
 	return true
 }
 
-// refuseRetiredProvision refuses to provision a certificate that names a revoked or
-// deregistered steward by its steward ID or its common name, and reports whether it did.
-// The caller's access to the steward has been checked. An identity with no record is not
-// refused: the callers that may provision one were let through before. A record that
-// cannot be read refuses the request. Revoking the certificates of such a steward does
-// not come through here and stays possible.
-func (s *Server) refuseRetiredProvision(w http.ResponseWriter, r *http.Request, identities ...string) bool {
+// refuseProvisionByStatus applies the status check to the identities of a provisioning
+// request and reports whether it refused. The caller's access to the steward has been
+// checked. An identity with no record passes. A record that cannot be read refuses the
+// request.
+func (s *Server) refuseProvisionByStatus(w http.ResponseWriter, r *http.Request, identities ...string) bool {
 	if s.stewardStore == nil {
 		return false
 	}
 	for _, id := range identities {
-		err := s.checkNotRetired(r.Context(), id)
-		var retired *retiredStewardError
+		err := s.checkStoredStatus(r.Context(), id)
+		var statusErr *stewardStatusError
 		switch {
 		case err == nil || errors.Is(err, business.ErrStewardNotFound):
 			continue
-		case errors.As(err, &retired):
-			s.logger.Warn("Denied provision for a retired steward",
-				"steward_id", logging.SanitizeLogValue(id), "status", logging.SanitizeLogValue(string(retired.record.Status)))
+		case errors.As(err, &statusErr):
+			s.logger.Warn("Denied provision by the steward status",
+				"steward_id", logging.SanitizeLogValue(id), "status", logging.SanitizeLogValue(string(statusErr.record.Status)))
 			s.writeErrorResponse(w, http.StatusConflict,
-				"Steward is "+string(retired.record.Status), "STEWARD_NOT_ACTIVE")
+				"Steward is "+string(statusErr.record.Status), "STEWARD_NOT_ACTIVE")
 		default:
 			s.logger.Error("Failed to read the steward for provisioning",
 				"steward_id", logging.SanitizeLogValue(id), "error", logging.SanitizeLogValue(err.Error()))

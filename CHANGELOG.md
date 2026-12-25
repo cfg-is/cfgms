@@ -55,6 +55,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and changing a role's set need a presence tap and are audited, changing a role's set needs
   a justification, and automation can do none of them. The set is stored and managed now; the
   query workspace that follows enforces it.
+- A device whose last configuration run failed to apply a resource is no longer called compliant
+  (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
+  status`, and the compliance report, the Compliance tab and `cfg steward status` name such
+  resources (up to 100) with module and reason. A resource whose module did not load counts as
+  failed. `GET
+  /api/v1/stewards/{id}` has a new part `compliance` with the verdict and these resources, or an
+  `error` for a caller without `steward:read-compliance`, so `cfg steward status` sends one
+  request for each steward.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -537,7 +545,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A workflow step that runs another workflow and waits for it (`workflow`, `error_workflow` and every
   `composite` strategy) ends only after that run has ended, also when a timeout or a failed component
   cancels it (Epic #6900). It returned at the cancel, so the cancelled run could still be going while
-  the next step ran. A cancelled run also leaves a debugger breakpoint it waits at.
+  the next step ran. A run cancelled at a debugger breakpoint also ends, and the step it was paused on
+  does not run.
 - Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
   command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
   a single controller and on a cluster, whichever node served the cancel. The same holds after the

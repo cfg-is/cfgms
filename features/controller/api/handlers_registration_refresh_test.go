@@ -2497,11 +2497,11 @@ func TestHandleSetRefreshPolicy_NoActor_Returns401(t *testing.T) {
 	assert.Equal(t, op.ID, audited.UserID)
 }
 
-// ---- Deregistered and revoked stewards ---------------------------------------
+// ---- Steward status during a refresh -----------------------------------------
 
-const retiredStewardID = "steward-retired"
+const statusStewardID = "steward-status"
 
-var retiredStatuses = []business.StewardStatus{business.StewardStatusDeregistered, business.StewardStatusRevoked}
+var refusedStatuses = []business.StewardStatus{business.StewardStatusDeregistered, business.StewardStatusRevoked}
 
 // refreshableFixture holds one steward in the given status, with a certificate
 // manager, the given refresh policy ("" removes the policy store) and this node's
@@ -2511,10 +2511,10 @@ func refreshableFixture(t *testing.T, status business.StewardStatus, policy stri
 	pub, priv := newTestEd25519KeyPair(t)
 	f := newRefreshFixture(t, newTestCertManager(t))
 	f.addSteward(t, &business.StewardRecord{
-		ID: retiredStewardID, DeviceID: testDeviceID, TenantID: testTenantID,
+		ID: statusStewardID, DeviceID: testDeviceID, TenantID: testTenantID,
 		Status: status, IdentityKeyPub: []byte(pub),
 	})
-	require.NoError(t, f.server.controllerService.RegisterSteward(retiredStewardID, testTenantID, "addr", string(status)))
+	require.NoError(t, f.server.controllerService.RegisterSteward(statusStewardID, testTenantID, "addr", string(status)))
 	if policy == "" {
 		f.server.refreshPolicyStore = nil
 	} else {
@@ -2523,7 +2523,7 @@ func refreshableFixture(t *testing.T, status business.StewardStatus, policy stri
 	return f, priv
 }
 
-func decommission(t *testing.T, server *Server, stewardID string) {
+func deleteSteward(t *testing.T, server *Server, stewardID string) {
 	t.Helper()
 	rec := httptest.NewRecorder()
 	server.router.ServeHTTP(rec, makeAdminRequest(t, http.MethodDelete, "/api/v1/stewards/"+stewardID, nil))
@@ -2600,12 +2600,11 @@ func requireNoCertificate(t *testing.T, rec *httptest.ResponseRecorder) {
 	assert.NotContains(t, rec.Body.String(), "BEGIN CERTIFICATE")
 }
 
-// TestRefresh_RetiredStewardRefusedUnderEveryPolicy: a deregistered or revoked
-// steward's challenge and complete answer 403 whatever the tenant's policy says,
-// no signature is checked, nothing is queued and neither status changes.
-func TestRefresh_RetiredStewardRefusedUnderEveryPolicy(t *testing.T) {
+// TestRefresh_StatusCheckPerPolicy runs the status check of challenge and complete with
+// each refresh policy and with none.
+func TestRefresh_StatusCheckPerPolicy(t *testing.T) {
 	for _, policy := range []string{"require_approval", "auto_accept", ""} {
-		for _, status := range retiredStatuses {
+		for _, status := range refusedStatuses {
 			t.Run(fmt.Sprintf("policy=%q/%s", policy, status), func(t *testing.T) {
 				f, priv := refreshableFixture(t, status, policy)
 				verifier := &countingVerifier{}
@@ -2614,7 +2613,7 @@ func TestRefresh_RetiredStewardRefusedUnderEveryPolicy(t *testing.T) {
 				challenge := postRefresh(t, f.server, "challenge", RefreshChallengeRequest{TenantID: testTenantID})
 				assert.Equal(t, http.StatusForbidden, challenge.Code, challenge.Body.String())
 
-				// The proof is a valid one, so that only the steward's status refuses it.
+				// The proof is a valid one, so that the answer comes from the status check.
 				complete := postRefresh(t, f.server, "complete",
 					buildValidCompleteRequest(t, testDeviceID, testTenantID, f.plantNonce(t, testDeviceID), priv, nil))
 				assert.Equal(t, http.StatusForbidden, complete.Code, complete.Body.String())
@@ -2622,7 +2621,7 @@ func TestRefresh_RetiredStewardRefusedUnderEveryPolicy(t *testing.T) {
 
 				assert.Zero(t, verifier.calls.Load(), "no signature is verified")
 				assert.Zero(t, f.pendingCount(t))
-				f.requireStatuses(t, retiredStewardID, status)
+				f.requireStatuses(t, statusStewardID, status)
 				f.requireAuditReason(t, "refresh_challenge_rejected", string(status))
 				f.requireAuditReason(t, "refresh_rejected", string(status))
 			})
@@ -2630,20 +2629,20 @@ func TestRefresh_RetiredStewardRefusedUnderEveryPolicy(t *testing.T) {
 	}
 }
 
-// TestRefreshApprove_AfterDecommissionIssuesNothing: a request queued before the
-// decommission is not approved, whether the request was ended or is pending again.
-func TestRefreshApprove_AfterDecommissionIssuesNothing(t *testing.T) {
+// TestRefreshApprove_StatusCheck runs the status check of the approval for an expired
+// and for a pending request.
+func TestRefreshApprove_StatusCheck(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
 		pendingBack bool
 	}{
-		{"the request was ended", false},
+		{"expired request", false},
 		{"the record alone decides", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, priv := refreshableFixture(t, business.StewardStatusActive, "require_approval")
 			pendingID := queueRefresh(t, f, priv)
-			decommission(t, f.server, retiredStewardID)
+			deleteSteward(t, f.server, statusStewardID)
 			if tc.pendingBack {
 				f.setRefreshStatus(t, pendingID, business.PendingRefreshStatusPending)
 			}
@@ -2655,19 +2654,18 @@ func TestRefreshApprove_AfterDecommissionIssuesNothing(t *testing.T) {
 			assert.Empty(t, f.pendingEntry(t, pendingID).ClaimBundle)
 			assert.Zero(t, countAuditAction(t, f, "refresh_admin_cert_issued"))
 			f.requireAuditReason(t, "refresh_admin_approve_rejected", "deregistered")
-			f.requireStatuses(t, retiredStewardID, business.StewardStatusDeregistered)
+			f.requireStatuses(t, statusStewardID, business.StewardStatusDeregistered)
 		})
 	}
 }
 
-// TestRefreshClaim_DecommissionedStewardRefused: an approved request is not
-// collected once its steward is decommissioned.
-func TestRefreshClaim_DecommissionedStewardRefused(t *testing.T) {
+// TestRefreshClaim_StatusCheck runs the status check of the claim of an approved request.
+func TestRefreshClaim_StatusCheck(t *testing.T) {
 	f, priv := refreshableFixture(t, business.StewardStatusActive, "require_approval")
 	pendingID := queueRefresh(t, f, priv)
 	require.Equal(t, http.StatusOK, approveRefresh(t, f, pendingID).Code)
-	proof := signedRefresh(t, f.server, priv) // taken while a challenge is still given
-	decommission(t, f.server, retiredStewardID)
+	proof := signedRefresh(t, f.server, priv) // before the status changes
+	deleteSteward(t, f.server, statusStewardID)
 
 	rec := postRefresh(t, f.server, "claim", claimFor(proof, pendingID))
 
@@ -2676,23 +2674,23 @@ func TestRefreshClaim_DecommissionedStewardRefused(t *testing.T) {
 	f.requireAuditReason(t, "refresh_claim_rejected", "deregistered")
 }
 
-// TestRefreshClaim_DeviceRegisteredAnew: a bundle signed for the old steward is not
-// delivered to the steward that now holds the device.
-func TestRefreshClaim_DeviceRegisteredAnew(t *testing.T) {
+// TestRefreshClaim_BundleNamesSteward: the claim compares the steward that the bundle
+// names with the steward of the device.
+func TestRefreshClaim_BundleNamesSteward(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		approvedStatus business.StewardStatus
 		approvedBack   bool
 	}{
-		{"the request was ended", business.StewardStatusActive, false},
-		{"the request is approved again", business.StewardStatusActive, true},
+		{"expired request", business.StewardStatusActive, false},
+		{"approved request", business.StewardStatusActive, true},
 		{"certificate-only bundle of a locked steward", business.StewardStatusTampered, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, priv := refreshableFixture(t, tc.approvedStatus, "require_approval")
 			pendingID := queueRefresh(t, f, priv)
 			require.Equal(t, http.StatusOK, approveRefresh(t, f, pendingID).Code)
-			decommission(t, f.server, retiredStewardID)
+			deleteSteward(t, f.server, statusStewardID)
 			if tc.approvedBack {
 				f.setRefreshStatus(t, pendingID, business.PendingRefreshStatusApproved)
 			}
@@ -2714,11 +2712,11 @@ func TestRefreshClaim_DeviceRegisteredAnew(t *testing.T) {
 }
 
 // hookedStewardStore wraps a real StewardStore. Each method that has a hook runs it
-// once: a lookup and a rebind after the store answered, a transition before it.
+// once: a read and a write after the store answered, a transition before it.
 type hookedStewardStore struct {
 	business.StewardStore
 	onDeviceLookup, onTenantLookup, onTransition, onRebind func()
-	onRegister                                             func()
+	onRegister, onRead                                     func()
 	ran                                                    bool
 }
 
@@ -2733,6 +2731,12 @@ func (h *hookedStewardStore) RegisterSteward(ctx context.Context, record *busine
 	err := h.StewardStore.RegisterSteward(ctx, record)
 	h.run(h.onRegister)
 	return err
+}
+
+func (h *hookedStewardStore) GetSteward(ctx context.Context, stewardID string) (*business.StewardRecord, error) {
+	record, err := h.StewardStore.GetSteward(ctx, stewardID)
+	h.run(h.onRead)
+	return record, err
 }
 
 func (h *hookedStewardStore) GetStewardByDeviceID(ctx context.Context, deviceID string) (*business.StewardRecord, error) {
@@ -2775,16 +2779,15 @@ func (h *hookedRefreshStore) UpdateRefreshStatus(ctx context.Context, pendingID,
 	return h.PendingRefreshStore.UpdateRefreshStatus(ctx, pendingID, status)
 }
 
-// markDeregistered writes the record only, as another node does before it reaches the
-// device's refresh requests.
+// markDeregistered writes the status to the record only.
 func markDeregistered(t *testing.T, store business.StewardStore, stewardID string) {
 	t.Helper()
 	require.NoError(t, store.DeregisterSteward(context.Background(), stewardID))
 }
 
-// TestRefresh_DecommissionedWhileInProgress: a decommission that lands after the
-// handler read the record stops the certificate and the queued request.
-func TestRefresh_DecommissionedWhileInProgress(t *testing.T) {
+// TestRefresh_StatusChangesDuringCall changes the stored status after the handler read
+// the record.
+func TestRefresh_StatusChangesDuringCall(t *testing.T) {
 	for _, tc := range []struct {
 		name, policy, auditAction string
 		approve, signed           bool
@@ -2798,7 +2801,7 @@ func TestRefresh_DecommissionedWhileInProgress(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f, priv := refreshableFixture(t, business.StewardStatusActive, tc.policy)
 			hooked := &hookedStewardStore{StewardStore: f.stewards}
-			hook := func() { decommission(t, f.server, retiredStewardID) }
+			hook := func() { deleteSteward(t, f.server, statusStewardID) }
 			if tc.signed {
 				hooked.onTransition = hook
 			}
@@ -2820,7 +2823,7 @@ func TestRefresh_DecommissionedWhileInProgress(t *testing.T) {
 
 			rec := call()
 
-			require.True(t, hooked.ran, "the decommission ran inside the handler")
+			require.True(t, hooked.ran, "the status changed inside the handler")
 			assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 			requireNoCertificate(t, rec)
 			f.requireAuditReason(t, tc.auditAction, "deregistered")
@@ -2836,19 +2839,19 @@ func TestRefresh_DecommissionedWhileInProgress(t *testing.T) {
 				assert.NotEqual(t, business.PendingRefreshStatusPending, e.Status, "no request is left waiting")
 				assert.Empty(t, e.ClaimBundle)
 			}
-			f.requireStatuses(t, retiredStewardID, business.StewardStatusDeregistered)
+			f.requireStatuses(t, statusStewardID, business.StewardStatusDeregistered)
 		})
 	}
 }
 
-// TestRefreshApprove_DecommissionedBeforeTheApprovalIsStored: a decommission that
-// lands between the restored status and the write of the approval ends the request.
-func TestRefreshApprove_DecommissionedBeforeTheApprovalIsStored(t *testing.T) {
+// TestRefreshApprove_StatusChangesBeforeStore changes the stored status between the
+// signature and the write of the approval.
+func TestRefreshApprove_StatusChangesBeforeStore(t *testing.T) {
 	f, priv := refreshableFixture(t, business.StewardStatusActive, "require_approval")
 	pendingID := queueRefresh(t, f, priv)
 	f.server.SetPendingRefreshStore(&hookedRefreshStore{
 		PendingRefreshStore: f.pending,
-		onApproved:          func() { decommission(t, f.server, retiredStewardID) },
+		onApproved:          func() { deleteSteward(t, f.server, statusStewardID) },
 	})
 
 	rec := approveRefresh(t, f, pendingID)
@@ -2856,19 +2859,24 @@ func TestRefreshApprove_DecommissionedBeforeTheApprovalIsStored(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	requireNoCertificate(t, rec)
 	f.requireAuditReason(t, "refresh_admin_approve_rejected", "deregistered")
+	issued := f.findAuditAction(t, "refresh_admin_cert_issued")
+	require.NotNil(t, issued)
+	assert.NotEmpty(t, issued.Details["cert_serial"])
+	assert.Equal(t, issued.Details["cert_serial"],
+		f.findAuditAction(t, "refresh_admin_approve_rejected").Details["withheld_cert_serial"])
 	assert.Equal(t, business.PendingRefreshStatusExpired, f.pendingEntry(t, pendingID).Status)
 }
 
-// TestRefreshClaim_DecommissionedWhileInProgress: the record is read again before the
-// bundle is taken, also when the requests of the device were not ended yet.
-func TestRefreshClaim_DecommissionedWhileInProgress(t *testing.T) {
+// TestRefreshClaim_StatusChangesDuringCall: the record is read again before the bundle is
+// taken.
+func TestRefreshClaim_StatusChangesDuringCall(t *testing.T) {
 	f, priv := refreshableFixture(t, business.StewardStatusActive, "require_approval")
 	pendingID := queueRefresh(t, f, priv)
 	require.Equal(t, http.StatusOK, approveRefresh(t, f, pendingID).Code)
 	proof := signedRefresh(t, f.server, priv)
 	f.server.SetStewardStore(&hookedStewardStore{
 		StewardStore:   f.stewards,
-		onDeviceLookup: func() { markDeregistered(t, f.stewards, retiredStewardID) },
+		onDeviceLookup: func() { markDeregistered(t, f.stewards, statusStewardID) },
 	})
 
 	rec := postRefresh(t, f.server, "claim", claimFor(proof, pendingID))
@@ -2879,10 +2887,9 @@ func TestRefreshClaim_DecommissionedWhileInProgress(t *testing.T) {
 	assert.Equal(t, business.PendingRefreshStatusApproved, f.pendingEntry(t, pendingID).Status, "the bundle was not taken")
 }
 
-// TestRefreshApprove_RequestOlderThanTheRegistration: a request that is older than the
-// registration of the device's steward is refused when an earlier steward of the device
-// made it, and approved when the device had no other steward (a storage migration writes
-// the records anew).
+// TestRefreshApprove_RequestOlderThanTheRegistration covers a request that is older than
+// the registration of the device's steward, for a device with an earlier record and for
+// one without (a storage migration writes the records anew).
 func TestRefreshApprove_RequestOlderThanTheRegistration(t *testing.T) {
 	const pendingID = "refresh-older"
 	setup := func(t *testing.T) (*refreshFixture, ed25519.PrivateKey) {
@@ -2895,7 +2902,7 @@ func TestRefreshApprove_RequestOlderThanTheRegistration(t *testing.T) {
 	}
 	t.Run("of an earlier steward", func(t *testing.T) {
 		f, priv := setup(t)
-		markDeregistered(t, f.stewards, retiredStewardID)
+		markDeregistered(t, f.stewards, statusStewardID)
 		f.addSteward(t, &business.StewardRecord{
 			ID: "steward-anew", DeviceID: testDeviceID, TenantID: testTenantID, RegisteredAt: time.Now(),
 			Status: business.StewardStatusRegistered, IdentityKeyPub: []byte(priv.Public().(ed25519.PublicKey)),
@@ -2927,26 +2934,25 @@ func TestRefresh_ArchivedAndDormantStewardsComeBack(t *testing.T) {
 		claimed := postRefresh(t, f.server, "claim", claimFor(signedRefresh(t, f.server, priv), pendingID))
 		require.Equal(t, http.StatusOK, claimed.Code, claimed.Body.String())
 		assert.Contains(t, claimed.Body.String(), "BEGIN CERTIFICATE")
-		f.requireStatuses(t, retiredStewardID, business.StewardStatusRegistered)
+		f.requireStatuses(t, statusStewardID, business.StewardStatusRegistered)
 	})
 	t.Run("dormant, under auto_accept", func(t *testing.T) {
 		f, priv := refreshableFixture(t, business.StewardStatusDormant, "auto_accept")
 		rec := postRefresh(t, f.server, "complete", signedRefresh(t, f.server, priv))
 		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 		assert.Contains(t, rec.Body.String(), "BEGIN CERTIFICATE")
-		f.requireStatuses(t, retiredStewardID, business.StewardStatusRegistered)
+		f.requireStatuses(t, statusStewardID, business.StewardStatusRegistered)
 	})
 }
 
-// TestRefresh_DecommissionedDeviceRegistersAnew: the device of a decommissioned
-// steward registers with a token and gets a new steward and a certificate
-// (Issue #4534); the old record stays deregistered.
-func TestRefresh_DecommissionedDeviceRegistersAnew(t *testing.T) {
+// TestRegister_DeviceWithEarlierRecord: a device whose earlier record is deregistered
+// registers with a token as a new steward (Issue #4534).
+func TestRegister_DeviceWithEarlierRecord(t *testing.T) {
 	pub, _ := newTestEd25519KeyPair(t)
 	deviceID := deviceIDForKey(pub)
 	f := newRefreshFixture(t, newTestCertManager(t))
 	f.addSteward(t, &business.StewardRecord{
-		ID: retiredStewardID, DeviceID: deviceID, TenantID: testTenantID,
+		ID: statusStewardID, DeviceID: deviceID, TenantID: testTenantID,
 		Status: business.StewardStatusActive, IdentityKeyPub: []byte(pub),
 	})
 	f.server.SetApprovalHook(&AlwaysApproveHook{})
@@ -2954,7 +2960,7 @@ func TestRefresh_DecommissionedDeviceRegistersAnew(t *testing.T) {
 	require.NoError(t, f.server.registrationTokenStore.SaveToken(context.Background(), &registration.Token{
 		Token: "cfgms_reg_anew", TenantID: testTenantID, ControllerURL: "grpc://controller:7443",
 	}))
-	decommission(t, f.server, retiredStewardID)
+	deleteSteward(t, f.server, statusStewardID)
 
 	body, err := json.Marshal(RegistrationRequest{
 		Token: "cfgms_reg_anew", DeviceID: deviceID,
@@ -2966,9 +2972,9 @@ func TestRefresh_DecommissionedDeviceRegistersAnew(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	var resp RegistrationResponse
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-	assert.NotEqual(t, retiredStewardID, resp.StewardID)
+	assert.NotEqual(t, statusStewardID, resp.StewardID)
 	assert.NotEmpty(t, resp.ClientCert)
-	old, err := f.stewards.GetSteward(context.Background(), retiredStewardID)
+	old, err := f.stewards.GetSteward(context.Background(), statusStewardID)
 	require.NoError(t, err)
 	assert.Equal(t, business.StewardStatusDeregistered, old.Status)
 }
@@ -2977,18 +2983,18 @@ func TestRefresh_DecommissionedDeviceRegistersAnew(t *testing.T) {
 // not make the transition, this node's entry does not change either.
 func TestRestoreRegisteredStatus_EntryFollowsDurableRecord(t *testing.T) {
 	f, _ := refreshableFixture(t, business.StewardStatusDeregistered, "auto_accept")
-	record, err := f.stewards.GetSteward(context.Background(), retiredStewardID)
+	record, err := f.stewards.GetSteward(context.Background(), statusStewardID)
 	require.NoError(t, err)
 
-	var retired *retiredStewardError
-	require.ErrorAs(t, f.server.restoreRegisteredStatusAfterRefresh(context.Background(), record), &retired)
+	var statusErr *stewardStatusError
+	require.ErrorAs(t, f.server.restoreRegisteredStatusAfterRefresh(context.Background(), record), &statusErr)
 
-	f.requireStatuses(t, retiredStewardID, business.StewardStatusDeregistered)
+	f.requireStatuses(t, statusStewardID, business.StewardStatusDeregistered)
 }
 
-// TestRepair_DecommissionedStewardRefused: the repair form of complete answers 403
-// for a decommissioned steward, on a first completion and on a repeat of one.
-func TestRepair_DecommissionedStewardRefused(t *testing.T) {
+// TestRepair_StatusCheck runs the status check of the repair form of complete, on a first
+// completion and on a repeat of one.
+func TestRepair_StatusCheck(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		completedFirst bool
@@ -3006,7 +3012,7 @@ func TestRepair_DecommissionedStewardRefused(t *testing.T) {
 				first := postRefreshViaRouter(env.server, path, body)
 				require.Equal(t, http.StatusOK, first.Code, first.Body.String())
 			}
-			decommission(t, env.server, repairTestID)
+			deleteSteward(t, env.server, repairTestID)
 			verifier := &countingVerifier{}
 			env.server.SetPoPVerifier(verifier)
 
@@ -3020,9 +3026,9 @@ func TestRepair_DecommissionedStewardRefused(t *testing.T) {
 	}
 }
 
-// TestRepair_DecommissionedWhileInProgress: a decommission that lands after the new key
-// is bound stops the certificate, and the record keeps its earlier key.
-func TestRepair_DecommissionedWhileInProgress(t *testing.T) {
+// TestRepair_StatusChangesDuringCall changes the stored status after the new key is
+// bound.
+func TestRepair_StatusChangesDuringCall(t *testing.T) {
 	env := newRepairEnv(t)
 	rs := newRepairSteward(t, env, repairTestID, "file")
 	before := rs.record(t)
@@ -3036,7 +3042,7 @@ func TestRepair_DecommissionedWhileInProgress(t *testing.T) {
 
 	rec := postRefreshViaRouter(env.server, "/api/v1/stewards/"+rs.oldKS.DeviceID()+"/refresh/complete", body)
 
-	require.True(t, hooked.ran, "the decommission ran inside the handler")
+	require.True(t, hooked.ran, "the status changed inside the handler")
 	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 	requireNoCertificate(t, rec)
 	after := rs.record(t)

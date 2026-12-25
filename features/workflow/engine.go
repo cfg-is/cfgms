@@ -1151,20 +1151,14 @@ func (e *Engine) executeStep(ctx context.Context, step Step, execution *Workflow
 		"type", step.Type)
 
 	// Check for pause status before executing step
-	if execution.GetStatus() == StatusPaused {
-		// Wait for resume signal
-		for execution.GetStatus() == StatusPaused {
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(100 * time.Millisecond):
-				// Check again
-			}
-		}
+	if err := waitWhilePaused(ctx, execution); err != nil {
+		return err
 	}
 
 	// Check for debug sessions and breakpoints
-	e.checkDebugBreakpoints(execution, step.Name)
+	if err := e.checkDebugBreakpoints(execution, step.Name); err != nil {
+		return err
+	}
 
 	// A run whose origin is no longer live starts no step (Epic #6900); the refused
 	// step is not recorded as started.
@@ -1223,6 +1217,20 @@ func (e *Engine) executeStep(ctx context.Context, step Step, execution *Workflow
 
 	e.recordStepResult(execution, key, result)
 	return err
+}
+
+// waitWhilePaused waits until execution is no longer paused, or returns the error of ctx
+// when that ends first.
+func waitWhilePaused(ctx context.Context, execution *WorkflowExecution) error {
+	for execution.GetStatus() == StatusPaused {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+			// Check again
+		}
+	}
+	return nil
 }
 
 // dispatchStep runs step through the executor for its type. A restricted
@@ -1708,13 +1716,15 @@ func (e *Engine) RegisterWorkflow(workflow Workflow) {
 	e.workflows[workflow.Name] = workflow
 }
 
-// checkDebugBreakpoints checks if execution should pause at a breakpoint
-func (e *Engine) checkDebugBreakpoints(execution *WorkflowExecution, stepName string) {
+// checkDebugBreakpoints checks if execution should pause at a breakpoint. It returns the
+// error of the run's context when the run was cancelled while it was paused: the step it
+// was paused on must not start.
+func (e *Engine) checkDebugBreakpoints(execution *WorkflowExecution, stepName string) error {
 	// Find any debug sessions for this execution
 	if e.debugEngine != nil {
 		sessions, err := e.debugEngine.ListDebugSessions()
 		if err != nil {
-			return
+			return nil
 		}
 
 		for _, session := range sessions {
@@ -1737,10 +1747,14 @@ func (e *Engine) checkDebugBreakpoints(execution *WorkflowExecution, stepName st
 
 					// Wait for debug commands
 					e.waitForDebugCommands(session, execution)
+					if err := execution.Context.Err(); err != nil {
+						return err
+					}
 				}
 			}
 		}
 	}
+	return nil
 }
 
 // waitForDebugCommands waits for debug commands while paused at a breakpoint

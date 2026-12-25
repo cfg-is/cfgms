@@ -372,7 +372,7 @@ func (s *Server) handleApproveRegistration(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "registration was admitted locked; link it to its previous identity or ban it", http.StatusConflict)
 		return
 	}
-	if s.namesRetiredSteward(r.Context(), entry) {
+	if s.refusedByStatus(r.Context(), entry) {
 		http.Error(w, "the steward of this registration is revoked or deregistered", http.StatusConflict)
 		return
 	}
@@ -680,6 +680,10 @@ func (s *Server) buildClaimResponse(ctx context.Context, entry *business.Pending
 		}
 	}
 
+	if err := s.checkSignedClaim(ctx, entry, tokenStr, clientCert.SerialNumber); err != nil {
+		return nil, err
+	}
+
 	// Promote steward to registered in the fleet registry and persist the status
 	// to durable DNA storage so LoadFromStorage warm-loads it after a restart
 	// (Issue #3403).
@@ -784,7 +788,7 @@ func (s *Server) refuseClaimedDevice(ctx context.Context, entry *business.Pendin
 		"steward_id", logging.SanitizeLogValue(entry.StewardID),
 		"device_id", logging.SanitizeLogValue(entry.DeviceID),
 		"tenant_id", logging.SanitizeLogValue(entry.TenantID))
-	s.auditRefusedClaim(ctx, entry, tokenStr, "duplicate device_id in tenant")
+	s.auditRefusedClaim(ctx, entry, tokenStr, "duplicate device_id in tenant", "")
 	return errClaimDeviceIDConflict
 }
 
@@ -807,55 +811,79 @@ func (s *Server) checkClaimedStewardID(ctx context.Context, entry *business.Pend
 	s.logger.Warn("Steward ID collision: existing record holds a different device",
 		"steward_id", logging.SanitizeLogValue(entry.StewardID),
 		"pending_device_id", logging.SanitizeLogValue(entry.DeviceID))
-	s.auditRefusedClaim(ctx, entry, tokenStr, "steward ID collision")
+	s.auditRefusedClaim(ctx, entry, tokenStr, "steward ID collision", "")
 	return errClaimStewardIDConflict
 }
 
 // checkClaimAllowed reads the record of the claimed steward directly before its
-// certificate is signed. An entry can name a steward that was revoked or deregistered
-// after the entry was made: the claim is then refused and audited, and the error is a
-// *retiredStewardError. A record that cannot be read refuses the claim too, whether or
-// not one is known to exist. A steward that has no record is claimed, for example when
-// the write at this claim failed.
+// certificate is signed. When the status check refuses, the refusal is audited and the
+// error is a *stewardStatusError. A record that cannot be read is an error too, whether or
+// not one is known to exist. A steward that has no record passes, for example when the
+// write at this claim failed.
 func (s *Server) checkClaimAllowed(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr string, existed bool) error {
 	if s.stewardStore == nil {
 		return nil
 	}
-	err := s.checkNotRetired(ctx, entry.StewardID)
-	var retired *retiredStewardError
-	if errors.As(err, &retired) {
-		s.logger.Warn("Registration claim refused: steward is retired",
-			"pending_id", logging.SanitizeLogValue(entry.PendingID),
-			"steward_id", logging.SanitizeLogValue(entry.StewardID),
-			"status", logging.SanitizeLogValue(string(retired.record.Status)))
-		s.auditRefusedClaim(ctx, entry, tokenStr, string(retired.record.Status))
-		return err
-	}
+	err := s.checkStoredStatus(ctx, entry.StewardID)
+	s.recordClaimStatusRefusal(ctx, entry, tokenStr, err)
 	if !existed && errors.Is(err, business.ErrStewardNotFound) {
 		return nil
 	}
 	return err
 }
 
-// auditRefusedClaim records a refused claim of a registration entry with its reason.
-func (s *Server) auditRefusedClaim(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr, reason string) {
+// checkSignedClaim repeats the status check after the certificate with the given serial
+// was signed. Its error is a *stewardStatusError. A failed lookup is let through here,
+// because checkClaimAllowed has just read the record.
+func (s *Server) checkSignedClaim(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr, serial string) error {
+	if s.stewardStore == nil {
+		return nil
+	}
+	err := withSignedSerial(s.checkStoredStatus(ctx, entry.StewardID), serial)
+	if s.recordClaimStatusRefusal(ctx, entry, tokenStr, err) {
+		return err
+	}
+	return nil
+}
+
+// recordClaimStatusRefusal logs and audits err when it is a *stewardStatusError, and
+// reports whether it is one.
+func (s *Server) recordClaimStatusRefusal(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr string, err error) bool {
+	var statusErr *stewardStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	s.logger.Warn("Registration claim refused by the steward status",
+		"pending_id", logging.SanitizeLogValue(entry.PendingID),
+		"steward_id", logging.SanitizeLogValue(entry.StewardID),
+		"status", logging.SanitizeLogValue(string(statusErr.record.Status)))
+	s.auditRefusedClaim(ctx, entry, tokenStr, string(statusErr.record.Status), statusErr.signedSerial)
+	return true
+}
+
+// auditRefusedClaim records a refused claim of a registration entry with its reason and
+// the serial of the certificate, when one was signed.
+func (s *Server) auditRefusedClaim(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr, reason, signedSerial string) {
+	details := map[string]interface{}{"rejection_reason": reason}
+	if signedSerial != "" {
+		details["withheld_cert_serial"] = signedSerial
+	}
 	// emitRegistrationAudit calls logging.RedactedID internally; raw token is not stored
 	s.emitRegistrationAudit(ctx, tokenStr, entry.TenantID, entry.StewardID,
 		business.AuditEventSecurityEvent, "registration_rejected",
-		business.AuditResultDenied, business.AuditSeverityCritical,
-		map[string]interface{}{"rejection_reason": reason})
+		business.AuditResultDenied, business.AuditSeverityCritical, details)
 }
 
 // answerFailedClaimOfRegistration writes the response for an approved entry that gave no
 // certificate. The entry stays "claimed": the enrollment is burned rather than left
 // retryable.
 func (s *Server) answerFailedClaimOfRegistration(w http.ResponseWriter, entry *business.PendingRegistrationEntry, err error) {
-	var retired *retiredStewardError
+	var statusErr *stewardStatusError
 	switch {
 	case errors.Is(err, errClaimDeviceIDConflict) || errors.Is(err, errClaimStewardIDConflict):
 		http.Error(w, "device_id already registered in this tenant", http.StatusConflict)
-	case errors.As(err, &retired):
-		http.Error(w, "the steward of this registration is "+string(retired.record.Status), http.StatusConflict)
+	case errors.As(err, &statusErr):
+		http.Error(w, "the steward of this registration is "+string(statusErr.record.Status), http.StatusConflict)
 	default:
 		s.logger.Error("Failed to generate cert for claimed registration",
 			"pending_id", logging.SanitizeLogValue(entry.PendingID), "steward_id", logging.SanitizeLogValue(entry.StewardID), "error", logging.SanitizeLogValue(err.Error()))
@@ -1003,10 +1031,10 @@ func (s *Server) approveBulk(ctx context.Context, entries []*business.PendingReg
 
 // bulkApprovable reports whether a bulk approval may approve e: it is pending,
 // in a tenant the caller may act on, not a locked admission (which only link or ban
-// resolves), and does not name a retired steward.
+// resolves), and passes the status check.
 func (s *Server) bulkApprovable(ctx context.Context, e *business.PendingRegistrationEntry, mayApprove func(string) bool) bool {
 	return e.Status == business.PendingRegistrationStatusPending && mayApprove(e.TenantID) &&
-		!s.isLockedAdmission(ctx, e) && !s.namesRetiredSteward(ctx, e)
+		!s.isLockedAdmission(ctx, e) && !s.refusedByStatus(ctx, e)
 }
 
 // entryInCIDR reports whether e's source IP parses and falls inside ipNet.
@@ -2213,10 +2241,9 @@ func (s *Server) isLockedAdmission(ctx context.Context, entry *business.PendingR
 	return err == nil && rec != nil && rec.Status == business.StewardStatusTampered
 }
 
-// namesRetiredSteward reports whether the pending entry names a steward whose record is
-// revoked or deregistered, so that a claim of it would be refused. An unreadable record
-// reports false: the claim reads it again before it signs.
-func (s *Server) namesRetiredSteward(ctx context.Context, entry *business.PendingRegistrationEntry) bool {
-	var retired *retiredStewardError
-	return errors.As(s.checkNotRetired(ctx, entry.StewardID), &retired)
+// refusedByStatus reports whether the status check refuses the steward that the pending
+// entry names. An unreadable record reports false: the claim checks the status itself.
+func (s *Server) refusedByStatus(ctx context.Context, entry *business.PendingRegistrationEntry) bool {
+	var statusErr *stewardStatusError
+	return errors.As(s.checkStoredStatus(ctx, entry.StewardID), &statusErr)
 }

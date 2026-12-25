@@ -6118,7 +6118,7 @@ func TestHandleDecommissionSteward_FailedTombstoneDoesNotAdmitQuarantined(t *tes
 	assert.Equal(t, http.StatusOK, rec.Code, "a retry completes the decommission: %s", rec.Body.String())
 }
 
-// ---- Decommission and the device's refresh requests ---------------------------
+// ---- Refresh requests of the device -------------------------------------------
 
 // failingRefreshStore wraps a real PendingRefreshStore and fails the listing or the
 // status update. failed counts the calls that it failed.
@@ -6173,7 +6173,7 @@ func setupDecommissionRefreshServer(t *testing.T) (*Server, business.StewardStor
 	return server, st, pending
 }
 
-func TestHandleDecommissionSteward_ExpiresTheDevicesOpenRefreshes(t *testing.T) {
+func TestHandleDecommissionSteward_RefreshRequests(t *testing.T) {
 	server, _, pending := setupDecommissionRefreshServer(t)
 	cases := []struct{ id, device, tenant, status, want string }{
 		{"waiting", "device-a", "test-tenant", business.PendingRefreshStatusPending, business.PendingRefreshStatusExpired},
@@ -6195,9 +6195,7 @@ func TestHandleDecommissionSteward_ExpiresTheDevicesOpenRefreshes(t *testing.T) 
 	}
 }
 
-// A repeated decommission of the old steward leaves the requests of the steward that
-// now holds the device.
-func TestHandleDecommissionSteward_RepeatKeepsTheNewStewardsRefresh(t *testing.T) {
+func TestHandleDecommissionSteward_RefreshRequestsOnRepeat(t *testing.T) {
 	server, st, pending := setupDecommissionRefreshServer(t)
 	require.Equal(t, http.StatusOK, deleteDecommissionSteward(server, "s-old").Code)
 	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -6211,7 +6209,7 @@ func TestHandleDecommissionSteward_RepeatKeepsTheNewStewardsRefresh(t *testing.T
 	requireRefreshStatus(t, pending, "of-new", business.PendingRefreshStatusPending)
 }
 
-func TestHandleDecommissionSteward_SucceedsWhenTheRefreshStoreFails(t *testing.T) {
+func TestHandleDecommissionSteward_RefreshStoreError(t *testing.T) {
 	for name, failing := range map[string]*failingRefreshStore{
 		"listing fails": {failList: true},
 		"update fails":  {failUpdate: true},
@@ -6227,7 +6225,7 @@ func TestHandleDecommissionSteward_SucceedsWhenTheRefreshStoreFails(t *testing.T
 			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 			got, err := st.GetSteward(context.Background(), "s-old")
 			require.NoError(t, err)
-			assert.Equal(t, 1, failing.failed, "the decommission tried to end the request")
+			assert.Equal(t, 1, failing.failed, "the store was called")
 			assert.Equal(t, business.StewardStatusDeregistered, got.Status)
 		})
 	}

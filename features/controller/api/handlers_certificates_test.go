@@ -2904,21 +2904,21 @@ func addCertSteward(t *testing.T, server *Server, id string, status business.Ste
 	}))
 }
 
-func TestHandleProvisionCertificate_RetiredSteward(t *testing.T) {
-	const retiredID = "steward-retired"
-	for _, retirement := range retirements {
+func TestHandleProvisionCertificate_StatusCheck(t *testing.T) {
+	const stewardID = "steward-status"
+	for _, change := range statusChanges {
 		for _, tc := range []struct {
 			name, caller, body string
 		}{
-			{"tenant caller", "client-1", `{"steward_id":"` + retiredID + `"}`},
-			{"root caller", "", `{"steward_id":"` + retiredID + `"}`},
-			{"root caller, common_name", "", `{"steward_id":"unused-steward","common_name":"` + retiredID + `"}`},
+			{"tenant caller", "client-1", `{"steward_id":"` + stewardID + `"}`},
+			{"root caller", "", `{"steward_id":"` + stewardID + `"}`},
+			{"root caller, common_name", "", `{"steward_id":"unused-steward","common_name":"` + stewardID + `"}`},
 		} {
-			t.Run(string(retirement.status)+"/"+tc.name, func(t *testing.T) {
+			t.Run(string(change.status)+"/"+tc.name, func(t *testing.T) {
 				server, _, _ := setupProvisionTestServer(t)
-				// Locked, so that both the decommission and the ban accept it.
-				addCertSteward(t, server, retiredID, business.StewardStatusTampered)
-				retirement.retire(t, server, retiredID)
+				// A status that both routes accept.
+				addCertSteward(t, server, stewardID, business.StewardStatusTampered)
+				change.apply(t, server, stewardID)
 
 				rec := provisionAs(t, server, tc.caller, tc.body)
 
@@ -2933,12 +2933,12 @@ func TestHandleProvisionCertificate_RetiredSteward(t *testing.T) {
 }
 
 // TestHandleProvisionCertificate_OtherTenantSameAnswer: a caller of another tenant
-// cannot tell a retired steward from an active one.
+// gets one answer whatever the status of the steward is.
 func TestHandleProvisionCertificate_OtherTenantSameAnswer(t *testing.T) {
 	server, _, _ := setupProvisionTestServer(t)
 	addCertSteward(t, server, "steward-active", business.StewardStatusActive)
 	addCertSteward(t, server, "steward-gone", business.StewardStatusActive)
-	decommission(t, server, "steward-gone")
+	deleteSteward(t, server, "steward-gone")
 
 	answer := func(id string) (int, *APIError) {
 		rec := provisionAs(t, server, "client-2", `{"steward_id":"`+id+`"}`)
@@ -2962,12 +2962,12 @@ func TestHandleProvisionCertificate_RootProvisionsActiveSteward(t *testing.T) {
 	assert.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 }
 
-func TestHandleRevokeCertificate_DecommissionedSteward(t *testing.T) {
+func TestHandleRevokeCertificate_AfterStatusChange(t *testing.T) {
 	server, certMgr, _ := setupProvisionTestServer(t)
 	addCertSteward(t, server, "steward-gone", business.StewardStatusActive)
 	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: "steward-gone", ValidityDays: 1})
 	require.NoError(t, err)
-	decommission(t, server, "steward-gone")
+	deleteSteward(t, server, "steward-gone")
 
 	rec := serveAdmin(t, server, http.MethodPost, "/api/v1/certificates/"+issued.SerialNumber+"/revoke", "")
 

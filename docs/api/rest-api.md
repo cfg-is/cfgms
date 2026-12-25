@@ -257,11 +257,17 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 Get information about a specific steward, including connection state and active sessions from the connection registry. `status` follows the same rule as the list, so a silent steward is `lost` in both (see [`status` and `lost`](#steward-status)).
 
 **Authentication:** Required  
-**Required permission:** `steward:read`
+**Required permission:** `steward:read`; `compliance` holds a verdict only for a caller that also passes the permission check of `GET /api/v1/stewards/{id}/compliance/report` without a step-up
 
 **Parameters:**
 
 - `id` (path): Steward ID
+
+**`compliance`** is always present in this answer and never in the steward list. It holds `status`, `resources_not_applied` and `resources_not_applied_omitted` with the values of the [compliance report](#compliance), or only `error`:
+
+- `not_permitted`: the caller does not hold `steward:read-compliance`.
+- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report asks for the step-up.
+- `unavailable`: the verdict cannot be determined, for example because a store cannot be read or does not answer within 5 seconds.
 
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
@@ -2661,13 +2667,13 @@ Critical regardless of aggregate score) that score-only thresholds would drop.
 when its last run report has the status `ERROR` or `RETRY_EXHAUSTED`, or has a
 resource with the outcome `failed` or `retry_exhausted`. A `critical` drift
 verdict stays `critical`. The status, report, summary and tenant device list
-endpoints use this rule. It clears when a later run report has none of these.
+endpoints and the `compliance` part of the steward detail use this rule. It clears when a later run report has none of these.
 The controller keeps the result of the last run in the steward's durable record,
 so it survives a controller restart, and an offline steward keeps the result of
 its last run. A steward that has reported no run has the drift verdict. A report
 older than the stored one is ignored for 10 minutes after the stored one was
-received. When the steward store cannot be read, the request fails with `500`; a
-stored result that is not readable counts as a run that was not complete. When
+received. When the steward store cannot be read, the request fails with `500` (in
+the steward detail, `compliance` has the `error` `unavailable`); a stored result that is not readable counts as a run that was not complete. When
 the steward's configuration is removed, the result of its last run stays until a
 later run reports.
 

@@ -974,11 +974,11 @@ func (s *Server) repairLookupFailed(w http.ResponseWriter, r *http.Request, devi
 }
 
 // checkRepairCompletion runs every check that happens before the nonce is
-// consumed: a revoked or deregistered steward first (before any proof), status, CSR and rotation format,
+// consumed: the steward status first (before any proof), status, CSR and rotation format,
 // then both proofs against the stored key. On false the response has been written
 // and nothing has changed.
 func (s *Server) checkRepairCompletion(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, deviceID string, req *RefreshCompleteRequest) (*repairRotation, bool) {
-	if s.refuseRetiredRefresh(w, r, record, deviceID, "refresh_rejected", map[string]interface{}{"repair": true}) {
+	if s.refuseRefreshByStatus(w, r, record, deviceID, "refresh_rejected", map[string]interface{}{"repair": true}) {
 		return nil, false
 	}
 	if record.Status != business.StewardStatusTampered {
@@ -1075,18 +1075,18 @@ func (s *Server) rebindForRepair(w http.ResponseWriter, r *http.Request, record 
 
 // abortRepairRotation puts the old identity key back after the rebind and fails
 // the repair. The record still holds the old values: record is the pre-rebind
-// read. cause is what stopped the rotation; a steward retired meanwhile gets the same
-// refusal as at the gate, and the repair is recorded as failed.
+// read. cause is what stopped the rotation; when it is the status check, the answer is
+// the same refusal as at the first check, and the repair is recorded as failed.
 func (s *Server) abortRepairRotation(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, rot *repairRotation, repairID string, cause error, reason, message string) {
 	err := s.stewardStore.RebindStewardIdentityIf(r.Context(), record.ID, rot.newKeyPub, record.DeviceID, record.IdentityKeyPub, record.KeyProtectionLevel, record.KeyAlgorithm)
 	if err != nil {
 		s.logger.Error("repair: rollback of rebind failed",
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
 	}
-	var retired *retiredStewardError
-	if errors.As(cause, &retired) {
-		s.recordRepairFailed(r.Context(), record, repairID, string(retired.record.Status))
-		s.refuseRetiredSince(w, r, cause, record.DeviceID, "refresh_rejected", map[string]interface{}{"repair": true})
+	var statusErr *stewardStatusError
+	if errors.As(cause, &statusErr) {
+		s.recordRepairFailed(r.Context(), record, repairID, string(statusErr.record.Status))
+		s.refuseRefreshByError(w, r, cause, record.DeviceID, "refresh_rejected", map[string]interface{}{"repair": true})
 		return
 	}
 	s.failRepairComplete(w, r, record, repairID, http.StatusInternalServerError, message, reason)
@@ -1150,7 +1150,7 @@ func (s *Server) serveRepairRetry(w http.ResponseWriter, r *http.Request, device
 		s.repairDeviceNotFound(w, r, deviceID, req)
 		return
 	}
-	if s.refuseRetiredRefresh(w, r, record, deviceID, "refresh_rejected", map[string]interface{}{"repair": true}) {
+	if s.refuseRefreshByStatus(w, r, record, deviceID, "refresh_rejected", map[string]interface{}{"repair": true}) {
 		return
 	}
 	if status, reason := s.checkRepairRetry(record, res, req); reason != "" {

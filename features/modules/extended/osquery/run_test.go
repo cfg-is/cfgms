@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cfgis/cfgms/features/config/stewardtypes"
@@ -624,5 +625,40 @@ func TestProductQueriesPassTheCheck(t *testing.T) {
 				t.Errorf("%s on %s: %v", kind, platform, err)
 			}
 		}
+	}
+}
+
+// TestAwaitExit covers a process that cannot be measured, on a clock of the test.
+func TestAwaitExit(t *testing.T) {
+	measureErr := errors.New("measurement refused")
+	for _, tt := range []struct {
+		name     string
+		end      time.Duration // when the process ends
+		deadline time.Duration // of the run
+		want     error
+		took     time.Duration
+	}{
+		{"ended before", 0, time.Minute, nil, 0},
+		{"ends a moment later", exitGrace / 2, time.Minute, nil, exitGrace / 2},
+		{"runs on", time.Hour, time.Minute, ErrLimitNotApplied, exitGrace},
+		{"runs on until the time limit", time.Hour, exitGrace / 4, ErrTimeLimit, exitGrace / 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				ctx, cancel := context.WithDeadlineCause(t.Context(), start.Add(tt.deadline), ErrTimeLimit)
+				defer cancel()
+				err := awaitExit(ctx, func() bool { return time.Since(start) >= tt.end }, measureErr)
+				if !errors.Is(err, tt.want) {
+					t.Errorf("awaitExit = %v, want %v", err, tt.want)
+				}
+				if errors.Is(tt.want, ErrLimitNotApplied) && !errors.Is(err, measureErr) {
+					t.Errorf("awaitExit = %v, want the failed measurement in it", err)
+				}
+				if took := time.Since(start); took != tt.took {
+					t.Errorf("it took %s, want %s", took, tt.took)
+				}
+			})
+		})
 	}
 }

@@ -121,24 +121,22 @@ type RefreshClaimRequest struct {
 	Provenance map[string]string `json:"provenance,omitempty"`
 }
 
-// ---- Retired stewards --------------------------------------------------------
+// ---- Steward status check ---------------------------------------------------
 
-// retiredRefreshMessages holds the statuses of a steward that no refresh brings
-// back, with the refusal text of each. The status is also the audited reason. The
-// device of a deregistered steward can register again with a token.
-var retiredRefreshMessages = map[business.StewardStatus]string{
+// refreshStatusRefusals holds the refusal text of each steward status that the
+// handshake does not accept. The status is also the audited reason.
+var refreshStatusRefusals = map[business.StewardStatus]string{
 	business.StewardStatusRevoked:      "device is revoked",
 	business.StewardStatusDeregistered: "device is deregistered",
 }
 
-// refuseRetiredRefresh is the one gate of the refresh handshake on the steward's
-// status: it answers 403 with an audit event for a revoked or deregistered steward
-// and reports whether it did. The tenant's refresh policy has no part in it. The
-// answer is 403 and not 404, because on 404 a steward registers again by itself.
-// extras are added to the details of the audit event.
-func (s *Server) refuseRetiredRefresh(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, deviceID, action string, extras map[string]interface{}) bool {
-	message, retired := retiredRefreshMessages[record.Status]
-	if !retired {
+// refuseRefreshByStatus is the status check of the refresh handshake. It answers 403
+// with an audit event for a status in refreshStatusRefusals and reports whether it did.
+// On 404 a steward registers again by itself; on 403 it does not. extras are added to
+// the details of the audit event.
+func (s *Server) refuseRefreshByStatus(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, deviceID, action string, extras map[string]interface{}) bool {
+	message, refused := refreshStatusRefusals[record.Status]
+	if !refused {
 		return false
 	}
 	details := map[string]interface{}{"decision": "denied", "reason": string(record.Status)}
@@ -152,24 +150,24 @@ func (s *Server) refuseRetiredRefresh(w http.ResponseWriter, r *http.Request, re
 	return true
 }
 
-// retiredStewardError reports that the steward was revoked or deregistered after
-// the caller's gate read its record.
-type retiredStewardError struct {
-	record *business.StewardRecord // as read by checkNotRetired
+// stewardStatusError reports a status in refreshStatusRefusals, read after the caller's
+// first status check.
+type stewardStatusError struct {
+	record *business.StewardRecord // as read by checkStoredStatus
 
-	// withheldSerial is the serial of a certificate that was signed before the steward was
-	// retired and is not handed out; empty when nothing was signed.
-	withheldSerial string
+	// signedSerial is the serial of the certificate that was signed before the status was
+	// read; empty when nothing was signed.
+	signedSerial string
 }
 
-func (e *retiredStewardError) Error() string {
+func (e *stewardStatusError) Error() string {
 	return "steward is " + string(e.record.Status)
 }
 
-// checkNotRetired reads the steward's durable record again, for a step that comes
-// after the gate. It returns a *retiredStewardError for a revoked or deregistered
-// steward, and another error when the record cannot be read.
-func (s *Server) checkNotRetired(ctx context.Context, stewardID string) error {
+// checkStoredStatus reads the steward's durable record again, for a step that comes
+// after the first status check. It returns a *stewardStatusError for a status in
+// refreshStatusRefusals, and another error when the record cannot be read.
+func (s *Server) checkStoredStatus(ctx context.Context, stewardID string) error {
 	if s.stewardStore == nil {
 		return fmt.Errorf("steward store unavailable")
 	}
@@ -177,51 +175,51 @@ func (s *Server) checkNotRetired(ctx context.Context, stewardID string) error {
 	if err != nil {
 		return fmt.Errorf("failed to read the steward record again: %w", err)
 	}
-	if _, retired := retiredRefreshMessages[current.Status]; retired {
-		return &retiredStewardError{record: current}
+	if _, refused := refreshStatusRefusals[current.Status]; refused {
+		return &stewardStatusError{record: current}
 	}
 	return nil
 }
 
-// refuseRetiredSince answers a step that stopped with a retiredStewardError as
-// refuseRetiredRefresh does, and reports whether it did. The audit event names the
-// serial of a certificate that was signed and withheld.
-func (s *Server) refuseRetiredSince(w http.ResponseWriter, r *http.Request, err error, deviceID, action string, extras map[string]interface{}) bool {
-	var retired *retiredStewardError
-	if !errors.As(err, &retired) {
+// refuseRefreshByError answers a step that stopped with a stewardStatusError as
+// refuseRefreshByStatus does, and reports whether it did. The audit event names the
+// serial of the certificate when one was signed.
+func (s *Server) refuseRefreshByError(w http.ResponseWriter, r *http.Request, err error, deviceID, action string, extras map[string]interface{}) bool {
+	var statusErr *stewardStatusError
+	if !errors.As(err, &statusErr) {
 		return false
 	}
 	details := map[string]interface{}{}
-	if retired.withheldSerial != "" {
-		details["withheld_cert_serial"] = retired.withheldSerial
+	if statusErr.signedSerial != "" {
+		details["withheld_cert_serial"] = statusErr.signedSerial
 	}
 	for k, v := range extras {
 		details[k] = v
 	}
-	return s.refuseRetiredRefresh(w, r, retired.record, deviceID, action, details)
+	return s.refuseRefreshByStatus(w, r, statusErr.record, deviceID, action, details)
 }
 
-// withheld notes in err, when it is a retiredStewardError, that the certificate with the
-// given serial was signed and is not handed out.
-func withheld(err error, serial string) error {
-	var retired *retiredStewardError
-	if errors.As(err, &retired) {
-		retired.withheldSerial = serial
+// withSignedSerial notes the serial of the signed certificate in err when it is a
+// stewardStatusError.
+func withSignedSerial(err error, serial string) error {
+	var statusErr *stewardStatusError
+	if errors.As(err, &statusErr) {
+		statusErr.signedSerial = serial
 	}
 	return err
 }
 
-// endedByDecommission is called right after refresh request pendingID was written. A
-// decommission writes the steward's record first and then ends the requests it finds;
-// this request was written first and the record is read now, so one of the two ends it.
-// It answers 403 and reports true when the steward was retired meanwhile. When the
-// record cannot be read the request stays: the approval and the claim read it again.
-func (s *Server) endedByDecommission(w http.ResponseWriter, r *http.Request, stewardID, deviceID, pendingID, action string) bool {
-	err := s.checkNotRetired(r.Context(), stewardID)
+// refuseStoredRefresh repeats the status check right after refresh request pendingID was
+// written; it must follow the write. When the check refuses, it answers 403, expires the
+// request and reports true. When the record cannot be read the request stays, because
+// each later step checks the status itself. signedSerial names the certificate that the
+// request holds, or is empty.
+func (s *Server) refuseStoredRefresh(w http.ResponseWriter, r *http.Request, stewardID, deviceID, pendingID, signedSerial, action string) bool {
+	err := withSignedSerial(s.checkStoredStatus(r.Context(), stewardID), signedSerial)
 	if err == nil {
 		return false
 	}
-	if !s.refuseRetiredSince(w, r, err, deviceID, action, map[string]interface{}{"pending_id": logging.SanitizeLogValue(pendingID)}) {
+	if !s.refuseRefreshByError(w, r, err, deviceID, action, map[string]interface{}{"pending_id": logging.SanitizeLogValue(pendingID)}) {
 		s.logger.Warn("Failed to check the steward after writing its refresh request",
 			"pending_id", logging.SanitizeLogValue(pendingID), "error", logging.SanitizeLogValue(err.Error()))
 		return false
@@ -230,24 +228,23 @@ func (s *Server) endedByDecommission(w http.ResponseWriter, r *http.Request, ste
 	return true
 }
 
-// refuseEarlierRegistration refuses the approval of a request that an earlier steward of
-// the device made: the request is older than the registration of the device's steward,
-// and the device had a steward that is deregistered now. It ends the request, answers 409
-// and reports true. The age alone does not decide, because a storage migration writes
-// every record anew with a later registration time. The registration time is cut to the
-// second, so that a small clock difference between two nodes refuses no request.
+// refuseEarlierRegistration handles a request that is older than the registration of the
+// device's steward when the device has an earlier, deregistered record. It expires the
+// request, answers 409 and reports true. The age alone does not decide, because a storage
+// migration writes every record anew with a later registration time. The registration time
+// is cut to the second to allow for a small clock difference between two nodes.
 func (s *Server) refuseEarlierRegistration(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, entry *business.PendingRefreshEntry) bool {
 	if !entry.CreatedAt.Before(record.RegisteredAt.Truncate(time.Second)) {
 		return false
 	}
-	retired, err := s.stewardStore.ListStewardsByStatus(r.Context(), business.StewardStatusDeregistered)
+	earlier, err := s.stewardStore.ListStewardsByStatus(r.Context(), business.StewardStatusDeregistered)
 	if err != nil {
 		s.logger.Error("Failed to look up earlier stewards of the device for refresh approval",
 			"pending_id", logging.SanitizeLogValue(entry.PendingID), "error", logging.SanitizeLogValue(err.Error()))
 		s.writeStatusError(w, http.StatusInternalServerError, "failed to get steward")
 		return true
 	}
-	if !slices.ContainsFunc(retired, func(old *business.StewardRecord) bool {
+	if !slices.ContainsFunc(earlier, func(old *business.StewardRecord) bool {
 		return old.DeviceID == entry.DeviceID && old.TenantID == entry.TenantID
 	}) {
 		return false
@@ -264,8 +261,8 @@ func (s *Server) refuseEarlierRegistration(w http.ResponseWriter, r *http.Reques
 // ---- Handlers ---------------------------------------------------------------
 
 // handleRefreshChallenge handles POST /api/v1/stewards/{device_id}/refresh/challenge.
-// The steward's status is the authoritative pre-nonce gate: a revoked or deregistered
-// steward receives 403 before any nonce is generated (ADR-010 §3
+// The steward's status is the authoritative pre-nonce gate: a status that the handshake
+// does not accept receives 403 before any nonce is generated (ADR-010 §3
 // revocation-before-PoP invariant).
 //
 // Pre-authentication credential-refresh handshake (ADR-010 §2): {device_id} is
@@ -310,8 +307,8 @@ func (s *Server) handleRefreshChallenge(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	// Retired-steward gate — MUST be checked before generating any nonce.
-	if s.refuseRetiredRefresh(w, r, record, deviceID, "refresh_challenge_rejected", nil) {
+	// Status gate — MUST be checked before generating any nonce.
+	if s.refuseRefreshByStatus(w, r, record, deviceID, "refresh_challenge_rejected", nil) {
 		return
 	}
 
@@ -396,7 +393,7 @@ func (s *Server) issueRefreshNonce(w http.ResponseWriter, r *http.Request, recor
 }
 
 // handleRefreshComplete handles POST /api/v1/stewards/{device_id}/refresh/complete.
-// Gate order (ADR-010 §3): (1) lookup, (2) revoked or deregistered, (3) CSR validation,
+// Gate order (ADR-010 §3): (1) lookup, (2) steward status, (3) CSR validation,
 // (4) nonce, (5) IssuedAt, (6) consume nonce, (7) PoP verify, (8) lifecycle
 // policy, (9) issue cert or queue. Audit is emitted before WriteHeader on every
 // outcome. CSR validation (Issue #3781) is a pure request-format check —
@@ -464,9 +461,8 @@ func (s *Server) handleRefreshComplete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Gate (2): retired steward — PoPVerifier must NEVER be called for a revoked or
-	// deregistered one.
-	if s.refuseRetiredRefresh(w, r, record, deviceID, "refresh_rejected", nil) {
+	// Gate (2): steward status — PoPVerifier must NEVER be called after a refusal here.
+	if s.refuseRefreshByStatus(w, r, record, deviceID, "refresh_rejected", nil) {
 		return
 	}
 
@@ -524,9 +520,9 @@ func (s *Server) routeRefreshByLifecycle(w http.ResponseWriter, r *http.Request,
 		s.handleRefreshQueueEntry(w, r, record, deviceID, req.Provenance, req.CSRPEM, 0, 0, "archived")
 
 	default:
-		// active / registered / dormant / lost / locked — consult
-		// policy. A locked steward renews under the same rules as any other
-		// (Issue #5673): the locked state adds no queueing reason, keeps its
+		// every other status that gate (2) lets through — consult
+		// policy. A tampered steward renews under the same rules as any other
+		// (Issue #5673): the tampered state adds no queueing reason, keeps its
 		// status through issuance, and receives a certificate-only response.
 		if s.refreshPolicyStore == nil {
 			// No policy store: default to require_approval.
@@ -776,7 +772,7 @@ func (s *Server) handleRefreshClaim(w http.ResponseWriter, r *http.Request) {
 		s.writeStatusError(w, http.StatusInternalServerError, "failed to look up device")
 		return
 	}
-	if s.refuseRetiredRefresh(w, r, record, deviceID, "refresh_claim_rejected", nil) {
+	if s.refuseRefreshByStatus(w, r, record, deviceID, "refresh_claim_rejected", nil) {
 		return
 	}
 	if !s.verifyRefreshProof(w, r, record, deviceID, req.Nonce, req.Signature, req.KeyAlgorithm, req.IssuedAt) {
@@ -828,7 +824,7 @@ func (s *Server) deliverApprovedRefresh(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	// The certificate names the steward it was signed for. The device can belong to
-	// another steward now, when it registered again after a decommission.
+	// another steward now, when it registered again.
 	if !bundleIsForSteward(entry.ClaimBundle, record.ID) {
 		s.emitRefreshAudit(r.Context(), deviceID, record.TenantID,
 			business.AuditEventSecurityEvent, "refresh_claim_rejected",
@@ -839,7 +835,7 @@ func (s *Server) deliverApprovedRefresh(w http.ResponseWriter, r *http.Request, 
 	}
 	// The proof took time since the gate, so the record is read again before the bundle
 	// is taken.
-	if err := s.checkNotRetired(r.Context(), record.ID); err != nil {
+	if err := s.checkStoredStatus(r.Context(), record.ID); err != nil {
 		s.answerFailedClaim(w, r, deviceID, entry.PendingID, err)
 		return
 	}
@@ -870,10 +866,10 @@ func (s *Server) deliverApprovedRefresh(w http.ResponseWriter, r *http.Request, 
 }
 
 // answerFailedClaim answers a claim whose steward could not be confirmed directly
-// before the delivery: the refusal for a steward retired since the gate, 500 when the
-// record cannot be read. The request stays approved in the second case.
+// before the delivery: the refusal of the status check, 500 when the record
+// cannot be read. The request stays approved in the second case.
 func (s *Server) answerFailedClaim(w http.ResponseWriter, r *http.Request, deviceID, pendingID string, err error) {
-	if s.refuseRetiredSince(w, r, err, deviceID, "refresh_claim_rejected",
+	if s.refuseRefreshByError(w, r, err, deviceID, "refresh_claim_rejected",
 		map[string]interface{}{"pending_id": logging.SanitizeLogValue(pendingID)}) {
 		return
 	}
@@ -883,8 +879,8 @@ func (s *Server) answerFailedClaim(w http.ResponseWriter, r *http.Request, devic
 }
 
 // bundleIsForSteward reports whether the client certificate of a stored claim bundle
-// was signed for stewardID. It reads the certificate, because the bundle of a locked
-// steward carries no steward ID field.
+// was signed for stewardID. It reads the certificate, because a
+// certificate-only bundle has no steward ID field.
 func bundleIsForSteward(bundle []byte, stewardID string) bool {
 	var resp RefreshCompleteResponse
 	if err := json.Unmarshal(bundle, &resp); err != nil {
@@ -969,7 +965,7 @@ func (s *Server) handleRefreshByPolicy(
 		}
 		// No stored provenance baseline, or sufficient provenance match: issue cert immediately.
 		resp, _, err := s.buildRefreshClaimResponse(r.Context(), record, csrPEM)
-		if s.refuseRetiredSince(w, r, err, deviceID, "refresh_rejected", nil) {
+		if s.refuseRefreshByError(w, r, err, deviceID, "refresh_rejected", nil) {
 			return
 		}
 		if err != nil {
@@ -1042,7 +1038,7 @@ func (s *Server) handleRefreshQueueEntry(
 		s.writeStatusError(w, http.StatusInternalServerError, "failed to queue refresh request")
 		return
 	}
-	if s.endedByDecommission(w, r, record.ID, deviceID, pendingID, "refresh_rejected") {
+	if s.refuseStoredRefresh(w, r, record.ID, deviceID, pendingID, "", "refresh_rejected") {
 		return
 	}
 
@@ -1073,15 +1069,12 @@ func (s *Server) supersedeOpenRefreshes(ctx context.Context, deviceID, tenantID 
 	s.expireRefreshes(ctx, deviceID, tenantID, business.PendingRefreshStatusPending)
 }
 
-// endRefreshesOfDecommissioned expires the refresh requests of a steward that was
-// just deregistered, both those that wait for an approval and those approved and not
-// yet collected, so that none is used after the device has registered again. record
-// is the steward's record; nil, or one without a device ID, has no requests. When
-// another live steward of the tenant already holds the device, the requests are that
-// steward's and stay. Best-effort, a failure is logged only: the refresh gates refuse a
-// deregistered steward whatever its requests say, and for the device's next steward an
-// approval refuses an earlier request and a claim an earlier certificate.
-func (s *Server) endRefreshesOfDecommissioned(ctx context.Context, record *business.StewardRecord) {
+// expireDeviceRefreshes expires the pending and approved refresh requests of record's
+// device. record is a steward that was just deregistered; nil, or one without a device
+// ID, has no requests. When another live steward of the tenant already holds the device,
+// the requests are that steward's and stay. Best-effort: a failure is logged only,
+// because every later step checks the stored status itself.
+func (s *Server) expireDeviceRefreshes(ctx context.Context, record *business.StewardRecord) {
 	if s.pendingRefreshStore == nil || record == nil || record.DeviceID == "" {
 		return
 	}
@@ -1122,9 +1115,9 @@ func (s *Server) expireRefresh(ctx context.Context, pendingID string) {
 // controller never generates or sees a private key for this credential.
 // The returned serial is non-empty whenever signing succeeded, even if a later
 // step returned an error, so callers can audit the issuance regardless.
-// The error is a *retiredStewardError when the steward was revoked or deregistered
-// after the caller's gate. With no serial nothing was signed; with one, the steward was
-// retired after the signature and the caller must not hand the certificate out.
+// The error is a *stewardStatusError when the stored status changed after the caller's
+// check. The serial is empty when nothing was signed. The caller uses the certificate
+// only when the error is nil.
 func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business.StewardRecord, csrPEM string) (*RefreshCompleteResponse, string, error) {
 	if s.certManager == nil {
 		return nil, "", fmt.Errorf("certificate manager not initialized")
@@ -1149,8 +1142,8 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 	// The gate read may be stale: re-check the durable record so a steward that
 	// became tampered meanwhile also gets the narrow response.
 	if record.Status == business.StewardStatusTampered || s.stewardIsTampered(ctx, record.ID) {
-		if err := s.checkNotRetired(ctx, record.ID); err != nil {
-			return nil, serial, withheld(err, serial)
+		if err := s.checkStoredStatus(ctx, record.ID); err != nil {
+			return nil, serial, withSignedSerial(err, serial)
 		}
 		s.emitRefreshAudit(ctx, record.DeviceID, record.TenantID,
 			business.AuditEventAuthentication, auditActionTamperRenewal,
@@ -1190,7 +1183,7 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 	}
 
 	if err := s.restoreRegisteredStatusAfterRefresh(ctx, record); err != nil {
-		return nil, serial, withheld(err, serial)
+		return nil, serial, withSignedSerial(err, serial)
 	}
 
 	s.logger.Info("Issued refresh certificate",
@@ -1202,7 +1195,7 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 
 // signRefreshCertificate signs the public key of csrPEM into a client certificate for
 // stewardID and returns it with its validity in days. The steward's durable record is
-// read directly before the signature (checkNotRetired).
+// read directly before the signature (checkStoredStatus).
 func (s *Server) signRefreshCertificate(ctx context.Context, stewardID, csrPEM string) (*cert.Certificate, int, error) {
 	validityDays := 365
 	if s.cfg.Certificate != nil && s.cfg.Certificate.ClientCertValidityDays > 0 {
@@ -1213,7 +1206,7 @@ func (s *Server) signRefreshCertificate(ctx context.Context, stewardID, csrPEM s
 	if err != nil {
 		return nil, 0, fmt.Errorf("failed to parse refresh certificate signing request: %w", err)
 	}
-	if err := s.checkNotRetired(ctx, stewardID); err != nil {
+	if err := s.checkStoredStatus(ctx, stewardID); err != nil {
 		return nil, 0, err
 	}
 	clientCert, err := s.certManager.SignClientCertificateRequest(csr.PublicKey, &cert.ClientCertConfig{
@@ -1249,8 +1242,8 @@ func (s *Server) currentSigningCertBundle() (leafPEM, bundlePEM []byte, err erro
 // restoreRegisteredStatusAfterRefresh promotes the steward of record back to
 // registered after refresh certificate issuance, in the durable store and then in
 // this node's registry entry. The durable store decides: the entry changes only when
-// the record did. It returns a *retiredStewardError when the record did not change
-// because the steward was revoked or deregistered; any other failure is logged only.
+// the record did. It returns a *stewardStatusError when the record did not change
+// because of its status; any other failure is logged only.
 func (s *Server) restoreRegisteredStatusAfterRefresh(ctx context.Context, record *business.StewardRecord) error {
 	if s.stewardStore == nil {
 		return nil
@@ -1272,13 +1265,13 @@ func (s *Server) restoreRegisteredStatusAfterRefresh(ctx context.Context, record
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
 	}
 	if !restored {
-		var retired *retiredStewardError
-		if errors.As(s.checkNotRetired(ctx, record.ID), &retired) {
-			return retired
+		var statusErr *stewardStatusError
+		if errors.As(s.checkStoredStatus(ctx, record.ID), &statusErr) {
+			return statusErr
 		}
 		return nil
 	}
-	// A steward that was locked since the transition keeps that in the entry too.
+	// A lock set since the transition stays in the entry too.
 	if s.controllerService != nil && !s.stewardIsTampered(ctx, record.ID) {
 		if err := s.controllerService.UpdateStewardStatus(record.ID, "registered"); err != nil {
 			s.logger.Warn("Failed to update steward status after refresh cert issuance",
@@ -1534,7 +1527,7 @@ func (s *Server) handleApproveRefresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !s.storeApprovedRefresh(w, r, record, entry, bundle) {
+	if !s.storeApprovedRefresh(w, r, record, entry, bundle, certSerial) {
 		return
 	}
 
@@ -1567,11 +1560,8 @@ func (s *Server) handleApproveRefresh(w http.ResponseWriter, r *http.Request) {
 }
 
 // approvableSteward returns the steward whose pending refresh entry may be approved now.
-// The caller has authorized entry.TenantID. On false the response has been written.
-//
-// The steward can be revoked or deregistered after its refresh was queued; approving it
-// then must not issue a certificate. That gate is the one of the challenge and complete
-// paths.
+// The caller has authorized entry.TenantID. On false the response has been written. The
+// status check is the one of the challenge and complete paths.
 func (s *Server) approvableSteward(w http.ResponseWriter, r *http.Request, entry *business.PendingRefreshEntry) (*business.StewardRecord, bool) {
 	if s.stewardStore == nil {
 		s.writeStatusError(w, http.StatusServiceUnavailable, "steward store unavailable")
@@ -1585,19 +1575,18 @@ func (s *Server) approvableSteward(w http.ResponseWriter, r *http.Request, entry
 	if !ok {
 		return nil, false
 	}
-	if s.refuseRetiredRefresh(w, r, record, entry.DeviceID, "refresh_admin_approve_rejected",
+	if s.refuseRefreshByStatus(w, r, record, entry.DeviceID, "refresh_admin_approve_rejected",
 		map[string]interface{}{"pending_id": logging.SanitizeLogValue(entry.PendingID)}) {
 		return nil, false
 	}
 	return record, !s.refuseEarlierRegistration(w, r, record, entry)
 }
 
-// refuseEndedRefresh answers the approval of a refresh that is not pending. A
-// decommission ends the requests of its steward, so the answer is the refusal for a
-// retired steward when the device still belongs to one, and 409 otherwise.
+// refuseEndedRefresh answers the approval of a refresh that is not pending: with the
+// refusal of the status check when it applies to the device's steward, and 409 otherwise.
 func (s *Server) refuseEndedRefresh(w http.ResponseWriter, r *http.Request, entry *business.PendingRefreshEntry) {
 	record, err := s.stewardStore.GetStewardByDeviceIDForTenant(r.Context(), entry.DeviceID, entry.TenantID)
-	if err == nil && s.refuseRetiredRefresh(w, r, record, entry.DeviceID, "refresh_admin_approve_rejected",
+	if err == nil && s.refuseRefreshByStatus(w, r, record, entry.DeviceID, "refresh_admin_approve_rejected",
 		map[string]interface{}{"pending_id": logging.SanitizeLogValue(entry.PendingID)}) {
 		return
 	}
@@ -1606,7 +1595,7 @@ func (s *Server) refuseEndedRefresh(w http.ResponseWriter, r *http.Request, entr
 
 // storeApprovedRefresh stores the certificate bundle of an approved refresh and marks
 // the entry approved. On false the response has been written.
-func (s *Server) storeApprovedRefresh(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, entry *business.PendingRefreshEntry, bundle []byte) bool {
+func (s *Server) storeApprovedRefresh(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, entry *business.PendingRefreshEntry, bundle []byte, serial string) bool {
 	pendingID := entry.PendingID
 	if err := s.pendingRefreshStore.StoreClaimBundle(r.Context(), pendingID, bundle); err != nil {
 		s.logger.Error("Failed to store claim bundle", "pending_id", logging.SanitizeLogValue(pendingID), "error", logging.SanitizeLogValue(err.Error()))
@@ -1618,13 +1607,13 @@ func (s *Server) storeApprovedRefresh(w http.ResponseWriter, r *http.Request, re
 		s.writeStatusError(w, http.StatusInternalServerError, "failed to update refresh status")
 		return false
 	}
-	return !s.endedByDecommission(w, r, record.ID, entry.DeviceID, pendingID, "refresh_admin_approve_rejected")
+	return !s.refuseStoredRefresh(w, r, record.ID, entry.DeviceID, pendingID, serial, "refresh_admin_approve_rejected")
 }
 
 // answerFailedApproval writes the response for an approval that issued no usable
-// certificate: the refusal for a steward retired since the gate, 500 otherwise.
+// certificate: the refusal of the status check, or 500.
 func (s *Server) answerFailedApproval(w http.ResponseWriter, r *http.Request, entry *business.PendingRefreshEntry, err error) {
-	if s.refuseRetiredSince(w, r, err, entry.DeviceID, "refresh_admin_approve_rejected",
+	if s.refuseRefreshByError(w, r, err, entry.DeviceID, "refresh_admin_approve_rejected",
 		map[string]interface{}{"pending_id": logging.SanitizeLogValue(entry.PendingID)}) {
 		return
 	}

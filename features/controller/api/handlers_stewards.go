@@ -714,6 +714,7 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 	stewardInfo.UseRecordedHeartbeat(durableRec)
 	apiStewardInfo.LastSeen = stewardInfo.LastHeartbeat
 	s.attachTamperCodesTo(r.Context(), &apiStewardInfo)
+	apiStewardInfo.Compliance = s.stewardDetailCompliance(r, stewardInfo)
 
 	// Include DNA information if available
 	if stewardInfo.DNA != nil {
@@ -1600,7 +1601,7 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to decommission steward", "INTERNAL_ERROR")
 		return
 	}
-	s.endRefreshesOfDecommissioned(r.Context(), record)
+	s.expireDeviceRefreshes(r.Context(), record)
 
 	// Update in-memory status — best-effort; durable storage already succeeded.
 	if err := s.controllerService.UpdateStewardStatus(stewardID, string(business.StewardStatusDeregistered)); err != nil {

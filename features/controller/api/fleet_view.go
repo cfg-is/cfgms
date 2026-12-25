@@ -154,6 +154,12 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 	}
 	setLauncherView(&info, business.LauncherReportOf(rec))
 	s.attachTamperCodesTo(r.Context(), &info)
+	if rec.TenantID == "" {
+		// The compliance reads refuse such a record: it does not say who may read it.
+		info.Compliance = &StewardComplianceInfo{Error: complianceUnavailable}
+	} else {
+		info.Compliance = s.stewardDetailCompliance(r, stewardFromRecord(rec))
+	}
 	s.writeSuccessResponse(w, info)
 }
 

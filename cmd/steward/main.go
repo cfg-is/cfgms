@@ -1057,13 +1057,17 @@ func awaitDisconnect(ctx context.Context, controllerState <-chan bool, logger lo
 	return false
 }
 
+// disconnectLimit is the time the disconnect of a client is given. The steward opens its
+// next connection only after the disconnect. A variable so tests can shorten it.
+var disconnectLimit = 15 * time.Second
+
 // waitAndDisconnect blocks until ctx ends, the controller locks this host or it
 // lifts the refusal of a pull (watchControllerLock), then disconnects. It returns
 // whether the steward goes on: false when ctx ended.
 func waitAndDisconnect(ctx context.Context, controllerState <-chan bool, transportCl *client.TransportClient, logger logging.Logger) bool {
 	again := awaitDisconnect(ctx, controllerState, logger)
 
-	disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), disconnectLimit)
 	defer disconnectCancel()
 	if err := transportCl.Disconnect(disconnectCtx); err != nil {
 		logger.Error("Error during transport disconnect",

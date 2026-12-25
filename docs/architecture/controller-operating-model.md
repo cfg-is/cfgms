@@ -2758,7 +2758,7 @@ The controller is the certificate authority and identity provider for stewards. 
 | HTTP 410 Gone | Already claimed (duplicate poll) — stop polling |
 | HTTP 200 `{"status":"denied"}` | Operator denied — steward should exit or re-register |
 | HTTP 200 `{"status":"expired"}` | Entry expired before operator acted — steward should re-register |
-| HTTP 409 | The device is held by another steward of the tenant, or the entry names a steward that is revoked or deregistered. No certificate is issued and the entry stays `claimed`. The device of a deregistered steward can register again with another token, or with a new device key; the device of a revoked steward needs a new device key |
+| HTTP 409 | The device is held by another steward of the tenant, or the entry names a steward that is revoked or deregistered. No certificate is handed out and the entry stays `claimed`. The device of a deregistered steward can register again with another token, or with a new device key; the device of a revoked steward needs a new device key |
 | HTTP 403 | Token tenant ≠ entry tenant (tenant isolation) |
 | HTTP 401 | Invalid or missing Bearer token |
 
