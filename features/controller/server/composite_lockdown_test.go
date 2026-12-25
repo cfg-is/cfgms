@@ -22,7 +22,6 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 	controllerTransport "github.com/cfgis/cfgms/features/controller/transport"
-	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -116,7 +115,7 @@ func newLockdownEnv(t *testing.T) *lockdownEnv {
 	c.SetLogStreamHandler(controllerTransport.NewLogStreamHandler(nil, nil, logger, controllerTransport.DefaultLogStreamConfig()))
 	c.SetTelemetryHandler(controllerTransport.NewTelemetryHandler(logger, nil).WithLockdown(ld))
 	c.SetTerminalHandler(controllerTransport.NewTerminalHandler(logger, nil, nil, nil, nil, nil))
-	osq := stewardosquery.NewOsqueryHandler(logger).WithLockdown(ld)
+	osq := stewardosquery.NewOsqueryHandler(logger, "").WithLockdown(ld)
 	c.SetOsqueryHandler(osq)
 	return &lockdownEnv{t: t, ld: ld, composite: c, cp: cp, osquery: osq}
 }
@@ -289,21 +288,13 @@ func TestCompositeLockdown_PerRPCClassificationForTamperedSteward(t *testing.T) 
 		// A tampered steward may open the stream (inbound accepted); a
 		// controller-originated query on it needs the operator marker.
 		stream := &osqueryIO{streamBase: base, in: make(chan *transportpb.OsqueryQueryResponse, 1), sent: make(chan *transportpb.OsqueryQueryRequest, 1)}
-		query := checkedOsqueryQuery(t)
 		done := make(chan error, 1)
 		go func() { done <- e.composite.OsqueryQuery(stream) }()
-		_, err := e.osquery.QuerySteward(context.Background(), "tampered-1", query, nil)
+		_, err := e.osquery.QuerySteward(context.Background(), "tampered-1", "file_info", nil)
 		assert.ErrorIs(t, err, controlplaneInterfaces.ErrStewardLockedDown)
 		close(stream.in)
 		require.NoError(t, <-done)
 	})
-}
-
-func checkedOsqueryQuery(t *testing.T) *osquerymodule.CheckedQuery {
-	t.Helper()
-	query, err := osquerymodule.CheckQuery("linux", []string{"os_version"}, "SELECT name FROM os_version")
-	require.NoError(t, err)
-	return query
 }
 
 // The OsqueryQuery refusal and the marker-allowed path, isolated from stream timing.
@@ -318,11 +309,10 @@ func TestCompositeLockdown_OsqueryQueryNeedsOperatorMarker(t *testing.T) {
 		assert.NoError(t, <-done, "the osquery stream ends cleanly when the steward closes it")
 	}()
 
-	query := checkedOsqueryQuery(t)
 	qctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	_, err := e.osquery.QuerySteward(qctx, "tampered-1", query, nil)
+	_, err := e.osquery.QuerySteward(qctx, "tampered-1", "file_info", nil)
 	require.Error(t, err)
 	assert.True(t, err == controlplaneInterfaces.ErrStewardLockedDown, "unmarked query is refused (or not yet connected), got %v", err)
 	select {
@@ -334,14 +324,10 @@ func TestCompositeLockdown_OsqueryQueryNeedsOperatorMarker(t *testing.T) {
 	opCtx := controlplaneInterfaces.WithOperatorOrigin(qctx, "operator-1")
 	go func() {
 		req := <-stream.sent
-		stream.in <- &transportpb.OsqueryQueryResponse{
-			StewardId: req.GetStewardId(), RequestId: req.GetRequestId(),
-			Outcome:   transportpb.OsqueryOutcome_OSQUERY_OUTCOME_COMPLETE,
-			TableJson: []byte(`{"columns":["name"],"rows":[]}`),
-		}
+		stream.in <- &transportpb.OsqueryQueryResponse{StewardId: req.GetStewardId(), CatalogId: req.GetCatalogId()}
 	}()
 	require.Eventually(t, func() bool {
-		_, err := e.osquery.QuerySteward(opCtx, "tampered-1", query, nil)
+		_, err := e.osquery.QuerySteward(opCtx, "tampered-1", "file_info", nil)
 		return err == nil
 	}, 3*time.Second, 10*time.Millisecond, "the operator-marked query is allowed")
 }

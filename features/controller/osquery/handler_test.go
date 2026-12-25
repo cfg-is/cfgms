@@ -7,10 +7,12 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/json"
 	"encoding/pem"
 	"fmt"
 	"io"
+	"os"
+	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -26,33 +28,309 @@ import (
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/controller/osquery"
-	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
+
+// makeScript creates an executable shell script in a temp dir and returns its path.
+func makeScript(t *testing.T, body string) string {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "fake-osquery-*")
+	require.NoError(t, err)
+	_, err = f.WriteString("#!/bin/sh\n" + body)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	require.NoError(t, os.Chmod(f.Name(), 0o700))
+	return f.Name()
+}
+
+// makeBatch creates a Windows batch script in a temp dir and returns its path.
+func makeBatch(t *testing.T, body string) string {
+	t.Helper()
+	f, err := os.CreateTemp(t.TempDir(), "fake-osquery-*.bat")
+	require.NoError(t, err)
+	_, err = f.WriteString("@echo off\n" + body)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+	return f.Name()
+}
+
+// newFakeOsquery returns a platform-appropriate fake osquery binary.
+func newFakeOsquery(t *testing.T, posixBody, windowsBody string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		return makeBatch(t, windowsBody)
+	}
+	return makeScript(t, posixBody)
+}
+
+// TestOsqueryHandler_UnrecognizedCatalogID_Rejected is the REQUIRED TEST for
+// AC3 (Issue #3566): an unrecognised catalog ID must be rejected before any
+// runQuery call. The fake binary would panic if called; the test verifies the
+// binary is never reached.
+func TestOsqueryHandler_UnrecognizedCatalogID_Rejected(t *testing.T) {
+	// Use a non-existent path: if runQuery were called, it would fail with a
+	// start-failure error, not an InvalidArgument gRPC status. We verify the
+	// returned error IS InvalidArgument, proving admission ran before execution.
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/tmp/should-never-be-called")
+
+	req := &transportpb.OsqueryQueryRequest{
+		CatalogId: "this-id-does-not-exist-in-the-catalog",
+	}
+	rows, err := h.Execute(context.Background(), req)
+
+	require.Error(t, err, "unknown catalog ID must be rejected")
+	assert.Nil(t, rows, "no rows must be returned on admission failure")
+
+	st, ok := status.FromError(err)
+	require.True(t, ok, "error must be a gRPC status error")
+	assert.Equal(t, codes.InvalidArgument, st.Code(),
+		"unknown catalog ID must produce InvalidArgument, not Internal or another code")
+	assert.Contains(t, st.Message(), "unknown query id",
+		"error message must identify the unknown-catalog-id rejection")
+}
+
+// TestOsqueryHandler_SQLMetacharacters_Rejected is the REQUIRED TEST for AC4
+// (Issue #3566): a parameter value containing SQL metacharacters must be
+// rejected for a template whose declared parameter type does not allow it.
+// The test covers the four metacharacter patterns from CLAUDE.md.
+func TestOsqueryHandler_SQLMetacharacters_Rejected(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/tmp/should-never-be-called")
+
+	// "file_info" uses a charset-typed "path" parameter — SQL metacharacters are
+	// always blocked for charset params regardless of the character whitelist.
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{"single_quote", "' OR 1=1 --"},
+		{"double_dash", "/etc/passwd--"},
+		{"semicolon", "/etc/passwd;DROP TABLE"},
+		{"UNION", "/etc/passwd UNION SELECT 1"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &transportpb.OsqueryQueryRequest{
+				CatalogId: "file_info",
+				Params:    map[string]string{"path": tt.value},
+			}
+			rows, err := h.Execute(context.Background(), req)
+
+			require.Error(t, err, "SQL metacharacter in param value must be rejected")
+			assert.Nil(t, rows)
+
+			st, ok := status.FromError(err)
+			require.True(t, ok)
+			assert.Equal(t, codes.InvalidArgument, st.Code(),
+				"metacharacter rejection must produce InvalidArgument")
+		})
+	}
+}
+
+// TestOsqueryHandler_AdmissionBeforeRunQuery is the REQUIRED TEST for AC5
+// (Issue #3566): catalog-ID lookup and parameter validation both happen in one
+// admission step before runQuery is called. The test verifies this by using a
+// binPath that does not exist: if runQuery were reached, it would return an
+// execution error (not InvalidArgument), making the assertion trivially fail.
+func TestOsqueryHandler_AdmissionBeforeRunQuery(t *testing.T) {
+	// binPath does not exist — if runQuery is called, Execute would return
+	// codes.Internal ("osquery execution failed"), not codes.InvalidArgument.
+	// A codes.InvalidArgument result proves the admission step fired first.
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/tmp/no-such-binary-for-admission-test")
+
+	tests := []struct {
+		name    string
+		req     *transportpb.OsqueryQueryRequest
+		wantMsg string
+	}{
+		{
+			name:    "unknown_catalog_id_rejected_before_run",
+			req:     &transportpb.OsqueryQueryRequest{CatalogId: "not-in-catalog"},
+			wantMsg: "unknown query id",
+		},
+		{
+			name: "bad_param_value_rejected_before_run",
+			req: &transportpb.OsqueryQueryRequest{
+				CatalogId: "file_info",
+				Params:    map[string]string{"path": "'; DROP TABLE stewards; --"},
+			},
+			wantMsg: "SQL metacharacter",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rows, err := h.Execute(context.Background(), tt.req)
+
+			require.Error(t, err)
+			assert.Nil(t, rows)
+
+			st, ok := status.FromError(err)
+			require.True(t, ok, "error must be a gRPC status error")
+			assert.Equal(t, codes.InvalidArgument, st.Code(),
+				"admission failure must produce InvalidArgument — Internal would mean runQuery was reached")
+			assert.Contains(t, strings.ToLower(st.Message()), strings.ToLower(tt.wantMsg),
+				"error message must identify the admission rejection reason")
+		})
+	}
+}
+
+// TestOsqueryHandler_ValidRequest_CallsRunQuery verifies the happy path: a valid
+// catalog ID with valid parameters reaches runQuery. Uses a fake binary that
+// returns a known JSON row to confirm the full path without a real osquery install.
+func TestOsqueryHandler_ValidRequest_CallsRunQuery(t *testing.T) {
+	bin := newFakeOsquery(t,
+		`echo '[{"hostname":"test-host","os_name":"linux","platform":"ubuntu","platform_like":"debian","version":"22.04","build":"","kernel_version":"5.15.0","arch":"x86_64"}]'`,
+		"echo [{\"hostname\":\"test-host\",\"os_name\":\"linux\",\"platform\":\"ubuntu\",\"platform_like\":\"debian\",\"version\":\"22.04\",\"build\":\"\",\"kernel_version\":\"5.15.0\",\"arch\":\"x86_64\"}]\n",
+	)
+
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), bin)
+	req := &transportpb.OsqueryQueryRequest{
+		CatalogId: "host_info",
+	}
+	rows, err := h.Execute(context.Background(), req)
+
+	require.NoError(t, err, "valid catalog query must succeed with the fake binary")
+	require.Len(t, rows, 1, "fake binary returns one row")
+	assert.Equal(t, "test-host", rows[0].GetColumns()["hostname"])
+}
+
+// TestOsqueryHandler_EnumParam_ValidValue verifies that an enum-typed parameter
+// with a declared allowed value passes admission and reaches runQuery.
+func TestOsqueryHandler_EnumParam_ValidValue(t *testing.T) {
+	bin := newFakeOsquery(t, `echo '[]'`, "echo []\n")
+
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), bin)
+	req := &transportpb.OsqueryQueryRequest{
+		CatalogId: "process_list",
+		Params:    map[string]string{"name_prefix": "cfgms"},
+	}
+	rows, err := h.Execute(context.Background(), req)
+
+	require.NoError(t, err, "valid enum param must pass admission and reach runQuery")
+	assert.Empty(t, rows)
+}
+
+// TestOsqueryHandler_EnumParam_InvalidValue verifies that an enum-typed parameter
+// with an unlisted value is rejected at admission (not passed to runQuery).
+func TestOsqueryHandler_EnumParam_InvalidValue(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/tmp/should-not-run")
+
+	req := &transportpb.OsqueryQueryRequest{
+		CatalogId: "process_list",
+		Params:    map[string]string{"name_prefix": "bash"},
+	}
+	rows, err := h.Execute(context.Background(), req)
+
+	require.Error(t, err, "unlisted enum value must be rejected at admission")
+	assert.Nil(t, rows)
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.InvalidArgument, st.Code())
+}
+
+// TestOsqueryHandler_MissingRequiredParam rejects a request that omits a
+// parameter declared as required by the catalog entry.
+func TestOsqueryHandler_MissingRequiredParam(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/tmp/should-not-run")
+
+	req := &transportpb.OsqueryQueryRequest{
+		CatalogId: "file_info",
+		Params:    map[string]string{}, // "path" is required
+	}
+	rows, err := h.Execute(context.Background(), req)
+
+	require.Error(t, err, "missing required parameter must be rejected at admission")
+	assert.Nil(t, rows)
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.InvalidArgument, st.Code())
+}
+
+// TestOsqueryHandler_UndeclaredParam rejects a request that supplies a parameter
+// not declared in the catalog entry's schema.
+func TestOsqueryHandler_UndeclaredParam(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/tmp/should-not-run")
+
+	req := &transportpb.OsqueryQueryRequest{
+		CatalogId: "host_info",                                  // host_info has no declared params
+		Params:    map[string]string{"injected": "extra-value"}, // not declared
+	}
+	rows, err := h.Execute(context.Background(), req)
+
+	require.Error(t, err, "undeclared parameter must be rejected at admission")
+	assert.Nil(t, rows)
+	st, ok := status.FromError(err)
+	require.True(t, ok)
+	assert.Equal(t, codes.InvalidArgument, st.Code())
+}
+
+// TestOsqueryHandler_CharsetParam_ValidPath verifies that a charset-typed "path"
+// parameter with only safe characters passes admission.
+func TestOsqueryHandler_CharsetParam_ValidPath(t *testing.T) {
+	bin := newFakeOsquery(t, `echo '[]'`, "echo []\n")
+
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), bin)
+	req := &transportpb.OsqueryQueryRequest{
+		CatalogId: "file_info",
+		Params:    map[string]string{"path": "/etc/os-release"},
+	}
+	rows, err := h.Execute(context.Background(), req)
+
+	require.NoError(t, err, "safe absolute path must pass charset validation")
+	assert.Empty(t, rows)
+}
+
+// TestOsqueryHandler_SanitizeLogValue_InErrorPath verifies that the handler
+// wraps err.Error() with logging.SanitizeLogValue in log entries. An error
+// value returned from RunQuery, ValidateParams, or LookupCatalogEntry carries
+// tainted input inside its message text; logging it unwrapped violates the
+// CLAUDE.md rule ("error values: logging.SanitizeLogValue(err.Error()), never err").
+// This source-scan asserts the specific call form, not merely symbol presence.
+func TestOsqueryHandler_SanitizeLogValue_InErrorPath(t *testing.T) {
+	src, err := os.ReadFile("handler.go")
+	require.NoError(t, err, "handler.go must be readable")
+
+	content := string(src)
+	if !strings.Contains(content, "logging.SanitizeLogValue(err.Error())") {
+		t.Error("handler.go must wrap err.Error() with logging.SanitizeLogValue in log entries — " +
+			"error values from RunQuery/ValidateParams carry tainted input per CLAUDE.md")
+	}
+}
+
+// TestOsqueryHandler_NoRawSQLOnWire verifies that the handler never logs or
+// uses the raw SQL query text from the wire. SQL text is resolved from the
+// catalog internally; only the catalog_id is accepted from the wire.
+func TestOsqueryHandler_NoRawSQLOnWire(t *testing.T) {
+	src, err := os.ReadFile("handler.go")
+	require.NoError(t, err)
+
+	// The handler must not reference any "sql" or "query_text" field from the
+	// OsqueryQueryRequest proto — those fields do not exist; the check guards
+	// against accidental future additions of a raw-SQL wire field.
+	content := string(src)
+	for _, forbidden := range []string{"GetSql(", "GetQueryText(", "GetRawSql("} {
+		assert.NotContains(t, content, forbidden,
+			fmt.Sprintf("handler.go must not access raw SQL from the wire request (%s would indicate a wire SQL field)", forbidden))
+	}
+}
 
 // ---------------------------------------------------------------------------
 // HandleGRPC stream recv loop tests (finding: recv loop had zero coverage)
 // ---------------------------------------------------------------------------
 
-// testCA is one in-memory CA for all tests: a key is slow to make.
-var testCA = sync.OnceValues(func() (*cfgcert.CA, error) {
+// newTestCA creates an in-memory CA for generating mTLS test certificates.
+func newTestCA(t *testing.T) *cfgcert.CA {
+	t.Helper()
 	ca, err := cfgcert.NewCA(&cfgcert.CAConfig{
 		Organization: "CFGMS Osquery Handler Test",
 		Country:      "US",
 		ValidityDays: 1,
 		KeySize:      2048,
 	})
-	if err != nil {
-		return nil, err
-	}
-	return ca, ca.Initialize(nil)
-})
-
-func newTestCA(t *testing.T) *cfgcert.CA {
-	t.Helper()
-	ca, err := testCA()
 	require.NoError(t, err)
+	require.NoError(t, ca.Initialize(nil))
 	return ca
 }
 
@@ -122,24 +400,28 @@ var _ grpc.BidiStreamingServer[transportpb.OsqueryQueryResponse, transportpb.Osq
 
 // TestOsqueryHandler_HandleGRPC_RecvLoop_EOF verifies that HandleGRPC processes
 // OsqueryQueryResponse frames from the steward and returns nil on clean EOF.
+// This exercises the recv loop body (lines ~176–190 of handler.go) that was
+// previously uncovered.
 func TestOsqueryHandler_HandleGRPC_RecvLoop_EOF(t *testing.T) {
 	ca := newTestCA(t)
 	peerCtx := newMTLSContext(t, ca, "steward-test-recv-001")
 
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/dev/null")
 	stream := &recvStream{
 		msgs: []*transportpb.OsqueryQueryResponse{
 			{
 				StewardId: "steward-test-recv-001",
-				RequestId: "nobody-waits",
-				TableJson: []byte("not even JSON: nobody decodes it"),
+				CatalogId: "host_info",
+				Rows: []*transportpb.OsqueryRow{
+					{Columns: map[string]string{"hostname": "test-host"}},
+				},
 			},
 		},
 		ctx: peerCtx,
 	}
 
 	err := h.HandleGRPC(stream)
-	require.NoError(t, err, "HandleGRPC must return nil after an answer nobody waits for and EOF")
+	require.NoError(t, err, "HandleGRPC must return nil after receiving rows and hitting EOF")
 }
 
 // TestOsqueryHandler_HandleGRPC_RecvLoop_NonEOFError verifies that HandleGRPC
@@ -149,7 +431,7 @@ func TestOsqueryHandler_HandleGRPC_RecvLoop_NonEOFError(t *testing.T) {
 	ca := newTestCA(t)
 	peerCtx := newMTLSContext(t, ca, "steward-test-recv-002")
 
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/dev/null")
 	stream := &recvStream{
 		errOnRecv: fmt.Errorf("simulated stream interruption"),
 		ctx:       peerCtx,
@@ -226,18 +508,14 @@ func (s *loopbackStream) RecvMsg(interface{}) error    { return nil }
 
 var _ grpc.BidiStreamingServer[transportpb.OsqueryQueryResponse, transportpb.OsqueryQueryRequest] = (*loopbackStream)(nil)
 
-// startStewardStream runs HandleGRPC for stewardID on a loopback stream; see
-// runStream.
+// startStewardStream runs HandleGRPC for stewardID on a loopback stream and
+// blocks until the stream is registered. The returned closer ends the stream and
+// waits for HandleGRPC to return, asserting its result.
 func startStewardStream(t *testing.T, h *osquery.OsqueryHandler, stewardID string) (*loopbackStream, func()) {
 	t.Helper()
-	stream := newLoopbackStream(newMTLSContext(t, newTestCA(t), stewardID))
-	return stream, runStream(t, h, stream)
-}
+	ca := newTestCA(t)
+	stream := newLoopbackStream(newMTLSContext(t, ca, stewardID))
 
-// runStream runs HandleGRPC on stream and blocks until the stream is registered.
-// The returned function ends the stream and waits for HandleGRPC to return.
-func runStream(t *testing.T, h *osquery.OsqueryHandler, stream *loopbackStream) func() {
-	t.Helper()
 	errCh := make(chan error, 1)
 	go func() { errCh <- h.HandleGRPC(stream) }()
 
@@ -247,7 +525,7 @@ func runStream(t *testing.T, h *osquery.OsqueryHandler, stream *loopbackStream) 
 		t.Fatalf("HandleGRPC returned before registering the stream: %v", err)
 	}
 
-	return func() {
+	return stream, func() {
 		stream.end()
 		select {
 		case err := <-errCh:
@@ -258,433 +536,262 @@ func runStream(t *testing.T, h *osquery.OsqueryHandler, stream *loopbackStream) 
 	}
 }
 
-// testQuery is a checked query for the tests.
-func testQuery(t *testing.T) *osquerymodule.CheckedQuery {
-	t.Helper()
-	q, err := osquerymodule.CheckQuery("linux", []string{"os_version"}, "SELECT name FROM os_version")
-	require.NoError(t, err)
-	return q
-}
+// TestQuerySteward_SuccessfulDispatch verifies the happy path: QuerySteward sends
+// an OsqueryQueryRequest carrying the steward ID, catalog ID and params on the
+// steward's open stream, and returns the rows from the response HandleGRPC routes
+// back to it.
+func TestQuerySteward_SuccessfulDispatch(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/dev/null")
+	stream, stop := startStewardStream(t, h, "steward-dispatch-001")
+	defer stop()
 
-// nextRequest returns the next request the controller sent on the stream.
-func nextRequest(t *testing.T, s *loopbackStream) *transportpb.OsqueryQueryRequest {
-	t.Helper()
-	select {
-	case req := <-s.sent:
-		return req
-	case <-time.After(10 * time.Second):
-		t.Fatal("no request reached the steward")
-		return nil
-	}
-}
-
-func complete(req *transportpb.OsqueryQueryRequest, name string) *transportpb.OsqueryQueryResponse {
-	return &transportpb.OsqueryQueryResponse{
-		StewardId: req.GetStewardId(), RequestId: req.GetRequestId(),
-		Outcome:   transportpb.OsqueryOutcome_OSQUERY_OUTCOME_COMPLETE,
-		TableJson: tableOf(name),
-	}
-}
-
-// tableOf returns encoded rows with the column name and these values.
-func tableOf(values ...string) []byte {
-	rows := make([][]string, len(values))
-	for i, value := range values {
-		rows[i] = []string{value}
-	}
-	return table([]string{"name"}, rows)
-}
-
-func table(columns []string, rows [][]string) []byte {
-	data, err := json.Marshal(map[string]any{"columns": columns, "rows": rows})
-	if err != nil {
-		panic(err)
-	}
-	return data
-}
-
-type queryResult struct {
-	answer *osquery.Answer
-	err    error
-}
-
-// startQuery runs QuerySteward in the background.
-func startQuery(ctx context.Context, t *testing.T, h *osquery.OsqueryHandler, stewardID string) <-chan queryResult {
-	t.Helper()
-	return startBudgetQuery(ctx, t, h, stewardID, nil)
-}
-
-func startBudgetQuery(ctx context.Context, t *testing.T, h *osquery.OsqueryHandler, stewardID string, budget *osquery.Budget) <-chan queryResult {
-	t.Helper()
-	q := testQuery(t)
-	done := make(chan queryResult, 1)
+	// Respond to the request the moment it lands on the wire.
 	go func() {
-		a, err := h.QuerySteward(ctx, stewardID, q, budget)
-		done <- queryResult{a, err}
+		req := <-stream.sent
+		stream.incoming <- &transportpb.OsqueryQueryResponse{
+			StewardId: req.GetStewardId(),
+			CatalogId: req.GetCatalogId(),
+			Rows: []*transportpb.OsqueryRow{
+				{Columns: map[string]string{"hostname": "host-a", "path": req.GetParams()["path"]}},
+			},
+		}
 	}()
-	return done
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	rows, err := h.QuerySteward(ctx, "steward-dispatch-001", "file_info",
+		map[string]string{"path": "/etc/os-release"})
+
+	require.NoError(t, err, "dispatch to a connected steward must succeed")
+	require.Len(t, rows, 1, "the steward's response rows must be returned to the caller")
+	assert.Equal(t, "host-a", rows[0].GetColumns()["hostname"])
+	assert.Equal(t, "/etc/os-release", rows[0].GetColumns()["path"],
+		"catalog params must reach the steward unchanged")
 }
 
-func wait(t *testing.T, done <-chan queryResult) queryResult {
-	t.Helper()
+// TestQuerySteward_NotConnected verifies that dispatching to a steward with no
+// open OsqueryQuery stream returns ErrStewardNotConnected rather than blocking.
+func TestQuerySteward_NotConnected(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/dev/null")
+
+	rows, err := h.QuerySteward(context.Background(), "steward-never-connected", "host_info", nil)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, osquery.ErrStewardNotConnected,
+		"an unconnected steward must produce ErrStewardNotConnected so the REST layer can report it per-steward")
+	assert.Nil(t, rows)
+}
+
+// TestQuerySteward_QueryAlreadyInFlight verifies the v1 one-query-per-steward
+// constraint: a second concurrent dispatch to the same steward is rejected
+// immediately rather than queued or blocked.
+func TestQuerySteward_QueryAlreadyInFlight(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/dev/null")
+	stream, stop := startStewardStream(t, h, "steward-inflight-001")
+	defer stop()
+
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := h.QuerySteward(context.Background(), "steward-inflight-001", "host_info", nil)
+		firstDone <- err
+	}()
+
+	// Receiving the request proves the first call has registered its waiting
+	// channel (QuerySteward sets entry.waiting before calling Send).
+	var first *transportpb.OsqueryQueryRequest
 	select {
-	case r := <-done:
-		return r
-	case <-time.After(15 * time.Second):
-		t.Fatal("QuerySteward did not return")
-		return queryResult{}
+	case first = <-stream.sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first query never reached the steward stream")
+	}
+
+	rows, err := h.QuerySteward(context.Background(), "steward-inflight-001", "process_list", nil)
+	require.Error(t, err, "a second concurrent query for the same steward must be rejected")
+	assert.Contains(t, err.Error(), "already in-flight")
+	assert.Nil(t, rows)
+	assert.NotErrorIs(t, err, osquery.ErrStewardNotConnected,
+		"an in-flight rejection must be distinguishable from a disconnected steward")
+
+	// Release the first query and confirm it completes normally.
+	stream.incoming <- &transportpb.OsqueryQueryResponse{
+		StewardId: first.GetStewardId(),
+		CatalogId: first.GetCatalogId(),
+	}
+	select {
+	case err := <-firstDone:
+		require.NoError(t, err, "the first in-flight query must still complete")
+	case <-time.After(5 * time.Second):
+		t.Fatal("first query did not complete after its response was delivered")
 	}
 }
 
-func TestQuerySteward_SendsTheCheckedQueryAndReturnsTheRows(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	stream, stop := startStewardStream(t, h, "steward-1")
-	defer stop()
-
-	done := startQuery(context.Background(), t, h, "steward-1")
-	req := nextRequest(t, stream)
-	assert.Equal(t, "steward-1", req.GetStewardId())
-	assert.Equal(t, testQuery(t).SQL(), req.GetSql())
-	assert.Equal(t, []string{"os_version"}, req.GetTables())
-	assert.NotEmpty(t, req.GetRequestId())
-	stream.incoming <- complete(req, "a")
-
-	r := wait(t, done)
-	require.NoError(t, r.err)
-	assert.Equal(t, &osquery.Answer{Columns: []string{"name"}, Rows: [][]string{{"a"}}}, r.answer)
-}
-
-func TestQuerySteward_WithoutStreamOrQuery(t *testing.T) {
-	h := osquery.NewOsqueryHandler(nil)
-	_, err := h.QuerySteward(context.Background(), "nobody", testQuery(t), nil)
-	assert.ErrorIs(t, err, osquery.ErrStewardNotConnected)
-	for _, q := range []*osquerymodule.CheckedQuery{nil, {}} {
-		_, err = h.QuerySteward(context.Background(), "nobody", q, nil)
-		assert.ErrorContains(t, err, "no checked query")
-	}
-}
-
-// TestQuerySteward_AnswersFindTheirQuery runs two queries on one stream and
-// answers them in the other order.
-func TestQuerySteward_AnswersFindTheirQuery(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	stream, stop := startStewardStream(t, h, "steward-1")
-	defer stop()
-
-	first := startQuery(context.Background(), t, h, "steward-1")
-	firstReq := nextRequest(t, stream)
-	second := startQuery(context.Background(), t, h, "steward-1")
-	secondReq := nextRequest(t, stream)
-	require.NotEqual(t, firstReq.GetRequestId(), secondReq.GetRequestId())
-
-	stream.incoming <- complete(secondReq, "second")
-	stream.incoming <- complete(firstReq, "first")
-	assert.Equal(t, "second", wait(t, second).answer.Rows[0][0])
-	assert.Equal(t, "first", wait(t, first).answer.Rows[0][0])
-}
-
-// TestQuerySteward_WrongAnswersReachNobody sends an answer in the name of another
-// steward, one with an unknown request id and a second one for the same request.
-func TestQuerySteward_WrongAnswersReachNobody(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	stream, stop := startStewardStream(t, h, "steward-1")
-	defer stop()
-
-	done := startQuery(context.Background(), t, h, "steward-1")
-	req := nextRequest(t, stream)
-	foreign := complete(req, "foreign")
-	foreign.StewardId = "steward-2"
-	unknown := complete(req, "unknown")
-	unknown.RequestId = "other"
-	stream.incoming <- foreign
-	stream.incoming <- unknown
-	stream.incoming <- complete(req, "right")
-	stream.incoming <- complete(req, "again")
-
-	r := wait(t, done)
-	require.NoError(t, r.err)
-	assert.Equal(t, "right", r.answer.Rows[0][0])
-
-	next := startQuery(context.Background(), t, h, "steward-1")
-	stream.incoming <- complete(nextRequest(t, stream), "next")
-	assert.Equal(t, "next", wait(t, next).answer.Rows[0][0])
-}
-
-func TestQuerySteward_LateAnswerReachesNobody(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	h.SetAnswerTimeout(50 * time.Millisecond)
-	stream, stop := startStewardStream(t, h, "steward-1")
-	defer stop()
-
-	late := startQuery(context.Background(), t, h, "steward-1")
-	lateReq := nextRequest(t, stream)
-	assert.ErrorIs(t, wait(t, late).err, osquery.ErrNoAnswerInTime)
-	assert.Zero(t, h.PendingQueries("steward-1"), "a query that ended must not stay in the list")
-
-	h.SetAnswerTimeout(10 * time.Second)
-	next := startQuery(context.Background(), t, h, "steward-1")
-	nextReq := nextRequest(t, stream)
-	stream.incoming <- complete(lateReq, "late")
-	stream.incoming <- complete(nextReq, "next")
-	assert.Equal(t, "next", wait(t, next).answer.Rows[0][0])
-}
-
-func TestQuerySteward_EndOfTheCaller(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	stream, stop := startStewardStream(t, h, "steward-1")
+// TestQuerySteward_ContextCancelled verifies that cancelling the caller's context
+// while the steward has not yet responded returns ctx.Err() and clears the
+// in-flight slot, so a later query for the same steward is not permanently locked out.
+func TestQuerySteward_ContextCancelled(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/dev/null")
+	stream, stop := startStewardStream(t, h, "steward-cancel-001")
 	defer stop()
 
 	ctx, cancel := context.WithCancel(context.Background())
-	done := startQuery(ctx, t, h, "steward-1")
-	nextRequest(t, stream)
-	cancel()
-	assert.ErrorIs(t, wait(t, done).err, context.Canceled)
-}
 
-// TestQuerySteward_StewardThatDoesNotRead proves that a blocked Send holds up
-// neither its caller nor the next one past the time limit.
-func TestQuerySteward_StewardThatDoesNotRead(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	h.SetAnswerTimeout(50 * time.Millisecond)
-	stream := newLoopbackStream(newMTLSContext(t, newTestCA(t), "steward-1"))
-	stream.sent = make(chan *transportpb.OsqueryQueryRequest) // nobody reads it
-	defer runStream(t, h, stream)()
+	resultCh := make(chan error, 1)
+	go func() {
+		_, err := h.QuerySteward(ctx, "steward-cancel-001", "host_info", nil)
+		resultCh <- err
+	}()
 
-	for range 2 {
-		assert.ErrorIs(t, wait(t, startQuery(context.Background(), t, h, "steward-1")).err, osquery.ErrNoAnswerInTime)
-	}
-	<-stream.sent // lets the blocked call end
-}
-
-func TestQuerySteward_StewardDisconnects(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	stream, stop := startStewardStream(t, h, "steward-1")
-
-	done := startQuery(context.Background(), t, h, "steward-1")
-	nextRequest(t, stream)
-	stop()
-	assert.ErrorIs(t, wait(t, done).err, osquery.ErrStewardDisconnected)
-	_, err := h.QuerySteward(context.Background(), "steward-1", testQuery(t), nil)
-	assert.ErrorIs(t, err, osquery.ErrStewardNotConnected)
-}
-
-// TestHandleGRPC_NewerStreamReplacesTheOldOne reconnects while the old stream is
-// still open: its query ends, the old call ends, and the end of the old call does
-// not remove the new stream.
-func TestHandleGRPC_NewerStreamReplacesTheOldOne(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	ca := newTestCA(t)
-	oldStream := newLoopbackStream(newMTLSContext(t, ca, "steward-1"))
-	oldEnded := make(chan error, 1)
-	go func() { oldEnded <- h.HandleGRPC(oldStream) }()
-	<-oldStream.registered
-	done := startQuery(context.Background(), t, h, "steward-1")
-	nextRequest(t, oldStream)
-
-	newStream := newLoopbackStream(newMTLSContext(t, ca, "steward-1"))
-	defer runStream(t, h, newStream)()
-
-	assert.ErrorIs(t, wait(t, done).err, osquery.ErrStewardDisconnected)
 	select {
-	case err := <-oldEnded:
-		assert.Equal(t, codes.Aborted, status.Code(err))
-	case <-time.After(10 * time.Second):
-		t.Fatal("the old stream was not ended")
+	case <-stream.sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("query never reached the steward stream")
 	}
-	oldStream.end()
-
-	next := startQuery(context.Background(), t, h, "steward-1")
-	newStream.incoming <- complete(nextRequest(t, newStream), "new")
-	r := wait(t, next)
-	require.NoError(t, r.err)
-	assert.Equal(t, "new", r.answer.Rows[0][0])
-}
-
-// TestHandleGRPC_EndsWithItsContext has a stream whose Recv never ends, as after the
-// revocation of the certificate: only the context that the handler sees ends.
-func TestHandleGRPC_EndsWithItsContext(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	ctx, cancel := context.WithCancel(newMTLSContext(t, newTestCA(t), "steward-1"))
-	stream := newLoopbackStream(ctx)
-	defer stream.end()
-	ended := make(chan error, 1)
-	go func() { ended <- h.HandleGRPC(stream) }()
-	<-stream.registered
-	done := startQuery(context.Background(), t, h, "steward-1")
-	nextRequest(t, stream)
 
 	cancel()
+
 	select {
-	case err := <-ended:
-		assert.Equal(t, codes.Canceled, status.Code(err))
-	case <-time.After(10 * time.Second):
-		t.Fatal("the call goes on after the end of its context")
+	case err := <-resultCh:
+		require.Error(t, err, "a cancelled caller must not block waiting for the steward")
+		assert.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("QuerySteward did not return after context cancellation")
 	}
-	assert.ErrorIs(t, wait(t, done).err, osquery.ErrStewardDisconnected)
-	_, err := h.QuerySteward(context.Background(), "steward-1", testQuery(t), nil)
-	assert.ErrorIs(t, err, osquery.ErrStewardNotConnected)
+
+	// The in-flight slot must have been released: a subsequent query succeeds.
+	go func() {
+		req := <-stream.sent
+		stream.incoming <- &transportpb.OsqueryQueryResponse{
+			StewardId: req.GetStewardId(),
+			CatalogId: req.GetCatalogId(),
+			Rows:      []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "after-cancel"}}},
+		}
+	}()
+
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel2()
+	rows, err := h.QuerySteward(ctx2, "steward-cancel-001", "host_info", nil)
+	require.NoError(t, err, "cancellation must release the in-flight slot for the next query")
+	require.Len(t, rows, 1)
+	assert.Equal(t, "after-cancel", rows[0].GetColumns()["hostname"])
 }
 
-func TestQuerySteward_SendFailure(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	stream := newLoopbackStream(newMTLSContext(t, newTestCA(t), "steward-1"))
+// TestQuerySteward_StewardDisconnectsDuringQuery verifies that when the steward's
+// stream ends while a query is waiting, the caller is released with a disconnect
+// error instead of hanging until its own context expires.
+func TestQuerySteward_StewardDisconnectsDuringQuery(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/dev/null")
+	stream, stop := startStewardStream(t, h, "steward-disconnect-001")
+	defer stop()
+
+	resultCh := make(chan error, 1)
+	go func() {
+		_, err := h.QuerySteward(context.Background(), "steward-disconnect-001", "host_info", nil)
+		resultCh <- err
+	}()
+
+	select {
+	case <-stream.sent:
+	case <-time.After(5 * time.Second):
+		t.Fatal("query never reached the steward stream")
+	}
+
+	// End the stream: HandleGRPC unregisters the entry and closes entry.done.
+	stream.end()
+
+	select {
+	case err := <-resultCh:
+		require.Error(t, err, "a waiting caller must be released when the steward disconnects")
+		assert.Contains(t, err.Error(), "steward disconnected during query")
+	case <-time.After(5 * time.Second):
+		t.Fatal("QuerySteward did not return after the steward disconnected")
+	}
+
+	// After the disconnect the steward is no longer registered.
+	_, err := h.QuerySteward(context.Background(), "steward-disconnect-001", "host_info", nil)
+	assert.ErrorIs(t, err, osquery.ErrStewardNotConnected,
+		"a disconnected steward must be deregistered from the stream registry")
+}
+
+// TestQuerySteward_SendFailureReleasesSlot verifies that a stream Send failure is
+// reported to the caller and does not leave the steward permanently marked as
+// having a query in flight.
+func TestQuerySteward_SendFailureReleasesSlot(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/dev/null")
+	stream, stop := startStewardStream(t, h, "steward-senderr-001")
+	defer stop()
+
 	stream.sendErr = fmt.Errorf("simulated transport failure")
-	defer runStream(t, h, stream)()
-	_, err := h.QuerySteward(context.Background(), "steward-1", testQuery(t), nil)
-	assert.ErrorContains(t, err, "sending request to steward")
+
+	rows, err := h.QuerySteward(context.Background(), "steward-senderr-001", "host_info", nil)
+	require.Error(t, err, "a Send failure must be surfaced to the caller")
+	assert.Contains(t, err.Error(), "sending request to steward")
+	assert.Nil(t, rows)
+
+	// The in-flight slot must be free again — otherwise one transport blip would
+	// wedge the steward for the lifetime of the stream.
+	stream.sendErr = nil
+	go func() {
+		req := <-stream.sent
+		stream.incoming <- &transportpb.OsqueryQueryResponse{
+			StewardId: req.GetStewardId(),
+			CatalogId: req.GetCatalogId(),
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err = h.QuerySteward(ctx, "steward-senderr-001", "host_info", nil)
+	require.NoError(t, err, "a failed Send must release the in-flight slot")
 }
 
-// TestQuerySteward_Outcomes covers what each answer of a steward becomes.
-func TestQuerySteward_Outcomes(t *testing.T) {
-	const (
-		complete    = transportpb.OsqueryOutcome_OSQUERY_OUTCOME_COMPLETE
-		partial     = transportpb.OsqueryOutcome_OSQUERY_OUTCOME_PARTIAL
-		refused     = transportpb.OsqueryOutcome_OSQUERY_OUTCOME_REFUSED
-		failed      = transportpb.OsqueryOutcome_OSQUERY_OUTCOME_FAILED
-		busy        = transportpb.OsqueryOutcome_OSQUERY_OUTCOME_BUSY
-		unavailable = transportpb.OsqueryOutcome_OSQUERY_OUTCOME_UNAVAILABLE
-	)
-	one := tableOf("1")
-	tests := []struct {
-		name    string
-		resp    *transportpb.OsqueryQueryResponse
-		wantErr error
-		check   func(t *testing.T, r queryResult)
-	}{
-		{"complete without rows", &transportpb.OsqueryQueryResponse{Outcome: complete, TableJson: tableOf()}, nil,
-			func(t *testing.T, r queryResult) {
-				assert.Empty(t, r.answer.Rows)
-				assert.False(t, r.answer.Partial)
-			}},
-		{"partial", &transportpb.OsqueryQueryResponse{Outcome: partial, Reason: "row\nlimit", TableJson: one}, nil,
-			func(t *testing.T, r queryResult) {
-				assert.Equal(t, &osquery.Answer{Columns: []string{"name"}, Rows: [][]string{{"1"}}, Partial: true, Reason: "row_limit"}, r.answer)
-			}},
-		{"complete without a table", &transportpb.OsqueryQueryResponse{Outcome: complete}, osquery.ErrMalformedAnswer, nil},
-		{"partial with rows of unlike length", &transportpb.OsqueryQueryResponse{
-			Outcome: partial, TableJson: table([]string{"a", "b"}, [][]string{{"1", "2"}, {"3"}})}, osquery.ErrMalformedAnswer, nil},
-		{"complete with too many rows", &transportpb.OsqueryQueryResponse{
-			Outcome: complete, TableJson: tableOf(make([]string, osquerymodule.MaxAnswerRows+1)...)}, osquery.ErrMalformedAnswer, nil},
-		{"refused with a reason", &transportpb.OsqueryQueryResponse{Outcome: refused, Reason: "no\nway", TableJson: one}, osquery.ErrRefused,
-			func(t *testing.T, r queryResult) { assert.Contains(t, r.err.Error(), ": no_way") }},
-		{"failed", &transportpb.OsqueryQueryResponse{Outcome: failed}, osquery.ErrQueryFailed, nil},
-		{"busy", &transportpb.OsqueryQueryResponse{Outcome: busy}, osquery.ErrStewardBusy, nil},
-		{"unavailable", &transportpb.OsqueryQueryResponse{Outcome: unavailable}, osquery.ErrUnavailable, nil},
-		{"unspecified", &transportpb.OsqueryQueryResponse{TableJson: one}, osquery.ErrUnknownOutcome, nil},
-		{"unknown", &transportpb.OsqueryQueryResponse{Outcome: 99}, osquery.ErrUnknownOutcome, nil},
-	}
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	stream, stop := startStewardStream(t, h, "steward-1")
-	defer stop()
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			done := startQuery(context.Background(), t, h, "steward-1")
-			req := nextRequest(t, stream)
-			tt.resp.StewardId, tt.resp.RequestId = req.GetStewardId(), req.GetRequestId()
-			stream.incoming <- tt.resp
-			r := wait(t, done)
-			if tt.wantErr != nil {
-				assert.ErrorIs(t, r.err, tt.wantErr)
-				assert.Nil(t, r.answer)
-			} else {
-				require.NoError(t, r.err)
-			}
-			if tt.check != nil {
-				tt.check(t, r)
-			}
-		})
-	}
-}
+// TestQuerySteward_ConcurrentStewardsIsolated verifies that dispatches to
+// different stewards proceed independently — the one-query-per-steward lock is
+// per stream entry, not global. Run under -race to cover the registry locking.
+func TestQuerySteward_ConcurrentStewardsIsolated(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger(), "/dev/null")
 
-// TestQuerySteward_TwoStewards runs queries on two stewards at once.
-func TestQuerySteward_TwoStewards(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	done := map[string]<-chan queryResult{}
-	for _, id := range []string{"steward-1", "steward-2"} {
-		stream, stop := startStewardStream(t, h, id)
+	const stewardCount = 4
+	streams := make([]*loopbackStream, stewardCount)
+	ids := make([]string, stewardCount)
+	for i := 0; i < stewardCount; i++ {
+		ids[i] = fmt.Sprintf("steward-concurrent-%03d", i)
+		stream, stop := startStewardStream(t, h, ids[i])
 		defer stop()
-		done[id] = startQuery(context.Background(), t, h, id)
-		go func() {
-			req := <-stream.sent
-			stream.incoming <- complete(req, req.GetStewardId())
-		}()
+		streams[i] = stream
+
+		go func(s *loopbackStream, id string) {
+			req := <-s.sent
+			s.incoming <- &transportpb.OsqueryQueryResponse{
+				StewardId: req.GetStewardId(),
+				CatalogId: req.GetCatalogId(),
+				Rows:      []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": id}}},
+			}
+		}(stream, ids[i])
 	}
-	for id, d := range done {
-		r := wait(t, d)
-		require.NoError(t, r.err)
-		assert.Equal(t, id, r.answer.Rows[0][0])
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	var wg sync.WaitGroup
+	results := make([]string, stewardCount)
+	errs := make([]error, stewardCount)
+	for i := 0; i < stewardCount; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			rows, err := h.QuerySteward(ctx, ids[idx], "host_info", nil)
+			errs[idx] = err
+			if len(rows) == 1 {
+				results[idx] = rows[0].GetColumns()["hostname"]
+			}
+		}(i)
 	}
-}
+	wg.Wait()
 
-// answerWith runs one query on the stream of steward-1, answers it with data and
-// returns the result.
-func answerWith(t *testing.T, h *osquery.OsqueryHandler, stream *loopbackStream, budget *osquery.Budget, data []byte) queryResult {
-	t.Helper()
-	done := startBudgetQuery(context.Background(), t, h, "steward-1", budget)
-	resp := complete(nextRequest(t, stream), "")
-	resp.TableJson = data
-	stream.incoming <- resp
-	return wait(t, done)
-}
-
-// TestQuerySteward_BudgetOfAQuestion proves that the queries of one question share
-// its limit, and that what no longer fits makes the answer partial.
-func TestQuerySteward_BudgetOfAQuestion(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	stream, stop := startStewardStream(t, h, "steward-1")
-	defer stop()
-	size := osquery.RowBytes([]string{"name"}, []string{"1"})
-	budget := osquery.SpentBudget(3*size + 1)
-
-	r := answerWith(t, h, stream, budget, tableOf("1", "2"))
-	require.NoError(t, r.err)
-	assert.False(t, r.answer.Partial)
-	assert.Len(t, r.answer.Rows, 2)
-
-	r = answerWith(t, h, stream, budget, table([]string{"name"}, [][]string{{"3"}, {"4", "too long"}}))
-	assert.ErrorIs(t, r.err, osquery.ErrMalformedAnswer)
-	assert.Equal(t, size+1, budget.Left(), "an answer that is refused takes nothing")
-
-	r = answerWith(t, h, stream, budget, tableOf("3", "4"))
-	require.NoError(t, r.err)
-	assert.Equal(t, [][]string{{"3"}}, r.answer.Rows, "the rows that fit stay")
-	assert.True(t, r.answer.Partial)
-	assert.Contains(t, r.answer.Reason, "32 MiB for all devices of the whole question")
-
-	r = answerWith(t, h, stream, budget, tableOf())
-	require.NoError(t, r.err)
-	assert.False(t, r.answer.Partial, "an answer without rows fits always")
-	assert.EqualValues(t, 32<<20, osquery.NewBudget().Left())
-}
-
-// TestQuerySteward_OneStewardCannotTakeTheWholeBudget has short values under long
-// names, which grow the most from the message to the answer of the API.
-func TestQuerySteward_OneStewardCannotTakeTheWholeBudget(t *testing.T) {
-	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
-	stream, stop := startStewardStream(t, h, "steward-1")
-	defer stop()
-	columns := make([]string, 256)
-	for i := range columns {
-		columns[i] = fmt.Sprintf("%0128d", i)
+	for i := 0; i < stewardCount; i++ {
+		require.NoError(t, errs[i], "concurrent dispatch to distinct stewards must not interfere")
+		assert.Equal(t, ids[i], results[i],
+			"each steward's response must be routed back to its own caller")
 	}
-	rows := make([][]string, 1000)
-	for i := range rows {
-		rows[i] = make([]string, len(columns))
-	}
-	budget := osquery.NewBudget()
-	r := answerWith(t, h, stream, budget, table(columns, rows))
-	require.NoError(t, r.err)
-	assert.True(t, r.answer.Partial)
-	assert.Contains(t, r.answer.Reason, "8 MiB for one device")
-	assert.NotEmpty(t, r.answer.Rows)
-	assert.GreaterOrEqual(t, budget.Left(), int64(osquery.QuestionBytes-osquery.StewardBytes))
-}
-
-// TestRowBytes compares the size with the JSON of the same row.
-func TestRowBytes(t *testing.T) {
-	row := map[string]string{"a": "<&>\"\\\x01", "name": "plain é", "none": ""}
-	data, err := json.Marshal(row)
-	require.NoError(t, err)
-	got := osquery.RowBytes([]string{"a", "name", "none"}, []string{row["a"], row["name"], row["none"]})
-	assert.Equal(t, int64(len(data)+2), got, "with the comma after the row and one after its last value")
 }

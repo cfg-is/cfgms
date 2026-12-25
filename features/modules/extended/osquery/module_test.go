@@ -7,7 +7,6 @@ import (
 	"context"
 	"errors"
 	"os"
-	"slices"
 	"testing"
 
 	"github.com/cfgis/cfgms/features/modules"
@@ -88,11 +87,10 @@ func TestModuleYAML_ParsesViaParseModuleMetadata(t *testing.T) {
 	}
 }
 
-// TestModuleYAML_BehavioralEnvelope verifies what the manifest says about the
-// runner: it starts no program of the host, sends no request, and names the wide
-// read scope of the safe tables. The private folder of a run has no fixed path,
-// so writes_paths is left out.
-func TestModuleYAML_BehavioralEnvelope(t *testing.T) {
+// TestModuleYAML_NoBehavioralEnvelopeWritesPaths verifies that the manifest
+// declares no writes_paths — osquery is read-only and never writes files during
+// fact collection.
+func TestModuleYAML_NoBehavioralEnvelopeWritesPaths(t *testing.T) {
 	f, err := os.Open("module.yaml")
 	if err != nil {
 		t.Fatalf("open module.yaml: %v", err)
@@ -103,26 +101,84 @@ func TestModuleYAML_BehavioralEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseModuleMetadata: %v", err)
 	}
-	envelope := meta.BehavioralEnvelope
-	if envelope == nil {
-		t.Fatal("module.yaml has no behavioral_envelope, which a security review needs")
+
+	if meta.BehavioralEnvelope == nil {
+		t.Fatal("module.yaml has no behavioral_envelope — required for security auditing")
 	}
-	if envelope.ShellsOutTo == nil || len(envelope.ShellsOutTo) != 0 {
-		t.Errorf("shells_out_to = %v, want an explicit empty list: only the binary of the bundle is started", envelope.ShellsOutTo)
+	if len(meta.BehavioralEnvelope.WritesPaths) != 0 {
+		t.Errorf("behavioral_envelope.writes_paths = %v, want empty — osquery must not write files",
+			meta.BehavioralEnvelope.WritesPaths)
 	}
-	if envelope.NetworkEgress == nil || len(envelope.NetworkEgress) != 0 {
-		t.Errorf("network_egress = %v, want an explicit empty list", envelope.NetworkEgress)
+}
+
+// TestBehavioralEnvelope_ReadScopeMatchesCuratedFacts is the required test from
+// issue #3561 AC: the behavioral envelope's declared read scope must match only
+// the four curated host:* kinds' actual requirements, not osquery's full table surface.
+//
+// The curated kinds and their fact sources:
+//   - host:cpu  → /proc/cpuinfo, /sys/devices/system/cpu (world-readable on Linux)
+//   - host:memory → /proc/meminfo (world-readable on Linux)
+//   - host:os  → /etc/os-release, /proc/version (world-readable on Linux)
+//   - host:bios → /sys/class/dmi/id (world-readable on Linux)
+//
+// The following paths are explicitly forbidden — they correspond to osquery tables
+// outside the four curated fact domains:
+//   - /etc/passwd, /etc/shadow  → users/groups table (out of scope)
+//   - /var/log                  → logged_in_users / processes / shell history (out of scope)
+//   - /proc/net                 → network interface tables (out of scope)
+//   - /etc/hosts                → hosts table (out of scope)
+func TestBehavioralEnvelope_ReadScopeMatchesCuratedFacts(t *testing.T) {
+	f, err := os.Open("module.yaml")
+	if err != nil {
+		t.Fatalf("open module.yaml: %v", err)
 	}
-	if len(envelope.WritesPaths) != 0 {
-		t.Errorf("writes_paths = %v, want none: nothing on the host is changed", envelope.WritesPaths)
+	defer func() { _ = f.Close() }()
+
+	meta, err := modules.ParseModuleMetadata(f)
+	if err != nil {
+		t.Fatalf("ParseModuleMetadata: %v", err)
 	}
-	if want := []string{"/", `C:\`}; !slices.Equal(envelope.ReadsPaths, want) {
-		t.Errorf("reads_paths = %v, want %v", envelope.ReadsPaths, want)
+
+	if meta.BehavioralEnvelope == nil {
+		t.Fatal("module.yaml has no behavioral_envelope")
+	}
+
+	reads := meta.BehavioralEnvelope.ReadsPaths
+
+	// Paths associated with osquery tables outside the four curated fact domains.
+	// If any of these appear, the behavioral envelope is wider than the curated scope.
+	forbiddenPaths := []string{
+		"/etc/passwd",    // users table
+		"/etc/shadow",    // shadow passwords
+		"/var/log",       // logged_in_users, shell_history, etc.
+		"/proc/net",      // interface_details, arp_cache, etc.
+		"/etc/hosts",     // hosts table
+		"/etc/crontab",   // crontab table
+		"/home",          // user home directories
+		"/tmp",           // process open files
+		"/usr/local/etc", // brew package receipts
+	}
+
+	for _, forbidden := range forbiddenPaths {
+		for _, declared := range reads {
+			if declared == forbidden {
+				t.Errorf("reads_paths contains %q — this path is associated with osquery tables "+
+					"outside the four curated host:* fact domains (host:cpu/memory/os/bios). "+
+					"The behavioral envelope must be scoped to the curated fact list only.", forbidden)
+			}
+		}
+	}
+
+	// Verify that reads_paths is not trivially empty — the module must declare
+	// the paths it actually reads so the security envelope is auditable.
+	if len(reads) == 0 {
+		t.Error("reads_paths is empty — the behavioral envelope must declare the paths " +
+			"that osquery reads for the four curated host:* fact domains")
 	}
 }
 
 func TestPinnedVersion_IsNonEmpty(t *testing.T) {
 	if pinnedVersion == "" {
-		t.Error("pinnedVersion is empty — a named constant is required for version auditability")
+		t.Error("pinnedVersion is empty — a named constant is required for version auditability (S9 wires it into refresh-pins)")
 	}
 }

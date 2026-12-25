@@ -3870,10 +3870,10 @@ func (s *Server) wireTerminalHandler(composite *compositeTransportServer) error 
 }
 
 // wireOsqueryHandler wires osquery ad-hoc fleet query dispatch (Issue #3569).
-// The handler holds the streams of the stewards and sends queries over them; the
-// controller never runs osquery itself.
+// The controller side of OsqueryHandler manages the stream registry (HandleGRPC,
+// QuerySteward); Execute is steward-side only so binPath is irrelevant here.
 func (s *Server) wireOsqueryHandler(composite *compositeTransportServer) {
-	osqueryHandler := stewardosquery.NewOsqueryHandler(s.logger).WithLockdown(s.lockdown)
+	osqueryHandler := stewardosquery.NewOsqueryHandler(s.logger, "").WithLockdown(s.lockdown)
 	composite.SetOsqueryHandler(osqueryHandler)
 	if s.httpServer != nil {
 		s.httpServer.SetOsqueryDispatcher(osqueryHandler)

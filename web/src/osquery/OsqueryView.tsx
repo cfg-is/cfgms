@@ -14,8 +14,7 @@
  * 'cancelled' failure: nothing was sent to any steward.
  *
  * Results are identified by steward_id only (the API returns no hostname). Each
- * answered steward gets its own card: rows, or a ran-but-empty card. A partial
- * answer gets the rows card with the reason why rows are missing. Stewards
+ * answered steward gets its own card: rows, or a ran-but-empty card. Stewards
  * that were not connected to the controller node that ran the query (nothing was
  * sent to them) are
  * listed together in one Not reached group, each with its last check-in time
@@ -24,7 +23,7 @@
  * Under All the order is answered cards (server order), the group, then failed
  * cards.
  *
- * The tally's matched / answered / partial / not reached / failed numbers are the API's
+ * The tally's matched / answered / not reached / failed numbers are the API's
  * summary as sent (derived from the results only when an older controller sends
  * none); the with-rows / no-rows breakdown and the filters are derived
  * client-side. The "ran" time is the server's queried_at when present, else the
@@ -64,7 +63,6 @@ type Filter = 'all' | OsqueryResultKind
 const filters: { key: Filter; label: string }[] = [
   { key: 'all', label: 'All' },
   { key: 'rows', label: 'With rows' },
-  { key: 'partial', label: 'Partial' },
   { key: 'none', label: 'No rows' },
   { key: 'unreached', label: 'Not reached' },
   { key: 'err', label: 'Failed' },
@@ -79,8 +77,8 @@ const osqueryStyles = `
 .osq-field{display:flex;flex-direction:column;gap:5px;min-width:0;}
 .osq-lbl{font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--text-faint);}
 .osq-ptype{font-family:var(--font-mono);font-size:10px;letter-spacing:0;text-transform:none;color:var(--text-faint);font-weight:500;margin-left:6px;}
-.osq-field select{font:inherit;font-family:var(--font-mono);font-size:13px;color:var(--text-primary);background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--radius);padding:8px 11px;min-width:0;}
-.osq-field select:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+.osq-field select,.osq-field input[type=text]{font:inherit;font-family:var(--font-mono);font-size:13px;color:var(--text-primary);background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--radius);padding:8px 11px;min-width:0;}
+.osq-field select:focus-visible,.osq-field input:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
 .osq-params{display:flex;flex-wrap:wrap;gap:12px 16px;min-width:0;}
 .osq-params .osq-field{flex:1 1 200px;max-width:320px;}
 .osq-none{font-size:var(--text-sm);color:var(--text-faint);padding:8px 0;}
@@ -110,7 +108,6 @@ const osqueryStyles = `
 .osq-card.is-err .osq-head{background:var(--tint-red);}
 .osq-errtext{margin:0;padding:10px 12px;border-top:1px solid var(--state-crit);background:var(--state-crit-bg);color:var(--state-crit);font-family:var(--font-mono);font-size:12px;line-height:1.5;white-space:pre-wrap;overflow-wrap:anywhere;}
 .osq-errtext .osq-errlbl{display:block;margin-bottom:2px;font-family:var(--font-sans);}
-.osq-parttext{margin:0;padding:8px 12px;border-top:1px solid var(--state-warn);background:var(--state-warn-bg);color:var(--text-secondary);font-size:12.5px;overflow-wrap:anywhere;}
 .osq-nonetext{margin:0;padding:10px 12px;border-top:1px dashed var(--border);color:var(--text-secondary);font-size:12.5px;}
 .osq-card.is-unreached{border-color:var(--state-warn);}
 .osq-card.is-unreached .osq-head{background:var(--state-warn-bg);}
@@ -166,15 +163,31 @@ function ParamInput({
     <div className="osq-field">
       <label htmlFor={id}>
         {param.name}
-        <span className="osq-ptype">one of {param.allowedValues.length}</span>
+        <span className="osq-ptype">
+          {param.type === 'enum' ? `one of ${param.allowedValues.length}` : 'text'}
+        </span>
       </label>
-      <select id={id} data-testid={id} value={value} onChange={(e) => onChange(e.target.value)}>
-        {param.allowedValues.map((v) => (
-          <option key={v} value={v}>
-            {v}
-          </option>
-        ))}
-      </select>
+      {param.type === 'enum' ? (
+        <select id={id} data-testid={id} value={value} onChange={(e) => onChange(e.target.value)}>
+          {param.allowedValues.map((v) => (
+            <option key={v} value={v}>
+              {v}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <>
+          <input
+            id={id}
+            type="text"
+            data-testid={id}
+            spellCheck={false}
+            value={value}
+            onChange={(e) => onChange(e.target.value)}
+          />
+          <span className="osq-hint">Checked by the controller before it runs.</span>
+        </>
+      )}
     </div>
   )
 }
@@ -249,35 +262,27 @@ function ResultCard({ result }: { result: OsqueryStewardResult }) {
   const shown = expanded ? result.rows : result.rows.slice(0, previewRows)
   const count = result.rows.length
   return (
-    <section className="osq-card" data-testid="osq-card" data-kind={kind}>
+    <section className="osq-card" data-testid="osq-card" data-kind="rows">
       <div className="osq-head">
-        {count > 0 && (
-          <button
-            type="button"
-            className={collapsed ? 'osq-caret closed' : 'osq-caret'}
-            aria-label={collapsed ? 'Expand' : 'Collapse'}
-            aria-expanded={!collapsed}
-            onClick={() => setCollapsed((c) => !c)}
-            data-testid="osq-collapse"
-          >
-            <Caret open={!collapsed} />
-          </button>
-        )}
-        <span className={kind === 'partial' ? 'pill warn' : 'pill ok'}>
+        <button
+          type="button"
+          className={collapsed ? 'osq-caret closed' : 'osq-caret'}
+          aria-label={collapsed ? 'Expand' : 'Collapse'}
+          aria-expanded={!collapsed}
+          onClick={() => setCollapsed((c) => !c)}
+          data-testid="osq-collapse"
+        >
+          <Caret open={!collapsed} />
+        </button>
+        <span className="pill ok">
           <span className="dot" />
           {count} {count === 1 ? 'row' : 'rows'}
-          {kind === 'partial' && ', not complete'}
         </span>
         <span className="osq-sid" data-testid="osq-steward-id">
           {result.stewardId}
         </span>
       </div>
-      {kind === 'partial' && (
-        <p className="osq-parttext" data-testid="osq-partial-text">
-          Rows are missing{result.reason !== null && `: ${result.reason}`}.
-        </p>
-      )}
-      {!collapsed && count > 0 && (
+      {!collapsed && (
         <>
           <div className="osq-twrap">
             <table className="osq-tbl">
@@ -380,9 +385,6 @@ function Tally({ summary, tally }: { summary: OsquerySummary; tally: OsqueryTall
       <span className="pill ok" data-testid="osq-tally-answered">
         {summary.answered} answered
       </span>
-      <span className="pill warn" data-testid="osq-tally-partial">
-        {summary.partial} partial
-      </span>
       <span className="pill warn" data-testid="osq-tally-unreached">
         {summary.notConnected} not reached
       </span>
@@ -410,7 +412,7 @@ function Results({
   const queriedAtMs = summary.queriedAt ?? ranAt
   const shows = (kind: OsqueryResultKind) => filter === 'all' || filter === kind
   const indexed = results.map((result, index) => ({ result, index, kind: resultKind(result) }))
-  const answered = indexed.filter((r) => r.kind !== 'unreached' && r.kind !== 'err' && shows(r.kind))
+  const answered = indexed.filter((r) => (r.kind === 'rows' || r.kind === 'none') && shows(r.kind))
   const unreached = shows('unreached') ? indexed.filter((r) => r.kind === 'unreached').map((r) => r.result) : []
   const failed = shows('err') ? indexed.filter((r) => r.kind === 'err') : []
   const empty = answered.length === 0 && unreached.length === 0 && failed.length === 0
@@ -482,7 +484,7 @@ export default function OsqueryView() {
   const running = state.phase === 'running'
 
   function paramValue(p: OsqueryParam): string {
-    return values[p.name] ?? p.allowedValues[0] ?? ''
+    return values[p.name] ?? (p.type === 'enum' ? (p.allowedValues[0] ?? '') : '')
   }
 
   function submit() {
@@ -558,11 +560,6 @@ export default function OsqueryView() {
                   </option>
                 ))}
               </select>
-            )}
-            {catalogReady && entry.platforms.length > 0 && (
-              <span className="osq-hint" data-testid="osq-platforms">
-                Runs on {entry.platforms.join(', ')}
-              </span>
             )}
           </div>
           <div className="osq-field">
@@ -719,15 +716,6 @@ export default function OsqueryView() {
             <button type="button" className="wf-btn-sm" onClick={submit} data-testid="osq-retry">
               Try again
             </button>
-          </div>
-        )}
-
-        {state.phase === 'busy' && (
-          <div className="osq-errcard" data-testid="osq-state-busy">
-            <div className="t">
-              <b>Too many live queries are running.</b>
-              <span>This controller answers a limited number of live queries at a time. Nothing ran. Try again in a few seconds.</span>
-            </div>
           </div>
         )}
 

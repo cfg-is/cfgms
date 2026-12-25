@@ -9,24 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The osquery module checks every query against a review of all 295 osquery tables and runs it
-  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
-  (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
-  files, output and rows, and starts only the pinned osquery binary. `go run
-  ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
-- Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
-  open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
-  /api/v1/osquery/query`, `cfg osquery query` and the web page show the rows. Before, no steward
-  opened the stream and every steward was `not_connected`. A steward runs one query at a time and at
-  most 30 in a minute, and ends its stream after 120 requests in a minute. An answer over 5000 rows or
-  4 MiB is cut and has the new outcome `partial` with a `reason`, and the summary has a `partial`
-  count. The rows of all devices of one question share 32 MiB, 8 MiB for one device; what does not
-  fit is left out and those devices are `partial`. A controller node answers at most 8 live questions
-  at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. A device whose certificate is revoked
-  loses its query stream, and a device in report-only mode has none. The catalog names the platforms of
-  each query; `installed_packages` exists only for Linux. The path was run with the real osquery on
-  Linux; Windows and macOS are built and unit-tested only.
-  Live queries still reach no steward: the steward side of the query stream follows.
 - A Windows device reports its installed software as DNA, in a new fragment `host:software`
   (name, version and publisher of the programs installed for the whole machine; store apps and
   programs installed for one user are not included). The steward no longer reports the
@@ -473,6 +455,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A connected steward installs the modules that `required_modules` names (Epic #6542). The
+  controller checked and approved them, but the list was missing in the message that carries the
+  configuration, so the steward never saw it and installed nothing. Both sides need this version;
+  an older steward still accepts the configuration and installs nothing. After the upgrade a steward
+  whose configuration already has the list installs the modules, also with `drift_mode: monitor`.
+  Take names that the steward installer provides, such as `firewall`, off the list first: resources
+  of such a module fail while it is listed. A module that cannot be installed is reported as `ERROR`
+  also when no resource uses it, and one install ends after 15 minutes at the latest.
 - Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
   command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
   a single controller and on a cluster, whichever node served the cancel. The same holds after the
@@ -671,10 +661,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is `500`, never an older answer.
 
 ### Removed
-
-- The catalog query `file_info` is removed from the osquery catalog, the web page and the
-  documents (Epic #6542). It read a path that the caller chose, which the review of the osquery
-  tables blocks. It never gave an answer, because no steward opened the query stream.
 
 - **Breaking:** the external public API certificate source is removed (Issue #7294). Stewards and
   `cfg` trust only the controller CA, so they could not use a listener with a certificate from

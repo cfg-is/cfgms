@@ -24,7 +24,6 @@ const (
 	componentCommandHandle = "command_handler"
 	componentEventEmitter  = "event_emitter"
 	componentTelemetry     = "telemetry_stream"
-	componentOsqueryStream = "osquery_stream"
 )
 
 // errPanicRecovered is returned by recoverToError when fn panicked. It is a

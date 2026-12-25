@@ -1,31 +1,29 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
 
-// Package osquery runs read-only queries with the osquery binary of an
-// ADR-006-compliant extended module bundle. Runner (run.go) runs one checked
-// query inside hard limits and is the only code that starts osquery. The module
-// uses it for the four curated fact domains host:cpu, host:memory, host:os and
-// host:bios, matching the allowlist in features/steward/dna/fragments.go
-// hostFactFragmentSpecs.
+// Package osquery scaffolds an ADR-006-compliant extended module bundle for
+// read-only host fact observation via the osquery binary. The four curated fact
+// domains served are host:cpu, host:memory, host:os, and host:bios — matching
+// the allowlist in features/steward/dna/fragments.go hostFactFragmentSpecs.
 //
-// Set() is permanently unimplemented.
+// Set() is permanently unimplemented. Get() fact-mapping logic is implemented
+// in get.go (S4 of epic #2855).
 //
-// # Which binary is executed
+// # Which binary this module executes
 //
-// The only binary ever executed is the one carried by the installed,
-// publisher-signed osquery bundle (ADR-006). Before every run it must pass
-// PreExecVerifier.VerifyBeforeExec, lie in a folder tree only administrators can
-// write, and have the SHA-256 compiled in for the pinned release (release.go).
-// There is no host-install fallback path: the module never runs whatever osquery
-// happens to be present at a well-known system location such as
-// /usr/bin/osqueryi or /usr/local/bin/osqueryi. Those locations are outside CFGMS's control (unknown
+// The only binary this module will ever execute is the one carried by the
+// installed, publisher-signed osquery bundle (ADR-006), resolved through
+// PreExecVerifier.VerifyBeforeExec on every Get(). There is no host-install
+// fallback path: the module never runs whatever osquery happens to be present
+// at a well-known system location such as /usr/bin/osqueryi or
+// /usr/local/bin/osqueryi. Those locations are outside CFGMS's control (unknown
 // provenance and version, defeating pinnedVersion) and on some platforms are
 // writable by non-root local users, which under the CFGMS threat model — where
 // a steward runs privileged on a host that may be compromised — is a local
 // privilege escalation into the steward's context.
 //
-// A module or Runner constructed without an Installation therefore fails closed
-// with ErrNoVerifiedInstallation rather than falling back to any path.
+// A module constructed without an Installation therefore fails closed: Get()
+// returns ErrNoVerifiedInstallation rather than falling back to any path.
 package osquery
 
 import (
@@ -37,14 +35,15 @@ import (
 	stewardtrust "github.com/cfgis/cfgms/pkg/modules/trust"
 )
 
-// pinnedVersion is the osquery release this bundle ships. A version bump also
-// needs new hashes in release.go. The scheduled dependency check reads this line.
+// pinnedVersion is the osquery release this bundle ships. S9 of epic #2855
+// wires this constant into the refresh-pins mechanism; until then it is a
+// named constant so a version bump is a single-line, auditable change.
 //
 // The pin is only meaningful because the executed binary comes from the signed
 // bundle: a host-install path would run whatever version is installed there.
 const pinnedVersion = "5.24.1"
 
-// ErrNoVerifiedInstallation is returned when the module or Runner was built
+// ErrNoVerifiedInstallation is returned by Get() when the module was built
 // without an installed osquery bundle to verify against. It is a fail-closed
 // error, never a signal to fall back to a host-installed osquery binary.
 var ErrNoVerifiedInstallation = errors.New(
@@ -61,29 +60,12 @@ var ErrNoVerifiedInstallation = errors.New(
 // (resolved to key material by PreExecVerifier.VerifyBeforeExec when TrustMode
 // is strict).
 //
-// CheckTree reports an error when anyone but an administrator can write in the
-// folder tree it is given. It is required: with nil nothing is run. The steward
-// passes its module-tree check; this package cannot import that one, because the
-// controller imports this package.
-//
-// WorkRoot is the folder, as an absolute path, below which each run gets a
-// private folder. It must be a folder of the steward in which no other user can
-// rename or delete entries.
-//
-// CheckParents reports an error when another user can put another folder in the
-// place of the path it is given. It is required like CheckTree. In production it is
-// the function CheckParents of this package; only tests, whose folders lie in a
-// folder that everyone can write to, change it.
-//
 // The zero value carries no bundle, so a module built from it fails closed.
 type Installation struct {
 	Bundle               *bundle.Bundle
 	Root                 string
 	TrustMode            stewardtrust.TrustMode
 	AdditionalPublishers []string
-	CheckTree            func(root string) error
-	WorkRoot             string
-	CheckParents         func(path string) error
 }
 
 // osqueryModule implements modules.Module for read-only host fact observation.
@@ -91,24 +73,60 @@ type Installation struct {
 // fact domains (host:cpu, host:memory, host:os, host:bios) and never converges
 // resource state.
 type osqueryModule struct {
-	runner *Runner
+	// verifier re-verifies the installed bundle before every invocation.
+	verifier *PreExecVerifier
+	// install names the signed bundle whose binary Get() runs.
+	install Installation
 }
 
 // New returns an osquery module that executes the binary carried by the
-// installed, publisher-signed bundle described by install. Every check of the
-// binary is repeated before every query.
+// installed, publisher-signed bundle described by install. The bundle is
+// re-verified (trust gate plus on-disk content hash) before every invocation.
 func New(install Installation) modules.Module {
-	return &osqueryModule{runner: NewRunner(install)}
+	return &osqueryModule{
+		verifier: NewPreExecVerifier(),
+		install:  install,
+	}
 }
 
-// IsActiveAndHealthy returns true if the installed binary passes every check that
-// Run makes before a start, without spawning any process. Used by the DNA
+// newForTesting returns an osqueryModule wired to the given verifier and
+// installation. Tests use it with NewPreExecVerifierWithEnforcer to inject a
+// known publisher key pair over a real signed bundle installed in a temp dir —
+// the production verification path still runs in full.
+func newForTesting(verifier *PreExecVerifier, install Installation) *osqueryModule {
+	return &osqueryModule{verifier: verifier, install: install}
+}
+
+// verifiedBinPath returns the on-disk path of the osquery binary after
+// re-verifying the installed bundle: the steward trust gate (honouring
+// module_trust.mode and the publisher trust store) followed by an on-disk
+// content-hash re-check against the signed ContentHash.
+//
+// It is called once per Get(), so a binary swapped on disk between two
+// convergence cycles is refused on the next one rather than executed. When no
+// installation was configured it fails closed with ErrNoVerifiedInstallation;
+// there is deliberately no unverified fallback path.
+func (m *osqueryModule) verifiedBinPath() (string, error) {
+	if m.verifier == nil || m.install.Bundle == nil || m.install.Root == "" {
+		return "", ErrNoVerifiedInstallation
+	}
+	return m.verifier.VerifyBeforeExec(
+		m.install.Bundle,
+		m.install.Root,
+		m.install.TrustMode,
+		m.install.AdditionalPublishers,
+	)
+}
+
+// IsActiveAndHealthy returns true if the installed bundle passes the complete
+// trust gate (VerifyBeforeExec) without spawning any process. Used by the DNA
 // collector's per-cycle source-selection gate (Issue #3565, ADR-017 Amendment 3).
 //
 // Returns false when no installation is configured (ErrNoVerifiedInstallation)
-// or when any check fails.
+// or when the binary fails the on-disk content-hash re-check. No process is
+// started — only the trust gate and hash re-check run.
 func (m *osqueryModule) IsActiveAndHealthy() bool {
-	_, err := m.runner.verifiedBinPath(m.runner.install)
+	_, err := m.verifiedBinPath()
 	return err == nil
 }
 
@@ -116,9 +134,10 @@ func (m *osqueryModule) IsActiveAndHealthy() bool {
 // Supported kinds: "host:cpu", "host:memory", "host:os", "host:bios".
 // Returns an error for unknown kinds. Fails closed on zero osquery rows.
 //
-// The four kinds share one Runner, so a call during another one returns ErrBusy.
+// The binary is resolved through verifiedBinPath on every call, so no osquery
+// process is ever started from an unverified path.
 func (m *osqueryModule) Get(ctx context.Context, kind string) (modules.ConfigState, error) {
-	return getHostFact(ctx, m.runner, kind)
+	return getHostFact(ctx, m.verifiedBinPath, kind)
 }
 
 // Set permanently returns ErrNotImplemented — osquery is a read-only observer

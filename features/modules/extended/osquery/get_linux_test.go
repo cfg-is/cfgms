@@ -33,7 +33,7 @@
 // env-var-gate convention get_windows_test.go established: the real pinned
 // osquery binary is not vendored in this repo, so the live run is opt-in.
 //
-//	CFGMS_E2E_OSQUERY_LINUX_BIN   path to the osqueryd binary of the pinned .deb (release.go)
+//	CFGMS_E2E_OSQUERY_LINUX_BIN   path to a real osqueryi binary matching pinnedVersion
 package osquery
 
 import (
@@ -42,36 +42,38 @@ import (
 	"os"
 	"testing"
 
+	"github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/modules/conformance"
 )
 
 const envOsqueryLinuxBin = "CFGMS_E2E_OSQUERY_LINUX_BIN"
 
-// liveOsqueryBin returns the path of the real osquery binary, or skips the test.
-// A test with subtests calls it before them, so that it does not pass when it ran
-// nothing.
-func liveOsqueryBin(t *testing.T) string {
+// liveLinuxModule installs a signed bundle around the real osquery binary at
+// the path named by CFGMS_E2E_OSQUERY_LINUX_BIN and returns a module wired to
+// invoke it. The full Get() path — trust gate, on-disk content-hash re-check,
+// GOOS-GOARCH platform resolution — runs exactly as production does; only the
+// binary bytes are real instead of the fake content integrity_test.go's
+// installOsqueryBundle uses for its unit coverage.
+func liveLinuxModule(t *testing.T) *osqueryModule {
 	t.Helper()
 	binPath := os.Getenv(envOsqueryLinuxBin)
 	if binPath == "" {
 		t.Skipf("%s not set — skipping live Linux osquery validation "+
-			"(set it to the osqueryd binary of the pinned release %s to run)",
+			"(set it to a real osqueryi binary matching pinnedVersion=%s to run)",
 			envOsqueryLinuxBin, pinnedVersion)
 	}
-	return binPath
-}
 
-// liveLinuxRunner returns a Runner over a signed bundle with the real osquery
-// binary at the path named by CFGMS_E2E_OSQUERY_LINUX_BIN. Everything runs as in
-// production, the compiled-in pin included, so only the pinned binary passes.
-func liveLinuxRunner(t *testing.T) *Runner {
-	t.Helper()
-	binPath := liveOsqueryBin(t)
 	content, err := os.ReadFile(binPath) // #nosec G304 -- operator-provided live-test binary path
 	if err != nil {
 		t.Fatalf("read live osquery binary at %s: %v", binPath, err)
 	}
-	return newRunner(signedInstallation(t, content))
+
+	root, b, enforcer := installOsqueryBundleAs(t, platformKey(), content, 0o700)
+	return newForTesting(NewPreExecVerifierWithEnforcer(enforcer), Installation{
+		Bundle:    b,
+		Root:      root,
+		TrustMode: stewardtypes.ModuleTrustModeStrict,
+	})
 }
 
 // schemaTableSources maps each curated kind to the osquery table(s) backing
@@ -98,26 +100,26 @@ var schemaColumnAliases = map[string]string{
 // pinned Linux osquery binary must still expose every column schemaSpec
 // declares.
 func TestLiveLinux_CrossPlatformSchemaAssumption(t *testing.T) {
-	r := liveLinuxRunner(t)
+	m := liveLinuxModule(t)
+	binPath, err := m.verifiedBinPath()
+	if err != nil {
+		t.Fatalf("resolve verified binary: %v", err)
+	}
 
 	for kind, cols := range schemaSpec {
 		kind, cols := kind, cols
 		t.Run(kind, func(t *testing.T) {
-			q, err := CheckQuery("linux", SafeTables(), kindToQuery[kind])
-			if err != nil {
-				t.Fatal(err)
-			}
-			res, err := r.Run(context.Background(), q)
+			rows, err := runQuery(context.Background(), binPath, kindToQuery[kind])
 			if err != nil {
 				t.Fatalf("live query for %q against real Linux osquery binary: %v", kind, err)
 			}
-			if len(res.Rows) > 0 {
-				assertColumnsPresent(t, kind, res.Rows[0], cols)
+			if len(rows) > 0 {
+				assertColumnsPresent(t, kind, rows[0], cols)
 				return
 			}
 			t.Logf("query for %q returned zero rows in this environment (likely missing "+
 				"SMBIOS/DMI access) — falling back to live schema (PRAGMA table_info) check", kind)
-			assertColumnsInLiveSchema(t, r, kind, cols)
+			assertColumnsInLiveSchema(t, binPath, kind, cols)
 		})
 	}
 }
@@ -133,15 +135,15 @@ func assertColumnsPresent(t *testing.T, kind string, row map[string]string, cols
 	}
 }
 
-func assertColumnsInLiveSchema(t *testing.T, r *Runner, kind string, cols []string) {
+func assertColumnsInLiveSchema(t *testing.T, binPath, kind string, cols []string) {
 	t.Helper()
 	present := make(map[string]bool)
 	for _, table := range schemaTableSources[kind] {
-		res, err := r.Run(context.Background(), checkedQuery(fmt.Sprintf("PRAGMA table_info(%s)", table), table))
+		rows, err := runQuery(context.Background(), binPath, fmt.Sprintf("PRAGMA table_info(%s)", table))
 		if err != nil {
 			t.Fatalf("PRAGMA table_info(%s): %v", table, err)
 		}
-		for _, row := range res.Rows {
+		for _, row := range rows {
 			present[row["name"]] = true
 		}
 	}
@@ -172,7 +174,7 @@ func assertColumnsInLiveSchema(t *testing.T, r *Runner, kind string, cols []stri
 // sandboxed-test-host artifact, not a module defect, so it is skipped rather
 // than failed.
 func TestLiveLinux_ConformanceGates(t *testing.T) {
-	m := &osqueryModule{runner: liveLinuxRunner(t)}
+	m := liveLinuxModule(t)
 
 	for kind := range schemaSpec {
 		kind := kind
