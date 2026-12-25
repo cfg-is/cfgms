@@ -221,71 +221,127 @@ func TestSchedule_TwoEditsReadAsOne(t *testing.T) {
 	}
 }
 
-// TestSchedule_AChangeThroughANodeThatCannotListTheStore: the node decides the change on the
-// stored record, not on its own copy, which is not current. An update arms the schedule again,
-// a claim leaves that to when the node can list the store. Both count from when the node last
-// listed it: a due time that passed since is fired, once, and late after a claim. A due time
-// that was left from before that, or from before a change of the schedule itself, is lost.
+// TestSchedule_AChangeThroughANodeThatCannotListTheStore: a node whose copy of the trigger is
+// current keeps the due time as always. A node that has not taken over another node's change
+// decides on the stored record, and gives up its own copy with the due time that was left in
+// it: an update arms the schedule again, a claim leaves that to when the node can list the
+// store. Both count from when the node last listed it, so a due time that passed since is
+// fired, once, and late after a claim; one from before that, or from before a change of the
+// schedule itself, is not.
 func TestSchedule_AChangeThroughANodeThatCannotListTheStore(t *testing.T) {
 	ctx := contextWithTenantAndPrincipal("tenant-a", "alice")
-	due := time.Now().Truncate(time.Minute).Add(10 * time.Minute)
+	due := time.Now().Truncate(time.Minute) // the store and the edits have the real time, after it
 	atDue, later := due.UTC().Format("4 15 * * *"), inAnHour(due)
 	const claim = "" // the change is a claim, not an update to a cron expression
+	const before, after = -10 * time.Second, 10 * time.Second
+	type runs struct{ during, then int } // started while the node cannot list the store, and in all by the node that then can
 	for _, tc := range []struct {
 		name            string
 		listed, changed time.Duration // from the due time
 		change          string
 		restart         bool
-		during, after   int // runs started before and after the node can list the store again
+		current, stale  runs // by the node's copy when the change is made
 	}{
-		{"claimed before the due time", -20 * time.Second, -10 * time.Second, claim, false, 0, 1},
-		{"claimed after the due time", -20 * time.Second, 10 * time.Second, claim, false, 0, 1},
-		{"claimed, and listed after the due time", 5 * time.Second, 10 * time.Second, claim, false, 0, 0},
-		{"claimed, and restarted after the due time", -20 * time.Second, -10 * time.Second, claim, true, 0, 0},
-		{"updated before the due time", -20 * time.Second, -10 * time.Second, atDue, false, 1, 1},
-		{"updated after the due time", -20 * time.Second, 10 * time.Second, atDue, false, 1, 1},
-		{"updated, and listed after the due time", 5 * time.Second, 10 * time.Second, atDue, false, 0, 0},
-		{"updated to another time after the due time", -20 * time.Second, 10 * time.Second, later, false, 0, 0},
+		{"claimed before the due time", -20 * time.Second, before, claim, false, runs{1, 1}, runs{0, 1}},
+		{"claimed after the due time", -20 * time.Second, after, claim, false, runs{1, 1}, runs{0, 1}},
+		{"claimed, and listed after the due time", 5 * time.Second, after, claim, false, runs{1, 1}, runs{0, 0}},
+		{"claimed, and restarted after the due time", -20 * time.Second, before, claim, true, runs{1, 0}, runs{0, 0}},
+		{"updated before the due time", -20 * time.Second, before, atDue, false, runs{1, 1}, runs{1, 1}},
+		{"updated after the due time", -20 * time.Second, after, atDue, false, runs{1, 1}, runs{1, 1}},
+		{"updated, and listed after the due time", 5 * time.Second, after, atDue, false, runs{1, 1}, runs{0, 0}},
+		{"updated to another time after the due time", -20 * time.Second, after, later, false, runs{1, 1}, runs{0, 0}},
+	} {
+		for copyIs, want := range map[string]runs{"current": tc.current, "stale": tc.stale} {
+			t.Run(tc.name+", copy "+copyIs, func(t *testing.T) {
+				ma, mb, _, store, _ := twoNodesWithStores(t, time.Hour)
+				listing := &listFailingStore{hookedStore: &hookedStore{TriggerStore: store}}
+				mb.triggerStore = listing
+				for _, m := range []*TriggerManagerImpl{ma, mb} {
+					m.SetSetupAuthorizer(allowAllAuthorizer{})
+				}
+				scheduled := func(cron, description string) *Trigger {
+					trig := scheduleTrigger("e-1")
+					trig.Schedule.CronExpression, trig.Description = cron, description
+					return trig
+				}
+				require.NoError(t, ma.CreateTrigger(ctx, scheduled(atDue, "")))
+				other := nodeAfterScheduledAt(t, store, "e-1", due.Add(-time.Hour))
+				for _, listed := range []time.Duration{-30 * time.Second, tc.listed} { // armed by the first
+					at(mb, due.Add(listed))
+					require.NoError(t, mb.reconcileFromStore(ctx))
+				}
+				require.True(t, due.Equal(nodeOf(t, mb).cs.scheduledTriggers["e-1"].due), "node b holds the due time")
+
+				if copyIs == "stale" {
+					require.NoError(t, other.UpdateTrigger(ctx, scheduled(atDue, "changed through another node")))
+				}
+				listing.failList = true
+				at(mb, due.Add(tc.changed))
+				if tc.change == claim {
+					_, err := mb.ClaimTrigger(ctx, "e-1", &ClaimRequest{WorkflowVersion: "1.0.0"})
+					require.NoError(t, err)
+				} else {
+					require.NoError(t, mb.UpdateTrigger(ctx, scheduled(tc.change, "edited")))
+				}
+				if tc.change == later {
+					require.False(t, storedTrigger(t, store, "e-1").ScheduledAt.Before(due), "set after the due time")
+				}
+				nodeOf(t, mb).tick(t, due.Add(15*time.Second), want.during, "while the node cannot list the store")
+
+				listing.failList = false
+				at(mb, due.Add(40*time.Second))
+				if tc.restart {
+					mb = restartedAt(t, store, due.Add(40*time.Second))
+				}
+				require.NoError(t, mb.reconcileFromStore(ctx))
+				b := nodeOf(t, mb)
+				b.tick(t, due.Add(45*time.Second), want.then, "when it can again")
+				b.tick(t, due.Add(105*time.Second), want.then, "once")
+			})
+		}
+	}
+}
+
+// TestSchedule_AChangeThatANodeThatCannotListTheStoreMisses: the node keeps to the schedule it
+// last took over, and runs a time that only the changed schedule names when it can list again.
+func TestSchedule_AChangeThatANodeThatCannotListTheStoreMisses(t *testing.T) {
+	ctx := contextWithTenantAndPrincipal("tenant-a", "alice")
+	due := time.Now().Truncate(time.Minute)
+	atDue, later := due.UTC().Format("4 15 * * *"), inAnHour(due)
+	for _, tc := range []struct {
+		name          string
+		before, after string
+		during, then  int // runs started while the node cannot list the store, and in all when it can
+	}{
+		{"the change adds the due time", later, atDue, 0, 1},
+		{"the change removes the due time", atDue, later, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ma, mb, _, store, _ := twoNodesWithStores(t, time.Hour)
 			listing := &listFailingStore{hookedStore: &hookedStore{TriggerStore: store}}
 			mb.triggerStore = listing
-			for _, m := range []*TriggerManagerImpl{ma, mb} {
-				m.SetSetupAuthorizer(allowAllAuthorizer{})
-			}
-			scheduled := func(cron, description string) *Trigger {
-				trig := scheduleTrigger("e-1")
-				trig.Schedule.CronExpression, trig.Description = cron, description
-				return trig
-			}
-			require.NoError(t, ma.CreateTrigger(ctx, scheduled(atDue, "")))
-			at(mb, due.Add(tc.listed))
+			ma.SetSetupAuthorizer(allowAllAuthorizer{})
+			trig := scheduleTrigger("e-1")
+			trig.Schedule.CronExpression = tc.before
+			require.NoError(t, ma.CreateTrigger(ctx, trig))
+			at(mb, due.Add(-20*time.Second))
 			require.NoError(t, mb.reconcileFromStore(ctx))
-			require.Contains(t, scheduledOn(t, mb), "e-1")
 
-			require.NoError(t, ma.UpdateTrigger(ctx, scheduled(atDue, "node b's copy is not current")))
 			listing.failList = true
-			at(mb, due.Add(tc.changed))
-			if tc.change == claim {
-				_, err := mb.ClaimTrigger(ctx, "e-1", &ClaimRequest{WorkflowVersion: "1.0.0"})
-				require.NoError(t, err)
-				require.NotContains(t, scheduledOn(t, mb), "e-1")
-			} else {
-				require.NoError(t, mb.UpdateTrigger(ctx, scheduled(tc.change, "edited")))
-				require.Contains(t, scheduledOn(t, mb), "e-1")
-			}
-			nodeOf(t, mb).tick(t, due.Add(15*time.Second), tc.during, "while the node cannot list the store")
+			changed := scheduleTrigger("e-1")
+			changed.Schedule.CronExpression = tc.after
+			require.NoError(t, ma.UpdateTrigger(ctx, changed))
+			nodeAfterScheduledAt(t, store, "e-1", due.Add(-10*time.Second))
+			b := nodeOf(t, mb)
+			at(mb, due.Add(15*time.Second))
+			require.Error(t, mb.reconcileFromStore(ctx))
+			b.tick(t, due.Add(15*time.Second), tc.during, "while the node cannot list the store")
 
 			listing.failList = false
 			at(mb, due.Add(40*time.Second))
-			if tc.restart {
-				mb = restartedAt(t, store, due.Add(40*time.Second))
-			}
 			require.NoError(t, mb.reconcileFromStore(ctx))
-			b := nodeOf(t, mb)
-			b.tick(t, due.Add(45*time.Second), tc.after, "when it can again")
-			b.tick(t, due.Add(105*time.Second), tc.after, "once")
+			b.tick(t, due.Add(45*time.Second), tc.then, "when it can again")
+			b.tick(t, due.Add(105*time.Second), tc.then, "once")
 		})
 	}
 }

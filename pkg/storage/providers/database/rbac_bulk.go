@@ -91,8 +91,8 @@ func (s *DatabaseRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.
 		}
 
 		query := `
-			INSERT INTO rbac_roles (id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			INSERT INTO rbac_roles (id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE(NULLIF($9::text, ''), $10::text))
 			ON CONFLICT (id) DO UPDATE SET
 				name = EXCLUDED.name,
 				description = EXCLUDED.description,
@@ -104,16 +104,7 @@ func (s *DatabaseRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.
 				updated_at = NOW()
 		`
 
-		_, err = tx.ExecContext(ctx, query,
-			role.Id,
-			role.Name,
-			role.Description,
-			permissionIDsJSON,
-			role.IsSystemRole,
-			role.TenantId,
-			nullStringOrEmpty(role.ParentRoleId), // empty means "no parent"; "" must become NULL or the self-referential FK rejects it (same as StoreRole)
-			int32(role.InheritanceType),
-		)
+		_, err = tx.ExecContext(ctx, query, roleUpsertArgs(role, permissionIDsJSON)...)
 
 		if err != nil {
 			return fmt.Errorf("failed to store role %s: %w", role.Id, err)

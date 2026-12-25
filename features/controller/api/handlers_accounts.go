@@ -1930,15 +1930,45 @@ func (s *Server) writeAccountNotFound(w http.ResponseWriter) {
 // when the account may not be read.
 func (s *Server) accountReadable(w http.ResponseWriter, r *http.Request, acct *account, route string) bool {
 	notFound := func() { s.writeAccountNotFound(w) }
-	callerTenant := callerTenantFilter(r.Context())
 	if !s.authorizeCrossingRead(w, r, s.accountPrincipalTenant(r.Context(), acct), route, notFound) {
 		return false
 	}
-	if !s.isWithinTenantScope(r.Context(), callerTenant, acct.TenantID) { //architecture:allow-root-scope -- tenant-scoped subtree check; a boundary-subject root caller is decided by authorizeCrossingRead above
+	if !s.accountInCallerSubtree(r, acct) {
 		notFound()
 		return false
 	}
 	return true
+}
+
+// accountInCallerSubtree reports whether acct is in the caller's tenant subtree. A
+// boundary-subject root caller passes it for every account: its crossing is decided apart.
+func (s *Server) accountInCallerSubtree(r *http.Request, acct *account) bool {
+	return s.isWithinTenantScope(r.Context(), callerTenantFilter(r.Context()), acct.TenantID) //architecture:allow-root-scope -- tenant-scoped subtree check; a boundary-subject root caller is decided by its callers' crossing check
+}
+
+// accountReadableBy is accountReadable's decision with no response written, for a read
+// that shows an account's name beside another record.
+func (s *Server) accountReadableBy(r *http.Request, acct *account, route string) bool {
+	return !s.tenantReadScope(r, route).Skips(s.accountPrincipalTenant(r.Context(), acct)) && s.accountInCallerSubtree(r, acct)
+}
+
+// mayReadAccountsNow reports whether principal passes the gate of GET
+// /api/v1/accounts/{username} as it is: it holds account:get and meets the permission's
+// assurance requirement, with the tenant overrides, without a step-up. A requirement that
+// asks for a tap, or that cannot be read, answers false for every principal.
+func (s *Server) mayReadAccountsNow(r *http.Request, principal *Principal) bool {
+	permissionID := s.buildPermissionID("account", "get")
+	if !s.hasPermission(principal, permissionID) {
+		return false
+	}
+	tenantID, _ := r.Context().Value(ctxkeys.TenantID).(string)
+	pr := &permissionRequest{principal: principal, tenantID: tenantID, permissionID: permissionID}
+	if err := s.loadAssuranceRequirement(r.Context(), pr); err != nil {
+		s.logger.Warn("Assurance requirement of the account read could not be resolved",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return false
+	}
+	return assuranceFloorMet(pr) && !pr.assuranceReq.RequireUserPresence
 }
 
 // accountInCallerScope loads the account named by username for a mutation and enforces

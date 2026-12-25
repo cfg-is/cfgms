@@ -1154,13 +1154,46 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 // plus signed_by, the account that signed a person's signed run now
 // (controllerrun.RunRecord.SignedBy: the run's created_by, since the controller
 // accepts only the starter's own credential), present only with signature_kind.
+// GET /runs/{run_id} adds signed_by_name, that account's username, when the caller may
+// read the account (runSignerName).
 type runView struct {
 	*controllerrun.RunRecord
-	SignedBy string `json:"signed_by,omitempty"`
+	SignedBy     string `json:"signed_by,omitempty"`
+	SignedByName string `json:"signed_by_name,omitempty"`
 }
 
 func newRunView(run *controllerrun.RunRecord) runView {
 	return runView{RunRecord: run, SignedBy: run.SignedBy()}
+}
+
+// runSignerName is the username of the account that signed run, for a caller who could
+// learn it without this read: the signer, or a caller GET /api/v1/accounts/{username}
+// would answer for that account (mayReadAccountsNow, accountReadableBy). It is empty for
+// every other caller, for a run no person signed, for an account that no longer exists
+// and when the account could not be read; the run read itself never fails on it. Clients
+// poll this read, so the account is read as the session check reads it (getAccountByID:
+// one tenant's records when the account is cached), not from the whole store.
+func (s *Server) runSignerName(r *http.Request, run *controllerrun.RunRecord) string {
+	const route = "GET /api/v1/runs/{run_id}"
+	signer := run.SignedBy()
+	principal, _ := r.Context().Value(principalContextKey).(*Principal)
+	if signer == "" || principal == nil {
+		return ""
+	}
+	self := principal.ID == signer
+	if !self && !s.mayReadAccountsNow(r, principal) {
+		return ""
+	}
+	acct, err := s.getAccountByID(r.Context(), signer)
+	if err != nil {
+		s.logger.Warn("Signer's account could not be read; the run is returned without the name",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return ""
+	}
+	if acct == nil || (!self && !s.accountReadableBy(r, acct, route)) {
+		return ""
+	}
+	return acct.Username
 }
 
 // runViews is runs as GET /runs returns them; never nil.
@@ -1211,7 +1244,9 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.writeSuccessResponse(w, newRunView(run))
+	view := newRunView(run)
+	view.SignedByName = s.runSignerName(r, run)
+	s.writeSuccessResponse(w, view)
 }
 
 // runJobView is a job as GET /runs/{run_id}/jobs returns it: the stored record plus
