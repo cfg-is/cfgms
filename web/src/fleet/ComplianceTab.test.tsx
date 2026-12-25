@@ -305,3 +305,89 @@ describe('ComplianceTab with missing patches', () => {
     expect(screen.queryByTestId('no-missing-patches')).toBeNull()
   })
 })
+
+describe('ComplianceTab resources not applied', () => {
+  function renderWithReport(overrides: Partial<ComplianceReportResponse>) {
+    mockBothEndpoints(
+      makeStatusResponse({ status: 'warning', alert_level: 'warning' }),
+      makeReportResponse({ status: 'warning', ...overrides }),
+    )
+    return renderTab()
+  }
+
+  it('shows each resource with its module and reason, and the Warning pill', async () => {
+    renderWithReport({
+      resources_not_applied: [
+        { resource: 'web-config', module: 'file', reason: 'allowed_base_path does not exist' },
+        { resource: 'web-service', module: 'service', reason: 'module did not load' },
+      ],
+    })
+    const section = await screen.findByTestId('resources-not-applied')
+
+    const rows = Array.from(section.querySelectorAll('tbody tr'), (row) =>
+      Array.from(row.querySelectorAll('td'), (cell) => cell.textContent),
+    )
+    expect(rows).toEqual([
+      ['web-config', 'file', 'allowed_base_path does not exist'],
+      ['web-service', 'service', 'module did not load'],
+    ])
+    expect(screen.getByTestId('compliance-pill').textContent).toContain('Warning')
+    expect(section.textContent).not.toContain('more not shown')
+  })
+
+  it.each([
+    ['an empty list', { resources_not_applied: [] }],
+    ['an older controller without the field', {}],
+  ])('shows no section for %s', async (_name, overrides) => {
+    renderWithReport(overrides)
+    await screen.findByTestId('compliance-pill')
+
+    expect(screen.queryByTestId('resources-not-applied')).toBeNull()
+    expect(screen.queryByText('Resources not applied')).toBeNull()
+  })
+
+  it('shows how many further resources are not listed', async () => {
+    renderWithReport({
+      resources_not_applied: [{ resource: 'a', module: 'file', reason: 'r' }],
+      resources_not_applied_omitted: 3,
+    })
+    const section = await screen.findByTestId('resources-not-applied')
+
+    expect(section.textContent).toContain('3 more not shown')
+  })
+
+  it('shows a module without a resource and a run without either', async () => {
+    renderWithReport({
+      resources_not_applied: [
+        { resource: '', module: 'widget', reason: 'could not be installed' },
+        { resource: '', module: '', reason: 'Configuration parsing failed' },
+      ],
+    })
+    const section = await screen.findByTestId('resources-not-applied')
+
+    const rows = Array.from(section.querySelectorAll('tbody tr'), (row) =>
+      Array.from(row.querySelectorAll('td'), (cell) => cell.textContent),
+    )
+    expect(rows).toEqual([
+      ['—', 'widget', 'could not be installed'],
+      ['—', '—', 'Configuration parsing failed'],
+    ])
+  })
+
+  it('shows a count without a list', async () => {
+    renderWithReport({ resources_not_applied: [], resources_not_applied_omitted: 2 })
+    const section = await screen.findByTestId('resources-not-applied')
+
+    expect(section.textContent).toContain('2 not shown')
+    expect(section.querySelector('table')).toBeNull()
+  })
+
+  it('shows markup in a reason as text', async () => {
+    const reason = '<img src=x onerror=alert(1)>'
+    renderWithReport({ resources_not_applied: [{ resource: 'a', module: 'file', reason }] })
+    const section = await screen.findByTestId('resources-not-applied')
+
+    expect(screen.getByText(reason)).toBeTruthy()
+    expect(section.querySelector('img')).toBeNull()
+  })
+})

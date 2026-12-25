@@ -26,6 +26,7 @@ import (
 // root tenant and in a client tenant below an MSP.
 type opsReadFixture struct {
 	server  *Server
+	runs    *controllerrun.RunStoreSQL
 	msp     string
 	records map[string]string // kind -> ID of the client tenant's record
 	rootIDs map[string]string // kind -> ID of the root tenant's record
@@ -67,7 +68,7 @@ func setupOpsReadFixture(t *testing.T) *opsReadFixture {
 	require.NoError(t, runStore.Init(ctx))
 	server.runManager = controllerrun.NewManager(runStore, nil)
 
-	f := &opsReadFixture{server: server, msp: opsMSP, records: map[string]string{}, rootIDs: map[string]string{}}
+	f := &opsReadFixture{server: server, runs: runStore, msp: opsMSP, records: map[string]string{}, rootIDs: map[string]string{}}
 	now := time.Now().UTC()
 	for _, c := range []struct {
 		kind, tenant string
@@ -290,4 +291,80 @@ func TestRootOpsReads_HelperLimitBounded(t *testing.T) {
 	jobs, err = f.server.listReadableBatchJobs(ctx, readScope, -5, 0)
 	require.NoError(t, err)
 	assert.Len(t, jobs, 1)
+}
+
+// TestRunList_TenantParameter: GET /runs?tenant= lists the runs of exactly the named
+// tenant, page by page, for a caller that may read it. Every other tenant gets the
+// answer of an unknown tenant, or the crossing challenge for a root caller.
+func TestRunList_TenantParameter(t *testing.T) {
+	f := setupOpsReadFixture(t)
+	ctx := context.Background()
+	const sibling = "msp-ops-2"
+	_, err := f.server.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: sibling, ParentID: testRootTenantID})
+	require.NoError(t, err)
+	created := time.Now().UTC().Add(-time.Hour)
+	for id, tn := range map[string]string{"run-msp": opsMSP, "run-sibling": sibling,
+		"run-same-1": opsClient, "run-same-2": opsClient, "run-same-3": opsClient} {
+		require.NoError(t, f.runs.CreateRun(&controllerrun.RunRecord{
+			RunID: id, TenantID: tn, CreatedAt: created, Status: controllerrun.RunStatusCompleted, JobCount: 1}))
+	}
+	serve := func(caller opsCaller, query string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		f.server.handleListRuns(rec, caller(httptest.NewRequest(http.MethodGet, "/x"+query, nil), nil))
+		return rec
+	}
+	list := func(caller opsCaller, query string) []string { return listIDs(t, serve(caller, query), "run_id") }
+	msp := mspAdminCaller()
+	clientRuns := []string{"run-client", "run-same-3", "run-same-2", "run-same-1"}
+
+	assert.Equal(t, []string{"run-msp"}, list(msp, ""), "without a tenant the list stays the caller's own")
+	assert.Equal(t, []string{"run-msp"}, list(msp, "?tenant="+opsMSP))
+	assert.Equal(t, clientRuns, list(msp, "?tenant="+opsClient), "a tenant below the caller's own")
+	assert.Equal(t, clientRuns[:2], list(msp, "?limit=2&tenant="+opsClient))
+	assert.Equal(t, clientRuns[2:], list(msp, "?limit=2&offset=2&tenant="+opsClient), "page two continues page one")
+
+	unknown := serve(msp, "?tenant=no-such-tenant")
+	require.Equal(t, http.StatusNotFound, unknown.Code)
+	require.Contains(t, unknown.Body.String(), "TENANT_NOT_FOUND")
+	for name, query := range map[string]string{
+		"a sibling":            "?tenant=" + sibling,
+		"the parent":           "?tenant=" + testRootTenantID,
+		"empty":                "?tenant=",
+		"a repeated parameter": "?tenant=" + opsClient + "&tenant=" + sibling,
+	} {
+		rec := serve(msp, query)
+		assert.Equal(t, http.StatusNotFound, rec.Code, name)
+		assert.Contains(t, rec.Body.String(), "TENANT_NOT_FOUND", name)
+		assert.NotContains(t, rec.Body.String(), "run-", name)
+	}
+
+	op := boundRootOperator("ops-run-tenant")
+	assertCrossingChallenge(t, serve(rootOperatorCaller(op), "?tenant="+opsClient), opsMSP)
+	assert.ElementsMatch(t, []string{"run-root", "run-span"}, list(rootOperatorCaller(op), "?tenant="+testRootTenantID))
+	grantCrossing(t, f.server, op.ID, opsMSP)
+	assert.Equal(t, clientRuns, list(rootOperatorCaller(op), "?tenant="+opsClient), "only the named tenant under a crossing")
+	assert.Equal(t, clientRuns, list(certAdminCaller(), "?tenant="+opsClient))
+}
+
+// TestRunList_TenantParameterRecordsGrantUse: reading a client tenant's run list by name
+// under an MSP's grant tells the MSP who read it, as the list without a tenant does.
+func TestRunList_TenantParameterRecordsGrantUse(t *testing.T) {
+	f := setupOpsReadFixture(t)
+	putCrossing(t, f.server, grantOn("run-list-grant", opsMSP))
+	op := boundRootOperator("ops-run-grant")
+	rec := httptest.NewRecorder()
+	f.server.handleListRuns(rec, rootOperatorCaller(op)(httptest.NewRequest(http.MethodGet, "/x?tenant="+opsClient, nil), nil))
+	assert.Equal(t, []string{"run-client"}, listIDs(t, rec, "run_id"))
+
+	ctx := context.Background()
+	require.NoError(t, f.server.auditManager.Flush(ctx))
+	entries, err := f.server.auditManager.QueryEntries(ctx, &business.AuditFilter{TenantID: opsMSP})
+	require.NoError(t, err)
+	var actors []any
+	for _, e := range entries {
+		if e.Action == auditActionCrossingGrantUsed {
+			actors = append(actors, e.Details["actor"])
+		}
+	}
+	assert.Equal(t, []any{op.ID}, actors)
 }

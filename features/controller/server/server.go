@@ -243,6 +243,7 @@ type Server struct {
 	triggerManager          *workflowtrigger.TriggerManagerImpl      // Issue #414: Workflow trigger manager
 	triggerStore            business.TriggerStore                    // The trigger manager's store over the storage manager's; its background conversion must end before the storage manager closes
 	stopExecutionCleanup    func()                                   // Ends the background cleanup of stored executions; must run before the storage manager closes
+	stopNonceCleanup        func()                                   // Ends the background removal of expired nonce store entries; must run before the storage manager closes
 	workflowEngine          *workflow.Engine                         // Issue #4609: owns approval-gate recovery; shut down on Stop
 	gitSyncer               *gitsync.Syncer                          // Issue #666: git-sync write-through component
 	webhookHandler          *gitsync.WebhookHandler                  // Issue #681: drain in-flight webhook syncs on shutdown
@@ -646,8 +647,9 @@ func (h *repairConnectHook) OnConnect(ctx context.Context, stewardID string) err
 
 // wireHTTPFleetStores binds the fleet, refresh, policy, crossing and case stores
 // to the API server. Each is optional: a store the composite does not provide
-// leaves its endpoints degraded rather than failing construction.
-func wireHTTPFleetStores(httpServer *api.Server, storageManager *interfaces.StorageManager) {
+// leaves its endpoints degraded rather than failing construction. The nonce store
+// encrypts the pending records that api.SealedNonceKeyPrefixes names.
+func wireHTTPFleetStores(httpServer *api.Server, storageManager *interfaces.StorageManager, logger logging.Logger) {
 	if ss := storageManager.GetStewardStore(); ss != nil {
 		httpServer.SetStewardStore(ss)
 	}
@@ -658,7 +660,7 @@ func wireHTTPFleetStores(httpServer *api.Server, storageManager *interfaces.Stor
 		httpServer.SetRefreshPolicyStore(rps)
 	}
 	if ns := storageManager.GetNonceStore(); ns != nil {
-		httpServer.SetNonceStore(ns)
+		httpServer.SetNonceStore(controllerrun.NewSealedNonceStore(ns, httpServer.GetSecretStore(), logger, api.SealedNonceKeyPrefixes()...))
 	}
 	if aps := storageManager.GetAssurancePolicyStore(); aps != nil {
 		httpServer.SetAssurancePolicyStore(aps)
@@ -2419,7 +2421,15 @@ func (w *apiWiring) wireDurableStores() {
 	// operational. GetStewardStore is always non-nil for the OSS composite (flatfile
 	// provider creates it); the refresh stores are nil when the non-bundle SQLite
 	// fallback path was taken (unit-test-only scenario).
-	wireHTTPFleetStores(httpServer, storageManager)
+	wireHTTPFleetStores(httpServer, storageManager, logger)
+	// Expired nonce store entries are removed in the background. It ends before the
+	// storage manager closes.
+	stopNonceCleanup := controllerrun.StartNonceCleanup(httpServer.NonceStore(), logger)
+	s.stopNonceCleanup = stopNonceCleanup
+	w.openedStores.add(func() error {
+		stopNonceCleanup()
+		return nil
+	})
 	// TenantStore is core and always present; wire unconditionally for the assurance resolver.
 	httpServer.SetTenantStore(storageManager.GetTenantStore())
 	if as := storageManager.GetAuditStore(); as != nil {
@@ -2752,6 +2762,17 @@ func (w *apiWiring) wireModuleCache() error {
 	return nil
 }
 
+// storedExecutionCleanups returns what the controller removes from stored executions.
+func storedExecutionCleanups() []controllerrun.ExecutionCleanup {
+	cleanups := []controllerrun.ExecutionCleanup{
+		{Marker: business.StoredRunSignatureMarker, Remove: workflow.WithoutStoredRunSignature},
+	}
+	for _, marker := range business.StoredErrorValueMarkers {
+		cleanups = append(cleanups, controllerrun.ExecutionCleanup{Marker: marker, Remove: workflow.WithoutStoredErrorValues})
+	}
+	return cleanups
+}
+
 // wireWorkflow builds the workflow engine, trigger manager and handler, wires
 // them into the HTTP API server, and attaches the M365 convergence pass.
 func (w *apiWiring) wireWorkflow() error {
@@ -2770,10 +2791,11 @@ func (w *apiWiring) wireWorkflow() error {
 		controllerrun.StopTriggerConversion(s.triggerStore)
 		return nil
 	})
-	// Stored executions lose the person's run signature in the background. It ends
-	// before the storage manager closes, like the conversion above.
-	stopCleanup := controllerrun.StartExecutionCleanup(s.storageManager.GetWorkflowExecutionStore(),
-		business.StoredRunSignatureMarker, workflow.WithoutStoredRunSignature, logger)
+	// Stored executions lose the person's run signature and the values in error texts
+	// in the background. It ends before the storage manager closes, like the conversion
+	// above.
+	stopCleanup := controllerrun.StartExecutionCleanup(s.storageManager.GetWorkflowExecutionStore(), logger,
+		storedExecutionCleanups()...)
 	s.stopExecutionCleanup = stopCleanup
 	w.openedStores.add(func() error {
 		stopCleanup()
@@ -4278,8 +4300,8 @@ func (s *Server) stopApprovalAndSessions() {
 }
 
 // stopWorkflowEngineAndTriggers stops approval recovery, the workflow trigger
-// manager, the background conversion of its store and the cleanup of stored
-// executions.
+// manager, the background conversion of its store and the cleanups of stored
+// executions and of expired nonces.
 func (s *Server) stopWorkflowEngineAndTriggers() {
 	// Stop approval recovery and cancel runs resumed from approvals; their
 	// claims lapse and another engine finishes them (Issue #4609).
@@ -4295,10 +4317,13 @@ func (s *Server) stopWorkflowEngineAndTriggers() {
 			s.logger.Warn("Failed to stop trigger manager", "error", err)
 		}
 	}
-	// Both run from New on, also when the trigger manager was never started.
+	// These run from New on, also when the trigger manager was never started.
 	controllerrun.StopTriggerConversion(s.triggerStore)
 	if s.stopExecutionCleanup != nil {
 		s.stopExecutionCleanup()
+	}
+	if s.stopNonceCleanup != nil {
+		s.stopNonceCleanup()
 	}
 }
 
@@ -6175,9 +6200,18 @@ func (s *Server) handleConfigAppliedEvent(ctx context.Context, event *controlpla
 		}
 	}
 
-	// TODO: Store status report in database/audit log for MSP admin visibility
+	// Keep the result of the run for the compliance endpoints; never fails the event.
+	service.RecordStewardRun(ctx, s.stewardStoreOrNil(), s.logger, event)
 
 	return nil
+}
+
+// stewardStoreOrNil is the steward store, or nil in a deployment that has none.
+func (s *Server) stewardStoreOrNil() business.StewardStore {
+	if s.storageManager == nil {
+		return nil
+	}
+	return s.storageManager.GetStewardStore()
 }
 
 // maxApplyOutcomeRecordsPerEvent bounds how many apply-outcome records a single

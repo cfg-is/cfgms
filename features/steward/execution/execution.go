@@ -23,9 +23,9 @@
 //	report := executor.ExecuteConfiguration(ctx, stewardConfig)
 //
 //	// Check results
-//	log.Printf("Executed %d resources: %d successful, %d failed, %d skipped",
+//	log.Printf("Executed %d resources: %d successful, %d failed",
 //		report.TotalResources, report.SuccessfulCount,
-//		report.FailedCount, report.SkippedCount)
+//		report.FailedCount)
 //
 // Error handling follows the steward's configured policies and provides
 // detailed information for troubleshooting and monitoring.
@@ -57,7 +57,6 @@ type ExecutionReport struct {
 	TotalResources      int
 	SuccessfulCount     int
 	FailedCount         int
-	SkippedCount        int
 	NonCompliantCount   int
 	DeferredCount       int
 	RetryExhaustedCount int
@@ -89,7 +88,6 @@ type ResourceStatus int
 const (
 	StatusSuccess ResourceStatus = iota
 	StatusFailed
-	StatusSkipped
 	StatusNoChange
 	// StatusNonCompliant indicates drift was detected in monitor mode.
 	// module.Set() and module.Verify() were NOT called; the drift is reported but not corrected.
@@ -102,7 +100,7 @@ const (
 	// time falls outside the resource's reboot_window. The deferred action will be retried
 	// on the next convergence pass; ResourceResult.DeferredUntil carries the next window
 	// open time when known. Distinct from StatusFailed (the action is not in error — it is
-	// intentionally deferred) and StatusSkipped (the module did run but could not proceed).
+	// intentionally deferred).
 	StatusDeferred
 	// StatusRetryExhausted indicates a module's Set() returned a
 	// *modules.RetryExhaustedError: a provably-safe, bounded auto-retry has used up its

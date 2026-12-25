@@ -164,7 +164,7 @@ func TestExecuteResource_DriftHandlerNotCalledWhenModuleNotFound(t *testing.T) {
 	ctx := context.Background()
 	result := executor.ExecuteResource(ctx, resource)
 
-	assert.Equal(t, StatusSkipped, result.Status)
+	assert.Equal(t, StatusFailed, result.Status)
 	assert.Equal(t, int32(0), atomic.LoadInt32(&driftCallCount), "drift handler should NOT be called when module not found")
 }
 
