@@ -26,7 +26,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
-	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
@@ -281,14 +280,13 @@ func (f *storedIdentityFixture) startAcceptingController(t *testing.T) (string, 
 }
 
 // releaseReconnected disconnects a client returned by tryReconnectWithStoredIdentity
-// and releases the process-global data plane provider for the next test.
+// at the end of the test.
 func releaseReconnected(t *testing.T, tc *client.TransportClient) {
 	t.Helper()
 	t.Cleanup(func() {
 		dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = tc.Disconnect(dctx)
-		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
 	})
 }
 
@@ -443,11 +441,6 @@ func TestStoredIdentityReconnect_DisconnectEndsSlowCollection(t *testing.T) {
 	f := newStoredIdentityFixture(t, "placeholder")
 	liveAddr, _ := f.startAcceptingController(t)
 	refused := f.refusedQUICAddr(t)
-	t.Cleanup(func() {
-		dctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
-	})
 
 	const bound = 30 * time.Second
 	for i, viaFallback := range []bool{false, true, false} {
@@ -469,7 +462,6 @@ func TestStoredIdentityReconnect_DisconnectEndsSlowCollection(t *testing.T) {
 		require.NoError(t, tc.Disconnect(dctx), "connect %d", i+1)
 		receiveWithin(t, g.ended, bound, "Disconnect must end the slow software collection")
 		require.Zero(t, g.live.Load(), "no slow run may outlive its connection")
-		require.NoError(t, dataplaneInterfaces.GetProvider("grpc").Stop(dctx))
 		cancel()
 	}
 

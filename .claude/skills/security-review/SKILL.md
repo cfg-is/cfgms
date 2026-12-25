@@ -350,8 +350,8 @@ and files it with `pipeline-helper.sh file-private-fix` (a private draft at `Dra
 Never use a public helper for it: the tooling refuses a marked body there. Its detail and title
 never go into a public issue, PR or comment. Never add `<!-- owner-flow -->` or
 `<!-- owner-followup -->`. Only the founder makes it public (`techlead --release-private`). A
-private fix ships through a plain public PR; the tooling cannot build a private item yet, so
-nobody starts it.
+private fix is built by an owner (`po-act.sh dispatch --private <ITEM_ID>`) and ships through
+plain public PRs.
 
 ## Adversarial review of security-fix PRs
 

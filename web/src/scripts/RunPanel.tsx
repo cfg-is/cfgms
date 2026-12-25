@@ -24,6 +24,24 @@
  * untrusted-origin data — rendered as JSX text nodes only, never
  * dangerouslySetInnerHTML.
  *
+ * Run tenant (Epic #6900): a Run in select offers the person's own tenant (the default,
+ * sent as no ?tenant=, as cfg sends --tenant only when given) and the tenants below it
+ * the console lists for them (useRunTenant). The chosen tenant is sent as ?tenant= on the
+ * run-workflow read, the sign begin, the execute and the execution read. Resolve targets
+ * counts only the matched stewards of the run tenant (their tenant_id) and says how many
+ * of other tenants are left out; a selector that names devices by ID and names one of
+ * another tenant is refused by the controller, so the panel says so and Run script stays
+ * disabled. Changing the tenant clears the count and the library pick;
+ * while a run is in progress (from Run script until it has started or failed) the Run in
+ * select and the mode switch are disabled, and the confirm step names the run tenant.
+ *
+ * Schedule and On event (ScriptTriggerPanel) set up a trigger in the person's own tenant,
+ * which resolves the script in its own library chain with no library named: the trigger
+ * form is offered from the own-tenant read (no ?tenant=, no ?origin=), whatever Run in or
+ * the Library pick say, so changing them never closes a form being filled in. When that
+ * read fails while a tenant below or a library is picked (the run shows the picked read),
+ * the panel says Schedule and On event are not offered, with the read's error and a Retry.
+ *
  * Destructive-action confirm gate (AC): the Run button only fires after the
  * user sees the number of stewards the signed envelope names and explicitly clicks
  * "Confirm run" — matching the PushPanel pattern (cfg-overlay/cfg-modal). The
@@ -35,9 +53,10 @@
  * envelope (content, shell, resolved targets, nonce, expiry) through signContent; the
  * passkey prompt is the per-action tap, preceded by a confirm step showing the resolved
  * target count and the content. The proof and begin's envelope fields are posted
- * unchanged to POST /api/v1/runs/command.
+ * unchanged to POST /api/v1/runs/command. Its Resolve targets counts every steward the
+ * selector matches, of any tenant, from the total of one steward-list page.
  */
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import {
@@ -52,6 +71,13 @@ import {
 import { RunError } from '../workflow/runInputs.ts'
 import { workflowQuery } from '../workflow/useWorkflows.ts'
 import RunDetail from './RunDetail.tsx'
+import {
+  countMatchedStewards,
+  countRunTenantStewards,
+  selectorNamesStewards,
+  stewardTenantUnknown,
+  useRunTenant,
+} from './runTenant.ts'
 import ScriptTriggerPanel from './ScriptTriggerPanel.tsx'
 import {
   awaitScriptRunId,
@@ -72,6 +98,8 @@ interface RunPanelProps {
 interface ConfirmState {
   /** What is about to be signed, as the server built it. */
   envelope: LibraryRunEnvelope
+  /** The sentence naming the tenant the run runs in. */
+  tenantText: string
   selector: string
   scriptName: string
   version: string
@@ -87,6 +115,94 @@ interface CommandConfirmState {
 }
 
 const COMMAND_SHELLS = ['bash', 'sh', 'powershell', 'pwsh', 'cmd']
+
+/**
+ * Why Resolve targets gives no count: steward:list is refused, the tenant list could not
+ * be read, or it was read and does not tell which tenant the run runs in.
+ */
+type ResolveUnavailable = 'steward-list' | 'list-unreadable' | 'not-in-list' | null
+
+function resolveUnavailableText(why: Exclude<ResolveUnavailable, null>): string {
+  const confirmCount = 'the confirm step shows how many stewards the controller resolved for the signed run'
+  if (why === 'steward-list') return `Your permissions do not list stewards; ${confirmCount}`
+  if (why === 'list-unreadable') {
+    return `The tenant list could not be read, so the stewards of the tenant this run runs in cannot be counted; ${confirmCount}`
+  }
+  return `The tenant list does not name one tenant this run runs in, so its stewards cannot be counted; ${confirmCount}`
+}
+
+/** The refusal of a run whose selector names devices of other tenants by ID. */
+function namedElsewhereText(count: number, canPick: boolean): string {
+  const head =
+    count === 1
+      ? 'The run would be refused: 1 device the selector names belongs to another tenant.'
+      : `The run would be refused: ${count} devices the selector names belong to another tenant.`
+  const pick = canPick ? 'Pick their tenant in Run in, or leave them out of the selector' : 'Leave them out of the selector'
+  return `${head} ${pick} to run it.`
+}
+
+/** The own-tenant read of the run workflow, as useScriptRunWorkflow answers it. */
+interface OwnRunWorkflowRead {
+  runWorkflow: ScriptRunWorkflow | null
+  holders: string[]
+  error: string | null
+}
+
+/** Why Schedule and On event are not offered, and whether reading the own tenant again may offer them. */
+interface TriggerNote {
+  text: string
+  retry: boolean
+}
+
+/**
+ * Why Schedule and On event are not offered although the run is shown, or null: a
+ * trigger is set up in the person's own tenant and names no library, so it needs the
+ * own-tenant read to find one published script version. While a tenant below or a
+ * library is picked the run shows the picked read, so a failed own-tenant read is said
+ * here; with neither picked the run shows that read's error itself.
+ */
+function triggerUnavailableText(
+  own: OwnRunWorkflowRead,
+  picked: boolean,
+  pickedPublished: boolean,
+): TriggerNote | null {
+  if (own.holders.length > 0) {
+    return {
+      text: "Schedule and On event are not offered: more than one library of your tenant's chain holds this script, and a trigger names no library.",
+      retry: false,
+    }
+  }
+  if (picked && own.error !== null) {
+    return {
+      text: `Schedule and On event are not offered: a trigger is set up in your own tenant, and reading this script there failed — ${own.error}`,
+      retry: true,
+    }
+  }
+  if (pickedPublished && own.runWorkflow !== null && own.runWorkflow.state !== 'published') {
+    return {
+      text: 'Schedule and On event are not offered: a trigger is set up in your own tenant, where this script version has not been published or approved by a person with a tap.',
+      retry: false,
+    }
+  }
+  return null
+}
+
+/** The confirm step's sentence naming the run tenant. */
+function confirmTenantText(tenantLabel: string | null): string {
+  return tenantLabel === null
+    ? "It runs in your own tenant, on that tenant's devices only."
+    : `It runs in tenant ${tenantLabel}, on that tenant's devices only.`
+}
+
+/** The matched stewards of other tenants the run leaves out, and how to run on them. */
+function leftOutText(count: number, runTenantLabel: string, canPick: boolean): string {
+  const head =
+    count === 1
+      ? '1 matched steward of another tenant is left out'
+      : `${count} matched stewards of other tenants are left out`
+  const pick = canPick ? ' Pick their tenant in Run in to run the script there.' : ''
+  return `${head}: this run reaches only stewards of ${runTenantLabel}.${pick}`
+}
 
 const RUN_WORKFLOW_TEXT: Record<RunWorkflowState, string> = {
   published: 'published — ready to run',
@@ -151,9 +267,22 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
   const [resolving, setResolving] = useState(false)
   const [resolveError, setResolveError] = useState<string | null>(null)
   const [resolvedCount, setResolvedCount] = useState<number | null>(null)
-  // The steward listing is refused (a person with workflow:execute and not steward:list): the
-  // run still goes to the stewards the selector matches, without a count to confirm.
-  const [resolveUnavailable, setResolveUnavailable] = useState(false)
+  // Matched stewards of other tenants than the run tenant, left out of the run.
+  const [leftOutCount, setLeftOutCount] = useState(0)
+  // Devices of other tenants the selector names by ID: the controller refuses such a run.
+  const [namedElsewhere, setNamedElsewhere] = useState(0)
+  // The steward listing is refused (a person with workflow:execute and not steward:list), or
+  // the run tenant is not known: the run still goes to the stewards of the run tenant the
+  // selector matches, without a count to confirm.
+  const [resolveUnavailable, setResolveUnavailable] = useState<ResolveUnavailable>(null)
+  // Bumped when the selector, the run tenant or the mode changes: a resolve answered after
+  // that is dropped, and its paged reads are aborted (no further page is asked for).
+  const resolveSeq = useRef(0)
+  const resolveAbort = useRef<AbortController | null>(null)
+
+  // The tenant the run runs in: '' is the person's own.
+  const [runTenantPick, setRunTenantPick] = useState('')
+  const runTenant = useRunTenant(runTenantPick)
 
   const [confirm, setConfirm] = useState<ConfirmState | null>(null)
   const [running, setRunning] = useState(false)
@@ -166,16 +295,76 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
   // The library picked when more than one library of the chain holds the script.
   const [origin, setOrigin] = useState('')
   const scriptVersion = formatScriptVersion(script.version)
+  // The own-tenant read (no ?tenant=, no ?origin=): where a trigger is set up and resolves
+  // the script. It is also the run's read while neither a tenant below nor a library is picked.
+  const ownRead = useScriptRunWorkflow(script.id, scriptVersion)
+  const picked = runTenant.tenant !== '' || origin !== ''
+  const pickedRead = useScriptRunWorkflow(
+    script.id,
+    picked ? scriptVersion : null,
+    origin || undefined,
+    runTenant.tenant || undefined,
+  )
   const {
     runWorkflow,
     loading: runWorkflowLoading,
     error: runWorkflowError,
     holders: answeredHolders,
-  } = useScriptRunWorkflow(script.id, scriptVersion, origin || undefined)
+  } = picked ? pickedRead : ownRead
   // The holders stay listed once named, so the pick can be changed after it resolves.
   const [holders, setHolders] = useState<string[]>([])
   if (answeredHolders.length > 0 && answeredHolders.join('\n') !== holders.join('\n')) {
     setHolders(answeredHolders)
+  }
+
+  /** Drops a resolved count (and a resolve still in flight): the selector or run tenant changed. */
+  function clearResolved() {
+    resolveSeq.current++
+    resolveAbort.current?.abort()
+    resolveAbort.current = null
+    setResolving(false)
+    setResolveError(null)
+    setResolvedCount(null)
+    setLeftOutCount(0)
+    setNamedElsewhere(0)
+    setResolveUnavailable(null)
+  }
+
+  function changeRunTenant(next: string) {
+    clearResolved()
+    setRunTenantPick(next)
+    // The libraries holding the script are those of the run tenant's chain.
+    setOrigin('')
+    setHolders([])
+    // The select is disabled while a run is in progress, so no confirm is open here; one
+    // that were open would be for the other tenant and is declined: nothing is signed.
+    confirm?.decide(false)
+  }
+
+  /**
+   * Counts the matched stewards of the run tenant a script run reaches, and those of other
+   * tenants it leaves out (or, with a selector naming devices by ID, is refused for).
+   */
+  async function countScriptTargets(target: string, stewardTenant: string, signal: AbortSignal, seq: number) {
+    const counted = await countRunTenantStewards(target, stewardTenant, signal)
+    if (seq !== resolveSeq.current) return
+    if (counted === 'refused') {
+      setResolveUnavailable('steward-list')
+      return
+    }
+    // With an ID selector every match is a named device: one of another tenant is refused.
+    const named = selectorNamesStewards(target)
+    setResolvedCount(counted.inTenant)
+    setLeftOutCount(named ? 0 : counted.otherTenants)
+    setNamedElsewhere(named ? counted.otherTenants : 0)
+  }
+
+  /** Counts the stewards an inline command runs on: every match, from one page's total. */
+  async function countCommandTargets(target: string, signal: AbortSignal, seq: number) {
+    const total = await countMatchedStewards(target, signal)
+    if (seq !== resolveSeq.current) return
+    if (total === 'refused') setResolveUnavailable('steward-list')
+    else setResolvedCount(total)
   }
 
   async function handleResolve() {
@@ -183,30 +372,27 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       setResolveError('Selector is required')
       return
     }
+    clearResolved()
+    const seq = resolveSeq.current
+    // A script runs on the run tenant's stewards only; an inline command on every match.
+    const stewardTenant = mode === 'script' ? runTenant.stewardTenant : ''
+    if (stewardTenant === null) {
+      setResolveUnavailable(stewardTenantUnknown(runTenant))
+      return
+    }
+    const abort = new AbortController()
+    resolveAbort.current = abort
     setResolving(true)
-    setResolveError(null)
-    setResolvedCount(null)
-    setResolveUnavailable(false)
     try {
-      const qp = new URLSearchParams()
-      qp.set('limit', '1')
-      qp.set('q', selector.trim())
-      const response = await apiFetch(`/api/v1/stewards?${qp.toString()}`)
-      if (response.status === 403) {
-        setResolveUnavailable(true)
-        return
-      }
-      if (!response.ok) throw new Error(`Fleet query failed — ${response.status}`)
-      const body = (await response.json()) as Record<string, unknown>
-      const data = body?.data as Record<string, unknown> | undefined
-      const total = typeof data?.total === 'number' ? data.total : 0
-      setResolvedCount(total)
+      if (mode === 'script') await countScriptTargets(selector.trim(), stewardTenant, abort.signal, seq)
+      else await countCommandTargets(selector.trim(), abort.signal, seq)
     } catch (cause: unknown) {
+      if (seq !== resolveSeq.current) return
       setResolveError(
         cause instanceof Error && cause.message ? cause.message : 'Fleet query failed',
       )
     } finally {
-      setResolving(false)
+      if (seq === resolveSeq.current) setResolving(false)
     }
   }
 
@@ -215,8 +401,12 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       setRunError('Selector is required')
       return
     }
-    if (resolvedCount === null && !resolveUnavailable) {
+    if (resolvedCount === null && resolveUnavailable === null) {
       setRunError('Resolve target count first')
+      return
+    }
+    if (namedElsewhere > 0) {
+      setRunError(namedElsewhereText(namedElsewhere, runTenant.options.length > 0))
       return
     }
     const version = scriptVersion
@@ -235,6 +425,8 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       version,
       runWorkflow,
       origin,
+      tenant: runTenant.tenant,
+      tenantText: confirmTenantText(runTenant.tenant !== '' ? runTenantLabel : null),
     })
   }
 
@@ -247,9 +439,13 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
     runWorkflow: ScriptRunWorkflow
     /** The library picked when more than one holds the script; '' when none was needed. */
     origin: string
+    /** The run tenant below the person's own; '' for their own, sent as no ?tenant=. */
+    tenant: string
+    /** The confirm step's sentence naming the run tenant. */
+    tenantText: string
   }) {
     const { runWorkflow: wf, selector: targets, params: runParams, scriptName, version } = request
-    const runOrigin = request.origin || undefined
+    const target = { tenant: request.tenant || undefined, origin: request.origin || undefined }
     setRunning(true)
     setRunError(null)
     setActiveRunId(null)
@@ -265,11 +461,12 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
           parameters: runParams,
           declaredParameters: script.parameters.map((p) => p.name),
         },
-        workflowQuery({ origin: runOrigin }),
+        workflowQuery(target),
         (envelope) =>
           new Promise<boolean>((decide) =>
             setConfirm({
               envelope,
+              tenantText: request.tenantText,
               selector: targets,
               scriptName,
               version,
@@ -282,9 +479,9 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
             }),
           ),
       )
-      const execId = await startScriptRun(wf, targets, runParams, proof, runOrigin)
+      const execId = await startScriptRun(wf, targets, runParams, proof, target)
       setStartedExecId(execId)
-      setActiveRunId(await awaitScriptRunId(wf.workflow_id, execId))
+      setActiveRunId(await awaitScriptRunId(wf.workflow_id, execId, request.tenant))
     } catch (cause: unknown) {
       if (cause instanceof ExecutionReadRefusedError) {
         // The run started; only following it is refused. Not a failure.
@@ -362,14 +559,21 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
   const canRunCommand =
     selector.trim().length > 0 && commandText.trim().length > 0 && !running && !activeRunId
 
-  const canResolve = selector.trim().length > 0 && !resolving
+  const canResolve =
+    selector.trim().length > 0 && !resolving && (runTenant.stewardTenant !== null || !runTenant.loading)
+  const runTenantLabel =
+    runTenant.tenant !== ''
+      ? (runTenant.options.find((t) => t.id === runTenant.tenant)?.label ?? runTenant.tenant)
+      : 'your tenant'
   const hasVersion = script.version !== null
   const runWorkflowPublished = runWorkflow?.state === 'published'
+  const triggerNote = triggerUnavailableText(ownRead, picked, picked && runWorkflowPublished)
   const canRequestRun =
     hasVersion &&
     runWorkflowPublished &&
     selector.trim().length > 0 &&
-    (resolvedCount !== null || resolveUnavailable) &&
+    (resolvedCount !== null || resolveUnavailable !== null) &&
+    namedElsewhere === 0 &&
     !running &&
     !activeRunId
 
@@ -381,7 +585,11 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
             type="button"
             className={mode === 'script' ? 'cfg-btn' : 'cfg-btn-secondary'}
             aria-pressed={mode === 'script'}
-            onClick={() => setMode('script')}
+            disabled={running}
+            onClick={() => {
+              setMode('script')
+              clearResolved()
+            }}
             data-testid="mode-script-btn"
           >
             Run script
@@ -390,7 +598,11 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
             type="button"
             className={mode === 'command' ? 'cfg-btn' : 'cfg-btn-secondary'}
             aria-pressed={mode === 'command'}
-            onClick={() => setMode('command')}
+            disabled={running}
+            onClick={() => {
+              setMode('command')
+              clearResolved()
+            }}
             data-testid="mode-command-btn"
           >
             Run command
@@ -404,8 +616,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
               value={selector}
               onChange={(next) => {
                 setSelector(next)
-                setResolvedCount(null)
-                setResolveUnavailable(false)
+                clearResolved()
               }}
               className="wide"
               ariaLabel="Target selector"
@@ -444,6 +655,37 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
                 data-testid="command-content"
               />
             </div>
+          </div>
+        )}
+
+        {mode === 'script' && runTenant.error !== null && (
+          <div className="cfg-push-row">
+            <span className="mono2" data-testid="run-tenant-unavailable">
+              The tenants below yours could not be listed, so Run in is not available. The script runs in your own
+              tenant.
+            </span>
+          </div>
+        )}
+
+        {mode === 'script' && runTenant.options.length > 0 && (
+          <div className="cfg-push-row">
+            <label className="cfg-push-field">
+              <span className="cfg-push-label">Run in</span>
+              <select
+                aria-label="Run in"
+                value={runTenant.tenant}
+                disabled={running}
+                onChange={(e) => changeRunTenant(e.target.value)}
+                data-testid="run-tenant"
+              >
+                <option value="">{runTenant.ownLabel}</option>
+                {runTenant.options.map((t) => (
+                  <option key={t.id} value={t.id}>
+                    {t.label}
+                  </option>
+                ))}
+              </select>
+            </label>
           </div>
         )}
 
@@ -508,8 +750,37 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
           </div>
         )}
 
-        {mode === 'script' && runWorkflow !== null && runWorkflowPublished && (
-          <ScriptTriggerPanel runWorkflow={runWorkflow} selector={selector.trim()} params={activeParams} />
+        {mode === 'script' && triggerNote !== null && (
+          <div className="cfg-push-row">
+            <span className="mono2" data-testid="script-trigger-unavailable">
+              {triggerNote.text}
+            </span>
+            {triggerNote.retry && (
+              <button
+                type="button"
+                className="cfg-btn-secondary"
+                onClick={ownRead.reload}
+                data-testid="script-trigger-retry"
+              >
+                Retry
+              </button>
+            )}
+          </div>
+        )}
+
+        {mode === 'script' && ownRead.runWorkflow !== null && ownRead.runWorkflow.state === 'published' && (
+          <ScriptTriggerPanel
+            runWorkflow={ownRead.runWorkflow}
+            selector={selector.trim()}
+            params={activeParams}
+            chooser={{
+              options: runTenant.options,
+              available: !runTenant.rootOnly,
+              loading: !runTenant.rootOnly && runTenant.loading,
+            }}
+            rootOnly={runTenant.rootOnly}
+            initialScope={runTenant.tenant !== '' ? { mode: 'tenants', tenants: [runTenant.tenant] } : { mode: 'own' }}
+          />
         )}
 
         <div className="cfg-push-actions">
@@ -529,10 +800,21 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
             </span>
           )}
 
-          {resolveUnavailable && (
+          {resolvedCount !== null && namedElsewhere > 0 && (
+            <span className="cfg-validation-err" data-testid="run-target-named-elsewhere">
+              {namedElsewhereText(namedElsewhere, runTenant.options.length > 0)}
+            </span>
+          )}
+
+          {resolvedCount !== null && leftOutCount > 0 && (
+            <span className="mono2" data-testid="run-target-left-out">
+              {leftOutText(leftOutCount, runTenantLabel, runTenant.options.length > 0)}
+            </span>
+          )}
+
+          {resolveUnavailable !== null && (
             <span className="mono2" data-testid="run-resolve-unavailable">
-              Your permissions do not list stewards; the confirm step shows how many stewards the
-              controller resolved for the signed run
+              {resolveUnavailableText(resolveUnavailable)}
             </span>
           )}
 
@@ -663,6 +945,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
               matching{' '}
               <code>{confirm.selector}</code>.
             </p>
+            <p data-testid="run-confirm-tenant">{confirm.tenantText}</p>
             <p data-testid="run-confirm-workflow">
               It runs through workflow <code>{confirm.runWorkflow.workflow_id}</code> version{' '}
               <code>{confirm.runWorkflow.workflow_version}</code>.
