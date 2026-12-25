@@ -342,7 +342,7 @@ func TestRun_CancelKillsTheProcess(t *testing.T) {
 		_, err := r.Run(ctx, standinQuery("loop"))
 		done <- err
 	}()
-	waitForRunFolder(t, r)
+	waitForQuery(t, r)
 	cancel()
 	select {
 	case err := <-done:
@@ -375,7 +375,7 @@ func TestRun_SecondRunIsBusy(t *testing.T) {
 		_, err := r.Run(ctx, standinQuery("sleep"))
 		done <- err
 	}()
-	waitForRunFolder(t, r)
+	waitForQuery(t, r)
 	if _, err := r.Run(context.Background(), standinQuery("rows3")); !errors.Is(err, ErrBusy) {
 		t.Errorf("second Run = %v, want ErrBusy", err)
 	}
@@ -388,17 +388,18 @@ func TestRun_SecondRunIsBusy(t *testing.T) {
 	}
 }
 
-// waitForRunFolder returns once a run created its private folder.
-func waitForRunFolder(t *testing.T, r *Runner) {
+// waitForQuery returns once the stand-in of a run has its query. The process is
+// watched by then. It needs a mode that calls reportQuery.
+func waitForQuery(t *testing.T, r *Runner) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		if found, _ := filepath.Glob(filepath.Join(r.install.WorkRoot, "run-*")); len(found) > 0 {
+		if _, err := os.Stat(filepath.Join(r.install.WorkRoot, "query.received")); err == nil {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("no run started")
+	t.Fatal("no process received its query")
 }
 
 func TestRun_RefusesBadInstallation(t *testing.T) {
@@ -564,7 +565,7 @@ func TestRun_ProcessThatDoesNotEnd(t *testing.T) {
 		_, err := r.Run(ctx, standinQuery("sleep"))
 		done <- err
 	}()
-	waitForRunFolder(t, r)
+	waitForQuery(t, r)
 	cancel()
 	select {
 	case err := <-done:

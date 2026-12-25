@@ -47,8 +47,8 @@ var modes = map[string]func(line string){
 	"memory":     func(string) { eatMemory(math.MaxInt); time.Sleep(time.Hour) },
 	"memorystop": func(string) { eatMemory(264); time.Sleep(time.Hour) },
 	"disk":       fillDisk,
-	"loop":       func(string) { signal.Ignore(); spin() },
-	"sleep":      func(string) { time.Sleep(time.Hour) },
+	"loop":       func(string) { signal.Ignore(); reportQuery(); spin() },
+	"sleep":      func(string) { reportQuery(); time.Sleep(time.Hour) },
 	"rows3":      func(string) { fmt.Println(`[{"n":"1"},{"n":"2"},{"n":"3"}]`) },
 	"endless":    endlessRows,
 	"onebigrow":  func(string) { fmt.Printf(`[{"n":"%s"}]`, strings.Repeat("x", 8*mib)) },
@@ -76,6 +76,14 @@ func responseFile() string {
 func fatal(msg string) {
 	fmt.Fprintln(os.Stderr, "standin:", msg)
 	os.Exit(3)
+}
+
+// reportQuery tells the test that this process runs and has its query, with a file
+// beside the run folders.
+func reportQuery() {
+	if err := os.WriteFile(filepath.Join("..", "query.received"), nil, 0o600); err != nil {
+		fatal(err.Error())
+	}
 }
 
 func printRows(rows ...map[string]string) {
