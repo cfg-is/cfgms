@@ -250,9 +250,10 @@ you fixed on the way, tests and docs you added. Make this list from the diff.
 <your own runs and results; these are advisory>
 ```
 
-The claim is public once published. No secrets, no customer or business
-specifics, no exploit detail. Do not copy text from `/canon/` or `/memory/` into
-it; those repos are private.
+The claim is public once published (in [a private run](#a-private-run) it goes
+to the reviewer only). No secrets, no customer or business specifics, no
+exploit detail. Do not copy text from `/canon/` or `/memory/` into it; those
+repos are private.
 
 Claim only what the slice does. A claim the diff does not support is a failed
 review and a lost round.
@@ -405,13 +406,23 @@ You are in a private run when line 1 of the body in `/fsm/context/spec.md`
 is private. Your pull requests are not: they are plain public pull requests,
 and the supervisor publishes them as for any epic.
 
-**What is public.** The slice title and claim, the pull request body, every
-round comment, every commit message, the branch name, and every added line of
-your diff: code comments, test names, string literals, file names, docs. The
-supervisor checks each one against the item and refuses a match.
+**What is public.** Every added line of your diff: code comments, test names,
+string literals, docs, and the name of every file and folder. The supervisor
+writes the pull request title and body, the round comments and the commit
+messages itself, in a fixed form: the changed folders, the count of files and
+the validation result. Your subject and claim go to the reviewer only.
 
-**How you write.** Say what the code does, in plain words: "keep the value
-after a restart", "reject an empty name". Never name the weakness, the attack,
+The supervisor checks your subject, your claim and every added line for words
+of the item. The check knows words, not meaning. A name or a comment that
+passes it can still tell what the item is about, and the reviewer then fails
+the slice. So judge the meaning yourself before each submit.
+
+**How you write.** Say what the code does now, in plain words: "keep the value
+after a restart", "reject an empty name". Never say what the code did before
+or what is still open: no "until now", no "previously", no "not in this
+slice". Name a new file or test after the component and its normal behaviour,
+for example `cache_lifecycle_test.go`, also when `spec.md` gives another name.
+Never name the weakness, the attack,
 the item, its title or its ID. Do not copy words of `spec.md`, `/canon/` or
 `/memory/` into a public text. Avoid words that name an attack or a weakness
 (for example attack, bypass, leak, forge, injection, unauthorized, escalate,

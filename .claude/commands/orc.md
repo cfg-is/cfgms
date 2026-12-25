@@ -1528,7 +1528,13 @@ private item at a time while this is new: start none while another private
 run is live or has no audit yet. A private run has a run id
 `epic-<N>-<stamp>-<hex>` with `<N>` from 900000000 to 999999998 in
 `po-act.sh dispatch status`; its audit is done when the item's `OwnerAudit`
-names that run. Both the cycle (step 6) and `/orc start <ITEM_ID>` start one.
+names that run. A run that ended without `REPORT` (`FAILED`, or stopped) needs
+no audit: it is settled when it is not live and has no open pull request. When
+`cleanup-stale` removed the run's folder, read the item: a `WorkKey`, a status
+that is not `Done` or `Blocked`, and an empty `OwnerAudit` mean that an audit
+can still be due. Then look for its merged pull requests on
+`feature/slice-<T>-*` before you start another item. Both the cycle (step 6)
+and `/orc start <ITEM_ID>` start one.
 
 | Output of `dispatch --private` | Exit | Meaning |
 |---|---|---|
@@ -1559,6 +1565,7 @@ PR on another name in the `feature/slice-` space is a `skip` with the reason
 `keyed_slice_branch`: `Needs a person`. A `review-pr` refusal
 (`work_keys_unreadable`, `work_key_unknown`, `work_key_collision`,
 `private_item_unreadable`, `not_a_private_item`, `private_guard_unavailable`,
+`private_claim_unavailable`, `private_claim_head_unknown`,
 `keyed_slice_branch`) is `Needs a person`, with the line. Never run
 `dispatch-fix`, `resolve-conflict` or `rebase-pr.sh` on such a PR, and write
 no text of your own on it: a `rerun` comment goes through the same
