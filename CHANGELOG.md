@@ -38,10 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and the steward sends it to the controller as source `launcher` (Epic #7443). So the reason of a
   failed upgrade can be read from the controller. The log waits in at most 2 MiB in `launcher-log`
   below the install root. On Windows the launcher wrote these lines nowhere before.
-  locked steward sends its log too and writes nothing to disk. Known secret values, values of
-  fields and keys that name a secret, and texts with the shape of a credential are removed before
-  an entry is stored. Upgrade the controller first: a steward keeps its log until the controller
-  can take it.
 - A Windows device reports its installed software as DNA, in a new fragment `host:software`
   (name, version and publisher of the programs installed for the whole machine; store apps and
   programs installed for one user are not included). The steward no longer reports the
