@@ -698,12 +698,16 @@ func (x *ConfigurationUpdate) GetUpdateType() ConfigurationUpdate_UpdateType {
 
 // StewardConfig represents the complete steward configuration
 type StewardConfig struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Steward       *StewardSettings       `protobuf:"bytes,1,opt,name=steward,proto3" json:"steward,omitempty"`
-	Resources     []*ResourceConfig      `protobuf:"bytes,2,rep,name=resources,proto3" json:"resources,omitempty"`
-	Modules       map[string]string      `protobuf:"bytes,3,rep,name=modules,proto3" json:"modules,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	Steward   *StewardSettings       `protobuf:"bytes,1,opt,name=steward,proto3" json:"steward,omitempty"`
+	Resources []*ResourceConfig      `protobuf:"bytes,2,rep,name=resources,proto3" json:"resources,omitempty"`
+	Modules   map[string]string      `protobuf:"bytes,3,rep,name=modules,proto3" json:"modules,omitempty" protobuf_key:"bytes,1,opt,name=key" protobuf_val:"bytes,2,opt,name=value"`
+	// required_modules lists the module bundles the steward installs from the controller
+	// before it runs the resources. A new field of this message follows the numbering rule
+	// at the end of StewardSettings.
+	RequiredModules []*RequiredModule `protobuf:"bytes,4,rep,name=required_modules,json=requiredModules,proto3" json:"required_modules,omitempty"`
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *StewardConfig) Reset() {
@@ -757,6 +761,66 @@ func (x *StewardConfig) GetModules() map[string]string {
 	return nil
 }
 
+func (x *StewardConfig) GetRequiredModules() []*RequiredModule {
+	if x != nil {
+		return x.RequiredModules
+	}
+	return nil
+}
+
+// RequiredModule names one module bundle at an exact version.
+type RequiredModule struct {
+	state         protoimpl.MessageState `protogen:"open.v1"`
+	Name          string                 `protobuf:"bytes,1,opt,name=name,proto3" json:"name,omitempty"` // publisher/name
+	Version       string                 `protobuf:"bytes,2,opt,name=version,proto3" json:"version,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RequiredModule) Reset() {
+	*x = RequiredModule{}
+	mi := &file_controller_config_proto_msgTypes[10]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RequiredModule) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RequiredModule) ProtoMessage() {}
+
+func (x *RequiredModule) ProtoReflect() protoreflect.Message {
+	mi := &file_controller_config_proto_msgTypes[10]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RequiredModule.ProtoReflect.Descriptor instead.
+func (*RequiredModule) Descriptor() ([]byte, []int) {
+	return file_controller_config_proto_rawDescGZIP(), []int{10}
+}
+
+func (x *RequiredModule) GetName() string {
+	if x != nil {
+		return x.Name
+	}
+	return ""
+}
+
+func (x *RequiredModule) GetVersion() string {
+	if x != nil {
+		return x.Version
+	}
+	return ""
+}
+
 // StewardSettings contains steward-specific configuration
 type StewardSettings struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
@@ -797,7 +861,7 @@ type StewardSettings struct {
 
 func (x *StewardSettings) Reset() {
 	*x = StewardSettings{}
-	mi := &file_controller_config_proto_msgTypes[10]
+	mi := &file_controller_config_proto_msgTypes[11]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -809,7 +873,7 @@ func (x *StewardSettings) String() string {
 func (*StewardSettings) ProtoMessage() {}
 
 func (x *StewardSettings) ProtoReflect() protoreflect.Message {
-	mi := &file_controller_config_proto_msgTypes[10]
+	mi := &file_controller_config_proto_msgTypes[11]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -822,7 +886,7 @@ func (x *StewardSettings) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use StewardSettings.ProtoReflect.Descriptor instead.
 func (*StewardSettings) Descriptor() ([]byte, []int) {
-	return file_controller_config_proto_rawDescGZIP(), []int{10}
+	return file_controller_config_proto_rawDescGZIP(), []int{11}
 }
 
 func (x *StewardSettings) GetId() string {
@@ -926,7 +990,7 @@ type ScriptSigningConfig struct {
 
 func (x *ScriptSigningConfig) Reset() {
 	*x = ScriptSigningConfig{}
-	mi := &file_controller_config_proto_msgTypes[11]
+	mi := &file_controller_config_proto_msgTypes[12]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -938,7 +1002,7 @@ func (x *ScriptSigningConfig) String() string {
 func (*ScriptSigningConfig) ProtoMessage() {}
 
 func (x *ScriptSigningConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_controller_config_proto_msgTypes[11]
+	mi := &file_controller_config_proto_msgTypes[12]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -951,7 +1015,7 @@ func (x *ScriptSigningConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ScriptSigningConfig.ProtoReflect.Descriptor instead.
 func (*ScriptSigningConfig) Descriptor() ([]byte, []int) {
-	return file_controller_config_proto_rawDescGZIP(), []int{11}
+	return file_controller_config_proto_rawDescGZIP(), []int{12}
 }
 
 func (x *ScriptSigningConfig) GetPolicy() string {
@@ -997,7 +1061,7 @@ type TrustedKeyRef struct {
 
 func (x *TrustedKeyRef) Reset() {
 	*x = TrustedKeyRef{}
-	mi := &file_controller_config_proto_msgTypes[12]
+	mi := &file_controller_config_proto_msgTypes[13]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1009,7 +1073,7 @@ func (x *TrustedKeyRef) String() string {
 func (*TrustedKeyRef) ProtoMessage() {}
 
 func (x *TrustedKeyRef) ProtoReflect() protoreflect.Message {
-	mi := &file_controller_config_proto_msgTypes[12]
+	mi := &file_controller_config_proto_msgTypes[13]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1022,7 +1086,7 @@ func (x *TrustedKeyRef) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use TrustedKeyRef.ProtoReflect.Descriptor instead.
 func (*TrustedKeyRef) Descriptor() ([]byte, []int) {
-	return file_controller_config_proto_rawDescGZIP(), []int{12}
+	return file_controller_config_proto_rawDescGZIP(), []int{13}
 }
 
 func (x *TrustedKeyRef) GetName() string {
@@ -1056,7 +1120,7 @@ type LoggingConfig struct {
 
 func (x *LoggingConfig) Reset() {
 	*x = LoggingConfig{}
-	mi := &file_controller_config_proto_msgTypes[13]
+	mi := &file_controller_config_proto_msgTypes[14]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1068,7 +1132,7 @@ func (x *LoggingConfig) String() string {
 func (*LoggingConfig) ProtoMessage() {}
 
 func (x *LoggingConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_controller_config_proto_msgTypes[13]
+	mi := &file_controller_config_proto_msgTypes[14]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1081,7 +1145,7 @@ func (x *LoggingConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use LoggingConfig.ProtoReflect.Descriptor instead.
 func (*LoggingConfig) Descriptor() ([]byte, []int) {
-	return file_controller_config_proto_rawDescGZIP(), []int{13}
+	return file_controller_config_proto_rawDescGZIP(), []int{14}
 }
 
 func (x *LoggingConfig) GetLevel() string {
@@ -1103,7 +1167,7 @@ type ErrorHandlingConfig struct {
 
 func (x *ErrorHandlingConfig) Reset() {
 	*x = ErrorHandlingConfig{}
-	mi := &file_controller_config_proto_msgTypes[14]
+	mi := &file_controller_config_proto_msgTypes[15]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1115,7 +1179,7 @@ func (x *ErrorHandlingConfig) String() string {
 func (*ErrorHandlingConfig) ProtoMessage() {}
 
 func (x *ErrorHandlingConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_controller_config_proto_msgTypes[14]
+	mi := &file_controller_config_proto_msgTypes[15]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1128,7 +1192,7 @@ func (x *ErrorHandlingConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ErrorHandlingConfig.ProtoReflect.Descriptor instead.
 func (*ErrorHandlingConfig) Descriptor() ([]byte, []int) {
-	return file_controller_config_proto_rawDescGZIP(), []int{14}
+	return file_controller_config_proto_rawDescGZIP(), []int{15}
 }
 
 func (x *ErrorHandlingConfig) GetModuleLoadFailure() string {
@@ -1164,7 +1228,7 @@ type ResourceConfig struct {
 
 func (x *ResourceConfig) Reset() {
 	*x = ResourceConfig{}
-	mi := &file_controller_config_proto_msgTypes[15]
+	mi := &file_controller_config_proto_msgTypes[16]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1176,7 +1240,7 @@ func (x *ResourceConfig) String() string {
 func (*ResourceConfig) ProtoMessage() {}
 
 func (x *ResourceConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_controller_config_proto_msgTypes[15]
+	mi := &file_controller_config_proto_msgTypes[16]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1189,7 +1253,7 @@ func (x *ResourceConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ResourceConfig.ProtoReflect.Descriptor instead.
 func (*ResourceConfig) Descriptor() ([]byte, []int) {
-	return file_controller_config_proto_rawDescGZIP(), []int{15}
+	return file_controller_config_proto_rawDescGZIP(), []int{16}
 }
 
 func (x *ResourceConfig) GetName() string {
@@ -1226,7 +1290,7 @@ type ConfigSignature struct {
 
 func (x *ConfigSignature) Reset() {
 	*x = ConfigSignature{}
-	mi := &file_controller_config_proto_msgTypes[16]
+	mi := &file_controller_config_proto_msgTypes[17]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1238,7 +1302,7 @@ func (x *ConfigSignature) String() string {
 func (*ConfigSignature) ProtoMessage() {}
 
 func (x *ConfigSignature) ProtoReflect() protoreflect.Message {
-	mi := &file_controller_config_proto_msgTypes[16]
+	mi := &file_controller_config_proto_msgTypes[17]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1251,7 +1315,7 @@ func (x *ConfigSignature) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use ConfigSignature.ProtoReflect.Descriptor instead.
 func (*ConfigSignature) Descriptor() ([]byte, []int) {
-	return file_controller_config_proto_rawDescGZIP(), []int{16}
+	return file_controller_config_proto_rawDescGZIP(), []int{17}
 }
 
 func (x *ConfigSignature) GetAlgorithm() string {
@@ -1293,7 +1357,7 @@ type SignedConfig struct {
 
 func (x *SignedConfig) Reset() {
 	*x = SignedConfig{}
-	mi := &file_controller_config_proto_msgTypes[17]
+	mi := &file_controller_config_proto_msgTypes[18]
 	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 	ms.StoreMessageInfo(mi)
 }
@@ -1305,7 +1369,7 @@ func (x *SignedConfig) String() string {
 func (*SignedConfig) ProtoMessage() {}
 
 func (x *SignedConfig) ProtoReflect() protoreflect.Message {
-	mi := &file_controller_config_proto_msgTypes[17]
+	mi := &file_controller_config_proto_msgTypes[18]
 	if x != nil {
 		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
 		if ms.LoadMessageInfo() == nil {
@@ -1318,7 +1382,7 @@ func (x *SignedConfig) ProtoReflect() protoreflect.Message {
 
 // Deprecated: Use SignedConfig.ProtoReflect.Descriptor instead.
 func (*SignedConfig) Descriptor() ([]byte, []int) {
-	return file_controller_config_proto_rawDescGZIP(), []int{17}
+	return file_controller_config_proto_rawDescGZIP(), []int{18}
 }
 
 func (x *SignedConfig) GetConfig() *StewardConfig {
@@ -1401,14 +1465,18 @@ const file_controller_config_proto_rawDesc = "" +
 	"\n" +
 	"\x06UPDATE\x10\x02\x12\n" +
 	"\n" +
-	"\x06DELETE\x10\x03\"\x9c\x02\n" +
+	"\x06DELETE\x10\x03\"\xed\x02\n" +
 	"\rStewardConfig\x12?\n" +
 	"\asteward\x18\x01 \x01(\v2%.cfgms.api.controller.StewardSettingsR\asteward\x12B\n" +
 	"\tresources\x18\x02 \x03(\v2$.cfgms.api.controller.ResourceConfigR\tresources\x12J\n" +
-	"\amodules\x18\x03 \x03(\v20.cfgms.api.controller.StewardConfig.ModulesEntryR\amodules\x1a:\n" +
+	"\amodules\x18\x03 \x03(\v20.cfgms.api.controller.StewardConfig.ModulesEntryR\amodules\x12O\n" +
+	"\x10required_modules\x18\x04 \x03(\v2$.cfgms.api.controller.RequiredModuleR\x0frequiredModules\x1a:\n" +
 	"\fModulesEntry\x12\x10\n" +
 	"\x03key\x18\x01 \x01(\tR\x03key\x12\x14\n" +
-	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\"\xf1\x06\n" +
+	"\x05value\x18\x02 \x01(\tR\x05value:\x028\x01\">\n" +
+	"\x0eRequiredModule\x12\x12\n" +
+	"\x04name\x18\x01 \x01(\tR\x04name\x12\x18\n" +
+	"\aversion\x18\x02 \x01(\tR\aversion\"\xf1\x06\n" +
 	"\x0fStewardSettings\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12!\n" +
 	"\fmodule_paths\x18\x03 \x03(\tR\vmodulePaths\x12=\n" +
@@ -1474,7 +1542,7 @@ func file_controller_config_proto_rawDescGZIP() []byte {
 }
 
 var file_controller_config_proto_enumTypes = make([]protoimpl.EnumInfo, 2)
-var file_controller_config_proto_msgTypes = make([]protoimpl.MessageInfo, 22)
+var file_controller_config_proto_msgTypes = make([]protoimpl.MessageInfo, 23)
 var file_controller_config_proto_goTypes = []any{
 	(ValidationError_Level)(0),          // 0: cfgms.api.controller.ValidationError.Level
 	(ConfigurationUpdate_UpdateType)(0), // 1: cfgms.api.controller.ConfigurationUpdate.UpdateType
@@ -1488,54 +1556,56 @@ var file_controller_config_proto_goTypes = []any{
 	(*ConfigStreamRequest)(nil),         // 9: cfgms.api.controller.ConfigStreamRequest
 	(*ConfigurationUpdate)(nil),         // 10: cfgms.api.controller.ConfigurationUpdate
 	(*StewardConfig)(nil),               // 11: cfgms.api.controller.StewardConfig
-	(*StewardSettings)(nil),             // 12: cfgms.api.controller.StewardSettings
-	(*ScriptSigningConfig)(nil),         // 13: cfgms.api.controller.ScriptSigningConfig
-	(*TrustedKeyRef)(nil),               // 14: cfgms.api.controller.TrustedKeyRef
-	(*LoggingConfig)(nil),               // 15: cfgms.api.controller.LoggingConfig
-	(*ErrorHandlingConfig)(nil),         // 16: cfgms.api.controller.ErrorHandlingConfig
-	(*ResourceConfig)(nil),              // 17: cfgms.api.controller.ResourceConfig
-	(*ConfigSignature)(nil),             // 18: cfgms.api.controller.ConfigSignature
-	(*SignedConfig)(nil),                // 19: cfgms.api.controller.SignedConfig
-	nil,                                 // 20: cfgms.api.controller.ConfigValidationResponse.MetadataEntry
-	nil,                                 // 21: cfgms.api.controller.StewardConfig.ModulesEntry
-	nil,                                 // 22: cfgms.api.controller.StewardSettings.SecretsEntry
-	nil,                                 // 23: cfgms.api.controller.StewardSettings.ModuleDriftModesEntry
-	(*common.Status)(nil),               // 24: cfgms.api.common.Status
-	(*timestamppb.Timestamp)(nil),       // 25: google.protobuf.Timestamp
-	(*durationpb.Duration)(nil),         // 26: google.protobuf.Duration
-	(*structpb.Struct)(nil),             // 27: google.protobuf.Struct
+	(*RequiredModule)(nil),              // 12: cfgms.api.controller.RequiredModule
+	(*StewardSettings)(nil),             // 13: cfgms.api.controller.StewardSettings
+	(*ScriptSigningConfig)(nil),         // 14: cfgms.api.controller.ScriptSigningConfig
+	(*TrustedKeyRef)(nil),               // 15: cfgms.api.controller.TrustedKeyRef
+	(*LoggingConfig)(nil),               // 16: cfgms.api.controller.LoggingConfig
+	(*ErrorHandlingConfig)(nil),         // 17: cfgms.api.controller.ErrorHandlingConfig
+	(*ResourceConfig)(nil),              // 18: cfgms.api.controller.ResourceConfig
+	(*ConfigSignature)(nil),             // 19: cfgms.api.controller.ConfigSignature
+	(*SignedConfig)(nil),                // 20: cfgms.api.controller.SignedConfig
+	nil,                                 // 21: cfgms.api.controller.ConfigValidationResponse.MetadataEntry
+	nil,                                 // 22: cfgms.api.controller.StewardConfig.ModulesEntry
+	nil,                                 // 23: cfgms.api.controller.StewardSettings.SecretsEntry
+	nil,                                 // 24: cfgms.api.controller.StewardSettings.ModuleDriftModesEntry
+	(*common.Status)(nil),               // 25: cfgms.api.common.Status
+	(*timestamppb.Timestamp)(nil),       // 26: google.protobuf.Timestamp
+	(*durationpb.Duration)(nil),         // 27: google.protobuf.Duration
+	(*structpb.Struct)(nil),             // 28: google.protobuf.Struct
 }
 var file_controller_config_proto_depIdxs = []int32{
-	24, // 0: cfgms.api.controller.ConfigResponse.status:type_name -> cfgms.api.common.Status
-	19, // 1: cfgms.api.controller.ConfigResponse.config:type_name -> cfgms.api.controller.SignedConfig
-	24, // 2: cfgms.api.controller.ConfigStatusReport.status:type_name -> cfgms.api.common.Status
+	25, // 0: cfgms.api.controller.ConfigResponse.status:type_name -> cfgms.api.common.Status
+	20, // 1: cfgms.api.controller.ConfigResponse.config:type_name -> cfgms.api.controller.SignedConfig
+	25, // 2: cfgms.api.controller.ConfigStatusReport.status:type_name -> cfgms.api.common.Status
 	5,  // 3: cfgms.api.controller.ConfigStatusReport.modules:type_name -> cfgms.api.controller.ModuleStatus
-	24, // 4: cfgms.api.controller.ModuleStatus.status:type_name -> cfgms.api.common.Status
-	25, // 5: cfgms.api.controller.ModuleStatus.timestamp:type_name -> google.protobuf.Timestamp
-	24, // 6: cfgms.api.controller.ConfigValidationResponse.status:type_name -> cfgms.api.common.Status
+	25, // 4: cfgms.api.controller.ModuleStatus.status:type_name -> cfgms.api.common.Status
+	26, // 5: cfgms.api.controller.ModuleStatus.timestamp:type_name -> google.protobuf.Timestamp
+	25, // 6: cfgms.api.controller.ConfigValidationResponse.status:type_name -> cfgms.api.common.Status
 	8,  // 7: cfgms.api.controller.ConfigValidationResponse.errors:type_name -> cfgms.api.controller.ValidationError
-	20, // 8: cfgms.api.controller.ConfigValidationResponse.metadata:type_name -> cfgms.api.controller.ConfigValidationResponse.MetadataEntry
+	21, // 8: cfgms.api.controller.ConfigValidationResponse.metadata:type_name -> cfgms.api.controller.ConfigValidationResponse.MetadataEntry
 	0,  // 9: cfgms.api.controller.ValidationError.level:type_name -> cfgms.api.controller.ValidationError.Level
-	25, // 10: cfgms.api.controller.ConfigurationUpdate.timestamp:type_name -> google.protobuf.Timestamp
+	26, // 10: cfgms.api.controller.ConfigurationUpdate.timestamp:type_name -> google.protobuf.Timestamp
 	1,  // 11: cfgms.api.controller.ConfigurationUpdate.update_type:type_name -> cfgms.api.controller.ConfigurationUpdate.UpdateType
-	12, // 12: cfgms.api.controller.StewardConfig.steward:type_name -> cfgms.api.controller.StewardSettings
-	17, // 13: cfgms.api.controller.StewardConfig.resources:type_name -> cfgms.api.controller.ResourceConfig
-	21, // 14: cfgms.api.controller.StewardConfig.modules:type_name -> cfgms.api.controller.StewardConfig.ModulesEntry
-	15, // 15: cfgms.api.controller.StewardSettings.logging:type_name -> cfgms.api.controller.LoggingConfig
-	16, // 16: cfgms.api.controller.StewardSettings.error_handling:type_name -> cfgms.api.controller.ErrorHandlingConfig
-	22, // 17: cfgms.api.controller.StewardSettings.secrets:type_name -> cfgms.api.controller.StewardSettings.SecretsEntry
-	26, // 18: cfgms.api.controller.StewardSettings.converge_interval:type_name -> google.protobuf.Duration
-	13, // 19: cfgms.api.controller.StewardSettings.script_signing:type_name -> cfgms.api.controller.ScriptSigningConfig
-	23, // 20: cfgms.api.controller.StewardSettings.module_drift_modes:type_name -> cfgms.api.controller.StewardSettings.ModuleDriftModesEntry
-	14, // 21: cfgms.api.controller.ScriptSigningConfig.trusted_keys:type_name -> cfgms.api.controller.TrustedKeyRef
-	27, // 22: cfgms.api.controller.ResourceConfig.config:type_name -> google.protobuf.Struct
-	11, // 23: cfgms.api.controller.SignedConfig.config:type_name -> cfgms.api.controller.StewardConfig
-	18, // 24: cfgms.api.controller.SignedConfig.signature:type_name -> cfgms.api.controller.ConfigSignature
-	25, // [25:25] is the sub-list for method output_type
-	25, // [25:25] is the sub-list for method input_type
-	25, // [25:25] is the sub-list for extension type_name
-	25, // [25:25] is the sub-list for extension extendee
-	0,  // [0:25] is the sub-list for field type_name
+	13, // 12: cfgms.api.controller.StewardConfig.steward:type_name -> cfgms.api.controller.StewardSettings
+	18, // 13: cfgms.api.controller.StewardConfig.resources:type_name -> cfgms.api.controller.ResourceConfig
+	22, // 14: cfgms.api.controller.StewardConfig.modules:type_name -> cfgms.api.controller.StewardConfig.ModulesEntry
+	12, // 15: cfgms.api.controller.StewardConfig.required_modules:type_name -> cfgms.api.controller.RequiredModule
+	16, // 16: cfgms.api.controller.StewardSettings.logging:type_name -> cfgms.api.controller.LoggingConfig
+	17, // 17: cfgms.api.controller.StewardSettings.error_handling:type_name -> cfgms.api.controller.ErrorHandlingConfig
+	23, // 18: cfgms.api.controller.StewardSettings.secrets:type_name -> cfgms.api.controller.StewardSettings.SecretsEntry
+	27, // 19: cfgms.api.controller.StewardSettings.converge_interval:type_name -> google.protobuf.Duration
+	14, // 20: cfgms.api.controller.StewardSettings.script_signing:type_name -> cfgms.api.controller.ScriptSigningConfig
+	24, // 21: cfgms.api.controller.StewardSettings.module_drift_modes:type_name -> cfgms.api.controller.StewardSettings.ModuleDriftModesEntry
+	15, // 22: cfgms.api.controller.ScriptSigningConfig.trusted_keys:type_name -> cfgms.api.controller.TrustedKeyRef
+	28, // 23: cfgms.api.controller.ResourceConfig.config:type_name -> google.protobuf.Struct
+	11, // 24: cfgms.api.controller.SignedConfig.config:type_name -> cfgms.api.controller.StewardConfig
+	19, // 25: cfgms.api.controller.SignedConfig.signature:type_name -> cfgms.api.controller.ConfigSignature
+	26, // [26:26] is the sub-list for method output_type
+	26, // [26:26] is the sub-list for method input_type
+	26, // [26:26] is the sub-list for extension type_name
+	26, // [26:26] is the sub-list for extension extendee
+	0,  // [0:26] is the sub-list for field type_name
 }
 
 func init() { file_controller_config_proto_init() }
@@ -1549,7 +1619,7 @@ func file_controller_config_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_controller_config_proto_rawDesc), len(file_controller_config_proto_rawDesc)),
 			NumEnums:      2,
-			NumMessages:   22,
+			NumMessages:   23,
 			NumExtensions: 0,
 			NumServices:   0,
 		},

@@ -899,9 +899,17 @@ func newContractDatabaseTriggerStoreOrSkip(t *testing.T) business.TriggerStore {
 // WorkflowExecutionCleanupStore contract against every provider that implements it.
 func TestWorkflowExecutionStoreContract_Cleanup(t *testing.T) {
 	t.Run("sqlite", func(t *testing.T) {
-		store, err := (&sqlite.SQLiteProvider{}).CreateWorkflowExecutionStore(
-			map[string]interface{}{"path": filepath.Join(t.TempDir(), "executions.db")})
+		path := filepath.Join(t.TempDir(), "executions.db")
+		store, err := (&sqlite.SQLiteProvider{}).CreateWorkflowExecutionStore(map[string]interface{}{"path": path})
 		require.NoError(t, err)
+		sqliteStore, ok := store.(*sqlite.SQLiteWorkflowExecutionStore)
+		require.True(t, ok)
+		t.Cleanup(func() {
+			require.NoError(t, sqliteStore.Close())
+			// SQLite removes the log with the last connection. Windows does not remove an
+			// open file, so a connection left open fails the test only there.
+			require.NoFileExists(t, path+"-wal", "a connection to the database is still open")
+		})
 		business.WorkflowExecutionCleanupStoreContract(t, store)
 	})
 	t.Run("database", func(t *testing.T) {

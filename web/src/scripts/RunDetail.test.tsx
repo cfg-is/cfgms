@@ -209,6 +209,42 @@ describe('RunDetail — results', () => {
     expect(screen.queryByTestId('run-workflow-execution')).not.toBeInTheDocument()
   })
 
+  it('says who signed a person\'s run and with which kind of signature, and nothing for another run', async () => {
+    for (const [kind, words] of [
+      ['passkey', 'Signed by alice with a passkey'],
+      ['certificate', 'Signed by alice with a certificate'],
+    ]) {
+      fetchMock.mockImplementation((input) => {
+        const path = String(input)
+        if (path.endsWith('/jobs')) return Promise.resolve(json({ data: [] }))
+        return Promise.resolve(
+          json({ data: makeRun('run-signed', 'completed', { created_by: 'alice', signature_kind: kind, signed_by: 'alice' }) }),
+        )
+      })
+      renderDetail('run-signed')
+      expect(await screen.findByTestId('run-signed-by')).toHaveTextContent(words!)
+      cleanup()
+    }
+
+    stubApi({ status: 'completed', jobs: [] })
+    renderDetail()
+    await screen.findByTestId('run-status')
+    expect(screen.queryByTestId('run-signed-by')).not.toBeInTheDocument()
+  })
+
+  it('renders an HTML-looking signer as text', async () => {
+    fetchMock.mockImplementation((input) => {
+      const path = String(input)
+      if (path.endsWith('/jobs')) return Promise.resolve(json({ data: [] }))
+      return Promise.resolve(
+        json({ data: makeRun('run-signed', 'completed', { signature_kind: 'passkey', signed_by: '<b>alice</b>' }) }),
+      )
+    })
+    const { container } = renderDetail('run-signed')
+    expect(await screen.findByTestId('run-signed-by')).toHaveTextContent('Signed by <b>alice</b> with a passkey')
+    expect(container.querySelector('[data-testid="run-signed-by"] b')).toBeNull()
+  })
+
   it('shows the jobs table with per-device results in text nodes', async () => {
     stubApi({
       status: 'completed',
