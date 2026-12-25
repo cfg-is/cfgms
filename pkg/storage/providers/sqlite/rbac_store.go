@@ -192,7 +192,7 @@ func (s *SQLiteRBACStore) ListRoles(ctx context.Context, tenantID string) ([]*co
 
 	var roles []*common.Role
 	for rows.Next() {
-		r, err := scanRoleRow(rows)
+		r, err := scanRole(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -623,7 +623,7 @@ func (s *SQLiteRBACStore) GetSubjectAssignments(ctx context.Context, subjectID, 
 
 // ---- scan helpers -----------------------------------------------------------
 
-func scanRole(row *sql.Row) (*common.Role, error) {
+func scanRole(row interface{ Scan(dest ...any) error }) (*common.Role, error) {
 	r := &common.Role{}
 	var permIDsStr, childIDsStr string
 	var isSystem int
@@ -640,6 +640,7 @@ func scanRole(row *sql.Row) (*common.Role, error) {
 	if err != nil {
 		return nil, wrapErr(err, "scan role")
 	}
+	r.CreatedAt, r.UpdatedAt = unixSeconds(r.CreatedAt), unixSeconds(r.UpdatedAt)
 	r.IsSystemRole = isSystem != 0
 	r.InheritanceType = common.RoleInheritanceType(inheritType)
 	r.PermissionIds, _ = unmarshalJSONSlice(permIDsStr)
@@ -647,24 +648,14 @@ func scanRole(row *sql.Row) (*common.Role, error) {
 	return r, nil
 }
 
-func scanRoleRow(rows *sql.Rows) (*common.Role, error) {
-	r := &common.Role{}
-	var permIDsStr, childIDsStr string
-	var isSystem int
-	var inheritType int32
-
-	if err := rows.Scan(
-		&r.Id, &r.Name, &r.Description, &permIDsStr,
-		&isSystem, &r.TenantId, &r.ParentRoleId, &childIDsStr,
-		&inheritType, &r.CreatedAt, &r.UpdatedAt,
-	); err != nil {
-		return nil, wrapErr(err, "scan role row")
+// unixSeconds is a stored role time in seconds, the unit of common.Role. The columns
+// hold nanoseconds where this store set the time and seconds where its caller did.
+func unixSeconds(stored int64) int64 {
+	const latestSeconds = 253402300799 // the end of year 9999
+	if stored > latestSeconds {
+		return stored / int64(time.Second)
 	}
-	r.IsSystemRole = isSystem != 0
-	r.InheritanceType = common.RoleInheritanceType(inheritType)
-	r.PermissionIds, _ = unmarshalJSONSlice(permIDsStr)
-	r.ChildRoleIds, _ = unmarshalJSONSlice(childIDsStr)
-	return r, nil
+	return stored
 }
 
 func scanSubject(row *sql.Row) (*common.Subject, error) {

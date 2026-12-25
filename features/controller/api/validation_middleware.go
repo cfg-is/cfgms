@@ -186,11 +186,37 @@ func (s *Server) validateURLParameters(validator *security.EnhancedValidator, re
 	}
 }
 
+const (
+	// maxRoleIDBytes is what the stores hold for a role ID. A built-in role's ID starts
+	// with its tenant's ID, so it can be longer than the 64 of the other {id} routes.
+	maxRoleIDBytes       = 255
+	maxPermissionIDBytes = 128
+	maxRolePermissions   = 100
+)
+
+// readsRBACID reports whether r reads one role or permission by its ID. A write does not
+// count: the IDs with a dot are those of the built-in roles, which stay as they are. The
+// server gives a custom role an ID without one.
+func readsRBACID(r *http.Request) bool {
+	return r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/api/v1/rbac/roles/") ||
+		strings.HasPrefix(r.URL.Path, "/api/v1/rbac/permissions/"))
+}
+
+// validateRBACID checks the form of a role or permission ID, the only IDs that hold dots.
+func validateRBACID(validator *security.EnhancedValidator, result *security.ValidationResult, field, value string, maxBytes int) {
+	validator.ValidateString(result, field, value, "required", "charset:rbac_id")
+	validateMaxBytes(result, field, value, maxBytes)
+}
+
 // validateIDPathParam checks an {id} path value. A script's one-step workflow is named
 // script-run-<script id> (script ids run to 64 characters), so a workflow id under
 // /api/v1/workflows/ declares 128; the charset is unchanged. The max_length rule is
 // declared only: ValidateString does not enforce max_length:N, as for every other route.
 func validateIDPathParam(validator *security.EnhancedValidator, result *security.ValidationResult, r *http.Request, param, value string) {
+	if readsRBACID(r) {
+		validateRBACID(validator, result, "path."+param, value, maxRoleIDBytes)
+		return
+	}
 	maxID := 64
 	if strings.HasPrefix(r.URL.Path, "/api/v1/workflows/") {
 		maxID = 128
@@ -486,10 +512,10 @@ func (s *Server) validateRBACRequest(validator *security.EnhancedValidator, resu
 	}
 
 	if permissions, ok := data["permissions"].([]interface{}); ok {
-		validator.ValidateSlice(result, "body.permissions", len(permissions), "required", "max_items:100")
+		validator.ValidateSlice(result, "body.permissions", len(permissions), fmt.Sprintf("max_items:%d", maxRolePermissions))
 		for i, perm := range permissions {
 			if permStr, ok := perm.(string); ok {
-				validator.ValidateString(result, fmt.Sprintf("body.permissions[%d]", i), permStr, "charset:alphanumeric_dash", "max_length:128")
+				validateRBACID(validator, result, fmt.Sprintf("body.permissions[%d]", i), permStr, maxPermissionIDBytes)
 			}
 		}
 	}
