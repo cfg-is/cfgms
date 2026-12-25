@@ -225,6 +225,22 @@ func backfillStewardColumns(ctx context.Context, db *sql.DB) error {
 	})
 }
 
+// backfillRoleQuerySet adds rbac_roles.query_set_id to a database created
+// without it. Existing rows get the default, and an earlier version, which does
+// not name the column, still opens and writes the table.
+func backfillRoleQuerySet(ctx context.Context, db *sql.DB) error {
+	exists, err := tableExists(ctx, db, "rbac_roles")
+	if err != nil {
+		return fmt.Errorf("sqlite: role back-fill probe failed: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+	return addMissingColumns(ctx, db, "rbac_roles", []columnDDL{
+		{"query_set_id", `ALTER TABLE rbac_roles ADD COLUMN query_set_id TEXT NOT NULL DEFAULT 'minimal-technician'`},
+	})
+}
+
 // columnDDL names a column and the ALTER TABLE statement that adds it.
 type columnDDL struct {
 	name string
@@ -689,6 +705,7 @@ func runSchemaBackfills(ctx context.Context, db *sql.DB) error {
 		backfillCaseColumns,
 		backfillCommandDeliveryColumns,
 		backfillPendingRefreshCSR,
+		backfillRoleQuerySet,
 	}
 	for _, backfill := range backfills {
 		if err := backfill(ctx, db); err != nil {
@@ -833,10 +850,28 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			child_role_ids   TEXT NOT NULL DEFAULT '[]',
 			inheritance_type INTEGER NOT NULL DEFAULT 0,
 			created_at       INTEGER NOT NULL DEFAULT 0,
-			updated_at       INTEGER NOT NULL DEFAULT 0
+			updated_at       INTEGER NOT NULL DEFAULT 0,
+			query_set_id     TEXT NOT NULL DEFAULT 'minimal-technician'
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_rbac_roles_tenant_id      ON rbac_roles(tenant_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_rbac_roles_is_system_role  ON rbac_roles(is_system_role)`,
+
+		// Custom query sets; the shipped sets are defined in code.
+		`CREATE TABLE IF NOT EXISTS rbac_query_sets (
+			id          TEXT PRIMARY KEY,
+			tenant_id   TEXT NOT NULL,
+			name        TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			fact_kinds  TEXT NOT NULL DEFAULT '[]',
+			table_names TEXT NOT NULL DEFAULT '[]',
+			allow_raw   INTEGER NOT NULL DEFAULT 0,
+			version     INTEGER NOT NULL,
+			created_at  INTEGER NOT NULL,
+			updated_at  INTEGER NOT NULL
+		)`,
+		// A name is unique in its tenant, ignoring letter case; the index also serves
+		// the listing by tenant.
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_rbac_query_sets_tenant_name ON rbac_query_sets(tenant_id, name COLLATE NOCASE)`,
 
 		// RBAC subjects
 		`CREATE TABLE IF NOT EXISTS rbac_subjects (
