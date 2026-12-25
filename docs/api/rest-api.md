@@ -1946,7 +1946,9 @@ Get a specific permission by ID.
 
 **Parameters:**
 
-- `id` (path): Permission ID
+- `id` (path): Permission ID, as `GET /api/v1/rbac/permissions` lists it (for example
+  `steward.read`): letters, digits, `-`, `_` and `.`, at most 255 bytes. Any other form is
+  refused with `400 VALIDATION_ERROR`
 
 #### GET /api/v1/rbac/roles
 
@@ -1964,7 +1966,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/rbac/roles
 
-Create a new role in the authenticated caller's tenant.
+Create a new role in the caller's own tenant or a tenant below it.
 
 **Authentication:** Required  
 **Required permission:** `rbac:create-role`  
@@ -1978,14 +1980,26 @@ tenant-scoped accounts included, for a target in its own tenant or a tenant belo
 permission: an account without `rbac:create-role` is refused with `403 INSUFFICIENT_PERMISSIONS`,
 and so is an API key on this route.
 
-**Tenant scope:** derived from the authenticated session. `tenant_id` may be omitted;
-when present it must equal the session tenant, otherwise the request is rejected with
-`403 TENANT_MISMATCH`. The role `id` is server-assigned (tenant-prefixed) — a body
-`id` is ignored.
+**Justification:** the `X-Justification` header is required, 10-1000 bytes. A request
+without it, or with one of another length, is refused with `400 JUSTIFICATION_REQUIRED`.
+
+**Tenant scope:** `tenant_id` is the caller's own tenant or a tenant below it. A tenant account
+may omit it: the role is then created in the account's own tenant. Any other tenant, a parent or
+a sibling included, is refused with `400 TENANT_SCOPE_VIOLATION`. A root caller needs a tenant
+crossing for a client tenant (`401` with the crossing challenge) and names the tenant itself: a
+role it creates without `tenant_id` belongs to no tenant. The role `id` is assigned by the
+server; a body `id` is ignored.
+
+**Permissions:** `permissions` holds at most 100 IDs that `GET /api/v1/rbac/permissions` lists,
+for example `steward.read`. An ID that is not listed is refused with `400 UNKNOWN_PERMISSION`,
+and the message names it.
 
 **Validation:** `name` is required, at most 128 characters; `description` at most 512
-characters; neither may contain control characters.
+characters; neither may contain control characters (`400 INVALID_ROLE`). A malformed permission
+ID or a list of more than 100 is refused with `400 VALIDATION_ERROR`. An empty or omitted
+`permissions` makes a role with no permission.
 
+A refused request stores nothing.
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
@@ -1998,15 +2012,21 @@ Get a specific role by ID.
 
 **Parameters:**
 
-- `id` (path): Role ID
+- `id` (path): Role ID, as `GET /api/v1/rbac/roles` lists it (for example `steward.service` or
+  `<tenant>.tenant.viewer`): letters, digits, `-`, `_` and `.`, at most 255 bytes. Any other
+  form is refused with `400 VALIDATION_ERROR`
 
-**Tenant scope:** readable roles are the session tenant's own roles plus system
-roles. Another tenant's role returns `404 ROLE_NOT_FOUND` (the response does not
-confirm that it exists).
+**Tenant scope:** readable roles are those of the caller's own tenant and the tenants below it,
+plus system roles. Another tenant's role returns `404 ROLE_NOT_FOUND` (the response does not
+confirm that it exists), or, for a root caller without a tenant crossing, `401` with the
+crossing challenge.
+
+`permissions` is what the role holds as stored, also when the controller does not list one of
+the IDs.
 
 #### PUT /api/v1/rbac/roles/{id}
 
-Update an existing role owned by the authenticated caller's tenant.
+Update an existing role of the caller's own tenant or a tenant below it.
 
 **Authentication:** Required  
 **Required permission:** `rbac:update-role`  
@@ -2018,30 +2038,39 @@ request
 
 **Parameters:**
 
-- `id` (path): Role ID
+- `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
+  and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
+  read-only
 
-**Tenant scope:** a role owned by another tenant returns `404 ROLE_NOT_FOUND`; a
-system role returns `403 SYSTEM_ROLE_IMMUTABLE`. A `tenant_id` that differs from the
-session tenant returns `403 TENANT_MISMATCH` — a role's tenant cannot be reassigned
+**Justification:** as for `POST /api/v1/rbac/roles`.
+
+**Tenant scope:** a role of any other tenant returns `404 ROLE_NOT_FOUND`, or, for a root
+caller without a tenant crossing, `401` with the crossing challenge. `tenant_id` may be
+omitted; one that differs from the role's tenant returns `400 TENANT_IMMUTABLE` — a role's tenant cannot be reassigned
 through an update. Tenant scope, system-role status, hierarchy links and creation
 time are carried over from the stored role.
 
 **Request Body:** `name`, `description` and `permissions`, validated as for
-POST /api/v1/rbac/roles.
+POST /api/v1/rbac/roles. They replace the stored values. An ID that is not listed is refused
+also when the role already holds it: leave it out to remove it.
 
 #### DELETE /api/v1/rbac/roles/{id}
 
-Delete a role owned by the authenticated caller's tenant.
+Delete a role of the caller's own tenant or a tenant below it.
 
 **Authentication:** Required  
 **Required permission:** `rbac:delete-role`
 
 **Parameters:**
 
-- `id` (path): Role ID
+- `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
+  and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
+  read-only
 
-**Tenant scope:** a role owned by another tenant returns `404 ROLE_NOT_FOUND`; a
-system role returns `403 SYSTEM_ROLE_IMMUTABLE`.
+**Justification:** as for `POST /api/v1/rbac/roles`.
+
+**Tenant scope:** a role of any other tenant returns `404 ROLE_NOT_FOUND`, or, for a root
+caller without a tenant crossing, `401` with the crossing challenge.
 
 ### API Key Management
 
