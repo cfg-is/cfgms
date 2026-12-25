@@ -289,6 +289,133 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /stewards/{stewardId}/compliance/report:
+    get:
+      summary: Get steward compliance report
+      description: |
+        Compliance status follows the drift signal and the result of the
+        steward's last configuration run. A device that drift calls compliant is
+        `warning` when that run has the status `ERROR` or `RETRY_EXHAUSTED`, or a
+        resource with the outcome `failed` or `retry_exhausted`; `critical` drift
+        stays `critical`. A later run with none of these clears it, and an
+        offline steward keeps the result of its last run. A steward outside the
+        caller's tenant subtree returns 404. Requires `steward:read-compliance`.
+      operationId: getStewardComplianceReport
+      tags:
+        - Compliance
+      parameters:
+        - $ref: '#/components/parameters/stewardId'
+      responses:
+        '200':
+          description: Compliance report
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  device_id:
+                    type: string
+                  device_name:
+                    type: string
+                  status:
+                    type: string
+                    enum: [compliant, warning, critical]
+                  connection_status:
+                    type: string
+                    description: Fleet status of the steward; not part of the compliance status
+                  days_until_breach:
+                    type: integer
+                  missing_patches:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        id:
+                          type: string
+                        title:
+                          type: string
+                        severity:
+                          type: string
+                        category:
+                          type: string
+                        release_date:
+                          type: string
+                          format: date-time
+                        days_overdue:
+                          type: integer
+                        days_until_due:
+                          type: integer
+                  os_version:
+                    type: string
+                  last_patch_date:
+                    type: string
+                    format: date-time
+                  report_generated_at:
+                    type: string
+                    format: date-time
+                  policy:
+                    type: object
+                    properties:
+                      critical_deadline_days:
+                        type: integer
+                      important_deadline_days:
+                        type: integer
+                      moderate_deadline_days:
+                        type: integer
+                      low_deadline_days:
+                        type: integer
+                      warning_threshold_days:
+                        type: integer
+                      critical_threshold_days:
+                        type: integer
+                      maintenance_windows_configured:
+                        type: boolean
+                  compatibility_info:
+                    type: object
+                    properties:
+                      windows11_compatible:
+                        type: boolean
+                      missing_requirements:
+                        type: array
+                        items:
+                          type: string
+                      warnings:
+                        type: array
+                        items:
+                          type: string
+                      last_checked:
+                        type: string
+                        format: date-time
+                  resources_not_applied:
+                    type: array
+                    description: What the last configuration run did not apply; empty when there is nothing
+                    maxItems: 100
+                    items:
+                      type: object
+                      properties:
+                        resource:
+                          type: string
+                          description: At most 256 bytes; empty for a required module that no resource uses
+                        module:
+                          type: string
+                          description: At most 128 bytes; empty, with an empty resource, when the run failed and its report names no resource and no module
+                        reason:
+                          type: string
+                          description: At most 512 bytes
+                  resources_not_applied_omitted:
+                    type: integer
+                    description: Number of entries the list does not show (beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant); absent when zero
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          description: Compliance data could not be read
+        '503':
+          description: Compliance data provider unavailable
+
   /stewards/{stewardId}/config:
     get:
       summary: Get steward configuration
@@ -3273,8 +3400,9 @@ paths:
     get:
       summary: List a tenant's devices with compliance status
       description: |
-        Returns a page of one tenant's devices with their drift-based compliance
-        status (the same buckets as the compliance summary). Devices are sorted by
+        Returns a page of one tenant's devices with their compliance status, from
+        the drift signal and each steward's last configuration run (the same
+        buckets as the compliance summary). Devices are sorted by
         steward ID. A tenant outside the caller's scope returns 404 without
         disclosing whether it exists. Requires `compliance:read-summary`.
       operationId: getTenantComplianceDevices

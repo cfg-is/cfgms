@@ -215,7 +215,7 @@ This is the steward's core activity. It runs on startup, on schedule, and in res
 
 A scheduled run of a connected steward starts with one question to the controller: is the configuration you would serve me now the one I hold? The steward asks with the same `SyncConfig` call as a pull, over the data plane, and names the **content identifier** of the configuration it holds in `current_version`.
 
-The controller computes the identifier from the effective configuration as it delivers it (merged from the tenant chain, clusters, roles and device, without controller-kind resources), before any signature or timestamp, and sends it with each transfer. It is the same on every controller node and after a restart, and it changes when any delivered content changes. The `version` of a transfer counts the changes of the device document only, so it says nothing about the other levels. The steward keeps the identifier with the configuration and never computes it.
+The controller computes the identifier from the effective configuration as it delivers it (merged from the tenant chain, clusters, roles and device, without controller-kind resources), before any signature or timestamp, and sends it with each transfer. It is the same on every controller node and after a restart, and it changes when any delivered content changes. The `version` of a transfer counts the changes of the device document only, so it says nothing about the other levels. The identifier also depends on the tenant that delivers the configuration, so it changes when the steward moves to another tenant. The steward keeps the identifier with the configuration, never computes it, and sends it back in `config_id` with the report of each run. The controller keeps the names and reasons of a run only when the identifier is of the steward's present tenant.
 
 | Answer | What the run does |
 |--------|-------------------|
@@ -311,7 +311,7 @@ Controlled by the cfg's `error_handling` settings (three independent fields: `mo
 
 The default for `resource_failure` is `warn` (not `continue`). `module_load_failure` defaults to `continue`; `configuration_error` defaults to `fail`.
 
-Failed resources are reported individually — a failure on one resource does not mask the status of others.
+Failed resources are reported individually — a failure on one resource does not mask the status of others. A resource whose module did not load under any `module_load_failure` setting, and a resource that a cancelled run did not reach, are reported as failed with the reason, and the run reports `ERROR`.
 
 ### Idempotency
 
