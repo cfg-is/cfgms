@@ -56,7 +56,7 @@ type stewardLog struct {
 	gapSeq  uint64
 	gapSure bool // gap is sent in any case
 
-	gapOwner string // the steward whose earlier run lost gap; "" when not known
+	gapOwner string // the steward whose entries gap stands for; "" before Bind when not known
 
 	// mark stands on disk, outside the steward's data directory, while the log is in
 	// memory only or a gap was not sent yet. It is nil without a launcher.
@@ -290,6 +290,7 @@ func (s *stewardLog) Bind(owner string) error {
 		s.lastGap = nil
 		s.noteDiscard(from)
 	}
+	s.gapOwner = owner
 	_ = s.updateMark()
 	return err
 }

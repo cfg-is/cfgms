@@ -456,7 +456,7 @@ func TestStewardLog_AnotherIdentityDoesNotGetTheLog(t *testing.T) {
 	require.Len(t, items, 2)
 	require.NotNil(t, items[0].Gap, "the discarded log is a gap")
 	assert.Zero(t, items[0].Gap.Count)
-	assert.Equal(t, items[0].Gap.From, items[0].Gap.To)
+	assert.Equal(t, s.started, items[0].Gap.From, "it says nothing about the time of the earlier one")
 	assert.WithinRange(t, items[0].Gap.To, s.started, time.Now())
 	assert.Equal(t, "of b", items[1].Entry.Message)
 }

@@ -93,7 +93,7 @@ func TestMarkRun_GapBeginsAfterTheLastSentEntry(t *testing.T) {
 
 // A run whose log goes to disk leaves no mark.
 func TestMarkRun_NormalRunsShowNoGap(t *testing.T) {
-	launcherDir, logDir := t.TempDir(), t.TempDir()
+	launcherDir, logDir := known(t), t.TempDir()
 	for range 2 {
 		s := markedRun(launcherDir, logDir)
 		s.keep(logLine("starting", nil))
@@ -101,8 +101,8 @@ func TestMarkRun_NormalRunsShowNoGap(t *testing.T) {
 		assert.Empty(t, gaps(drain(t, s)))
 		s.close()
 	}
-	loss, known := storedLoss(t, launcherDir)
-	assert.True(t, known)
+	loss, isKnown := storedLoss(t, launcherDir)
+	assert.True(t, isKnown)
 	assert.Zero(t, loss)
 }
 
@@ -113,40 +113,107 @@ func storedLoss(t *testing.T, launcherDir string) (loss logoutbox.Loss, known bo
 	return mark.Loss()
 }
 
-// The first run under a launcher does not know what an earlier one lost, and neither
-// does one that follows a run that could not leave its mark.
+// known returns a launcher log directory in which an earlier run said that nothing was lost.
+func known(t *testing.T) (launcherDir string) {
+	t.Helper()
+	launcherDir = t.TempDir()
+	mark, err := logoutbox.OpenMark(filepath.Join(launcherDir, memoryMarkDir))
+	require.NoError(t, err)
+	require.NoError(t, mark.Set(logoutbox.Loss{}))
+	return launcherDir
+}
+
+// A run that could not leave its mark lost its log without a trace. The next run
+// says that it does not know, also when its own log goes to disk, and once.
 func TestMarkRun_WithoutAMarkNothingIsKnown(t *testing.T) {
-	launcherDir, logDir := t.TempDir(), t.TempDir()
-	first := markedRun(launcherDir, logDir)
-	first.keep(logLine("locked", nil))
-	assert.Len(t, gaps(drain(t, first)), 1)
-
-	disk := markedRun(launcherDir, logDir)
-	require.NoError(t, disk.openDisk())
-	drain(t, disk)
-	disk.close()
-	_, known := storedLoss(t, launcherDir)
-	require.True(t, known)
-
-	// Something in the place of the temporary file: the mark cannot be written.
-	inTheWay := filepath.Join(launcherDir, memoryMarkDir, "cursor.tmp")
-	require.NoError(t, os.MkdirAll(filepath.Join(inTheWay, "x"), 0o700))
+	launcherDir, logDir := known(t), t.TempDir()
+	mark := filepath.Join(launcherDir, memoryMarkDir, "mark")
+	require.NoError(t, os.Remove(mark))
+	require.NoError(t, os.MkdirAll(filepath.Join(mark, "in the way"), 0o700))
 	markedRun(launcherDir, logDir).keep(logLine("never sent", nil))
-	require.NoError(t, os.RemoveAll(inTheWay))
+	require.NoError(t, os.RemoveAll(mark))
 
-	next := markedRun(launcherDir, logDir)
-	next.keep(logLine("locked again", nil))
-	assert.Len(t, gaps(drain(t, next)), 1)
+	for _, want := range []int{1, 0} {
+		s := markedRun(launcherDir, logDir)
+		require.NoError(t, s.openDisk())
+		assert.Len(t, gaps(drain(t, s)), want)
+		s.close()
+	}
+}
+
+// A mark that could not be written at the start is written as soon as it can be, so that
+// a normal steward does not report the same gap at every start.
+func TestMarkRun_WritesTheMarkLater(t *testing.T) {
+	launcherDir, logDir := t.TempDir(), t.TempDir()
+	mark := filepath.Join(launcherDir, memoryMarkDir, "mark")
+	require.NoError(t, os.MkdirAll(filepath.Join(mark, "in the way"), 0o700))
+	s := markedRun(launcherDir, logDir)
+	require.NoError(t, s.openDisk())
+	t.Cleanup(s.close)
+	require.NoError(t, os.RemoveAll(mark))
+	assert.Len(t, gaps(drain(t, s)), 1)
+	loss, isKnown := storedLoss(t, launcherDir)
+	assert.True(t, isKnown)
+	assert.Zero(t, loss)
+}
+
+// Both losses are reported when a second one follows before the first was sent.
+func TestMarkRun_TwoLossesWithANormalRunBetween(t *testing.T) {
+	launcherDir, logDir := known(t), t.TempDir()
+	first := markedRun(launcherDir, logDir)
+	offline := markedRun(launcherDir, logDir)
+	require.NoError(t, offline.openDisk())
+	offline.close()
+	markedRun(launcherDir, logDir).keep(logLine("never sent", nil))
+
+	last := markedRun(launcherDir, logDir)
+	got := gaps(drain(t, last))
+	require.Len(t, got, 1)
+	assert.True(t, first.started.Equal(got[0].From))
+	assert.True(t, last.started.Equal(got[0].To))
+}
+
+// That a log was discarded is still said after a restart without a connection.
+func TestMarkRun_DiscardedLogIsAGapAfterARestart(t *testing.T) {
+	launcherDir, logDir := known(t), t.TempDir()
+	run := func(owner string, bind func(error)) *stewardLog {
+		s := markedRun(launcherDir, logDir)
+		require.NoError(t, s.openDisk())
+		s.keep(logLine("start of "+owner, nil))
+		bind(s.Bind(owner))
+		return s
+	}
+	run("steward-w", func(err error) { require.NoError(t, err) }).close()
+	x := run("steward-x", func(err error) { require.ErrorIs(t, err, logoutbox.ErrDiscarded) })
+	x.close()
+	next := run("steward-x", func(err error) { require.NoError(t, err) })
+	t.Cleanup(next.close)
+	items := drain(t, next)
+	require.Len(t, gaps(items), 1)
+	assert.True(t, x.started.Equal(gaps(items)[0].From), "the lines of this run before its owner was known went too")
+	assert.Equal(t, []string{"start of steward-x"}, texts(items))
+}
+
+// A gap that came after the batch was read is not taken for sent with it.
+func TestStewardLog_CommitDoesNotDropANewerGap(t *testing.T) {
+	s := newStewardLog("")
+	require.NoError(t, s.Bind("steward-a"))
+	s.keep(logLine("of a", nil))
+	batch, err := s.Next(10)
+	require.NoError(t, err)
+	require.ErrorIs(t, s.Bind("steward-b"), logoutbox.ErrDiscarded)
+	require.NoError(t, s.Commit(batch.Items[len(batch.Items)-1]))
+	assert.Len(t, gaps(drain(t, s)), 1)
 }
 
 // The mark goes only when the disk has what was in memory.
 func TestMarkRun_StaysWhileTheDiskHangs(t *testing.T) {
 	s, _, release := stuckLog(t)
-	launcherDir := t.TempDir()
+	launcherDir := known(t)
 	s.openLauncher(launcherDir, logging.NewNoopLogger())
 	s.keep(logLine("queued", nil))
 	s.reading.Lock()
-	s.updateMark()
+	require.NoError(t, s.updateMark())
 	s.reading.Unlock()
 	loss, _ := storedLoss(t, launcherDir)
 	assert.True(t, s.started.Equal(loss.From))
@@ -154,8 +221,8 @@ func TestMarkRun_StaysWhileTheDiskHangs(t *testing.T) {
 	release()
 	require.True(t, stored(s))
 	s.close()
-	loss, known := storedLoss(t, launcherDir)
-	assert.True(t, known)
+	loss, isKnown := storedLoss(t, launcherDir)
+	assert.True(t, isKnown)
 	assert.Zero(t, loss)
 }
 
@@ -180,7 +247,7 @@ func TestMarkRun_LossOfANewIdentity(t *testing.T) {
 	require.ErrorIs(t, next.Bind("steward-y"), logoutbox.ErrDiscarded)
 	items := drain(t, next)
 	require.Len(t, gaps(items), 1)
-	assert.True(t, locked.started.Equal(gaps(items)[0].From))
+	assert.Equal(t, locked.started, gaps(items)[0].From, "x %v next %v", x.started, next.started)
 	assert.Empty(t, texts(items))
 }
 
@@ -194,11 +261,10 @@ func TestMarkRun_LossOfAnEarlierIdentityIsNotShown(t *testing.T) {
 	y := markedRun(launcherDir, logDir)
 	require.NoError(t, y.openDisk())
 	t.Cleanup(y.close)
-	bound := time.Now()
 	require.NoError(t, y.Bind("steward-y"))
 	got := gaps(drain(t, y))
 	require.Len(t, got, 1)
-	assert.False(t, got[0].From.Before(bound))
+	assert.True(t, y.started.Equal(got[0].From))
 }
 
 // What the launcher wrote under an earlier identity is not sent as that of the next,
