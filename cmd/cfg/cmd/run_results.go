@@ -161,7 +161,7 @@ func sanitizeTerminal(s string) string {
 func writeTerminalSafeJSON(out io.Writer, v any) error {
 	data, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
-		return fmt.Errorf("failed to encode the run results: %w", err)
+		return fmt.Errorf("failed to encode the output: %w", err)
 	}
 	var b strings.Builder
 	for _, r := range string(data) {

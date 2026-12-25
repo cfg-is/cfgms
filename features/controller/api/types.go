@@ -94,6 +94,10 @@ type StewardInfo struct {
 	// reasons. Read from the latest steward_tamper_alarm audit event, capped and
 	// sanitized; present only for a tampered steward.
 	TamperCodes []string `json:"tamper_codes,omitempty"`
+	// Compliance is the steward's compliance verdict. Only GET /stewards/{id} sets it,
+	// and there it is always present; a caller who may not read the verdict gets the
+	// reason in its Error field.
+	Compliance *StewardComplianceInfo `json:"compliance,omitempty"`
 }
 
 // HealthReasonInfo is one machine-readable health reason in an API response.
