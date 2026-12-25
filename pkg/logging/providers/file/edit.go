@@ -198,11 +198,27 @@ func (e *editPass) editFiles(ctx context.Context) (int, error) {
 		changed, err := e.editFile(ctx, filepath.Join(e.config.Directory, name))
 		total += changed
 		if err != nil {
-			errs = append(errs, fmt.Errorf("failed to edit log file %s: %w", name, err))
+			errs = append(errs, &editError{name: name, err: err})
 		}
 	}
 	return total, errors.Join(errs...)
 }
+
+// tempNumber is what differs in the names of the temporary files of rewrite.
+var tempNumber = regexp.MustCompile(`-edit-\d+\.tmp`)
+
+// editError is the failure to edit one file. It has the same text each time the same thing
+// goes wrong, so that a caller can tell a failure that stays from a new one.
+type editError struct {
+	name string
+	err  error
+}
+
+func (e *editError) Error() string {
+	return "failed to edit log file " + e.name + ": " + tempNumber.ReplaceAllString(e.err.Error(), "-edit-*.tmp")
+}
+
+func (e *editError) Unwrap() error { return e.err }
 
 // listFiles returns the names of the stored files in order. It also removes
 // temporary files that an interrupted pass left behind, and forgets the state of

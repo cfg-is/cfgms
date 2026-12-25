@@ -3,6 +3,7 @@
 package run
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -109,4 +110,41 @@ func TestLogCleanup_NothingStored(t *testing.T) {
 	assert.Empty(t, passes)
 
 	StartLogCleanup(workflow.PresentLogForm(), nil, nil)()
+}
+
+// A failure that stays is returned once, so it is logged once and the next pass waits for
+// the hour. A different one, and the same one after a pass without it, is returned again.
+func TestLogCleanup_LastingFailureIsReportedOnce(t *testing.T) {
+	config := file.DefaultFileConfig()
+	config.Directory = t.TempDir()
+	damaged := func(hour int) string {
+		path := filepath.Join(config.Directory, fmt.Sprintf("cfgms-2026-11-02-%02d-00-00.log.gz", hour))
+		require.NoError(t, os.WriteFile(path, []byte("no gzip"), 0o600))
+		past := time.Now().Add(-2 * time.Hour)
+		require.NoError(t, os.Chtimes(path, past, past))
+		return path
+	}
+	var observed []logPass
+	c := &logCleanup{logger: logging.NewNoopLogger(), first: true,
+		observe: func(changed int, finished bool) { observed = append(observed, logPass{changed, finished}) },
+		passes:  []func(context.Context) (int, error){file.NewStoredFiles(config).EditStored(workflow.PresentLogForm())}}
+	first := damaged(1)
+	require.Error(t, c.run(t.Context()))
+	require.NoError(t, c.run(t.Context()), "the same failure")
+
+	value := randomValue(t)
+	cleaned := storedLogFile(t, config.Directory, 1, value)
+	require.NoError(t, c.run(t.Context()))
+	content, err := os.ReadFile(cleaned) // #nosec G304 - a file of this test
+	require.NoError(t, err)
+	assert.NotContains(t, string(content), value, "the other files are cleaned all the same")
+	assert.Equal(t, []logPass{{}, {changed: 1}}, observed)
+
+	second := damaged(2)
+	require.Error(t, c.run(t.Context()), "another file fails too")
+	require.NoError(t, os.Remove(first))
+	require.NoError(t, os.Remove(second))
+	require.NoError(t, c.run(t.Context()))
+	damaged(1)
+	require.Error(t, c.run(t.Context()), "it failed, was well, and fails again")
 }
