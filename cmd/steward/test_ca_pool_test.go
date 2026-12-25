@@ -30,8 +30,9 @@ var caPool struct {
 }
 
 // seedPooledCA writes a CA that no other live fixture holds into storagePath, as
-// the CA of an earlier run, and returns that CA's server certificate. The CA goes
-// back to the pool when the test ends.
+// the CA of an earlier run, and returns that CA's server certificate. Only the CA files
+// are written: ListCertificates of a manager on this store has no record of the CA,
+// which a first run would have added. The CA goes back to the pool when the test ends.
 func seedPooledCA(t *testing.T, storagePath string) *cert.Certificate {
 	t.Helper()
 	caPool.Lock()

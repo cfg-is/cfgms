@@ -27,8 +27,8 @@ import (
 
 	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/pkg/cert"
+	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
-	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/logging/subscribers/systemlog"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
@@ -758,8 +758,8 @@ func TestTamperLatch_LostFileRelatchedByControllerLock(t *testing.T) {
 func TestWatchControllerLock_LockBeforeHandler(t *testing.T) {
 	f := newROFixture(t, trustSourceCompileBaked)
 	tc := connectRO(t, f, trustSourceCompileBaked)
-	// The link is already report-only; this is the reason EnterReportOnly records.
-	tc.SetHealthReason(client.ReportOnlyReasonComponent, client.ReasonTamperLocked, "controller reports this host locked")
+	require.NoError(t, f.srv.cp.SendTamperState(context.Background(), roStewardID, true))
+	require.Eventually(t, tc.ControllerLocked, 20*time.Second, 5*time.Millisecond)
 	latch := openTamperLatch(t.TempDir(), logging.NewNoopLogger())
 	locked := watchControllerLock(tc, latch)
 	select {
@@ -781,15 +781,6 @@ func TestTamperAlarm_Release_RefetchesConfigFromController(t *testing.T) {
 	withServerCert := e.f.id
 	withServerCert.ServerCertPEM = string(serverCert.CertificatePEM)
 	require.NoError(t, saveIdentity(e.f.dir, withServerCert))
-
-	// The data plane provider is a process-wide singleton the client never stops
-	// on Disconnect; stop it after the steward has stopped (cleanups run last in,
-	// first out) so a repeated run in the same process can start it again.
-	t.Cleanup(func() {
-		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer dcancel()
-		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
-	})
 
 	e.dirBad.Store(true)
 	e.runSteward(t, "", nil)
@@ -818,6 +809,160 @@ func TestTamperAlarm_Release_RefetchesConfigFromController(t *testing.T) {
 
 	require.Eventually(t, func() bool { return e.f.srv.pulls.Load() > 0 }, 30*time.Second, 50*time.Millisecond,
 		"the released steward refetches config from the controller")
+}
+
+// sameProcessSteward is a steward that runs as its process does, against the
+// controller of a lifecycleHarness, from a stored identity and without a latch file.
+type sameProcessSteward struct {
+	*lifecycleHarness
+	certs      signingCerts
+	latchPath  string
+	address    string
+	heartbeats chan *cpTypes.Heartbeat
+	done       <-chan error
+}
+
+// startSameProcessSteward serves a configuration, runs prepare and starts the
+// steward.
+func startSameProcessSteward(t *testing.T, prepare func(h *lifecycleHarness)) *sameProcessSteward {
+	t.Helper()
+	e := newAlarmEnv(t, trustSourceCompileBaked)
+	h, certs := newSigningServer(t, "queue")
+	e.f.dir = h.dir // the steward of e is the one of h
+	ControllerURL = h.controller.server.URL
+	s := &sameProcessSteward{
+		lifecycleHarness: h, certs: certs,
+		latchPath:  filepath.Join(h.dir, tamperLatchFileName),
+		address:    h.storedIdentity(t).TransportAddress,
+		heartbeats: make(chan *cpTypes.Heartbeat, 256),
+	}
+	h.endpoint.serveConfig(t, certs.old1.signer)
+	require.NoError(t, h.server.SubscribeHeartbeats(context.Background(), func(_ context.Context, hb *cpTypes.Heartbeat) error {
+		select {
+		case s.heartbeats <- hb:
+		default:
+		}
+		return nil
+	}))
+	if prepare != nil {
+		prepare(h)
+	}
+	_, s.done = e.runSteward(t, "", nil)
+	return s
+}
+
+// requireReports waits for a heartbeat with a reason of component and code.
+func (s *sameProcessSteward) requireReports(t *testing.T, component, code string) {
+	t.Helper()
+	deadline := time.After(60 * time.Second)
+	for {
+		select {
+		case hb := <-s.heartbeats:
+			for _, r := range hb.Reasons {
+				if r.Component == component && r.Code == code {
+					return
+				}
+			}
+		case <-deadline:
+			t.Fatalf("no heartbeat with reason %s/%s", component, code)
+		}
+	}
+}
+
+// sendState sends the controller's TamperState to the steward.
+func (s *sameProcessSteward) sendState(t *testing.T, locked bool) {
+	t.Helper()
+	require.NoError(t, s.server.SendTamperState(context.Background(), s.ks.DeviceID(), locked))
+}
+
+// requireWorks waits until the steward has applied the configuration n times in
+// all, and has it run a command. It did so on its stored identity.
+func (s *sameProcessSteward) requireWorks(t *testing.T, n int) {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(s.endpoint.appliedVersions()) >= n }, 60*time.Second, 20*time.Millisecond,
+		"the steward fetches and applies the configuration")
+	assert.Equal(t, "completed", s.sendAdvertise(t, s.certs.old1, s.address), "the steward runs a command")
+	assert.Zero(t, s.completes(), "no re-admission request")
+	assert.Zero(t, s.controller.registers.Load(), "no new registration")
+	assertAlive(t, s.done)
+}
+
+// A steward that starts without its latch file opens the full connection, and
+// only then learns that the controller locked it. The restore brings it back in
+// the same process.
+func TestTamperAlarm_LockedAfterFullConnect_RestoreReconnectsInTheSameProcess(t *testing.T) {
+	s := startSameProcessSteward(t, nil)
+	s.requireWorks(t, 1)
+	require.NoFileExists(t, s.latchPath)
+
+	s.sendState(t, true)
+	s.requireReports(t, tamperReasonComponent, client.ReasonTamperLocked) // the alarm's own link is open
+	require.FileExists(t, s.latchPath)
+	before := len(s.endpoint.appliedVersions())
+
+	s.sendState(t, false)
+	requireLatchReleased(t, s.latchPath)
+	s.requireWorks(t, before+1)
+}
+
+// The lock signal of a tampered steward got lost, so a refused pull is all the
+// steward knows of the lock, and it has no latch. The restore brings it back in the
+// same process as well.
+func TestRefusedPull_RestoreReconnectsInTheSameProcess(t *testing.T) {
+	pause := refusalLiftedPause
+	refusalLiftedPause = 100 * time.Millisecond
+	t.Cleanup(func() { refusalLiftedPause = pause })
+
+	s := startSameProcessSteward(t, func(h *lifecycleHarness) { h.endpoint.refusePulls.Store(true) })
+	s.requireReports(t, client.ReportOnlyReasonComponent, client.ReasonControllerLockedDown)
+	require.NoFileExists(t, s.latchPath)
+	require.Empty(t, s.endpoint.appliedVersions())
+
+	s.endpoint.refusePulls.Store(false)
+	s.sendState(t, false)
+	s.requireWorks(t, 1)
+	assert.NoFileExists(t, s.latchPath)
+}
+
+// The controller can lift the refusal, or lock the host, before the steward
+// watches for either.
+func TestWatchControllerLock_AfterARefusedPull(t *testing.T) {
+	for name, tc := range map[string]struct {
+		latched, locked bool
+		want            []bool
+	}{
+		"refusal lifted":                     {want: []bool{false}},
+		"locked":                             {locked: true, want: []bool{true}},
+		"a latch does not go with a refusal": {latched: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h, _ := newSigningHarness(t, "queue")
+			require.True(t, h.tc.HandleLockedDown(controlplaneInterfaces.NewLockedDownError()))
+			seen := make(chan bool, 1)
+			h.tc.SetTamperStateHandler(func(locked bool) { seen <- locked })
+			require.NoError(t, h.server.SendTamperState(context.Background(), h.ks.DeviceID(), tc.locked))
+			select {
+			case locked := <-seen:
+				require.Equal(t, tc.locked, locked)
+			case <-time.After(20 * time.Second):
+				t.Fatal("the state did not arrive")
+			}
+
+			latch := openTamperLatch(t.TempDir(), logging.NewNoopLogger())
+			if tc.latched {
+				latch.raise(cpTypes.ReasonCodeTamperDataDir)
+			}
+			changed := watchControllerLock(h.tc, latch)
+			var got []bool
+			select {
+			case locked := <-changed:
+				got = append(got, locked)
+			default:
+			}
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.latched || tc.locked, latch.isLatched())
+		})
+	}
 }
 
 // reasonWithCode returns the alarm's heartbeat reason when it carries code, or
