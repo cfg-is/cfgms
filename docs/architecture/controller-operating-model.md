@@ -1130,7 +1130,9 @@ refused"), which is distinct from the tamper refusal `ErrStewardLockedDown`; ste
 pulls and controller-originated stream requests refuse as the table below describes.
 The controller sends `TamperState{locked}` as each control stream registers and again
 on every transition (restore, return to trusted, entering `tampered`); a lookup error
-is sent as locked. An offline steward learns on its next connect.
+is sent as locked. An offline steward learns on its next connect. For one steward, a node
+finishes one read of the status and the send that follows from it before it starts the
+next, so it never sends a `TamperState` from an older read after one from a newer read.
 
 A restore handled by a node that does not hold the steward's control stream reaches
 the steward through its heartbeats, with no message between the nodes. For a heartbeat
@@ -1752,6 +1754,34 @@ after (Issue #7273). `GET /runs/{id}` and the run list return the text as before
   finished runs included; after that it looks every hour. No operator action or restart
   is involved.
 
+#### Pending Signature Records
+
+In `ClusterMode` the pending record of an operator-payload signature waits in the shared
+`NonceStore` between `begin` and `finish`, for at most the lifetime of the ceremony. It
+follows the at-rest rule of the queue (Issue #7273): `run.NewSealedNonceStore`
+(`features/controller/run`) encrypts the whole record before the store it wraps and opens
+it after. The records of a presence ceremony and its token, which name a request, are
+encrypted the same way (`api.SealedNonceKeyPrefixes`). Outside `ClusterMode` these records
+are in memory only.
+
+- **Encryption.** AES-256-GCM with its own key, derived from the same controller secret as
+  the queue's keys. The stored form is a JSON envelope (`cfgms_sealed_nonce`), bound to the
+  key the record is stored under, so a record copied to another key does not open.
+- **Failure.** While the secrets provider cannot supply the key, `begin` is refused with
+  `503` and nothing is stored, and `finish` is refused with `503` and leaves the record. A
+  record that does not open, also because its key was deleted or replaced, is consumed,
+  refused as an unknown ceremony and logged without its content; the person begins again.
+- **Upgrade.** Every node reads both forms. A node asks the node registry at each write
+  and stores the older form while a node below schema version 6 is live, so a ceremony can
+  begin on either version and finish on the other. A node counts as live when the registry
+  or the version gate saw it in the last 90 seconds; an older node that was not seen
+  refuses an encrypted record, and the person begins again. No operator action or setting is
+  involved, no floor is raised, and a node of the previous version can be started again.
+- **Removal.** Expired records of the nonce store are removed in the background, whatever
+  their form and whichever version stored them: when the controller starts, then every 5
+  minutes. A record stays for 5 minutes after it expired, because each node sets and
+  compares the expiry with its own clock.
+
 #### Trigger Configuration at Rest
 
 The configuration of a trigger (`config_payload`) includes the values the trigger
@@ -2318,7 +2348,7 @@ script text is never changed); no API key reaches the device. The steward sends 
     names the parameter values of the run (Issue #7273). The controller also removes that
     signature from the execution records that are already stored, finished ones included.
     It does this in the background: at start, then every hour, and 5 minutes after a pass
-    that failed (see [Run Signatures in Stored Executions](storage-architecture.md#run-signatures-in-stored-executions)).
+    that failed (see [Cleanup of Stored Executions](storage-architecture.md#cleanup-of-stored-executions)).
   - *Revoked.* The trigger is disabled, deleted, revoked with its owner's set-up
     (`owner_access_revoked`, below) or set up again (claimed, by its owner or anyone
     else, or its set-up updated, or deleted and created again under the same id:
@@ -3405,7 +3435,7 @@ Removing the gate transferred the safety obligation it used to provide implicitl
 - **Credential and CLI-login lifecycle transitions** (WebAuthn credential revocation, enrolment-token spend-then-lodge, both approved→collected transitions, credential issue-and-rebind, credential-request approval) persist via `SecretStore.CompareAndSwapSecret`, keyed on the version read alongside the record — a concurrent conflicting write observes `409 Conflict` rather than silently losing an update (Issue #3775).
 - **Audit-chain sequencing** (ADR-004) — per-tenant sequence numbers and `previous_checksum` linkage are assigned by database-side serialization rather than a single in-process drain goroutine, which N cluster nodes running independently could no longer make safe (Issue #3754).
 - **Registration-refresh nonces** (ADR-011) — the single-use nonce lives in a durable, cross-node consumable `NonceStore` rather than an in-process cache, so a challenge and its completion can land on different nodes safely (Issue #3755).
-- **WebAuthn ceremony state and throttles** (ADR-021) — in `ClusterMode`, the pending state of every passkey ceremony (register, presence, presence token, step-up, operator-payload sign, passkey login, first-passkey enrolment) lives in the shared `NonceStore` under a per-ceremony key prefix, so `begin` and `finish` can land on different nodes and each ceremony finishes at most once cluster-wide. The failed-attempt throttles (step-up, passkey login) count on the shared `RateCounterStore`, so spreading attempts across nodes does not multiply the budget. The per-client cap on passkey login ceremonies counts `begin` calls per client in the five-minute ceremony window rather than concurrently pending ceremonies, because a `finish` on another node cannot release a node-local gauge. It counts only begins that did not end in a successful login: a login that completes (assertion verified and session issued) is credited back, once, against the begin window its ceremony began in, so a shared office address can sign in any number of people. A begin that is abandoned, or whose finish fails, keeps counting for the rest of its window; the global begin cap is never credited (Issue #6519). A missing `NonceStore` or a store error returns 503; the node-local map is never a fallback. Outside `ClusterMode` the in-memory maps remain the default (Issue #4527).
+- **WebAuthn ceremony state and throttles** (ADR-021) — in `ClusterMode`, the pending state of every passkey ceremony (register, presence, presence token, step-up, operator-payload sign, passkey login, first-passkey enrolment) lives in the shared `NonceStore` under a per-ceremony key prefix (see [Pending Signature Records](#pending-signature-records) for those that are encrypted), so `begin` and `finish` can land on different nodes and each ceremony finishes at most once cluster-wide. The failed-attempt throttles (step-up, passkey login) count on the shared `RateCounterStore`, so spreading attempts across nodes does not multiply the budget. The per-client cap on passkey login ceremonies counts `begin` calls per client in the five-minute ceremony window rather than concurrently pending ceremonies, because a `finish` on another node cannot release a node-local gauge. It counts only begins that did not end in a successful login: a login that completes (assertion verified and session issued) is credited back, once, against the begin window its ceremony began in, so a shared office address can sign in any number of people. A begin that is abandoned, or whose finish fails, keeps counting for the rest of its window; the global begin cap is never credited (Issue #6519). A missing `NonceStore` or a store error returns 503; the node-local map is never a fallback. Outside `ClusterMode` the in-memory maps remain the default (Issue #4527).
 
 #### Config push and background loops
 

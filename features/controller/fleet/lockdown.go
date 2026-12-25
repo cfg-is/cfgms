@@ -47,10 +47,27 @@ type Lockdown struct {
 	// released holds the stewards that OnReport told not long ago that they are not
 	// locked. It only paces: a restart may tell one again.
 	released *cache.Cache
-	// unproven holds the stewards to which the last TamperState this node sent, or
-	// tried to send, was a lock after a failed lookup, and that OnReport has not read as
-	// tampered since. A refused pull does not add one.
-	unproven sync.Map
+	// sends holds one stewardSends for each steward that this node was asked to tell its
+	// state, or to answer. Entries stay for the life of the process.
+	sends sync.Map
+}
+
+// stewardSends orders what this node tells one steward. Its lock is held from the read
+// of the status to the send, so a TamperState never follows one that was read later.
+type stewardSends struct {
+	sync.Mutex
+	// unproven is set when the last TamperState this node sent, or tried to send, was a
+	// lock after a failed lookup, and OnReport has not read the steward as tampered
+	// since. A refused pull does not set it.
+	unproven bool
+}
+
+// lockSends returns the stewardSends of the steward, locked.
+func (l *Lockdown) lockSends(stewardID string) *stewardSends {
+	v, _ := l.sends.LoadOrStore(stewardID, &stewardSends{})
+	s := v.(*stewardSends)
+	s.Lock()
+	return s
 }
 
 // NewLockdown builds the predicate over the durable steward store.
@@ -105,11 +122,13 @@ func (l *Lockdown) OnConnect(ctx context.Context, stewardID string) error {
 // NotifyLocked tells a steward that is connected now that it is locked, also when its
 // status cannot be read. When the status reads as not locked it sends nothing.
 func (l *Lockdown) NotifyLocked(ctx context.Context, stewardID string) error {
+	s := l.lockSends(stewardID)
+	defer s.Unlock()
 	locked, err := l.IsLockedDown(ctx, stewardID)
 	if !locked {
 		return nil
 	}
-	return l.sendState(ctx, stewardID, locked, err)
+	return l.sendState(ctx, s, stewardID, locked, err)
 }
 
 // NotifyTransition re-sends the tamper state to a steward that is connected now, so a
@@ -134,6 +153,8 @@ func (l *Lockdown) OnReport(ctx context.Context, stewardID string, reasons []typ
 	if code == "" {
 		return nil
 	}
+	s := l.lockSends(stewardID)
+	defer s.Unlock()
 	status, err := l.status(ctx, stewardID)
 	if err != nil {
 		return err
@@ -141,10 +162,12 @@ func (l *Lockdown) OnReport(ctx context.Context, stewardID string, reasons []typ
 	switch status {
 	case business.StewardStatusTampered:
 		// Its restore has to be told from here on.
-		l.unproven.Delete(stewardID)
+		s.unproven = false
 		l.forgetReleases(stewardID)
 	case business.StewardStatusActive, business.StewardStatusRegistered:
-		return l.release(ctx, stewardID, code)
+		if !s.unproven {
+			return l.release(ctx, stewardID, code)
+		}
 	}
 	return nil
 }
@@ -167,11 +190,9 @@ func reportedLock(reasons []types.HealthReason) string {
 }
 
 // release tells a steward that reports code that it is not locked, unless it was told
-// so for that code within the last interval, or this node sent it a lock after a failed
-// lookup.
+// so for that code within the last interval.
 func (l *Lockdown) release(ctx context.Context, stewardID, code string) error {
-	_, unproven := l.unproven.Load(stewardID)
-	if _, told := l.released.Get(releaseKey(stewardID, code)); told || unproven {
+	if _, told := l.released.Get(releaseKey(stewardID, code)); told {
 		return nil
 	}
 	if err := l.tell(ctx, stewardID, false); err != nil {
@@ -189,35 +210,25 @@ func (l *Lockdown) forgetReleases(stewardID string) {
 }
 
 func (l *Lockdown) send(ctx context.Context, stewardID string) error {
+	s := l.lockSends(stewardID)
+	defer s.Unlock()
 	locked, err := l.IsLockedDown(ctx, stewardID)
-	return l.sendState(ctx, stewardID, locked, err)
+	return l.sendState(ctx, s, stewardID, locked, err)
 }
 
 // sendState tells the steward the result of IsLockedDown, which is locked for a
-// lookup error.
-func (l *Lockdown) sendState(ctx context.Context, stewardID string, locked bool, err error) error {
-	if err == nil {
-		l.unproven.Delete(stewardID)
-		if locked {
-			return l.tellLocked(ctx, stewardID)
-		}
-		return l.tell(ctx, stewardID, false)
-	}
-	if l.logger != nil {
+// lookup error. The caller holds s.
+func (l *Lockdown) sendState(ctx context.Context, s *stewardSends, stewardID string, locked bool, err error) error {
+	s.unproven = err != nil
+	if err != nil && l.logger != nil {
 		l.logger.Warn("tamper state lookup failed, reporting locked",
 			"steward_id", logging.SanitizeLogValue(stewardID),
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
-	// Marked before the send, so that no heartbeat finds the lock without its mark,
-	// and after it, as a send at the same time can have cleared the mark.
-	l.unproven.Store(stewardID, struct{}{})
-	defer l.unproven.Store(stewardID, struct{}{})
-	return l.tellLocked(ctx, stewardID)
-}
-
-func (l *Lockdown) tellLocked(ctx context.Context, stewardID string) error {
-	l.forgetReleases(stewardID)
-	return l.tell(ctx, stewardID, true)
+	if locked {
+		l.forgetReleases(stewardID)
+	}
+	return l.tell(ctx, stewardID, locked)
 }
 
 func (l *Lockdown) tell(ctx context.Context, stewardID string, locked bool) error {

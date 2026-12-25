@@ -85,7 +85,7 @@ type RunSignatureRequest struct {
 // signed targets (Server.checkTargetBound).
 type runSignatureVerifier interface {
 	verifyRunSignature(ctx context.Context, envelope operatorpayload.Envelope, proof OperatorProof) (string, error)
-	checkTargetBound(ctx context.Context, principal *Principal, tenantID string, targets []string, content []byte, credentialID string) (string, bool)
+	checkTargetBound(ctx context.Context, principal *Principal, tenantID string, targets []string, payload auditedPayload, credentialID string) (string, bool)
 	// ScriptParamBindings reads the run tenant's admin parameter bindings of a
 	// library script, which the run step reads too (Server.ScriptParamBindings).
 	ScriptParamBindings(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
@@ -247,7 +247,7 @@ func (h *WorkflowHandler) admitRunSignature(w http.ResponseWriter, r *http.Reque
 	// The bound is checked after the proof verifies, as on the inline run route, so a
 	// forged request never trips it, and for either proof: a WebAuthn assertion may be
 	// over an envelope sign begin never built.
-	if refusal, within := h.runSignatures.checkTargetBound(r.Context(), principal, run.scope.tenant, envelope.Targets, content, credentialID); !within {
+	if refusal, within := h.runSignatures.checkTargetBound(r.Context(), principal, run.scope.tenant, envelope.Targets, payloadOf(envelope), credentialID); !within {
 		h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{"code": errCodeBlastRadiusExceeded, "error": refusal})
 		return false
 	}

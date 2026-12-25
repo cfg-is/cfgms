@@ -33,11 +33,10 @@ CREATE TABLE IF NOT EXISTS rbac_query_sets (
     version     BIGINT NOT NULL,
     created_at  TIMESTAMP WITH TIME ZONE NOT NULL,
     updated_at  TIMESTAMP WITH TIME ZONE NOT NULL,
-    CONSTRAINT rbac_query_sets_tenant_key UNIQUE (tenant_id, id)
+    name_key    TEXT GENERATED ALWAYS AS (lower(name)) STORED,
+    CONSTRAINT rbac_query_sets_tenant_key UNIQUE (tenant_id, id),
+    CONSTRAINT idx_rbac_query_sets_tenant_name UNIQUE (tenant_id, name_key)
 );
-
--- schema:new-table rbac_query_sets since=5
-CREATE UNIQUE INDEX IF NOT EXISTS idx_rbac_query_sets_tenant_name ON rbac_query_sets (tenant_id, lower(name));
 
 ALTER TABLE rbac_query_sets ENABLE ROW LEVEL SECURITY;
 ALTER TABLE rbac_query_sets FORCE ROW LEVEL SECURITY;

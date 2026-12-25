@@ -41,8 +41,6 @@ func addModuleResult(modules map[string]cpTypes.ModuleStatus, result ResourceRes
 		counts.errors++
 		status.Status = "ERROR"
 		addResourceError(status.Details, "errors", result)
-	case StatusSkipped:
-		// Skipped resources are counted but don't set ERROR status
 	case StatusNonCompliant:
 		// Drift detected in monitor mode — not corrected, not an execution error.
 		counts.nonCompliant++

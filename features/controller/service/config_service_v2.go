@@ -566,6 +566,13 @@ const NoConfigurationMessage = "No configuration found for steward"
 
 // GetConfiguration retrieves configuration for a specific steward using ConfigStore
 func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *controller.ConfigRequest) (*controller.ConfigResponse, error) {
+	resp, _, err := s.GetConfigurationWithTenant(ctx, req)
+	return resp, err
+}
+
+// GetConfigurationWithTenant is GetConfiguration and also returns the tenant whose
+// configuration it resolved, "" when the response carries none.
+func (s *ConfigurationServiceV2) GetConfigurationWithTenant(ctx context.Context, req *controller.ConfigRequest) (resp *controller.ConfigResponse, tenantID string, err error) {
 	sanitizedModules := make([]string, len(req.Modules))
 	for i, m := range req.Modules {
 		sanitizedModules[i] = logging.SanitizeLogValue(m)
@@ -574,10 +581,10 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 
 	ctx, tenantID, refusal, err := s.configurationTenant(ctx, req.StewardId)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	if refusal != nil {
-		return refusal, nil
+		return refusal, "", nil
 	}
 
 	effective, err := s.resolveEffective(ctx, tenantID, req.StewardId)
@@ -587,11 +594,11 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 		s.logger.Error("Failed to resolve configuration fallback",
 			"steward_id", logging.SanitizeLogValue(req.StewardId),
 			"error", logging.SanitizeLogValue(err.Error()))
-		return nil, fmt.Errorf("resolve configuration fallback: %w", err)
+		return nil, "", fmt.Errorf("resolve configuration fallback: %w", err)
 	}
 	if effective == nil {
 		s.logger.Debug(NoConfigurationMessage, "steward_id", logging.SanitizeLogValue(req.StewardId))
-		return refusedConfig(common.Status_NOT_FOUND, NoConfigurationMessage), nil
+		return refusedConfig(common.Status_NOT_FOUND, NoConfigurationMessage), "", nil
 	}
 
 	// Filter configuration by requested modules if specified
@@ -609,7 +616,7 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 				Code:    common.Status_ERROR,
 				Message: "Failed to serialize configuration",
 			},
-		}, nil
+		}, "", nil
 	}
 
 	// Get version information from storage
@@ -628,7 +635,7 @@ func (s *ConfigurationServiceV2) GetConfiguration(ctx context.Context, req *cont
 		},
 		Config:  &controller.SignedConfig{Config: protoConfig}, // Unsigned, QUIC handler will sign
 		Version: version,
-	}, nil
+	}, tenantID, nil
 }
 
 // configurationTenant returns the tenant whose configuration GetConfiguration resolves
