@@ -337,7 +337,10 @@ func TestRoleRoutes_OmittedTenantIsTheCallersOwn(t *testing.T) {
 func TestRoleRoutes_RootCallerThatOmitsTheTenant(t *testing.T) {
 	server := roleRoutesServer(t)
 
-	rec := createRoleVia(t, server, asRootCaller(), map[string]any{"name": "Rootless"})
+	root := asRootCaller()
+	root.AccountBound, root.RootScoped = true, true // as every root caller in production
+
+	rec := createRoleVia(t, server, root, map[string]any{"name": "Rootless"})
 
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	assert.Empty(t, responseInto[RoleInfo](t, rec).TenantID, "the caller's root tenant is not filled in")

@@ -1003,6 +1003,8 @@ Each row of `GET /api/v1/runs/{run_id}/jobs` returns the same `script_version` a
 
 A run of a library script is started by the script step of a workflow execution ([Run now of a library script](#run-now-of-a-library-script)) and also returns `workflow_execution_id` and `workflow_name`; both are absent on an ad-hoc command run and a steward action run.
 
+A person's run now of a library script, which carries that person's signature ([A person's run signature](#a-persons-run-signature)), also returns `signature_kind` and `signed_by`. `signature_kind` is `passkey` for a WebAuthn proof or `certificate` for an X.509 proof. `signed_by` is the account that signed the run, which is the run's `created_by`: the controller accepts only a signature made with the starter's own credential. The run stores the kind only, never the signature. Both fields are absent on every other run (a run a trigger or an API key started, an inline command run and a steward action run) and on a run created before the fields existed. `GET /api/v1/runs` returns both fields on each run in the same way.
+
 **Permissions of one run.** `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` take `steward:read-scripts`, and `DELETE /api/v1/runs/{run_id}` takes `steward:execute-scripts`, as before. A caller that holds neither but holds `workflow:read` (the reads) or `workflow:execute` (the cancel) passes that permission's gate instead (its own assurance requirement; the cancel takes no tap under either permission) and reaches only a run a workflow execution started, in a tenant the caller may act in; any other run answers `404` `NOT_FOUND`, as a run of another tenant does. `GET /api/v1/runs` (the list) is unchanged.
 
 ### Run now of a library script
@@ -1062,12 +1064,13 @@ A signature that expired before the run reached its steward, locked or not, is n
     "state": "published",
     "workflow_id": "script-run-patch-probe",
     "workflow_version": "1.0.0",
-    "content_hash": "<canonical hash of the one-step workflow the script version builds>"
+    "content_hash": "<canonical hash of the one-step workflow the script version builds>",
+    "run_tenant": "acme-corp"
   }
 }
 ```
 
-`state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account exists or, once deleted, the controller holds their deleted-account record, and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
+`run_tenant` is the ID of the tenant the request acts in, the tenant an execute with the same `?tenant=` runs in: the tenant `?tenant=` names, otherwise the caller's own tenant (the root tenant for a root-scoped caller). A run now selects devices of that tenant only, never of the tenants below it. `state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account exists or, once deleted, the controller holds their deleted-account record, and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1395,7 +1398,11 @@ A job also carries `note` `ran without cfg API access (steward locked)` when its
 the result of a script it ran (`completed` or `failed`, with no `result_code`) from a command
 that left out the cfg API access the script version declares because the steward was locked.
 The note follows the command that reported: when an entry was sent more than once, a result
-from a send with access has no note. A command the steward reports it could not run (for
+from a send with access has no note. The job keeps only the commands of its last two sends without
+API access, so after a third such send a result from the command of the first has no note. An
+attempt without API access that was not sent has its record undone, but the undo does not restore
+the older of two commands the job kept before that attempt, so a result from that command then
+has no note. A command the steward reports it could not run (for
 example no logged-in user, invalid parameters, a relay or process that could not start) has
 no note; a script that started and then failed (for example on its timeout) has the note when
 its steward reports that it started (`script_started` on its `command_failed` event); a
@@ -1987,8 +1994,8 @@ and the message names it.
 
 **Validation:** `name` is required, at most 128 characters; `description` at most 512
 characters; neither may contain control characters (`400 INVALID_ROLE`). A malformed permission
-ID is refused with `400 VALIDATION_ERROR`. An empty or omitted `permissions` makes a role with no
-permission.
+ID or a list of more than 100 is refused with `400 VALIDATION_ERROR`. An empty or omitted
+`permissions` makes a role with no permission.
 
 A refused request stores nothing.
 
@@ -2030,14 +2037,14 @@ request
 **Parameters:**
 
 - `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
-  and is refused with `400 VALIDATION_ERROR`: built-in roles are read-only
+  and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
+  read-only
 
 **Justification:** as for `POST /api/v1/rbac/roles`.
 
 **Tenant scope:** a role of any other tenant returns `404 ROLE_NOT_FOUND`, or, for a root
-caller without a tenant crossing, `401` with the crossing challenge; a system role returns
-`403 SYSTEM_ROLE_IMMUTABLE`. `tenant_id` may be omitted; one that differs
-from the role's tenant returns `400 TENANT_IMMUTABLE` — a role's tenant cannot be reassigned
+caller without a tenant crossing, `401` with the crossing challenge. `tenant_id` may be
+omitted; one that differs from the role's tenant returns `400 TENANT_IMMUTABLE` — a role's tenant cannot be reassigned
 through an update. Tenant scope, system-role status, hierarchy links and creation
 time are carried over from the stored role.
 
@@ -2055,13 +2062,13 @@ Delete a role of the caller's own tenant or a tenant below it.
 **Parameters:**
 
 - `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
-  and is refused with `400 VALIDATION_ERROR`: built-in roles are read-only
+  and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
+  read-only
 
 **Justification:** as for `POST /api/v1/rbac/roles`.
 
 **Tenant scope:** a role of any other tenant returns `404 ROLE_NOT_FOUND`, or, for a root
-caller without a tenant crossing, `401` with the crossing challenge; a system role returns
-`403 SYSTEM_ROLE_IMMUTABLE`.
+caller without a tenant crossing, `401` with the crossing challenge.
 
 ### API Key Management
 

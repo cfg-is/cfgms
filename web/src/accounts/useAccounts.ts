@@ -1007,7 +1007,7 @@ export async function createRole(
 /*
  * The role's tenant attribution survives the edit without the client sending it:
  * handleUpdateRole loads the stored role, refuses the write when it belongs to
- * a tenant outside the caller's scope (404) or is a system role (403), and carries the stored
+ * a tenant outside the caller's scope (404), and carries the stored
  * tenant_id — plus hierarchy links and creation time — into the replacement
  * record itself.
  */
