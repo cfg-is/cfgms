@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 // TestRun_KernelLimits lets the process report its own limits after it read the
@@ -69,7 +71,7 @@ func TestRun_LimitThatCannotBeApplied(t *testing.T) {
 
 // TestRun_EndingProcessNamesItsLimit has a process that cannot be measured any
 // more for some time before the file limit ends it. The error must name the limit, not
-// the failed measurement. Root can measure every process and gets here another way.
+// the failed measurement. A user that canMeasureEveryProcess gets here another way.
 func TestRun_EndingProcessNamesItsLimit(t *testing.T) {
 	r := standinRunner(t)
 	if _, err := r.Run(context.Background(), standinQuery("ending")); !errors.Is(err, ErrTempLimit) {
@@ -79,11 +81,11 @@ func TestRun_EndingProcessNamesItsLimit(t *testing.T) {
 }
 
 // TestRun_StopsProcessThatCannotBeMeasured has a process that runs on and cannot
-// be measured any more. Root can measure every process, so there it is the time limit.
+// be measured any more. For a user that canMeasureEveryProcess it is the time limit.
 func TestRun_StopsProcessThatCannotBeMeasured(t *testing.T) {
 	r := standinRunner(t)
 	want := ErrLimitNotApplied
-	if os.Geteuid() == 0 {
+	if canMeasureEveryProcess(t) {
 		r.limits.Timeout, want = 5*time.Second, ErrTimeLimit
 	}
 	before := childProcesses(t)
@@ -96,6 +98,19 @@ func TestRun_StopsProcessThatCannotBeMeasured(t *testing.T) {
 		}
 	}
 	assertNothingLeft(t, r)
+}
+
+// canMeasureEveryProcess reports whether this user can read /proc/<pid>/io of a
+// process that is not dumpable. The file belongs to root, and the kernel wants
+// CAP_SYS_PTRACE too, which root has not in many containers.
+func canMeasureEveryProcess(t *testing.T) bool {
+	t.Helper()
+	header := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+	var sets [2]unix.CapUserData // capabilities 0 to 31 and 32 to 63
+	if err := unix.Capget(&header, &sets[0]); err != nil {
+		t.Fatalf("read the capabilities: %v", err)
+	}
+	return os.Geteuid() == 0 && sets[0].Effective&(1<<unix.CAP_SYS_PTRACE) != 0
 }
 
 // childProcesses returns the children of this process, ended ones that nobody
