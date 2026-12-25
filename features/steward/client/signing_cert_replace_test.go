@@ -515,7 +515,7 @@ func newRedialClient(t *testing.T) (*TransportClient, *startCountingDataPlane, *
 	c.transportAddress = "127.0.0.1:1"
 	c.controlPlane = cp
 	c.dataPlaneSession = nil
-	c.dataPlaneProviderOverride = dp
+	c.dataPlane = dp
 	return c, dp, cp
 }
 

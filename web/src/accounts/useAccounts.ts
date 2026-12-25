@@ -944,8 +944,9 @@ export const JUSTIFICATION_MAX_LENGTH = 1000
  *
  * M-AUTH-2: role create/update/delete are sensitive operations. The RBAC
  * manager rejects them before any store write unless a justification of
- * 10–1000 characters is present, and records it on the audit event. Checking
- * here keeps the feedback specific instead of surfacing a generic 500.
+ * 10–1000 bytes is present, and records it on the audit event. A header value
+ * is sent as one byte per character, so counting characters here gives the
+ * same bounds. Checking here gives the reason without a round trip.
  *
  * The value travels as an HTTP header, so it must also be a valid header
  * value: no control characters (header injection / request splitting) and no

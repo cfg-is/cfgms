@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -892,4 +893,38 @@ func newContractDatabaseTriggerStoreOrSkip(t *testing.T) business.TriggerStore {
 	})
 	require.NoError(t, err)
 	return store
+}
+
+// TestWorkflowExecutionStoreContract_Cleanup runs the shared
+// WorkflowExecutionCleanupStore contract against every provider that implements it.
+func TestWorkflowExecutionStoreContract_Cleanup(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "executions.db")
+		store, err := (&sqlite.SQLiteProvider{}).CreateWorkflowExecutionStore(map[string]interface{}{"path": path})
+		require.NoError(t, err)
+		sqliteStore, ok := store.(*sqlite.SQLiteWorkflowExecutionStore)
+		require.True(t, ok)
+		t.Cleanup(func() {
+			require.NoError(t, sqliteStore.Close())
+			// SQLite removes the log with the last connection. Windows does not remove an
+			// open file, so a connection left open fails the test only there.
+			require.NoFileExists(t, path+"-wal", "a connection to the database is still open")
+		})
+		business.WorkflowExecutionCleanupStoreContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		newContractDatabaseStewardStoreOrSkip(t)
+		port := 5432
+		if p, err := strconv.Atoi(os.Getenv("CFGMS_TEST_DB_PORT")); err == nil {
+			port = p
+		}
+		provider := &database.DatabaseProvider{}
+		t.Cleanup(func() { _ = provider.Close() })
+		store, err := provider.CreateWorkflowExecutionStore(map[string]interface{}{
+			"host": "localhost", "port": port, "database": "cfgms_test", "username": "cfgms_test",
+			"password": os.Getenv("CFGMS_TEST_DB_PASSWORD"), "sslmode": "disable",
+		})
+		require.NoError(t, err)
+		business.WorkflowExecutionCleanupStoreContract(t, store)
+	})
 }
