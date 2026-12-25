@@ -255,11 +255,17 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 Get information about a specific steward, including connection state and active sessions from the connection registry. `status` follows the same rule as the list, so a silent steward is `lost` in both (see [`status` and `lost`](#steward-status)).
 
 **Authentication:** Required  
-**Required permission:** `steward:read`
+**Required permission:** `steward:read`; `compliance` holds a verdict only for a caller that also passes the permission check of `GET /api/v1/stewards/{id}/compliance/report` without a step-up
 
 **Parameters:**
 
 - `id` (path): Steward ID
+
+**`compliance`** is always present in this answer and never in the steward list. It holds `status`, `resources_not_applied` and `resources_not_applied_omitted` with the values of the [compliance report](#compliance), or only `error`:
+
+- `not_permitted`: the caller does not hold `steward:read-compliance`.
+- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report asks for the step-up.
+- `unavailable`: the verdict cannot be determined, for example because a store cannot be read or does not answer within 5 seconds.
 
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
@@ -993,6 +999,12 @@ A library script runs only as a step of a workflow run: run it now or on a sched
 - When every matched steward is offline, the request is refused with `400` `NO_CONNECTED_TARGETS`; no run, job or queue entry is created.
 - `skip_offline` is not part of the signed envelope. `targets` still lists every steward the signature authorizes, the offline ones included, and the caller must be allowed to act on every matched steward, also one that is left out. The `operator_payload.dispatch` audit event names the signed targets and, when stewards were left out, how many in `skipped_offline_count`.
 
+#### GET /api/v1/runs
+
+Permission `steward:read-scripts`. Returns an array of runs, newest first. `limit` (default 50, clamped to 1-500) and `offset` (default 0) select the page; a page shorter than `limit` is the last one.
+
+Without `tenant` a tenant-scoped caller gets the runs of its own tenant only, and a root-scoped caller every run it may read ([Operational record reads](#operational-record-reads-and-the-root-crossing-rule)). `?tenant=<id>` lists the runs of exactly that tenant: a tenant-scoped caller names its own tenant or one below it, a root-scoped caller the root tenant or a tenant its crossing covers. A tenant-scoped caller of the root tenant needs a crossing for a tenant below it too. A tenant that needs a crossing the caller does not have answers `401` with the tenant-crossing challenge; any other tenant, an unknown one, an empty value and a repeated parameter answer `404` `TENANT_NOT_FOUND`. `503` `SERVICE_UNAVAILABLE` means the run service or the tenants could not be read. A run now with `?tenant=` belongs to the tenant it names, so its list is read with the same `?tenant=`.
+
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 
 A run of a library script carries the version it was pinned to. The run record returns:
@@ -1007,7 +1019,9 @@ A run of a library script is started by the script step of a workflow execution 
 
 A person's run now of a library script, which carries that person's signature ([A person's run signature](#a-persons-run-signature)), also returns `signature_kind` and `signed_by`. `signature_kind` is `passkey` for a WebAuthn proof or `certificate` for an X.509 proof. `signed_by` is the account that signed the run, which is the run's `created_by`: the controller accepts only a signature made with the starter's own credential. The run stores the kind only, never the signature. Both fields are absent on every other run (a run a trigger or an API key started, an inline command run and a steward action run) and on a run created before the fields existed. `GET /api/v1/runs` returns both fields on each run in the same way.
 
-**Permissions of one run.** `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` take `steward:read-scripts`, and `DELETE /api/v1/runs/{run_id}` takes `steward:execute-scripts`, as before. A caller that holds neither but holds `workflow:read` (the reads) or `workflow:execute` (the cancel) passes that permission's gate instead (its own assurance requirement; the cancel takes no tap under either permission) and reaches only a run a workflow execution started, in a tenant the caller may act in; any other run answers `404` `NOT_FOUND`, as a run of another tenant does. `GET /api/v1/runs` (the list) is unchanged.
+`GET /api/v1/runs/{run_id}` adds `signed_by_name`, the username of the `signed_by` account, only for a caller who may read that account: the signer, or a caller that holds `account:get`, meets that permission's assurance requirement without a step-up or a tap, and has the account in its scope as `GET /api/v1/accounts/{username}` decides it. For every other caller, and when the account no longer exists or could not be read, the field is absent and the rest of the answer is the same. The list never carries it.
+
+**Permissions of one run.** `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` take `steward:read-scripts`, and `DELETE /api/v1/runs/{run_id}` takes `steward:execute-scripts`, as before. A caller that holds neither but holds `workflow:read` (the reads) or `workflow:execute` (the cancel) passes that permission's gate instead (its own assurance requirement; the cancel takes no tap under either permission) and reaches only a run a workflow execution started, in a tenant the caller may act in; any other run answers `404` `NOT_FOUND`, as a run of another tenant does. `GET /api/v1/runs` (the list) takes `steward:read-scripts` only.
 
 ### Run now of a library script
 
@@ -1230,25 +1244,29 @@ What an action does:
 #### GET /api/v1/osquery/catalog
 
 Lists the catalog queries a fleet query may run, sorted by `id`, each with its parameter
-schema sorted by name. The query text is never returned.
+schema sorted by name and the platforms it exists for. The query text is never returned.
 
 **Required permission:** `osquery:list-catalog`
 
 Response (excerpt):
 
 ```json
-{"data": [{"id": "host_info", "params": []},
-          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}]}],
+{"data": [{"id": "host_info", "params": [], "platforms": ["darwin", "linux", "windows"]},
+          {"id": "installed_packages", "params": [], "platforms": ["linux"]},
+          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}],
+           "platforms": ["darwin", "linux", "windows"]}],
  "timestamp": "2026-11-22T14:03:05Z"}
 ```
 
-A parameter's `type` is `enum` or `charset`; `allowed_values` is present for `enum` parameters only.
+A parameter's `type` is `enum`: its value must be one of `allowed_values`.
 
 #### POST /api/v1/osquery/query
 
 Runs one catalog query on every steward the `selector` matches, except a deregistered or
 revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
-responding. The query is dispatched from the controller node that serves the request.
+responding. A steward has 10 seconds to answer. The query is dispatched from the controller node that serves the request.
+One node answers at most 8 of these requests at a time; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
+The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
 **Required permission:** `osquery:execute` (strong assurance with a presence tap: an
@@ -1261,11 +1279,12 @@ subtree is used).
 
 ```json
 {"data": {
-  "summary": {"matched": 3, "answered": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
+  "summary": {"matched": 4, "answered": 1, "partial": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
   "results": [
     {"steward_id": "s-1", "rows": [{"hostname": "h"}], "outcome": "answered"},
     {"steward_id": "s-2", "error": "osquery: steward not connected to osquery stream", "outcome": "not_connected", "last_seen": "2026-11-22T13:40:00Z"},
-    {"steward_id": "s-3", "error": "...", "outcome": "failed"}
+    {"steward_id": "s-3", "error": "osquery: not available on the steward: osquery is not installed on this device", "outcome": "failed"},
+    {"steward_id": "s-4", "rows": [{"hostname": "h"}], "reason": "the device cut the answer: row limit of 5000 rows reached", "outcome": "partial"}
   ]},
  "timestamp": "2026-11-22T14:03:06Z"}
 ```
@@ -1276,11 +1295,12 @@ subtree is used).
 |-------|---------|
 | `matched` | Number of stewards the selector matched, without the deregistered and revoked ones; equals the number of entries in `results` |
 | `answered` | Number of results with outcome `answered` |
+| `partial` | Number of results with outcome `partial` |
 | `not_connected` | Number of results with outcome `not_connected` |
 | `failed` | Number of results with outcome `failed` |
 | `queried_at` | UTC time the controller dispatched the query |
 
-`answered + not_connected + failed == matched` always holds. A selector that matches no
+`answered + partial + not_connected + failed == matched` always holds. A selector that matches no
 steward returns 200 with all counts `0`, `queried_at` set, and `results` an empty array.
 
 Result fields (one entry per matched steward):
@@ -1289,17 +1309,19 @@ Result fields (one entry per matched steward):
 |-------|---------|
 | `steward_id` | The steward |
 | `rows` | Result rows, each a map of column name to value; omitted when there are none |
-| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` |
-| `outcome` | Always present: `answered`, `not_connected` or `failed` |
-| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on `answered` and `failed` results |
+| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` and `partial` |
+| `reason` | Why the rows of a `partial` result are not complete; omitted on every other result |
+| `outcome` | Always present: `answered`, `partial`, `not_connected` or `failed` |
+| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on every other result |
 
 `outcome` values:
 
 | Value | Set when |
 |-------|----------|
-| `answered` | The steward returned a result; `rows` may be empty |
+| `answered` | The steward returned the whole result; `rows` may be empty |
+| `partial` | The steward returned an answer, but not all rows. `reason` says why: the device cut it at its row limit (5000) or size limit (4 MiB), or the controller cut it at the limit for one device (8 MiB) or for all devices of the whole question (32 MiB). `rows` is absent when no row fitted |
 | `not_connected` | The steward has no open query stream on the controller node that served the request, so nothing was sent to it. `error` is set. `last_seen` is the time of its last heartbeat in the fleet record; it is absent when the steward has never checked in |
-| `failed` | Any other dispatch error: the controller refused to send the query to the steward (for example a locked-down steward), could not send it, or the query ended in an error. `error` has the text |
+| `failed` | Any other end. The controller sent no query: the steward is locked down, its operating system is not known yet, or the catalog query does not exist for its platform. Or the steward gave no rows: it refused the query, was busy, has no osquery that it may run, stopped the query, sent an answer in a wrong form, or did not answer in time. `error` has the text |
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1314,6 +1336,7 @@ Result fields (one entry per matched steward):
 | 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
 | 404 | `STEWARD_NOT_FOUND` | A matched steward is in a tenant the caller may not act on, or has no tenant |
 | 500 | `INTERNAL_ERROR` | The fleet selector could not be resolved |
+| 503 | `LIVE_QUERY_BUSY` | This node already answers 8 live queries; no steward was asked. Try again in a few seconds |
 | 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
 
 ### Steward Service and Process Actions
@@ -1999,6 +2022,9 @@ characters; neither may contain control characters (`400 INVALID_ROLE`). A malfo
 ID or a list of more than 100 is refused with `400 VALIDATION_ERROR`. An empty or omitted
 `permissions` makes a role with no permission.
 
+**Query set:** `query_set_id` is optional; a role created without it has
+`minimal-technician`. See [Query sets](#query-sets).
+
 A refused request stores nothing.
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
@@ -2051,8 +2077,9 @@ through an update. Tenant scope, system-role status, hierarchy links and creatio
 time are carried over from the stored role.
 
 **Request Body:** `name`, `description` and `permissions`, validated as for
-POST /api/v1/rbac/roles. They replace the stored values. An ID that is not listed is refused
-also when the role already holds it: leave it out to remove it.
+POST /api/v1/rbac/roles, and optionally `query_set_id`. They replace the stored values. An ID
+that is not listed is refused also when the role already holds it: leave it out to remove it.
+Without `query_set_id`, or with an empty one, the role keeps its query set.
 
 #### DELETE /api/v1/rbac/roles/{id}
 
@@ -2071,6 +2098,80 @@ Delete a role of the caller's own tenant or a tenant below it.
 
 **Tenant scope:** a role of any other tenant returns `404 ROLE_NOT_FOUND`, or, for a root
 caller without a tenant crossing, `401` with the crossing challenge.
+
+#### Query sets
+
+A query set names the fact kinds and osquery tables a caller may ask for, and whether it
+allows raw queries (`allow_raw`). With a set that allows them, a person and an agent account
+alike may write a raw query; API keys and scripts may not. Every role has one set
+(`query_set_id` in the role create, read, list and update bodies). The set is stored and
+managed now; the query workspace that follows enforces it, the rule for raw queries included.
+It does not change who may run `osquery:execute`.
+
+| Route | Permission | Assurance |
+|---|---|---|
+| `GET /api/v1/rbac/query-sets` | `rbac:list-query-sets` | Strong |
+| `GET /api/v1/rbac/query-sets/kinds` | `rbac:list-query-sets` | Strong |
+| `GET /api/v1/rbac/query-sets/{id}` | `rbac:read-query-set` | Strong |
+| `POST /api/v1/rbac/query-sets` | `rbac:create-query-set` | Strong and a presence tap |
+| `PUT /api/v1/rbac/query-sets/{id}` | `rbac:update-query-set` | Strong and a presence tap |
+| `DELETE /api/v1/rbac/query-sets/{id}` | `rbac:delete-query-set` | Strong and a presence tap |
+
+**Shipped sets** are `minimal-technician`, `agent-default` and `all`. They are computed by
+the controller from the reviewed table list, are marked `read_only`, and a change is
+`403 SHIPPED_QUERY_SET_IMMUTABLE`. Fact kinds marked `private` (they return command lines,
+arguments or script text) are in `all` only, among the shipped sets. In the catalogue of
+`/query-sets/kinds`, `command_lines` marks a table that is not private but shows command
+lines or script text, where people put passwords: a set with raw queries opens them.
+
+**Custom sets** belong to a tenant. The body of a create or update holds `name`,
+`description`, `fact_kinds`, `tables`, `allow_raw`, and on create optionally `tenant_id`
+(default: the session tenant, for a root caller the root tenant). The server assigns the ID.
+A `name` holds ASCII letters, digits, space, `-`, `_` and `.`, and starts with a letter or a
+digit. It is unique in its tenant, ignoring letter case (`409 QUERY_SET_NAME_TAKEN`). A
+tenant holds at most 200 sets (`409 QUERY_SET_LIMIT`). An update replaces the whole set
+and carries the `version` it was made from; a different stored version is
+`409 VERSION_CONFLICT`. An unknown body field is refused. A save is refused with
+`400 INVALID_QUERY_SET` for a shipped name or one that differs from it only in letter case,
+spaces, `_`, `.` or `-`, an unknown fact kind, a table that is not
+reviewed or is blocked, or a fact kind whose tables are not all in the set. A read shows
+what the set grants now: a table that a later version blocks, and each fact kind that
+needs it, are left out.
+
+**Tenant scope:** as for roles. A set outside the caller's subtree that the list does not show is
+`404 QUERY_SET_NOT_FOUND`, and a client tenant's set needs a tenant crossing from a root
+caller. The list holds the shipped sets, the sets of the caller's tenant and the sets of
+tenants under an active crossing. It also holds the sets of the tenants above the caller's,
+because a role may name them: these are `read_only` and show only `id`, `tenant_id`, `name`,
+`description`, `fact_kinds`, `tables` and `allow_raw`. `GET /api/v1/rbac/query-sets/{id}`
+returns such a set in the same form; a change or delete of it is `404 QUERY_SET_NOT_FOUND`. A role may name a shipped set, or a custom set of its own
+tenant or of a tenant above it; any other ID is `400 INVALID_QUERY_SET`, with the same text
+as an ID that does not exist. A set that a role uses is not deleted
+(`409 QUERY_SET_IN_USE`). Deleting a tenant deletes its sets.
+
+**People only:** a script relay run and every other automation caller is refused with
+`403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set or changes the set
+of a role, whatever its permission list says.
+
+**Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
+`role.query_set_change` are stored before the change, and a failure record follows when the
+change is not made. A set's record lists its fact kinds and tables, and for an update also
+what was added and removed and the previous `allow_raw`. A role's record holds the previous
+set, the new set and the justification. When
+the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
+changes.
+
+**`PUT /api/v1/rbac/roles/{id}/query-set`** changes the query set of a role and nothing
+else, with the body `{"query_set_id": "<set-id>"}`. It takes `rbac:update-role` with a
+presence tap, the tenant rules of a role update and the `role.query_set_change` audit record.
+`X-Justification` (10 to 1000 characters) is required here, and in a role create or update
+that names a new set: without it the answer is `400 JUSTIFICATION_REQUIRED`. When the set was
+changed by someone else in between, the answer is `409 VERSION_CONFLICT` and nothing changes.
+Use it to change the set, so that a permission change made at the same time is not
+overwritten.
+
+With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
+`cfg role set-query-set <role-id> --query-set <set-id> --justification <text>`.
 
 ### API Key Management
 
@@ -2558,13 +2659,13 @@ Critical regardless of aggregate score) that score-only thresholds would drop.
 when its last run report has the status `ERROR` or `RETRY_EXHAUSTED`, or has a
 resource with the outcome `failed` or `retry_exhausted`. A `critical` drift
 verdict stays `critical`. The status, report, summary and tenant device list
-endpoints use this rule. It clears when a later run report has none of these.
+endpoints and the `compliance` part of the steward detail use this rule. It clears when a later run report has none of these.
 The controller keeps the result of the last run in the steward's durable record,
 so it survives a controller restart, and an offline steward keeps the result of
 its last run. A steward that has reported no run has the drift verdict. A report
 older than the stored one is ignored for 10 minutes after the stored one was
-received. When the steward store cannot be read, the request fails with `500`; a
-stored result that is not readable counts as a run that was not complete. When
+received. When the steward store cannot be read, the request fails with `500` (in
+the steward detail, `compliance` has the `error` `unavailable`); a stored result that is not readable counts as a run that was not complete. When
 the steward's configuration is removed, the result of its last run stays until a
 later run reports.
 
@@ -4126,7 +4227,8 @@ check every run passes.
   earlier release, or on a node that does not know the schedule's time zone. An update
   with a schedule that runs repairs it. A trigger stored with another
   status than `active` is not set up to fire, so it carries neither the reason nor the
-  marker, and enabling it is refused (see
+  marker, even when its schedule cannot run. Enabling it is refused in that case; a
+  trigger whose schedule runs is not refused for this (see
   [enable](#post-apiv1triggersidenable)). One exception: when a node cannot read
   the changed record of a trigger it already knows, it does not fire that trigger and
   answers `error`, the marker and the general sentence, whatever the stored status is, until
@@ -4204,9 +4306,30 @@ check every run passes.
     changed schedule may not run at that moment: it is not `enabled`, `start_time` is still to
     come, `end_time` has passed, or `max_runs` is reached.
   - From the change on, only the times that the changed schedule names are due, and a time it
-    names from before the change is not run late.
+    names from before the change is not run late. The node that runs the schedules takes over a
+    change made through another node within about 15 seconds; until then it can still start a
+    run at a time that the change removed.
   - A trigger that is disabled and enabled again starts from the moment it is enabled: a time
     that was due before that is not run.
+
+  Three cases are outside this. In each of them a run that seems to be missing can still start
+  late, so do not start it by hand at once. First let the nodes list the stored triggers again,
+  or finish the upgrade; a few minutes after that (longer with a `jitter`), look at the runs of
+  the trigger (`GET /api/v1/triggers/{id}/executions`).
+  - Every 15 seconds a node takes over the changes that other nodes made. When it takes over
+    two changes of the schedule at once (also `enabled` off and on again), it sees only the
+    last one. A time between the two then follows the schedule from before both: the node can
+    start a run at a time that the first change had removed, and starts none at a time that
+    only the first change had named.
+  - A node that cannot list the stored triggers does not take over the changes of other nodes.
+    While it runs the schedules, it keeps to each schedule as it last took it over: it can
+    start a run at a time that a change removed, and a time that only the changed schedule
+    names starts its run late, when the node can list the triggers again, or not at all when
+    the node restarts before that. When a trigger that another node changed is changed again
+    through this node, any time of the trigger that is due shortly before that, or before the
+    node can list the triggers again, can start its run late or not at all.
+  - During an upgrade, a node that still runs an earlier release can lose a time that was due
+    just before a change.
 
   `scheduled_at` is when the schedule was set: at the create, or at the last update that
   changed when it is due (its expression, time zone, start, end or `enabled`). It is absent on

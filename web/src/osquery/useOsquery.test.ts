@@ -43,12 +43,11 @@ const request = { catalogId: 'process_list', params: { name_prefix: 'cfgms' }, s
 describe('parseOsqueryCatalog', () => {
   it('reads ids and parameter schemas and drops malformed entries', () => {
     const catalog = parseOsqueryCatalog([
-      { id: 'host_info', params: [] },
+      { id: 'host_info', params: [], platforms: ['linux', 5] },
       {
         id: 'process_list',
         params: [
           { name: 'name_prefix', type: 'enum', allowed_values: ['cfgms', 'osquery'] },
-          { name: 'path', type: 'charset' },
           { name: 'odd', type: 'sql' },
           { type: 'enum' },
         ],
@@ -57,9 +56,9 @@ describe('parseOsqueryCatalog', () => {
       'junk',
     ])
     expect(catalog.map((e) => e.id)).toEqual(['host_info', 'process_list'])
+    expect(catalog.map((e) => e.platforms)).toEqual([['linux'], []])
     expect(catalog[1]?.params).toEqual([
-      { name: 'name_prefix', type: 'enum', allowedValues: ['cfgms', 'osquery'] },
-      { name: 'path', type: 'charset', allowedValues: [] },
+      { name: 'name_prefix', allowedValues: ['cfgms', 'osquery'] },
     ])
   })
 
@@ -90,7 +89,7 @@ describe('parseOsqueryResults', () => {
     expect(results.map(resultKind)).toEqual(['rows', 'err', 'none', 'none', 'rows'])
     expect(results[1]?.error).toBe('steward did not respond')
     expect(results[0]?.rows).toEqual([{ name: 'a', pid: '1' }])
-    expect(tallyResults(results)).toEqual({ total: 5, rows: 2, none: 2, unreached: 0, err: 1 })
+    expect(tallyResults(results)).toEqual({ total: 5, rows: 2, partial: 0, none: 2, unreached: 0, err: 1 })
   })
 
   it('coerces non-string cell values to text and drops results without a steward id', () => {
@@ -130,6 +129,23 @@ describe('parseOsqueryResults outcomes', () => {
     expect(results[2]?.lastSeen).toBe('2026-11-22T13:40:00Z')
     expect(results[2]?.error).toBe('osquery: steward not connected to osquery stream')
     expect(results[3]?.error).toBe('osquery execution failed')
+  })
+
+  it('a partial result keeps its rows and its reason; only it has a reason', () => {
+    const parsed = parseOsqueryResponse({
+      results: [
+        { steward_id: 'cut', rows: [{ a: '1' }], outcome: 'partial', reason: 'row limit' },
+        { steward_id: 'no-reason', outcome: 'partial' },
+        { steward_id: 'partial-err', rows: [{ a: '1' }], outcome: 'partial', error: 'boom', reason: 'row limit' },
+        { steward_id: 'ok', rows: [{ a: '1' }], outcome: 'answered', reason: 'row limit' },
+      ],
+    })
+    expect(parsed.results.map((r) => r.outcome)).toEqual(['partial', 'partial', 'failed', 'answered'])
+    expect(parsed.results.map(resultKind)).toEqual(['partial', 'partial', 'err', 'rows'])
+    expect(parsed.results.map((r) => r.reason)).toEqual(['row limit', null, null, null])
+    expect(parsed.results[0]?.rows).toEqual([{ a: '1' }])
+    expect(parsed.summary).toMatchObject({ matched: 4, answered: 1, partial: 2, notConnected: 0, failed: 1 })
+    expect(tallyResults(parsed.results)).toEqual({ total: 4, rows: 1, partial: 2, none: 0, unreached: 0, err: 1 })
   })
 
   it('an error wins over a wire answered outcome; not_connected and failed stay as sent', () => {
@@ -206,16 +222,23 @@ describe('parseOsqueryResponse summary', () => {
     expect(parsed.summary).toEqual({
       matched: 9,
       answered: 5,
+      partial: 0,
       notConnected: 3,
       failed: 1,
       queriedAt: Date.parse('2026-11-22T14:03:05.123Z'),
     })
   })
 
+  it('uses the wire partial count', () => {
+    const summary = { matched: 9, answered: 3, partial: 2, not_connected: 3, failed: 1 }
+    expect(parseOsqueryResponse({ summary, results }).summary).toMatchObject({ matched: 9, answered: 3, partial: 2 })
+  })
+
   it('derives the counts from the results when the summary is absent', () => {
     expect(parseOsqueryResponse({ results }).summary).toEqual({
       matched: 4,
       answered: 2,
+      partial: 0,
       notConnected: 1,
       failed: 1,
       queriedAt: null,
@@ -226,6 +249,7 @@ describe('parseOsqueryResponse summary', () => {
     ['a negative count', { matched: 4, answered: -1, not_connected: 1, failed: 1 }],
     ['a non-integer count', { matched: 4, answered: 2.5, not_connected: 1, failed: 1 }],
     ['a string count', { matched: '4', answered: 2, not_connected: 1, failed: 1 }],
+    ['a malformed partial count', { matched: 4, answered: 2, partial: 'x', not_connected: 1, failed: 1 }],
     ['a missing count', { matched: 4, answered: 2, failed: 1 }],
     ['a non-object summary', 'summary'],
     ['an array summary', [4, 2, 1, 1]],
@@ -252,7 +276,7 @@ describe('parseOsqueryResponse summary', () => {
   it('an empty payload is no results and a zero summary; a bad shape throws', () => {
     expect(parseOsqueryResponse(null)).toEqual({
       results: [],
-      summary: { matched: 0, answered: 0, notConnected: 0, failed: 0, queriedAt: null },
+      summary: { matched: 0, answered: 0, partial: 0, notConnected: 0, failed: 0, queriedAt: null },
     })
     expect(() => parseOsqueryResponse({ results: 'x' })).toThrow(/unexpected response shape/)
   })
@@ -261,6 +285,7 @@ describe('parseOsqueryResponse summary', () => {
     expect(tallyResults(parseOsqueryResponse({ results }).results)).toEqual({
       total: 4,
       rows: 1,
+      partial: 0,
       none: 1,
       unreached: 1,
       err: 1,
@@ -275,7 +300,7 @@ describe('runOsqueryQuery', () => {
     )
     const { results, summary } = await runOsqueryQuery(request)
     expect(results).toHaveLength(1)
-    expect(summary).toEqual({ matched: 1, answered: 1, notConnected: 0, failed: 0, queriedAt: null })
+    expect(summary).toEqual({ matched: 1, answered: 1, partial: 0, notConnected: 0, failed: 0, queriedAt: null })
     const [url, init] = fetchMock.mock.calls[0]!
     expect(String(url)).toBe('/api/v1/osquery/query')
     expect(init?.method).toBe('POST')

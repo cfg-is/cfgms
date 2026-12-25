@@ -284,12 +284,14 @@ describe('parseRunRecord', () => {
   })
 
   it('reads the signature kind and signer of a signed run, and empty strings on other runs', () => {
-    const r = parseRunRecord({ run_id: 'r-1', signature_kind: 'passkey', signed_by: 'alice' })
+    const r = parseRunRecord({ run_id: 'r-1', signature_kind: 'passkey', signed_by: 'alice', signed_by_name: 'alice-name' })
+    expect(r!.signed_by_name).toBe('alice-name')
     expect(r!.signature_kind).toBe('passkey')
     expect(r!.signed_by).toBe('alice')
     const unsigned = parseRunRecord({ run_id: 'r-2' })!
     expect(unsigned.signature_kind).toBe('')
     expect(unsigned.signed_by).toBe('')
+    expect(unsigned.signed_by_name).toBe('')
   })
 
   it('coerces non-number fields to zero', () => {
@@ -361,6 +363,9 @@ describe('parseJobRecord', () => {
     expect('exit_code' in withoutExitCode).toBe(false)
     expect(parseJobRecord(withoutExitCode)!.exit_code).toBe(0)
     expect(parseJobRecord(makeJobRecord({ status: 'failed', exit_code: 7 }))!.exit_code).toBe(7)
+    // A failed script that reported no exit code (it timed out), and a refused job.
+    expect(parseJobRecord(makeJobRecord({ status: 'failed', exit_code: undefined }))!.exit_code).toBeNull()
+    expect(parseJobRecord(makeJobRecord({ status: 'failed', exit_code: 1, result_code: 'refused' }))!.exit_code).toBeNull()
   })
 
   it('keeps result_detail', () => {

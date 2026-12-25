@@ -746,7 +746,8 @@ WHERE run_id = ?`, runID))
 	return r, nil
 }
 
-// ListRuns returns run records ordered by created_at DESC with pagination.
+// ListRuns returns run records ordered by created_at DESC, then run_id DESC, with
+// pagination: runs created at the same time keep one order from page to page.
 // When tenantID is non-empty only runs belonging to that tenant are returned.
 // An empty tenantID returns all runs (for global-scope admin callers).
 func (s *RunStoreSQL) ListRuns(tenantID string, limit, offset int) ([]*RunRecord, error) {
@@ -757,11 +758,11 @@ func (s *RunStoreSQL) ListRuns(tenantID string, limit, offset int) ([]*RunRecord
 	if tenantID != "" {
 		rows, err = s.db.Query(runSelectCols+`
 WHERE tenant_id = ?
-ORDER BY created_at DESC
+ORDER BY created_at DESC, run_id DESC
 LIMIT ? OFFSET ?`, tenantID, limit, offset)
 	} else {
 		rows, err = s.db.Query(runSelectCols+`
-ORDER BY created_at DESC
+ORDER BY created_at DESC, run_id DESC
 LIMIT ? OFFSET ?`, limit, offset)
 	}
 	if err != nil {

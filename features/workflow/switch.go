@@ -7,7 +7,56 @@ import (
 	"fmt"
 	"reflect"
 	"strings"
+
+	"github.com/cfgis/cfgms/pkg/logging"
 )
+
+// resolveSwitchValue returns the value that the cases of step are compared with. It logs
+// the name of the variable or the expression, never the value.
+func (e *Engine) resolveSwitchValue(step Step, execution *WorkflowExecution, logger *logging.ModuleLogger) (interface{}, error) {
+	switchConfig := step.Switch
+	var switchValue interface{}
+	var err error
+
+	if switchConfig.Variable != "" {
+		// Evaluate variable
+		switchValue, err = e.evaluateVariable(switchConfig.Variable, execution)
+		if err != nil {
+			return nil, NewWorkflowError(
+				ErrorCodeVariableResolution,
+				fmt.Sprintf("failed to resolve switch variable '%s': %v", switchConfig.Variable, err),
+				step.Name,
+				step.Type,
+				err,
+			).WithVariableState(execution.GetVariables())
+		}
+		logger.Debug("Switch variable evaluated",
+			"variable", switchConfig.Variable)
+	} else if switchConfig.Expression != "" {
+		// For switch expressions, we need a different approach than the boolean evaluateExpression
+		switchValue, err = e.evaluateSwitchExpression(switchConfig.Expression, execution.GetVariables())
+		if err != nil {
+			return nil, NewWorkflowError(
+				ErrorCodeVariableResolution,
+				fmt.Sprintf("failed to evaluate switch expression '%s': %v", switchConfig.Expression, err),
+				step.Name,
+				step.Type,
+				err,
+			).WithVariableState(execution.GetVariables())
+		}
+		logger.Debug("Switch expression evaluated",
+			"expression", switchConfig.Expression)
+	} else {
+		return nil, NewWorkflowError(
+			ErrorCodeValidation,
+			"switch step must specify either 'variable' or 'expression'",
+			step.Name,
+			step.Type,
+			fmt.Errorf("no switch condition specified"),
+		).WithVariableState(execution.GetVariables())
+	}
+	return switchValue, nil
+}
 
 // executeSwitchStep executes a switch step by evaluating the switch condition
 // and executing the matching case steps
@@ -25,48 +74,9 @@ func (e *Engine) executeSwitchStep(ctx context.Context, step Step, execution *Wo
 	switchConfig := step.Switch
 	logger := e.logger.WithField("step", step.Name).WithField("step_type", "switch")
 
-	// Evaluate switch value
-	var switchValue interface{}
-	var err error
-
-	if switchConfig.Variable != "" {
-		// Evaluate variable
-		switchValue, err = e.evaluateVariable(switchConfig.Variable, execution)
-		if err != nil {
-			return NewWorkflowError(
-				ErrorCodeVariableResolution,
-				fmt.Sprintf("failed to resolve switch variable '%s': %v", switchConfig.Variable, err),
-				step.Name,
-				step.Type,
-				err,
-			).WithVariableState(execution.GetVariables())
-		}
-		logger.Debug("Switch variable evaluated",
-			"variable", switchConfig.Variable,
-			"value", switchValue)
-	} else if switchConfig.Expression != "" {
-		// For switch expressions, we need a different approach than the boolean evaluateExpression
-		switchValue, err = e.evaluateSwitchExpression(switchConfig.Expression, execution.GetVariables())
-		if err != nil {
-			return NewWorkflowError(
-				ErrorCodeVariableResolution,
-				fmt.Sprintf("failed to evaluate switch expression '%s': %v", switchConfig.Expression, err),
-				step.Name,
-				step.Type,
-				err,
-			).WithVariableState(execution.GetVariables())
-		}
-		logger.Debug("Switch expression evaluated",
-			"expression", switchConfig.Expression,
-			"value", switchValue)
-	} else {
-		return NewWorkflowError(
-			ErrorCodeValidation,
-			"switch step must specify either 'variable' or 'expression'",
-			step.Name,
-			step.Type,
-			fmt.Errorf("no switch condition specified"),
-		).WithVariableState(execution.GetVariables())
+	switchValue, err := e.resolveSwitchValue(step, execution, logger)
+	if err != nil {
+		return err
 	}
 
 	// Find matching case
@@ -84,9 +94,7 @@ func (e *Engine) executeSwitchStep(ctx context.Context, step Step, execution *Wo
 		}
 		if matched {
 			matchedCase = &switchCase
-			logger.Debug("Switch case matched",
-				"case_value", switchCase.Value,
-				"switch_value", switchValue)
+			logger.Debug("Switch case matched")
 			break
 		}
 	}
@@ -95,22 +103,18 @@ func (e *Engine) executeSwitchStep(ctx context.Context, step Step, execution *Wo
 	if matchedCase != nil {
 		logger.InfoCtx(ctx, "Executing matched switch case",
 			"operation", "switch_case_execute",
-			"case_value", matchedCase.Value,
-			"switch_value", switchValue,
 			"step_count", len(matchedCase.Steps))
 
 		return e.executeSteps(ctx, matchedCase.Steps, execution)
 	} else if len(switchConfig.Default) > 0 {
 		logger.InfoCtx(ctx, "Executing default switch case",
 			"operation", "switch_default_execute",
-			"switch_value", switchValue,
 			"step_count", len(switchConfig.Default))
 
 		return e.executeSteps(ctx, switchConfig.Default, execution)
 	} else {
 		// No match and no default case - this is valid, just continue
-		logger.Debug("No switch case matched and no default case",
-			"switch_value", switchValue)
+		logger.Debug("No switch case matched and no default case")
 		return nil
 	}
 }

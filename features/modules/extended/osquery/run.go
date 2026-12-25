@@ -10,11 +10,10 @@ import (
 	"fmt"
 	"io"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // This file is the only code that starts osquery. The rules of a run:
@@ -51,7 +50,7 @@ func DefaultLimits() Limits {
 		MemoryBytes: 512 << 20,
 		TempBytes:   64 << 20,
 		OutputBytes: 4 << 20,
-		Rows:        5000,
+		Rows:        MaxAnswerRows,
 	}
 }
 
@@ -91,9 +90,12 @@ var (
 	// ErrLimitNotApplied means a limit could not be applied or checked, so the
 	// query was not run to its end.
 	ErrLimitNotApplied = errors.New("osquery: a limit could not be applied")
-	// ErrOsqueryFailed means osquery could not run the query. The error text
-	// carries its sanitized, shortened stderr.
+	// ErrOsqueryFailed means osquery could not run the query. The error text has
+	// the exit state and the size of stderr, not its text: osquery can repeat the
+	// query and values of the host there.
 	ErrOsqueryFailed = errors.New("osquery: query failed")
+	// ErrPanicked means the code of this package panicked during the run.
+	ErrPanicked = errors.New("osquery: the run panicked")
 )
 
 // errEnough stops a process whose answer reached the row or output limit.
@@ -102,17 +104,22 @@ var errEnough = errors.New("osquery: answer limit reached")
 const (
 	// pollInterval is how often the use of the process is measured.
 	pollInterval = 100 * time.Millisecond
-	// maxStderrBytes is how much of stderr is kept.
+	// maxStderrBytes is how much of stderr is kept to tell a memory failure.
 	maxStderrBytes = 4096
 	// pipeWaitDelay bounds the wait for stderr after the process ended.
 	pipeWaitDelay = 2 * time.Second
 	// killWait bounds the wait of the caller for a killed process.
 	killWait = 5 * time.Second
+	// killReserve is the end of the caller's time that no process may use. It is
+	// left for the kill, so that the caller still gets the right error.
+	killReserve = 500 * time.Millisecond
 )
 
 // Runner runs checked queries with the pinned osquery binary, one at a time.
 type Runner struct {
-	install  Installation
+	install Installation
+	// locate, when set, replaces install: it is asked before each run.
+	locate   func() (Installation, error)
 	verifier *PreExecVerifier
 	limits   Limits
 	// pin is the SHA-256 the binary must have. Only tests change it.
@@ -130,6 +137,16 @@ func NewRunner(install Installation) *Runner {
 	return newRunner(NewPreExecVerifier(), install)
 }
 
+// NewLocatedRunner returns a Runner that asks locate before each run, so that a
+// bundle that is installed, replaced or removed later counts at the next query.
+// One Runner must serve all queries of a steward: it is what keeps a second
+// process from starting.
+func NewLocatedRunner(locate func() (Installation, error)) *Runner {
+	r := NewRunner(Installation{})
+	r.locate = locate
+	return r
+}
+
 func newRunner(verifier *PreExecVerifier, install Installation) *Runner {
 	return &Runner{
 		install: install, verifier: verifier, limits: DefaultLimits(), pin: hostPin(),
@@ -137,9 +154,19 @@ func newRunner(verifier *PreExecVerifier, install Installation) *Runner {
 	}
 }
 
+// runOutcome is what a run ended with.
+type runOutcome struct {
+	res *Result
+	err error
+}
+
 // Run runs q and returns its rows. A second call during a run returns ErrBusy at
 // once. Cancelling ctx kills the process. When the process does not end after a
 // kill, Run returns ErrStillRunning and the Runner stays busy until it ends.
+//
+// A deadline of ctx bounds everything: the checks before the start, the process and
+// the wait after a kill. ErrTimeLimit should be its cause (context.WithDeadlineCause),
+// so that the error is the same whichever part took too long.
 func (r *Runner) Run(ctx context.Context, q *CheckedQuery) (*Result, error) {
 	if err := checkRunnable(q); err != nil {
 		return nil, err
@@ -147,28 +174,59 @@ func (r *Runner) Run(ctx context.Context, q *CheckedQuery) (*Result, error) {
 	if !r.busy.TryLock() {
 		return nil, ErrBusy
 	}
-	type outcome struct {
-		res *Result
-		err error
-	}
-	done := make(chan outcome, 1) // nobody may be waiting any more
+	done := make(chan runOutcome, 1) // nobody may be waiting any more
 	killed := &signal{c: make(chan struct{})}
 	go func() {
-		res, err := r.run(ctx, q, killed)
+		o := r.runGuarded(ctx, q, killed)
 		r.busy.Unlock()
-		done <- outcome{res, err}
+		done <- o
 	}()
 	select {
 	case o := <-done:
 		return o.res, o.err
 	case <-killed.c:
+	case <-ctx.Done():
 	}
 	select {
 	case o := <-done:
 		return o.res, o.err
-	case <-time.After(r.killWait):
-		return nil, ErrStillRunning
+	case <-time.After(r.waitAfterKill(ctx)):
 	}
+	select {
+	case <-killed.c:
+		return nil, ErrStillRunning
+	default:
+		return nil, fmt.Errorf("osquery: the checks before the start took too long: %w", context.Cause(ctx))
+	}
+}
+
+// waitAfterKill returns how long the caller waits for a killed process: killWait,
+// but not longer than ctx allows.
+func (r *Runner) waitAfterKill(ctx context.Context) time.Duration {
+	if end, ok := ctx.Deadline(); ok {
+		return min(r.killWait, time.Until(end))
+	}
+	return r.killWait
+}
+
+// runGuarded is run with a panic turned into an error. The panic is on a goroutine
+// of the Runner, where the caller cannot recover it.
+func (r *Runner) runGuarded(ctx context.Context, q *CheckedQuery, killed *signal) (o runOutcome) {
+	defer func() {
+		if p := recover(); p != nil {
+			o = runOutcome{err: fmt.Errorf("%w: %s", ErrPanicked, panicText(p))}
+		}
+	}()
+	o.res, o.err = r.run(ctx, q, killed)
+	return o
+}
+
+// panicText describes a panic without a value that could be part of a query.
+func panicText(p any) string {
+	if err, ok := p.(runtime.Error); ok {
+		return err.Error()
+	}
+	return fmt.Sprintf("value of type %T", p)
 }
 
 // signal is closed at the first kill of a run.
@@ -180,23 +238,30 @@ type signal struct {
 func (s *signal) fire() { s.once.Do(func() { close(s.c) }) }
 
 // run does one whole run. It returns when the process and its folder are gone.
-func (r *Runner) run(ctx context.Context, q *CheckedQuery, killed *signal) (*Result, error) {
-	binPath, err := r.verifiedBinPath()
+func (r *Runner) run(ctx context.Context, q *CheckedQuery, killed *signal) (res *Result, err error) {
+	install := r.install
+	if r.locate != nil {
+		if install, err = r.locate(); err != nil {
+			return nil, err
+		}
+	}
+	binPath, err := r.verifiedBinPath(install)
 	if err != nil {
 		return nil, err
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, fmt.Errorf("osquery: query not started: %w", err)
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("osquery: query not started: %w", context.Cause(ctx))
 	}
-	dir, err := newRunDir(r.install.WorkRoot, r.install.CheckTree)
+	dir, err := newRunDir(install)
 	if err != nil {
 		return nil, err
 	}
-	res, runErr := r.execute(ctx, binPath, dir, q, killed)
-	if err := dir.remove(); err != nil {
-		return nil, errors.Join(runErr, err)
-	}
-	return res, runErr
+	defer func() { // also after a panic
+		if rmErr := dir.remove(); rmErr != nil {
+			res, err = nil, errors.Join(err, rmErr)
+		}
+	}()
+	return r.execute(ctx, binPath, dir, q, killed)
 }
 
 // checkRunnable refuses a query that no check produced. An empty table list
@@ -217,15 +282,22 @@ func checkRunnable(q *CheckedQuery) error {
 // execute runs the query in a new process and reads the answer. The process is
 // gone when it returns.
 func (r *Runner) execute(ctx context.Context, binPath string, dir runDir, q *CheckedQuery, killed *signal) (*Result, error) {
-	runCtx, cancel := context.WithTimeoutCause(ctx, r.limits.Timeout, ErrTimeLimit)
+	runCtx, cancel := context.WithDeadlineCause(ctx, r.processDeadline(ctx), ErrTimeLimit)
 	defer cancel()
 	c, err := startChild(binPath, dir, q.Tables(), r.limits, killed)
 	if err != nil {
 		return nil, err
 	}
-	defer c.guard.close()
-
 	w := startWatch(runCtx, c, r.limits, killed)
+	settled := false
+	defer func() {
+		if !settled { // a panic: no process may outlive it
+			w.stop(ErrPanicked)
+			_ = w.finish()
+			_ = c.cmd.Wait()
+		}
+		c.guard.close()
+	}()
 	_, writeErr := c.stdin.Write([]byte(q.SQL() + " ;\n"))
 	writeErr = errors.Join(writeErr, c.stdin.Close())
 	res, readErr := readRows(c.stdout, r.limits)
@@ -233,6 +305,7 @@ func (r *Runner) execute(ctx context.Context, binPath string, dir runDir, q *Che
 		w.stop(errEnough)
 	}
 	r.waitExit(c.guard)
+	settled = true
 	cause := w.finish()
 	c.guard.kill() // whatever the process left behind
 	waitErr := c.cmd.Wait()
@@ -247,6 +320,15 @@ func (r *Runner) execute(ctx context.Context, binPath string, dir runDir, q *Che
 		return nil, fmt.Errorf("%w: %w%s", ErrOsqueryFailed, err, c.stderr.suffix())
 	}
 	return res, nil
+}
+
+// processDeadline returns when a process that starts now is stopped.
+func (r *Runner) processDeadline(ctx context.Context) time.Time {
+	end := time.Now().Add(r.limits.Timeout)
+	if last, ok := ctx.Deadline(); ok && last.Add(-killReserve).Before(end) {
+		return last.Add(-killReserve)
+	}
+	return end
 }
 
 // child is a started osquery process with every limit in force.
@@ -408,15 +490,17 @@ func isOutOfMemory(stderr string) bool {
 		strings.Contains(stderr, "bad_alloc")
 }
 
-// headBuffer keeps the first max bytes written to it and drops the rest, so a
-// process can never block on it or fill memory. The process must have been
-// waited for before it is read.
+// headBuffer keeps the first max bytes written to it, counts all and drops the
+// rest, so a process can never block on it or fill memory. The process must have
+// been waited for before it is read.
 type headBuffer struct {
-	max int
-	buf []byte
+	max   int
+	buf   []byte
+	total int
 }
 
 func (b *headBuffer) Write(p []byte) (int, error) {
+	b.total += len(p)
 	if room := b.max - len(b.buf); room > 0 {
 		b.buf = append(b.buf, p[:min(room, len(p))]...)
 	}
@@ -425,12 +509,8 @@ func (b *headBuffer) Write(p []byte) (int, error) {
 
 func (b *headBuffer) String() string { return string(b.buf) }
 
-// suffix returns the text for an error message. osquery can repeat the query in
-// its messages, so the text is sanitized here.
+// suffix returns the size of the text for an error message. The text itself must
+// not leave the Runner: osquery can repeat the query and values of the host in it.
 func (b *headBuffer) suffix() string {
-	text := strings.TrimSpace(b.String())
-	if text == "" {
-		return ""
-	}
-	return ": " + logging.SanitizeLogValue(text)
+	return fmt.Sprintf(" (%d bytes on stderr)", b.total)
 }

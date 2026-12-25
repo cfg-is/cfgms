@@ -140,8 +140,9 @@ Change the plan when the code teaches you something; write the change down.
   - *How.* Which helpers a slice needs, what each one's role is, and what
     runs in parallel are yours to decide.
   - *Model.* Helpers run on Sonnet unless something says otherwise. The
-    named helpers (`developer`, `security-engineer`, the reviewers) carry
-    their own model; leave it. For a helper you make up, pass a stronger
+    named helpers carry their own model: `developer` and the reviewers run on
+    Sonnet, `security-engineer` and `judge` on Opus; leave it. For `developer`
+    or a helper you make up, pass a stronger
     model only in two cases, and put one line in your brief: `opus-class:
     authorization|trust|crypto|concurrency -- <what>`, or `opus-after:
     <agentId or "description" of the failed Sonnet helper> -- <what failed>`.

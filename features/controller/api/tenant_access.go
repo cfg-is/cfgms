@@ -175,7 +175,8 @@ type tenantReadScope struct {
 	route string
 	scope ctxkeys.TenantScope
 
-	// principal is set only for a root caller subject to the ADR-025 boundary.
+	// principal is set only for a caller subject to the ADR-025 boundary: a root caller, or
+	// in selectedTenantReadAllowed a tenant-scoped caller of the root tenant.
 	principal *Principal
 
 	mu          sync.Mutex
@@ -205,6 +206,34 @@ func (s *Server) tenantReadScope(r *http.Request, route string) *tenantReadScope
 		}
 	}
 	return ts
+}
+
+// selectedTenantReadAllowed reports whether the caller may read the records of the one
+// tenant it named in the request, and records the use of an MSP's grant when only that
+// admits the read. It decides as tenantReadScope does, and holds a tenant-scoped caller of
+// the root tenant (an API key minted with no tenant, an account created there) to the
+// ADR-025 boundary for every tenant below root: tenantReadScope alone sees such a caller
+// as an ordinary ancestor and records nothing. A caller whose own tenant cannot be
+// resolved is refused.
+func (s *Server) selectedTenantReadAllowed(r *http.Request, tenantID, route string) bool {
+	ts := s.tenantReadScope(r, route)
+	if own := ts.scope.Path(); ts.scope.IsTenant() && own != tenantID {
+		inRoot, err := s.callerInRootTenant(r.Context(), own)
+		if err != nil {
+			s.logger.Error("Read of a named tenant refused: the caller's tenant could not be resolved",
+				"route", logging.SanitizeLogValue(route),
+				"error", logging.SanitizeLogValue(err.Error()))
+			return false
+		}
+		if inRoot {
+			principal, ok := actingPrincipal(r)
+			if !ok {
+				return false
+			}
+			ts.principal = principal
+		}
+	}
+	return ts.Allows(tenantID)
 }
 
 // boundarySubject reports whether the caller is a root caller subject to the
@@ -290,11 +319,10 @@ func (t *tenantReadScope) decide(tenantID string) tenantAuthDecision {
 func (t *tenantReadScope) decideLocked(tenantID string) tenantAuthDecision {
 	ctx := t.r.Context()
 	switch {
-	case t.scope.IsRoot(): //architecture:allow-root-scope -- read mirror of tenantAccessForScope: boundary-subject callers need a crossing, others keep root breadth
-		if !t.boundarySubject() {
-			return tenantAuthAllowed
-		}
+	case t.boundarySubject():
 		return t.decideRootLocked(ctx, tenantID)
+	case t.scope.IsRoot(): //architecture:allow-root-scope -- read mirror of tenantAccessForScope: a boundary-subject caller needs a crossing (above), others keep root breadth
+		return tenantAuthAllowed
 	case t.scope.IsTenant() && t.scope.Path() != "":
 		if t.s.tenantSubtreeContains(ctx, t.scope.Path(), tenantID) {
 			return tenantAuthAllowed
@@ -398,9 +426,9 @@ func (t *tenantReadScope) auditGrantUseLocked(grant *business.TenantCrossing) {
 	if _, seen := t.s.crossingGrantUseSeen.LoadOrStore(key, struct{}{}); seen {
 		return
 	}
-	t.s.recordTenantCrossingAudit(t.r, grant.TenantID, t.principal.ID, grant,
+	t.s.recordTenantCrossingAuditCtx(t.r.Context(), grant.TenantID, t.principal.ID, principalAuditUserType(t.principal), grant,
 		business.AuditSeverityMedium, auditActionCrossingGrantUsed,
-		"root principal read client data under a tenant access grant")
+		"root principal read client data under a tenant access grant", nil)
 }
 
 // authorizeRecordRead decides a by-ID read of a record owned by recordTenant.
