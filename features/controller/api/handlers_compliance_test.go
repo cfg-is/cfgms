@@ -823,7 +823,8 @@ func reportRun(t *testing.T, store business.StewardStore, status string, outcome
 	}
 	service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), &controlplaneTypes.Event{
 		Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", Timestamp: time.Now(),
-		Details: map[string]interface{}{"status": status, "config_version": "v1", "apply_outcomes": raw},
+		Details: map[string]interface{}{"status": status, "config_version": "v1", "apply_outcomes": raw,
+			"config_id": business.StewardConfigID("tenant-a", "c1")},
 	})
 }
 
@@ -911,7 +912,7 @@ func TestCompliance_LastRun(t *testing.T) {
 		server, _ := runComplianceServer(t, store)
 		service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), &controlplaneTypes.Event{
 			Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", Timestamp: time.Now(),
-			Details: map[string]interface{}{"status": "ERROR", "apply_outcomes": []interface{}{}, "modules": map[string]interface{}{
+			Details: map[string]interface{}{"status": "ERROR", "config_id": business.StewardConfigID("tenant-a", "c1"), "modules": map[string]interface{}{
 				"widget": map[string]interface{}{"status": "ERROR", "message": runReason},
 			}},
 		})
@@ -1020,6 +1021,47 @@ func TestCompliance_LastRun(t *testing.T) {
 		report = record()
 		assert.Len(t, report.ResourcesNotApplied, 1)
 		assert.Zero(t, report.ResourcesNotAppliedOmitted)
+	})
+
+	t.Run("a report that does not state its configuration gives only the number", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), &controlplaneTypes.Event{
+			Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", TenantID: "tenant-a", Timestamp: time.Now(),
+			Details: map[string]interface{}{"status": "ERROR", "apply_outcomes": []interface{}{failedOutcome()}},
+		})
+
+		report := assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
+		assert.Empty(t, report.ResourcesNotApplied)
+		assert.Equal(t, 1, report.ResourcesNotAppliedOmitted)
+	})
+
+	t.Run("a node that never served the steward gives the same answers", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := setupComplianceTestServer(t)
+		server.stewardStore = store
+		server.controllerService.SetStewardStore(store)
+		reportRun(t, store, "ERROR", failedOutcome())
+
+		report := assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
+		assert.Len(t, report.ResourcesNotApplied, 1)
+
+		other := getComplianceViews(t, server, "tenant-b")
+		assert.Equal(t, http.StatusNotFound, other.status.Code)
+		assert.Equal(t, http.StatusNotFound, other.report.Code)
+		assert.NotContains(t, other.report.Body.String(), runResource)
+
+		// A record without a tenant is not root's own, and a store fault is not a 404.
+		require.NoError(t, store.RegisterSteward(context.Background(), &business.StewardRecord{ID: "s-bare", DeviceID: "bare"}))
+		get := func() int {
+			rec := httptest.NewRecorder()
+			_, ok := server.recordedSteward(rec, httptest.NewRequest(http.MethodGet, "/", nil), "s-bare", "test")
+			require.False(t, ok)
+			return rec.Code
+		}
+		assert.Equal(t, http.StatusNotFound, get())
+		require.NoError(t, store.Close())
+		assert.Equal(t, http.StatusInternalServerError, get())
 	})
 
 	t.Run("no report keeps the drift verdict", func(t *testing.T) {

@@ -143,7 +143,7 @@ The trigger system is built with a modular architecture:
 - Custom cron parser supporting 5 and 6 field expressions
 - Timezone-aware execution
 - Jitter and time window support
-- High-precision timing and scheduling
+- Looks for due schedules once a minute, also for expressions with seconds
 
 #### Webhook Handler
 - In-process processor: registers webhook triggers and handles a delivered payload; it opens no listener

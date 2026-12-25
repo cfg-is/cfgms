@@ -272,8 +272,11 @@ func (s *Server) complianceSteward(w http.ResponseWriter, r *http.Request, route
 
 	stewardInfo, found := s.fleetStewardInfo(r.Context(), stewardID)
 	if !found {
-		http.Error(w, "steward not found", http.StatusNotFound)
-		return nil, false
+		// Not known to this node: a peer node may serve it, and the record is shared.
+		var ok bool
+		if stewardInfo, ok = s.recordedSteward(w, r, stewardID, route); !ok {
+			return nil, false
+		}
 	}
 
 	// Cross-tenant guard: a caller scoped to tenant A must not see tenant B's
@@ -282,6 +285,29 @@ func (s *Server) complianceSteward(w http.ResponseWriter, r *http.Request, route
 	return stewardInfo, s.authorizeRecordRead(w, r, stewardInfo.TenantID, route, func() {
 		http.Error(w, "steward not found", http.StatusNotFound)
 	})
+}
+
+// recordedSteward returns a steward from its durable record alone. On false the
+// response has been written.
+func (s *Server) recordedSteward(w http.ResponseWriter, r *http.Request, stewardID, route string) (*service.StewardInfo, bool) {
+	rec, err := (*business.StewardRecord)(nil), error(business.ErrStewardNotFound)
+	if s.stewardStore != nil {
+		rec, err = s.stewardStore.GetSteward(r.Context(), stewardID)
+	}
+	// A record without a tenant does not say who may read it.
+	if errors.Is(err, business.ErrStewardNotFound) || (err == nil && rec.TenantID == "") {
+		http.Error(w, "steward not found", http.StatusNotFound)
+		return nil, false
+	}
+	if err != nil {
+		s.logger.Error("Failed to read the steward record for compliance",
+			"route", route,
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return nil, false
+	}
+	return &service.StewardInfo{ID: rec.ID, TenantID: rec.TenantID, Status: string(rec.Status), LastHeartbeat: recordLastSeen(rec)}, true
 }
 
 // stewardCompliance authorizes the request for one steward and reads its

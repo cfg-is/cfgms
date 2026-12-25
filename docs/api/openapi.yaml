@@ -404,7 +404,7 @@ paths:
                           description: At most 512 bytes
                   resources_not_applied_omitted:
                     type: integer
-                    description: Number of entries the list does not show (beyond 100, or, after a move to another tenant, all of them until a run of the new tenant's configuration reports); absent when zero
+                    description: Number of entries the list does not show (beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant); absent when zero
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -2696,7 +2696,7 @@ paths:
             schema:
               $ref: '#/components/schemas/RoleRequest'
       responses:
-        '200':
+        '201':
           description: Role created successfully
           content:
             application/json:
@@ -6654,7 +6654,6 @@ components:
       type: object
       required:
         - name
-        - permissions
       properties:
         name:
           type: string

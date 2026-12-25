@@ -26,7 +26,7 @@ func TestStewardRun_ConfigAppliedEventReachesTheStore(t *testing.T) {
 	require.NoError(t, s.handleEventFromProvider(ctx, &controlplaneTypes.Event{
 		ID: "evt-run", Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", Timestamp: time.Now(),
 		Details: map[string]interface{}{
-			"status": "ERROR", "config_version": "v1",
+			"status": "ERROR", "config_version": "v1", "config_id": business.StewardConfigID("tenant-a", "c1"),
 			"apply_outcomes": []interface{}{map[string]interface{}{
 				"resource_id": "motd", "module_name": "file", "status": "failed", "error": "no such directory",
 			}},

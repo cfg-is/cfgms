@@ -486,6 +486,13 @@ tenant (`acme-corp/web-01`) is refused before any request. Name a child tenant w
 that tenant. `--skip-offline` is not available for a library script. With `--json`
 each entry's payload carries the `run_id` and the workflow `execution_id`.
 
+Publish the version first with `cfg script publish <file> --id <id> --version <version>
+--shell <shell> --platform <platform>`; `run-script` names that command when the version is
+not published. A steward that is not locked runs the version only with a detached signature
+from a key it trusts, made with `rsa-sha256`, `rsa-sha512`, `ecdsa-sha256` or
+`ecdsa-sha384`. A PowerShell file signed only with Authenticode counts as unsigned. See
+[Publishing a script version](workflows.md#publishing-a-script-version).
+
 `service <selector> <start|stop|restart> --name <service>` and
 `process <selector> <end|suspend|resume> --pid <n> --image <name>` sign one
 operator envelope per matched steward and print a result per steward. Both

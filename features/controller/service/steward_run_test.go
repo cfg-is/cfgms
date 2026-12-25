@@ -34,7 +34,8 @@ func runStore(t *testing.T) business.StewardStore {
 func runEvent(at time.Time, status string, outcomes ...interface{}) *controlplaneTypes.Event {
 	return &controlplaneTypes.Event{
 		Type: controlplaneTypes.EventConfigApplied, StewardID: runSteward, Timestamp: at,
-		Details: map[string]interface{}{"status": status, "config_version": "v3", "apply_outcomes": outcomes},
+		Details: map[string]interface{}{"status": status, "config_version": "v3", "apply_outcomes": outcomes,
+			"config_id": business.StewardConfigID("tenant-a", "c1")},
 	}
 }
 

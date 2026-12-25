@@ -132,6 +132,8 @@ func TestRootStewardReads_ByIDCrossingBoundary(t *testing.T) {
 		{"GET /stewards/{id}/tags", s.handleListStewardTags, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/compliance", s.handleGetStewardCompliance, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/compliance/report", s.handleGetStewardComplianceReport, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
+		{"GET /stewards/{id}/compliance (durable record)", s.handleGetStewardCompliance, f.durableOnly, func(c int) bool { return c != http.StatusUnauthorized }},
+		{"GET /stewards/{id}/compliance/report (durable record)", s.handleGetStewardComplianceReport, f.durableOnly, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/reboot-window", s.handleGetStewardRebootWindow, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 		{"GET /stewards/{id}/pending-deliveries", s.handleListPendingDeliveries, f.clientSteward, func(c int) bool { return c != http.StatusUnauthorized }},
 	}

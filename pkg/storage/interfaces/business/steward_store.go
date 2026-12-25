@@ -414,15 +414,13 @@ type StewardRunResult struct {
 	ConfigVersion string    `json:"config_version,omitempty"`
 	Status        string    `json:"status"`
 	// NotApplied lists the resources the run did not apply, and NotAppliedOmitted
-	// counts those left out of the list because of its size limit.
+	// counts those left out of the list: beyond its size limit, or all of them when
+	// the steward's tenant may not read them (NextStewardRun).
 	NotApplied        []StewardResourceNotApplied `json:"not_applied,omitempty"`
 	NotAppliedOmitted int                         `json:"not_applied_omitted,omitempty"`
 	// TenantID is the steward's tenant when RecordRun stored the result; only that
 	// tenant reads the details (ForTenant).
 	TenantID string `json:"tenant_id,omitempty"`
-	// Moved says that the steward has changed its tenant, so a report may be of a
-	// run of a previous tenant's configuration. RecordRun keeps it.
-	Moved bool `json:"moved,omitempty"`
 	// ConfigID is the identifier (StewardConfigID) of the configuration the run
 	// applied, as the steward reports it. RecordRun reads it and does not store it.
 	ConfigID string `json:"-"`
@@ -435,11 +433,12 @@ func StewardConfigID(tenantID, contentDigest string) string {
 	return fmt.Sprintf("%x.%s", sha256.Sum256([]byte(tenantID)), contentDigest)
 }
 
-// configOwner reports whether configID names a tenant, which a controller of an
-// earlier version does not do, and whether that tenant is tenantID.
-func configOwner(configID, tenantID string) (known, same bool) {
-	_, digest, known := strings.Cut(configID, ".")
-	return known, known && configID == StewardConfigID(tenantID, digest)
+// ofTenant reports whether the run applied a configuration that tenantID delivered.
+// It is false when the report does not say whose configuration that was: a steward or
+// a controller of an earlier version gives no identifier that names a tenant.
+func (r *StewardRunResult) ofTenant(tenantID string) bool {
+	_, digest, ok := strings.Cut(r.ConfigID, ".")
+	return ok && tenantID != "" && r.ConfigID == StewardConfigID(tenantID, digest)
 }
 
 // Incomplete reports whether the run left the configuration not fully applied.
@@ -452,16 +451,13 @@ func (r *StewardRunResult) Incomplete() bool {
 		len(r.NotApplied) > 0 || r.NotAppliedOmitted > 0
 }
 
-// WithoutDetails returns the result as it is kept when the steward moves to
-// another tenant: whether the run was incomplete stays, and what the previous
-// tenant's configuration contained goes. The resources are counted as omitted.
-// Without a run the result says only that the steward has moved.
+// WithoutDetails returns the result without what the configuration contained:
+// whether the run was incomplete stays, and the resources are counted as omitted.
 func (r *StewardRunResult) WithoutDetails() *StewardRunResult {
 	if r == nil {
-		return &StewardRunResult{Moved: true}
+		return nil
 	}
 	return &StewardRunResult{
-		Moved:             true,
 		ReportedAt:        r.ReportedAt,
 		ReceivedAt:        r.ReceivedAt,
 		Status:            r.Status,
@@ -509,22 +505,18 @@ func StewardRunSupersedes(existing *StewardRunResult, run StewardRunResult) bool
 // NextStewardRun returns the result to store for a steward of tenantID that
 // reported run, or nil when existing must stay (StewardRunSupersedes).
 //
-// After a move the steward still delivers reports of runs of its previous
-// tenant's configuration: queued ones, and those of the runs until it has the new
-// configuration. The new tenant must not read what that configuration contained,
-// so a report keeps its details only when run.ConfigID names a configuration of
-// tenantID, or names no tenant and the steward has not moved.
+// A tenant reads only what its own configuration contained, so the result keeps its
+// details only when the run applied a configuration of tenantID. After a move a
+// steward still reports runs of the configuration it held before.
 func NextStewardRun(existing *StewardRunResult, tenantID string, run StewardRunResult) *StewardRunResult {
 	if !StewardRunSupersedes(existing, run) {
 		return nil
 	}
 	next := run.Clone()
-	existing = existing.ForTenant(tenantID)
-	moved := existing != nil && existing.Moved
-	if known, same := configOwner(run.ConfigID, tenantID); !same && (known || moved) {
-		next, moved = next.WithoutDetails(), true
+	if !run.ofTenant(tenantID) {
+		next = next.WithoutDetails()
 	}
-	next.TenantID, next.Moved, next.ConfigID = tenantID, moved, ""
+	next.TenantID, next.ConfigID = tenantID, ""
 	return next
 }
 
@@ -568,15 +560,14 @@ func EncodeStewardRun(r *StewardRunResult) (string, error) {
 // DecodeStewardRun parses the stored JSON of a steward of tenantID (ForTenant); "" is
 // absent (nil). A value that
 // cannot be read is an incomplete run without details, so that the steward does
-// not read as compliant, and its zero times let the next report replace it. It
-// counts as moved, because the lost value may have said so.
+// not read as compliant, and its zero times let the next report replace it.
 func DecodeStewardRun(s, tenantID string) *StewardRunResult {
 	if s == "" {
 		return nil
 	}
 	var r StewardRunResult
-	if err := json.Unmarshal([]byte(s), &r); err != nil || (r.Status == "" && !r.Moved) {
-		return &StewardRunResult{Status: stewardRunStatusError, Moved: true}
+	if err := json.Unmarshal([]byte(s), &r); err != nil || r.Status == "" {
+		return &StewardRunResult{Status: stewardRunStatusError}
 	}
 	return r.ForTenant(tenantID)
 }
@@ -715,9 +706,9 @@ type StewardStore interface {
 	// RecordRun replaces the steward's LastRun with run, evaluated atomically
 	// with the write. It touches only that field (not last_seen). It returns
 	// applied=false with a nil error, leaving the record unchanged, when
-	// StewardRunSupersedes refuses run as older than the stored result. It does not
-	// store the details of a run of another tenant's configuration
-	// (NextStewardRun). Returns
+	// StewardRunSupersedes refuses run as older than the stored result. It
+	// stores the details of run only when run.ConfigID names a configuration of the
+	// steward's tenant (NextStewardRun). Returns
 	// ErrStewardNotFound if no record exists.
 	RecordRun(ctx context.Context, stewardID string, run StewardRunResult) (applied bool, err error)
 

@@ -543,7 +543,7 @@ Architecture:     amd64
 Compliance:       compliant
 ```
 
-When the steward's last run did not apply a resource, `Compliance:` is at least `warning` and the output names each such resource with its module and reason.
+When the steward's last run did not apply a resource, `Compliance:` is at least `warning` and the output names each such resource with its module and reason. When the controller has no names to show, it gives only the number, see [Last configuration run](../../api/rest-api.md).
 
 Use `--json` to get the full machine-readable response:
 

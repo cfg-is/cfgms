@@ -150,8 +150,7 @@ func (h *ConfigHandler) HandleGRPC(ctx context.Context, req *transportpb.ConfigS
 }
 
 // effectiveConfig returns the configuration the controller serves stewardID and the
-// tenant that delivers it, "" when that is not known, or the gRPC status error the
-// steward receives instead.
+// tenant that delivers it, or the gRPC status error the steward receives instead.
 func (h *ConfigHandler) effectiveConfig(ctx context.Context, stewardID string) (resp *controller.ConfigResponse, tenantID string, err error) {
 	// Inject the steward's authenticated tenant ID from the fleet registry into the
 	// request context before calling GetConfiguration. The mTLS data-plane sync path
@@ -165,12 +164,11 @@ func (h *ConfigHandler) effectiveConfig(ctx context.Context, stewardID string) (
 	ctx = ctxkeys.WithSystem(ctx)
 	if h.controllerSvc != nil {
 		if info, ok := h.controllerSvc.GetStewardInfo(stewardID); ok && info.TenantID != "" {
-			tenantID = info.TenantID
-			ctx = context.WithValue(ctx, ctxkeys.TenantID, tenantID)
+			ctx = context.WithValue(ctx, ctxkeys.TenantID, info.TenantID)
 		}
 	}
 
-	configResp, err := h.configService.GetConfiguration(ctx, &controller.ConfigRequest{StewardId: stewardID})
+	configResp, tenantID, err := h.configService.GetConfigurationWithTenant(ctx, &controller.ConfigRequest{StewardId: stewardID})
 	if err != nil {
 		h.logger.Error("Failed to get configuration",
 			"steward_id", logging.SanitizeLogValue(stewardID),
@@ -190,8 +188,8 @@ func (h *ConfigHandler) effectiveConfig(ctx context.Context, stewardID string) (
 // by the tenant and by the SHA-256 of its deterministic encoding, before any
 // signature or timestamp. It depends on nothing else, so every controller node
 // computes the same one. The tenant is part of it, because the steward returns it
-// with its run reports and those of a moved steward are told apart by it
-// (business.NextStewardRun).
+// with its run reports, and the controller keeps the details of a run only for the
+// tenant that delivered its configuration (business.NextStewardRun).
 func configContentID(tenantID string, cfg *controller.StewardConfig) (string, error) {
 	content, err := proto.MarshalOptions{Deterministic: true}.Marshal(cfg)
 	if err != nil {

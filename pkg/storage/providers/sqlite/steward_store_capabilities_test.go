@@ -288,7 +288,9 @@ func TestSQLiteStewardStore_LastRun_LegacyRowReadsEmpty(t *testing.T) {
 func TestSQLiteStewardStore_RecordRun_ConcurrentReports(t *testing.T) {
 	store := newTestStewardStore(t)
 	ctx := context.Background()
-	require.NoError(t, store.RegisterSteward(ctx, testStewardRec("s-run-race")))
+	rec := testStewardRec("s-run-race")
+	rec.TenantID = "tenant-a"
+	require.NoError(t, store.RegisterSteward(ctx, rec))
 
 	const reports = 20
 	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
@@ -299,7 +301,7 @@ func TestSQLiteStewardStore_RecordRun_ConcurrentReports(t *testing.T) {
 			<-start
 			_, err := store.RecordRun(ctx, "s-run-race", business.StewardRunResult{
 				ReportedAt: base.Add(time.Duration(i) * time.Second), ReceivedAt: base.Add(time.Hour),
-				ConfigVersion: strconv.Itoa(i), Status: "OK",
+				ConfigVersion: strconv.Itoa(i), Status: "OK", ConfigID: business.StewardConfigID("tenant-a", "c1"),
 			})
 			errs <- err
 		}()
