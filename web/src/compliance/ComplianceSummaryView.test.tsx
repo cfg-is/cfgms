@@ -179,6 +179,22 @@ describe('ready state', () => {
     expect(screen.getByTestId('kpi-breached').textContent).toContain('7')
   })
 
+  it('names both causes of a status: drift and the last configuration run', async () => {
+    mockSummary()
+    renderView()
+    const ready = await screen.findByTestId('compliance-ready')
+    expect(screen.getByRole('heading', { name: 'Compliance' }).parentElement).toHaveTextContent(
+      'Observed drift and the last configuration run of each device, across the fleet.',
+    )
+    expect(screen.getByTestId('kpi-compliant')).toHaveTextContent(/Compliant.*little or no drift, no failed run/)
+    expect(screen.getByTestId('kpi-warning')).toHaveTextContent(/Warning.*drift, or a failed last run/)
+    expect(screen.getByTestId('kpi-critical')).toHaveTextContent(/Critical.*critical or heavy drift/)
+    expect(ready).toHaveTextContent(/last configuration run did not fail\. A device that never reported is counted as compliant too/)
+    expect(ready).not.toHaveTextContent(/no drift observed|drift observed|not a convergence verdict/i)
+    expect(screen.getByTestId('sort-compliant_devices')).toHaveTextContent('Compliant')
+    expect(screen.getByTestId('sort-warning_devices')).toHaveTextContent('Warning')
+  })
+
   it('renders hero percentage computed from compliant / total', async () => {
     mockSummary()
     renderView()

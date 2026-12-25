@@ -1972,14 +1972,22 @@ func (s *Server) mayReadAccountsNow(r *http.Request, principal *Principal) bool 
 	if !s.hasPermission(principal, permissionID) {
 		return false
 	}
+	pr, err := s.assuranceForRead(r, principal, permissionID)
+	return err == nil && assuranceFloorMet(pr) && !pr.assuranceReq.RequireUserPresence
+}
+
+// assuranceForRead is principal's request for permissionID with its assurance requirement
+// loaded, for a read that adds data another route guards. It logs a failure.
+func (s *Server) assuranceForRead(r *http.Request, principal *Principal, permissionID string) (*permissionRequest, error) {
 	tenantID, _ := r.Context().Value(ctxkeys.TenantID).(string)
 	pr := &permissionRequest{principal: principal, tenantID: tenantID, permissionID: permissionID}
 	if err := s.loadAssuranceRequirement(r.Context(), pr); err != nil {
-		s.logger.Warn("Assurance requirement of the account read could not be resolved",
+		s.logger.Warn("Assurance requirement of a permission could not be resolved",
+			"permission_id", logging.SanitizeLogValue(permissionID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		return false
+		return nil, err
 	}
-	return assuranceFloorMet(pr) && !pr.assuranceReq.RequireUserPresence
+	return pr, nil
 }
 
 // accountInCallerScope loads the account named by username for a mutation and enforces

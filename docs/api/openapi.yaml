@@ -387,24 +387,9 @@ paths:
                         type: string
                         format: date-time
                   resources_not_applied:
-                    type: array
-                    description: What the last configuration run did not apply; empty when there is nothing
-                    maxItems: 100
-                    items:
-                      type: object
-                      properties:
-                        resource:
-                          type: string
-                          description: At most 256 bytes; empty for a required module that no resource uses
-                        module:
-                          type: string
-                          description: At most 128 bytes; empty, with an empty resource, when the run failed and its report names no resource and no module
-                        reason:
-                          type: string
-                          description: At most 512 bytes
+                    $ref: '#/components/schemas/ResourcesNotApplied'
                   resources_not_applied_omitted:
-                    type: integer
-                    description: Number of entries the list does not show (beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant); absent when zero
+                    $ref: '#/components/schemas/ResourcesNotAppliedOmitted'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -6777,6 +6762,49 @@ components:
           type: array
           items:
             type: string
+        compliance:
+          $ref: '#/components/schemas/StewardCompliance'
+    StewardCompliance:
+      type: object
+      description: |
+        Compliance of one steward. Present in the answer of
+        `GET /stewards/{stewardId}` only. It holds either `status` and
+        `resources_not_applied`, or only `error`.
+      properties:
+        status:
+          type: string
+          enum: [compliant, warning, critical]
+        resources_not_applied:
+          $ref: '#/components/schemas/ResourcesNotApplied'
+        resources_not_applied_omitted:
+          $ref: '#/components/schemas/ResourcesNotAppliedOmitted'
+        error:
+          type: string
+          enum: [not_permitted, assurance_required, unavailable]
+          description: >-
+            `not_permitted`: the caller does not hold `steward:read-compliance`.
+            `assurance_required`: the caller holds it and does not meet its
+            assurance requirement in this request.
+            `unavailable`: the verdict cannot be determined.
+    ResourcesNotApplied:
+      type: array
+      description: What the last configuration run did not apply; empty when there is nothing
+      maxItems: 100
+      items:
+        type: object
+        properties:
+          resource:
+            type: string
+            description: At most 256 bytes; empty for a required module that no resource uses
+          module:
+            type: string
+            description: At most 128 bytes; empty, with an empty resource, when the run failed and its report names no resource and no module
+          reason:
+            type: string
+            description: At most 512 bytes
+    ResourcesNotAppliedOmitted:
+      type: integer
+      description: Number of entries the list does not show (beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant); absent when zero
     DNAInfo:
       type: object
       properties:
