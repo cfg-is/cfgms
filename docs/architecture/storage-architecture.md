@@ -712,7 +712,9 @@ only when the change that adds it records it at a `SchemaVersion` above 1.
 
 A marker is refused once `SchemaVersion` rises above its `since`. The change that raises
 `SchemaVersion` brings each marked statement to its online form; the lock-hazard baseline
-is not a way around that, because it may only shrink. In a store constructor the online
+is not a way around that, because it may only shrink. A unique index that the store
+depends on becomes a named constraint in `CREATE TABLE` instead, under the same name, so
+that a new table has it from the start and an existing one keeps its index. In a store constructor the online
 form of an index is a `CREATE INDEX CONCURRENTLY` statement in the online phase of
 `createSchemaUnderAdvisoryLockThenOnline`. The build runs after the store's create
 phase and holds the store's schema advisory lock, which the helper takes by polling, so
