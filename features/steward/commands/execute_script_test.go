@@ -1204,18 +1204,6 @@ func longRunningScriptBody(secs int) string {
 	return fmt.Sprintf("sleep %d; echo done", secs)
 }
 
-// timedOutScriptBody returns a script that sleeps secs seconds in its own shell
-// process, for a test that kills it at its timeout. On unix the shell execs
-// sleep, so no child is left holding the output pipes after the kill and the
-// executor reaps the script at once instead of after its reap grace period.
-// PowerShell's Start-Sleep runs inside the shell process.
-func timedOutScriptBody(secs int) string {
-	if runtime.GOOS == "windows" {
-		return fmt.Sprintf("Start-Sleep -Seconds %d", secs)
-	}
-	return fmt.Sprintf("exec sleep %d", secs)
-}
-
 // TestExecuteScriptHandler_TimeoutSeconds45_RunsPast30s is a required test (Issue
 // #5393): a script sent with timeout_seconds=45 that runs for 32s completes; the
 // generic 30s fallback must not kill it.
@@ -1246,7 +1234,7 @@ func TestExecuteScriptHandler_Timeout_ErrorNamesFiredTimeout(t *testing.T) {
 	require.NoError(t, err)
 	h.RegisterExecuteScriptHandler()
 
-	params := signedInlineEnvelopeParams(t, []byte(timedOutScriptBody(30)), platformShell(), "steward-test")
+	params := signedInlineEnvelopeParams(t, []byte(longRunningScriptBody(30)), platformShell(), "steward-test")
 	params["execution_id"] = "esc-timeout-2s"
 	params["timeout_seconds"] = float64(2)
 	sc := testSignedCommandWithParams("esc-timeout-2s", cpTypes.CommandExecuteScript, params)
@@ -1270,7 +1258,7 @@ func TestExecuteScriptHandler_Timeout_ReportsScriptStarted(t *testing.T) {
 	require.NoError(t, err)
 	h.RegisterExecuteScriptHandler()
 
-	params := signedInlineEnvelopeParams(t, []byte(timedOutScriptBody(30)), platformShell(), "steward-test")
+	params := signedInlineEnvelopeParams(t, []byte(longRunningScriptBody(30)), platformShell(), "steward-test")
 	params["execution_id"] = "esc-timeout-started"
 	params["timeout_seconds"] = float64(1)
 	sc := testSignedCommandWithParams("esc-timeout-started", cpTypes.CommandExecuteScript, params)

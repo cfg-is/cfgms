@@ -46,7 +46,7 @@ import { apiFetch } from '../api/client.ts'
 import type { SignedProof } from '../fleet/signAction.ts'
 import { RunError, startWorkflowRun } from '../workflow/runInputs.ts'
 import { parseApiError } from '../workflow/workflowErrors.ts'
-import { parseWorkflowExecution, workflowQuery } from '../workflow/useWorkflows.ts'
+import { parseWorkflowExecution, workflowQuery, type WorkflowTarget } from '../workflow/useWorkflows.ts'
 
 // ── Primitive coercers ────────────────────────────────────────────────────────
 
@@ -121,12 +121,6 @@ export interface RunRecord {
   /** The workflow execution whose script step started the run; '' on every other run. */
   workflow_execution_id: string
   workflow_name: string
-  /**
-   * The kind of a person's signature over the run ('passkey' or 'certificate') and the
-   * account that signed it; both '' on every other run.
-   */
-  signature_kind: string
-  signed_by: string
 }
 
 export interface JobRecord {
@@ -280,8 +274,6 @@ export function parseRunRecord(value: unknown): RunRecord | null {
     script_version_requested: str(r.script_version_requested),
     workflow_execution_id: str(r.workflow_execution_id),
     workflow_name: str(r.workflow_name),
-    signature_kind: str(r.signature_kind),
-    signed_by: str(r.signed_by),
   }
 }
 
@@ -914,9 +906,9 @@ export function scriptRunWorkflowName(scriptId: string): string {
 export async function getScriptRunWorkflow(
   scriptId: string,
   version: string,
-  origin?: string,
+  target: WorkflowTarget = {},
 ): Promise<ScriptRunWorkflow> {
-  const path = `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(version)}/run-workflow${workflowQuery({ origin })}`
+  const path = `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(version)}/run-workflow${workflowQuery(target)}`
   const response = await apiFetch(path)
   if (!response.ok) {
     const errBody: unknown = await response.json().catch(() => null)
@@ -947,23 +939,26 @@ export interface UseScriptRunWorkflowResult {
 }
 
 /**
- * The run-workflow state of one script version; idle when version is null. origin
- * names the library meant when more than one library of the chain holds the script.
+ * The run-workflow state of one script version; idle when version is null. tenant
+ * names the run tenant below the caller's own ('' is the caller's own, sent as no
+ * ?tenant=); origin names the library meant when more than one library of the run
+ * tenant's chain holds the script.
  */
 export function useScriptRunWorkflow(
   scriptId: string,
   version: string | null,
   origin?: string,
+  tenant?: string,
 ): UseScriptRunWorkflowResult {
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<(FetchOutcome<ScriptRunWorkflow> & { holders?: string[] }) | null>(null)
   const reload = useCallback(() => setAttempt((n) => n + 1), [])
-  const key = `run-workflow:${scriptId}:${version ?? ''}:${origin ?? ''}:${attempt}`
+  const key = `run-workflow:${scriptId}:${version ?? ''}:${tenant ?? ''}:${origin ?? ''}:${attempt}`
 
   useEffect(() => {
     if (version === null) return
     let cancelled = false
-    getScriptRunWorkflow(scriptId, version, origin)
+    getScriptRunWorkflow(scriptId, version, { tenant, origin })
       .then((wf) => {
         if (!cancelled) setOutcome({ key, data: wf, fetchedAtMs: Date.now() })
       })
@@ -979,7 +974,7 @@ export function useScriptRunWorkflow(
     return () => {
       cancelled = true
     }
-  }, [key, scriptId, version, origin])
+  }, [key, scriptId, version, origin, tenant])
 
   const current = outcome?.key === key ? outcome : null
   return {
@@ -1014,10 +1009,10 @@ export async function startScriptRun(
   targets: string,
   params: Record<string, string>,
   runSignature: SignedProof,
-  origin?: string,
+  target: WorkflowTarget = {},
 ): Promise<string> {
   const inputs = scriptRunInputs(targets, params)
-  const execId = await startWorkflowRun(wf.workflow_id, inputs, {}, origin ? { origin } : undefined, undefined, wf.workflow_version, wf.content_hash, runSignature)
+  const execId = await startWorkflowRun(wf.workflow_id, inputs, {}, target, undefined, wf.workflow_version, wf.content_hash, runSignature)
   if (execId === null) throw new Error('The controller accepted the run but named no execution')
   return execId
 }
@@ -1041,15 +1036,17 @@ export const RUN_ID_WAIT_LIMIT = 60_000
 /**
  * Reads the execution until its run step names the run (variables.run_id) and
  * returns the run ID. An execution that ends without one started no run; the wait
- * is bounded by limitMs.
+ * is bounded by limitMs. tenant is the run tenant below the caller's own ('' is the
+ * caller's own, sent as no ?tenant=), where the execution is read.
  */
 export async function awaitScriptRunId(
   workflowId: string,
   execId: string,
+  tenant = '',
   intervalMs = RUN_ID_POLL_INTERVAL,
   limitMs = RUN_ID_WAIT_LIMIT,
 ): Promise<string> {
-  const path = `/api/v1/workflows/${encodeURIComponent(workflowId)}/executions/${encodeURIComponent(execId)}`
+  const path = `/api/v1/workflows/${encodeURIComponent(workflowId)}/executions/${encodeURIComponent(execId)}${workflowQuery({ tenant })}`
   const deadline = Date.now() + limitMs
   for (;;) {
     const response = await apiFetch(path)

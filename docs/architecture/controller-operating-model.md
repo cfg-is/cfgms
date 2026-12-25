@@ -2233,11 +2233,9 @@ script text is never changed); no API key reaches the device. The steward sends 
   API actions, the dispatcher records that command's ID on the run job before the send
   (`run.Manager.RecordJobAPIAccess`; a failed record, or a job that is not pending, means
   the command is not sent, and a command that is then not sent has its record undone).
-  The job keeps only the IDs of the commands of its last two sends without API access, so
-  a third such send drops the first. An attempt without API access that was not sent has
-  its record undone (`run.Manager.RestoreJobAPIAccess`), but the undo does not restore the
-  older of two commands the job kept before that attempt. A send with access records
-  nothing.
+  The job keeps the IDs of its last two such send attempts, sent or not: an attempt that
+  was not sent gives its place back to the one before it, but a third attempt has already
+  dropped the oldest. A send with access records nothing.
   Before the device's result is recorded, the dispatcher matches the command that
   reported it against them (`run.Manager.SettleJobAPIAccess`): a `script_completed`
   result from a recorded command says `ran without cfg API access (steward locked)`

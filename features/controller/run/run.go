@@ -184,24 +184,6 @@ type RunRecord struct {
 	// inline command run, a steward action run and a run started by a removed route.
 	WorkflowExecutionID string `json:"workflow_execution_id,omitempty"`
 	WorkflowName        string `json:"workflow_name,omitempty"`
-
-	// SignatureKind is the kind of the person's signature over a run now of a
-	// library script, as the controller verified it when the run started:
-	// business.RunSignatureKindPasskey (a WebAuthn proof) or
-	// business.RunSignatureKindCertificate (an X.509 proof). The signer is the
-	// run's CreatedBy: the controller accepts only the starter's own credential
-	// (SignedBy). It is empty for every other run and for a run stored before the
-	// field existed. Only the kind is stored, never the signature.
-	SignatureKind string `json:"signature_kind,omitempty"`
-}
-
-// SignedBy is the account that signed the run: CreatedBy for a run that records a
-// SignatureKind, and empty for every other run.
-func (r *RunRecord) SignedBy() string {
-	if r == nil || r.SignatureKind == "" {
-		return ""
-	}
-	return r.CreatedBy
 }
 
 // JobRecord tracks the dispatch state for one steward within a run.
@@ -243,14 +225,13 @@ type JobRecord struct {
 	// because the steward was locked (Epic #6900). It is decided as the result
 	// arrives (Manager.SettleJobAPIAccess): a send records the ID of a command it
 	// sends without that scope (Manager.RecordJobAPIAccess), and the result is
-	// matched to the command whose script reported it. A job keeps only the IDs
-	// of the commands of its last two sends without that scope, so a third such
-	// send drops the first. An attempt without it that was not sent has its
-	// record undone (Manager.RestoreJobAPIAccess), but the undo does not restore
-	// the older of two commands the job kept before that attempt. A send with
-	// access records nothing, since its command ID is never among them. A
-	// command the steward reports it could not run (command_failed without
-	// script_started) matches none. JobNote words it for the device's result.
+	// matched to the command whose script reported it. A job keeps the IDs of
+	// its last two such send attempts, sent or not: an attempt that was not sent
+	// gives its place back to the one before it (Manager.RestoreJobAPIAccess),
+	// but a third attempt has already dropped the oldest. A send with access
+	// records nothing, since its command ID is never among them. A command the
+	// steward reports it could not run (command_failed without script_started)
+	// matches none. JobNote words it for the device's result.
 	APIAccessWithheld bool `json:"api_access_withheld,omitempty"`
 }
 
@@ -441,8 +422,7 @@ CREATE TABLE IF NOT EXISTS script_runs (
     script_hash    TEXT,
     script_version_requested TEXT,
     workflow_execution_id TEXT,
-    workflow_name TEXT,
-    signature_kind TEXT NOT NULL DEFAULT ''
+    workflow_name TEXT
 );`
 	const createJobs = `
 CREATE TABLE IF NOT EXISTS script_run_jobs (
@@ -526,11 +506,9 @@ func (s *RunStoreSQL) migrateJobColumns() error {
 }
 
 // migrateRunColumns adds the steward-action kind/action_json columns (Issue
-// #4625), the script_version/script_hash/script_version_requested columns, the
-// workflow_execution_id/workflow_name columns and the signature_kind column
-// (Epic #6900) to script_runs when they are missing. Existing rows take the
-// 'script' default for kind, so runs created before steward actions read back as
-// script, and the empty default for signature_kind, so they record no signature.
+// #4625) and the script_version/script_hash/script_version_requested columns to
+// script_runs when they are missing. Existing rows take the 'script' default for
+// kind, so runs created before steward actions read back as script.
 func (s *RunStoreSQL) migrateRunColumns() error {
 	return s.addMissingColumns("script_runs", []columnDDL{
 		{"kind", "ALTER TABLE script_runs ADD COLUMN kind TEXT NOT NULL DEFAULT 'script'"},
@@ -540,7 +518,6 @@ func (s *RunStoreSQL) migrateRunColumns() error {
 		{"script_version_requested", "ALTER TABLE script_runs ADD COLUMN script_version_requested TEXT"},
 		{"workflow_execution_id", "ALTER TABLE script_runs ADD COLUMN workflow_execution_id TEXT"},
 		{"workflow_name", "ALTER TABLE script_runs ADD COLUMN workflow_name TEXT"},
-		{"signature_kind", "ALTER TABLE script_runs ADD COLUMN signature_kind TEXT NOT NULL DEFAULT ''"},
 	})
 }
 
@@ -625,9 +602,8 @@ func (s *RunStoreSQL) CreateRun(r *RunRecord) error {
 INSERT INTO script_runs
     (run_id, tenant_id, created_by, created_at, status, filter_json,
      script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs, kind, action_json,
-     script_version, script_hash, script_version_requested, workflow_execution_id, workflow_name,
-     signature_kind)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+     script_version, script_hash, script_version_requested, workflow_execution_id, workflow_name)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 	kind := r.Kind
 	if kind == "" {
 		kind = RunKindScript
@@ -643,7 +619,6 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 		kind, nullableStr(string(r.ActionJSON)),
 		nullableStr(r.ScriptVersion), nullableStr(r.ScriptHash), nullableStr(r.ScriptVersionRequested),
 		nullableStr(r.WorkflowExecutionID), nullableStr(r.WorkflowName),
-		r.SignatureKind,
 	)
 	return err
 }
@@ -677,7 +652,7 @@ const runSelectCols = `
 SELECT run_id, tenant_id, created_by, created_at, status, filter_json,
        script_ref, inline_content, shell, job_count, completed_jobs, failed_jobs,
        kind, action_json, script_version, script_hash, script_version_requested,
-       workflow_execution_id, workflow_name, signature_kind
+       workflow_execution_id, workflow_name
 FROM script_runs`
 
 // rowScanner is satisfied by *sql.Row and *sql.Rows.
@@ -707,7 +682,7 @@ func scanRun(row rowScanner) (*RunRecord, error) {
 		&scriptRef, &inlineContent, &shell,
 		&r.JobCount, &r.CompletedJobs, &r.FailedJobs,
 		&kind, &actionJSON, &scriptVersion, &scriptHash, &versionReq,
-		&wfExecution, &wfName, &r.SignatureKind,
+		&wfExecution, &wfName,
 	); err != nil {
 		return nil, err
 	}

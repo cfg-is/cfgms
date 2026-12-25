@@ -760,10 +760,6 @@ type ScriptRunWorkflowResponse struct {
 	// ContentHash is the canonical hash of the one-step workflow built from the script
 	// version now: the hash a trigger set up for it pins.
 	ContentHash string `json:"content_hash"`
-	// RunTenant is the ID of the tenant the request acts in (runScopeForRequest): the
-	// tenant ?tenant= names, else the caller's own. A run now of the same request runs
-	// there and selects only that tenant's devices.
-	RunTenant string `json:"run_tenant"`
 }
 
 // Errors of deriveScriptRun.
@@ -1041,7 +1037,7 @@ func scriptRunErrorAnswer(err error) (int, string, string) {
 // handleGetScriptRunWorkflow handles GET /api/v1/scripts/{id}/versions/{version}/run-workflow:
 // whether the script version runs now in the tenant the request acts in (published: a
 // person published or approved it with a tap and that record still stands; unpublished: not), with
-// the id, version and content hash of its one-step workflow, and that tenant's ID.
+// the id, version and content hash of its one-step workflow.
 func (s *Server) handleGetScriptRunWorkflow(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	h := s.workflowHandler
@@ -1074,7 +1070,7 @@ func (s *Server) handleGetScriptRunWorkflow(w http.ResponseWriter, r *http.Reque
 		state = runWorkflowPublished
 	}
 	s.writeSuccessResponse(w, ScriptRunWorkflowResponse{State: state, WorkflowID: c.vw.Name,
-		WorkflowVersion: c.vw.Version, ContentHash: c.hash, RunTenant: rs.tenant})
+		WorkflowVersion: c.vw.Version, ContentHash: c.hash})
 }
 
 // resolveScriptRun resolves a run of the script-run workflow name in rs (handleExecuteWorkflow):
