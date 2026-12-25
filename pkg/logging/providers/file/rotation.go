@@ -19,6 +19,21 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
 
+// closedFileAge is how long a log file must be unchanged before it is compressed
+// or edited: a file that changed more recently may still be written to by
+// another process.
+const closedFileAge = time.Hour
+
+// changedRecently reports whether info's file may still be written to.
+func changedRecently(info os.FileInfo) bool {
+	return time.Since(info.ModTime()) < closedFileAge
+}
+
+// logFileName returns the name of a log file that is opened at t.
+func logFileName(prefix string, t time.Time) string {
+	return fmt.Sprintf("%s-%s.log", prefix, t.Format("2006-01-02-15-04-05"))
+}
+
 // needsRotation checks if the current log file needs to be rotated
 func (p *FileProvider) needsRotation() bool {
 	if p.currentFile == nil {
@@ -62,8 +77,7 @@ func (p *FileProvider) rotateLogFile() error {
 	}
 
 	// Create new log file with timestamp
-	timestamp := time.Now().Format("2006-01-02-15-04-05")
-	filename := fmt.Sprintf("%s-%s.log", p.config.FilePrefix, timestamp)
+	filename := logFileName(p.config.FilePrefix, time.Now())
 
 	// Build secure file path
 	filepath, err := p.buildSecureFilePath(filename)
@@ -78,7 +92,10 @@ func (p *FileProvider) rotateLogFile() error {
 		return fmt.Errorf("failed to open log file %s: %w", filepath, err)
 	}
 
-	p.currentFile = file
+	p.currentFile, p.sizeAtOpen = file, 0
+	if info, err := file.Stat(); err == nil {
+		p.sizeAtOpen = info.Size()
+	}
 	p.writer = bufio.NewWriterSize(file, p.config.BufferSize)
 
 	// Start compression of old files in background (pass needed config to avoid race).
@@ -134,36 +151,32 @@ func (p *FileProvider) compressOldFiles(compressRotated bool, directory, filePre
 		return
 	}
 
-	// Get current file name safely
-	p.mutex.RLock()
-	var currentFileName string
-	if p.currentFile != nil {
-		currentFileName = p.currentFile.Name()
-	}
-	p.mutex.RUnlock()
-
+	currentFileName := p.currentFileName()
 	for _, filename := range files {
-		// Skip current log file
-		if currentFileName != "" && filename == currentFileName {
+		// Skip the file this provider writes to
+		if filename == currentFileName {
 			continue
 		}
 
-		// Skip already compressed files
-		if strings.HasSuffix(filename, ".gz") {
+		if info, err := os.Stat(filename); err == nil && changedRecently(info) {
 			continue
-		}
-
-		// Check if file is old enough to compress (e.g., more than 1 hour old)
-		if info, err := os.Stat(filename); err == nil {
-			if time.Since(info.ModTime()) < time.Hour {
-				continue
-			}
 		}
 
 		if err := p.compressFile(filename); err != nil {
 			fmt.Printf("Warning: failed to compress log file %s: %v\n", filename, err)
 		}
 	}
+}
+
+// currentFileName returns the path of the file this provider writes to, or ""
+// when it has none.
+func (p *FileProvider) currentFileName() string {
+	p.mutex.RLock()
+	defer p.mutex.RUnlock()
+	if p.currentFile == nil {
+		return ""
+	}
+	return p.currentFile.Name()
 }
 
 // compressFile compresses a single log file using GZIP
@@ -222,12 +235,8 @@ func (p *FileProvider) compressFile(filename string) error {
 		return fmt.Errorf("failed to close source file: %w", closeErr)
 	}
 
-	if err := gzWriter.Close(); err != nil {
-		return fmt.Errorf("failed to close gzip writer: %w", err)
-	}
-
-	if err := dst.Close(); err != nil {
-		return fmt.Errorf("failed to close compressed file: %w", err)
+	if err := finishCompressed(gzWriter, dst, filename); err != nil {
+		return err
 	}
 
 	// Remove original file after successful compression. src is guaranteed
@@ -239,6 +248,30 @@ func (p *FileProvider) compressFile(filename string) error {
 	}
 
 	return nil
+}
+
+// finishCompressed closes the compressed file dst of source and makes it as old
+// as its entries: retention, queries and changedRecently go by the mod time.
+func finishCompressed(gzWriter *gzip.Writer, dst *os.File, source string) error {
+	if err := gzWriter.Close(); err != nil {
+		return fmt.Errorf("failed to close gzip writer: %w", err)
+	}
+	if err := dst.Close(); err != nil {
+		return fmt.Errorf("failed to close compressed file: %w", err)
+	}
+	// The entries are complete without it, so a failure does not fail the compression.
+	if err := copyModTime(dst.Name(), source); err != nil {
+		fmt.Printf("Warning: failed to set the time of compressed log file %s: %v\n", dst.Name(), err)
+	}
+	return nil
+}
+
+func copyModTime(path, source string) error {
+	info, err := os.Stat(source)
+	if err != nil {
+		return err
+	}
+	return os.Chtimes(path, time.Time{}, info.ModTime())
 }
 
 // findRelevantLogFiles finds log files that might contain entries within the time range

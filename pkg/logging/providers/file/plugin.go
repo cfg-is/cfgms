@@ -24,6 +24,7 @@ import (
 type FileProvider struct {
 	config       *FileConfig
 	currentFile  *os.File
+	sizeAtOpen   int64 // size of currentFile when it was opened; above zero only when the file existed
 	writer       *bufio.Writer
 	mutex        sync.RWMutex
 	stats        interfaces.ProviderStats
