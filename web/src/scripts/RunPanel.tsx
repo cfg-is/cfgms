@@ -38,7 +38,9 @@
  * Schedule and On event (ScriptTriggerPanel) set up a trigger in the person's own tenant,
  * which resolves the script in its own library chain with no library named: the trigger
  * form is offered from the own-tenant read (no ?tenant=, no ?origin=), whatever Run in or
- * the Library pick say, so changing them never closes a form being filled in.
+ * the Library pick say, so changing them never closes a form being filled in. When that
+ * read fails while a tenant below or a library is picked (the run shows the picked read),
+ * the panel says Schedule and On event are not offered, with the read's error and a Retry.
  *
  * Destructive-action confirm gate (AC): the Run button only fires after the
  * user sees the number of stewards the signed envelope names and explicitly clicks
@@ -51,7 +53,8 @@
  * envelope (content, shell, resolved targets, nonce, expiry) through signContent; the
  * passkey prompt is the per-action tap, preceded by a confirm step showing the resolved
  * target count and the content. The proof and begin's envelope fields are posted
- * unchanged to POST /api/v1/runs/command.
+ * unchanged to POST /api/v1/runs/command. Its Resolve targets counts every steward the
+ * selector matches, of any tenant, from the total of one steward-list page.
  */
 import { useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
@@ -69,6 +72,7 @@ import { RunError } from '../workflow/runInputs.ts'
 import { workflowQuery } from '../workflow/useWorkflows.ts'
 import RunDetail from './RunDetail.tsx'
 import {
+  countMatchedStewards,
   countRunTenantStewards,
   selectorNamesStewards,
   stewardTenantUnknown,
@@ -137,21 +141,48 @@ function namedElsewhereText(count: number, canPick: boolean): string {
   return `${head} ${pick} to run it.`
 }
 
+/** The own-tenant read of the run workflow, as useScriptRunWorkflow answers it. */
+interface OwnRunWorkflowRead {
+  runWorkflow: ScriptRunWorkflow | null
+  holders: string[]
+  error: string | null
+}
+
+/** Why Schedule and On event are not offered, and whether reading the own tenant again may offer them. */
+interface TriggerNote {
+  text: string
+  retry: boolean
+}
+
 /**
  * Why Schedule and On event are not offered although the run is shown, or null: a
  * trigger is set up in the person's own tenant and names no library, so it needs the
- * own-tenant read to find one published script version.
+ * own-tenant read to find one published script version. While a tenant below or a
+ * library is picked the run shows the picked read, so a failed own-tenant read is said
+ * here; with neither picked the run shows that read's error itself.
  */
 function triggerUnavailableText(
-  ownAmbiguous: boolean,
-  own: ScriptRunWorkflow | null,
+  own: OwnRunWorkflowRead,
+  picked: boolean,
   pickedPublished: boolean,
-): string | null {
-  if (ownAmbiguous) {
-    return "Schedule and On event are not offered: more than one library of your tenant's chain holds this script, and a trigger names no library."
+): TriggerNote | null {
+  if (own.holders.length > 0) {
+    return {
+      text: "Schedule and On event are not offered: more than one library of your tenant's chain holds this script, and a trigger names no library.",
+      retry: false,
+    }
   }
-  if (pickedPublished && own !== null && own.state !== 'published') {
-    return 'Schedule and On event are not offered: a trigger is set up in your own tenant, where this script version has not been published or approved by a person with a tap.'
+  if (picked && own.error !== null) {
+    return {
+      text: `Schedule and On event are not offered: a trigger is set up in your own tenant, and reading this script there failed — ${own.error}`,
+      retry: true,
+    }
+  }
+  if (pickedPublished && own.runWorkflow !== null && own.runWorkflow.state !== 'published') {
+    return {
+      text: 'Schedule and On event are not offered: a trigger is set up in your own tenant, where this script version has not been published or approved by a person with a tap.',
+      retry: false,
+    }
   }
   return null
 }
@@ -310,6 +341,32 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
     confirm?.decide(false)
   }
 
+  /**
+   * Counts the matched stewards of the run tenant a script run reaches, and those of other
+   * tenants it leaves out (or, with a selector naming devices by ID, is refused for).
+   */
+  async function countScriptTargets(target: string, stewardTenant: string, signal: AbortSignal, seq: number) {
+    const counted = await countRunTenantStewards(target, stewardTenant, signal)
+    if (seq !== resolveSeq.current) return
+    if (counted === 'refused') {
+      setResolveUnavailable('steward-list')
+      return
+    }
+    // With an ID selector every match is a named device: one of another tenant is refused.
+    const named = selectorNamesStewards(target)
+    setResolvedCount(counted.inTenant)
+    setLeftOutCount(named ? 0 : counted.otherTenants)
+    setNamedElsewhere(named ? counted.otherTenants : 0)
+  }
+
+  /** Counts the stewards an inline command runs on: every match, from one page's total. */
+  async function countCommandTargets(target: string, signal: AbortSignal, seq: number) {
+    const total = await countMatchedStewards(target, signal)
+    if (seq !== resolveSeq.current) return
+    if (total === 'refused') setResolveUnavailable('steward-list')
+    else setResolvedCount(total)
+  }
+
   async function handleResolve() {
     if (!selector.trim()) {
       setResolveError('Selector is required')
@@ -327,18 +384,8 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
     resolveAbort.current = abort
     setResolving(true)
     try {
-      const counted = await countRunTenantStewards(selector.trim(), stewardTenant, abort.signal)
-      if (seq !== resolveSeq.current) return
-      if (counted === 'refused') {
-        setResolveUnavailable('steward-list')
-        return
-      }
-      const scriptRun = mode === 'script'
-      // With an ID selector every match is a named device: one of another tenant is refused.
-      const named = scriptRun && selectorNamesStewards(selector)
-      setResolvedCount(scriptRun ? counted.inTenant : counted.inTenant + counted.otherTenants)
-      setLeftOutCount(scriptRun && !named ? counted.otherTenants : 0)
-      setNamedElsewhere(named ? counted.otherTenants : 0)
+      if (mode === 'script') await countScriptTargets(selector.trim(), stewardTenant, abort.signal, seq)
+      else await countCommandTargets(selector.trim(), abort.signal, seq)
     } catch (cause: unknown) {
       if (seq !== resolveSeq.current) return
       setResolveError(
@@ -520,7 +567,7 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
       : 'your tenant'
   const hasVersion = script.version !== null
   const runWorkflowPublished = runWorkflow?.state === 'published'
-  const triggerNote = triggerUnavailableText(ownRead.holders.length > 0, ownRead.runWorkflow, picked && runWorkflowPublished)
+  const triggerNote = triggerUnavailableText(ownRead, picked, picked && runWorkflowPublished)
   const canRequestRun =
     hasVersion &&
     runWorkflowPublished &&
@@ -706,8 +753,18 @@ export default function RunPanel({ script, onClose }: RunPanelProps) {
         {mode === 'script' && triggerNote !== null && (
           <div className="cfg-push-row">
             <span className="mono2" data-testid="script-trigger-unavailable">
-              {triggerNote}
+              {triggerNote.text}
             </span>
+            {triggerNote.retry && (
+              <button
+                type="button"
+                className="cfg-btn-secondary"
+                onClick={ownRead.reload}
+                data-testid="script-trigger-retry"
+              >
+                Retry
+              </button>
+            )}
           </div>
         )}
 
