@@ -13,9 +13,11 @@ import (
 )
 
 // A query set names the fact kinds and osquery tables a caller may ask for, and
-// whether a person may write a raw query with it. The shipped sets are computed
-// here from the safe-table review and the fact-kind registry, so a table that a
-// later version blocks leaves them at once. They are never stored.
+// whether it allows raw queries: a person and an agent account alike may write one
+// with such a set, API keys and scripts may not. The query workspace that follows
+// enforces the sets. The shipped sets are computed here from the safe-table review
+// and the fact-kind registry, so a table that a later version blocks leaves them at
+// once. They are never stored.
 
 // IDs of the shipped sets. A shipped set's name is its ID.
 const (

@@ -59,8 +59,8 @@ var (
 )
 
 // QuerySet names the fact kinds and osquery tables a caller may ask for, and
-// whether a person may write a raw query with it. Only custom sets are stored;
-// the shipped sets are defined in code.
+// whether it allows raw queries (AllowRaw), for a person and an agent account
+// alike. Only custom sets are stored; the shipped sets are defined in code.
 type QuerySet struct {
 	ID          string
 	TenantID    string

@@ -80,7 +80,9 @@ var querySetCmd = &cobra.Command{
 	Use:   "query-set",
 	Short: "Manage the query sets of RBAC roles",
 	Long: `Manage query sets. A query set names the fact kinds and osquery tables a caller may
-ask for, and whether a person may write a raw query with it. Every RBAC role has one;
+ask for, and whether it allows raw queries. With a set that allows them, a person and an
+agent account alike may write a raw query; API keys and scripts may not. Every RBAC role
+has one set;
 'cfg role set-query-set' changes it. The sets minimal-technician, agent-default and all
 are shipped and read-only.
 
@@ -185,7 +187,7 @@ func init() {
 		flags.StringVar(&querySetDescription, "description", "", "Description of the set")
 		flags.StringSliceVar(&querySetFactKinds, "fact-kind", nil, "Fact kinds, comma-separated or repeated")
 		flags.StringSliceVar(&querySetTables, "table", nil, "osquery tables, comma-separated or repeated")
-		flags.BoolVar(&querySetAllowRaw, "allow-raw", false, "Allow a person to write a raw query")
+		flags.BoolVar(&querySetAllowRaw, "allow-raw", false, "Allow raw queries, for people and agent accounts alike (API keys and scripts may not write one)")
 		flags.StringVarP(&querySetFilePath, "file", "f", "", "YAML file with the set")
 	}
 	querySetCreateCmd.Flags().StringVar(&querySetTenant, "tenant", "", "Tenant that owns the set (default: your own)")
