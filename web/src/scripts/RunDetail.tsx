@@ -6,16 +6,17 @@
  * Reads GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs (polled
  * until the run is terminal) and cancels with DELETE /api/v1/runs/{run_id}
  * after a confirm dialog. A run the script step of a workflow execution started
- * (run now of a library script) also names that workflow and execution.
+ * (run now of a library script) also names that workflow and execution, and a
+ * run a person signed says who signed it and with which kind of signature.
  *
- * Security A9.1: run IDs, device IDs, statuses, result_detail, note, output, stderr,
+ * Security A9.1: run IDs, device IDs, statuses, signed_by, result_detail, note, output, stderr,
  * and server error messages are untrusted-origin data — rendered as JSX text
  * nodes only, never dangerouslySetInnerHTML, and never placed in an attribute
  * other than a React key.
  */
 import { useEffect, useRef, useState } from 'react'
 import ConfirmCancelDialog from './ConfirmCancelDialog.tsx'
-import { cancelRun, RUN_TERMINAL, useRunJobs, useRunStatus } from './useScripts.ts'
+import { cancelRun, RUN_TERMINAL, useRunJobs, useRunStatus, type RunRecord } from './useScripts.ts'
 
 function runStatusTone(status: string): string {
   switch (status) {
@@ -30,6 +31,25 @@ function runStatusTone(status: string): string {
     default:
       return 'neutral'
   }
+}
+
+// runSignedText is the line for a run a person signed: "Signed by <account> with a
+// passkey" or "... with a certificate", the same words as cfg steward run-status. A
+// kind this panel does not know is shown quoted. null for every other run.
+function runSignedText(run: RunRecord): string | null {
+  if (run.signature_kind === '' || run.signed_by === '') return null
+  let withWhat: string
+  switch (run.signature_kind) {
+    case 'passkey':
+      withWhat = 'a passkey'
+      break
+    case 'certificate':
+      withWhat = 'a certificate'
+      break
+    default:
+      withWhat = `a signature of kind "${run.signature_kind}"`
+  }
+  return `Signed by ${run.signed_by} with ${withWhat}`
 }
 
 interface RunDetailProps {
@@ -57,6 +77,7 @@ export default function RunDetail({ runId, onClose }: RunDetailProps) {
   const isTerminal = run !== null && RUN_TERMINAL.has(run.status)
   const { jobs, error: jobsError } = useRunJobs(runId, isTerminal)
   const jobsVersioned = jobs.some((j) => j.script_version !== '')
+  const signedText = run === null ? null : runSignedText(run)
 
   const [confirming, setConfirming] = useState(false)
   const [cancelling, setCancelling] = useState(false)
@@ -138,6 +159,11 @@ export default function RunDetail({ runId, onClose }: RunDetailProps) {
           {run.workflow_execution_id !== '' && (
             <span className="mono2" data-testid="run-workflow-execution">
               Workflow: {run.workflow_name} · execution {run.workflow_execution_id}
+            </span>
+          )}
+          {signedText !== null && (
+            <span className="mono2" data-testid="run-signed-by">
+              {signedText}
             </span>
           )}
           {!isTerminal && !cancelRequested && (

@@ -121,6 +121,12 @@ export interface RunRecord {
   /** The workflow execution whose script step started the run; '' on every other run. */
   workflow_execution_id: string
   workflow_name: string
+  /**
+   * The kind of a person's signature over the run ('passkey' or 'certificate') and the
+   * account that signed it; both '' on every other run.
+   */
+  signature_kind: string
+  signed_by: string
 }
 
 export interface JobRecord {
@@ -274,6 +280,8 @@ export function parseRunRecord(value: unknown): RunRecord | null {
     script_version_requested: str(r.script_version_requested),
     workflow_execution_id: str(r.workflow_execution_id),
     workflow_name: str(r.workflow_name),
+    signature_kind: str(r.signature_kind),
+    signed_by: str(r.signed_by),
   }
 }
 
