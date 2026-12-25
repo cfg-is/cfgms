@@ -302,7 +302,7 @@ func TestRoleRoutes_JustificationIsRequired(t *testing.T) {
 	before := durableRoles(t, server)
 
 	body := map[string]any{"name": "Changed", "permissions": []string{"steward.read"}}
-	for _, justification := range []string{"", "too short", strings.Repeat("j", 1001)} {
+	for _, justification := range []string{"", "too short", strings.Repeat("j", 1001), strings.Repeat("é", 501)} {
 		for _, call := range []struct {
 			method, path, presence string
 			body                   any
@@ -315,6 +315,7 @@ func TestRoleRoutes_JustificationIsRequired(t *testing.T) {
 			require.Equal(t, http.StatusBadRequest, rec.Code, "%s: %s", call.method, rec.Body.String())
 			assert.Equal(t, "JUSTIFICATION_REQUIRED", errorCode(t, rec))
 			assert.Contains(t, errorMessage(t, rec), "X-Justification")
+			assert.Contains(t, errorMessage(t, rec), "10-1000 bytes")
 		}
 	}
 
