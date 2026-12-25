@@ -492,6 +492,25 @@ Examples:
 	RunE: runStewardDecommission,
 }
 
+// decommissionRefusal words the controller's refusal to decommission the steward. A 503 is
+// the fleet store, unless the controller says that it accepts no changes at the moment.
+func decommissionRefusal(client *APIClient, resp *http.Response, stewardID string) error {
+	switch resp.StatusCode {
+	case http.StatusNotFound:
+		return fmt.Errorf("steward %s not found", stewardID)
+	case http.StatusForbidden:
+		return fmt.Errorf("decommission requires an admin mTLS certificate")
+	case http.StatusServiceUnavailable:
+		if peekAPIErrorCode(resp) == "CHANGES_PAUSED" {
+			return client.parseError(resp)
+		}
+		return fmt.Errorf("fleet store unavailable; retry later")
+	default:
+		body, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
+	}
+}
+
 func runStewardDecommission(_ *cobra.Command, args []string) error {
 	selector := args[0]
 
@@ -517,19 +536,10 @@ func runStewardDecommission(_ *cobra.Command, args []string) error {
 			}
 			defer func() { _ = resp.Body.Close() }()
 
-			switch resp.StatusCode {
-			case http.StatusOK:
-				return json.RawMessage(`{"status":"decommissioned"}`), nil
-			case http.StatusNotFound:
-				return nil, fmt.Errorf("steward %s not found", s.ID)
-			case http.StatusForbidden:
-				return nil, fmt.Errorf("decommission requires an admin mTLS certificate")
-			case http.StatusServiceUnavailable:
-				return nil, fmt.Errorf("fleet store unavailable; retry later")
-			default:
-				body, _ := io.ReadAll(resp.Body)
-				return nil, fmt.Errorf("API request failed: %s - %s", resp.Status, string(body))
+			if resp.StatusCode != http.StatusOK {
+				return nil, decommissionRefusal(client, resp, s.ID)
 			}
+			return json.RawMessage(`{"status":"decommissioned"}`), nil
 		})
 
 	if stewardDecommissionJSONOutput {
