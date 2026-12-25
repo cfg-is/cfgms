@@ -548,7 +548,8 @@ without a status`, do not file again: run
 `./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> status Draft`.
 The item stays at `Draft`; never set it to `Ready`. A private fix is built by
 an owner (`po-act.sh dispatch --private <ITEM_ID>`) and ships through plain
-public PRs. End with `TECHLEAD_PASS:none:<ITEM_ID>:Draft` and
+public PRs. The audit and the close of a private draft are by hand in this
+version: orc does them. End with `TECHLEAD_PASS:none:<ITEM_ID>:Draft` and
 write the [record](#record) for that item.
 
 ### Feature (`cfgms`)

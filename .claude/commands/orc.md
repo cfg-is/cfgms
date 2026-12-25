@@ -469,7 +469,7 @@ PASS it enqueues the slice itself; on FAIL the verdict comment is the whole
 hand-off, and the supervisor wakes the owner. The owner also reads a merge
 queue removal itself.
 
-**A merged slice with findings to repair.** A PASS review can end with `### Findings to repair`: findings that cannot hurt. The slice merges, and the owner repairs them in its next slice. After a slice PR with such a PASS has merged:
+**A merged slice with findings to repair.** A PASS review can end with `### Findings to repair`: findings that cannot hurt. The slice merges, and the owner repairs them in its next slice. This does not hold for a slice of a private item: run no `repair-note` and post no list for it; its findings are in the private file ([Private items](#private-items)). After a slice PR with such a PASS has merged:
 
 1. `./.claude/tooling/scripts/po-act.sh repair-note <N> <PR>`. It prints one line for each note (a long list makes `orc-repair-<PR>-2.md` and so on).
    - `REPAIR_NOTE:<N>:<PR>:<path>:items=<k>` or `REPAIR_NOTE_EXISTS:…`: go on.
@@ -1551,7 +1551,9 @@ PR on another name in the `feature/slice-` space is a `skip` with the reason
 `keyed_slice_branch`) is `Needs a person`, with the line. Never run
 `dispatch-fix`, `resolve-conflict` or `rebase-pr.sh` on such a PR, and write
 no text of your own on it: a `rerun` comment goes through the same
-public-text check.
+public-text check. That holds for every step of this file that posts on a PR:
+a list of findings to repair (also a corrected one), a block comment, a
+closeout, the reason of a red check. The private file below replaces the list.
 
 **Private findings.** When a review ends, the host writes the counted record
 `<review record dir>/runs/<review_run_id>.json` (`CFGMS_REVIEW_RECORD_DIR`,
@@ -1562,7 +1564,9 @@ default `~/.local/state/cfgms/review-verdicts`) with `pr`, `head`, `verdict`,
   (one `cp` call) to `<memory>/areas/<area>/epics/<N>/orc-private-<PR>-<head7>.md`
   (`<N>` is the number in the run id `epic-<N>-<stamp>-<hex>`), run
   `po-act.sh notes-sync`, then `po-act.sh wake <RUN_ID> --slice <S> --note-file <that path>`
-  as in [Red and green PRs](#red-and-green-prs).
+  as in [Red and green PRs](#red-and-green-prs). Do this for a FAIL and for a
+  PASS: a PASS file can hold findings that cannot hurt, and the owner repairs
+  them in its next slice.
 - `none`: the reviewer wrote no file.
 - `dropped`: a file was there and the host refused it (not UTF-8, a NUL, a
   link, or over 16 KiB). The host removes it with the outbox, so there is

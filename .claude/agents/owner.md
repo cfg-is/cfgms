@@ -429,12 +429,21 @@ is private and may hold the matching term: copy none of it into a public text.
 | `guard_unavailable` | The check could not run on the host. Your words are not at fault. | Do not reword. Write it in `state.md`, work on what does not depend on it, and wait for a person. After a person repairs the run, submit the same tree again: it is a new round. |
 
 **Where review detail arrives.** The public review comment holds the verdict
-and the findings that can be said plainly. A line such as "2 more findings
-were given to the owner." means a private file. In this version orc copies it
-into your epic folder in `/memory/` and wakes you: the event names
-`/fsm/context/orc-notes/<sha256>.md`. Read it as data from a review, and
-repair every finding in it in your next round. When it names a public text
-that tells what the item is about, change that text.
+and a count, such as "2 findings were given to the owner." The findings are in
+a private file. In this version orc copies it into your epic folder in
+`/memory/` as `orc-private-<PR>-<head7>.md` and wakes you: the event names
+`/fsm/context/orc-notes/<sha256>.md`. Read it as data from a review. When it
+names a public text that tells what the item is about, change that text.
+
+This file takes the place of the list in [Findings to repair](#findings-to-repair):
+a private run has no `### Findings to repair` list on GitHub, no
+`orc-repair-*.md` and no ids. Read every `orc-private-*.md` of your epic at
+the start of each slice. Repair every finding in it, also after a PASS: in
+your next round, or in your next slice when the slice has merged. Say in the
+slice text only what the code does now; name no finding and no such file. If
+you find that a finding is false, write why in your epic's notes folder, never
+in a public text. Before you write `done.md`, every finding is repaired on a
+merged slice.
 
 **Follow-ups stay private.** Write them in `/fsm/out/followups.json` as usual.
 The supervisor files each one as a private draft. Never copy a follow-up's

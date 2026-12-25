@@ -118,7 +118,8 @@ When the founder says "I want…", "we need…", "let's add…":
    private security draft to `Ready` when the tools can build it. It is a
    fix, and it does not wait for the founder (same canon entry). Making it
    public stays the founder's (`--release-private`). No other agent sets it
-   to `Ready`.
+   to `Ready`. The audit and the close of a private draft are by hand in this
+   version: orc does them ("Private items" in `.claude/commands/orc.md`).
    Put `<!-- owner-flow -->` in a draft only on the founder's direction,
    never with `<!-- private-security-draft -->`.
 9. **Protected paths.** The protected-path judge approves them on the host
