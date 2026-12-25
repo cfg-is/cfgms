@@ -18,6 +18,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
+	"github.com/cfgis/cfgms/pkg/controlplane/providers/memory"
 	"github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -285,18 +286,35 @@ func TestTamperStateSentOnConnect_StoreErrorCountsAsLocked(t *testing.T) {
 	assert.Equal(t, []bool{true}, rec.snapshot())
 }
 
-// sentStates is a TamperStateSender that keeps what it is given, or fails.
-type sentStates struct {
-	got []bool
-	err error
+// memoryLink is the in-process control plane of one node, with room for one steward.
+type memoryLink struct {
+	bus *memory.Bus
+	tamperRecorder
 }
 
-func (s *sentStates) SendTamperState(_ context.Context, _ string, locked bool) error {
-	if s.err != nil {
-		return s.err
-	}
-	s.got = append(s.got, locked)
-	return nil
+func newMemoryLink(t *testing.T, ld *fleet.Lockdown) *memoryLink {
+	t.Helper()
+	l := &memoryLink{bus: memory.NewBus()}
+	server := memory.New(memory.ModeServer)
+	l.start(t, server, map[string]interface{}{"bus": l.bus})
+	ld.SetSender(server)
+	return l
+}
+
+// connect attaches the steward s1, which records each TamperState it receives.
+func (l *memoryLink) connect(t *testing.T) *memoryLink {
+	t.Helper()
+	steward := memory.New(memory.ModeClient)
+	steward.SetInboundHooks(l.hooks())
+	l.start(t, steward, map[string]interface{}{"bus": l.bus, "steward_id": "s1"})
+	return l
+}
+
+func (l *memoryLink) start(t *testing.T, p *memory.Provider, cfg map[string]interface{}) {
+	t.Helper()
+	require.NoError(t, p.Initialize(context.Background(), cfg))
+	require.NoError(t, p.Start(context.Background()))
+	t.Cleanup(func() { _ = p.Stop(context.Background()) })
 }
 
 type movableClock struct{ at time.Time }
@@ -334,17 +352,18 @@ func TestOnReport_WhoIsTold(t *testing.T) {
 			if tc.failRead {
 				store = failingReadStore{store}
 			}
-			ld, sender := fleet.NewLockdown(store, logging.NewNoopLogger()), &sentStates{}
-			ld.SetSender(sender)
+			ld := fleet.NewLockdown(store, logging.NewNoopLogger())
+			link := newMemoryLink(t, ld).connect(t)
 			err := ld.OnReport(context.Background(), "s1", tc.reasons)
 			assert.Equal(t, tc.wantErr, err != nil, "error: %v", err)
-			assert.Equal(t, tc.want, sender.got)
+			assert.Equal(t, tc.want, link.snapshot())
 		})
 	}
 }
 
 // A steward that keeps reporting the lock is told again only after the interval of
-// what it reports, also when it reported nothing in between. A new lock ends the wait.
+// what it reports, also when it reported nothing in between. A report that finds it
+// tampered ends the wait.
 func TestOnReport_Pace(t *testing.T) {
 	for name, tc := range map[string]struct {
 		reasons []types.HealthReason
@@ -357,16 +376,16 @@ func TestOnReport_Pace(t *testing.T) {
 			store := newStewardStore(t)
 			registerSteward(t, store, "s1", business.StewardStatusActive)
 			clock := &movableClock{at: time.Now()}
-			ld, sender := fleet.NewLockdownWithClock(store, clock), &sentStates{err: errors.New("not connected")}
-			ld.SetSender(sender)
+			ld := fleet.NewLockdownWithClock(store, clock)
+			link := newMemoryLink(t, ld)
 			report := func(want int, reasons []types.HealthReason, msg string) {
 				t.Helper()
 				require.NoError(t, ld.OnReport(context.Background(), "s1", reasons))
-				require.Len(t, sender.got, want, msg)
+				require.Len(t, link.snapshot(), want, msg)
 			}
 
-			require.Error(t, ld.OnReport(context.Background(), "s1", tc.reasons))
-			sender.err = nil
+			require.ErrorIs(t, ld.OnReport(context.Background(), "s1", tc.reasons), interfaces.ErrStewardNotConnected)
+			link.connect(t)
 			report(1, tc.reasons, "a failed send does not count")
 			report(1, nil, "nothing to say to a steward that works")
 			report(1, tc.reasons, "told already")
@@ -383,53 +402,72 @@ func TestOnReport_Pace(t *testing.T) {
 	}
 }
 
-// OnReport ends only a lock that is on record.
-func TestOnReport_EndsOnlyALockOnRecord(t *testing.T) {
+// A report does not end a TamperState lock that the node sent after a failed lookup,
+// until a report has found the steward tampered.
+func TestOnReport_LockSentAfterAFailedLookup(t *testing.T) {
 	for name, send := range map[string]func(*fleet.Lockdown, context.Context, string) error{
 		"on connect":        (*fleet.Lockdown).OnConnect,
 		"on the alarm path": (*fleet.Lockdown).NotifyLocked,
 	} {
-		t.Run(name, func(t *testing.T) { checkLockOnRecord(t, send) })
+		t.Run(name, func(t *testing.T) { checkLockAfterFailedLookup(t, send) })
 	}
 }
 
-func checkLockOnRecord(t *testing.T, send func(*fleet.Lockdown, context.Context, string) error) {
+func checkLockAfterFailedLookup(t *testing.T, send func(*fleet.Lockdown, context.Context, string) error) {
 	t.Helper()
 	ctx := context.Background()
 	store := newStewardStore(t)
 	registerSteward(t, store, "s1", business.StewardStatusActive)
 	flaky := &flakyReadStore{StewardStore: store, fail: true}
-	ld, sender := fleet.NewLockdown(flaky, logging.NewNoopLogger()), &sentStates{}
-	ld.SetSender(sender)
+	ld := fleet.NewLockdown(flaky, logging.NewNoopLogger())
+	link := newMemoryLink(t, ld).connect(t)
 	require.NoError(t, send(ld, ctx, "s1"))
-	require.Equal(t, []bool{true}, sender.got)
+	require.Equal(t, []bool{true}, link.snapshot())
 
 	flaky.fail = false
 	require.NoError(t, ld.OnReport(ctx, "s1", reportsLocked))
-	require.Equal(t, []bool{true}, sender.got)
+	require.Equal(t, []bool{true}, link.snapshot())
 
 	setStatus(t, store, "s1", business.StewardStatusTampered, business.StewardStatusActive)
 	require.NoError(t, ld.OnReport(ctx, "s1", reportsLocked))
 	setStatus(t, store, "s1", business.StewardStatusActive, business.StewardStatusTampered)
 	require.NoError(t, ld.OnReport(ctx, "s1", reportsLocked))
-	assert.Equal(t, []bool{true, false}, sender.got)
+	assert.Equal(t, []bool{true, false}, link.snapshot())
+}
+
+// A pull that was refused because the status could not be read is answered as soon as
+// the status reads as active, like any other refused pull.
+func TestOnReport_PullRefusedAfterAFailedLookup(t *testing.T) {
+	ctx := context.Background()
+	store := newStewardStore(t)
+	registerSteward(t, store, "s1", business.StewardStatusActive)
+	flaky := &flakyReadStore{StewardStore: store, fail: true}
+	ld := fleet.NewLockdown(flaky, logging.NewNoopLogger())
+	link := newMemoryLink(t, ld).connect(t)
+
+	require.True(t, interfaces.IsLockedDown(interfaces.CheckStewardPull(ctx, ld, "s1")))
+	require.Error(t, ld.OnReport(ctx, "s1", reportsRefused), "the status still cannot be read")
+	require.Empty(t, link.snapshot())
+
+	flaky.fail = false
+	require.NoError(t, ld.OnReport(ctx, "s1", reportsRefused))
+	assert.Equal(t, []bool{false}, link.snapshot())
 }
 
 // The pace of one reason does not hold back the other.
 func TestOnReport_PaceIsPerReason(t *testing.T) {
 	store := newStewardStore(t)
 	registerSteward(t, store, "s1", business.StewardStatusActive)
-	ld, sender := fleet.NewLockdown(store, logging.NewNoopLogger()), &sentStates{}
-	ld.SetSender(sender)
+	ld := fleet.NewLockdown(store, logging.NewNoopLogger())
+	link := newMemoryLink(t, ld).connect(t)
 	for range 2 {
 		require.NoError(t, ld.OnReport(context.Background(), "s1", reportsLocked))
 		require.NoError(t, ld.OnReport(context.Background(), "s1", reportsRefused))
 	}
-	assert.Equal(t, []bool{false, false}, sender.got)
+	assert.Equal(t, []bool{false, false}, link.snapshot())
 }
 
-// The alarm path tells a steward of a lock, also when the status cannot be read, and
-// never of the end of one.
+// NotifyLocked sends a lock, also when the status cannot be read, or nothing.
 func TestNotifyLocked(t *testing.T) {
 	for name, tc := range map[string]struct {
 		status   business.StewardStatus
@@ -443,10 +481,10 @@ func TestNotifyLocked(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			store := newStewardStore(t)
 			registerSteward(t, store, "s1", tc.status)
-			ld, sender := fleet.NewLockdown(&flakyReadStore{StewardStore: store, fail: tc.failRead}, logging.NewNoopLogger()), &sentStates{}
-			ld.SetSender(sender)
+			ld := fleet.NewLockdown(&flakyReadStore{StewardStore: store, fail: tc.failRead}, logging.NewNoopLogger())
+			link := newMemoryLink(t, ld).connect(t)
 			require.NoError(t, ld.NotifyLocked(context.Background(), "s1"))
-			assert.Equal(t, tc.want, sender.got)
+			assert.Equal(t, tc.want, link.snapshot())
 		})
 	}
 }

@@ -36,7 +36,7 @@ const (
 // Lockdown is the single place that decides whether a steward is locked down,
 // and the single place that tells a steward its current tamper state.
 //
-// The decision is read from the steward store on every call. Nothing is cached,
+// The decision is read from the steward store on every call. It is not cached,
 // so there is no stale window and another controller node sees a transition on
 // its next call. Consumers (the command gate, the data-plane gate, the reporting
 // gate) take it through a one-method interface declared on their side.
@@ -47,8 +47,9 @@ type Lockdown struct {
 	// released holds the stewards that OnReport told not long ago that they are not
 	// locked. It only paces: a restart may tell one again.
 	released *cache.Cache
-	// unproven holds the stewards whose last lock from this node came from a failed
-	// lookup and not from the record.
+	// unproven holds the stewards to which the last TamperState this node sent, or
+	// tried to send, was a lock after a failed lookup, and that OnReport has not read as
+	// tampered since. A refused pull does not add one.
 	unproven sync.Map
 }
 
@@ -101,9 +102,8 @@ func (l *Lockdown) OnConnect(ctx context.Context, stewardID string) error {
 	return l.send(ctx, stewardID)
 }
 
-// NotifyLocked tells a steward that is connected now that it is locked. The tamper
-// alarm calls it after it moved the steward to tampered. When the status reads as not
-// locked, whoever ended the lock tells the steward, and this sends nothing.
+// NotifyLocked tells a steward that is connected now that it is locked, also when its
+// status cannot be read. When the status reads as not locked it sends nothing.
 func (l *Lockdown) NotifyLocked(ctx context.Context, stewardID string) error {
 	locked, err := l.IsLockedDown(ctx, stewardID)
 	if !locked {
@@ -112,20 +112,21 @@ func (l *Lockdown) NotifyLocked(ctx context.Context, stewardID string) error {
 	return l.sendState(ctx, stewardID, locked, err)
 }
 
-// NotifyTransition re-sends the tamper state to a steward that is connected now.
-// A restore, or another verb that changes the status, calls it so a live steward need
-// not reconnect to learn.
+// NotifyTransition re-sends the tamper state to a steward that is connected now, so a
+// live steward need not reconnect to learn of a restore or a return to trusted.
 func (l *Lockdown) NotifyTransition(ctx context.Context, stewardID string) error {
 	return l.send(ctx, stewardID)
 }
 
-// OnReport compares the lock that a connected steward reports in its heartbeat with
-// the durable status, and tells a steward that was restored so. A restore handled by
-// another controller node reaches the steward this way: that node does not hold its
-// control stream, this one does.
+// OnReport compares the lock that a connected steward reports in a heartbeat with the
+// durable status, and answers with TamperState{locked: false} when the steward is not
+// locked. A restore handled by another controller node reaches the steward this way:
+// that node does not hold its control stream, this one does.
 //
-// It ends only a lock that is on record: a status that cannot be read, or is anything
-// but active or registered, sends nothing. Any other lock is settled at the next connect.
+// OnReport sends only when it read the status as active or registered. That is enough to
+// answer a refused pull, whatever the pull was refused for. A lock that this node sent
+// after a failed lookup is not answered, until a later OnConnect or NotifyTransition has
+// read the status, or OnReport has read the steward as tampered.
 //
 // A steward that keeps reporting the lock is told again only after an interval.
 func (l *Lockdown) OnReport(ctx context.Context, stewardID string, reasons []types.HealthReason) error {
@@ -139,7 +140,7 @@ func (l *Lockdown) OnReport(ctx context.Context, stewardID string, reasons []typ
 	}
 	switch status {
 	case business.StewardStatusTampered:
-		// The lock is on record from here on, and its restore has to be told.
+		// Its restore has to be told from here on.
 		l.unproven.Delete(stewardID)
 		l.forgetReleases(stewardID)
 	case business.StewardStatusActive, business.StewardStatusRegistered:
@@ -166,7 +167,8 @@ func reportedLock(reasons []types.HealthReason) string {
 }
 
 // release tells a steward that reports code that it is not locked, unless it was told
-// so for that code within the last interval or the lock is not one on record.
+// so for that code within the last interval, or this node sent it a lock after a failed
+// lookup.
 func (l *Lockdown) release(ctx context.Context, stewardID, code string) error {
 	_, unproven := l.unproven.Load(stewardID)
 	if _, told := l.released.Get(releaseKey(stewardID, code)); told || unproven {

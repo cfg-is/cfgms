@@ -78,6 +78,9 @@ func (cs *CronScheduler) claimDue(ctx context.Context, scheduled *scheduledTrigg
 // advance moves scheduled to its first due time after from and returns it. A schedule
 // with none left is disabled on this node.
 func (cs *CronScheduler) advance(scheduled *scheduledTrigger, from time.Time) time.Time {
+	if from.Before(scheduled.since) {
+		from = scheduled.since // no time from before this schedule was set
+	}
 	next := cs.nextDueAfter(scheduled.cronSchedule, scheduled.trigger.Schedule, from)
 	cs.mutex.Lock()
 	defer cs.mutex.Unlock()

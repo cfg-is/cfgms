@@ -420,6 +420,9 @@ func (tm *TriggerManagerImpl) checkSetup(ctx context.Context, action SetupAction
 func (tm *TriggerManagerImpl) authorizeSetupAudited(ctx context.Context, action SetupAction, proposed, stored *Trigger) error {
 	err := validateSetupFields(proposed)
 	if err == nil {
+		err = refuseNodeTimezone(proposed, stored)
+	}
+	if err == nil {
 		err = tm.authorizeSetup(ctx, action, proposed, stored)
 	}
 	if err != nil {
