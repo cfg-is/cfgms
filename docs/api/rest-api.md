@@ -1003,6 +1003,8 @@ Each row of `GET /api/v1/runs/{run_id}/jobs` returns the same `script_version` a
 
 A run of a library script is started by the script step of a workflow execution ([Run now of a library script](#run-now-of-a-library-script)) and also returns `workflow_execution_id` and `workflow_name`; both are absent on an ad-hoc command run and a steward action run.
 
+A person's run now of a library script, which carries that person's signature ([A person's run signature](#a-persons-run-signature)), also returns `signature_kind` and `signed_by`. `signature_kind` is `passkey` for a WebAuthn proof or `certificate` for an X.509 proof. `signed_by` is the account that signed the run, which is the run's `created_by`: the controller accepts only a signature made with the starter's own credential. The run stores the kind only, never the signature. Both fields are absent on every other run (a run a trigger or an API key started, an inline command run and a steward action run) and on a run created before the fields existed. `GET /api/v1/runs` returns both fields on each run in the same way.
+
 **Permissions of one run.** `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` take `steward:read-scripts`, and `DELETE /api/v1/runs/{run_id}` takes `steward:execute-scripts`, as before. A caller that holds neither but holds `workflow:read` (the reads) or `workflow:execute` (the cancel) passes that permission's gate instead (its own assurance requirement; the cancel takes no tap under either permission) and reaches only a run a workflow execution started, in a tenant the caller may act in; any other run answers `404` `NOT_FOUND`, as a run of another tenant does. `GET /api/v1/runs` (the list) is unchanged.
 
 ### Run now of a library script
@@ -1062,12 +1064,13 @@ A signature that expired before the run reached its steward, locked or not, is n
     "state": "published",
     "workflow_id": "script-run-patch-probe",
     "workflow_version": "1.0.0",
-    "content_hash": "<canonical hash of the one-step workflow the script version builds>"
+    "content_hash": "<canonical hash of the one-step workflow the script version builds>",
+    "run_tenant": "acme-corp"
   }
 }
 ```
 
-`state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account exists or, once deleted, the controller holds their deleted-account record, and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
+`run_tenant` is the ID of the tenant the request acts in, the tenant an execute with the same `?tenant=` runs in: the tenant `?tenant=` names, otherwise the caller's own tenant (the root tenant for a root-scoped caller). A run now selects devices of that tenant only, never of the tenants below it. `state` is `published` when the script version runs now (a person published or approved it with a tap, that person's account exists or, once deleted, the controller holds their deleted-account record, and what they set up has not been revoked since; a later change to their access does not stop it) and `unpublished` otherwise. `content_hash` binds the holder tenant and the script content; send it with the execute request. Nothing is saved or published by this route, and there is no other route under this path.
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1395,7 +1398,11 @@ A job also carries `note` `ran without cfg API access (steward locked)` when its
 the result of a script it ran (`completed` or `failed`, with no `result_code`) from a command
 that left out the cfg API access the script version declares because the steward was locked.
 The note follows the command that reported: when an entry was sent more than once, a result
-from a send with access has no note. A command the steward reports it could not run (for
+from a send with access has no note. The job keeps only the commands of its last two sends without
+API access, so after a third such send a result from the command of the first has no note. An
+attempt without API access that was not sent has its record undone, but the undo does not restore
+the older of two commands the job kept before that attempt, so a result from that command then
+has no note. A command the steward reports it could not run (for
 example no logged-in user, invalid parameters, a relay or process that could not start) has
 no note; a script that started and then failed (for example on its timeout) has the note when
 its steward reports that it started (`script_started` on its `command_failed` event); a
@@ -4052,7 +4059,16 @@ check every run passes.
 - `authorized_by`, `authorized_at` — who last set the owner, workflow, scope, authority,
   version or pinned content, and when.
 - `attention` — computed on every read: `owner_unknown` (no owner), `not_pinned` (no
-  pinned version), `stopped` (the trigger was stopped).
+  pinned version), `stopped` (the trigger was stopped), `cannot_run` (the trigger could
+  not be set up to fire; `status_reason` says why).
+- `status_reason` — why a trigger with `status` `error` does not fire, found when the
+  controller loads it and never stored: for a schedule that cannot run, the sentence a
+  create with it is refused with (`schedule_invalid`), for example `the schedule cannot run: it names a
+  date that never comes`; for anything else a general sentence, and the controller log has
+  the detail. A set-up refuses such a schedule, so it is met on a trigger stored by an
+  earlier release, or on a node that does not know the schedule's time zone. An update
+  with a schedule that runs repairs it. A trigger that is not `active` carries neither the
+  reason nor the marker; enabling it is refused with the reason.
 - `stopped` — `{"reason": ..., "at": ..., "by": ...}` when the trigger was stopped: by a
   fire (`owner_deleted`, `grant_revoked`, `grant_expired`, `grant_unavailable`; no `by`), or
   by an administrator who revoked what its owner set up (`owner_access_revoked`, `by` the
@@ -4107,11 +4123,17 @@ check every run passes.
   trigger (an update, a claim, or a disable followed by an enable) lifts an
   `error_handling` stop and can start the count again. To stop a schedule for good, disable
   the trigger or set the schedule's `end_time`.
+
+  A schedule names times on the clock of its `timezone`. A time that a clock change skips
+  (02:30 on the day the clocks go forward from 02:00 to 03:00) is skipped, not run late:
+  the schedule runs next at the following time it names. A time that a clock change repeats
+  (01:30 on the day the clocks go back from 02:00 to 01:00) comes twice, and the schedule
+  runs both times. A schedule in UTC, the default, meets neither.
 - `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
   now do not count), from the stored fire history, which keeps the last 50 fires.
 
 A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`,
-`attention`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
+`attention`, `status_reason`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
 history behind `recent_fires` is read with `GET /api/v1/triggers/{id}/executions`.
 
 **Fire-time check:** every fire — a schedule and
@@ -4260,7 +4282,8 @@ list or read of the trigger.
 
 **Set-up refusals:** create, update and claim answer a refusal with
 `{"error": "<message>", "code": "<reason>", "timestamp": "..."}`. Codes include
-`not_pinned` and `version_invalid` (`400`), `version_not_found` (`400`),
+`not_pinned` and `version_invalid` (`400`), `schedule_invalid` (`400`: the schedule cannot
+run; the message says why), `version_not_found` (`400`),
 `version_not_published` (`403`), `permission_missing` (the caller lacks the permission,
 or the owner would be refused at fire time) and `not_a_person` (`403`),
 `not_owner` (`409`), `no_authorizer` and `no_principal` (`403`), `authority_kind_invalid`,
@@ -4369,6 +4392,12 @@ are stored and passed to every run; for a version whose script steps read run in
 must be inputs the version takes (`inputs_invalid` otherwise). A `schedule` or `webhook`
 fires only with `"enabled": true`.
 
+A `schedule` that cannot run is refused with `400` and code `schedule_invalid`, whatever the
+trigger's `status`, and `error` says why: `cron_expression` is missing, does not have 5 or 6
+fields or has a value a field does not take, `timezone` is not known, or the expression
+names a date that never comes (`0 0 31 2 *`). `PUT /api/v1/triggers/{id}` and
+`POST /api/v1/triggers/{id}/enable` refuse it in the same way.
+
 **Request Body:**
 
 ```json
@@ -4422,7 +4451,7 @@ List triggers with optional filtering.
 - `tenant_id` — tenant path prefix filter
 - `tags` — comma-separated list
 - `created_after` / `created_before` — RFC 3339 timestamps
-- `attention` — `owner_unknown` | `not_pinned` | `stopped` | `any` (a trigger with at
+- `attention` — `owner_unknown` | `not_pinned` | `stopped` | `cannot_run` | `any` (a trigger with at
   least one marker); any other value is `400`. `?attention=owner_unknown` lists the
   triggers an admin must claim or delete (`cfg workflow trigger claim` or
   `cfg workflow trigger delete`).
@@ -4458,7 +4487,8 @@ Get a trigger by ID.
 Update a trigger. The `{id}` path value overrides any `id` field in the body. Only the
 trigger's owner may update it; anyone else gets `409` with code `not_owner` and claims
 the trigger first. The owner and `last_fire` are kept; a successful update clears a
-fire's `stopped` (the status is the one in the body). A trigger revoked with its owner's
+fire's `stopped`. The status is the one in the body; a body with no `status`, or with the
+`error` a read answered, keeps the stored one. A trigger revoked with its owner's
 access (`stopped.reason` `owner_access_revoked`) stays revoked and `inactive` whatever the
 body says.
 
@@ -4533,7 +4563,8 @@ Enable a previously disabled trigger. Enabling clears a fire's `stopped` and kee
 trigger an admin disabled inactive. A trigger revoked with its owner's access
 (`stopped.reason` `owner_access_revoked`) is not enabled: the request answers `409` with
 code `TRIGGER_REVOKED` (audited as a denied `trigger.enable`), and only a claim resumes it.
-A disable keeps such a trigger revoked.
+A trigger whose stored schedule cannot run is not enabled either: `400` with code
+`schedule_invalid` and the reason (audited the same way). A disable keeps such a trigger revoked.
 
 **Authentication:** Required  
 **Required permission:** `trigger:manage`  

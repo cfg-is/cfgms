@@ -9,6 +9,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The osquery module checks every query against a review of all 295 osquery tables and runs it
+  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
+  (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
+  files, output and rows, and starts only the pinned osquery binary. `go run
+  ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
+  Nothing uses the check and the runner yet: no steward contains the module, and live queries
+  still reach no steward.
 - A Windows device reports its installed software as DNA, in a new fragment `host:software`
   (name, version and publisher of the programs installed for the whole machine; store apps and
   programs installed for one user are not included). The steward no longer reports the
@@ -29,6 +36,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A schedule runs only at the times it names. A cron expression whose next date is more than a
   year away (`0 0 29 2 *`) ran every hour until then; it now waits for its date, and one whose
   date never comes (`0 0 31 2 *`) is refused.
+- A refused schedule says why (Epic #6490). A create, an update or an enable with a schedule
+  that cannot run answered `500` with no reason; it now answers `400` `schedule_invalid` with
+  the reason, which `cfg` and the web show. An enable was accepted before, and the trigger
+  showed `active` and never fired. A stored trigger with such a schedule shows the reason in
+  the new `status_reason` and the new `attention` value `cannot_run`.
+- Editing a trigger in the web console no longer stops it (Epic #6490). The edit sends no
+  `status`, and the controller stored none, so an active trigger did not fire again. An
+  update whose body has no `status`, or has `error`, now keeps the stored one. **Action for
+  administrators:** a trigger that such an update stopped showed an empty status, or `error`.
+  It now shows `inactive`; enable it to make it fire again.
 - Every controller node answers when a trigger's schedule is due next
   (`schedule.next_execution`), also before its first run, and when it last started a run
   (`schedule.last_execution`); `cfg workflow trigger list` and `show` and the web trigger
@@ -455,6 +472,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A connected steward installs the modules that `required_modules` names (Epic #6542). The
+  controller checked and approved them, but the list was missing in the message that carries the
+  configuration, so the steward never saw it and installed nothing. Both sides need this version;
+  an older steward still accepts the configuration and installs nothing. After the upgrade a steward
+  whose configuration already has the list installs the modules, also with `drift_mode: monitor`.
+  Take names that the steward installer provides, such as `firewall`, off the list first: resources
+  of such a module fail while it is listed. A module that cannot be installed is reported as `ERROR`
+  also when no resource uses it, and one install ends after 15 minutes at the latest.
 - Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
   command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
   a single controller and on a cluster, whichever node served the cancel. The same holds after the

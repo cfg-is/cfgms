@@ -15,9 +15,11 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,6 +39,7 @@ import (
 	"github.com/cfgis/cfgms/features/steward/modules/install"
 	moduleruntime "github.com/cfgis/cfgms/features/steward/modules/runtime"
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
+	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	pkgtrust "github.com/cfgis/cfgms/pkg/modules/trust"
@@ -93,6 +96,12 @@ type rmFixture struct {
 	client   transportpb.StewardTransportClient
 	root     string
 	fetches  atomic.Int32
+	// timeLeft is the time the last request still had, 0 when it had no limit.
+	timeLeft atomic.Int64
+	// rewrite and mutate, when set, change the request and each chunk in transit. Set them
+	// between applies only.
+	rewrite func(*transportpb.FetchModuleBundleRequest)
+	mutate  func(*transportpb.ModuleBundleChunk)
 }
 
 type countingService struct {
@@ -104,15 +113,30 @@ type countingService struct {
 
 func (s *countingService) FetchModuleBundle(req *transportpb.FetchModuleBundleRequest, stream grpc.ServerStreamingServer[transportpb.ModuleBundleChunk]) error {
 	s.f.fetches.Add(1)
-	return s.handler.HandleGRPC(s.ctx, req, &ctxStream{ServerStreamingServer: stream, ctx: s.ctx})
+	s.f.timeLeft.Store(0)
+	if deadline, ok := stream.Context().Deadline(); ok {
+		s.f.timeLeft.Store(int64(time.Until(deadline)))
+	}
+	if s.f.rewrite != nil {
+		s.f.rewrite(req)
+	}
+	return s.handler.HandleGRPC(s.ctx, req, &ctxStream{ServerStreamingServer: stream, ctx: s.ctx, mutate: s.f.mutate})
 }
 
 type ctxStream struct {
 	grpc.ServerStreamingServer[transportpb.ModuleBundleChunk]
-	ctx context.Context
+	ctx    context.Context
+	mutate func(*transportpb.ModuleBundleChunk)
 }
 
 func (s *ctxStream) Context() context.Context { return s.ctx }
+
+func (s *ctxStream) Send(c *transportpb.ModuleBundleChunk) error {
+	if s.mutate != nil {
+		s.mutate(c)
+	}
+	return s.ServerStreamingServer.Send(c)
+}
 
 func newRMFixture(t *testing.T) *rmFixture {
 	t.Helper()
@@ -204,8 +228,13 @@ func shortRuntimeDir(t *testing.T) string {
 
 func newRMExecutor(t *testing.T, mode stewardtypes.ModuleTrustMode, installer execution.ModuleInstaller) *execution.Executor {
 	t.Helper()
+	return newRMExecutorWithLogger(t, mode, installer, logging.NewNoopLogger())
+}
+
+func newRMExecutorWithLogger(t *testing.T, mode stewardtypes.ModuleTrustMode, installer execution.ModuleInstaller, logger logging.Logger) *execution.Executor {
+	t.Helper()
 	ex, err := execution.NewExecutor(&execution.ExecutorConfig{
-		Logger:          logging.NewNoopLogger(),
+		Logger:          logger,
 		ModuleRuntime:   moduleruntime.NewModuleRuntime(shortRuntimeDir(t)),
 		ModuleTrustMode: mode,
 	})
@@ -252,6 +281,9 @@ func TestApplyConfiguration_PullsMissingRequiredModule(t *testing.T) {
 	report, err := ex.ApplyConfiguration(context.Background(), cfgBytes, "v1")
 	require.NoError(t, err)
 	assert.Equal(t, int32(1), f.fetches.Load(), "the missing module is fetched once")
+	left := time.Duration(f.timeLeft.Load())
+	assert.Greater(t, left, 10*time.Minute, "a large bundle on a slow line has time to arrive")
+	assert.LessOrEqual(t, left, 15*time.Minute, "a fetch that stands still ends")
 	require.Contains(t, report.Modules, "widget")
 	assert.Equal(t, "OK", report.Modules["widget"].Status, "the pulled module's resource converges in the same apply: %v", report.Modules["widget"].Details)
 	assert.Equal(t, "OK", report.Status)
@@ -279,6 +311,32 @@ func TestApplyConfiguration_FailedPullFailsOnlyDependentResources(t *testing.T) 
 	assert.Contains(t, fmt.Sprint(report.Modules["widget"].Details["errors"]), "acme-corp/widget@2.0.0")
 	assert.Equal(t, "OK", report.Modules["directory"].Status, "sibling resources still converge")
 	assert.DirExists(t, sibling)
+}
+
+// A module can serve something other than a resource, such as live queries: its failed pull
+// is reported although no resource names it. A stdlib name in the list harms nothing then.
+func TestApplyConfiguration_FailedModuleWithoutResourceIsReported(t *testing.T) {
+	f := newRMFixture(t)
+	ex := newRMExecutor(t, stewardtypes.ModuleTrustModeController, f.installer(stewardtypes.ModuleTrustModeController))
+	apply := func(req stewardtypes.RequiredModule) *cpTypes.ConfigStatusReport {
+		data, err := json.Marshal(map[string]interface{}{
+			"steward": map[string]interface{}{"id": "s"}, "resources": []interface{}{},
+			"required_modules": []stewardtypes.RequiredModule{req},
+		})
+		require.NoError(t, err)
+		report, err := ex.ApplyConfiguration(context.Background(), data, "v1")
+		require.NoError(t, err)
+		return report
+	}
+
+	report := apply(stewardtypes.RequiredModule{Name: "acme-corp/widget", Version: "2.0.0"})
+	assert.Equal(t, "ERROR", report.Status)
+	assert.Equal(t, "ERROR", report.Modules["widget"].Status)
+	assert.Contains(t, report.Modules["widget"].Message, "acme-corp/widget@2.0.0")
+
+	report = apply(stewardtypes.RequiredModule{Name: "acme-corp/file", Version: "1.0.0"})
+	assert.Equal(t, "OK", report.Status)
+	assert.Empty(t, report.Modules)
 }
 
 func TestApplyConfiguration_StrictUntrustedPublisherFailsDependentOnly(t *testing.T) {
@@ -309,7 +367,8 @@ func TestApplyConfiguration_StrictUntrustedPublisherFailsDependentOnly(t *testin
 func TestApplyConfiguration_StdlibRequiredModuleIsNotFetched(t *testing.T) {
 	f := newRMFixture(t)
 	req := stewardtypes.RequiredModule{Name: "acme-corp/file", Version: "1.0.0"}
-	ex := newRMExecutor(t, stewardtypes.ModuleTrustModeController, f.installer(stewardtypes.ModuleTrustModeController))
+	logs := &warnCapturingLogger{}
+	ex := newRMExecutorWithLogger(t, stewardtypes.ModuleTrustModeController, f.installer(stewardtypes.ModuleTrustModeController), logs)
 	sibling := filepath.Join(t.TempDir(), "sibling")
 
 	report, err := ex.ApplyConfiguration(context.Background(), rmConfig(t, sibling, "file", req), "v1")
@@ -317,6 +376,8 @@ func TestApplyConfiguration_StdlibRequiredModuleIsNotFetched(t *testing.T) {
 	assert.Equal(t, int32(0), f.fetches.Load(), "a stdlib name triggers no fetch")
 	assert.Equal(t, "ERROR", report.Modules["file"].Status)
 	assert.Contains(t, fmt.Sprint(report.Modules["file"].Details["errors"]), "provided by the installer, not by required_modules")
+	assert.Contains(t, warnings(logs, "module", "reason"),
+		"Required module refused | acme-corp/file@1.0.0 | provided by the installer, not by required_modules")
 	assert.Equal(t, "OK", report.Modules["directory"].Status)
 }
 
@@ -347,4 +408,180 @@ func TestApplyConfiguration_NoInstallerLeavesBehaviourUnchanged(t *testing.T) {
 	entries, _ := os.ReadDir(os.Getenv(install.BundleDirEnvVar))
 	assert.Empty(t, entries, "nothing is installed without an installer")
 	assert.Equal(t, "OK", report.Modules["directory"].Status)
+}
+
+// applyRequired applies a configuration without resources that requires the given modules.
+func applyRequired(t *testing.T, ex *execution.Executor, required ...stewardtypes.RequiredModule) *cpTypes.ConfigStatusReport {
+	t.Helper()
+	data, err := json.Marshal(map[string]interface{}{
+		"steward": map[string]interface{}{"id": "s"}, "resources": []interface{}{}, "required_modules": required,
+	})
+	require.NoError(t, err)
+	report, err := ex.ApplyConfiguration(context.Background(), data, "v1")
+	require.NoError(t, err)
+	return report
+}
+
+// warnings returns the message of each warning with the values of the given keys.
+func warnings(l *warnCapturingLogger, keys ...string) []string {
+	var out []string
+	for _, e := range l.warnEntries() {
+		line := e.msg
+		for _, key := range keys {
+			if v, ok := findKV(e.kvs, key); ok {
+				line += fmt.Sprintf(" | %v", v)
+			}
+		}
+		out = append(out, line)
+	}
+	return out
+}
+
+// Each refusal for a security reason is kept, with its message, until the next configuration
+// sync: a repeated apply does not fetch again.
+func TestApplyConfiguration_SecurityFailureIsKeptUntilNextSync(t *testing.T) {
+	cases := []struct {
+		name, version string
+		cause         error
+		rewrite       func(*transportpb.FetchModuleBundleRequest)
+		mutate        func(*transportpb.ModuleBundleChunk)
+	}{
+		{name: "binary digest", version: "1.0.0", cause: install.ErrBinaryDigestMismatch,
+			mutate: func(c *transportpb.ModuleBundleChunk) {
+				if len(c.GetData()) > 0 {
+					c.Data[0] ^= 0xff
+				}
+			}},
+		{name: "content hash", version: "1.0.0", cause: install.ErrContentHashMismatch,
+			mutate: func(c *transportpb.ModuleBundleChunk) {
+				if h := c.GetHeader(); h != nil {
+					h.Manifest = append(h.Manifest, '#')
+				}
+			}},
+		{name: "identity", version: "2.0.0", cause: install.ErrIdentityMismatch,
+			rewrite: func(r *transportpb.FetchModuleBundleRequest) { r.Version = "1.0.0" }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRMFixture(t)
+			f.publish("acme-corp", "widget", "1.0.0")
+			f.rewrite, f.mutate = tc.rewrite, tc.mutate
+			logs := &warnCapturingLogger{}
+			installer := f.installer(stewardtypes.ModuleTrustModeController)
+			ex := newRMExecutorWithLogger(t, stewardtypes.ModuleTrustModeController, installer, logs)
+			req := stewardtypes.RequiredModule{Name: "acme-corp/widget", Version: tc.version}
+			want := fmt.Sprintf("security failure: required module acme-corp/widget@%s could not be installed: %s", tc.version, tc.cause)
+
+			for range 2 {
+				assert.Equal(t, want, applyRequired(t, ex, req).Modules["widget"].Message)
+				assert.Equal(t, int32(1), f.fetches.Load())
+			}
+			failure := fmt.Sprintf("Required module install failed | acme-corp/widget@%s | %s", tc.version, tc.cause)
+			got := warnings(logs, "module", "error")
+			assert.Contains(t, got, failure)
+			assert.Equal(t, 1, strings.Count(strings.Join(got, "\n"), failure), "a kept failure is not logged again")
+
+			// The next sync tries again, and the module installs once nothing is wrong.
+			f.rewrite, f.mutate = nil, nil
+			ex.SetModuleInstaller(installer)
+			good := stewardtypes.RequiredModule{Name: "acme-corp/widget", Version: "1.0.0"}
+			assert.Equal(t, "OK", applyRequired(t, ex, good).Status)
+			assert.Equal(t, int32(2), f.fetches.Load())
+		})
+	}
+}
+
+// Any other failure is tried again at the next apply of the same configuration.
+func TestApplyConfiguration_FailedFetchIsRetried(t *testing.T) {
+	f := newRMFixture(t)
+	ex := newRMExecutor(t, stewardtypes.ModuleTrustModeController, f.installer(stewardtypes.ModuleTrustModeController))
+	req := stewardtypes.RequiredModule{Name: "acme-corp/widget", Version: "1.0.0"}
+	want := "required module acme-corp/widget@1.0.0 could not be installed: " + install.ErrFetchFailed.Error()
+
+	for i := range 2 {
+		m := applyRequired(t, ex, req).Modules["widget"]
+		assert.Equal(t, want, m.Message)
+		assert.Equal(t, []string{want}, m.Details["errors"])
+		assert.Equal(t, int32(i+1), f.fetches.Load())
+	}
+	f.publish("acme-corp", "widget", "1.0.0")
+	assert.Equal(t, "OK", applyRequired(t, ex, req).Status)
+}
+
+// An entry that is not publisher/name is ignored with a warning; the entries after it count.
+func TestApplyConfiguration_RequiredModuleWithoutCoordinateIsIgnored(t *testing.T) {
+	f := newRMFixture(t)
+	logs := &warnCapturingLogger{}
+	ex := newRMExecutorWithLogger(t, stewardtypes.ModuleTrustModeController, f.installer(stewardtypes.ModuleTrustModeController), logs)
+
+	report := applyRequired(t, ex,
+		stewardtypes.RequiredModule{Name: "widget", Version: "1.0.0"},
+		stewardtypes.RequiredModule{Name: "/widget", Version: "1.0.0"},
+		stewardtypes.RequiredModule{Name: "acme-corp/", Version: "1.0.0"})
+	assert.Equal(t, "OK", report.Status)
+	assert.Empty(t, report.Modules)
+	assert.Zero(t, f.fetches.Load())
+	const ignored = "Ignoring required module without publisher/name form | "
+	got := warnings(logs, "module")
+	require.Len(t, got, 4, "%v", got)
+	assert.Equal(t, []string{ignored + "widget", ignored + "/widget", ignored + "acme-corp/"}, got[1:])
+
+	report = applyRequired(t, ex,
+		stewardtypes.RequiredModule{Name: "widget", Version: "1.0.0"},
+		stewardtypes.RequiredModule{Name: "acme-corp/widget", Version: "1.0.0"})
+	assert.Contains(t, report.Modules["widget"].Message, "acme-corp/widget@1.0.0")
+}
+
+// One module that fails does not stop the ones after it, and an entry that installs does not
+// take back the failure of another entry with the same module name.
+func TestApplyConfiguration_RequiredModulesAreIndependent(t *testing.T) {
+	f := newRMFixture(t)
+	f.publish("acme-corp", "widget", "1.0.0")
+	ex := newRMExecutor(t, stewardtypes.ModuleTrustModeController, f.installer(stewardtypes.ModuleTrustModeController))
+	good := stewardtypes.RequiredModule{Name: "acme-corp/widget", Version: "1.0.0"}
+
+	report := applyRequired(t, ex, stewardtypes.RequiredModule{Name: "vendor-a/gadget", Version: "1.0.0"}, good)
+	assert.Equal(t, "ERROR", report.Status)
+	assert.Len(t, report.Modules, 1)
+	assert.Contains(t, report.Modules["gadget"].Message, "vendor-a/gadget@1.0.0")
+	assert.DirExists(t, filepath.Join(f.root, "widget"))
+
+	report = applyRequired(t, ex,
+		stewardtypes.RequiredModule{Name: "vendor-a/widget", Version: "1.0.0"},
+		stewardtypes.RequiredModule{Name: "vendor-b/widget", Version: "1.0.0"}, good)
+	assert.Contains(t, report.Modules["widget"].Message, "vendor-b/widget@1.0.0", "the last failure is reported")
+}
+
+// A damaged directory next to an installed module is logged and does not cause a new fetch.
+func TestApplyConfiguration_DamagedSiblingDoesNotHideInstalledModule(t *testing.T) {
+	f := newRMFixture(t)
+	f.publish("acme-corp", "widget", "1.0.0")
+	logs := &warnCapturingLogger{}
+	ex := newRMExecutorWithLogger(t, stewardtypes.ModuleTrustModeController, f.installer(stewardtypes.ModuleTrustModeController), logs)
+	req := stewardtypes.RequiredModule{Name: "acme-corp/widget", Version: "1.0.0"}
+	require.Equal(t, "OK", applyRequired(t, ex, req).Status)
+	require.NoError(t, os.Mkdir(filepath.Join(f.root, "damaged"), 0o750))
+	before := len(logs.warnEntries())
+
+	assert.Equal(t, "OK", applyRequired(t, ex, req).Status)
+	assert.Equal(t, int32(1), f.fetches.Load())
+	assert.Contains(t, warnings(logs)[before:], "Installed module discovery reported errors")
+}
+
+// The failure of a module and the failures of its resources are one list in the report.
+func TestApplyConfiguration_FailedModuleAndItsResourceAreOneEntry(t *testing.T) {
+	f := newRMFixture(t)
+	ex := newRMExecutor(t, stewardtypes.ModuleTrustModeController, f.installer(stewardtypes.ModuleTrustModeController))
+	req := stewardtypes.RequiredModule{Name: "acme-corp/widget", Version: "1.0.0"}
+	want := "required module acme-corp/widget@1.0.0 could not be installed: " + install.ErrFetchFailed.Error()
+
+	report, err := ex.ApplyConfiguration(context.Background(), rmConfig(t, filepath.Join(t.TempDir(), "sibling"), "widget", req), "v1")
+	require.NoError(t, err)
+	m := report.Modules["widget"]
+	assert.Equal(t, "ERROR", m.Status)
+	assert.Equal(t, "Applied 0/1 resources (1 errors)", m.Message)
+	assert.Equal(t, []string{want, "uses-module: " + want}, m.Details["errors"])
+	require.Len(t, report.ApplyOutcomes, 2)
+	assert.Equal(t, "failed", report.ApplyOutcomes[0].Status)
+	assert.Equal(t, want, report.ApplyOutcomes[0].Error)
 }
