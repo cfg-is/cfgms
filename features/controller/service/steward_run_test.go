@@ -75,6 +75,62 @@ func TestRecordStewardRun_KeepsWhatWasNotApplied(t *testing.T) {
 	assert.WithinDuration(t, time.Now(), run.ReceivedAt, time.Minute)
 }
 
+func TestRecordStewardRun_NamesAFailedModuleThatNoResourceUses(t *testing.T) {
+	failed := func(message string) map[string]interface{} {
+		return map[string]interface{}{"status": "ERROR", "message": message}
+	}
+	event := runEvent(time.Now(), "ERROR",
+		outcome("web", "hyperv.vm", "failed", "not installed"), outcome("motd", "file", "applied", ""),
+		outcome("db", "sql.login", "failed", "denied"))
+	event.Details["message"] = "Configuration applied with errors"
+	event.Details["modules"] = map[string]interface{}{
+		"zeta": failed("no such version"),
+		// The bundle failed to install, so the resource of its module failed too.
+		"hyperv": failed("not installed"), "hyperv.vm": failed("Applied 0/1 resources (1 errors)"),
+		"alpha\n": failed("refused"), "file": map[string]interface{}{"status": "OK"}, "broken": "text",
+		// The bundle is installed, and one of its resources failed.
+		"sql.login": failed("Applied 0/1 resources (1 errors)"),
+	}
+
+	run := recordedRun(t, runStore(t), event)
+	require.NotNil(t, run)
+	assert.Equal(t, []business.StewardResourceNotApplied{
+		{Resource: "web", Module: "hyperv.vm", Reason: "not installed"},
+		{Resource: "db", Module: "sql.login", Reason: "denied"},
+		{Module: "alpha_", Reason: "refused"},
+		{Module: "zeta", Reason: "no such version"},
+	}, run.NotApplied)
+}
+
+// A module whose failed resources are all beyond the limit is named by them, not again.
+func TestRecordStewardRun_ModulesCountInTheLimit(t *testing.T) {
+	var outcomes []interface{}
+	for i := 0; i < 100; i++ {
+		outcomes = append(outcomes, outcome(fmt.Sprintf("r%d", i), "file", "failed", ""))
+	}
+	event := runEvent(time.Now(), "ERROR", append(outcomes, outcome("late", "service", "failed", ""))...)
+	event.Details["modules"] = map[string]interface{}{
+		"service": map[string]interface{}{"status": "ERROR"}, "widget": map[string]interface{}{"status": "ERROR"},
+	}
+
+	run := recordedRun(t, runStore(t), event)
+	require.NotNil(t, run)
+	assert.Len(t, run.NotApplied, 100)
+	assert.Equal(t, 2, run.NotAppliedOmitted)
+}
+
+func TestRecordStewardRun_GivesTheReasonOfARunThatFailedAsAWhole(t *testing.T) {
+	event := runEvent(time.Now(), "ERROR")
+	event.Details["message"] = "Configuration parsing failed"
+	run := recordedRun(t, runStore(t), event)
+	require.NotNil(t, run)
+	assert.Equal(t, []business.StewardResourceNotApplied{{Reason: "Configuration parsing failed"}}, run.NotApplied)
+
+	event = runEvent(time.Now(), "OK")
+	event.Details["message"] = "Configuration applied successfully"
+	assert.Empty(t, recordedRun(t, runStore(t), event).NotApplied)
+}
+
 // The outcome records of a steward cross the wire as JSON.
 func TestRecordStewardRun_ReadsTheStewardsOwnRecords(t *testing.T) {
 	encoded, err := json.Marshal([]controlplaneTypes.ApplyOutcomeRecord{

@@ -356,6 +356,24 @@ describe('ComplianceTab resources not applied', () => {
     expect(section.textContent).toContain('3 more not shown')
   })
 
+  it('shows a module without a resource and a run without either', async () => {
+    renderWithReport({
+      resources_not_applied: [
+        { resource: '', module: 'widget', reason: 'could not be installed' },
+        { resource: '', module: '', reason: 'Configuration parsing failed' },
+      ],
+    })
+    const section = await screen.findByTestId('resources-not-applied')
+
+    const rows = Array.from(section.querySelectorAll('tbody tr'), (row) =>
+      Array.from(row.querySelectorAll('td'), (cell) => cell.textContent),
+    )
+    expect(rows).toEqual([
+      ['—', 'widget', 'could not be installed'],
+      ['—', '—', 'Configuration parsing failed'],
+    ])
+  })
+
   it('shows a count without a list', async () => {
     renderWithReport({ resources_not_applied: [], resources_not_applied_omitted: 2 })
     const section = await screen.findByTestId('resources-not-applied')

@@ -906,6 +906,20 @@ func TestCompliance_LastRun(t *testing.T) {
 		assert.Zero(t, report.ResourcesNotAppliedOmitted)
 	})
 
+	t.Run("a failed required module without a resource is named", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), &controlplaneTypes.Event{
+			Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", Timestamp: time.Now(),
+			Details: map[string]interface{}{"status": "ERROR", "apply_outcomes": []interface{}{}, "modules": map[string]interface{}{
+				"widget": map[string]interface{}{"status": "ERROR", "message": runReason},
+			}},
+		})
+
+		report := assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
+		assert.Equal(t, []ResourceNotAppliedResponse{{Module: "widget", Reason: runReason}}, report.ResourcesNotApplied)
+	})
+
 	t.Run("a later clean run clears it", func(t *testing.T) {
 		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
 		server, _ := runComplianceServer(t, store)
@@ -986,6 +1000,26 @@ func TestCompliance_LastRun(t *testing.T) {
 		report := assertVerdict(t, getComplianceViews(t, server, "tenant-b"), "warning", "warning")
 		assert.Empty(t, report.ResourcesNotApplied)
 		assert.Equal(t, 1, report.ResourcesNotAppliedOmitted)
+
+		// A run of the previous tenant's configuration, reported after the move.
+		event := &controlplaneTypes.Event{
+			Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", Timestamp: time.Now(),
+			Details: map[string]interface{}{"status": "ERROR", "apply_outcomes": []interface{}{failedOutcome()},
+				"config_id": business.StewardConfigID("tenant-a", "c1"), "message": runReason},
+		}
+		record := func() ComplianceReportResponse {
+			event.Timestamp = event.Timestamp.Add(time.Minute)
+			service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), event)
+			return assertVerdict(t, getComplianceViews(t, server, "tenant-b"), "warning", "warning")
+		}
+		report = record()
+		assert.Empty(t, report.ResourcesNotApplied)
+		assert.Equal(t, 1, report.ResourcesNotAppliedOmitted)
+
+		event.Details["config_id"] = business.StewardConfigID("tenant-b", "c1")
+		report = record()
+		assert.Len(t, report.ResourcesNotApplied, 1)
+		assert.Zero(t, report.ResourcesNotAppliedOmitted)
 	})
 
 	t.Run("no report keeps the drift verdict", func(t *testing.T) {

@@ -56,6 +56,8 @@ type ComplianceReportResponse struct {
 }
 
 // ResourceNotAppliedResponse names a resource the last run did not apply.
+// Resource is empty for a required module that could not be installed and that no
+// resource uses, and Module too for a run that failed as a whole.
 type ResourceNotAppliedResponse struct {
 	Resource string `json:"resource"`
 	Module   string `json:"module"`

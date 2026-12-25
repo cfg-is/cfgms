@@ -388,23 +388,23 @@ paths:
                         format: date-time
                   resources_not_applied:
                     type: array
-                    description: Resources the last configuration run did not apply; empty when there are none
+                    description: What the last configuration run did not apply; empty when there is nothing
                     maxItems: 100
                     items:
                       type: object
                       properties:
                         resource:
                           type: string
-                          description: At most 256 bytes
+                          description: At most 256 bytes; empty for a required module that no resource uses
                         module:
                           type: string
-                          description: At most 128 bytes
+                          description: At most 128 bytes; empty, with an empty resource, when the run failed and its report names no resource and no module
                         reason:
                           type: string
                           description: At most 512 bytes
                   resources_not_applied_omitted:
                     type: integer
-                    description: Number of resources the list does not show (beyond 100, or all of them after a move to another tenant until the next run reports); absent when zero
+                    description: Number of entries the list does not show (beyond 100, or, after a move to another tenant, all of them until a run of the new tenant's configuration reports); absent when zero
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1672,7 +1672,13 @@ paths:
         (the library's content hash of that version) and
         script_version_requested (the version the workflow step names). A library
         script runs only as a step of a workflow run, so a run of one also returns
-        workflow_execution_id and workflow_name. Requires steward:read-scripts; a
+        workflow_execution_id and workflow_name. A person's run now of a library
+        script, which carries that person's signature, also returns
+        signature_kind (passkey for a WebAuthn proof, certificate for an X.509
+        proof) and signed_by, the account that signed the run, which is the run's
+        created_by. The run stores the kind only, never the signature. Both are
+        absent on every other run and on a run created before the fields existed.
+        Requires steward:read-scripts; a
         caller without it that holds workflow:read reaches only a run a workflow
         execution started (any other run is a 404).
       operationId: getRun
@@ -1778,8 +1784,13 @@ paths:
         to it without the API access the script version declares has
         api_access_withheld true and note "ran without cfg API access (steward
         locked)". A result from a send with access, or of a command the steward
-        could not run, has neither. The script's author must handle a failed
-        API call, because on a locked steward every such call fails.
+        could not run, has neither. The job keeps only the commands of its last
+        two sends without API access, so after a third such send a result from
+        the command of the first has neither. An attempt without API access
+        that was not sent has its record undone, but the undo does not restore
+        the older of two commands the job kept before that attempt, so a result
+        from that command then has neither. The script's author must handle a
+        failed API call, because on a locked steward every such call fails.
       operationId: getRunJobs
       tags:
         - Steward Actions
@@ -6179,6 +6190,7 @@ components:
             workflow_id: {type: string, description: 'script-run-<script id>'}
             workflow_version: {type: string, description: The script version}
             content_hash: {type: string, description: Canonical hash of the one-step workflow the script version builds; it binds the holder tenant and the script content}
+            run_tenant: {type: string, description: "ID of the tenant the request acts in, the tenant an execute with the same ?tenant= runs in: the tenant ?tenant= names, otherwise the caller's own tenant (the root tenant for a root-scoped caller). A run now selects devices of that tenant only, never of the tenants below it."}
     ScriptVersionPermissionsEnvelope:
       type: object
       properties:

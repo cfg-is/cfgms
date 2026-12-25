@@ -503,11 +503,11 @@ func (s *DatabaseStewardStore) ResetCapabilities(ctx context.Context, stewardID,
 // a concurrent ResetCapabilities cannot interleave between them.
 func (s *DatabaseStewardStore) DeclareCapabilities(ctx context.Context, stewardID, connectionID string, c business.StewardCapabilityRecord) (bool, error) {
 	return s.swapStewardColumn(ctx, stewardID, stewardColumnSwap{
-		selectSQL: `SELECT capabilities FROM steward_records WHERE id = $1 FOR UPDATE`,
+		selectSQL: `SELECT capabilities, tenant_id FROM steward_records WHERE id = $1 FOR UPDATE`,
 		updateSQL: `UPDATE steward_records SET capabilities = $2 WHERE id = $1`,
 		noun:      "capabilities",
 		verb:      "declare capabilities",
-	}, func(existing string) (string, bool, error) {
+	}, func(existing, _ string) (string, bool, error) {
 		return business.ApplyStewardCapabilityDeclaration(existing, connectionID, c, time.Now().UTC())
 	})
 }
@@ -516,12 +516,12 @@ func (s *DatabaseStewardStore) DeclareCapabilities(ctx context.Context, stewardI
 // stored one (business.StewardRunSupersedes).
 func (s *DatabaseStewardStore) RecordRun(ctx context.Context, stewardID string, run business.StewardRunResult) (bool, error) {
 	return s.swapStewardColumn(ctx, stewardID, stewardColumnSwap{
-		selectSQL: `SELECT last_run FROM steward_records WHERE id = $1 FOR UPDATE`,
+		selectSQL: `SELECT last_run, tenant_id FROM steward_records WHERE id = $1 FOR UPDATE`,
 		updateSQL: `UPDATE steward_records SET last_run = $2 WHERE id = $1`,
 		noun:      "last run",
 		verb:      "record run",
-	}, func(existing string) (string, bool, error) {
-		return business.ApplyStewardRun(existing, run)
+	}, func(existing, tenantID string) (string, bool, error) {
+		return business.ApplyStewardRun(existing, tenantID, run)
 	})
 }
 
@@ -534,7 +534,7 @@ type stewardColumnSwap struct {
 
 // swapStewardColumn writes the value apply derives from the stored one, with the
 // row locked in between, under the steward's tenant.
-func (s *DatabaseStewardStore) swapStewardColumn(ctx context.Context, stewardID string, q stewardColumnSwap, apply func(existing string) (string, bool, error)) (bool, error) {
+func (s *DatabaseStewardStore) swapStewardColumn(ctx context.Context, stewardID string, q stewardColumnSwap, apply func(existing, tenantID string) (string, bool, error)) (bool, error) {
 	tenantID, err := s.fetchStewardTenant(ctx, stewardID)
 	if err != nil {
 		return false, err
@@ -551,14 +551,14 @@ func (s *DatabaseStewardStore) swapStewardColumn(ctx context.Context, stewardID 
 	}
 
 	var existing string
-	err = tx.QueryRowContext(ctx, q.selectSQL, stewardID).Scan(&existing)
+	err = tx.QueryRowContext(ctx, q.selectSQL, stewardID).Scan(&existing, &tenantID)
 	if err == sql.ErrNoRows {
 		return false, business.ErrStewardNotFound
 	}
 	if err != nil {
 		return false, fmt.Errorf("database: failed to read %s for steward %s: %w", q.noun, stewardID, err)
 	}
-	encoded, applied, err := apply(existing)
+	encoded, applied, err := apply(existing, tenantID)
 	if err != nil {
 		return false, fmt.Errorf("database: %w", err)
 	}
@@ -838,7 +838,7 @@ func scanStewardDBRow(row *sql.Row) (*business.StewardRecord, error) {
 	r.IdentityKeyPub = keyPub
 	r.HealthReasons = decodeHealthReasons(reasonsJSON)
 	r.Capabilities = business.DecodeStewardCapabilities(capabilitiesJSON)
-	r.LastRun = business.DecodeStewardRun(lastRunJSON)
+	r.LastRun = business.DecodeStewardRun(lastRunJSON, r.TenantID)
 	return r, nil
 }
 
@@ -870,7 +870,7 @@ func scanStewardDBRows(rows *sql.Rows) ([]*business.StewardRecord, error) {
 		r.IdentityKeyPub = keyPub
 		r.HealthReasons = decodeHealthReasons(reasonsJSON)
 		r.Capabilities = business.DecodeStewardCapabilities(capabilitiesJSON)
-		r.LastRun = business.DecodeStewardRun(lastRunJSON)
+		r.LastRun = business.DecodeStewardRun(lastRunJSON, r.TenantID)
 		records = append(records, r)
 	}
 	return records, rows.Err()

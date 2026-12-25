@@ -807,7 +807,7 @@ func TestConfigContentID_FollowsSettingsADeviceDocumentCannotDeliver(t *testing.
 		t.Helper()
 		converted, err := stewardtypes.ToProto(cfg)
 		require.NoError(t, err)
-		contentID, err := configContentID(converted)
+		contentID, err := configContentID(checkTenant, converted)
 		require.NoError(t, err)
 		return contentID
 	}
@@ -855,6 +855,29 @@ func TestHandleGRPC_InheritedChangeKeepsVersionAndChangesContentID(t *testing.T)
 	assert.Equal(t, before.Version, after.Version)
 	assert.NotEqual(t, before.ContentID, after.ContentID)
 	assert.Contains(t, string(after.Data), "/tmp/after")
+	node.requireUnchanged(t, f.peer, after.ContentID)
+}
+
+// The identifier names the tenant too: a moved steward gets the configuration again,
+// also when the new tenant's one is equal, and reports its runs under the new tenant.
+func TestHandleGRPC_ContentIDFollowsTheTenant(t *testing.T) {
+	const newTenant = "other-tenant"
+	f := newConfigCheckFixture(t)
+	node := f.node(f.sm)
+	node.store(t, checkedConfig())
+	before := node.requireTransfer(t, f.peer, "")
+
+	require.NoError(t, f.sm.GetTenantStore().CreateTenant(ctxkeys.WithSystem(context.Background()),
+		&business.TenantData{ID: newTenant, Name: newTenant, Status: business.TenantStatusActive}))
+	require.NoError(t, node.controllerSvc.UpdateStewardTenant(checkSteward, newTenant))
+	require.NoError(t, node.configService.SetConfiguration(ctxkeys.WithSystem(context.Background()), newTenant, checkSteward, checkedConfig()))
+
+	after := node.requireTransfer(t, f.peer, before.ContentID)
+	_, contentBefore, _ := strings.Cut(before.ContentID, ".")
+	_, contentAfter, _ := strings.Cut(after.ContentID, ".")
+	assert.Equal(t, contentBefore, contentAfter)
+	assert.Equal(t, business.StewardConfigID(checkTenant, contentBefore), before.ContentID)
+	assert.Equal(t, business.StewardConfigID(newTenant, contentAfter), after.ContentID)
 	node.requireUnchanged(t, f.peer, after.ContentID)
 }
 
