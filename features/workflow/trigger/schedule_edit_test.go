@@ -221,6 +221,86 @@ func TestSchedule_TwoEditsReadAsOne(t *testing.T) {
 	}
 }
 
+// TestSchedule_AChangeThroughANodeThatCannotListTheStore: the node decides the change on the
+// stored record, not on its own copy, which is not current. An update arms the schedule again,
+// a claim leaves that to when the node can list the store. Both count from when the node last
+// listed it: a due time that passed since is fired, once, and late after a claim. A due time
+// that was left from before that, or from before a change of the schedule itself, is lost.
+func TestSchedule_AChangeThroughANodeThatCannotListTheStore(t *testing.T) {
+	ctx := contextWithTenantAndPrincipal("tenant-a", "alice")
+	due := time.Now().Truncate(time.Minute).Add(10 * time.Minute)
+	atDue, later := due.UTC().Format("4 15 * * *"), inAnHour(due)
+	const claim = "" // the change is a claim, not an update to a cron expression
+	for _, tc := range []struct {
+		name            string
+		listed, changed time.Duration // from the due time
+		change          string
+		restart         bool
+		during, after   int // runs started before and after the node can list the store again
+	}{
+		{"claimed before the due time", -20 * time.Second, -10 * time.Second, claim, false, 0, 1},
+		{"claimed after the due time", -20 * time.Second, 10 * time.Second, claim, false, 0, 1},
+		{"claimed, and listed after the due time", 5 * time.Second, 10 * time.Second, claim, false, 0, 0},
+		{"claimed, and restarted after the due time", -20 * time.Second, -10 * time.Second, claim, true, 0, 0},
+		{"updated before the due time", -20 * time.Second, -10 * time.Second, atDue, false, 1, 1},
+		{"updated after the due time", -20 * time.Second, 10 * time.Second, atDue, false, 1, 1},
+		{"updated, and listed after the due time", 5 * time.Second, 10 * time.Second, atDue, false, 0, 0},
+		{"updated to another time after the due time", -20 * time.Second, 10 * time.Second, later, false, 0, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ma, mb, _, store, _ := twoNodesWithStores(t, time.Hour)
+			listing := &listFailingStore{hookedStore: &hookedStore{TriggerStore: store}}
+			mb.triggerStore = listing
+			for _, m := range []*TriggerManagerImpl{ma, mb} {
+				m.SetSetupAuthorizer(allowAllAuthorizer{})
+			}
+			scheduled := func(cron, description string) *Trigger {
+				trig := scheduleTrigger("e-1")
+				trig.Schedule.CronExpression, trig.Description = cron, description
+				return trig
+			}
+			require.NoError(t, ma.CreateTrigger(ctx, scheduled(atDue, "")))
+			at(mb, due.Add(tc.listed))
+			require.NoError(t, mb.reconcileFromStore(ctx))
+			require.Contains(t, scheduledOn(t, mb), "e-1")
+
+			require.NoError(t, ma.UpdateTrigger(ctx, scheduled(atDue, "node b's copy is not current")))
+			listing.failList = true
+			at(mb, due.Add(tc.changed))
+			if tc.change == claim {
+				_, err := mb.ClaimTrigger(ctx, "e-1", &ClaimRequest{WorkflowVersion: "1.0.0"})
+				require.NoError(t, err)
+				require.NotContains(t, scheduledOn(t, mb), "e-1")
+			} else {
+				require.NoError(t, mb.UpdateTrigger(ctx, scheduled(tc.change, "edited")))
+				require.Contains(t, scheduledOn(t, mb), "e-1")
+			}
+			nodeOf(t, mb).tick(t, due.Add(15*time.Second), tc.during, "while the node cannot list the store")
+
+			listing.failList = false
+			at(mb, due.Add(40*time.Second))
+			if tc.restart {
+				mb = restartedAt(t, store, due.Add(40*time.Second))
+			}
+			require.NoError(t, mb.reconcileFromStore(ctx))
+			b := nodeOf(t, mb)
+			b.tick(t, due.Add(45*time.Second), tc.after, "when it can again")
+			b.tick(t, due.Add(105*time.Second), tc.after, "once")
+		})
+	}
+}
+
+// restartedAt is a node that starts at now.
+func restartedAt(t *testing.T, store business.TriggerStore, now time.Time) *TriggerManagerImpl {
+	t.Helper()
+	m := NewControllerTriggerManager(nil, NewTestWorkflowTrigger())
+	m.SetPersistence(store, newTestSecretStore(t))
+	at(m, now)
+	require.NoError(t, m.Start(context.Background()))
+	t.Cleanup(func() { _ = m.Stop(context.Background()) })
+	return m
+}
+
 // TestSchedule_AnEditFiresNothingThatWasNotDue: what an edit must not bring back.
 func TestSchedule_AnEditFiresNothingThatWasNotDue(t *testing.T) {
 	ctx := contextWithTenantAndPrincipal("tenant-a", "alice")
@@ -287,17 +367,12 @@ func TestSchedule_AnEditFiresNothingThatWasNotDue(t *testing.T) {
 // TestSchedule_ANodeThatStartsFiresNothingFromBeforeItsStart: only an edit made while a node
 // runs counts from when it was made.
 func TestSchedule_ANodeThatStartsFiresNothingFromBeforeItsStart(t *testing.T) {
-	ma, _, _, store, secrets := twoNodesWithStores(t, time.Hour)
+	ma, _, _, store, _ := twoNodesWithStores(t, time.Hour)
 	ma.SetSetupAuthorizer(allowAllAuthorizer{})
 	require.NoError(t, ma.CreateTrigger(contextWithTenantAndPrincipal("tenant-a", "alice"), everyMinute("e-1")))
 
 	started := storedEdit(t, store, "e-1").Add(2 * time.Hour)
-	restarted := NewControllerTriggerManager(nil, NewTestWorkflowTrigger())
-	restarted.SetPersistence(store, secrets)
-	at(restarted, started)
-	require.NoError(t, restarted.Start(context.Background()))
-	t.Cleanup(func() { _ = restarted.Stop(context.Background()) })
-	node := nodeOf(t, restarted)
+	node := nodeOf(t, restartedAt(t, store, started))
 	node.tick(t, started, 0, "two hours of due times passed before the start")
 	node.tick(t, started.Add(time.Minute), 1, "the first one after it")
 }

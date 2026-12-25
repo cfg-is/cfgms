@@ -511,8 +511,9 @@ cfg script publish cleanup.sh --id disk-cleanup --version 1.3.0 --shell bash --p
 
 Before the tap cfg prints what you confirm: the file, the script id, version, shell, platforms,
 parameters, content size, whether it is signed, and the SHA-256 of the request body. The
-confirmation page in the browser shows the same digest next to **Body**. The script content
-and the signature are never printed.
+confirmation page in the browser shows the first 16 characters of that digest next to
+**Body**, and the whole digest when you point at them. The script content and the signature
+are never printed.
 
 The file is stored byte for byte. cfg refuses a file that is empty, is not valid UTF-8 or is
 larger than 1 MiB, one of `--signature` and `--public-key` without the other, any other

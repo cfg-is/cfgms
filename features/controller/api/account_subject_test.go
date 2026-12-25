@@ -67,6 +67,12 @@ func asTenantCaller(tenantID string) *Principal {
 // permission a passkey tap is minted for, "" for a route that needs none.
 func routeCall(t *testing.T, server *Server, caller *Principal, method, path string, body interface{}, presence string) *httptest.ResponseRecorder {
 	t.Helper()
+	return routeCallJustified(t, server, caller, method, path, body, presence, "test: account role assignment")
+}
+
+// routeCallJustified is routeCall with the X-Justification value to send, "" for no header.
+func routeCallJustified(t *testing.T, server *Server, caller *Principal, method, path string, body interface{}, presence, justification string) *httptest.ResponseRecorder {
+	t.Helper()
 	var payload []byte
 	if body != nil {
 		var err error
@@ -75,7 +81,9 @@ func routeCall(t *testing.T, server *Server, caller *Principal, method, path str
 	}
 	req := httptest.NewRequest(method, path, bytes.NewReader(payload))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Justification", "test: account role assignment")
+	if justification != "" {
+		req.Header.Set("X-Justification", justification)
+	}
 	scopeTenant := caller.TenantID
 	if caller.GlobalScope {
 		scopeTenant = ""

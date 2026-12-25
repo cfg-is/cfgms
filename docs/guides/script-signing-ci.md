@@ -161,8 +161,8 @@ cfg script publish scripts/disk-cleanup.sh \
 - A version with no signature is stored too, but a steward that is not locked refuses to run
   it.
 
-Before the tap cfg prints what you confirm, with the SHA-256 of the request that the
-browser page shows. See
+Before the tap cfg prints what you confirm, with the SHA-256 of the request. The browser
+page shows the first 16 characters of the same SHA-256. See
 [Publishing a script version](../administration/workflows.md#publishing-a-script-version)
 for every flag, and for what a version needs before it runs.
 
