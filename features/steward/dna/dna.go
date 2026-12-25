@@ -141,6 +141,13 @@ type Collector struct {
 	bgDoneOnce sync.Once
 	slowMu     sync.RWMutex
 	slowAttrs  map[string]string
+	// slowSoftware is the last good read of the installed programs, nil before
+	// the first one. A run whose read fails leaves it as it is.
+	slowSoftware *installedSoftware
+	// firstSoftware makes the first Collect read the programs itself: the read is
+	// fast, and a list that is missing until the first slow run ends would look
+	// like a change after every restart.
+	firstSoftware sync.Once
 
 	slowInterval    time.Duration // minimum time between slow-collection attempts
 	slowStateMu     sync.Mutex
@@ -286,6 +293,11 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 			// Non-fatal: continue with nil fragment fields.
 		}
 	}
+
+	// The installed software always comes from the gatherer, whichever source
+	// supplied the other host facts.
+	c.firstSoftware.Do(func() { c.keepSoftware(c.collectInstalledSoftware(ctx)) })
+	hostFragments = c.appendSoftwareFragment(hostFragments, &hostEnvelopes)
 
 	// Build the sorted manifest and compute the aggregate root for partial-sync.
 	var manifest []*commonpb.ManifestEntry
@@ -476,6 +488,9 @@ func (c *Collector) runBackgroundCollection(ctx context.Context, first bool) {
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
+		// Read first and kept at once: slow external commands can use up the
+		// run's time, and then its attributes are dropped.
+		c.keepSoftware(c.collectInstalledSoftware(ctx))
 		c.collectSoftwareInfo(ctx, swAttrs)
 	}()
 	go func() {
@@ -609,10 +624,7 @@ func (c *Collector) collectHardwareInfo(ctx context.Context, attributes map[stri
 
 // collectSoftwareInfo collects software and OS information using platform-specific collectors.
 func (c *Collector) collectSoftwareInfo(ctx context.Context, attributes map[string]string) {
-	swCollector := c.software
-	if swCollector == nil {
-		swCollector = NewSoftwareCollector(ctx)
-	}
+	swCollector := c.softwareCollector(ctx)
 
 	// Collect OS information
 	if err := swCollector.CollectOS(ctx, attributes); err != nil {
@@ -638,6 +650,76 @@ func (c *Collector) collectSoftwareInfo(ctx context.Context, attributes map[stri
 	if osName := os.Getenv("OS"); osName != "" {
 		attributes["env_os_name"] = osName
 	}
+}
+
+func (c *Collector) softwareCollector(ctx context.Context) SoftwareCollector {
+	if c.software != nil {
+		return c.software
+	}
+	return NewSoftwareCollector(ctx)
+}
+
+// collectInstalledSoftware returns the installed programs, or nil when the
+// platform has no such list or it could not be read.
+func (c *Collector) collectInstalledSoftware(ctx context.Context) *installedSoftware {
+	source, ok := c.softwareCollector(ctx).(installedProgramsSource)
+	if !ok {
+		return nil
+	}
+	programs, unread, err := source.InstalledPrograms(ctx)
+	if err != nil {
+		c.logger.Error("Failed to read installed programs",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil
+	}
+	if unread > 0 {
+		c.logger.Warn("Some installed program entries could not be read", "unread", unread)
+	}
+	readAt := time.Now()
+	inventory, err := buildSoftwareInventory(programs, unread)
+	if err != nil {
+		c.logger.Error("Failed to bound installed programs",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil
+	}
+	return &installedSoftware{inventory: inventory, readAt: readAt}
+}
+
+// keepSoftware makes read the current list unless it is nil or older than the
+// one held.
+func (c *Collector) keepSoftware(read *installedSoftware) {
+	if read == nil {
+		return
+	}
+	c.slowMu.Lock()
+	defer c.slowMu.Unlock()
+	if c.slowSoftware == nil || read.readAt.After(c.slowSoftware.readAt) {
+		c.slowSoftware = read
+	}
+}
+
+// appendSoftwareFragment adds the host:software fragment of the last good read,
+// if there is one.
+func (c *Collector) appendSoftwareFragment(
+	fragments []*commonpb.Fragment, envelopes *map[string]*commonpb.FragmentEnvelope,
+) []*commonpb.Fragment {
+	c.slowMu.RLock()
+	read := c.slowSoftware
+	c.slowMu.RUnlock()
+	if read == nil {
+		return fragments
+	}
+	fragment, envelope, err := softwareFragment(*read)
+	if err != nil {
+		c.logger.Error("Failed to build the software fragment",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return fragments
+	}
+	if *envelopes == nil {
+		*envelopes = make(map[string]*commonpb.FragmentEnvelope)
+	}
+	(*envelopes)[fragment.FragmentId] = envelope
+	return append(fragments, fragment)
 }
 
 // collectNetworkInfo collects network configuration information using platform-specific collectors.

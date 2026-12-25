@@ -25,11 +25,17 @@ const (
 	maxBinaryRequestBodyBytes     int64 = 64 * 1024 * 1024
 )
 
+// installerRoutePrefix is the prefix of the routes that take a binary artifact as the body.
+const installerRoutePrefix = "/api/v1/installer/"
+
 // requestBodyLimitMiddleware enforces body limits on every router surface,
 // including unauthenticated base-router endpoints that do not pass through
 // validationMiddleware. Structured bodies are buffered only up to the limit so
 // chunked requests cannot bypass Content-Length checks. Binary artifacts remain
-// streaming, but are bounded by MaxBytesReader.
+// streaming, but are bounded by MaxBytesReader. That is for the upload routes only, which
+// authenticate before they read: the body of any other request has arrived before the
+// request counts as a change in progress (changeGateMiddleware), so a caller without a
+// credential cannot keep PauseChanges waiting with a slow one.
 func (s *Server) requestBodyLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Body == nil || r.Body == http.NoBody {
@@ -38,7 +44,8 @@ func (s *Server) requestBodyLimitMiddleware(next http.Handler) http.Handler {
 		}
 
 		limit := maxStructuredRequestBodyBytes
-		isBinary := strings.HasPrefix(r.Header.Get("Content-Type"), "application/octet-stream")
+		isBinary := strings.HasPrefix(r.Header.Get("Content-Type"), "application/octet-stream") &&
+			strings.HasPrefix(r.URL.Path, installerRoutePrefix)
 		if isBinary {
 			limit = maxBinaryRequestBodyBytes
 		}

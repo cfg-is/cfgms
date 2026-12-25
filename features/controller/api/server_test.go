@@ -1360,6 +1360,9 @@ func TestAPIServerStartStop(t *testing.T) {
 
 	err := server.Start()
 	require.NoError(t, err, "api.Server.Start() must return no error")
+	// A request that waits for the end of a pause of changes (change_gate.go) is answered.
+	assert.Greater(t, server.httpServer.WriteTimeout, 2*changePauseWait)
+	assert.Greater(t, server.metricsHTTPServer.WriteTimeout, 2*changePauseWait)
 
 	// Stop() calls http.Server.Shutdown() which drains in-flight requests and returns
 	// cleanly even if ListenAndServe hasn't bound yet — no sleep required.

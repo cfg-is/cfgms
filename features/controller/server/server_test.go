@@ -20,6 +20,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/initialization"
+	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/cert"
@@ -1390,7 +1391,7 @@ func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
 			require.NoError(t, tags.Set(ctx, "steward-durable", []string{"env-prod"}))
 			require.NoError(t, tags.Close())
 
-			runs := initializeRunManager(ctx, cfg, nil, nil, nil, logging.NewNoopLogger())
+			runs := initializeRunManager(ctx, cfg, nil, nil, nil, controllerrun.CompactionHooks{}, logging.NewNoopLogger())
 			require.NotNil(t, runs, "the run manager must open the configured path")
 			t.Cleanup(func() { _ = runs.Close() })
 			origin := business.RunOrigin{Kind: business.RunOriginPerson, ID: "person-durable"}
@@ -1408,7 +1409,7 @@ func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, []string{"env-prod"}, got, "a tag written before the reopen must survive it")
 
-			reopenedRuns := initializeRunManager(ctx, cfg, nil, nil, nil, logging.NewNoopLogger())
+			reopenedRuns := initializeRunManager(ctx, cfg, nil, nil, nil, controllerrun.CompactionHooks{}, logging.NewNoopLogger())
 			require.NotNil(t, reopenedRuns)
 			t.Cleanup(func() { _ = reopenedRuns.Close() })
 			grant, err := reopenedRuns.LookupGrant("device-durable", "exec-durable")

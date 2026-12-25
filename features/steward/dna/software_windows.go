@@ -8,6 +8,7 @@ package dna
 import (
 	"context"
 	"encoding/csv"
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -17,6 +18,7 @@ import (
 	"time"
 	"unsafe"
 
+	pkgdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -76,9 +78,6 @@ func (w *WindowsSoftwareCollector) CollectOS(ctx context.Context, attributes map
 // CollectPackages gathers installed packages using native registry reads and
 // concurrent external calls for third-party package managers.
 func (w *WindowsSoftwareCollector) CollectPackages(ctx context.Context, attributes map[string]string) error {
-	// Native: installed programs via registry (fast, <100ms)
-	w.collectInstalledPrograms(attributes)
-
 	// Native: system updates/hotfixes via CBS registry
 	w.collectInstalledUpdates(attributes)
 
@@ -293,57 +292,91 @@ func (w *WindowsSoftwareCollector) collectDotNetVersions(attributes map[string]s
 
 // ---------- Package/update helpers ----------
 
-// collectInstalledPrograms reads installed programs directly from the Uninstall
-// registry keys (both 64-bit and WOW6432Node). Replaces the PowerShell registry scan.
-func (w *WindowsSoftwareCollector) collectInstalledPrograms(attributes map[string]string) {
-	paths := []string{
-		`SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`,
-		`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`,
+// uninstallKeyPaths are the two machine-wide uninstall keys (64-bit and
+// WOW6432Node), under HKEY_LOCAL_MACHINE.
+var uninstallKeyPaths = []string{
+	`SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`,
+	`SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`,
+}
+
+// InstalledPrograms lists the programs installed for the whole machine. Store
+// apps and programs installed for one user are not included. A key that does not
+// exist is skipped. An uninstall key that cannot be opened or listed fails the
+// whole list; an entry that cannot be read is counted in unread.
+func (w *WindowsSoftwareCollector) InstalledPrograms(ctx context.Context) ([]pkgdna.SoftwareProgram, int, error) {
+	var programs []pkgdna.SoftwareProgram
+	var unread int
+	for _, path := range uninstallKeyPaths {
+		found, failed, err := readUninstallKey(ctx, path)
+		if err != nil {
+			return nil, 0, fmt.Errorf("read uninstall key %s: %w", path, err)
+		}
+		programs = append(programs, found...)
+		unread += failed
+	}
+	return programs, unread, nil
+}
+
+func readUninstallKey(ctx context.Context, path string) ([]pkgdna.SoftwareProgram, int, error) {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.READ)
+	if errors.Is(err, registry.ErrNotExist) {
+		return nil, 0, nil
+	}
+	if err != nil {
+		return nil, 0, err
+	}
+	subkeys, err := key.ReadSubKeyNames(-1)
+	_ = key.Close()
+	if err != nil {
+		return nil, 0, err
 	}
 
-	var programs []string
-	var programCount int
-
-	for _, path := range paths {
-		key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.READ)
+	var programs []pkgdna.SoftwareProgram
+	var unread int
+	for _, subkey := range subkeys {
+		if err := ctx.Err(); err != nil {
+			return nil, 0, err
+		}
+		program, err := readUninstallEntry(path + `\` + subkey)
 		if err != nil {
+			unread++
 			continue
 		}
-
-		subkeys, err := key.ReadSubKeyNames(-1)
-		_ = key.Close()
-		if err != nil {
-			continue
-		}
-
-		for _, subkey := range subkeys {
-			sk, err := registry.OpenKey(registry.LOCAL_MACHINE, path+`\`+subkey, registry.QUERY_VALUE)
-			if err != nil {
-				continue
-			}
-
-			displayName, _, err := sk.GetStringValue("DisplayName")
-			if err != nil || displayName == "" {
-				_ = sk.Close()
-				continue
-			}
-
-			programCount++
-			if len(programs) < 20 {
-				programInfo := displayName
-				if version, _, verr := sk.GetStringValue("DisplayVersion"); verr == nil && version != "" {
-					programInfo += " " + version
-				}
-				programs = append(programs, programInfo)
-			}
-			_ = sk.Close()
+		if program.Name != "" {
+			programs = append(programs, program)
 		}
 	}
+	return programs, unread, nil
+}
 
-	attributes["installed_program_count"] = fmt.Sprintf("%d", programCount)
-	if len(programs) > 0 {
-		attributes["installed_programs_sample"] = strings.Join(programs, "; ")
+// readUninstallEntry returns a program with no name when the entry was removed
+// or has no usable DisplayName.
+func readUninstallEntry(path string) (pkgdna.SoftwareProgram, error) {
+	var program pkgdna.SoftwareProgram
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, path, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return program, nil
 	}
+	if err != nil {
+		return program, err
+	}
+	defer func() { _ = key.Close() }()
+
+	for name, dst := range map[string]*string{
+		"DisplayName":    &program.Name,
+		"DisplayVersion": &program.Version,
+		"Publisher":      &program.Publisher,
+	} {
+		value, _, err := key.GetStringValue(name)
+		switch {
+		case err == nil:
+			*dst = value
+		case errors.Is(err, registry.ErrNotExist), errors.Is(err, registry.ErrUnexpectedType):
+		default:
+			return pkgdna.SoftwareProgram{}, err
+		}
+	}
+	return program, nil
 }
 
 // collectInstalledUpdates reads hotfix/KB information from the CBS packages

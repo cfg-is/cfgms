@@ -20,7 +20,6 @@ func TestMark(t *testing.T) {
 	require.NoError(t, err)
 	_, known := m.Loss()
 	assert.False(t, known)
-	require.NoError(t, m.Forget(), "nothing to forget")
 
 	from := time.Now().Add(-time.Hour).UTC()
 	for _, want := range []Loss{
@@ -36,18 +35,21 @@ func TestMark(t *testing.T) {
 		assert.Equal(t, want, got)
 	}
 
-	require.NoError(t, m.Forget())
+	require.Error(t, m.Set(Loss{Owner: strings.Repeat("x", dropsBytes)}))
 	_, known = m.Loss()
-	assert.False(t, known)
+	assert.False(t, known, "a mark that is no longer true is removed")
 }
 
 // A mark that is damaged, or was planted, still says that there was one, and names no
 // time that is still to come.
 func TestMark_Unusable(t *testing.T) {
+	future, err := encodeFixed(Loss{From: time.Now().Add(time.Hour), Until: time.Now().Add(2 * time.Hour)})
+	require.NoError(t, err)
 	for name, content := range map[string]string{
 		"empty":     "",
-		"in future": `{"from":"2999-01-01T00:00:00Z","until":"2999-01-02T00:00:00Z"}`,
-		"too large": `{"from":"2026-01-01T00:00:00Z","owner":"` + strings.Repeat("x", maxSmallBytes) + `"}`,
+		"in future": string(future),
+		"torn":      strings.Replace(string(future), "from", "form", 1),
+		"too large": string(future) + strings.Repeat("x", maxSmallBytes),
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, err := OpenMark(filepath.Join(t.TempDir(), "mark"))

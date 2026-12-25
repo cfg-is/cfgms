@@ -38,7 +38,8 @@ const (
 // bindIssuedCertificate binds a certificate this node has just issued to username's account and
 // then records it. The record comes last, so that a request whose bind fails has written nothing
 // to the shared store that would have to be cleaned up. When the record cannot be written, the
-// certificate is revoked and its binding is removed.
+// certificate is given to revokeUnusedCertificate, and one attempt is made to remove its binding:
+// when that fails too, it is logged and the binding may stay on the account.
 func (s *Server) bindIssuedCertificate(ctx context.Context, username string, issued *cert.Certificate, binding CertBinding, actingPrincipalID string) error {
 	if err := s.bindCertOnAccount(ctx, username, binding, actingPrincipalID); err != nil {
 		s.revokeUnusedCertificate(issued.SerialNumber, "it could not be bound to its account")

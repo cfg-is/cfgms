@@ -1603,6 +1603,16 @@ describe('TriggerPanel — markers from the data', () => {
     ])
   })
 
+  it('says why a trigger with a schedule that cannot run does not run', async () => {
+    const why = 'the schedule cannot run: it names a date that never comes'
+    routeFetch(() => [
+      makeTrigger({ owner: 'a', workflow_version: '1.0.0', status: 'error', attention: ['cannot_run'], status_reason: why }),
+    ])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getAllByTestId('trigger-attention').map((m) => m.textContent)).toEqual([`Does not run: ${why}`])
+  })
+
   it('shows two markers at once, each once', async () => {
     routeFetch(() => [
       makeTrigger({

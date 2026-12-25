@@ -4,7 +4,6 @@
 package main
 
 import (
-	"errors"
 	"path/filepath"
 	"time"
 
@@ -39,8 +38,8 @@ func (s *stewardLog) openLauncher(dir string, logger logging.Logger) {
 	}
 }
 
-// openMark makes this run leave a mark for as long as its log is in memory only, and
-// takes over the loss of an earlier run that ended with one.
+// openMark takes over the loss of an earlier run, and makes this one leave a mark for as
+// long as something is not sent that only this process knows.
 func (s *stewardLog) openMark(dir string) error {
 	mark, err := logoutbox.OpenMark(dir)
 	if err != nil {
@@ -49,82 +48,57 @@ func (s *stewardLog) openMark(dir string) error {
 	s.reading.Lock()
 	defer s.reading.Unlock()
 	loss, known := mark.Loss()
-	lost := !loss.From.IsZero()
 	switch {
-	case lost:
+	case !known:
+		// The first run under a launcher, or a run before could not leave its mark.
+		s.setGap(s.started, s.started, true)
+	case loss.From.IsZero():
+		s.gap = nil
+	default:
 		to := loss.Until
 		if to.IsZero() {
 			to = s.started
 		}
 		s.setGap(loss.From, to, true)
-		s.gapOwner, s.markFrom = loss.Owner, loss.From
-	case known:
-		s.gap = nil // no earlier run lost anything
+		s.gapOwner = loss.Owner
 	}
-	if !lost {
-		s.markFrom = s.started
+	s.mark, s.markFrom = mark, s.started
+	return s.updateMark()
+}
+
+// wantedMark is what the next run has to know if this one ends now.
+func (s *stewardLog) wantedMark() logoutbox.Loss {
+	var loss logoutbox.Loss
+	if s.gap != nil && s.gapSure {
+		loss = logoutbox.Loss{From: s.gap.Gap.From, Until: s.gap.Gap.To, Owner: s.gapOwner}
 	}
-	if err := mark.Set(logoutbox.Loss{From: s.markFrom, Owner: loss.Owner}); err != nil {
-		if !lost {
-			// It must not go on to say that nothing was lost.
-			err = errors.Join(err, mark.Forget())
-		}
+	if q := s.diskQueue(); q != nil && !q.Busy() {
+		return loss // the disk has all the rest
+	}
+	if loss.From.IsZero() || s.markFrom.Before(loss.From) {
+		loss.From = s.markFrom
+	}
+	loss.Until = time.Time{}
+	if s.owner != "" {
+		loss.Owner = s.owner
+	}
+	return loss
+}
+
+// updateMark is called with reading held whenever wantedMark may have changed. After an
+// error, which openMark reports, the next call tries again.
+func (s *stewardLog) updateMark() error {
+	if s.mark == nil {
+		return nil
+	}
+	want := s.wantedMark()
+	if s.marked != nil && *s.marked == want {
+		return nil
+	}
+	s.marked = nil
+	if err := s.mark.Set(want); err != nil {
 		return err
 	}
-	s.mark = mark
+	s.marked = &want
 	return nil
-}
-
-// moveMark says that what was logged until from has been sent. A mark that cannot be
-// changed makes a later gap larger than it is, so an error is not reported here and
-// in updateMark; the next call tries again.
-func (s *stewardLog) moveMark(from time.Time) {
-	s.markFrom = from
-	_ = s.mark.Set(logoutbox.Loss{From: from, Owner: s.owner})
-}
-
-// updateMark is called with reading held after something was sent or when the
-// disk may have taken what was in memory.
-func (s *stewardLog) updateMark() {
-	q := s.diskQueue()
-	switch {
-	case s.mark == nil:
-	case q != nil:
-		if !q.Busy() {
-			s.endMark()
-		}
-	case s.gap != nil: // covers this run too
-	case s.lastMemory != nil && s.lastMemory.Entry != nil:
-		s.moveMark(s.lastMemory.Entry.Time)
-	case s.gapReturned:
-		s.moveMark(s.started)
-	}
-}
-
-// endMark says that everything logged from now on is on disk. The loss of an earlier
-// run stays in the mark until it was sent.
-func (s *stewardLog) endMark() {
-	if s.gap != nil && s.gapSure {
-		_ = s.mark.Set(logoutbox.Loss{From: s.gap.Gap.From, Until: s.gap.Gap.To, Owner: s.gapOwner})
-		return
-	}
-	if s.mark.Set(logoutbox.Loss{}) == nil {
-		s.mark = nil
-	}
-}
-
-// bindMark is called with reading held when the log has a new owner. A loss of another
-// one is not his: he only learns that the log starts now.
-func (s *stewardLog) bindMark() {
-	if s.gap != nil && s.gapOwner != "" && s.gapOwner != s.owner {
-		s.gapOwner, s.markFrom = "", s.started
-		s.setGapNow()
-	}
-	switch {
-	case s.mark == nil:
-	case s.diskQueue() != nil:
-		s.updateMark()
-	default:
-		s.moveMark(s.markFrom)
-	}
 }

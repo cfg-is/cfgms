@@ -4,7 +4,6 @@
 package logoutbox
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -46,7 +45,7 @@ func (m *Mark) Loss() (loss Loss, known bool) {
 		return Loss{}, false
 	}
 	now := time.Now().UTC()
-	if err != nil || json.Unmarshal(data, &loss) != nil {
+	if err != nil || !decodeFixed(data, &loss) {
 		return Loss{From: now}, true
 	}
 	// A planted time must not reach into the future.
@@ -59,19 +58,16 @@ func (m *Mark) Loss() (loss Loss, known bool) {
 	return loss, true
 }
 
-// Set stores loss. When it fails the mark is as before.
+// Set stores loss, also on a full disk once there is a mark. When it fails, the mark
+// is removed: it must not go on to say what is no longer true.
 func (m *Mark) Set(loss Loss) error {
 	loss.From, loss.Until = storable(loss.From.UTC()), storable(loss.Until.UTC())
-	if err := replaceSmall(m.dir, markName, loss); err != nil {
-		return fmt.Errorf("logoutbox: %w", err)
+	err := writeFixed(m.dir, markName, loss)
+	if err == nil {
+		return nil
 	}
-	return nil
-}
-
-// Forget removes the mark, so that nothing is known. It works when the disk is full.
-func (m *Mark) Forget() error {
-	if err := os.Remove(filepath.Join(m.dir, markName)); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return fmt.Errorf("logoutbox: %w", err)
+	if rerr := os.Remove(filepath.Join(m.dir, markName)); !errors.Is(rerr, os.ErrNotExist) {
+		err = errors.Join(err, rerr)
 	}
-	return syncDir(m.dir)
+	return fmt.Errorf("logoutbox: %w", err)
 }

@@ -59,14 +59,15 @@ type stewardLog struct {
 	gapOwner string // the steward whose earlier run lost gap; "" when not known
 
 	// mark stands on disk, outside the steward's data directory, while the log is in
-	// memory only. It is nil without a launcher and once the log is on disk.
+	// memory only or a gap was not sent yet. It is nil without a launcher.
 	mark     *logoutbox.Mark
-	markFrom time.Time
+	marked   *logoutbox.Loss // what mark says; nil when that is not known
+	markFrom time.Time       // nothing in memory before this is unsent
 
 	// What the last Next returned: the last item of each store, and whether gap
 	// was among them.
 	lastDisk, lastMemory *logoutbox.Item
-	gapReturned          bool
+	lastGap              *logoutbox.Item
 
 	// sending guards sender alone: a reconnect asks for it and must not wait for
 	// the disk.
@@ -99,15 +100,14 @@ func stewardLogFrom(ctx context.Context) *stewardLog {
 	return s
 }
 
-// setGapNow says that a log was discarded. A loss of the same owner before that stays
-// in the gap.
-func (s *stewardLog) setGapNow() {
-	now := time.Now().UTC()
-	from := now
-	if s.gap != nil && s.gapOwner != "" && s.gapOwner == s.owner {
+// noteDiscard says that a log was discarded, which held what this process logged since
+// from. A loss of the same owner before that stays in the gap.
+func (s *stewardLog) noteDiscard(from time.Time) {
+	if s.gap != nil && s.gapOwner != "" && s.gapOwner == s.owner && s.gap.Gap.From.Before(from) {
 		from = s.gap.Gap.From
 	}
-	s.setGap(from, now, true)
+	s.setGap(from, time.Now().UTC(), true)
+	s.gapOwner = s.owner
 }
 
 // setGap puts a gap of unknown size ahead of what is sent next.
@@ -178,7 +178,7 @@ func (s *stewardLog) openDisk() error {
 	}
 	s.reader = r
 	s.diskQueue().Flush()
-	s.updateMark()
+	_ = s.updateMark()
 	return nil
 }
 
@@ -192,7 +192,7 @@ func (s *stewardLog) bindDisk(r *logoutbox.Reader) error {
 		return err
 	}
 	if s.reader == nil { // else the read-only reader has passed over the same
-		s.setGapNow()
+		s.noteDiscard(s.started)
 	}
 	return r.Bind(s.owner)
 }
@@ -236,7 +236,7 @@ func (s *stewardLog) close() {
 	if q := s.diskQueue(); q != nil {
 		_ = q.Close()
 		if s.reading.TryLock() { // a read that hangs must not hold up the end
-			s.updateMark()
+			_ = s.updateMark()
 			s.reading.Unlock()
 		}
 	}
@@ -275,19 +275,22 @@ func (s *stewardLog) Bind(owner string) error {
 	}
 	// Opened before the owner is set, so that this call reports what it discards.
 	errs := []error{s.openForReading()}
-	isNew := s.owner != owner
+	from := s.started
+	if s.owner != "" {
+		from = time.Now().UTC() // the entries until now are not the new owner's
+	}
 	s.owner = owner
 	errs = append(errs, s.memory.Bind(owner))
 	if s.reader != nil {
 		errs = append(errs, s.reader.Bind(owner))
 	}
 	err := errors.Join(errs...)
-	if errors.Is(err, logoutbox.ErrDiscarded) {
-		s.setGapNow()
+	// The loss of another steward is not shown either.
+	if errors.Is(err, logoutbox.ErrDiscarded) || (s.gap != nil && s.gapOwner != "" && s.gapOwner != owner) {
+		s.lastGap = nil
+		s.noteDiscard(from)
 	}
-	if isNew {
-		s.bindMark()
-	}
+	_ = s.updateMark()
 	return err
 }
 
@@ -320,7 +323,7 @@ func reportBind(err error, log string, logger logging.Logger) {
 func (s *stewardLog) Next(limit int) (logoutbox.Batch, error) {
 	s.reading.Lock()
 	defer s.reading.Unlock()
-	s.lastDisk, s.lastMemory, s.gapReturned = nil, nil, false
+	s.lastDisk, s.lastMemory, s.lastGap = nil, nil, nil
 	if s.waiting {
 		return logoutbox.Batch{More: true}, errStillQueued
 	}
@@ -329,7 +332,7 @@ func (s *stewardLog) Next(limit int) (logoutbox.Batch, error) {
 	batch := logoutbox.Batch{More: q != nil && q.Busy()}
 	if s.gapIsDue(q) {
 		batch.Items = append(batch.Items, *s.gap)
-		s.gapReturned = true
+		s.lastGap = s.gap
 	}
 	own, err := s.memory.Next(limit - len(batch.Items))
 	s.lastMemory = join(&batch, own)
@@ -365,7 +368,7 @@ func (s *stewardLog) nextOnDisk(limit int) (logoutbox.Batch, error) {
 func (s *stewardLog) Commit(logoutbox.Item) error {
 	s.reading.Lock()
 	defer s.reading.Unlock()
-	if s.gapReturned {
+	if s.lastGap != nil && s.lastGap == s.gap {
 		s.gap = nil
 	}
 	var errs []error
@@ -374,8 +377,11 @@ func (s *stewardLog) Commit(logoutbox.Item) error {
 	}
 	if s.lastMemory != nil {
 		errs = append(errs, s.memory.Commit(*s.lastMemory))
+		if s.lastMemory.Entry != nil {
+			s.markFrom = s.lastMemory.Entry.Time
+		}
 	}
-	s.updateMark()
+	_ = s.updateMark()
 	return errors.Join(errs...)
 }
 

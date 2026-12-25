@@ -33,31 +33,32 @@ type drops struct {
 	Since time.Time `json:"since"`
 }
 
-func encodeDrops(d drops) ([]byte, error) {
-	object, err := json.Marshal(d)
+// encodeFixed returns v as dropsBytes bytes with a checksum.
+func encodeFixed(v any) ([]byte, error) {
+	object, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
 	}
 	room := dropsBytes - dropsSumBytes - 1
 	if len(object) > room {
-		return nil, errors.New("the loss record is too large")
+		return nil, errors.New("the record is too large")
 	}
 	body := append(object, bytes.Repeat([]byte{' '}, room-len(object))...)
 	return fmt.Appendf(nil, "%0*x %s", dropsSumBytes, crc32.ChecksumIEEE(body), body), nil
 }
 
-// decodeDrops parses the drops file. The checksum shows a torn write.
-func decodeDrops(data []byte) (drops, bool) {
+// decodeFixed parses what encodeFixed made. The checksum shows a torn write.
+func decodeFixed(data []byte, v any) bool {
 	if len(data) != dropsBytes || data[dropsSumBytes] != ' ' {
-		return drops{}, false
+		return false
 	}
 	body := data[dropsSumBytes+1:]
 	sum, err := strconv.ParseUint(string(data[:dropsSumBytes]), 16, 32)
-	if err != nil || uint32(sum) != crc32.ChecksumIEEE(body) {
-		return drops{}, false
-	}
-	var d drops
-	if json.Unmarshal(body, &d) != nil || !d.valid() {
+	return err == nil && uint32(sum) == crc32.ChecksumIEEE(body) && json.Unmarshal(body, v) == nil
+}
+
+func decodeDrops(data []byte) (d drops, ok bool) {
+	if !decodeFixed(data, &d) || !d.valid() {
 		return drops{}, false
 	}
 	return d, true
@@ -85,14 +86,17 @@ func readDrops(dir string) (d drops, ok bool) {
 	return drops{}, false
 }
 
-// createDrops writes a drops file that takes its full size at once, so that it
-// can be overwritten later when the disk is full.
-func createDrops(dir string, d drops) error {
-	data, err := encodeDrops(d)
+// writeFixed stores v in the file name of dir. The file takes its full size at once, so
+// that it can be overwritten later when the disk is full.
+func writeFixed(dir, name string, v any) error {
+	data, err := encodeFixed(v)
 	if err != nil {
 		return err
 	}
-	path := filepath.Join(dir, dropsName)
+	if updateFixed(dir, name, data) == nil {
+		return nil
+	}
+	path := filepath.Join(dir, name)
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
@@ -104,18 +108,13 @@ func createDrops(dir string, d drops) error {
 	return errors.Join(err, f.Close())
 }
 
-// updateDrops overwrites the drops file in place.
-func updateDrops(dir string, d drops) error {
-	data, err := encodeDrops(d)
-	if err != nil {
-		return err
-	}
-	f, info, err := openFile(filepath.Join(dir, dropsName), openUpdate)
+func updateFixed(dir, name string, data []byte) error {
+	f, info, err := openFile(filepath.Join(dir, name), openUpdate)
 	if err != nil {
 		return err
 	}
 	if info.Size() != dropsBytes {
-		return errors.Join(errors.New("the drops file has a wrong size"), f.Close())
+		return errors.Join(fmt.Errorf("%s has a wrong size", name), f.Close())
 	}
 	_, err = f.WriteAt(data, 0)
 	return errors.Join(err, f.Close())
@@ -133,8 +132,5 @@ func (w *Writer) saveDrops(at time.Time) error {
 }
 
 func (w *Writer) writeDrops() error {
-	if err := updateDrops(w.dir, w.lost); err != nil {
-		return createDrops(w.dir, w.lost)
-	}
-	return nil
+	return writeFixed(w.dir, dropsName, w.lost)
 }

@@ -2539,6 +2539,7 @@ func setupTwoNodeSharedStoreServers(t *testing.T) (*Server, *Server) {
 
 		tenantStore := tenant.NewStorageAdapter(storageManager.GetTenantStore())
 		tenantManager := tenant.NewManager(tenantStore, rbacManager)
+		seedTestRootTenant(t, tenantManager)
 		controllerSvc := service.NewControllerService(logger)
 		configSvc := service.NewConfigurationServiceV2(logger, storageManager, controllerSvc)
 		rbacSvc := service.NewRBACService(rbacManager)
@@ -3291,9 +3292,6 @@ func TestAccounts_ListIncludesRoles(t *testing.T) {
 	byName := map[string]AccountInfo{}
 	for _, a := range accounts {
 		byName[a.Username] = a
-	}
-	for _, name := range []string{"roles-user-0", "roles-user-1"} {
-		createSubjectForTenant(t, server, "tenant-roles", byName[name].ID, name)
 	}
 	rec := callHandleAssignSubjectRole(server, "tenant-roles", byName["roles-user-0"].ID, "role-alpha")
 	require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())

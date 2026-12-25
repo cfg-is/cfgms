@@ -159,9 +159,13 @@ type Trigger struct {
 	// a trigger stored before the field existed reads zero.
 	LastDisabledAt time.Time `json:"last_disabled_at,omitempty" yaml:"-"`
 
-	// Attention lists what an admin must look at (owner_unknown, not_pinned, stopped).
-	// It is computed on returned copies and never persisted.
+	// Attention lists what an admin must look at (owner_unknown, not_pinned, stopped,
+	// cannot_run). It is computed on returned copies and never persisted.
 	Attention []string `json:"attention,omitempty" yaml:"-"`
+
+	// StatusReason says why this node could not set the trigger up to fire (status error).
+	// It is found when the trigger is loaded and never persisted.
+	StatusReason string `json:"status_reason,omitempty" yaml:"-"`
 
 	// LastFire is the outcome of the trigger's last fire (fire.go). Server-set only.
 	LastFire *FireRecord `json:"last_fire,omitempty" yaml:"-"`
@@ -721,7 +725,7 @@ type TriggerFilter struct {
 	// CreatedBefore filters by creation date
 	CreatedBefore *time.Time `json:"created_before,omitempty"`
 
-	// Attention filters by attention marker: owner_unknown, not_pinned, stopped or any.
+	// Attention filters by attention marker: owner_unknown, not_pinned, stopped, cannot_run or any.
 	Attention string `json:"attention,omitempty"`
 
 	// Limit limits the number of results

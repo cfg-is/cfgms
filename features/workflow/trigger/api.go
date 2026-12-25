@@ -593,7 +593,7 @@ func (api *APIHandler) parseFilterFromQuery(r *http.Request) (*TriggerFilter, er
 	// Parse attention filter (ADR-036 Amendment 3)
 	attention := query.Get("attention")
 	if attention != "" && !ValidAttentionFilter(attention) {
-		return nil, fmt.Errorf("invalid attention parameter: must be owner_unknown, not_pinned, stopped or any")
+		return nil, fmt.Errorf("invalid attention parameter: must be owner_unknown, not_pinned, stopped, cannot_run or any")
 	}
 	filter.Attention = attention
 

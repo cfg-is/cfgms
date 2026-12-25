@@ -110,12 +110,12 @@ func TestDroppedLastEntrySurvivesARestart(t *testing.T) {
 }
 
 func TestInvalidDropsFileIsIgnored(t *testing.T) {
-	valid, err := encodeDrops(drops{Epoch: "ab", Seq: 9, Time: entry(9).Time})
+	valid, err := encodeFixed(drops{Epoch: "ab", Seq: 9, Time: entry(9).Time})
 	require.NoError(t, err)
 	require.Len(t, valid, dropsBytes)
-	tooHigh, err := encodeDrops(drops{Epoch: "ab", Seq: maxStored + 1, Time: entry(9).Time})
+	tooHigh, err := encodeFixed(drops{Epoch: "ab", Seq: maxStored + 1, Time: entry(9).Time})
 	require.NoError(t, err)
-	other, err := encodeDrops(drops{Epoch: "ab", Seq: 1234567, Time: entry(1).Time})
+	other, err := encodeFixed(drops{Epoch: "ab", Seq: 1234567, Time: entry(1).Time})
 	require.NoError(t, err)
 	for name, content := range map[string]string{
 		"empty": "", "garbage": strings.Repeat("x", dropsBytes), "short": string(valid[:100]),
