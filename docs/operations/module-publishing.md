@@ -287,8 +287,9 @@ required_modules:
   controller serves it only when the steward's own effective configuration requires that
   exact publisher/name/version and the bundle is approved.
 - The steward verifies the received bytes, applies its trust mode, installs the tree and
-  loads the module in the same apply. A failed pull fails only the resources of that
-  module; other resources still converge.
+  loads the module in the same apply. One fetch and install ends after 15 minutes. A
+  failed pull fails only the resources of that module; other resources still converge.
+  The status report names the failed module as `ERROR`, also when no resource uses it.
 
 Installed trees live at `C:\Program Files\CFGMS\modules\<name>\` (Windows) and
 `/usr/local/lib/cfgms/modules/<name>/` (Linux and macOS).

@@ -303,7 +303,8 @@ type ScriptRunStore interface {
 	CreateJob(ctx context.Context, job *ScriptRunJob) error
 	// GetRun returns ErrScriptRunNotFound when runID does not exist.
 	GetRun(ctx context.Context, runID string) (*ScriptRun, error)
-	// ListRuns returns runs newest first. An empty tenantID lists every tenant.
+	// ListRuns returns runs newest first, and runs created at the same time by run ID,
+	// so their order is the same on every page. An empty tenantID lists every tenant.
 	ListRuns(ctx context.Context, tenantID string, limit, offset int) ([]*ScriptRun, error)
 	// ListRunJobs returns a run's jobs oldest first.
 	ListRunJobs(ctx context.Context, runID string) ([]*ScriptRunJob, error)

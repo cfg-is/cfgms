@@ -242,6 +242,7 @@ type Server struct {
 	dnaStorageManager       *dnaStorage.Manager                      // Reports engine DNA storage (must be closed on Stop)
 	triggerManager          *workflowtrigger.TriggerManagerImpl      // Issue #414: Workflow trigger manager
 	triggerStore            business.TriggerStore                    // The trigger manager's store over the storage manager's; its background conversion must end before the storage manager closes
+	stopLogCleanup          func()                                   // Ends the background cleanup of the controller's own log; must run before the audit manager stops
 	stopExecutionCleanup    func()                                   // Ends the background cleanup of stored executions; must run before the storage manager closes
 	stopNonceCleanup        func()                                   // Ends the background removal of expired nonce store entries; must run before the storage manager closes
 	workflowEngine          *workflow.Engine                         // Issue #4609: owns approval-gate recovery; shut down on Stop
@@ -2797,8 +2798,13 @@ func (w *apiWiring) wireWorkflow() error {
 	stopCleanup := controllerrun.StartExecutionCleanup(s.storageManager.GetWorkflowExecutionStore(), logger,
 		storedExecutionCleanups()...)
 	s.stopExecutionCleanup = stopCleanup
+	// The same goes for older entries in the controller's own log. Its audit entries need
+	// the audit manager, which drains after this ends.
+	stopLogCleanup := s.startLogCleanup(logger)
+	s.stopLogCleanup = stopLogCleanup
 	w.openedStores.add(func() error {
 		stopCleanup()
+		stopLogCleanup()
 		return nil
 	})
 	workflowHandler, triggerMgr, workflowEngine, workflowModuleFactory := initializeWorkflowHandler(s.storageManager, s.triggerStore, w.moduleCache, workflowModuleRuntime, logger, secrets, s.configService, workflowScriptDeps{
@@ -4301,7 +4307,7 @@ func (s *Server) stopApprovalAndSessions() {
 
 // stopWorkflowEngineAndTriggers stops approval recovery, the workflow trigger
 // manager, the background conversion of its store and the cleanups of stored
-// executions and of expired nonces.
+// executions, of the controller's log and of expired nonces.
 func (s *Server) stopWorkflowEngineAndTriggers() {
 	// Stop approval recovery and cancel runs resumed from approvals; their
 	// claims lapse and another engine finishes them (Issue #4609).
@@ -4321,6 +4327,9 @@ func (s *Server) stopWorkflowEngineAndTriggers() {
 	controllerrun.StopTriggerConversion(s.triggerStore)
 	if s.stopExecutionCleanup != nil {
 		s.stopExecutionCleanup()
+	}
+	if s.stopLogCleanup != nil {
+		s.stopLogCleanup()
 	}
 	if s.stopNonceCleanup != nil {
 		s.stopNonceCleanup()

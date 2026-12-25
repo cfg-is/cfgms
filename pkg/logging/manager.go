@@ -183,6 +183,11 @@ func NewLoggingManager(config *LoggingConfig) (*LoggingManager, error) {
 	return manager, nil
 }
 
+// IsOpen reports whether the manager has a provider that it has not closed.
+func (m *LoggingManager) IsOpen() bool {
+	return m.isInitialized()
+}
+
 // isInitialized reports whether the manager is open for use.
 func (m *LoggingManager) isInitialized() bool {
 	m.lifecycle.RLock()

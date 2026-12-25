@@ -455,9 +455,8 @@ encrypted entries only.
 A workflow execution payload can hold a person's run signature (the key `run_signature`
 in `run_origin`, and in its nested `by`). The controller removes it in the background from
 the records of every tenant and status. It also shortens older error texts there: in the
-error fields of a run and of its steps and retries, at any depth, a text is cut after each
-of `business.StoredErrorValueMarkers`, and of a failed for loop only the number is removed.
-Error texts written now name a condition or a template as the workflow's author wrote it,
+error fields of a run and of its steps and retries, at any depth, a text with one of
+`business.StoredErrorValueMarkers` gets the form of those written now. Error texts written now name a condition or a template as the workflow's author wrote it,
 and count the passes of a for loop from 1. Nothing else in a record changes. A pass runs
 when the controller starts, then every hour, and 5 minutes after a pass that failed. A
 payload that contains the key or a marker and is not readable JSON, or whose `run_origin`
@@ -476,8 +475,36 @@ On SQLite, SQL triggers on `workflow_executions` record in `script_run_text_eras
 database file has to be compacted when a payload that contains those bytes in its run
 origin, or a marker in its errors, is changed or deleted, by whatever write: the
 cleanup, a later state of the execution, or pruning. The first open of an older database
-(schema version 5 of the SQLite provider) records it too. The script run store compacts
+(schema version 6 of the SQLite provider) records it too. The script run store compacts
 the file afterwards.
+
+## Cleanup of Stored Log Entries
+
+The controller brings older entries of the workflow engine and the webhook trigger in its
+own log files to the form of those written now (`workflow.PresentLogForm`): an entry names
+variables and expressions, and a full error keeps its time, step, error and stack trace.
+What entries written now do not have is cut or is `[removed]`. Every other entry stays byte for byte.
+
+- **Which files.** Those of the configured directory and prefix, and those of the default
+  directory (`/var/log/cfgms`, prefix `cfgms`) when the controller now logs elsewhere;
+  rotated and compressed files too. Only names in the provider's own form count.
+- **When.** A pass runs when the controller starts, then every hour, and 5 minutes after a
+  pass that failed. A file that changed in the last hour waits for a later pass, because
+  another process may still write to it; so does the last file of the process before a
+  restart. The open file of this controller is rotated only when it had such an entry
+  when the controller opened it. A file that has not changed since a pass is not read again until the controller restarts.
+- **How a file is replaced.** The new content is written beside the file, synced, given the
+  modification time and, except on Windows, the owner and mode of the file, and renamed
+  over it. After a crash there is
+  the old or the new file. A pass reads line by line and needs free space for one file.
+- **What cannot be read.** A line that is no readable entry is shortened in its text. A
+  damaged compressed file, or one with a line of more than 16 MiB, stays as it is; each pass
+  logs a warning that names the first such files.
+- **Log and audit trail.** The first pass after a start, and each later one that changed an
+  entry, has one log line and one audit entry `log_entries_cleaned` in the system tenant,
+  with the number of changed entries (`entries_changed`) and nothing of their content.
+
+Nothing is configured for this, and a node of the previous version can be started again.
 
 ## Trigger Store Configuration
 
@@ -495,7 +522,8 @@ trigger ID, and `ReplaceConfig` overwrites one that has not changed since it was
 leaves `updated_at` and every other column alone. SQLite has one controller and always
 allows them. SQL triggers on its table record in `script_run_text_erase` that the
 database file has to be compacted when a configuration that is not encrypted is replaced
-or deleted. The database store answers from the contract floor
+or deleted; the first open of a database with an older schema version records it too, for
+trigger configurations as for stored executions. The database store answers from the contract floor
 (`min_node_version` at 4 or above). A store without the interface is given encrypted
 configurations only.
 

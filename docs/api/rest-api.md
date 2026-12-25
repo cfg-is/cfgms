@@ -993,6 +993,12 @@ A library script runs only as a step of a workflow run: run it now or on a sched
 - When every matched steward is offline, the request is refused with `400` `NO_CONNECTED_TARGETS`; no run, job or queue entry is created.
 - `skip_offline` is not part of the signed envelope. `targets` still lists every steward the signature authorizes, the offline ones included, and the caller must be allowed to act on every matched steward, also one that is left out. The `operator_payload.dispatch` audit event names the signed targets and, when stewards were left out, how many in `skipped_offline_count`.
 
+#### GET /api/v1/runs
+
+Permission `steward:read-scripts`. Returns an array of runs, newest first. `limit` (default 50, clamped to 1-500) and `offset` (default 0) select the page; a page shorter than `limit` is the last one.
+
+Without `tenant` a tenant-scoped caller gets the runs of its own tenant only, and a root-scoped caller every run it may read ([Operational record reads](#operational-record-reads-and-the-root-crossing-rule)). `?tenant=<id>` lists the runs of exactly that tenant: a tenant-scoped caller names its own tenant or one below it, a root-scoped caller the root tenant or a tenant its crossing covers. A tenant-scoped caller of the root tenant needs a crossing for a tenant below it too. A tenant that needs a crossing the caller does not have answers `401` with the tenant-crossing challenge; any other tenant, an unknown one, an empty value and a repeated parameter answer `404` `TENANT_NOT_FOUND`. `503` `SERVICE_UNAVAILABLE` means the run service or the tenants could not be read. A run now with `?tenant=` belongs to the tenant it names, so its list is read with the same `?tenant=`.
+
 #### GET /api/v1/runs/{run_id} and GET /api/v1/runs/{run_id}/jobs
 
 A run of a library script carries the version it was pinned to. The run record returns:
@@ -1009,7 +1015,7 @@ A person's run now of a library script, which carries that person's signature ([
 
 `GET /api/v1/runs/{run_id}` adds `signed_by_name`, the username of the `signed_by` account, only for a caller who may read that account: the signer, or a caller that holds `account:get`, meets that permission's assurance requirement without a step-up or a tap, and has the account in its scope as `GET /api/v1/accounts/{username}` decides it. For every other caller, and when the account no longer exists or could not be read, the field is absent and the rest of the answer is the same. The list never carries it.
 
-**Permissions of one run.** `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` take `steward:read-scripts`, and `DELETE /api/v1/runs/{run_id}` takes `steward:execute-scripts`, as before. A caller that holds neither but holds `workflow:read` (the reads) or `workflow:execute` (the cancel) passes that permission's gate instead (its own assurance requirement; the cancel takes no tap under either permission) and reaches only a run a workflow execution started, in a tenant the caller may act in; any other run answers `404` `NOT_FOUND`, as a run of another tenant does. `GET /api/v1/runs` (the list) is unchanged.
+**Permissions of one run.** `GET /api/v1/runs/{run_id}` and `GET /api/v1/runs/{run_id}/jobs` take `steward:read-scripts`, and `DELETE /api/v1/runs/{run_id}` takes `steward:execute-scripts`, as before. A caller that holds neither but holds `workflow:read` (the reads) or `workflow:execute` (the cancel) passes that permission's gate instead (its own assurance requirement; the cancel takes no tap under either permission) and reaches only a run a workflow execution started, in a tenant the caller may act in; any other run answers `404` `NOT_FOUND`, as a run of another tenant does. `GET /api/v1/runs` (the list) takes `steward:read-scripts` only.
 
 ### Run now of a library script
 
@@ -1232,25 +1238,29 @@ What an action does:
 #### GET /api/v1/osquery/catalog
 
 Lists the catalog queries a fleet query may run, sorted by `id`, each with its parameter
-schema sorted by name. The query text is never returned.
+schema sorted by name and the platforms it exists for. The query text is never returned.
 
 **Required permission:** `osquery:list-catalog`
 
 Response (excerpt):
 
 ```json
-{"data": [{"id": "host_info", "params": []},
-          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}]}],
+{"data": [{"id": "host_info", "params": [], "platforms": ["darwin", "linux", "windows"]},
+          {"id": "installed_packages", "params": [], "platforms": ["linux"]},
+          {"id": "listening_ports", "params": [{"name": "protocol_num", "type": "enum", "allowed_values": ["6", "17"]}],
+           "platforms": ["darwin", "linux", "windows"]}],
  "timestamp": "2026-11-22T14:03:05Z"}
 ```
 
-A parameter's `type` is `enum` or `charset`; `allowed_values` is present for `enum` parameters only.
+A parameter's `type` is `enum`: its value must be one of `allowed_values`.
 
 #### POST /api/v1/osquery/query
 
 Runs one catalog query on every steward the `selector` matches, except a deregistered or
 revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
-responding. The query is dispatched from the controller node that serves the request.
+responding. A steward has 10 seconds to answer. The query is dispatched from the controller node that serves the request.
+One node answers at most 8 of these requests at a time; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
+The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
 **Required permission:** `osquery:execute` (strong assurance with a presence tap: an
@@ -1263,11 +1273,12 @@ subtree is used).
 
 ```json
 {"data": {
-  "summary": {"matched": 3, "answered": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
+  "summary": {"matched": 4, "answered": 1, "partial": 1, "not_connected": 1, "failed": 1, "queried_at": "2026-11-22T14:03:05.123Z"},
   "results": [
     {"steward_id": "s-1", "rows": [{"hostname": "h"}], "outcome": "answered"},
     {"steward_id": "s-2", "error": "osquery: steward not connected to osquery stream", "outcome": "not_connected", "last_seen": "2026-11-22T13:40:00Z"},
-    {"steward_id": "s-3", "error": "...", "outcome": "failed"}
+    {"steward_id": "s-3", "error": "osquery: not available on the steward: osquery is not installed on this device", "outcome": "failed"},
+    {"steward_id": "s-4", "rows": [{"hostname": "h"}], "reason": "the device cut the answer: row limit of 5000 rows reached", "outcome": "partial"}
   ]},
  "timestamp": "2026-11-22T14:03:06Z"}
 ```
@@ -1278,11 +1289,12 @@ subtree is used).
 |-------|---------|
 | `matched` | Number of stewards the selector matched, without the deregistered and revoked ones; equals the number of entries in `results` |
 | `answered` | Number of results with outcome `answered` |
+| `partial` | Number of results with outcome `partial` |
 | `not_connected` | Number of results with outcome `not_connected` |
 | `failed` | Number of results with outcome `failed` |
 | `queried_at` | UTC time the controller dispatched the query |
 
-`answered + not_connected + failed == matched` always holds. A selector that matches no
+`answered + partial + not_connected + failed == matched` always holds. A selector that matches no
 steward returns 200 with all counts `0`, `queried_at` set, and `results` an empty array.
 
 Result fields (one entry per matched steward):
@@ -1291,17 +1303,19 @@ Result fields (one entry per matched steward):
 |-------|---------|
 | `steward_id` | The steward |
 | `rows` | Result rows, each a map of column name to value; omitted when there are none |
-| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` |
-| `outcome` | Always present: `answered`, `not_connected` or `failed` |
-| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on `answered` and `failed` results |
+| `error` | Error text; set on `not_connected` and `failed` results, omitted on `answered` and `partial` |
+| `reason` | Why the rows of a `partial` result are not complete; omitted on every other result |
+| `outcome` | Always present: `answered`, `partial`, `not_connected` or `failed` |
+| `last_seen` | UTC time of the steward's last heartbeat in the fleet record. Present on a `not_connected` result when a check-in is on record; absent when the steward has never checked in, and absent on every other result |
 
 `outcome` values:
 
 | Value | Set when |
 |-------|----------|
-| `answered` | The steward returned a result; `rows` may be empty |
+| `answered` | The steward returned the whole result; `rows` may be empty |
+| `partial` | The steward returned an answer, but not all rows. `reason` says why: the device cut it at its row limit (5000) or size limit (4 MiB), or the controller cut it at the limit for one device (8 MiB) or for all devices of the whole question (32 MiB). `rows` is absent when no row fitted |
 | `not_connected` | The steward has no open query stream on the controller node that served the request, so nothing was sent to it. `error` is set. `last_seen` is the time of its last heartbeat in the fleet record; it is absent when the steward has never checked in |
-| `failed` | Any other dispatch error: the controller refused to send the query to the steward (for example a locked-down steward), could not send it, or the query ended in an error. `error` has the text |
+| `failed` | Any other end. The controller sent no query: the steward is locked down, its operating system is not known yet, or the catalog query does not exist for its platform. Or the steward gave no rows: it refused the query, was busy, has no osquery that it may run, stopped the query, sent an answer in a wrong form, or did not answer in time. `error` has the text |
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1316,6 +1330,7 @@ Result fields (one entry per matched steward):
 | 403 | `CROSS_TENANT` | The selector's tenant path names a tenant outside the caller's subtree, or does not resolve |
 | 404 | `STEWARD_NOT_FOUND` | A matched steward is in a tenant the caller may not act on, or has no tenant |
 | 500 | `INTERNAL_ERROR` | The fleet selector could not be resolved |
+| 503 | `LIVE_QUERY_BUSY` | This node already answers 8 live queries; no steward was asked. Try again in a few seconds |
 | 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
 
 ### Steward Service and Process Actions
