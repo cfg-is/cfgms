@@ -338,7 +338,7 @@ result, or `Result:` with the same text as `cfg steward run-result` for a job th
 controller ended or that was cancelled. A job's stderr
 goes to cfg's stderr stream under `=== <key> stderr ===`, capped at 64 KB with a
 truncation warning, with every control character other than newline, carriage
-return and tab replaced by `?`.
+return and tab, and every Unicode bidirectional control, replaced by `?`.
 
 `cfg steward run-command --wait` and `cfg steward run-script --wait` exit
 non-zero when the run does not end `completed` with every job completed; the
