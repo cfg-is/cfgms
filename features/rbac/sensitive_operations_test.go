@@ -5,6 +5,7 @@ package rbac
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -23,6 +24,7 @@ func TestValidateSensitiveOperation(t *testing.T) {
 		opCtx   *SensitiveOperationContext
 		wantErr bool
 		errType error
+		errText string
 	}{
 		{
 			name: "valid operation with justification",
@@ -57,6 +59,8 @@ func TestValidateSensitiveOperation(t *testing.T) {
 				Justification: "short",
 			},
 			wantErr: true,
+			errType: ErrJustificationLength,
+			errText: "minimum 10 bytes",
 		},
 		{
 			name: "justification too long",
@@ -65,9 +69,24 @@ func TestValidateSensitiveOperation(t *testing.T) {
 				SubjectID:     "user-123",
 				TenantID:      "tenant-123",
 				ResourceID:    "role-456",
-				Justification: string(make([]byte, 1001)), // 1001 characters
+				Justification: string(make([]byte, 1001)),
 			},
 			wantErr: true,
+			errType: ErrJustificationLength,
+			errText: "maximum 1000 bytes",
+		},
+		{
+			name: "justification length is counted in bytes, not characters",
+			opCtx: &SensitiveOperationContext{
+				OperationType: SensitiveOpDeleteRole,
+				SubjectID:     "user-123",
+				TenantID:      "tenant-123",
+				ResourceID:    "role-456",
+				Justification: strings.Repeat("é", 501), // 1002 bytes
+			},
+			wantErr: true,
+			errType: ErrJustificationLength,
+			errText: "maximum 1000 bytes",
 		},
 		{
 			name:    "nil operation context",
@@ -85,6 +104,7 @@ func TestValidateSensitiveOperation(t *testing.T) {
 				if tt.errType != nil {
 					assert.ErrorIs(t, err, tt.errType)
 				}
+				assert.ErrorContains(t, err, tt.errText)
 			} else {
 				assert.NoError(t, err)
 			}
