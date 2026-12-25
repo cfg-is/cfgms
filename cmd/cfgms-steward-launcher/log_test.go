@@ -194,7 +194,10 @@ func TestSupervise_ADiskThatHangsDoesNotHoldItUp(t *testing.T) {
 	}
 	cancel()
 	select {
-	case <-done:
+	case err := <-done:
+		if err != nil {
+			t.Errorf("Supervise: %v", err)
+		}
 	case <-time.After(30 * time.Second):
 		t.Fatal("the launcher did not stop")
 	}
