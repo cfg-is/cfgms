@@ -719,8 +719,22 @@ func (e *Engine) StartApprovalRecovery(ctx context.Context, interval time.Durati
 // Shutdown stops the approval sweep and cancels runs resumed from approvals. Their
 // claims stay in the store, so another engine finishes them once the lease lapses.
 func (e *Engine) Shutdown() {
+	e.backgroundMu.Lock()
 	e.baseCancel()
+	e.backgroundMu.Unlock()
 	e.background.Wait()
+}
+
+// startBackground adds a goroutine for Shutdown to wait for, which the caller then starts
+// and ends with background.Done. It returns false once Shutdown has begun.
+func (e *Engine) startBackground() bool {
+	e.backgroundMu.Lock()
+	defer e.backgroundMu.Unlock()
+	if e.baseCtx.Err() != nil {
+		return false
+	}
+	e.background.Add(1)
+	return true
 }
 
 // budgetOf returns what a grant-bound execution has consumed of its bounds, or nil for

@@ -213,16 +213,8 @@ var roListen = quictransport.Listen
 
 func newROServer(t *testing.T) *roServer {
 	t.Helper()
-	mgr, err := cert.NewManager(&cert.ManagerConfig{
-		StoragePath: t.TempDir(),
-		CAConfig:    &cert.CAConfig{Organization: "CFGMS Report-Only Test CA", Country: "US", ValidityDays: 30},
-	})
-	require.NoError(t, err)
+	mgr, serverCert := newPooledCA(t)
 	caPEM, err := mgr.GetCACertificate()
-	require.NoError(t, err)
-	serverCert, err := mgr.GenerateServerCertificate(&cert.ServerCertConfig{
-		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 30,
-	})
 	require.NoError(t, err)
 	serverTLS, err := cert.CreateServerTLSConfig(serverCert.CertificatePEM, serverCert.PrivateKeyPEM, caPEM, tls.VersionTLS13)
 	require.NoError(t, err)
@@ -321,9 +313,9 @@ func newROFixture(t *testing.T, trustMode TrustSource) *roFixture {
 	t.Helper()
 	ciReportOnFailure(t)
 	srv := newROServer(t)
-	clientCert, err := srv.mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: roStewardID, ClientID: roStewardID, ValidityDays: 30})
-	require.NoError(t, err)
+	clientCert := issueStewardCert(t, srv.mgr, &cert.ClientCertConfig{CommonName: roStewardID, ClientID: roStewardID, ValidityDays: 30})
 	dir := t.TempDir()
+	seedPooledCA(t, dir)
 	require.NotNil(t, buildClientCertManagerAtPath(dir, string(clientCert.CertificatePEM), string(clientCert.PrivateKeyPEM), "", logging.NewNoopLogger()))
 	id := StewardIdentity{
 		StewardID:        roStewardID,
@@ -645,10 +637,10 @@ func TestConnectReportOnly_SwappedTransportAddress_RefusedByHandshake(t *testing
 }
 
 // The S9 certificate renewer keeps working on the report-only link: a
-// short-lived certificate is renewed in-process while report-only and the link
-// stays connected.
+// certificate inside its renewal window is renewed in-process while report-only
+// and the link stays connected.
 func TestConnectReportOnly_CertificateRenewerKeepsWorking(t *testing.T) {
-	h := newLifecycleHarness(t, 8*time.Second, time.Hour)
+	h, lc := newDueLifecycle(t, lifecycleInWindow)
 	dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
 	_ = h.tc.Disconnect(dctx)
 	_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
@@ -666,7 +658,7 @@ func TestConnectReportOnly_CertificateRenewerKeepsWorking(t *testing.T) {
 	require.Eventually(t, ro.ControlStreamConnected, 10*time.Second, 50*time.Millisecond)
 	original := h.newestClientSerial(t)
 
-	lc := h.lifecycle(t)
+	lc.tc = ro
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { lc.Run(ctx); close(done) }()

@@ -968,6 +968,9 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMP WITH TIME ZONE;",
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS script_version TEXT NOT NULL DEFAULT '';",
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS script_hash TEXT NOT NULL DEFAULT '';",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS api_access_withheld BOOLEAN NOT NULL DEFAULT FALSE;",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS api_access_command TEXT NOT NULL DEFAULT '';",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS api_access_prev_command TEXT NOT NULL DEFAULT '';",
 		"CREATE INDEX IF NOT EXISTS idx_script_run_jobs_run_id ON cfgms_script_run_jobs(run_id);",
 		"CREATE INDEX IF NOT EXISTS idx_script_run_jobs_open ON cfgms_script_run_jobs(status) WHERE status IN ('pending', 'dispatched');",
 		`CREATE TABLE IF NOT EXISTS cfgms_execution_grants (

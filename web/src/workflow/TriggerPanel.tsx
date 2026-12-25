@@ -119,6 +119,9 @@ function attentionMarkers(t: TriggerItem): { key: string; text: string; tone: st
           tone: 'crit',
         })
         break
+      case 'cannot_run':
+        markers.push({ key: a, text: `Does not run: ${t.status_reason ?? 'the controller could not set it up'}`, tone: 'crit' })
+        break
       default:
         markers.push({ key: a, text: a, tone: 'neutral' })
     }

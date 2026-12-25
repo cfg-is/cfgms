@@ -261,6 +261,31 @@ func TestReadmissionThroughPeerNode_FirstConnectToTheOldNode(t *testing.T) {
 	c.a.requireAcceptsCommand(t)
 }
 
+// TestReadmissionThroughPeerNode_PeerServesBoth: node B serves the rotation and the
+// re-admission, so the entry of node A is active all the time, and then the steward
+// connects to A.
+func TestReadmissionThroughPeerNode_PeerServesBoth(t *testing.T) {
+	c := newReadmissionCluster(t)
+	priv := c.enrol(t, c.a)
+	c.b.connect()
+
+	c.rotateThrough(t, c.b)
+	c.readmitThrough(t, c.b, priv)
+	require.Equal(t, "active", c.a.entryStatus(t), "precondition: node A saw nothing of the rotation")
+	for _, n := range c.nodes() {
+		n.requireShows(t, "registered")
+		n.requireAcceptsCommand(t)
+	}
+
+	c.a.connect()
+
+	assert.Equal(t, business.StewardStatusActive, c.recordStatus(t))
+	for _, n := range c.nodes() {
+		n.requireShows(t, "active")
+		n.requireAcceptsCommand(t)
+	}
+}
+
 // TestReadmissionThroughPeerNode_NodeStartedWhileArchived: a node that starts while the
 // record is archived loads that status, and the refresh is then served by the other node.
 func TestReadmissionThroughPeerNode_NodeStartedWhileArchived(t *testing.T) {

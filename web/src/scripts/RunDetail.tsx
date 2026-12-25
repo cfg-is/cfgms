@@ -8,7 +8,7 @@
  * after a confirm dialog. A run the script step of a workflow execution started
  * (run now of a library script) also names that workflow and execution.
  *
- * Security A9.1: run IDs, device IDs, statuses, result_detail, output, stderr,
+ * Security A9.1: run IDs, device IDs, statuses, result_detail, note, output, stderr,
  * and server error messages are untrusted-origin data — rendered as JSX text
  * nodes only, never dangerouslySetInnerHTML, and never placed in an attribute
  * other than a React key.
@@ -205,6 +205,11 @@ export default function RunDetail({ runId, onClose }: RunDetailProps) {
                         data-testid="run-job-result-detail"
                       >
                         {j.result_detail}
+                      </span>
+                    )}
+                    {j.note !== '' && (
+                      <span className="mono2" style={RESULT_DETAIL_STYLE} data-testid="run-job-note">
+                        {j.note}
                       </span>
                     )}
                   </td>

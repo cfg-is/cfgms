@@ -122,6 +122,10 @@ type ControlPlaneProvider interface {
 
 	// Reconnect tears down the current connection and re-establishes it without
 	// cancelling the provider's internal context (client mode only).
+	// Every call on a started provider leads to a dial that starts after the call,
+	// also when a reconnect attempt is already running: that attempt does not count as
+	// the answer, and its backoff wait does not delay the dial. Reconnect may return
+	// before the new connection is up. After Stop it dials nothing.
 	// Returns an error if called on a server-mode provider.
 	Reconnect(ctx context.Context) error
 

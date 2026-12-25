@@ -2045,9 +2045,9 @@ func (s *ControllerService) markEntryStatus(stewardID string) entryStatusMark {
 // status contact does not end is promoted too when the record (status durable) holds none:
 // another node ended it. That needs seen, the entry's mark from before the record was
 // read, to be its mark still: a status set since is newer than durable. It reports
-// whether the durable record must become active too: the entry was promoted, or the
-// record is lost, which a steward that went silent while this node ran is in its record
-// only. The caller holds s.mu.
+// whether the durable record must become active too: the entry was promoted, or only the
+// record is lost (the steward went silent while this node ran) or registered (another node
+// re-admitted it and this node's entry was active all the time). The caller holds s.mu.
 func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool, seen entryStatusMark, durable business.StewardStatus) (persist bool) {
 	existing.LastHeartbeat = now
 	existing.LastContact = now
@@ -2055,7 +2055,7 @@ func refreshEnsuredLocked(existing *StewardInfo, now time.Time, tampered bool, s
 	if tampered {
 		existing.setStatus(string(business.StewardStatusTampered))
 	}
-	persist = durable == business.StewardStatusLost
+	persist = durable == business.StewardStatusLost || durable == business.StewardStatusRegistered
 	endedElsewhere := durable != "" && !heldOnContact(string(durable)) && unchanged
 	if activeOnContact(existing.Status) || (endedElsewhere && heldOnContact(existing.Status)) {
 		existing.setStatus("active")
@@ -2945,24 +2945,30 @@ func fleetTenantFallback(tenantID, dnaRecordTenant string, mappingReadable bool)
 // when the entry is registered or active but the steward went silent, which is written
 // to the record only, by the node that served it or by heartbeat.LostSweep
 // (recordedLostSince). It also decides when the entry is registered and the record is
-// active: the steward registered here and connected to a peer node.
+// active: the steward registered here and connected to a peer node. And it decides when
+// the entry is active but another node set the record to registered, a re-admission that
+// no connect has followed yet (recordedRegisteredSince).
 func FleetStatus(local string, lastContact time.Time, rec *business.StewardRecord) string {
-	if rec == nil || rec.Status == "" {
+	if rec == nil || rec.Status == "" || !recordDecides(local, lastContact, rec) {
 		return local
 	}
-	if local == string(business.StewardStatusLost) || heldOnContact(local) || heldOnContact(string(rec.Status)) {
-		return string(rec.Status)
+	return string(rec.Status)
+}
+
+// recordDecides is the rule of FleetStatus for a steward that has a record with a status.
+func recordDecides(local string, lastContact time.Time, rec *business.StewardRecord) bool {
+	if heldOnContact(local) || heldOnContact(string(rec.Status)) {
+		return true
 	}
 	switch business.StewardStatus(local) {
-	case business.StewardStatusRegistered, business.StewardStatusActive:
-		if recordedLostSince(lastContact, rec) {
-			return string(business.StewardStatusLost)
-		}
+	case business.StewardStatusLost:
+		return true
+	case business.StewardStatusRegistered:
+		return rec.Status == business.StewardStatusActive || recordedLostSince(lastContact, rec)
+	case business.StewardStatusActive:
+		return recordedLostSince(lastContact, rec) || recordedRegisteredSince(lastContact, rec)
 	}
-	if local == string(business.StewardStatusRegistered) && rec.Status == business.StewardStatusActive {
-		return string(business.StewardStatusActive)
-	}
-	return local
+	return false
 }
 
 // recordedLostSince reports whether rec is lost and this node, whose last contact with
@@ -2978,6 +2984,19 @@ func recordedLostSince(lastContact time.Time, rec *business.StewardRecord) bool 
 		return false
 	}
 	return !rec.LastSeen.Before(lastContact) || time.Since(lastContact) > stewardOfflineAfter
+}
+
+// recordedRegisteredSince reports whether rec is registered and this node, whose last
+// contact with the steward was at lastContact, has nothing that contradicts it. That is so
+// when the status was set after that contact, and when the last contact is older than
+// stewardOfflineAfter. A heartbeat sets LastSeen too and leaves the record registered, but
+// then LastSeen is LastHeartbeatAt: the last write was no change of status.
+func recordedRegisteredSince(lastContact time.Time, rec *business.StewardRecord) bool {
+	if rec.Status != business.StewardStatusRegistered || rec.LastSeen.IsZero() {
+		return false
+	}
+	set := rec.LastSeen.After(lastContact) && rec.LastSeen.After(rec.LastHeartbeatAt)
+	return set || time.Since(lastContact) > stewardOfflineAfter
 }
 
 // UseRecordedHeartbeat gives i, a copy of a registry entry or an entry built from
