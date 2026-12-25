@@ -489,6 +489,55 @@ func TestNotifyLocked(t *testing.T) {
 	}
 }
 
+// A lock that is recorded and sent while a report is being answered reaches the steward
+// after that answer, so the lock is the last thing it is told.
+func TestLockdown_ALockIsNotFollowedByAnOlderRelease(t *testing.T) {
+	for name, release := range map[string]func(*fleet.Lockdown) error{
+		"report": func(ld *fleet.Lockdown) error { return ld.OnReport(context.Background(), "s1", reportsLocked) },
+		"notify": func(ld *fleet.Lockdown) error { return ld.NotifyTransition(context.Background(), "s1") },
+	} {
+		t.Run(name, func(t *testing.T) {
+			store := newStewardStore(t)
+			registerSteward(t, store, "s1", business.StewardStatusActive)
+			held := &heldReadStore{StewardStore: store, read: make(chan struct{}), resume: make(chan struct{})}
+			ld := fleet.NewLockdown(held, logging.NewNoopLogger())
+			link := newMemoryLink(t, ld).connect(t)
+
+			released, locked := make(chan error, 1), make(chan error, 1)
+			go func() { released <- release(ld) }()
+			<-held.read
+			setStatus(t, store, "s1", business.StewardStatusTampered, business.StewardStatusActive)
+			go func() { locked <- ld.NotifyLocked(context.Background(), "s1") }()
+			assert.Never(t, func() bool { return len(link.snapshot()) > 0 }, 200*time.Millisecond, 5*time.Millisecond,
+				"nothing is sent between the read and the send of the release")
+			close(held.resume)
+
+			require.NoError(t, <-released)
+			require.NoError(t, <-locked)
+			assert.Equal(t, []bool{false, true}, link.snapshot())
+		})
+	}
+}
+
+// heldReadStore is a real StewardStore whose first read, once done, is held until resume
+// is closed.
+type heldReadStore struct {
+	business.StewardStore
+	once         sync.Once
+	read, resume chan struct{}
+}
+
+func (s *heldReadStore) GetSteward(ctx context.Context, id string) (*business.StewardRecord, error) {
+	record, err := s.StewardStore.GetSteward(ctx, id)
+	first := false
+	s.once.Do(func() { first = true })
+	if first {
+		close(s.read)
+		<-s.resume
+	}
+	return record, err
+}
+
 // flakyReadStore is a real StewardStore whose reads fail while fail is set.
 type flakyReadStore struct {
 	business.StewardStore
