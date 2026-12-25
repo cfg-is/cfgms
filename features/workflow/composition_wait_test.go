@@ -68,21 +68,40 @@ func TestComposition_ACancelledRunEndsBeforeItsStep(t *testing.T) {
 	}
 }
 
-// A run cancelled while it waits at a breakpoint ends: the step that started it, which
-// waits for that end, does not hang on a debugger that sends nothing more.
+// A run cancelled while it waits at a breakpoint ends as cancelled: the step that started
+// it, which waits for that end, does not hang on a debugger that sends nothing more. The
+// step it was paused on does not run, also when that step would ignore the cancel.
 func TestDebugBreakpoint_ACancelledRunLeavesIt(t *testing.T) {
-	engine, _ := createTestEngineWithDebug(t)
-	debugger := engine.GetDebugEngine()
-	run, err := engine.ExecuteWorkflow(execStoreCtx("client-1"), Workflow{Name: "debugged", Steps: []Step{
-		delayStep("first", 300*time.Millisecond), delayStep("second", time.Minute)}}, nil)
-	require.NoError(t, err)
-	session, err := debugger.StartDebugSession(execStoreCtx("client-1"), run.ID, DebugSettings{})
-	require.NoError(t, err)
-	_, err = debugger.SetBreakpoint(session.ID, "second", nil)
-	require.NoError(t, err)
-	eventually(t, "the run waits at the breakpoint", func() bool { return run.GetStatus() == StatusPaused })
+	addToGroup := Step{Name: "second", Type: StepTypeWaitGroup,
+		WaitGroup: &WaitGroupConfig{Name: "group", Action: WaitGroupActionAdd, Count: 1}}
+	cancel := func(_ DebugEngine, _ string, run *WorkflowExecution) error { run.Cancel(); return nil }
+	stop := func(debugger DebugEngine, sessionID string, _ *WorkflowExecution) error {
+		return debugger.StepExecution(sessionID, DebugActionStop)
+	}
+	for name, tc := range map[string]struct {
+		paused Step
+		end    func(DebugEngine, string, *WorkflowExecution) error
+	}{
+		"cancel, the step honors it":     {delayStep("second", time.Minute), cancel},
+		"cancel, the step ignores it":    {addToGroup, cancel},
+		"debugger stop, step ignores it": {addToGroup, stop},
+	} {
+		t.Run(name, func(t *testing.T) {
+			engine, _ := createTestEngineWithDebug(t)
+			debugger := engine.GetDebugEngine()
+			run, err := engine.ExecuteWorkflow(execStoreCtx("client-1"), Workflow{Name: "debugged", Steps: []Step{
+				delayStep("first", 300*time.Millisecond), tc.paused}}, nil)
+			require.NoError(t, err)
+			session, err := debugger.StartDebugSession(execStoreCtx("client-1"), run.ID, DebugSettings{})
+			require.NoError(t, err)
+			_, err = debugger.SetBreakpoint(session.ID, "second", nil)
+			require.NoError(t, err)
+			eventually(t, "the run waits at the breakpoint", func() bool { return run.GetStatus() == StatusPaused })
 
-	run.Cancel()
-	awaitDone(t, run)
-	assert.Equal(t, StatusCancelled, run.GetStatus())
+			require.NoError(t, tc.end(debugger, session.ID, run))
+			awaitDone(t, run)
+			assert.Equal(t, StatusCancelled, run.GetStatus())
+			assert.Len(t, run.GetStepResults(), 1, "only the first step ran, not the one the run was paused on")
+		})
+	}
 }
