@@ -114,8 +114,11 @@ When the founder says "I want…", "we need…", "let's add…":
    filed by `techlead` with `file-private-fix` (canon
    `2026-12-23-agent-found-security-fixes-are-filed-and-built-private`).
    Only the founder makes a private item public. An owner builds a `Ready`
-   private item with `po-act.sh dispatch --private <ITEM_ID>`; no agent sets
-   one to `Ready` on its own.
+   private item with `po-act.sh dispatch --private <ITEM_ID>`. Reeve sets a
+   private security draft to `Ready` when the tools can build it. It is a
+   fix, and it does not wait for the founder (same canon entry). Making it
+   public stays the founder's (`--release-private`). No other agent sets it
+   to `Ready`.
    Put `<!-- owner-flow -->` in a draft only on the founder's direction,
    never with `<!-- private-security-draft -->`.
 9. **Protected paths.** The protected-path judge approves them on the host
