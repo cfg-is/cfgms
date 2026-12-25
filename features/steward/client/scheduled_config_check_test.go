@@ -17,6 +17,7 @@ import (
 
 	controllerpb "github.com/cfgis/cfgms/api/proto/controller"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
+	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	grpcDP "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 )
@@ -421,4 +422,31 @@ func TestScheduledCheck_IsMadeByTheConvergenceLoopOnly(t *testing.T) {
 	awaitClosed(t, third.entered, "the third check of the loop")
 	id := heldConfig.contentID
 	assert.Equal(t, []string{"", id, id, id}, f.sess.askedFor())
+}
+
+// Each run report carries the identifier of the configuration that the run applied,
+// which tells the controller whose configuration that was.
+func TestRunReport_NamesTheConfigurationTheRunApplied(t *testing.T) {
+	f := newHoldingFixture(t, heldConfig)
+	capture, ok := f.c.controlPlane.(*eventCapture)
+	require.True(t, ok)
+	requireReported := func(want string) {
+		t.Helper()
+		var reported []interface{}
+		for _, e := range drainEvents(capture.events) {
+			if e.Type == cpTypes.EventConfigApplied {
+				reported = append(reported, e.Details["config_id"])
+			}
+		}
+		require.Equal(t, []interface{}{want}, reported)
+	}
+	requireReported(heldConfig.contentID)
+
+	f.script(unchangedPull())
+	f.requireRunApplies(t, heldConfig)
+	requireReported(heldConfig.contentID)
+
+	f.script(f.deliver(t, changedConfig))
+	require.NoError(t, f.c.syncConfigNow(context.Background(), "sync-changed", nil))
+	requireReported(changedConfig.contentID)
 }

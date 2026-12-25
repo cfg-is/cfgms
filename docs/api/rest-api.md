@@ -2001,6 +2001,9 @@ characters; neither may contain control characters (`400 INVALID_ROLE`). A malfo
 ID or a list of more than 100 is refused with `400 VALIDATION_ERROR`. An empty or omitted
 `permissions` makes a role with no permission.
 
+**Query set:** `query_set_id` is optional; a role created without it has
+`minimal-technician`. See [Query sets](#query-sets).
+
 A refused request stores nothing.
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
@@ -2053,8 +2056,9 @@ through an update. Tenant scope, system-role status, hierarchy links and creatio
 time are carried over from the stored role.
 
 **Request Body:** `name`, `description` and `permissions`, validated as for
-POST /api/v1/rbac/roles. They replace the stored values. An ID that is not listed is refused
-also when the role already holds it: leave it out to remove it.
+POST /api/v1/rbac/roles, and optionally `query_set_id`. They replace the stored values. An ID
+that is not listed is refused also when the role already holds it: leave it out to remove it.
+Without `query_set_id`, or with an empty one, the role keeps its query set.
 
 #### DELETE /api/v1/rbac/roles/{id}
 
@@ -2073,6 +2077,80 @@ Delete a role of the caller's own tenant or a tenant below it.
 
 **Tenant scope:** a role of any other tenant returns `404 ROLE_NOT_FOUND`, or, for a root
 caller without a tenant crossing, `401` with the crossing challenge.
+
+#### Query sets
+
+A query set names the fact kinds and osquery tables a caller may ask for, and whether it
+allows raw queries (`allow_raw`). With a set that allows them, a person and an agent account
+alike may write a raw query; API keys and scripts may not. Every role has one set
+(`query_set_id` in the role create, read, list and update bodies). The set is stored and
+managed now; the query workspace that follows enforces it, the rule for raw queries included.
+It does not change who may run `osquery:execute`.
+
+| Route | Permission | Assurance |
+|---|---|---|
+| `GET /api/v1/rbac/query-sets` | `rbac:list-query-sets` | Strong |
+| `GET /api/v1/rbac/query-sets/kinds` | `rbac:list-query-sets` | Strong |
+| `GET /api/v1/rbac/query-sets/{id}` | `rbac:read-query-set` | Strong |
+| `POST /api/v1/rbac/query-sets` | `rbac:create-query-set` | Strong and a presence tap |
+| `PUT /api/v1/rbac/query-sets/{id}` | `rbac:update-query-set` | Strong and a presence tap |
+| `DELETE /api/v1/rbac/query-sets/{id}` | `rbac:delete-query-set` | Strong and a presence tap |
+
+**Shipped sets** are `minimal-technician`, `agent-default` and `all`. They are computed by
+the controller from the reviewed table list, are marked `read_only`, and a change is
+`403 SHIPPED_QUERY_SET_IMMUTABLE`. Fact kinds marked `private` (they return command lines,
+arguments or script text) are in `all` only, among the shipped sets. In the catalogue of
+`/query-sets/kinds`, `command_lines` marks a table that is not private but shows command
+lines or script text, where people put passwords: a set with raw queries opens them.
+
+**Custom sets** belong to a tenant. The body of a create or update holds `name`,
+`description`, `fact_kinds`, `tables`, `allow_raw`, and on create optionally `tenant_id`
+(default: the session tenant, for a root caller the root tenant). The server assigns the ID.
+A `name` holds ASCII letters, digits, space, `-`, `_` and `.`, and starts with a letter or a
+digit. It is unique in its tenant, ignoring letter case (`409 QUERY_SET_NAME_TAKEN`). A
+tenant holds at most 200 sets (`409 QUERY_SET_LIMIT`). An update replaces the whole set
+and carries the `version` it was made from; a different stored version is
+`409 VERSION_CONFLICT`. An unknown body field is refused. A save is refused with
+`400 INVALID_QUERY_SET` for a shipped name or one that differs from it only in letter case,
+spaces, `_`, `.` or `-`, an unknown fact kind, a table that is not
+reviewed or is blocked, or a fact kind whose tables are not all in the set. A read shows
+what the set grants now: a table that a later version blocks, and each fact kind that
+needs it, are left out.
+
+**Tenant scope:** as for roles. A set outside the caller's subtree that the list does not show is
+`404 QUERY_SET_NOT_FOUND`, and a client tenant's set needs a tenant crossing from a root
+caller. The list holds the shipped sets, the sets of the caller's tenant and the sets of
+tenants under an active crossing. It also holds the sets of the tenants above the caller's,
+because a role may name them: these are `read_only` and show only `id`, `tenant_id`, `name`,
+`description`, `fact_kinds`, `tables` and `allow_raw`. `GET /api/v1/rbac/query-sets/{id}`
+returns such a set in the same form; a change or delete of it is `404 QUERY_SET_NOT_FOUND`. A role may name a shipped set, or a custom set of its own
+tenant or of a tenant above it; any other ID is `400 INVALID_QUERY_SET`, with the same text
+as an ID that does not exist. A set that a role uses is not deleted
+(`409 QUERY_SET_IN_USE`). Deleting a tenant deletes its sets.
+
+**People only:** a script relay run and every other automation caller is refused with
+`403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set or changes the set
+of a role, whatever its permission list says.
+
+**Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
+`role.query_set_change` are stored before the change, and a failure record follows when the
+change is not made. A set's record lists its fact kinds and tables, and for an update also
+what was added and removed and the previous `allow_raw`. A role's record holds the previous
+set, the new set and the justification. When
+the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
+changes.
+
+**`PUT /api/v1/rbac/roles/{id}/query-set`** changes the query set of a role and nothing
+else, with the body `{"query_set_id": "<set-id>"}`. It takes `rbac:update-role` with a
+presence tap, the tenant rules of a role update and the `role.query_set_change` audit record.
+`X-Justification` (10 to 1000 characters) is required here, and in a role create or update
+that names a new set: without it the answer is `400 JUSTIFICATION_REQUIRED`. When the set was
+changed by someone else in between, the answer is `409 VERSION_CONFLICT` and nothing changes.
+Use it to change the set, so that a permission change made at the same time is not
+overwritten.
+
+With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
+`cfg role set-query-set <role-id> --query-set <set-id> --justification <text>`.
 
 ### API Key Management
 
@@ -2544,17 +2622,41 @@ List of all cluster nodes and their state.
 
 ### Compliance
 
-Compliance status is derived from real drift/convergence signal (DNA delta
-detection), not from agent liveness. A rendered "94% compliant" means "94% of
-fleet DNA matches desired state," not "94% of agents are currently connected."
-Liveness/connectivity is exposed as a separate `connection_status` field on
-per-steward responses so operators can distinguish "drifted but connected"
+Compliance status follows two things: the drift signal (DNA delta detection) and
+the result of the steward's last configuration run. A rendered "94% compliant"
+means that 94% of the devices match their desired state, not that 94% of the
+agents are connected. Liveness/connectivity is exposed as a separate `connection_status` field
+on per-steward responses so operators can distinguish "drifted but connected"
 from "lost."
 
-Compliance buckets map from `DeviceStats.RiskLevel` (computed by the reports
+The drift verdict maps from `DeviceStats.RiskLevel` (computed by the reports
 engine): `low` → compliant, `medium` → warning, `high`/`critical` → critical.
 `RiskLevel` includes a critical-event override (`criticalCount > 0` forces
 Critical regardless of aggregate score) that score-only thresholds would drop.
+
+**Last configuration run.** A device that drift calls compliant is `warning`
+when its last run report has the status `ERROR` or `RETRY_EXHAUSTED`, or has a
+resource with the outcome `failed` or `retry_exhausted`. A `critical` drift
+verdict stays `critical`. The status, report, summary and tenant device list
+endpoints use this rule. It clears when a later run report has none of these.
+The controller keeps the result of the last run in the steward's durable record,
+so it survives a controller restart, and an offline steward keeps the result of
+its last run. A steward that has reported no run has the drift verdict. A report
+older than the stored one is ignored for 10 minutes after the stored one was
+received. When the steward store cannot be read, the request fails with `500`; a
+stored result that is not readable counts as a run that was not complete. When
+the steward's configuration is removed, the result of its last run stays until a
+later run reports.
+
+Names and reasons are shown only for a run of a configuration that the steward's
+present tenant delivered, which the steward's report states. For any other run the
+verdict is the same and `resources_not_applied` is empty;
+`resources_not_applied_omitted` then gives the number. This is so:
+
+- after the steward moves to another tenant, until a run of the new tenant's configuration reports;
+- for a steward version whose reports do not state the configuration, until the steward is updated;
+- for a configuration that an earlier controller version delivered, until the steward gets one from this version;
+- for a steward whose record names no tenant.
 
 #### GET /api/v1/stewards/{id}/compliance
 
@@ -2571,7 +2673,7 @@ Compliance status for a specific steward.
 
 **Response fields:**
 
-- `status`: compliance status derived from drift signal — `"compliant"`, `"warning"`, or `"critical"`.
+- `status`: compliance status from the drift signal and the last configuration run — `"compliant"`, `"warning"`, or `"critical"`.
 - `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
 - `last_checked`: ISO 8601 timestamp of the most recent DNA snapshot, or the last heartbeat if no snapshot exists.
@@ -2596,7 +2698,9 @@ Full compliance report for a specific steward.
 
 **Response fields:**
 
-- `status`: compliance status derived from drift signal — same semantics as the `/compliance` endpoint.
+- `status`: compliance status from the drift signal and the last configuration run — same semantics as the `/compliance` endpoint.
+- `resources_not_applied`: the resources the last run did not apply, one `{resource, module, reason}` per resource and module. A required module that could not be installed and that no resource uses is an entry with an empty `resource`; when the run failed and its report names no resource and no module, there is one entry with only a `reason`, the message of the run if it has one. Always an array; empty when there is nothing to name. At most 100 entries; `resource` is at most 256 bytes, `module` 128 and `reason` 512. The values come from the steward, with control characters replaced and text direction characters removed.
+- `resources_not_applied_omitted`: the number of entries that the list does not show: those beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant. Absent when zero.
 - `connection_status`: liveness/connectivity state, with the same values and rule as in the compliance status above (see [`status` and `lost`](#steward-status)). Separate from `status`, never used to compute it.
 - `missing_patches`, `days_until_breach`: reserved for future patch module integration; currently empty/zero.
 
@@ -2615,8 +2719,8 @@ Fleet-wide compliance summary across all stewards.
 
 **Response fields:**
 
-- `compliant_devices`, `warning_devices`, `critical_devices`: counts derived from drift signal, not liveness. An offline steward with no detected drift is counted as compliant.
-- `by_tenant`: per-tenant breakdown using the same drift-based buckets.
+- `compliant_devices`, `warning_devices`, `critical_devices`: counts from the drift signal and each steward's last configuration run, not liveness. An offline steward with no detected drift and a complete last run is counted as compliant.
+- `by_tenant`: per-tenant breakdown using the same buckets.
 
 **Error responses:**
 
@@ -2637,7 +2741,7 @@ Per-device compliance list for one tenant — the drill-down behind a By-tenant 
 
 **Response fields:**
 
-- `devices`: array of `{steward_id, hostname, status}` sorted by steward ID. `status` is `compliant`, `warning` or `critical`, derived from the drift signal exactly as in the summary.
+- `devices`: array of `{steward_id, hostname, status}` sorted by steward ID. `status` is `compliant`, `warning` or `critical`, from the drift signal and the last configuration run exactly as in the summary.
 - `total`, `limit`, `offset`: pagination envelope; `total` is the tenant's full device count.
 
 Per-device policy deadlines and outstanding patches are on the steward's Compliance tab, not here.

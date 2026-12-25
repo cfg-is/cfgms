@@ -215,7 +215,7 @@ This is the steward's core activity. It runs on startup, on schedule, and in res
 
 A scheduled run of a connected steward starts with one question to the controller: is the configuration you would serve me now the one I hold? The steward asks with the same `SyncConfig` call as a pull, over the data plane, and names the **content identifier** of the configuration it holds in `current_version`.
 
-The controller computes the identifier from the effective configuration as it delivers it (merged from the tenant chain, clusters, roles and device, without controller-kind resources), before any signature or timestamp, and sends it with each transfer. It is the same on every controller node and after a restart, and it changes when any delivered content changes. The `version` of a transfer counts the changes of the device document only, so it says nothing about the other levels. The steward keeps the identifier with the configuration and never computes it.
+The controller computes the identifier from the effective configuration as it delivers it (merged from the tenant chain, clusters, roles and device, without controller-kind resources), before any signature or timestamp, and sends it with each transfer. It is the same on every controller node and after a restart, and it changes when any delivered content changes. The `version` of a transfer counts the changes of the device document only, so it says nothing about the other levels. The identifier also depends on the tenant that delivers the configuration, so it changes when the steward moves to another tenant. The steward keeps the identifier with the configuration, never computes it, and sends it back in `config_id` with the report of each run. The controller keeps the names and reasons of a run only when the identifier is of the steward's present tenant.
 
 | Answer | What the run does |
 |--------|-------------------|
@@ -311,7 +311,7 @@ Controlled by the cfg's `error_handling` settings (three independent fields: `mo
 
 The default for `resource_failure` is `warn` (not `continue`). `module_load_failure` defaults to `continue`; `configuration_error` defaults to `fail`.
 
-Failed resources are reported individually — a failure on one resource does not mask the status of others.
+Failed resources are reported individually — a failure on one resource does not mask the status of others. A resource whose module did not load under any `module_load_failure` setting, and a resource that a cancelled run did not reach, are reported as failed with the reason, and the run reports `ERROR`.
 
 ### Idempotency
 
@@ -1287,7 +1287,22 @@ per-steward filtering never requires an unsigned or re-signed-by-a-relay payload
 A fetch failure only logs and leaves the verifier holding whatever manifest, if any, it
 last verified — script execution availability never depends on this round trip
 succeeding. X.509 operator payloads do depend on a recent success: they are refused once
-the last verified manifest is older than the freshness bound (see below). Epic #3571,
+the last verified manifest is older than the freshness bound (see below).
+
+A command with an X.509 operator proof can arrive while the steward holds no fresh
+manifest, for example on a new connection whose first fetch still runs. When the
+controller's signature on it verifies and it is for this steward and recent, the steward
+waits for a fetch before it checks the certificate
+(`TransportClient.awaitRevocationManifest`). Commands that wait at the same
+time share one fetch, and none waits longer than 10 seconds after the start of that fetch.
+The steward starts one when none runs, except in the 2 seconds after the last one ended;
+one fetch may take a minute. At most 32 commands wait; one more is checked at once. A
+waiting command holds up no other command. The check after the wait is the same as without
+it: with no fresh manifest the command is refused. A command whose client was locked or
+disconnected during the wait does not run. A steward with a fresh manifest makes no extra
+fetch. The refresh ends when the client disconnects.
+
+Epic #3571,
 previously cited here as the tracker for this gap, is closed with all sub-issues
 complete and did not add this delivery path; #4400 is the issue that did.
 
