@@ -6175,9 +6175,18 @@ func (s *Server) handleConfigAppliedEvent(ctx context.Context, event *controlpla
 		}
 	}
 
-	// TODO: Store status report in database/audit log for MSP admin visibility
+	// Keep the result of the run for the compliance endpoints; never fails the event.
+	service.RecordStewardRun(ctx, s.stewardStoreOrNil(), s.logger, event)
 
 	return nil
+}
+
+// stewardStoreOrNil is the steward store, or nil in a deployment that has none.
+func (s *Server) stewardStoreOrNil() business.StewardStore {
+	if s.storageManager == nil {
+		return nil
+	}
+	return s.storageManager.GetStewardStore()
 }
 
 // maxApplyOutcomeRecordsPerEvent bounds how many apply-outcome records a single

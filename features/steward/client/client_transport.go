@@ -2940,22 +2940,11 @@ func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[str
 	return nil
 }
 
-// publishConfigStatus publishes a config status report as an event (internal helper).
+// publishConfigStatus reports the result of a run of the configuration in force to
+// the controller. The caller holds configApplyMu, so that configuration is the one
+// the run applied. If the controller is unreachable the report is queued locally and
+// delivered on reconnect (Issue #419).
 func (c *TransportClient) publishConfigStatus(report *cpTypes.ConfigStatusReport) error {
-	ctx := context.Background()
-	return c.ReportConfigurationStatus(ctx, report.ConfigVersion, report.Status, report.Message, report.Modules, report.ApplyOutcomes)
-}
-
-// ReportConfigurationStatus reports detailed configuration execution status to the controller.
-// If the controller is unreachable the report is queued locally and delivered on reconnect (Issue #419).
-func (c *TransportClient) ReportConfigurationStatus(
-	ctx context.Context,
-	configVersion string,
-	overallStatus string,
-	message string,
-	moduleStatuses map[string]cpTypes.ModuleStatus,
-	applyOutcomes []cpTypes.ApplyOutcomeRecord,
-) error {
 	c.mu.RLock()
 	stewardID := c.stewardID
 	tenantID := c.tenantID
@@ -2965,6 +2954,10 @@ func (c *TransportClient) ReportConfigurationStatus(
 		return fmt.Errorf("not registered")
 	}
 
+	c.lastConfigMu.RLock()
+	configID := c.lastConfigContentID
+	c.lastConfigMu.RUnlock()
+
 	event := &cpTypes.Event{
 		ID:        fmt.Sprintf("evt_cfg_%d", time.Now().UnixNano()),
 		Type:      cpTypes.EventConfigApplied,
@@ -2972,23 +2965,24 @@ func (c *TransportClient) ReportConfigurationStatus(
 		TenantID:  tenantID,
 		Timestamp: time.Now(),
 		Details: map[string]interface{}{
-			"config_version": configVersion,
-			"status":         overallStatus,
-			"message":        message,
-			"modules":        moduleStatuses,
-			"apply_outcomes": applyOutcomes,
+			"config_version": report.ConfigVersion,
+			"config_id":      configID,
+			"status":         report.Status,
+			"message":        report.Message,
+			"modules":        report.Modules,
+			"apply_outcomes": report.ApplyOutcomes,
 		},
 	}
 
-	if err := c.publishEventWithQueue(ctx, event); err != nil {
+	if err := c.publishEventWithQueue(context.Background(), event); err != nil {
 		return fmt.Errorf("failed to publish config status: %w", err)
 	}
 
 	c.logger.Info("Published configuration status report",
-		"config_version", configVersion,
-		"status", overallStatus,
-		"modules", len(moduleStatuses),
-		"apply_outcomes", len(applyOutcomes))
+		"config_version", report.ConfigVersion,
+		"status", report.Status,
+		"modules", len(report.Modules),
+		"apply_outcomes", len(report.ApplyOutcomes))
 
 	return nil
 }

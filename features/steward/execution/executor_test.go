@@ -1086,7 +1086,7 @@ var _ modules.Module = (*rebootDeferredSetModule)(nil)
 
 // TestExecuteResource_RebootDeferred_ProducesStatusDeferred verifies that when a
 // module's Set() returns a *modules.RebootDeferredError, the executor:
-//   - classifies the result as StatusDeferred (not StatusFailed or StatusSkipped)
+//   - classifies the result as StatusDeferred (not StatusFailed)
 //   - populates DeferredUntil from the error's NextWindow field
 //   - does NOT call verifyChanges (ChangesApplied must remain false)
 func TestExecuteResource_RebootDeferred_ProducesStatusDeferred(t *testing.T) {
@@ -1248,7 +1248,6 @@ func TestExecuteConfiguration_DeferredCount(t *testing.T) {
 		"deferred resource must increment DeferredCount")
 	assert.Equal(t, 0, report.FailedCount,
 		"deferred resource must NOT increment FailedCount")
-	assert.Equal(t, 0, report.SkippedCount)
 }
 
 // TestApplyConfiguration_PopulatesApplyOutcomes verifies that ApplyConfiguration

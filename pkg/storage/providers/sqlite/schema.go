@@ -222,6 +222,7 @@ func backfillStewardColumns(ctx context.Context, db *sql.DB) error {
 		{"launcher_declared_version", `ALTER TABLE stewards ADD COLUMN launcher_declared_version TEXT NOT NULL DEFAULT ''`},
 		{"launcher_placement_state", `ALTER TABLE stewards ADD COLUMN launcher_placement_state TEXT NOT NULL DEFAULT ''`},
 		{"launcher_placement_error", `ALTER TABLE stewards ADD COLUMN launcher_placement_error TEXT NOT NULL DEFAULT ''`},
+		{"last_run", `ALTER TABLE stewards ADD COLUMN last_run TEXT NOT NULL DEFAULT ''`},
 	})
 }
 
@@ -965,7 +966,8 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			launcher_change_version TEXT NOT NULL DEFAULT '',
 			launcher_declared_version TEXT NOT NULL DEFAULT '',
 			launcher_placement_state  TEXT NOT NULL DEFAULT '',
-			launcher_placement_error  TEXT NOT NULL DEFAULT ''
+			launcher_placement_error  TEXT NOT NULL DEFAULT '',
+			last_run             TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_stewards_status    ON stewards(status)`,
 		`CREATE INDEX IF NOT EXISTS idx_stewards_last_seen ON stewards(last_seen)`,

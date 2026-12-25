@@ -2622,17 +2622,41 @@ List of all cluster nodes and their state.
 
 ### Compliance
 
-Compliance status is derived from real drift/convergence signal (DNA delta
-detection), not from agent liveness. A rendered "94% compliant" means "94% of
-fleet DNA matches desired state," not "94% of agents are currently connected."
-Liveness/connectivity is exposed as a separate `connection_status` field on
-per-steward responses so operators can distinguish "drifted but connected"
+Compliance status follows two things: the drift signal (DNA delta detection) and
+the result of the steward's last configuration run. A rendered "94% compliant"
+means that 94% of the devices match their desired state, not that 94% of the
+agents are connected. Liveness/connectivity is exposed as a separate `connection_status` field
+on per-steward responses so operators can distinguish "drifted but connected"
 from "lost."
 
-Compliance buckets map from `DeviceStats.RiskLevel` (computed by the reports
+The drift verdict maps from `DeviceStats.RiskLevel` (computed by the reports
 engine): `low` → compliant, `medium` → warning, `high`/`critical` → critical.
 `RiskLevel` includes a critical-event override (`criticalCount > 0` forces
 Critical regardless of aggregate score) that score-only thresholds would drop.
+
+**Last configuration run.** A device that drift calls compliant is `warning`
+when its last run report has the status `ERROR` or `RETRY_EXHAUSTED`, or has a
+resource with the outcome `failed` or `retry_exhausted`. A `critical` drift
+verdict stays `critical`. The status, report, summary and tenant device list
+endpoints use this rule. It clears when a later run report has none of these.
+The controller keeps the result of the last run in the steward's durable record,
+so it survives a controller restart, and an offline steward keeps the result of
+its last run. A steward that has reported no run has the drift verdict. A report
+older than the stored one is ignored for 10 minutes after the stored one was
+received. When the steward store cannot be read, the request fails with `500`; a
+stored result that is not readable counts as a run that was not complete. When
+the steward's configuration is removed, the result of its last run stays until a
+later run reports.
+
+Names and reasons are shown only for a run of a configuration that the steward's
+present tenant delivered, which the steward's report states. For any other run the
+verdict is the same and `resources_not_applied` is empty;
+`resources_not_applied_omitted` then gives the number. This is so:
+
+- after the steward moves to another tenant, until a run of the new tenant's configuration reports;
+- for a steward version whose reports do not state the configuration, until the steward is updated;
+- for a configuration that an earlier controller version delivered, until the steward gets one from this version;
+- for a steward whose record names no tenant.
 
 #### GET /api/v1/stewards/{id}/compliance
 
@@ -2649,7 +2673,7 @@ Compliance status for a specific steward.
 
 **Response fields:**
 
-- `status`: compliance status derived from drift signal — `"compliant"`, `"warning"`, or `"critical"`.
+- `status`: compliance status from the drift signal and the last configuration run — `"compliant"`, `"warning"`, or `"critical"`.
 - `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
 - `last_checked`: ISO 8601 timestamp of the most recent DNA snapshot, or the last heartbeat if no snapshot exists.
@@ -2674,7 +2698,9 @@ Full compliance report for a specific steward.
 
 **Response fields:**
 
-- `status`: compliance status derived from drift signal — same semantics as the `/compliance` endpoint.
+- `status`: compliance status from the drift signal and the last configuration run — same semantics as the `/compliance` endpoint.
+- `resources_not_applied`: the resources the last run did not apply, one `{resource, module, reason}` per resource and module. A required module that could not be installed and that no resource uses is an entry with an empty `resource`; when the run failed and its report names no resource and no module, there is one entry with only a `reason`, the message of the run if it has one. Always an array; empty when there is nothing to name. At most 100 entries; `resource` is at most 256 bytes, `module` 128 and `reason` 512. The values come from the steward, with control characters replaced and text direction characters removed.
+- `resources_not_applied_omitted`: the number of entries that the list does not show: those beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant. Absent when zero.
 - `connection_status`: liveness/connectivity state, with the same values and rule as in the compliance status above (see [`status` and `lost`](#steward-status)). Separate from `status`, never used to compute it.
 - `missing_patches`, `days_until_breach`: reserved for future patch module integration; currently empty/zero.
 
@@ -2693,8 +2719,8 @@ Fleet-wide compliance summary across all stewards.
 
 **Response fields:**
 
-- `compliant_devices`, `warning_devices`, `critical_devices`: counts derived from drift signal, not liveness. An offline steward with no detected drift is counted as compliant.
-- `by_tenant`: per-tenant breakdown using the same drift-based buckets.
+- `compliant_devices`, `warning_devices`, `critical_devices`: counts from the drift signal and each steward's last configuration run, not liveness. An offline steward with no detected drift and a complete last run is counted as compliant.
+- `by_tenant`: per-tenant breakdown using the same buckets.
 
 **Error responses:**
 
@@ -2715,7 +2741,7 @@ Per-device compliance list for one tenant — the drill-down behind a By-tenant 
 
 **Response fields:**
 
-- `devices`: array of `{steward_id, hostname, status}` sorted by steward ID. `status` is `compliant`, `warning` or `critical`, derived from the drift signal exactly as in the summary.
+- `devices`: array of `{steward_id, hostname, status}` sorted by steward ID. `status` is `compliant`, `warning` or `critical`, from the drift signal and the last configuration run exactly as in the summary.
 - `total`, `limit`, `offset`: pagination envelope; `total` is the tenant's full device count.
 
 Per-device policy deadlines and outstanding patches are on the steward's Compliance tab, not here.

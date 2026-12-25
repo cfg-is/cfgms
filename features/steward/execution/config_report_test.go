@@ -122,10 +122,13 @@ func TestApplyConfiguration_Report(t *testing.T) {
 		{"retry exhausted", []string{"managed/exhausted-1", "managed/ok-1"}, "RETRY_EXHAUSTED", msgExhausted,
 			map[string]moduleReport{"managed": {"RETRY_EXHAUSTED", "Applied 1/2 resources (1 retry-exhausted)", [6]int{1, 0, 0, 0, 1, 2}}},
 			[]string{"retry_exhausted", "applied"}},
-		// A module that cannot be loaded under the continue policy counts in the total only.
-		{"skipped", []string{"unknown/any-1"}, "OK", msgOK,
-			map[string]moduleReport{"unknown": {"OK", "Applied 1 resources", [6]int{0, 0, 0, 0, 0, 1}}},
-			[]string{"partial"}},
+		// A module that cannot be loaded under the continue policy fails its resources only.
+		{"module not loaded", []string{"unknown/any-1", "managed/ok-1"}, "ERROR", msgErrors,
+			map[string]moduleReport{
+				"unknown": {"ERROR", "Applied 0/1 resources (1 errors)", [6]int{0, 1, 0, 0, 0, 1}},
+				"managed": {"OK", "Applied 1 resources", [6]int{1, 0, 0, 0, 0, 1}},
+			},
+			[]string{"failed", "applied"}},
 
 		// Among the other statuses the first one stays; the message and the whole
 		// configuration follow a fixed order.
@@ -210,15 +213,18 @@ func TestApplyConfiguration_ReportErrorTexts(t *testing.T) {
 	assert.NotContains(t, details, "retry_exhausted_errors")
 }
 
-// TestApplyConfiguration_CancelledIsAnError: a run that was cut off reports an error although
-// no resource failed.
+// TestApplyConfiguration_CancelledIsAnError: a run that was cut off reports an error and
+// names each resource that it did not reach.
 func TestApplyConfiguration_CancelledIsAnError(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	report := applyNamed(t, ctx, "managed/ok-1")
 	assert.Equal(t, "ERROR", report.Status)
 	assert.Equal(t, msgErrors, report.Message)
-	assert.Empty(t, report.Modules)
-	assert.Empty(t, report.ApplyOutcomes)
+	assert.Equal(t, "ERROR", report.Modules["managed"].Status)
+	require.Len(t, report.ApplyOutcomes, 1)
+	assert.Equal(t, "ok-1", report.ApplyOutcomes[0].ResourceID)
+	assert.Equal(t, "failed", report.ApplyOutcomes[0].Status)
+	assert.Contains(t, report.ApplyOutcomes[0].Error, "execution cancelled")
 	assert.GreaterOrEqual(t, report.ExecutionTimeMs, int64(0))
 }
