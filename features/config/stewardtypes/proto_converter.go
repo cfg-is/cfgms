@@ -88,9 +88,10 @@ func ToProto(config *StewardConfig) (*controller.StewardConfig, error) {
 	}
 
 	return &controller.StewardConfig{
-		Steward:   stewardSettings,
-		Resources: resources,
-		Modules:   config.Modules,
+		Steward:         stewardSettings,
+		Resources:       resources,
+		Modules:         config.Modules,
+		RequiredModules: RequiredModulesToProto(config.RequiredModules),
 	}, nil
 }
 
@@ -110,7 +111,8 @@ func FromProto(proto *controller.StewardConfig) (*StewardConfig, error) {
 				AllowLauncherDowngrade: proto.Steward.AllowLauncherDowngrade,
 			},
 		},
-		Modules: proto.Modules,
+		Modules:         proto.Modules,
+		RequiredModules: RequiredModulesFromProto(proto.RequiredModules),
 	}
 
 	config.Steward.DriftMode = DriftMode(proto.Steward.DriftMode)
@@ -180,4 +182,24 @@ func ScriptSigningFromProto(ps *controller.ScriptSigningConfig) ScriptSigningCon
 		})
 	}
 	return sc
+}
+
+// RequiredModulesToProto converts the module bundles a configuration requires. Both
+// ToProto converters use it.
+func RequiredModulesToProto(required []RequiredModule) []*controller.RequiredModule {
+	var out []*controller.RequiredModule
+	for _, rm := range required {
+		out = append(out, &controller.RequiredModule{Name: rm.Name, Version: rm.Version})
+	}
+	return out
+}
+
+// RequiredModulesFromProto is the reverse of RequiredModulesToProto. Both FromProto
+// converters use it.
+func RequiredModulesFromProto(required []*controller.RequiredModule) []RequiredModule {
+	var out []RequiredModule
+	for _, rm := range required {
+		out = append(out, RequiredModule{Name: rm.GetName(), Version: rm.GetVersion()})
+	}
+	return out
 }

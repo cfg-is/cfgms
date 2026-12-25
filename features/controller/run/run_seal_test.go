@@ -22,6 +22,7 @@ import (
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // walDSN opens the database at path in the journal mode that the SQLite storage
@@ -35,7 +36,7 @@ func openSealedRunStore(t *testing.T, path string, secrets secretsif.SecretStore
 	raw, err := NewRunStoreSQLFromDSN(walDSN(path))
 	require.NoError(t, err)
 	require.NoError(t, raw.Init(context.Background()))
-	store := NewSealedRunStoreSQL(raw, secrets, logging.NewNoopLogger())
+	store := NewSealedRunStoreSQL(raw, secrets, logging.NewNoopLogger(), CompactionHooks{})
 	t.Cleanup(func() { closeRunStore(t, store) })
 	return store, raw
 }
@@ -211,10 +212,11 @@ func TestRunStoreSQL_CompactionOfADatabaseInUse(t *testing.T) {
 		require.NoError(t, err, query)
 	}
 
+	raw.compactor.timeLimit = 100 * time.Millisecond
 	exec(`BEGIN IMMEDIATE`)
 	require.ErrorContains(t, raw.eraseReplaced(ctx), "compact the database")
 	exec(`ROLLBACK`)
-	require.False(t, raw.tooLargeToCompact, "a writer in between is not a file that is too large")
+	raw.compactor.timeLimit = compactionTimeLimit
 
 	exec(`BEGIN`)
 	var n int
@@ -222,10 +224,10 @@ func TestRunStoreSQL_CompactionOfADatabaseInUse(t *testing.T) {
 	require.ErrorContains(t, raw.eraseReplaced(ctx), "the database is in use")
 	exec(`ROLLBACK`)
 
-	raw.compactMaxBytes = 0 // compacting again would fail
+	raw.compactor.timeLimit = 0 // compacting again would fail
 	require.NoError(t, raw.eraseReplaced(ctx))
 	assert.False(t, inFiles(t, path, value))
-	due, _, err := raw.eraseDue(ctx, other)
+	due, _, err := eraseDue(ctx, other)
 	require.NoError(t, err)
 	assert.False(t, due, "nothing is left to do")
 
@@ -238,40 +240,9 @@ func TestRunStoreSQL_CompactionOfADatabaseInUse(t *testing.T) {
 	for _, conn := range conns {
 		var wait int
 		require.NoError(t, conn.QueryRowContext(ctx, `PRAGMA busy_timeout`).Scan(&wait))
-		assert.Equal(t, 15000, wait, "the lock wait of every connection is as before")
+		assert.Equal(t, int(sqlitefile.LockWait.Milliseconds()), wait, "the lock wait of every connection is as before")
 		_ = conn.Close()
 	}
-}
-
-// Compacting a large file would hold up the writes of the other stores for too long.
-func TestRunStoreSQL_LargeDatabaseIsNotCompacted(t *testing.T) {
-	ctx := context.Background()
-	path := filepath.Join(t.TempDir(), "runs.db")
-	value := randomValue(t)
-	convertAndStop(t, path, value)
-	raw, err := NewRunStoreSQLFromDSN(walDSN(path))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = raw.Close() })
-	_, err = raw.db.Exec(`CREATE TABLE job_output (content BLOB)`)
-	require.NoError(t, err)
-	_, err = raw.db.Exec(`INSERT INTO job_output VALUES (zeroblob(?))`, int64(defaultCompactMaxBytes))
-	require.NoError(t, err)
-
-	require.ErrorContains(t, raw.eraseReplaced(ctx), "too large to be compacted")
-	require.NoError(t, raw.eraseReplaced(ctx), "reported once per start")
-	assert.True(t, inFiles(t, path, value))
-
-	restarted, err := NewRunStoreSQLFromDSN(walDSN(path))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = restarted.Close() })
-	logger, logged := captureLogger(t)
-	store := newSealedRunStore(restarted, NewTestSecretBackend(t).Store(t), logger,
-		conversionPace{rest: time.Hour, retry: time.Hour})
-	require.Eventually(t, func() bool { return strings.Contains(logged(), "too large to be compacted") },
-		30*time.Second, 10*time.Millisecond)
-	closeRunStore(t, store)
-	assert.Contains(t, logged(), "the stored command texts are encrypted")
-	assert.NotContains(t, logged(), "not all encrypted yet")
 }
 
 // A text stored in the older form after a finished pass is found by a later one.
@@ -383,7 +354,7 @@ func TestSealedRunStore_WithoutTheKeyRunsStayReadable(t *testing.T) {
 func TestSealedRunStore_CloseReleasesTheDatabase(t *testing.T) {
 	raw, _ := newFileRunStore(t)
 	require.NoError(t, raw.Init(context.Background()))
-	manager := NewManager(NewSealedRunStoreSQL(raw, nil, nil), nil)
+	manager := NewManager(NewSealedRunStoreSQL(raw, nil, nil, CompactionHooks{}), nil)
 	require.NoError(t, manager.Close())
 	assert.Error(t, raw.db.Ping())
 }

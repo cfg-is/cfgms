@@ -88,7 +88,7 @@ func TestCronScheduler_AnsweredScheduleNextExecution(t *testing.T) {
 			tc.config.CronExpression = "0 2 * * *"
 			trig.Schedule = &tc.config
 			stored := tc.config
-			require.NoError(t, cs.ScheduleWorkflow(context.Background(), trig))
+			require.NoError(t, cs.ScheduleWorkflow(context.Background(), trig, time.Now()))
 
 			assert.Equal(t, tc.want, cs.AnsweredSchedule(trig, now).NextExecution)
 			assert.Equal(t, stored, *trig.Schedule, "the trigger's own schedule is not changed")
@@ -98,7 +98,7 @@ func TestCronScheduler_AnsweredScheduleNextExecution(t *testing.T) {
 	cs := NewCronScheduler(nil, NewTestWorkflowTrigger())
 	trig := scheduleTrigger("s-2")
 	assert.Nil(t, cs.AnsweredSchedule(trig, now).NextExecution, "a schedule this node has not armed")
-	require.NoError(t, cs.ScheduleWorkflow(context.Background(), trig))
+	require.NoError(t, cs.ScheduleWorkflow(context.Background(), trig, time.Now()))
 	assert.Equal(t, at(11, 2), cs.AnsweredSchedule(trig, now).NextExecution)
 	assert.Equal(t, at(12, 2), cs.AnsweredSchedule(trig, *at(11, 2)).NextExecution, "a time that has come is not next")
 }

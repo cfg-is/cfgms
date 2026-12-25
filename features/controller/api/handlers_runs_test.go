@@ -2525,6 +2525,53 @@ func TestPostRun_NoMatchingSteward_RefusedAndNothingCreated(t *testing.T) {
 	}
 }
 
+// TestGetRunJobs_NoteSaysTheScriptRanWithoutAPIAccess verifies that a job whose
+// device reported the result of a command that left out the script's cfg API
+// scope reads back with the note saying so, and that no other job does.
+func TestGetRunJobs_NoteSaysTheScriptRanWithoutAPIAccess(t *testing.T) {
+	stewards := []fleet.StewardResult{
+		{ID: "device-locked", TenantID: "test-tenant"}, {ID: "device-open", TenantID: "test-tenant"},
+	}
+	server, manager, _ := setupRunServer(t, stewards)
+	execPrincipal := runPrincipal("exec-caller", []string{"steward:execute-scripts"}, "test-tenant")
+	storeRunScript(t, server, "test-tenant", "check", "1.0.0", "echo check\n")
+	apiKey := NewTestKey(t, server, []string{"steward:read-scripts"})
+
+	runID := startStepRun(t, server, "test-tenant", execPrincipal.ID, "check")
+	ctx := context.Background()
+	jobs, err := manager.ListRunJobs(ctx, runID)
+	require.NoError(t, err)
+	require.Len(t, jobs, 2)
+	for _, job := range jobs {
+		// Each device's script reports from the command it was sent; only the
+		// locked device's command left out the script's API access.
+		reporting := "cmd-" + job.DeviceID
+		if job.DeviceID == "device-locked" {
+			require.NoError(t, manager.RecordJobAPIAccess(ctx, runID, job.JobID, reporting))
+		}
+		require.NoError(t, manager.SettleJobAPIAccess(ctx, runID, job.JobID, reporting))
+		require.NoError(t, manager.RecordJobResult(ctx, runID, job.JobID, job.ExecutionID, false, "done", "", 0))
+	}
+
+	rec := getRunJobs(t, server, apiKey, runID)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data []map[string]interface{} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.Len(t, resp.Data, 2)
+	for _, job := range resp.Data {
+		if job["device_id"] == "device-locked" {
+			assert.Equal(t, "ran without cfg API access (steward locked)", job["note"])
+			assert.Equal(t, true, job["api_access_withheld"])
+			assert.Equal(t, "done", job["output"])
+			continue
+		}
+		assert.NotContains(t, job, "note")
+		assert.NotContains(t, job, "api_access_withheld")
+	}
+}
+
 // setupFleetStatusRunServer is a run server over the production fleet query, backed by a
 // durable steward store that holds one steward of msp-a per status. No steward ever
 // connected to this node and its connection registry is empty, as when every steward is

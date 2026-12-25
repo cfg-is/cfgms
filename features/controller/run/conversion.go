@@ -13,12 +13,13 @@ import (
 var errSealedFormNotAllowed = errors.New("the encrypted form is not allowed yet")
 
 // conversionPace is how long a background conversion waits after a pass that left
-// nothing to encrypt, and after one that did not finish.
+// nothing to encrypt, and after one that did not finish, and how often it looks for
+// other work meanwhile.
 type conversionPace struct {
-	rest, retry time.Duration
+	rest, retry, look time.Duration
 }
 
-var defaultConversionPace = conversionPace{rest: time.Hour, retry: 5 * time.Minute}
+var defaultConversionPace = conversionPace{rest: time.Hour, retry: 5 * time.Minute, look: 5 * time.Minute}
 
 // conversionLoop is a running background conversion.
 type conversionLoop struct {
@@ -26,9 +27,10 @@ type conversionLoop struct {
 	done   chan struct{}
 }
 
-// startConversion runs pass now and then again at pace, until stop. report gets the
-// result of each pass that stop did not cut short, on the goroutine of the loop.
-func startConversion(pace conversionPace, pass func(context.Context) error, report func(error)) *conversionLoop {
+// startConversion runs pass now and then again at pace, until stop, and look, unless it
+// is nil, between the passes. report gets the result of each call that stop did not cut
+// short, on the goroutine of the loop.
+func startConversion(pace conversionPace, pass, look func(context.Context) error, report func(error)) *conversionLoop {
 	ctx, cancel := context.WithCancel(context.Background())
 	l := &conversionLoop{cancel: cancel, done: make(chan struct{})}
 	go func() {
@@ -43,14 +45,35 @@ func startConversion(pace conversionPace, pass func(context.Context) error, repo
 			if err != nil {
 				wait = pace.retry
 			}
-			select {
-			case <-ctx.Done():
+			if !pause(ctx, wait, pace.look, look, report) {
 				return
-			case <-time.After(wait):
 			}
 		}
 	}()
 	return l
+}
+
+// pause waits for d and calls look every interval of it. It returns false when ctx ended.
+func pause(ctx context.Context, d, interval time.Duration, look func(context.Context) error, report func(error)) bool {
+	for d > 0 {
+		step := d
+		if look != nil && interval > 0 {
+			step = min(d, interval)
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-time.After(step):
+		}
+		if d -= step; d > 0 {
+			err := look(ctx)
+			if ctx.Err() != nil {
+				return false
+			}
+			report(err)
+		}
+	}
+	return true
 }
 
 // stop ends the loop and waits for it. It may be called more than once.

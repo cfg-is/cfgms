@@ -813,6 +813,14 @@ func TestWorkflowTrigger_ScheduleThatCannotRun(t *testing.T) {
 	assert.Regexp(t, `(?m)^attention:\s+cannot_run$`, out)
 	assert.Regexp(t, `(?m)^status_reason:\s+`+why+`$`, out)
 
+	for _, verb := range []string{"claim", "set"} {
+		ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, broken))
+		out, err = runTriggerCmd(t, "workflow", "trigger", verb, "trg-1", "--version", "1.2.0", "--url", ts.URL)
+		require.NoError(t, err)
+		assert.Regexp(t, `(?m)^status:\s+error$`, out)
+		assert.Regexp(t, `(?m)^status_reason:\s+`+why+`$`, out)
+	}
+
 	ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{broken}}))
 	out, err = runTriggerCmd(t, "workflow", "trigger", "list", "--attention", "cannot_run", "--url", ts.URL)
 	require.NoError(t, err)

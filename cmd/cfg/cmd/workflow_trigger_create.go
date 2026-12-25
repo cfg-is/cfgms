@@ -174,9 +174,10 @@ func parseNamedValues(flag string, values []string) (map[string]string, error) {
 	return out, nil
 }
 
-// triggerCreateKind adds the schedule or the webhook the flags name to body.
-func triggerCreateKind(body *triggerCreateBody) error {
-	if triggerCreateCron != "" {
+// triggerCreateKind adds the schedule or the webhook the flags name to body: the webhook
+// when eventFlag says that --webhook-path is given.
+func triggerCreateKind(body *triggerCreateBody, eventFlag bool) error {
+	if !eventFlag { // one of --cron and --webhook-path is given
 		if strings.TrimSpace(triggerCreateCron) == "" {
 			return fmt.Errorf("--cron must not be blank")
 		}
@@ -212,7 +213,7 @@ func triggerCreateRequest(cmd *cobra.Command, name string) (*triggerCreateBody, 
 	}
 	body := &triggerCreateBody{Name: name, Description: triggerCreateDescription, WorkflowName: workflow,
 		WorkflowVersion: workflowTriggerOwnVersion, Variables: vars}
-	if err := triggerCreateKind(body); err != nil {
+	if err := triggerCreateKind(body, cmd.Flags().Changed("webhook-path")); err != nil {
 		return nil, err
 	}
 	if body.Scope, err = triggerScopeFromFlags(cmd); err != nil {

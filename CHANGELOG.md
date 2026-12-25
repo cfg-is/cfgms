@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A Windows device reports its installed software as DNA, in a new fragment `host:software`
+  (name, version and publisher of the programs installed for the whole machine; store apps and
+  programs installed for one user are not included). The steward no longer reports the
+  attributes `installed_program_count` and `installed_programs_sample`.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -29,7 +33,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   that cannot run answered `500` with no reason; it now answers `400` `schedule_invalid` with
   the reason, which `cfg` and the web show. An enable was accepted before, and the trigger
   showed `active` and never fired. A stored trigger with such a schedule shows the reason in
-  the new `status_reason` and the new `attention` value `cannot_run`.
+  the new `status_reason` and the new `attention` value `cannot_run`; `cfg workflow trigger
+  claim` and `set` print the reason too.
+- A change to an active schedule trigger no longer loses a run that is due (Epic #6490). Each
+  controller node armed the schedule again from the moment it took the change over, so a time
+  that had passed by then, and had not started its run yet, was dropped. Such a run now starts
+  once, with the trigger as changed, also when the change is to the schedule (unless the
+  changed schedule may not run then); from the change on only the new schedule's times are due. The first run of a new trigger, or of one made
+  active, is kept in the same way. A trigger answers when its schedule was set
+  (`scheduled_at`).
+- A create, and an update that changes the time zone, refuse `Local` (`400`
+  `schedule_invalid`): it was the time zone of whichever node ran the schedule (Epic #6490). A
+  stored one still runs that way.
+- `cfg workflow trigger create --cron ""` names `--cron` in its error, not `--webhook-path`.
+- The trigger form of the web console has a time zone for a schedule (Epic #6490), so a trigger
+  whose time zone is not known can be repaired there. Empty means UTC.
 - Editing a trigger in the web console no longer stops it (Epic #6490). The edit sends no
   `status`, and the controller stored none, so an active trigger did not fire again. An
   update whose body has no `status`, or has `error`, now keeps the stored one. **Action for
@@ -461,6 +479,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A connected steward installs the modules that `required_modules` names (Epic #6542). The
+  controller checked and approved them, but the list was missing in the message that carries the
+  configuration, so the steward never saw it and installed nothing. Both sides need this version;
+  an older steward still accepts the configuration and installs nothing. After the upgrade a steward
+  whose configuration already has the list installs the modules, also with `drift_mode: monitor`.
+  Take names that the steward installer provides, such as `firewall`, off the list first: resources
+  of such a module fail while it is listed. A module that cannot be installed is reported as `ERROR`
+  also when no resource uses it, and one install ends after 15 minutes at the latest.
 - Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
   command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
   a single controller and on a cluster, whichever node served the cancel. The same holds after the
@@ -642,9 +668,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web trigger form creates a schedule or webhook with `"enabled": true` (Epic #6900): a
   schedule created there was stored disabled and never fired, and a webhook trigger answered
   every event as disabled. An edit in the form, a full replace, now sends the stored
-  `variables`, schedule and webhook back whole (time zone, authentication, allowed IPs,
-  methods, payload validation, rate limit and `enabled` as stored) with only the edited cron
-  expression or path; before, it sent only the expression or path and lost the rest.
+  `variables`, schedule and webhook back whole (authentication, allowed IPs, methods,
+  payload validation, rate limit and `enabled` as stored) with only the edited cron
+  expression, time zone or path; before, it sent only the expression or path and lost the rest.
 
 - `GET /api/v1/stewards/{id}/dna` gives the same DNA on every controller node of a cluster: the DNA
   that was stored last for the steward (Issue #7367). Before, a node without the steward answered

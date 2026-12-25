@@ -511,6 +511,10 @@ type WorkflowExecution struct {
 	// (reportRunFinished), so a terminal snapshot stored twice reports once.
 	finishReported atomic.Bool `json:"-"`
 
+	// terminalRetry is set while the engine tries to store the terminal snapshot again
+	// (retryTerminalSave).
+	terminalRetry atomic.Bool `json:"-"`
+
 	// Done is closed when executeWorkflowAsync fully completes (including all logging).
 	// Tests wait on this channel instead of polling status to avoid race conditions
 	// where goroutines are still writing logs after status reaches a terminal state.
