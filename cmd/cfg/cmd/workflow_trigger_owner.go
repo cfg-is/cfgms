@@ -19,7 +19,7 @@ import (
 const maxTriggerScopeTenants = 200
 
 // triggerAttentionValues are the values of list --attention.
-var triggerAttentionValues = []string{"owner_unknown", "not_pinned", "stopped", "any"}
+var triggerAttentionValues = []string{"owner_unknown", "not_pinned", "stopped", "cannot_run", "any"}
 
 var (
 	// workflowTriggerAttention is the --attention flag of cfg workflow trigger list.
@@ -278,7 +278,8 @@ func triggerStoppedText(s *triggerStoppedView) string {
 	return triggerCodeSentence(s.Reason, "") + " (" + triggerTime(s.At) + ")"
 }
 
-// triggerOwnershipRows are the owner, version, scope, authority, attention and stopped rows of show.
+// triggerOwnershipRows are the owner, version, scope, authority, attention, status reason and
+// stopped rows of show.
 func triggerOwnershipRows(t triggerRecord) [][]string {
 	scope := triggerRunsIn(t.Scope)
 	if t.Scope != nil && len(t.Scope.Tenants) > 0 {
@@ -294,6 +295,9 @@ func triggerOwnershipRows(t triggerRecord) [][]string {
 		{"authorized_by:", triggerCell(t.AuthorizedBy)}, {"authorized_at:", triggerTime(t.AuthorizedAt)},
 	}
 	rows = append(rows, []string{"attention:", triggerListAttention(t)})
+	if t.StatusReason != "" {
+		rows = append(rows, []string{"status_reason:", triggerText(truncateRunes(t.StatusReason, maxWorkflowErrorText))})
+	}
 	if why := publicationMessage(t.PinnedPublication); why != "" {
 		rows = append(rows, []string{"pinned_publication:", why})
 	}
@@ -427,7 +431,7 @@ Example:
 
 func init() {
 	workflowTriggerListCmd.Flags().StringVar(&workflowTriggerAttention, "attention", "",
-		"Only triggers that need attention: owner_unknown, not_pinned, stopped or any")
+		"Only triggers that need attention: owner_unknown, not_pinned, stopped, cannot_run or any")
 	for _, c := range []*cobra.Command{workflowTriggerClaimCmd, workflowTriggerSetCmd, workflowTriggerRunCmd} {
 		addWorkflowTriggerConnectionFlags(c)
 		addWorkflowTriggerTenantFlag(c)
