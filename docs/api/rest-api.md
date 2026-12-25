@@ -4069,8 +4069,13 @@ check every run passes.
   date that never comes`; for anything else a general sentence, and the controller log has
   the detail. A set-up refuses such a schedule, so it is met on a trigger stored by an
   earlier release, or on a node that does not know the schedule's time zone. An update
-  with a schedule that runs repairs it. A trigger that is not `active` carries neither the
-  reason nor the marker; enabling it is refused with the reason.
+  with a schedule that runs repairs it. A trigger stored with another
+  status than `active` is not set up to fire, so it carries neither the reason nor the
+  marker, and enabling it is refused (see
+  [enable](#post-apiv1triggersidenable)). One exception: when a node cannot read
+  the changed record of a trigger it already knows, it does not fire that trigger and
+  answers `error`, the marker and the general sentence, whatever the stored status is, until
+  it can read the record.
 - `stopped` — `{"reason": ..., "at": ..., "by": ...}` when the trigger was stopped: by a
   fire (`owner_deleted`, `grant_revoked`, `grant_expired`, `grant_unavailable`; no `by`), or
   by an administrator who revoked what its owner set up (`owner_access_revoked`, `by` the
@@ -4131,10 +4136,31 @@ check every run passes.
   the schedule runs next at the following time it names. A time that a clock change repeats
   (01:30 on the day the clocks go back from 02:00 to 01:00) comes twice, and the schedule
   runs both times. A schedule in UTC, the default, meets neither.
+
+  The controller looks for due schedules once a minute, so a run can start up to about a
+  minute after the time the schedule names, and several times that have passed since the last
+  look start one run. A `cron_expression` with 6 fields begins with the seconds, but it does
+  not run more often than that: `*/20 * * * * *` runs once a minute.
+
+  A change to an `active` trigger does not lose a run, on whichever node the change is made
+  and whichever node runs the schedule:
+  - A time that was due before the change and has not started a run yet starts one, once, with
+    the trigger as changed. That also holds for a change of the schedule itself, unless the
+    changed schedule may not run at that moment: it is not `enabled`, `start_time` is still to
+    come, `end_time` has passed, or `max_runs` is reached.
+  - From the change on, only the times that the changed schedule names are due, and a time it
+    names from before the change is not run late.
+  - A trigger that is disabled and enabled again starts from the moment it is enabled: a time
+    that was due before that is not run.
+
+  `scheduled_at` is when the schedule was set: at the create, or at the last update that
+  changed when it is due (its expression, time zone, start, end or `enabled`). It is absent on
+  a trigger without a schedule, and on one that an earlier release stored and whose schedule
+  has not been changed since.
 - `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
   now do not count), from the stored fire history, which keeps the last 50 fires.
 
-A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`,
+A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`, `scheduled_at`,
 `attention`, `status_reason`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
 history behind `recent_fires` is read with `GET /api/v1/triggers/{id}/executions`.
 
@@ -4400,6 +4426,11 @@ fields or has a value a field does not take, `timezone` is not known, or the exp
 names a date that never comes (`0 0 31 2 *`). `PUT /api/v1/triggers/{id}` and
 `POST /api/v1/triggers/{id}/enable` refuse it in the same way.
 
+`timezone` is an IANA time zone name (`Europe/Berlin`, `UTC`). A create, and an update that
+changes the time zone, refuse `Local` (also `localtime` and `posixrules`) with
+`schedule_invalid`: it is the time zone of whichever controller node runs the schedule. A
+trigger that an earlier release stored with it still runs that way; change it to a named one.
+
 **Request Body:**
 
 ```json
@@ -4565,8 +4596,10 @@ Enable a previously disabled trigger. Enabling clears a fire's `stopped` and kee
 trigger an admin disabled inactive. A trigger revoked with its owner's access
 (`stopped.reason` `owner_access_revoked`) is not enabled: the request answers `409` with
 code `TRIGGER_REVOKED` (audited as a denied `trigger.enable`), and only a claim resumes it.
-A trigger whose stored schedule cannot run is not enabled either: `400` with code
-`schedule_invalid` and the reason (audited the same way). A disable keeps such a trigger revoked.
+A disable keeps such a trigger revoked.
+
+Any other trigger whose stored schedule cannot run is not enabled either: the request answers `400`
+with code `schedule_invalid` and the reason (audited the same way).
 
 **Authentication:** Required  
 **Required permission:** `trigger:manage`  

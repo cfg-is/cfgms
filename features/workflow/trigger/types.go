@@ -158,6 +158,9 @@ type Trigger struct {
 	// revoked when the trigger is enabled again (Epic #6900). Zero when it never was;
 	// a trigger stored before the field existed reads zero.
 	LastDisabledAt time.Time `json:"last_disabled_at,omitempty" yaml:"-"`
+	// ScheduledAt is when Schedule was set: at the create, and at an update that changed when
+	// it is due (sameTimes). Server-set only. Zero on a trigger stored before the field existed.
+	ScheduledAt time.Time `json:"scheduled_at,omitzero" yaml:"-"`
 
 	// Attention lists what an admin must look at (owner_unknown, not_pinned, stopped,
 	// cannot_run). It is computed on returned copies and never persisted.
@@ -741,8 +744,14 @@ type TriggerFilter struct {
 
 // Scheduler defines the interface for scheduling workflow executions
 type Scheduler interface {
-	// ScheduleWorkflow schedules a workflow execution
-	ScheduleWorkflow(ctx context.Context, trigger *Trigger) error
+	// ScheduleWorkflow arms the trigger's schedule, whose first due time is the first one
+	// after since: when the schedule was set. It replaces the trigger's armed schedule and
+	// keeps a due time of that one from before since that has not been fired
+	ScheduleWorkflow(ctx context.Context, trigger *Trigger, since time.Time) error
+
+	// KeepArmed returns a function that puts back the schedule that is armed for the trigger
+	// now
+	KeepArmed(triggerID string) (putBack func())
 
 	// UnscheduleWorkflow removes a scheduled workflow
 	UnscheduleWorkflow(ctx context.Context, triggerID string) error
