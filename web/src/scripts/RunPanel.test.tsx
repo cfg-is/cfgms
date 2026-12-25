@@ -22,7 +22,7 @@ import { MemoryRouter } from 'react-router'
 import { AuthProvider } from '../auth/AuthContext.tsx'
 import RunPanel from './RunPanel.tsx'
 import type { ScriptMetadata } from './useScripts.ts'
-import { withSessionProbe } from '../test/sessionProbe.ts'
+import { withSessionProbe, type SessionProbePrincipal } from '../test/sessionProbe.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
 
@@ -58,14 +58,38 @@ function makeScript(overrides: Partial<ScriptMetadata> = {}): ScriptMetadata {
   }
 }
 
-function makeFleetResponse(total: number) {
+/** A steward of the fleet list: its ID and the tenant it belongs to. */
+interface FleetSteward {
+  id: string
+  tenant_id: string
+}
+
+/** One page of GET /api/v1/stewards over `stewards`, as the request's limit and offset select it. */
+function makeFleetResponse(url: string, stewards: FleetSteward[]) {
+  const params = new URL(url, 'http://x').searchParams
+  const limit = Number(params.get('limit') ?? stewards.length)
+  const offset = Number(params.get('offset') ?? 0)
   return new Response(
     JSON.stringify({
-      data: { stewards: [], total, limit: 1, offset: 0 },
+      data: { stewards: stewards.slice(offset, offset + limit), total: stewards.length, limit, offset },
       timestamp: new Date().toISOString(),
     }),
     { status: 200, headers: { 'Content-Type': 'application/json' } },
   )
+}
+
+/** The root tenant a root-scoped person (the session probe's default principal) runs in. */
+const ROOT_TENANT = { id: 'root', name: 'Root', parent_id: '', status: 'active' }
+
+/** n stewards of tenant. */
+function stewardsOf(tenant: string, n: number, prefix = tenant): FleetSteward[] {
+  return Array.from({ length: n }, (_, i) => ({ id: `${prefix}-steward-${i + 1}`, tenant_id: tenant }))
+}
+
+/** Clicks Resolve targets once it is enabled (the person and the run tenant are known). */
+async function clickResolve() {
+  await waitFor(() => expect(screen.getByTestId('resolve-btn')).toBeEnabled())
+  fireEvent.click(screen.getByTestId('resolve-btn'))
 }
 
 function renderRunPanel(script = makeScript(), onClose = vi.fn()) {
@@ -246,11 +270,17 @@ interface ScriptRoutes {
   workflowPerms?: Record<string, unknown>
   /** Libraries holding the script: a run-workflow read without ?origin= naming one is a 409. */
   holders?: string[]
+  /** Overrides holders per run tenant ('' for the person's own): undefined is no ambiguity. */
+  holdersOf?: (tenant: string) => string[] | undefined
   /** Changes what sign/begin says is being signed (and its shell). */
   content?: (content: Record<string, unknown>) => Record<string, unknown>
   shell?: string
   /** The sign/begin answer in place of the envelope. */
   begin?: () => Response
+  /** GET /api/v1/tenants; default the root tenant alone. */
+  tenants?: Record<string, unknown>[]
+  /** The stewards the fleet list matches; default fleetTotal stewards of the root tenant. */
+  stewards?: FleetSteward[]
 }
 
 function utf8Base64(text: string): string {
@@ -278,9 +308,11 @@ function installScriptRoutes(r: ScriptRoutes = {}) {
     const url = String(input)
     const method = init?.method ?? 'GET'
     if (url.includes('/run-workflow')) {
-      if (r.holders && !r.holders.includes(new URL(url, 'http://x').searchParams.get('origin') ?? '')) {
+      const sp = new URL(url, 'http://x').searchParams
+      const holders = r.holdersOf ? r.holdersOf(sp.get('tenant') ?? '') : r.holders
+      if (holders && !holders.includes(sp.get('origin') ?? '')) {
         return Promise.resolve(
-          plainJson({ error: 'the name does not resolve to one library', code: 'WORKFLOW_NAME_AMBIGUOUS', holders: r.holders }, 409),
+          plainJson({ error: 'the name does not resolve to one library', code: 'WORKFLOW_NAME_AMBIGUOUS', holders }, 409),
         )
       }
       return Promise.resolve(jsonResponse(states[Math.min(stateReads++, states.length - 1)]))
@@ -303,7 +335,10 @@ function installScriptRoutes(r: ScriptRoutes = {}) {
       )
     }
     if (url.includes('/operator-payload/sign/finish')) return Promise.resolve(jsonResponse(FINISH))
-    if (url.startsWith('/api/v1/stewards')) return Promise.resolve(makeFleetResponse(r.fleetTotal ?? 2))
+    if (url.startsWith('/api/v1/stewards')) {
+      return Promise.resolve(makeFleetResponse(url, r.stewards ?? stewardsOf('root', r.fleetTotal ?? 2)))
+    }
+    if (url === '/api/v1/tenants') return Promise.resolve(jsonResponse(r.tenants ?? [ROOT_TENANT]))
     if (/\/execute(\?|$)/.test(url)) {
       if (r.execute) return Promise.resolve(r.execute(init))
       return Promise.resolve(plainJson({ execution_id: EXEC_ID, workflow_name: WF_ID, status: 'running' }, 202))
@@ -345,7 +380,7 @@ async function resolveAndConfirm(selector = 'tag:prod') {
   fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
     target: { value: selector },
   })
-  fireEvent.click(screen.getByTestId('resolve-btn'))
+  await clickResolve()
   await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
   await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
   fireEvent.click(screen.getByTestId('run-btn'))
@@ -381,7 +416,7 @@ describe('RunPanel — the run workflow state', () => {
     fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
       target: { value: 'tag:prod' },
     })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await clickResolve()
     await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
     expect(screen.getByTestId('run-btn')).toBeDisabled()
     expect(executeCalls()).toHaveLength(0)
@@ -542,7 +577,7 @@ describe('RunPanel — Run now [REQUIRED]', () => {
     fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
       target: { value: 'tag:prod' },
     })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await clickResolve()
     await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
     expect(screen.getByTestId('run-no-version')).toBeInTheDocument()
     expect(screen.getByTestId('run-btn')).toBeDisabled()
@@ -596,7 +631,7 @@ describe('RunPanel — a person with workflow:execute only', () => {
     })
     renderRunPanel()
     fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: 'tag:prod' } })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await clickResolve()
     await waitFor(() => expect(screen.getByTestId('run-resolve-unavailable')).toBeInTheDocument())
     expect(screen.queryByTestId('run-resolve-error')).not.toBeInTheDocument()
     await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
@@ -610,7 +645,7 @@ describe('RunPanel — a person with workflow:execute only', () => {
     renderRunPanel(makeScript({ run_pick: true, author: '', tags: [], platform: [] }))
     await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toHaveTextContent('has not been published'))
     fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: 'tag:prod' } })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await clickResolve()
     await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
     expect(screen.getByTestId('run-btn')).toBeDisabled()
     expect(callsTo('/permissions')).toHaveLength(0)
@@ -645,6 +680,376 @@ describe('RunPanel — a script held by two libraries', () => {
   })
 })
 
+// ── The run tenant (Epic #6900) ───────────────────────────────────────────────
+
+/** A person of an MSP tenant with two client tenants below it. */
+const MSP_PRINCIPAL: SessionProbePrincipal = { username: 'tech', tenant_id: 'msp-a', root_scope: false }
+const MSP_TENANTS = [
+  ROOT_TENANT,
+  { id: 'msp-a', name: 'MSP A', parent_id: 'root', status: 'active' },
+  { id: 'client-2', name: 'Client Two', parent_id: 'msp-a', status: 'active' },
+  { id: 'client-1', name: 'Client One', parent_id: 'msp-a', status: 'active' },
+]
+const MSP_STEWARDS = [...stewardsOf('msp-a', 3), ...stewardsOf('client-1', 2), ...stewardsOf('client-2', 1)]
+
+describe('RunPanel — the run tenant [REQUIRED]', () => {
+  function renderAsMsp() {
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock, MSP_PRINCIPAL))
+    installScriptRoutes({ tenants: MSP_TENANTS, stewards: MSP_STEWARDS })
+    renderRunPanel()
+  }
+
+  async function resolveIn(selector = 'all') {
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: selector } })
+    await clickResolve()
+    await screen.findByTestId('run-target-count')
+  }
+
+  async function runAndConfirm() {
+    await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
+    fireEvent.click(screen.getByTestId('run-btn'))
+    fireEvent.click(await screen.findByTestId('run-confirm-btn'))
+    await screen.findByTestId('run-detail')
+  }
+
+  function urlsOf(fragment: string): string[] {
+    return callsTo(fragment).map((c) => String(c[0]))
+  }
+
+  it('offers your own tenant (the default) and the tenants below it', async () => {
+    renderAsMsp()
+    const pick = await screen.findByTestId('run-tenant')
+    expect(pick).toHaveValue('')
+    expect(within(pick).getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'MSP A (msp-a) — your tenant',
+      'Client One (client-1)',
+      'Client Two (client-2)',
+    ])
+  })
+
+  it('runs in your own tenant with no ?tenant= on any request, as cfg without --tenant', async () => {
+    renderAsMsp()
+    await screen.findByTestId('run-tenant')
+    await resolveIn()
+    await runAndConfirm()
+    expect(urlsOf('/run-workflow')).toEqual(['/api/v1/scripts/script-1/versions/1.0.0/run-workflow'])
+    expect(urlsOf('/sign/begin')).toEqual(['/api/v1/operator-payload/sign/begin'])
+    expect(executeCalls().map((c) => String(c[0]))).toEqual([`/api/v1/workflows/${WF_ID}/execute`])
+    expect(urlsOf(`/executions/${EXEC_ID}`).every((u) => !u.includes('tenant='))).toBe(true)
+  })
+
+  it('a child tenant picked is sent as ?tenant= on the read, the sign begin, the execute and the execution read', async () => {
+    renderAsMsp()
+    fireEvent.change(await screen.findByTestId('run-tenant'), { target: { value: 'client-1' } })
+    await waitFor(() =>
+      expect(urlsOf('/run-workflow')).toContain('/api/v1/scripts/script-1/versions/1.0.0/run-workflow?tenant=client-1'),
+    )
+    await resolveIn()
+    await runAndConfirm()
+    expect(urlsOf('/sign/begin')).toEqual(['/api/v1/operator-payload/sign/begin?tenant=client-1'])
+    expect(executeCalls().map((c) => String(c[0]))).toEqual([`/api/v1/workflows/${WF_ID}/execute?tenant=client-1`])
+    const reads = urlsOf(`/executions/${EXEC_ID}`)
+    expect(reads.length).toBeGreaterThan(0)
+    expect(reads.every((u) => u.endsWith(`/executions/${EXEC_ID}?tenant=client-1`))).toBe(true)
+  })
+
+  it('counts only the stewards of the run tenant and says how many of other tenants are left out', async () => {
+    renderAsMsp()
+    await screen.findByTestId('run-tenant')
+    await resolveIn()
+    expect(screen.getByTestId('run-target-count')).toHaveTextContent('3 stewards match')
+    expect(screen.getByTestId('run-target-left-out')).toHaveTextContent(
+      '3 matched stewards of other tenants are left out: this run reaches only stewards of your tenant. Pick their tenant in Run in to run the script there.',
+    )
+
+    fireEvent.change(screen.getByTestId('run-tenant'), { target: { value: 'client-2' } })
+    await resolveIn()
+    expect(screen.getByTestId('run-target-count')).toHaveTextContent('1 steward match')
+    expect(screen.getByTestId('run-target-left-out')).toHaveTextContent(
+      '5 matched stewards of other tenants are left out: this run reaches only stewards of Client Two (client-2).',
+    )
+  })
+
+  it('changing the tenant clears the resolved count', async () => {
+    renderAsMsp()
+    await screen.findByTestId('run-tenant')
+    await resolveIn()
+    fireEvent.change(screen.getByTestId('run-tenant'), { target: { value: 'client-1' } })
+    expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('run-target-left-out')).not.toBeInTheDocument()
+    expect(screen.getByTestId('run-btn')).toBeDisabled()
+  })
+
+  it('changing the tenant while the confirm is open declines it: nothing is signed or run', async () => {
+    renderAsMsp()
+    await screen.findByTestId('run-tenant')
+    await resolveIn()
+    await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
+    fireEvent.click(screen.getByTestId('run-btn'))
+    await screen.findByRole('dialog')
+    fireEvent.change(screen.getByTestId('run-tenant'), { target: { value: 'client-1' } })
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument())
+    expect(getCredential).not.toHaveBeenCalled()
+    expect(callsTo('/sign/finish')).toHaveLength(0)
+    expect(executeCalls()).toHaveLength(0)
+    expect(screen.queryByTestId('run-error')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
+  })
+
+  it('a root-scoped person has no Run in choice; the count keeps the root tenant stewards, over every page', async () => {
+    installScriptRoutes({
+      tenants: MSP_TENANTS,
+      stewards: [...stewardsOf('root', 501), ...stewardsOf('client-1', 2)],
+    })
+    renderRunPanel()
+    await resolveIn()
+    expect(screen.queryByTestId('run-tenant')).not.toBeInTheDocument()
+    expect(screen.getByTestId('run-target-count')).toHaveTextContent('501 stewards match')
+    expect(screen.getByTestId('run-target-left-out')).toHaveTextContent(
+      '2 matched stewards of other tenants are left out: this run reaches only stewards of your tenant.',
+    )
+    expect(screen.getByTestId('run-target-left-out')).not.toHaveTextContent('Pick their tenant')
+    expect(callsTo('/api/v1/stewards')).toHaveLength(2)
+  })
+
+  /** Holds the requests `matches` selects until release() is called. */
+  function holdRequests(matches: (url: string) => boolean) {
+    const base = fetchMock.getMockImplementation()!
+    const held: (() => void)[] = []
+    fetchMock.mockImplementation((input, init) => {
+      if (!matches(String(input))) return base(input, init)
+      return new Promise<Response>((resolve) => held.push(() => void base(input, init).then(resolve)))
+    })
+    return {
+      waiting: () => held.length,
+      release: () => held.splice(0).forEach((go) => go()),
+    }
+  }
+
+  it('Run in and the mode switch are disabled while the run is signed; the confirm names the tenant', async () => {
+    renderAsMsp()
+    fireEvent.change(await screen.findByTestId('run-tenant'), { target: { value: 'client-1' } })
+    await resolveIn()
+    await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
+    const begin = holdRequests((u) => u.includes('/sign/begin'))
+    fireEvent.click(screen.getByTestId('run-btn'))
+    await waitFor(() => expect(begin.waiting()).toBe(1))
+    expect(screen.getByTestId('run-tenant')).toBeDisabled()
+    expect(screen.getByTestId('mode-script-btn')).toBeDisabled()
+    expect(screen.getByTestId('mode-command-btn')).toBeDisabled()
+    begin.release()
+    expect(await screen.findByTestId('run-confirm-tenant')).toHaveTextContent(
+      "It runs in tenant Client One (client-1), on that tenant's devices only.",
+    )
+    expect(screen.getByTestId('run-tenant')).toBeDisabled()
+    fireEvent.click(screen.getByTestId('run-confirm-btn'))
+    await screen.findByTestId('run-detail')
+    expect(screen.getByTestId('run-tenant')).toBeEnabled()
+    expect(executeCalls().map((c) => String(c[0]))).toEqual([`/api/v1/workflows/${WF_ID}/execute?tenant=client-1`])
+  })
+
+  it('the confirm names your own tenant when no tenant below is picked', async () => {
+    renderAsMsp()
+    await screen.findByTestId('run-tenant')
+    await resolveIn()
+    await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
+    fireEvent.click(screen.getByTestId('run-btn'))
+    expect(await screen.findByTestId('run-confirm-tenant')).toHaveTextContent(
+      "It runs in your own tenant, on that tenant's devices only.",
+    )
+  })
+
+  it('a selector naming a device of another tenant by ID is refused, not left out; Run script stays disabled', async () => {
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock, MSP_PRINCIPAL))
+    installScriptRoutes({ tenants: MSP_TENANTS, stewards: [...stewardsOf('msp-a', 1), ...stewardsOf('client-1', 2)] })
+    renderRunPanel()
+    await screen.findByTestId('run-tenant')
+    await resolveIn('id:msp-a-steward-1,client-1-steward-1,client-1-steward-2')
+    expect(screen.getByTestId('run-target-named-elsewhere')).toHaveTextContent(
+      'The run would be refused: 2 devices the selector names belong to another tenant. Pick their tenant in Run in, or leave them out of the selector to run it.',
+    )
+    expect(screen.queryByTestId('run-target-left-out')).not.toBeInTheDocument()
+    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toBeInTheDocument())
+    expect(screen.getByTestId('run-btn')).toBeDisabled()
+    expect(callsTo('/sign/begin')).toHaveLength(0)
+  })
+
+  it('a late resolve answer after a tenant change is dropped and no further page is read', async () => {
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock, MSP_PRINCIPAL))
+    installScriptRoutes({ tenants: MSP_TENANTS, stewards: stewardsOf('msp-a', 501) })
+    renderRunPanel()
+    await screen.findByTestId('run-tenant')
+    const page = holdRequests((u) => u.startsWith('/api/v1/stewards'))
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: 'all' } })
+    await clickResolve()
+    await waitFor(() => expect(page.waiting()).toBe(1))
+    fireEvent.change(screen.getByTestId('run-tenant'), { target: { value: 'client-1' } })
+    page.release()
+    await waitFor(() => expect(screen.getByTestId('resolve-btn')).toBeEnabled())
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
+    expect(callsTo('/api/v1/stewards')).toHaveLength(1)
+  })
+
+  it('a tenant change resets the Library pick and the holders', async () => {
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock, MSP_PRINCIPAL))
+    installScriptRoutes({
+      tenants: MSP_TENANTS,
+      stewards: MSP_STEWARDS,
+      holdersOf: (tenant) => (tenant === '' ? ['root', 'msp-a'] : undefined),
+    })
+    renderRunPanel()
+    fireEvent.change(await screen.findByTestId('run-origin'), { target: { value: 'msp-a' } })
+    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toBeInTheDocument())
+    fireEvent.change(await screen.findByTestId('run-tenant'), { target: { value: 'client-1' } })
+    await waitFor(() =>
+      expect(callsTo('/run-workflow').map((c) => String(c[0]))).toContain(
+        '/api/v1/scripts/script-1/versions/1.0.0/run-workflow?tenant=client-1',
+      ),
+    )
+    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toBeInTheDocument())
+    expect(screen.queryByTestId('run-origin')).not.toBeInTheDocument()
+    expect(callsTo('/run-workflow').map((c) => String(c[0])).filter((u) => u.includes('tenant=client-1&origin'))).toEqual([])
+  })
+
+  it('switching Run script and Run command clears the count', async () => {
+    renderAsMsp()
+    await screen.findByTestId('run-tenant')
+    await resolveIn()
+    fireEvent.click(screen.getByTestId('mode-command-btn'))
+    expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
+    await resolveIn()
+    expect(screen.getByTestId('run-target-count')).toHaveTextContent('6 stewards match')
+    fireEvent.click(screen.getByTestId('mode-script-btn'))
+    expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
+  })
+
+  it('Run command counts every match from the total of one page of one steward', async () => {
+    renderAsMsp()
+    await screen.findByTestId('run-tenant')
+    const inner = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) =>
+      String(input).startsWith('/api/v1/stewards')
+        ? Promise.resolve(
+            jsonResponse({ stewards: [{ id: 'msp-a-steward-1', tenant_id: 'msp-a' }], total: 250, limit: 1, offset: 0 }),
+          )
+        : inner(input, init),
+    )
+    fireEvent.click(screen.getByTestId('mode-command-btn'))
+    await resolveIn('tag:prod')
+    expect(screen.getByTestId('run-target-count')).toHaveTextContent('250 stewards match')
+    const reads = urlsOf('/api/v1/stewards').map((u) => new URL(u, 'http://x').searchParams)
+    expect(reads).toHaveLength(1)
+    expect(reads[0]!.get('limit')).toBe('1')
+    expect(reads[0]!.get('q')).toBe('tag:prod')
+  })
+
+  /** Renders the panel for an MSP person whose own-tenant read of the run workflow fails while ownFails() holds. */
+  function renderWithOwnReadFailing(ownFails: () => boolean) {
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock, MSP_PRINCIPAL))
+    installScriptRoutes({ tenants: MSP_TENANTS, stewards: MSP_STEWARDS })
+    const inner = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) =>
+      String(input).endsWith('/run-workflow') && ownFails()
+        ? Promise.resolve(plainJson({ error: 'the script store is unavailable' }, 500))
+        : inner(input, init),
+    )
+    renderRunPanel()
+  }
+
+  it('a failed own-tenant read while a tenant below is picked says why Schedule and On event are missing; Retry offers them', async () => {
+    let ownFails = true
+    renderWithOwnReadFailing(() => ownFails)
+    fireEvent.change(await screen.findByTestId('run-tenant'), { target: { value: 'client-1' } })
+    await waitFor(() => expect(screen.getByTestId('run-workflow-state')).toHaveTextContent('published — ready to run'))
+    await waitFor(() =>
+      expect(screen.getByTestId('script-trigger-unavailable')).toHaveTextContent(
+        'Schedule and On event are not offered: a trigger is set up in your own tenant, and reading this script there failed — the script store is unavailable',
+      ),
+    )
+    expect(screen.queryByTestId('run-workflow-error')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('script-triggers')).not.toBeInTheDocument()
+
+    ownFails = false
+    fireEvent.click(screen.getByTestId('script-trigger-retry'))
+    await screen.findByTestId('script-triggers')
+    expect(screen.getByTestId('script-schedule-btn')).toBeInTheDocument()
+    expect(screen.getByTestId('script-on-event-btn')).toBeInTheDocument()
+    expect(screen.queryByTestId('script-trigger-unavailable')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('script-trigger-retry')).not.toBeInTheDocument()
+  })
+
+  it('a failed own-tenant read with nothing picked shows only the run error, no second line', async () => {
+    renderWithOwnReadFailing(() => true)
+    await screen.findByTestId('run-tenant')
+    expect(await screen.findByTestId('run-workflow-error')).toHaveTextContent('the script store is unavailable')
+    expect(screen.queryByTestId('script-trigger-unavailable')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('script-trigger-retry')).not.toBeInTheDocument()
+    expect(screen.queryByTestId('script-triggers')).not.toBeInTheDocument()
+  })
+
+  it('a tenant change clears a resolve error', async () => {
+    renderAsMsp()
+    await screen.findByTestId('run-tenant')
+    const base = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) =>
+      String(input).startsWith('/api/v1/stewards') ? Promise.resolve(new Response('{}', { status: 500 })) : base(input, init),
+    )
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: 'all' } })
+    await clickResolve()
+    await screen.findByTestId('run-resolve-error')
+    fireEvent.change(screen.getByTestId('run-tenant'), { target: { value: 'client-1' } })
+    expect(screen.queryByTestId('run-resolve-error')).not.toBeInTheDocument()
+  })
+
+  it('a tenant list that names no single root tenant says so, not that the list could not be read', async () => {
+    installScriptRoutes({ tenants: [ROOT_TENANT, { id: 'root-2', name: 'Other', parent_id: '', status: 'active' }] })
+    renderRunPanel()
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: 'all' } })
+    await clickResolve()
+    expect(await screen.findByTestId('run-resolve-unavailable')).toHaveTextContent(
+      'The tenant list does not name one tenant this run runs in, so its stewards cannot be counted',
+    )
+    expect(screen.queryByTestId('run-tenant-unavailable')).not.toBeInTheDocument()
+  })
+
+  function failTenantList() {
+    const inner = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) =>
+      String(input) === '/api/v1/tenants' ? Promise.resolve(plainJson({ error: 'forbidden' }, 403)) : inner(input, init),
+    )
+  }
+
+  it('an unreadable tenant list offers no Run in; your own tenant is still counted', async () => {
+    renderAsMsp()
+    failTenantList()
+    await screen.findByTestId('run-tenant-unavailable')
+    await resolveIn()
+    expect(screen.queryByTestId('run-tenant')).not.toBeInTheDocument()
+    expect(screen.getByTestId('run-tenant-unavailable')).toHaveTextContent(
+      'The tenants below yours could not be listed, so Run in is not available. The script runs in your own tenant.',
+    )
+    expect(screen.getByTestId('run-target-count')).toHaveTextContent('3 stewards match')
+  })
+
+  it('a root-scoped person whose tenant list cannot be read gets no count; the confirm shows the signed count', async () => {
+    installScriptRoutes({ fleetTotal: 4 })
+    failTenantList()
+    renderRunPanel()
+    await screen.findByTestId('run-tenant-unavailable')
+    fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: 'all' } })
+    await clickResolve()
+    expect(await screen.findByTestId('run-resolve-unavailable')).toHaveTextContent(
+      'The tenant list could not be read, so the stewards of the tenant this run runs in cannot be counted',
+    )
+    expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
+    expect(callsTo('/api/v1/stewards')).toHaveLength(0)
+    await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
+    fireEvent.click(screen.getByTestId('run-btn'))
+    expect(await screen.findByTestId('run-confirm-count')).toHaveTextContent('4 stewards will execute this script')
+  })
+})
+
 // ── The person's run signature (Epic #6900) ───────────────────────────────────
 
 describe('RunPanel — run now signature [REQUIRED]', () => {
@@ -655,7 +1060,7 @@ describe('RunPanel — run now signature [REQUIRED]', () => {
     renderRunPanel(makeScript({ parameters: [...env, { name: 'region', description: '', type: 'string', required: false }] }))
     fireEvent.change(screen.getByRole('textbox', { name: /^env$/i }), { target: { value } })
     fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), { target: { value: 'tag:prod' } })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await clickResolve()
     await waitFor(() => expect(screen.getByTestId('run-btn')).toBeEnabled())
     fireEvent.click(screen.getByTestId('run-btn'))
   }
@@ -816,7 +1221,7 @@ describe('RunPanel — structure', () => {
     fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
       target: { value: 'name:web*' },
     })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await clickResolve()
     await waitFor(() => expect(screen.getByTestId('run-resolve-error')).toBeInTheDocument())
     expect(screen.queryByTestId('run-target-count')).not.toBeInTheDocument()
   })
@@ -827,7 +1232,7 @@ describe('RunPanel — structure', () => {
     fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
       target: { value: 'tag:prod' },
     })
-    fireEvent.click(screen.getByTestId('resolve-btn'))
+    await clickResolve()
     await waitFor(() => expect(screen.getByTestId('run-target-count')).toBeInTheDocument())
     fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {
       target: { value: 'tag:staging' },

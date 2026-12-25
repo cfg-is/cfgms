@@ -1679,17 +1679,24 @@ describe('awaitScriptRunId', () => {
   it('returns the run the execution names', async () => {
     fetchMock.mockResolvedValueOnce(exec({ status: 'running', variables: {} }))
     fetchMock.mockResolvedValueOnce(exec({ status: 'running', variables: { run_id: 'run-9' } }))
-    await expect(awaitScriptRunId('script-run-s', 'exec_9', 1, 1000)).resolves.toBe('run-9')
+    await expect(awaitScriptRunId('script-run-s', 'exec_9', '', 1, 1000)).resolves.toBe('run-9')
     expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(String(fetchMock.mock.calls[0]![0])).toBe('/api/v1/workflows/script-run-s/executions/exec_9')
+  })
+
+  it('reads the execution in the run tenant named', async () => {
+    fetchMock.mockResolvedValueOnce(exec({ status: 'running', variables: { run_id: 'run-9' } }))
+    await expect(awaitScriptRunId('script-run-s', 'exec_9', 'client 1', 1, 1000)).resolves.toBe('run-9')
+    expect(String(fetchMock.mock.calls[0]![0])).toBe('/api/v1/workflows/script-run-s/executions/exec_9?tenant=client%201')
   })
 
   it('an execution that ends without a run is an error naming why', async () => {
     fetchMock.mockResolvedValueOnce(exec({ status: 'failed', error: 'stale script', variables: {} }))
-    await expect(awaitScriptRunId('script-run-s', 'exec_9', 1, 1000)).rejects.toThrow('The run did not start: stale script')
+    await expect(awaitScriptRunId('script-run-s', 'exec_9', '', 1, 1000)).rejects.toThrow('The run did not start: stale script')
   })
 
   it('is bounded', async () => {
     fetchMock.mockImplementation(() => Promise.resolve(exec({ status: 'running', variables: {} })))
-    await expect(awaitScriptRunId('script-run-s', 'exec_9', 1, 5)).rejects.toThrow('has not started its run')
+    await expect(awaitScriptRunId('script-run-s', 'exec_9', '', 1, 5)).rejects.toThrow('has not started its run')
   })
 })

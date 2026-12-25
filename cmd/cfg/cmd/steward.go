@@ -216,10 +216,7 @@ hint. A device of another tenant that --target names by id (id:, or a bare stewa
 ID) is not left out: the controller refuses a run that names one, so cfg refuses it
 before the confirm and before anything runs, says how many named devices belong to
 another tenant, and that --tenant <tenant>, or leaving them out of --target, runs
-it. cfg counts only the devices it can run on: a named device of another tenant that
-is deregistered or revoked is dropped before the preview, so cfg does not refuse it,
-and the controller refuses the run instead, before anything runs.
-A controller that does not name the run tenant leaves, without --tenant, the
+it. A controller that does not name the run tenant leaves, without --tenant, the
 preview unfiltered and these refusals to the controller; with --tenant cfg keeps
 the matches whose tenant ID is the --tenant value as given. A --param value is used as given; a
 parameter you do not give is filled per device from its DNA binding, then its
