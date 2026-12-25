@@ -271,6 +271,7 @@ describe('TriggerPanel — schedule/webhook fields', () => {
     fireEvent.change(screen.getByTestId('trigger-schedule-expression-input'), {
       target: { value: '0 * * * *' },
     })
+    fireEvent.change(screen.getByLabelText('Time zone'), { target: { value: 'Europe/Berlin' } })
 
     fetchMock.mockResolvedValueOnce(
       new Response(JSON.stringify(makeTrigger({ type: 'schedule' })), {
@@ -294,8 +295,7 @@ describe('TriggerPanel — schedule/webhook fields', () => {
     )
     expect(postCall).toBeDefined()
     const body = JSON.parse((postCall![1] as RequestInit).body as string) as Record<string, unknown>
-    expect((body.schedule as Record<string, unknown>)?.cron_expression).toBe('0 * * * *')
-    expect((body.schedule as Record<string, unknown>)?.enabled).toBe(true)
+    expect(body.schedule).toEqual({ cron_expression: '0 * * * *', timezone: 'Europe/Berlin', enabled: true })
   })
 
   it('includes webhook path in create POST body', async () => {
@@ -406,6 +406,36 @@ describe('TriggerPanel — edit', () => {
     const body = JSON.parse((putCall![1] as RequestInit).body as string) as Record<string, unknown>
     expect(body.variables).toEqual({ targets: 'tag:web', param_zone: 'eu' })
     expect(body.schedule).toEqual({ cron_expression: '0 3 * * *', timezone: 'Europe/Berlin', enabled: false })
+  })
+
+  it.each([
+    { name: 'another time zone', typed: ' Europe/Berlin ', want: { cron_expression: '0 2 * * *', timezone: 'Europe/Berlin', enabled: true } },
+    { name: 'no time zone (UTC)', typed: '', want: { cron_expression: '0 2 * * *', enabled: true } },
+  ])('repairs a schedule with a wrong time zone: $name', async ({ typed, want }) => {
+    const stored = makeTrigger({
+      type: 'schedule',
+      status: 'error',
+      schedule: { cron_expression: '0 2 * * *', timezone: 'Europe/Nowhere', enabled: true },
+    })
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([stored]))
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-table')).toBeInTheDocument())
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(stored), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument())
+    expect(screen.getByLabelText('Time zone')).toHaveValue('Europe/Nowhere')
+    fireEvent.change(screen.getByLabelText('Time zone'), { target: { value: typed } })
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify(stored), { status: 200, headers: { 'Content-Type': 'application/json' } }),
+    )
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([stored]))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    const putCall = fetchMock.mock.calls.find(([, opts]) => (opts as RequestInit)?.method === 'PUT')
+    const body = JSON.parse((putCall![1] as RequestInit).body as string) as Record<string, unknown>
+    expect(body.schedule).toEqual(want)
   })
 
   it('shows edit form pre-filled when edit button is clicked', async () => {

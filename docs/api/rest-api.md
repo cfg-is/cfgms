@@ -739,6 +739,8 @@ Publishes a version; the script id is `metadata.id`. The script is created when 
 
 Publishes a version; the script id is the path `{id}`. When `metadata.id` is present and differs from `{id}`, the request is refused with `400` `ID_MISMATCH`; when it is empty, the path id is used. This is the route clients use, because it needs no read first.
 
+CLI: `cfg script publish <file> --id <id> --version <v> --shell <shell> --platform <platform>` ([flags](../administration/workflows.md#publishing-a-script-version)).
+
 **Authentication:** Required, human channels only: a web session cookie, a `cfg` session bearer or an mTLS channel. An API key or an automation grant principal is refused with `403`.  
 **Required permission:** `script:publish` (the implicit administrator holds it; no default role holds it, and any other account holds it only when an operator grants it explicitly)  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="script:publish"` in the challenge. The token is bound to the exact request body.
@@ -1944,7 +1946,9 @@ Get a specific permission by ID.
 
 **Parameters:**
 
-- `id` (path): Permission ID
+- `id` (path): Permission ID, as `GET /api/v1/rbac/permissions` lists it (for example
+  `steward.read`): letters, digits, `-`, `_` and `.`, at most 255 bytes. Any other form is
+  refused with `400 VALIDATION_ERROR`
 
 #### GET /api/v1/rbac/roles
 
@@ -1962,7 +1966,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/rbac/roles
 
-Create a new role in the authenticated caller's tenant.
+Create a new role in the caller's own tenant or a tenant below it.
 
 **Authentication:** Required  
 **Required permission:** `rbac:create-role`  
@@ -1976,14 +1980,26 @@ tenant-scoped accounts included, for a target in its own tenant or a tenant belo
 permission: an account without `rbac:create-role` is refused with `403 INSUFFICIENT_PERMISSIONS`,
 and so is an API key on this route.
 
-**Tenant scope:** derived from the authenticated session. `tenant_id` may be omitted;
-when present it must equal the session tenant, otherwise the request is rejected with
-`403 TENANT_MISMATCH`. The role `id` is server-assigned (tenant-prefixed) — a body
-`id` is ignored.
+**Justification:** the `X-Justification` header is required, 10-1000 bytes. A request
+without it, or with one of another length, is refused with `400 JUSTIFICATION_REQUIRED`.
+
+**Tenant scope:** `tenant_id` is the caller's own tenant or a tenant below it. A tenant account
+may omit it: the role is then created in the account's own tenant. Any other tenant, a parent or
+a sibling included, is refused with `400 TENANT_SCOPE_VIOLATION`. A root caller needs a tenant
+crossing for a client tenant (`401` with the crossing challenge) and names the tenant itself: a
+role it creates without `tenant_id` belongs to no tenant. The role `id` is assigned by the
+server; a body `id` is ignored.
+
+**Permissions:** `permissions` holds at most 100 IDs that `GET /api/v1/rbac/permissions` lists,
+for example `steward.read`. An ID that is not listed is refused with `400 UNKNOWN_PERMISSION`,
+and the message names it.
 
 **Validation:** `name` is required, at most 128 characters; `description` at most 512
-characters; neither may contain control characters.
+characters; neither may contain control characters (`400 INVALID_ROLE`). A malformed permission
+ID or a list of more than 100 is refused with `400 VALIDATION_ERROR`. An empty or omitted
+`permissions` makes a role with no permission.
 
+A refused request stores nothing.
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
@@ -1996,15 +2012,21 @@ Get a specific role by ID.
 
 **Parameters:**
 
-- `id` (path): Role ID
+- `id` (path): Role ID, as `GET /api/v1/rbac/roles` lists it (for example `steward.service` or
+  `<tenant>.tenant.viewer`): letters, digits, `-`, `_` and `.`, at most 255 bytes. Any other
+  form is refused with `400 VALIDATION_ERROR`
 
-**Tenant scope:** readable roles are the session tenant's own roles plus system
-roles. Another tenant's role returns `404 ROLE_NOT_FOUND` (the response does not
-confirm that it exists).
+**Tenant scope:** readable roles are those of the caller's own tenant and the tenants below it,
+plus system roles. Another tenant's role returns `404 ROLE_NOT_FOUND` (the response does not
+confirm that it exists), or, for a root caller without a tenant crossing, `401` with the
+crossing challenge.
+
+`permissions` is what the role holds as stored, also when the controller does not list one of
+the IDs.
 
 #### PUT /api/v1/rbac/roles/{id}
 
-Update an existing role owned by the authenticated caller's tenant.
+Update an existing role of the caller's own tenant or a tenant below it.
 
 **Authentication:** Required  
 **Required permission:** `rbac:update-role`  
@@ -2016,30 +2038,39 @@ request
 
 **Parameters:**
 
-- `id` (path): Role ID
+- `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
+  and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
+  read-only
 
-**Tenant scope:** a role owned by another tenant returns `404 ROLE_NOT_FOUND`; a
-system role returns `403 SYSTEM_ROLE_IMMUTABLE`. A `tenant_id` that differs from the
-session tenant returns `403 TENANT_MISMATCH` — a role's tenant cannot be reassigned
+**Justification:** as for `POST /api/v1/rbac/roles`.
+
+**Tenant scope:** a role of any other tenant returns `404 ROLE_NOT_FOUND`, or, for a root
+caller without a tenant crossing, `401` with the crossing challenge. `tenant_id` may be
+omitted; one that differs from the role's tenant returns `400 TENANT_IMMUTABLE` — a role's tenant cannot be reassigned
 through an update. Tenant scope, system-role status, hierarchy links and creation
 time are carried over from the stored role.
 
 **Request Body:** `name`, `description` and `permissions`, validated as for
-POST /api/v1/rbac/roles.
+POST /api/v1/rbac/roles. They replace the stored values. An ID that is not listed is refused
+also when the role already holds it: leave it out to remove it.
 
 #### DELETE /api/v1/rbac/roles/{id}
 
-Delete a role owned by the authenticated caller's tenant.
+Delete a role of the caller's own tenant or a tenant below it.
 
 **Authentication:** Required  
 **Required permission:** `rbac:delete-role`
 
 **Parameters:**
 
-- `id` (path): Role ID
+- `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
+  and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
+  read-only
 
-**Tenant scope:** a role owned by another tenant returns `404 ROLE_NOT_FOUND`; a
-system role returns `403 SYSTEM_ROLE_IMMUTABLE`.
+**Justification:** as for `POST /api/v1/rbac/roles`.
+
+**Tenant scope:** a role of any other tenant returns `404 ROLE_NOT_FOUND`, or, for a root
+caller without a tenant crossing, `401` with the crossing challenge.
 
 ### API Key Management
 
@@ -4067,8 +4098,13 @@ check every run passes.
   date that never comes`; for anything else a general sentence, and the controller log has
   the detail. A set-up refuses such a schedule, so it is met on a trigger stored by an
   earlier release, or on a node that does not know the schedule's time zone. An update
-  with a schedule that runs repairs it. A trigger that is not `active` carries neither the
-  reason nor the marker; enabling it is refused with the reason.
+  with a schedule that runs repairs it. A trigger stored with another
+  status than `active` is not set up to fire, so it carries neither the reason nor the
+  marker, and enabling it is refused (see
+  [enable](#post-apiv1triggersidenable)). One exception: when a node cannot read
+  the changed record of a trigger it already knows, it does not fire that trigger and
+  answers `error`, the marker and the general sentence, whatever the stored status is, until
+  it can read the record.
 - `stopped` — `{"reason": ..., "at": ..., "by": ...}` when the trigger was stopped: by a
   fire (`owner_deleted`, `grant_revoked`, `grant_expired`, `grant_unavailable`; no `by`), or
   by an administrator who revoked what its owner set up (`owner_access_revoked`, `by` the
@@ -4129,10 +4165,31 @@ check every run passes.
   the schedule runs next at the following time it names. A time that a clock change repeats
   (01:30 on the day the clocks go back from 02:00 to 01:00) comes twice, and the schedule
   runs both times. A schedule in UTC, the default, meets neither.
+
+  The controller looks for due schedules once a minute, so a run can start up to about a
+  minute after the time the schedule names, and several times that have passed since the last
+  look start one run. A `cron_expression` with 6 fields begins with the seconds, but it does
+  not run more often than that: `*/20 * * * * *` runs once a minute.
+
+  A change to an `active` trigger does not lose a run, on whichever node the change is made
+  and whichever node runs the schedule:
+  - A time that was due before the change and has not started a run yet starts one, once, with
+    the trigger as changed. That also holds for a change of the schedule itself, unless the
+    changed schedule may not run at that moment: it is not `enabled`, `start_time` is still to
+    come, `end_time` has passed, or `max_runs` is reached.
+  - From the change on, only the times that the changed schedule names are due, and a time it
+    names from before the change is not run late.
+  - A trigger that is disabled and enabled again starts from the moment it is enabled: a time
+    that was due before that is not run.
+
+  `scheduled_at` is when the schedule was set: at the create, or at the last update that
+  changed when it is due (its expression, time zone, start, end or `enabled`). It is absent on
+  a trigger without a schedule, and on one that an earlier release stored and whose schedule
+  has not been changed since.
 - `schedule.last_execution` — when the schedule last started a run (a refused fire and a run
   now do not count), from the stored fire history, which keeps the last 50 fires.
 
-A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`,
+A request body that sets `owner`, `workflow_hash`, `authorized_by`, `authorized_at`, `scheduled_at`,
 `attention`, `status_reason`, `stopped`, `last_fire` or `recent_fires` is ignored for those fields. The fire
 history behind `recent_fires` is read with `GET /api/v1/triggers/{id}/executions`.
 
@@ -4398,6 +4455,11 @@ fields or has a value a field does not take, `timezone` is not known, or the exp
 names a date that never comes (`0 0 31 2 *`). `PUT /api/v1/triggers/{id}` and
 `POST /api/v1/triggers/{id}/enable` refuse it in the same way.
 
+`timezone` is an IANA time zone name (`Europe/Berlin`, `UTC`). A create, and an update that
+changes the time zone, refuse `Local` (also `localtime` and `posixrules`) with
+`schedule_invalid`: it is the time zone of whichever controller node runs the schedule. A
+trigger that an earlier release stored with it still runs that way; change it to a named one.
+
 **Request Body:**
 
 ```json
@@ -4563,8 +4625,10 @@ Enable a previously disabled trigger. Enabling clears a fire's `stopped` and kee
 trigger an admin disabled inactive. A trigger revoked with its owner's access
 (`stopped.reason` `owner_access_revoked`) is not enabled: the request answers `409` with
 code `TRIGGER_REVOKED` (audited as a denied `trigger.enable`), and only a claim resumes it.
-A trigger whose stored schedule cannot run is not enabled either: `400` with code
-`schedule_invalid` and the reason (audited the same way). A disable keeps such a trigger revoked.
+A disable keeps such a trigger revoked.
+
+Any other trigger whose stored schedule cannot run is not enabled either: the request answers `400`
+with code `schedule_invalid` and the reason (audited the same way).
 
 **Authentication:** Required  
 **Required permission:** `trigger:manage`  

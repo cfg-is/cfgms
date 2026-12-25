@@ -242,6 +242,7 @@ type Server struct {
 	dnaStorageManager       *dnaStorage.Manager                      // Reports engine DNA storage (must be closed on Stop)
 	triggerManager          *workflowtrigger.TriggerManagerImpl      // Issue #414: Workflow trigger manager
 	triggerStore            business.TriggerStore                    // The trigger manager's store over the storage manager's; its background conversion must end before the storage manager closes
+	stopExecutionCleanup    func()                                   // Ends the background cleanup of stored executions; must run before the storage manager closes
 	workflowEngine          *workflow.Engine                         // Issue #4609: owns approval-gate recovery; shut down on Stop
 	gitSyncer               *gitsync.Syncer                          // Issue #666: git-sync write-through component
 	webhookHandler          *gitsync.WebhookHandler                  // Issue #681: drain in-flight webhook syncs on shutdown
@@ -751,8 +752,10 @@ type tamperAlarmFunc func(stewardID string, reasons []controlplaneTypes.HealthRe
 // dropped: no heartbeat is processed before the server finishes construction.
 type tamperAlarmRelay struct {
 	target atomic.Pointer[api.Server]
-	// lockdown, when set, is told about a steward that the alarm just moved to
-	// tampered so a connected steward learns without reconnecting (Issue #5664).
+	// lockdown, when set, tells a connected steward without a reconnect that it is
+	// locked, when it reads as locked after the alarm and did not before (Issue #5664).
+	// Any other report goes to its OnReport, so a steward restored by another node
+	// learns too (Issue #7483).
 	lockdown *controllerFleet.Lockdown
 	logger   logging.Logger
 }
@@ -781,15 +784,21 @@ func (r *tamperAlarmRelay) Handle(stewardID string, reasons []controlplaneTypes.
 		wasLocked, _ = r.lockdown.IsLockedDown(ctx, stewardID)
 	}
 	s.HandleStewardTamperAlarm(ctx, stewardID, reasons)
-	if wasLocked {
+	if r.lockdown == nil {
 		return
 	}
-	if locked, _ := r.lockdown.IsLockedDown(ctx, stewardID); locked {
-		if err := r.lockdown.NotifyTransition(ctx, stewardID); err != nil && r.logger != nil {
-			r.logger.Warn("tamper state not delivered to connected steward",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
+	nowLocked := wasLocked
+	if !wasLocked {
+		nowLocked, _ = r.lockdown.IsLockedDown(ctx, stewardID)
+	}
+	tell := func() error { return r.lockdown.OnReport(ctx, stewardID, reasons) }
+	if nowLocked != wasLocked {
+		tell = func() error { return r.lockdown.NotifyLocked(ctx, stewardID) }
+	}
+	if err := tell(); err != nil && r.logger != nil {
+		r.logger.Warn("tamper state not delivered to connected steward",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
@@ -2761,6 +2770,15 @@ func (w *apiWiring) wireWorkflow() error {
 		controllerrun.StopTriggerConversion(s.triggerStore)
 		return nil
 	})
+	// Stored executions lose the person's run signature in the background. It ends
+	// before the storage manager closes, like the conversion above.
+	stopCleanup := controllerrun.StartExecutionCleanup(s.storageManager.GetWorkflowExecutionStore(),
+		business.StoredRunSignatureMarker, workflow.WithoutStoredRunSignature, logger)
+	s.stopExecutionCleanup = stopCleanup
+	w.openedStores.add(func() error {
+		stopCleanup()
+		return nil
+	})
 	workflowHandler, triggerMgr, workflowEngine, workflowModuleFactory := initializeWorkflowHandler(s.storageManager, s.triggerStore, w.moduleCache, workflowModuleRuntime, logger, secrets, s.configService, workflowScriptDeps{
 		Queue:   s.executionQueue,
 		Monitor: w.scriptMonitor,
@@ -4260,7 +4278,8 @@ func (s *Server) stopApprovalAndSessions() {
 }
 
 // stopWorkflowEngineAndTriggers stops approval recovery, the workflow trigger
-// manager and the background conversion of its store.
+// manager, the background conversion of its store and the cleanup of stored
+// executions.
 func (s *Server) stopWorkflowEngineAndTriggers() {
 	// Stop approval recovery and cancel runs resumed from approvals; their
 	// claims lapse and another engine finishes them (Issue #4609).
@@ -4276,8 +4295,11 @@ func (s *Server) stopWorkflowEngineAndTriggers() {
 			s.logger.Warn("Failed to stop trigger manager", "error", err)
 		}
 	}
-	// It runs from New on, also when the trigger manager was never started.
+	// Both run from New on, also when the trigger manager was never started.
 	controllerrun.StopTriggerConversion(s.triggerStore)
+	if s.stopExecutionCleanup != nil {
+		s.stopExecutionCleanup()
+	}
 }
 
 // stopDispatchFallbackAndHA closes the dispatch fallback's peer connections and

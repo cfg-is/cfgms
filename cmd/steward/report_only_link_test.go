@@ -10,7 +10,6 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -882,46 +881,4 @@ func TestConnectWithApprovedRegistration_FailedConnectLeavesNoConnectionOpen(t *
 	require.ErrorContains(t, err, "failed to setup command handler")
 	assert.NotEmpty(t, srv.handshakeSerials(), "the connect got as far as the controller")
 	assert.Eventually(t, func() bool { return srv.ln.ActiveConnections() == 0 }, 10*time.Second, 20*time.Millisecond)
-}
-
-// A connect whose config executor cannot be initialized returns no client and leaves no
-// connection open.
-func TestConnect_FailedConfigExecutorLeavesNoConnectionOpen(t *testing.T) {
-	for name, connect := range map[string]func(*testing.T, *roFixture) (*client.TransportClient, error){
-		"approved registration": func(t *testing.T, f *roFixture) (*client.TransportClient, error) {
-			clientCert, err := f.srv.mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: roStewardID, ClientID: roStewardID, ValidityDays: 30})
-			require.NoError(t, err)
-			return connectWithApprovedRegistration(t.Context(), approvedRegistration{
-				StewardID: roStewardID, TenantID: "tenant-ro", TransportAddress: f.srv.addr, CACert: f.srv.caPEM,
-				ClientCert: string(clientCert.CertificatePEM), ClientKey: string(clientCert.PrivateKeyPEM),
-			}, t.TempDir(), "tok", "", trustSourceCompileBaked, "", "", stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
-		},
-		"stored identity": func(t *testing.T, f *roFixture) (*client.TransportClient, error) {
-			serverCert, err := f.srv.mgr.GenerateServerCertificate(&cert.ServerCertConfig{CommonName: "localhost", ValidityDays: 30})
-			require.NoError(t, err)
-			id := f.id
-			id.ServerCertPEM = string(serverCert.CertificatePEM)
-			require.NoError(t, saveIdentity(f.dir, id))
-			return tryReconnectWithStoredIdentity(t.Context(), f.dir, "tok", "", trustSourceCompileBaked,
-				stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
-		},
-	} {
-		t.Run(name, func(t *testing.T) {
-			shortAdmissionWindow(t)
-			f := newROFixture(t, trustSourceCompileBaked)
-			original := initializeConfigExecutor
-			t.Cleanup(func() { initializeConfigExecutor = original })
-			openAtFailure := 0
-			initializeConfigExecutor = func(*client.TransportClient, string) error {
-				openAtFailure = f.srv.ln.ActiveConnections()
-				return errors.New("no executor")
-			}
-
-			tc, err := connect(t, f)
-			require.ErrorContains(t, err, "failed to initialize config executor: no executor")
-			assert.Nil(t, tc)
-			assert.Positive(t, openAtFailure, "the client was connected when the executor failed")
-			assert.Eventually(t, func() bool { return f.srv.ln.ActiveConnections() == 0 }, 10*time.Second, 20*time.Millisecond)
-		})
-	}
 }

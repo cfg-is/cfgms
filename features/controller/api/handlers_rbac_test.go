@@ -714,7 +714,7 @@ func TestHandleGetPermission_Success(t *testing.T) {
 
 // Role-handler guard and failure-path coverage.
 //
-// The 500 cases below are driven by omitting the X-Justification header. That header
+// The no-justification cases below are driven by omitting the X-Justification header. That header
 // is the only channel through which a REST client supplies a justification for a
 // sensitive RBAC operation (M-AUTH-2), and the real rbac.Manager rejects unjustified
 // create/update/delete role operations. The failure therefore originates in the real
@@ -944,10 +944,9 @@ func TestHandleUpdateRole_InvalidJSON_Returns400(t *testing.T) {
 	assert.Equal(t, "Original Name", stored.Role.Name, "role must not be modified on a malformed body")
 }
 
-// TestHandleCreateRole_ServiceFailure_Returns500 verifies that a create rejected by the
-// RBAC manager is reported as 500 without leaking the underlying error text, and that no
-// role is left behind.
-func TestHandleCreateRole_ServiceFailure_Returns500(t *testing.T) {
+// TestHandleCreateRole_NoJustification_Returns400 verifies that a create without a
+// justification is a client error, and that no role is left behind.
+func TestHandleCreateRole_NoJustification_Returns400(t *testing.T) {
 	server := setupTestServer(t)
 
 	body, err := json.Marshal(RoleInfo{Name: "Unjustified Role", TenantID: "client-1"})
@@ -955,10 +954,8 @@ func TestHandleCreateRole_ServiceFailure_Returns500(t *testing.T) {
 	rec := httptest.NewRecorder()
 	server.handleCreateRole(rec, unjustifiedRoleRequest(http.MethodPost, "/api/v1/rbac/roles", "client-1", "", body))
 
-	assert.Equal(t, http.StatusInternalServerError, rec.Code)
-	assert.Equal(t, "INTERNAL_ERROR", errorCodeFromResponse(t, rec))
-	assert.NotContains(t, rec.Body.String(), "justification",
-		"internal error detail must not be disclosed to the client")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "JUSTIFICATION_REQUIRED", errorCodeFromResponse(t, rec))
 
 	listed, err := server.rbacService.ListRoles(context.Background(),
 		&controller.ListRolesRequest{TenantId: "client-1"})
@@ -968,9 +965,9 @@ func TestHandleCreateRole_ServiceFailure_Returns500(t *testing.T) {
 	}
 }
 
-// TestHandleUpdateRole_ServiceFailure_Returns500 verifies that an update rejected by the
-// RBAC manager is reported as 500 and leaves the stored role untouched.
-func TestHandleUpdateRole_ServiceFailure_Returns500(t *testing.T) {
+// TestHandleUpdateRole_NoJustification_Returns400 verifies that an update without a
+// justification is a client error and leaves the stored role untouched.
+func TestHandleUpdateRole_NoJustification_Returns400(t *testing.T) {
 	server := setupTestServer(t)
 	createRoleForTenant(t, server, "client-1", "client-1.role-unjustified", "Original Name")
 
@@ -980,10 +977,8 @@ func TestHandleUpdateRole_ServiceFailure_Returns500(t *testing.T) {
 	server.handleUpdateRole(rec, unjustifiedRoleRequest(http.MethodPut,
 		"/api/v1/rbac/roles/client-1.role-unjustified", "client-1", "client-1.role-unjustified", body))
 
-	assert.Equal(t, http.StatusInternalServerError, rec.Code)
-	assert.Equal(t, "INTERNAL_ERROR", errorCodeFromResponse(t, rec))
-	assert.NotContains(t, rec.Body.String(), "justification",
-		"internal error detail must not be disclosed to the client")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "JUSTIFICATION_REQUIRED", errorCodeFromResponse(t, rec))
 
 	stored, err := server.rbacService.GetRole(context.Background(),
 		&controller.GetRoleRequest{RoleId: "client-1.role-unjustified"})
@@ -991,9 +986,9 @@ func TestHandleUpdateRole_ServiceFailure_Returns500(t *testing.T) {
 	assert.Equal(t, "Original Name", stored.Role.Name, "role must not be modified when the update is rejected")
 }
 
-// TestHandleDeleteRole_ServiceFailure_Returns500 verifies that a delete rejected by the
-// RBAC manager is reported as 500 and leaves the role in place.
-func TestHandleDeleteRole_ServiceFailure_Returns500(t *testing.T) {
+// TestHandleDeleteRole_NoJustification_Returns400 verifies that a delete without a
+// justification is a client error and leaves the role in place.
+func TestHandleDeleteRole_NoJustification_Returns400(t *testing.T) {
 	server := setupTestServer(t)
 	createRoleForTenant(t, server, "client-1", "client-1.role-nodelete", "Keep Me")
 
@@ -1001,10 +996,8 @@ func TestHandleDeleteRole_ServiceFailure_Returns500(t *testing.T) {
 	server.handleDeleteRole(rec, unjustifiedRoleRequest(http.MethodDelete,
 		"/api/v1/rbac/roles/client-1.role-nodelete", "client-1", "client-1.role-nodelete", nil))
 
-	assert.Equal(t, http.StatusInternalServerError, rec.Code)
-	assert.Equal(t, "INTERNAL_ERROR", errorCodeFromResponse(t, rec))
-	assert.NotContains(t, rec.Body.String(), "justification",
-		"internal error detail must not be disclosed to the client")
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.Equal(t, "JUSTIFICATION_REQUIRED", errorCodeFromResponse(t, rec))
 
 	stored, err := server.rbacService.GetRole(context.Background(),
 		&controller.GetRoleRequest{RoleId: "client-1.role-nodelete"})
@@ -1108,9 +1101,9 @@ func TestRoleHandlers_LogInjectionSanitized(t *testing.T) {
 			},
 		},
 		{
-			name:       "update_service_failure",
+			name:       "update_no_justification",
 			existing:   true,
-			wantStatus: http.StatusInternalServerError,
+			wantStatus: http.StatusBadRequest,
 			call: func(s *Server, roleID string) *httptest.ResponseRecorder {
 				rec := httptest.NewRecorder()
 				s.handleUpdateRole(rec, unjustifiedRoleRequest(http.MethodPut,
@@ -1119,9 +1112,9 @@ func TestRoleHandlers_LogInjectionSanitized(t *testing.T) {
 			},
 		},
 		{
-			name:       "delete_service_failure",
+			name:       "delete_no_justification",
 			existing:   true,
-			wantStatus: http.StatusInternalServerError,
+			wantStatus: http.StatusBadRequest,
 			call: func(s *Server, roleID string) *httptest.ResponseRecorder {
 				rec := httptest.NewRecorder()
 				s.handleDeleteRole(rec, unjustifiedRoleRequest(http.MethodDelete,

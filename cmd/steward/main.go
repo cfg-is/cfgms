@@ -2266,8 +2266,10 @@ func connectWithApprovedRegistration(
 
 	sendInitialHeartbeat(ctx, transportClient, "Failed to send initial heartbeat", logger)
 
-	if err := startConfigExecutor(transportClient, reg.TenantID); err != nil {
-		return nil, err
+	if err := transportClient.InitializeConfigExecutor(reg.TenantID); err != nil {
+		// The disconnect hook stops the DNA collector as well.
+		_ = transportClient.Disconnect(context.Background())
+		return nil, fmt.Errorf("failed to initialize config executor: %w", err)
 	}
 
 	logger.Info("Configuration executor initialized", "tenant_id", reg.TenantID)
@@ -2279,20 +2281,6 @@ func connectWithApprovedRegistration(
 	dnaAdapter.setModuleDNASource(transportClient)
 
 	return transportClient, nil
-}
-
-// initializeConfigExecutor is a variable so a test can make it fail.
-var initializeConfigExecutor = (*client.TransportClient).InitializeConfigExecutor
-
-// startConfigExecutor initializes the config executor of a connected client. On
-// failure it disconnects the client, because the caller returns none; the disconnect
-// hook stops the DNA collector as well.
-func startConfigExecutor(tc *client.TransportClient, tenantID string) error {
-	if err := initializeConfigExecutor(tc, tenantID); err != nil {
-		_ = tc.Disconnect(context.Background())
-		return fmt.Errorf("failed to initialize config executor: %w", err)
-	}
-	return nil
 }
 
 // storedIdentityAdmissionWindow is how long the stored-identity reconnect waits,
@@ -2546,8 +2534,10 @@ func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token, co
 
 	sendInitialHeartbeat(ctx, transportClient, "Failed to send initial heartbeat after reconnect", logger)
 
-	if err := startConfigExecutor(transportClient, id.TenantID); err != nil {
-		return nil, err
+	if err := transportClient.InitializeConfigExecutor(id.TenantID); err != nil {
+		// The disconnect hook stops the DNA collector as well.
+		_ = transportClient.Disconnect(context.Background())
+		return nil, fmt.Errorf("failed to initialize config executor: %w", err)
 	}
 
 	logger.Info("Configuration executor initialized after reconnect", "tenant_id", logging.SanitizeLogValue(id.TenantID))

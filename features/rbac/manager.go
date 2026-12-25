@@ -379,6 +379,19 @@ func (m *Manager) DeletePermission(ctx context.Context, id string) error {
 	return nil
 }
 
+// WithRoleTenant moves a tenant caller's context to tenantID, a tenant at or below the
+// caller's own, so that a store which allows a caller only its own tenant takes the write
+// of a role there. It authorises nothing: call it only after the caller's right to act on
+// tenantID is checked. The context of a root or system caller is returned unchanged, and
+// so is one with an exact-tenant lock that excludes tenantID.
+func WithRoleTenant(ctx context.Context, tenantID string) context.Context {
+	if scope, _ := ctx.Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope); !scope.IsTenant() || ctxkeys.ExactTenantLockExcludes(ctx, tenantID) {
+		return ctx
+	}
+	ctx = context.WithValue(ctx, ctxkeys.TenantID, tenantID)
+	return context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope(tenantID))
+}
+
 // Role Store Methods
 func (m *Manager) CreateRole(ctx context.Context, role *common.Role) error {
 	// M-AUTH-2: Validate justification for sensitive operation (security audit finding)
@@ -523,11 +536,9 @@ func (m *Manager) UpdateRole(ctx context.Context, role *common.Role) error {
 		return validateErr
 	}
 
-	// Get the old role for change tracking
-	var oldRole *common.Role
-	if m.auditManager != nil {
-		oldRole, _ = m.store.GetRole(ctx, role.Id) // Ignore error for audit purposes
-	}
+	// The old role is kept for change tracking and to undo a change that is not stored.
+	// UpdateRole reports a role that is not there.
+	oldRole, _ := m.store.GetRole(ctx, role.Id)
 
 	// Write-through: persist to both ephemeral and persistent storage
 	err := m.store.UpdateRole(ctx, role)
@@ -539,6 +550,7 @@ func (m *Manager) UpdateRole(ctx context.Context, role *common.Role) error {
 	// Persist to storage provider
 	if m.rbacStore != nil {
 		if persistErr := m.rbacStore.UpdateRole(ctx, role); persistErr != nil {
+			m.store.ReplaceRole(oldRole)
 			m.auditRoleFailure(ctx, role.TenantId, role.Id, role.Name, "update_role", "RBAC_UPDATE_ROLE_PERSISTENCE_FAILED", persistErr)
 			return fmt.Errorf("failed to persist role update: %w", persistErr)
 		}
@@ -596,11 +608,9 @@ func (m *Manager) DeleteRole(ctx context.Context, id string) error {
 	m.syncMu.Lock()
 	defer m.syncMu.Unlock()
 
-	// Get the role before deletion for audit purposes
-	var deletedRole *common.Role
-	if m.auditManager != nil {
-		deletedRole, _ = m.store.GetRole(ctx, id) // Ignore error for audit purposes
-	}
+	// The role is kept for the audit event and to undo a deletion that is not stored.
+	// DeleteRole reports a role that is not there.
+	deletedRole, _ := m.store.GetRole(ctx, id)
 
 	// M-AUTH-2: Validate justification for sensitive operation (security audit finding)
 	justification := GetSensitiveOperationJustification(ctx)
@@ -633,6 +643,7 @@ func (m *Manager) DeleteRole(ctx context.Context, id string) error {
 	// Remove from storage provider
 	if m.rbacStore != nil {
 		if persistErr := m.rbacStore.DeleteRole(ctx, id); persistErr != nil {
+			m.store.ReplaceRole(deletedRole)
 			m.auditRoleFailure(ctx, tenantID, id, roleNameOr(deletedRole, id), "delete_role", "RBAC_DELETE_ROLE_PERSISTENCE_FAILED", persistErr)
 			return fmt.Errorf("failed to persist role deletion: %w", persistErr)
 		}

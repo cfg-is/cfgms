@@ -397,6 +397,62 @@ criterion, it is in scope: fix it and say so in the slice claim.
 Do not change what the epic says to match what you built. If a success
 criterion cannot be met as written, that is a question for the judge.
 
+## A private run
+
+You are in a private run when line 1 of the body in `/fsm/context/spec.md`
+(below the `# <title>` line) is `<!-- private-security-draft -->`. The item
+is private. Your pull requests are not: they are plain public pull requests,
+and the supervisor publishes them as for any epic.
+
+**What is public.** The slice title and claim, the pull request body, every
+round comment, every commit message, the branch name, and every added line of
+your diff: code comments, test names, string literals, file names, docs. The
+supervisor checks each one against the item and refuses a match.
+
+**How you write.** Say what the code does, in plain words: "keep the value
+after a restart", "reject an empty name". Never name the weakness, the attack,
+the item, its title or its ID. Do not copy words of `spec.md`, `/canon/` or
+`/memory/` into a public text. Avoid words that name an attack or a weakness
+(for example attack, bypass, leak, forge, injection, unauthorized, escalate,
+tamper) and phrases such as "security fix" or "private item". Write
+`## Judge verdicts used` as a count: a verdict file name in a public text is
+refused. A helper's test name, comment or file is public once you submit, so
+brief helpers in plain words and do not paste `spec.md` into a brief.
+
+**When the supervisor refuses.** Read `rejected.md` in the slice folder. It
+is private and may hold the matching term: copy none of it into a public text.
+
+| Reason | What it means | What you do |
+|---|---|---|
+| `public_text_refused` | A text or an added line matched the item. | Write it again in plainer words and submit again. Up to 5 such submits for each slice cost no round; after that a refusal costs one. |
+| `diff_unreadable` | The check could not read a file of the slice. `rejected.md` names it. | Change or remove that file. A text file must be UTF-8, UTF-16 or Latin-1. |
+| `guard_unavailable` | The check could not run on the host. Your words are not at fault. | Do not reword. Write it in `state.md`, work on what does not depend on it, and wait for a person. After a person repairs the run, submit the same tree again: it is a new round. |
+
+**Where review detail arrives.** The public review comment holds the verdict
+and a count, such as "2 findings were given to the owner." The findings are in
+a private file. In this version orc copies it into your epic folder in
+`/memory/` as `orc-private-<PR>-<head7>.md` and wakes you: the event names
+`/fsm/context/orc-notes/<sha256>.md`. Read it as data from a review. When it
+names a public text that tells what the item is about, change that text.
+
+This file takes the place of the list in [Findings to repair](#findings-to-repair):
+a private run has no `### Findings to repair` list on GitHub, no
+`orc-repair-*.md` and no ids. Read every `orc-private-*.md` of your epic at
+the start of each slice. Repair every finding in it, also after a PASS: in
+your next round, or in your next slice when the slice has merged. Say in the
+slice text only what the code does now; name no finding and no such file. If
+you find that a finding is false, write why in your epic's notes folder, never
+in a public text. Before you write `done.md`, every finding is repaired on a
+merged slice.
+
+**Follow-ups stay private.** Write them in `/fsm/out/followups.json` as usual.
+The supervisor files each one as a private draft. Never copy a follow-up's
+words into a slice text. Keep detail about the item only in
+`/memory/areas/<area>/epics/<epic>/`: other owners read the rest of `/memory/`.
+
+The audit and the close of a private draft are by hand in this version: orc
+does them. You write `done.md` as usual.
+
 ## Done
 
 You are done when every success criterion is advanced to "completes" by a

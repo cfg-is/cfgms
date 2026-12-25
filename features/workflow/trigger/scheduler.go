@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,8 +36,12 @@ type scheduledTrigger struct {
 	trigger *Trigger
 	// nextRun is when this node fires next: due, plus the jitter it drew when it armed
 	// the schedule. due is a time the schedule names, so it is the same on every node.
-	nextRun      time.Time
-	due          time.Time
+	nextRun time.Time
+	due     time.Time
+	// since is when this schedule was set: due is after it, except for the one time that a
+	// schedule it replaced left (dueLeftBy).
+	since        time.Time
+	timing       ScheduleConfig // the configuration it was armed with
 	cronSchedule *CronSchedule
 	enabled      bool
 	// nextDue is the next due time last answered (nextDueLocked). nextRun is not that: it
@@ -146,10 +151,13 @@ func (cs *CronScheduler) Stop(ctx context.Context) error {
 	return nil
 }
 
-// ScheduleWorkflow schedules a workflow execution based on trigger configuration
-func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger) error {
+// ScheduleWorkflow arms trigger's schedule from since, in place of the schedule armed for it
+// (keepDue). One that cannot run is refused and leaves the trigger with none.
+func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger, since time.Time) error {
 	cs.mutex.Lock()
 	defer cs.mutex.Unlock()
+	replaced := cs.scheduledTriggers[trigger.ID]
+	delete(cs.scheduledTriggers, trigger.ID)
 
 	if trigger.Type != TriggerTypeSchedule || trigger.Schedule == nil {
 		return fmt.Errorf("trigger %s is not a schedule trigger", trigger.ID)
@@ -163,8 +171,7 @@ func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger)
 		"workflow_name", logging.SanitizeLogValue(trigger.WorkflowName),
 		"cron_expression", logging.SanitizeLogValue(trigger.Schedule.CronExpression))
 
-	now := time.Now()
-	cronSchedule, nextRun, err := cs.firstDue(trigger.Schedule, now)
+	cronSchedule, due, err := cs.firstDue(trigger.Schedule, since)
 	if err != nil {
 		logger.WarnCtx(ctx, "Schedule cannot run",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
@@ -172,46 +179,41 @@ func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger)
 			"error", logging.SanitizeLogValue(err.Error()))
 		return err
 	}
-	due := nextRun
-
-	// Apply jitter if configured using cryptographically secure random
-	if trigger.Schedule.Jitter > 0 {
-		// Generate secure random jitter
-		randBytes := make([]byte, 4)
-		if _, err := rand.Read(randBytes); err != nil {
-			// Fallback: no jitter if crypto/rand fails
-			cs.logger.Warn("Failed to generate secure random for jitter, skipping jitter", "error", logging.SanitizeLogValue(err.Error()))
-		} else {
-			// Convert to positive int within jitter range
-			randValue := int(randBytes[0])<<24 | int(randBytes[1])<<16 | int(randBytes[2])<<8 | int(randBytes[3])
-			if randValue < 0 {
-				randValue = -randValue
-			}
-			jitterSeconds := randValue % trigger.Schedule.Jitter
-			jitter := time.Duration(jitterSeconds) * time.Second
-			nextRun = nextRun.Add(jitter)
-		}
-	}
-
 	// Create scheduled trigger. The *Trigger is shared with the trigger manager (the
 	// scheduler updates its schedule statistics in place); the fire path never reads it
 	// beyond the ID: trigger.Firer re-reads the trigger from the store at every fire.
 	scheduledTrig := &scheduledTrigger{
 		trigger:      trigger,
-		nextRun:      nextRun,
+		nextRun:      due.Add(cs.drawJitter(trigger.Schedule.Jitter)),
 		due:          due,
+		since:        since,
+		timing:       *trigger.Schedule,
 		cronSchedule: cronSchedule,
 		enabled:      trigger.Schedule.Enabled,
 	}
+	cs.keepDue(scheduledTrig, replaced)
 
 	cs.scheduledTriggers[trigger.ID] = scheduledTrig
 
 	logger.InfoCtx(ctx, "Workflow trigger scheduled successfully",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID),
-		"next_run", logging.SanitizeLogValue(nextRun.Format(time.RFC3339)),
+		"next_run", logging.SanitizeLogValue(scheduledTrig.nextRun.Format(time.RFC3339)),
 		"timezone", logging.SanitizeLogValue(cronSchedule.timezone.String()))
 
 	return nil
+}
+
+// drawJitter is a random delay below jitter seconds, none when jitter is not set.
+func (cs *CronScheduler) drawJitter(jitter int) time.Duration {
+	if jitter <= 0 {
+		return 0
+	}
+	seconds, err := rand.Int(rand.Reader, big.NewInt(int64(jitter)))
+	if err != nil {
+		cs.logger.Warn("Failed to generate secure random for jitter, skipping jitter", "error", logging.SanitizeLogValue(err.Error()))
+		return 0
+	}
+	return time.Duration(seconds.Int64()) * time.Second
 }
 
 // UnscheduleWorkflow removes a scheduled workflow
