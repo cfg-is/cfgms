@@ -3780,9 +3780,10 @@ func (c *TransportClient) disconnectLocked(ctx context.Context) func() {
 	}
 
 	// Drain and stop the event emitter before closing the gRPC connection so
-	// buffered convergence events are flushed to the controller first.
+	// buffered convergence events are flushed to the controller first. The wait is
+	// bounded: the steward opens its next connection only after this one is closed.
 	if c.eventEmitter != nil {
-		c.eventEmitter.Close()
+		c.eventEmitter.Close(ctx)
 	}
 
 	c.closeDataPlaneLocked(ctx)

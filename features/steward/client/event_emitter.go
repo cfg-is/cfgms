@@ -15,6 +15,16 @@ import (
 
 const defaultEmitterBufferDepth = 256
 
+const (
+	// emitterCloseLimit bounds the time Close waits for the controller to acknowledge
+	// the entries when its caller set no earlier limit.
+	emitterCloseLimit = 15 * time.Second
+
+	// emitterCloseMinimum is the time Close always gives the controller, also when its
+	// context ended while the caller was busy with something else.
+	emitterCloseMinimum = 2 * time.Second
+)
+
 // errNoClient is returned by sendStream when the client source has no client yet.
 var errNoClient = errors.New("no transport client available")
 
@@ -48,9 +58,9 @@ func (r *flushRequest) settle(err error) {
 type EventEmitter struct {
 	ch        chan *transportpb.LogEntry
 	dropCount atomic.Int64
-	// lostCount counts entries taken off the channel whose delivery the
-	// controller did not confirm: a failed send, or a stream that ended with an
-	// error after carrying them.
+	// lostCount counts entries whose delivery the controller did not confirm: a
+	// failed send, a stream that ended with an error after carrying them, or an
+	// entry still queued when the emitter closed.
 	lostCount atomic.Int64
 	flushCh   chan flushRequest
 
@@ -60,12 +70,14 @@ type EventEmitter struct {
 	onPanic   func(component string)
 
 	// lifecycle — stop is closed by Close(); done is closed when the goroutine exits.
-	// The stop channel is separate from the parent context so that Close() can drain
-	// remaining channel entries before shutting down the gRPC stream.
+	// The stop channel is separate from the goroutine's context so that Close() can
+	// drain remaining channel entries before shutting down the gRPC stream. cancel ends
+	// that context, and with it every call of the goroutine to the controller.
 	mu        sync.Mutex
 	started   atomic.Bool
 	closeOnce sync.Once
 	stop      chan struct{} // closed by Close()
+	cancel    context.CancelFunc
 	done      chan struct{} // closed when goroutine exits
 }
 
@@ -118,8 +130,9 @@ func (e *EventEmitter) Start(ctx context.Context) {
 		return
 	}
 	stop := make(chan struct{})
+	ctx, cancel := context.WithCancel(ctx)
 	e.mu.Lock()
-	e.stop = stop
+	e.stop, e.cancel = stop, cancel
 	e.mu.Unlock()
 	go func() {
 		defer close(e.done)
@@ -127,28 +140,76 @@ func (e *EventEmitter) Start(ctx context.Context) {
 	}()
 }
 
-// Close drains any buffered entries, then signals the send goroutine to stop
-// and waits for it to exit. Safe to call before Start or multiple times.
-func (e *EventEmitter) Close() {
+// Close tells the send goroutine to send what is queued and to stop, and waits for it
+// to exit. The wait ends with ctx, but not before emitterCloseMinimum, and at the latest
+// after emitterCloseLimit: a controller that is connected but does not acknowledge the
+// stream must not keep the caller. The stream is then cancelled, and what the controller
+// did not acknowledge counts as lost. Safe to call before Start or multiple times.
+func (e *EventEmitter) Close(ctx context.Context) {
 	e.closeOnce.Do(func() {
 		e.mu.Lock()
-		stop := e.stop
+		stop, cancel := e.stop, e.cancel
 		e.mu.Unlock()
 		if stop == nil {
 			return
 		}
+		lostBefore := e.lostCount.Load()
 		close(stop)
+		e.awaitDone(ctx)
+		cancel()
 		<-e.done
+		e.loseQueued()
+		if lost := e.lostCount.Load() - lostBefore; lost > 0 {
+			e.logger.Warn("EventEmitter: closed with entries the controller did not acknowledge", "entries", lost)
+		}
 	})
 }
 
+// awaitDone waits for the send goroutine to exit, for as long as Close allows.
+func (e *EventEmitter) awaitDone(ctx context.Context) {
+	minimum, limit := time.NewTimer(emitterCloseMinimum), time.NewTimer(emitterCloseLimit)
+	defer minimum.Stop()
+	defer limit.Stop()
+	select {
+	case <-e.done:
+		return
+	case <-limit.C:
+		return
+	case <-ctx.Done():
+	}
+	select {
+	case <-e.done:
+	case <-minimum.C:
+	}
+}
+
+// loseQueued takes the entries that are still queued off the channel and counts them as
+// lost, each one once also when callers overlap. The send goroutine has exited.
+func (e *EventEmitter) loseQueued() {
+	for {
+		select {
+		case <-e.ch:
+			e.lostCount.Add(1)
+		default:
+			return
+		}
+	}
+}
+
 // Enqueue adds entry to the send channel. If the channel is full the entry is
-// silently dropped and the drop counter is incremented.
+// silently dropped and the drop counter is incremented. An entry that comes after the
+// send goroutine has exited counts as lost.
 func (e *EventEmitter) Enqueue(entry *transportpb.LogEntry) {
 	select {
 	case e.ch <- entry:
 	default:
 		e.dropCount.Add(1)
+		return
+	}
+	select {
+	case <-e.done:
+		e.loseQueued() // Close may have counted the queue before this entry was in it.
+	default:
 	}
 }
 
@@ -158,8 +219,8 @@ func (e *EventEmitter) DropCount() int64 {
 }
 
 // Lost returns the number of entries that did not reach the controller, counting
-// entries dropped on a full buffer and entries whose delivery a failed stream
-// left unconfirmed. A caller that must know its entries arrived reads it before
+// entries dropped on a full buffer, entries whose delivery a failed stream left
+// unconfirmed and entries still queued when the emitter closed or queued after it. A caller that must know its entries arrived reads it before
 // it enqueues and again after Flush: an increase means some may be missing.
 func (e *EventEmitter) Lost() int64 {
 	return e.dropCount.Load() + e.lostCount.Load()
@@ -287,10 +348,7 @@ func (s *emitterStream) send(entry *transportpb.LogEntry) error {
 func (s *emitterStream) drain() error {
 	for {
 		select {
-		case entry, ok := <-s.e.ch:
-			if !ok {
-				return nil
-			}
+		case entry := <-s.e.ch:
 			if err := s.send(entry); err != nil {
 				return err
 			}
@@ -298,6 +356,17 @@ func (s *emitterStream) drain() error {
 			return nil
 		}
 	}
+}
+
+// drainAndFinish sends what is queued now, ends the stream and reports whether the
+// controller acknowledged it. A stream that breaks while draining is given up: entries
+// still queued stay queued.
+func (s *emitterStream) drainAndFinish() error {
+	if err := s.drain(); err != nil {
+		_, _ = s.stream.CloseAndRecv()
+		return err
+	}
+	return s.finish()
 }
 
 // finish ends the stream and reports whether the controller acknowledged it.
@@ -313,14 +382,7 @@ func (s *emitterStream) finish() error {
 // acknowledgement. It returns errStreamFlushed on success so sendLoop opens the
 // next stream without back-off.
 func (s *emitterStream) flush(req *flushRequest) error {
-	err := s.drain()
-	if err != nil {
-		// The stream is broken; give up on this stream. Entries still queued
-		// stay queued for the next stream.
-		_, _ = s.stream.CloseAndRecv()
-	} else {
-		err = s.finish()
-	}
+	err := s.drainAndFinish()
 	req.settle(err)
 	if err != nil {
 		return err
@@ -359,22 +421,17 @@ func (e *EventEmitter) sendStream(ctx context.Context, stop <-chan struct{}, pen
 	for {
 		select {
 		case <-ctx.Done():
-			_, _ = stream.CloseAndRecv()
+			_ = s.finish()
 			return nil
 		case req := <-e.flushCh:
 			return s.flush(&req)
 		case <-stop:
 			// Drain any remaining buffered entries before closing so entries
-			// enqueued just before Close() are not silently dropped. A stream
-			// broken while draining gives up on the remaining entries.
-			_ = s.drain()
-			_ = s.finish()
+			// enqueued just before Close() are not silently dropped. Close counts
+			// what a broken stream leaves.
+			_ = s.drainAndFinish()
 			return nil
-		case entry, ok := <-e.ch:
-			if !ok {
-				_, _ = stream.CloseAndRecv()
-				return nil
-			}
+		case entry := <-e.ch:
 			if sendErr := s.send(entry); sendErr != nil {
 				return sendErr
 			}

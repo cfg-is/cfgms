@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/require"
 
@@ -51,42 +50,9 @@ import (
 // string(req.Action) at that call site writes the raw control-character value
 // into the log file's "action" field.
 //
-// Global logging state is process-wide, so this test cannot run t.Parallel()
-// and must be the only test in this package touching it (verified: no other
-// features/workflow test calls InitializeGlobalLogging or
-// GetGlobalLoggingManager).
+// Global logging state is process-wide, so this test cannot run t.Parallel().
 func TestDebugAPI_SanitizesActionInLogFile(t *testing.T) {
-	if manager := logging.GetGlobalLoggingManager(); manager != nil {
-		_ = manager.Close()
-	}
-	logging.InitializeGlobalLoggerFactory("", "")
-
-	tmpDir := t.TempDir()
-	loggingConfig := &logging.LoggingConfig{
-		Provider:      "file",
-		Level:         "DEBUG",
-		ServiceName:   "test-service",
-		Component:     "workflow-debug",
-		AsyncWrites:   false,
-		BatchSize:     1,
-		FlushInterval: time.Second,
-		Config: map[string]interface{}{
-			"directory":        tmpDir,
-			"file_prefix":      "test",
-			"max_file_size":    1024 * 1024,
-			"max_files":        5,
-			"compress_rotated": false,
-		},
-	}
-	require.NoError(t, logging.InitializeGlobalLogging(loggingConfig))
-	logging.InitializeGlobalLoggerFactory("test-service", "workflow-debug")
-
-	t.Cleanup(func() {
-		if manager := logging.GetGlobalLoggingManager(); manager != nil {
-			_ = manager.Close()
-		}
-		logging.InitializeGlobalLoggerFactory("", "")
-	})
+	tmpDir := logToFile(t)
 
 	engine := NewEngine(nil, logging.NewNoopLogger(), nil, nil, nil, nil, nil)
 	debugEngine := NewDebugEngine(engine, logging.NewNoopLogger())

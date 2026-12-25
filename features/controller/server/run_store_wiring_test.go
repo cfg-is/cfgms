@@ -212,10 +212,11 @@ func TestServer_TriggerConfigurationIsStoredEncrypted(t *testing.T) {
 	require.Error(t, err, "the database is closed")
 }
 
-// The background conversion and the cleanup of stored executions end with the controller,
-// also for a controller that was never started and for one whose
+// The background conversion and the cleanups of stored executions and of the log end with
+// the controller, also for a controller that was never started and for one whose
 // construction fails.
 func TestServer_TriggerConversionEndsWithoutAStart(t *testing.T) {
+	useFileLog(t, t.TempDir(), t.TempDir())
 	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	loops := steadyConversionLoops()
 	srv, err := New(relayWiringConfig(t), logging.NewNoopLogger())
@@ -232,12 +233,13 @@ func TestServer_TriggerConversionEndsWithoutAStart(t *testing.T) {
 	started := conversionLoops()
 	controllerrun.StopTriggerConversion(srv.triggerStore)
 	srv.stopExecutionCleanup()
-	require.Eventually(t, func() bool { return conversionLoops() == started-2 }, 5*time.Second, time.Millisecond)
+	srv.stopLogCleanup()
+	require.Eventually(t, func() bool { return conversionLoops() == started-3 }, 5*time.Second, time.Millisecond)
 	running := conversionLoops()
 	var opened openedStoreList
 	w := &apiWiring{srv: srv, apiWiringInputs: apiWiringInputs{openedStores: &opened}}
 	require.NoError(t, w.wireWorkflow())
-	require.Equal(t, running+2, conversionLoops())
+	require.Equal(t, running+3, conversionLoops())
 	opened.releaseAll(logging.NewNoopLogger())
 	require.Eventually(t, func() bool { return conversionLoops() == running }, 5*time.Second, time.Millisecond)
 	_, err = srv.storageManager.GetTriggerStore().ListTriggers(context.Background(), business.TriggerStoreFilter{})
@@ -245,7 +247,7 @@ func TestServer_TriggerConversionEndsWithoutAStart(t *testing.T) {
 
 	// Stop, without a Start.
 	require.NoError(t, w.wireWorkflow())
-	require.Equal(t, running+2, conversionLoops())
+	require.Equal(t, running+3, conversionLoops())
 	stopped = true
 	require.NoError(t, srv.Stop())
 	assert.Eventually(t, func() bool { return conversionLoops() == loops }, 5*time.Second, time.Millisecond)
@@ -266,7 +268,7 @@ func TestServer_StoredExecutionLosesTheRunSignature(t *testing.T) {
 		StartTime: time.Now().UTC(), EndTime: time.Now().UTC(),
 		Payload: []byte(`{"run_origin":{"kind":"person","run_signature":{"nonce":"` + value + `"}},` +
 			`"error":"` + business.StoredErrorValueMarkers[0] + value + `",` +
-			`"step_results":{"a":{"error":"` + business.StoredErrorValueMarkers[1] + value + `"}}}`),
+			`"step_results":{"a":{"error":"` + business.StoredErrorValueMarkers[0] + value + `"}}}`),
 	}))
 	require.NoError(t, before.Close())
 	srv, stop := relayWiringStart(t, cfg)
@@ -280,7 +282,7 @@ func TestServer_StoredExecutionLosesTheRunSignature(t *testing.T) {
 	got, err := store.Get(ctx, "tenant-x", "stored")
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"run_origin":{"kind":"person"},"error":"unable to parse expression",`+
-		`"step_results":{"a":{"error":"index out of range"}}}`, string(got.Payload))
+		`"step_results":{"a":{"error":"unable to parse expression"}}}`, string(got.Payload))
 
 	stop()
 	assert.Eventually(t, func() bool { return conversionLoops() == loops }, 5*time.Second, time.Millisecond,

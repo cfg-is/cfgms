@@ -4,8 +4,10 @@ package workflow
 
 import (
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
+	"text/template"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -114,36 +116,80 @@ func TestWithoutStoredErrorValues_DamagedPayload(t *testing.T) {
 	}
 }
 
-// A text is cut after the first marker in it, whichever that is. Of a for loop only the
-// number is removed. A text written now stays as it is.
-func TestWithoutErrorValue(t *testing.T) {
+// An older text gets the form of those written now, which stay as they are.
+func TestStoredErrorInPresentForm(t *testing.T) {
+	const at = `executing "step" at <.zone>: `
 	for text, want := range map[string]string{
-		"a: unable to parse expression: x":                                       "a: unable to parse expression",
-		"error calling index: index out of range: 7":                             "error calling index: index out of range",
-		"unable to parse expression: index out of range: 7":                      "unable to parse expression",
-		"index out of range: 7: unable to parse expression: x":                   "index out of range",
-		"a: for loop iteration -7 failed: for loop iteration 48215 failed: boom": "a: for loop failed: for loop failed: boom",
-		"for loop iteration 7 failed: unable to parse expression: x":             "for loop failed: unable to parse expression",
-		"index out of range [7]":                                                 "",
-		"for loop failed at iteration 2: boom":                                   "",
-		"foreach loop iteration 2 failed: boom":                                  "",
-		errUnparsableExpression.Error() + ": ${zone}":                            "",
+		"a: unable to parse expression: x": "a: unable to parse expression",
+		"template render error: template: step:1:3: " + at + "error calling index: index out of range: 7 (original error: disk full)": "template render error in step text: template: step:1:3: " + at + "error calling index: index out of range (original error: disk full)",
+		"template render error: " + at + "map has no entry for key \"zone\"":                                                          "template render error in step text: " + at + "map has no entry for key \"zone\"",
+		"template render error: " + at + "range can't iterate over x, step: a":                                                        "template render error in step text: " + at + "range can't iterate over",
+		"unable to parse expression: index out of range: 7":                                                                           "unable to parse expression",
+		"index out of range: 7: unable to parse expression: x":                                                                        "index out of range: unable to parse expression",
+		"a: for loop iteration -7 failed: for loop iteration 48215 failed: boom":                                                      "a: for loop failed: for loop failed: boom",
+		"for loop iteration 7 failed: unable to parse expression: x":                                                                  "for loop failed: unable to parse expression",
+		"index out of range: 7: 5":                    "index out of range",
+		"for loop iteration 48215":                    "for loop failed",
+		"index out of range [7]":                      "",
+		"for loop failed at iteration 2: boom":        "",
+		"foreach loop iteration 2 failed: boom":       "",
+		"device a: can't use port 80: in use":         "",
+		templateRenderError + "boom":                  "",
+		errUnparsableExpression.Error() + ": ${zone}": "",
 	} {
-		got, cut := withoutErrorValue(text)
+		got, changed := storedErrorInPresentForm(text)
 		if want == "" {
-			assert.False(t, cut, text)
+			assert.False(t, changed, text)
 			assert.Equal(t, text, got)
 			continue
 		}
-		assert.True(t, cut, text)
+		assert.True(t, changed, text)
 		assert.Equal(t, want, got)
+		_, changed = storedErrorInPresentForm(got)
+		assert.False(t, changed, "a second edit changes nothing: %s", got)
+		for _, marker := range business.StoredErrorValueMarkers {
+			assert.NotContains(t, got, marker)
+		}
 	}
 }
 
-func TestRenderStepString_IndexErrorNamesNoValue(t *testing.T) {
-	_, err := renderStepString("{{ index .list .zone }}", map[string]interface{}{"list": []int{1}, "zone": 48215577})
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "<index .list .zone>")
-	assert.Contains(t, err.Error(), "index out of range")
-	assert.NotContains(t, err.Error(), "48215577")
+// The error of a template names its expression, whichever way text/template fails on an
+// operand, and the older text of the same error loses the operand.
+func TestRenderStepString_ErrorNamesTheExpression(t *testing.T) {
+	vars := map[string]interface{}{
+		"list": []int{1}, "zone": 48215577, "text": "operand-48215577", "part": 48215577.5, "tags": []string{"operand-48215577"},
+		"map": map[string]string{"k": "operand-48215577"}, "word": "ab", "on": true, "nothing": nil,
+	}
+	for _, tc := range []struct{ step, reason string }{
+		{"{{ index .list .zone }}", "index out of range"},
+		{"{{ slice .word 2 1 }}", "invalid slice index"},
+		{"{{ range .part }}{{ end }}", "range can't iterate over"},
+		{"{{ range .on }}{{ end }}", "range can't iterate over"},
+		{"{{ range $i, $v := .zone }}{{ end }}", "can't use"},
+		{"{{ eq .tags .tags }}", "non-comparable type"},
+		{"{{ eq .map .map }}", "non-comparable type"},
+		{`{{ define "part" }}{{ range $a, $b := . }}{{ end }}{{ end }}{{ template "part" .zone }}`, "can't use"},
+		{`{{ define "at <x>: " }}{{ range . }}{{ end }}{{ end }}{{ template "at <x>: " .part }}`, "range can't iterate over"},
+		{`{{ block "a \"part\"" . }}{{ eq .tags .tags }}{{ end }}`, "non-comparable type"},
+		{"{{ eq .text .zone }}", "incompatible types for comparison"},
+		{"{{ index .list .text }}", "cannot index slice/array with type string"},
+		{"{{ .text.name }}", "can't evaluate field name in type"},
+		{"{{ len .zone }}", "len of type int"},
+		{"{{ call .text }}", "non-function .text of type string"},
+		{"{{ .absent }}", `map has no entry for key "absent"`},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			_, err := renderStepString(tc.step, vars)
+			require.Error(t, err)
+			assert.True(t, strings.HasPrefix(err.Error(), templateRenderError+`template: `), err)
+			assert.Contains(t, err.Error(), tc.reason)
+			assert.NotContains(t, err.Error(), "48215577")
+
+			raw := template.Must(template.New("step").Option("missingkey=error").Parse(tc.step)).Execute(io.Discard, vars)
+			require.Error(t, raw)
+			short, changed := storedErrorInPresentForm(olderTemplateRenderError + raw.Error())
+			assert.True(t, changed)
+			assert.Equal(t, err.Error(), short)
+		})
+	}
 }

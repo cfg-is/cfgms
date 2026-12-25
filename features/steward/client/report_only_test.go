@@ -59,6 +59,8 @@ type reportOnlyController struct {
 	fetchCalls      atomic.Int64
 	lockdownPulls   atomic.Bool
 	silentPulls     atomic.Bool // SyncConfig holds its stream open and sends nothing
+	silentLogs      atomic.Bool // LogStream holds its stream open and answers nothing
+	silentStreams   atomic.Int64
 }
 
 type reportOnlyTransport struct {
@@ -97,6 +99,11 @@ func (s *reportOnlyTransport) FetchModuleBundle(_ *transportpb.FetchModuleBundle
 }
 
 func (s *reportOnlyTransport) LogStream(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
+	if s.ctl.silentLogs.Load() {
+		s.ctl.silentStreams.Add(1)
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	}
 	for {
 		entry, err := stream.Recv()
 		if err != nil {
