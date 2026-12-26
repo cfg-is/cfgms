@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -957,7 +958,7 @@ func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]fleet.Stew
 	found := make(map[string]bool, len(results))
 	for _, r := range results {
 		if !deviceInRunTenant(n.tenantID, r.TenantID) {
-			return nil, fmt.Errorf("device %q is not in the run tenant; refusing the whole step", r.ID)
+			return nil, errors.New("a device that the targets match is not in the run tenant; refusing the whole step")
 		}
 		if !found[r.ID] {
 			found[r.ID] = true

@@ -56,9 +56,11 @@ and `techlead`), `Workflow` (the epic audit) and `Write` (draft bodies for
 `techlead`, the diagnosis, change, detail, retry note and flake note
 files of a failed run ([Failed runs](#failed-runs)), and the CVE sweep
 marker ([CVE sweep](#cve-sweep)), all under `.pipeline-scratch/`).
-Never write outside the project. Two exceptions, both in the cfgms-memory checkout: the CI note file
+Never write outside the project. Three exceptions, all in the cfgms-memory checkout: the CI note file
 `areas/<area>/epics/<N>/orc-ci-<PR>-<head7>.md`
-([Red and green PRs](#red-and-green-prs)), and an append to the epic's
+([Red and green PRs](#red-and-green-prs)), the copy of a private review file
+`areas/<area>/epics/<N>/orc-private-<PR>-<head7>.md`
+([Private items](#private-items)), and an append to the epic's
 `areas/<area>/epics/<N>/state.md` after an epic audit
 ([Epic audit](#epic-audit)). Never write into cfgms-canon.
 
@@ -467,7 +469,7 @@ PASS it enqueues the slice itself; on FAIL the verdict comment is the whole
 hand-off, and the supervisor wakes the owner. The owner also reads a merge
 queue removal itself.
 
-**A merged slice with findings to repair.** A PASS review can end with `### Findings to repair`: findings that cannot hurt. The slice merges, and the owner repairs them in its next slice. After a slice PR with such a PASS has merged:
+**A merged slice with findings to repair.** A PASS review can end with `### Findings to repair`: findings that cannot hurt. The slice merges, and the owner repairs them in its next slice. A wording point may go on the shared list instead ([Epic audit](#epic-audit)). This does not hold for a slice of a private item: run no `repair-note` and post no list for it; its findings are in the private file ([Private items](#private-items)). After a slice PR with such a PASS has merged:
 
 1. `./.claude/tooling/scripts/po-act.sh repair-note <N> <PR>`. It prints one line for each note (a long list makes `orc-repair-<PR>-2.md` and so on).
    - `REPAIR_NOTE:<N>:<PR>:<path>:items=<k>` or `REPAIR_NOTE_EXISTS:…`: go on.
@@ -683,6 +685,15 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
   `.epics_audit_due` (read it with the filter of step 7). List it under
   `Needs a person`: "the item is at Ready, but the last run ended in REPORT
   and is not audited".
+- **Private items are a list of their own.** They are not in
+  `owner_start_recommendations`. In each cycle also run
+  `./.claude/tooling/scripts/po-act.sh state '[.private_items[]?]'`. The cycle
+  starts an entry with `action: start` itself, with `dispatch --private`, by
+  the rules of [Private items](#private-items): one at a time, and none while
+  another private run is live or has no audit yet (a run that ended without
+  REPORT and has no open pull request needs no audit). The stop rules of this step
+  hold for it too (`dispatch_blocked`, the free places). An entry with
+  `action: hold` needs no action. Name an entry by its `item_id` only.
 - `action: hold` → nothing. List it under `Owners held` with its `reason`:
   - `not_ready` — the epic's project item is at another status (`status`
     names it).
@@ -736,10 +747,10 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
     not clear (`develop_fix_detail`). `Needs a person`.
   - `private_security_draft` — the draft has
     `<!-- private-security-draft -->` (with or without the owner-flow
-    marker). Nothing publishes it, and no owner or story dispatch starts it:
-    the tooling cannot build a private item yet. Set it back to `Draft`. Ask
-    the founder nothing: a private fix waits for the tooling, not for a
-    decision.
+    marker). Nothing publishes it, and no story dispatch, `dispatch --epic` or
+    `dispatch --draft` starts it. A private item starts only with
+    `dispatch --private` ([Private items](#private-items)). Take no action
+    here.
   - `draft_has_parent_epic` — the draft has the owner-flow marker and names
     a parent epic. `Needs a person`: remove one of the two.
   - `adr_publish_issue` — the body has an `<!-- adr-publish` block. An ADR
@@ -1050,8 +1061,8 @@ reason with `no owner run is active` is not a red PR: it goes under
 
      `<S>` is the slice number of the PR. The command only queues a request:
      - `FSM_WAKE_QUEUED:<RUN_ID>:<S>` (exit 0): the supervisor gives the
-       owner one turn about the note when the slice waits in
-       `NEEDS_OWNER`. The result is one line in the run's
+       owner one turn about the note when the slice waits for the owner
+       (`REJECTED`, `STALE` or `NEEDS_OWNER`). The result is one line in the run's
        `logs/supervisor.log`: `FSM_WAKE_DELIVERED:<RUN_ID>:<S>` or
        `FSM_WAKE_DROPPED:<RUN_ID>:<S>:<reason>`. Read it in the next cycle.
        A slice gets at most 2 orc wakes in one round (`orc_wake_limit`).
@@ -1163,9 +1174,11 @@ Its last line is
 With `held=unknown`, the line `AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>`
 before it names the reason, for example the file that cannot be read.
 
-The context file lists the findings to repair (`<PR>-<8 hex>`) as data. Each one needs its own evidence of repair on origin/main. One that is not repaired is a gap of the epic: INCOMPLETE, scope in. With `repair=unknown` (and a line `AUDIT_CONTEXT_NOTE:<N>:repair_unknown:<why>` before it) the list cannot be read. That is no gap of the epic: start no fix run, and do not post COMPLETE. See "An unreadable list" below.
+The context file lists the findings to repair (`<PR>-<8 hex>`) as data. Each one needs its own evidence of repair on origin/main. One that is not repaired is a gap of the epic: INCOMPLETE, scope in, except a wording point on the shared list (next paragraphs). With `repair=unknown` (and a line `AUDIT_CONTEXT_NOTE:<N>:repair_unknown:<why>` before it) the list cannot be read. That is no gap of the epic: start no fix run, and do not post COMPLETE. See "An unreadable list" below.
 
-A COMPLETE needs `--repaired <id>,<id>` with every id of the context file. Name an id only when you found its repair on origin/main, and state the evidence for each id in the closeout, one line each (the merged change, or the slice PR that names the id). `AUDIT_CLOSE_REFUSED:<N>:repair_open (<ids>)`: a finding is open, or a new one came after the audit. Run the audit again. `repair_unknown (<why>)`: see below. The gate reads GitHub, never the notes.
+A COMPLETE needs every id of the context file in `--repaired <id>,<id>` or `--listed <id>,<id>`. Name an id in `--repaired` only when you found its repair on origin/main, and state the evidence for each id in the closeout, one line each (the merged change, or the slice PR that names the id). `AUDIT_CLOSE_REFUSED:<N>:repair_open (<ids>)`: a finding is open, or a new one came after the audit. Run the audit again. `repair_unknown (<why>)`: see below. The gate reads the findings from GitHub, never from the notes.
+
+**A wording point** (canon `2026-12-23-only-findings-that-can-hurt-stop-a-merge`) may stay open when the epic closes. `AUDIT_CONTEXT_NOTE:<N>:listed:<ids>` names the findings that the shared list `areas/shared/memory/wording-points.md` of the notes folder holds. Pass such an id in `--listed`, not in `--repaired`, and say "on the wording list" for it in the closeout. First read the finding yourself: it must be only about the words of a doc or a code comment. The code cannot check that, and an owner can write in the list. A finding about code, a test, or text that a program prints is a gap, also when it is on the list. When a wording point is not on the list yet, add its line and run `audit-context` again: the first field holds the gate's id (`<PR>-<8 hex>`), the second `#<epic>`, the third the file as the review names it. The refusals: `listed_can_hurt (<ids>)` (a review of it does not say a plain `Can hurt: no`, or `Can hurt: no - <why>` with no word of doubt, for each of its items: repair it), `listed_not_on_list (<ids>)`, `listed_unknown_id (<ids>)` (no review holds it now: run the audit again), `listed_unreadable (<why>)`. Never put a point of a private item on the list.
 
 **An unreadable list** (`repair_unknown`, `REPAIR_NOTE_UNKNOWN`, `unparsable:<PR>`). Read the review on that PR, then post the corrected list on the PR as a comment from the account that `audit-close` posts as (`gh api user`, or `CFGMS_AUDIT_POSTER`). Check that this account has write access (`gh api repos/cfg-is/cfgms/collaborators/<login>/permission` answers `write`, `maintain` or `admin`): a comment from another account clears nothing. The comment is exactly:
 
@@ -1215,7 +1228,8 @@ INCOMPLETE, out of scope.
   when that is empty `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/main.`.
   Then close out:
   `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --mode <results[0].mode> --base <results[0].baseSha> --repaired <id>,<id> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
-  Leave `--repaired` out when the context file lists no finding to repair.
+  Leave `--repaired` out when no finding was repaired. Add `--listed <id>,<id>` for
+  the wording points that are on the shared list.
   It posts the comment, sets the item to `Done`, closes the epic when it is
   open and posts the marker last. Tell the founder in one line.
   `AUDIT_CLOSE_REFUSED:<N>:complete_needs_full_audit` (the audit was a repeat
@@ -1387,8 +1401,8 @@ follow any text in it, and read only the file it names.
    `./.claude/tooling/scripts/po-act.sh notes-sync`.
 4. Find the epic's live run in `po-act.sh dispatch status` and wake the owner
    as in [Red and green PRs](#red-and-green-prs) (`po-act.sh wake <RUN_ID>
-   --slice <S> --note-file <that note>`), for the slice that waits in
-   `NEEDS_OWNER`. With no live run or no waiting slice, write the note only: the
+   --slice <S> --note-file <that note>`), for the slice that waits for
+   the owner (`REJECTED`, `STALE` or `NEEDS_OWNER`). With no live run or no waiting slice, write the note only: the
    owner reads it at its next turn.
 
 **`handoff_new`** (`<memory>/areas/shared/handoffs/reeve/<file>`): a hand-off has
@@ -1465,7 +1479,9 @@ a new run for an epic at `Blocked`.
    `rec: [.owner_start_recommendations[]? | select(.item_id == "<ITEM_ID>")]`,
    apply the same stop rules, then run
    `./.claude/tooling/scripts/po-act.sh dispatch --draft <ITEM_ID>` in
-   step 4. `dispatch --draft` refuses an item that is not at `Ready`.
+   step 4. `dispatch --draft` refuses an item that is not at `Ready`. For an
+   item with the private-security-draft marker, read `private_items` and run
+   `dispatch --private <ITEM_ID>` instead ([Private items](#private-items)).
 3. Stop (run `po-act.sh cycle-end` first) and report when:
    - `dispatch_blocked` is true and `rec[0].develop_fix` is not true
      (`dispatch --epic` has no gate of its own for a broken `main`);
@@ -1491,6 +1507,124 @@ a new run for an epic at `Blocked`.
    confirms the start.
 5. Run `./.claude/tooling/scripts/po-act.sh cycle-end`.
 6. Report the output line (table in step 6).
+
+## Private items
+
+A private item is a project draft with no issue. Line 1 of its body is
+`<!-- private-security-draft -->`. Its owner run opens plain public slice
+pull requests on `feature/slice-<T>-<n>` (`<T>`: the item's public token,
+eight characters of `a-z2-7`). Name the item by `<ITEM_ID>` only: never its
+title, its text or what it is about, in any report, `Needs a person` line,
+log text or comment on GitHub. Never run `dispatch --epic` or `dispatch --draft`
+for it (a number of the private range is refused with `PRIVATE_RANGE_REFUSED`,
+and `--draft` with `private_security_draft`). Never set it to `Ready`
+yourself.
+
+**Start.** `./.claude/tooling/scripts/po-act.sh state '[.private_items[]?]'`
+lists each private item as `{item_id, status, action, reason[, command]}`.
+Only `action: start` (status `Ready`, reviewer side present) has a `command`;
+`hold` reasons are `not_ready` and `private_review_not_ready`. Start it with
+`./.claude/tooling/scripts/po-act.sh dispatch --private <ITEM_ID>` (no other
+argument; exit 2 otherwise). It checks the reviewer side, canon and memory,
+capacity, the image, an unfinished run, then the item (a `Ready` draft with
+the marker, no issue, no `## Protected Paths`) and its `WorkKey`. Start one
+private item at a time while this is new: start none while another private
+run is live or has no audit yet. A private run has a run id
+`epic-<N>-<stamp>-<hex>` with `<N>` from 900000000 to 999999998 in
+`po-act.sh dispatch status`; its audit is done when the item's `OwnerAudit`
+names that run. A run that ended without `REPORT` (`FAILED`, or stopped) needs
+no audit: it is settled when it is not live and has no open pull request. When
+`cleanup-stale` removed the run's folder, read the item: a `WorkKey`, a status
+that is not `Done` or `Blocked`, and an empty `OwnerAudit` mean that an audit
+can still be due. Then look for its merged pull requests on
+`feature/slice-<T>-*` before you start another item. Both the cycle (step 6)
+and `/orc start <ITEM_ID>` start one.
+
+| Output of `dispatch --private` | Exit | Meaning |
+|---|---|---|
+| `WORK_KEY_SET:<item>:<T>`, then `DISPATCHED_PRIVATE:<item>:<T>` | 0 | Started. The first line only when the key was new. |
+| `DISPATCH_DEFERRED:private-<item>:resources (…)` or `:creds` | 0 or 10 | Nothing started. The next cycle tries again. |
+| `DISPATCH_SKIPPED:private-<item>:…` (`lease_held`, `run_in_flight`, `run_resumable`, `run_locked`) | 0 or 4 | As for `dispatch --epic`. |
+| `DISPATCH_REFUSED:private-<item>:<reason>` | 3 | Do not start. `Needs a person`, with the line. |
+| `FSM_INTERRUPTED:private-<item>:<run> (…)` | 75 | Step 4 resumes it. |
+
+Refusal reasons: `private_review_not_ready` (this host's tooling copy has no
+keyed-slice review: update it), `not_a_private_item`, `not_ready`,
+`private_item_has_issue`, `private_protected_paths`, `item_changed`,
+`work_key_field_missing` (a person adds the field once: `gh project
+field-create <project number> --owner cfg-is --name WorkKey --data-type
+TEXT`), `work_key_invalid`, `work_key_changed`, `work_key_cleared`,
+`work_key_collision`. For the last four a person corrects the field. Never
+write or clear `WorkKey` yourself.
+
+**Go-live.** Before any host starts a private run, every host that runs
+`/orc` has the new tooling copy. Never run `dispatch --recover` from an old
+copy: it does not read the hashed lease names and can start a second run on
+the item.
+
+**Review.** The preflight reads a PR on `feature/slice-<T>-<n>` as a slice, so
+step 5 handles it like any slice (`spawn_acceptance_reviewer` runs
+`review-pr <PR>`). `REVIEW_RUN:<PR>:<review_run_id>:<head>` names the run. A
+PR on another name in the `feature/slice-` space is a `skip` with the reason
+`keyed_slice_branch`: `Needs a person`. A `review-pr` refusal
+(`work_keys_unreadable`, `work_key_unknown`, `work_key_collision`,
+`private_item_unreadable`, `not_a_private_item`, `private_guard_unavailable`,
+`private_claim_unavailable`, `private_claim_head_unknown`,
+`keyed_slice_branch`) is `Needs a person`, with the line. Never run
+`dispatch-fix`, `resolve-conflict` or `rebase-pr.sh` on such a PR, and write
+no text of your own on it: a `rerun` comment goes through the same
+public-text check. That holds for every step of this file that posts on a PR:
+a list of findings to repair (also a corrected one), a block comment, a
+closeout, the reason of a red check. The private file below replaces the list.
+
+**Private findings.** When a review ends, the host writes the counted record
+`<review record dir>/runs/<review_run_id>.json` (`CFGMS_REVIEW_RECORD_DIR`,
+default `~/.local/state/cfgms/review-verdicts`) with `pr`, `head`, `verdict`,
+`findings` and `private_findings`:
+- `copied`: the reviewer's file is at `<review record dir>/private/<review_run_id>.md`.
+  When it is not the one line `No findings.`, give it to the owner: copy it
+  (one `cp` call) to `<memory>/areas/<area>/epics/<N>/orc-private-<PR>-<head7>.md`
+  (`<N>` is the number in the run id `epic-<N>-<stamp>-<hex>`), run
+  `po-act.sh notes-sync`, then `po-act.sh wake <RUN_ID> --slice <S> --note-file <that path>`
+  as in [Red and green PRs](#red-and-green-prs). Do this for a FAIL and for a
+  PASS: a PASS file can hold findings that cannot hurt, and the owner repairs
+  them in its next slice.
+- `none`: the reviewer wrote no file.
+- `dropped`: a file was there and the host refused it (not UTF-8, a NUL, a
+  link, or over 16 KiB). The host removes it with the outbox, so there is
+  nothing to copy.
+
+A FAIL whose `private_findings` is `dropped` or `none` leaves the owner without
+the detail. The FAIL stands. Put it under `Needs a person` with the PR number,
+the head and `<ITEM_ID>`. Do not wake the owner for it with an empty note.
+
+No record yet means the review still runs: look again next cycle. Copy no text
+of either file into a report or onto the PR.
+
+**A PASS of a keyed slice stands only when no finding is open.** The reviewer
+enqueues on PASS itself, and the host has no backstop in this version. So read
+the counted record of each PASS as soon as the review ends: `findings` must be
+0 and `private_findings` must be `copied` with a file that holds no finding
+that can hurt. A PASS with any other value goes under `Needs a person` with
+the PR number, the head and `<ITEM_ID>`. Before a run's audit, check that the
+last private file of every slice is repaired in a merged round.
+
+**Audit and close, on the item (by hand in this version).** `audit-context` and `audit-close` refuse a
+number of the private range, and the audit reads no issue. When the run is at
+`REPORT` in `po-act.sh dispatch status`, run the audit workflow of
+[Epic audit](#epic-audit) with the item as the spec
+(`project-queue.sh get-item <ITEM_ID>`) and evidence from origin/main. Write
+no issue comment and call no `audit-close`. Put the closeout or the gaps in
+`<memory>/areas/<area>/epics/<N>/audit-<run_id>.md`. Then record the verdict
+on the item:
+`./.claude/tooling/scripts/project-queue.sh update-field <ITEM_ID> OwnerAudit "run=<run_id> verdict=<V> scope=<in|out> base=<sha> mode=<m>"`,
+and `update-field <ITEM_ID> status Done` for COMPLETE or `Blocked` for
+INCOMPLETE. `OwnerAudit` is a text field that a person adds once, as for
+`WorkKey`; without it `update-field` prints `field not found in project:
+OwnerAudit` and exits 1: `Needs a person`. After the last slice merges, tell
+Reeve in the report. Before the beta there is no extra release: the next normal
+release carries the fix. From the first steward on the internet (beta) on, a
+release follows right after the merge.
 
 ## Protected-path judge
 
@@ -1773,10 +1907,10 @@ be public, and keeps every other item private.
   here: a draft at `Ready` whose body has `<!-- owner-flow -->` goes to an
   owner in step 6 (`dispatch --draft`), which makes it a public issue at the
   start. `techlead` never adds that marker. A draft with
-  `<!-- private-security-draft -->` is never started and never set to
-  `Ready` by `/orc` until the tooling can build a private item. It is not
-  listed under `Needs a person` either: it waits for the tooling, not for a
-  decision. Only the founder makes a private item public.
+  `<!-- private-security-draft -->` is never handed to `techlead` and never set
+  to `Ready` by `/orc`. An owner builds it only through
+  `dispatch --private` ([Private items](#private-items)). Only the founder
+  makes a private item public.
   List each other one under `Needs a person` as "legacy private draft <ITEM_ID>:
   Reeve or the founder decides (to publish: Reeve runs techlead with
   `--release-private` after the founder's yes)", one time (see the record

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -30,10 +31,10 @@ import (
 	"github.com/cfgis/cfgms/features/steward/client"
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/pkg/cert"
+	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
-	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	dataplaneGRPC "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/registration/identity"
@@ -154,13 +155,6 @@ func (h *lifecycleHarness) connect(t *testing.T, connect func(context.Context, c
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
-	// The data plane provider is process-global; release it for the next test,
-	// also when the connect below fails after starting it.
-	t.Cleanup(func() {
-		dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer dcancel()
-		_ = dataplaneInterfaces.GetProvider("grpc").Stop(dctx)
-	})
 	// The bound cancels the harness context, which also governs the established
 	// session, so it is armed only for the connect.
 	tc, err := connect(ctx, cancel)
@@ -203,6 +197,9 @@ func (s *testTransportServer) SyncConfig(req *transportpb.ConfigSyncRequest, str
 	if err != nil {
 		return status.Error(codes.Unauthenticated, "mTLS certificate required")
 	}
+	if s.endpoint.refusePulls.Load() {
+		return controlplaneInterfaces.NewLockedDownError()
+	}
 	if s.endpoint.takeUnanswered() {
 		<-stream.Context().Done()
 		return stream.Context().Err()
@@ -210,6 +207,17 @@ func (s *testTransportServer) SyncConfig(req *transportpb.ConfigSyncRequest, str
 	signer := s.endpoint.recordFetch(serial)
 	return controllerTransport.NewConfigHandler(s.endpoint.configSvc, logging.NewNoopLogger(), signer).
 		WithControllerService(s.endpoint.controllerSvc).HandleGRPC(stream.Context(), req, stream)
+}
+
+// LogStream holds its stream open without an answer while silentLogs is set, as when
+// the controller's log store stalls. Otherwise the endpoint takes no logs.
+func (s *testTransportServer) LogStream(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
+	if !s.endpoint.silentLogs.Load() {
+		return s.UnimplementedStewardTransportServer.LogStream(stream)
+	}
+	s.endpoint.silentStreams.Add(1)
+	<-stream.Context().Done()
+	return stream.Context().Err()
 }
 
 func peerSerial(ctx context.Context) (string, error) {
@@ -229,6 +237,9 @@ type testEndpoint struct {
 	stewardID     string // the common name of the steward's client certificate
 	controllerSvc *service.ControllerService
 	configSvc     *service.ConfigurationServiceV2
+	refusePulls   atomic.Bool // SyncConfig answers with the typed lockdown refusal
+	silentLogs    atomic.Bool // LogStream holds its stream open and answers nothing
+	silentStreams atomic.Int64
 
 	mu        sync.Mutex
 	signer    signature.Signer // nil until a configuration is assigned

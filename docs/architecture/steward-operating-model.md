@@ -170,7 +170,8 @@ below. Moving the floor is a support-window change; see ADR-037 §8.
 
 1. Complete any in-progress resource operations
 2. Flush queued reports (to controller if connected, otherwise ensure local logs are written)
-3. Disconnect from controller cleanly (gRPC-over-QUIC transport close)
+3. Disconnect from controller cleanly (gRPC-over-QUIC transport close). The flush over the
+   log stream is bounded: see [Convergence Event Emitter](#convergence-event-emitter-adr-012)
 4. Exit
 
 ### Operator Actions on a Detected Clone (Issue #4951, ADR-034 §5)
@@ -215,7 +216,7 @@ This is the steward's core activity. It runs on startup, on schedule, and in res
 
 A scheduled run of a connected steward starts with one question to the controller: is the configuration you would serve me now the one I hold? The steward asks with the same `SyncConfig` call as a pull, over the data plane, and names the **content identifier** of the configuration it holds in `current_version`.
 
-The controller computes the identifier from the effective configuration as it delivers it (merged from the tenant chain, clusters, roles and device, without controller-kind resources), before any signature or timestamp, and sends it with each transfer. It is the same on every controller node and after a restart, and it changes when any delivered content changes. The `version` of a transfer counts the changes of the device document only, so it says nothing about the other levels. The steward keeps the identifier with the configuration and never computes it.
+The controller computes the identifier from the effective configuration as it delivers it (merged from the tenant chain, clusters, roles and device, without controller-kind resources), before any signature or timestamp, and sends it with each transfer. It is the same on every controller node and after a restart, and it changes when any delivered content changes. The `version` of a transfer counts the changes of the device document only, so it says nothing about the other levels. The identifier also depends on the tenant that delivers the configuration, so it changes when the steward moves to another tenant. The steward keeps the identifier with the configuration, never computes it, and sends it back in `config_id` with the report of each run. The controller keeps the names and reasons of a run only when the identifier is of the steward's present tenant.
 
 | Answer | What the run does |
 |--------|-------------------|
@@ -289,11 +290,13 @@ Get → Compare → Set → Verify
 
 ### Required-Module Pull (Issue #4987)
 
-Before any resource runs, `ApplyConfiguration` checks the applied configuration's `required_modules` (`publisher/name`, exact version) against the installed bundles. A module that is not installed at that exact publisher, name and version is fetched, verified under the configured `module_trust.mode` and installed by the module installer; the resources that use it then load through the normal installed-bundle path in the same apply. A module that is already installed at that version is not fetched. A failed pull fails only the resources whose `module` names that module, with a sanitized error in the `ConfigStatusReport`; sibling resources converge. A strict-mode verification refusal is reported as a security failure and is not retried until the next config sync delivers a new configuration. A required module already installed under a different publisher is that module's failure, and a name in the stdlib set is never fetched: its resources fail with "provided by the installer, not by required_modules". A steward with no installer (standalone) or no `required_modules` behaves as before.
+Before any resource runs, `ApplyConfiguration` checks the applied configuration's `required_modules` (`publisher/name`, exact version) against the installed bundles. A module that is not installed at that exact publisher, name and version is fetched, verified under the configured `module_trust.mode` and installed by the module installer; the resources that use it then load through the normal installed-bundle path in the same apply. A module that is already installed at that version is not fetched. A failed pull fails only the resources whose `module` names that module, with a sanitized error in the `ConfigStatusReport`; sibling resources converge. The report names the module as `ERROR` also when no resource uses it, because a module can serve something else, such as live queries. One fetch and install ends after 15 minutes at the latest. `drift_mode: monitor` does not stop it: the steward needs the module to report. A strict-mode verification refusal is reported as a security failure and is not retried until the next config sync delivers a new configuration. A required module already installed under a different publisher is that module's failure, and a name in the stdlib set is never fetched: its resources fail with "provided by the installer, not by required_modules". A steward with no installer (standalone) or no `required_modules` behaves as before.
 
 ### Convergence Event Emitter (ADR-012)
 
 For every resource check that reaches the drift-comparison step, the execution engine emits a correlated detection+outcome event pair over an out-of-band `LogStream` channel to the controller. The emitter runs on its own goroutine, independent of the module-execution goroutine; the convergence loop enqueues events via a non-blocking call and never waits for the send to complete. When the buffer is full, entries are dropped and counted. The emitter reconnects automatically with exponential back-off if the `LogStream` RPC fails.
+
+When a client disconnects, at shutdown or before the steward changes to or from its report-only link, the emitter first sends what is queued over its open stream and waits for the controller to acknowledge it. The wait ends with the time the disconnect was given, at most 15 seconds, and is never shorter than 2 seconds. A controller that is connected but does not acknowledge the stream therefore does not keep a steward from its next connection. The stream is then cancelled, and the entries that were not acknowledged are given up. They and the entries queued while no stream was open are counted as lost and reported with one `WARN` that gives their number.
 
 **Detection event** — enqueued immediately before `module.Get()`, carrying a newly generated `correlation_id`, the `resource_id`, and the active `drift_mode`. A detection event with no matching outcome event signals that convergence hung inside a module (ADR-012 §2 crash-isolation).
 
@@ -311,7 +314,7 @@ Controlled by the cfg's `error_handling` settings (three independent fields: `mo
 
 The default for `resource_failure` is `warn` (not `continue`). `module_load_failure` defaults to `continue`; `configuration_error` defaults to `fail`.
 
-Failed resources are reported individually — a failure on one resource does not mask the status of others.
+Failed resources are reported individually — a failure on one resource does not mask the status of others. A resource whose module did not load under any `module_load_failure` setting, and a resource that a cancelled run did not reach, are reported as failed with the reason, and the run reports `ERROR`.
 
 ### Idempotency
 
@@ -1270,7 +1273,7 @@ does not resolve to one, or to one in a terminal status. This holds on any contr
 of a cluster: a steward in the node's own live registry is judged by its
 [fleet status](controller-operating-model.md#fleet-status), and one that is not there (it
 registered or is connected through a peer node) by its record in the shared durable
-steward store.
+steward store. A steward whose record cannot be read is refused in both cases.
 
 The response is filtered per requesting steward, unlike the fleet-wide manifest:
 `revoked_serials` is served in full (a narrower list could only reduce coverage, and
@@ -1287,7 +1290,22 @@ per-steward filtering never requires an unsigned or re-signed-by-a-relay payload
 A fetch failure only logs and leaves the verifier holding whatever manifest, if any, it
 last verified — script execution availability never depends on this round trip
 succeeding. X.509 operator payloads do depend on a recent success: they are refused once
-the last verified manifest is older than the freshness bound (see below). Epic #3571,
+the last verified manifest is older than the freshness bound (see below).
+
+A command with an X.509 operator proof can arrive while the steward holds no fresh
+manifest, for example on a new connection whose first fetch still runs. When the
+controller's signature on it verifies and it is for this steward and recent, the steward
+waits for a fetch before it checks the certificate
+(`TransportClient.awaitRevocationManifest`). Commands that wait at the same
+time share one fetch, and none waits longer than 10 seconds after the start of that fetch.
+The steward starts one when none runs, except in the 2 seconds after the last one ended;
+one fetch may take a minute. At most 32 commands wait; one more is checked at once. A
+waiting command holds up no other command. The check after the wait is the same as without
+it: with no fresh manifest the command is refused. A command whose client was locked or
+disconnected during the wait does not run. A steward with a fresh manifest makes no extra
+fetch. The refresh ends when the client disconnects.
+
+Epic #3571,
 previously cited here as the tracker for this gap, is closed with all sub-issues
 complete and did not add this delivery path; #4400 is the issue that did.
 
@@ -1467,6 +1485,30 @@ When a rolling batch job runs, the `DnaRoleQuorumChecker` partitions the fleet s
 
 Stewards without a `cluster_role` are placed freely into available slots alongside role-bearing stewards, filling up to the requested batch size.
 
+### Live Query Stream
+
+In normal mode the steward opens the `OsqueryQuery` stream after the control plane is connected
+and keeps it open (`features/steward/client/osquery_stream.go`). The controller sends queries on
+it. The steward checks each one itself, runs it with the installed osquery bundle and, while the
+stream lives, sends exactly one answer. One query runs at a time; a second one gets `BUSY` at once,
+and so does a query after 30 in one minute. A request has 9 seconds from its receipt to its answer.
+
+- **Start:** before the first stream the steward removes the work folders that a crashed run left.
+
+- **Reconnect:** a stream that ends is opened again with the back-off of the other client loops
+  (1 second, doubled, at most 60 seconds). The count starts again after a stream that stayed up. A
+  controller that does not know the stream is asked again at the slowest pace.
+- **Flood:** more than 120 requests in one minute, refused ones included, end the stream with one
+  warning in the log. The steward opens it again at the slowest pace.
+- **End:** `Disconnect` and the change to report-only mode stop a running query and close the
+  stream. A steward in report-only mode never opens it. The change to report-only cancels the query
+  first and waits for its process only after every other step is done, so a query that hangs
+  cannot delay a lockdown. `Disconnect` waits for it at most until its own time limit.
+- **Panic:** a panic in a query becomes one `FAILED` answer and a health reason of the component
+  `osquery_stream`. The next query without a panic clears the reason.
+
+[The osquery module](modules/osquery.md) describes the check, the limits and the outcomes.
+
 ### Live Telemetry Snapshots (#2763 / #2764 / epic #2738)
 
 For the Web UI live-operations ("task manager") view, the steward exposes an
@@ -1635,7 +1677,7 @@ On every subsequent startup the steward first reconnects with its stored identit
 2. **Re-admission with the device key.** If the stored identity was refused, is locally unusable (e.g. an expired client certificate), or stayed unreachable for the whole budget, the steward asks to be re-admitted through the registration-refresh handshake (ADR-011), proving its identity with the device key. It ties back to the same steward record, so it never creates a duplicate. Tenant policy decides:
    - **Issued:** a new certificate; the steward reconnects with it. The response also carries the controller's current signing certificate; the steward stores it as its only one after the check a pushed certificate gets (unexpired, CodeSigning usage, chain to the pinned controller CA). A certificate that fails the check is not stored, and a certificate-only response (a tampered steward's) changes nothing: the stored signing certificates stay.
    - **Queued for approval:** the steward keeps the pending ID and the private key of the CSR it submitted (`steward-refresh-pending.json`, 0600), and each later cycle collects the outcome through `POST /api/v1/stewards/{device_id}/refresh/claim` instead of filing a new request. Approval delivers the certificate signed from that CSR.
-   - **Refused** (revoked, tenant policy `reject`, or an operator rejected it): the refusal holds, but the steward keeps running and asks again every hour, so a later approval needs no one at the device.
+   - **Refused** (revoked, deregistered, tenant policy `reject`, or an operator rejected it): the refusal holds, but the steward keeps running and asks again every hour, so a later approval needs no one at the device. For a revoked or deregistered steward the refusal does not depend on the tenant policy and no approval can follow; the device of a deregistered steward has to enroll again, with its [stored identity removed](../deployment/steward-refresh-management.md#decommissioned-stewards).
    - **Lost delivery:** an approved certificate is delivered once; if that response is lost, the claim answers "not available" and the steward files a new request — one more approval under `require_approval`.
    - **Unknown device** (the controller has no record of it): go to step 3.
    - **No answer** (the controller's HTTPS side is unreachable too): retry the stored identity next cycle.
@@ -1658,7 +1700,7 @@ The marker is cleared once the new identity is connected. A steward that stops a
 
 The controller sends nothing when it admits a control channel; a refusal arrives on the first receive. The stored-identity connect therefore waits up to a fixed **10-second admission window** after the stream opens: a refusal inside the window is a refusal, and silence for the full window counts as admitted. Every admitted stored-identity reconnect pays that 10 s before the connect completes (heartbeats do not end the wait). Connects right after a fresh registration use no window and no budget.
 
-A refusal that arrives mid-session (a steward deregistered while connected) is answered in process: the steward reports `identity.refused` and re-admits with its device key on the same connection (see [Failure Modes](#failure-modes-table)).
+A refusal that arrives mid-session (for example, a steward deregistered while connected) is answered in process: the steward reports `identity.refused` and asks for re-admission with its device key without a restart (see [Failure Modes](#failure-modes-table)). For a deregistered or revoked steward the controller refuses that too.
 
 The only state that needs someone at the device is an install-pinned steward whose controller now presents a certificate from a different CA: the steward cannot trust that controller over HTTPS, by design, and is reinstalled with the new CA.
 
@@ -1709,15 +1751,15 @@ file content or token.
 | The configured trust source is weaker than the one the steward enrolled with (`trust downgrade rejected`) | Latches; same alarm behavior as above | `tamper.trust_downgrade` | Reinstall with the trust source the steward enrolled with, which restarts it; wait until it reports `tamper.locked`; then restore. To change the anchor deliberately, wipe the identity instead, then restore. The code stays when the steward [cannot prove its trust source](#clearing-a-trust-downgrade); a restore is then accepted only after more than 5 minutes without a heartbeat. Repair is refused with `repair.anchor_untrusted` on a host with no usable baked root (see [Repair](#repair)); or ban |
 | The pinned controller CA is unreadable, or does not re-derive to its pin (including a same-level re-enroll against a different CA) | Latches. With a registration token and a compile-baked or install-pinned trust source, and when this is the only latched code, it re-keys and registers as a new device naming the old one ([Broken Trust](#broken-trust-new-identity)). Otherwise stays latched with the reason kept locally | `tamper.ca_mismatch`; then `identity.broken_trust` after the re-key | Restore the installer CA file and restore; or link or ban the locked new identity |
 | The security profile is invalid, or the environment profile downgrades a compiled `public-beta` profile | Latches; the alarm path runs with the strictest (`public-beta`) settings | `tamper.security_profile` | Correct the profile, then restore; or ban |
-| The controller reports the host locked (`TamperState{locked: true}`) or refuses a pull with the typed `controller.locked_down` error | Enters report-only on the same connection. A `TamperState` lock is also persisted in the latch, so a restart stays locked and the steward holds until the controller restores it; a pull refusal alone ends the process's pulls, and the controller sends `TamperState` again on every connect | `tamper.locked` (under component `report_only`; `controller.locked_down` when a pull refusal caused it) | Investigate with [locked-mode tools](#operator-tools-on-a-locked-steward); then restore, repair and restore, or ban |
+| The controller reports the host locked (`TamperState{locked: true}`) or refuses a pull with the typed `controller.locked_down` error | Enters report-only on the same connection. A `TamperState` lock is also persisted in the latch, so a restart stays locked and the steward holds until the controller restores it; after a pull refusal alone there is no latch: the steward stops pulling, and when the controller then sends `TamperState{locked: false}` it waits 5 to 10 s, ends its connections and connects again in the same process | `tamper.locked` (under component `report_only`; `controller.locked_down` when a pull refusal caused it) | Investigate with [locked-mode tools](#operator-tools-on-a-locked-steward); then restore, repair and restore, or ban |
 | The local steward config is rejected (parse or validation failure, a value the security profile forbids, or a file that may exist but cannot be reached, such as a link whose target is missing) | Connects with the strictest settings: `module_trust.mode: strict`, signed ad-hoc commands required, remote terminal off. The file is re-read on every connect attempt, so fixing it clears the fault on the next reconnect | `config.invalid` (component `config`; status `degraded`) | Fix the config file |
 | A registration token file is missing, empty, unsafe to read or unusable, and a stored identity exists | Starts on the stored identity with an empty token; the unsafe file's content is never used | `token_file.missing`, `token_file.empty`, `token_file.permissions` or `token_file.invalid` (component `registration_token`) | Repair the token file before the next enrollment or re-registration |
 | No controller URL is configured and a stored identity exists | Uses the address recorded in the stored identity with the stored trust mode, never a weaker one | `controller_url.missing` (component `trust`) | Configure the controller URL |
 | No stored identity, no usable identity and no registration token | Keeps running without connecting. Retries with a backoff of 5 s doubling to a 5 min cap (up to 10% jitter), writes the reason to the local system log, rewrites an unchanged reason once an hour, and enrolls through the normal path as soon as a valid token file appears. It never creates an identity itself | None (not connected). Local system log keys: `no_registration_token`, `identity_unreadable`, `token_file.<kind>` | Supply a valid registration token file |
 | The stored identity or clone marker cannot be read, or the device key becomes unusable | With a registration token and a compile-baked or install-pinned trust source, re-keys and registers as a new device naming the old one. Without a token, it logs, retries and keeps the stored identity | `identity.broken_trust` after the re-key; `client_cert.device_key_unusable` for an unusable key | Link or ban the locked new identity; or supply a token |
 | The client certificate renewal fails | Renews when less than the greater of 25% of its lifetime or 7 days remains, or when no valid client certificate is left; the check runs every 10 min plus up to 1 min jitter, and after a wake from sleep. Failure retries with a backoff of 1 min doubling to a 10 min cap, never from a weaker credential, and re-dials on the same connection after success | `client_cert.renewal_failed` | Check controller reachability and the tenant refresh policy |
-| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration (a report-only steward re-dials the control connection only). The control connection re-dial after an approval does not wait for the end of a reconnect wait that was already running: it starts after the first, short backoff interval. A fetch that gets no answer ends and is repeated, three attempts in all; a data connection that was not established is dialed again for that. A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place |
-| A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
+| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration (a report-only steward re-dials the control connection only). The control connection re-dial after an approval does not wait for the end of a reconnect wait that was already running: it starts after the first, short backoff interval. A fetch that gets no answer ends and is repeated, three attempts in all; a data connection that was not established is dialed again for that. A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place. For a revoked or decommissioned steward nothing is queued; to use the device again, [enroll it again](../deployment/steward-refresh-management.md#decommissioned-stewards) |
+| A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`, `osquery_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
 | The steward runs under a non-default account that lacks rights the default account has | Runs, reports the missing rights and never claims compliance it cannot establish | `account.insufficient_rights` (component `run_account`; status `degraded`) | Run the steward as SYSTEM or root, or grant the listed rights |
 | The Windows service exits with a failure | The service manager restarts it; see [Windows Service Recovery](#windows-service-recovery-and-launcher-backoff) | None; the controller sees a heartbeat gap | None |
 | The launcher cannot start or keep the steward running | It never exits on a fault: it logs to stderr, backs off and retries | None; the controller sees a heartbeat gap | Fix the named fault (missing binary, unreadable version state) |
@@ -1849,7 +1891,7 @@ replacement does not strand a locked host.
 |------|--------------------|
 | Heartbeat (status `error` plus the reasons) | Convergence loop, config executor and monitors |
 | DNA inventory, **host facts only** (no module DNA, no osquery source, nothing from the module cache) | Every pull: config, module bundles, bulk transfer and the initial credential |
-| Log and event emitter, so local log output leaves the host; its queue is memory-only and nothing is written to disk | Command subscription, on-connect sync, data plane session, offline-queue drain |
+| Log and event emitter, so local log output leaves the host; its queue is memory-only and nothing is written to disk | Command subscription, on-connect sync, data plane session, live query stream, offline-queue drain |
 | Revocation-manifest refresh for operator tools | Every inbound payload other than `TamperState`, `RepairRequest` and `Command` (dropped and counted) |
 | Operator commands, inline scripts, library-script runs a person signed for that exact run, and the remote shell, verified [only against the baked root](#operator-tools-on-a-locked-steward) | Library scripts without a person's signature over the run (a schedule, an event or a grant run) |
 

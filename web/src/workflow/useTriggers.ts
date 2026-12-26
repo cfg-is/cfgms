@@ -131,7 +131,7 @@ export function triggerReasonSentence(code: string): string {
     case 'event_tenant_outside_scope':
       return 'The event came from a tenant the trigger does not run in, so nothing was started.'
     case 'grant_run_refused':
-      return 'The grant run was refused: a grant run can only read and run pre-approved content.'
+      return 'The automation grant refused the run, for example because it has too many open runs.'
     default:
       return code
   }

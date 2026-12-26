@@ -392,6 +392,13 @@ func (s DatabaseSchemas) CreateRBACTables(ctx context.Context, db schemaExecutor
 	if err := s.CreateRBACRolesTable(ctx, db); err != nil {
 		return err
 	}
+	if err := s.AddRBACRolesQuerySetColumn(ctx, db); err != nil {
+		return err
+	}
+
+	if err := s.CreateRBACQuerySetsTable(ctx, db); err != nil {
+		return err
+	}
 
 	// Create subjects table
 	if err := s.CreateRBACSubjectsTable(ctx, db); err != nil {
@@ -602,6 +609,46 @@ func (s DatabaseSchemas) CreateRBACRolesTable(ctx context.Context, db schemaExec
 	}
 
 	return nil
+}
+
+// AddRBACRolesQuerySetColumn adds query_set_id to new and existing rbac_roles
+// tables. Its default gives existing rows their set and serves a node of the
+// previous version, which does not name the column (migration 023).
+func (s DatabaseSchemas) AddRBACRolesQuerySetColumn(ctx context.Context, db schemaExecutor) error {
+	if _, err := lockSafe(db).ExecContext(ctx,
+		`ALTER TABLE rbac_roles ADD COLUMN IF NOT EXISTS query_set_id VARCHAR(255) NOT NULL DEFAULT 'minimal-technician'`,
+	); err != nil {
+		return fmt.Errorf("failed to add rbac_roles.query_set_id: %w", err)
+	}
+	return nil
+}
+
+// CreateRBACQuerySetsTable creates the rbac_query_sets table with RLS: the
+// custom query sets. Idempotent. Migration 023 documents this schema. The unique
+// name is part of the table, because the store depends on it and an index of the
+// online phase can be missing for a time. A table without name_key, from the first
+// build that had it, has a unique index of the same name on lower(name).
+func (s DatabaseSchemas) CreateRBACQuerySetsTable(ctx context.Context, db schemaExecutor) error {
+	db = lockSafe(db)
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS rbac_query_sets (
+			id          TEXT NOT NULL PRIMARY KEY,
+			tenant_id   TEXT NOT NULL,
+			name        TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			fact_kinds  JSONB NOT NULL DEFAULT '[]',
+			table_names JSONB NOT NULL DEFAULT '[]',
+			allow_raw   BOOLEAN NOT NULL DEFAULT FALSE,
+			version     BIGINT NOT NULL,
+			created_at  TIMESTAMP WITH TIME ZONE NOT NULL,
+			updated_at  TIMESTAMP WITH TIME ZONE NOT NULL,
+			name_key    TEXT GENERATED ALWAYS AS (lower(name)) STORED,
+			CONSTRAINT rbac_query_sets_tenant_key UNIQUE (tenant_id, id),
+			CONSTRAINT idx_rbac_query_sets_tenant_name UNIQUE (tenant_id, name_key)
+		);`); err != nil {
+		return fmt.Errorf("failed to create rbac_query_sets table: %w", err)
+	}
+	return applyTenantRLSVia(ctx, db, "rbac_query_sets", standardTenantPolicies())
 }
 
 // CreateRBACSubjectsTable creates the rbac_subjects table
@@ -933,7 +980,8 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 			script_hash    TEXT NOT NULL DEFAULT '',
 			script_version_requested TEXT NOT NULL DEFAULT '',
 			workflow_execution_id TEXT NOT NULL DEFAULT '',
-			workflow_name TEXT NOT NULL DEFAULT ''
+			workflow_name TEXT NOT NULL DEFAULT '',
+			signature_kind TEXT NOT NULL DEFAULT ''
 		);`,
 		// Migration for tables created before steward actions (Issue #4625): existing
 		// rows take the 'script' default.
@@ -945,6 +993,9 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 		// A run started by a workflow script step names its execution (Epic #6900).
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS workflow_execution_id TEXT NOT NULL DEFAULT '';",
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS workflow_name TEXT NOT NULL DEFAULT '';",
+		// A person's signed run now records the kind of its signature (Epic #6900);
+		// existing rows read empty (no signature recorded).
+		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS signature_kind TEXT NOT NULL DEFAULT '';",
 		"CREATE INDEX IF NOT EXISTS idx_script_runs_tenant_created ON cfgms_script_runs(tenant_id, created_at DESC);",
 		`CREATE TABLE IF NOT EXISTS cfgms_script_run_jobs (
 			job_id       TEXT PRIMARY KEY,
@@ -1575,7 +1626,8 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 			launcher_change_version TEXT NOT NULL DEFAULT '',
 			launcher_declared_version TEXT NOT NULL DEFAULT '',
 			launcher_placement_state  TEXT NOT NULL DEFAULT '',
-			launcher_placement_error  TEXT NOT NULL DEFAULT ''
+			launcher_placement_error  TEXT NOT NULL DEFAULT '',
+			last_run             TEXT NOT NULL DEFAULT ''
 		);`
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("failed to create steward_records table: %w", err)
@@ -1597,6 +1649,7 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 		{"launcher_declared_version", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_declared_version TEXT NOT NULL DEFAULT '';`},
 		{"launcher_placement_state", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_placement_state TEXT NOT NULL DEFAULT '';`},
 		{"launcher_placement_error", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_placement_error TEXT NOT NULL DEFAULT '';`},
+		{"last_run", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS last_run TEXT NOT NULL DEFAULT '';`},
 	}
 	for _, col := range addedColumns {
 		if _, err := db.ExecContext(ctx, col.ddl); err != nil {
@@ -2038,6 +2091,7 @@ func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) e
 		"DROP TABLE IF EXISTS rbac_subjects;",
 		"DROP TABLE IF EXISTS rbac_roles;", // Has self-reference foreign key
 		"DROP TABLE IF EXISTS rbac_permissions;",
+		"DROP TABLE IF EXISTS rbac_query_sets;",
 		"DROP TABLE IF EXISTS assurance_policy_overrides;",
 		"DROP TABLE IF EXISTS pending_refresh_requests;",
 		"DROP TABLE IF EXISTS refresh_policies;",

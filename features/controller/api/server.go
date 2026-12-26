@@ -30,6 +30,7 @@ import (
 	clusterdeliverypb "github.com/cfgis/cfgms/api/proto/clusterdelivery"
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/config/rollback"
+	"github.com/cfgis/cfgms/features/controller/changegate"
 	"github.com/cfgis/cfgms/features/controller/cluster"
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/config"
@@ -114,6 +115,7 @@ type Server struct {
 	mspEmailExtra                   map[string]interface{}                   // extra provider keys for the MSP sender (tests only, same role as emailExtra)
 	emailExtra                      map[string]interface{}                   // Issue #4710: extra provider keys (tests only, e.g. root_ca_pem for an in-process SMTP server)
 	secretStore                     secretsif.SecretStore                    // M-AUTH-1: Central secrets provider for API keys
+	payloadDigester                 *controllerrun.PayloadDigester           // Keyed digest of a signed payload in its audit entry
 	accounts                        map[string]*account                      // Issue #2490: web-admin account cache (lazy-init, guarded by mu; durable copy lives in secretStore)
 	registrationTokenStore          registration.Store                       // Registration token store for steward registration
 	corsConfig                      *CORSConfig                              // CORS configuration
@@ -177,7 +179,7 @@ type Server struct {
 	membershipStore                 cluster.MembershipStore                  // Issue #2283: cluster node membership (nil when cluster not configured)
 	routingStore                    business.RoutingStore                    // Issue #3895: shared steward-routing table (ADR-031 Decision 3), consulted for the decommission drain-wait's target-node session count; nil falls back to the local registry
 	decommissionTimeout             time.Duration                            // Issue #3895: how long the decommission drain-wait polls before forcing decommission; defaults to defaultDecommissionTimeout in NewServer, overridable in tests
-	changes                         changeGate                               // closed while the database is compacted (PauseChanges)
+	changes                         changegate.Gate                          // closed while the database is compacted (PauseChanges)
 	clusterDraining                 atomic.Bool                              // Issue #2283: true after drain is initiated; causes /health to return 503
 	batchJobStore                   business.BatchJobStore                   // Issue #2296: durable batch-job persistence
 	batchJobExecutor                jobExecutor                              // Issue #2296: rolling-batch executor for fleet-wide updates
@@ -244,6 +246,7 @@ type Server struct {
 	watchPingInterval               time.Duration                            // Issue #3613: cockpit watch ping cadence; 0 = defaultWatchPingInterval
 	absentCapabilities              []interfaces.AbsentCapability            // Issue #3409: declared-optional capabilities absent in this deployment
 	osqueryDispatcher               stewardOsqueryDispatcher                 // Issue #3569: controller-side dispatch to steward OsqueryQuery streams
+	osqueryQuestions                atomic.Int32                             // live osquery requests on this node now, at most maxLiveOsqueryQuestions
 	enrolmentTokenMintLimiter       *sourceRateLimiter                       // Issue #3717: per-source rate limit on enrolment-token mint
 	credentialRequestLodgeLimiter   *sourceRateLimiter                       // Issue #3717: per-source rate limit on credential-request lodge
 	stopCredentialRequestSweep      chan struct{}                            // Issue #3717: signals runCredentialRequestExpirySweep to exit
@@ -464,6 +467,7 @@ func New(
 		stopCredentialRequestSweep:    make(chan struct{}),
 		credentialRequestSweepDone:    make(chan struct{}),
 		credentialRequestSweepLease:   leases.credentialRequest,
+		payloadDigester:               controllerrun.NewPayloadDigester(secretStore, logger),
 
 		stopTenantCrossingExpirySweep:  make(chan struct{}),
 		tenantCrossingExpirySweepDone:  make(chan struct{}),

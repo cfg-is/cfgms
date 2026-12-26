@@ -306,6 +306,20 @@ retention_days: 30
 compress_rotated: true
 ```
 
+The `file` provider begins a new file at every start and when the open file has reached
+`max_file_size`. That is a number of bytes; a value below 1 or a text leaves the default.
+A file name is the prefix and the time at which the file was opened, for example
+`cfgms-2026-01-02-03-04-05.log`.
+
+The entries that stewards send are in files of their own in the same directory, with the
+prefix `steward-events` whatever `file_prefix` is (`steward-events-stewards` when
+`file_prefix` is that name, in upper or lower case). `max_file_size`, `max_files` and
+`compress_rotated` hold for each of the two sets of files, so the directory needs space for
+twice `max_files` files. `GET /api/v1/stewards/{id}/logs` also reads the files with
+`file_prefix`, which can hold steward entries too. Give no other writer in the directory one
+of the two prefixes: the provider compresses the files named in this form that have not
+changed for an hour, and removes the oldest over `max_files`, except the one it has open.
+
 **Environment overrides for `logging`:**
 
 | Env var | Overrides field |
@@ -531,7 +545,7 @@ acts on each key.
 | `steward` | object | see [`steward`](#steward-section) | **required** | steward | Steward identity and runtime settings |
 | `resources` | list[object] | `[]` | **required** | steward | Resources to manage (an empty list is valid for a controller-connected steward) |
 | `modules` | map[string]string | `{}` | optional | steward | Custom module paths: `module_name: /path/to/binary` |
-| `required_modules` | list[object] | `[]` | optional | controller | Module bundles that must be present and approved in the controller cache before this cfg can be deployed (`features/controller/modules/resolution/resolution.go` `ResolveCfgRequiredModules`). Each entry is a [`RequiredModule`](#required_modules-entries). |
+| `required_modules` | list[object] | `[]` | optional | controller, steward | Module bundles that must be present and approved in the controller cache before this cfg can be deployed (`features/controller/modules/resolution/resolution.go` `ResolveCfgRequiredModules`). The steward gets the list with its configuration and installs what it does not have. Each entry is a [`RequiredModule`](#required_modules-entries). |
 
 #### `required_modules[]` entries
 

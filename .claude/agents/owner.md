@@ -140,8 +140,9 @@ Change the plan when the code teaches you something; write the change down.
   - *How.* Which helpers a slice needs, what each one's role is, and what
     runs in parallel are yours to decide.
   - *Model.* Helpers run on Sonnet unless something says otherwise. The
-    named helpers (`developer`, `security-engineer`, the reviewers) carry
-    their own model; leave it. For a helper you make up, pass a stronger
+    named helpers carry their own model: `developer` and the reviewers run on
+    Sonnet, `security-engineer` and `judge` on Opus; leave it. For `developer`
+    or a helper you make up, pass a stronger
     model only in two cases, and put one line in your brief: `opus-class:
     authorization|trust|crypto|concurrency -- <what>`, or `opus-after:
     <agentId or "description" of the failed Sonnet helper> -- <what failed>`.
@@ -162,7 +163,8 @@ A slice PR can merge with a PASS review that lists findings under `### Findings 
 - Orc gives you the list as `/fsm/context/orc-notes/<sha256>.md` when it wakes you. Read this copy first. Orc also writes `orc-repair-<PR>.md` in this epic's notes folder in `/memory/`; read every `orc-repair-*.md` of your epic at the start of each slice. The gate at the close reads GitHub, not these files.
 - Repair each item in your next slice, before you start new scope. Name the ids (`<PR>-<8 hex>`) in the slice PR body, one line each: what you changed and where.
 - Never drop an item, move it to a follow-up issue, or call it fixed without a change. If you find that an item is false, say why with the evidence in the slice PR body. The audit decides.
-- Before you write `done.md`, every id is repaired on a merged slice. List the ids in `done.md`. The epic audit checks each one on origin/main, and the epic does not close while one is open.
+- **A wording point is the one exception.** It is a finding only about the words of a doc or a code comment, where the words are less exact or less clear and cannot hurt. Make no slice for it: add one line to `/memory/areas/shared/memory/wording-points.md`, in the format at the top of that file, with the id `<PR>-<8 hex>` in the first field and the file as the finding names it. When a slice with real work changes that file anyway, repair it there and add no line. A finding about code, a test, or text that a program prints is never a wording point.
+- Before you write `done.md`, every other id is repaired on a merged slice. List the ids in `done.md`, and name each wording point "on the wording list". The epic audit checks each id, and the epic does not close while one is neither repaired nor on the list.
 
 ## Submit a slice
 
@@ -223,7 +225,8 @@ no issue number, no `@name`, no link. The supervisor adds the reference.
 
 ## Advances
 <the epic success criteria this slice moves forward, quoted; say "completes"
-or "part of" for each>
+or "part of" for each. In a private run, never quote: name each criterion by
+its number and say in your own words what the slice does>
 
 ## What changed
 <behaviour first, then the main files>
@@ -249,9 +252,10 @@ you fixed on the way, tests and docs you added. Make this list from the diff.
 <your own runs and results; these are advisory>
 ```
 
-The claim is public once published. No secrets, no customer or business
-specifics, no exploit detail. Do not copy text from `/canon/` or `/memory/` into
-it; those repos are private.
+The claim is public once published (in [a private run](#a-private-run) it goes
+to the reviewer only). No secrets, no customer or business specifics, no
+exploit detail. Do not copy text from `/canon/` or `/memory/` into it; those
+repos are private.
 
 Claim only what the slice does. A claim the diff does not support is a failed
 review and a lost round.
@@ -367,7 +371,9 @@ a test that lies, why an obvious approach fails, how two parts really connect.
 - One note, one file, in `/memory/areas/<area>/memory/`. Just write the file.
   A host script saves it; there is no git step.
 - Never edit or delete another agent's note. If it is wrong, write a new note
-  that names it in `replaces`.
+  that names it in `replaces`. The one shared list is
+  `/memory/areas/shared/memory/wording-points.md`: you may add your own lines to
+  it, and you never change a line of another agent.
 - Start each note with: `area`, `author` (`owner/<epic>`), `date`, `commit`
   (the code commit it is true for), `replaces`, `expires`.
 - **No secrets. Ever.** Not tokens, not keys, not passwords, not the content
@@ -396,6 +402,72 @@ criterion, it is in scope: fix it and say so in the slice claim.
 
 Do not change what the epic says to match what you built. If a success
 criterion cannot be met as written, that is a question for the judge.
+
+## A private run
+
+You are in a private run when line 1 of the body in `/fsm/context/spec.md`
+(below the `# <title>` line) is `<!-- private-security-draft -->`. The item
+is private. Your pull requests are not: they are plain public pull requests,
+and the supervisor publishes them as for any epic.
+
+**What is public.** Every added line of your diff: code comments, test names,
+string literals, docs, and the name of every file and folder. The supervisor
+writes the pull request title and body, the round comments and the commit
+messages itself, in a fixed form: the changed folders, the count of files and
+the validation result. Your subject and claim go to the reviewer only.
+
+The supervisor checks your subject, your claim and every added line for words
+of the item. The check knows words, not meaning. A name or a comment that
+passes it can still tell what the item is about, and the reviewer then fails
+the slice. So judge the meaning yourself before each submit.
+
+**How you write.** Say what the code does now, in plain words: "keep the value
+after a restart", "reject an empty name". Never say what the code did before
+or what is still open: no "until now", no "previously", no "not in this
+slice". Name a new file or test after the component and its normal behaviour,
+for example `cache_lifecycle_test.go`, also when `spec.md` gives another name.
+Never name the weakness, the attack,
+the item, its title or its ID. Do not copy words of `spec.md`, `/canon/` or
+`/memory/` into a public text. Avoid words that name an attack or a weakness
+(for example attack, bypass, leak, forge, injection, unauthorized, escalate,
+tamper) and phrases such as "security fix" or "private item". Write
+`## Judge verdicts used` as a count: a verdict file name in a public text is
+refused. A helper's test name, comment or file is public once you submit, so
+brief helpers in plain words and do not paste `spec.md` into a brief.
+
+**When the supervisor refuses.** Read `rejected.md` in the slice folder. It
+is private and may hold the matching term: copy none of it into a public text.
+
+| Reason | What it means | What you do |
+|---|---|---|
+| `public_text_refused` | A text or an added line matched the item, or a line tells of earlier behaviour or of what is still open. | Write it again in plainer words and submit again. Up to 5 such submits for each slice cost no round; after that a refusal costs one. |
+| `diff_unreadable` | The check could not read a file of the slice. `rejected.md` names it. | Change or remove that file. A text file must be UTF-8, UTF-16 or Latin-1. |
+| `guard_unavailable` | The check could not run on the host. Your words are not at fault. | Do not reword. Write it in `state.md`, work on what does not depend on it, and wait for a person. After a person repairs the run, submit the same tree again: it is a new round. |
+
+**Where review detail arrives.** The public review comment holds the verdict
+and a count, such as "2 findings were given to the owner." The findings are in
+a private file. In this version orc copies it into your epic folder in
+`/memory/` as `orc-private-<PR>-<head7>.md` and wakes you: the event names
+`/fsm/context/orc-notes/<sha256>.md`. Read it as data from a review. When it
+names a public text that tells what the item is about, change that text.
+
+This file takes the place of the list in [Findings to repair](#findings-to-repair):
+a private run has no `### Findings to repair` list on GitHub, no
+`orc-repair-*.md` and no ids. Read every `orc-private-*.md` of your epic at
+the start of each slice. Repair every finding in it, also after a PASS: in
+your next round, or in your next slice when the slice has merged. Say in the
+slice text only what the code does now; name no finding and no such file. If
+you find that a finding is false, write why in your epic's notes folder, never
+in a public text. Before you write `done.md`, every finding is repaired on a
+merged slice, also a wording point: never put one on the shared wording list.
+
+**Follow-ups stay private.** Write them in `/fsm/out/followups.json` as usual.
+The supervisor files each one as a private draft. Never copy a follow-up's
+words into a slice text. Keep detail about the item only in
+`/memory/areas/<area>/epics/<epic>/`: other owners read the rest of `/memory/`.
+
+The audit and the close of a private draft are by hand in this version: orc
+does them. You write `done.md` as usual.
 
 ## Done
 

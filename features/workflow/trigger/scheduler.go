@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,13 +36,19 @@ type scheduledTrigger struct {
 	trigger *Trigger
 	// nextRun is when this node fires next: due, plus the jitter it drew when it armed
 	// the schedule. due is a time the schedule names, so it is the same on every node.
-	nextRun      time.Time
-	due          time.Time
+	nextRun time.Time
+	due     time.Time
+	// since is when this schedule was set: due is after it, except for the one time that a
+	// schedule it replaced left (dueLeftBy).
+	since        time.Time
+	timing       ScheduleConfig // the configuration it was armed with
 	cronSchedule *CronSchedule
 	enabled      bool
 	// nextDue is the next due time last answered (nextDueLocked). nextRun is not that: it
 	// moves only on the node that fires.
 	nextDue time.Time
+	// failures is how many starts in a row failed since the schedule was armed.
+	failures int
 }
 
 // CronSchedule represents a parsed cron expression
@@ -146,10 +153,13 @@ func (cs *CronScheduler) Stop(ctx context.Context) error {
 	return nil
 }
 
-// ScheduleWorkflow schedules a workflow execution based on trigger configuration
-func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger) error {
+// ScheduleWorkflow arms trigger's schedule from since, in place of the schedule armed for it
+// (keepDue). One that cannot run is refused and leaves the trigger with none.
+func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger, since time.Time) error {
 	cs.mutex.Lock()
 	defer cs.mutex.Unlock()
+	replaced := cs.scheduledTriggers[trigger.ID]
+	delete(cs.scheduledTriggers, trigger.ID)
 
 	if trigger.Type != TriggerTypeSchedule || trigger.Schedule == nil {
 		return fmt.Errorf("trigger %s is not a schedule trigger", trigger.ID)
@@ -163,8 +173,7 @@ func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger)
 		"workflow_name", logging.SanitizeLogValue(trigger.WorkflowName),
 		"cron_expression", logging.SanitizeLogValue(trigger.Schedule.CronExpression))
 
-	now := time.Now()
-	cronSchedule, nextRun, err := cs.firstDue(trigger.Schedule, now)
+	cronSchedule, due, err := cs.firstDue(trigger.Schedule, since)
 	if err != nil {
 		logger.WarnCtx(ctx, "Schedule cannot run",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
@@ -172,46 +181,41 @@ func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger)
 			"error", logging.SanitizeLogValue(err.Error()))
 		return err
 	}
-	due := nextRun
-
-	// Apply jitter if configured using cryptographically secure random
-	if trigger.Schedule.Jitter > 0 {
-		// Generate secure random jitter
-		randBytes := make([]byte, 4)
-		if _, err := rand.Read(randBytes); err != nil {
-			// Fallback: no jitter if crypto/rand fails
-			cs.logger.Warn("Failed to generate secure random for jitter, skipping jitter", "error", logging.SanitizeLogValue(err.Error()))
-		} else {
-			// Convert to positive int within jitter range
-			randValue := int(randBytes[0])<<24 | int(randBytes[1])<<16 | int(randBytes[2])<<8 | int(randBytes[3])
-			if randValue < 0 {
-				randValue = -randValue
-			}
-			jitterSeconds := randValue % trigger.Schedule.Jitter
-			jitter := time.Duration(jitterSeconds) * time.Second
-			nextRun = nextRun.Add(jitter)
-		}
-	}
-
 	// Create scheduled trigger. The *Trigger is shared with the trigger manager (the
 	// scheduler updates its schedule statistics in place); the fire path never reads it
 	// beyond the ID: trigger.Firer re-reads the trigger from the store at every fire.
 	scheduledTrig := &scheduledTrigger{
 		trigger:      trigger,
-		nextRun:      nextRun,
+		nextRun:      due.Add(cs.drawJitter(trigger.Schedule.Jitter)),
 		due:          due,
+		since:        since,
+		timing:       *trigger.Schedule,
 		cronSchedule: cronSchedule,
 		enabled:      trigger.Schedule.Enabled,
 	}
+	cs.keepDue(scheduledTrig, replaced)
 
 	cs.scheduledTriggers[trigger.ID] = scheduledTrig
 
 	logger.InfoCtx(ctx, "Workflow trigger scheduled successfully",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID),
-		"next_run", logging.SanitizeLogValue(nextRun.Format(time.RFC3339)),
+		"next_run", logging.SanitizeLogValue(scheduledTrig.nextRun.Format(time.RFC3339)),
 		"timezone", logging.SanitizeLogValue(cronSchedule.timezone.String()))
 
 	return nil
+}
+
+// drawJitter is a random delay below jitter seconds, none when jitter is not set.
+func (cs *CronScheduler) drawJitter(jitter int) time.Duration {
+	if jitter <= 0 {
+		return 0
+	}
+	seconds, err := rand.Int(rand.Reader, big.NewInt(int64(jitter)))
+	if err != nil {
+		cs.logger.Warn("Failed to generate secure random for jitter, skipping jitter", "error", logging.SanitizeLogValue(err.Error()))
+		return 0
+	}
+	return time.Duration(seconds.Int64()) * time.Second
 }
 
 // UnscheduleWorkflow removes a scheduled workflow
@@ -362,7 +366,7 @@ func (cs *CronScheduler) executeDueTrigger(ctx context.Context, scheduled *sched
 				"error", logging.SanitizeLogValue(err.Error()))
 
 			// Handle trigger error based on error handling configuration
-			cs.handleTriggerError(execCtx, trigger, err)
+			cs.handleTriggerError(execCtx, scheduled, err)
 			return
 		}
 
@@ -576,74 +580,68 @@ func (cs *CronScheduler) disableTrigger(triggerID string) {
 	}
 }
 
-// updateTriggerStatistics updates execution statistics for a trigger
+// updateTriggerStatistics updates execution statistics for a trigger that started a run: its
+// failures in a row end.
 func (cs *CronScheduler) updateTriggerStatistics(triggerID string) {
 	cs.mutex.Lock()
 	defer cs.mutex.Unlock()
 
 	if scheduled, exists := cs.scheduledTriggers[triggerID]; exists {
+		scheduled.failures = 0
 		scheduled.trigger.Schedule.CurrentRuns++
 		scheduled.trigger.Schedule.LastExecution = &time.Time{}
 		*scheduled.trigger.Schedule.LastExecution = time.Now()
 	}
 }
 
-// handleTriggerError handles errors that occur during trigger execution
-func (cs *CronScheduler) handleTriggerError(ctx context.Context, trigger *Trigger, err error) {
-	tenantID := extractTenantFromContext(ctx)
-	logger := cs.logger.WithTenant(logging.SanitizeLogValue(tenantID))
+// ConsecutiveFailures is how many starts of the armed schedule of triggerID failed in a row
+// on this node, 0 when none is armed.
+func (cs *CronScheduler) ConsecutiveFailures(triggerID string) int {
+	cs.mutex.RLock()
+	defer cs.mutex.RUnlock()
+	if scheduled, armed := cs.scheduledTriggers[triggerID]; armed {
+		return scheduled.failures
+	}
+	return 0
+}
 
-	if trigger.ErrorHandling == nil {
+// handleTriggerError counts a failed start of scheduled and stops the schedule when the
+// trigger's error handling says so. A schedule that replaced it since is left alone: a change
+// to the trigger begins the count again.
+func (cs *CronScheduler) handleTriggerError(ctx context.Context, scheduled *scheduledTrigger, err error) {
+	trigger := scheduled.trigger
+	logger := cs.logger.WithTenant(logging.SanitizeLogValue(extractTenantFromContext(ctx)))
+
+	handling := trigger.ErrorHandling
+	if handling == nil {
 		logger.ErrorCtx(ctx, "Trigger error with no error handling configured",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
 
-	// Increment consecutive failure count
-	trigger.ErrorHandling.CurrentConsecutiveFailures++
-
+	failures, stopped := cs.countFailure(scheduled, handling)
 	logger.ErrorCtx(ctx, "Handling trigger error",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID),
-		"consecutive_failures", trigger.ErrorHandling.CurrentConsecutiveFailures,
-		"max_failures", trigger.ErrorHandling.MaxConsecutiveFailures,
-		"action", logging.SanitizeLogValue(string(trigger.ErrorHandling.OnError)),
+		"consecutive_failures", failures,
+		"max_failures", handling.MaxConsecutiveFailures,
+		"action", logging.SanitizeLogValue(string(handling.OnError)),
+		"schedule_stopped", stopped,
 		"error", logging.SanitizeLogValue(err.Error()))
+}
 
-	// Check if we should disable the trigger
-	if trigger.ErrorHandling.MaxConsecutiveFailures > 0 &&
-		trigger.ErrorHandling.CurrentConsecutiveFailures >= trigger.ErrorHandling.MaxConsecutiveFailures {
-
-		logger.WarnCtx(ctx, "Disabling trigger due to consecutive failures",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"consecutive_failures", trigger.ErrorHandling.CurrentConsecutiveFailures)
-
-		cs.disableTrigger(trigger.ID)
-		return
+// countFailure adds one to the failures in a row of scheduled and stops it when handling says
+// so: on_error is pause or disable, or the failures reached max_consecutive_failures.
+func (cs *CronScheduler) countFailure(scheduled *scheduledTrigger, handling *TriggerErrorHandling) (failures int, stopped bool) {
+	cs.mutex.Lock()
+	defer cs.mutex.Unlock()
+	scheduled.failures++
+	limit := handling.MaxConsecutiveFailures
+	if handling.OnError == TriggerErrorActionPause || handling.OnError == TriggerErrorActionDisable ||
+		(limit > 0 && scheduled.failures >= limit) {
+		scheduled.enabled = false
 	}
-
-	// Handle based on configured action
-	switch trigger.ErrorHandling.OnError {
-	case TriggerErrorActionPause:
-		logger.InfoCtx(ctx, "Pausing trigger due to error",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID))
-		cs.disableTrigger(trigger.ID)
-
-	case TriggerErrorActionDisable:
-		logger.InfoCtx(ctx, "Disabling trigger due to error",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID))
-		cs.disableTrigger(trigger.ID)
-
-	case TriggerErrorActionNotify:
-		// TODO: Implement notification system integration
-		logger.InfoCtx(ctx, "Sending error notification for trigger",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"channels", sanitizedLogValues(trigger.ErrorHandling.NotificationChannels))
-
-	case TriggerErrorActionContinue:
-		logger.InfoCtx(ctx, "Continuing trigger operation despite error",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID))
-	}
+	return scheduled.failures, !scheduled.enabled
 }
 
 // GetScheduledTriggers returns a copy of all scheduled triggers (for testing/monitoring)
@@ -670,17 +668,4 @@ func (cs *CronScheduler) GetNextExecutionTime(triggerID string) (*time.Time, err
 	}
 
 	return &scheduled.nextRun, nil
-}
-
-// sanitizedLogValues is values with each element passed through logging.SanitizeLogValue, so a
-// list field keeps its []string type in the log entry.
-func sanitizedLogValues(values []string) []string {
-	if values == nil {
-		return nil
-	}
-	out := make([]string, len(values))
-	for i, v := range values {
-		out[i] = logging.SanitizeLogValue(v)
-	}
-	return out
 }

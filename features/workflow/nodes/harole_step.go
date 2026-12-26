@@ -12,7 +12,6 @@ import (
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/workflow"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
-	"gopkg.in/yaml.v3"
 )
 
 // SetHARoleNodeExecutor implements workflow.SetHARoleStepExecutor.
@@ -55,58 +54,32 @@ func NewSetHARoleNodeExecutor(store cfgconfig.ConfigStore, configSvc *service.Co
 // Missing or wrong-type required variables fail the step with StatusFailed.
 func (e *SetHARoleNodeExecutor) ExecuteSetHARoleStep(ctx context.Context, step workflow.Step, execution *workflow.WorkflowExecution) (workflow.StepResult, error) {
 	startTime := time.Now()
+	if err := e.setHARole(ctx, execution); err != nil {
+		err = configStepError(workflow.StepTypeSetHARole, step.Name, err)
+		return failedHARoleResult(startTime, err), err
+	}
+	return completedHARoleResult(startTime), nil
+}
 
-	stewardID, err := requireStringVar(execution, "steward_id")
+func (e *SetHARoleNodeExecutor) setHARole(ctx context.Context, execution *workflow.WorkflowExecution) error {
+	in, err := readConfigStepInputs(execution)
 	if err != nil {
-		return failedHARoleResult(startTime, fmt.Errorf("set_ha_role step %q: %w", step.Name, err)), err
+		return err
 	}
-	configuredTenantID, _ := optionalStringVar(execution, "tenant_id")
-	tenantID, err := requireAuthorizedTenant(execution, configuredTenantID)
-	if err != nil {
-		return failedHARoleResult(startTime, fmt.Errorf("set_ha_role step %q: %w", step.Name, err)), err
-	}
-	vmName, err := requireStringVar(execution, "vm_name")
-	if err != nil {
-		return failedHARoleResult(startTime, fmt.Errorf("set_ha_role step %q: %w", step.Name, err)), err
-	}
-	clusterName, err := requireStringVar(execution, "cluster_name")
-	if err != nil {
-		return failedHARoleResult(startTime, fmt.Errorf("set_ha_role step %q: %w", step.Name, err)), err
-	}
-
 	resourceGroupName, _ := optionalStringVar(execution, "resource_group_name")
 
-	// Read the steward's device-scope config document.
-	entry, err := e.store.GetConfig(ctx, &cfgconfig.ConfigKey{
-		TenantID:  tenantID,
-		Namespace: "stewards",
-		Name:      stewardID,
-	})
+	cfg, err := readDeviceConfig(ctx, e.store, in)
 	if err != nil {
-		if errors.Is(err, cfgconfig.ErrConfigNotFound) {
-			err = fmt.Errorf("set_ha_role step %q: device config for steward %q not found", step.Name, stewardID)
-		} else {
-			err = fmt.Errorf("set_ha_role step %q: read device config for steward %q: %w", step.Name, stewardID, err)
-		}
-		return failedHARoleResult(startTime, err), err
+		return err
 	}
-
-	var cfg stewardtypes.StewardConfig
-	if unmarshalErr := yaml.Unmarshal(entry.Data, &cfg); unmarshalErr != nil {
-		err = fmt.Errorf("set_ha_role step %q: unmarshal steward config for %q: %w", step.Name, stewardID, unmarshalErr)
-		return failedHARoleResult(startTime, err), err
-	}
-
-	// Find the hyperv.vm resource named vmName.
-	resource := findVMResource(&cfg, vmName)
+	resource := findVMResource(cfg, in.vmName)
 	if resource == nil {
-		err = fmt.Errorf("set_ha_role step %q: hyperv.vm resource %q not found in steward %q device config", step.Name, vmName, stewardID)
-		return failedHARoleResult(startTime, err), err
+		return errors.New("the hyperv.vm resource that vm_name names was not found in the device config")
 	}
 
 	// Idempotent re-run: if ha_role already matches desired state, no write needed.
-	if haRoleAlreadySet(resource.Config, clusterName, resourceGroupName) {
-		return completedHARoleResult(startTime), nil
+	if haRoleAlreadySet(resource.Config, in.clusterName, resourceGroupName) {
+		return nil
 	}
 
 	// Write ha_role — field names match features/modules/hyperv/vm.go:512-517 (AsMap).
@@ -114,20 +87,14 @@ func (e *SetHARoleNodeExecutor) ExecuteSetHARoleStep(ctx context.Context, step w
 		resource.Config = make(map[string]interface{})
 	}
 	haRole := map[string]interface{}{
-		"cluster_name": clusterName,
+		"cluster_name": in.clusterName,
 	}
 	if resourceGroupName != "" {
 		haRole["resource_group_name"] = resourceGroupName
 	}
 	resource.Config["ha_role"] = haRole
 
-	if writeErr := e.configSvc.SetConfiguration(ctx, tenantID, stewardID, &cfg); writeErr != nil {
-		err = fmt.Errorf("set_ha_role step %q: persist config for steward %q: %w", step.Name, stewardID, writeErr)
-		return failedHARoleResult(startTime, err), err
-	}
-	deliverConfig(ctx, e.deliver, tenantID, stewardID)
-
-	return completedHARoleResult(startTime), nil
+	return storeDeviceConfig(ctx, e.configSvc, e.deliver, in, cfg)
 }
 
 // findVMResource returns the hyperv.vm resource of cfg named vmName, or nil. The pointer is

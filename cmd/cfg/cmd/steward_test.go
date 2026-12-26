@@ -4,9 +4,11 @@ package cmd
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2014,6 +2016,7 @@ func TestStewardGet_PrintsEveryReason(t *testing.T) {
 
 func TestSanitizeTerminal_StripsControlCharacters(t *testing.T) {
 	assert.Equal(t, "a?[31mb?c", sanitizeTerminal("a\x1b[31mb\nc"))
+	assert.Equal(t, "a?b?c?d", sanitizeTerminal("a\tb\u202ec\u2066d"), "a tab and the bidirectional controls")
 	assert.Equal(t, "disk.low +1", formatReasonsColumn([]stewardHealthReason{{Code: "disk.low"}, {Code: "x"}}))
 	assert.NotContains(t, formatReasonsColumn([]stewardHealthReason{{Code: "bad\x1b[2Jcode"}}), "\x1b")
 }
@@ -2064,4 +2067,142 @@ func TestStewardList_TamperedFirstWithStatusAndCodes(t *testing.T) {
 	assert.Contains(t, lines["steward-b"], "tampered")
 	assert.Contains(t, lines["steward-b"], "tamper.data_dir +1", "codes of the last alarm are shown when no live reason is reported")
 	assert.Contains(t, lines["steward-d"], "tamper.trust_downgrade")
+}
+
+// runStatusWithCompliance runs `steward status` against a controller that answers the
+// steward detail with the compliance part that compliance gives for its ID ("" for none).
+// It fails the test on more than one request for each steward, or on another route.
+func runStatusWithCompliance(t *testing.T, ids []string, asJSON bool, compliance func(id string) string) (string, error) {
+	t.Helper()
+	matches := make([]StewardInfo, 0, len(ids))
+	for _, id := range ids {
+		matches = append(matches, StewardInfo{ID: id})
+	}
+	var mu sync.Mutex
+	var paths, want []string
+	server := httptest.NewServer(wrapWithMultiResolve(t, matches, func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		paths = append(paths, r.URL.Path)
+		mu.Unlock()
+		id := stewardIDFromPath(r.URL.Path)
+		part := compliance(id)
+		if part != "" {
+			part = `,"compliance":` + part
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"data":{"id":%q,"status":"connected","group":"production"%s},"timestamp":"2026-01-02T03:04:05Z"}`, id, part)
+	}))
+	t.Cleanup(server.Close)
+
+	origURL, origInsecure, origJSON := stewardURL, stewardTLSInsecure, stewardStatusJSONOutput
+	t.Cleanup(func() {
+		stewardURL, stewardTLSInsecure, stewardStatusJSONOutput = origURL, origInsecure, origJSON
+	})
+	stewardURL, stewardTLSInsecure, stewardStatusJSONOutput = server.URL, true, asJSON
+
+	var err error
+	output := captureStdout(t, func() {
+		err = runStewardStatus(stewardStatusCmd, []string{"os:linux"})
+	})
+	for _, id := range ids {
+		want = append(want, "/api/v1/stewards/"+id)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	assert.ElementsMatch(t, want, paths, "one request for each steward")
+	return output, err
+}
+
+const unappliedCompliance = `{"status":"warning","resources_not_applied":[` +
+	`{"resource":"web-config","module":"file","reason":"allowed_base_path does not exist"},` +
+	`{"resource":"web-service","module":"service","reason":""}]}`
+
+func TestStewardStatus_Compliance(t *testing.T) {
+	one := []string{"steward-abc123"}
+
+	for _, tc := range []struct {
+		name string
+		part string
+		want string
+	}{
+		{"status and each resource not applied", unappliedCompliance,
+			"Compliance:       warning\nResources not applied:\n" +
+				"  - web-config [file]: allowed_base_path does not exist\n  - web-service [service]\n"},
+		{"omitted count",
+			`{"status":"critical","resources_not_applied":[{"resource":"a","module":"file","reason":"r"}],"resources_not_applied_omitted":3}`,
+			"Compliance:       critical\nResources not applied:\n  - a [file]: r\n  (3 more not shown)\n"},
+		{"only a count", `{"status":"warning","resources_not_applied":[],"resources_not_applied_omitted":2}`,
+			"Compliance:       warning\nResources not applied: 2 (not shown)\n"},
+		{"a module without a resource and a run without either", `{"status":"warning","resources_not_applied":[` +
+			`{"resource":"","module":"widget","reason":"could not be installed"},{"resource":"","module":"gadget","reason":""},` +
+			`{"resource":"","module":"","reason":"Configuration parsing failed"}]}`,
+			"Compliance:       warning\nResources not applied:\n  - module widget: could not be installed\n" +
+				"  - module gadget\n  - Configuration parsing failed\n"},
+		{"compliant with an empty list", `{"status":"compliant","resources_not_applied":[]}`, "Compliance:       compliant\n"},
+		{"without the permission", `{"error":"not_permitted"}`,
+			"Compliance:       not permitted (needs steward:read-compliance)\n"},
+		{"below the assurance requirement", `{"error":"assurance_required"}`,
+			"Compliance:       not shown (steward:read-compliance asks for more than this sign-in)\n"},
+		{"unavailable", `{"error":"unavailable"}`, "Compliance:       unavailable (the controller could not determine it)\n"},
+		{"a code this cfg does not know", `{"error":"later\u001b[2J"}`, "Compliance:       unavailable (later?[2J)\n"},
+		{"neither status nor error", `{}`, "Compliance:       unavailable (the controller sent no status)\n"},
+		{"older controller without the part", "", "Compliance:       not reported (this controller version does not send it)\n"},
+		{"control characters", `{"status":"warning\u001b","resources_not_applied":[` +
+			`{"resource":"a\nID: forged","module":"f\u009b","reason":"x\u001b[2J\u0007"}]}`,
+			"Compliance:       warning?\nResources not applied:\n  - a?ID: forged [f?]: x?[2J?\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runStatusWithCompliance(t, one, false, func(string) string { return tc.part })
+			require.NoError(t, err)
+			assert.Contains(t, out, "ID:               steward-abc123\n")
+			_, got, found := strings.Cut(out, "Group:            production\n")
+			require.True(t, found, out)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("json carries the part as the controller sent it", func(t *testing.T) {
+		for _, part := range []string{unappliedCompliance, `{"error":"not_permitted"}`} {
+			out, err := runStatusWithCompliance(t, one, true, func(string) string { return part })
+			require.NoError(t, err)
+			var entries []KeyedOutputEntry
+			require.NoError(t, json.Unmarshal([]byte(out), &entries))
+			require.Len(t, entries, 1)
+			assert.True(t, entries[0].Success)
+			var payload struct {
+				Data struct {
+					Compliance json.RawMessage `json:"compliance"`
+				} `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(entries[0].Payload, &payload))
+			assert.JSONEq(t, part, string(payload.Data.Compliance))
+		}
+	})
+
+	t.Run("json has no terminal control as it is", func(t *testing.T) {
+		out, err := runStatusWithCompliance(t, one, true, func(string) string {
+			return "{\"status\":\"warning\",\"resources_not_applied\":[{\"resource\":\"a\u009b\",\"module\":\"b\u202e\",\"reason\":\"c\u007f\"}]}"
+		})
+		require.NoError(t, err)
+		for _, bad := range []string{"\u009b", "\u202e", "\u007f"} {
+			assert.NotContains(t, out, bad)
+		}
+		assert.Contains(t, out, `"a\u009b"`)
+	})
+
+	t.Run("several matches with one request each", func(t *testing.T) {
+		out, err := runStatusWithCompliance(t, []string{"sw-aaa", "sw-bbb"}, false, func(id string) string {
+			if id == "sw-bbb" {
+				return `{"error":"not_permitted"}`
+			}
+			return unappliedCompliance
+		})
+		require.NoError(t, err)
+		first, second, found := strings.Cut(out, "ID:               sw-bbb")
+		require.True(t, found, out)
+		assert.Contains(t, first, "Compliance:       warning\n")
+		assert.Contains(t, first, "web-config [file]")
+		assert.Contains(t, second, "Compliance:       not permitted")
+		assert.NotContains(t, second, "web-config")
+	})
 }

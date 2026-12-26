@@ -283,6 +283,17 @@ describe('parseRunRecord', () => {
     expect(parseRunRecord({ run_id: 'r-2' })!.workflow_execution_id).toBe('')
   })
 
+  it('reads the signature kind and signer of a signed run, and empty strings on other runs', () => {
+    const r = parseRunRecord({ run_id: 'r-1', signature_kind: 'passkey', signed_by: 'alice', signed_by_name: 'alice-name' })
+    expect(r!.signed_by_name).toBe('alice-name')
+    expect(r!.signature_kind).toBe('passkey')
+    expect(r!.signed_by).toBe('alice')
+    const unsigned = parseRunRecord({ run_id: 'r-2' })!
+    expect(unsigned.signature_kind).toBe('')
+    expect(unsigned.signed_by).toBe('')
+    expect(unsigned.signed_by_name).toBe('')
+  })
+
   it('coerces non-number fields to zero', () => {
     const r = parseRunRecord({ run_id: 'r-1', job_count: 'not-a-num', completed_jobs: null })
     expect(r!.job_count).toBe(0)
@@ -352,6 +363,9 @@ describe('parseJobRecord', () => {
     expect('exit_code' in withoutExitCode).toBe(false)
     expect(parseJobRecord(withoutExitCode)!.exit_code).toBe(0)
     expect(parseJobRecord(makeJobRecord({ status: 'failed', exit_code: 7 }))!.exit_code).toBe(7)
+    // A failed script that reported no exit code (it timed out), and a refused job.
+    expect(parseJobRecord(makeJobRecord({ status: 'failed', exit_code: undefined }))!.exit_code).toBeNull()
+    expect(parseJobRecord(makeJobRecord({ status: 'failed', exit_code: 1, result_code: 'refused' }))!.exit_code).toBeNull()
   })
 
   it('keeps result_detail', () => {
@@ -1670,17 +1684,24 @@ describe('awaitScriptRunId', () => {
   it('returns the run the execution names', async () => {
     fetchMock.mockResolvedValueOnce(exec({ status: 'running', variables: {} }))
     fetchMock.mockResolvedValueOnce(exec({ status: 'running', variables: { run_id: 'run-9' } }))
-    await expect(awaitScriptRunId('script-run-s', 'exec_9', 1, 1000)).resolves.toBe('run-9')
+    await expect(awaitScriptRunId('script-run-s', 'exec_9', '', 1, 1000)).resolves.toBe('run-9')
     expect(fetchMock).toHaveBeenCalledTimes(2)
+    expect(String(fetchMock.mock.calls[0]![0])).toBe('/api/v1/workflows/script-run-s/executions/exec_9')
+  })
+
+  it('reads the execution in the run tenant named', async () => {
+    fetchMock.mockResolvedValueOnce(exec({ status: 'running', variables: { run_id: 'run-9' } }))
+    await expect(awaitScriptRunId('script-run-s', 'exec_9', 'client 1', 1, 1000)).resolves.toBe('run-9')
+    expect(String(fetchMock.mock.calls[0]![0])).toBe('/api/v1/workflows/script-run-s/executions/exec_9?tenant=client%201')
   })
 
   it('an execution that ends without a run is an error naming why', async () => {
     fetchMock.mockResolvedValueOnce(exec({ status: 'failed', error: 'stale script', variables: {} }))
-    await expect(awaitScriptRunId('script-run-s', 'exec_9', 1, 1000)).rejects.toThrow('The run did not start: stale script')
+    await expect(awaitScriptRunId('script-run-s', 'exec_9', '', 1, 1000)).rejects.toThrow('The run did not start: stale script')
   })
 
   it('is bounded', async () => {
     fetchMock.mockImplementation(() => Promise.resolve(exec({ status: 'running', variables: {} })))
-    await expect(awaitScriptRunId('script-run-s', 'exec_9', 1, 5)).rejects.toThrow('has not started its run')
+    await expect(awaitScriptRunId('script-run-s', 'exec_9', '', 1, 5)).rejects.toThrow('has not started its run')
   })
 })

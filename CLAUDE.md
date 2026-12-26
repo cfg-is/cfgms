@@ -119,8 +119,10 @@ Installs pre-commit (artifact detection) and pre-push (`make test`) hooks. Bypas
     and edit helpers and in the draft-to-issue conversion; there is no bypass
     flag. `techlead` never passes `--defer`. Only the founder makes a private
     draft public (`techlead --release-private` files a new body without the
-    marker). A private fix ships through a plain public PR; the tooling cannot
-    build a private item yet, so the draft stays at `Draft` until it can.
+    marker). An owner builds a private security draft (marker
+    `<!-- private-security-draft -->`) through plain public pull requests,
+    started with `po-act.sh dispatch --private <ITEM_ID>`; the audit and the
+    close of such an item are by hand in this version.
   - Capability tags: epics and stories may carry descriptive `cap:*` labels
     (`cap:cms`/`twin`/`dex`/`workflow`/`directory`/`web`/`msp`) naming the
     product capability that consumes the work (multi-valued; applied via

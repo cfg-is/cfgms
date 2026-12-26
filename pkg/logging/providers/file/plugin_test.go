@@ -342,7 +342,7 @@ func TestFileProvider_CloseWaitsForCompressOldFilesGoroutine(t *testing.T) {
 	// triggers below -- rotateLogFile names files by second-granularity
 	// timestamp, and two rotations in the same wall-clock second would
 	// otherwise reuse the same path, leaving nothing distinct to compress.
-	oldFilePath := filepath.Join(dir, "rot-fakeold.log")
+	oldFilePath := filepath.Join(dir, "rot-2026-01-02-03-04-05.log")
 	require.NoError(t, os.WriteFile(oldFilePath, []byte("stale log line\n"), 0o600))
 	oldTime := time.Now().Add(-2 * time.Hour)
 	require.NoError(t, os.Chtimes(oldFilePath, oldTime, oldTime))
@@ -368,8 +368,9 @@ func TestFileProvider_CloseWaitsForCompressOldFilesGoroutine(t *testing.T) {
 	_, err := os.Stat(oldFilePath)
 	assert.True(t, os.IsNotExist(err), "original rotated file %s should have been removed by compression", oldFilePath)
 
-	_, err = os.Stat(oldFilePath + ".gz")
-	assert.NoError(t, err, "compressed replacement %s.gz should exist", oldFilePath)
+	compressed, err := os.Stat(oldFilePath + ".gz")
+	require.NoError(t, err, "compressed replacement %s.gz should exist", oldFilePath)
+	assert.WithinDuration(t, oldTime, compressed.ModTime(), 2*time.Second, "it is as old as its entries")
 }
 
 // TestFileProvider_CloseIsFinalUnderConcurrentWrites reproduces Issue #4145.
@@ -511,4 +512,126 @@ func TestFileProvider_ProviderRegistration(t *testing.T) {
 	assert.False(t, available)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "not configured")
+}
+
+// A size comes as an int from YAML, as a float64 from JSON and as an int64 from
+// code. A size below 1 would begin a file with every write, so the default stays.
+func TestFileProvider_MaxFileSizeTypes(t *testing.T) {
+	defaultSize := DefaultFileConfig().MaxFileSize
+	for name, tc := range map[string]struct {
+		value interface{}
+		want  int64
+	}{
+		"int":      {10485760, 10485760},
+		"int64":    {int64(10485760), 10485760},
+		"float64":  {float64(10485760), 10485760},
+		"zero":     {0, defaultSize},
+		"negative": {-1, defaultSize},
+		"text":     {"10485760", defaultSize},
+		"not set":  {nil, defaultSize},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := &FileProvider{config: DefaultFileConfig()}
+			require.NoError(t, p.parseConfig(map[string]interface{}{"max_file_size": tc.value}))
+			assert.Equal(t, tc.want, p.config.MaxFileSize)
+		})
+	}
+}
+
+// Every task of a provider takes only the files with exactly its prefix. Queries
+// also read those of read_prefixes.
+func TestFileProvider_FilesOfOtherPrefixes(t *testing.T) {
+	dir := t.TempDir()
+	others := []string{
+		putFile(t, dir, "test-events-2026-01-02-03-04-05.log", oldLine+"\n"),
+		putFile(t, dir, "tester-2026-01-02-03-04-05.log.gz", gzipped(t, oldLine+"\n")),
+		putFile(t, dir, "test.log", oldLine+"\n"),
+	}
+	infos := make([]os.FileInfo, len(others))
+	for i, path := range others {
+		setAge(t, path, 100*24*time.Hour)
+		infos[i] = fileInfo(t, path)
+	}
+	own := putFile(t, dir, storedName, keptLine+"\n")
+	setAge(t, own, 90*24*time.Hour)
+
+	p := openProvider(t, dir, map[string]interface{}{"max_files": 2, "read_prefixes": []string{"test-events", "test"}})
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	entries, err := p.QueryTimeRange(context.Background(), interfaces.TimeRangeQuery{StartTime: at, EndTime: at})
+	require.NoError(t, err)
+	messages := []string{}
+	for _, entry := range entries {
+		messages = append(messages, entry.Message)
+	}
+	assert.ElementsMatch(t, []string{"keep <&> me", "old text"}, messages)
+
+	p.cleanupOldFiles()
+	assert.FileExists(t, own, "the open file and this one are the two to keep")
+	p.compressOldFiles(true, dir, "test")
+	assert.FileExists(t, own+".gz")
+	require.NoError(t, p.ApplyRetentionPolicy(context.Background(), interfaces.RetentionPolicy{RetentionDays: 30}))
+	assert.NoFileExists(t, own+".gz")
+	size, err := p.calculateTotalStorageSize()
+	require.NoError(t, err)
+	assert.Zero(t, size, "only the empty open file is its own")
+	for i, path := range others {
+		requireUntouched(t, path, infos[i])
+	}
+}
+
+// A prefix can name a directory below the log directory. Every task finds the
+// files there.
+func TestFileProvider_PrefixWithDirectory(t *testing.T) {
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	require.NoError(t, os.Mkdir(sub, 0o700))
+	older := putFile(t, sub, storedName, keptLine+"\n")
+	oldest := putFile(t, sub, "test-2026-01-01-03-04-05.log", keptLine+"\n")
+	setAge(t, oldest, 3*time.Hour)
+
+	p := openProvider(t, dir, map[string]interface{}{"file_prefix": "sub/test", "max_files": 2})
+	at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	entries, err := p.QueryTimeRange(context.Background(), interfaces.TimeRangeQuery{StartTime: at, EndTime: at})
+	require.NoError(t, err)
+	assert.Len(t, entries, 2)
+	p.cleanupOldFiles()
+	assert.NoFileExists(t, oldest)
+	assert.FileExists(t, older)
+	assert.FileExists(t, p.currentFileName())
+	p.compressOldFiles(true, dir, "sub/test")
+	assert.FileExists(t, older+".gz")
+	assert.FileExists(t, p.currentFileName())
+}
+
+// The log directory can be the current one. Every task finds the files there.
+func TestFileProvider_CurrentDirectory(t *testing.T) {
+	for _, directory := range []string{".", "./", "x/.."} {
+		t.Run(directory, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			require.NoError(t, os.Mkdir("x", 0o700))
+			older := putFile(t, dir, storedName, keptLine+"\n")
+			oldest := putFile(t, dir, "test-2026-01-01-03-04-05.log", keptLine+"\n")
+			setAge(t, older, 90*24*time.Hour)
+			setAge(t, oldest, 91*24*time.Hour)
+
+			p := openProvider(t, directory, map[string]interface{}{"max_files": 2})
+			at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+			entries, err := p.QueryTimeRange(context.Background(), interfaces.TimeRangeQuery{StartTime: at, EndTime: at})
+			require.NoError(t, err)
+			assert.Len(t, entries, 2)
+			size, err := p.calculateTotalStorageSize()
+			require.NoError(t, err)
+			assert.EqualValues(t, 2*len(keptLine+"\n"), size)
+
+			p.cleanupOldFiles()
+			assert.NoFileExists(t, oldest)
+			assert.FileExists(t, older)
+			p.compressOldFiles(true, directory, "test")
+			assert.FileExists(t, older+".gz")
+			require.NoError(t, p.ApplyRetentionPolicy(context.Background(), interfaces.RetentionPolicy{RetentionDays: 30}))
+			assert.NoFileExists(t, older+".gz")
+			assert.FileExists(t, p.currentFileName(), "the open file stays")
+		})
+	}
 }

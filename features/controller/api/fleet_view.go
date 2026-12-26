@@ -89,24 +89,37 @@ func (s *Server) fleetStewardInfo(ctx context.Context, stewardID string) (*servi
 
 // durableStewardRecord fetches one steward from the durable store, or nil when
 // there is no store, no such record, or the lookup fails. Used as the
-// cluster-wide fallback when a steward is not attached to this node.
+// cluster-wide fallback when a steward is not attached to this node. A caller that
+// must tell a failed lookup from a missing record uses readStewardRecord.
 func (s *Server) durableStewardRecord(ctx context.Context, stewardID string) *business.StewardRecord {
-	store := s.stewardStore
-	if store == nil {
-		return nil
-	}
-	rec, err := store.GetSteward(ctx, stewardID)
+	rec, err := s.readStewardRecord(ctx, stewardID)
 	if err != nil {
-		// ErrStewardNotFound is the ordinary "no such steward" answer and is not
-		// worth logging on a lookup path; anything else is a real store problem.
-		if !errors.Is(err, business.ErrStewardNotFound) {
-			s.logger.Error("Durable steward lookup failed",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
 		return nil
 	}
 	return rec
+}
+
+// readStewardRecord fetches one steward from the durable store. The record is nil
+// with a nil error when there is no store or no such record. A lookup that fails is
+// logged here and returned as an error.
+func (s *Server) readStewardRecord(ctx context.Context, stewardID string) (*business.StewardRecord, error) {
+	store := s.stewardStore
+	if store == nil {
+		return nil, nil
+	}
+	rec, err := store.GetSteward(ctx, stewardID)
+	if err == nil {
+		return rec, nil
+	}
+	// ErrStewardNotFound is the ordinary "no such steward" answer and is not
+	// worth logging on a lookup path; anything else is a real store problem.
+	if errors.Is(err, business.ErrStewardNotFound) {
+		return nil, nil
+	}
+	s.logger.Error("Durable steward lookup failed",
+		"steward_id", logging.SanitizeLogValue(stewardID),
+		"error", logging.SanitizeLogValue(err.Error()))
+	return nil, err
 }
 
 // recordLastSeen is the last_seen of a steward known from its durable record alone: its
@@ -154,6 +167,12 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 	}
 	setLauncherView(&info, business.LauncherReportOf(rec))
 	s.attachTamperCodesTo(r.Context(), &info)
+	if rec.TenantID == "" {
+		// The compliance reads refuse such a record: it does not say who may read it.
+		info.Compliance = &StewardComplianceInfo{Error: complianceUnavailable}
+	} else {
+		info.Compliance = s.stewardDetailCompliance(r, stewardFromRecord(rec))
+	}
 	s.writeSuccessResponse(w, info)
 }
 

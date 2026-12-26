@@ -436,6 +436,80 @@ so from the background conversion, `ListUnsealedText` pages through the other te
 SQLite has one controller and always allows them; the database store answers from the
 contract floor, as for the queue.
 
+## Nonce Store Entries
+
+A nonce store must not interpret an entry. A wrapper in `features/controller/run`
+encrypts the pending records that `api.SealedNonceKeyPrefixes` names, with a key derived
+from the execution queue's controller secret (see
+[Pending Signature Records](controller-operating-model.md#pending-signature-records)).
+
+`business.NonceStore.RemoveNoncesExpiredBefore` removes entries that expired and were
+never consumed; the controller calls it in the background, for every provider. The
+database store also implements `business.SealedNonceStore`: `SealedNoncesAllowed` is true
+while no live node has a `SchemaVersion` below 6. It asks at each write and raises no
+floor, because an entry lives for minutes. A store without the interface is given
+encrypted entries only.
+
+## Cleanup of Stored Executions
+
+A workflow execution payload can hold a person's run signature (the key `run_signature`
+in `run_origin`, and in its nested `by`). The controller removes it in the background from
+the records of every tenant and status. It also shortens older error texts there: in the
+error fields of a run and of its steps and retries, at any depth, a text with one of
+`business.StoredErrorValueMarkers` gets the form of those written now. Error texts written
+now name a condition or a template as the workflow's author wrote it, count the passes of a
+for loop from 1, and name the run variable or the field of a step that was refused, not its
+value. Nothing else in a record changes. A pass runs
+when the controller starts, then every hour, and 5 minutes after a pass that failed. A
+payload that contains the key or a marker and is not readable JSON, or whose `run_origin`
+or nested `by` is no JSON object while the key is looked for, is left as it is; each pass
+fails on it and logs a warning. The controller writes no such payload.
+
+The SQLite and the database workflow execution store implement
+`business.WorkflowExecutionCleanupStore`: `ListExecutionsContaining` pages through the
+payloads that contain the bytes `"run_signature"` or a marker, and `ReplaceExecutionPayload`
+overwrites a payload only while it has not changed since it was read.
+
+A cluster needs no schema version for this, because the field is optional and an error is
+free text. A later pass removes what an older node still writes.
+
+On SQLite, SQL triggers on `workflow_executions` record in `script_run_text_erase` that the
+database file has to be compacted when a payload that contains those bytes in its run
+origin, or a marker in its errors, is changed or deleted, by whatever write: the
+cleanup, a later state of the execution, or pruning. The first open of an older database
+(schema version 7 of the SQLite provider) records it too. The script run store compacts
+the file afterwards.
+
+## Cleanup of Stored Log Entries
+
+The controller brings older entries of the workflow engine, its API providers and the
+webhook trigger in its own log files to the form of those written now (`workflow.PresentLogForm`): an entry names
+variables and expressions, and a full error keeps its time, step, error and stack trace.
+What entries written now do not have is cut or is `[removed]`. Every other entry stays byte for byte.
+
+- **Which files.** Those of the configured directory and prefix, and those of the default
+  directory (`/var/log/cfgms`, prefix `cfgms`) when the controller now logs elsewhere;
+  rotated and compressed files too. Only names in the provider's own form count. The files
+  of the entries that stewards send (prefix `steward-events`) are not among them.
+- **When.** A pass runs when the controller starts, then every hour, and 5 minutes after a
+  pass that failed in a way that the one before did not. A file that changed in the last hour waits for a later pass, because
+  another process may still write to it; so does the last file of the process before a
+  restart. The open file of this controller is rotated only when it had such an entry
+  when the controller opened it. A file that has not changed since a pass is not read again until the controller restarts.
+- **How a file is replaced.** The new content is written beside the file, synced, given the
+  modification time and, except on Windows, the owner and mode of the file, and renamed
+  over it. After a crash there is
+  the old or the new file. A pass reads line by line and needs free space for one file.
+- **What cannot be read.** A line that is no readable entry is shortened in its text. A
+  damaged compressed file, or one with a line of more than 16 MiB, stays as it is. A warning
+  names the first such files, or the directory when it cannot be listed. It is logged once
+  for as long as every pass fails in the same way, and again after a restart.
+- **Log and audit trail.** The first pass after a start, and each later one that changed an
+  entry, has one log line and one audit entry `log_entries_cleaned` in the system tenant,
+  with the number of changed entries (`entries_changed`) and nothing of their content.
+
+Nothing is configured for this, and a node of the previous version can be started again.
+
 ## Trigger Store Configuration
 
 A store must not interpret `business.TriggerRecord.ConfigPayload`. One that starts with
@@ -452,8 +526,8 @@ trigger ID, and `ReplaceConfig` overwrites one that has not changed since it was
 leaves `updated_at` and every other column alone. SQLite has one controller and always
 allows them. SQL triggers on its table record in `script_run_text_erase` that the
 database file has to be compacted when a configuration that is not encrypted is replaced
-or deleted, and so does the first open of an older database (schema version 3 of the
-SQLite provider). The database store answers from the contract floor
+or deleted; the first open of a database with an older schema version records it too, for
+trigger configurations as for stored executions. The database store answers from the contract floor
 (`min_node_version` at 4 or above). A store without the interface is given encrypted
 configurations only.
 
@@ -507,7 +581,8 @@ matching numbers in the single-row table `cfgms_schema_version`:
 or write a new stored format, so that a build can tell when every node reads it.
 Version 2 reads encrypted execution queue entries and encrypted command texts in the
 script run store, and version 3 writes both. Version 4 reads encrypted trigger
-configurations, and version 5 writes them (Issue #7273).
+configurations, and version 5 writes them. Version 6 reads encrypted nonce store entries,
+and writes them while no node below it is live (Issue #7273).
 
 Each node also reports its own `SchemaVersion` and `MinToleratedSchemaVersion` in the
 shared node registry (`cfgms_node_registry.schema_required` and
@@ -669,7 +744,9 @@ only when the change that adds it records it at a `SchemaVersion` above 1.
 
 A marker is refused once `SchemaVersion` rises above its `since`. The change that raises
 `SchemaVersion` brings each marked statement to its online form; the lock-hazard baseline
-is not a way around that, because it may only shrink. In a store constructor the online
+is not a way around that, because it may only shrink. A unique index that the store
+depends on becomes a named constraint in `CREATE TABLE` instead, under the same name, so
+that a new table has it from the start and an existing one keeps its index. In a store constructor the online
 form of an index is a `CREATE INDEX CONCURRENTLY` statement in the online phase of
 `createSchemaUnderAdvisoryLockThenOnline`. The build runs after the store's create
 phase and holds the store's schema advisory lock, which the helper takes by polling, so

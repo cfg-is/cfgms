@@ -388,11 +388,7 @@ func (api *APIHandler) handleDeleteTrigger(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusNoContent, map[string]string{
-		"message":    "Trigger deleted successfully",
-		"trigger_id": triggerID,
-	})
-
+	w.WriteHeader(http.StatusNoContent)
 	logger.InfoCtx(ctx, "Trigger deleted successfully via API",
 		"trigger_id", logging.SanitizeLogValue(triggerID))
 }
@@ -457,8 +453,9 @@ func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Reque
 	var executionData map[string]interface{}
 	if r.Body != nil {
 		if err := json.NewDecoder(r.Body).Decode(&executionData); err != nil {
-			// Log error but continue with empty data
-			logger.WarnCtx(ctx, "Failed to decode execution data", "error", logging.SanitizeLogValue(err.Error()))
+			// Log it but continue with empty data. The decoder's error can quote a number of
+			// the body, which is an input of the run.
+			logger.WarnCtx(ctx, "Failed to decode execution data", "reason", "the body is no JSON object")
 		}
 	}
 	// A person's run signature belongs only to that person's own run now of a

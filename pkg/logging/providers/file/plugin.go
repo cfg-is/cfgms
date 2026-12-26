@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 type FileProvider struct {
 	config       *FileConfig
 	currentFile  *os.File
+	sizeAtOpen   int64 // size of currentFile when it was opened; above zero only when the file existed
 	writer       *bufio.Writer
 	mutex        sync.RWMutex
 	stats        interfaces.ProviderStats
@@ -41,6 +43,10 @@ type FileConfig struct {
 	MaxFileSize   int64  `json:"max_file_size"`  // Max size before rotation (bytes)
 	MaxFiles      int    `json:"max_files"`      // Max number of rotated files to keep
 	RetentionDays int    `json:"retention_days"` // Days to keep log files
+
+	// ReadPrefixes names more file prefixes in Directory that queries read. The
+	// provider never writes, compresses, edits or removes those files.
+	ReadPrefixes []string `json:"read_prefixes"`
 
 	// Performance settings
 	BufferSize    int           `json:"buffer_size"`    // Write buffer size
@@ -425,8 +431,7 @@ func (p *FileProvider) ApplyRetentionPolicy(ctx context.Context, policy interfac
 	cutoffTime := time.Now().AddDate(0, 0, -policy.RetentionDays)
 
 	// Get all log files
-	pattern := filepath.Join(p.config.Directory, p.config.FilePrefix+"*")
-	files, err := filepath.Glob(pattern)
+	files, err := listLogFiles(p.config.Directory, p.config.FilePrefix)
 	if err != nil {
 		return fmt.Errorf("failed to find log files: %w", err)
 	}
@@ -511,6 +516,20 @@ func (p *FileProvider) Flush(ctx context.Context) error {
 	return nil
 }
 
+// intSetting returns a whole number from the configuration: an int from YAML, a
+// float64 from JSON or an int64 from code. ok is false for any other type.
+func intSetting(config map[string]interface{}, key string) (value int64, ok bool) {
+	switch v := config[key].(type) {
+	case int:
+		return int64(v), true
+	case int64:
+		return v, true
+	case float64:
+		return int64(v), true
+	}
+	return 0, false
+}
+
 // parseConfig parses the configuration map into FileConfig
 func (p *FileProvider) parseConfig(config map[string]interface{}) error {
 	if directory, ok := config["directory"].(string); ok {
@@ -521,28 +540,23 @@ func (p *FileProvider) parseConfig(config map[string]interface{}) error {
 		p.config.FilePrefix = prefix
 	}
 
-	if maxSize, ok := config["max_file_size"].(int64); ok {
+	if prefixes, ok := config["read_prefixes"].([]string); ok {
+		p.config.ReadPrefixes = slices.Clone(prefixes)
+	}
+
+	// With a size below 1 every write would begin a new file.
+	if maxSize, ok := intSetting(config, "max_file_size"); ok && maxSize > 0 {
 		p.config.MaxFileSize = maxSize
-	} else if maxSize, ok := config["max_file_size"].(float64); ok {
-		p.config.MaxFileSize = int64(maxSize)
 	}
 
-	if maxFiles, ok := config["max_files"].(int); ok {
-		p.config.MaxFiles = maxFiles
-	} else if maxFiles, ok := config["max_files"].(float64); ok {
-		p.config.MaxFiles = int(maxFiles)
-	}
-
-	if retentionDays, ok := config["retention_days"].(int); ok {
-		p.config.RetentionDays = retentionDays
-	} else if retentionDays, ok := config["retention_days"].(float64); ok {
-		p.config.RetentionDays = int(retentionDays)
-	}
-
-	if bufferSize, ok := config["buffer_size"].(int); ok {
-		p.config.BufferSize = bufferSize
-	} else if bufferSize, ok := config["buffer_size"].(float64); ok {
-		p.config.BufferSize = int(bufferSize)
+	for key, setting := range map[string]*int{
+		"max_files":      &p.config.MaxFiles,
+		"retention_days": &p.config.RetentionDays,
+		"buffer_size":    &p.config.BufferSize,
+	} {
+		if value, ok := intSetting(config, key); ok {
+			*setting = int(value)
+		}
 	}
 
 	if flushInterval, ok := config["flush_interval"].(string); ok {
@@ -555,14 +569,8 @@ func (p *FileProvider) parseConfig(config map[string]interface{}) error {
 		p.config.CompressRotated = compress
 	}
 
-	if level, ok := config["compression_level"].(int); ok {
-		if level >= 1 && level <= 9 {
-			p.config.CompressionLevel = level
-		}
-	} else if level, ok := config["compression_level"].(float64); ok {
-		if level >= 1 && level <= 9 {
-			p.config.CompressionLevel = int(level)
-		}
+	if level, ok := intSetting(config, "compression_level"); ok && level >= 1 && level <= 9 {
+		p.config.CompressionLevel = int(level)
 	}
 
 	return nil

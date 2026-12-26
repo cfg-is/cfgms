@@ -253,7 +253,8 @@ func roleSubjectError(resp *http.Response, action, roleID string) error {
 	case "ROLE_TENANT_MISMATCH":
 		return fmt.Errorf("%s: role %q belongs to another tenant than the account", action, role)
 	case "ESCALATION_BLOCKED":
-		return fmt.Errorf("%s: the privilege escalation prevention of the controller refused role %q", action, role)
+		return fmt.Errorf("%s: the privilege escalation prevention of the controller refused role %q; "+
+			"after many role changes in a short time, wait 10 minutes and try again", action, role)
 	case "REVOKE_SET_UP_NOT_PERMITTED":
 		return fmt.Errorf("%s: revoking what this account set up needs account:update and an account of the role's "+
 			"tenant within your scope; nothing was revoked, the role included", action)

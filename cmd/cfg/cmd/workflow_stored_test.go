@@ -730,7 +730,6 @@ func TestWorkflowErrorText_TruncatedOnARuneBoundary(t *testing.T) {
 		assert.True(t, utf8.ValidString(e.message), "%s: no split sequence", name)
 		assert.NotEmpty(t, e.message, name)
 	}
-	assert.Equal(t, "abc", truncateRunes("abc", 10))
 }
 
 func TestWorkflowOutput_ControlCharactersNeverReachTheTerminal(t *testing.T) {

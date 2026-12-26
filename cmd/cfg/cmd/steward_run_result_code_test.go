@@ -21,10 +21,40 @@ import (
 	runmanager "github.com/cfgis/cfgms/features/controller/run"
 )
 
+// writeRunResultAPI answers the two reads of run-result: GET /api/v1/runs/{id}/jobs
+// with jobs, and GET /api/v1/runs/{id} with run, or with a completed run that
+// records no signature when run is nil.
+func writeRunResultAPI(w http.ResponseWriter, r *http.Request, run map[string]interface{}, jobs interface{}) {
+	if strings.HasSuffix(r.URL.Path, "/jobs") {
+		writeRunAPIResponse(w, jobs)
+		return
+	}
+	if run == nil {
+		run = map[string]interface{}{"run_id": strings.TrimPrefix(r.URL.Path, "/api/v1/runs/"), "status": "completed"}
+	}
+	writeRunAPIResponse(w, run)
+}
+
+// runResultOutput is the job table of run-result: its stdout up to the first device block.
 func runResultOutput(t *testing.T, jobs []map[string]interface{}) string {
 	t.Helper()
+	return runResultTable(t, runResultOutputFor(t, nil, jobs))
+}
+
+// runResultTable is the part of a run-result report above its device blocks.
+func runResultTable(t *testing.T, report string) string {
+	t.Helper()
+	table, _, found := strings.Cut(report, "\n=== ")
+	require.True(t, found, "the report has a device block: %s", report)
+	return table
+}
+
+// runResultOutputFor is the stdout of run-result for a run the API answers with run
+// (see writeRunResultAPI) and jobs.
+func runResultOutputFor(t *testing.T, run map[string]interface{}, jobs []map[string]interface{}) string {
+	t.Helper()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		writeRunAPIResponse(w, jobs)
+		writeRunResultAPI(w, r, run, jobs)
 	}))
 	defer server.Close()
 
@@ -190,4 +220,60 @@ func TestStewardRunResult_ShowsTheNoteOfAJobThatRanWithoutAPIAccess(t *testing.T
 	assert.Contains(t, lines[0], "RESULT")
 	assert.True(t, strings.HasSuffix(lines[2], "ran without cfg API access (steward locked)"), lines[2])
 	assert.True(t, strings.HasSuffix(lines[3], "-"), lines[3])
+}
+
+// signedRun is a run as GET /api/v1/runs/{id} answers it for a person's signed run.
+func signedRun(kind, signer string) map[string]interface{} {
+	return map[string]interface{}{"run_id": "run-signed", "status": "completed", "job_count": 1, "completed_jobs": 1,
+		"created_by": signer, "signature_kind": kind, "signed_by": signer}
+}
+
+func runStatusOutputFor(t *testing.T, run map[string]interface{}) string {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		writeRunAPIResponse(w, run)
+	}))
+	defer server.Close()
+
+	saveStewardRunGlobals(t)
+	stewardURL = server.URL
+	stewardTLSInsecure = true
+
+	return captureStdout(t, func() {
+		require.NoError(t, runRunStatus(stewardRunStatusCmd, []string{"run-signed"}))
+	})
+}
+
+// run-status says who signed a person's run and with which kind of signature.
+func TestStewardRunStatus_NamesTheSignerAndTheKind(t *testing.T) {
+	assert.Equal(t, "Run ID:    run-signed\nStatus:    completed\nJobs:      1 total, 1 completed, 0 failed\n"+
+		"Signed by alice with a passkey\n", runStatusOutputFor(t, signedRun("passkey", "alice")))
+	assert.Contains(t, runStatusOutputFor(t, signedRun("certificate", "bob")), "Signed by bob with a certificate\n")
+}
+
+// run-result prints the same line above the job table; an unsigned run prints none.
+func TestStewardRunResult_NamesTheSignerAndTheKind(t *testing.T) {
+	jobs := []map[string]interface{}{{"job_id": "job-001", "device_id": "device-alpha", "execution_id": "exec-111", "status": "completed"}}
+	for kind, want := range map[string]string{
+		"passkey":     "Signed by alice with a passkey",
+		"certificate": "Signed by alice with a certificate",
+	} {
+		lines := strings.Split(strings.TrimSpace(runResultTable(t, runResultOutputFor(t, signedRun(kind, "alice"), jobs))), "\n")
+		require.Len(t, lines, 4, kind)
+		assert.Equal(t, want, lines[0], kind)
+		assert.Equal(t, []string{"DEVICE", "STATUS", "JOB", "ID", "EXECUTION", "ID"}, strings.Fields(lines[1]), kind)
+	}
+
+	unsigned := runResultOutputFor(t, map[string]interface{}{"run_id": "run-signed", "status": "completed", "created_by": "alice"}, jobs)
+	assert.NotContains(t, unsigned, "Signed by")
+	assert.True(t, strings.HasPrefix(unsigned, "DEVICE"), unsigned)
+}
+
+// The signer's account is printed with its control characters escaped, and a kind
+// this CLI does not know is printed quoted.
+func TestStewardRunStatus_SignedLineEscapesTheSignerAndQuotesAnUnknownKind(t *testing.T) {
+	assert.Equal(t, `Signed by ev\x1b[2Jil with a passkey`, runSignedLine(&runRecord{SignatureKind: "passkey", SignedBy: "ev\x1b[2Jil"}))
+	assert.Equal(t, `Signed by alice with a signature of kind "future\n"`, runSignedLine(&runRecord{SignatureKind: "future\n", SignedBy: "alice"}))
+	assert.Empty(t, runSignedLine(&runRecord{SignatureKind: "passkey"}), "no signer, no line")
+	assert.Empty(t, runSignedLine(&runRecord{SignedBy: "alice"}), "no kind, no line")
 }

@@ -249,7 +249,7 @@ func TestRunStep_RetiredDeviceIsNeverATarget(t *testing.T) {
 	for targets, wantErr := range map[string]string{
 		"id:dev-deregistered":                      noneReached,
 		"id:dev-revoked":                           noneReached,
-		"id:" + paramDeviceA + ",dev-deregistered": `device "dev-deregistered", which is not a matched device of the run tenant, or is deregistered or revoked`,
+		"id:" + paramDeviceA + ",dev-deregistered": `a device (2 of 2) that is not a matched device of the run tenant, or is deregistered or revoked`,
 	} {
 		t.Run(targets, func(t *testing.T) {
 			f, exec := run(t, targets)
@@ -306,7 +306,7 @@ func TestRunStep_RepeatedTargetTermRefused(t *testing.T) {
 
 	exec := run("os:windows os:linux")
 	assert.Equal(t, workflow.StatusFailed, exec.GetStatus())
-	assert.Contains(t, exec.GetError(), `selector term "os" takes one value`)
+	assert.Contains(t, exec.GetError(), "a term that takes one value and is given more than once")
 	f.assertNothingStarted(t)
 
 	exec = run("os:linux")
