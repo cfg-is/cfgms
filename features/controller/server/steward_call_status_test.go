@@ -12,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +21,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 
@@ -353,6 +357,78 @@ func TestStewardCalls_StatusCheckOnOpenStreams(t *testing.T) {
 	case <-returned:
 	case <-deadline:
 		t.Fatal("a stream handler still runs")
+	}
+}
+
+// A stream handler that runs on after its call has ended. Stop returns after it.
+func TestStewardCalls_StopWaitsForStreamHandlers(t *testing.T) {
+	srv := capWiringStart(t)
+	id := capWiringRegister(t, srv)
+	issued, err := srv.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+		CommonName: id, Organization: "CFGMS steward status test", ValidityDays: 1, KeySize: 2048,
+	})
+	require.NoError(t, err)
+	block, _ := pem.Decode(issued.CertificatePEM)
+	require.NotNil(t, block)
+	leaf, err := x509.ParseCertificate(block.Bytes)
+	require.NoError(t, err)
+	callCtx := peer.NewContext(context.Background(), &peer.Peer{AuthInfo: credentials.TLSInfo{
+		State: tls.ConnectionState{PeerCertificates: []*x509.Certificate{leaf}},
+	}})
+
+	// The call runs through the interceptor and the gate of the started controller.
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	releaseHandler := sync.OnceFunc(func() { close(release) })
+	defer releaseHandler() // the Stop of the test's cleanup waits for the handler too
+	var handlerReturned atomic.Bool
+	callEnded := make(chan error, 1)
+	go func() {
+		intercept := newStreamRevocationInterceptor(srv.callGate, capWiringTick, nil)
+		callEnded <- intercept(nil, &fakeCtxStream{ctx: callCtx}, &grpc.StreamServerInfo{FullMethod: revocationTestMethod},
+			func(interface{}, grpc.ServerStream) error {
+				close(entered)
+				<-release
+				handlerReturned.Store(true)
+				return nil
+			})
+	}()
+	select {
+	case <-entered:
+	case err := <-callEnded:
+		t.Fatalf("the call ended before its handler ran: %v", err)
+	case <-time.After(capWiringWait):
+		t.Fatal("the handler did not start")
+	}
+
+	require.NoError(t, srv.storageManager.GetStewardStore().UpdateStewardStatus(
+		context.Background(), id, business.StewardStatusRevoked))
+	select {
+	case err := <-callEnded:
+		require.Equal(t, codes.PermissionDenied, status.Code(err), "%v", err)
+	case <-time.After(capWiringWait):
+		t.Fatal("the call did not end")
+	}
+
+	stopped := make(chan error, 1)
+	go func() { stopped <- srv.Stop() }()
+	// Accept returns once the gRPC server has closed the listener; the wait for the
+	// handlers comes after that.
+	_, err = srv.quicListener.Accept()
+	require.Error(t, err)
+	select {
+	case err := <-stopped:
+		t.Fatalf("Stop returned while a stream handler ran: %v", err)
+	case <-time.After(3 * time.Second):
+	}
+
+	releaseHandler()
+	select {
+	case err := <-stopped:
+		require.NoError(t, err)
+		assert.True(t, handlerReturned.Load())
+	case <-time.After(capWiringWait):
+		t.Fatal("Stop did not return after the handler")
 	}
 }
 
