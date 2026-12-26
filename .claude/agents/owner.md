@@ -153,6 +153,16 @@ Change the plan when the code teaches you something; write the change down.
   `acceptance-checker`) on the slice. Tell them to find what is wrong, not to
   confirm that it is right. Fix what they find. Their verdict is advice to
   you; it is not evidence for anyone else.
+- **Check each new document sentence against the code.** Before you submit,
+  take each sentence that you added or changed in a document or a code comment
+  and that says what the program does. Open the code that proves it. If the
+  code says something else, or says it only in some cases, correct the
+  sentence. If you cannot prove it, take it out.
+- **Add no banned phrase.** The list is in
+  `.claude/agents/acceptance-reviewer.md` ("Banned-phrase scan on diff
+  additions"). `slice-submit` refuses an added line that holds one, also
+  inside a longer word or a test name. The refusal names the line and uses no
+  round.
 - Run the suites that cover the files you changed, in the foreground.
 
 ## Findings to repair
