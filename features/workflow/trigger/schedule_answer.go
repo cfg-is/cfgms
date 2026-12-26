@@ -7,15 +7,13 @@ import "time"
 
 // answeredCopy is readCopy of t with its schedule as every node answers it: when it is due
 // next (Scheduler.AnsweredSchedule) and when it last started a run, read from the stored
-// fire history. A trigger with no such fire in its history keeps the time it carries. Its
-// failures in a row are the ones this node counted.
+// fire history. A trigger with no such fire in its history keeps the time it carries.
 func (tm *TriggerManagerImpl) answeredCopy(t *Trigger) *Trigger {
 	c := readCopy(t)
 	if t.Schedule == nil || tm.scheduler == nil {
 		return c
 	}
 	c.Schedule = tm.scheduler.AnsweredSchedule(t, time.Now())
-	c.ErrorHandling = withFailures(t.ErrorHandling, tm.scheduler.ConsecutiveFailures(t.ID))
 	if at := lastScheduledStart(t.RecentFires); at != nil {
 		c.Schedule.LastExecution = at
 	}
@@ -37,14 +35,14 @@ func lastScheduledStart(fires []FireRecord) *time.Time {
 // AnsweredSchedule is a copy of trigger's schedule, taken under the lock its run
 // statistics are written under, with NextExecution the next time after now it is due. That
 // is nil when this node has not armed the schedule (the trigger is not active), it is
-// disabled, or its end time or run limit leaves no further run. Jitter is not included:
+// disabled, error_handling stopped it, or its end time or run limit leaves no further run. Jitter is not included:
 // each node draws its own.
 func (cs *CronScheduler) AnsweredSchedule(trigger *Trigger, now time.Time) *ScheduleConfig {
 	cs.mutex.Lock()
 	defer cs.mutex.Unlock()
 	answered := *trigger.Schedule
 	answered.NextExecution = nil
-	if scheduled, armed := cs.scheduledTriggers[trigger.ID]; armed && scheduled.enabled {
+	if scheduled, armed := cs.scheduledTriggers[trigger.ID]; armed && scheduled.enabled && !trigger.scheduleStopped() {
 		answered.NextExecution = cs.nextDueLocked(scheduled, now)
 	}
 	return &answered

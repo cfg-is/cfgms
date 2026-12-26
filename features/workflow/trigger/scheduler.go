@@ -5,8 +5,10 @@ package trigger
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math/big"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,8 +49,6 @@ type scheduledTrigger struct {
 	// nextDue is the next due time last answered (nextDueLocked). nextRun is not that: it
 	// moves only on the node that fires.
 	nextDue time.Time
-	// failures is how many starts in a row failed since the schedule was armed.
-	failures int
 }
 
 // CronSchedule represents a parsed cron expression
@@ -359,14 +359,16 @@ func (cs *CronScheduler) executeDueTrigger(ctx context.Context, scheduled *sched
 		// ended the asynchronous execution almost as soon as it started (Issue #4658).
 
 		execution, err := cs.workflowTrigger.TriggerWorkflow(execCtx, trigger, triggerData)
+		if errors.Is(err, errScheduleStopped) {
+			logger.InfoCtx(execCtx, "Nothing started: the schedule is stopped by its error handling",
+				"trigger_id", logging.SanitizeLogValue(trigger.ID))
+			return
+		}
 		if err != nil {
 			logger.ErrorCtx(execCtx, "Failed to trigger workflow",
 				"trigger_id", logging.SanitizeLogValue(trigger.ID),
 				"workflow_name", logging.SanitizeLogValue(trigger.WorkflowName),
 				"error", logging.SanitizeLogValue(err.Error()))
-
-			// Handle trigger error based on error handling configuration
-			cs.handleTriggerError(execCtx, scheduled, err)
 			return
 		}
 
@@ -473,7 +475,9 @@ func parseCronField(field string, min, max int) (CronField, error) {
 			return CronField{}, err
 		}
 		for i := start; i <= end; i += step {
-			values = append(values, i)
+			if !slices.Contains(values, i) { // the search for a due time walks the values
+				values = append(values, i)
+			}
 		}
 	}
 	return CronField{values: values, step: step, rangeMin: min, rangeMax: max}, nil
@@ -580,68 +584,16 @@ func (cs *CronScheduler) disableTrigger(triggerID string) {
 	}
 }
 
-// updateTriggerStatistics updates execution statistics for a trigger that started a run: its
-// failures in a row end.
+// updateTriggerStatistics updates execution statistics for a trigger that started a run
 func (cs *CronScheduler) updateTriggerStatistics(triggerID string) {
 	cs.mutex.Lock()
 	defer cs.mutex.Unlock()
 
 	if scheduled, exists := cs.scheduledTriggers[triggerID]; exists {
-		scheduled.failures = 0
 		scheduled.trigger.Schedule.CurrentRuns++
 		scheduled.trigger.Schedule.LastExecution = &time.Time{}
 		*scheduled.trigger.Schedule.LastExecution = time.Now()
 	}
-}
-
-// ConsecutiveFailures is how many starts of the armed schedule of triggerID failed in a row
-// on this node, 0 when none is armed.
-func (cs *CronScheduler) ConsecutiveFailures(triggerID string) int {
-	cs.mutex.RLock()
-	defer cs.mutex.RUnlock()
-	if scheduled, armed := cs.scheduledTriggers[triggerID]; armed {
-		return scheduled.failures
-	}
-	return 0
-}
-
-// handleTriggerError counts a failed start of scheduled and stops the schedule when the
-// trigger's error handling says so. A schedule that replaced it since is left alone: a change
-// to the trigger begins the count again.
-func (cs *CronScheduler) handleTriggerError(ctx context.Context, scheduled *scheduledTrigger, err error) {
-	trigger := scheduled.trigger
-	logger := cs.logger.WithTenant(logging.SanitizeLogValue(extractTenantFromContext(ctx)))
-
-	handling := trigger.ErrorHandling
-	if handling == nil {
-		logger.ErrorCtx(ctx, "Trigger error with no error handling configured",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return
-	}
-
-	failures, stopped := cs.countFailure(scheduled, handling)
-	logger.ErrorCtx(ctx, "Handling trigger error",
-		"trigger_id", logging.SanitizeLogValue(trigger.ID),
-		"consecutive_failures", failures,
-		"max_failures", handling.MaxConsecutiveFailures,
-		"action", logging.SanitizeLogValue(string(handling.OnError)),
-		"schedule_stopped", stopped,
-		"error", logging.SanitizeLogValue(err.Error()))
-}
-
-// countFailure adds one to the failures in a row of scheduled and stops it when handling says
-// so: on_error is pause or disable, or the failures reached max_consecutive_failures.
-func (cs *CronScheduler) countFailure(scheduled *scheduledTrigger, handling *TriggerErrorHandling) (failures int, stopped bool) {
-	cs.mutex.Lock()
-	defer cs.mutex.Unlock()
-	scheduled.failures++
-	limit := handling.MaxConsecutiveFailures
-	if handling.OnError == TriggerErrorActionPause || handling.OnError == TriggerErrorActionDisable ||
-		(limit > 0 && scheduled.failures >= limit) {
-		scheduled.enabled = false
-	}
-	return scheduled.failures, !scheduled.enabled
 }
 
 // GetScheduledTriggers returns a copy of all scheduled triggers (for testing/monitoring)

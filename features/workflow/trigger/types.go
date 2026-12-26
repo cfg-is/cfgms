@@ -166,8 +166,9 @@ type Trigger struct {
 	// cannot_run). It is computed on returned copies and never persisted.
 	Attention []string `json:"attention,omitempty" yaml:"-"`
 
-	// StatusReason says why this node could not set the trigger up to fire (status error).
-	// It is found when the trigger is loaded and never persisted.
+	// StatusReason says why this node could not set the trigger up to fire (status error,
+	// found when the trigger is loaded), or that error_handling stopped its schedule. Never
+	// persisted.
 	StatusReason string `json:"status_reason,omitempty" yaml:"-"`
 
 	// LastFire is the outcome of the trigger's last fire (fire.go). Server-set only.
@@ -179,6 +180,12 @@ type Trigger struct {
 	// additive JSON: a node one version behind ignores it and may drop it when it
 	// writes its own fire record, which loses history, not data it depends on.
 	RecentFires []FireRecord `json:"recent_fires,omitempty" yaml:"-"`
+
+	// ScheduleFailures counts the starts of the schedule that failed in a row and says when
+	// error_handling stopped it (schedule_failures.go). Server-set only, written with
+	// LastFire and answered through ErrorHandling, Attention and StatusReason. Additive JSON
+	// in the config payload, like RecentFires.
+	ScheduleFailures *ScheduleFailures `json:"schedule_failures,omitempty" yaml:"-"`
 
 	// Stopped records why the trigger was stopped: by a fire (its owner was deleted,
 	// its grant revoked) or by an administrator who revoked its owner's set-up
@@ -529,9 +536,8 @@ type TriggerErrorHandling struct {
 	// MaxConsecutiveFailures defines when to disable the trigger
 	MaxConsecutiveFailures int `json:"max_consecutive_failures,omitempty" yaml:"max_consecutive_failures,omitempty"`
 
-	// CurrentConsecutiveFailures is the failures in a row this node counted
-	// (Scheduler.ConsecutiveFailures). It is computed on returned copies, never taken from a
-	// request body and never persisted.
+	// CurrentConsecutiveFailures is the failures in a row (Trigger.ScheduleFailures). It is
+	// computed on returned copies, never taken from a request body and never persisted.
 	CurrentConsecutiveFailures int `json:"current_consecutive_failures,omitempty" yaml:"current_consecutive_failures,omitempty"`
 }
 
@@ -770,12 +776,8 @@ type Scheduler interface {
 	UnscheduleWorkflow(ctx context.Context, triggerID string) error
 
 	// AnsweredSchedule returns a copy of the trigger's schedule with NextExecution set to
-	// the next time after now it is due, nil when there is none
+	// the next time after now it is due, nil when there is none or error_handling stopped it
 	AnsweredSchedule(trigger *Trigger, now time.Time) *ScheduleConfig
-
-	// ConsecutiveFailures returns how many starts of the trigger's armed schedule failed in a
-	// row on this node, 0 when none is armed
-	ConsecutiveFailures(triggerID string) int
 
 	// Start starts the scheduler
 	Start(ctx context.Context) error

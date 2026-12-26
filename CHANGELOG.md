@@ -569,6 +569,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   count is no longer taken from a request body.
 - A trigger edited in the web console keeps the settings that the form does not show, such as
   `tags`, `error_handling`, `timeout`, `concurrency` and the `siem` block (Epic #6490).
+- A schedule that `error_handling` stopped is stopped on every controller node, and stays so after
+  a restart and a scheduler takeover (Epic #6490). Before, only the node that ran it knew. A read
+  answers it with `attention` `stopped` and a `status_reason`, in the API, `cfg` and the web console;
+  an update, a claim or an enable starts it again. A schedule stopped before the upgrade runs again
+  after it. While nodes of the previous release run, one of them can start a stopped schedule.
+- A create or an update of a trigger with a value the controller does not know is refused with
+  `400` `trigger_invalid` and the field (Epic #6490): `status`, `error_handling.on_error`,
+  `webhook.authentication.type`, a SIEM `operator`, a `regex` that is not a regular expression, a
+  `threshold` or a `max_consecutive_failures` below 0, an empty `event_types` entry and a `name` of
+  only spaces. Before, such a value was stored and did nothing. A stored trigger keeps the value it
+  has.
+- A refused create or update of a trigger is one warning in the controller log, not two errors
+  (Epic #6490).
 - Deleting a trigger answers `204` with no body, and the controller logs no error for it (#7312).
 - The help of `cfg workflow execute` and `cfg workflow fanout`, the trigger form of the web
   console, and the API and architecture documents say what a run may do: your permissions, or the

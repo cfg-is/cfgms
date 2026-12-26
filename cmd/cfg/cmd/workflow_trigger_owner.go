@@ -543,8 +543,8 @@ func writeTriggerOwnership(cmd *cobra.Command, body []byte, title string) error 
 	return writeTriggerRows(cmd.OutOrStdout(), append(rows, triggerStatusReasonRows(t)...))
 }
 
-// triggerStatusReasonRows is the row that says why a trigger could not be set up to fire;
-// none when the controller gave no reason.
+// triggerStatusReasonRows is the row that says why a trigger could not be set up to fire, or why
+// its schedule is stopped; none when the controller gave no reason.
 func triggerStatusReasonRows(t triggerRecord) [][]string {
 	if t.StatusReason == "" {
 		return nil

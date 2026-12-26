@@ -4225,10 +4225,13 @@ check every run passes.
 - `authorized_by`, `authorized_at` — who last set the owner, workflow, scope, authority,
   version or pinned content, and when.
 - `attention` — computed on every read: `owner_unknown` (no owner), `not_pinned` (no
-  pinned version), `stopped` (the trigger was stopped), `cannot_run` (the trigger could
-  not be set up to fire; `status_reason` says why).
-- `status_reason` — why a trigger with `status` `error` does not fire, found when the
-  controller loads it and never stored: for a schedule that cannot run, the sentence a
+  pinned version), `stopped` (the trigger was stopped and `stopped` says why, or its
+  `error_handling` stopped its schedule and `status_reason` says so), `cannot_run` (the
+  trigger could not be set up to fire; `status_reason` says why).
+- `status_reason` — for an `active` trigger whose `error_handling` stopped its schedule: when,
+  and after how many failed starts (see `schedule.next_execution`). For any other trigger,
+  why a trigger with `status` `error` does not fire, found when the
+  controller loads it: for a schedule that cannot run, the sentence a
   create with it is refused with (`schedule_invalid`), for example `the schedule cannot run: it names a
   date that never comes`; for anything else a general sentence, and the controller log has
   the detail. A set-up refuses such a schedule, so it is met on a trigger stored by an
@@ -4287,15 +4290,22 @@ check every run passes.
   `max_consecutive_failures` reached). It does not include `jitter`, which can start a run
   up to that many seconds later.
 
-  The run count and an `error_handling` stop do not hold for good: only the memory of the
-  node that ran the schedule keeps them. The schedule runs again after that node restarts,
-  also when it is the only node (a scheduled run does not store `current_runs`, so the
-  restart forgets the runs since the trigger was last changed), and when another node takes
-  over the scheduler, which can already answer a `next_execution` for it. A change to the
-  trigger (an update, a claim, or a disable followed by an enable) lifts an
-  `error_handling` stop and can start the count of runs again; it always starts the count of
-  failures again, and so does a scheduled run that starts (a run now does not). To stop a schedule for good, disable
-  the trigger or set the schedule's `end_time`.
+  An `error_handling` stop is stored with the trigger, so every node answers it, and the
+  schedule stays stopped after a restart and when another node takes over the scheduler. The
+  trigger stays `active`: a run now still starts, and the runs it already started go on. The
+  `attention` marker `stopped` and `status_reason` say that the schedule is stopped. An update,
+  a claim or an enable lifts the stop (the web console offers a disable, then an enable).
+  Failed starts in a row are counted on every node together, in
+  `error_handling.current_consecutive_failures`: a start that was refused counts, a start of any
+  one of several runs is no failure, and a run now is not counted. A scheduled run that starts, an
+  update, a claim, an enable and a disable begin the count again.
+
+  The run count for `max_runs` does not hold for good: only the memory of the node that ran the
+  schedule keeps it. The schedule runs again after that node restarts, also when it is the only
+  node (a scheduled run does not store `current_runs`, so the restart forgets the runs since the
+  trigger was last changed), and when another node takes over the scheduler, which can already
+  answer a `next_execution` for it. A change to the trigger can start the count of runs again.
+  To stop a schedule for good, disable the trigger or set the schedule's `end_time`.
 
   A schedule names times on the clock of its `timezone`. A time that a clock change skips
   (02:30 on the day the clocks go forward from 02:00 to 03:00) is skipped, not run late:
@@ -4321,8 +4331,9 @@ check every run passes.
   - A trigger that is disabled and enabled again starts from the moment it is enabled: a time
     that was due before that is not run.
 
-  Three cases are outside this. In each of them a run that seems to be missing can still start
-  late, so do not start it by hand at once. First let the nodes list the stored triggers again,
+  Three cases are outside this. A run that seems to be missing can still start late in each of
+  them, except for a time that only the first of two changes named (the first case), so do not
+  start it by hand at once. First let the nodes list the stored triggers again,
   or finish the upgrade; a few minutes after that (longer with a `jitter`), look at the runs of
   the trigger (`GET /api/v1/triggers/{id}/executions`).
   - Every 15 seconds a node takes over the changes that other nodes made. When it takes over
@@ -4619,12 +4630,23 @@ with `400` and code `trigger_invalid`; `error` names the field and the reason. T
 `workflow_name` and `type` are required, and `type` is one of the four above; a `webhook`
 trigger has a `webhook` block with a `path`; a `siem` trigger has a `siem` block with at least one
 entry in `event_types`, a `window_size` above 0 and at most 24 hours, a `field` and an `operator`
-in each condition, and a value above 0 in a `threshold`; an `id` has no `/`, `\` or `..`. The `id` of a
+in each condition, and a value above 0 and none below 0 in a `threshold`; an `id` has no `/`, `\` or `..`. The `id` of a
 trigger with a webhook credential has at most 190 bytes, no null byte and none of `: * ? < > | "`,
 because the credential is stored under a name that holds it.
 
-`error_handling.on_error` is `continue`, `pause` or `disable`; only `pause` and `disable` stop the
-schedule after a failed start. A trigger sends no notification:
+A value that is not known is refused in the same way: a `status` other than `active`, `inactive`
+or `paused` (an update may send back the `error` a read answered), an `error_handling.on_error`,
+a `webhook.authentication.type` or an `operator` in `siem.conditions` that is not one of the
+values in the [OpenAPI description](openapi.yaml), a `regex` condition whose `value` is not a
+regular expression, an empty entry in `event_types`, an `error_handling.max_consecutive_failures`
+below 0, and a `name` of only spaces. A trigger that an earlier release stored with such a value
+stays as it is and is answered with it; an update may send that value back and change something
+else.
+
+`error_handling.on_error` is `continue`, `pause` or `disable`; `pause` and `disable` both stop the
+schedule after a failed start, and with `continue` it stops after `max_consecutive_failures` failed
+starts in a row (0 sets no limit). Both act only on the starts of a schedule, and have no effect
+on webhook, SIEM and manual starts. A trigger sends no notification:
 `on_error` `notify` and a non-empty `error_handling.notification_channels` are refused on a create
 and an update with `400` and code `notify_unsupported`. A trigger that an earlier release stored
 with them stays readable: it is answered with no channels and with `on_error` `continue` in place

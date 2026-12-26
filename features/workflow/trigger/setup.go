@@ -66,10 +66,11 @@ type TriggerAuthority struct {
 const (
 	AttentionOwnerUnknown = "owner_unknown"
 	AttentionNotPinned    = "not_pinned"
-	// AttentionStopped marks a trigger a fire stopped (Stopped is set).
+	// AttentionStopped marks a trigger that was stopped (Stopped is set), or whose schedule
+	// error_handling stopped (StatusReason says so).
 	AttentionStopped = "stopped"
 	// AttentionCannotRun marks a trigger that could not be set up to fire (StatusReason
-	// is set).
+	// says why).
 	AttentionCannotRun = "cannot_run"
 	// AttentionAny is the list filter value matching a trigger with any marker.
 	AttentionAny = "any"
@@ -231,7 +232,7 @@ func attentionMarkers(t *Trigger) []string {
 	if t.WorkflowVersion == "" {
 		out = append(out, AttentionNotPinned)
 	}
-	if t.Stopped != nil {
+	if t.Stopped != nil || t.scheduleStopped() {
 		out = append(out, AttentionStopped)
 	}
 	if t.StatusReason != "" {
@@ -282,6 +283,11 @@ func readCopy(t *Trigger) *Trigger {
 	c.RecentFires = nil
 	c.Ownerless = c.Owner == ""
 	c.Attention = attentionMarkers(&c)
+	c.ErrorHandling = withFailures(c.ErrorHandling, c.ScheduleFailures.inARow())
+	if c.scheduleStopped() {
+		c.StatusReason = c.ScheduleFailures.stopSentence()
+	}
+	c.ScheduleFailures = nil
 	if c.Scope == nil {
 		c.Scope = &TriggerScope{Mode: ScopeModeOwn}
 	} else {
@@ -620,7 +626,8 @@ func claimedCopy(existing *Trigger, req *ClaimRequest, principal string, now tim
 		next.Status = TriggerStatusActive
 		next.LastDisabledAt = now.UTC()
 	}
-	next.Stopped = nil
+	next.Stopped, next.ScheduleFailures = nil, nil
+	carryScheduledAt(&next, existing)
 	return &next
 }
 

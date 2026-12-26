@@ -1674,6 +1674,18 @@ describe('TriggerPanel — markers from the data', () => {
     expect(screen.getAllByTestId('trigger-attention').map((m) => m.textContent)).toEqual([`Does not run: ${why}`])
   })
 
+  it('says why the schedule of an active trigger is stopped, and shows no next run', async () => {
+    const why = 'error_handling stopped the schedule at 2026-12-26T02:00:00Z after 1 failed start'
+    routeFetch(() => [
+      makeTrigger({ owner: 'a', workflow_version: '1.0.0', status: 'active', attention: ['stopped'], status_reason: why }),
+    ])
+    renderTriggerPanel()
+    await screen.findAllByTestId('trigger-row')
+    expect(screen.getAllByTestId('trigger-attention').map((m) => m.textContent)).toEqual([`Stopped: ${why}`])
+    expect(screen.queryByTestId('trigger-next-run')).toBeNull()
+    expect(screen.getByTestId('trigger-toggle-btn')).toHaveTextContent('Disable')
+  })
+
   it('shows two markers at once, each once', async () => {
     routeFetch(() => [
       makeTrigger({
