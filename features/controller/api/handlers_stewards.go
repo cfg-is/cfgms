@@ -367,6 +367,7 @@ func appendPeerStewards(stewardList []StewardInfo, durable map[string]*business.
 // stewardListVisibility holds the include_* query flags of the unfiltered
 // steward list. Deregistered, hidden and quarantined stewards are excluded by
 // default (Issue #2918).
+// complianceFleet uses it too, with quarantined and hidden included.
 type stewardListVisibility struct {
 	includeDeregistered bool
 	includeQuarantined  bool

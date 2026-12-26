@@ -3686,7 +3686,8 @@ paths:
       description: |
         Returns a page of one tenant's devices with their compliance status, from
         the drift signal and each steward's last configuration run (the same
-        buckets as the compliance summary). Devices are sorted by
+        buckets as the compliance summary). Deregistered stewards are not listed;
+        hidden and quarantined ones are. Devices are sorted by
         steward ID. A tenant outside the caller's scope returns 404 without
         disclosing whether it exists. Requires `compliance:read-summary`.
       operationId: getTenantComplianceDevices
@@ -7160,16 +7161,29 @@ components:
           type: string
           enum: [continue, pause, disable]
           description: >-
-            What the trigger does after an error. notify is refused with
-            notify_unsupported on every create and update.
+            What the schedule does after a start that failed: pause and disable stop it on
+            the node that ran it, until the trigger is updated, claimed, or disabled and
+            enabled, or a node loads it again.
+            notify is refused with notify_unsupported on every create and update; a trigger
+            an earlier release stored with it is answered with continue, which is what it does.
         notification_channels:
           type: array
           items: {type: string}
           description: >-
             A non-empty list is refused with notify_unsupported on every create and
-            update, because a trigger sends no notification.
-        max_consecutive_failures: {type: integer}
-        current_consecutive_failures: {type: integer, description: Failures in a row counted by the node that runs the schedule; the count starts at the value a create or an update sends}
+            update, because a trigger sends no notification. Never in an answer.
+        max_consecutive_failures:
+          type: integer
+          description: >-
+            Failed starts of the schedule in a row that stop it, whatever on_error is; 0 or absent
+            sets no limit
+        current_consecutive_failures:
+          type: integer
+          readOnly: true
+          description: >-
+            Failed starts of the schedule in a row counted by the node that answers, absent
+            when it counted none. A scheduled run that starts, an update, a claim, a disable
+            followed by an enable, and a restart of the node begin the count again.
     TriggerRetryPolicy:
       type: object
       properties:
