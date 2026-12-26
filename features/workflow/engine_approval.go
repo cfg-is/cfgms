@@ -453,8 +453,9 @@ func (e *Engine) deleteCheckpoint(ref string) {
 // request; workflow.Timeout is not re-armed. A rejected approval fails the run,
 // unless the gate step says on_failure: continue.
 //
-// It returns business.ErrApprovalAlreadyClaimed when another claim is live and
-// business.ErrApprovalNotDecided while the approval is pending or expired.
+// It returns business.ErrApprovalAlreadyClaimed when another claim is live,
+// business.ErrApprovalNotDecided while the approval is pending or expired, and
+// ErrRunCancelledAtGate when the run was cancelled while it waited.
 func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID string) (*WorkflowExecution, error) {
 	if e.approvalStore == nil || e.secrets == nil {
 		return nil, fmt.Errorf("approval store is not configured")
@@ -549,10 +550,11 @@ func (e *Engine) claimResume(ctx context.Context, rec *business.WorkflowApproval
 		return e.approvalStore.ClaimResume(ctx, rec.TenantID, rec.ApprovalID, e.nodeID, time.Now(), e.approvalLease)
 	}
 	if err := e.approvalStore.MarkResumed(ctx, rec.TenantID, rec.ApprovalID, time.Now()); err != nil {
-		return fmt.Errorf("the approval of a cancelled run could not be closed: %w", err)
+		return fmt.Errorf("%w; the approval could not be closed: %w", ErrRunCancelledAtGate, err)
 	}
+	e.endCheckpointBinding(rec)
 	e.deleteCheckpoint(rec.CheckpointRef)
-	return errors.New("the run was cancelled")
+	return ErrRunCancelledAtGate
 }
 
 // checkpointToResume loads the checkpoint of the claimed approval rec. When it cannot be
@@ -730,12 +732,30 @@ func (e *Engine) finishResume(rec *business.WorkflowApproval, release func(), fi
 	e.deleteCheckpoint(rec.CheckpointRef)
 }
 
-// markResumedRetryBackoff is the first wait between MarkResumed attempts,
-// doubled each time up to markResumedRetryMaxBackoff.
+// storeRetryBackoff is the first wait between attempts of retryStoreCall, doubled each
+// time up to storeRetryMaxBackoff.
 const (
-	markResumedRetryBackoff    = 10 * time.Millisecond
-	markResumedRetryMaxBackoff = 500 * time.Millisecond
+	storeRetryBackoff    = 10 * time.Millisecond
+	storeRetryMaxBackoff = 500 * time.Millisecond
 )
+
+// retryStoreCall calls a store until it succeeds, ctx ends, or it returns one of the final
+// errors, which another attempt cannot change. It returns the last error.
+func retryStoreCall(ctx context.Context, call func() error, final ...error) error {
+	backoff := storeRetryBackoff
+	for {
+		err := call()
+		if err == nil || slices.ContainsFunc(final, func(f error) bool { return errors.Is(err, f) }) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(backoff):
+		}
+		backoff = min(backoff*2, storeRetryMaxBackoff)
+	}
+}
 
 // markResumedWithRetry marks rec resumed, retrying a failed store write until
 // ctx ends. The run has already completed here; an unmarked approval is
@@ -744,24 +764,9 @@ const (
 // would otherwise run the tail a second time. A missing or undecided record
 // can never succeed, so those errors return at once.
 func (e *Engine) markResumedWithRetry(ctx context.Context, rec *business.WorkflowApproval) error {
-	backoff := markResumedRetryBackoff
-	for {
-		err := e.approvalStore.MarkResumed(ctx, rec.TenantID, rec.ApprovalID, time.Now())
-		if err == nil {
-			return nil
-		}
-		if errors.Is(err, business.ErrApprovalNotFound) || errors.Is(err, business.ErrApprovalNotDecided) {
-			return err
-		}
-		select {
-		case <-ctx.Done():
-			return err
-		case <-time.After(backoff):
-		}
-		if backoff *= 2; backoff > markResumedRetryMaxBackoff {
-			backoff = markResumedRetryMaxBackoff
-		}
-	}
+	return retryStoreCall(ctx, func() error {
+		return e.approvalStore.MarkResumed(ctx, rec.TenantID, rec.ApprovalID, time.Now())
+	}, business.ErrApprovalNotFound, business.ErrApprovalNotDecided)
 }
 
 func (e *Engine) loadCheckpoint(ctx context.Context, rec *business.WorkflowApproval) (*approvalCheckpoint, error) {
@@ -800,7 +805,9 @@ func (e *Engine) failUnrestorable(rec *business.WorkflowApproval, cause error) {
 
 // failRunOfApproval fails the run behind rec with reason. It updates the execution
 // this node holds, or, after a restart when it holds none, records a failed
-// execution from the approval record so the run stays visible.
+// execution from the approval record so the run stays visible. An approval that expires was
+// never claimed, so a run that is stored as ended then ended while it waited, and stays as it
+// is. The run of a claimed approval can be stored as cancelled by a shutdown, and is failed.
 func (e *Engine) failRunOfApproval(rec *business.WorkflowApproval, reason string) {
 	e.mutex.Lock()
 	execution, exists := e.executions[rec.ExecutionID]
@@ -811,12 +818,20 @@ func (e *Engine) failRunOfApproval(rec *business.WorkflowApproval, reason string
 		// run record. When that record cannot be read the run is not rewritten: a
 		// write without it would make a run another tenant owns look owned by the run
 		// tenant for good.
-		record, err := e.storedRunRecord(rec.TenantID, rec.ExecutionID)
+		stored, err := e.storedRun(rec.TenantID, rec.ExecutionID)
 		if err != nil {
 			e.logger.Warn("Run of an approval not marked failed: its stored record could not be read",
 				"execution_id", logging.SanitizeLogValue(rec.ExecutionID),
 				"error", logging.SanitizeLogValue(err.Error()))
 			return
+		}
+		var record *RunRecord
+		if stored != nil {
+			if rec.Status == business.ApprovalStatusExpired && stored.Status.IsTerminal() {
+				e.endCheckpointBinding(rec)
+				return
+			}
+			record = stored.Record
 		}
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
@@ -850,19 +865,25 @@ func (e *Engine) failRunOfApproval(rec *business.WorkflowApproval, reason string
 // this node holds, else from the checkpoint when it can still be read. A run that another run
 // called leaves the binding to that run.
 func (e *Engine) endBindingOfApproval(rec *business.WorkflowApproval, execution *WorkflowExecution) {
-	if execution.noScripts {
+	switch {
+	case execution.noScripts:
+	case execution.Restricted == nil:
+		e.endCheckpointBinding(rec)
+	case e.endRunBinding != nil:
+		e.endRunBinding(context.Background(), *execution.Restricted)
+	}
+}
+
+// endCheckpointBinding ends the run binding the checkpoint of rec holds, for a run this node
+// does not hold.
+func (e *Engine) endCheckpointBinding(rec *business.WorkflowApproval) {
+	if e.endRunBinding == nil || e.secrets == nil {
 		return
 	}
-	run := execution.Restricted
-	if run == nil && e.endRunBinding != nil && e.secrets != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), approvalStoreTimeout)
-		defer cancel()
-		if cp, err := e.loadCheckpoint(ctx, rec); err == nil && !cp.NoScripts {
-			run = cp.Restricted
-		}
-	}
-	if run != nil && e.endRunBinding != nil {
-		e.endRunBinding(context.Background(), *run)
+	ctx, cancel := context.WithTimeout(context.Background(), approvalStoreTimeout)
+	defer cancel()
+	if cp, err := e.loadCheckpoint(ctx, rec); err == nil && !cp.NoScripts && cp.Restricted != nil {
+		e.endRunBinding(context.Background(), *cp.Restricted)
 	}
 }
 
@@ -881,9 +902,7 @@ func (e *Engine) RecoverApprovals(ctx context.Context) error {
 		errs = append(errs, fmt.Errorf("expire due approvals: %w", err))
 	}
 	for _, rec := range expired {
-		if cancelled, _ := e.cancelledAtItsGate(ctx, rec); !cancelled {
-			e.failRunOfApproval(rec, "approval timed out before a decision was made")
-		}
+		e.failRunOfApproval(rec, "approval timed out before a decision was made")
 		e.deleteCheckpoint(rec.CheckpointRef)
 	}
 
