@@ -560,6 +560,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
   later entries were not on disk. A start now uses one file of each log, where it could
   use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
+- A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
+  an approval step continued when the approval was approved later. The cancel now closes the
+  approval, which then takes no decision (`409`), and an approval that is still pending for a run
+  cancelled before the upgrade starts nothing. A cancel that comes after the decision is refused
+  with `409` `EXECUTION_NOT_WAITING`. A run cancelled right after its start no longer shows
+  `running` for a moment.
+- The state of a run that waited at an approval step is the same on every controller node after the
+  approval (Epic #6490). The node that started it kept showing `awaiting_approval`.
+- Running a trigger now with no input no longer logs a warning about the request body (Epic #6490).
 - The `error_handling`, `tags`, `monitoring` and `workflow_path` of a trigger are kept after a
   controller restart and on every node (Epic #6490). They were lost when a trigger was loaded from
   the store, and the first fire after that removed them from the store too. **Action:** read the

@@ -893,8 +893,10 @@ func (e *Engine) runWorkflowSteps(execution *WorkflowExecution, workflow Workflo
 	// released by Done sees the terminal state already written through.
 	defer func() { storedTerminal = e.saveExecution(execution) }()
 
-	execution.SetStatus(StatusRunning)
-	e.persistExecution(execution)
+	// A run cancelled before it got here stays cancelled: its context is done, so no step runs.
+	if execution.SetStatus(StatusRunning) {
+		e.persistExecution(execution)
+	}
 
 	defer func() {
 		if r := recover(); r != nil {
@@ -1591,7 +1593,11 @@ func (e *Engine) executeConditionalStep(ctx context.Context, step Step, executio
 	return e.executeSteps(ctx, step.Steps, execution)
 }
 
-// CancelExecution cancels a running workflow execution
+// CancelExecution cancels a workflow execution this node runs, or one that waits for an
+// approval. A cancelled run stays cancelled on every node and after a restart: its approval
+// is closed in the store. When that fails it returns an error, and a run that waits still
+// waits. An execution that completed or failed before the cancel is ErrExecutionEnded; a
+// second cancel of a cancelled one is not an error.
 func (e *Engine) CancelExecution(executionID string) error {
 	e.mutex.RLock()
 	execution, exists := e.executions[executionID]
@@ -1601,12 +1607,37 @@ func (e *Engine) CancelExecution(executionID string) error {
 		return fmt.Errorf("%w: %s", ErrExecutionNotFound, executionID)
 	}
 
-	if execution.Cancel != nil {
-		execution.Cancel()
-		execution.Finish(StatusCancelled, time.Now(), "", nil)
-		e.persistExecution(execution)
+	if execution.Cancel == nil {
+		return nil
 	}
+	// A run at work is cancelled before its context is, so a step that swallows the
+	// interruption cannot complete the run in between.
+	waits := execution.cancelUnlessWaiting(time.Now())
+	execution.Cancel()
+	execution.gateMu.Lock()
+	defer execution.gateMu.Unlock()
+	if execution.endedUncancelled() {
+		return ErrExecutionEnded
+	}
+	if waits {
+		return e.cancelWaiting(execution)
+	}
+	e.persistExecution(execution)
+	err := e.closeGates(execution)
+	e.dropCheckpoint(execution)
+	return err
+}
 
+// cancelWaiting cancels a run that waits at its gate. The approval is closed first: when that
+// fails the run still waits. The caller holds execution.gateMu.
+func (e *Engine) cancelWaiting(execution *WorkflowExecution) error {
+	if err := e.closeGates(execution); err != nil {
+		return err
+	}
+	execution.Finish(StatusCancelled, time.Now(), "", nil)
+	e.persistExecution(execution)
+	e.dropCheckpoint(execution)
+	e.endGrantBinding(execution)
 	return nil
 }
 
@@ -1620,13 +1651,9 @@ func (e *Engine) PauseExecution(executionID string) error {
 		return fmt.Errorf("execution not found: %s", executionID)
 	}
 
-	currentStatus := execution.GetStatus()
-	if currentStatus != StatusRunning {
-		return fmt.Errorf("cannot pause execution in status: %s", currentStatus)
+	if execution.GetStatus() != StatusRunning || !execution.SetStatus(StatusPaused) {
+		return fmt.Errorf("cannot pause execution in status: %s", execution.GetStatus())
 	}
-
-	// Set execution status to paused
-	execution.SetStatus(StatusPaused)
 
 	e.logger.Info("Paused workflow execution",
 		"execution_id", executionID,
@@ -1645,13 +1672,9 @@ func (e *Engine) ResumeExecution(executionID string) error {
 		return fmt.Errorf("execution not found: %s", executionID)
 	}
 
-	currentStatus := execution.GetStatus()
-	if currentStatus != StatusPaused {
-		return fmt.Errorf("cannot resume execution in status: %s", currentStatus)
+	if execution.GetStatus() != StatusPaused || !execution.SetStatus(StatusRunning) {
+		return fmt.Errorf("cannot resume execution in status: %s", execution.GetStatus())
 	}
-
-	// Set execution status back to running
-	execution.SetStatus(StatusRunning)
 
 	e.logger.Info("Resumed workflow execution",
 		"execution_id", executionID,

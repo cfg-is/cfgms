@@ -2444,10 +2444,11 @@ paths:
 
   /workflows/{id}/executions/{exec_id}/cancel:
     post:
-      summary: Cancel a running workflow execution
+      summary: Cancel a workflow execution that runs or waits for an approval
       description: >-
         Requires workflow:cancel. The execution is found as on get; only the controller
-        node running it can cancel it.
+        node that runs it, or on which it began to wait, can cancel it. The approval of a
+        cancelled execution takes no decision any more.
       operationId: cancelWorkflowExecution
       tags:
         - Workflows
@@ -2472,9 +2473,11 @@ paths:
         '404':
           description: As on get, or no live owner of the execution on this node
         '409':
-          description: The execution is already completed, failed or cancelled
+          description: >-
+            The execution is already completed, failed or cancelled, or (EXECUTION_NOT_WAITING) its
+            approval was decided or has expired since it began to wait on this node
         '500':
-          description: The cancel failed
+          description: The cancel failed; an execution that waited for an approval still waits
         '503':
           description: Workflow engine not available
 
@@ -2724,7 +2727,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Approval already decided or expired
+          description: Approval already decided or expired, or its run was cancelled
 
   /rbac/permissions:
     get:
@@ -6989,7 +6992,7 @@ components:
           type: string
         status:
           type: string
-          enum: [pending, approved, rejected, expired]
+          enum: [pending, approved, rejected, expired, cancelled]
         requested_at:
           type: string
           format: date-time

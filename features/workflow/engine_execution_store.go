@@ -37,6 +37,10 @@ const (
 // on this node or in the durable store.
 var ErrExecutionNotFound = errors.New("execution not found")
 
+// ErrExecutionEnded is returned by CancelExecution for an execution that completed or failed
+// before the cancel.
+var ErrExecutionEnded = errors.New("execution has already ended")
+
 // WithExecutionStore gives the engine the durable store execution history is written
 // through to, which makes it readable from every controller node and across restarts.
 // Without one, executions are node-local and lost on restart.
@@ -431,20 +435,30 @@ func (e *Engine) recordStepResult(execution *WorkflowExecution, key string, resu
 }
 
 // GetExecution returns a copy of the execution for (tenantID, executionID). A run this
-// node owns answers from its live in-memory state; any other answers from the durable
-// store, so a run is readable from every node and after a restart. An execution that
-// belongs to another tenant is reported as not found.
+// node owns answers from its live in-memory state, unless another node continued it after an
+// approval; any other answers from the durable store, so a run is readable from every node
+// and after a restart. An execution that belongs to another tenant is reported as not found.
 func (e *Engine) GetExecution(ctx context.Context, tenantID, executionID string) (*WorkflowExecution, error) {
 	e.mutex.RLock()
 	execution, exists := e.executions[executionID]
 	e.mutex.RUnlock()
 
 	if exists && execution.TenantID == tenantID {
+		if e.continuedElsewhere(ctx, execution) {
+			if stored, err := e.storedExecution(ctx, tenantID, executionID); err == nil {
+				return stored, nil
+			}
+		}
 		return copyExecution(execution), nil
 	}
 	if e.executionStore == nil {
 		return nil, fmt.Errorf("%w: %s", ErrExecutionNotFound, executionID)
 	}
+	return e.storedExecution(ctx, tenantID, executionID)
+}
+
+// storedExecution reads the execution from the durable store.
+func (e *Engine) storedExecution(ctx context.Context, tenantID, executionID string) (*WorkflowExecution, error) {
 	rec, err := e.executionStore.Get(ctx, tenantID, executionID)
 	if errors.Is(err, business.ErrWorkflowExecutionNotFound) {
 		return nil, fmt.Errorf("%w: %s", ErrExecutionNotFound, executionID)
@@ -480,31 +494,20 @@ func (e *Engine) storedRunRecord(tenantID, executionID string) (*RunRecord, erro
 }
 
 // ListExecutions returns tenantID's executions, newest first: the durable history
-// plus any run this node owns, the live state winning for a run in both.
+// plus any run this node owns, the live state winning for a run in both, except for one that
+// another node continued after an approval.
 func (e *Engine) ListExecutions(ctx context.Context, tenantID string) ([]*WorkflowExecution, error) {
-	byID := make(map[string]*WorkflowExecution)
-	if e.executionStore != nil {
-		recs, err := e.executionStore.List(ctx, tenantID, "", 0)
-		if err != nil {
-			return nil, fmt.Errorf("list executions: %w", err)
-		}
-		for _, rec := range recs {
-			ex, err := executionFromRecord(rec)
-			if err != nil {
-				e.logExecutionStoreFailure("decode", rec.ExecutionID, err)
-				continue
-			}
-			byID[ex.ID] = ex
+	byID, err := e.storedExecutions(ctx, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	held := e.heldExecutions(tenantID)
+	continued := e.continuedRuns(ctx, tenantID, held)
+	for _, execution := range held {
+		if byID[execution.ID] == nil || !continued[execution.ID] {
+			byID[execution.ID] = copyExecution(execution)
 		}
 	}
-
-	e.mutex.RLock()
-	for id, execution := range e.executions {
-		if execution.TenantID == tenantID {
-			byID[id] = copyExecution(execution)
-		}
-	}
-	e.mutex.RUnlock()
 
 	executions := make([]*WorkflowExecution, 0, len(byID))
 	for _, ex := range byID {
@@ -517,6 +520,41 @@ func (e *Engine) ListExecutions(ctx context.Context, tenantID string) ([]*Workfl
 		return executions[a].ID > executions[b].ID
 	})
 	return executions, nil
+}
+
+// storedExecutions reads the durable history of tenantID, by execution ID. A record that
+// cannot be decoded is logged and left out.
+func (e *Engine) storedExecutions(ctx context.Context, tenantID string) (map[string]*WorkflowExecution, error) {
+	byID := make(map[string]*WorkflowExecution)
+	if e.executionStore == nil {
+		return byID, nil
+	}
+	recs, err := e.executionStore.List(ctx, tenantID, "", 0)
+	if err != nil {
+		return nil, fmt.Errorf("list executions: %w", err)
+	}
+	for _, rec := range recs {
+		ex, err := executionFromRecord(rec)
+		if err != nil {
+			e.logExecutionStoreFailure("decode", rec.ExecutionID, err)
+			continue
+		}
+		byID[ex.ID] = ex
+	}
+	return byID, nil
+}
+
+// heldExecutions returns the executions of tenantID this node holds.
+func (e *Engine) heldExecutions(tenantID string) []*WorkflowExecution {
+	e.mutex.RLock()
+	defer e.mutex.RUnlock()
+	var held []*WorkflowExecution
+	for _, execution := range e.executions {
+		if execution.TenantID == tenantID {
+			held = append(held, execution)
+		}
+	}
+	return held
 }
 
 // copyExecution returns a copy of execution built from its thread-safe getters; status, end time
