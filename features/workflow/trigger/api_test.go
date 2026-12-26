@@ -23,6 +23,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	_ "github.com/cfgis/cfgms/pkg/logging/providers/file" // registers the "file" provider used by TestAPIHandler_SanitizesTriggerIDInLogFile
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // passThroughGate registers a route with no permission gate: these tests exercise the
@@ -305,7 +306,7 @@ func TestAPIHandler_HandleListTriggers(t *testing.T) {
 // file sanitized end-to-end.
 //
 // Global logging state is process-wide; this test cannot run t.Parallel()
-// and must be the only test in this package touching it.
+// and, like the test below, must not run beside another one that touches it.
 func TestAPIHandler_SanitizesTriggerIDInLogFile(t *testing.T) {
 	if manager := logging.GetGlobalLoggingManager(); manager != nil {
 		_ = manager.Close()
@@ -1172,4 +1173,21 @@ func TestAPIHandler_TriggerResponsesCarryNoFireHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, got, 1)
 	assert.Equal(t, "x", got[0].WorkflowExecutionID)
+}
+
+// The log line about an execution body that does not decode has nothing of the body, which
+// is the input of the run.
+func TestAPIHandler_LogsNoExecutionInput(t *testing.T) {
+	logDir := pkgtesting.LogToFile(t)
+	router := newTestTriggerRouter(NewAPIHandler(newRealTriggerManager()))
+	req := withTestTenant(httptest.NewRequest(http.MethodPost, "/triggers/test-id/execute", strings.NewReader(`{"n":48215577e999}`)))
+	router.ServeHTTP(httptest.NewRecorder(), req)
+
+	require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
+	logged := false
+	for _, entry := range pkgtesting.ReadLogEntries(t, logDir) {
+		logged = logged || entry["message"] == "Failed to decode execution data"
+		assert.NotContains(t, fmt.Sprint(entry), "48215577")
+	}
+	assert.True(t, logged)
 }

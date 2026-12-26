@@ -37,6 +37,7 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -311,7 +312,9 @@ func (c *HTTPClient) executeSingleRequest(ctx context.Context, httpConfig *HTTPC
 	// Read response body
 	body, err := io.ReadAll(io.LimitReader(resp.Body, c.config.MaxResponseBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read response body: %w", err)
+		// Like an error of the round trip: its text can quote what the server sent, so the
+		// steps report it by its class (sanitizeOutboundError).
+		return nil, &url.Error{Op: "read answer of", URL: httpConfig.URL, Err: err}
 	}
 	if int64(len(body)) > c.config.MaxResponseBodyBytes {
 		return nil, fmt.Errorf("response body exceeds %d byte limit", c.config.MaxResponseBodyBytes)
@@ -485,7 +488,7 @@ func (c *HTTPClient) validateHTTPConfig(httpConfig *HTTPConfig) error {
 		"PATCH": true, "HEAD": true, "OPTIONS": true,
 	}
 	if !validMethods[method] {
-		return fmt.Errorf("invalid HTTP method: %s", httpConfig.Method)
+		return errors.New("invalid HTTP method (want GET, POST, PUT, DELETE, PATCH, HEAD or OPTIONS)")
 	}
 
 	return nil

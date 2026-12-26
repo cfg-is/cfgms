@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/pkg/logging"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // A run that fails keeps its stack trace and variable state on the engine's own object,
@@ -24,7 +25,7 @@ import (
 // Global logging state is process-wide: this test does not run in parallel and, like
 // TestDebugAPI_SanitizesActionInLogFile, restores it on cleanup.
 func TestEngineReads_ScrubErrorsButLogKeepsFullError(t *testing.T) {
-	logDir := logToFile(t)
+	logDir := pkgtesting.LogToFile(t)
 
 	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	e := NewEngine(NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithExecutionStore(store))
@@ -81,7 +82,7 @@ func TestEngineReads_ScrubErrorsButLogKeepsFullError(t *testing.T) {
 	// line of the run has the value of one.
 	require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
 	found := false
-	for _, entry := range readLogEntries(t, logDir) {
+	for _, entry := range pkgtesting.ReadLogEntries(t, logDir) {
 		line, err := json.Marshal(entry)
 		require.NoError(t, err)
 		assert.NotContains(t, string(line), "run-variable-value")
@@ -105,38 +106,6 @@ func TestEngineReads_ScrubErrorsButLogKeepsFullError(t *testing.T) {
 	storedJSON, _ := json.Marshal(stored.ErrorDetails)
 	liveJSON, _ := json.Marshal(got.ErrorDetails)
 	assert.JSONEq(t, string(liveJSON), string(storedJSON))
-}
-
-// logToFile makes the process log to a file in the directory that it returns, until the
-// end of the test.
-func logToFile(t *testing.T) string {
-	t.Helper()
-	if manager := logging.GetGlobalLoggingManager(); manager != nil {
-		_ = manager.Close()
-	}
-	logging.InitializeGlobalLoggerFactory("", "")
-	logDir := t.TempDir()
-	require.NoError(t, logging.InitializeGlobalLogging(&logging.LoggingConfig{
-		Provider:      "file",
-		Level:         "DEBUG",
-		ServiceName:   "test-service",
-		Component:     "workflow",
-		AsyncWrites:   false,
-		BatchSize:     1,
-		FlushInterval: time.Second,
-		Config: map[string]interface{}{
-			"directory": logDir, "file_prefix": "test", "max_file_size": 1024 * 1024,
-			"max_files": 5, "compress_rotated": false,
-		},
-	}))
-	logging.InitializeGlobalLoggerFactory("test-service", "workflow")
-	t.Cleanup(func() {
-		if manager := logging.GetGlobalLoggingManager(); manager != nil {
-			_ = manager.Close()
-		}
-		logging.InitializeGlobalLoggerFactory("", "")
-	})
-	return logDir
 }
 
 func assertCleanRead(t *testing.T, read *WorkflowExecution, where string) {

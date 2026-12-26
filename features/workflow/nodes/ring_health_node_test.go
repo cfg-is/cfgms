@@ -322,7 +322,7 @@ func TestRingHealthNode_ConfiguredTenantMismatch_Refused(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
 	assert.Contains(t, err.Error(), "tenant-a")
-	assert.Contains(t, err.Error(), "tenant-b")
+	assert.NotContains(t, err.Error(), "tenant-b")
 }
 
 func TestRingHealthNode_FleetQueryError_ReturnsError(t *testing.T) {
