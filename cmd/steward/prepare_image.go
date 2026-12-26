@@ -56,6 +56,7 @@ func identityFileNames() []string {
 		pendingStateFileName,         // pending registration (holds a client key)
 		refreshPendingStateFileName,  // queued re-admission request
 		readmitPaceFileName,          // re-admission pacing
+		cloneMarkerFileName,          // steward ID and controller root of a discarded identity
 		certRevocationFileName,       // revocation list of the issued credential
 		certSigningCursorFileName,    // signing certificate cursor of the old identity
 	}
@@ -76,6 +77,8 @@ Removed, from the certificate store directory (--cert-store-dir):
   steward-pending.json           pending registration state
   steward-refresh-pending.json   queued re-admission request
   steward-readmit-pace.json      re-admission pacing
+  steward-clone-of.json          steward ID and controller root of an identity
+                                 this machine discarded when it re-keyed
   revocation.json                revocation list of the issued credential
   signing-cursor.json            signing certificate cursor
   ca/                            local certificate-store CA and its key

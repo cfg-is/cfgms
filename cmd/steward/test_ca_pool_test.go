@@ -78,7 +78,7 @@ func generatePooledCA(t *testing.T) *pooledCA {
 	dir := t.TempDir()
 	mgr, err := cert.NewManager(&cert.ManagerConfig{
 		StoragePath: dir,
-		CAConfig:    &cert.CAConfig{Organization: "CFGMS Steward Test CA", Country: "US", ValidityDays: 30},
+		CAConfig:    &cert.CAConfig{Organization: "CFGMS Steward Test CA", Country: "US", ValidityDays: 30, PathLength: 1, PathLengthSet: true},
 	})
 	require.NoError(t, err)
 	ca := &pooledCA{}

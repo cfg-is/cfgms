@@ -8,6 +8,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -94,6 +95,8 @@ func writeCACertIfSet(caCertPEM, destPath string) error {
 // writeCACert writes caCertPEM to destPath with mode 0444, creating any missing
 // parent directories. ADR-013 §3: the pinned CA is public material; 0444 (immutable
 // to non-root) makes it tamper-evident without hiding it.
+// A present file is removed first: it is read-only, and Windows does not open such
+// a file for writing.
 func writeCACert(caCertPEM, destPath string) error {
 	cert, err := parseSingleCACert(caCertPEM)
 	if err != nil {
@@ -104,6 +107,9 @@ func writeCACert(caCertPEM, destPath string) error {
 	// public CA certificate; no private key is stored by this helper.
 	if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
 		return fmt.Errorf("failed to create CA cert directory: %w", err)
+	}
+	if err := os.Remove(destPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("failed to replace CA cert: %w", err)
 	}
 	return os.WriteFile(destPath, cleanPEM, 0444) // #nosec G306 -- CA cert is public material; 0444 per ADR-013 §3
 }

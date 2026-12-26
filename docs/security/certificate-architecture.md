@@ -139,8 +139,9 @@ silent dual-identity is possible.
    ```
 4. Start the controller normally.
 
-All stewards must re-register after the CA is wiped, since the signing certificate will
-have a new key.
+All stewards must be enrolled again after the CA is wiped. An enrolled steward refuses the
+new CA, so a person does this on each device; see
+[Moving a steward to another controller root](../deployment/steward-refresh-management.md#moving-a-steward-to-another-controller-root).
 
 ### Why there is no migration command
 

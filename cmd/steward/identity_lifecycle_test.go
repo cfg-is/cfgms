@@ -60,6 +60,8 @@ type lifecycleHarness struct {
 
 	server   *grpcCP.Provider
 	endpoint *testEndpoint
+	// heartbeats holds the first heartbeats the controller received.
+	heartbeats chan *cpTypes.Heartbeat
 
 	mu         sync.Mutex
 	handshakes []string // serial of the client certificate presented on each handshake
@@ -99,9 +101,16 @@ func newLifecycleHarnessMode(t *testing.T, completeMode string, initialAge, init
 // address and the server certificate.
 func newLifecycleServer(t *testing.T, completeMode string, renewedLifetime time.Duration) (*lifecycleHarness, string, string) {
 	t.Helper()
-	controller := newReadmitTestController(t, completeMode)
+	return newLifecycleServerOn(t, newReadmitTestController(t, completeMode), renewedLifetime)
+}
+
+// newLifecycleServerOn is newLifecycleServer for an existing controller. The
+// transport trusts client certificates under the CA the controller names now.
+func newLifecycleServerOn(t *testing.T, controller *readmitTestController, renewedLifetime time.Duration) (*lifecycleHarness, string, string) {
+	t.Helper()
 	controller.lifetime = renewedLifetime
-	h := &lifecycleHarness{controller: controller, dir: t.TempDir(), ks: newReadmitKeyStore(t)}
+	h := &lifecycleHarness{controller: controller, dir: t.TempDir(), ks: newReadmitKeyStore(t),
+		heartbeats: make(chan *cpTypes.Heartbeat, 16)}
 	h.endpoint = newTestEndpoint(t, h.ks.DeviceID())
 
 	serverCert := controller.serverCert
@@ -132,6 +141,13 @@ func newLifecycleServer(t *testing.T, completeMode string, renewedLifetime time.
 		"grpc_server": grpcServer,
 	}))
 	require.NoError(t, server.Start(context.Background()))
+	require.NoError(t, server.SubscribeHeartbeats(context.Background(), func(_ context.Context, hb *cpTypes.Heartbeat) error {
+		select {
+		case h.heartbeats <- hb:
+		default:
+		}
+		return nil
+	}))
 	require.NoError(t, server.SubscribeEvents(context.Background(), nil, h.endpoint.recordEvent))
 	require.NoError(t, server.SubscribeResponses(context.Background(), h.endpoint.recordResponse))
 	transportpb.RegisterStewardTransportServer(grpcServer, &testTransportServer{control: server.ServerHandler(), endpoint: h.endpoint})
