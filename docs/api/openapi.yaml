@@ -327,7 +327,7 @@ paths:
                   last_checked:
                     type: string
                     format: date-time
-                    description: Time of the latest DNA snapshot, or of the last heartbeat without one
+                    description: Same time as `last_seen` of the steward, its last heartbeat or authenticated connection; not the time of its last DNA sync
                   alert_level:
                     type: string
                     enum: [info, warning, critical]
