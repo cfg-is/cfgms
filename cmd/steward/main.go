@@ -204,11 +204,15 @@ func connectGuarded(s *subsystemState, logger logging.Logger, connect func() (*c
 	return connect()
 }
 
-// isTrustDowngrade returns true when err is a trust-source downgrade rejection
-// from checkTrustDowngrade or tryReconnectWithStoredIdentity. These are
-// integrity decisions that must not be silently retried. (Issue #2034)
+// errTrustDowngrade is the trust-source downgrade rejection of checkTrustDowngrade
+// and tryReconnectWithStoredIdentity.
+var errTrustDowngrade = errors.New("trust downgrade rejected")
+
+// isTrustDowngrade reports whether err is errTrustDowngrade: an integrity decision
+// that must not be silently retried (Issue #2034). It compares the error value, not
+// its text.
 func isTrustDowngrade(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "trust downgrade rejected")
+	return errors.Is(err, errTrustDowngrade)
 }
 
 // status returns "degraded" when any tracked subsystem is not yet ready,
@@ -284,9 +288,9 @@ func checkTrustDowngrade(current TrustSource, currentCAPEM string, id *StewardId
 		return nil
 	}
 	if current < stored {
-		return fmt.Errorf("trust downgrade rejected: enrolled with %s (level %d); "+
+		return fmt.Errorf("%w: enrolled with %s (level %d); "+
 			"cannot re-enroll with %s (level %d) — wipe identity to change trust anchor",
-			id.TrustMode, stored, trustModeString(current), current)
+			errTrustDowngrade, id.TrustMode, stored, trustModeString(current), current)
 	}
 	if current >= trustSourceInstallPinned && id.CAPinFingerprint != "" && currentCAPEM != "" {
 		fp, err := computeCAPEMFingerprint(currentCAPEM)
@@ -420,17 +424,26 @@ func checkFirstRegistrationCA(caPEM string) error {
 }
 
 // establishControllerCATrust applies the controller-CA trust rules for an
-// approved registration before its identity is persisted: the baked root list
-// check at first registration (Issue #5730), then CA pin recording for TOFU
-// and install-pinned modes (recordControllerCAPin).
+// approved registration before its identity is persisted. An enrolled steward
+// takes only its pinned root (controller_root.go). A first registration is checked
+// against the baked root list (Issue #5730). Then the CA pin is recorded for the
+// TOFU and install-pinned modes (recordControllerCAPin).
 func establishControllerCATrust(
 	reg *approvedRegistration,
 	persistedID *StewardIdentity,
+	certStoreDir string,
 	trustSrc TrustSource,
 	installCAPEM string,
 	priorCAPinFingerprint string,
 	logger logging.Logger,
 ) error {
+	if err := acceptEnrolledRoot(reg, certStoreDir, trustSrc, installCAPEM); err != nil {
+		return err
+	}
+	if reg.rootAccepted {
+		persistedID.CACertPEM = reg.CACert
+		return recordAcceptedRoot(reg.CACert, persistedID, trustSrc)
+	}
 	// A build carrying a baked root list refuses, at first registration, a
 	// controller CA that is not in it (Issue #5730). Nothing is persisted.
 	if priorCAPinFingerprint == "" && (trustSrc == trustSourceTOFU || trustSrc == trustSourceCompileBaked) {
@@ -454,7 +467,7 @@ func recordControllerCAPin(
 	switch trustSrc {
 	case trustSourceTOFU:
 		if reg.CACert != "" {
-			if err := pinTOFUCA(defaultPlatformCACertPath(), reg.CACert, persistedID); err != nil {
+			if err := pinTOFUCA(platformCACertPath(), reg.CACert, persistedID); err != nil {
 				return fmt.Errorf("TOFU CA pin failed: %w", err)
 			}
 			// Persist and trust only the verified single-certificate re-encoding.
@@ -1550,7 +1563,7 @@ func httpsBaseOf(raw string) string {
 
 // buildHTTPConfig constructs an HTTPConfig from environment variables and the provided arguments.
 func buildHTTPConfig(controllerURL string, timeout time.Duration, logger logging.Logger) *registration.HTTPConfig {
-	return buildHTTPConfigWithPlatformPath(controllerURL, timeout, defaultPlatformCACertPath(), logger)
+	return buildHTTPConfigWithPlatformPath(controllerURL, timeout, platformCACertPath(), logger)
 }
 
 // buildHTTPConfigWithPlatformPath is the testable core of buildHTTPConfig.
@@ -1580,7 +1593,7 @@ func buildHTTPConfigForInstallPinned(controllerURL string, timeout time.Duration
 // checking in priority order: env var override, platform-standard installer path,
 // then empty string (system trust store). See doResolveRegistrationCACertPath for logic.
 func resolveRegistrationCACertPath(logger logging.Logger) string {
-	return doResolveRegistrationCACertPath(logger, defaultPlatformCACertPath())
+	return doResolveRegistrationCACertPath(logger, platformCACertPath())
 }
 
 // doResolveRegistrationCACertPath is the testable core of resolveRegistrationCACertPath.
@@ -1606,6 +1619,10 @@ func doResolveRegistrationCACertPath(logger logging.Logger, platformPath string)
 	logger.Info("No CA cert found; using system trust store")
 	return ""
 }
+
+// platformCACertPath returns the controller CA file of this host. Tests point it at a
+// temporary directory.
+var platformCACertPath = defaultPlatformCACertPath
 
 // defaultPlatformCACertPath returns the OS-specific path where the installer writes
 // the controller CA cert, mirroring the path convention used by the install package.
@@ -1656,6 +1673,9 @@ type approvedRegistration struct {
 	// to (but not including) CACert (Issue #3778). Empty for a self-hosted,
 	// root-only controller.
 	IssuerChain string
+	// rootAccepted is set once CACert passed the comparison with the pinned root of
+	// an enrolled steward (controller_root.go).
+	rootAccepted bool
 }
 
 // loadConnectedRuntimeConfig loads the local configuration of a connected
@@ -1709,6 +1729,13 @@ func loadConnectedRuntimeConfig(publicBeta bool) (stewardconfig.StewardConfig, e
 // trustSrc and installCAPEM implement the ADR-013 §3 trust anchoring model (Issue #1517).
 // installCAPEM is non-empty only for install-pinned mode; TOFU and compile-baked pass "".
 func registerAndConnect(ctx context.Context, token, controllerURL string, trustSrc TrustSource, installCAPEM string, ks identity.KeyStore, publicBeta bool, logger logging.Logger) (*client.TransportClient, error) {
+	tc, err := connectSequence(ctx, token, controllerURL, trustSrc, installCAPEM, ks, publicBeta, logger)
+	reportControllerRoot(tc, err, logger)
+	return tc, err
+}
+
+// connectSequence is registerAndConnect without the report of a refused root.
+func connectSequence(ctx context.Context, token, controllerURL string, trustSrc TrustSource, installCAPEM string, ks identity.KeyStore, publicBeta bool, logger logging.Logger) (*client.TransportClient, error) {
 	logger.Info("Starting steward connect sequence")
 
 	// A rejected local config never blocks connecting: the strict settings are
@@ -1838,9 +1865,10 @@ func registerNewDevice(
 	logger logging.Logger,
 ) (*client.TransportClient, error) {
 	tc, err := registerWithToken(ctx, certStoreDir, token, controllerURL, trustSrc, installCAPEM, priorCAPinFingerprint, ks, cloneOf, runtimeCfg, publicBeta, logger)
-	if err == nil && cloneOf != "" && cloneReasonForMarker(certStoreDir, cloneOf) == "" {
-		// A broken-trust marker is kept: it records which old ID a link may
-		// rebind this device to, and is cleared only when that happens.
+	if err == nil && cloneOf != "" && cloneReasonForMarker(certStoreDir, cloneOf) == "" && hasIdentityOf(certStoreDir, ks) {
+		// The marker holds the controller root pin until an identity of this
+		// device does. A broken-trust marker is kept: it records which old ID a
+		// link may rebind this device to, and is cleared only when that happens.
 		_ = clearCloneMarker(certStoreDir)
 	}
 	return tc, err
@@ -1953,6 +1981,31 @@ func resumePendingRegistration(
 	return nil, false, nil
 }
 
+// newEnrollmentClient builds the client a registration with the token uses. For an
+// enrolled steward it accepts only a controller that matches the root pin.
+func newEnrollmentClient(certStoreDir, controllerURL string, trustSrc TrustSource, installCAPEM string, logger logging.Logger) (*registration.HTTPClient, error) {
+	root, err := loadControllerRoot(certStoreDir, trustSrc, installCAPEM)
+	if err != nil {
+		return nil, err
+	}
+	httpCfg := registrationHTTPConfig(controllerURL, trustSrc, installCAPEM, logger)
+	if root != nil {
+		httpCfg.CheckRoot = root.acceptRegistration
+	}
+	// Enrollment into a controller cluster is the one event allowed to clear the
+	// persisted Raft-term fence ratchet, so a rebuilt cluster (terms restart at 1)
+	// does not permanently lock this steward out (Issue #3437). The registration
+	// client clears it only after the enrollment response's certificate set verifies.
+	// The refresh path (refreshAndConnect) deliberately leaves CertStoreDir unset:
+	// re-issuing a certificate for the same cluster is not a cluster rebuild.
+	httpCfg.CertStoreDir = certStoreDir
+	httpClient, err := registration.NewHTTPClient(httpCfg)
+	if err != nil {
+		return nil, fmt.Errorf("failed to create HTTP registration client: %w", err)
+	}
+	return httpClient, nil
+}
+
 func registerWithToken(
 	ctx context.Context,
 	certStoreDir, token, controllerURL string,
@@ -1969,17 +2022,9 @@ func registerWithToken(
 	}
 	logger.Info("Registering steward via HTTP API")
 
-	httpCfg := registrationHTTPConfig(controllerURL, trustSrc, installCAPEM, logger)
-	// Enrollment into a controller cluster is the one event allowed to clear the
-	// persisted Raft-term fence ratchet, so a rebuilt cluster (terms restart at 1)
-	// does not permanently lock this steward out (Issue #3437). The registration
-	// client clears it only after the enrollment response's certificate set verifies.
-	// The refresh path (refreshAndConnect) deliberately leaves CertStoreDir unset:
-	// re-issuing a certificate for the same cluster is not a cluster rebuild.
-	httpCfg.CertStoreDir = certStoreDir
-	httpClient, err := registration.NewHTTPClient(httpCfg)
+	httpClient, err := newEnrollmentClient(certStoreDir, controllerURL, trustSrc, installCAPEM, logger)
 	if err != nil {
-		return nil, fmt.Errorf("failed to create HTTP registration client: %w", err)
+		return nil, err
 	}
 
 	pollTimeout := registrationPollTimeout(runtimeCfg)
@@ -1998,7 +2043,8 @@ func registerWithToken(
 	if errors.Is(err, registration.ErrDeviceAlreadyRegistered) && ks != nil && ks.DeviceID() != "" {
 		// The controller already holds a record for this device — typically the
 		// stored identity record was lost. Re-admit with the device key against that
-		// record instead of being refused forever (Issue #4532).
+		// record instead of being refused forever (Issue #4532). The identity is
+		// rebuilt from the response; the pinned root still comes from certStoreDir.
 		logger.Warn("Controller already has a record for this device; requesting re-admission with the device key")
 		return readmitWithDeviceKey(ctx, nil, ks, certStoreDir, token, controllerURL, trustSrc, installCAPEM, runtimeCfg, publicBeta, logger)
 	}
@@ -2014,10 +2060,10 @@ func registerWithToken(
 
 	// Immediate approval (HTTP 200): proceed directly to transport setup.
 	logger.Info("Registration successful via HTTP",
-		"steward_id", regResp.StewardID,
-		"tenant_id", regResp.TenantID,
-		"group", regResp.Group,
-		"transport_address", regResp.TransportAddress)
+		"steward_id", logging.SanitizeLogValue(regResp.StewardID),
+		"tenant_id", logging.SanitizeLogValue(regResp.TenantID),
+		"group", logging.SanitizeLogValue(regResp.Group),
+		"transport_address", logging.SanitizeLogValue(regResp.TransportAddress))
 
 	bundle := approvedRegistration{
 		StewardID:        regResp.StewardID,
@@ -2066,11 +2112,11 @@ func pollForApproval(
 
 		resp, err := httpClient.PollStatus(pollCtx, pendingID, regToken, currentInterval, jitter)
 		if err != nil {
-			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-				return nil, fmt.Errorf("registration approval timed out after %s; re-run with a fresh token if needed", pollTimeout)
+			if final := finalPollError(err, pollTimeout); final != nil {
+				return nil, final
 			}
 			// Transient network error — log and retry with unchanged interval.
-			logger.Warn("Transient error polling registration status; will retry", "error", err)
+			logger.Warn("Transient error polling registration status; will retry", "error", logging.SanitizeLogValue(err.Error()))
 			continue
 		}
 
@@ -2112,6 +2158,19 @@ func pollForApproval(
 	}
 }
 
+// finalPollError returns the error that ends the approval poll, or nil when err is
+// transient. A refused root is final: the controller delivers an approved
+// registration once, so polling on would never return it again.
+func finalPollError(err error, pollTimeout time.Duration) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return fmt.Errorf("registration approval timed out after %s; re-run with a fresh token if needed", pollTimeout)
+	case errors.Is(err, registration.ErrControllerRootRefused):
+		return err
+	}
+	return nil
+}
+
 // connectWithApprovedRegistration persists the steward identity from an approved
 // registration (immediate or manual-review poll), then builds and connects the
 // transport client. Shared by the immediate-approval and poll-approval paths to
@@ -2141,6 +2200,22 @@ func connectWithApprovedRegistration(
 	publicBeta bool,
 	logger logging.Logger,
 ) (*client.TransportClient, error) {
+	if _, err := persistApprovedRegistration(&reg, certStoreDir, trustSrc, installCAPEM, priorCAPinFingerprint, logger); err != nil {
+		return nil, err
+	}
+	return connectPersistedRegistration(ctx, reg, certStoreDir, token, controllerURL, runtimeCfg, publicBeta, logger)
+}
+
+// persistApprovedRegistration applies the controller-CA trust rules to reg and
+// stores the identity it describes. An error means that nothing was stored. stored
+// is false when only the write failed: the caller can still connect with reg.
+func persistApprovedRegistration(
+	reg *approvedRegistration,
+	certStoreDir string,
+	trustSrc TrustSource,
+	installCAPEM, priorCAPinFingerprint string,
+	logger logging.Logger,
+) (stored bool, err error) {
 	// An approved registration with no private key cannot form a usable mTLS
 	// identity (Issue #3780 follow-up). This is a defense-in-depth check: the
 	// normal case is caught earlier by re-registering instead of resuming a
@@ -2148,7 +2223,7 @@ func connectWithApprovedRegistration(
 	// with an empty key must fail loudly rather than fall through to connecting
 	// without mTLS.
 	if reg.ClientKey == "" {
-		return nil, fmt.Errorf("approved registration carries no usable steward private key — the key generated for its CSR did not survive to this point (e.g. a restart during the quarantine poll window); re-run registration with a fresh token")
+		return false, fmt.Errorf("approved registration carries no usable steward private key — the key generated for its CSR did not survive to this point (e.g. a restart during the quarantine poll window); re-run registration with a fresh token")
 	}
 
 	// Persist the identity record so that a subsequent restart can reconnect
@@ -2170,16 +2245,28 @@ func connectWithApprovedRegistration(
 		CAPinFingerprint:   priorCAPinFingerprint,
 	}
 
-	if err := establishControllerCATrust(&reg, &persistedID, trustSrc, installCAPEM, priorCAPinFingerprint, logger); err != nil {
-		return nil, err
+	if err := establishControllerCATrust(reg, &persistedID, certStoreDir, trustSrc, installCAPEM, priorCAPinFingerprint, logger); err != nil {
+		return false, err
 	}
 
 	if saveErr := saveIdentity(certStoreDir, persistedID); saveErr != nil {
-		logger.Warn("Failed to persist steward identity; next restart will re-register", "error", saveErr)
-	} else {
-		logger.Info("Steward identity persisted for restart reuse", "steward_id", persistedID.StewardID)
+		logger.Warn("Failed to persist steward identity; next restart will re-register", "error", logging.SanitizeLogValue(saveErr.Error()))
+		return false, nil
 	}
+	logger.Info("Steward identity persisted for restart reuse", "steward_id", logging.SanitizeLogValue(persistedID.StewardID))
+	return true, nil
+}
 
+// connectPersistedRegistration builds and connects the transport client of reg
+// after persistApprovedRegistration.
+func connectPersistedRegistration(
+	ctx context.Context,
+	reg approvedRegistration,
+	certStoreDir, token, controllerURL string,
+	runtimeCfg stewardconfig.StewardConfig,
+	publicBeta bool,
+	logger logging.Logger,
+) (*client.TransportClient, error) {
 	// Optionally load the local steward config to apply custom replay window,
 	// params-size limits, upgrade policy, and DNA refresh interval.
 	// If no config file is found (the common case when the steward is purely
@@ -2266,7 +2353,7 @@ func connectWithApprovedRegistration(
 	transportClient.SetOnDisconnect(dnaAdapter.stop)
 
 	logger.Info("Connected to controller via gRPC transport",
-		"transport_address", reg.TransportAddress)
+		"transport_address", logging.SanitizeLogValue(reg.TransportAddress))
 
 	sendInitialHeartbeat(ctx, transportClient, "Failed to send initial heartbeat", logger)
 
@@ -2432,6 +2519,10 @@ var errPersistedCAUnverifiable = errors.New("persisted CA does not verify agains
 
 var errStoredIdentityUnreachable = errors.New("controller not reachable with the stored identity")
 
+// errReadmittedIdentityNotStored marks a re-admission whose new identity was not
+// stored. The identity stored before is unchanged.
+var errReadmittedIdentityNotStored = errors.New("re-admission approved but its identity was not stored")
+
 // checkStoredIdentityUsable validates a loaded identity before it is used to
 // reconnect. It rewrites id.CACertPEM to its canonical single-certificate form.
 func checkStoredIdentityUsable(id *StewardIdentity, trustSrc TrustSource) error {
@@ -2440,9 +2531,9 @@ func checkStoredIdentityUsable(id *StewardIdentity, trustSrc TrustSource) error 
 	if id.TrustMode != "" {
 		stored := trustSourceFromMode(id.TrustMode)
 		if stored > 0 && trustSrc > 0 && trustSrc < stored {
-			return fmt.Errorf("trust downgrade rejected: enrolled with %s (level %d); "+
+			return fmt.Errorf("%w: enrolled with %s (level %d); "+
 				"current source is %s (level %d) — wipe identity to change trust anchor",
-				id.TrustMode, stored, trustModeString(trustSrc), trustSrc)
+				errTrustDowngrade, id.TrustMode, stored, trustModeString(trustSrc), trustSrc)
 		}
 	}
 
@@ -2884,15 +2975,17 @@ func completeRefreshWithFreshKeypair(
 // #4532). It runs whenever the stored identity cannot reconnect — not only when
 // the client certificate has expired — and after a 409 from registration, when
 // the controller already holds this device's record (id is then nil and the
-// identity is rebuilt from the response).
+// identity is rebuilt from the response). Either way the response is accepted only
+// when it matches the controller root pin (controller_root.go).
 //
 // A request the controller queues for approval is persisted with the private key
 // of its CSR; later calls collect the outcome through the claim endpoint instead
 // of filing a new request, so an approval is actually delivered.
 //
 // Returns *registration.RefreshPendingError (ErrRefreshPending) while queued,
-// ErrRefreshRejected when refused, and ErrRefreshUnknownDevice when the
-// controller has no record of the device. On success it reconnects.
+// ErrRefreshRejected when refused, ErrRefreshUnknownDevice when the controller has
+// no record of the device, and ErrControllerRootRefused when the response names
+// another controller root. On success it reconnects.
 func readmitWithDeviceKey(
 	ctx context.Context,
 	id *StewardIdentity,
@@ -2913,15 +3006,21 @@ func readmitWithDeviceKey(
 		return nil, err
 	}
 	readmittedSigningTrust(cred, id, logger)
-	tc, err := connectWithApprovedRegistration(ctx, cred.bundle, certStoreDir, token, controllerURL, cred.trustSrc, cred.pinCAPEM, cred.priorCAPin, runtimeCfg, publicBeta, logger)
+	stored, err := persistApprovedRegistration(&cred.bundle, certStoreDir, cred.trustSrc, cred.pinCAPEM, cred.priorCAPin, logger)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", errReadmittedIdentityNotStored, err)
+	}
+	tc, err := connectPersistedRegistration(ctx, cred.bundle, certStoreDir, token, controllerURL, runtimeCfg, publicBeta, logger)
 	if adopted {
 		// The identity is rewritten under the old steward ID before connecting,
 		// so the link is complete: this device now runs as the old steward.
 		finishLink(certStoreDir, tc)
 	}
+	if err != nil && !stored {
+		return nil, fmt.Errorf("%w: connect failed: %v", errReadmittedIdentityNotStored, err)
+	}
 	if err != nil {
-		// The new identity is already persisted (connectWithApprovedRegistration
-		// saves it before connecting), so the caller retries it as a stored
+		// The new identity is persisted, so the caller retries it as a stored
 		// identity rather than registering — which would 409 and re-admit again.
 		return nil, fmt.Errorf("%w: re-admitted identity stored but connect failed: %v", errStoredIdentityUnreachable, err)
 	}
@@ -3001,15 +3100,17 @@ func requestRefreshedCredential(
 		return nil, err
 	}
 
-	logger.Info("Re-admission approved; storing new certificate",
-		"steward_id", logging.SanitizeLogValue(stewardID))
-
-	refreshTrustSrc, priorCAPin, err := resolveRefreshTrust(trustSrc, id, completeResp.CACert)
+	keptCA, accepted, err := readmittedCA(certStoreDir, id, trustSrc, installCAPEM, completeResp, renewedKeyPEM)
 	if err != nil {
 		return nil, err
 	}
+	logger.Info("Re-admission approved; storing new certificate",
+		"steward_id", logging.SanitizeLogValue(stewardID))
+
+	refreshTrustSrc, priorCAPin := resolveRefreshTrust(trustSrc, id)
 
 	bundle := refreshedBundle(completeResp, renewedKeyPEM, id)
+	bundle.CACert, bundle.rootAccepted = keptCA, accepted
 	if bundle.StewardID == "" || bundle.TransportAddress == "" {
 		return nil, fmt.Errorf("re-admission response lacks the steward identity or transport address needed without a stored identity")
 	}
@@ -3121,9 +3222,8 @@ func fileFreshRefresh(
 
 // resolveRefreshTrust preserves the stored trust mode — the trust anchor is
 // already established, matching registerAndConnect's reconnect semantics. With
-// no stored identity the configured trust source applies. It also rejects a CA
-// swap against the fingerprint already pinned in id (Issue #4324 item 5).
-func resolveRefreshTrust(trustSrc TrustSource, id *StewardIdentity, responseCACert string) (TrustSource, string, error) {
+// no stored identity the configured trust source applies.
+func resolveRefreshTrust(trustSrc TrustSource, id *StewardIdentity) (TrustSource, string) {
 	refreshTrustSrc := trustSrc
 	priorCAPin := ""
 	if id != nil {
@@ -3131,19 +3231,17 @@ func resolveRefreshTrust(trustSrc TrustSource, id *StewardIdentity, responseCACe
 			refreshTrustSrc = stored
 		}
 		priorCAPin = id.CAPinFingerprint
-		if dgErr := checkTrustDowngrade(refreshTrustSrc, responseCACert, id); dgErr != nil {
-			return 0, "", fmt.Errorf("re-admission rejected: %w", dgErr)
-		}
 	}
 	if refreshTrustSrc == 0 {
 		refreshTrustSrc = trustSourceCompileBaked
 	}
-	return refreshTrustSrc, priorCAPin, nil
+	return refreshTrustSrc, priorCAPin
 }
 
 // refreshedBundle builds the credential bundle from a refresh response. The
 // stored identity stays authoritative for anything the response omits (older
-// controllers send no identity fields or transport address).
+// controllers send no identity fields or transport address). The caller sets the CA
+// (readmittedCA).
 func refreshedBundle(resp *registration.RefreshCompleteResponse, clientKeyPEM string, id *StewardIdentity) approvedRegistration {
 	bundle := approvedRegistration{
 		StewardID:        resp.StewardID,
@@ -3151,7 +3249,6 @@ func refreshedBundle(resp *registration.RefreshCompleteResponse, clientKeyPEM st
 		TransportAddress: resp.TransportAddress,
 		ClientCert:       resp.ClientCert,
 		ClientKey:        clientKeyPEM,
-		CACert:           resp.CACert,
 		ServerCert:       resp.ServerCert,
 		IssuerChain:      resp.IssuerChain,
 	}
@@ -3161,11 +3258,6 @@ func refreshedBundle(resp *registration.RefreshCompleteResponse, clientKeyPEM st
 	bundle.StewardID, bundle.TenantID = id.StewardID, id.TenantID
 	bundle.TransportAddress = firstNonEmpty(bundle.TransportAddress, id.TransportAddress)
 	bundle.ServerCert = firstNonEmpty(bundle.ServerCert, id.ServerCertPEM)
-	// A certificate-only response (a tampered steward's) omits the CA and
-	// signing certificate: the stored values stay, so an empty CA is never
-	// persisted over the pinned one. readmittedSigningTrust does the same for
-	// the signing certificates.
-	bundle.CACert = firstNonEmpty(bundle.CACert, id.CACertPEM)
 	return bundle
 }
 

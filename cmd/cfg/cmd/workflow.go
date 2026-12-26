@@ -129,11 +129,12 @@ Examples:
 	RunE: runWorkflowStatus,
 }
 
-// workflowCancelCmd cancels a running workflow execution.
+// workflowCancelCmd cancels a workflow execution that runs or waits for an approval.
 var workflowCancelCmd = &cobra.Command{
 	Use:   "cancel <execution-id>",
-	Short: "Cancel a running workflow execution",
-	Long: `Cancel a running workflow execution. Returns an error if the execution is already in a terminal state (completed, failed, or cancelled).
+	Short: "Cancel a workflow execution that runs or waits for an approval",
+	Long: `Cancel a workflow execution that runs or waits for an approval. The approval of a cancelled
+execution can no longer be approved or rejected. Returns an error if the execution is already in a terminal state (completed, failed, or cancelled).
 
 The execution ID is returned by 'cfg workflow run' and 'cfg workflow execute'. --tenant and --origin
 select the tenant and the holder as for 'cfg workflow status'.

@@ -130,9 +130,24 @@ On resume:
   gate stays recorded as failed.
 - A timeout is a rejection: the approval expires and the run fails with a recorded reason.
   `on_failure: continue` does not apply to a timeout.
-- Executions are node-local. The resuming node lists the run in its own executions;
-  other nodes do not. Authorization of a decision reads the tenant and state from the
+- Executions are node-local. The resuming node runs the steps after the gate; the node the
+  run waited on then answers its stored state. Authorization of a decision reads the tenant and state from the
   approval record, never from the engine's execution map.
+
+### Cancel at a gate
+
+`(*Engine).CancelExecution` of a run that waits at a gate first closes its approval in the
+store (status `cancelled`, a compare-and-set from pending) and deletes the checkpoint. The
+approval then leaves the pending list, and no node takes a decision on it or resumes the run.
+When the approval cannot be closed the cancel fails and the run still waits. When it was
+decided or expired before the cancel, the cancel is refused (`409` `EXECUTION_NOT_WAITING`): the node that took that
+step holds the run now.
+
+A run that a controller of an earlier release cancelled at its gate is stored as `cancelled` with
+an approval that is still pending and was never claimed. A decision on it resumes nothing.
+
+A cancel of a run after its approval marks the approval resumed, so no other node finishes the
+run. A run that only a controller shutdown cut short is not marked, and another node finishes it.
 
 ### Restart and recovery
 

@@ -1406,6 +1406,35 @@ func (h *WorkflowHandler) handleGetExecution(w http.ResponseWriter, r *http.Requ
 	h.sendJSON(w, http.StatusOK, found.execution)
 }
 
+// refuseCancel answers a cancel the engine did not do.
+func (h *WorkflowHandler) refuseCancel(w http.ResponseWriter, workflowName, execID string, cancelErr error) {
+	switch {
+	case errors.Is(cancelErr, workflow.ErrExecutionNotFound):
+		// A record read from the store has no live owner on this node: only the node
+		// running the execution can cancel it.
+		h.sendError(w, http.StatusNotFound, fmt.Sprintf("execution %q not found", execID))
+	case errors.Is(cancelErr, workflow.ErrExecutionEnded):
+		h.sendError(w, http.StatusConflict, "execution is already in a terminal state")
+	case errors.Is(cancelErr, business.ErrApprovalAlreadyDecided):
+		h.sendJSON(w, http.StatusConflict, map[string]interface{}{
+			"error": "the approval of the execution was decided or has expired; read the execution again",
+			"code":  "EXECUTION_NOT_WAITING",
+		})
+	default:
+		// Sequential-reassignment form required for CodeQL's ReplaceSanitizer to
+		// recognise these values as sanitized, as in lookupRouteExecution.
+		nameForLog := logging.SanitizeLogValue(workflowName)
+		nameForLog = strings.ReplaceAll(nameForLog, "\n", "_")
+		nameForLog = strings.ReplaceAll(nameForLog, "\r", "_")
+		execIDForLog := logging.SanitizeLogValue(execID)
+		execIDForLog = strings.ReplaceAll(execIDForLog, "\n", "_")
+		execIDForLog = strings.ReplaceAll(execIDForLog, "\r", "_")
+		h.logger.Error("Failed to cancel execution", "name", nameForLog, "exec_id", execIDForLog,
+			"error", logging.SanitizeLogValue(cancelErr.Error()))
+		h.sendError(w, http.StatusInternalServerError, "failed to cancel execution")
+	}
+}
+
 // handleCancelExecution handles POST /api/v1/workflows/{id}/executions/{exec_id}/cancel
 func (h *WorkflowHandler) handleCancelExecution(w http.ResponseWriter, r *http.Request) {
 	// Pre-check existence before acting. CancelExecution returns nil for already-terminal
@@ -1426,23 +1455,7 @@ func (h *WorkflowHandler) handleCancelExecution(w http.ResponseWriter, r *http.R
 	}
 
 	if cancelErr := h.engine.CancelExecution(execID); cancelErr != nil {
-		// A record read from the store has no live owner on this node: only the node
-		// running the execution can cancel it.
-		if errors.Is(cancelErr, workflow.ErrExecutionNotFound) {
-			h.sendError(w, http.StatusNotFound, fmt.Sprintf("execution %q not found", execID))
-			return
-		}
-		// Sequential-reassignment form required for CodeQL's ReplaceSanitizer to
-		// recognise these values as sanitized, as in lookupRouteExecution.
-		nameForLog := logging.SanitizeLogValue(execution.WorkflowName)
-		nameForLog = strings.ReplaceAll(nameForLog, "\n", "_")
-		nameForLog = strings.ReplaceAll(nameForLog, "\r", "_")
-		execIDForLog := logging.SanitizeLogValue(execID)
-		execIDForLog = strings.ReplaceAll(execIDForLog, "\n", "_")
-		execIDForLog = strings.ReplaceAll(execIDForLog, "\r", "_")
-		h.logger.Error("Failed to cancel execution", "name", nameForLog, "exec_id", execIDForLog,
-			"error", logging.SanitizeLogValue(cancelErr.Error()))
-		h.sendError(w, http.StatusInternalServerError, "failed to cancel execution")
+		h.refuseCancel(w, execution.WorkflowName, execID, cancelErr)
 		return
 	}
 

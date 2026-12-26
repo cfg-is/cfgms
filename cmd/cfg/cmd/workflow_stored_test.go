@@ -464,6 +464,14 @@ func TestWorkflowCancel_TargetQueryAndTerminal(t *testing.T) {
 	assert.NotContains(t, err.Error(), "terminal")
 	assert.Contains(t, err.Error(), "Holders: client-1, msp-a")
 	assert.Contains(t, err.Error(), "--origin msp-a")
+
+	// Nor is a run whose approval was decided in the meantime.
+	decided := newBodyServer(t, respondTriggerJSON(t, http.StatusConflict, map[string]any{
+		"error": "the approval of the execution was decided or has expired; read the execution again", "code": "EXECUTION_NOT_WAITING"}))
+	_, err = runWorkflowStored(t, "workflow", "cancel", "exec_1_1", "--workflow", "patch", "--url", decided.URL)
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "terminal")
+	assert.Contains(t, err.Error(), "read the execution again")
 }
 
 func shareRecord() map[string]any {

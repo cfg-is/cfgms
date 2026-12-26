@@ -157,9 +157,8 @@ func isDecidedStatus(status string) bool {
 
 // DecideApproval implements business.ApprovalStore.
 func (s *DatabaseApprovalStore) DecideApproval(ctx context.Context, tenantID, approvalID, status, principal, justification string, at time.Time) error {
-	if !isDecidedStatus(status) {
-		return fmt.Errorf("a decision must be %q or %q, got %q",
-			business.ApprovalStatusApproved, business.ApprovalStatusRejected, status)
+	if !business.CanCloseApproval(status) {
+		return fmt.Errorf("an approval cannot be decided as %q", status)
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE cfgms_workflow_approvals
 		SET status = $1, decided_by = $2, decided_at = $3, justification = $4

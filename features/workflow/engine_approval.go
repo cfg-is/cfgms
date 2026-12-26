@@ -157,11 +157,25 @@ func (e *Engine) executeApprovalStep(step Step) error {
 // is held afterwards. Any failure to persist fails the run: a gate that cannot be
 // resumed must not look like a waiting run.
 func (e *Engine) suspendAtApprovalGate(execution *WorkflowExecution, workflow Workflow) {
-	if err := e.persistApprovalGate(execution, workflow); err != nil {
-		e.failExecution(execution, fmt.Errorf("approval gate could not be recorded: %w", err))
+	waits := func() bool {
+		execution.gateMu.Lock()
+		defer execution.gateMu.Unlock()
+		if execution.GetStatus().IsTerminal() {
+			return false // cancelled before the gate: nothing is stored for a decision
+		}
+		approval, err := e.persistApprovalGate(execution, workflow)
+		if err != nil {
+			e.failExecution(execution, fmt.Errorf("approval gate could not be recorded: %w", err))
+			return false
+		}
+		gate := &approvalGate{approval: approval}
+		execution.gates = append(execution.gates, gate)
+		execution.waitsFor.Store(gate)
+		return execution.SetStatus(StatusAwaitingApproval)
+	}()
+	if !waits {
 		return
 	}
-	execution.SetStatus(StatusAwaitingApproval)
 	e.persistExecution(execution)
 	execution.Cancel() // releases the execution context; nothing runs until a decision
 	e.logger.WithTenant(execution.TenantID).Info("Workflow execution awaiting approval",
@@ -180,14 +194,14 @@ func topLevelApprovalGate(workflow Workflow, gateStepID string) (int, error) {
 	return -1, fmt.Errorf("approval gate %q is not a top-level step", gateStepID)
 }
 
-func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Workflow) error {
+func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Workflow) (*business.WorkflowApproval, error) {
 	if execution.TenantID == "" {
-		return fmt.Errorf("approval steps require a tenant context")
+		return nil, fmt.Errorf("approval steps require a tenant context")
 	}
 	gateStepID := execution.GetCurrentStep()
 	gateIndex, err := topLevelApprovalGate(workflow, gateStepID)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	gate := workflow.Steps[gateIndex]
 
@@ -218,7 +232,7 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		WorkflowBindings: execution.boundCalls,
 	})
 	if err != nil {
-		return fmt.Errorf("checkpoint could not be encoded: %w", err)
+		return nil, fmt.Errorf("checkpoint could not be encoded: %w", err)
 	}
 
 	id := approvalID(execution.ID, gateStepID)
@@ -232,7 +246,7 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		TenantID:    execution.TenantID,
 		Description: "workflow approval checkpoint",
 	}); err != nil {
-		return fmt.Errorf("checkpoint could not be stored: %w", err)
+		return nil, fmt.Errorf("checkpoint could not be stored: %w", err)
 	}
 
 	requestedBy, _ := execution.Context.Value(ctxkeys.UserIDKey).(string)
@@ -254,9 +268,157 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 	}
 	if err := e.approvalStore.CreateApproval(ctx, record); err != nil {
 		e.deleteCheckpoint(ref)
-		return fmt.Errorf("approval could not be stored: %w", err)
+		return nil, fmt.Errorf("approval could not be stored: %w", err)
+	}
+	return record, nil
+}
+
+// approvalGate is an approval that can start steps of a run: the one the run waits for, or
+// the one it was resumed from. It ties a cancel of the run to the stored approval, which is
+// what every node reads.
+type approvalGate struct {
+	approval *business.WorkflowApproval
+	resumed  bool // the run is the tail after the gate
+	closed   bool // a cancel closed the approval: it starts nothing any more
+	dropped  bool // the checkpoint behind a closed approval was deleted
+}
+
+// errRunContinued is the refusal of a cancel on a node that held a run while it waited, when
+// the approval was decided or expired since: the node that took that step holds the run now.
+var errRunContinued = fmt.Errorf("the run no longer waits here: %w", business.ErrApprovalAlreadyDecided)
+
+// cancelMarkTimeout bounds how long a cancel tries to end the claim of the approval that the
+// run was resumed from. The end of the run tries again.
+const cancelMarkTimeout = 5 * time.Second
+
+// closeGates closes every approval of a run that is being cancelled, so that no node starts
+// steps of the run after the cancel. A run that a shutdown ends does not come here: another
+// node finishes it. The caller holds execution.gateMu.
+func (e *Engine) closeGates(execution *WorkflowExecution) error {
+	ended := execution.GetStatus().IsTerminal()
+	for _, gate := range execution.gates {
+		if gate.closed {
+			continue
+		}
+		if err := e.closeGate(gate, ended); err != nil {
+			return err
+		}
+		gate.closed = true
 	}
 	return nil
+}
+
+// dropCheckpoint deletes the checkpoint of the gate a cancelled run waited at, once. The
+// caller holds execution.gateMu.
+func (e *Engine) dropCheckpoint(execution *WorkflowExecution) {
+	gate := execution.waitsFor.Load()
+	if gate == nil || !gate.closed || gate.dropped {
+		return
+	}
+	gate.dropped = true
+	e.deleteCheckpoint(gate.approval.CheckpointRef)
+}
+
+// closeGate closes one approval. ended says that the run is cancelled already, not waiting.
+func (e *Engine) closeGate(gate *approvalGate, ended bool) error {
+	rec := gate.approval
+	if gate.resumed {
+		return e.endClaim(rec)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), approvalStoreTimeout)
+	defer cancel()
+	err := e.approvalStore.DecideApproval(ctx, rec.TenantID, rec.ApprovalID, business.ApprovalStatusCancelled,
+		"", "the run was cancelled", time.Now())
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, business.ErrApprovalAlreadyDecided) {
+		// An earlier try can have closed it and lost the answer.
+		cur, getErr := e.approvalStore.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
+		switch {
+		case getErr != nil:
+			err = getErr
+		case cur.Status == business.ApprovalStatusCancelled:
+			return nil
+		case ended && cur.ResumeClaimedBy == "":
+			// Decided between the storing of the gate and this cancel: no node has the run.
+			return e.endClaim(rec)
+		default:
+			return errRunContinued
+		}
+	}
+	return fmt.Errorf("the approval of the run could not be closed: %w", err)
+}
+
+// endClaim ends the claim cycle of the approval of a run that is cancelled, so that no node
+// resumes the run. An expired approval has none.
+func (e *Engine) endClaim(rec *business.WorkflowApproval) error {
+	ctx, cancel := context.WithTimeout(context.Background(), cancelMarkTimeout)
+	defer cancel()
+	err := e.markResumedWithRetry(ctx, rec)
+	if err != nil && !errors.Is(err, business.ErrApprovalNotDecided) {
+		return fmt.Errorf("the run was stopped, but its approval could not be closed: %w", err)
+	}
+	return nil
+}
+
+// tailIsDone reports whether no other node may finish a resumed run that ended here: true
+// unless the shutdown of this node cut it short and no cancel had ended it.
+func (e *Engine) tailIsDone(execution *WorkflowExecution) bool {
+	if e.baseCtx.Err() == nil {
+		return true
+	}
+	execution.gateMu.Lock()
+	defer execution.gateMu.Unlock()
+	for _, gate := range execution.gates {
+		if gate.resumed && gate.closed {
+			return true
+		}
+	}
+	return false
+}
+
+// continuedElsewhere reports whether a run that waits at a gate on this node has left the
+// gate: its approval was decided or expired, and only the store has the state of the run. A
+// decision whose resume has not started yet counts too. When that cannot be read, this
+// node's copy stands.
+func (e *Engine) continuedElsewhere(ctx context.Context, execution *WorkflowExecution) bool {
+	if e.executionStore == nil || execution.GetStatus() != StatusAwaitingApproval {
+		return false
+	}
+	gate := execution.waitsFor.Load()
+	if gate == nil {
+		return false
+	}
+	cur, err := e.approvalStore.GetApproval(ctx, gate.approval.TenantID, gate.approval.ApprovalID)
+	return err == nil && cur.Status != business.ApprovalStatusPending
+}
+
+// continuedRuns is continuedElsewhere for the runs of one tenant, with one read of the
+// approval store. It returns the IDs of the runs that have left their gate.
+func (e *Engine) continuedRuns(ctx context.Context, tenantID string, held []*WorkflowExecution) map[string]bool {
+	waiting := make(map[string]string) // approval ID -> execution ID
+	for _, execution := range held {
+		if gate := execution.waitsFor.Load(); gate != nil && execution.GetStatus() == StatusAwaitingApproval {
+			waiting[gate.approval.ApprovalID] = execution.ID
+		}
+	}
+	left := make(map[string]bool, len(waiting))
+	if len(waiting) == 0 {
+		return left
+	}
+	// Read after the runs: an approval stored since then is not taken for a decided one.
+	pending, err := e.approvalStore.ListPending(ctx, tenantID)
+	if err != nil {
+		return left
+	}
+	for _, a := range pending {
+		delete(waiting, a.ApprovalID)
+	}
+	for _, executionID := range waiting {
+		left[executionID] = true
+	}
+	return left
 }
 
 // failExecution ends execution as failed with cause. Variable state is deliberately
@@ -320,20 +482,20 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 		e.mutex.Unlock()
 	}
 
-	if err := e.approvalStore.ClaimResume(ctx, tenantID, approvalID, e.nodeID, time.Now(), e.approvalLease); err != nil {
+	if err := e.claimResume(ctx, rec); err != nil {
 		release()
 		return nil, err
 	}
 
-	cp, err := e.loadCheckpoint(ctx, rec)
+	cp, err := e.checkpointToResume(ctx, rec)
 	if err != nil {
 		defer release()
-		e.failUnrestorable(rec, err)
-		return nil, fmt.Errorf("checkpoint cannot be restored: %w", err)
+		return nil, err
 	}
 
 	guard, guardErr := e.resumeGuard(ctx, cp, rec.TenantID)
 	execution := e.restoredExecution(rec, cp, guard)
+	execution.gates = []*approvalGate{{approval: rec, resumed: true}}
 	e.restoreCallBindings(ctx, execution, cp)
 
 	workflow := cp.Workflow
@@ -369,10 +531,59 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 			// A run cut short by engine shutdown keeps its claim so the lease
 			// lapses and another engine finishes it; anything else is done.
 			e.endGrantBinding(execution)
-			e.finishResume(rec, release, e.baseCtx.Err() == nil)
+			e.finishResume(rec, release, e.tailIsDone(execution))
 		})
 	}()
 	return execution, nil
+}
+
+// claimResume claims the decided approval rec for this node. The approval of a run that was
+// cancelled while it waited is not claimed: its claim cycle ends and nothing is resumed. When
+// that cannot be told now, nothing is claimed either and recovery tries again.
+func (e *Engine) claimResume(ctx context.Context, rec *business.WorkflowApproval) error {
+	cancelled, err := e.cancelledAtItsGate(ctx, rec)
+	if err != nil {
+		return fmt.Errorf("the state of the run could not be read: %w", err)
+	}
+	if !cancelled {
+		return e.approvalStore.ClaimResume(ctx, rec.TenantID, rec.ApprovalID, e.nodeID, time.Now(), e.approvalLease)
+	}
+	if err := e.approvalStore.MarkResumed(ctx, rec.TenantID, rec.ApprovalID, time.Now()); err != nil {
+		return fmt.Errorf("the approval of a cancelled run could not be closed: %w", err)
+	}
+	e.deleteCheckpoint(rec.CheckpointRef)
+	return errors.New("the run was cancelled")
+}
+
+// checkpointToResume loads the checkpoint of the claimed approval rec. When it cannot be
+// restored the run fails and the claim cycle of the approval ends.
+func (e *Engine) checkpointToResume(ctx context.Context, rec *business.WorkflowApproval) (*approvalCheckpoint, error) {
+	cp, err := e.loadCheckpoint(ctx, rec)
+	if err != nil {
+		e.failUnrestorable(rec, err)
+		return nil, fmt.Errorf("checkpoint cannot be restored: %w", err)
+	}
+	return cp, nil
+}
+
+// cancelledAtItsGate reports whether the run behind rec was cancelled while it waited. A
+// cancel closes the approval, but a node of an earlier release did not. An approval that no
+// node ever claimed tells such a cancel from a shutdown, which also stores a run as cancelled:
+// a shutdown leaves a waiting run waiting, and cuts short only a run that was resumed.
+func (e *Engine) cancelledAtItsGate(ctx context.Context, rec *business.WorkflowApproval) (bool, error) {
+	if e.executionStore == nil || rec.ResumeClaimedBy != "" {
+		return false, nil
+	}
+	stored, err := e.executionStore.Get(ctx, rec.TenantID, rec.ExecutionID)
+	if errors.Is(err, business.ErrWorkflowExecutionNotFound) {
+		return false, nil
+	}
+	if err != nil || stored.Status != string(StatusCancelled) {
+		return false, err
+	}
+	// The claim is read again after the run: a node can have claimed and stopped since.
+	cur, err := e.approvalStore.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
+	return err == nil && cur.ResumeClaimedBy == "", err
 }
 
 // restoredExecution rebuilds the suspended run behind rec from its checkpoint, under
@@ -636,13 +847,17 @@ func (e *Engine) failRunOfApproval(rec *business.WorkflowApproval, reason string
 
 // endBindingOfApproval ends the run binding of a run an approval failed (expired,
 // rejected-unrestorable, checkpoint lost). The grant binding comes from the execution
-// this node holds, else from the checkpoint when it can still be read.
+// this node holds, else from the checkpoint when it can still be read. A run that another run
+// called leaves the binding to that run.
 func (e *Engine) endBindingOfApproval(rec *business.WorkflowApproval, execution *WorkflowExecution) {
+	if execution.noScripts {
+		return
+	}
 	run := execution.Restricted
 	if run == nil && e.endRunBinding != nil && e.secrets != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), approvalStoreTimeout)
 		defer cancel()
-		if cp, err := e.loadCheckpoint(ctx, rec); err == nil {
+		if cp, err := e.loadCheckpoint(ctx, rec); err == nil && !cp.NoScripts {
 			run = cp.Restricted
 		}
 	}
@@ -666,7 +881,9 @@ func (e *Engine) RecoverApprovals(ctx context.Context) error {
 		errs = append(errs, fmt.Errorf("expire due approvals: %w", err))
 	}
 	for _, rec := range expired {
-		e.failRunOfApproval(rec, "approval timed out before a decision was made")
+		if cancelled, _ := e.cancelledAtItsGate(ctx, rec); !cancelled {
+			e.failRunOfApproval(rec, "approval timed out before a decision was made")
+		}
 		e.deleteCheckpoint(rec.CheckpointRef)
 	}
 
@@ -838,8 +1055,8 @@ func firstError(errs ...error) error {
 
 // WithRunBindingEnd gives the engine the function that ends the automation run a
 // grant-bound execution belongs to. The engine calls it once a resumed grant-bound
-// execution reaches a terminal status (a run that never suspended is ended by whoever
-// started it), so the run no longer holds one of its grant's open-run slots.
+// execution reaches a terminal status, or one that waits at a gate is cancelled (a run that
+// never suspended is ended by whoever started it), so the run no longer holds one of its grant's open-run slots.
 func WithRunBindingEnd(fn func(ctx context.Context, run RestrictedRun)) EngineOption {
 	return func(e *Engine) { e.endRunBinding = fn }
 }
@@ -847,7 +1064,8 @@ func WithRunBindingEnd(fn func(ctx context.Context, run RestrictedRun)) EngineOp
 // endGrantBinding ends the run binding of a resumed grant-bound execution that reached
 // a terminal status. A run cut short by shutdown, or suspended at another gate, keeps it.
 func (e *Engine) endGrantBinding(execution *WorkflowExecution) {
-	if e.endRunBinding == nil || execution.Restricted == nil || e.baseCtx.Err() != nil {
+	// noScripts marks a run another run started: the binding is that run's.
+	if e.endRunBinding == nil || execution.Restricted == nil || execution.noScripts || e.baseCtx.Err() != nil {
 		return
 	}
 	switch execution.GetStatus() {

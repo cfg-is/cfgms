@@ -109,6 +109,10 @@ func (c connectParams) afterReadmit(tc *client.TransportClient, readmitErr, reco
 		// errStoredIdentityUnreachable here: re-admission issued and stored a
 		// new identity but its connect failed; the next cycle tries it first.
 		return nil, true, readmitErr
+	case errors.Is(readmitErr, registration.ErrControllerRootRefused),
+		errors.Is(readmitErr, errReadmittedIdentityNotStored):
+		// The stored identity is unchanged: the next cycle tries it again.
+		return nil, true, readmitErr
 	case errors.Is(readmitErr, registration.ErrRefreshUnknownDevice):
 		c.logger.Warn("Controller has no record of this device; registering with the configured token")
 	case errors.Is(reconnErr, errStoredIdentityUnreachable):

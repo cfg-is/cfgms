@@ -432,7 +432,9 @@ If no usable backup exists:
 3. Run bootstrap: `sudo bash /tmp/tier1-bootstrap.sh --hostname=<hostname>`
 4. Distribute the new admin bundle (§5)
 5. Re-register stewards — existing steward registrations are not portable across
-   controller reinitializations (new CA means all mTLS credentials are invalid)
+   controller reinitializations (new CA means all mTLS credentials are invalid).
+   An enrolled steward refuses the new CA until a person enrolls it again on the device;
+   see [Moving a steward to another controller root](../deployment/steward-refresh-management.md#moving-a-steward-to-another-controller-root)
 
 ---
 

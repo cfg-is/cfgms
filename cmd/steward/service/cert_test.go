@@ -100,6 +100,19 @@ func TestWriteCACertContent(t *testing.T) {
 	assert.Equal(t, certPEM, string(got))
 }
 
+func TestWriteCACertReplacesAnExistingFile(t *testing.T) {
+	destPath := filepath.Join(t.TempDir(), "controller-ca.crt")
+	first, _ := generateTestCACert(t)
+	second, _ := generateTestCACert(t)
+
+	require.NoError(t, writeCACert(first, destPath))
+	require.NoError(t, writeCACert(second, destPath))
+
+	got, err := os.ReadFile(destPath)
+	require.NoError(t, err)
+	assert.Equal(t, second, string(got))
+}
+
 func TestWriteCACertCreatesParentDirs(t *testing.T) {
 	dir := t.TempDir()
 	destPath := filepath.Join(dir, "deeply", "nested", "dir", "controller-ca.crt")

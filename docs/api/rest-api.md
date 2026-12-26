@@ -4013,6 +4013,8 @@ A run another tenant started is `404`, as it is not in the request tenant; a run
 - `404 Not Found` — execution ID does not exist in the request tenant or does not belong to the named workflow
 - `403 Forbidden` — the run's definition owner is not a holder of the name for the request
 - `409 Conflict` — execution is already in a terminal state (`completed`, `failed`, or `cancelled`)
+- `409 Conflict` `EXECUTION_NOT_WAITING` — the execution waited at an approval step on this node, and its approval was decided or has expired since. Nothing was cancelled; read the execution again
+- `500 Internal Server Error` — the approval of the execution could not be closed. An execution that waited still waits
 
 ### Workflow Version Permissions
 
@@ -4133,7 +4135,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/workflows/approvals/{approval_id}/decision
 
-Approve or reject a pending approval. Approving resumes the suspended run; rejecting fails it.
+Approve or reject a pending approval. Approving resumes the suspended run; rejecting fails it. Cancelling the run closes its approval: it leaves the list and takes no decision any more.
 
 **Authentication:** Required. The `workflow:approve` permission requires strong assurance: a caller below it receives `401` with a `WWW-Authenticate: CFGMS-StepUp` challenge. If the approval step names an `approver_permission`, the caller must also hold that permission.
 
@@ -4150,7 +4152,7 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 - `401 Unauthorized` — step-up required
 - `403 Forbidden` — the caller lacks the step's `approver_permission`, or started the run (`code: SELF_APPROVAL`)
 - `404 Not Found` — no such approval in the caller's tenant (or the tenant named with `?tenant=`), or a `?tenant=` the caller may not act in (`TENANT_NOT_FOUND`)
-- `409 Conflict` — the approval was already decided or has expired
+- `409 Conflict` — the approval was already decided or has expired, or its run was cancelled
 
 Every decision writes a `workflow.approval_decided` audit event recording the principal, approval, decision and justification.
 

@@ -604,11 +604,12 @@ func TestRefreshAndConnect_202_ReturnsErrRefreshPending(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	storedCA, _ := generateMainTestCACert(t)
 	storedID := &StewardIdentity{
 		StewardID:        "steward-refresh-test",
 		TenantID:         "tenant-1",
 		TransportAddress: srv.URL,
-		CACertPEM:        "fake-ca",
+		CACertPEM:        storedCA,
 		ServerCertPEM:    "fake-server",
 	}
 
@@ -867,7 +868,7 @@ func TestRefreshAndConnect_SuccessPathPersistsDeviceIdentity(t *testing.T) {
 		StewardID:        "steward-refresh-test",
 		TenantID:         "tenant-1",
 		TransportAddress: controller.server.URL,
-		CACertPEM:        "fake-ca",
+		CACertPEM:        controller.caPEM,
 		ServerCertPEM:    "fake-server",
 	}
 
@@ -960,7 +961,7 @@ func TestRefreshAndConnect_CAChanged_RejectsDowngrade(t *testing.T) {
 		StewardID:        "steward-refresh-downgrade",
 		TenantID:         "tenant-1",
 		TransportAddress: controller.server.URL,
-		CACertPEM:        "fake-ca-a",
+		CACertPEM:        string(caAPEM),
 		TrustMode:        "install-pinned",
 		CAPinFingerprint: pinnedFingerprint,
 	}
@@ -971,9 +972,8 @@ func TestRefreshAndConnect_CAChanged_RejectsDowngrade(t *testing.T) {
 
 	_, refreshErr := readmitWithDeviceKey(ctx, storedID, ks, dir, "tok",
 		controller.server.URL, trustSourceCompileBaked, "", stewardconfig.StewardConfig{}, false, logging.NewLogger("error"))
-	require.Error(t, refreshErr, "a refresh whose returned CA does not match the pinned fingerprint must be rejected")
-	assert.Contains(t, refreshErr.Error(), "re-admission rejected",
-		"rejection must come from the trust-downgrade guard, not a later unrelated failure")
+	require.ErrorIs(t, refreshErr, registration.ErrControllerRootRefused, "a refresh response names exactly the pinned CA or is refused")
+	assert.False(t, isTrustDowngrade(refreshErr), "the connect loop goes on")
 
 	// The identity file must not exist (or must be unchanged) — the refresh must
 	// fail before persisting a re-pinned CA.
@@ -1004,7 +1004,7 @@ func TestRefreshAndConnect_SubmitsCSROverFreshKeypair(t *testing.T) {
 		StewardID:        "steward-refresh-csr",
 		TenantID:         "tenant-1",
 		TransportAddress: controller.server.URL,
-		CACertPEM:        "fake-ca",
+		CACertPEM:        controller.caPEM,
 		ServerCertPEM:    "fake-server",
 	}
 
