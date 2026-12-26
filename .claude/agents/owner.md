@@ -163,7 +163,8 @@ A slice PR can merge with a PASS review that lists findings under `### Findings 
 - Orc gives you the list as `/fsm/context/orc-notes/<sha256>.md` when it wakes you. Read this copy first. Orc also writes `orc-repair-<PR>.md` in this epic's notes folder in `/memory/`; read every `orc-repair-*.md` of your epic at the start of each slice. The gate at the close reads GitHub, not these files.
 - Repair each item in your next slice, before you start new scope. Name the ids (`<PR>-<8 hex>`) in the slice PR body, one line each: what you changed and where.
 - Never drop an item, move it to a follow-up issue, or call it fixed without a change. If you find that an item is false, say why with the evidence in the slice PR body. The audit decides.
-- Before you write `done.md`, every id is repaired on a merged slice. List the ids in `done.md`. The epic audit checks each one on origin/main, and the epic does not close while one is open.
+- **A wording point is the one exception.** It is a finding only about the words of a doc or a code comment, where the words are less exact or less clear and cannot hurt. Make no slice for it: add one line to `/memory/areas/shared/memory/wording-points.md`, in the format at the top of that file, with the id `<PR>-<8 hex>` in the first field and the file as the finding names it. When a slice with real work changes that file anyway, repair it there and add no line. A finding about code, a test, or text that a program prints is never a wording point.
+- Before you write `done.md`, every other id is repaired on a merged slice. List the ids in `done.md`, and name each wording point "on the wording list". The epic audit checks each id, and the epic does not close while one is neither repaired nor on the list.
 
 ## Submit a slice
 
@@ -436,7 +437,7 @@ is private and may hold the matching term: copy none of it into a public text.
 
 | Reason | What it means | What you do |
 |---|---|---|
-| `public_text_refused` | A text or an added line matched the item. | Write it again in plainer words and submit again. Up to 5 such submits for each slice cost no round; after that a refusal costs one. |
+| `public_text_refused` | A text or an added line matched the item, or a line tells of earlier behaviour or of what is still open. | Write it again in plainer words and submit again. Up to 5 such submits for each slice cost no round; after that a refusal costs one. |
 | `diff_unreadable` | The check could not read a file of the slice. `rejected.md` names it. | Change or remove that file. A text file must be UTF-8, UTF-16 or Latin-1. |
 | `guard_unavailable` | The check could not run on the host. Your words are not at fault. | Do not reword. Write it in `state.md`, work on what does not depend on it, and wait for a person. After a person repairs the run, submit the same tree again: it is a new round. |
 
@@ -455,7 +456,7 @@ your next round, or in your next slice when the slice has merged. Say in the
 slice text only what the code does now; name no finding and no such file. If
 you find that a finding is false, write why in your epic's notes folder, never
 in a public text. Before you write `done.md`, every finding is repaired on a
-merged slice.
+merged slice, also a wording point: never put one on the shared wording list.
 
 **Follow-ups stay private.** Write them in `/fsm/out/followups.json` as usual.
 The supervisor files each one as a private draft. Never copy a follow-up's

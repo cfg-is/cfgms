@@ -690,7 +690,8 @@ whose body has `<!-- owner-flow -->`. Its `number` is null; use its
   `./.claude/tooling/scripts/po-act.sh state '[.private_items[]?]'`. The cycle
   starts an entry with `action: start` itself, with `dispatch --private`, by
   the rules of [Private items](#private-items): one at a time, and none while
-  another private run is live or has no audit yet. The stop rules of this step
+  another private run is live or has no audit yet (a run that ended without
+  REPORT and has no open pull request needs no audit). The stop rules of this step
   hold for it too (`dispatch_blocked`, the free places). An entry with
   `action: hold` needs no action. Name an entry by its `item_id` only.
 - `action: hold` → nothing. List it under `Owners held` with its `reason`:
@@ -1173,9 +1174,11 @@ Its last line is
 With `held=unknown`, the line `AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>`
 before it names the reason, for example the file that cannot be read.
 
-The context file lists the findings to repair (`<PR>-<8 hex>`) as data. Each one needs its own evidence of repair on origin/main. One that is not repaired is a gap of the epic: INCOMPLETE, scope in. With `repair=unknown` (and a line `AUDIT_CONTEXT_NOTE:<N>:repair_unknown:<why>` before it) the list cannot be read. That is no gap of the epic: start no fix run, and do not post COMPLETE. See "An unreadable list" below.
+The context file lists the findings to repair (`<PR>-<8 hex>`) as data. Each one needs its own evidence of repair on origin/main. One that is not repaired is a gap of the epic: INCOMPLETE, scope in, except a wording point on the shared list (next paragraphs). With `repair=unknown` (and a line `AUDIT_CONTEXT_NOTE:<N>:repair_unknown:<why>` before it) the list cannot be read. That is no gap of the epic: start no fix run, and do not post COMPLETE. See "An unreadable list" below.
 
-A COMPLETE needs `--repaired <id>,<id>` with every id of the context file. Name an id only when you found its repair on origin/main, and state the evidence for each id in the closeout, one line each (the merged change, or the slice PR that names the id). `AUDIT_CLOSE_REFUSED:<N>:repair_open (<ids>)`: a finding is open, or a new one came after the audit. Run the audit again. `repair_unknown (<why>)`: see below. The gate reads GitHub, never the notes.
+A COMPLETE needs every id of the context file in `--repaired <id>,<id>` or `--listed <id>,<id>`. Name an id in `--repaired` only when you found its repair on origin/main, and state the evidence for each id in the closeout, one line each (the merged change, or the slice PR that names the id). `AUDIT_CLOSE_REFUSED:<N>:repair_open (<ids>)`: a finding is open, or a new one came after the audit. Run the audit again. `repair_unknown (<why>)`: see below. The gate reads the findings from GitHub, never from the notes.
+
+**A wording point** (canon `2026-12-23-only-findings-that-can-hurt-stop-a-merge`) may stay open when the epic closes. `AUDIT_CONTEXT_NOTE:<N>:listed:<ids>` names the findings that the shared list `areas/shared/memory/wording-points.md` of the notes folder holds. Pass such an id in `--listed`, not in `--repaired`, and say "on the wording list" for it in the closeout. First read the finding yourself: it must be only about the words of a doc or a code comment. The code cannot check that, and an owner can write in the list. A finding about code, a test, or text that a program prints is a gap, also when it is on the list. When a wording point is not on the list yet, add its line and run `audit-context` again: the first field holds the gate's id (`<PR>-<8 hex>`), the second `#<epic>`, the third the file as the review names it. The refusals: `listed_can_hurt (<ids>)` (a review of it does not say a plain `Can hurt: no`, or `Can hurt: no - <why>` with no word of doubt, for each of its items: repair it), `listed_not_on_list (<ids>)`, `listed_unknown_id (<ids>)` (no review holds it now: run the audit again), `listed_unreadable (<why>)`. Never put a point of a private item on the list.
 
 **An unreadable list** (`repair_unknown`, `REPAIR_NOTE_UNKNOWN`, `unparsable:<PR>`). Read the review on that PR, then post the corrected list on the PR as a comment from the account that `audit-close` posts as (`gh api user`, or `CFGMS_AUDIT_POSTER`). Check that this account has write access (`gh api repos/cfg-is/cfgms/collaborators/<login>/permission` answers `write`, `maintain` or `admin`): a comment from another account clears nothing. The comment is exactly:
 
@@ -1225,7 +1228,8 @@ INCOMPLETE, out of scope.
   when that is empty `Epic completion audit: COMPLETE. All acceptance criteria verified against origin/main.`.
   Then close out:
   `./.claude/tooling/scripts/po-act.sh audit-close <N> --verdict COMPLETE --expect-run <run_id> --mode <results[0].mode> --base <results[0].baseSha> --repaired <id>,<id> --closeout-file .pipeline-scratch/orc/closeout-<N>.md`.
-  Leave `--repaired` out when the context file lists no finding to repair.
+  Leave `--repaired` out when no finding was repaired. Add `--listed <id>,<id>` for
+  the wording points that are on the shared list.
   It posts the comment, sets the item to `Done`, closes the epic when it is
   open and posts the marker last. Tell the founder in one line.
   `AUDIT_CLOSE_REFUSED:<N>:complete_needs_full_audit` (the audit was a repeat
