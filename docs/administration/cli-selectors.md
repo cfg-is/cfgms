@@ -47,8 +47,8 @@ different keys can repeat.
 
 Every route and command that takes a selector refuses one that does not parse. The
 message names the repeated term, except where the route answers with a fixed text: the
-steward list with `?q=` (the web search box), an osquery query, and the set-up of a
-workflow trigger.
+steward list with `?q=` (the web search box), an osquery query, the set-up of a
+workflow trigger, and the step of a script run that reads its targets.
 
 ---
 

@@ -26,6 +26,14 @@ var olderLogFields = map[string][]string{
 	"Starting for loop":                          {"start", "end", "step"},
 	"Breaking out of for loop":                   {"iteration"},
 	"Continuing for loop":                        {"iteration"},
+	"API step completed":                         {"provider", "service", "operation"},
+}
+
+// olderAPILogFields are olderLogFields for the entries that the API providers wrote with
+// the logger of the controller. No other part of it has these messages.
+var olderAPILogFields = map[string][]string{
+	"API operation completed":                 {"provider", "service", "operation"},
+	"github runner registration token minted": {"owner", "repo"},
 }
 
 const (
@@ -41,29 +49,36 @@ var (
 	loggedStackFrames    = regexp.MustCompile(`^(?:    \S+\.go:\d+ in \S+\(\)(?:[_\n]|$))*`)
 	loggedOwnFrames      = regexp.MustCompile(`^(?:    \S+\.go:\d+ in github\.com/cfgis/cfgms/\S+\(\)(?:[_\n]|$))*`)
 	loggedDetails        = regexp.MustCompile(`  Details:[_\n](?:    (?:module|resource_id|original_error_code): \S*[_\n])+$`)
-	loggedNumber         = regexp.MustCompile(`expected integer value, got [-+.0-9eE]+`)
+	loggedNumber         = regexp.MustCompile(`(expected integer value|cannot unmarshal number)(?:, got)? [-+.0-9eE]+`)
 )
 
-// PresentLogForm returns the edit that brings older log entries of the engine and of the
-// webhook trigger to the form of those written now. Every other part of an entry stays:
-// time, level, step, error and stack trace.
+// PresentLogForm returns the edit that brings older log entries of the engine, its API
+// providers and the webhook trigger to the form of those written now. Every other part of
+// an entry stays: time, level, step, error and stack trace.
 func PresentLogForm() interfaces.StoredEntryEdit {
 	return interfaces.StoredEntryEdit{Entry: entryInPresentForm, Damaged: lineInPresentForm}
 }
 
 func entryInPresentForm(entry *interfaces.LogEntry) (changed bool) {
+	changed = markOlderFields(entry.Fields, olderAPILogFields[entry.Message])
 	// Entries of other parts of the controller can quote text of a request.
 	if module, _ := entry.Fields["module"].(string); !strings.HasPrefix(module, "workflow") {
-		return false
+		return changed
 	}
-	for _, name := range olderLogFields[entry.Message] {
-		if hasOlderField(name, entry.Fields) {
-			entry.Fields[name], changed = removedMark, true
-		}
-	}
+	changed = markOlderFields(entry.Fields, olderLogFields[entry.Message]) || changed
 	for name, field := range entry.Fields {
 		if value, cut := editTexts(field, errorInPresentForm); cut {
 			entry.Fields[name], changed = value, true
+		}
+	}
+	return changed
+}
+
+// markOlderFields puts removedMark in place of the fields names.
+func markOlderFields(fields map[string]interface{}, names []string) (changed bool) {
+	for _, name := range names {
+		if hasOlderField(name, fields) {
+			fields[name], changed = removedMark, true
 		}
 	}
 	return changed
@@ -80,7 +95,7 @@ func hasOlderField(name string, fields map[string]interface{}) bool {
 // errorInPresentForm returns text, a field of a log entry, with an older error text in it
 // shortened and without the variables of a full error.
 func errorInPresentForm(text string) (edited string, changed bool) {
-	edited = loggedNumber.ReplaceAllString(text, "expected integer value")
+	edited = loggedNumber.ReplaceAllString(text, "$1")
 	if strings.HasPrefix(edited, fullErrorStart) {
 		edited = fullErrorInPresentForm(edited)
 	} else {
@@ -173,19 +188,24 @@ func lineInPresentForm(line string) (edited string, changed bool) {
 
 // partInPresentForm shortens a part of a line, except one of another part of the controller.
 func partInPresentForm(line string) string {
+	line = withoutOlderFieldsOf(olderAPILogFields, line)
 	if module := loggedModule.FindStringSubmatch(line); module != nil &&
 		!strings.HasPrefix(module[1], "workflow") && !strings.HasPrefix("workflow", module[1]) {
 		return line
 	}
-	edited := line
-	for message, names := range olderLogFields {
-		if strings.Contains(edited, `"message":"`+message+`"`) {
-			edited = withoutOlderFields(edited, names)
+	edited := cutFrom(withoutOlderFieldsOf(olderLogFields, line), variableStateTitle)
+	edited = loggedNumber.ReplaceAllString(edited, "$1")
+	return shortErrorText(edited)
+}
+
+// withoutOlderFieldsOf cuts line at the first of the fields that its message has in fields.
+func withoutOlderFieldsOf(fields map[string][]string, line string) string {
+	for message, names := range fields {
+		if strings.Contains(line, `"message":"`+message+`"`) {
+			line = withoutOlderFields(line, names)
 		}
 	}
-	edited = cutFrom(edited, variableStateTitle)
-	edited = loggedNumber.ReplaceAllString(edited, "expected integer value")
-	return shortErrorText(edited)
+	return line
 }
 
 // withoutOlderFields cuts line at the first of the fields names. The fields of an entry are

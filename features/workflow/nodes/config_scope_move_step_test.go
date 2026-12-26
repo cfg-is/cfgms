@@ -455,7 +455,8 @@ func TestMoveResourceToCluster_ResourceMissingFromBoth(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
-	assert.Contains(t, err.Error(), vmName, "error must mention the missing resource name")
+	assert.Contains(t, err.Error(), "vm_name", "the error names the variable")
+	assert.Contains(t, err.Error(), "nothing to migrate")
 }
 
 // TestMoveResourceToCluster_ResourceMissingFromBoth_NoClusterDoc verifies the same hard
@@ -488,7 +489,8 @@ func TestMoveResourceToCluster_ResourceMissingFromBoth_NoClusterDoc(t *testing.T
 
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
-	assert.Contains(t, err.Error(), vmName)
+	assert.Contains(t, err.Error(), "vm_name")
+	assert.Contains(t, err.Error(), "nothing to migrate")
 }
 
 // TestMoveResourceToCluster_TenantMismatch_Refused mirrors the REQUIRED AC test
@@ -535,7 +537,7 @@ func TestMoveResourceToCluster_TenantMismatch_Refused(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
 	assert.Contains(t, err.Error(), authenticatedTenant)
-	assert.Contains(t, err.Error(), attackerTenant)
+	assert.NotContains(t, err.Error(), attackerTenant, "the error does not repeat the tenant that was asked for")
 
 	// Tenant B's device config must be unchanged, and no cluster-policies doc
 	// must have been created under tenant B — the step must not have acted on it.
