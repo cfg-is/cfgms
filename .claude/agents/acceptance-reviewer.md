@@ -419,7 +419,7 @@ Every PASS comment ends with this section, also when it has no finding. Put one 
 
 When there is no finding, the section is the single line `- none`. Each item is one line, `- R<n>: <file>: <text>`: one item for each finding in the table. `<file>` is a repo path, a check name, `<path>:<line>`, `<path>:<line>:<rule>`, or `-` when there is no file. The text is at most 500 characters. At most 50 items. Only `Reviewed head: <sha>` may follow the list. Never write this section in a FAIL comment.
 
-The owner repairs every item in its next slice, and the epic does not close before that. Never drop an item, and never move one to a follow-up issue because the PR merged.
+The owner repairs every item in its next slice, and the epic does not close before that. The one exception is a finding only about the words of a doc or a code comment that says a plain `Can hurt: no`: the owner may put it on the shared wording list instead (never for a private item). You still list it here as an item. Never drop an item, and never move one to a follow-up issue because the PR merged.
 
 ## Slice PRs of an owner-run epic
 

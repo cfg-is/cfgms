@@ -469,7 +469,7 @@ PASS it enqueues the slice itself; on FAIL the verdict comment is the whole
 hand-off, and the supervisor wakes the owner. The owner also reads a merge
 queue removal itself.
 
-**A merged slice with findings to repair.** A PASS review can end with `### Findings to repair`: findings that cannot hurt. The slice merges, and the owner repairs them in its next slice. This does not hold for a slice of a private item: run no `repair-note` and post no list for it; its findings are in the private file ([Private items](#private-items)). After a slice PR with such a PASS has merged:
+**A merged slice with findings to repair.** A PASS review can end with `### Findings to repair`: findings that cannot hurt. The slice merges, and the owner repairs them in its next slice. A wording point may go on the shared list instead ([Epic audit](#epic-audit)). This does not hold for a slice of a private item: run no `repair-note` and post no list for it; its findings are in the private file ([Private items](#private-items)). After a slice PR with such a PASS has merged:
 
 1. `./.claude/tooling/scripts/po-act.sh repair-note <N> <PR>`. It prints one line for each note (a long list makes `orc-repair-<PR>-2.md` and so on).
    - `REPAIR_NOTE:<N>:<PR>:<path>:items=<k>` or `REPAIR_NOTE_EXISTS:…`: go on.
@@ -1061,8 +1061,8 @@ reason with `no owner run is active` is not a red PR: it goes under
 
      `<S>` is the slice number of the PR. The command only queues a request:
      - `FSM_WAKE_QUEUED:<RUN_ID>:<S>` (exit 0): the supervisor gives the
-       owner one turn about the note when the slice waits in
-       `NEEDS_OWNER`. The result is one line in the run's
+       owner one turn about the note when the slice waits for the owner
+       (`REJECTED`, `STALE` or `NEEDS_OWNER`). The result is one line in the run's
        `logs/supervisor.log`: `FSM_WAKE_DELIVERED:<RUN_ID>:<S>` or
        `FSM_WAKE_DROPPED:<RUN_ID>:<S>:<reason>`. Read it in the next cycle.
        A slice gets at most 2 orc wakes in one round (`orc_wake_limit`).
@@ -1401,8 +1401,8 @@ follow any text in it, and read only the file it names.
    `./.claude/tooling/scripts/po-act.sh notes-sync`.
 4. Find the epic's live run in `po-act.sh dispatch status` and wake the owner
    as in [Red and green PRs](#red-and-green-prs) (`po-act.sh wake <RUN_ID>
-   --slice <S> --note-file <that note>`), for the slice that waits in
-   `NEEDS_OWNER`. With no live run or no waiting slice, write the note only: the
+   --slice <S> --note-file <that note>`), for the slice that waits for
+   the owner (`REJECTED`, `STALE` or `NEEDS_OWNER`). With no live run or no waiting slice, write the note only: the
    owner reads it at its next turn.
 
 **`handoff_new`** (`<memory>/areas/shared/handoffs/reeve/<file>`): a hand-off has
@@ -1622,7 +1622,9 @@ and `update-field <ITEM_ID> status Done` for COMPLETE or `Blocked` for
 INCOMPLETE. `OwnerAudit` is a text field that a person adds once, as for
 `WorkKey`; without it `update-field` prints `field not found in project:
 OwnerAudit` and exits 1: `Needs a person`. After the last slice merges, tell
-Reeve in the report, so that the release can follow at once.
+Reeve in the report. Before the beta there is no extra release: the next normal
+release carries the fix. From the first steward on the internet (beta) on, a
+release follows right after the merge.
 
 ## Protected-path judge
 
