@@ -258,7 +258,7 @@ func stepRunValueCases(filePath, serverURL, closedURL string) map[StepType][]ste
 			{name: "service of connectwise", step: Step{API: &APIConfig{Provider: "connectwise", Service: "{{ .text }}", Operation: "list"}}, fails: "unsupported service (want manage"},
 			{name: "service of github", step: Step{API: &APIConfig{Provider: "github", Service: "{{ .text }}", Operation: "list"}}, fails: "unsupported service (want runners"},
 			{name: "operation", step: Step{API: &APIConfig{Provider: "github", Service: "runners", Operation: "{{ .text }}"}}, fails: "unsupported operation"},
-			// The simulated provider of an experimental build succeeds.
+			// An experimental build has its own provider for this service, and there the operation succeeds.
 			{name: "operation of microsoft", step: Step{API: &APIConfig{Provider: "microsoft", Service: "users", Operation: "{{ .text }}"}}, fails: notImplemented},
 			{name: "status", step: Step{API: &APIConfig{Provider: "github", Service: "runners", Operation: "registration-token",
 				Parameters: map[string]interface{}{"owner": "{{ .text }}", "repo": "missing"}}}, fails: "registration token request: HTTP 404"},
