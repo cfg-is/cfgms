@@ -3888,8 +3888,7 @@ func (s *Server) wireTerminalHandler(composite *compositeTransportServer) error 
 		return fmt.Errorf("failed to create terminal session manager: %w", terminalMgrErr)
 	}
 	// Retained so Stop can finalize recordings of sessions still live at
-	// shutdown; without the finalizing .meta sidecar a recording is treated as
-	// unverifiable and discarded on the next start.
+	// shutdown; without the finalizing .meta sidecar a recording cannot be verified.
 	s.terminalSessionMgr = terminalSessionMgr
 	// Avoid a non-nil interface with a nil pointer (would bypass the nil-check in ServeWebSocket).
 	var terminalCmdPub controllerTransport.TerminalCommandPublisher

@@ -101,12 +101,11 @@ type DefaultSessionRecorder struct {
 }
 
 // recordQueueDepth bounds the per-session in-flight recording backlog. Frames
-// are copied into this buffer by RecordData (a fast, lock-free channel send) and
+// are copied into this buffer by RecordData (a non-blocking channel send) and
 // drained to disk by a dedicated writer goroutine. The depth is large enough to
 // absorb realistic output bursts without applying backpressure to the terminal
 // output path; if a burst still overruns it, the newest frame is dropped with a
-// warning rather than blocking output relay (best-effort recording, matching the
-// existing resilience stance where recording errors never fail terminal I/O).
+// warning rather than blocking output relay.
 const recordQueueDepth = 4096
 
 // recordingSessionIDPattern permits only the opaque identifier alphabet emitted
@@ -149,12 +148,27 @@ type recordingWriter struct {
 	maxSize          int64
 	mu               sync.Mutex
 
+	// acceptMu orders the acceptance of a frame against the end of the recording.
+	// enqueue checks refusal and sends to queue under the read lock; close sets
+	// refusal under the write lock before it closes stop. Every accepted frame is
+	// therefore in queue before the pump starts its final drain. Never held over
+	// disk I/O.
+	acceptMu sync.RWMutex
+	refusal  error // why further frames are refused; nil while the recording accepts
+	// acceptHook, if non-nil, is called by enqueue between the refusal check and the
+	// send. Used in tests to end the recording at exactly that point.
+	acceptHook func()
+
 	queue     chan recordChunk // buffered backlog of frames pending durable write
 	stop      chan struct{}    // closed by close() to signal the pump to drain and exit
 	drained   chan struct{}    // closed by the pump once every queued frame is written
-	stopOnce  sync.Once
 	closeOnce sync.Once
 	closeErr  error
+
+	// Owned by the pump goroutine, and by close once the pump has exited.
+	fileSize    int64 // bytes of complete frames in file
+	writeFailed bool  // a write has failed; nothing is written after it
+	lostFrames  int   // accepted frames that the failed write kept off the disk
 }
 
 // recordingFileMode is the mode for recording and metadata files. Recordings hold
@@ -348,40 +362,41 @@ func (r *DefaultSessionRecorder) StartRecording(sessionID string, metadata *Sess
 	return nil
 }
 
-// RecordData records data for a session.
+// ErrNoActiveRecording reports that a session has no in-flight recording: it was
+// already finalized, or never started. RecordData returns it for a frame it
+// refuses, and EndRecording when there is nothing to finalize. Use errors.Is to
+// tell this case from a genuine recording failure.
+var ErrNoActiveRecording = errors.New("no active recording for session")
+
+// ErrRecordingWriteFailed reports that an earlier frame of the recording could not be
+// written to disk. It does not carry the cause: callers send it to peers that must not
+// learn the storage path or the state of the disk. The cause is in the log.
+var ErrRecordingWriteFailed = errors.New("recording can no longer be written")
+
+// RecordData hands one frame to the active recording of a session. It never starts
+// a recording: a frame for a session whose recording has ended, or was never
+// started, is refused with ErrNoActiveRecording, and a frame that follows a failed
+// disk write is refused with ErrRecordingWriteFailed. A frame that meets a full backlog is dropped
+// with a warning and a nil error, so a slow disk never ends a session.
 func (r *DefaultSessionRecorder) RecordData(sessionID string, data []byte, direction DataDirection) error {
 	r.mu.RLock()
 	writer, exists := r.activeWrites[sessionID]
 	r.mu.RUnlock()
 
 	if !exists {
-		metadata := &SessionMetadata{
-			SessionID: sessionID,
-			CreatedAt: time.Now(),
-		}
-		if err := r.StartRecording(sessionID, metadata); err != nil {
-			return fmt.Errorf("failed to auto-start recording: %w", err)
-		}
-		r.mu.RLock()
-		writer = r.activeWrites[sessionID]
-		r.mu.RUnlock()
+		return ErrNoActiveRecording
 	}
 
-	if !writer.enqueue(data, direction) {
-		// Backlog is full: drop this frame rather than block the terminal output
-		// path. Recording is best-effort; the caller (Session.HandleOutput /
-		// WriteData) already treats recording errors as non-fatal.
-		r.logger.Warn("Terminal recording frame dropped; disk writer is not draining fast enough",
-			"session_id", logging.RedactedID(sessionID))
+	if writer.enqueue(data, direction) {
+		return nil
 	}
+	if err := writer.refusalReason(); err != nil {
+		return err
+	}
+	r.logger.Warn("Terminal recording frame dropped; disk writer is not draining fast enough",
+		"session_id", logging.RedactedID(sessionID))
 	return nil
 }
-
-// ErrNoActiveRecording reports that EndRecording was asked to finalize a session
-// that has no in-flight recording — it was already finalized, or never started.
-// Session teardown paths use errors.Is to distinguish this benign case from a
-// genuine finalization failure.
-var ErrNoActiveRecording = errors.New("no active recording for session")
 
 // EndRecording ends recording for a session.
 func (r *DefaultSessionRecorder) EndRecording(sessionID string) error {
@@ -643,13 +658,15 @@ func (r *DefaultSessionRecorder) Close() error {
 	return nil
 }
 
-// cleanupLegacyFiles removes .rec files that lack HMAC chain metadata.
-// Called once at startup; pre-prod recordings are not preserved.
+// cleanupLegacyFiles removes the recordings that were written before recordings had an
+// HMAC chain. Their sidecar is readable and has no first_checksum. A recording with a
+// missing or unreadable sidecar is not known to be one of them, so it is kept.
 func (r *DefaultSessionRecorder) cleanupLegacyFiles() {
 	entries, err := os.ReadDir(r.storagePath)
 	if err != nil {
 		return
 	}
+	withoutSidecar := 0
 	for _, entry := range entries {
 		if entry.IsDir() || filepath.Ext(entry.Name()) != ".rec" {
 			continue
@@ -657,42 +674,67 @@ func (r *DefaultSessionRecorder) cleanupLegacyFiles() {
 		recPath := filepath.Join(r.storagePath, entry.Name())
 		metaPath := recPath + ".meta"
 
-		isLegacy := true
-		if metaBytes, err := os.ReadFile(metaPath); err == nil {
-			var m recordingMeta
-			if json.Unmarshal(metaBytes, &m) == nil && m.FirstChecksum != "" {
-				isLegacy = false
-			}
+		var meta recordingMeta
+		metaBytes, err := os.ReadFile(metaPath)
+		if err != nil || json.Unmarshal(metaBytes, &meta) != nil {
+			withoutSidecar++
+			continue
+		}
+		if meta.FirstChecksum != "" {
+			continue
 		}
 
-		if isLegacy {
-			r.logger.Info("Removing legacy recording without HMAC chain", "file", recPath)
-			_ = os.Remove(recPath)
-			_ = os.Remove(metaPath)
-		}
+		r.logger.Info("Removing legacy recording without HMAC chain", "file", recPath)
+		_ = os.Remove(recPath)
+		_ = os.Remove(metaPath)
+	}
+	if withoutSidecar > 0 {
+		r.logger.Warn("Terminal recordings without a readable metadata file are kept; they cannot be verified",
+			"count", withoutSidecar)
 	}
 }
 
 // enqueue copies data and hands it to the pump goroutine via a non-blocking
-// channel send. It returns false only when the backlog is full (frame dropped),
-// so callers on the terminal output path never block on disk I/O.
+// channel send, so callers on the terminal output path never block on disk I/O. It
+// returns true when the frame is accepted: it is in the queue, and the pump writes out
+// the whole queue before close returns.
+// It returns false when the recording refuses frames or the backlog is full.
 func (w *recordingWriter) enqueue(data []byte, direction DataDirection) bool {
 	// Own a copy: the caller may reuse its buffer as soon as this returns.
 	buf := make([]byte, len(data))
 	copy(buf, data)
 
-	select {
-	case <-w.stop:
-		// Recording is being finalized; refuse further frames.
+	w.acceptMu.RLock()
+	defer w.acceptMu.RUnlock()
+	if w.refusal != nil {
 		return false
-	default:
 	}
-
+	if w.acceptHook != nil {
+		w.acceptHook()
+	}
 	select {
 	case w.queue <- recordChunk{data: buf, direction: direction}:
 		return true
 	default:
 		return false
+	}
+}
+
+// refusalReason returns the error that further frames are refused with, or nil while
+// the recording accepts frames.
+func (w *recordingWriter) refusalReason() error {
+	w.acceptMu.RLock()
+	defer w.acceptMu.RUnlock()
+	return w.refusal
+}
+
+// refuseFrames makes the recording refuse every further frame with reason. The end of
+// the recording is final: a write that fails in the last drain does not replace it.
+func (w *recordingWriter) refuseFrames(reason error) {
+	w.acceptMu.Lock()
+	defer w.acceptMu.Unlock()
+	if !errors.Is(w.refusal, ErrNoActiveRecording) {
+		w.refusal = reason
 	}
 }
 
@@ -750,9 +792,8 @@ func (w *recordingWriter) pump() {
 	}
 }
 
-// writeChunk persists a single frame. Write errors (size-limit reached, disk
-// failure) are logged and the pump stays alive — recording is best-effort and
-// must never take down terminal I/O.
+// writeChunk persists a single frame. A failed write abandons the recording. The pump
+// itself stays alive, so flush and close never wait for a goroutine that has gone.
 func (w *recordingWriter) writeChunk(chunk recordChunk) {
 	if chunk.barrier != nil {
 		// Ordering marker, not data: every frame queued before it has now been
@@ -760,11 +801,54 @@ func (w *recordingWriter) writeChunk(chunk recordChunk) {
 		close(chunk.barrier)
 		return
 	}
-	if err := w.writeData(chunk.data, chunk.direction); err != nil {
+	if w.writeFailed {
+		w.lostFrames++
+		return
+	}
+	err := w.writeData(chunk.data, chunk.direction)
+	switch {
+	case err == nil:
+	case errors.Is(err, errRecordingSizeLimit):
 		w.logger.Warn("Failed to persist terminal recording frame",
-			"session_id", logging.RedactedID(w.sessionID), "error", err)
+			"session_id", logging.RedactedID(w.sessionID), "error", logging.SanitizeLogValue(err.Error()))
+	default:
+		w.abandon(err)
 	}
 }
+
+// abandon ends the recording after a failed write. Further frames are refused, and the
+// first refused frame terminates the session. Frames that are already queued are
+// counted, not written: the HMAC chain would hide that a frame before them is missing.
+// The incomplete frame is cut off, so the frames before it stay readable and verifiable.
+func (w *recordingWriter) abandon(cause error) {
+	w.writeFailed = true
+	w.lostFrames++
+	w.refuseFrames(ErrRecordingWriteFailed)
+
+	w.logger.Error("Terminal recording write failed; the recording stops here",
+		"session_id", logging.RedactedID(w.sessionID), "error", logging.SanitizeLogValue(withoutPath(cause).Error()))
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if err := w.file.Truncate(w.fileSize); err != nil {
+		w.logger.Warn("Failed to cut the incomplete frame off a terminal recording",
+			"session_id", logging.RedactedID(w.sessionID), "error", logging.SanitizeLogValue(withoutPath(err).Error()))
+	}
+}
+
+// withoutPath drops the file name from an *os.PathError. The name of a recording file is
+// the full session ID, which the log has only in its redacted form.
+func withoutPath(err error) error {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) {
+		return fmt.Errorf("%s: %w", pathErr.Op, pathErr.Err)
+	}
+	return err
+}
+
+// errRecordingSizeLimit reports a frame that does not fit under the configured maximum
+// size of a recording.
+var errRecordingSizeLimit = errors.New("recording size limit exceeded")
 
 // writeData writes one event in the binary length-prefixed format:
 // [4-byte content length][content bytes][32-byte HMAC].
@@ -774,7 +858,7 @@ func (w *recordingWriter) writeData(data []byte, direction DataDirection) error 
 	defer w.mu.Unlock()
 
 	if w.size+int64(len(data)) > w.maxSize {
-		return fmt.Errorf("recording size limit exceeded for session: %s", w.sessionID)
+		return errRecordingSizeLimit
 	}
 
 	content, err := maybeCompress(data, w.useCompression)
@@ -785,9 +869,8 @@ func (w *recordingWriter) writeData(data []byte, direction DataDirection) error 
 		return fmt.Errorf("recording frame exceeds uint32 length prefix")
 	}
 
-	// Sequence is 1-based; advance before computing HMAC.
-	w.sequence++
-	checksum := computeEventChecksum(w.hmacKey, w.sequence, w.previousChecksum, content)
+	sequence := w.sequence + 1 // 1-based
+	checksum := computeEventChecksum(w.hmacKey, sequence, w.previousChecksum, content)
 
 	var lenBuf [4]byte
 	// #nosec G115 -- content length is explicitly bounded by MaxUint32 above.
@@ -803,6 +886,8 @@ func (w *recordingWriter) writeData(data []byte, direction DataDirection) error 
 		return fmt.Errorf("failed to write event checksum: %w", err)
 	}
 
+	w.sequence = sequence
+	w.fileSize += int64(len(lenBuf) + len(content) + len(checksum))
 	if w.sequence == 1 {
 		w.firstChecksum = checksum
 	}
@@ -820,15 +905,19 @@ func (w *recordingWriter) writeData(data []byte, direction DataDirection) error 
 	return nil
 }
 
-// close stops the pump, waits for every queued frame to be flushed to disk, then
+// close refuses further frames, waits for every accepted frame to reach disk, then
 // finalises the recording file and writes the metadata JSON. It is idempotent.
 func (w *recordingWriter) close() error {
 	w.closeOnce.Do(func() {
 		// Signal the pump to drain, then wait for it to finish so metadata anchors
 		// (first/last checksum, event count) reflect the complete recording.
-		w.stopOnce.Do(func() { close(w.stop) })
+		w.refuseFrames(ErrNoActiveRecording)
+		close(w.stop)
 		<-w.drained
 		w.closeErr = w.finalize()
+		if w.writeFailed {
+			w.closeErr = errors.Join(w.closeErr, fmt.Errorf("%d accepted frames not written: %w", w.lostFrames, ErrRecordingWriteFailed))
+		}
 	})
 	return w.closeErr
 }
