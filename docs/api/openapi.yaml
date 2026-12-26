@@ -327,7 +327,7 @@ paths:
                   last_checked:
                     type: string
                     format: date-time
-                    description: Same time as `last_seen` of the steward, its last heartbeat or authenticated connection; not the time of its last DNA sync
+                    description: Same time as `last_seen` of the steward
                   alert_level:
                     type: string
                     enum: [info, warning, critical]
@@ -337,11 +337,11 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/ComplianceStewardNotFound'
         '500':
-          description: Compliance data could not be read
+          $ref: '#/components/responses/ComplianceReadFailed'
         '503':
-          description: Compliance data provider unavailable
+          $ref: '#/components/responses/ComplianceUnavailable'
 
   /stewards/{stewardId}/compliance/report:
     get:
@@ -449,11 +449,11 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/ComplianceStewardNotFound'
         '500':
-          description: Compliance data could not be read
+          $ref: '#/components/responses/ComplianceReadFailed'
         '503':
-          description: Compliance data provider unavailable
+          $ref: '#/components/responses/ComplianceUnavailable'
 
   /stewards/{stewardId}/config:
     get:
@@ -3807,9 +3807,9 @@ paths:
         '403':
           $ref: '#/components/responses/Forbidden'
         '500':
-          description: The compliance status of a counted steward cannot be determined
+          $ref: '#/components/responses/ComplianceReadFailed'
         '503':
-          description: Compliance data provider unavailable
+          $ref: '#/components/responses/ComplianceUnavailable'
 
   /compliance/tenants/{tenantId}/devices:
     get:
@@ -3877,8 +3877,10 @@ paths:
           description: Invalid limit or offset
         '404':
           description: Tenant not found or outside the caller's scope
+        '500':
+          $ref: '#/components/responses/ComplianceReadFailed'
         '503':
-          description: Compliance data provider unavailable
+          $ref: '#/components/responses/ComplianceUnavailable'
 
   /web/passkey/login/finish:
     post:
@@ -8675,6 +8677,35 @@ components:
               code: NOT_FOUND
               message: Resource not found
             timestamp: "2025-07-27T16:00:00Z"
+
+    ComplianceStewardNotFound:
+      description: Steward not found or outside the caller's tenant subtree
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: steward not found
+
+    ComplianceReadFailed:
+      description: The compliance status of a requested or counted steward cannot be determined
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: internal server error
+
+    ComplianceUnavailable:
+      description: >-
+        Compliance data provider unavailable, as plain text; or the permission check
+        is not available, as JSON
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: compliance data unavailable
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
 
     NotImplemented:
       description: Not implemented
