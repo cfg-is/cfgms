@@ -107,10 +107,22 @@ func TestWriteCACertReplacesAnExistingFile(t *testing.T) {
 
 	require.NoError(t, writeCACert(first, destPath))
 	require.NoError(t, writeCACert(second, destPath))
+	requireOnlyCACert(t, destPath, second)
+}
 
-	got, err := os.ReadFile(destPath)
+// requireOnlyCACert checks that path holds certPEM, is read-only and is the only
+// file in its directory.
+func requireOnlyCACert(t *testing.T, path, certPEM string) {
+	t.Helper()
+	got, err := os.ReadFile(path)
 	require.NoError(t, err)
-	assert.Equal(t, second, string(got))
+	require.Equal(t, certPEM, string(got))
+	info, err := os.Stat(path)
+	require.NoError(t, err)
+	require.Equal(t, os.FileMode(0444), info.Mode().Perm())
+	entries, err := os.ReadDir(filepath.Dir(path))
+	require.NoError(t, err)
+	require.Len(t, entries, 1, "no temporary file may stay")
 }
 
 func TestWriteCACertCreatesParentDirs(t *testing.T) {

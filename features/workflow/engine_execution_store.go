@@ -23,6 +23,10 @@ const DefaultExecutionRetention = 1000
 // stalls a run for long.
 const executionStoreTimeout = 10 * time.Second
 
+// storedRunRetryWindow bounds how long storedRun tries a failed read again. It is short: the
+// approval sweep waits for it once for each run whose approval expired.
+const storedRunRetryWindow = time.Second
+
 const (
 	// terminalSaveWindow is how long the engine goes on trying to store the last snapshot
 	// of an execution, which no later one replaces. It is longer than a write can wait for
@@ -40,6 +44,10 @@ var ErrExecutionNotFound = errors.New("execution not found")
 // ErrExecutionEnded is returned by CancelExecution for an execution that completed or failed
 // before the cancel.
 var ErrExecutionEnded = errors.New("execution has already ended")
+
+// ErrRunCancelledAtGate is returned by ResumeFromApproval for the approval of a run that was
+// cancelled while it waited. The run is not resumed, now or later.
+var ErrRunCancelledAtGate = errors.New("the run was cancelled while it waited for this approval")
 
 // WithExecutionStore gives the engine the durable store execution history is written
 // through to, which makes it readable from every controller node and across restarts.
@@ -469,28 +477,31 @@ func (e *Engine) storedExecution(ctx context.Context, tenantID, executionID stri
 	return executionFromRecord(rec)
 }
 
-// storedRunRecord returns the run record the durable store holds for the execution.
-// No store, no such execution and a stored execution without a record are (nil, nil).
-// A failed read or an undecodable payload is an error: the caller must then not write
-// the execution, or the write would replace a record it could not see.
-func (e *Engine) storedRunRecord(tenantID, executionID string) (*RunRecord, error) {
+// storedRun returns the execution the durable store holds. No store and no such execution
+// are (nil, nil). A failed read is tried again for a moment, until a shutdown at most: an
+// approval expires once, so nothing reads the run for it later. A read that keeps failing
+// and an undecodable payload are errors: the caller must then not write the execution, or
+// the write would replace a record it could not see.
+func (e *Engine) storedRun(tenantID, executionID string) (*WorkflowExecution, error) {
 	if e.executionStore == nil {
 		return nil, nil
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), executionStoreTimeout)
-	defer cancel()
-	rec, err := e.executionStore.Get(ctx, tenantID, executionID)
+	window, stop := context.WithTimeout(e.baseCtx, storedRunRetryWindow)
+	defer stop()
+	var rec *business.WorkflowExecutionRecord
+	err := retryStoreCall(window, func() (err error) {
+		ctx, cancel := context.WithTimeout(context.Background(), executionStoreTimeout)
+		defer cancel()
+		rec, err = e.executionStore.Get(ctx, tenantID, executionID)
+		return err
+	}, business.ErrWorkflowExecutionNotFound)
 	if errors.Is(err, business.ErrWorkflowExecutionNotFound) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, fmt.Errorf("read execution: %w", err)
 	}
-	stored, err := executionFromRecord(rec)
-	if err != nil {
-		return nil, err
-	}
-	return stored.Record, nil
+	return executionFromRecord(rec)
 }
 
 // ListExecutions returns tenantID's executions, newest first: the durable history

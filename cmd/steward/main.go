@@ -371,28 +371,7 @@ func repairPersistedCAFile(path, pin string) (string, error) {
 	if canonical == string(data) {
 		return canonical, nil
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".ca-repair-*")
-	if err != nil {
-		return "", fmt.Errorf("repair persisted CA: %w", err)
-	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := tmp.WriteString(canonical); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("repair persisted CA: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("repair persisted CA: %w", err)
-	}
-	// #nosec G302 -- a CA certificate is public verification material; 0444 matches the installer.
-	if err := os.Chmod(tmp.Name(), 0444); err != nil {
-		return "", fmt.Errorf("repair persisted CA: %w", err)
-	}
-	// Windows refuses to rename over a read-only file; the 0444 target must be
-	// removed first. The directory is service-owned, so this is not a trust change.
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("repair persisted CA: %w", err)
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := service.ReplaceCACertFile(path, []byte(canonical)); err != nil {
 		return "", fmt.Errorf("repair persisted CA: %w", err)
 	}
 	return canonical, nil
@@ -503,22 +482,7 @@ func pinTOFUCA(caPath, caPEM string, id *StewardIdentity) error {
 		if fp != id.CAPinFingerprint {
 			return fmt.Errorf("already enrolled; re-pin requires wipe + re-enroll")
 		}
-		// The incoming CA matches the pin. Bring older persisted state (a file or
-		// identity holding more than the pinned certificate) back to the canonical
-		// single certificate, or refuse it.
-		if caPath != "" {
-			if _, err := repairPersistedCAFile(caPath, id.CAPinFingerprint); err != nil {
-				return err
-			}
-		}
-		if id.CACertPEM != "" {
-			repaired, err := repairPersistedCA(id.CACertPEM, id.CAPinFingerprint)
-			if err != nil {
-				return err
-			}
-			id.CACertPEM = repaired
-		}
-		return nil
+		return repairPinnedCA(caPath, id)
 	}
 	id.CAPinFingerprint = fp
 	if caPath != "" {
@@ -527,12 +491,30 @@ func pinTOFUCA(caPath, caPEM string, id *StewardIdentity) error {
 		if err := os.MkdirAll(filepath.Dir(caPath), 0755); err != nil {
 			return fmt.Errorf("create TOFU CA cert directory: %w", err)
 		}
-		// #nosec G306 -- a CA certificate is public verification material; 0444
-		// makes the TOFU pin service-readable and immutable by the service user.
-		if err := os.WriteFile(caPath, []byte(canonicalPEM), 0444); err != nil {
+		if err := service.ReplaceCACertFile(caPath, []byte(canonicalPEM)); err != nil {
 			return fmt.Errorf("write TOFU CA cert: %w", err)
 		}
 	}
+	return nil
+}
+
+// repairPinnedCA brings older persisted state of a pinned identity (a CA file or an
+// identity holding more than the pinned certificate) back to the canonical single
+// certificate, or refuses it.
+func repairPinnedCA(caPath string, id *StewardIdentity) error {
+	if caPath != "" {
+		if _, err := repairPersistedCAFile(caPath, id.CAPinFingerprint); err != nil {
+			return err
+		}
+	}
+	if id.CACertPEM == "" {
+		return nil
+	}
+	repaired, err := repairPersistedCA(id.CACertPEM, id.CAPinFingerprint)
+	if err != nil {
+		return err
+	}
+	id.CACertPEM = repaired
 	return nil
 }
 

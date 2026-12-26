@@ -5,7 +5,9 @@ package workflow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"path/filepath"
 	"sync"
@@ -16,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/pkg/logging"
+	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -378,12 +381,115 @@ func TestResume_ARunCancelledByAnEarlierReleaseStaysCancelled(t *testing.T) {
 			} else {
 				h.decide(rec, decision)
 				_, err = e.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
-				require.Error(t, err)
+				require.ErrorIs(t, err, ErrRunCancelledAtGate)
 			}
 			assert.Equal(t, StatusCancelled, execStatus(e, run.ID))
 			unresumed, err := h.store.ListUnresumed(ctx, time.Now().Add(time.Hour), time.Minute)
 			require.NoError(t, err)
 			assert.Empty(t, unresumed, "recovery does not try it again")
+		})
+	}
+}
+
+// One failed read of the stored run while its approval expires does not turn a cancelled run
+// into a failed one. A run that still waits is failed by the same expiry.
+func TestRecover_AnExpiredApprovalKeepsACancelledRun(t *testing.T) {
+	ctx := context.Background()
+	for name, tc := range map[string]struct {
+		readFails bool
+		stored    ExecutionStatus
+		want      ExecutionStatus
+	}{
+		"cancelled":                   {stored: StatusCancelled, want: StatusCancelled},
+		"cancelled, one read fails":   {stored: StatusCancelled, want: StatusCancelled, readFails: true},
+		"waiting for a late decision": {stored: StatusAwaitingApproval, want: StatusFailed},
+		"waiting, one read fails":     {stored: StatusAwaitingApproval, want: StatusFailed, readFails: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newApprovalHarness(t)
+			runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+			wf := gatedWorkflow(time.Millisecond)
+			wf.Steps[1].Approval.Timeout = time.Millisecond
+			run, rec := h.runToGate(h.engine(WithExecutionStore(runs)), wf, nil)
+			stored, err := runs.Get(ctx, approvalTestTenant, run.ID)
+			require.NoError(t, err)
+			stored.Status = string(tc.stored)
+			require.NoError(t, runs.Save(ctx, stored))
+			time.Sleep(5 * time.Millisecond)
+
+			store := &failOnce{WorkflowExecutionStore: runs, get: tc.readFails}
+			require.NoError(t, h.engine(WithExecutionStore(store)).RecoverApprovals(ctx))
+
+			require.False(t, store.get, "the read failed")
+			stored, err = runs.Get(ctx, approvalTestTenant, run.ID)
+			require.NoError(t, err)
+			assert.Equal(t, string(tc.want), stored.Status)
+			got, err := h.store.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
+			require.NoError(t, err)
+			assert.Equal(t, business.ApprovalStatusExpired, got.Status)
+		})
+	}
+}
+
+// A run that a shutdown cut short after its approval, and whose checkpoint is lost, is failed
+// with the reason: nobody cancelled it, and no node can finish it.
+func TestRecover_ACutShortRunWithoutItsCheckpointIsFailed(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	run, rec := h.runToGate(h.engine(WithExecutionStore(runs)), gatedWorkflow(time.Millisecond), nil)
+	h.decide(rec, business.ApprovalStatusApproved)
+	require.NoError(t, h.store.ClaimResume(ctx, rec.TenantID, rec.ApprovalID, "node-1", time.Now().Add(-time.Hour), time.Minute))
+	stored, err := runs.Get(ctx, approvalTestTenant, run.ID)
+	require.NoError(t, err)
+	stored.Status = string(StatusCancelled)
+	require.NoError(t, runs.Save(ctx, stored))
+	require.NoError(t, h.secrets.DeleteSecret(ctx, rec.CheckpointRef))
+
+	require.NoError(t, h.engine(WithExecutionStore(runs)).RecoverApprovals(ctx))
+	stored, err = runs.Get(ctx, approvalTestTenant, run.ID)
+	require.NoError(t, err)
+	assert.Equal(t, string(StatusFailed), stored.Status)
+}
+
+// The automation run of a grant ends with the approval of a run that an earlier release
+// cancelled, whether the approval is decided or expires.
+func TestResume_ARunCancelledEarlierEndsItsGrantBinding(t *testing.T) {
+	ctx := context.Background()
+	for _, expires := range []bool{false, true} {
+		t.Run(fmt.Sprintf("expires=%t", expires), func(t *testing.T) {
+			h := newApprovalHarness(t)
+			runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+			wf := gatedWorkflow(time.Millisecond)
+			if expires {
+				wf.Steps[1].Approval.Timeout = time.Millisecond
+			}
+			run, rec := h.runToGate(h.engine(WithExecutionStore(runs)), wf, nil)
+			stored, err := runs.Get(ctx, approvalTestTenant, run.ID)
+			require.NoError(t, err)
+			stored.Status = string(StatusCancelled)
+			require.NoError(t, runs.Save(ctx, stored))
+			secret, err := h.secrets.GetSecret(ctx, rec.CheckpointRef)
+			require.NoError(t, err)
+			var cp approvalCheckpoint
+			require.NoError(t, json.Unmarshal([]byte(secret.Value), &cp))
+			cp.Restricted = &RestrictedRun{}
+			value, err := json.Marshal(cp)
+			require.NoError(t, err)
+			require.NoError(t, h.secrets.StoreSecret(ctx, &secretsif.SecretRequest{
+				Key: rec.CheckpointRef, Value: string(value), TenantID: secret.TenantID, CreatedBy: secret.CreatedBy, Metadata: secret.Metadata,
+			}))
+
+			ended := 0
+			e := h.engine(WithExecutionStore(runs), WithRunBindingEnd(func(context.Context, RestrictedRun) { ended++ }))
+			if expires {
+				time.Sleep(5 * time.Millisecond)
+			} else {
+				h.decide(rec, business.ApprovalStatusApproved)
+			}
+			require.NoError(t, e.RecoverApprovals(ctx))
+			assert.Equal(t, 1, ended)
+			assert.Equal(t, StatusCancelled, execStatus(e, run.ID))
 		})
 	}
 }

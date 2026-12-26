@@ -4144,7 +4144,7 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 
 **Response:** `200 OK`
 
-`resumed` is `false` when the decision was recorded but the resume could not start immediately; engine recovery resumes it.
+`resumed` is `false` when the decision was recorded but this request did not resume the run. Engine recovery tries again while the run can be resumed. A run whose saved state cannot be restored is not resumed and is recorded as `failed`. Read the execution for its state.
 
 **Error responses:**
 
@@ -4152,7 +4152,7 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 - `401 Unauthorized` — step-up required
 - `403 Forbidden` — the caller lacks the step's `approver_permission`, or started the run (`code: SELF_APPROVAL`)
 - `404 Not Found` — no such approval in the caller's tenant (or the tenant named with `?tenant=`), or a `?tenant=` the caller may not act in (`TENANT_NOT_FOUND`)
-- `409 Conflict` — the approval was already decided or has expired, or its run was cancelled
+- `409 Conflict` — the approval was already decided or has expired, or its run was cancelled. A cancelled run is not resumed, now or later. For a run that a controller of an earlier release cancelled, the approval was still pending: the decision is then recorded and audited, and the answer is this `409`. When this request cannot find that out (for example, a read fails or recovery handles the approval at that moment), the answer is `200` with `resumed` `false`, and recovery closes the approval without resuming the run
 
 Every decision writes a `workflow.approval_decided` audit event recording the principal, approval, decision and justification.
 

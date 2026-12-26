@@ -1604,14 +1604,26 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 	}
 	h.emitApprovalDecisionAudit(r.Context(), rec, req.Decision, principalID, justification)
 
-	// The decision is durable. A resume that cannot start now is retried by engine
-	// recovery, so the caller is told the decision stands rather than that it failed.
-	resumed := true
-	var executionStatus string
+	h.resumeDecided(w, r, rec, req.Decision)
+}
+
+// resumeDecided resumes the run of rec after its decision was recorded, and answers the
+// decision. The decision is durable: a resume that does not start now is not a failed
+// decision, and engine recovery tries it again while the run can be resumed. The run of an
+// approval that a controller of an earlier release left pending can be cancelled already:
+// nothing resumes then, and the answer is a 409 that says so.
+func (h *WorkflowHandler) resumeDecided(w http.ResponseWriter, r *http.Request, rec *business.WorkflowApproval, decision string) {
 	exec, err := h.engine.ResumeFromApproval(r.Context(), rec.TenantID, rec.ApprovalID)
+	if errors.Is(err, workflow.ErrRunCancelledAtGate) {
+		h.logger.Warn("Decision on the approval of a cancelled workflow run; nothing is resumed",
+			"approval_id", logging.SanitizeLogValue(rec.ApprovalID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		h.sendError(w, http.StatusConflict, "the run of this approval was cancelled; nothing is resumed")
+		return
+	}
+	var executionStatus string
 	if err != nil {
-		resumed = false
-		h.logger.Warn("Approved workflow run could not be resumed; recovery will retry",
+		h.logger.Warn("Workflow run was not resumed with the decision; recovery tries again while it can be resumed",
 			"approval_id", logging.SanitizeLogValue(rec.ApprovalID),
 			"error", logging.SanitizeLogValue(err.Error()))
 	} else if exec != nil {
@@ -1619,9 +1631,9 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 	}
 	h.sendJSON(w, http.StatusOK, map[string]interface{}{
 		"approval_id":      rec.ApprovalID,
-		"decision":         req.Decision,
+		"decision":         decision,
 		"execution_id":     rec.ExecutionID,
-		"resumed":          resumed,
+		"resumed":          err == nil,
 		"execution_status": executionStatus,
 	})
 }

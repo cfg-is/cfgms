@@ -2715,7 +2715,10 @@ paths:
                     type: string
                   resumed:
                     type: boolean
-                    description: false when the decision is recorded but the resume is left to engine recovery
+                    description: >-
+                      false when the decision is recorded but this request did not resume the run. Engine
+                      recovery tries again while the run can be resumed; a run whose saved state cannot be
+                      restored is recorded as failed.
                   execution_status:
                     type: string
         '400':
@@ -2727,7 +2730,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Approval already decided or expired, or its run was cancelled
+          description: Approval already decided or expired, or its run was cancelled and is not resumed, now or later
 
   /rbac/permissions:
     get:

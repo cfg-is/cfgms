@@ -39,6 +39,7 @@ type approvalFixture struct {
 	handler *WorkflowHandler
 	engine  *workflow.Engine
 	store   business.ApprovalStore
+	runs    business.WorkflowExecutionStore
 	audit   *audit.Manager
 	router  *mux.Router
 }
@@ -54,7 +55,7 @@ func newApprovalFixture(t *testing.T) *approvalFixture {
 
 	logger := logging.NewNoopLogger()
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logger, secrets, nil, nil, nil, nil,
-		workflow.WithApprovalStore(store), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(sm.GetConfigStore())))
+		workflow.WithApprovalStore(store), workflow.WithExecutionStore(sm.GetWorkflowExecutionStore()), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(sm.GetConfigStore())))
 	t.Cleanup(engine.Shutdown)
 
 	auditMgr, err := audit.NewManager(sm.GetAuditStore(), "controller")
@@ -67,7 +68,7 @@ func newApprovalFixture(t *testing.T) *approvalFixture {
 		p, _ := r.Context().Value(principalContextKey).(*Principal)
 		return (&Server{}).hasPermission(p, perm)
 	})
-	return &approvalFixture{t: t, handler: h, engine: engine, store: store, audit: auditMgr, router: newWorkflowRouter(h)}
+	return &approvalFixture{t: t, handler: h, engine: engine, store: store, runs: sm.GetWorkflowExecutionStore(), audit: auditMgr, router: newWorkflowRouter(h)}
 }
 
 // status reports the current status of execution id. Resume rebuilds the execution
@@ -174,6 +175,30 @@ func TestWorkflowApproval_CancelledRunTakesNoDecision(t *testing.T) {
 		assert.Equal(t, http.StatusConflict, resp.Code, resp.Body.String())
 	}
 	assert.Equal(t, workflow.StatusCancelled, f.status(exec.ID))
+}
+
+// A controller of an earlier release left the approval pending when it cancelled the run. A
+// decision on it is answered with the reason that nothing resumes, not with a later resume.
+func TestWorkflowApproval_DecisionOnARunCancelledEarlierIsRefused(t *testing.T) {
+	ctx := context.Background()
+	for _, decision := range []string{"approve", "reject"} {
+		t.Run(decision, func(t *testing.T) {
+			f := newApprovalFixture(t)
+			exec, rec := f.startGatedRun("workflow:approve")
+			stored, err := f.runs.Get(ctx, approvalTenant, exec.ID)
+			require.NoError(t, err)
+			stored.Status = string(workflow.StatusCancelled)
+			require.NoError(t, f.runs.Save(ctx, stored))
+
+			resp := f.decide(approvalTenant, approvalDecider, rec.ApprovalID, decision, "workflow:approve")
+			assert.Equal(t, http.StatusConflict, resp.Code, resp.Body.String())
+			assert.Contains(t, resp.Body.String(), "the run of this approval was cancelled")
+			assert.Equal(t, workflow.StatusCancelled, f.status(exec.ID))
+			unresumed, err := f.store.ListUnresumed(ctx, time.Now().Add(time.Hour), time.Minute)
+			require.NoError(t, err)
+			assert.Empty(t, unresumed, "recovery has nothing to resume")
+		})
+	}
 }
 
 // A cancel that comes after the decision is refused and says so: the run goes on.

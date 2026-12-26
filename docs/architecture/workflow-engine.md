@@ -144,7 +144,8 @@ decided or expired before the cancel, the cancel is refused (`409` `EXECUTION_NO
 step holds the run now.
 
 A run that a controller of an earlier release cancelled at its gate is stored as `cancelled` with
-an approval that is still pending and was never claimed. A decision on it resumes nothing.
+an approval that is still pending and was never claimed. A decision on it resumes nothing
+(`ErrRunCancelledAtGate`, answered as `409`), and the run stays `cancelled` when the approval expires.
 
 A cancel of a run after its approval marks the approval resumed, so no other node finishes the
 run. A run that only a controller shutdown cut short is not marked, and another node finishes it.
