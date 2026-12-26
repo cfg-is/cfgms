@@ -8,10 +8,14 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -32,6 +36,41 @@ func changedRecently(info os.FileInfo) bool {
 // logFileName returns the name of a log file that is opened at t.
 func logFileName(prefix string, t time.Time) string {
 	return fmt.Sprintf("%s-%s.log", prefix, t.Format("2006-01-02-15-04-05"))
+}
+
+// logFilePattern matches the names of the log files with exactly this prefix,
+// compressed ones too. It does not match those of another writer whose prefix
+// begins with the same text.
+func logFilePattern(prefix string) (*regexp.Regexp, error) {
+	pattern, err := regexp.Compile(`^` + regexp.QuoteMeta(prefix) + `-\d{4}(-\d{2}){5}\.log(\.gz)?$`)
+	if err != nil {
+		return nil, errors.New("the log file prefix is not valid text")
+	}
+	return pattern, nil
+}
+
+// listLogFiles returns the paths of the log files that have one of the prefixes
+// in directory. A prefix can begin with the path of a directory below it, as in
+// the name of a new log file. A directory that does not exist has no files.
+func listLogFiles(directory string, prefixes ...string) ([]string, error) {
+	var files []string
+	for _, prefix := range prefixes {
+		dir, base := filepath.Split(filepath.Join(directory, prefix+"-"))
+		pattern, err := logFilePattern(strings.TrimSuffix(base, "-"))
+		if err != nil {
+			return nil, err
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() && pattern.MatchString(entry.Name()) {
+				files = append(files, filepath.Join(dir, entry.Name()))
+			}
+		}
+	}
+	return files, nil
 }
 
 // needsRotation checks if the current log file needs to be rotated
@@ -145,16 +184,15 @@ func (p *FileProvider) compressOldFiles(compressRotated bool, directory, filePre
 	p.compressMu.Lock()
 	defer p.compressMu.Unlock()
 
-	pattern := filepath.Join(directory, filePrefix+"*.log")
-	files, err := filepath.Glob(pattern)
+	files, err := listLogFiles(directory, filePrefix)
 	if err != nil {
 		return
 	}
 
 	currentFileName := p.currentFileName()
 	for _, filename := range files {
-		// Skip the file this provider writes to
-		if filename == currentFileName {
+		// Skip compressed files and the file this provider writes to
+		if strings.HasSuffix(filename, ".gz") || filename == currentFileName {
 			continue
 		}
 
@@ -276,8 +314,13 @@ func copyModTime(path, source string) error {
 
 // findRelevantLogFiles finds log files that might contain entries within the time range
 func (p *FileProvider) findRelevantLogFiles(startTime, endTime time.Time) ([]string, error) {
-	pattern := filepath.Join(p.config.Directory, p.config.FilePrefix+"*")
-	allFiles, err := filepath.Glob(pattern)
+	prefixes := []string{p.config.FilePrefix}
+	for _, prefix := range p.config.ReadPrefixes {
+		if !slices.Contains(prefixes, prefix) {
+			prefixes = append(prefixes, prefix)
+		}
+	}
+	allFiles, err := listLogFiles(p.config.Directory, prefixes...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to find log files: %w", err)
 	}
@@ -529,13 +572,33 @@ func (p *FileProvider) cleanupOldFiles() {
 		return
 	}
 
-	pattern := filepath.Join(p.config.Directory, p.config.FilePrefix+"*")
-	files, err := filepath.Glob(pattern)
+	files, err := listLogFiles(p.config.Directory, p.config.FilePrefix)
 	if err != nil {
 		return
 	}
 
-	// Sort files by modification time (oldest first)
+	if len(files) <= p.config.MaxFiles {
+		return
+	}
+
+	sortOldestFirst(files)
+	currentFileName := p.currentFileName()
+	for _, filename := range files[:len(files)-p.config.MaxFiles] {
+		// Skip current log file
+		if filename == currentFileName {
+			continue
+		}
+
+		if err := os.Remove(filename); err != nil {
+			fmt.Printf("Warning: failed to remove excess log file %s: %v\n", filename, err)
+		} else {
+			fmt.Printf("Removed excess log file: %s\n", filename)
+		}
+	}
+}
+
+// sortOldestFirst sorts files by modification time.
+func sortOldestFirst(files []string) {
 	sort.Slice(files, func(i, j int) bool {
 		infoI, errI := os.Stat(files[i])
 		infoJ, errJ := os.Stat(files[j])
@@ -544,37 +607,11 @@ func (p *FileProvider) cleanupOldFiles() {
 		}
 		return infoI.ModTime().Before(infoJ.ModTime())
 	})
-
-	// Remove excess files
-	if len(files) > p.config.MaxFiles {
-		// Get current file name safely
-		p.mutex.RLock()
-		var currentFileName string
-		if p.currentFile != nil {
-			currentFileName = p.currentFile.Name()
-		}
-		p.mutex.RUnlock()
-
-		excessFiles := files[:len(files)-p.config.MaxFiles]
-		for _, filename := range excessFiles {
-			// Skip current log file
-			if currentFileName != "" && filename == currentFileName {
-				continue
-			}
-
-			if err := os.Remove(filename); err != nil {
-				fmt.Printf("Warning: failed to remove excess log file %s: %v\n", filename, err)
-			} else {
-				fmt.Printf("Removed excess log file: %s\n", filename)
-			}
-		}
-	}
 }
 
 // calculateTotalStorageSize calculates total storage used by log files
 func (p *FileProvider) calculateTotalStorageSize() (int64, error) {
-	pattern := filepath.Join(p.config.Directory, p.config.FilePrefix+"*")
-	files, err := filepath.Glob(pattern)
+	files, err := listLogFiles(p.config.Directory, p.config.FilePrefix)
 	if err != nil {
 		return 0, fmt.Errorf("failed to find log files: %w", err)
 	}

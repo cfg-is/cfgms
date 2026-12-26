@@ -300,6 +300,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The controller's file log keeps the entries that stewards send in files with the prefix
+  `steward-events`, beside its own log files with `file_prefix` (Epic #7443). `max_files` holds for
+  each of the two sets, so the log directory can hold twice as many files. `GET
+  /api/v1/stewards/{id}/logs` still finds steward entries in the files written before. After a
+  return to an older version it does not find those written since; the files stay.
+- `logging.config.max_file_size` of the controller counts (Epic #7443). As a number in YAML it was
+  ignored and a log file grew to 100 MB. **Action:** check that the value is the number of bytes you
+  want: `max_files` files of that size are kept. The example configurations have 10 MB.
 - A trigger with an invalid definition is refused with `400`, code `trigger_invalid` and a message
   that names the field and the reason (Epic #6490, #7266): on a create and on an update, also for a
   trigger that is not active. Before, the answer was `500` with no reason, and an inactive `siem`
@@ -545,6 +553,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The controller no longer loses entries that a steward sent when its two file logs share a directory
+  (Epic #7443). With one prefix for both, the controller's own log compressed or removed the open
+  file of the steward log after an hour without an entry, or when `max_files` was reached, and
+  later entries were not on disk. A start now uses one file of each log, where it could
+  use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
 - The `error_handling`, `tags`, `monitoring` and `workflow_path` of a trigger are kept after a
   controller restart and on every node (Epic #6490). They were lost when a trigger was loaded from
   the store, and the first fire after that removed them from the store too. **Action:** read the
