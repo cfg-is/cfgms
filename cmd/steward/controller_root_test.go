@@ -147,7 +147,7 @@ func (s *rootSteward) enroll(t *testing.T, dir string) {
 	}
 	require.NoError(t, saveIdentity(dir, id))
 	if s.mode.source == trustSourceTOFU {
-		require.NoError(t, os.WriteFile(platformCACertPath(), []byte(s.rootA), 0o600))
+		require.NoError(t, os.WriteFile(platformCACertPath(), []byte(s.rootA), 0o444))
 	}
 	s.fixture(dir).pointAtRefusingController(t)
 }
@@ -864,7 +864,8 @@ func TestControllerRoot_ReadmissionThatCannotBeStoredSaysSo(t *testing.T) {
 	t.Run("the platform CA file holds another CA", func(t *testing.T) {
 		s := newEnrolledSteward(t, tofuPinned)
 		mgrB, _ := newPooledCA(t)
-		require.NoError(t, os.WriteFile(platformCACertPath(), []byte(caCertOf(t, mgrB)), 0o600))
+		require.NoError(t, os.Remove(platformCACertPath()))
+		require.NoError(t, os.WriteFile(platformCACertPath(), []byte(caCertOf(t, mgrB)), 0o444))
 		before := storeFiles(t, s.dir)
 
 		requireNotStored(t, s.start(t))

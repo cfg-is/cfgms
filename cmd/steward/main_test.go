@@ -1768,6 +1768,23 @@ func TestPersistedCAValidatedOnRead(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	t.Run("pinTOFUCA replaces a present read-only file", func(t *testing.T) {
+		caPath := filepath.Join(t.TempDir(), "ca.crt")
+		require.NoError(t, os.WriteFile(caPath, []byte(otherPEM), 0444))
+		id := &StewardIdentity{}
+		require.NoError(t, pinTOFUCA(caPath, certPEM, id))
+		assert.Equal(t, fingerprint, id.CAPinFingerprint)
+		onDisk, err := os.ReadFile(caPath)
+		require.NoError(t, err)
+		assert.Equal(t, certPEM, string(onDisk))
+		info, err := os.Stat(caPath)
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0444), info.Mode().Perm())
+		entries, err := os.ReadDir(filepath.Dir(caPath))
+		require.NoError(t, err)
+		assert.Len(t, entries, 1, "no temporary file may stay")
+	})
+
 	t.Run("pinTOFUCA re-enroll repairs persisted file and identity", func(t *testing.T) {
 		caPath := filepath.Join(t.TempDir(), "ca.crt")
 		require.NoError(t, os.WriteFile(caPath, []byte(certPEM+otherPEM), 0444))
