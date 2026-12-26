@@ -783,9 +783,10 @@ test_check_docs_boundary() {
 # Fixture suite for scripts/check-gosec-load-length.sh and scripts/run-gosec.sh
 # (Issue #6270). Delegates to scripts/check-gosec-load-length_test.sh, which
 # builds throwaway Go modules and asserts the over/under-threshold exits, the
-# computed length, _test.go exclusion and the wiring of every gosec call site
-# through the wrapper. Also runs the guard against the real repo, so a package
-# that nears the gosec chunk limit fails `make test` rather than gosec in CI.
+# computed length, the warning margin, _test.go exclusion and the wiring of every
+# gosec call site through the wrapper. The guard itself runs against the real
+# repo as the first step of `make test` (make check-gosec-load-length), so it is
+# not run again here.
 test_check_gosec_load_length() {
     log_test "Testing check-gosec-load-length.sh..."
 
@@ -808,17 +809,6 @@ test_check_gosec_load_length() {
         log_pass "check-gosec-load-length_test.sh: All fixture tests passed"
     else
         log_fail "check-gosec-load-length_test.sh: Fixture tests failed (exit $rc)"
-        sed 's/^/    /' "$out_file" >&2
-    fi
-    rm -f "$out_file"
-
-    rc=0
-    out_file=$(mktemp)
-    GOSEC_SCAN_ROOT=/tmp/gXXXXXX/s bash scripts/check-gosec-load-length.sh >"$out_file" 2>&1 || rc=$?
-    if [[ $rc -eq 0 ]]; then
-        log_pass "check-gosec-load-length.sh: Real repo packages are within the gosec load limit"
-    else
-        log_fail "check-gosec-load-length.sh: Real repo failed the guard (exit $rc)"
         sed 's/^/    /' "$out_file" >&2
     fi
     rm -f "$out_file"
