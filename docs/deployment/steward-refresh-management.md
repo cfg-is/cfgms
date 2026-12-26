@@ -91,9 +91,34 @@ from a controller under the root CA it is pinned to. This holds in every trust m
 [Controller root pin](../architecture/steward-operating-model.md#controller-root-pin)).
 
 **Rebuilding a controller.** Rebuild it under the same root CA to get its stewards back. A
-new intermediate CA under that root is fine. When the rebuilt controller has no record of a
-device, the steward sends a registration with its token, through the tenant's normal registration
-approval. A controller under another root does not get its stewards back.
+new intermediate CA under that root is fine. A steward does not come back to a controller
+under a root it does not accept.
+
+When the rebuilt controller has no record of a device, the result depends on the steward:
+
+- A steward that has not connected since it started registers with its token and its present
+  device key, through the tenant's normal registration approval.
+- A steward that was connected and keeps running makes a new device key and registers as a
+  new device with the reason `broken_trust`. When this registration waits for an approval,
+  you approve or deny it like any other. When the controller approves it at once, for
+  example from a trusted source address, the device is admitted locked: it gets no config
+  and no automated commands until you restore it (see
+  [Locked Admission](../architecture/controller-operating-model.md#locked-admission-after-broken-trust)).
+  One registration token can have 5 locked devices waiting; the controller answers `429` to
+  further ones, and they keep trying.
+
+A running steward does this only when it has a registration token and its controller is
+compile-baked or install-pinned. A trust-on-first-use steward counts as install-pinned once
+it has restarted with its CA file in place. In all other cases the steward keeps its identity
+and asks again.
+
+Both ways need a registration token that the rebuilt controller accepts. A controller
+without its earlier records does not know the tokens it issued before: create a new one and
+reinstall the steward with it, with the same `--controller-url` and `--controller-ca` options
+as at the first install.
+
+To bring the stewards back with their present device keys, stop the steward service on the
+devices before the rebuilt controller answers, and start it afterwards.
 
 **What you see when a steward refuses a controller:**
 
