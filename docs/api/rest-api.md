@@ -266,7 +266,7 @@ Get information about a specific steward, including connection state and active 
 **`compliance`** is always present in this answer and never in the steward list. It holds `status`, `resources_not_applied` and `resources_not_applied_omitted` with the values of the [compliance report](#compliance), or only `error`:
 
 - `not_permitted`: the caller does not hold `steward:read-compliance`.
-- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report asks for the step-up.
+- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report refuses such a caller: with a step-up challenge (`401`) for a sign-in that can step up, and with a plain `403` for an API key.
 - `unavailable`: the verdict cannot be determined, for example because a store cannot be read or does not answer within 5 seconds.
 
 
