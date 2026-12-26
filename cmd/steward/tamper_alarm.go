@@ -594,7 +594,7 @@ func closeTamperLink(tc *client.TransportClient) {
 	if tc == nil {
 		return
 	}
-	dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	dctx, cancel := context.WithTimeout(context.Background(), disconnectLimit)
 	defer cancel()
 	_ = tc.Disconnect(dctx)
 }
@@ -890,30 +890,42 @@ func (a *tamperAlarm) watchController(tc *client.TransportClient) {
 
 // watchControllerLock latches when the controller locks a normally connected
 // steward. The client has already entered report-only itself; the latch makes
-// that survive a restart and holds the steward report-only until restored. It
-// returns a channel signalled on the first lock.
-func watchControllerLock(tc *client.TransportClient, latch *tamperLatch) <-chan struct{} {
-	locked := make(chan struct{}, 1)
-	signal := func() {
+// that survive a restart and holds the steward report-only until restored.
+//
+// A steward that is report-only only because the controller refused a pull has no
+// latch. When the controller then says that the host is not locked, nothing holds
+// it, and it needs a new client to work again.
+//
+// The returned channel gets one value: true on the first lock, false when such a
+// refusal was lifted first.
+func watchControllerLock(tc *client.TransportClient, latch *tamperLatch) <-chan bool {
+	changed := make(chan bool, 1)
+	signal := func(locked bool) {
 		select {
-		case locked <- struct{}{}:
+		case changed <- locked:
 		default:
+		}
+	}
+	signalLifted := func() {
+		if tc.RefusalLifted() && !latch.isLatched() {
+			signal(false)
 		}
 	}
 	tc.SetTamperStateHandler(func(isLocked bool) {
 		if isLocked {
 			latch.onController(true)
-			signal()
+			signal(true)
+			return
 		}
+		signalLifted()
 	})
-	// A lock that arrived before the handler was installed left its reason.
-	for _, r := range tc.HealthReasons() {
-		if r.Component == client.ReportOnlyReasonComponent && r.Code == client.ReasonTamperLocked {
-			latch.onController(true)
-			signal()
-		}
+	// The lock can have arrived before the handler was installed.
+	if tc.ControllerLocked() {
+		latch.onController(true)
+		signal(true)
 	}
-	return locked
+	signalLifted()
+	return changed
 }
 
 // watchRepairWhileNotLocked answers a RepairRequest that reaches a steward that

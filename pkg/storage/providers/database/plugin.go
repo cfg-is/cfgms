@@ -19,7 +19,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
-	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
 
 // DatabaseProvider implements the StorageProvider interface using PostgreSQL for persistence.
@@ -66,7 +65,6 @@ var (
 	_ interfaces.RolloutStoreCreator         = (*DatabaseProvider)(nil)
 	_ interfaces.UpgradeStoreCreator         = (*DatabaseProvider)(nil)
 	_ interfaces.BatchJobStoreCreator        = (*DatabaseProvider)(nil)
-	_ interfaces.LogStoreCreator             = (*DatabaseProvider)(nil)
 	_ interfaces.ExecutionQueueStoreCreator  = (*DatabaseProvider)(nil)
 	_ interfaces.CertRevocationStoreCreator  = (*DatabaseProvider)(nil)
 	_ interfaces.SigningCursorStoreCreator   = (*DatabaseProvider)(nil)
@@ -449,23 +447,6 @@ func (p *DatabaseProvider) CreateBatchJobStore(config map[string]interface{}) (b
 	store, err := NewDatabaseBatchJobStore(db, config)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create database batch job store: %w", err)
-	}
-	return store, nil
-}
-
-// CreateLogStore creates the PostgreSQL-backed LogStore shared by every controller
-// node (Epic #7443), with the limits that config carries under
-// timeseries.LogLimitsConfigKey. Implements interfaces.LogStoreCreator.
-//
-//duplication:justified pkg/storage/providers/database/plugin.go -- same sharedPool-then-construct shape as CreateScriptRunStore and the other Create*Store methods; each returns a different store type
-func (p *DatabaseProvider) CreateLogStore(config map[string]interface{}) (timeseries.LogStore, error) {
-	db, err := p.sharedPool(config)
-	if err != nil {
-		return nil, fmt.Errorf("invalid database configuration: %w", err)
-	}
-	store, err := NewDatabaseLogStore(db, config)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create database log store: %w", err)
 	}
 	return store, nil
 }

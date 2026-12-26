@@ -3,7 +3,6 @@
 package transport
 
 import (
-	"context"
 	"io"
 	"sync"
 	"time"
@@ -17,7 +16,7 @@ import (
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/logging"
-	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
+	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 )
 
@@ -74,10 +73,10 @@ func (tb *tokenBucket) tryConsume() bool {
 
 // LogStreamHandler handles LogStream RPCs from stewards. Each ingested LogEntry
 // is CN-matched to the authenticated mTLS peer, tenant-derived server-side from
-// the fleet registry, rate-limited per steward, and stored in the LogStore of the
-// configured storage provider before it is acknowledged (Issues #2140, #7443).
+// the fleet registry, rate-limited per steward, and written via the dedicated
+// steward-event LoggingManager (Issue #2140).
 type LogStreamHandler struct {
-	logStore          timeseries.LogStore
+	loggingManager    *logging.LoggingManager
 	controllerService *service.ControllerService
 	logger            logging.Logger
 	config            LogStreamConfig
@@ -89,13 +88,13 @@ type LogStreamHandler struct {
 
 // NewLogStreamHandler creates a new LogStreamHandler.
 func NewLogStreamHandler(
-	logStore timeseries.LogStore,
+	loggingManager *logging.LoggingManager,
 	controllerService *service.ControllerService,
 	logger logging.Logger,
 	config LogStreamConfig,
 ) *LogStreamHandler {
 	return &LogStreamHandler{
-		logStore:          logStore,
+		loggingManager:    loggingManager,
 		controllerService: controllerService,
 		logger:            logger,
 		config:            config,
@@ -138,21 +137,37 @@ func (h *LogStreamHandler) incrementDropCounter(stewardID string) {
 //     another tenant's events.
 //  4. Applies a per-steward token-bucket rate limit; entries above the limit are
 //     dropped (non-blocking) and counted per steward.
-//  5. Stores each event as it arrives and fails the stream with Unavailable when
-//     it cannot. Stores log frames in batches.
+//  5. Maps each accepted entry to a loggingInterfaces.LogEntry and calls
+//     WriteEntry on the steward-event LoggingManager.
 //
 // On clean EOF, returns LogStreamResponse{EntriesReceived: N, Acknowledged: true}.
-// N counts only what is durably stored.
 func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
 	ctx := stream.Context()
 
-	peerID, err := logStreamPeerID(ctx)
-	if err != nil {
-		return err
+	// Extract mTLS peer CN — fail closed if missing or empty.
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return status.Error(codes.Unauthenticated, "mTLS certificate required")
+	}
+	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return status.Error(codes.Unauthenticated, "mTLS certificate required")
+	}
+	peerID, err := quictransport.PeerStewardID(tlsInfo.State)
+	if err != nil || peerID == "" {
+		return status.Error(codes.Unauthenticated, "mTLS certificate required")
 	}
 
-	in := &logStreamIngest{h: h, peerID: peerID}
+	// Derive TenantID server-side from the authenticated peer's fleet-registry record.
+	tenantID := ""
+	if h.controllerService != nil {
+		if info, ok := h.controllerService.GetStewardInfo(peerID); ok {
+			tenantID = info.TenantID
+		}
+	}
+
 	bucket := h.getOrCreateBucket(peerID)
+	var received int64
 
 	for {
 		entry, recvErr := stream.Recv()
@@ -171,7 +186,6 @@ func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transpor
 		// Rate-limit: drop entries above per-steward budget without blocking.
 		if !bucket.tryConsume() {
 			h.incrementDropCounter(peerID)
-			in.missed = true
 			if h.logger != nil {
 				h.logger.Warn("LogStream entry dropped: rate limit exceeded",
 					"steward_id", logging.SanitizeLogValue(peerID),
@@ -180,45 +194,65 @@ func (h *LogStreamHandler) HandleGRPC(stream grpc.ClientStreamingServer[transpor
 			continue
 		}
 
-		if err := in.accept(ctx, entry); err != nil {
-			return status.Error(codes.Unavailable, "entry not stored")
+		logEntry := mapLogEntry(entry, peerID, tenantID)
+
+		written := true
+		if h.loggingManager != nil {
+			if writeErr := h.loggingManager.WriteEntry(ctx, logEntry); writeErr != nil {
+				written = false
+				if h.logger != nil {
+					h.logger.Warn("LogStream WriteEntry failed",
+						"steward_id", logging.SanitizeLogValue(peerID),
+						"error", writeErr)
+				}
+			}
+		}
+		if written {
+			received++
 		}
 	}
-	in.storeFrames(ctx)
 
 	return stream.SendAndClose(&transportpb.LogStreamResponse{
-		EntriesReceived: in.received,
+		EntriesReceived: received,
 		Acknowledged:    true,
 	})
 }
 
-// stewardTenant is the tenant of a steward in the fleet registry, empty when the
-// steward is not known. It never comes from the wire.
-func (h *LogStreamHandler) stewardTenant(stewardID string) string {
-	if h.controllerService == nil {
-		return ""
+// mapLogEntry converts a transport-layer LogEntry proto to a loggingInterfaces.LogEntry.
+// peerID (CN-verified) is always stamped into Fields["steward_id"], overriding
+// any wire-supplied value so events are attributable per steward. TenantID is
+// always the server-derived registry value.
+func mapLogEntry(entry *transportpb.LogEntry, peerID, tenantID string) loggingInterfaces.LogEntry {
+	fields := make(map[string]interface{}, len(entry.GetFields())+1)
+	for k, v := range entry.GetFields() {
+		fields[k] = v
 	}
-	info, ok := h.controllerService.GetStewardInfo(stewardID)
-	if !ok {
-		return ""
+	// Stamp CN-verified steward identity (overrides any wire-supplied steward_id).
+	fields["steward_id"] = peerID
+
+	ts := time.Now()
+	if entry.GetTimestamp() != nil {
+		ts = entry.GetTimestamp().AsTime()
 	}
-	return info.TenantID
+
+	return loggingInterfaces.LogEntry{
+		Timestamp:     ts,
+		Level:         mapSeverityToLevel(entry.GetLevel()),
+		Message:       entry.GetMessage(),
+		TenantID:      tenantID,
+		CorrelationID: entry.GetCorrelationId(),
+		Fields:        fields,
+	}
 }
 
-// logStreamPeerID returns the CN of the mTLS peer and fails closed without one.
-func logStreamPeerID(ctx context.Context) (string, error) {
-	refused := status.Error(codes.Unauthenticated, "mTLS certificate required")
-	p, ok := peer.FromContext(ctx)
-	if !ok {
-		return "", refused
+// mapSeverityToLevel converts a transport Severity to a logging level string.
+func mapSeverityToLevel(s transportpb.Severity) string {
+	switch s {
+	case transportpb.Severity_SEVERITY_WARNING:
+		return "WARN"
+	case transportpb.Severity_SEVERITY_ERROR, transportpb.Severity_SEVERITY_CRITICAL:
+		return "ERROR"
+	default:
+		return "INFO"
 	}
-	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
-	if !ok {
-		return "", refused
-	}
-	peerID, err := quictransport.PeerStewardID(tlsInfo.State)
-	if err != nil || peerID == "" {
-		return "", refused
-	}
-	return peerID, nil
 }

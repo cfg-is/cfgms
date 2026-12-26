@@ -14,9 +14,11 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
-// currentSchemaVersion is the version recordSchemaVersion writes. Version 3 records that
-// a database that an earlier version wrote was marked for compaction once.
-const currentSchemaVersion = 3
+// currentSchemaVersion is the version recordSchemaVersion writes. Version 7 records that
+// a database that an earlier version wrote was marked for compaction once. An earlier
+// version has fewer or no triggers on workflow_executions (executionEraseTriggersDDL), so
+// a payload that was changed or deleted may have left bytes in the file without a mark.
+const currentSchemaVersion = 7
 
 // tableExists reports whether the named table is present in the SQLite catalog.
 func tableExists(ctx context.Context, db *sql.DB, name string) (bool, error) {
@@ -220,6 +222,23 @@ func backfillStewardColumns(ctx context.Context, db *sql.DB) error {
 		{"launcher_declared_version", `ALTER TABLE stewards ADD COLUMN launcher_declared_version TEXT NOT NULL DEFAULT ''`},
 		{"launcher_placement_state", `ALTER TABLE stewards ADD COLUMN launcher_placement_state TEXT NOT NULL DEFAULT ''`},
 		{"launcher_placement_error", `ALTER TABLE stewards ADD COLUMN launcher_placement_error TEXT NOT NULL DEFAULT ''`},
+		{"last_run", `ALTER TABLE stewards ADD COLUMN last_run TEXT NOT NULL DEFAULT ''`},
+	})
+}
+
+// backfillRoleQuerySet adds rbac_roles.query_set_id to a database created
+// without it. Existing rows get the default, and an earlier version, which does
+// not name the column, still opens and writes the table.
+func backfillRoleQuerySet(ctx context.Context, db *sql.DB) error {
+	exists, err := tableExists(ctx, db, "rbac_roles")
+	if err != nil {
+		return fmt.Errorf("sqlite: role back-fill probe failed: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+	return addMissingColumns(ctx, db, "rbac_roles", []columnDDL{
+		{"query_set_id", `ALTER TABLE rbac_roles ADD COLUMN query_set_id TEXT NOT NULL DEFAULT 'minimal-technician'`},
 	})
 }
 
@@ -687,6 +706,7 @@ func runSchemaBackfills(ctx context.Context, db *sql.DB) error {
 		backfillCaseColumns,
 		backfillCommandDeliveryColumns,
 		backfillPendingRefreshCSR,
+		backfillRoleQuerySet,
 	}
 	for _, backfill := range backfills {
 		if err := backfill(ctx, db); err != nil {
@@ -831,10 +851,28 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			child_role_ids   TEXT NOT NULL DEFAULT '[]',
 			inheritance_type INTEGER NOT NULL DEFAULT 0,
 			created_at       INTEGER NOT NULL DEFAULT 0,
-			updated_at       INTEGER NOT NULL DEFAULT 0
+			updated_at       INTEGER NOT NULL DEFAULT 0,
+			query_set_id     TEXT NOT NULL DEFAULT 'minimal-technician'
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_rbac_roles_tenant_id      ON rbac_roles(tenant_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_rbac_roles_is_system_role  ON rbac_roles(is_system_role)`,
+
+		// Custom query sets; the shipped sets are defined in code.
+		`CREATE TABLE IF NOT EXISTS rbac_query_sets (
+			id          TEXT PRIMARY KEY,
+			tenant_id   TEXT NOT NULL,
+			name        TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			fact_kinds  TEXT NOT NULL DEFAULT '[]',
+			table_names TEXT NOT NULL DEFAULT '[]',
+			allow_raw   INTEGER NOT NULL DEFAULT 0,
+			version     INTEGER NOT NULL,
+			created_at  INTEGER NOT NULL,
+			updated_at  INTEGER NOT NULL
+		)`,
+		// A name is unique in its tenant, ignoring letter case; the index also serves
+		// the listing by tenant.
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_rbac_query_sets_tenant_name ON rbac_query_sets(tenant_id, name COLLATE NOCASE)`,
 
 		// RBAC subjects
 		`CREATE TABLE IF NOT EXISTS rbac_subjects (
@@ -928,7 +966,8 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			launcher_change_version TEXT NOT NULL DEFAULT '',
 			launcher_declared_version TEXT NOT NULL DEFAULT '',
 			launcher_placement_state  TEXT NOT NULL DEFAULT '',
-			launcher_placement_error  TEXT NOT NULL DEFAULT ''
+			launcher_placement_error  TEXT NOT NULL DEFAULT '',
+			last_run             TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_stewards_status    ON stewards(status)`,
 		`CREATE INDEX IF NOT EXISTS idx_stewards_last_seen ON stewards(last_seen)`,
@@ -1338,6 +1377,7 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 
 	statements = append(statements, sessionProofIDsDDL, sqlitefile.EraseTablesDDL)
 	statements = append(statements, sqlitefile.EraseTriggersDDL("triggers", "id", "payload", business.SealedTriggerConfigPrefix)...)
+	statements = append(statements, executionEraseTriggersDDL()...)
 	create := func(conn sqlConn) error { return createSchema(ctx, conn, statements) }
 
 	// A database that has the schema is only read, so it opens while another connection
@@ -1350,6 +1390,28 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 		})
 	}
 	return err
+}
+
+// executionEraseTriggersDDL returns the SQL triggers for what the background cleanup
+// changes in a stored execution: a run signature in the run origin, and texts with one of
+// business.StoredErrorValueMarkers in the errors of the run and of its steps.
+func executionEraseTriggersDDL() []string {
+	const table = "workflow_executions"
+	key := []string{"tenant_id", "execution_id"}
+	errorsOf := func(json string) string {
+		return sqlitefile.JSONFields(json, "error", "error_details", "retry_attempts")
+	}
+	withErrors := func(json string) string {
+		return errorsOf(json) + " || coalesce((SELECT group_concat(" + errorsOf("step.value") +
+			") FROM json_each(" + json + ", '$.step_results') AS step WHERE step.type = 'object'), '')"
+	}
+	statements := sqlitefile.EraseMarkedTriggersDDL(table, table, key, "payload", business.StoredRunSignatureMarker,
+		func(json string) string { return sqlitefile.JSONFields(json, "run_origin") })
+	for i, marker := range business.StoredErrorValueMarkers {
+		name := fmt.Sprintf("%s_error_text%d", table, i)
+		statements = append(statements, sqlitefile.EraseMarkedTriggersDDL(name, table, key, "payload", marker, withErrors)...)
+	}
+	return statements
 }
 
 // sqlConn is what createSchema uses of a transaction and of a connection in one.

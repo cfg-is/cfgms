@@ -30,6 +30,7 @@ import (
 	clusterdeliverypb "github.com/cfgis/cfgms/api/proto/clusterdelivery"
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/config/rollback"
+	"github.com/cfgis/cfgms/features/controller/changegate"
 	"github.com/cfgis/cfgms/features/controller/cluster"
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/config"
@@ -67,7 +68,6 @@ import (
 	blob "github.com/cfgis/cfgms/pkg/storage/interfaces/blob"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
-	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
@@ -115,6 +115,7 @@ type Server struct {
 	mspEmailExtra                   map[string]interface{}                   // extra provider keys for the MSP sender (tests only, same role as emailExtra)
 	emailExtra                      map[string]interface{}                   // Issue #4710: extra provider keys (tests only, e.g. root_ca_pem for an in-process SMTP server)
 	secretStore                     secretsif.SecretStore                    // M-AUTH-1: Central secrets provider for API keys
+	payloadDigester                 *controllerrun.PayloadDigester           // Keyed digest of a signed payload in its audit entry
 	accounts                        map[string]*account                      // Issue #2490: web-admin account cache (lazy-init, guarded by mu; durable copy lives in secretStore)
 	registrationTokenStore          registration.Store                       // Registration token store for steward registration
 	corsConfig                      *CORSConfig                              // CORS configuration
@@ -167,7 +168,7 @@ type Server struct {
 	repair                          *repairDelivery                          // Issue #5726: signer, chain builder and sender of repair requests; nil disables repair
 	popVerifier                     PoPVerifier                              // Issue #2096: injectable for revoked-before-PoP testing
 	isolationEngine                 *tenantsecurity.TenantIsolationEngine    // Issue #2123: tenant isolation enforcement for scoped API keys
-	stewardLogStore                 timeseries.LogStore                      // Issues #2139, #7443: logs that stewards send, read by handleGetStewardLogs
+	stewardEventLoggingManager      *logging.LoggingManager                  // Issue #2139: dedicated sink for steward events; queried by handleGetStewardLogs (S6)
 	sessionManager                  session.Manager                          // Issue #2232: admin session token issuance/revocation
 	sessionCfg                      session.Config                           // Issue #2232: session lifecycle tunables (idle TTL, absolute cap, grace window)
 	webSessionManager               session.Manager                          // Issue #2492: second session manager for browser cookie auth (ADR-018 §1,2)
@@ -178,7 +179,7 @@ type Server struct {
 	membershipStore                 cluster.MembershipStore                  // Issue #2283: cluster node membership (nil when cluster not configured)
 	routingStore                    business.RoutingStore                    // Issue #3895: shared steward-routing table (ADR-031 Decision 3), consulted for the decommission drain-wait's target-node session count; nil falls back to the local registry
 	decommissionTimeout             time.Duration                            // Issue #3895: how long the decommission drain-wait polls before forcing decommission; defaults to defaultDecommissionTimeout in NewServer, overridable in tests
-	changes                         changeGate                               // closed while the database is compacted (PauseChanges)
+	changes                         changegate.Gate                          // closed while the database is compacted (PauseChanges)
 	clusterDraining                 atomic.Bool                              // Issue #2283: true after drain is initiated; causes /health to return 503
 	batchJobStore                   business.BatchJobStore                   // Issue #2296: durable batch-job persistence
 	batchJobExecutor                jobExecutor                              // Issue #2296: rolling-batch executor for fleet-wide updates
@@ -245,6 +246,7 @@ type Server struct {
 	watchPingInterval               time.Duration                            // Issue #3613: cockpit watch ping cadence; 0 = defaultWatchPingInterval
 	absentCapabilities              []interfaces.AbsentCapability            // Issue #3409: declared-optional capabilities absent in this deployment
 	osqueryDispatcher               stewardOsqueryDispatcher                 // Issue #3569: controller-side dispatch to steward OsqueryQuery streams
+	osqueryQuestions                atomic.Int32                             // live osquery requests on this node now, at most maxLiveOsqueryQuestions
 	enrolmentTokenMintLimiter       *sourceRateLimiter                       // Issue #3717: per-source rate limit on enrolment-token mint
 	credentialRequestLodgeLimiter   *sourceRateLimiter                       // Issue #3717: per-source rate limit on credential-request lodge
 	stopCredentialRequestSweep      chan struct{}                            // Issue #3717: signals runCredentialRequestExpirySweep to exit
@@ -465,6 +467,7 @@ func New(
 		stopCredentialRequestSweep:    make(chan struct{}),
 		credentialRequestSweepDone:    make(chan struct{}),
 		credentialRequestSweepLease:   leases.credentialRequest,
+		payloadDigester:               controllerrun.NewPayloadDigester(secretStore, logger),
 
 		stopTenantCrossingExpirySweep:  make(chan struct{}),
 		tenantCrossingExpirySweepDone:  make(chan struct{}),
@@ -2576,20 +2579,21 @@ func (s *Server) SetBatchJobExecutor(exec jobExecutor) {
 	s.batchJobExecutor = exec
 }
 
-// GetStewardLogStore returns the store that handleGetStewardLogs reads, or nil
-// when none is wired.
-func (s *Server) GetStewardLogStore() timeseries.LogStore {
+// GetStewardEventLoggingManager returns the steward-event LoggingManager used
+// by handleGetStewardLogs, or nil when none is wired.
+func (s *Server) GetStewardEventLoggingManager() *logging.LoggingManager {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.stewardLogStore
+	return s.stewardEventLoggingManager
 }
 
-// SetStewardLogStore injects the store of the logs that stewards send. Call after
-// New() and before Start().
-func (s *Server) SetStewardLogStore(store timeseries.LogStore) {
+// SetStewardEventLoggingManager injects the dedicated steward-event
+// LoggingManager. Call after New() and before Start(). The manager is used by
+// handleGetStewardLogs (S6) to serve per-steward event queries.
+func (s *Server) SetStewardEventLoggingManager(m *logging.LoggingManager) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.stewardLogStore = store
+	s.stewardEventLoggingManager = m
 }
 
 // SetTelemetryHandler wires the telemetry fan-out WebSocket handler and lazily

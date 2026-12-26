@@ -94,13 +94,6 @@ func rlsApplyTables() []rlsApplyTable {
 				VALUES ($1, $2, 0, 'pending')`,
 		},
 		{
-			name: tableStewardLogs, create: s.CreateStewardLogTables, policies: standardTenantPolicies,
-			idColumn: "steward_id",
-			insert: `INSERT INTO cfgms_steward_logs (steward_id, tenant_id, source, kind, seq, time_us, received_us,
-					level, component, message, correlation_id, fields, size)
-				VALUES ($1, $2, 'steward', 'entry', 0, 0, 0, '', '', '', '', '', 0)`,
-		},
-		{
 			name: tableSessionTokenStore, create: s.CreateSessionTokenStoreTable, policies: standardTenantPolicies,
 			idColumn: "token_hash",
 			insert: `INSERT INTO session_token_store (token_hash, session_id, principal_id, connection_name, tenant_id,
@@ -130,7 +123,6 @@ func rlsApplyCreateAll(t *testing.T, db *sql.DB) []rlsApplyTable {
 var rlsTablesWithoutPreviousRevision = map[string]bool{
 	tableBatchJobs:     true,
 	tableBatchJobSteps: true,
-	tableStewardLogs:   true,
 }
 
 // rlsApplyTablesWithPreviousRevision is rlsApplyTables without the tables in

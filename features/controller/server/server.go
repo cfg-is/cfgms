@@ -110,7 +110,6 @@ import (
 	blob "github.com/cfgis/cfgms/pkg/storage/interfaces/blob"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
-	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 	"github.com/cfgis/cfgms/pkg/storage/providers/auditsink"
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/blobstore/filesystem" // register filesystem blob provider (Issue #1702)
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/blobstore/s3"         // register S3 blob provider for cluster mode (Issue #2118)
@@ -234,6 +233,7 @@ type Server struct {
 	lockdown                controlplaneInterfaces.LockdownChecker
 	logStreamHandler        *controllerTransport.LogStreamHandler // Issue #2140: LogStream ingestion handler
 	grpcServer              *grpc.Server                          // Shared gRPC server for CP+DP (Story #515)
+	callGate                *stewardCallGate                      // Admission check of grpcServer's steward calls, set with it
 	quicListener            *quictransport.Listener               // Shared QUIC listener (Story #515)
 	signerCertSerial        string                                // Serial number of server cert used for config signing (Story #378)
 	healthCollector         *health.Collector
@@ -243,6 +243,9 @@ type Server struct {
 	dnaStorageManager       *dnaStorage.Manager                      // Reports engine DNA storage (must be closed on Stop)
 	triggerManager          *workflowtrigger.TriggerManagerImpl      // Issue #414: Workflow trigger manager
 	triggerStore            business.TriggerStore                    // The trigger manager's store over the storage manager's; its background conversion must end before the storage manager closes
+	stopLogCleanup          func()                                   // Ends the background cleanup of the controller's own log; must run before the audit manager stops
+	stopExecutionCleanup    func()                                   // Ends the background cleanup of stored executions; must run before the storage manager closes
+	stopNonceCleanup        func()                                   // Ends the background removal of expired nonce store entries; must run before the storage manager closes
 	workflowEngine          *workflow.Engine                         // Issue #4609: owns approval-gate recovery; shut down on Stop
 	gitSyncer               *gitsync.Syncer                          // Issue #666: git-sync write-through component
 	webhookHandler          *gitsync.WebhookHandler                  // Issue #681: drain in-flight webhook syncs on shutdown
@@ -258,7 +261,7 @@ type Server struct {
 	sessionStoreShared      bool                                     // Issue #6672: sessionStore is a view over the storage manager's handle; the manager closes it, Server must not
 	ipTrustExpiryJob        *controllerRegistration.IPTrustExpiryJob // Issue #1697: 30-day dark-window expiry
 	pendingExpiryJob        *controllerRegistration.PendingExpiryJob // Issue #1697: 5-day pending-registration expiry
-	stewardLogStore         timeseries.LogStore                      // Issues #2139, #7443: logs that stewards send; owned by the storage manager
+	stewardEventManager     *logging.LoggingManager                  // Issue #2139: dedicated sink for ingested steward events
 	observeManifestProvider ObserveManifestProvider                  // Issue #3104: nil = Tier-2 disabled
 	moduleCache             *modulecache.ModuleCache                 // Issue #4985: serves FetchModuleBundle; nil = RPC Unimplemented
 	outcomeAuditSources     applyOutcomeAuditSources                 // Issue #5564: nil = built from controllerService, configService and moduleCache
@@ -646,8 +649,9 @@ func (h *repairConnectHook) OnConnect(ctx context.Context, stewardID string) err
 
 // wireHTTPFleetStores binds the fleet, refresh, policy, crossing and case stores
 // to the API server. Each is optional: a store the composite does not provide
-// leaves its endpoints degraded rather than failing construction.
-func wireHTTPFleetStores(httpServer *api.Server, storageManager *interfaces.StorageManager) {
+// leaves its endpoints degraded rather than failing construction. The nonce store
+// encrypts the pending records that api.SealedNonceKeyPrefixes names.
+func wireHTTPFleetStores(httpServer *api.Server, storageManager *interfaces.StorageManager, logger logging.Logger) {
 	if ss := storageManager.GetStewardStore(); ss != nil {
 		httpServer.SetStewardStore(ss)
 	}
@@ -658,7 +662,7 @@ func wireHTTPFleetStores(httpServer *api.Server, storageManager *interfaces.Stor
 		httpServer.SetRefreshPolicyStore(rps)
 	}
 	if ns := storageManager.GetNonceStore(); ns != nil {
-		httpServer.SetNonceStore(ns)
+		httpServer.SetNonceStore(controllerrun.NewSealedNonceStore(ns, httpServer.GetSecretStore(), logger, api.SealedNonceKeyPrefixes()...))
 	}
 	if aps := storageManager.GetAssurancePolicyStore(); aps != nil {
 		httpServer.SetAssurancePolicyStore(aps)
@@ -752,8 +756,10 @@ type tamperAlarmFunc func(stewardID string, reasons []controlplaneTypes.HealthRe
 // dropped: no heartbeat is processed before the server finishes construction.
 type tamperAlarmRelay struct {
 	target atomic.Pointer[api.Server]
-	// lockdown, when set, is told about a steward that the alarm just moved to
-	// tampered so a connected steward learns without reconnecting (Issue #5664).
+	// lockdown, when set, tells a connected steward without a reconnect that it is
+	// locked, when it reads as locked after the alarm and did not before (Issue #5664).
+	// Any other report goes to its OnReport, so a steward restored by another node
+	// learns too (Issue #7483).
 	lockdown *controllerFleet.Lockdown
 	logger   logging.Logger
 }
@@ -782,15 +788,21 @@ func (r *tamperAlarmRelay) Handle(stewardID string, reasons []controlplaneTypes.
 		wasLocked, _ = r.lockdown.IsLockedDown(ctx, stewardID)
 	}
 	s.HandleStewardTamperAlarm(ctx, stewardID, reasons)
-	if wasLocked {
+	if r.lockdown == nil {
 		return
 	}
-	if locked, _ := r.lockdown.IsLockedDown(ctx, stewardID); locked {
-		if err := r.lockdown.NotifyTransition(ctx, stewardID); err != nil && r.logger != nil {
-			r.logger.Warn("tamper state not delivered to connected steward",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
+	nowLocked := wasLocked
+	if !wasLocked {
+		nowLocked, _ = r.lockdown.IsLockedDown(ctx, stewardID)
+	}
+	tell := func() error { return r.lockdown.OnReport(ctx, stewardID, reasons) }
+	if nowLocked != wasLocked {
+		tell = func() error { return r.lockdown.NotifyLocked(ctx, stewardID) }
+	}
+	if err := tell(); err != nil && r.logger != nil {
+		r.logger.Warn("tamper state not delivered to connected steward",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
@@ -2214,14 +2226,17 @@ func (w *apiWiring) bindAPIServerHooks() error {
 	// over the control plane; a reconnecting steward is sent its pending one.
 	bindRepairDelivery(httpServer, w.repairConnect, s.controlPlane, w.lockdown, w.repairSigner, w.repairChains)
 
-	// One log store shared by the log-stream handler (writer, built in Start) and
-	// the REST API (reader). Without it the handler refuses what stewards send and
-	// the logs route answers 503; nothing falls back to memory.
-	if s.stewardLogStore = s.storageManager.GetLogStore(); s.stewardLogStore != nil {
-		httpServer.SetStewardLogStore(s.stewardLogStore)
-	} else {
-		s.logger.Error("The storage provider has no log store: logs and events of stewards are refused")
+	// Issue #4857: one dedicated steward-event LoggingManager shared by the
+	// log-stream handler (writer, built in Start) and the REST API (reader). It
+	// must exist before Start builds the handler; failure aborts startup rather
+	// than leaving a nil manager that silently discards steward logs.
+	stewardEventManager, err := newStewardEventManager(s.cfg, s.routerSecretStore)
+	if err != nil {
+		return err
 	}
+	s.stewardEventManager = stewardEventManager
+	*w.openedStores = append(*w.openedStores, stewardEventManager.Close)
+	httpServer.SetStewardEventLoggingManager(stewardEventManager)
 
 	// Issue #3409: Wire absent optional capabilities so GET /api/v1/ha/status
 	// reports them. Computed once above at composition; never recomputed per request.
@@ -2408,7 +2423,15 @@ func (w *apiWiring) wireDurableStores() {
 	// operational. GetStewardStore is always non-nil for the OSS composite (flatfile
 	// provider creates it); the refresh stores are nil when the non-bundle SQLite
 	// fallback path was taken (unit-test-only scenario).
-	wireHTTPFleetStores(httpServer, storageManager)
+	wireHTTPFleetStores(httpServer, storageManager, logger)
+	// Expired nonce store entries are removed in the background. It ends before the
+	// storage manager closes.
+	stopNonceCleanup := controllerrun.StartNonceCleanup(httpServer.NonceStore(), logger)
+	s.stopNonceCleanup = stopNonceCleanup
+	w.openedStores.add(func() error {
+		stopNonceCleanup()
+		return nil
+	})
 	// TenantStore is core and always present; wire unconditionally for the assurance resolver.
 	httpServer.SetTenantStore(storageManager.GetTenantStore())
 	if as := storageManager.GetAuditStore(); as != nil {
@@ -2741,6 +2764,17 @@ func (w *apiWiring) wireModuleCache() error {
 	return nil
 }
 
+// storedExecutionCleanups returns what the controller removes from stored executions.
+func storedExecutionCleanups() []controllerrun.ExecutionCleanup {
+	cleanups := []controllerrun.ExecutionCleanup{
+		{Marker: business.StoredRunSignatureMarker, Remove: workflow.WithoutStoredRunSignature},
+	}
+	for _, marker := range business.StoredErrorValueMarkers {
+		cleanups = append(cleanups, controllerrun.ExecutionCleanup{Marker: marker, Remove: workflow.WithoutStoredErrorValues})
+	}
+	return cleanups
+}
+
 // wireWorkflow builds the workflow engine, trigger manager and handler, wires
 // them into the HTTP API server, and attaches the M365 convergence pass.
 func (w *apiWiring) wireWorkflow() error {
@@ -2757,6 +2791,21 @@ func (w *apiWiring) wireWorkflow() error {
 	s.triggerStore = controllerrun.NewSealedTriggerStore(s.storageManager.GetTriggerStore(), secrets, logger)
 	w.openedStores.add(func() error {
 		controllerrun.StopTriggerConversion(s.triggerStore)
+		return nil
+	})
+	// Stored executions lose the person's run signature and the values in error texts
+	// in the background. It ends before the storage manager closes, like the conversion
+	// above.
+	stopCleanup := controllerrun.StartExecutionCleanup(s.storageManager.GetWorkflowExecutionStore(), logger,
+		storedExecutionCleanups()...)
+	s.stopExecutionCleanup = stopCleanup
+	// The same goes for older entries in the controller's own log. Its audit entries need
+	// the audit manager, which drains after this ends.
+	stopLogCleanup := s.startLogCleanup(logger)
+	s.stopLogCleanup = stopLogCleanup
+	w.openedStores.add(func() error {
+		stopCleanup()
+		stopLogCleanup()
 		return nil
 	})
 	workflowHandler, triggerMgr, workflowEngine, workflowModuleFactory := initializeWorkflowHandler(s.storageManager, s.triggerStore, w.moduleCache, workflowModuleRuntime, logger, secrets, s.configService, workflowScriptDeps{
@@ -3663,7 +3712,7 @@ func (s *Server) listenSharedTransport(grpcTLSConfig *tls.Config) error {
 		// IssueInitialCredential never reaches a payload log or a span attribute.
 		grpc.ChainUnaryInterceptor(controllerTransport.NewUnaryAccessLogInterceptor(s.logger)),
 	}
-	grpcOpts = append(grpcOpts, s.revocationServerOptions()...)
+	grpcOpts = append(grpcOpts, s.stewardCallServerOptions()...)
 	s.grpcServer = grpc.NewServer(append(grpcOpts, dataplaneGRPC.ServerOptions()...)...)
 	ql, err := quictransport.ListenWithLimits(
 		s.cfg.Transport.ListenAddr,
@@ -3868,10 +3917,10 @@ func (s *Server) wireTerminalHandler(composite *compositeTransportServer) error 
 }
 
 // wireOsqueryHandler wires osquery ad-hoc fleet query dispatch (Issue #3569).
-// The controller side of OsqueryHandler manages the stream registry (HandleGRPC,
-// QuerySteward); Execute is steward-side only so binPath is irrelevant here.
+// The handler holds the streams of the stewards and sends queries over them; the
+// controller never runs osquery itself.
 func (s *Server) wireOsqueryHandler(composite *compositeTransportServer) {
-	osqueryHandler := stewardosquery.NewOsqueryHandler(s.logger, "").WithLockdown(s.lockdown)
+	osqueryHandler := stewardosquery.NewOsqueryHandler(s.logger).WithLockdown(s.lockdown)
 	composite.SetOsqueryHandler(osqueryHandler)
 	if s.httpServer != nil {
 		s.httpServer.SetOsqueryDispatcher(osqueryHandler)
@@ -4203,7 +4252,7 @@ func (s *Server) Stop() error {
 	s.closeEntityGraphAndSessionStore()
 	s.stopSyncServices()
 	s.stopSigningServices()
-	s.closeCertAndDirectoryStores()
+	s.closeCertAndEventStores()
 	s.closeAPIServerAndStorage()
 
 	return nil
@@ -4258,7 +4307,8 @@ func (s *Server) stopApprovalAndSessions() {
 }
 
 // stopWorkflowEngineAndTriggers stops approval recovery, the workflow trigger
-// manager and the background conversion of its store.
+// manager, the background conversion of its store and the cleanups of stored
+// executions, of the controller's log and of expired nonces.
 func (s *Server) stopWorkflowEngineAndTriggers() {
 	// Stop approval recovery and cancel runs resumed from approvals; their
 	// claims lapse and another engine finishes them (Issue #4609).
@@ -4274,8 +4324,17 @@ func (s *Server) stopWorkflowEngineAndTriggers() {
 			s.logger.Warn("Failed to stop trigger manager", "error", err)
 		}
 	}
-	// It runs from New on, also when the trigger manager was never started.
+	// These run from New on, also when the trigger manager was never started.
 	controllerrun.StopTriggerConversion(s.triggerStore)
+	if s.stopExecutionCleanup != nil {
+		s.stopExecutionCleanup()
+	}
+	if s.stopLogCleanup != nil {
+		s.stopLogCleanup()
+	}
+	if s.stopNonceCleanup != nil {
+		s.stopNonceCleanup()
+	}
 }
 
 // stopDispatchFallbackAndHA closes the dispatch fallback's peer connections and
@@ -4353,6 +4412,7 @@ func (s *Server) stopControlAndDataPlanes() {
 	// Stop shared gRPC server and QUIC listener (Story #515)
 	if s.grpcServer != nil {
 		s.grpcServer.GracefulStop()
+		s.callGate.handlers.Wait()
 	}
 	if s.quicListener != nil {
 		_ = s.quicListener.Close()
@@ -4561,15 +4621,24 @@ func (s *Server) stopSigningServices() {
 	}
 }
 
-// closeCertAndDirectoryStores closes the cert manager's secret store, the
-// directory manager and the config-router secret store.
-func (s *Server) closeCertAndDirectoryStores() {
+// closeCertAndEventStores closes the cert manager's secret store, the
+// steward-event manager, the directory manager and the config-router secret
+// store.
+func (s *Server) closeCertAndEventStores() {
 	// Release the cert manager's retained vault connection (cluster mode): the
 	// shared signing-key store reads through it for the Manager's whole lifetime
 	// (Issue #4689). Runs after every component that signs has stopped.
 	if s.certManager != nil {
 		if err := s.certManager.Close(); err != nil {
 			s.logger.Warn("Failed to close certificate manager secret store", "error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
+
+	// Flush and close the steward-event manager (Issue #4857) so buffered steward
+	// log entries are persisted. Runs after the transport/API stopped writing.
+	if s.stewardEventManager != nil {
+		if err := closeStewardEventManager(s.stewardEventManager); err != nil {
+			s.logger.Warn("Failed to flush and close steward event manager", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
 
@@ -6142,9 +6211,18 @@ func (s *Server) handleConfigAppliedEvent(ctx context.Context, event *controlpla
 		}
 	}
 
-	// TODO: Store status report in database/audit log for MSP admin visibility
+	// Keep the result of the run for the compliance endpoints; never fails the event.
+	service.RecordStewardRun(ctx, s.stewardStoreOrNil(), s.logger, event)
 
 	return nil
+}
+
+// stewardStoreOrNil is the steward store, or nil in a deployment that has none.
+func (s *Server) stewardStoreOrNil() business.StewardStore {
+	if s.storageManager == nil {
+		return nil
+	}
+	return s.storageManager.GetStewardStore()
 }
 
 // maxApplyOutcomeRecordsPerEvent bounds how many apply-outcome records a single
@@ -6669,15 +6747,32 @@ func (s *Server) handleObserveSweepRequest(ctx context.Context, event *controlpl
 	return nil
 }
 
-// newLogStreamHandler builds the LogStream ingestion handler on the log store of
-// the configured storage provider.
+// newLogStreamHandler builds the LogStream ingestion handler on the dedicated
+// steward-event manager that New constructed (Issue #4857). The manager is never
+// nil here: New fails if it cannot be built.
 func (s *Server) newLogStreamHandler() *controllerTransport.LogStreamHandler {
 	return controllerTransport.NewLogStreamHandler(
-		s.stewardLogStore,
+		s.stewardEventManager,
 		s.controllerService,
 		s.logger,
 		controllerTransport.DefaultLogStreamConfig(),
 	)
+}
+
+// SetStewardEventManager injects the dedicated steward-event LoggingManager.
+// Called by the Controller before Start so the LogStream handler (S2) can
+// write ingested steward events to this manager.
+func (s *Server) SetStewardEventManager(m *logging.LoggingManager) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stewardEventManager = m
+}
+
+// GetStewardEventManager returns the dedicated steward-event LoggingManager.
+func (s *Server) GetStewardEventManager() *logging.LoggingManager {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.stewardEventManager
 }
 
 // GetAPIServer returns the REST API server owned by this transport server.
@@ -7382,26 +7477,40 @@ func (s *Server) wirePullHandlers(composite *compositeTransportServer, tenantQue
 	}
 	// Issue #5555: IssueInitialCredential is a unary RPC so a password never
 	// passes through the steward offline queue (which persists to disk). It is
-	// wired only with a certificate manager: without one the unary revocation
-	// interceptor is not installed, and a revoked steward must never be able
-	// to collect a plaintext initial password.
+	// wired only with a certificate manager: without one the unary interceptor
+	// does not check the certificate serial, and a revoked steward must never
+	// be able to collect a plaintext initial password.
 	if s.certManager != nil && s.credentialService != nil && s.configService != nil && s.controllerService != nil {
 		composite.SetCredentialHandler(controllerTransport.NewCredentialHandler(
 			s.credentialService, s.configService, s.controllerService, s.logger).WithLockdown(s.lockdown))
 	}
 }
 
-// revocationServerOptions returns the unary and stream revocation interceptors of
-// the steward gRPC server, or none when there is no certificate manager.
-func (s *Server) revocationServerOptions() []grpc.ServerOption {
-	if s.certManager == nil {
-		s.logger.Warn("no certificate manager; steward unary and stream revocation checks are not installed, IssueInitialCredential is disabled")
-		return nil
+// stewardCallGate returns the admission check for steward calls. The steward's status is
+// always checked, with the admission function of the control channel; the certificate
+// serial only with a certificate manager.
+func (s *Server) stewardCallGate() *stewardCallGate {
+	gate := &stewardCallGate{
+		approval: grpcCP.NewStewardStoreApprovalChecker(s.storageManager.GetStewardStore()),
+		logger:   s.logger,
 	}
+	if s.certManager != nil {
+		gate.revocation = s.certManager
+	} else {
+		s.logger.Warn("no certificate manager; the certificate revocation check of steward calls is not installed, IssueInitialCredential is disabled")
+	}
+	return gate
+}
+
+// stewardCallServerOptions returns the unary and stream interceptors of the steward
+// gRPC server that admit a steward's calls.
+func (s *Server) stewardCallServerOptions() []grpc.ServerOption {
+	gate := s.stewardCallGate()
+	s.callGate = gate
 	return []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(newUnaryRevocationInterceptor(s.certManager, s.logger)),
+		grpc.ChainUnaryInterceptor(newUnaryRevocationInterceptor(gate)),
 		grpc.ChainStreamInterceptor(
-			newStreamRevocationInterceptor(s.certManager, s.logger, s.streamRevocationRecheckInterval, s.revokedPeerObserver())),
+			newStreamRevocationInterceptor(gate, s.streamRevocationRecheckInterval, s.revokedPeerObserver())),
 	}
 }
 

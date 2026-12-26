@@ -484,6 +484,67 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 
 `--bundle`, `--no-bundle` and `--tls-insecure` cannot be combined with `--authenticator`.
 
+### Publishing a script version
+
+`cfg script publish` stores a file as one immutable version of a script in the script library
+of your own tenant (`POST /api/v1/scripts/{id}/versions`). It needs `script:publish` and one
+tap.
+
+```bash
+cfg script publish cleanup.sh --id disk-cleanup --version 1.2.0 --shell bash --platform linux,darwin
+
+# Signed, with a parameter
+cfg script sign cleanup.sh --key signing-key.pem --algorithm ecdsa-sha256
+cfg script publish cleanup.sh --id disk-cleanup --version 1.3.0 --shell bash --platform linux \
+  --parameter '{"name":"level","type":"string","default":"low","allowed_values":["low","high"]}' \
+  --signature cleanup.sh.sig --public-key signing-key.pub --algorithm ecdsa-sha256
+```
+
+| Flag | Meaning |
+|---|---|
+| `--id`, `--version`, `--shell`, `--platform` | Required. `--version` is `MAJOR.MINOR.PATCH` with an optional `-prerelease`; `--platform` is one or more of `windows`, `linux`, `darwin` |
+| `--name`, `--description`, `--author`, `--category`, `--tags` | Shown with the script. `--name` is the id when not given |
+| `--timeout`, `--idempotent` | Execution timeout (`10m`), and whether the script is safe to run more than once |
+| `--parameter` | One parameter as a JSON object with `name`, `type` and optionally `required`, `description`, `default`, `allowed_values`, `dna_path`. Repeat it for more |
+| `--parameters-file` | Every parameter as one JSON array in a file, instead of `--parameter`. Use it in Windows PowerShell 5.1, which removes the double quotes from an argument |
+| `--signature`, `--public-key`, `--algorithm` | The `.sig` file `cfg script sign` wrote, the PEM public key or certificate, and one of `rsa-sha256` (the default), `rsa-sha512`, `ecdsa-sha256` or `ecdsa-sha384` |
+
+Before the tap cfg prints what you confirm: the file, the script id, version, shell, platforms,
+parameters, content size, whether it is signed, and the SHA-256 of the request body. The
+confirmation page in the browser shows the first 16 characters of that digest next to
+**Body**, and the whole digest when you point at them. The script content and the signature
+are never printed.
+
+The file is stored byte for byte. cfg refuses a file that is empty, is not valid UTF-8 or is
+larger than 1 MiB, one of `--signature` and `--public-key` without the other, any other
+algorithm, and a signature that does not verify over the file with that key, before it sends
+anything.
+
+The result names the content hash and the approval hash. The same publish again says that the
+version was already published and nothing changed, and exits 0: the stored version stays as it
+is, and your publish of it is recorded, which lets a version that git sync stored run now.
+Other content, other metadata or another signature under a stored version is refused
+(`VERSION_EXISTS`): publish it under a new version. An ECDSA signature differs each time a
+file is signed, so keep the `.sig` file you published with. After `PUBLISH_INCOMPLETE` or
+`PUBLISH_OUTCOME_UNKNOWN`, run the same command again with the same files to finish the
+publish. With `--output json` the controller's answer is JSON on stdout and the text goes to
+stderr.
+
+What a version needs before it runs:
+
+- **A signature.** A steward that is not locked runs a library script only with a detached
+  signature from a key in its `trusted_keys`. The controller checks the signature against the
+  key you gave, not that your stewards trust that key. A PowerShell file signed only with
+  Authenticode, which is what `cfg script sign` does on Windows, counts as unsigned: sign it
+  with `cfg script sign` on Linux or macOS to get a detached signature. See the
+  [signing guide](../guides/script-signing-ci.md).
+- **API permissions, when the script calls the API.** A new version gets the script basic set
+  only; permissions are set per version and are not copied from an earlier one. Set them with
+  `cfg script permissions set <id> --version <version>`.
+- **A person's publish.** [Run now](#running-a-library-script-now) needs a version that a
+  person's account published, or that a person approved. A publish with an admin certificate
+  that is bound to no account stores the version and does not count as a person's publish.
+
 ### Running a library script now
 
 A library script runs only as a step of a workflow run: the controller has no other route
@@ -497,8 +558,8 @@ version declares) are given with each run; they are never part of the workflow.
 
 The one-step workflow is never saved or published: it adds nothing to the script version,
 so the controller builds it from the script version whenever it is run. It runs only while
-a person published the script version with a tap (`POST /api/v1/scripts/{id}/versions`,
-`script:publish`, a tap) or approved it with a tap (`content-approval:approve`, the script
+a person published the script version with a tap (`cfg script publish`, which calls
+`POST /api/v1/scripts/{id}/versions`; `script:publish`, a tap) or approved it with a tap (`content-approval:approve`, the script
 approvals of the web console), and that person's account exists or, after it was deleted, the controller holds that person's deleted-account record. A person deleted with no such record (an account removed as an earlier release did) leaves nothing that stands. As for a workflow
 publication, that person being disabled or no longer holding the permission does not stop
 the version; a revocation of what the person set up does, for a publish or approval made
@@ -597,14 +658,62 @@ During a rolling upgrade a controller node that predates this step fails the run
 
 `cfg steward run-script --script <id> --version <version> --target <selector>
 [--param name=value ...] [--tenant <tenant>] [--origin <tenant>] [--wait]` runs one script version now. It
-reads whether the version runs now first; when it is not `published` it runs nothing.
+reads whether the version runs now first; when it is not `published` it runs nothing and
+names [`cfg script publish`](#publishing-a-script-version).
 Otherwise it confirms the matched stewards (`--yes` for more than one), runs
 the workflow at that exact version with `--target` as `targets` and each `--param` as
 `param_<name>`, waits at most a minute for the execution to name its run, and
-prints the run ID. `cfg steward run-status`, `run-result` and `run-cancel` then read and
-cancel that run as any other; `run-status` also names the workflow execution. `--target`
+prints the run ID. `cfg steward run-list` lists the runs of your own tenant, newest first, and
+with `--tenant <tenant>` those of a tenant below it: a run started with `--tenant` is in that
+tenant's list. A page holds 50 runs (`--limit`, at most 500), and `--offset` reads the next one.
+`cfg steward run-status`, `run-result` and `run-cancel` then read and
+cancel that run as any other; `run-status` also names the workflow execution. For a
+person's signed run now, `run-status` and `run-result` (above its job table) print
+`Signed by <username> (<account id>) with a passkey` (a WebAuthn signature) or the same line
+`with a certificate` (an X.509 signature), and the web run detail shows the same line; neither shows
+such a line for any other run. The username is there while the account exists, for the signer
+and for a reader who may read that account now (`account:get`, with the assurance it asks for
+and without a tap, in a tenant the reader may read); otherwise the line has the account ID
+alone.
+
+`run-result` shows, under its job table, one block per device with the script's exit code,
+its output and its error text. A job with a result code (the controller refused it, for
+example, or it expired) or that was cancelled shows `Result:` and the reason in place of the
+exit code; a script that failed without an exit code (it timed out, for example, or did not
+start) shows `Failed with no exit code` and the reason as its error text, without what the
+script printed before, which the steward does not report; a job that has not ended shows `No result yet:` and
+its status. `--device <steward id>` shows one device, and is an error when the run has no job for it. The texts come from the device, so each
+line is indented, Windows line ends are shown as plain ones, and every other control character
+except newline and tab, and every Unicode bidirectional control, is shown as `?`. A terminal
+may still wrap a long line, and the next row then starts with the device's own text: use
+`--device` or `-o json` when it matters which device said what. Each text is cut at 64 KB and
+a line then says so; `-o json` holds both texts unaltered and as long as the controller has
+them. The steward itself keeps at most 1 MB of a script's output and error text together, the
+output first: the text it cut ends with `[output truncated at 1 MB]`, and when that is the
+output, the error text is not kept. `run-script --wait` ends with the same report, with the
+hostname after the steward ID where `cfg` could list the steward and its hostname has only
+letters, digits, `.`, `_` and `-`. `run-script --wait --json` waits and then prints the same
+results as JSON, one entry per device ([fields](cli-selectors.md#--json-output)).
+
+`--target`
 selects devices inside the run tenant only; name a child tenant with `--tenant`, never
-in the selector. When more than one library of the run tenant's chain holds the script id,
+in the selector. The run tenant is the tenant the controller names on the state read
+(`run_tenant`): the `--tenant` tenant, otherwise the caller's own. The preview, the
+confirm count, the stewards `cfg` signs for and the `--json` entries are that tenant's
+stewards only. Matched stewards of other tenants are left out: `cfg` prints on stderr how
+many, and that `--tenant <tenant>` runs the script there. When no steward of the run
+tenant matches, `cfg` refuses before anything runs, with the same hint. A device of
+another tenant that `--target` names by id (`id:`, or a bare steward ID) is not left
+out: the controller refuses a run that names one, so `cfg` refuses it before the confirm
+and before anything runs, says how many named devices belong to another tenant, and that
+`--tenant <tenant>`, or leaving them out of `--target`, runs it. `cfg` counts only the
+devices it can run on: a named device of another tenant that is deregistered or revoked
+is dropped before the preview and is not counted as named. When no other match is left,
+or what is left is refused as above, `cfg` refuses; when `cfg` goes ahead with the run
+tenant's other matches (or without a preview, when it may not list stewards), the
+controller refuses the run instead, before anything runs. Against a controller
+that does not name the run tenant, `cfg` filters and refuses only with `--tenant`, on the
+value as given. When more than one library of the run tenant's chain holds the script id,
 the read is refused (`409` `WORKFLOW_NAME_AMBIGUOUS`): `cfg` prints the holders and the
 `--origin <tenant>` that picks one, and nothing runs. `--origin` is sent on the read and on
 the run. `--skip-offline` is not available for a library script. `cfg` signs the run before
@@ -639,6 +748,31 @@ workflow in the run list and the run detail. Inline commands (Run command) stay
 outside workflows. When more than one library of the chain holds the script, the panel
 lists the holders in a Library select; the one you pick is sent as `?origin=` on the read
 and on the run, and nothing runs until you pick.
+
+A Run in select offers your own tenant, the default, and the tenants below it that the
+console lists for you (active tenants you can open). It is not shown when there are none: a
+root-scoped person and a person of the root tenant run in their own tenant. The script runs
+in the tenant you pick, on that tenant's devices only. A tenant below yours is sent as
+`?tenant=<id>` on the read of whether the version runs now, on the sign begin, on the run
+and on the reads of its execution; your own tenant is sent as no `?tenant=`, as `cfg` sends
+it only with `--tenant`. Resolve targets counts only the matched stewards of the run tenant
+(by each steward's tenant). For a selector that names devices by ID (an `id:` term or a
+bare steward ID), a named device of another tenant is not left out: the controller refuses
+the whole run, so the panel says how many named devices belong to another tenant and that
+picking their tenant in Run in (when it is offered) or leaving them out of the selector
+runs it, and Run script stays disabled. For any other selector the panel says how many
+matched stewards of other tenants are left out and, when Run in is offered, that picking
+their tenant there runs the script on them. The confirm step names the tenant the run runs
+in and shows the number of stewards in the signed run. Run in and the Run script / Run
+command switch are disabled from Run script until the panel shows the started run or says
+that it started, or until nothing was run. Picking another tenant clears the count and the
+Library pick. When the tenants below yours cannot be listed, Run in is not offered and the
+script runs in your own tenant; a root-scoped person then gets no count, and the confirm
+step shows the number of stewards in the signed run.
+
+Run history lists the runs of one tenant, newest first, 50 on a page. Its Runs of select offers
+the same tenants as Run in and opens on the tenant of the last run you started since you opened
+Scripts, or else on your own. A root-scoped person has no select and sees every run they may read.
 
 A person who holds `workflow:execute` and `operator-payload:sign` (the run is signed) and not
 `script:admin` picks and runs a script in the same panel: the library table loads the run-pick view (name, description, shell, version,
@@ -686,7 +820,22 @@ comes from the version's permission list.
 - **Web UI:** in the script run panel, once the script version is published, Schedule
   (a name, a cron expression and an optional time zone) or On event (a name, a webhook
   path; set-up only, as no inbound route delivers events yet) creates the trigger with the target selector and parameter values the panel holds
-  (a tap). The panel lists the triggers of that workflow, with when they fire, the pinned
+  (a tap). The trigger is set up in your own tenant, and the form's "Runs in" sets where it
+  runs, as `--scope` and `--tenants` do in `cfg`: this tenant (the default, no `scope`
+  sent), all client tenants (`scope` mode `clients`) or chosen tenants below yours (`scope`
+  mode `tenants` with their IDs). To have the trigger run in a client tenant, choose that
+  tenant there. When you open the form with a tenant below yours picked in the panel's
+  Run in, the form starts with that tenant as the one it runs in. A trigger resolves the
+  script in your own tenant's library chain and names no library, so Schedule and On event
+  are offered from your own tenant's read of the script version (no `?tenant=`, no
+  `?origin=`), whatever Run in and the Library pick say, and changing those does not close
+  or reset a form being filled in. When more than one library of your tenant's chain holds
+  the script, or the version is not published from your own tenant, they are not offered
+  and the panel says why. When reading the script in your own tenant fails while a tenant
+  below or a library is picked, they are not offered and the panel says so with the read's
+  error and a Retry that reads it again. "Runs as" binds an
+  automation grant, as `--grant` does. A root-scoped person and a person of the root tenant
+  set a trigger up that runs only in their own tenant. The panel lists the triggers of that workflow, with when they fire, the pinned
   version and their status; manage them in the workflow's Schedule tab or with
   `cfg workflow trigger`.
 
@@ -768,7 +917,7 @@ cfg workflow trigger delete <id> [--force] [--tenant <id>]
 
 **`list`** prints a plain-text table sorted by name with columns ID, NAME, TYPE, STATUS, WORKFLOW, NEXT RUN, VERSION, OWNER, RUNS IN, RUNS AS and ATTENTION. STATUS is the trigger's status as the controller reports it (`active`, `inactive`, `paused` or `error`). NEXT RUN prints the trigger's `schedule.next_execution` in UTC, and `-` when the trigger is not `active`, because a trigger that is not active does not fire at that time, or when the schedule is not due again (it is not enabled, its `end_time` comes first, or it has reached `max_runs`). Every controller node answers it, also before the first run; a schedule with `jitter` can start up to that many seconds later. Two stops do not hold for good, because only the memory of the controller node that ran the schedule keeps them: the count of runs for `max_runs`, and a stop by the trigger's `error_handling` (`on_error` set to `pause` or `disable`, or `max_consecutive_failures` reached); both are set through REST only. The schedule runs again after that node restarts, also when it is the only node (a scheduled run does not store the count, so the restart forgets the runs since the trigger was last changed), and when another node takes over the scheduler, which can already answer a NEXT RUN for it. A change to the trigger (an update, a claim, or a disable followed by an enable) lifts an `error_handling` stop and can start the count again. To stop a schedule for good, disable the trigger or give the schedule an `end_time`. VERSION is the pinned workflow version and OWNER the account that owns the trigger. RUNS IN is `own`, `clients` or `N tenants`; RUNS AS is `owner` or `grant <grant-id>`. ATTENTION is a comma list of `owner_unknown`, `not_pinned`, `stopped` and `cannot_run` (the controller could not set the trigger up to fire; its STATUS is `error` and `show` says why), followed, for an enabled trigger whose pinned version's publication does not verify now, by a comma and what to do (only what to do when none of those four applies), as the workflow list's NOTE prints it (for example `publish again after: <workflow> <bound version>, then <workflow> <bound version> (<reason>)`, or `publish again after: <workflow>, <workflow> (calls_not_bound)`; `not published` or `publish after: <workflow>, … (not_published)` for a pinned version with no publication; `set the version again (pinned_content_changed)` for a pinned version changed and published again since it was pinned; see [Why a published version is refused](#why-a-published-version-is-refused)). `-` stands for a value the controller does not report, so a controller without trigger ownership prints `-` in each of the last five columns.
 
-**`create <name>`** sets up a schedule (`--cron`, read in `--timezone`, default UTC) or an event (`--webhook-path`, which must start with `/`; no inbound route delivers events to the trigger yet) trigger that pins `--version` of a published workflow; you become its owner. `--workflow` names the workflow and each `--input name=value` is a stored variable. `--script <id>` names the script version's one-step workflow `script-run-<id>` instead, stores `--target` as `targets` (required; a selector that names a tenant is refused, use `--tenant`; the same check applies to `--input targets=` of a `--workflow script-run-<id>`) and each `--param name=value` as `param_<name>` (see [On a schedule or on an event](#on-a-schedule-or-on-an-event)). `--scope`, `--tenants` and `--grant` are those of `claim`. Every value is checked before a request is sent, except the cron expression and the time zone: the controller refuses a schedule that cannot run and says why, for example `the schedule cannot run: it names a date that never comes` for `0 0 31 2 *`. A schedule names times on the clock of its time zone: a time that a clock change skips (02:30 on the day the clocks go forward) is skipped, not run late, and one that it repeats (01:30 on the day they go back) runs both times; a schedule in UTC meets neither. The controller asks for a presence tap. The output names the trigger `id`, its `type`, the `workflow`, the pinned `version` and `content_hash` (the controller's `workflow_hash`), the cron expression and time zone or the webhook path, one `input` line per stored input, the `owner`, `runs_in`, `runs_as` and `status`; `--output json` prints the controller's answer. A refused set-up prints the reason sentence and code; for `inputs_invalid` it also prints the inputs the controller named.
+**`create <name>`** sets up a schedule (`--cron`, read in `--timezone`, default UTC) or an event (`--webhook-path`, which must start with `/`; no inbound route delivers events to the trigger yet) trigger that pins `--version` of a published workflow; you become its owner. `--workflow` names the workflow and each `--input name=value` is a stored variable. `--script <id>` names the script version's one-step workflow `script-run-<id>` instead, stores `--target` as `targets` (required; a selector that names a tenant is refused, use `--tenant`; the same check applies to `--input targets=` of a `--workflow script-run-<id>`) and each `--param name=value` as `param_<name>` (see [On a schedule or on an event](#on-a-schedule-or-on-an-event)). `--scope`, `--tenants` and `--grant` are those of `claim`. Every value is checked before a request is sent, except the cron expression and the time zone: the controller refuses a schedule that cannot run and says why, for example `the schedule cannot run: it names a date that never comes` for `0 0 31 2 *`. A schedule names times on the clock of its time zone: a time that a clock change skips (02:30 on the day the clocks go forward) is skipped, not run late, and one that it repeats (01:30 on the day they go back) runs both times; a schedule in UTC meets neither. The controller looks for due schedules once a minute, so an expression with 6 fields (seconds first) does not run more often than that. `--timezone` takes an IANA name such as `Europe/Berlin`, not `Local`. The controller asks for a presence tap. The output names the trigger `id`, its `type`, the `workflow`, the pinned `version` and `content_hash` (the controller's `workflow_hash`), the cron expression and time zone or the webhook path, one `input` line per stored input, the `owner`, `runs_in`, `runs_as` and `status`; `--output json` prints the controller's answer. A refused set-up prints the reason sentence and code; for `inputs_invalid` it also prints the inputs the controller named.
 
 `--attention` lists only the triggers that need that attention (`any` lists every trigger that needs some); a value other than `owner_unknown`, `not_pinned`, `stopped`, `cannot_run` or `any` is refused before a request is sent.
 
@@ -788,7 +937,7 @@ When the controller returns no triggers, exits 0 and prints:
 No triggers.
 ```
 
-**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`; `last_run` is when the schedule last started a run, not a run now; `next_run` is `-` when the trigger is not `active` or its schedule is not due again); then `owner`, `version` (the pinned version), `runs_in` (with the tenant list), `runs_as` (with the grant's tenant), `authorized_by`, `authorized_at`, `attention` (marked as in the list for an active trigger whose pinned version's publication does not verify, followed then by a `pinned_publication` row with the reason and what to publish), `status_reason` for a trigger marked `cannot_run` (for example `the schedule cannot run: it names a date that never comes`; its owner repairs it by editing the cron expression in the web console, or the cron expression or time zone with `PUT /api/v1/triggers/{id}`), `stopped` (the reason sentence and the time the controller stopped the trigger; for a trigger revoked with its owner's access, "revoked with its owner's access by `<administrator>` on `<time>`; a person must claim it to resume it") and `last_fire` (time, outcome and reason sentence), followed when the controller reports them by `since`, one `run` line per tenant with its execution id or, for a run that did not start, the failure sentence, the controller's detail (the refused step or inputs) and the refused execution id when one was recorded, one `dropped` line per tenant left out with the reason sentence, and the `fanout` id with the command that follows it. `-` stands for a value the trigger does not have.
+**`show <id>`** prints one field per line: `id`, `name`, `type`, `status` and `workflow`; `ownerless: true` for a trigger the controller reports as ownerless; for a trigger with a schedule `cron`, `schedule_enabled`, `last_run` and `next_run` (the trigger's `schedule.cron_expression`, `schedule.enabled`, `schedule.last_execution` and `schedule.next_execution`; `last_run` is when the schedule last started a run, not a run now; `next_run` is `-` when the trigger is not `active` or its schedule is not due again); then `owner`, `version` (the pinned version), `runs_in` (with the tenant list), `runs_as` (with the grant's tenant), `authorized_by`, `authorized_at`, `attention` (marked as in the list for an active trigger whose pinned version's publication does not verify, followed then by a `pinned_publication` row with the reason and what to publish), `status_reason` for a trigger marked `cannot_run` (for example `the schedule cannot run: it names a date that never comes`; its owner repairs it by editing the cron expression or the time zone in the web console, or with `PUT /api/v1/triggers/{id}`), `stopped` (the reason sentence and the time the controller stopped the trigger; for a trigger revoked with its owner's access, "revoked with its owner's access by `<administrator>` on `<time>`; a person must claim it to resume it") and `last_fire` (time, outcome and reason sentence), followed when the controller reports them by `since`, one `run` line per tenant with its execution id or, for a run that did not start, the failure sentence, the controller's detail (the refused step or inputs) and the refused execution id when one was recorded, one `dropped` line per tenant left out with the reason sentence, and the `fanout` id with the command that follows it. `-` stands for a value the trigger does not have.
 
 ```bash
 cfg workflow trigger show trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10
@@ -858,7 +1007,7 @@ cfg workflow trigger list --attention any
 cfg workflow trigger claim trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa --version 1.2.0
 ```
 
-**`claim <id>`** makes you the owner of the trigger and pins `--version` (required, `MAJOR.MINOR.PATCH` in plain digits). Without `--scope`, `--tenants` or `--grant` the trigger runs in your own tenant with you as its owner. `--scope clients` runs it in your client tenants; `--tenants a,b` runs it in exactly those tenants; `--grant <grant-id>` has that automation grant authorize the start. A trigger the controller had stopped, or whose set-up was revoked, becomes active again. It prints the new owner, version, scope, authority and status:
+**`claim <id>`** makes you the owner of the trigger and pins `--version` (required, `MAJOR.MINOR.PATCH` in plain digits). Without `--scope`, `--tenants` or `--grant` the trigger runs in your own tenant with you as its owner. `--scope clients` runs it in your client tenants; `--tenants a,b` runs it in exactly those tenants; `--grant <grant-id>` has that automation grant authorize the start. A trigger the controller had stopped, or whose set-up was revoked, becomes active again. It prints the new owner, version, scope, authority and status, and `status_reason` when the controller could not set the trigger up to fire:
 
 ```bash
 cfg workflow trigger claim trigger_b81d2c77-0a35-4c1e-8a44-51c6d1c0e9aa --version 1.2.0 --tenants client-1,client-2 --grant grant-7
@@ -874,7 +1023,7 @@ runs_as:  grant grant-7
 status:   active
 ```
 
-**`set <id>`** changes the pinned version, scope or authority of a trigger you own; at least one flag is required. `cfg` reads the trigger, changes only the fields the flags name and writes the whole trigger back; every other field is sent as the controller returned it. Because the whole object is written, a change someone else made between the read and the write is overwritten, its status included. The controller re-checks the owner, the pinned version, the scope and the grant on every write and again every time the trigger fires. `--owner-authority` has the owner authorize the start again, instead of a grant. Anyone but the owner is refused with `Only the owner can change this trigger. Take it over with: cfg workflow trigger claim <id> --version <version>`.
+**`set <id>`** changes the pinned version, scope or authority of a trigger you own; at least one flag is required. A run that is due when a schedule trigger is changed is not lost: it starts once, with the trigger as changed, unless its changed schedule may not run then ([limits](../api/rest-api.md#workflow-triggers)). `cfg` reads the trigger, changes only the fields the flags name and writes the whole trigger back; every other field is sent as the controller returned it. Because the whole object is written, a change someone else made between the read and the write is overwritten, its status included. The controller re-checks the owner, the pinned version, the scope and the grant on every write and again every time the trigger fires. `--owner-authority` has the owner authorize the start again, instead of a grant. Anyone but the owner is refused with `Only the owner can change this trigger. Take it over with: cfg workflow trigger claim <id> --version <version>`.
 
 ```bash
 cfg workflow trigger set trigger_3f0c9a52-6f0e-4a59-9d0b-7f8f4f1f2a10 --version 1.3.0 --scope clients --owner-authority
@@ -1226,7 +1375,7 @@ The outcome of the last fire is shown on the trigger as `last_fire`: when, `star
 
 ### Where these are set
 
-In the web console the trigger form and the claim dialog ask for the workflow version to pin, where the trigger runs ("Runs in": this tenant, all client tenants, or chosen tenants) and who authorizes the start ("Runs as": the owner, or an automation grant the user may bind). The trigger list shows the owner, the pinned version, where and as whom each trigger runs, why a trigger does not run, when an active schedule runs next, and the last fire with one line per tenant: its execution, or why it did not start. `cfg workflow trigger list` and `show` print the same; `claim` and `set` change the pinned version (`--version`), the scope (`--scope own|clients`, `--tenants`) and the authority (`--grant`, `--owner-authority`). See [cfg workflow trigger](#cfg-workflow-trigger).
+In the web console the trigger form asks for the cron expression and the time zone of a schedule (empty is UTC), and the form and the claim dialog ask for the workflow version to pin, where the trigger runs ("Runs in": this tenant, all client tenants, or chosen tenants) and who authorizes the start ("Runs as": the owner, or an automation grant the user may bind). The trigger list shows the owner, the pinned version, where and as whom each trigger runs, why a trigger does not run, when an active schedule runs next, and the last fire with one line per tenant: its execution, or why it did not start. `cfg workflow trigger list` and `show` print the same; `claim` and `set` change the pinned version (`--version`), the scope (`--scope own|clients`, `--tenants`) and the authority (`--grant`, `--owner-authority`). See [cfg workflow trigger](#cfg-workflow-trigger).
 
 ### Claiming a trigger
 

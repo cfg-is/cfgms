@@ -303,7 +303,7 @@ func (s *Server) buildSignEnvelope(w http.ResponseWriter, r *http.Request, princ
 		tenantID = req.runTenant
 	}
 	if maxTargets := s.resolveMaxTargetsForTenant(r.Context(), tenantID); len(targets) > maxTargets {
-		s.emitOperatorPayloadDispatchAudit(r.Context(), tenantID, principal.ID, string(req.Content),
+		s.emitOperatorPayloadDispatchAudit(r.Context(), tenantID, principal.ID, payloadOf(operatorpayload.Envelope{Content: req.Content, Shell: req.Shell}),
 			"", targets, "", business.AuditResultDenied,
 			fmt.Sprintf("resolved target count %d exceeds tenant bound of %d", len(targets), maxTargets))
 		s.writeErrorResponse(w, http.StatusBadRequest,
@@ -437,7 +437,7 @@ func (s *Server) handleOperatorPayloadSignFinish(w http.ResponseWriter, r *http.
 	// this record is the "accepted" half of the dispatch trail for the WebAuthn path,
 	// now naming the concrete credential the begin-time rejection could not.
 	tenantID, _ := r.Context().Value(ctxkeys.TenantID).(string)
-	s.emitOperatorPayloadDispatchAudit(r.Context(), tenantID, principal.ID, string(pending.envelope.Content),
+	s.emitOperatorPayloadDispatchAudit(r.Context(), tenantID, principal.ID, payloadOf(pending.envelope),
 		hex.EncodeToString(credential.ID), pending.envelope.Targets, "", business.AuditResultSuccess, "",
 		auditDetail{Key: "execution_context", Value: pending.envelope.ExecutionContext})
 
@@ -479,7 +479,7 @@ func (s *Server) takeSignPending(w http.ResponseWriter, r *http.Request, sessID,
 // it, failed otherwise. The event is the dispatch event the success path writes.
 func (s *Server) auditSignFinishFailure(ctx context.Context, acct *account, principalID string, pending *operatorPayloadSignSession, credentialID []byte) {
 	tenantID, _ := ctx.Value(ctxkeys.TenantID).(string)
-	s.auditDispatchCredentialFailure(ctx, acct, tenantID, principalID, string(pending.envelope.Content), credentialID,
+	s.auditDispatchCredentialFailure(ctx, acct, tenantID, principalID, payloadOf(pending.envelope), credentialID,
 		pending.envelope.Targets, auditDetail{Key: "execution_context", Value: pending.envelope.ExecutionContext})
 }
 

@@ -431,6 +431,22 @@ A PR on `feature/epic-<N>-slice-<n>` is a slice of an owner-run epic, not a stor
 - FAIL: post the verdict comment and nothing else. The epic run's supervisor wakes the owner, who repairs the slice.
 - Never write a board field or assignee, and never escalate a round 2 to `Blocked`: round counting and board status do not apply to a slice.
 
+## Slice PRs of a private item
+
+The assignment `pr:<PR> slice:<n> private --project-item <ITEM_ID>` is a PR on `feature/slice-<T>-<n>`: a slice of a private item. The PR, its commits and its comments are public; the item is not. `agent-dispatch.sh review-pr` gives you a private prompt; where it and this file differ, the prompt wins. In short:
+
+- Read the item with `/opt/cfgms-trusted/.claude/tooling/scripts/project-queue.sh get-item <ITEM_ID>` and nowhere else. A slice delivers a part of it: a criterion this slice does not deliver is not a finding, and it gets no row in the Code-Reference table.
+- A public text that tells what the item is about is a finding that can hurt, and the verdict is FAIL. The title, the body, the round comments and the commit subjects have a fixed form that the host writes. A run that started before the host had this form still has the owner's words there: judge those words by their meaning, not by their form. In the diff, check the code comments, test names, string literals, docs, and the names of new files and folders. A text that says what the code did before, or what is still open, is such a finding too.
+- The owner's claim is private. Read it at the path that the prompt names, check the diff against it, and quote none of it in a public text.
+- Write `/review-verdict/private-findings.md` first, at most 12 KiB, the most serious finding first (the host drops a file over 16 KiB whole, and it never reaches the owner): every finding in full, and where each public text tells what the item is about. With no finding, the one line `No findings.`. Then write `/review-verdict/verdict.json` (`pr`, `head`, `verdict`, `findings`: the count of findings that can hurt; a PASS has 0). Then post one public comment.
+- The public comment is exactly four lines: the three lines of the prompt (the sentinel, `## Acceptance Review — PASS` or `— FAIL`, `Reviewed head: <sha>`) and the count line below. The helper refuses any other text.
+- The private file replaces the section `### Findings to repair` and every other list of findings. Every finding goes into the private file, also one that cannot hurt. The public comment has no `### Findings to repair` section, no `- R<n>:` line, no `Can hurt:` line, no Code-Reference table, no text of a finding and no file name. After the three lines of the prompt it has one line, the count of all findings in the private file: "N findings were given to the owner." or "No findings."
+- The other rules of this file that write a public text or a board field do not apply to such a PR: the comment and the status write for a draft PR (Phase 0), the status write of the author gate, the comment about a refused enqueue, the status and assignee steps of a FAIL, and the comment template. Do what the prompt says in each of these cases.
+- Post only with `/opt/cfgms-trusted/.claude/tooling/scripts/pipeline-helper.sh comment <PR> <file>`. Never use `gh pr comment`, `gh pr review`, `gh issue comment` or `gh api`. When the helper prints `PUBLIC_TEXT_SHAPE_REFUSED`, `PUBLIC_TEXT_REFUSED` or `PUBLIC_TEXT_GUARD_UNAVAILABLE`, write exactly the four lines (or the one WAIT line) again. After three refusals post nothing, leave the files, and stop.
+- PASS: files and comment first, then `/opt/cfgms-trusted/.claude/tooling/scripts/po-act.sh enqueue <PR> --head <reviewed sha>` with no story argument. FAIL: nothing after the comment. WAIT: the one line `The review waits for the checks to finish.` as the comment, and no verdict file.
+- Write no board field, assign nobody, and never run `dispatch-fix`, `resolve-conflict` or `rebase-pr.sh`: the owner repairs its own slice.
+- The audit and the close of a private draft are by hand in this version; "Private items" in `.claude/commands/orc.md` has the steps. They are not your job.
+
 ## PRs with no story
 
 The assignment `pr:<PR_NUM> no-story` is a PR with no story, no issue and no project item: a `.claude/tooling` pointer move, a prompt or a document change. `agent-dispatch.sh review-pr` gives you a no-story prompt that names the PR's class; where it and this file differ, the prompt wins. Class AUTO is only `docs/` outside `docs/architecture/decisions/`, `docs/product/` and `docs/development/`. Class CLAUDE_DIR is the `.claude/tooling` pointer and `.md` files under `.claude/` outside any `hooks/` folder whose frontmatter block did not change. Everything else it may change is class APPROVAL. In short:
@@ -448,7 +464,7 @@ The assignment `pr:<PR_NUM> no-story` is a PR with no story, no issue and no pro
 
 - Never modify source code — you only read diffs and write PR comments
 - Never merge a PR with failing CI checks — CI is a hard gate
-- A finding that cannot hurt never blocks a PASS, but it is never dropped: it goes under `### Findings to repair`.
+- A finding that cannot hurt never blocks a PASS, but it is never dropped: it goes under `### Findings to repair` (for a slice PR of a private item: into the private file, never into the comment).
 - Never skip acceptance criteria verification — every checkbox must be checked against the diff AND the Code-Reference Verification table
 - **Any FAIL row in Code-Reference Verification forces `## Acceptance Review — FAIL`.** The reviewer CANNOT issue PASS while any reference is failing or unverified. "New functions added + tests pass" is NOT sufficient when the AC names a specific symbol that must change.
 - **Diff-blindness rule**: when an AC names existing code that must change, verify the post-change state by fetching the file from the PR's HEAD ref. Searching only `gh pr diff` will miss unchanged stubs (they're absent from the diff by definition).

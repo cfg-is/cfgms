@@ -77,3 +77,53 @@ type WorkflowExecutionStore interface {
 	// not count toward keep. keep < 0 deletes nothing.
 	Prune(ctx context.Context, tenantID string, keep int) (int, error)
 }
+
+// StoredRunSignatureMarker is the byte sequence that a payload holding a person's run
+// signature (the RunSignature of a RunOrigin) always contains: the quoted JSON key. It
+// is here so that a provider, which does not interpret a payload, can find such bytes.
+const StoredRunSignatureMarker = `"run_signature"`
+
+// StoredErrorValueMarkers are in the error texts of older versions and in none written
+// now. The controller's background cleanup brings a stored error text with one of them to
+// the present form. The SQLite provider names SQL triggers by the position of a marker and
+// writes it into them as it is: append only, and no quotation mark or apostrophe.
+var StoredErrorValueMarkers = []string{
+	"unable to parse expression: ",
+	"for loop iteration ",
+	"template render error: ",
+	"API operation failed: ",
+	"invalid HTTP method: ",
+	"set_ha_role step ",
+	"move_resource_to_cluster step ",
+	"does not match execution",
+	"the targets name device ",
+	"the targets input is not a device selector: ",
+	"attempts: failed to read response body: ",
+}
+
+// WorkflowExecutionKey names one execution record. The zero key is before every record.
+type WorkflowExecutionKey struct {
+	TenantID    string
+	ExecutionID string
+}
+
+// WorkflowExecutionPayload is the payload of one execution record.
+type WorkflowExecutionPayload struct {
+	Key     WorkflowExecutionKey
+	Payload []byte
+}
+
+// WorkflowExecutionCleanupStore is implemented by a WorkflowExecutionStore whose stored
+// payloads can be cleaned in the background. It is the one access that crosses tenants,
+// for the controller's own maintenance.
+type WorkflowExecutionCleanupStore interface {
+	// ListExecutionsContaining returns, for records of every tenant and status whose
+	// payload contains the bytes of marker, at most limit payloads in the order of
+	// (TenantID, ExecutionID), starting after the key after.
+	ListExecutionsContaining(ctx context.Context, marker string, after WorkflowExecutionKey, limit int) ([]WorkflowExecutionPayload, error)
+
+	// ReplaceExecutionPayload overwrites the payload of the record only while it still
+	// is old, and otherwise changes nothing, which is not an error. Nothing else of the
+	// record changes, whatever its status.
+	ReplaceExecutionPayload(ctx context.Context, key WorkflowExecutionKey, old, payload []byte) error
+}

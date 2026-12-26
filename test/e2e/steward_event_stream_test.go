@@ -156,7 +156,7 @@ func findFreePort(t *testing.T) int {
 
 // newStreamEnv creates a fully wired event-stream test environment:
 //   - cert manager (creates CA)
-//   - controller, whose log store holds the events
+//   - controller with file-backed steward event logging
 //   - one registered steward (HTTP registration + mTLS gRPC transport)
 //   - EventEmitter connected to the controller's LogStream RPC
 //   - admin mTLS HTTP client for querying GET /api/v1/stewards/{id}/logs
@@ -189,9 +189,10 @@ func newStreamEnv(t *testing.T) *streamEnv {
 	})
 	require.NoError(t, err, "cert manager init")
 
-	// ── 2. Start controller ──────────────────────────────────────────────────
+	// ── 2. Start controller with logging enabled ──────────────────────────────
 	httpPort := findFreePort(t)
 	transportPort := findFreePort(t)
+	logDir := filepath.Join(tempDir, "event-logs")
 
 	cfg := &controllerConfig.Config{
 		ListenAddr: fmt.Sprintf("localhost:%d", httpPort),
@@ -226,12 +227,34 @@ func newStreamEnv(t *testing.T) *streamEnv {
 		Registration: &controllerConfig.RegistrationConfig{
 			Workflow: "auto-approve",
 		},
+		// Enable steward event logging (creates stewardEventMgr in controller).
+		Logging: &controllerConfig.LoggingConfig{
+			Provider: "file",
+			Config: map[string]interface{}{
+				"directory":        logDir,
+				"file_prefix":      "steward-events",
+				"max_file_size":    1024 * 1024,
+				"retention_days":   1,
+				"compress_rotated": false,
+			},
+			Level:       "DEBUG",
+			BatchSize:   1,
+			AsyncWrites: false,
+		},
 	}
 
 	require.NoError(t, os.MkdirAll(filepath.Join(tempDir, "storage"), 0755))
+	require.NoError(t, os.MkdirAll(logDir, 0755))
 
 	ctrl, err := server.New(cfg, logger)
 	require.NoError(t, err, "server.New")
+
+	// Wire the dedicated steward-event LoggingManager (queried by queryLogs via
+	// GET /api/v1/stewards/{id}/logs) the same way features/controller.New used
+	// to before Issue #4406 deleted that wrapper — server.New itself only
+	// exposes Set/GetStewardEventManager, it does not construct one from
+	// cfg.Logging, so the caller (here, the test) must.
+	wireStewardEventManager(t, cfg, ctrl)
 
 	ctrlErrCh := make(chan error, 1)
 	go func() {
@@ -362,7 +385,7 @@ func newStreamEnv(t *testing.T) *streamEnv {
 		BufferDepth:  64,
 	})
 	emitter.Start(ctx)
-	t.Cleanup(func() { emitter.Close() })
+	t.Cleanup(func() { emitter.Close(context.Background()) })
 
 	// ── 6. Issue admin mTLS cert for HTTP API queries ─────────────────────────
 	adminCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
@@ -400,6 +423,35 @@ func newStreamEnv(t *testing.T) *streamEnv {
 		adminClient:  adminHTTPClient,
 		httpBase:     httpBase,
 	}
+}
+
+// wireStewardEventManager builds the dedicated steward-event LoggingManager from
+// cfg.Logging and injects it into both srv and its REST API server, replicating
+// features/controller.Controller.New's construction (deleted by Issue #4406). It
+// is a separate LoggingManager instance from the controller's own application
+// logging so per-steward queries (handleGetStewardLogs, S6) don't co-mingle with
+// controller-internal log lines — see server.SetStewardEventManager's doc comment.
+func wireStewardEventManager(t *testing.T, cfg *controllerConfig.Config, srv *server.Server) {
+	t.Helper()
+	require.NotNil(t, cfg.Logging, "test config must set Logging to exercise the steward-event sink")
+
+	baseCfg := cfg.Logging.ToLoggingManagerConfig()
+	stewardProviderCfg := make(map[string]interface{}, len(baseCfg.Config))
+	for k, v := range baseCfg.Config {
+		stewardProviderCfg[k] = v
+	}
+	stewardCfg := *baseCfg
+	stewardCfg.Config = stewardProviderCfg
+	stewardCfg.ServiceName = "cfgms-steward-events"
+	stewardCfg.Component = "steward-event-sink"
+	stewardCfg.Subscribers = nil
+
+	mgr, err := logging.NewLoggingManager(&stewardCfg)
+	require.NoError(t, err, "steward-event LoggingManager")
+	t.Cleanup(func() { _ = mgr.Close() })
+
+	srv.SetStewardEventManager(mgr)
+	srv.GetAPIServer().SetStewardEventLoggingManager(mgr)
 }
 
 // waitForControllerHTTP polls GET /api/v1/health until the controller answers

@@ -40,7 +40,6 @@ func TestDatabaseProvider_Integration(t *testing.T) {
 	assert.NotNil(t, storageManager.GetConfigStore())
 	assert.NotNil(t, storageManager.GetAuditStore())
 	assert.NotNil(t, storageManager.GetBatchJobStore(), "the single-provider manager must wire the batch job store")
-	assert.NotNil(t, storageManager.GetLogStore(), "the single-provider manager must wire the log store")
 
 	capabilities := storageManager.GetCapabilities()
 	assert.True(t, capabilities.SupportsTransactions)

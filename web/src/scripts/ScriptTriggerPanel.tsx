@@ -11,6 +11,14 @@
  * the trigger's variables: the run inputs of every fire. An event's payload never
  * sets them. The panel also lists the triggers of that workflow.
  *
+ * Where the trigger runs is its scope, chosen in "Runs in" (TriggerScopeFields, as on a
+ * workflow's Schedule tab): this tenant (the default, no scope sent), all client tenants
+ * (scope mode clients) or chosen tenants below the person's own (scope mode tenants),
+ * the body cfg sends for --scope clients and --tenants. The trigger is set up in the
+ * person's own tenant; no ?tenant= is sent. A form opens with the run panel's Run in
+ * tenant as its one chosen tenant when a tenant below the person's own is picked there.
+ * "Runs as" binds an automation grant, as cfg's --grant.
+ *
  * Setting a trigger up decides who may start which version where; what a run may do
  * comes from the version's permission list.
  *
@@ -18,8 +26,14 @@
  * text are rendered as JSX text nodes only.
  */
 import { useState } from 'react'
-import { useTriggerList } from '../workflow/useWorkflows.ts'
-import { saveTrigger, versionTriggerBody, type TriggerStart } from '../workflow/useTriggers.ts'
+import TriggerScopeFields, {
+  effectiveScopeAuthority,
+  scopeAuthorityProblem,
+  type ScopeAuthority,
+  type TenantChooser,
+} from '../workflow/TriggerScopeFields.tsx'
+import { useTriggerList, type TriggerScope } from '../workflow/useWorkflows.ts'
+import { addScopeAndAuthority, saveTrigger, versionTriggerBody, type TriggerStart } from '../workflow/useTriggers.ts'
 import { scriptRunInputs, type ScriptRunWorkflow } from './useScripts.ts'
 
 interface ScriptTriggerPanelProps {
@@ -28,6 +42,12 @@ interface ScriptTriggerPanelProps {
   selector: string
   /** The parameter values of the run panel that were given, trimmed. */
   params: Record<string, string>
+  /** The tenants below the person's own, offered for "Runs in". */
+  chooser: TenantChooser
+  /** The person is root-scoped or of the root tenant: a trigger runs only in its own tenant. */
+  rootOnly: boolean
+  /** Where a newly opened form runs: the run panel's Run in tenant, or this tenant. */
+  initialScope: TriggerScope
 }
 
 type Kind = TriggerStart['kind']
@@ -55,16 +75,25 @@ function startOf(form: FormState): TriggerStart {
     : { kind: 'event', webhookPath: form.webhookPath.trim() }
 }
 
-export default function ScriptTriggerPanel({ runWorkflow, selector, params }: ScriptTriggerPanelProps) {
+export default function ScriptTriggerPanel({
+  runWorkflow,
+  selector,
+  params,
+  chooser,
+  rootOnly,
+  initialScope,
+}: ScriptTriggerPanelProps) {
   const { triggers, loading, error, retry } = useTriggerList()
   const mine = triggers.filter((t) => t.workflow_name === runWorkflow.workflow_id)
   const [form, setForm] = useState<FormState | null>(null)
   const [busy, setBusy] = useState(false)
   const [formError, setFormError] = useState<string | null>(null)
   const [created, setCreated] = useState<string | null>(null)
+  const [sa, setSA] = useState<ScopeAuthority>({ scope: initialScope, authority: { kind: 'owner' } })
 
   function open(kind: Kind) {
     setForm({ kind, name: '', cron: '', timezone: '', webhookPath: '' })
+    setSA({ scope: initialScope, authority: { kind: 'owner' } })
     setFormError(null)
     setCreated(null)
   }
@@ -75,7 +104,7 @@ export default function ScriptTriggerPanel({ runWorkflow, selector, params }: Sc
 
   async function submit() {
     if (form === null || busy) return
-    const problem = formProblem(form, selector)
+    const problem = formProblem(form, selector) ?? scopeAuthorityProblem(sa, chooser)
     if (problem !== null) {
       setFormError(problem)
       return
@@ -85,6 +114,8 @@ export default function ScriptTriggerPanel({ runWorkflow, selector, params }: Sc
     try {
       const body = versionTriggerBody(form.name.trim(), runWorkflow.workflow_id, runWorkflow.workflow_version,
         scriptRunInputs(selector, params), startOf(form))
+      const sent = effectiveScopeAuthority(sa, chooser)
+      addScopeAndAuthority(body, sent.scope, sent.authority)
       await saveTrigger(null, body)
       setCreated(form.name.trim())
       setForm(null)
@@ -123,6 +154,7 @@ export default function ScriptTriggerPanel({ runWorkflow, selector, params }: Sc
             <input type="text" aria-label="Trigger name" value={form.name}
               onChange={(e) => patch({ name: e.target.value })} data-testid="script-trigger-name" />
           </div>
+          <TriggerScopeFields value={sa} onChange={setSA} chooser={chooser} rootOnly={rootOnly} testPrefix="script-trigger" />
           {form.kind === 'schedule' ? (
             <>
               <div className="cfg-push-field">

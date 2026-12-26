@@ -58,7 +58,6 @@ func newRelayScopeEnv(t *testing.T) *relayScopeEnv {
 	srv := setupTestServer(t)
 	seedTenantTree(t, srv)
 	srv.SetWorkflowHandler(NewWorkflowHandler(nil, nil, nil, logging.NewNoopLogger()))
-	setTestLogStore(t, srv)
 
 	env := &relayScopeEnv{srv: srv, cp: &recordingControlPlane{}, runs: newRelayRunManager(t), stewards: map[string]string{},
 		origins: map[string]business.RunOrigin{}}

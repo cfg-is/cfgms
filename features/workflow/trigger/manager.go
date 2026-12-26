@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -74,7 +75,11 @@ type TriggerManagerImpl struct {
 	// fireSeen is what the reconcile last read of each trigger's stored fire record
 	// (refreshFireFieldsLocked); guarded by mutex.
 	fireSeen map[string]fireSeen
-	mutex    sync.RWMutex
+	// storeReadAt is when this node last began to read all triggers from the store
+	// (armedSinceLocked); guarded by mutex.
+	storeReadAt time.Time
+	clock       func() time.Time // nil is time.Now; a test sets it
+	mutex       sync.RWMutex
 	// syncStop ends the periodic reconcile loop started by Start; syncInterval
 	// is how often it runs (triggerSyncInterval unless a test shortens it).
 	syncStop     chan struct{}
@@ -323,7 +328,7 @@ func (tm *TriggerManagerImpl) dropReplacedRefs(ctx context.Context, before, afte
 // of a secret name or a path: one containing a path separator or "..".
 func validateTriggerID(id string) error {
 	if strings.ContainsAny(id, "/\\") || strings.Contains(id, "..") {
-		return fmt.Errorf("invalid trigger id %q: must not contain '/', '\\' or '..'", id)
+		return invalidDefinition("invalid trigger id: must not contain '/', '\\' or '..': %q", id)
 	}
 	return nil
 }
@@ -409,6 +414,7 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	trigger.RecentFires = nil
 	trigger.Stopped = nil
 	trigger.LastDisabledAt = time.Time{}
+	carryScheduledAt(trigger, &Trigger{})
 
 	// Set default status
 	if trigger.Status == "" {
@@ -534,6 +540,7 @@ func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *
 	// stop is cleared.
 	keepRevokedInactive(trigger, existingTrigger)
 	carryLastDisabled(trigger, existingTrigger)
+	carryScheduledAt(trigger, existingTrigger)
 	// The pinned content hash and the grant tenant are set by the set-up authorizer,
 	// never by the body.
 	trigger.WorkflowHash = ""
@@ -599,11 +606,18 @@ const setupTailTimeout = 30 * time.Second
 // success audit that fails undoes the write (undoOrReportLocked). Only an active trigger
 // is registered with its handler. The caller holds tm.mutex.
 func (tm *TriggerManagerImpl) replaceTriggerLocked(ctx context.Context, base writeBase, trigger *Trigger, w setupWrite) error {
-	tm.unregisterReplacedLocked(ctx, base, trigger.ID)
+	base.rearm = tm.keepArmedLocked(base)
+	armed := !base.fromStore && replacesArmed(base.t, trigger)
+	if !armed {
+		tm.unregisterReplacedLocked(ctx, base, trigger.ID)
+	}
 	applied, err := tm.writeExistingLocked(ctx, trigger, base.expected, w.rule, w.plan)
 	if err != nil {
 		tm.restoreUnwrittenLocked(ctx, base, trigger.ID, err)
 		return fmt.Errorf("failed to save trigger: %w", err)
+	}
+	if armed { // the write can have found a revocation, and stored the trigger inactive
+		tm.unregisterForLocked(ctx, base.t, trigger, "failed to unregister a revoked trigger")
 	}
 	tail, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupTailTimeout)
 	defer cancel()
@@ -625,6 +639,7 @@ func (tm *TriggerManagerImpl) restoreUnwrittenLocked(ctx context.Context, base w
 		tm.forgetCopyLocked(ctx, triggerID)
 	} else {
 		tm.registerIfActive(ctx, base.t, "Failed to re-register old trigger during rollback")
+		base.rearm()
 	}
 	tm.logger.WithTenant(logging.SanitizeLogValue(base.t.TenantID)).ErrorCtx(ctx, "Failed to save updated trigger to storage",
 		"trigger_id", logging.SanitizeLogValue(triggerID),
@@ -717,6 +732,7 @@ func (tm *TriggerManagerImpl) undoWriteLocked(ctx context.Context, base writeBas
 	}
 	tm.triggers[written.ID] = &rollback
 	tm.registerIfActive(ctx, &rollback, "Failed to re-register old trigger during rollback")
+	base.rearm()
 	return true
 }
 
@@ -1138,42 +1154,51 @@ func (tm *TriggerManagerImpl) generateExecutionID() string {
 	return fmt.Sprintf("exec_%s", uuid.New().String())
 }
 
+// validateTrigger refuses a definition that is not valid, with a SetupError whose message
+// names the field and the reason.
 func (tm *TriggerManagerImpl) validateTrigger(ctx context.Context, trigger *Trigger) error {
 	if trigger.Name == "" {
-		return fmt.Errorf("trigger name is required")
+		return invalidDefinition("trigger name is required")
 	}
 
 	if trigger.WorkflowName == "" {
-		return fmt.Errorf("workflow name is required")
+		return invalidDefinition("workflow name is required")
 	}
 
 	if trigger.Type == "" {
-		return fmt.Errorf("trigger type is required")
+		return invalidDefinition("trigger type is required")
 	}
 
-	// Type-specific validation
+	if err := refuseErrorNotify(trigger.ErrorHandling); err != nil {
+		return err
+	}
+	return validateTypeConfig(trigger)
+}
+
+// validateTypeConfig is validateTrigger for the configuration block of the trigger's type.
+func validateTypeConfig(trigger *Trigger) error {
 	switch trigger.Type {
 	case TriggerTypeSchedule:
 		return checkSchedule(trigger)
 
 	case TriggerTypeWebhook:
 		if trigger.Webhook == nil {
-			return fmt.Errorf("webhook configuration is required for webhook triggers")
+			return invalidDefinition("webhook configuration is required for webhook triggers")
 		}
-		return tm.validateWebhookConfig(trigger.Webhook)
+		return validateWebhookConfig(trigger.ID, trigger.Webhook)
 
 	case TriggerTypeSIEM:
 		if trigger.SIEM == nil {
-			return fmt.Errorf("SIEM configuration is required for SIEM triggers")
+			return invalidDefinition("SIEM configuration is required for SIEM triggers")
 		}
-		return tm.validateSIEMConfig(trigger.SIEM)
+		return validateSIEMDefinition(trigger.SIEM)
 
 	case TriggerTypeManual:
 		// Manual triggers don't require additional configuration
 		return nil
 
 	default:
-		return fmt.Errorf("unsupported trigger type: %s", trigger.Type)
+		return invalidDefinition("unsupported trigger type: %q", trigger.Type)
 	}
 }
 
@@ -1199,23 +1224,57 @@ func checkSchedule(t *Trigger) error {
 	return err
 }
 
-func (tm *TriggerManagerImpl) validateWebhookConfig(config *WebhookConfig) error {
-	if config.Path == "" {
-		return fmt.Errorf("webhook path is required")
-	}
+// nodeTimezones are the names of the time zone of whichever node reads the schedule.
+var nodeTimezones = []string{"Local", "localtime", "posixrules"}
 
+// refuseNodeTimezone refuses a schedule in the time zone of the node. A schedule stored so
+// (nil for a new trigger) by an earlier release still runs, and a change of something else
+// keeps it.
+func refuseNodeTimezone(proposed, stored *Trigger) error {
+	if proposed.Type != TriggerTypeSchedule || proposed.Schedule == nil || !slices.Contains(nodeTimezones, proposed.Schedule.Timezone) {
+		return nil
+	}
+	if stored != nil && stored.Schedule != nil && stored.Schedule.Timezone == proposed.Schedule.Timezone {
+		return nil
+	}
+	return scheduleRefusal(fmt.Sprintf("time zone %q is that of a controller node: name one, for example \"Europe/Berlin\" or \"UTC\"", proposed.Schedule.Timezone))
+}
+
+func validateWebhookConfig(triggerID string, config *WebhookConfig) error {
+	if config.Path == "" {
+		return invalidDefinition("webhook path is required")
+	}
+	if config.Authentication.holdsCredential() {
+		return validateCredentialID(triggerID)
+	}
 	return nil
 }
 
-func (tm *TriggerManagerImpl) validateSIEMConfig(config *SIEMConfig) error {
+// maxCredentialIDBytes is the longest id of a trigger with a webhook credential: the name of
+// its secret (triggerCredentialRef) must fit in a file name on every secret store.
+const maxCredentialIDBytes = 190
+
+// validateCredentialID refuses the id of a trigger with a webhook credential when no secret
+// can be stored under a name that holds it.
+func validateCredentialID(id string) error {
+	if strings.ContainsAny(id, ":*?<>|\"\x00") {
+		return invalidDefinition("invalid trigger id: with a webhook credential it must not contain any of : * ? < > | \" or a null byte: %q", id)
+	}
+	if len(id) > maxCredentialIDBytes {
+		return invalidDefinition("invalid trigger id: with a webhook credential it must be at most %d bytes long: %q", maxCredentialIDBytes, id)
+	}
+	return nil
+}
+
+// validateSIEMDefinition checks a siem block with the rules its registration has, before
+// anything is stored.
+func validateSIEMDefinition(config *SIEMConfig) error {
 	if len(config.EventTypes) == 0 {
-		return fmt.Errorf("at least one event type is required")
+		return invalidDefinition("at least one event type is required (event_types)")
 	}
-
-	if config.WindowSize <= 0 {
-		return fmt.Errorf("window size must be greater than 0")
+	if err := validateSIEMConfig(config); err != nil {
+		return invalidDefinition("%s", err.Error())
 	}
-
 	return nil
 }
 
@@ -1225,7 +1284,7 @@ func (tm *TriggerManagerImpl) registerTriggerWithHandler(ctx context.Context, tr
 		if tm.scheduler == nil {
 			return fmt.Errorf("no scheduler to register trigger %s with", trigger.ID)
 		}
-		return tm.scheduler.ScheduleWorkflow(ctx, trigger)
+		return tm.scheduler.ScheduleWorkflow(ctx, trigger, tm.armedSinceLocked(trigger))
 
 	case TriggerTypeWebhook:
 		if tm.webhookHandler == nil {
@@ -1452,6 +1511,7 @@ func (tm *TriggerManagerImpl) loadTriggersFromStorage(ctx context.Context) error
 	}
 
 	tenantID := extractTenantFromContext(ctx)
+	tm.storeReadAt = tm.now() // also when the read fails: this node starts now
 	records, err := tm.triggerStore.ListTriggers(ctx, business.TriggerStoreFilter{TenantID: tenantID})
 	if err != nil {
 		return fmt.Errorf("failed to list triggers from storage: %w", err)
@@ -1529,6 +1589,7 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) erro
 	if tm.triggerStore == nil {
 		return nil
 	}
+	readAt := tm.now()
 	records, err := tm.triggerStore.ListTriggers(ctx, business.TriggerStoreFilter{})
 	if err != nil {
 		tm.logger.WarnCtx(ctx, "failed to reconcile triggers with the store", "error", logging.SanitizeLogValue(err.Error()))
@@ -1562,12 +1623,13 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) erro
 			continue
 		}
 		if known {
-			tm.unregisterActiveLocked(ctx, existing, "failed to unregister changed trigger")
+			tm.unregisterForLocked(ctx, existing, restored, "failed to unregister changed trigger")
 		}
 		tm.registerRestoredLocked(ctx, restored)
 		tm.triggers[record.ID] = restored
 	}
 	tm.dropDeletedLocked(ctx, inStore)
+	tm.storeReadAt = readAt
 	return nil
 }
 
@@ -1884,6 +1946,10 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		trigger.Timeout = stored.Timeout
 		trigger.Concurrency = stored.Concurrency
 		trigger.Conditions = stored.Conditions
+		trigger.WorkflowPath = stored.WorkflowPath
+		trigger.ErrorHandling = loadedErrorHandling(stored.ErrorHandling)
+		trigger.Monitoring = stored.Monitoring
+		trigger.Tags = stored.Tags
 		// Owner record: not a record column, so it survives a restart only if copied
 		// back here.
 		trigger.CreatedBy = stored.CreatedBy
@@ -1903,6 +1969,7 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		trigger.RecentFires = stored.RecentFires
 		trigger.Stopped = stored.Stopped
 		trigger.LastDisabledAt = stored.LastDisabledAt
+		trigger.ScheduledAt = stored.ScheduledAt
 		return stored.Webhook, nil
 	}
 	var webhook WebhookConfig

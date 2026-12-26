@@ -207,7 +207,7 @@ func TestSchedule_IsDueOnlyAtTimesItNames(t *testing.T) {
 
 	never := scheduleTrigger("never")
 	never.Schedule.CronExpression = "0 0 31 2 *"
-	require.ErrorContains(t, cs.ScheduleWorkflow(context.Background(), never), "never comes")
+	require.ErrorContains(t, cs.ScheduleWorkflow(context.Background(), never, time.Now()), "never comes")
 	assert.Empty(t, cs.GetScheduledTriggers())
 }
 

@@ -101,7 +101,6 @@ var shapeCapabilityMatrix = map[deploymentShape][]capabilityEntry{
 		{subsystem: "assurance", store: interfaces.StoreNameAssurancePolicy, required: true},
 		{subsystem: "tenant-crossing", store: interfaces.StoreNameTenantCrossing, required: true},
 		{subsystem: "cockpit-cases", store: interfaces.StoreNameCase, required: true},
-		{subsystem: "steward logs", store: interfaces.StoreNameLog, required: true},
 	},
 
 	// Cluster: the database (Postgres) provider is the sole supplier for all
@@ -139,7 +138,6 @@ var shapeCapabilityMatrix = map[deploymentShape][]capabilityEntry{
 		{subsystem: "assurance", store: interfaces.StoreNameAssurancePolicy, required: true},
 		{subsystem: "tenant-crossing", store: interfaces.StoreNameTenantCrossing, required: true},
 		{subsystem: "cockpit-cases", store: interfaces.StoreNameCase, required: true},
-		{subsystem: "steward logs", store: interfaces.StoreNameLog, required: true},
 	},
 }
 
@@ -327,7 +325,6 @@ func TestCapabilityMatrix_AllShapesCovered(t *testing.T) {
 		interfaces.StoreNameAssurancePolicy,
 		interfaces.StoreNameTenantCrossing,
 		interfaces.StoreNameCase,
-		interfaces.StoreNameLog,
 	}
 
 	for _, storeName := range allStores {

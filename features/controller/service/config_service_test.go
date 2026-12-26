@@ -523,6 +523,7 @@ func TestGetConfiguration_CascadeMergedDelivery(t *testing.T) {
 				{Name: "msp-inherited", Module: "file", Config: map[string]interface{}{"path": "/etc/inherited.conf"}},
 				{Name: "shared-resource", Module: "file", Config: map[string]interface{}{"path": "/etc/parent.conf"}},
 			},
+			RequiredModules: []stewardtypes.RequiredModule{{Name: "vendor-a/widget", Version: "1.2.0"}},
 		}),
 	}))
 
@@ -554,6 +555,10 @@ func TestGetConfiguration_CascadeMergedDelivery(t *testing.T) {
 	t.Run("parent resource delivered when steward has no device-level override", func(t *testing.T) {
 		_, ok := byName["msp-inherited"]
 		assert.True(t, ok, "MSP-level resource 'msp-inherited' must be delivered to steward in child tenant")
+	})
+
+	t.Run("required module of the parent delivered", func(t *testing.T) {
+		assert.Equal(t, []stewardtypes.RequiredModule{{Name: "vendor-a/widget", Version: "1.2.0"}}, retrieved.RequiredModules)
 	})
 
 	t.Run("device-level resource overrides same-named parent resource", func(t *testing.T) {

@@ -35,6 +35,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
+	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -366,6 +367,7 @@ func appendPeerStewards(stewardList []StewardInfo, durable map[string]*business.
 // stewardListVisibility holds the include_* query flags of the unfiltered
 // steward list. Deregistered, hidden and quarantined stewards are excluded by
 // default (Issue #2918).
+// complianceFleet uses it too, with quarantined and hidden included.
 type stewardListVisibility struct {
 	includeDeregistered bool
 	includeQuarantined  bool
@@ -713,6 +715,7 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 	stewardInfo.UseRecordedHeartbeat(durableRec)
 	apiStewardInfo.LastSeen = stewardInfo.LastHeartbeat
 	s.attachTamperCodesTo(r.Context(), &apiStewardInfo)
+	apiStewardInfo.Compliance = s.stewardDetailCompliance(r, stewardInfo)
 
 	// Include DNA information if available
 	if stewardInfo.DNA != nil {
@@ -1529,9 +1532,38 @@ func (s *Server) backfillForDecommission(w http.ResponseWriter, r *http.Request,
 	return true
 }
 
+// loadStewardForDecommission loads the durable record of the steward to decommission
+// and checks that the caller may act on its tenant. For a steward that has only a
+// registry entry on this node it writes the record and returns a nil one. On false the
+// response has been written.
+func (s *Server) loadStewardForDecommission(w http.ResponseWriter, r *http.Request, stewardID string) (*business.StewardRecord, bool) {
+	record, err := s.stewardStore.GetSteward(r.Context(), stewardID)
+	if err != nil {
+		if !errors.Is(err, business.ErrStewardNotFound) {
+			s.logger.Error("decommission failed: store lookup error",
+				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
+			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up steward", "INTERNAL_ERROR")
+			return nil, false
+		}
+		return nil, s.backfillForDecommission(w, r, stewardID)
+	}
+	// Cross-tenant scope check using the durable record's TenantID as the authoritative
+	// source; a root caller subject to the ADR-025 boundary needs a crossing for a
+	// steward in a tenant below root (Issue #4665).
+	if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), record.TenantID, "DELETE /api/v1/stewards/{id}"); access != tenantAuthAllowed {
+		if !s.writeTenantCrossingIfNeeded(w, access, record.TenantID) {
+			// 404 instead of 403 to avoid existence disclosure across tenant boundaries.
+			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+		}
+		return nil, false
+	}
+	return record, true
+}
+
 // handleDecommissionSteward handles DELETE /api/v1/stewards/{id}.
-// Tombstones the steward's durable record (status: deregistered), updates the in-memory
-// registry, and drops any active QUIC/gRPC session. The record is retained for audit.
+// Tombstones the steward's durable record (status: deregistered), ends its refresh
+// requests, updates the in-memory registry, and drops any active QUIC/gRPC session. The
+// record is retained for audit.
 // Requires an admin mTLS certificate (TierMTLSOnly gate). Issue #2408.
 func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Request) {
 	vars := mux.Vars(r)
@@ -1558,28 +1590,9 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 
 	callerTenant := callerTenantFilter(r.Context())
 
-	record, err := s.stewardStore.GetSteward(r.Context(), stewardID)
-	if err != nil {
-		if !errors.Is(err, business.ErrStewardNotFound) {
-			s.logger.Error("decommission failed: store lookup error",
-				"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up steward", "INTERNAL_ERROR")
-			return
-		}
-		if !s.backfillForDecommission(w, r, stewardID) {
-			return
-		}
-	} else {
-		// Cross-tenant scope check using the durable record's TenantID as the authoritative
-		// source; a root caller subject to the ADR-025 boundary needs a crossing for a
-		// steward in a tenant below root (Issue #4665).
-		if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), record.TenantID, "DELETE /api/v1/stewards/{id}"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, record.TenantID) {
-				// 404 instead of 403 to avoid existence disclosure across tenant boundaries.
-				s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-			}
-			return
-		}
+	record, ok := s.loadStewardForDecommission(w, r, stewardID)
+	if !ok {
+		return
 	}
 
 	// Tombstone in durable storage — authoritative; must succeed before in-memory updates.
@@ -1589,6 +1602,7 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to decommission steward", "INTERNAL_ERROR")
 		return
 	}
+	s.expireDeviceRefreshes(r.Context(), record)
 
 	// Update in-memory status — best-effort; durable storage already succeeded.
 	if err := s.controllerService.UpdateStewardStatus(stewardID, string(business.StewardStatusDeregistered)); err != nil {
@@ -1596,7 +1610,8 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 			"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
 	}
 
-	// Drop any active QUIC/gRPC connection.
+	// Close the control channel this node holds, then drop its registry entry.
+	s.evictStewardStream(stewardID, "steward deregistered")
 	s.mu.RLock()
 	reg := s.registry
 	s.mu.RUnlock()
@@ -1846,6 +1861,262 @@ func (s *Server) handleGetStewardModules(w http.ResponseWriter, r *http.Request)
 
 	s.logger.Info("Fetched steward loaded modules", "steward_id", stewardIDForLog, "count", len(modules))
 	s.writeSuccessResponse(w, map[string]interface{}{"modules": modules})
+}
+
+// stewardLogEvent is the per-event shape returned in the logs response.
+type stewardLogEvent struct {
+	Timestamp     time.Time              `json:"timestamp"`
+	Level         string                 `json:"level"`
+	Message       string                 `json:"message"`
+	Component     string                 `json:"component,omitempty"`
+	CorrelationID string                 `json:"correlation_id,omitempty"`
+	Fields        map[string]interface{} `json:"fields,omitempty"`
+}
+
+// stewardLogRecord is one logical event in the logs response. Correlated
+// detection+outcome pairs share a CorrelationID and are rolled into one record.
+// A detection with no outcome in the query window carries PendingOutcome=true
+// (the "monitor fired, convergence never completed" wedge signal from ADR-012 §2).
+type stewardLogRecord struct {
+	CorrelationID  string           `json:"correlation_id,omitempty"`
+	Detection      *stewardLogEvent `json:"detection"`
+	Outcome        *stewardLogEvent `json:"outcome,omitempty"`
+	PendingOutcome bool             `json:"pending_outcome,omitempty"`
+}
+
+// handleGetStewardLogs handles GET /api/v1/stewards/{id}/logs.
+// Reads from the dedicated steward-event LoggingManager via QueryTimeRange,
+// scopes to the path steward by post-filtering on steward_id, rolls up
+// correlated detection+outcome pairs, and gates on the caller's tenant.
+func (s *Server) handleGetStewardLogs(w http.ResponseWriter, r *http.Request) {
+	vars := mux.Vars(r)
+	stewardID := vars["id"]
+	stewardIDForLog := logging.SanitizeLogValue(stewardID)
+
+	if stewardID == "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, "Steward ID is required", "MISSING_STEWARD_ID")
+		return
+	}
+
+	params, invalidMsg := parseStewardLogParams(r.URL.Query())
+	if invalidMsg != "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, invalidMsg, "INVALID_PARAMETER")
+		return
+	}
+
+	s.logger.Debug("Steward log pull request",
+		"steward_id", stewardIDForLog,
+		"tail", params.tail,
+		"since", logging.SanitizeLogValue(params.since),
+		"level", logging.SanitizeLogValue(params.level),
+		"module", logging.SanitizeLogValue(params.module),
+	)
+
+	// Containment resolves through ParentID ancestry, so "msp-ab" never matches "msp-a";
+	// a root caller subject to the ADR-025 boundary needs a crossing (Issue #4715).
+	if !s.authorizeStewardRead(w, r, stewardID, "GET /api/v1/stewards/{id}/logs") {
+		return
+	}
+
+	// Return empty events when the manager is not yet wired.
+	s.mu.RLock()
+	mgr := s.stewardEventLoggingManager
+	s.mu.RUnlock()
+
+	emptyEvents := []stewardLogRecord{}
+	if mgr == nil {
+		s.writeSuccessResponse(w, map[string]interface{}{"events": emptyEvents})
+		return
+	}
+
+	entries, ok := s.flushAndQueryStewardLogs(w, r, mgr, params.timeRangeQuery(stewardID), stewardIDForLog)
+	if !ok {
+		return
+	}
+
+	// Defensive post-filter: the shared steward-event manager co-mingles all stewards;
+	// the ACL gates endpoint access but does not scope the result set. Only entries
+	// whose steward_id field exactly matches the path parameter are returned.
+	filtered := make([]loggingInterfaces.LogEntry, 0, len(entries))
+	for _, e := range entries {
+		if sid, ok := e.Fields["steward_id"].(string); ok && sid == stewardID {
+			filtered = append(filtered, e)
+		}
+	}
+
+	records := rollupStewardLogsByCorrelationID(filtered)
+	s.writeSuccessResponse(w, map[string]interface{}{"events": records})
+}
+
+// stewardLogParams is the validated query of GET /api/v1/stewards/{id}/logs.
+type stewardLogParams struct {
+	tail   int
+	since  string
+	level  string
+	module string
+}
+
+// parseStewardLogParams validates the tail, since, level and module query
+// parameters. A non-empty message names the first invalid parameter and is the
+// 400 INVALID_PARAMETER response text.
+func parseStewardLogParams(q url.Values) (stewardLogParams, string) {
+	tail, ok := parseStewardLogTail(q.Get("tail"))
+	if !ok {
+		return stewardLogParams{}, "tail must be an integer between 1 and 1000"
+	}
+
+	// Validate since is a parseable Go duration.
+	since := q.Get("since")
+	if since != "" {
+		if _, err := time.ParseDuration(since); err != nil {
+			return stewardLogParams{}, "since must be a valid Go duration (e.g. 1h, 30m)"
+		}
+	}
+
+	// Validate level is one of the four allowed values.
+	level := q.Get("level")
+	switch level {
+	case "", "DEBUG", "INFO", "WARN", "ERROR":
+	default:
+		return stewardLogParams{}, "level must be DEBUG, INFO, WARN, or ERROR"
+	}
+
+	// Cap module at 128 characters.
+	module := q.Get("module")
+	if len(module) > 128 {
+		return stewardLogParams{}, "module parameter exceeds maximum length of 128 characters"
+	}
+
+	return stewardLogParams{tail: tail, since: since, level: level, module: module}, ""
+}
+
+// parseStewardLogTail parses the tail parameter (default 100, max 1000); ok is
+// false for a value that is not an integer in 1..1000.
+func parseStewardLogTail(tailStr string) (int, bool) {
+	if tailStr == "" {
+		return 100, true
+	}
+	v, err := strconv.Atoi(tailStr)
+	if err != nil || v < 1 || v > 1000 {
+		return 0, false
+	}
+	return v, true
+}
+
+// timeRangeQuery maps the validated parameters onto a TimeRangeQuery scoped to
+// stewardID.
+func (p stewardLogParams) timeRangeQuery(stewardID string) loggingInterfaces.TimeRangeQuery {
+	startTime := time.Now().Add(-24 * time.Hour) // default: last 24 hours
+	if p.since != "" {
+		d, _ := time.ParseDuration(p.since) // already validated by parseStewardLogParams
+		startTime = time.Now().Add(-d)
+	}
+
+	filters := map[string]interface{}{
+		"steward_id": stewardID,
+	}
+	if p.level != "" {
+		filters["level"] = p.level
+	}
+	if p.module != "" {
+		filters["component"] = p.module
+	}
+
+	return loggingInterfaces.TimeRangeQuery{
+		StartTime: startTime,
+		EndTime:   time.Now(),
+		Filters:   filters,
+		Limit:     p.tail,
+	}
+}
+
+// flushAndQueryStewardLogs flushes the event manager and then runs query.
+//
+// Issue #4857: the manager batches and writes asynchronously, so entries the
+// log-stream handler has accepted may still be buffered. Flush before reading
+// so every accepted entry is visible to this query; a flush failure is
+// reported like a query failure rather than serving a silently stale result.
+// On failure the 500 QUERY_ERROR response has been written and ok is false.
+func (s *Server) flushAndQueryStewardLogs(w http.ResponseWriter, r *http.Request, mgr *logging.LoggingManager, query loggingInterfaces.TimeRangeQuery, stewardIDForLog string) ([]loggingInterfaces.LogEntry, bool) {
+	if flushErr := mgr.Flush(r.Context()); flushErr != nil {
+		s.logger.Error("Failed to flush steward event log before query",
+			"steward_id", stewardIDForLog,
+			"error", logging.SanitizeLogValue(flushErr.Error()),
+		)
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query event log", "QUERY_ERROR")
+		return nil, false
+	}
+
+	entries, err := mgr.QueryTimeRange(r.Context(), query)
+	if err != nil {
+		s.logger.Error("Failed to query steward event log",
+			"steward_id", stewardIDForLog,
+			"error", logging.SanitizeLogValue(err.Error()),
+		)
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query event log", "QUERY_ERROR")
+		return nil, false
+	}
+	return entries, true
+}
+
+// rollupStewardLogsByCorrelationID groups log entries by correlation_id.
+// Entries without a correlation_id are standalone records. Correlated pairs
+// are merged into one record (detection = earlier timestamp, outcome = later).
+// A detection with no paired outcome is marked PendingOutcome=true.
+func rollupStewardLogsByCorrelationID(entries []loggingInterfaces.LogEntry) []stewardLogRecord {
+	var records []stewardLogRecord
+
+	// Group entries by correlation_id. Entries with no correlation_id are
+	// immediately emitted as standalone records, preserving source order.
+	grouped := make(map[string][]loggingInterfaces.LogEntry)
+	var corrOrder []string // tracks first-seen order for deterministic output
+	seen := make(map[string]bool)
+
+	for _, e := range entries {
+		if e.CorrelationID == "" {
+			records = append(records, stewardLogRecord{
+				Detection: logEntryToStewardEvent(e),
+			})
+			continue
+		}
+		if !seen[e.CorrelationID] {
+			corrOrder = append(corrOrder, e.CorrelationID)
+			seen[e.CorrelationID] = true
+		}
+		grouped[e.CorrelationID] = append(grouped[e.CorrelationID], e)
+	}
+
+	for _, corrID := range corrOrder {
+		events := grouped[corrID]
+		// Sort by timestamp: earlier = detection, later = outcome.
+		sort.Slice(events, func(i, j int) bool {
+			return events[i].Timestamp.Before(events[j].Timestamp)
+		})
+		record := stewardLogRecord{
+			CorrelationID: corrID,
+			Detection:     logEntryToStewardEvent(events[0]),
+		}
+		if len(events) >= 2 {
+			record.Outcome = logEntryToStewardEvent(events[1])
+		} else {
+			record.PendingOutcome = true
+		}
+		records = append(records, record)
+	}
+
+	return records
+}
+
+// logEntryToStewardEvent converts a LogEntry to the API response event shape.
+func logEntryToStewardEvent(e loggingInterfaces.LogEntry) *stewardLogEvent {
+	return &stewardLogEvent{
+		Timestamp:     e.Timestamp,
+		Level:         e.Level,
+		Message:       e.Message,
+		Component:     e.Component,
+		CorrelationID: e.CorrelationID,
+		Fields:        e.Fields,
+	}
 }
 
 // moveStewardRequest is the JSON body for POST /api/v1/stewards/{id}/move.

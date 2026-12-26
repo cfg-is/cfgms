@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/features/config/signature"
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
@@ -585,11 +586,11 @@ func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Requ
 //
 // Second, the certificate's CommonName must resolve to a known device — the same
 // "known identity, not just a valid chain" bar pkg/transport/quic.PeerStewardID applies
-// on the gRPC control plane (registeredStewardTenant). The node's live registry is asked
-// first (fleetStewardInfo). A steward not in it is resolved from the durable steward
-// store (durableStewardRecord), so this check accepts a steward that registered through
-// a peer node of a controller cluster on every node (Issue #6806); a durable record with
-// no tenant is refused. Third, that device's fleet status (service.FleetStatus, or the
+// on the gRPC control plane (registeredStewardTenant). The durable steward store and the
+// node's live registry are both asked, so this check accepts a steward that registered
+// through a peer node of a controller cluster on every node (Issue #6806). A durable
+// record that cannot be read is refused, and so is one with no tenant when the node has
+// no entry. Third, that device's fleet status (service.FleetStatus, or the
 // status of the durable record when the node has no entry) must not be one of the
 // terminal states (terminalStewardManifestStatuses). The status check is required because
 // decommissioning a steward never revokes its mTLS certificate or removes its registry
@@ -631,28 +632,31 @@ func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID str
 }
 
 // registeredStewardTenant is the identity step of stewardTenantFromPeerCertificate: it
-// returns the tenant of a registered, non-terminal steward. For a steward in the node's
-// live registry the fleet status decides (fleetStewardInfo), so a status that another node
-// set or ended counts here too. A steward that registered or is
+// returns the tenant of a registered, non-terminal steward. The durable record is read
+// first, and a record that cannot be read refuses the steward, whatever the node's live
+// registry holds: the record is where a status that another node set is found. For a
+// steward in the live registry the fleet status decides (service.FleetStatus), with the
+// entry's own status when there is no store or no record. A steward that registered or is
 // connected through a peer node of a controller cluster is not in this node's live
-// registry; it is resolved read-only from the shared durable steward store, the same
-// fallback stewardOwnerTenant uses (Issue #6806). A nil record (no store, not found,
-// or a store read error), a terminal status, or a record with no tenant is refused.
+// registry; its record alone decides, the same fallback stewardOwnerTenant uses (Issue
+// #6806). Without a record, or with one that names no tenant, that steward is refused.
 func (s *Server) registeredStewardTenant(ctx context.Context, stewardID string) (string, bool) {
-	if info, known := s.fleetStewardInfo(ctx, stewardID); known {
-		if _, terminal := terminalStewardManifestStatuses[info.Status]; terminal {
-			return "", false
-		}
-		return info.TenantID, true
-	}
-	rec := s.durableStewardRecord(ctx, stewardID)
-	if rec == nil || rec.TenantID == "" {
+	rec, err := s.readStewardRecord(ctx, stewardID)
+	if err != nil {
 		return "", false
 	}
-	if _, terminal := terminalStewardManifestStatuses[string(rec.Status)]; terminal {
+	var tenantID, status string
+	if info, known := s.controllerService.GetStewardInfo(stewardID); known {
+		tenantID, status = info.TenantID, service.FleetStatus(info.Status, info.LastContact, rec)
+	} else if rec != nil && rec.TenantID != "" {
+		tenantID, status = rec.TenantID, string(rec.Status)
+	} else {
 		return "", false
 	}
-	return rec.TenantID, true
+	if _, terminal := terminalStewardManifestStatuses[status]; terminal {
+		return "", false
+	}
+	return tenantID, true
 }
 
 // filterWebAuthnCredentialsForSteward narrows creds to the entries a requesting steward

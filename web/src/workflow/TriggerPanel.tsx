@@ -196,6 +196,23 @@ interface StoredParts {
   variables?: Record<string, unknown>
   schedule?: Record<string, unknown>
   webhook?: Record<string, unknown>
+  hidden?: Record<string, unknown>
+}
+
+/** Trigger settings the form does not show: an edit sends them back as they were read. */
+const HIDDEN_FIELDS = [
+  'workflow_path',
+  'timeout',
+  'concurrency',
+  'conditions',
+  'error_handling',
+  'monitoring',
+  'tags',
+  'siem',
+]
+
+function hiddenFieldsOf(trigger: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(trigger).filter(([name]) => HIDDEN_FIELDS.includes(name)))
 }
 
 function objectOrUndefined(v: unknown): Record<string, unknown> | undefined {
@@ -208,6 +225,7 @@ interface TriggerForm {
   workflowName: string
   description: string
   scheduleExpression: string
+  scheduleTimezone: string
   webhookPath: string
   workflowVersion: string
 }
@@ -219,6 +237,7 @@ function defaultForm(workflowName = ''): TriggerForm {
     workflowName,
     description: '',
     scheduleExpression: '',
+    scheduleTimezone: '',
     webhookPath: '',
     workflowVersion: '',
   }
@@ -254,7 +273,8 @@ export default function TriggerPanel({
       : allTriggers.filter((t) => t.workflow_name === workflowName)
 
   const [formMode, setFormMode] = useState<'create' | 'edit' | null>(null)
-  // What an edit sends back as it was read: the stored inputs and the schedule's time zone.
+  // What an edit sends back as it was read: the stored inputs, schedule, webhook and hidden settings, but for the
+  // fields of the form.
   const editingStored = useRef<StoredParts>({})
   const [editingTriggerId, setEditingTriggerId] = useState<string | null>(null)
   const [form, setForm] = useState<TriggerForm>(() => defaultForm(workflowName))
@@ -382,23 +402,30 @@ export default function TriggerPanel({
     setFormError(null)
 
     try {
+      const stored = isEdit ? editingStored.current : {}
       const body: Record<string, unknown> = {
+        ...stored.hidden,
         name: form.name.trim(),
         type: form.type,
         workflow_name: form.workflowName.trim(),
         description: form.description.trim() || undefined,
       }
+      if (form.type !== 'siem') delete body.siem
       if (version !== '') body.workflow_version = version
       addScopeAndAuthority(body, sa.scope, sa.authority)
 
-      // An update replaces the trigger: the stored schedule and webhook go back whole (time
-      // zone, authentication, allowed IPs, methods, validation, rate limit and enabled as
-      // stored), with only the expression or path the form edits; the stored inputs go back
+      // An update replaces the trigger: the stored schedule and webhook go back whole
+      // (authentication, allowed IPs, methods, validation, rate limit and enabled as stored),
+      // with only the expression, time zone or path the form edits; the stored inputs go back
       // unchanged. Only a new schedule or webhook is enabled by default.
-      const stored = isEdit ? editingStored.current : {}
       if (form.type === 'schedule' && form.scheduleExpression.trim()) {
         const cron = form.scheduleExpression.trim()
-        body.schedule = stored.schedule ? { ...stored.schedule, cron_expression: cron } : { cron_expression: cron, enabled: true }
+        // An empty time zone is left out: the controller then reads the schedule in UTC.
+        body.schedule = {
+          ...(stored.schedule ?? { enabled: true }),
+          cron_expression: cron,
+          timezone: form.scheduleTimezone.trim() || undefined,
+        }
       }
       if (form.type === 'webhook' && form.webhookPath.trim()) {
         const path = form.webhookPath.trim()
@@ -506,6 +533,7 @@ export default function TriggerPanel({
         variables: objectOrUndefined(trigger.variables),
         schedule: objectOrUndefined(sched),
         webhook: objectOrUndefined(wh),
+        hidden: hiddenFieldsOf(trigger),
       }
       setForm({
         name: String(trigger.name ?? ''),
@@ -513,6 +541,7 @@ export default function TriggerPanel({
         workflowName: String(trigger.workflow_name ?? ''),
         description: String(trigger.description ?? ''),
         scheduleExpression: String(sched?.cron_expression ?? ''),
+        scheduleTimezone: String(sched?.timezone ?? ''),
         webhookPath: String(wh?.path ?? ''),
         workflowVersion:
           typeof trigger.workflow_version === 'string' ? trigger.workflow_version : '',
@@ -700,17 +729,30 @@ export default function TriggerPanel({
               />
             </div>
             {form.type === 'schedule' && (
-              <div className="wf-form-field">
-                <span className="wf-form-label">Cron expression</span>
-                <input
-                  type="text"
-                  aria-label="Cron expression"
-                  placeholder="0 * * * *"
-                  value={form.scheduleExpression}
-                  onChange={(e) => setField('scheduleExpression', e.target.value)}
-                  data-testid="trigger-schedule-expression-input"
-                />
-              </div>
+              <>
+                <div className="wf-form-field">
+                  <span className="wf-form-label">Cron expression</span>
+                  <input
+                    type="text"
+                    aria-label="Cron expression"
+                    placeholder="0 * * * *"
+                    value={form.scheduleExpression}
+                    onChange={(e) => setField('scheduleExpression', e.target.value)}
+                    data-testid="trigger-schedule-expression-input"
+                  />
+                </div>
+                <div className="wf-form-field">
+                  <span className="wf-form-label">Time zone</span>
+                  <input
+                    type="text"
+                    aria-label="Time zone"
+                    placeholder="UTC"
+                    value={form.scheduleTimezone}
+                    onChange={(e) => setField('scheduleTimezone', e.target.value)}
+                    data-testid="trigger-schedule-timezone-input"
+                  />
+                </div>
+              </>
             )}
             {form.type === 'webhook' && (
               <div className="wf-form-field">

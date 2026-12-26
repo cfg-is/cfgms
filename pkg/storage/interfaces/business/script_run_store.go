@@ -57,7 +57,21 @@ type ScriptRun struct {
 	// step started the run; both are empty for any other run.
 	WorkflowExecutionID string
 	WorkflowName        string
+	// SignatureKind is the kind of proof of the person's signature over a run now
+	// of a library script (RunSignatureKindPasskey or RunSignatureKindCertificate),
+	// recorded when the run is created. It is empty for every other run and for a
+	// run stored before the field existed. Only the kind is stored, never the
+	// signature itself.
+	SignatureKind string
 }
+
+// Signature kinds of ScriptRun.SignatureKind.
+const (
+	// RunSignatureKindPasskey is a run signed with a WebAuthn assertion.
+	RunSignatureKindPasskey = "passkey"
+	// RunSignatureKindCertificate is a run signed with an X.509 operator certificate.
+	RunSignatureKindCertificate = "certificate"
+)
 
 // SealedScriptRunTextPrefix starts every ScriptRun.InlineContent that is
 // encrypted. A text in the older form does not start with it.
@@ -289,7 +303,8 @@ type ScriptRunStore interface {
 	CreateJob(ctx context.Context, job *ScriptRunJob) error
 	// GetRun returns ErrScriptRunNotFound when runID does not exist.
 	GetRun(ctx context.Context, runID string) (*ScriptRun, error)
-	// ListRuns returns runs newest first. An empty tenantID lists every tenant.
+	// ListRuns returns runs newest first, and runs created at the same time by run ID,
+	// so their order is the same on every page. An empty tenantID lists every tenant.
 	ListRuns(ctx context.Context, tenantID string, limit, offset int) ([]*ScriptRun, error)
 	// ListRunJobs returns a run's jobs oldest first.
 	ListRunJobs(ctx context.Context, runID string) ([]*ScriptRunJob, error)

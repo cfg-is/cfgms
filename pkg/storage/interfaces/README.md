@@ -17,7 +17,7 @@ pkg/storage/interfaces/
   business/     // durable business data (tenants, RBAC, audit, sessions, stewards, commands, tokens)
   config/       // human-editable configuration data (YAML/JSON, inheritance)
   secrets/      // package doc only; secret persistence lives in pkg/secrets/interfaces
-  timeseries/   // append-only data kept for a limited time (logs of the stewards)
+  timeseries/   // package doc only; no contract defined
   blob/         // large binary objects (installers, reports, DNA snapshots)
 ```
 
@@ -45,7 +45,8 @@ pkg/storage/interfaces/
 | `case_store.go` | `CaseStore`, `Case`, `Ticket`, `TicketField`, `Pin`, `PinRef`, `ContentEntry` | Cockpit investigation cases: per-field-provenanced ticket, graph-reference pins, typed content entries (ADR-022 §8). `Case.Version` + `CaseStore.UpdateCaseCAS` are the compare-and-swap update path (Issue #3895) — see "Compare-and-Swap Writes" below |
 | `approval_store.go` | `ApprovalStore`, `WorkflowApproval`, `ErrApprovalNotFound`, `ErrApprovalAlreadyDecided`, `ErrApprovalAlreadyClaimed` | Durable, tenant-scoped workflow approvals (Issue #4607). `DecideApproval` and `ClaimResume` are compare-and-set transitions (one winner across nodes; a resume claim older than its lease is re-claimable); `ExpireDue` flips overdue pending approvals. Holds only a `CheckpointRef` into the secrets provider, never checkpoint contents. Conformance: `ApprovalStoreContract` |
 | `report_template_store.go` | `ReportTemplateStore`, `ReportTemplate`, `ReportTemplateShare`, `ErrReportTemplateNotFound`, `ErrReportTemplateExists` | Durable, tenant-scoped custom report templates (Issue #5527). `ID` is globally unique so a share recipient can resolve it; `Save` binds the template to the saving tenant and cannot overwrite another tenant's record; reads cross tenants only through a non-expired share; delete and sharing updates are owner-only. The query and parameters are one opaque JSON `Definition`. Conformance: `ReportTemplateStoreContract` |
-| `workflow_execution_store.go` | `WorkflowExecutionStore`, `WorkflowExecutionRecord`, `ErrWorkflowExecutionNotFound` | Durable, tenant-scoped workflow execution history (Issue #4675): first-class tenant, id, workflow, status and timestamps plus an opaque JSON payload (never run variables). `Save` upserts and never lets a non-terminal write replace a terminal record; the empty tenant is the root tenant's key; `Prune` keeps the newest N terminal records and never deletes a non-terminal one. Conformance: `WorkflowExecutionStoreContract` |
+| `nonce_store.go` | `NonceStore`, `SealedNonceStore` | Single-use entries with a time to live, consumed atomically across nodes. An entry is opaque to the store. `RemoveNoncesExpiredBefore` removes entries that expired before a time and were never consumed. `SealedNonceStore` is optional and implemented by the database store: it says whether every live node reads encrypted entries. Conformance: `NonceStoreExpiryContract` |
+| `workflow_execution_store.go` | `WorkflowExecutionStore`, `WorkflowExecutionRecord`, `ErrWorkflowExecutionNotFound`, `WorkflowExecutionCleanupStore`, `WorkflowExecutionKey`, `WorkflowExecutionPayload` | Durable, tenant-scoped workflow execution history (Issue #4675): first-class tenant, id, workflow, status and timestamps plus an opaque JSON payload (never run variables). `Save` upserts and never lets a non-terminal write replace a terminal record; the empty tenant is the root tenant's key; `Prune` keeps the newest N terminal records and never deletes a non-terminal one. Conformance: `WorkflowExecutionStoreContract`. `WorkflowExecutionCleanupStore` is optional and implemented by the SQLite and database stores: it lists payloads that contain a marker across tenants, for the controller's own maintenance, and replaces a payload only while it is unchanged since it was read. Conformance: `WorkflowExecutionCleanupStoreContract` |
 
 Sentinel errors live in the sub-packages: `business.ErrNotSupported`,
 `business.ErrImmutable`, `business.ErrStewardNotFound`,
@@ -72,9 +73,7 @@ visible in the tree while secrets remain in their dedicated package.
 
 ### `timeseries/`
 
-| File | Interface(s) | Purpose |
-|------|--------------|---------|
-| `log_store.go` | `LogStore`, `LogEntry`, `LogBatch`, `LogQuery`, `LogSource*`, `LogKind*`, `LogSourceStatus`, `LogLimits`, `ErrInvalidLogEntry`, `ErrInvalidLogQuery` | The logs that stewards send. Each source of each steward is limited on its own by number, size and age (`DefaultLogLimits`, or a `LogLimits` under `LogLimitsConfigKey`); a record sent twice is stored once. Conformance: `LogStoreContract`, `LogStoreDurabilityContract` |
+Holds a package doc and no interfaces.
 
 ## Root Package — Provider Registry
 
@@ -112,7 +111,6 @@ and fall back to a node-local default:
 | `RateCounterStoreCreator` | `business.RateCounterStore` | the per-source rate limiters' and the operator-payload sign throttle's node-local in-memory counters (ADR-031 Decision 1, Issue #3896) |
 | `UpgradeStoreCreator` | `business.UpgradeStore` | nothing — no in-memory fallback; the steward upgrade endpoints answer `503 UPGRADE_STORE_UNAVAILABLE`. The database provider shares records across nodes; the SQLite provider serves a single node (Issue #5977) |
 | `BatchJobStoreCreator` | `business.BatchJobStore` | nothing — no in-memory fallback; the batch job endpoints answer `503 SERVICE_UNAVAILABLE`. The database provider shares jobs across nodes; the SQLite provider serves a single node (Issue #6568) |
-| `LogStoreCreator` | `timeseries.LogStore` | nothing; both shipped providers implement it. The database provider shares the logs across nodes; the SQLite provider serves a single node and keeps the logs in a file of its own next to the configured one (`cfgms.db` gives `cfgms-logs.db`), so log writes do not hold up the business data |
 
 `RateCounterStoreCreator` backs cluster-visible, fixed-window abuse-budget
 counters — the durable replacement for Issue #3761's `clusterBudgetDivisor`,
@@ -194,7 +192,7 @@ Per ADR-003, deployments compose one provider per type:
 | Business data | SQLite | PostgreSQL |
 | Config storage | Flat file (`flatfile`) | PostgreSQL (`database`) |
 | Secrets | SOPS files | Key vault |
-| Timeseries | SQLite, in a file of its own | PostgreSQL |
+| Timeseries | Local log files | ClickHouse / Timescale / Influx |
 | Blobs | Local filesystem | S3-compatible object storage |
 
 The OSS column is the zero-config default, not a limit. Any commercial backend
@@ -226,7 +224,6 @@ providers per the ADR-003 mapping:
 | `business.RegistrationTokenStore` | SQLite |
 | `business.SessionStore` | SQLite |
 | `business.CommandStore` | SQLite |
-| `timeseries.LogStore` | SQLite (`<sqliteConnStr without .db>-logs.db`) |
 
 `sqliteConnStr` is a caller-controlled DSN:
 - Production: `"/var/lib/cfgms/cfgms.db"` (file path)

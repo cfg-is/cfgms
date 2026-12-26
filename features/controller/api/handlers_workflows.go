@@ -1128,7 +1128,7 @@ func (req ExecuteWorkflowRequest) suppliedValues() map[string]interface{} {
 }
 
 // handleExecuteWorkflow handles POST /api/v1/workflows/{id}/execute. The run acts in
-// the tenant the request resolves (runScopeForRequest) with the caller's permissions,
+// the tenant the request resolves (runScopeForRequest), where the caller may start it,
 // runs the version the request resolves (resolveWorkflow: a holder's latest version, or
 // the version an ancestor shares), and records who started it. A run with no acting
 // principal is refused, and so is a version that carries a Publication which no longer

@@ -14,36 +14,7 @@ import (
 
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
-
-// TestOSSStorageManager_LogsSurviveReopen proves that the OSS manager supplies a
-// durable log store in a file of its own, and that Close closes it.
-func TestOSSStorageManager_LogsSurviveReopen(t *testing.T) {
-	dir := t.TempDir()
-	flat, db := filepath.Join(dir, "flatfile"), filepath.Join(dir, "cfgms.db")
-	ctx := context.Background()
-	sm, err := interfaces.CreateOSSStorageManager(flat, db)
-	require.NoError(t, err)
-	store := sm.GetLogStore()
-	require.NotNil(t, store)
-	require.FileExists(t, filepath.Join(dir, "cfgms-logs.db"))
-	require.NoError(t, store.Append(ctx, timeseries.LogBatch{StewardID: "s-1", Entries: []timeseries.LogEntry{{
-		TenantID: "t-1", Source: timeseries.LogSourceSteward, Kind: timeseries.LogKindEntry,
-		Time: time.Now(), Received: time.Now(), Message: "started",
-	}}}))
-	require.NoError(t, sm.Close())
-	_, err = store.Status(ctx, "s-1")
-	require.ErrorContains(t, err, "database is closed")
-
-	reopened, err := interfaces.CreateOSSStorageManager(flat, db)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = reopened.Close() })
-	entries, err := reopened.GetLogStore().Query(ctx, timeseries.LogQuery{StewardID: "s-1", Limit: 10})
-	require.NoError(t, err)
-	require.Len(t, entries, 1)
-	assert.Equal(t, "started", entries[0].Message)
-}
 
 // TestOSSStorageManager_UpgradeAndBatchJobRecordsSurviveReopen proves the
 // upgrade and batch job stores the OSS manager takes from the shared bundle

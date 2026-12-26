@@ -38,7 +38,7 @@ type triggerScopeView struct {
 	Tenants []string `json:"tenants,omitempty"`
 }
 
-// triggerAuthorityView is whose authority a trigger runs with.
+// triggerAuthorityView is whose authority a trigger's runs start under.
 type triggerAuthorityView struct {
 	Kind        string `json:"kind"`
 	GrantID     string `json:"grant_id,omitempty"`
@@ -295,9 +295,7 @@ func triggerOwnershipRows(t triggerRecord) [][]string {
 		{"authorized_by:", triggerCell(t.AuthorizedBy)}, {"authorized_at:", triggerTime(t.AuthorizedAt)},
 	}
 	rows = append(rows, []string{"attention:", triggerListAttention(t)})
-	if t.StatusReason != "" {
-		rows = append(rows, []string{"status_reason:", triggerText(truncateRunes(t.StatusReason, maxWorkflowErrorText))})
-	}
+	rows = append(rows, triggerStatusReasonRows(t)...)
 	if why := publicationMessage(t.PinnedPublication); why != "" {
 		rows = append(rows, []string{"pinned_publication:", why})
 	}
@@ -317,7 +315,7 @@ func triggerRunResult(executionID, reason, detail string) string {
 	}
 	result := "failed: " + triggerCodeSentence(reason, "")
 	if detail != "" {
-		result += ": " + triggerText(truncateRunes(detail, maxWorkflowErrorText))
+		result += ": " + triggerText(cutText(detail, maxWorkflowErrorText))
 	}
 	if executionID != "" {
 		result += " (execution " + triggerText(executionID) + ")"
@@ -538,10 +536,20 @@ func writeTriggerOwnership(cmd *cobra.Command, body []byte, title string) error 
 	if err := writeTriggerLine(cmd.OutOrStdout(), "%s", title); err != nil {
 		return err
 	}
-	return writeTriggerRows(cmd.OutOrStdout(), [][]string{
+	rows := [][]string{
 		{"id:", triggerCell(t.ID)}, {"owner:", triggerCell(t.Owner)}, {"version:", triggerCell(t.WorkflowVersion)},
 		{"runs_in:", triggerRunsIn(t.Scope)}, {"runs_as:", triggerRunsAs(t.Authority)}, {"status:", triggerCell(t.Status)},
-	})
+	}
+	return writeTriggerRows(cmd.OutOrStdout(), append(rows, triggerStatusReasonRows(t)...))
+}
+
+// triggerStatusReasonRows is the row that says why a trigger could not be set up to fire;
+// none when the controller gave no reason.
+func triggerStatusReasonRows(t triggerRecord) [][]string {
+	if t.StatusReason == "" {
+		return nil
+	}
+	return [][]string{{"status_reason:", triggerText(cutText(t.StatusReason, maxWorkflowErrorText))}}
 }
 
 // triggerSetChanges is the fields set changes, encoded, keyed by their JSON name.

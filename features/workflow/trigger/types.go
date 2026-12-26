@@ -137,7 +137,7 @@ type Trigger struct {
 	// trigger's own tenant.
 	Scope *TriggerScope `json:"scope,omitempty" yaml:"scope,omitempty"`
 
-	// Authority is whose authority the trigger's runs act under; nil means the owner's.
+	// Authority is whose authority the trigger's runs start under; nil means the owner's.
 	Authority *TriggerAuthority `json:"authority,omitempty" yaml:"authority,omitempty"`
 
 	// WorkflowVersion is the pinned semantic version of WorkflowName.
@@ -158,6 +158,9 @@ type Trigger struct {
 	// revoked when the trigger is enabled again (Epic #6900). Zero when it never was;
 	// a trigger stored before the field existed reads zero.
 	LastDisabledAt time.Time `json:"last_disabled_at,omitempty" yaml:"-"`
+	// ScheduledAt is when Schedule was set: at the create, and at an update that changed when
+	// it is due (sameTimes). Server-set only. Zero on a trigger stored before the field existed.
+	ScheduledAt time.Time `json:"scheduled_at,omitzero" yaml:"-"`
 
 	// Attention lists what an admin must look at (owner_unknown, not_pinned, stopped,
 	// cannot_run). It is computed on returned copies and never persisted.
@@ -306,6 +309,15 @@ type WebhookAuth struct {
 
 	// BasicAuth for HTTP Basic authentication
 	BasicAuth *BasicAuth `json:"basic_auth,omitempty" yaml:"basic_auth,omitempty"`
+}
+
+// holdsCredential reports whether a names a value that goes to the secret store.
+func (a *WebhookAuth) holdsCredential() bool {
+	if a == nil {
+		return false
+	}
+	basic := a.BasicAuth != nil && (a.BasicAuth.Username != "" || a.BasicAuth.Password != "")
+	return basic || a.Secret != "" || a.APIKey != "" || a.BearerToken != ""
 }
 
 // WebhookAuthType defines supported webhook authentication types
@@ -510,13 +522,16 @@ type TriggerErrorHandling struct {
 	// OnError defines actions to take on trigger errors
 	OnError TriggerErrorAction `json:"on_error" yaml:"on_error"`
 
-	// NotificationChannels defines where to send error notifications
+	// NotificationChannels is refused at set-up (refuseErrorNotify): a trigger sends no
+	// notification.
 	NotificationChannels []string `json:"notification_channels,omitempty" yaml:"notification_channels,omitempty"`
 
 	// MaxConsecutiveFailures defines when to disable the trigger
 	MaxConsecutiveFailures int `json:"max_consecutive_failures,omitempty" yaml:"max_consecutive_failures,omitempty"`
 
-	// CurrentConsecutiveFailures tracks current consecutive failures
+	// CurrentConsecutiveFailures is the failures in a row this node counted
+	// (Scheduler.ConsecutiveFailures). It is computed on returned copies, never taken from a
+	// request body and never persisted.
 	CurrentConsecutiveFailures int `json:"current_consecutive_failures,omitempty" yaml:"current_consecutive_failures,omitempty"`
 }
 
@@ -548,7 +563,8 @@ const (
 	// TriggerErrorActionDisable disables the trigger permanently
 	TriggerErrorActionDisable TriggerErrorAction = "disable"
 
-	// TriggerErrorActionNotify sends notifications but continues
+	// TriggerErrorActionNotify is refused at set-up (refuseErrorNotify): a trigger sends no
+	// notification.
 	TriggerErrorActionNotify TriggerErrorAction = "notify"
 )
 
@@ -741,8 +757,14 @@ type TriggerFilter struct {
 
 // Scheduler defines the interface for scheduling workflow executions
 type Scheduler interface {
-	// ScheduleWorkflow schedules a workflow execution
-	ScheduleWorkflow(ctx context.Context, trigger *Trigger) error
+	// ScheduleWorkflow arms the trigger's schedule, whose first due time is the first one
+	// after since: when the schedule was set. It replaces the trigger's armed schedule and
+	// keeps a due time of that one from before since that has not been fired
+	ScheduleWorkflow(ctx context.Context, trigger *Trigger, since time.Time) error
+
+	// KeepArmed returns a function that puts back the schedule that is armed for the trigger
+	// now
+	KeepArmed(triggerID string) (putBack func())
 
 	// UnscheduleWorkflow removes a scheduled workflow
 	UnscheduleWorkflow(ctx context.Context, triggerID string) error
@@ -750,6 +772,10 @@ type Scheduler interface {
 	// AnsweredSchedule returns a copy of the trigger's schedule with NextExecution set to
 	// the next time after now it is due, nil when there is none
 	AnsweredSchedule(trigger *Trigger, now time.Time) *ScheduleConfig
+
+	// ConsecutiveFailures returns how many starts of the trigger's armed schedule failed in a
+	// row on this node, 0 when none is armed
+	ConsecutiveFailures(triggerID string) int
 
 	// Start starts the scheduler
 	Start(ctx context.Context) error

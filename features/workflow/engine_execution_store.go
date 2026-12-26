@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -137,6 +138,125 @@ func withoutRunSignature(o *business.RunOrigin) *business.RunOrigin {
 	c.RunSignature = nil
 	c.By = withoutRunSignature(o.By)
 	return &c
+}
+
+// errUnreadableStoredPayload does not quote the payload, which can hold a signature.
+var errUnreadableStoredPayload = errors.New("the execution payload is not readable JSON")
+
+// WithoutStoredRunSignature returns the stored execution payload without the person's run
+// signature of its run origin and of the origins behind it (By). Every other field stays,
+// one that this build does not know too. changed is false, and cleaned is payload itself,
+// when there is nothing to remove.
+func WithoutStoredRunSignature(payload []byte) (cleaned []byte, changed bool, err error) {
+	if len(payload) == 0 {
+		return payload, false, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(payload, &fields); err != nil {
+		return payload, false, errUnreadableStoredPayload
+	}
+	origin, changed, err := originWithoutSignature(fields["run_origin"])
+	if err != nil || !changed {
+		return payload, false, err
+	}
+	fields["run_origin"] = origin
+	if cleaned, err = json.Marshal(fields); err != nil {
+		return payload, false, errUnreadableStoredPayload
+	}
+	return cleaned, true, nil
+}
+
+// originWithoutSignature is WithoutStoredRunSignature for the JSON of one run origin.
+func originWithoutSignature(origin json.RawMessage) (json.RawMessage, bool, error) {
+	if len(origin) == 0 {
+		return origin, false, nil
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(origin, &fields); err != nil {
+		return origin, false, errUnreadableStoredPayload
+	}
+	_, changed := fields["run_signature"]
+	delete(fields, "run_signature")
+	by, byChanged, err := originWithoutSignature(fields["by"])
+	if err != nil {
+		return origin, false, err
+	}
+	if byChanged {
+		fields["by"] = by
+	}
+	if !changed && !byChanged {
+		return origin, false, nil
+	}
+	cleaned, err := json.Marshal(fields)
+	if err != nil {
+		return origin, false, errUnreadableStoredPayload
+	}
+	return cleaned, true, nil
+}
+
+// WithoutStoredErrorValues returns the stored execution payload with the texts of its
+// errors shortened at business.StoredErrorValueMarkers: the errors of the run and those of
+// its steps and their retries, at any depth. Every other field stays, one that this build
+// does not know too. changed is false, and cleaned is payload itself, when there is
+// nothing to cut.
+func WithoutStoredErrorValues(payload []byte) (cleaned []byte, changed bool, err error) {
+	if len(payload) == 0 {
+		return payload, false, nil
+	}
+	if !json.Valid(payload) {
+		return payload, false, errUnreadableStoredPayload
+	}
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.UseNumber() // keeps every digit
+	var record map[string]any
+	if err := decoder.Decode(&record); err != nil {
+		return payload, false, errUnreadableStoredPayload
+	}
+	changed = shortenErrorFields(record)
+	steps, _ := record["step_results"].(map[string]any)
+	for _, step := range steps {
+		if fields, ok := step.(map[string]any); ok && shortenErrorFields(fields) {
+			changed = true
+		}
+	}
+	if !changed {
+		return payload, false, nil
+	}
+	if cleaned, err = json.Marshal(record); err != nil {
+		return payload, false, errUnreadableStoredPayload
+	}
+	return cleaned, true, nil
+}
+
+// shortenErrorFields shortens the texts in the error fields of a run or a step result.
+func shortenErrorFields(fields map[string]any) (changed bool) {
+	for _, name := range []string{"error", "error_details", "retry_attempts"} {
+		if value, ok := editTexts(fields[name], storedErrorInPresentForm); ok {
+			fields[name], changed = value, true
+		}
+	}
+	return changed
+}
+
+// editTexts returns value with edit made to every string in it, and whether one changed.
+func editTexts(value any, edit func(string) (string, bool)) (edited any, changed bool) {
+	switch v := value.(type) {
+	case string:
+		return edit(v)
+	case map[string]any:
+		for key, item := range v {
+			if s, ok := editTexts(item, edit); ok {
+				v[key], changed = s, true
+			}
+		}
+	case []any:
+		for i, item := range v {
+			if s, ok := editTexts(item, edit); ok {
+				v[i], changed = s, true
+			}
+		}
+	}
+	return value, changed
 }
 
 // buildExecutionRecord snapshots execution through its thread-safe getters.

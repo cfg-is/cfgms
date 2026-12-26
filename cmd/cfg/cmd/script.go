@@ -40,11 +40,12 @@ var windowsAuthenticodeSigner func(filePath string) error
 // Get-AuthenticodeSignature instead of reading a detached .sig file.
 var windowsAuthenticodeScriptVerifier func(filePath string) error
 
-// scriptCmd is the parent command for script signing and verification.
+// scriptCmd is the parent command for the script library and script signatures.
 var scriptCmd = &cobra.Command{
 	Use:   "script",
-	Short: "Sign and verify scripts",
-	Long: `Sign scripts with a private key or verify detached signatures.
+	Short: "Publish, sign and verify scripts",
+	Long: `Publish scripts into your tenant's library, sign them with a private key or verify
+detached signatures.
 
 For PowerShell files (.ps1, .psm1, .psd1) on Windows, signing and verification
 delegate to Authenticode (Set-AuthenticodeSignature / Get-AuthenticodeSignature).
@@ -61,7 +62,10 @@ Use the same --algorithm flag for both signing and verification.
 Supported algorithms: rsa-sha256, rsa-sha384, rsa-sha512,
                       ecdsa-sha256, ecdsa-sha384, ecdsa-sha512
 
-Exit codes:
+A script version published with 'cfg script publish' takes a detached signature with
+rsa-sha256, rsa-sha512, ecdsa-sha256 or ecdsa-sha384 only.
+
+Exit codes of sign and verify:
   0  signature valid (verify) or signed successfully (sign)
   1  signature invalid, not found, or signing failed`,
 }
@@ -314,23 +318,30 @@ func loadPublicKey(path string) (crypto.PublicKey, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read public key file %q: %w", path, err)
 	}
+	pub, _, err := parsePublicKeyPEM(path, data)
+	return pub, err
+}
+
+// parsePublicKeyPEM parses the first PEM block of data, read from path, as loadPublicKey
+// describes, and returns that block too.
+func parsePublicKeyPEM(path string, data []byte) (crypto.PublicKey, *pem.Block, error) {
 	block, _ := pem.Decode(data)
 	if block == nil {
-		return nil, fmt.Errorf("no PEM block found in %q", path)
+		return nil, nil, fmt.Errorf("no PEM block found in %q", path)
 	}
 
 	// Try PKIX SubjectPublicKeyInfo (standard raw public key format).
 	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
 	if err == nil {
-		return pub, nil
+		return pub, block, nil
 	}
 
 	// Fall back to X.509 certificate — extract the embedded public key.
 	cert, certErr := x509.ParseCertificate(block.Bytes)
 	if certErr != nil {
-		return nil, fmt.Errorf("unsupported key format (not PKIX SubjectPublicKeyInfo or X.509): %v", err)
+		return nil, nil, fmt.Errorf("unsupported key format (not PKIX SubjectPublicKeyInfo or X.509): %v", err)
 	}
-	return cert.PublicKey, nil
+	return cert.PublicKey, block, nil
 }
 
 // ---------------------------------------------------------------------------

@@ -32,11 +32,14 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
+	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
+	_ "github.com/cfgis/cfgms/pkg/logging/providers/file"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // ---- handleDecommissionSteward tests (Issue #2408) ----
@@ -235,6 +238,43 @@ func TestHandleDecommissionSteward_RegistryConnectionDropped(t *testing.T) {
 	assert.Equal(t, 0, reg.Count(), "registry must be empty after decommission")
 	_, found := reg.Get(stewardID)
 	assert.False(t, found, "registry.Get must return false for decommissioned steward")
+}
+
+// TestHandleDecommissionSteward_ControlChannelEvicted verifies that decommission
+// calls the connection's Evict once, with PermissionDenied, before it drops the
+// registry entry.
+func TestHandleDecommissionSteward_ControlChannelEvicted(t *testing.T) {
+	server, st := setupDecommissionServer(t)
+
+	stewardID := "s-conn-evict"
+	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID:       stewardID,
+		TenantID: "test-tenant",
+		Status:   business.StewardStatusActive,
+	}))
+
+	reg := registry.NewRegistry()
+	var evictions []error
+	var registeredAtEviction []bool
+	require.NoError(t, reg.Register(&registry.StewardConnection{
+		StewardID:   stewardID,
+		Sender:      &noopSender{},
+		ConnectedAt: time.Now(),
+		Evict: func(err error) {
+			_, ok := reg.Get(stewardID)
+			evictions = append(evictions, err)
+			registeredAtEviction = append(registeredAtEviction, ok)
+		},
+	}))
+	server.SetRegistry(reg)
+
+	rec := deleteDecommissionSteward(server, stewardID)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	require.Len(t, evictions, 1)
+	assert.Equal(t, codes.PermissionDenied, status.Code(evictions[0]))
+	assert.Equal(t, []bool{true}, registeredAtEviction, "the channel is closed before its entry is dropped")
+	assert.Zero(t, reg.Count())
 }
 
 // TestHandleDecommissionSteward_ExcludedFromList verifies that after decommission the steward
@@ -1905,10 +1945,9 @@ func TestHandleGetStewardModules_RejectsCrossTenant(t *testing.T) {
 // ---- handleGetStewardLogs tests (from develop) ----
 
 // TestHandleGetStewardLogs_ReturnsEmpty verifies that GET /api/v1/stewards/{id}/logs
-// returns 200 with an empty event list for a steward that has sent nothing.
+// returns 200 with an empty event list when no steward event logging manager is wired.
 func TestHandleGetStewardLogs_ReturnsEmpty(t *testing.T) {
 	server := setupTestServer(t)
-	setTestLogStore(t, server)
 	apiKey := NewTestKey(t, server, []string{"steward:read-logs"})
 
 	stewardID := registerTestSteward(t, server.controllerService, map[string]string{
@@ -1929,7 +1968,7 @@ func TestHandleGetStewardLogs_ReturnsEmpty(t *testing.T) {
 	require.True(t, ok, "data should have events key")
 	eventsSlice, ok := events.([]interface{})
 	require.True(t, ok, "events should be a slice")
-	assert.Empty(t, eventsSlice, "events should be empty")
+	assert.Empty(t, eventsSlice, "events should be empty when no manager is wired")
 }
 
 // TestHandleGetStewardLogs_StewardNotFound verifies that GET /api/v1/stewards/{id}/logs
@@ -2446,29 +2485,52 @@ func TestHandleCreateAPIKey_AcceptsStewardReadLogs(t *testing.T) {
 	assert.Equal(t, http.StatusCreated, rec.Code, "steward:read-logs must be a known permission")
 }
 
-// writeTestStewardEventAt stores an event of a steward with an explicit time, so
-// that a correlated pair has a certain order.
-func writeTestStewardEventAt(t *testing.T, store timeseries.LogStore, stewardID, level, message, correlationID string, ts time.Time) {
+// newTestStewardEventManager creates a synchronous file-backed LoggingManager
+// suitable for test use. Entries are immediately queryable after WriteEntry + Flush.
+func newTestStewardEventManager(t *testing.T) *logging.LoggingManager {
 	t.Helper()
-	require.NoError(t, store.Append(context.Background(), timeseries.LogBatch{
-		StewardID: stewardID,
-		Entries: []timeseries.LogEntry{{
-			TenantID:      "test-tenant",
-			Source:        timeseries.LogSourceEvent,
-			Kind:          timeseries.LogKindEntry,
-			Time:          ts,
-			Received:      time.Now(),
-			Level:         level,
-			Message:       message,
-			CorrelationID: correlationID,
-		}},
-	}))
+	mgr, err := logging.NewLoggingManager(&logging.LoggingConfig{
+		Provider: "file",
+		Config: map[string]interface{}{
+			"directory":        t.TempDir(),
+			"file_prefix":      "steward-events",
+			"max_file_size":    10 * 1024 * 1024,
+			"retention_days":   1,
+			"compress_rotated": false,
+		},
+		Level:       "DEBUG",
+		ServiceName: "test-controller",
+		Component:   "test",
+		AsyncWrites: false, // synchronous so entries are visible immediately
+		BatchSize:   1,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, mgr.Close()) })
+	return mgr
 }
 
-// writeTestStewardEvent stores an event with the current time.
-func writeTestStewardEvent(t *testing.T, store timeseries.LogStore, stewardID, level, message, correlationID string) {
+// writeTestStewardEventAt writes a log entry with the given steward_id and explicit
+// timestamp into the manager. Use explicit timestamps in correlated-pair tests to
+// ensure deterministic detection-before-outcome ordering without relying on wall-clock races.
+func writeTestStewardEventAt(t *testing.T, mgr *logging.LoggingManager, stewardID, level, message, correlationID string, ts time.Time) {
 	t.Helper()
-	writeTestStewardEventAt(t, store, stewardID, level, message, correlationID, time.Now())
+	entry := loggingInterfaces.LogEntry{
+		Timestamp:     ts,
+		Level:         level,
+		Message:       message,
+		CorrelationID: correlationID,
+		Fields: map[string]interface{}{
+			"steward_id": stewardID,
+		},
+	}
+	require.NoError(t, mgr.WriteEntry(context.Background(), entry))
+	require.NoError(t, mgr.Flush(context.Background()))
+}
+
+// writeTestStewardEvent writes a log entry with the current wall-clock timestamp.
+func writeTestStewardEvent(t *testing.T, mgr *logging.LoggingManager, stewardID, level, message, correlationID string) {
+	t.Helper()
+	writeTestStewardEventAt(t, mgr, stewardID, level, message, correlationID, time.Now())
 }
 
 // TestGetStewardLogs_CrossTenantBlocked verifies that a caller scoped to tenant A
@@ -2485,7 +2547,8 @@ func TestGetStewardLogs_CrossTenantBlocked(t *testing.T) {
 	require.NoError(t, err)
 	stewardID := resp.StewardId
 
-	setTestLogStore(t, server)
+	mgr := newTestStewardEventManager(t)
+	server.SetStewardEventLoggingManager(mgr)
 
 	// Caller is scoped to "tenant-a" — different from the steward's "tenant-b".
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:read-logs"}, "tenant-a", 5*time.Minute)
@@ -2499,7 +2562,7 @@ func TestGetStewardLogs_CrossTenantBlocked(t *testing.T) {
 }
 
 // TestGetStewardLogs_ScopedToPathSteward verifies that when two stewards' events share
-// the same log store, GET /stewards/{A}/logs returns only steward A's
+// the same steward-event LoggingManager, GET /stewards/{A}/logs returns only steward A's
 // entries and never steward B's (result-set scoping by steward_id, not just ACL).
 func TestGetStewardLogs_ScopedToPathSteward(t *testing.T) {
 	server := setupTestServer(t)
@@ -2512,11 +2575,12 @@ func TestGetStewardLogs_ScopedToPathSteward(t *testing.T) {
 		"hostname": "scope-host-b", "os": "linux",
 	})
 
-	store := setTestLogStore(t, server)
+	mgr := newTestStewardEventManager(t)
+	server.SetStewardEventLoggingManager(mgr)
 
 	// Write one event for steward A and one for steward B.
-	writeTestStewardEvent(t, store, stewardA, "INFO", "event from A", "")
-	writeTestStewardEvent(t, store, stewardB, "INFO", "event from B", "")
+	writeTestStewardEvent(t, mgr, stewardA, "INFO", "event from A", "")
+	writeTestStewardEvent(t, mgr, stewardB, "INFO", "event from B", "")
 
 	req := httptest.NewRequest("GET", "/api/v1/stewards/"+stewardA+"/logs?since=1h", nil)
 	req.Header.Set("X-API-Key", apiKey)
@@ -2546,13 +2610,14 @@ func TestGetStewardLogs_RollupByCorrelationID(t *testing.T) {
 		"hostname": "rollup-host", "os": "linux",
 	})
 
-	store := setTestLogStore(t, server)
+	mgr := newTestStewardEventManager(t)
+	server.SetStewardEventLoggingManager(mgr)
 
 	corrID := "corr-abc-123"
 	t0 := time.Now()
 	t1 := t0.Add(time.Millisecond)
-	writeTestStewardEventAt(t, store, stewardID, "INFO", "monitor fired", corrID, t0)
-	writeTestStewardEventAt(t, store, stewardID, "INFO", "convergence complete", corrID, t1)
+	writeTestStewardEventAt(t, mgr, stewardID, "INFO", "monitor fired", corrID, t0)
+	writeTestStewardEventAt(t, mgr, stewardID, "INFO", "convergence complete", corrID, t1)
 
 	req := httptest.NewRequest("GET", "/api/v1/stewards/"+stewardID+"/logs?since=1h", nil)
 	req.Header.Set("X-API-Key", apiKey)
@@ -2585,11 +2650,12 @@ func TestGetStewardLogs_PendingOutcome(t *testing.T) {
 		"hostname": "pending-outcome-host", "os": "linux",
 	})
 
-	store := setTestLogStore(t, server)
+	mgr := newTestStewardEventManager(t)
+	server.SetStewardEventLoggingManager(mgr)
 
 	// Write only the detection event — no paired outcome.
 	corrID := "corr-pending-xyz"
-	writeTestStewardEvent(t, store, stewardID, "WARN", "monitor fired, no response yet", corrID)
+	writeTestStewardEvent(t, mgr, stewardID, "WARN", "monitor fired, no response yet", corrID)
 
 	req := httptest.NewRequest("GET", "/api/v1/stewards/"+stewardID+"/logs?since=1h", nil)
 	req.Header.Set("X-API-Key", apiKey)
@@ -6089,4 +6155,117 @@ func TestHandleDecommissionSteward_FailedTombstoneDoesNotAdmitQuarantined(t *tes
 	server.SetStewardStore(st)
 	rec = deleteDecommissionSteward(server, id)
 	assert.Equal(t, http.StatusOK, rec.Code, "a retry completes the decommission: %s", rec.Body.String())
+}
+
+// ---- Refresh requests of the device -------------------------------------------
+
+// failingRefreshStore wraps a real PendingRefreshStore and fails the listing or the
+// status update. failed counts the calls that it failed.
+type failingRefreshStore struct {
+	business.PendingRefreshStore
+	failList, failUpdate bool
+	failed               int
+}
+
+func (s *failingRefreshStore) ListPendingRefresh(ctx context.Context, tenantID string) ([]*business.PendingRefreshEntry, error) {
+	if s.failList {
+		s.failed++
+		return nil, errors.New("listing unavailable")
+	}
+	return s.PendingRefreshStore.ListPendingRefresh(ctx, tenantID)
+}
+
+func (s *failingRefreshStore) UpdateRefreshStatus(ctx context.Context, pendingID, status string) error {
+	if s.failUpdate {
+		s.failed++
+		return errors.New("update unavailable")
+	}
+	return s.PendingRefreshStore.UpdateRefreshStatus(ctx, pendingID, status)
+}
+
+func addDeviceRefresh(t *testing.T, store business.PendingRefreshStore, pendingID, deviceID, tenantID, status string) {
+	t.Helper()
+	require.NoError(t, store.AddPendingRefresh(context.Background(), &business.PendingRefreshEntry{
+		PendingID: pendingID, DeviceID: deviceID, TenantID: tenantID, Status: status,
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}))
+}
+
+func requireRefreshStatus(t *testing.T, store business.PendingRefreshStore, pendingID, want string) {
+	t.Helper()
+	entry, err := store.GetPendingRefreshByID(context.Background(), pendingID)
+	require.NoError(t, err)
+	assert.Equal(t, want, entry.Status, pendingID)
+}
+
+// setupDecommissionRefreshServer is setupDecommissionServer with a real pending
+// refresh store and one active steward "s-old" holding "device-a".
+func setupDecommissionRefreshServer(t *testing.T) (*Server, business.StewardStore, business.PendingRefreshStore) {
+	t.Helper()
+	server, st := setupDecommissionServer(t)
+	pending := pkgtesting.SetupTestStorage(t).GetPendingRefreshStore()
+	require.NotNil(t, pending)
+	server.SetPendingRefreshStore(pending)
+	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "s-old", DeviceID: "device-a", TenantID: "test-tenant", Status: business.StewardStatusActive,
+	}))
+	return server, st, pending
+}
+
+func TestHandleDecommissionSteward_RefreshRequests(t *testing.T) {
+	server, _, pending := setupDecommissionRefreshServer(t)
+	cases := []struct{ id, device, tenant, status, want string }{
+		{"waiting", "device-a", "test-tenant", business.PendingRefreshStatusPending, business.PendingRefreshStatusExpired},
+		{"approved", "device-a", "test-tenant", business.PendingRefreshStatusApproved, business.PendingRefreshStatusExpired},
+		{"rejected", "device-a", "test-tenant", business.PendingRefreshStatusRejected, business.PendingRefreshStatusRejected},
+		{"claimed", "device-a", "test-tenant", business.PendingRefreshStatusClaimed, business.PendingRefreshStatusClaimed},
+		{"other-device", "device-b", "test-tenant", business.PendingRefreshStatusPending, business.PendingRefreshStatusPending},
+		{"other-tenant", "device-a", "other-tenant", business.PendingRefreshStatusPending, business.PendingRefreshStatusPending},
+	}
+	for _, c := range cases {
+		addDeviceRefresh(t, pending, c.id, c.device, c.tenant, c.status)
+	}
+
+	rec := deleteDecommissionSteward(server, "s-old")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	for _, c := range cases {
+		requireRefreshStatus(t, pending, c.id, c.want)
+	}
+}
+
+func TestHandleDecommissionSteward_RefreshRequestsOnRepeat(t *testing.T) {
+	server, st, pending := setupDecommissionRefreshServer(t)
+	require.Equal(t, http.StatusOK, deleteDecommissionSteward(server, "s-old").Code)
+	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "s-new", DeviceID: "device-a", TenantID: "test-tenant", Status: business.StewardStatusRegistered,
+	}))
+	addDeviceRefresh(t, pending, "of-new", "device-a", "test-tenant", business.PendingRefreshStatusPending)
+
+	rec := deleteDecommissionSteward(server, "s-old")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	requireRefreshStatus(t, pending, "of-new", business.PendingRefreshStatusPending)
+}
+
+func TestHandleDecommissionSteward_RefreshStoreError(t *testing.T) {
+	for name, failing := range map[string]*failingRefreshStore{
+		"listing fails": {failList: true},
+		"update fails":  {failUpdate: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, st, pending := setupDecommissionRefreshServer(t)
+			addDeviceRefresh(t, pending, "waiting", "device-a", "test-tenant", business.PendingRefreshStatusPending)
+			failing.PendingRefreshStore = pending
+			server.SetPendingRefreshStore(failing)
+
+			rec := deleteDecommissionSteward(server, "s-old")
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			got, err := st.GetSteward(context.Background(), "s-old")
+			require.NoError(t, err)
+			assert.Equal(t, 1, failing.failed, "the store was called")
+			assert.Equal(t, business.StewardStatusDeregistered, got.Status)
+		})
+	}
 }

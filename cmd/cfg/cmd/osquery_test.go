@@ -25,10 +25,10 @@ func TestOsqueryCatalogCommand(t *testing.T) {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{
 			"data": []map[string]interface{}{
 				{"id": "host_info", "params": []interface{}{}},
+				{"id": "installed_packages", "params": []interface{}{}, "platforms": []string{"linux"}},
 				{"id": "listening_ports", "params": []map[string]interface{}{
-					{"name": "proto", "type": "enum", "allowed_values": []string{"tcp", "udp"}},
+					{"name": "protocol_num", "type": "enum", "allowed_values": []string{"6", "17"}},
 				}},
-				{"id": "file_info", "params": []map[string]interface{}{{"name": "path", "type": "charset"}}},
 			},
 		})
 	}))
@@ -47,8 +47,9 @@ func TestOsqueryCatalogCommand(t *testing.T) {
 	require.NoError(t, runOsqueryCatalog(osqueryCatalogCmd, nil))
 
 	assert.Contains(t, out.String(), "host_info")
-	assert.Contains(t, out.String(), "proto (enum: tcp|udp)")
-	assert.Contains(t, out.String(), "path (charset)")
+	assert.Contains(t, out.String(), "protocol_num (enum: 6|17)")
+	assert.Regexp(t, `installed_packages +linux +-`, out.String())
+	assert.Regexp(t, `host_info +- +-`, out.String(), "an older controller names no platforms")
 }
 
 // setupOsqueryQueryTest points the osquery flags at srv with a test bundle and
@@ -249,7 +250,7 @@ func TestOsqueryQueryCommand_GroupsByOutcomeInOrder(t *testing.T) {
 	t.Logf("output:\n%s", s)
 
 	firstLine, _, _ := strings.Cut(s, "\n")
-	assert.Equal(t, "5 matched: 2 answered, 2 not reached, 1 failed. Queried at 2026-11-22T14:03:05Z.", firstLine)
+	assert.Equal(t, "5 matched: 2 answered, 0 partial, 2 not reached, 1 failed. Queried at 2026-11-22T14:03:05Z.", firstLine)
 
 	requireOrdered(t, s,
 		firstLine,
@@ -282,6 +283,30 @@ func osqueryOutputLine(t *testing.T, s, needle string) string {
 	return ""
 }
 
+func TestOsqueryQueryCommand_PartialGroup(t *testing.T) {
+	results := []map[string]interface{}{
+		{"steward_id": "s-cut", "rows": []map[string]string{{"name": "bash"}}, "outcome": "partial", "reason": "row limit\x1b[2J"},
+		{"steward_id": "s-ok", "rows": []map[string]string{{"name": "sh"}}, "outcome": "answered"},
+		{"steward_id": "s-odd", "outcome": "partial", "error": "it failed"},
+	}
+	check := func(t *testing.T, s string) {
+		t.Helper()
+		firstLine, _, _ := strings.Cut(s, "\n")
+		assert.True(t, strings.HasPrefix(firstLine, "3 matched: 1 answered, 1 partial, 0 not reached, 1 failed."), firstLine)
+		requireOrdered(t, s, "ANSWERED (1)", "STEWARD s-ok", "PARTIAL (1)", "STEWARD s-cut",
+			`not complete: row limit\x1b[2J`, "bash", "FAILED (1)", "s-odd", "error: it failed")
+	}
+	t.Run("counts of the controller", func(t *testing.T) {
+		check(t, runOsqueryQueryAgainst(t, map[string]interface{}{"data": map[string]interface{}{
+			"summary": map[string]interface{}{"matched": 3, "answered": 1, "partial": 1, "not_connected": 0, "failed": 1},
+			"results": results,
+		}}))
+	})
+	t.Run("no summary", func(t *testing.T) {
+		check(t, runOsqueryQueryAgainst(t, map[string]interface{}{"data": map[string]interface{}{"results": results}}))
+	})
+}
+
 func TestOsqueryQueryCommand_ZeroMatched(t *testing.T) {
 	s := runOsqueryQueryAgainst(t, map[string]interface{}{
 		"data": map[string]interface{}{
@@ -293,7 +318,7 @@ func TestOsqueryQueryCommand_ZeroMatched(t *testing.T) {
 		},
 	})
 	assert.Equal(t,
-		"0 matched: 0 answered, 0 not reached, 0 failed. Queried at 2026-11-22T14:03:05Z.\n"+
+		"0 matched: 0 answered, 0 partial, 0 not reached, 0 failed. Queried at 2026-11-22T14:03:05Z.\n"+
 			"No stewards matched the selector.\n", s)
 }
 
@@ -309,7 +334,7 @@ func TestOsqueryQueryCommand_EmptyGroupsNotPrinted(t *testing.T) {
 			},
 		},
 	})
-	assert.True(t, strings.HasPrefix(s, "1 matched: 1 answered, 0 not reached, 0 failed. Queried at 2026-11-22T14:03:05Z.\n"), s)
+	assert.True(t, strings.HasPrefix(s, "1 matched: 1 answered, 0 partial, 0 not reached, 0 failed. Queried at 2026-11-22T14:03:05Z.\n"), s)
 	assert.Contains(t, s, "ANSWERED (1)")
 	assert.NotContains(t, s, "NOT REACHED")
 	assert.NotContains(t, s, "FAILED")
@@ -325,7 +350,7 @@ func TestOsqueryQueryCommand_OlderControllerDerivesOutcome(t *testing.T) {
 		}},
 	})
 	firstLine, _, _ := strings.Cut(s, "\n")
-	assert.Equal(t, "4 matched: 3 answered, 0 not reached, 1 failed.", firstLine)
+	assert.Equal(t, "4 matched: 3 answered, 0 partial, 0 not reached, 1 failed.", firstLine)
 	assert.NotContains(t, s, "Queried at")
 	assert.NotContains(t, s, "NOT REACHED")
 	requireOrdered(t, s, "ANSWERED (3)", "STEWARD s-1", "STEWARD s-3", "STEWARD s-4",
@@ -355,7 +380,7 @@ func TestOsqueryQueryCommand_EscapesControlCharactersInGroups(t *testing.T) {
 
 func TestOsqueryQueryCommand_HelpDescribesOutcomes(t *testing.T) {
 	long := osqueryQueryCmd.Long
-	for _, want := range []string{"summary", "matched", "answered", "not reached", "failed", "last seen", "presence", "controller node", "no check-in recorded"} {
+	for _, want := range []string{"summary", "matched", "answered", "partial", "not reached", "failed", "last seen", "presence", "controller node", "no check-in recorded"} {
 		assert.Contains(t, long, want)
 	}
 	assert.NotContains(t, strings.ToLower(long), "planned")
@@ -416,14 +441,14 @@ func TestOsqueryQueryCommand_SummaryAndLastSeenEdges(t *testing.T) {
 					{"steward_id": "s-f", "outcome": "failed", "error": "x"},
 				},
 			}},
-			firstLine: "9 matched: 4 answered, 3 not reached, 2 failed. Queried at " + queriedAt + ".",
+			firstLine: "9 matched: 4 answered, 0 partial, 3 not reached, 2 failed. Queried at " + queriedAt + ".",
 		},
 		{
 			name: "summary without queried_at",
 			body: map[string]interface{}{"data": map[string]interface{}{
 				"summary": summary(""), "results": []map[string]interface{}{notReached("2026-11-22T13:40:00Z")},
 			}},
-			firstLine: "1 matched: 0 answered, 1 not reached, 0 failed.",
+			firstLine: "1 matched: 0 answered, 0 partial, 1 not reached, 0 failed.",
 			lineWith:  "s-nr", lineHas: "last seen 2026-11-22T13:40:00Z", lineLacks: "(",
 		},
 		{
@@ -445,7 +470,7 @@ func TestOsqueryQueryCommand_SummaryAndLastSeenEdges(t *testing.T) {
 			body: map[string]interface{}{"results": []map[string]interface{}{
 				{"steward_id": "s-top", "rows": []map[string]string{{"hostname": "h-top"}}},
 			}},
-			firstLine: "1 matched: 1 answered, 0 not reached, 0 failed.",
+			firstLine: "1 matched: 1 answered, 0 partial, 0 not reached, 0 failed.",
 			lineWith:  "h-top", lineHas: "h-top",
 		},
 	}
@@ -472,7 +497,7 @@ func TestOsqueryQueryCommand_AnsweredWithErrorInFailedGroup(t *testing.T) {
 	s := runOsqueryQueryAgainst(t, map[string]interface{}{"data": map[string]interface{}{
 		"results": []map[string]interface{}{{"steward_id": "s-x", "outcome": "answered", "error": "boom"}},
 	}})
-	requireOrdered(t, s, "1 matched: 0 answered, 0 not reached, 1 failed.", "FAILED (1)", "  s-x", "error: boom")
+	requireOrdered(t, s, "1 matched: 0 answered, 0 partial, 0 not reached, 1 failed.", "FAILED (1)", "  s-x", "error: boom")
 	assert.NotContains(t, s, "ANSWERED")
 }
 
@@ -481,5 +506,5 @@ func TestOsqueryQueryCommand_NullResultsInData(t *testing.T) {
 		"summary": map[string]interface{}{"matched": 0, "answered": 0, "not_connected": 0, "failed": 0},
 		"results": nil,
 	}})
-	assert.Equal(t, "0 matched: 0 answered, 0 not reached, 0 failed.\nNo stewards matched the selector.\n", s)
+	assert.Equal(t, "0 matched: 0 answered, 0 partial, 0 not reached, 0 failed.\nNo stewards matched the selector.\n", s)
 }

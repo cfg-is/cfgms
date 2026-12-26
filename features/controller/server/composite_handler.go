@@ -224,8 +224,8 @@ func (c *compositeTransportServer) BulkTransfer(stream grpc.BidiStreamingServer[
 
 // LogStream is handled directly by the log stream handler. Each ingested
 // LogEntry is CN-matched against the authenticated mTLS peer, tenant-derived
-// server-side from the fleet registry, rate-limited per steward, and written to
-// the log store.
+// server-side from the fleet registry, rate-limited per steward, and written
+// via the dedicated steward-event LoggingManager.
 func (c *compositeTransportServer) LogStream(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
 	if c.logStreamHandler != nil {
 		return c.logStreamHandler.HandleGRPC(stream)

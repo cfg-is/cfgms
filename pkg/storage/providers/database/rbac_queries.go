@@ -4,7 +4,6 @@ package database
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -20,7 +19,8 @@ func (s *DatabaseRBACStore) GetSubjectRoles(ctx context.Context, subjectID, tena
 	defer s.mutex.RUnlock()
 
 	query := `
-		SELECT r.id, r.name, r.description, r.permission_ids, r.is_system_role, r.tenant_id, r.parent_role_id, r.inheritance_type
+		SELECT r.id, r.name, r.description, r.permission_ids, r.is_system_role, r.tenant_id, r.parent_role_id, r.inheritance_type, r.query_set_id,
+			EXTRACT(EPOCH FROM r.created_at)::bigint, EXTRACT(EPOCH FROM r.updated_at)::bigint
 		FROM rbac_roles r
 		INNER JOIN rbac_role_assignments ra ON r.id = ra.role_id
 		WHERE ra.subject_id = $1 AND ra.tenant_id = $2
@@ -34,50 +34,7 @@ func (s *DatabaseRBACStore) GetSubjectRoles(ctx context.Context, subjectID, tena
 	}
 	defer func() { _ = rows.Close() }()
 
-	var roles []*common.Role
-
-	for rows.Next() {
-		role := &common.Role{}
-		var permissionIDsJSON []byte
-		var parentRoleID sql.NullString
-		var inheritanceType sql.NullInt32
-
-		err := rows.Scan(
-			&role.Id,
-			&role.Name,
-			&role.Description,
-			&permissionIDsJSON,
-			&role.IsSystemRole,
-			&role.TenantId,
-			&parentRoleID,
-			&inheritanceType,
-		)
-
-		if err != nil {
-			return nil, fmt.Errorf("failed to scan role: %w", err)
-		}
-
-		// Deserialize permission IDs from JSON
-		if err := json.Unmarshal(permissionIDsJSON, &role.PermissionIds); err != nil {
-			return nil, fmt.Errorf("failed to deserialize permission IDs: %w", err)
-		}
-
-		// Handle nullable fields
-		if parentRoleID.Valid {
-			role.ParentRoleId = parentRoleID.String
-		}
-		if inheritanceType.Valid {
-			role.InheritanceType = common.RoleInheritanceType(inheritanceType.Int32)
-		}
-
-		roles = append(roles, role)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("error iterating subject roles: %w", err)
-	}
-
-	return roles, nil
+	return scanRoleRows(rows)
 }
 
 // GetRolePermissions implements RBACStore.GetRolePermissions

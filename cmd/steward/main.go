@@ -765,10 +765,9 @@ func runStewardInternal(ctx context.Context, regToken, controllerURL, configPath
 			continue
 		}
 		relatch, rekey, err := runControllerConnected(ctx, regToken, facts, cf, latch, logger)
-		if again, keepToken := afterConnected(relatch, rekey, err); !again {
+		var again bool
+		if again, regToken = afterConnected(relatch, rekey, latch.isLatched(), err, regToken); !again {
 			return err
-		} else if !keepToken {
-			regToken = ""
 		}
 	}
 }
@@ -834,8 +833,10 @@ func startFileLogging(earlyLog *log.Logger) (logging.Logger, func()) {
 }
 
 // runControllerConnected connects to the controller and runs until ctx ends. It
-// returns relatch=true when the steward must go back to the tamper alarm: the
-// controller locked it, or a connect attempt hit a trust downgrade. It returns
+// returns relatch=true when the steward must start over from the latch: the
+// controller locked it or lifted the refusal of a pull, or a connect attempt hit a
+// trust downgrade. The tamper alarm runs next when the latch holds, else a new
+// connect. It returns
 // rekey=true when the device key became unusable and the broken-trust fallback
 // began: the caller connects again with the same token.
 func runControllerConnected(ctx context.Context, regToken string, facts startupFacts, cf connectFuncT, latch *tamperLatch, logger logging.Logger) (relatch, rekey bool, err error) {
@@ -930,7 +931,7 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 
 	// A TamperState{locked: true} latches the host: it stays report-only across
 	// restarts until the controller restores it (tamper_alarm.go).
-	controllerLocked := watchControllerLock(transportCl, latch)
+	controllerState := watchControllerLock(transportCl, latch)
 	watchRepairWhileNotLocked(transportCl, latch)
 
 	logger.Info("Steward registered and connected successfully via gRPC transport",
@@ -990,11 +991,11 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 
 	// Wait for context cancellation (signal, SCM stop, or a pushed-upgrade
 	// graceful self-exit request via SetShutdownFunc → runCancel).
-	relatched := waitAndDisconnect(runCtx, controllerLocked, transportCl, logger)
+	again := waitAndDisconnect(runCtx, controllerState, transportCl, logger)
 	if restart.Requested() && ctx.Err() == nil {
 		return false, true, nil
 	}
-	return relatched, false, nil
+	return again, false, nil
 }
 
 // newConnectedIdentityLifecycle builds the runner that keeps the client
@@ -1026,24 +1027,47 @@ func newConnectedIdentityLifecycle(
 	}
 }
 
-// waitAndDisconnect blocks until ctx ends or the controller locks this host,
-// then disconnects. It returns true when the controller locked the host.
-func waitAndDisconnect(ctx context.Context, controllerLocked <-chan struct{}, transportCl *client.TransportClient, logger logging.Logger) bool {
-	relatched := false
+// refusalLiftedPause is the shortest wait before a steward replaces its client
+// after the controller lifted the refusal of a pull; up to as much again is added at
+// random. It keeps a steward whose pulls are refused again and again from
+// reconnecting in a tight loop, and the stewards that one fault of the controller
+// refused from reconnecting together. A variable so tests can shorten it.
+var refusalLiftedPause = 5 * time.Second
+
+// awaitDisconnect blocks until this client has to be disconnected and returns
+// whether the steward goes on after that: false when ctx ended.
+func awaitDisconnect(ctx context.Context, controllerState <-chan bool, logger logging.Logger) bool {
 	select {
 	case <-ctx.Done():
-	case <-controllerLocked:
-		relatched = true
+	case locked := <-controllerState:
+		if locked {
+			logger.Warn("Controller locked this host; holding report-only until it is restored",
+				"operation", "tamper_relatch")
+			return true
+		}
+		wait := refusalLiftedPause + randomJitter(refusalLiftedPause)
+		logger.Info("Controller refused a pull and now reports this host not locked; connecting again",
+			"operation", "refusal_lifted_reconnect", "retry_in", wait)
+		if sleepUnlessDone(ctx, wait) {
+			return true
+		}
 	}
-	if relatched {
-		logger.Warn("Controller locked this host; holding report-only until it is restored",
-			"operation", "tamper_relatch")
-	} else {
-		logger.Info("Shutdown signal received, disconnecting...",
-			"operation", "steward_shutdown")
-	}
+	logger.Info("Shutdown signal received, disconnecting...",
+		"operation", "steward_shutdown")
+	return false
+}
 
-	disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), 15*time.Second)
+// disconnectLimit is the time the disconnect of a client is given. The steward opens its
+// next connection only after the disconnect. A variable so tests can shorten it.
+var disconnectLimit = 15 * time.Second
+
+// waitAndDisconnect blocks until ctx ends, the controller locks this host or it
+// lifts the refusal of a pull (watchControllerLock), then disconnects. It returns
+// whether the steward goes on: false when ctx ended.
+func waitAndDisconnect(ctx context.Context, controllerState <-chan bool, transportCl *client.TransportClient, logger logging.Logger) bool {
+	again := awaitDisconnect(ctx, controllerState, logger)
+
+	disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), disconnectLimit)
 	defer disconnectCancel()
 	if err := transportCl.Disconnect(disconnectCtx); err != nil {
 		logger.Error("Error during transport disconnect",
@@ -1052,7 +1076,7 @@ func waitAndDisconnect(ctx context.Context, controllerLocked <-chan struct{}, tr
 	}
 
 	logger.Info("Steward shutdown completed", "operation", "steward_shutdown", "status", "completed")
-	return relatched
+	return again
 }
 
 // controllerConnectLoop is the non-fatal background connect with backoff: it
@@ -2232,6 +2256,9 @@ func connectWithApprovedRegistration(
 	applyPendingRuntimeConfigFault(transportClient)
 
 	if err := transportClient.Connect(ctx); err != nil {
+		// Ends what the attempt left running, as in storedIdentityDialer.connect:
+		// the next attempt builds a new client.
+		_ = transportClient.Disconnect(context.Background())
 		dnaAdapter.stop()
 		return nil, fmt.Errorf("failed to connect to controller: %w", err)
 	}
@@ -2243,9 +2270,8 @@ func connectWithApprovedRegistration(
 
 	sendInitialHeartbeat(ctx, transportClient, "Failed to send initial heartbeat", logger)
 
-	if err := transportClient.InitializeConfigExecutor(reg.TenantID); err != nil {
-		dnaAdapter.stop()
-		return nil, fmt.Errorf("failed to initialize config executor: %w", err)
+	if err := startConfigExecutor(transportClient, reg.TenantID); err != nil {
+		return nil, err
 	}
 
 	logger.Info("Configuration executor initialized", "tenant_id", reg.TenantID)
@@ -2257,6 +2283,20 @@ func connectWithApprovedRegistration(
 	dnaAdapter.setModuleDNASource(transportClient)
 
 	return transportClient, nil
+}
+
+// initializeConfigExecutor is a variable so a test can make it fail.
+var initializeConfigExecutor = (*client.TransportClient).InitializeConfigExecutor
+
+// startConfigExecutor initializes the config executor of a connected client. On
+// failure it disconnects the client, because the caller returns none; the disconnect
+// hook stops the DNA collector as well.
+func startConfigExecutor(tc *client.TransportClient, tenantID string) error {
+	if err := initializeConfigExecutor(tc, tenantID); err != nil {
+		_ = tc.Disconnect(context.Background())
+		return fmt.Errorf("failed to initialize config executor: %w", err)
+	}
+	return nil
 }
 
 // storedIdentityAdmissionWindow is how long the stored-identity reconnect waits,
@@ -2510,9 +2550,8 @@ func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token, co
 
 	sendInitialHeartbeat(ctx, transportClient, "Failed to send initial heartbeat after reconnect", logger)
 
-	if err := transportClient.InitializeConfigExecutor(id.TenantID); err != nil {
-		dnaAdapterReconnect.stop()
-		return nil, fmt.Errorf("failed to initialize config executor: %w", err)
+	if err := startConfigExecutor(transportClient, id.TenantID); err != nil {
+		return nil, err
 	}
 
 	logger.Info("Configuration executor initialized after reconnect", "tenant_id", logging.SanitizeLogValue(id.TenantID))

@@ -687,7 +687,7 @@ func (f *ModuleFactory) CreateModuleInstance(moduleName string) (modules.Module,
 	}
 	switch f.config.ModuleLoadFailure {
 	case config.ActionContinue, config.ActionWarn:
-		f.logger.Warn("module could not be loaded; its resources are skipped",
+		f.logger.Warn("module could not be loaded; its resources are not applied",
 			"module", logging.SanitizeLogValue(moduleName),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, fmt.Errorf("%w: %w", ErrModuleLoadSkipped, err)

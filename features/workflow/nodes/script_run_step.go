@@ -174,7 +174,9 @@ func (n *ScriptNode) runStepTargets(ctx context.Context, vars map[string]interfa
 	case !workflow.IsLiteralRunInput(expr):
 		return nil, filter, errors.New("the targets input takes a literal device selector only; nothing was queued")
 	case err != nil:
-		return nil, filter, fmt.Errorf("the targets input is not a device selector: %w; nothing was queued", err)
+		// The selector's error can quote the input, which is a value of the run.
+		return nil, filter, errors.New("the targets input is not a device selector; the usual cause is an unknown key, " +
+			"or a term that takes one value and is given more than once; nothing was queued")
 	case tenantPath != "":
 		return nil, filter, errors.New("the targets input selects devices inside the run tenant; it never names a tenant; nothing was queued")
 	}
@@ -191,15 +193,17 @@ func (n *ScriptNode) runStepTargets(ctx context.Context, vars map[string]interfa
 
 // requireNamedDevices refuses a selector that names a device id the run tenant's
 // matches do not hold: a device of another tenant, one that does not exist, or a
-// deregistered or revoked one is refused, never silently dropped.
+// deregistered or revoked one is refused, never silently dropped. The error has the
+// position of the id in the targets: an id that was not found can be any text of the run.
 func requireNamedDevices(ids []string, devices []fleet.StewardResult) error {
 	found := make(map[string]bool, len(devices))
 	for _, d := range devices {
 		found[d.ID] = true
 	}
-	for _, id := range ids {
+	for i, id := range ids {
 		if !found[id] {
-			return fmt.Errorf("the targets name device %q, which is not a matched device of the run tenant, or is deregistered or revoked; nothing was queued", id)
+			return fmt.Errorf("the targets name a device (%d of %d) that is not a matched device of the run tenant, "+
+				"or is deregistered or revoked; nothing was queued", i+1, len(ids))
 		}
 	}
 	return nil
