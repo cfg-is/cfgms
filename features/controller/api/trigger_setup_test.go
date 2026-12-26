@@ -429,6 +429,72 @@ func TestTriggerSetup_RESTStatusMapping(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
+// TestTriggerSetup_InvalidDefinitionSaysWhy: through the real routes, a create and an update
+// with an invalid definition answer 400 with a code and the reason, and store nothing. A
+// taken id is not among them.
+func TestTriggerSetup_InvalidDefinitionSaysWhy(t *testing.T) {
+	f := newTriggerSetupFixture(t)
+	f.publish(t, "1.0.0", false)
+	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
+
+	scheduled := func(id, cron, zone string, status trigger.TriggerStatus) *trigger.Trigger {
+		tr := setupTrigger(id, "1.0.0", nil)
+		tr.Type, tr.Status = trigger.TriggerTypeSchedule, status
+		tr.Schedule = &trigger.ScheduleConfig{CronExpression: cron, Timezone: zone, Enabled: true}
+		return tr
+	}
+	refused := func(method, path string, body *trigger.Trigger, code, why string) {
+		t.Helper()
+		rec := f.doTrigger(t, alice, method, path, body)
+		assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		var answer struct{ Error, Code string }
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &answer))
+		assert.Equal(t, code, answer.Code)
+		assert.Contains(t, answer.Error, why)
+	}
+	stored := func(id string) string {
+		t.Helper()
+		rec := f.doTrigger(t, alice, http.MethodGet, "/api/v1/triggers/"+id, nil)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var answer map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &answer))
+		delete(answer["schedule"].(map[string]any), "next_execution") // computed at each read
+		out, err := json.Marshal(answer)
+		require.NoError(t, err)
+		return string(out)
+	}
+
+	for _, status := range []trigger.TriggerStatus{trigger.TriggerStatusActive, trigger.TriggerStatusInactive} {
+		id := "good-" + string(status)
+		rec := f.doTrigger(t, alice, http.MethodPost, "/api/v1/triggers", scheduled(id, "0 2 * * *", "UTC", status))
+		require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+		before := stored(id)
+		for _, bad := range []struct{ cron, zone, why string }{
+			{"61 * * * *", "UTC", "minute field: 61 is not inside 0-59"},
+			{"hello", "UTC", "a cron expression has 5 or 6 fields"},
+			{"0 2 * * *", "Mars/Olympus", `time zone "Mars/Olympus" is not known`},
+		} {
+			refused(http.MethodPost, "/api/v1/triggers", scheduled("bad", bad.cron, bad.zone, status), "schedule_invalid", bad.why)
+			refused(http.MethodPut, "/api/v1/triggers/"+id, scheduled(id, bad.cron, bad.zone, status), "schedule_invalid", bad.why)
+		}
+		unnamed := scheduled("bad", "0 2 * * *", "UTC", status)
+		unnamed.Name = ""
+		refused(http.MethodPost, "/api/v1/triggers", unnamed, "trigger_invalid", "trigger name is required")
+		refused(http.MethodPut, "/api/v1/triggers/"+id, unnamed, "trigger_invalid", "trigger name is required")
+		notify := scheduled("bad", "0 2 * * *", "UTC", status)
+		notify.ErrorHandling = &trigger.TriggerErrorHandling{OnError: trigger.TriggerErrorActionNotify}
+		refused(http.MethodPost, "/api/v1/triggers", notify, "notify_unsupported", "error_handling.on_error")
+		refused(http.MethodPut, "/api/v1/triggers/"+id, notify, "notify_unsupported", "error_handling.on_error")
+		assert.JSONEq(t, before, stored(id))
+	}
+	rec := f.doTrigger(t, alice, http.MethodGet, "/api/v1/triggers/bad", nil)
+	assert.Equal(t, http.StatusNotFound, rec.Code, "no refused create leaves a trigger")
+
+	rec = f.doTrigger(t, alice, http.MethodPost, "/api/v1/triggers", setupTrigger("good-active", "1.0.0", nil))
+	assert.Equal(t, http.StatusInternalServerError, rec.Code)
+	assert.JSONEq(t, `{"error":"Failed to create trigger"}`, withoutTimestamp(t, rec.Body.String()))
+}
+
 func withoutTimestamp(t *testing.T, body string) string {
 	t.Helper()
 	var m map[string]interface{}

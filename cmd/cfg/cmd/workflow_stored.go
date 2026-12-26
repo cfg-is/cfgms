@@ -45,8 +45,9 @@ var workflowExecuteCmd = &cobra.Command{
 execution id, the tenant it runs in, the version, and the owner tenant when the version belongs to
 another tenant. ('cfg workflow run <file.yaml>' submits a file and runs it; this verb runs a stored one.)
 
---tenant runs it in a client tenant below yours: the execution runs, is stored and is read there, with
-your own permissions. Without it the workflow runs in your own tenant. A root-scoped caller needs an
+--tenant runs it in a client tenant below yours: the execution runs, is stored and is read there. Your
+permissions in that tenant authorize the start, and the run acts with the permission list of the version it
+runs. Without it the workflow runs in your own tenant. A root-scoped caller needs an
 active tenant crossing for a client tenant.
 
 A name held by more than one tenant (your own and a tenant that shares it with you, or several holders
