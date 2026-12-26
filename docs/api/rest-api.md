@@ -266,7 +266,7 @@ Get information about a specific steward, including connection state and active 
 **`compliance`** is always present in this answer and never in the steward list. It holds `status`, `resources_not_applied` and `resources_not_applied_omitted` with the values of the [compliance report](#compliance), or only `error`:
 
 - `not_permitted`: the caller does not hold `steward:read-compliance`.
-- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report asks for the step-up.
+- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report refuses such a caller. When the required sign-in level is above the caller's, the answer is a step-up challenge (`401`), or a plain `403` for an API key, which cannot step up. When only user presence is missing, the answer is the `401` challenge with `presence="required"`, for an API key too, although it cannot answer that challenge.
 - `unavailable`: the verdict cannot be determined, for example because a store cannot be read or does not answer within 5 seconds.
 
 
@@ -2705,7 +2705,7 @@ Compliance status for a specific steward.
 - `status`: compliance status from the drift signal and the last configuration run — `"compliant"`, `"warning"`, or `"critical"`.
 - `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
-- `last_checked`: ISO 8601 timestamp of the most recent DNA snapshot, or the last heartbeat if no snapshot exists.
+- `last_checked`: ISO 8601 timestamp, the same time as the steward's `last_seen` (see [Steward Management](#steward-management)): its last heartbeat or authenticated connection. It does not say when the steward last sent DNA.
 - `days_until_breach`: reserved for future patch-deadline integration; currently always `0`.
 
 **Error responses:**
@@ -4293,7 +4293,8 @@ check every run passes.
   restart forgets the runs since the trigger was last changed), and when another node takes
   over the scheduler, which can already answer a `next_execution` for it. A change to the
   trigger (an update, a claim, or a disable followed by an enable) lifts an
-  `error_handling` stop and can start the count again. To stop a schedule for good, disable
+  `error_handling` stop and can start the count of runs again; it always starts the count of
+  failures again, and so does a scheduled run that starts (a run now does not). To stop a schedule for good, disable
   the trigger or set the schedule's `end_time`.
 
   A schedule names times on the clock of its `timezone`. A time that a clock change skips
@@ -4497,7 +4498,8 @@ list or read of the trigger.
 **Set-up refusals:** create, update and claim answer a refusal with
 `{"error": "<message>", "code": "<reason>", "timestamp": "..."}`. Codes include
 `not_pinned` and `version_invalid` (`400`), `schedule_invalid` (`400`: the schedule cannot
-run; the message says why), `version_not_found` (`400`),
+run; the message says why), `trigger_invalid` (`400`: the definition is not valid; the message
+names the field and the reason), `notify_unsupported` (`400`), `version_not_found` (`400`),
 `version_not_published` (`403`), `permission_missing` (the caller lacks the permission,
 or the owner would be refused at fire time) and `not_a_person` (`403`),
 `not_owner` (`409`), `no_authorizer` and `no_principal` (`403`), `authority_kind_invalid`,
@@ -4589,8 +4591,8 @@ Health status of the trigger subsystem.
 
 Create a new trigger. The controller generates the `id` unless the body names one. The
 store write is insert-only, so a create never replaces a stored trigger: a body `id`
-that is already taken, in any tenant, is refused with the same `500` and message as any
-other failed create, saying nothing about the trigger that holds it.
+that is already taken, in any tenant, is refused with the same `500` and message as a create
+the controller could not store, saying nothing about the trigger that holds it.
 
 **Authentication:** Required  
 **Required permission:** `trigger:create` and `workflow:execute`  
@@ -4611,6 +4613,27 @@ trigger's `status`, and `error` says why: `cron_expression` is missing, does not
 fields or has a value a field does not take, `timezone` is not known, or the expression
 names a date that never comes (`0 0 31 2 *`). `PUT /api/v1/triggers/{id}` and
 `POST /api/v1/triggers/{id}/enable` refuse it in the same way.
+
+A create and an update refuse any other invalid definition, whatever the trigger's `status`,
+with `400` and code `trigger_invalid`; `error` names the field and the reason. The rules: `name`,
+`workflow_name` and `type` are required, and `type` is one of the four above; a `webhook`
+trigger has a `webhook` block with a `path`; a `siem` trigger has a `siem` block with at least one
+entry in `event_types`, a `window_size` above 0 and at most 24 hours, a `field` and an `operator`
+in each condition, and a value above 0 in a `threshold`; an `id` has no `/`, `\` or `..`. The `id` of a
+trigger with a webhook credential has at most 190 bytes, no null byte and none of `: * ? < > | "`,
+because the credential is stored under a name that holds it.
+
+`error_handling.on_error` is `continue`, `pause` or `disable`; only `pause` and `disable` stop the
+schedule after a failed start. A trigger sends no notification:
+`on_error` `notify` and a non-empty `error_handling.notification_channels` are refused on a create
+and an update with `400` and code `notify_unsupported`. A trigger that an earlier release stored
+with them stays readable: it is answered with no channels and with `on_error` `continue` in place
+of `notify`, which is what it does, and an update can send that back.
+
+These fields are only stored with the trigger and answered as sent: `workflow_path`,
+`concurrency`, `conditions` (the field of the trigger, not `siem.conditions`), `monitoring`,
+`error_handling.retry_policy`, `siem.priority`, `siem.aggregation.count_by`, and of the `webhook`
+block `method`, `headers`, `content_type`, `rate_limit` and `allowed_ips`.
 
 `timezone` is an IANA time zone name (`Europe/Berlin`, `UTC`). A create, and an update that
 changes the time zone, refuse `Local` (also `localtime` and `posixrules`) with
@@ -4667,14 +4690,14 @@ List triggers with optional filtering.
 
 - `type` — `schedule` | `webhook` | `siem` | `manual`
 - `status` — `active` | `inactive` | `paused` | `error` | `deleted`
-- `tenant_id` — tenant path prefix filter
+- `tenant_id` — exact tenant filter
 - `tags` — comma-separated list
 - `created_after` / `created_before` — RFC 3339 timestamps
 - `attention` — `owner_unknown` | `not_pinned` | `stopped` | `cannot_run` | `any` (a trigger with at
   least one marker); any other value is `400`. `?attention=owner_unknown` lists the
   triggers an admin must claim or delete (`cfg workflow trigger claim` or
   `cfg workflow trigger delete`).
-- `limit` / `offset` — pagination (default limit: server-defined)
+- `limit` / `offset` — pagination (without `limit` every matching trigger is returned)
 
 **Response:**
 
@@ -4710,6 +4733,9 @@ fire's `stopped`. The status is the one in the body; a body with no `status`, or
 `error` a read answered, keeps the stored one. A trigger revoked with its owner's
 access (`stopped.reason` `owner_access_revoked`) stays revoked and `inactive` whatever the
 body says.
+
+An update replaces the whole definition: a field the body leaves out (`tags`, `monitoring` or
+`error_handling`, for example) is cleared, so send back what a read answered.
 
 **Authentication:** Required  
 **Required permission:** `trigger:update` and `workflow:execute`  

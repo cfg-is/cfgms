@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,7 +24,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	_ "github.com/cfgis/cfgms/pkg/logging/providers/file" // registers the "file" provider used by TestAPIHandler_SanitizesTriggerIDInLogFile
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // passThroughGate registers a route with no permission gate: these tests exercise the
@@ -304,41 +304,8 @@ func TestAPIHandler_HandleListTriggers(t *testing.T) {
 // no knowledge of this runtime sanitization) and as defense-in-depth. What
 // this test DOES verify, genuinely: the trigger_id field reaches the log
 // file sanitized end-to-end.
-//
-// Global logging state is process-wide; this test cannot run t.Parallel()
-// and, like the test below, must not run beside another one that touches it.
 func TestAPIHandler_SanitizesTriggerIDInLogFile(t *testing.T) {
-	if manager := logging.GetGlobalLoggingManager(); manager != nil {
-		_ = manager.Close()
-	}
-	logging.InitializeGlobalLoggerFactory("", "")
-
-	tmpDir := t.TempDir()
-	loggingConfig := &logging.LoggingConfig{
-		Provider:      "file",
-		Level:         "DEBUG",
-		ServiceName:   "test-service",
-		Component:     "workflow-trigger-api",
-		AsyncWrites:   false,
-		BatchSize:     1,
-		FlushInterval: time.Second,
-		Config: map[string]interface{}{
-			"directory":        tmpDir,
-			"file_prefix":      "test",
-			"max_file_size":    1024 * 1024,
-			"max_files":        5,
-			"compress_rotated": false,
-		},
-	}
-	require.NoError(t, logging.InitializeGlobalLogging(loggingConfig))
-	logging.InitializeGlobalLoggerFactory("test-service", "workflow-trigger-api")
-
-	t.Cleanup(func() {
-		if manager := logging.GetGlobalLoggingManager(); manager != nil {
-			_ = manager.Close()
-		}
-		logging.InitializeGlobalLoggerFactory("", "")
-	})
+	tmpDir := captureAPILog(t)
 
 	handler := NewAPIHandler(newRealTriggerManager())
 	router := newTestTriggerRouter(handler)
@@ -380,6 +347,46 @@ func TestAPIHandler_SanitizesTriggerIDInLogFile(t *testing.T) {
 		require.Equal(t, logging.SanitizeLogValue(controlTriggerID), triggerID)
 	}
 	require.True(t, found, "expected a 'Trigger created successfully via API' log entry")
+}
+
+// captureAPILog points the process-wide logging manager at a file provider and returns the
+// directory it writes to, for the rest of the test. A handler takes its logger when it is
+// made, so make it after this call. A test that uses it cannot run t.Parallel().
+func captureAPILog(t *testing.T) string {
+	t.Helper()
+	if manager := logging.GetGlobalLoggingManager(); manager != nil {
+		_ = manager.Close()
+	}
+	logging.InitializeGlobalLoggerFactory("", "")
+
+	tmpDir := t.TempDir()
+	loggingConfig := &logging.LoggingConfig{
+		Provider:      "file",
+		Level:         "DEBUG",
+		ServiceName:   "test-service",
+		Component:     "workflow-trigger-api",
+		AsyncWrites:   false,
+		BatchSize:     1,
+		FlushInterval: time.Second,
+		Config: map[string]interface{}{
+			"directory":        tmpDir,
+			"file_prefix":      "test",
+			"max_file_size":    1024 * 1024,
+			"max_files":        5,
+			"compress_rotated": false,
+		},
+	}
+	require.NoError(t, logging.InitializeGlobalLogging(loggingConfig))
+	logging.InitializeGlobalLoggerFactory("test-service", "workflow-trigger-api")
+
+	t.Cleanup(func() {
+		if manager := logging.GetGlobalLoggingManager(); manager != nil {
+			_ = manager.Close()
+		}
+		logging.InitializeGlobalLoggerFactory("", "")
+	})
+
+	return tmpDir
 }
 
 // readAPILogEntries reads every JSON-lines log file under dir and decodes
@@ -609,6 +616,42 @@ func TestAPIHandler_HandleDeleteTrigger(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAPIHandler_DeleteAnswersNoBody goes through a real HTTP server, which refuses a body
+// with 204 where a response recorder takes one: the answer is empty and nothing is logged as
+// an error.
+func TestAPIHandler_DeleteAnswersNoBody(t *testing.T) {
+	logDir := captureAPILog(t)
+	mgr := newRealTriggerManager()
+	seedTrigger(t, mgr, &Trigger{ID: "test-1", Name: "Test Trigger", Type: TriggerTypeManual, WorkflowName: "test-workflow"})
+	router := newTestTriggerRouter(NewAPIHandler(mgr))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		router.ServeHTTP(w, withTestTenant(r))
+	}))
+	defer server.Close()
+
+	req, err := http.NewRequest(http.MethodDelete, server.URL+"/triggers/test-1", nil)
+	require.NoError(t, err)
+	resp, err := server.Client().Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	assert.Empty(t, body)
+	assert.NotContains(t, resp.Header, "Content-Type")
+
+	server.Close() // waits for the handler, which logs after it answered
+	require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
+	deleted := 0
+	for _, entry := range readAPILogEntries(t, logDir) {
+		assert.NotEqual(t, "ERROR", entry["level"], "%v", entry)
+		if entry["message"] == "Trigger deleted successfully via API" {
+			deleted++
+		}
+	}
+	assert.Equal(t, 1, deleted)
 }
 
 func TestAPIHandler_HandleEnableDisableTrigger(t *testing.T) {
@@ -1178,14 +1221,14 @@ func TestAPIHandler_TriggerResponsesCarryNoFireHistory(t *testing.T) {
 // The log line about an execution body that does not decode has nothing of the body, which
 // is the input of the run.
 func TestAPIHandler_LogsNoExecutionInput(t *testing.T) {
-	logDir := pkgtesting.LogToFile(t)
+	logDir := captureAPILog(t)
 	router := newTestTriggerRouter(NewAPIHandler(newRealTriggerManager()))
 	req := withTestTenant(httptest.NewRequest(http.MethodPost, "/triggers/test-id/execute", strings.NewReader(`{"n":48215577e999}`)))
 	router.ServeHTTP(httptest.NewRecorder(), req)
 
 	require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
 	logged := false
-	for _, entry := range pkgtesting.ReadLogEntries(t, logDir) {
+	for _, entry := range readAPILogEntries(t, logDir) {
 		logged = logged || entry["message"] == "Failed to decode execution data"
 		assert.NotContains(t, fmt.Sprint(entry), "48215577")
 	}

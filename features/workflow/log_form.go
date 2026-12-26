@@ -52,9 +52,9 @@ var (
 	loggedNumber         = regexp.MustCompile(`(expected integer value|cannot unmarshal number)(?:, got)? [-+.0-9eE]+`)
 )
 
-// PresentLogForm returns the edit that brings older log entries of the engine, its API providers and the
-// webhook trigger to the form of those written now. Every other part of an entry stays:
-// time, level, step, error and stack trace.
+// PresentLogForm returns the edit that brings older log entries of the engine, its API
+// providers and the webhook trigger to the form of those written now. Every other part of
+// an entry stays: time, level, step, error and stack trace.
 func PresentLogForm() interfaces.StoredEntryEdit {
 	return interfaces.StoredEntryEdit{Entry: entryInPresentForm, Damaged: lineInPresentForm}
 }

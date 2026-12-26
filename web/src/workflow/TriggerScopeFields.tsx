@@ -24,7 +24,7 @@ import type { TriggerAuthority, TriggerScope } from './useWorkflows.ts'
 export const SCOPE_HELP =
   'The trigger starts one run in each tenant, each on its own. A tenant you can no longer act in is left out of that run.'
 export const GRANT_HELP =
-  'Runs under a grant can only read and run pre-approved scripts and workflows. The grant must reach every tenant the trigger runs in.'
+  'A grant starts only a version that is approved for automation, and the run acts with the permission list of that version. The grant must reach every tenant the trigger runs in.'
 const ROOT_ONLY =
   'From the root tenant, or with a root-scoped account, a trigger runs only in its own tenant.'
 const READ_ONLY_SCOPE =
