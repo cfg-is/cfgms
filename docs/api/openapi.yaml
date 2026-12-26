@@ -3685,7 +3685,8 @@ paths:
       description: |
         Returns a page of one tenant's devices with their compliance status, from
         the drift signal and each steward's last configuration run (the same
-        buckets as the compliance summary). Devices are sorted by
+        buckets as the compliance summary). Deregistered stewards are not listed;
+        hidden and quarantined ones are. Devices are sorted by
         steward ID. A tenant outside the caller's scope returns 404 without
         disclosing whether it exists. Requires `compliance:read-summary`.
       operationId: getTenantComplianceDevices

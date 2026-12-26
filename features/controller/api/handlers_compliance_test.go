@@ -901,6 +901,25 @@ func assertVerdict(t *testing.T, views complianceViews, want, wantAlert string) 
 	return report
 }
 
+// fleetCompliance is the compliance summary, and the status of each listed device by its
+// steward ID, for a caller of tenant-a.
+func fleetCompliance(t *testing.T, server *Server) (ComplianceSummaryResponse, map[string]string) {
+	t.Helper()
+	views := getComplianceViews(t, server, "tenant-a")
+	require.Equal(t, http.StatusOK, views.summary.Code, views.summary.Body.String())
+	require.Equal(t, http.StatusOK, views.devices.Code, views.devices.Body.String())
+	var summary ComplianceSummaryResponse
+	require.NoError(t, json.Unmarshal(views.summary.Body.Bytes(), &summary))
+	var page TenantComplianceDevicesResponse
+	require.NoError(t, json.Unmarshal(views.devices.Body.Bytes(), &page))
+	assert.Len(t, page.Devices, page.Total)
+	statuses := make(map[string]string, len(page.Devices))
+	for _, d := range page.Devices {
+		statuses[d.StewardID] = d.Status
+	}
+	return summary, statuses
+}
+
 func TestCompliance_LastRun(t *testing.T) {
 	wantList := []ResourceNotAppliedResponse{{Resource: runResource, Module: "file", Reason: runReason}}
 
@@ -965,6 +984,58 @@ func TestCompliance_LastRun(t *testing.T) {
 		after := assertVerdict(t, getComplianceViews(t, restarted, "tenant-a"), "warning", "warning")
 		assert.Equal(t, before.ResourcesNotApplied, after.ResourcesNotApplied)
 		assert.Equal(t, wantList, after.ResourcesNotApplied)
+	})
+
+	t.Run("a decommissioned device leaves the totals and the device list", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		require.NoError(t, store.RegisterSteward(context.Background(), &business.StewardRecord{
+			ID: "s-stays", TenantID: "tenant-a", Status: business.StewardStatusActive,
+		}))
+		require.NoError(t, server.controllerService.RegisterSteward("s-stays", "tenant-a", "addr-b", "online"))
+		reportRun(t, store, "ERROR", failedOutcome())
+
+		summary, devices := fleetCompliance(t, server)
+		assert.Equal(t, []int{2, 1, 1}, []int{summary.TotalDevices, summary.CompliantDevices, summary.WarningDevices})
+		assert.Equal(t, map[string]string{"s-run": "warning", "s-stays": "compliant"}, devices)
+
+		// The peer keeps its own entry of the steward, and only the record tells it of the
+		// decommission. The restarted node knows both stewards only from their records.
+		peer, _ := runComplianceServer(t, store)
+		peer.controllerService.SetStewardStore(store)
+		restarted, _ := setupComplianceTestServer(t)
+		restarted.stewardStore = store
+		restarted.controllerService.SetStewardStore(store)
+
+		require.Equal(t, http.StatusOK, deleteDecommissionSteward(server, "s-run").Code)
+
+		for name, node := range map[string]*Server{"same node": server, "peer": peer, "restarted": restarted} {
+			summary, devices = fleetCompliance(t, node)
+			assert.Equal(t, []int{1, 1, 0}, []int{summary.TotalDevices, summary.CompliantDevices, summary.WarningDevices}, name)
+			require.Len(t, summary.ByTenant, 1, name)
+			assert.Equal(t, 1, summary.ByTenant[0].TotalDevices, name)
+			assert.Equal(t, map[string]string{"s-stays": "compliant"}, devices, name)
+		}
+	})
+
+	t.Run("a hidden and a quarantined device stay in the totals and the device list", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		reportRun(t, store, "ERROR", failedOutcome())
+		assertCounted := func() {
+			t.Helper()
+			summary, devices := fleetCompliance(t, server)
+			assert.Equal(t, []int{1, 1}, []int{summary.TotalDevices, summary.WarningDevices})
+			assert.Equal(t, map[string]string{"s-run": "warning"}, devices)
+		}
+
+		require.NoError(t, store.SetStewardHidden(context.Background(), "s-run", true))
+		require.NoError(t, server.controllerService.SetStewardHidden("s-run", true))
+		assertCounted()
+
+		require.NoError(t, store.UpdateStewardStatus(context.Background(), "s-run", business.StewardStatus("quarantined")))
+		require.NoError(t, server.controllerService.UpdateStewardStatus("s-run", "quarantined"))
+		assertCounted()
 	})
 
 	t.Run("another tenant sees nothing of the run", func(t *testing.T) {

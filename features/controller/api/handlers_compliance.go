@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"time"
 
@@ -538,6 +539,32 @@ func (s *Server) handleGetStewardComplianceReport(w http.ResponseWriter, r *http
 	}
 }
 
+// complianceFleet returns the stewards that the compliance summary and the tenant device
+// list count: the fleet without the deregistered ones, whose last verdict no run can
+// change. Hidden and quarantined stewards count.
+func (s *Server) complianceFleet(ctx context.Context) []*service.StewardInfo {
+	visibility := stewardListVisibility{includeQuarantined: true, includeHidden: true}
+	return slices.DeleteFunc(s.controllerService.ListFleetStewards(ctx), func(st *service.StewardInfo) bool {
+		return visibility.excludes(st.Status, st.Status, st.Hidden)
+	})
+}
+
+// countTenantCompliance counts the stewards ids of one tenant by their status.
+func countTenantCompliance(tenantID string, ids []string, statuses map[string]string) TenantComplianceStatus {
+	tcs := TenantComplianceStatus{TenantID: tenantID, TenantName: tenantID, TotalDevices: len(ids)}
+	for _, id := range ids {
+		switch statuses[id] {
+		case "compliant":
+			tcs.CompliantDevices++
+		case "warning":
+			tcs.WarningDevices++
+		default: // "critical"
+			tcs.CriticalDevices++
+		}
+	}
+	return tcs
+}
+
 // handleGetComplianceSummary returns system-wide compliance summary.
 //
 // GET /api/v1/compliance/summary
@@ -564,7 +591,7 @@ func (s *Server) handleGetComplianceSummary(w http.ResponseWriter, r *http.Reque
 	// crossing-covered stewards (Issue #4715); a tenant-scoped caller keeps its subtree.
 	readScope := s.tenantReadScope(r, "GET /api/v1/compliance/summary")
 	tenantScoped := callerTenantScope(r).IsTenant() // tenant_id applies to unscoped callers only
-	for _, st := range s.controllerService.ListFleetStewards(r.Context()) {
+	for _, st := range s.complianceFleet(r.Context()) {
 		if !readScope.Allows(st.TenantID) {
 			continue
 		}
@@ -588,43 +615,19 @@ func (s *Server) handleGetComplianceSummary(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Aggregate per-tenant compliance counts.
-	tenantStats := make(map[string]*TenantComplianceStatus)
-	for tenantID, ids := range stewardsByTenant {
-		tcs, ok := tenantStats[tenantID]
-		if !ok {
-			tcs = &TenantComplianceStatus{
-				TenantID:   tenantID,
-				TenantName: tenantID,
-			}
-			tenantStats[tenantID] = tcs
-		}
-		for _, id := range ids {
-			tcs.TotalDevices++
-			switch statuses[id] {
-			case "compliant":
-				tcs.CompliantDevices++
-			case "warning":
-				tcs.WarningDevices++
-			default: // "critical"
-				tcs.CriticalDevices++
-			}
-		}
-	}
-
-	// Aggregate totals
+	// Aggregate the counts per tenant and in total.
 	totalDevices := 0
 	compliantDevices := 0
 	warningDevices := 0
 	criticalDevices := 0
-	byTenant := make([]TenantComplianceStatus, 0, len(tenantStats))
-
-	for _, tcs := range tenantStats {
+	byTenant := make([]TenantComplianceStatus, 0, len(stewardsByTenant))
+	for tenantID, ids := range stewardsByTenant {
+		tcs := countTenantCompliance(tenantID, ids, statuses)
 		totalDevices += tcs.TotalDevices
 		compliantDevices += tcs.CompliantDevices
 		warningDevices += tcs.WarningDevices
 		criticalDevices += tcs.CriticalDevices
-		byTenant = append(byTenant, *tcs)
+		byTenant = append(byTenant, tcs)
 	}
 
 	response := ComplianceSummaryResponse{
@@ -644,6 +647,26 @@ func (s *Server) handleGetComplianceSummary(w http.ResponseWriter, r *http.Reque
 		http.Error(w, "internal server error", http.StatusInternalServerError)
 		return
 	}
+}
+
+// deviceRef names one device of the tenant device list.
+type deviceRef struct{ id, hostname string }
+
+// tenantDeviceRefs returns the devices of tenantID in the order of their steward IDs.
+func (s *Server) tenantDeviceRefs(ctx context.Context, tenantID string) []deviceRef {
+	var refs []deviceRef
+	for _, st := range s.complianceFleet(ctx) {
+		if st.TenantID != tenantID {
+			continue
+		}
+		hostname := ""
+		if st.DNA != nil {
+			hostname = service.FlattenDNAFragments(st.DNA.Fragments)["hostname"]
+		}
+		refs = append(refs, deviceRef{id: st.ID, hostname: hostname})
+	}
+	sort.Slice(refs, func(i, j int) bool { return refs[i].id < refs[j].id })
+	return refs
 }
 
 // handleGetTenantComplianceDevices returns a page of one tenant's devices with
@@ -684,20 +707,7 @@ func (s *Server) handleGetTenantComplianceDevices(w http.ResponseWriter, r *http
 		return
 	}
 
-	type deviceRef struct{ id, hostname string }
-	var refs []deviceRef
-	for _, st := range s.controllerService.ListFleetStewards(r.Context()) {
-		if st.TenantID != tenantID {
-			continue
-		}
-		hostname := ""
-		if st.DNA != nil {
-			hostname = service.FlattenDNAFragments(st.DNA.Fragments)["hostname"]
-		}
-		refs = append(refs, deviceRef{id: st.ID, hostname: hostname})
-	}
-	sort.Slice(refs, func(i, j int) bool { return refs[i].id < refs[j].id })
-
+	refs := s.tenantDeviceRefs(r.Context(), tenantID)
 	total := len(refs)
 	start := min(offset, total)
 	end := min(start+limit, total)

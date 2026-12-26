@@ -62,7 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed. `GET
   /api/v1/stewards/{id}` has a new part `compliance` with the verdict and these resources, or an
   `error` for a caller without `steward:read-compliance`, so `cfg steward status` sends one
-  request for each steward.
+  request for each steward. The compliance summary and the tenant device list do not count
+  decommissioned stewards.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.

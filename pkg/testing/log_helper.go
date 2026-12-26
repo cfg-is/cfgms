@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -55,13 +54,16 @@ func ReadLogEntries(t *testing.T, dir string) []map[string]interface{} {
 	t.Helper()
 	files, err := os.ReadDir(dir)
 	require.NoError(t, err)
+	root, err := os.OpenRoot(dir)
+	require.NoError(t, err)
+	defer func() { _ = root.Close() }()
 
 	var entries []map[string]interface{}
 	for _, f := range files {
 		if f.IsDir() {
 			continue
 		}
-		file, err := os.Open(filepath.Join(dir, f.Name()))
+		file, err := root.Open(f.Name())
 		require.NoError(t, err)
 		scanner := bufio.NewScanner(file)
 		for scanner.Scan() {
