@@ -266,7 +266,7 @@ Get information about a specific steward, including connection state and active 
 **`compliance`** is always present in this answer and never in the steward list. It holds `status`, `resources_not_applied` and `resources_not_applied_omitted` with the values of the [compliance report](#compliance), or only `error`:
 
 - `not_permitted`: the caller does not hold `steward:read-compliance`.
-- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report asks for the step-up.
+- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report refuses such a caller. When the required sign-in level is above the caller's, the answer is a step-up challenge (`401`), or a plain `403` for an API key, which cannot step up. When only user presence is missing, the answer is the `401` challenge with `presence="required"`, for an API key too, although it cannot answer that challenge.
 - `unavailable`: the verdict cannot be determined, for example because a store cannot be read or does not answer within 5 seconds.
 
 
@@ -2705,7 +2705,7 @@ Compliance status for a specific steward.
 - `status`: compliance status from the drift signal and the last configuration run — `"compliant"`, `"warning"`, or `"critical"`.
 - `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
-- `last_checked`: ISO 8601 timestamp of the most recent DNA snapshot, or the last heartbeat if no snapshot exists.
+- `last_checked`: ISO 8601 timestamp, the same time as the steward's `last_seen` (see [Steward Management](#steward-management)): its last heartbeat or authenticated connection. It does not say when the steward last sent DNA.
 - `days_until_breach`: reserved for future patch-deadline integration; currently always `0`.
 
 **Error responses:**

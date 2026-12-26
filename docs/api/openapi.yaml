@@ -289,6 +289,60 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /stewards/{stewardId}/compliance:
+    get:
+      summary: Get steward compliance status
+      description: |
+        The compliance status of one steward, by the same rule as the compliance
+        report, which also names the resources that were not applied. A steward
+        outside the caller's tenant subtree returns 404. Requires
+        `steward:read-compliance`.
+      operationId: getStewardComplianceStatus
+      tags:
+        - Compliance
+      parameters:
+        - $ref: '#/components/parameters/stewardId'
+      responses:
+        '200':
+          description: Compliance status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  device_id:
+                    type: string
+                  device_name:
+                    type: string
+                    description: Same value as `device_id`
+                  status:
+                    type: string
+                    enum: [compliant, warning, critical]
+                  connection_status:
+                    type: string
+                    description: Fleet status of the steward; not part of the compliance status
+                  days_until_breach:
+                    type: integer
+                    description: Always 0; policy deadlines are not evaluated here
+                  last_checked:
+                    type: string
+                    format: date-time
+                    description: Same time as `last_seen` of the steward, its last heartbeat or authenticated connection; not the time of its last DNA sync
+                  alert_level:
+                    type: string
+                    enum: [info, warning, critical]
+                    description: Severity of `status`; `info` for compliant
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '500':
+          description: Compliance data could not be read
+        '503':
+          description: Compliance data provider unavailable
+
   /stewards/{stewardId}/compliance/report:
     get:
       summary: Get steward compliance report
@@ -3678,6 +3732,83 @@ paths:
                     type: integer
         '401':
           $ref: '#/components/responses/Unauthorized'
+
+  /compliance/summary:
+    get:
+      summary: Count devices by compliance status, in total and per tenant
+      description: |
+        Counts the stewards the caller may read, from the drift signal and each
+        steward's last configuration run (the same buckets as the compliance
+        report). Connection status is not part of it. Deregistered stewards are not
+        counted; stewards of every other status are, and so are hidden ones. For a
+        root session subject to the tenant-crossing boundary, the stewards of a
+        client tenant are counted only while a crossing covers it. Requires
+        `compliance:read-summary`.
+      operationId: getComplianceSummary
+      tags:
+        - Compliance
+      parameters:
+        - name: tenant_id
+          in: query
+          required: false
+          description: >-
+            Count only the stewards of this tenant, without its descendants. For
+            root-scoped callers; ignored for a tenant-scoped caller, who always gets
+            its own tenant and the descendants.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Compliance summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total_devices:
+                    type: integer
+                  compliant_devices:
+                    type: integer
+                  warning_devices:
+                    type: integer
+                  critical_devices:
+                    type: integer
+                  breached_devices:
+                    type: integer
+                    description: Always 0; policy deadlines are not evaluated here
+                  by_tenant:
+                    type: array
+                    description: One entry for each tenant with a counted steward, in no fixed order
+                    items:
+                      type: object
+                      properties:
+                        tenant_id:
+                          type: string
+                        tenant_name:
+                          type: string
+                          description: Same value as `tenant_id`
+                        total_devices:
+                          type: integer
+                        compliant_devices:
+                          type: integer
+                        warning_devices:
+                          type: integer
+                        critical_devices:
+                          type: integer
+                        breached_devices:
+                          type: integer
+                          description: Always 0
+                  generated_at:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          description: The compliance status of a counted steward cannot be determined
+        '503':
+          description: Compliance data provider unavailable
 
   /compliance/tenants/{tenantId}/devices:
     get:
