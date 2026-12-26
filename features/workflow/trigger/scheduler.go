@@ -636,12 +636,6 @@ func (cs *CronScheduler) handleTriggerError(ctx context.Context, trigger *Trigge
 			"trigger_id", logging.SanitizeLogValue(trigger.ID))
 		cs.disableTrigger(trigger.ID)
 
-	case TriggerErrorActionNotify:
-		// TODO: Implement notification system integration
-		logger.InfoCtx(ctx, "Sending error notification for trigger",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"channels", sanitizedLogValues(trigger.ErrorHandling.NotificationChannels))
-
 	case TriggerErrorActionContinue:
 		logger.InfoCtx(ctx, "Continuing trigger operation despite error",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID))
@@ -672,17 +666,4 @@ func (cs *CronScheduler) GetNextExecutionTime(triggerID string) (*time.Time, err
 	}
 
 	return &scheduled.nextRun, nil
-}
-
-// sanitizedLogValues is values with each element passed through logging.SanitizeLogValue, so a
-// list field keeps its []string type in the log entry.
-func sanitizedLogValues(values []string) []string {
-	if values == nil {
-		return nil
-	}
-	out := make([]string, len(values))
-	for i, v := range values {
-		out[i] = logging.SanitizeLogValue(v)
-	}
-	return out
 }

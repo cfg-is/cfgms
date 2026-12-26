@@ -38,7 +38,7 @@ type triggerScopeView struct {
 	Tenants []string `json:"tenants,omitempty"`
 }
 
-// triggerAuthorityView is whose authority a trigger runs with.
+// triggerAuthorityView is whose authority a trigger's runs start under.
 type triggerAuthorityView struct {
 	Kind        string `json:"kind"`
 	GrantID     string `json:"grant_id,omitempty"`

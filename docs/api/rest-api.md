@@ -4497,7 +4497,8 @@ list or read of the trigger.
 **Set-up refusals:** create, update and claim answer a refusal with
 `{"error": "<message>", "code": "<reason>", "timestamp": "..."}`. Codes include
 `not_pinned` and `version_invalid` (`400`), `schedule_invalid` (`400`: the schedule cannot
-run; the message says why), `version_not_found` (`400`),
+run; the message says why), `trigger_invalid` (`400`: the definition is not valid; the message
+names the field and the reason), `notify_unsupported` (`400`), `version_not_found` (`400`),
 `version_not_published` (`403`), `permission_missing` (the caller lacks the permission,
 or the owner would be refused at fire time) and `not_a_person` (`403`),
 `not_owner` (`409`), `no_authorizer` and `no_principal` (`403`), `authority_kind_invalid`,
@@ -4589,8 +4590,8 @@ Health status of the trigger subsystem.
 
 Create a new trigger. The controller generates the `id` unless the body names one. The
 store write is insert-only, so a create never replaces a stored trigger: a body `id`
-that is already taken, in any tenant, is refused with the same `500` and message as any
-other failed create, saying nothing about the trigger that holds it.
+that is already taken, in any tenant, is refused with the same `500` and message as a create
+the controller could not store, saying nothing about the trigger that holds it.
 
 **Authentication:** Required  
 **Required permission:** `trigger:create` and `workflow:execute`  
@@ -4611,6 +4612,20 @@ trigger's `status`, and `error` says why: `cron_expression` is missing, does not
 fields or has a value a field does not take, `timezone` is not known, or the expression
 names a date that never comes (`0 0 31 2 *`). `PUT /api/v1/triggers/{id}` and
 `POST /api/v1/triggers/{id}/enable` refuse it in the same way.
+
+A create and an update refuse any other invalid definition, whatever the trigger's `status`,
+with `400` and code `trigger_invalid`; `error` names the field and the reason. The rules: `name`,
+`workflow_name` and `type` are required, and `type` is one of the four above; a `webhook`
+trigger has a `webhook` block with a `path`; a `siem` trigger has a `siem` block with at least one
+entry in `event_types`, a `window_size` above 0 and at most 24 hours, a `field` and an `operator`
+in each condition, and a value above 0 in a `threshold`; an `id` has no `/`, `\` or `..`. The `id` of a
+trigger with a webhook credential has at most 190 bytes, no null byte and none of `: * ? < > | "`,
+because the credential is stored under a name that holds it.
+
+`error_handling.on_error` is `continue`, `pause` or `disable`. A trigger sends no notification:
+`on_error` `notify` and a non-empty `error_handling.notification_channels` are refused on a create
+and an update with `400` and code `notify_unsupported`. A trigger that an earlier release stored
+with them stays readable and goes on after an error.
 
 `timezone` is an IANA time zone name (`Europe/Berlin`, `UTC`). A create, and an update that
 changes the time zone, refuse `Local` (also `localtime` and `posixrules`) with
@@ -4667,14 +4682,14 @@ List triggers with optional filtering.
 
 - `type` — `schedule` | `webhook` | `siem` | `manual`
 - `status` — `active` | `inactive` | `paused` | `error` | `deleted`
-- `tenant_id` — tenant path prefix filter
+- `tenant_id` — exact tenant filter
 - `tags` — comma-separated list
 - `created_after` / `created_before` — RFC 3339 timestamps
 - `attention` — `owner_unknown` | `not_pinned` | `stopped` | `cannot_run` | `any` (a trigger with at
   least one marker); any other value is `400`. `?attention=owner_unknown` lists the
   triggers an admin must claim or delete (`cfg workflow trigger claim` or
   `cfg workflow trigger delete`).
-- `limit` / `offset` — pagination (default limit: server-defined)
+- `limit` / `offset` — pagination (without `limit` every matching trigger is returned)
 
 **Response:**
 

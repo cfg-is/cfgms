@@ -299,6 +299,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A trigger with an invalid definition is refused with `400`, code `trigger_invalid` and a message
+  that names the field and the reason (Epic #6490, #7266): on a create and on an update, also for a
+  trigger that is not active. Before, the answer was `500` with no reason, and an inactive `siem`
+  trigger with an invalid condition or threshold was stored. The `id` of a trigger with a webhook
+  credential that no secret can be named after is refused in the same way.
+- A trigger that asks for a notification on an error (`error_handling.on_error` `notify`, or
+  `error_handling.notification_channels`) is refused with `400` `notify_unsupported` on a create and
+  an update (Epic #6490). Before, it was stored and no notification was sent. A stored one still
+  loads and runs.
 - `cfg steward run-script --wait` ends with the results `cfg steward run-result` shows, and
   `run-script --wait --json` now waits for the run and prints its results (Epic #6900).
   **Action for scripts:** with both flags cfg returned at once with the run ID; leave out `--wait`
@@ -534,6 +543,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Deleting a trigger answers `204` with no body, and the controller logs no error for it (#7312).
+- The help of `cfg workflow execute` and `cfg workflow fanout`, the trigger form of the web
+  console, and the API and architecture documents say what a run may do: your permissions, or the
+  grant, authorize the start, and the run acts with the permission list of its version (Epic #6490).
+  `docs/api/openapi.yaml` describes the `/triggers` routes and fields.
 - A connected steward installs the modules that `required_modules` names (Epic #6542). The
   controller checked and approved them, but the list was missing in the message that carries the
   configuration, so the steward never saw it and installed nothing. Both sides need this version;

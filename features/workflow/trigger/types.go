@@ -137,7 +137,7 @@ type Trigger struct {
 	// trigger's own tenant.
 	Scope *TriggerScope `json:"scope,omitempty" yaml:"scope,omitempty"`
 
-	// Authority is whose authority the trigger's runs act under; nil means the owner's.
+	// Authority is whose authority the trigger's runs start under; nil means the owner's.
 	Authority *TriggerAuthority `json:"authority,omitempty" yaml:"authority,omitempty"`
 
 	// WorkflowVersion is the pinned semantic version of WorkflowName.
@@ -309,6 +309,15 @@ type WebhookAuth struct {
 
 	// BasicAuth for HTTP Basic authentication
 	BasicAuth *BasicAuth `json:"basic_auth,omitempty" yaml:"basic_auth,omitempty"`
+}
+
+// holdsCredential reports whether a names a value that goes to the secret store.
+func (a *WebhookAuth) holdsCredential() bool {
+	if a == nil {
+		return false
+	}
+	basic := a.BasicAuth != nil && (a.BasicAuth.Username != "" || a.BasicAuth.Password != "")
+	return basic || a.Secret != "" || a.APIKey != "" || a.BearerToken != ""
 }
 
 // WebhookAuthType defines supported webhook authentication types
@@ -513,7 +522,8 @@ type TriggerErrorHandling struct {
 	// OnError defines actions to take on trigger errors
 	OnError TriggerErrorAction `json:"on_error" yaml:"on_error"`
 
-	// NotificationChannels defines where to send error notifications
+	// NotificationChannels is refused at set-up (refuseErrorNotify): a trigger sends no
+	// notification.
 	NotificationChannels []string `json:"notification_channels,omitempty" yaml:"notification_channels,omitempty"`
 
 	// MaxConsecutiveFailures defines when to disable the trigger
@@ -551,7 +561,8 @@ const (
 	// TriggerErrorActionDisable disables the trigger permanently
 	TriggerErrorActionDisable TriggerErrorAction = "disable"
 
-	// TriggerErrorActionNotify sends notifications but continues
+	// TriggerErrorActionNotify is refused at set-up (refuseErrorNotify): a trigger sends no
+	// notification.
 	TriggerErrorActionNotify TriggerErrorAction = "notify"
 )
 

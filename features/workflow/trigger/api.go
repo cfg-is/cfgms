@@ -388,11 +388,7 @@ func (api *APIHandler) handleDeleteTrigger(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	api.sendJSONResponse(w, http.StatusNoContent, map[string]string{
-		"message":    "Trigger deleted successfully",
-		"trigger_id": triggerID,
-	})
-
+	w.WriteHeader(http.StatusNoContent)
 	logger.InfoCtx(ctx, "Trigger deleted successfully via API",
 		"trigger_id", logging.SanitizeLogValue(triggerID))
 }

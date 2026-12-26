@@ -2143,7 +2143,7 @@ describe('TriggerPanel — Runs as on create', () => {
     const { sent } = await openCreate({})
     fireEvent.change(screen.getByTestId('trigger-runs-as-select'), { target: { value: 'grant' } })
     expect(screen.getByTestId('trigger-grant-help')).toHaveTextContent(
-      'Runs under a grant can only read and run pre-approved scripts and workflows. The grant must reach every tenant the trigger runs in.',
+      'A grant starts only a version that is approved for automation, and the run acts with the permission list of that version. The grant must reach every tenant the trigger runs in.',
     )
     await waitFor(() => expect(screen.getByTestId('trigger-grant-select')).not.toBeDisabled())
     const labels = Array.from((screen.getByTestId('trigger-grant-select') as HTMLSelectElement).options).map((o) => o.textContent)
