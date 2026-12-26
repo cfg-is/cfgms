@@ -9,7 +9,7 @@ This package implements a comprehensive workflow trigger system for CFGMS that s
 - **Timezone Support**: Schedule workflows in any timezone
 - **Jitter Support**: Add randomness to execution times
 - **Time Windows**: Define start/end times and maximum runs
-- **Error Handling**: `on_error` (`continue`, `pause`, `disable`) and a limit of failed starts in a row that stops the schedule
+- **Error Handling**: `on_error` (`continue`, `pause`, `disable`) and a limit of failed starts in a row that stops the schedule on every node
 
 ### ✅ Webhook Triggers
 - **In-process delivery**: `HTTPWebhookHandler.HandleWebhook` takes a delivered payload; the package opens no listener and serves no HTTP route
@@ -221,6 +221,10 @@ err := triggerManager.Start(ctx)
 ### Handing a Log Entry to the SIEM Processor
 
 ```go
+// The trigger manager hands SIEM triggers to its own processor; one made directly takes them
+// with RegisterSIEMTrigger
+siemProcessor := trigger.NewSIEMProcessor(triggerManager, workflowTrigger)
+
 // ctx must carry the authenticated tenant (ctxkeys.TenantID)
 tenantCtx := context.WithValue(ctx, ctxkeys.TenantID, tenantID)
 err := siemProcessor.ProcessLogEntry(tenantCtx, map[string]interface{}{

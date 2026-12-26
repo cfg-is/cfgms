@@ -20,9 +20,9 @@ type fireSeen struct {
 	hash  [sha256.Size]byte
 }
 
-// refreshFireFieldsLocked takes LastFire and RecentFires of record, which has the same
-// updated_at as this node's copy existing, onto a copy that replaces the entry: a fire
-// record does not change updated_at. Nothing else is taken and no registration changes.
+// refreshFireFieldsLocked takes the fire fields (LastFire, RecentFires, ScheduleFailures) of
+// record, which has the same updated_at as this node's copy existing, onto a copy that
+// replaces the entry: a fire record does not change updated_at. Nothing else is taken and no registration changes.
 // A store without the conditional update holds no fire records (they stay in the firing
 // node's memory). A payload that does not decode leaves the copy as it is. Caller holds
 // tm.mutex for writing.
@@ -44,9 +44,10 @@ func (tm *TriggerManagerImpl) refreshFireFieldsLocked(ctx context.Context, exist
 			"trigger_id", logging.RedactedID(record.ID), "error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
-	if !reflect.DeepEqual(existing.LastFire, stored.LastFire) || !reflect.DeepEqual(existing.RecentFires, stored.RecentFires) {
+	if !reflect.DeepEqual(existing.LastFire, stored.LastFire) || !reflect.DeepEqual(existing.RecentFires, stored.RecentFires) ||
+		!reflect.DeepEqual(existing.ScheduleFailures, stored.ScheduleFailures) {
 		next := *existing
-		next.LastFire, next.RecentFires = stored.LastFire, stored.RecentFires
+		next.LastFire, next.RecentFires, next.ScheduleFailures = stored.LastFire, stored.RecentFires, stored.ScheduleFailures
 		tm.triggers[record.ID] = &next
 		seen.entry = &next
 	}

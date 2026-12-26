@@ -488,17 +488,21 @@ func (sp *SIEMProcessor) applyOperator(operator SIEMOperator, fieldValue, condit
 
 	case SIEMOperatorRegex:
 		fieldStr := sp.toString(fieldValue)
-		pattern := sp.toString(conditionValue)
-		flags := ""
-		if !caseSensitive {
-			flags = "(?i)"
-		}
-		matched, err := regexp.MatchString(flags+pattern, fieldStr)
+		matched, err := regexp.MatchString(regexPattern(conditionValue, caseSensitive), fieldStr)
 		return err == nil && matched
 
 	default:
 		return false
 	}
+}
+
+// regexPattern is the expression a regex condition with value matches a field against.
+func regexPattern(value interface{}, caseSensitive bool) string {
+	pattern := (*SIEMProcessor)(nil).toString(value)
+	if caseSensitive {
+		return pattern
+	}
+	return "(?i)" + pattern
 }
 
 // compareValues compares two values considering their types

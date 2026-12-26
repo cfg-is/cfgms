@@ -112,13 +112,12 @@ function attentionMarkers(t: TriggerItem): { key: string; text: string; tone: st
       case 'not_pinned':
         markers.push({ key: a, text: 'No pinned version: does not run', tone: 'warn' })
         break
-      case 'stopped':
-        markers.push({
-          key: a,
-          text: t.stopped?.reason ? `Stopped: ${stoppedSentence(t.stopped)}` : 'Stopped',
-          tone: 'crit',
-        })
+      case 'stopped': {
+        // No stopped record: error_handling stopped the schedule, and status_reason says so.
+        const why = t.stopped?.reason ? stoppedSentence(t.stopped) : t.status_reason
+        markers.push({ key: a, text: why ? `Stopped: ${why}` : 'Stopped', tone: 'crit' })
         break
+      }
       case 'cannot_run':
         markers.push({ key: a, text: `Does not run: ${t.status_reason ?? 'the controller could not set it up'}`, tone: 'crit' })
         break

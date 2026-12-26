@@ -6,6 +6,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net/http"
@@ -30,13 +31,15 @@ import (
 type stoppedCallersFixture struct {
 	*shareFixture
 	triggers *trigger.TriggerManagerImpl
+	stored   business.TriggerStore
 }
 
 func newStoppedCallersFixture(t *testing.T) *stoppedCallersFixture {
 	t.Helper()
 	f := &stoppedCallersFixture{shareFixture: newShareFixture(t)}
 	f.triggers = trigger.NewControllerTriggerManager(nil, &recordingWorkflowTrigger{})
-	f.triggers.SetPersistence(pkgtesting.SetupTestStorage(t).GetTriggerStore(), f.srv.secretStore)
+	f.stored = pkgtesting.SetupTestStorage(t).GetTriggerStore()
+	f.triggers.SetPersistence(f.stored, f.srv.secretStore)
 	f.handler.triggerManager = f.triggers
 	f.store(t, mrMSP, "leaf", "1.0.0", versionStep("1.0.0"))
 	f.publish(t, mrMSP, "leaf", "1.0.0")
@@ -60,6 +63,23 @@ func (f *stoppedCallersFixture) pinnedTrigger(t *testing.T, tenantID, id, name, 
 	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tenantID)
 	require.NoError(t, f.triggers.CreateTrigger(ctx, &trigger.Trigger{ID: id, Name: id, TenantID: tenantID,
 		Type: trigger.TriggerTypeManual, WorkflowName: name, WorkflowVersion: version, Status: status}))
+}
+
+// erroredTrigger stores a trigger that pins name@version and whose schedule names a date that
+// never comes, as an earlier release could: a node loads it in error.
+func (f *stoppedCallersFixture) erroredTrigger(t *testing.T, tenantID, id, name, version string) {
+	t.Helper()
+	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tenantID)
+	require.NoError(t, f.triggers.CreateTrigger(ctx, &trigger.Trigger{ID: id, Name: id, Type: trigger.TriggerTypeSchedule,
+		WorkflowName: name, WorkflowVersion: version, Schedule: &trigger.ScheduleConfig{CronExpression: "0 2 * * *", Enabled: true}}))
+	record, err := f.stored.GetTrigger(ctx, id)
+	require.NoError(t, err)
+	record.ConfigPayload = bytes.Replace(record.ConfigPayload, []byte("0 2 * * *"), []byte("0 0 31 2 *"), 1)
+	record.UpdatedAt = record.UpdatedAt.Add(time.Second)
+	require.NoError(t, f.stored.StoreTrigger(ctx, record))
+	got, err := f.triggers.GetTrigger(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, trigger.TriggerStatusError, got.Status)
 }
 
 func (f *stoppedCallersFixture) beginChild(t *testing.T) (WorkflowPublishBeginResponse, func()) {
@@ -111,7 +131,7 @@ func TestWorkflowPublish_BeginNamesTheCallersThePublishStops(t *testing.T) {
 // the version.
 func TestWorkflowPublish_StoppedCallerWithAnErroredOrRespelledPinIsMarked(t *testing.T) {
 	f := newStoppedCallersFixture(t)
-	f.pinnedTrigger(t, mrMSP, "on-mid", "mid", "1.0.0", trigger.TriggerStatusError)
+	f.erroredTrigger(t, mrMSP, "on-mid", "mid", "1.0.0")
 	f.pinnedTrigger(t, mrMSP, "on-side", "side", "1.00.0", trigger.TriggerStatusActive)
 	f.publishNewerLeaf(t)
 

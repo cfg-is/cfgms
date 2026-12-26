@@ -211,7 +211,8 @@ func TestErrorNotify_StoredStaysReadable(t *testing.T) {
 	stored.TenantID, stored.Status = testTenantID, TriggerStatusActive
 	stored.ErrorHandling = &TriggerErrorHandling{OnError: TriggerErrorActionNotify, NotificationChannels: []string{"ops"}, MaxConsecutiveFailures: 3}
 	storeAsIs(t, ts, stored)
-	m := loadedNode(t, ts)
+	node := newFiringNode(t, ts)
+	m := node.TriggerManagerImpl
 
 	want := map[string]any{"on_error": "continue", "max_consecutive_failures": 3.0}
 	code, answer := apiCall(t, m, "GET", "/triggers/old", "")
@@ -220,10 +221,13 @@ func TestErrorNotify_StoredStaysReadable(t *testing.T) {
 	assert.NotContains(t, answer, "status_reason")
 	assert.Equal(t, want, answer["error_handling"])
 
-	failStart(t, m, "old")
+	node.due(t, 1, true)
 	assert.NotNil(t, nextExecution(t, m, "old"), "it goes on after an error")
 
 	_, answer = apiCall(t, m, "GET", "/triggers/old", "")
+	want["current_consecutive_failures"] = 1.0
+	assert.Equal(t, want, answer["error_handling"])
+	delete(want, "current_consecutive_failures")
 	answer["description"] = "changed"
 	body, err := json.Marshal(answer)
 	require.NoError(t, err)

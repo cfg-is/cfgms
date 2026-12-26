@@ -5770,7 +5770,10 @@ paths:
             trigger_invalid: an invalid definition (missing name, workflow_name or type; unknown
             type; missing webhook or siem configuration; a webhook without path; SIEM without
             event_types; window_size not above 0 and at most 24 hours; a SIEM condition without
-            field or operator; a SIEM threshold with no value above 0; an id containing '/', '\'
+            field or operator; a SIEM threshold with no value above 0 or with one below 0; a name of only
+            spaces, an empty event_types entry, a regex value that is not a regular expression, a
+            max_consecutive_failures below 0, or a
+            status, on_error, authentication type or SIEM operator that is not known; an id containing '/', '\'
             or '..', and with a webhook credential also one over 190 bytes or with a null byte or
             any of : * ? < > | "); error names the field and the reason. schedule_invalid: a schedule that
             cannot run, or the time zone Local, localtime or posixrules. notify_unsupported:
@@ -5980,7 +5983,10 @@ paths:
             trigger_invalid: an invalid definition (missing name, workflow_name or type; unknown
             type; missing webhook or siem configuration; a webhook without path; SIEM without
             event_types; window_size not above 0 and at most 24 hours; a SIEM condition without
-            field or operator; a SIEM threshold with no value above 0; an id containing '/', '\'
+            field or operator; a SIEM threshold with no value above 0 or with one below 0; a name of only
+            spaces, an empty event_types entry, a regex value that is not a regular expression, a
+            max_consecutive_failures below 0, or a
+            status, on_error, authentication type or SIEM operator that is not known; an id containing '/', '\'
             or '..', and with a webhook credential also one over 190 bytes or with a null byte or
             any of : * ? < > | "); error names the field and the reason. schedule_invalid: a schedule that
             cannot run, or the time zone Local, localtime or posixrules. notify_unsupported:
@@ -7020,8 +7026,9 @@ components:
           type: string
           enum: [active, inactive, paused, error, deleted]
           description: >-
-            active when a create names none. error on a read means the answering node could
-            not set the trigger up to fire.
+            active when a create names none. A create takes active, inactive and paused; an
+            update also takes the error a read answered, and keeps the stored status then. error
+            on a read means the answering node could not set the trigger up to fire.
         tenant_id: {type: string, readOnly: true, example: root/msp-a/client-1}
         workflow_name: {type: string}
         workflow_path: {type: string, description: Only stored with the trigger and answered as sent}
@@ -7075,7 +7082,13 @@ components:
           readOnly: true
           items: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run]}
           description: What an administrator must look at; computed on read
-        status_reason: {type: string, readOnly: true, description: Why the trigger does not fire when status is error; computed, never stored}
+        status_reason:
+          type: string
+          readOnly: true
+          description: >-
+            Computed on read. Why the trigger does not fire when status is error; on an active
+            trigger, when and after how many failed starts error_handling stopped its schedule
+            (attention then has stopped)
         last_fire:
           allOf:
             - $ref: '#/components/schemas/TriggerFireRecord'
@@ -7203,7 +7216,11 @@ components:
     TriggerPayloadValidation:
       type: object
       properties:
-        json_schema: {type: string}
+        json_schema:
+          type: string
+          description: >-
+            JSON Schema as text. Only type, required and properties are checked, also in nested
+            objects; other keywords are ignored
         required_fields:
           type: array
           items: {type: string}
@@ -7275,7 +7292,7 @@ components:
           items: {type: string}
     TriggerSIEMThreshold:
       type: object
-      description: When present, at least one value is above 0
+      description: When present, at least one value is above 0 and none is below 0
       properties:
         count: {type: integer}
         rate: {type: number, description: Entries per minute}
@@ -7314,8 +7331,8 @@ components:
           enum: [continue, pause, disable, '']
           description: >-
             What the schedule does after a start that failed: pause and disable stop it on
-            the node that ran it, until the trigger is updated, claimed, or disabled and
-            enabled, or a node loads it again.
+            every node until the trigger is updated, claimed or enabled. Acts only on starts of
+            the schedule, not on webhook, SIEM and manual ones.
             notify is refused with notify_unsupported on every create and update; a trigger
             an earlier release stored with it is answered with continue, which is what it does.
             Empty in an answer when none was sent, which is the same as continue.
@@ -7327,16 +7344,17 @@ components:
             update, because a trigger sends no notification. Never in an answer.
         max_consecutive_failures:
           type: integer
+          minimum: 0
           description: >-
             Failed starts of the schedule in a row that stop it, whatever on_error is; 0 or absent
-            sets no limit
+            sets no limit. Webhook, SIEM and manual starts do not count
         current_consecutive_failures:
           type: integer
           readOnly: true
           description: >-
-            Failed starts of the schedule in a row counted by the node that answers, absent
-            when it counted none. A scheduled run that starts, an update, a claim, a disable
-            followed by an enable, and a restart of the node begin the count again.
+            Failed starts of the schedule in a row, the same on every node; absent when there
+            is none. A scheduled run that starts, an update, a claim, an enable and a disable
+            begin the count again.
     TriggerRetryPolicy:
       type: object
       description: Only stored with the trigger and answered as sent

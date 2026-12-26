@@ -458,7 +458,7 @@ var triggerWrites = map[string]func(ctx context.Context, s *sealedTriggerStore, 
 		return err
 	},
 	"update state": func(ctx context.Context, s *sealedTriggerStore, r *business.TriggerRecord, stored time.Time) error {
-		_, err := s.UpdateTriggerState(ctx, r.ID, stored, r.Status, r.ConfigPayload, time.Time{})
+		_, err := s.UpdateTriggerState(ctx, r.ID, business.TriggerVersion{UpdatedAt: stored}, r.Status, r.ConfigPayload, time.Time{})
 		return err
 	},
 	"insert": func(ctx context.Context, s *sealedTriggerStore, r *business.TriggerRecord, _ time.Time) error {
@@ -491,6 +491,38 @@ func TestSealedTriggerStore_WriteLeavesTheRecordAsTheStoreWould(t *testing.T) {
 	})
 }
 
+// A state write that expects a configuration applies while the stored one, in either form,
+// still opens to it.
+func TestSealedTriggerStore_StateWriteComparesTheOpenedConfiguration(t *testing.T) {
+	eachTriggerStore(t, func(t *testing.T, raw business.TriggerStore) {
+		ctx := context.Background()
+		store := openTriggerStore(t, raw, NewTestSecretBackend(t).Store(t), nil, defaultConversionPace)
+		StopTriggerConversion(store)
+		write := func(expected business.TriggerVersion, value string) bool {
+			t.Helper()
+			written, err := store.UpdateTriggerState(ctx, "a", expected, "active", triggerRecord("a", value).ConfigPayload, time.Time{})
+			require.NoError(t, err)
+			return written
+		}
+		read := func() business.TriggerVersion {
+			t.Helper()
+			record, err := store.GetTrigger(ctx, "a")
+			require.NoError(t, err)
+			return business.TriggerVersion{UpdatedAt: record.UpdatedAt, ConfigPayload: record.ConfigPayload}
+		}
+		storeOlderForm(t, raw, triggerRecord("a", "first"), "first")
+		first := read()
+		require.NoError(t, store.convertConfigs(ctx))
+		require.True(t, write(first, "second"), "the conversion does not change the configuration")
+		assert.False(t, write(first, "third"))
+		second := read()
+		assert.Equal(t, triggerRecord("a", "second").ConfigPayload, second.ConfigPayload)
+		require.True(t, write(second, "third"))
+		require.NoError(t, store.DeleteTrigger(ctx, "a"))
+		assert.False(t, write(second, "fourth"))
+	})
+}
+
 // requireWritesRefused runs every write of record against a store that must refuse it.
 func requireWritesRefused(t *testing.T, raw business.TriggerStore, store *sealedTriggerStore, record *business.TriggerRecord, value string, names ...string) {
 	t.Helper()
@@ -518,7 +550,7 @@ func TestSealedTriggerStore_NothingIsStoredWithoutTheKey(t *testing.T) {
 		logger, logged := captureLogger(t)
 		store := openTriggerStore(t, raw, nil, logger, defaultConversionPace)
 		requireWritesRefused(t, raw, store, triggerRecord("a", value), value, "store", "store if unchanged", "update state", "insert")
-		_, err := store.UpdateTriggerState(context.Background(), "a", time.Now(), "active", triggerRecord("a", value).ConfigPayload, time.Time{})
+		_, err := store.UpdateTriggerState(context.Background(), "a", business.TriggerVersion{UpdatedAt: time.Now()}, "active", triggerRecord("a", value).ConfigPayload, time.Time{})
 		require.ErrorIs(t, err, errQueueKeyUnavailable)
 		require.ErrorIs(t, store.convertConfigs(context.Background()), errQueueKeyUnavailable)
 		assert.NotContains(t, logged(), value)
@@ -1003,7 +1035,7 @@ func TestSealedTriggerStore_EveryReplacementOfTheOlderFormIsErased(t *testing.T)
 			return err
 		},
 		"UpdateTriggerState": func(id string) error {
-			_, err := store.UpdateTriggerState(ctx, id, storedAt(id), "inactive", triggerRecord(id, "new").ConfigPayload, time.Time{})
+			_, err := store.UpdateTriggerState(ctx, id, business.TriggerVersion{UpdatedAt: storedAt(id)}, "inactive", triggerRecord(id, "new").ConfigPayload, time.Time{})
 			return err
 		},
 		"conversion":    func(string) error { return store.convertConfigs(ctx) },

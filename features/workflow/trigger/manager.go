@@ -368,6 +368,7 @@ func (tm *TriggerManagerImpl) SetPersistence(triggerStore business.TriggerStore,
 
 // CreateTrigger creates a new trigger
 func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigger) error {
+	bad := badExpressions(trigger)
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
 
@@ -412,7 +413,7 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	// The fire record is server-set only, never taken from a request body.
 	trigger.LastFire = nil
 	trigger.RecentFires = nil
-	trigger.Stopped = nil
+	trigger.Stopped, trigger.ScheduleFailures = nil, nil
 	trigger.LastDisabledAt = time.Time{}
 	carryScheduledAt(trigger, &Trigger{})
 
@@ -427,10 +428,7 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 		"workflow_name", logging.SanitizeLogValue(trigger.WorkflowName))
 
 	// Validate trigger configuration
-	if err := tm.validateTrigger(ctx, trigger); err != nil {
-		logger.ErrorCtx(ctx, "Trigger validation failed",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"error", logging.SanitizeLogValue(err.Error()))
+	if err := validateTrigger(trigger, nil, bad); err != nil {
 		return fmt.Errorf("trigger validation failed: %w", err)
 	}
 
@@ -476,12 +474,13 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 // record the update was decided on (writeExistingLocked); when it changed in between, the
 // update is decided again once on the fresh record.
 func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigger) error {
+	bad := badExpressions(trigger)
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
 	status, stopped := trigger.Status, trigger.Stopped
 	err := tm.retryOnChangeLocked(func() error {
 		trigger.Status, trigger.Stopped = status, stopped
-		return tm.updateTriggerLocked(ctx, trigger)
+		return tm.updateTriggerLocked(ctx, trigger, bad)
 	})
 	tm.recordLostCompare(ctx, SetupActionUpdate, trigger, err)
 	return err
@@ -489,7 +488,7 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 
 // updateTriggerLocked is one attempt of UpdateTrigger on this node's copy, reconciled
 // from the store first. Caller holds tm.mutex.
-func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *Trigger) error {
+func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *Trigger, bad map[string]string) error {
 	_ = tm.reconcileFromStoreLocked(ctx) // logged there; this node's copy answers
 
 	tenantID := extractTenantFromContext(ctx)
@@ -531,6 +530,7 @@ func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *
 	// update clears a stop.
 	trigger.LastFire = existingTrigger.LastFire
 	trigger.RecentFires = existingTrigger.RecentFires
+	trigger.ScheduleFailures = nil
 	// A body that names no status keeps the stored one, and so does one that sends back the
 	// error a read answered: stored, either would stop the trigger for good.
 	if trigger.Status == "" || trigger.Status == TriggerStatusError {
@@ -549,10 +549,7 @@ func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *
 	trigger.AuthorizedAt = trigger.UpdatedAt
 
 	// Validate updated configuration
-	if err := tm.validateTrigger(ctx, trigger); err != nil {
-		logger.ErrorCtx(ctx, "Updated trigger validation failed",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"error", logging.SanitizeLogValue(err.Error()))
+	if err := validateTrigger(trigger, existingTrigger, bad); err != nil {
 		return fmt.Errorf("trigger validation failed: %w", err)
 	}
 
@@ -1155,8 +1152,9 @@ func (tm *TriggerManagerImpl) generateExecutionID() string {
 }
 
 // validateTrigger refuses a definition that is not valid, with a SetupError whose message
-// names the field and the reason.
-func (tm *TriggerManagerImpl) validateTrigger(ctx context.Context, trigger *Trigger) error {
+// names the field and the reason. stored is the trigger an update replaces, nil for a create,
+// and bad is badExpressions(trigger).
+func validateTrigger(trigger, stored *Trigger, bad map[string]string) error {
 	if trigger.Name == "" {
 		return invalidDefinition("trigger name is required")
 	}
@@ -1172,7 +1170,10 @@ func (tm *TriggerManagerImpl) validateTrigger(ctx context.Context, trigger *Trig
 	if err := refuseErrorNotify(trigger.ErrorHandling); err != nil {
 		return err
 	}
-	return validateTypeConfig(trigger)
+	if err := validateTypeConfig(trigger); err != nil {
+		return err
+	}
+	return refuseUnknownValues(trigger, stored, bad)
 }
 
 // validateTypeConfig is validateTrigger for the configuration block of the trigger's type.
@@ -1388,6 +1389,8 @@ func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, trigge
 	// revoked trigger is refused above): only a claim resumes it. The last fire is kept
 	// either way.
 	next.Stopped = revocationKeptBy(keptRevocation(trigger), status)
+	next.ScheduleFailures = nil
+	carryScheduledAt(&next, trigger)
 
 	// Update in storage, conditional on the record this was decided on.
 	rule := keepRevocation
@@ -1406,7 +1409,7 @@ func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, trigge
 		tm.forgetCopyLocked(ctx, triggerID)
 	} else {
 		tm.triggers[triggerID] = &next
-		tm.syncHandlerForStatus(ctx, trigger, oldStatus, status)
+		tm.syncHandlerForStatus(ctx, base.t, trigger)
 	}
 	if status == TriggerStatusActive {
 		tm.recordDone(ctx, "trigger.enable", trigger)
@@ -1437,12 +1440,18 @@ func (tm *TriggerManagerImpl) refuseEnable(ctx context.Context, t *Trigger, stat
 }
 
 // syncHandlerForStatus registers or unregisters the trigger with its handler when a
-// status change activates or deactivates a handler-backed trigger. Handler failures
-// are logged and never fail the status update.
-func (tm *TriggerManagerImpl) syncHandlerForStatus(ctx context.Context, trigger *Trigger, oldStatus, status TriggerStatus) {
+// status change of old activates or deactivates a handler-backed trigger. A schedule that
+// error_handling stopped is armed anew: the due time it holds came while it was stopped.
+// Handler failures are logged and never fail the status update.
+func (tm *TriggerManagerImpl) syncHandlerForStatus(ctx context.Context, old, trigger *Trigger) {
+	oldStatus, status := old.Status, trigger.Status
+	if old.scheduleStopped() {
+		tm.unregisterActiveLocked(ctx, old, "failed to unregister a stopped schedule")
+		oldStatus = TriggerStatusInactive
+	}
 	logger := tm.logger.WithTenant(logging.SanitizeLogValue(trigger.TenantID))
 	// Handle handler registration/unregistration for every handler-backed trigger type
-	if trigger.Type == TriggerTypeSchedule || trigger.Type == TriggerTypeWebhook || trigger.Type == TriggerTypeSIEM {
+	if slices.Contains([]TriggerType{TriggerTypeSchedule, TriggerTypeWebhook, TriggerTypeSIEM}, trigger.Type) {
 		if status == TriggerStatusActive && oldStatus != TriggerStatusActive {
 			// Register with scheduler when activating
 			if err := tm.registerTriggerWithHandler(ctx, trigger); err != nil {
@@ -1967,6 +1976,7 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		// Fire-time record (fire.go).
 		trigger.LastFire = stored.LastFire
 		trigger.RecentFires = stored.RecentFires
+		trigger.ScheduleFailures = stored.ScheduleFailures
 		trigger.Stopped = stored.Stopped
 		trigger.LastDisabledAt = stored.LastDisabledAt
 		trigger.ScheduledAt = stored.ScheduledAt

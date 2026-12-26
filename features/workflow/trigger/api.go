@@ -135,10 +135,11 @@ func (api *APIHandler) handleCreateTrigger(w http.ResponseWriter, r *http.Reques
 	// whether that id is taken; it learns nothing else, and generated ids are random.
 
 	if err := api.triggerManager.CreateTrigger(ctx, &trigger); err != nil {
-		logger.ErrorCtx(ctx, "Failed to create trigger", "error", logging.SanitizeLogValue(err.Error()))
 		if api.sendSetupError(w, err) {
+			logger.WarnCtx(ctx, "Trigger create refused", "error", logging.SanitizeLogValue(err.Error()))
 			return
 		}
+		logger.ErrorCtx(ctx, "Failed to create trigger", "error", logging.SanitizeLogValue(err.Error()))
 		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to create trigger", nil)
 		return
 	}
