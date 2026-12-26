@@ -4623,11 +4623,17 @@ in each condition, and a value above 0 in a `threshold`; an `id` has no `/`, `\`
 trigger with a webhook credential has at most 190 bytes, no null byte and none of `: * ? < > | "`,
 because the credential is stored under a name that holds it.
 
-`error_handling.on_error` is `continue`, `pause` or `disable`. A trigger sends no notification:
+`error_handling.on_error` is `continue`, `pause` or `disable`; only `pause` and `disable` stop the
+schedule after a failed start. A trigger sends no notification:
 `on_error` `notify` and a non-empty `error_handling.notification_channels` are refused on a create
 and an update with `400` and code `notify_unsupported`. A trigger that an earlier release stored
 with them stays readable: it is answered with no channels and with `on_error` `continue` in place
 of `notify`, which is what it does, and an update can send that back.
+
+These fields are only stored with the trigger and answered as sent: `workflow_path`,
+`concurrency`, `conditions` (the field of the trigger, not `siem.conditions`), `monitoring`,
+`error_handling.retry_policy`, `siem.priority`, `siem.aggregation.count_by`, and of the `webhook`
+block `method`, `headers`, `content_type`, `rate_limit` and `allowed_ips`.
 
 `timezone` is an IANA time zone name (`Europe/Berlin`, `UTC`). A create, and an update that
 changes the time zone, refuse `Local` (also `localtime` and `posixrules`) with
