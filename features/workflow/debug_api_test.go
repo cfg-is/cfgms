@@ -3,14 +3,11 @@
 package workflow
 
 import (
-	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -18,6 +15,7 @@ import (
 
 	"github.com/cfgis/cfgms/pkg/logging"
 	_ "github.com/cfgis/cfgms/pkg/logging/providers/file" // registers the "file" provider used by this test
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // TestDebugAPI_SanitizesActionInLogFile covers the log-injection finding at
@@ -52,7 +50,7 @@ import (
 //
 // Global logging state is process-wide, so this test cannot run t.Parallel().
 func TestDebugAPI_SanitizesActionInLogFile(t *testing.T) {
-	tmpDir := logToFile(t)
+	tmpDir := pkgtesting.LogToFile(t)
 
 	engine := NewEngine(nil, logging.NewNoopLogger(), nil, nil, nil, nil, nil)
 	debugEngine := NewDebugEngine(engine, logging.NewNoopLogger())
@@ -73,7 +71,7 @@ func TestDebugAPI_SanitizesActionInLogFile(t *testing.T) {
 
 	require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
 
-	entries := readLogEntries(t, tmpDir)
+	entries := pkgtesting.ReadLogEntries(t, tmpDir)
 	found := false
 	for _, e := range entries {
 		if e["message"] != "Failed to execute debug step" {
@@ -91,34 +89,4 @@ func TestDebugAPI_SanitizesActionInLogFile(t *testing.T) {
 		require.Equal(t, logging.SanitizeLogValue(string(controlAction)), actionVal)
 	}
 	require.True(t, found, "expected a 'Failed to execute debug step' log entry with an action field")
-}
-
-// readLogEntries reads every JSON-lines log file under dir and decodes each
-// line into a generic map for field-level assertions.
-func readLogEntries(t *testing.T, dir string) []map[string]interface{} {
-	t.Helper()
-	files, err := os.ReadDir(dir)
-	require.NoError(t, err)
-
-	var entries []map[string]interface{}
-	for _, f := range files {
-		if f.IsDir() {
-			continue
-		}
-		file, err := os.Open(filepath.Join(dir, f.Name()))
-		require.NoError(t, err)
-		scanner := bufio.NewScanner(file)
-		for scanner.Scan() {
-			line := scanner.Bytes()
-			if len(bytes.TrimSpace(line)) == 0 {
-				continue
-			}
-			var entry map[string]interface{}
-			require.NoError(t, json.Unmarshal(line, &entry))
-			entries = append(entries, entry)
-		}
-		require.NoError(t, scanner.Err())
-		require.NoError(t, file.Close())
-	}
-	return entries
 }

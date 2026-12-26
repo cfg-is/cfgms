@@ -456,8 +456,10 @@ A workflow execution payload can hold a person's run signature (the key `run_sig
 in `run_origin`, and in its nested `by`). The controller removes it in the background from
 the records of every tenant and status. It also shortens older error texts there: in the
 error fields of a run and of its steps and retries, at any depth, a text with one of
-`business.StoredErrorValueMarkers` gets the form of those written now. Error texts written now name a condition or a template as the workflow's author wrote it,
-and count the passes of a for loop from 1. Nothing else in a record changes. A pass runs
+`business.StoredErrorValueMarkers` gets the form of those written now. Error texts written
+now name a condition or a template as the workflow's author wrote it, count the passes of a
+for loop from 1, and name the run variable or the field of a step that was refused, not its
+value. Nothing else in a record changes. A pass runs
 when the controller starts, then every hour, and 5 minutes after a pass that failed. A
 payload that contains the key or a marker and is not readable JSON, or whose `run_origin`
 or nested `by` is no JSON object while the key is looked for, is left as it is; each pass
@@ -475,13 +477,13 @@ On SQLite, SQL triggers on `workflow_executions` record in `script_run_text_eras
 database file has to be compacted when a payload that contains those bytes in its run
 origin, or a marker in its errors, is changed or deleted, by whatever write: the
 cleanup, a later state of the execution, or pruning. The first open of an older database
-(schema version 6 of the SQLite provider) records it too. The script run store compacts
+(schema version 7 of the SQLite provider) records it too. The script run store compacts
 the file afterwards.
 
 ## Cleanup of Stored Log Entries
 
-The controller brings older entries of the workflow engine and the webhook trigger in its
-own log files to the form of those written now (`workflow.PresentLogForm`): an entry names
+The controller brings older entries of the workflow engine, its API providers and the
+webhook trigger in its own log files to the form of those written now (`workflow.PresentLogForm`): an entry names
 variables and expressions, and a full error keeps its time, step, error and stack trace.
 What entries written now do not have is cut or is `[removed]`. Every other entry stays byte for byte.
 

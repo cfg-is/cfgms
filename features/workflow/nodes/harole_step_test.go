@@ -382,7 +382,7 @@ func TestSetHARoleNode_TenantMismatch_Refused(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
 	assert.Contains(t, err.Error(), authenticatedTenant)
-	assert.Contains(t, err.Error(), attackerTenant)
+	assert.NotContains(t, err.Error(), attackerTenant, "the error does not repeat the tenant that was asked for")
 
 	// Tenant B's config must be unchanged — the step must not have acted on it.
 	unchanged := readStewardConfig(t, store, attackerTenant, stewardID)

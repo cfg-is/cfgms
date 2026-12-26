@@ -14,11 +14,11 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
-// currentSchemaVersion is the version recordSchemaVersion writes. Version 6 records that
+// currentSchemaVersion is the version recordSchemaVersion writes. Version 7 records that
 // a database that an earlier version wrote was marked for compaction once. An earlier
 // version has fewer or no triggers on workflow_executions (executionEraseTriggersDDL), so
 // a payload that was changed or deleted may have left bytes in the file without a mark.
-const currentSchemaVersion = 6
+const currentSchemaVersion = 7
 
 // tableExists reports whether the named table is present in the SQLite catalog.
 func tableExists(ctx context.Context, db *sql.DB, name string) (bool, error) {
