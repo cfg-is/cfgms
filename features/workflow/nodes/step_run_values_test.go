@@ -261,6 +261,7 @@ func TestEveryInjectedStepKind_HasACase(t *testing.T) {
 		workflow.WithPublicationVerifier(f.publisher.verifier()), everyStepPermission())
 	t.Cleanup(f.engine.Shutdown)
 	injected := map[workflow.StepType]bool{}
+	var refused []workflow.StepType
 	for _, value := range pkgtesting.StringConstants(t, "../types.go", "StepType") {
 		kind := workflow.StepType(value)
 		vw := &workflow.VersionedWorkflow{
@@ -271,13 +272,19 @@ func TestEveryInjectedStepKind_HasACase(t *testing.T) {
 		f.publisher.publish(t, rsRunTenant, vw)
 		exec, err := f.start(vw, nil)
 		if err != nil {
-			continue // refused for its missing config, before an executor is asked
+			// A step that calls workflows: the publication of this version does not verify.
+			require.ErrorIs(t, err, workflow.ErrCallingVersionNotVerified, "step type %s", kind)
+			refused = append(refused, kind)
+			continue
 		}
 		waitExecution(t, exec)
 		if strings.Contains(exec.GetError(), "executor not configured") {
 			injected[kind] = true
 		}
 	}
+	// The engine runs these kinds itself, so none of them needs a case here.
+	assert.ElementsMatch(t, []workflow.StepType{workflow.StepTypeWorkflow, workflow.StepTypeErrorWorkflow,
+		workflow.StepTypeComposite}, refused)
 	require.True(t, injected[workflow.StepTypeTransform])
 	delete(injected, workflow.StepTypeTransform)
 	for kind := range injected {
