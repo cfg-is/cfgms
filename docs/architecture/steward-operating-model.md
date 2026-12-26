@@ -1273,7 +1273,7 @@ does not resolve to one, or to one in a terminal status. This holds on any contr
 of a cluster: a steward in the node's own live registry is judged by its
 [fleet status](controller-operating-model.md#fleet-status), and one that is not there (it
 registered or is connected through a peer node) by its record in the shared durable
-steward store.
+steward store. A steward whose record cannot be read is refused in both cases.
 
 The response is filtered per requesting steward, unlike the fleet-wide manifest:
 `revoked_serials` is served in full (a narrower list could only reduce coverage, and
