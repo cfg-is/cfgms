@@ -2,31 +2,58 @@
 // Copyright 2026 Jordan Ritz
 
 // Package sqlitefile holds what the controller-side SQLite open sites share: the
-// owner-only file mode (Prepare) for every site and, for the sites that call
-// Open, a lock wait on every pooled connection and a single-connection pin for an
-// in-memory target. It is stateless and is not a storage provider.
+// owner-only file mode (Prepare) for every site, the time a connection waits for a
+// lock (LockWait), a transaction that takes the write lock before it reads
+// (InImmediateTx), the directory of SQLite's temporary files (TempDir) and, for the
+// sites that call Open, a single-connection pin for an in-memory target. It keeps no
+// state but a mutex, and is not a storage provider.
+//
+// Nothing in the controller process may open and close a database file, or its -wal or
+// -shm file, that a pool has open: not to create it, check it, measure it or copy it. On
+// Linux and macOS the locks of SQLite are POSIX advisory locks, which belong to the process
+// and the file and not to the handle, so closing any handle of the file drops the locks of
+// every pool of the process on it (https://www.sqlite.org/howtocorrupt.html, section 2.2).
+// Another program that then opens the database takes itself for its only user and deletes
+// the write-ahead log when it closes it. The pools go on writing to the deleted log: their
+// writes report success and are lost, and the file can end up damaged. Use os.Stat, which
+// opens nothing, or a statement on a pool.
 package sqlitefile
 
 import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"syscall"
+	"time"
 
 	_ "modernc.org/sqlite" // registers the "sqlite" database/sql driver
 )
 
-// lockWaitPragma matches the busy_timeout the SQLite provider's main pool uses
-// on the same database file.
-const lockWaitPragma = "_pragma=busy_timeout(15000)"
+// LockWait is how long a connection to the controller's database file waits for a lock
+// before its statement fails with SQLITE_BUSY. The run store compacts the file while the
+// controller runs (features/controller/run) and holds the write lock meanwhile, for
+// minutes on a large file, so every pool on the file waits longer than that. A statement
+// whose context ends earlier fails at that time: a write that must not wait this long
+// gets a context with a deadline. One that takes effect at that very time is reported as
+// failed too. A transaction that has read before it writes does not
+// wait at all; see InImmediateTx.
+const LockWait = 10 * time.Minute
+
+// LockWaitPragma is the DSN parameter that sets LockWait on every connection of a pool.
+// A PRAGMA run through the pool would reach one connection only.
+func LockWaitPragma() string {
+	return fmt.Sprintf("_pragma=busy_timeout(%d)", LockWait.Milliseconds())
+}
 
 // Open opens dsnOrPath with the "sqlite" driver and returns a pinged pool.
-// The database file is pre-created owner-only (see Prepare). The DSN carries a
-// 15000 ms busy_timeout, so every pooled connection waits up to that long for a
-// write lock instead of failing with SQLITE_BUSY; a PRAGMA run through the pool
-// would reach one connection only. An in-memory target (see IsMemoryDSN: an
+// The database file is pre-created owner-only (see Prepare). Every pooled
+// connection waits up to LockWait for a lock. An in-memory target (see IsMemoryDSN: an
 // empty name, ":memory:", or a "file:" URI in which the last mode= parameter of
 // the query, which ends at "#", is memory) is pinned to one connection (see
 // pinToOneConnection); for an empty or ":memory:" name the caller's query is
@@ -58,20 +85,20 @@ func PrepareAndOpen(dsnOrPath string) (*sql.DB, error) {
 	return sql.Open("sqlite", dsnOrPath)
 }
 
-// lockWaitDSN returns dsnOrPath carrying lockWaitPragma, and whether it names
+// lockWaitDSN returns dsnOrPath carrying LockWaitPragma, and whether it names
 // an in-memory database. A bare path stays bare, so SQLite opens it as written;
 // with a "file:" prefix SQLite would read it as a URI, decode %XX and cut the
 // name at "#".
 func lockWaitDSN(dsnOrPath string) (dsn string, inMemory bool) {
 	// A name fileName refuses is not in memory: Prepare returns the error.
 	if name, err := fileName(dsnOrPath); err == nil && (name == "" || name == ":memory:") {
-		return "file::memory:?" + lockWaitPragma, true
+		return "file::memory:?" + LockWaitPragma(), true
 	}
 	sep := "?"
 	if strings.Contains(dsnOrPath, "?") {
 		sep = "&"
 	}
-	return dsnOrPath + sep + lockWaitPragma, IsMemoryDSN(dsnOrPath)
+	return dsnOrPath + sep + LockWaitPragma(), IsMemoryDSN(dsnOrPath)
 }
 
 // IsMemoryDSN reports whether SQLite opens dsnOrPath as an in-memory database.
@@ -224,7 +251,10 @@ func FilePath(dsnOrPath string) string {
 // fileName): a "file:" DSN is resolved as a URI filename, so a %XX escape, a
 // "#" or a "//localhost" authority names the same file for both. A "file:" DSN
 // with an authority SQLite refuses, or with a name that decodes to a NUL byte,
-// is an error and no file is created. An existing file is left untouched. In-memory targets
+// is an error and no file is created. An existing file is left untouched; on Unix it
+// is not even opened, which would drop the locks of the pools on it (see the package
+// comment). One that this process may not read and write is an error, because SQLite would
+// open it read-only and report nothing. In-memory targets
 // (see IsMemoryDSN: an empty name, ":memory:", or a "file:" URI in which the
 // last mode= parameter of the query, which ends at "#", is memory) are ignored;
 // every other DSN, a bare path with any query included, is a file. Call it
@@ -238,11 +268,35 @@ func Prepare(dsnOrPath string) error {
 	if err != nil {
 		return err
 	}
-	path := filepath.Clean(name)
-	// #nosec G304 -- operator-configured database path (storage config/DSN); same target sql.Open opens next
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
+	return createOrCheck(filepath.Clean(name))
+}
+
+// createMu serialises createOrCheck. A caller opens its pool only after createOrCheck has
+// returned, so no pool of this process has the file open while the handle that created it
+// is still to be closed.
+var createMu sync.Mutex
+
+// createOrCheck creates the file at path owner-only, or checks an existing one. The open
+// follows a symlink that points to no file and creates its target; with O_EXCL it would
+// fail there. If another process creates the file between the check and the open, closing it
+// here drops none of the locks of that process. A pool of this process can create it there
+// only when the database was deleted under it, and is then lost anyway.
+func createOrCheck(path string) error {
+	createMu.Lock()
+	defer createMu.Unlock()
+	info, err := os.Stat(path)
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		// #nosec G304 -- operator-configured database path (storage config/DSN); same target sql.Open opens next
+		f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
+		if err != nil {
+			return err
+		}
+		return f.Close()
+	case err != nil:
 		return err
+	case info.IsDir():
+		return &fs.PathError{Op: "open", Path: path, Err: syscall.EISDIR}
 	}
-	return f.Close()
+	return checkReadWrite(path)
 }

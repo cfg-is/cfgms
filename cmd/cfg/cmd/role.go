@@ -25,6 +25,18 @@ type roleConfig struct {
 	Fragment  json.RawMessage `json:"fragment"`
 	CreatedAt string          `json:"created_at,omitempty"`
 	CreatedBy string          `json:"created_by,omitempty"`
+
+	// NotApplied is the controller's reason why the role reaches no steward; empty
+	// when the role applies.
+	NotApplied string `json:"not_applied,omitempty"`
+}
+
+// warnRoleNotApplied prints the controller's reason to stderr when rc is not applied.
+func warnRoleNotApplied(cmd *cobra.Command, rc roleConfig) {
+	if rc.NotApplied == "" {
+		return
+	}
+	_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: role %q is not applied: %s\n", rc.Name, escapeControl(rc.NotApplied))
 }
 
 var (
@@ -62,9 +74,10 @@ A role config couples a selector expression with a StewardConfig fragment.
 During config resolution (S4) matching stewards receive the fragment merged
 into their effective config.
 
-assign, revoke and assigned manage the RBAC roles of an account (see their help).
+assign, revoke and assigned manage the RBAC roles of an account, and set-query-set
+sets the query set of an RBAC role (see their help).
 
-Supported sub-commands: create, ls, show, delete, assign, revoke, assigned`,
+Supported sub-commands: create, ls, show, delete, assign, revoke, assigned, set-query-set`,
 }
 
 // roleCreateCmd implements cfg role create <name> --selector <expr> --config <file>.
@@ -73,7 +86,9 @@ var roleCreateCmd = &cobra.Command{
 	Short: "Create a role config",
 	Long: `Create a role config with a selector and a StewardConfig fragment file.
 
-The selector expression uses the same syntax as 'cfg steward select'.
+The selector expression uses the same syntax as 'cfg steward select', except
+that it takes no tenant path: a role applies to stewards of its own tenant only,
+and a selector that names a tenant is refused.
 The config file must be a YAML file containing a StewardConfig fragment
 (partial config — steward ID is not required).
 
@@ -91,6 +106,9 @@ var roleLsCmd = &cobra.Command{
 	Use:   "ls",
 	Short: "List role configs",
 	Long: `List all role configs for the authenticated tenant.
+
+A role that applies to no steward because its selector names another tenant is
+listed, with a warning on stderr.
 
 Examples:
   cfg role ls --url https://controller.example.com --bundle /path/to/admin.bundle.yaml`,
@@ -252,6 +270,9 @@ func runRoleLs(cmd *cobra.Command, _ []string) error {
 	for _, e := range apiResp.Errors {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: role %q unreadable: %q\n", e.Name, e.Reason)
 	}
+	for _, rc := range apiResp.Data {
+		warnRoleNotApplied(cmd, rc)
+	}
 
 	if len(apiResp.Data) == 0 {
 		_, _ = fmt.Fprintln(cmd.OutOrStdout(), "No role configs found.")
@@ -297,6 +318,7 @@ func runRoleShow(cmd *cobra.Command, args []string) error {
 	}
 
 	rc := apiResp.Data
+	warnRoleNotApplied(cmd, rc)
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Name:      %s\n", rc.Name)
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Selector:  %s\n", rc.Selector)
 	if rc.CreatedBy != "" {

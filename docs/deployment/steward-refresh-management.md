@@ -5,6 +5,14 @@ complete a **registration-refresh** challenge to regain fleet membership. Depend
 the tenant's configured refresh policy, these requests may be queued for manual
 operator review.
 
+The same queue serves a second purpose. After `cfg steward rotate-credentials <steward-id>`
+a running steward asks for a refresh too, and that request always waits for an approval,
+whatever the policy says. Approving it gives the steward a new client certificate and
+replaces its signing certificates with the controller's current one, without a restart.
+This is how a steward that missed two or more signing certificate rotations is brought
+back; the steps, and the case in which they are needed twice, are in
+[Offline Steward Recovery](../security/certificate-rotation.md#offline-steward-recovery).
+
 This guide covers the `cfg steward refresh` commands for managing the refresh approval
 queue and the per-tenant refresh policy.
 
@@ -54,10 +62,33 @@ cfg steward refresh reject refresh-1750001234567
 cfg steward refresh reject refresh-1750001234567 --reason "Device decommissioned"
 ```
 
+## Decommissioned stewards
+
+A decommission is final for the steward's record. The controller refuses every refresh
+request of a decommissioned steward with `403`, whatever the tenant's refresh policy says,
+so no new request of it appears for approval. A request that was waiting for an approval,
+or was approved and not yet collected, is set to `expired` by the decommission: it can no
+longer be approved, and its certificate is not delivered.
+
+The device can be enrolled again, and is then a new steward with a new steward ID. The
+steward on the device does not do this by itself: it keeps its stored identity and asks
+for a refresh again every hour. To enroll the device again, on the device:
+
+1. Run `cfgms-steward prepare-image`. It stops the steward service, removes the stored
+   identity and keeps the registration token (see
+   [Preparing a Steward Image](steward-image-preparation.md)).
+2. Start the service. The steward registers with its token, through the tenant's normal
+   registration approval. If the token was revoked or has expired, reinstall the steward
+   with a valid one.
+
+An archived steward is different: it comes back through a refresh that you approve, with
+the same steward ID.
+
 ## Refresh Policy
 
 The refresh policy controls how the controller handles incoming refresh requests for
-a given tenant. It can be set per-tenant.
+a given tenant. It can be set per-tenant. It has no effect on a revoked or decommissioned
+steward: those are always refused.
 
 ### Policy modes
 

@@ -139,8 +139,6 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 | `CFGMS_CERT_SERVER_COMMON_NAME` | `certificate.server.common_name` |
 | `CFGMS_CERT_SERVER_ORGANIZATION` | `certificate.server.organization` |
 | `CFGMS_CERT_PUBLIC_API_SOURCE` | `certificate.public_api.source` |
-| `CFGMS_CERT_PUBLIC_API_CERT_PATH` | `certificate.public_api.cert_path` |
-| `CFGMS_CERT_PUBLIC_API_KEY_PATH` | `certificate.public_api.key_path` |
 
 #### `certificate.server`
 
@@ -159,11 +157,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 
 | YAML field | Type | Default | Req | Description |
 |---|---|---|---|---|
-| `source` | string | `"internal"` (via `GetPublicAPISource`) | optional | `internal` (CA-generated) or `external` (load from files) |
-| `cert_path` | string | `""` | cond | Certificate file path, required when `source: external` |
-| `key_path` | string | `""` | cond | Private key file path, required when `source: external` |
-| `common_name` | string | `""` | optional | CN for the public API certificate |
-| `dns_names` | list[string] | `[]` | optional | Subject Alternative Name DNS entries |
+| `source` | string | `"internal"` | optional | `internal`: the controller CA issues the certificate. Any other value fails startup (`ValidatePublicAPISource`). The names come from [`certificate.server`](#certificateserver). |
 
 #### `certificate.internal`
 
@@ -537,7 +531,7 @@ acts on each key.
 | `steward` | object | see [`steward`](#steward-section) | **required** | steward | Steward identity and runtime settings |
 | `resources` | list[object] | `[]` | **required** | steward | Resources to manage (an empty list is valid for a controller-connected steward) |
 | `modules` | map[string]string | `{}` | optional | steward | Custom module paths: `module_name: /path/to/binary` |
-| `required_modules` | list[object] | `[]` | optional | controller | Module bundles that must be present and approved in the controller cache before this cfg can be deployed (`features/controller/modules/resolution/resolution.go` `ResolveCfgRequiredModules`). Each entry is a [`RequiredModule`](#required_modules-entries). |
+| `required_modules` | list[object] | `[]` | optional | controller, steward | Module bundles that must be present and approved in the controller cache before this cfg can be deployed (`features/controller/modules/resolution/resolution.go` `ResolveCfgRequiredModules`). The steward gets the list with its configuration and installs what it does not have. Each entry is a [`RequiredModule`](#required_modules-entries). |
 
 #### `required_modules[]` entries
 
@@ -794,6 +788,7 @@ Run inside `LoadWithPath` at startup, in this order:
 | `Config.ValidateDeploymentRings` | Ring names match `^[a-z][a-z0-9-]{0,31}$`, are unique, and `fallback_ring` names a declared ring |
 | `Config.ValidateExecutionSecurity` | `security_profile` is `development`, `test`, or `public-beta`. `public-beta` additionally requires `execution.require_signed_adhoc: true`, a `transport` block, `certificate.enable_cert_management: true`, and `transport.use_cert_manager: true`. |
 | `ValidateCAPath` | The final component of `certificate.ca_path` is `ca` |
+| `CertificateConfig.ValidatePublicAPISource` | `certificate.public_api.source` is `internal` or unset. Also runs at server start. |
 | `Config.ValidateWebAuthn` | `rp_origins` non-empty and all `https://` when `rp_id` is set; `rp_origins` without `rp_id` is rejected; no `allow_software_authenticators.tenants` entry is empty or padded with whitespace |
 | `Config.ValidateSessionKeyAlgorithms` | `session_key_algorithms`, when set, is non-empty and names only `ES384` or `ES256` |
 | `Config.ValidateStewardBinaryDownload` | A set `steward_binary_download.max_concurrent` is at least 1. A lower value fails load (`steward_binary_download.max_concurrent must be at least 1, got <n>`) and the controller does not start. |

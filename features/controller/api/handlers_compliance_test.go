@@ -15,11 +15,17 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/features/controller/service"
 	reportsprovider "github.com/cfgis/cfgms/features/reports/provider"
+	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	eginterfaces "github.com/cfgis/cfgms/pkg/entitygraph/interfaces"
 	egsqlite "github.com/cfgis/cfgms/pkg/entitygraph/providers/sqlite"
 	egtypes "github.com/cfgis/cfgms/pkg/entitygraph/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // setupComplianceTestServer creates a test server with a real DataProvider backed
@@ -29,7 +35,12 @@ import (
 func setupComplianceTestServer(t *testing.T) (*Server, *egsqlite.SQLiteEntityGraphProvider) {
 	t.Helper()
 	server := setupTestServer(t)
+	return server, attachComplianceProvider(t, server)
+}
 
+// attachComplianceProvider gives server the DataProvider of setupComplianceTestServer.
+func attachComplianceProvider(t *testing.T, server *Server) *egsqlite.SQLiteEntityGraphProvider {
+	t.Helper()
 	path := filepath.Join(t.TempDir(), "eg.db")
 	egProvider, err := egsqlite.NewSQLiteEntityGraphProvider(path)
 	require.NoError(t, err, "failed to create test entity graph provider")
@@ -41,7 +52,7 @@ func setupComplianceTestServer(t *testing.T) (*Server, *egsqlite.SQLiteEntityGra
 
 	dp := reportsprovider.New(egProvider, logging.NewNoopLogger())
 	server.SetDataProvider(dp)
-	return server, egProvider
+	return egProvider
 }
 
 // storeDNAPair records one drift-diff observation for deviceID's fragment
@@ -116,13 +127,13 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 
 	// [REQUIRED AC TEST] A steward with real detected drift (fixture DNA history
 	// showing a genuine attribute change) reports non-compliant status even though
-	// its connection status is "online."
-	t.Run("drift detected reports non-compliant even when online", func(t *testing.T) {
+	// its connection status is "active."
+	t.Run("drift detected reports non-compliant even when active", func(t *testing.T) {
 		server, sm := setupComplianceTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
 
-		// Register the steward as "online" — liveness says it is healthy.
-		require.NoError(t, server.controllerService.RegisterSteward("drifted-steward", "test-tenant", "addr-1", "online"))
+		// Register the steward as "active" — liveness says it is healthy.
+		require.NoError(t, server.controllerService.RegisterSteward("drifted-steward", "test-tenant", "addr-1", "active"))
 
 		// Store two DNA snapshots with a changed network fragment. A hostname change
 		// produces SeverityWarning; combined with 3 pairs we need ≥3 warning events to
@@ -143,7 +154,7 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 		// Compliance must reflect the drift signal, not liveness.
 		assert.NotEqual(t, "compliant", resp.Status, "drifted-steward should not report compliant")
 		// Liveness must remain available separately.
-		assert.Equal(t, "online", resp.ConnectionStatus, "connection_status must reflect the actual liveness")
+		assert.Equal(t, "active", resp.ConnectionStatus, "connection_status must reflect the actual liveness")
 	})
 
 	// [REQUIRED AC TEST] A steward with no drift and no history reports compliant
@@ -153,10 +164,10 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 		server, _ := setupComplianceTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
 
-		// Register as "offline" — liveness says it is down. No DNA records exist.
-		require.NoError(t, server.controllerService.RegisterSteward("offline-no-drift", "test-tenant", "addr-2", "offline"))
+		// Register as "lost" — liveness says it is down. No DNA records exist.
+		require.NoError(t, server.controllerService.RegisterSteward("lost-no-drift", "test-tenant", "addr-2", "lost"))
 
-		req := httptest.NewRequest("GET", "/api/v1/stewards/offline-no-drift/compliance", nil)
+		req := httptest.NewRequest("GET", "/api/v1/stewards/lost-no-drift/compliance", nil)
 		req.Header.Set("X-API-Key", apiKey)
 		rec := httptest.NewRecorder()
 		server.router.ServeHTTP(rec, req)
@@ -169,7 +180,7 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 		// No drift events → score=1.0 → RiskLevelLow → compliant.
 		assert.Equal(t, "compliant", resp.Status)
 		// Connection status is still visible separately.
-		assert.Equal(t, "offline", resp.ConnectionStatus)
+		assert.Equal(t, "lost", resp.ConnectionStatus)
 	})
 
 	// [REQUIRED AC TEST] A steward with one fixture critical-severity drift event
@@ -251,6 +262,48 @@ func TestHandleGetStewardCompliance(t *testing.T) {
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 		assert.NotEmpty(t, resp.LastChecked)
 	})
+
+	t.Run("last_checked of a steward a peer serves is its recorded heartbeat", func(t *testing.T) {
+		p := newPeerServedSteward(t, true)
+		attachComplianceProvider(t, p.server)
+		beat := p.recordHeartbeatAge(t, 6*time.Minute)
+
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/"+p.id+"/compliance", nil)
+		req.Header.Set("X-API-Key", NewEphemeralTestKey(t, p.server, []string{"steward:read-compliance"}, "msp-a", 5*time.Minute))
+		rec := httptest.NewRecorder()
+		p.server.router.ServeHTTP(rec, req)
+
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp ComplianceStatusResponse
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.Equal(t, beat.UTC().Format(time.RFC3339), resp.LastChecked)
+	})
+}
+
+// A steward this node loaded as lost and that connected to a peer node since is active in
+// its durable record: both compliance routes show it active, not lost.
+func TestHandleGetStewardCompliance_LostEntryOnAPeerNodeIsNotLost(t *testing.T) {
+	server, _ := setupComplianceTestServer(t)
+	store := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	server.stewardStore = store
+	apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
+	require.NoError(t, server.controllerService.RegisterSteward("peer-steward", "test-tenant", "addr", "lost"))
+	require.NoError(t, store.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "peer-steward", TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+	}))
+
+	for _, path := range []string{"/compliance", "/compliance/report"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/peer-steward"+path, nil)
+		req.Header.Set("X-API-Key", apiKey)
+		rec := httptest.NewRecorder()
+		server.router.ServeHTTP(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var resp struct {
+			ConnectionStatus string `json:"connection_status"`
+		}
+		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+		assert.Equal(t, "active", resp.ConnectionStatus, path)
+	}
 }
 
 func TestHandleGetStewardCompliance_TenantIsolation(t *testing.T) {
@@ -364,7 +417,7 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 		server, sm := setupComplianceTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
 
-		require.NoError(t, server.controllerService.RegisterSteward("drifted-report", "test-tenant", "addr-2", "online"))
+		require.NoError(t, server.controllerService.RegisterSteward("drifted-report", "test-tenant", "addr-2", "active"))
 		storeDNAPair(t, sm, "drifted-report", "security:firewall_rules", "allow-all", "deny-all")
 
 		req := httptest.NewRequest("GET", "/api/v1/stewards/drifted-report/compliance/report", nil)
@@ -378,7 +431,7 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 		assert.Equal(t, "critical", resp.Status)
 		// Liveness is present separately; drift drove the status, not the connection.
-		assert.Equal(t, "online", resp.ConnectionStatus)
+		assert.Equal(t, "active", resp.ConnectionStatus)
 	})
 
 	// Storage-failure path for the report handler: same mechanism as
@@ -387,7 +440,7 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 		server, sm := setupComplianceTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
 
-		require.NoError(t, server.controllerService.RegisterSteward("report-storage-down", "test-tenant", "addr-4", "online"))
+		require.NoError(t, server.controllerService.RegisterSteward("report-storage-down", "test-tenant", "addr-4", "active"))
 		require.NoError(t, sm.Close(), "closing the storage manager must succeed")
 
 		req := httptest.NewRequest("GET", "/api/v1/stewards/report-storage-down/compliance/report", nil)
@@ -405,9 +458,9 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 		server, _ := setupComplianceTestServer(t)
 		apiKey := NewTestKey(t, server, []string{"steward:read-compliance"})
 
-		require.NoError(t, server.controllerService.RegisterSteward("s-offline", "test-tenant", "addr-3", "offline"))
+		require.NoError(t, server.controllerService.RegisterSteward("s-lost", "test-tenant", "addr-3", "lost"))
 
-		req := httptest.NewRequest("GET", "/api/v1/stewards/s-offline/compliance/report", nil)
+		req := httptest.NewRequest("GET", "/api/v1/stewards/s-lost/compliance/report", nil)
 		req.Header.Set("X-API-Key", apiKey)
 		rec := httptest.NewRecorder()
 		server.router.ServeHTTP(rec, req)
@@ -416,10 +469,10 @@ func TestHandleGetStewardComplianceReport(t *testing.T) {
 
 		var resp ComplianceReportResponse
 		require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
-		// No DNA history → compliant, even though offline.
+		// No DNA history → compliant, even though lost.
 		assert.Equal(t, "compliant", resp.Status)
 		// Connection status is the real liveness — not mislabeled as compliance.
-		assert.Equal(t, "offline", resp.ConnectionStatus)
+		assert.Equal(t, "lost", resp.ConnectionStatus)
 	})
 }
 
@@ -725,5 +778,453 @@ func TestHandleGetTenantComplianceDevices(t *testing.T) {
 		rec := get(server, key, "/api/v1/compliance/tenants/tenant-b/devices")
 		assert.Equal(t, http.StatusNotFound, rec.Code)
 		assert.NotContains(t, rec.Body.String(), "s-b")
+	})
+}
+
+// ── Last configuration run ───────────────────────────────────────────────────
+
+const (
+	runResource = "motd-banner-resource"
+	runReason   = "allowed base path does not exist"
+)
+
+// openRunStore opens the SQLite steward store at path.
+func openRunStore(t *testing.T, path string) business.StewardStore {
+	t.Helper()
+	store, err := interfaces.CreateStewardStoreFromConfig("sqlite", map[string]interface{}{"path": path})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	return store
+}
+
+// runComplianceServer is a controller with one steward of tenant-a over store.
+func runComplianceServer(t *testing.T, store business.StewardStore) (*Server, eginterfaces.EntityGraphProvider) {
+	t.Helper()
+	server, egp := setupComplianceTestServer(t)
+	server.stewardStore = store
+	require.NoError(t, server.controllerService.RegisterSteward("s-run", "tenant-a", "addr-a", "online"))
+	return server, egp
+}
+
+func newRunStore(t *testing.T, path string) business.StewardStore {
+	t.Helper()
+	store := openRunStore(t, path)
+	require.NoError(t, store.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "s-run", TenantID: "tenant-a", Status: business.StewardStatusActive,
+	}))
+	return store
+}
+
+// reportRun feeds a run report in the shape it has after the wire round trip.
+func reportRun(t *testing.T, store business.StewardStore, status string, outcomes ...map[string]interface{}) {
+	t.Helper()
+	raw := make([]interface{}, len(outcomes))
+	for i, o := range outcomes {
+		raw[i] = o
+	}
+	service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), &controlplaneTypes.Event{
+		Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", Timestamp: time.Now(),
+		Details: map[string]interface{}{"status": status, "config_version": "v1", "apply_outcomes": raw,
+			"config_id": business.StewardConfigID("tenant-a", "c1")},
+	})
+}
+
+func failedOutcome() map[string]interface{} {
+	return map[string]interface{}{"resource_id": runResource, "module_name": "file", "status": "failed", "error": runReason}
+}
+
+func appliedOutcome() map[string]interface{} {
+	return map[string]interface{}{"resource_id": "other", "module_name": "file", "status": "applied"}
+}
+
+// complianceViews is what the four compliance endpoints and the steward detail answer to
+// one caller.
+type complianceViews struct {
+	status, report, summary, devices, detail *httptest.ResponseRecorder
+}
+
+func getComplianceViews(t *testing.T, server *Server, callerTenant string) complianceViews {
+	t.Helper()
+	key := NewEphemeralTestKey(t, server,
+		[]string{"steward:read", "steward:read-compliance", "compliance:read-summary"}, callerTenant, 5*time.Minute)
+	get := func(path string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1"+path, nil)
+		req.Header.Set("X-API-Key", key)
+		rec := httptest.NewRecorder()
+		server.router.ServeHTTP(rec, req)
+		return rec
+	}
+	return complianceViews{
+		status:  get("/stewards/s-run/compliance"),
+		report:  get("/stewards/s-run/compliance/report"),
+		summary: get("/compliance/summary"),
+		devices: get("/compliance/tenants/" + callerTenant + "/devices"),
+		detail:  get("/stewards/s-run"),
+	}
+}
+
+// assertVerdict checks that all endpoints give want for the one steward, and that the
+// steward detail has the list of the report, which it returns.
+func assertVerdict(t *testing.T, views complianceViews, want, wantAlert string) ComplianceReportResponse {
+	t.Helper()
+	decode := func(rec *httptest.ResponseRecorder, into interface{}) {
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), into))
+	}
+	var status ComplianceStatusResponse
+	var report ComplianceReportResponse
+	var summary ComplianceSummaryResponse
+	var devices TenantComplianceDevicesResponse
+	decode(views.status, &status)
+	decode(views.report, &report)
+	decode(views.summary, &summary)
+	decode(views.devices, &devices)
+
+	assert.Equal(t, want, status.Status)
+	assert.Equal(t, wantAlert, status.AlertLevel)
+	assert.Equal(t, want, report.Status)
+	count := func(bucket string) int {
+		if bucket == want {
+			return 1
+		}
+		return 0
+	}
+	assert.Equal(t, count("compliant"), summary.CompliantDevices)
+	assert.Equal(t, count("warning"), summary.WarningDevices)
+	assert.Equal(t, count("critical"), summary.CriticalDevices)
+	require.Len(t, devices.Devices, 1)
+	assert.Equal(t, want, devices.Devices[0].Status)
+
+	require.Equal(t, http.StatusOK, views.detail.Code, views.detail.Body.String())
+	assert.Equal(t, &StewardComplianceInfo{Status: want, ResourcesNotApplied: report.ResourcesNotApplied,
+		ResourcesNotAppliedOmitted: report.ResourcesNotAppliedOmitted}, decodeData[StewardInfo](t, views.detail).Compliance)
+	return report
+}
+
+func TestCompliance_LastRun(t *testing.T) {
+	wantList := []ResourceNotAppliedResponse{{Resource: runResource, Module: "file", Reason: runReason}}
+
+	t.Run("a failed resource is not compliant and is named", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		reportRun(t, store, "ERROR", failedOutcome(), appliedOutcome())
+
+		report := assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
+		assert.Equal(t, wantList, report.ResourcesNotApplied)
+		assert.Zero(t, report.ResourcesNotAppliedOmitted)
+	})
+
+	t.Run("a failed required module without a resource is named", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), &controlplaneTypes.Event{
+			Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", Timestamp: time.Now(),
+			Details: map[string]interface{}{"status": "ERROR", "config_id": business.StewardConfigID("tenant-a", "c1"), "modules": map[string]interface{}{
+				"widget": map[string]interface{}{"status": "ERROR", "message": runReason},
+			}},
+		})
+
+		report := assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
+		assert.Equal(t, []ResourceNotAppliedResponse{{Module: "widget", Reason: runReason}}, report.ResourcesNotApplied)
+	})
+
+	t.Run("a later clean run clears it", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		reportRun(t, store, "ERROR", failedOutcome())
+		assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
+		reportRun(t, store, "OK", appliedOutcome())
+
+		views := getComplianceViews(t, server, "tenant-a")
+		report := assertVerdict(t, views, "compliant", "info")
+		assert.Empty(t, report.ResourcesNotApplied)
+		assert.Contains(t, views.report.Body.String(), `"resources_not_applied":[]`)
+	})
+
+	t.Run("critical drift stays critical with a clean and a failed run", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, egp := runComplianceServer(t, store)
+		storeDNAPair(t, egp, "s-run", "security:firewall_rules", "on", "off")
+
+		reportRun(t, store, "OK", appliedOutcome())
+		assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "critical", "critical")
+
+		reportRun(t, store, "ERROR", failedOutcome())
+		assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "critical", "critical")
+	})
+
+	t.Run("the verdict survives reopening the stores", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "stewards.db")
+		store := newRunStore(t, path)
+		server, _ := runComplianceServer(t, store)
+		reportRun(t, store, "ERROR", failedOutcome())
+		before := assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
+		require.NoError(t, store.Close())
+
+		restarted, _ := runComplianceServer(t, openRunStore(t, path))
+		after := assertVerdict(t, getComplianceViews(t, restarted, "tenant-a"), "warning", "warning")
+		assert.Equal(t, before.ResourcesNotApplied, after.ResourcesNotApplied)
+		assert.Equal(t, wantList, after.ResourcesNotApplied)
+	})
+
+	t.Run("another tenant sees nothing of the run", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		reportRun(t, store, "ERROR", failedOutcome())
+		assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
+
+		key := NewEphemeralTestKey(t, server, []string{"compliance:read-summary"}, "tenant-b", 5*time.Minute)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/compliance/tenants/tenant-a/devices", nil)
+		req.Header.Set("X-API-Key", key)
+		foreign := httptest.NewRecorder()
+		server.router.ServeHTTP(foreign, req)
+		assert.Equal(t, http.StatusNotFound, foreign.Code)
+
+		views := getComplianceViews(t, server, "tenant-b")
+		assert.Equal(t, http.StatusNotFound, views.status.Code)
+		assert.Equal(t, http.StatusNotFound, views.report.Code)
+		assert.Equal(t, http.StatusNotFound, views.detail.Code)
+		require.Equal(t, http.StatusOK, views.summary.Code)
+		require.Equal(t, http.StatusOK, views.devices.Code)
+		var summary ComplianceSummaryResponse
+		require.NoError(t, json.Unmarshal(views.summary.Body.Bytes(), &summary))
+		assert.Zero(t, summary.TotalDevices)
+		for _, rec := range []*httptest.ResponseRecorder{foreign, views.status, views.report, views.summary, views.devices, views.detail} {
+			assert.NotContains(t, rec.Body.String(), runResource)
+			assert.NotContains(t, rec.Body.String(), runReason)
+			assert.NotContains(t, rec.Body.String(), "s-run")
+		}
+	})
+
+	t.Run("the new tenant of a moved steward reads no detail of the run", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		reportRun(t, store, "ERROR", failedOutcome())
+		require.NoError(t, store.UpdateStewardTenant(context.Background(), "s-run", "tenant-a", "tenant-b"))
+
+		// This node's entry names the old tenant until the move has updated it too.
+		before := getComplianceViews(t, server, "tenant-a")
+		assert.Equal(t, http.StatusNotFound, before.report.Code)
+		assert.NotContains(t, before.detail.Body.String(), runResource)
+		assert.Equal(t, &StewardComplianceInfo{Error: "unavailable"}, server.stewardDetailCompliance(
+			withPrincipal(httptest.NewRequest(http.MethodGet, "/", nil),
+				&Principal{ID: "reader", TenantID: "tenant-a", Permissions: []string{"steward:read-compliance"}}),
+			&service.StewardInfo{ID: "s-run", TenantID: "tenant-a"}), "the steward left the tenant after the authorization")
+
+		require.NoError(t, server.controllerService.UpdateStewardTenant("s-run", "tenant-b"))
+		report := assertVerdict(t, getComplianceViews(t, server, "tenant-b"), "warning", "warning")
+		assert.Empty(t, report.ResourcesNotApplied)
+		assert.Equal(t, 1, report.ResourcesNotAppliedOmitted)
+
+		// A run of the previous tenant's configuration, reported after the move.
+		event := &controlplaneTypes.Event{
+			Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", Timestamp: time.Now(),
+			Details: map[string]interface{}{"status": "ERROR", "apply_outcomes": []interface{}{failedOutcome()},
+				"config_id": business.StewardConfigID("tenant-a", "c1"), "message": runReason},
+		}
+		record := func() ComplianceReportResponse {
+			event.Timestamp = event.Timestamp.Add(time.Minute)
+			service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), event)
+			return assertVerdict(t, getComplianceViews(t, server, "tenant-b"), "warning", "warning")
+		}
+		report = record()
+		assert.Empty(t, report.ResourcesNotApplied)
+		assert.Equal(t, 1, report.ResourcesNotAppliedOmitted)
+
+		event.Details["config_id"] = business.StewardConfigID("tenant-b", "c1")
+		report = record()
+		assert.Len(t, report.ResourcesNotApplied, 1)
+		assert.Zero(t, report.ResourcesNotAppliedOmitted)
+	})
+
+	t.Run("a report that does not state its configuration gives only the number", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		service.RecordStewardRun(context.Background(), store, logging.NewNoopLogger(), &controlplaneTypes.Event{
+			Type: controlplaneTypes.EventConfigApplied, StewardID: "s-run", TenantID: "tenant-a", Timestamp: time.Now(),
+			Details: map[string]interface{}{"status": "ERROR", "apply_outcomes": []interface{}{failedOutcome()}},
+		})
+
+		report := assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
+		assert.Empty(t, report.ResourcesNotApplied)
+		assert.Equal(t, 1, report.ResourcesNotAppliedOmitted)
+	})
+
+	t.Run("a node that never served the steward gives the same answers", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := setupComplianceTestServer(t)
+		server.stewardStore = store
+		server.controllerService.SetStewardStore(store)
+		reportRun(t, store, "ERROR", failedOutcome())
+
+		report := assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "warning", "warning")
+		assert.Len(t, report.ResourcesNotApplied, 1)
+
+		other := getComplianceViews(t, server, "tenant-b")
+		assert.Equal(t, http.StatusNotFound, other.status.Code)
+		assert.Equal(t, http.StatusNotFound, other.report.Code)
+		assert.Equal(t, http.StatusNotFound, other.detail.Code)
+		assert.NotContains(t, other.report.Body.String(), runResource)
+		assert.NotContains(t, other.detail.Body.String(), runResource)
+
+		// A record without a tenant is not root's own, and a store fault is not a 404.
+		require.NoError(t, store.RegisterSteward(context.Background(), &business.StewardRecord{ID: "s-bare", DeviceID: "bare"}))
+		get := func() int {
+			rec := httptest.NewRecorder()
+			_, ok := server.recordedSteward(rec, httptest.NewRequest(http.MethodGet, "/", nil), "s-bare", "test")
+			require.False(t, ok)
+			return rec.Code
+		}
+		assert.Equal(t, http.StatusNotFound, get())
+		require.NoError(t, store.Close())
+		assert.Equal(t, http.StatusInternalServerError, get())
+	})
+
+	t.Run("no report keeps the drift verdict", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+
+		report := assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "compliant", "info")
+		assert.Empty(t, report.ResourcesNotApplied)
+	})
+
+	t.Run("a steward without a durable record keeps the drift verdict", func(t *testing.T) {
+		server, _ := runComplianceServer(t, openRunStore(t, filepath.Join(t.TempDir(), "stewards.db")))
+		assertVerdict(t, getComplianceViews(t, server, "tenant-a"), "compliant", "info")
+	})
+
+	t.Run("a store that fails to read gives 500", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		require.NoError(t, store.Close())
+
+		views := getComplianceViews(t, server, "tenant-a")
+		for _, rec := range []*httptest.ResponseRecorder{views.status, views.report, views.summary, views.devices} {
+			assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			assert.NotContains(t, rec.Body.String(), "compliant")
+		}
+		require.Equal(t, http.StatusOK, views.detail.Code, "the rest of the detail is still answered")
+		assert.Equal(t, &StewardComplianceInfo{Error: "unavailable"}, decodeData[StewardInfo](t, views.detail).Compliance)
+	})
+
+	t.Run("status ERROR without outcomes is a warning with an empty list", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		reportRun(t, store, "ERROR")
+
+		views := getComplianceViews(t, server, "tenant-a")
+		assertVerdict(t, views, "warning", "warning")
+		assert.Contains(t, views.report.Body.String(), `"resources_not_applied":[]`)
+	})
+}
+
+// TestGetSteward_ComplianceGate: the steward detail shows the verdict only to a caller that
+// GET /stewards/{id}/compliance/report would answer, and otherwise the reason alone.
+func TestGetSteward_ComplianceGate(t *testing.T) {
+	failedRunServer := func(t *testing.T) (*Server, business.StewardStore) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := runComplianceServer(t, store)
+		reportRun(t, store, "ERROR", failedOutcome())
+		return server, store
+	}
+	get := func(t *testing.T, server *Server, path string, permissions ...string) *httptest.ResponseRecorder {
+		key := NewEphemeralTestKey(t, server, permissions, "tenant-a", 5*time.Minute)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1"+path, nil)
+		req.Header.Set("X-API-Key", key)
+		rec := httptest.NewRecorder()
+		server.router.ServeHTTP(rec, req)
+		return rec
+	}
+	assertOnlyError := func(t *testing.T, rec *httptest.ResponseRecorder, code string) {
+		t.Helper()
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), `"compliance":{"error":"`+code+`"}`)
+		assert.NotContains(t, rec.Body.String(), runResource)
+		assert.NotContains(t, rec.Body.String(), runReason)
+	}
+
+	t.Run("without the permission", func(t *testing.T) {
+		server, _ := failedRunServer(t)
+		assertOnlyError(t, get(t, server, "/stewards/s-run", "steward:read"), "not_permitted")
+	})
+
+	t.Run("without the permission on a node that never served the steward", func(t *testing.T) {
+		store := newRunStore(t, filepath.Join(t.TempDir(), "stewards.db"))
+		server, _ := setupComplianceTestServer(t)
+		server.stewardStore = store
+		server.controllerService.SetStewardStore(store)
+		reportRun(t, store, "ERROR", failedOutcome())
+		assertOnlyError(t, get(t, server, "/stewards/s-run", "steward:read"), "not_permitted")
+	})
+
+	t.Run("the tenant asks for a stronger sign-in", func(t *testing.T) {
+		server, _ := failedRunServer(t)
+		policies := newTestAssurancePolicyStore()
+		server.SetAssurancePolicyStore(policies)
+		server.SetTenantStore(newTestTenantStoreWithPath(map[string][]string{"tenant-a": {"tenant-a"}}))
+		strong := int(session.AssuranceStrong)
+		require.NoError(t, policies.SetPolicy(t.Context(), &business.AssurancePolicy{TenantID: "tenant-a",
+			Overrides: []business.AssurancePolicyOverride{{PermissionID: "steward:read-compliance", MinOverride: &strong}}}))
+
+		assert.Equal(t, http.StatusForbidden, get(t, server, "/stewards/s-run/compliance/report", "steward:read-compliance").Code)
+		assertOnlyError(t, get(t, server, "/stewards/s-run", "steward:read", "steward:read-compliance"), "assurance_required")
+
+		server.SetAssurancePolicyStore(errorAssurancePolicyStore{})
+		withheld := server.stewardDetailCompliance(withPrincipal(httptest.NewRequest(http.MethodGet, "/", nil),
+			&Principal{ID: "reader", TenantID: "tenant-a", Permissions: []string{"steward:read-compliance"}}),
+			&service.StewardInfo{ID: "s-run", TenantID: "tenant-a"})
+		assert.Equal(t, &StewardComplianceInfo{Error: "unavailable"}, withheld, "a requirement that cannot be read withholds the verdict")
+	})
+
+	t.Run("the tenant asks for a tap", func(t *testing.T) {
+		server, _ := failedRunServer(t)
+		policies := newTestAssurancePolicyStore()
+		server.SetAssurancePolicyStore(policies)
+		server.SetTenantStore(newTestTenantStoreWithPath(map[string][]string{"tenant-a": {"tenant-a"}}))
+		require.NoError(t, policies.SetPolicy(t.Context(), &business.AssurancePolicy{TenantID: "tenant-a",
+			Overrides: []business.AssurancePolicyOverride{{PermissionID: "steward:read-compliance", RequireUserPresence: true}}}))
+		detail := func(p *Principal) *StewardComplianceInfo {
+			p.TenantID, p.Permissions = "tenant-a", []string{"steward:read-compliance"}
+			return server.stewardDetailCompliance(withPrincipal(httptest.NewRequest(http.MethodGet, "/", nil), p),
+				&service.StewardInfo{ID: "s-run", TenantID: "tenant-a"})
+		}
+		assert.Equal(t, &StewardComplianceInfo{Error: "assurance_required"}, detail(&Principal{ID: "tech", Assurance: session.AssuranceStrong}))
+		// The report's gate asks no tap of a script relay whose list names the permission.
+		assert.Equal(t, "warning", detail(&Principal{ID: "relay", Channel: AuthChannelRelay, Assurance: session.AssuranceMachine}).Status)
+	})
+
+	t.Run("the time limit has passed", func(t *testing.T) {
+		server, _ := failedRunServer(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		req := withPrincipal(httptest.NewRequest(http.MethodGet, "/", nil).WithContext(ctx),
+			&Principal{ID: "reader", TenantID: "tenant-a", Permissions: []string{"steward:read-compliance"}})
+		assert.Equal(t, &StewardComplianceInfo{Error: "unavailable"},
+			server.stewardDetailCompliance(req, &service.StewardInfo{ID: "s-run", TenantID: "tenant-a"}))
+	})
+
+	t.Run("without a data provider", func(t *testing.T) {
+		server, _ := failedRunServer(t)
+		server.dataProvider = nil
+		assertOnlyError(t, get(t, server, "/stewards/s-run", "steward:read", "steward:read-compliance"), "unavailable")
+	})
+
+	t.Run("a record without a tenant", func(t *testing.T) {
+		server, store := failedRunServer(t)
+		require.NoError(t, store.RegisterSteward(t.Context(), &business.StewardRecord{ID: "s-bare", DeviceID: "bare"}))
+		rec, err := store.GetSteward(t.Context(), "s-bare")
+		require.NoError(t, err)
+		w := httptest.NewRecorder()
+		server.writeStewardFromDurableRecord(w, asRootOperator(httptest.NewRequest(http.MethodGet, "/", nil),
+			boundRootOperator("detail-bare"), nil), rec)
+		assertOnlyError(t, w, "unavailable")
+	})
+
+	t.Run("the list has no compliance", func(t *testing.T) {
+		server, _ := failedRunServer(t)
+		rec := get(t, server, "/stewards", "steward:read", "steward:list", "steward:read-compliance")
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "s-run")
+		assert.NotContains(t, rec.Body.String(), `"compliance"`)
 	})
 }

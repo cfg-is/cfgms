@@ -95,6 +95,9 @@ func (s *configTransferSessionDegraded) SendConfig(_ context.Context, _ *dpTypes
 func (s *configTransferSessionDegraded) ReceiveConfig(_ context.Context) (*dpTypes.ConfigTransfer, error) {
 	return s.transfer, s.err
 }
+func (s *configTransferSessionDegraded) ReceiveConfigIfChanged(ctx context.Context, _ string) (*dpTypes.ConfigTransfer, error) {
+	return s.ReceiveConfig(ctx)
+}
 func (s *configTransferSessionDegraded) SendDNA(_ context.Context, _ *dpTypes.DNATransfer) error {
 	return nil
 }
@@ -169,7 +172,7 @@ func TestDegradedMode_ConfigSignatureFailure_StillRejected(t *testing.T) {
 		statusFunc:       func() string { return "degraded" },
 	}
 
-	_, _, err = tc.GetConfiguration(context.Background(), nil)
+	_, err = tc.GetConfiguration(context.Background(), "")
 	require.Error(t, err, "tampered config must be rejected even in degraded mode")
 	assert.Equal(t, codes.DataLoss, status.Code(err),
 		"tampered config must return codes.DataLoss in degraded mode, not be applied-degraded; got: %v", err)

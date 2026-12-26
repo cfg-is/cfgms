@@ -62,7 +62,7 @@ func (c *FileConfig) AsMap() map[string]interface{} {
 		}
 		if c.State != "absent" {
 			result["permissions"] = c.Permissions
-			result["mode"] = fmt.Sprintf("%#o", c.Permissions)
+			result["mode"] = modeString(c.Permissions)
 		}
 		if c.Recursive {
 			result["recursive"] = c.Recursive
@@ -77,7 +77,7 @@ func (c *FileConfig) AsMap() map[string]interface{} {
 			// emit both — otherwise a config declared with "mode" compares against a
 			// state map that lacks it and the comparator reports a phantom added
 			// field that no Set() can ever resolve.
-			result["mode"] = fmt.Sprintf("%#o", c.Permissions)
+			result["mode"] = modeString(c.Permissions)
 		}
 	}
 

@@ -4,8 +4,9 @@ package server
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc"
@@ -15,13 +16,20 @@ import (
 	"google.golang.org/grpc/status"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // defaultStreamRevocationRecheckInterval bounds how long an already-open
-// steward stream survives the revocation of its client-certificate serial. It
-// matches the ControlChannel re-check interval.
+// steward stream survives the revocation of its client-certificate serial or a
+// steward status that admits no call. It matches the ControlChannel re-check
+// interval.
 const defaultStreamRevocationRecheckInterval = 30 * time.Second
+
+// statusCheckTimeout ends one lookup of the steward's status in a store that does not
+// answer in time, as approvalRecheckTimeout of the control-plane provider does for an
+// open control channel.
+const statusCheckTimeout = 10 * time.Second
 
 // streamRevocationChecker reports whether a client-certificate serial is
 // revoked. *cert.Manager satisfies it. A non-nil error means the status cannot
@@ -61,17 +69,150 @@ type revokedPeerObserver interface {
 	ObserveRevokedPeer(ctx context.Context, stewardID, serial string)
 }
 
-// newStreamRevocationInterceptor returns a stream interceptor that refuses a
-// peer whose certificate serial is revoked (PermissionDenied), whose status
-// cannot be determined (Unavailable, fail closed) or that presents no
-// certificate (Unauthenticated), and re-checks the serial every interval while
-// the stream is open, cancelling the stream context once it is revoked. A
-// lookup error during a re-check keeps the stream open until the next tick.
-// ControlChannel is skipped: the control-plane provider already checks it.
+// stewardCallGate is the one admission check for the calls a steward makes on the
+// shared gRPC server besides ControlChannel and Register. The control-plane provider
+// admits those itself: ControlChannel with the same two checks (recheckAdmission in
+// pkg/controlplane/providers/grpc repeats them, with its own messages and observer),
+// Register with the certificate check, as its answer carries no steward data. No handler
+// decides on its own whether the steward's status is admitted.
+type stewardCallGate struct {
+	// revocation checks the certificate serial. Nil without a certificate manager;
+	// the steward's status is checked all the same.
+	revocation streamRevocationChecker
+	// approval is the admission function of the control channel. It reads the durable
+	// steward record; business.StewardStatus.MayConnect lists the admitted states.
+	approval grpcCP.StewardApprovalChecker
+	logger   logging.Logger
+	// handlers counts the stream handlers that run. A handler can outlast its call for
+	// the moment it takes to see the end of it, so a graceful stop of the gRPC server
+	// does not wait for it; the Stop of the controller server does.
+	handlers sync.WaitGroup
+}
+
+// stewardCall is one call at the gate: who makes it, and which method it names.
+type stewardCall struct {
+	stewardID string
+	serial    string
+	method    string
+}
+
+// logFields returns the call's log fields, sanitized, followed by extra.
+func (c stewardCall) logFields(extra ...interface{}) []interface{} {
+	return append([]interface{}{
+		"steward_id", logging.SanitizeLogValue(c.stewardID),
+		"serial", logging.SanitizeLogValue(c.serial),
+		"method", logging.SanitizeLogValue(c.method),
+	}, extra...)
+}
+
+var (
+	errCallCertRevoked   = status.Error(codes.PermissionDenied, "client certificate revoked")
+	errCallNotAdmitted   = status.Error(codes.PermissionDenied, "steward not admitted")
+	errCallCertUnknown   = status.Error(codes.Unavailable, "certificate revocation service unavailable")
+	errCallStatusUnknown = status.Error(codes.Unavailable, "steward admission service unavailable")
+)
+
+// identify reads the caller from the verified client certificate. A call without
+// one is refused.
+func (g *stewardCallGate) identify(ctx context.Context, method string) (stewardCall, error) {
+	serial, stewardID, err := streamPeerIdentity(ctx)
+	if err != nil {
+		return stewardCall{}, status.Error(codes.Unauthenticated, "failed to read peer certificate")
+	}
+	return stewardCall{stewardID: stewardID, serial: serial, method: method}, nil
+}
+
+// check decides on the call now: nil when it is admitted, errCallCertRevoked or
+// errCallNotAdmitted when it is refused, and errCallCertUnknown or
+// errCallStatusUnknown when an answer cannot be read. A refusal of one check counts
+// also when the other one cannot be read.
+func (g *stewardCallGate) check(ctx context.Context, call stewardCall) error {
+	certErr := g.checkCertificate(call)
+	if status.Code(certErr) == codes.PermissionDenied {
+		return certErr
+	}
+	statusErr := g.checkStatus(ctx, call)
+	if certErr != nil && status.Code(statusErr) != codes.PermissionDenied {
+		return certErr
+	}
+	return statusErr
+}
+
+func (g *stewardCallGate) checkCertificate(call stewardCall) error {
+	if g.revocation == nil {
+		return nil
+	}
+	revoked, err := g.revocation.IsRevoked(call.serial)
+	if err != nil {
+		g.logger.Error("certificate revocation check error",
+			call.logFields("error", logging.SanitizeLogValue(err.Error()))...)
+		return errCallCertUnknown
+	}
+	if revoked {
+		g.logger.Warn("steward call not admitted: client certificate revoked", call.logFields()...)
+		return errCallCertRevoked
+	}
+	return nil
+}
+
+func (g *stewardCallGate) checkStatus(ctx context.Context, call stewardCall) error {
+	lookupCtx, cancel := context.WithTimeout(ctx, statusCheckTimeout)
+	defer cancel()
+	admitted, err := g.approval.IsApproved(lookupCtx, call.stewardID)
+	if err != nil {
+		if ctx.Err() == nil {
+			g.logger.Error("steward admission check error",
+				call.logFields("error", logging.SanitizeLogValue(err.Error()))...)
+		}
+		return errCallStatusUnknown
+	}
+	if !admitted {
+		g.logger.Warn("steward call not admitted: steward status", call.logFields()...)
+		return errCallNotAdmitted
+	}
+	return nil
+}
+
+// watch waits for the end of an admitted call and repeats check every interval
+// meanwhile. It returns the handler's result from handled, or the refusal once the
+// call is no longer admitted. An answer that cannot be read keeps the call open until
+// the next check. The result of a handler that ended during a check counts, whatever
+// the check says.
+func (g *stewardCallGate) watch(ctx context.Context, call stewardCall, interval time.Duration, handled <-chan error) error {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case err := <-handled:
+			return err
+		case <-ticker.C:
+		}
+		checkErr := g.check(ctx, call)
+		select {
+		case err := <-handled:
+			return err
+		default:
+		}
+		if status.Code(checkErr) == codes.PermissionDenied {
+			return checkErr
+		}
+	}
+}
+
+// newStreamRevocationInterceptor returns a stream interceptor that asks gate
+// before the handler runs and again every interval while the stream is open. A
+// stream that is no longer admitted has its context cancelled and ends with
+// PermissionDenied. ControlChannel is skipped: the control-plane provider already
+// checks it.
+//
+// The handler runs beside the watch, so that the interceptor can return while the
+// handler waits in Recv or Send. The return ends the call, those waits and the handler.
+// The end of the handler cancels the context, so that a check that is running then does
+// not hold back the handler's result.
 //
 // observer (nil disables) is told about each stream refused as revoked at
 // admission; a stream closed by a later re-check is not an admission attempt.
-func newStreamRevocationInterceptor(checker streamRevocationChecker, logger logging.Logger, interval time.Duration, observer revokedPeerObserver) grpc.StreamServerInterceptor {
+func newStreamRevocationInterceptor(gate *stewardCallGate, interval time.Duration, observer revokedPeerObserver) grpc.StreamServerInterceptor {
 	if interval <= 0 {
 		interval = defaultStreamRevocationRecheckInterval
 	}
@@ -80,112 +221,45 @@ func newStreamRevocationInterceptor(checker streamRevocationChecker, logger logg
 			return handler(srv, ss)
 		}
 
-		serial, stewardID, err := streamPeerIdentity(ss.Context())
+		call, err := gate.identify(ss.Context(), info.FullMethod)
 		if err != nil {
-			return status.Error(codes.Unauthenticated, "failed to read peer certificate")
+			return err
 		}
-		revoked, err := checker.IsRevoked(serial)
-		if err != nil {
-			logger.Error("certificate revocation check error, rejecting stream (fail-closed)",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"serial", logging.SanitizeLogValue(serial),
-				"error", logging.SanitizeLogValue(err.Error()))
-			return status.Error(codes.Unavailable, "certificate revocation service unavailable")
-		}
-		if revoked {
-			logger.Warn("steward stream rejected: client certificate revoked",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"serial", logging.SanitizeLogValue(serial))
-			if observer != nil {
-				observer.ObserveRevokedPeer(ss.Context(), stewardID, serial)
+		if err := gate.check(ss.Context(), call); err != nil {
+			if observer != nil && errors.Is(err, errCallCertRevoked) {
+				observer.ObserveRevokedPeer(ss.Context(), call.stewardID, call.serial)
 			}
-			return status.Error(codes.PermissionDenied, "client certificate revoked")
+			return err
 		}
 
 		ctx, cancel := context.WithCancel(ss.Context())
-		done := make(chan struct{})
-		var revokedWhileOpen atomic.Bool
-		go func() {
-			defer close(done)
-			if watchSerialRevocation(ctx, checker, logger, stewardID, serial, interval) {
-				revokedWhileOpen.Store(true)
-				cancel()
-			}
-		}()
-		defer func() {
+		defer cancel()
+		handled := make(chan error, 1)
+		gate.handlers.Go(func() {
+			handled <- handler(srv, &revocationStream{ServerStream: ss, ctx: ctx})
 			cancel()
-			<-done
-		}()
-
-		herr := handler(srv, &revocationStream{ServerStream: ss, ctx: ctx})
-		if revokedWhileOpen.Load() {
-			return status.Error(codes.PermissionDenied, "client certificate revoked")
-		}
-		return herr
+		})
+		return gate.watch(ctx, call, interval, handled)
 	}
 }
 
-// watchSerialRevocation re-checks serial every interval until ctx ends. It
-// returns true once the serial is revoked. A lookup error keeps the stream open
-// until the next tick.
-func watchSerialRevocation(ctx context.Context, checker streamRevocationChecker, logger logging.Logger, stewardID, serial string, interval time.Duration) bool {
-	ticker := time.NewTicker(interval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return false
-		case <-ticker.C:
-		}
-		isRevoked, rerr := checker.IsRevoked(serial)
-		if rerr != nil {
-			logger.Warn("certificate revocation re-check error, keeping stream open until next check",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"serial", logging.SanitizeLogValue(serial),
-				"error", logging.SanitizeLogValue(rerr.Error()))
-			continue
-		}
-		if isRevoked {
-			logger.Warn("steward stream closed: client certificate revoked",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"serial", logging.SanitizeLogValue(serial))
-			return true
-		}
-	}
-}
-
-// newUnaryRevocationInterceptor returns a unary interceptor that refuses a peer
-// whose certificate serial is revoked (PermissionDenied), whose status cannot be
-// determined (Unavailable, fail closed) or that presents no certificate
-// (Unauthenticated), before the handler runs. It is the unary counterpart of
-// newStreamRevocationInterceptor and guards IssueInitialCredential, which
-// returns plaintext initial passwords and must never be served to a revoked
-// identity. Register is skipped: the control-plane provider already checks it.
-func newUnaryRevocationInterceptor(checker streamRevocationChecker, logger logging.Logger) grpc.UnaryServerInterceptor {
+// newUnaryRevocationInterceptor returns a unary interceptor that asks gate before
+// the handler runs. It is the unary counterpart of newStreamRevocationInterceptor
+// and guards IssueInitialCredential, which returns plaintext initial passwords and
+// must never be served to an identity that is not admitted. Register is skipped: the
+// control-plane provider already checks it.
+func newUnaryRevocationInterceptor(gate *stewardCallGate) grpc.UnaryServerInterceptor {
 	return func(ctx context.Context, req interface{}, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (interface{}, error) {
 		if info.FullMethod == transportpb.StewardTransport_Register_FullMethodName {
 			return handler(ctx, req)
 		}
 
-		serial, stewardID, err := streamPeerIdentity(ctx)
+		call, err := gate.identify(ctx, info.FullMethod)
 		if err != nil {
-			return nil, status.Error(codes.Unauthenticated, "failed to read peer certificate")
+			return nil, err
 		}
-		revoked, err := checker.IsRevoked(serial)
-		if err != nil {
-			logger.Error("certificate revocation check error, rejecting call (fail-closed)",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"serial", logging.SanitizeLogValue(serial),
-				"method", logging.SanitizeLogValue(info.FullMethod),
-				"error", logging.SanitizeLogValue(err.Error()))
-			return nil, status.Error(codes.Unavailable, "certificate revocation service unavailable")
-		}
-		if revoked {
-			logger.Warn("steward call rejected: client certificate revoked",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"serial", logging.SanitizeLogValue(serial),
-				"method", logging.SanitizeLogValue(info.FullMethod))
-			return nil, status.Error(codes.PermissionDenied, "client certificate revoked")
+		if err := gate.check(ctx, call); err != nil {
+			return nil, err
 		}
 		return handler(ctx, req)
 	}

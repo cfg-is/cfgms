@@ -10,7 +10,9 @@ import (
 	"encoding/pem"
 	"errors"
 	"sort"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -19,13 +21,19 @@ import (
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
+	"gopkg.in/yaml.v3"
 
 	common "github.com/cfgis/cfgms/api/proto/common"
+	controllerpb "github.com/cfgis/cfgms/api/proto/controller"
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/config/signature"
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
+	"github.com/cfgis/cfgms/features/controller/fleet"
+	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/service"
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
+	"github.com/cfgis/cfgms/pkg/config"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	dataplaneTypes "github.com/cfgis/cfgms/pkg/dataplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -388,6 +396,62 @@ func TestHandleGRPC_TenantIsolation_ReceivesRegisteredTenantConfig(t *testing.T)
 	assert.NotEmpty(t, stream.chunks, "at least one config chunk must be streamed")
 }
 
+// TestHandleGRPC_MovedStewardOnPeerNode: after a move through one node, a configuration
+// sync of the steward on another node, whose entry names the former tenant, delivers the
+// configuration of the new tenant.
+func TestHandleGRPC_MovedStewardOnPeerNode(t *testing.T) {
+	const stewardID = "steward-moved"
+	ctx := ctxkeys.WithSystem(context.Background())
+	storageManager := pkgtesting.SetupTestStorage(t)
+	records := storageManager.GetStewardStore()
+	dnaConfig := fleetStorage.DefaultConfig()
+	dnaConfig.DataDir = t.TempDir()
+	dnaStorage, err := fleetStorage.NewManager(dnaConfig, logging.NewNoopLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dnaStorage.Close() })
+
+	newNode := func() *service.ControllerService {
+		svc := service.NewControllerServiceWithStorage(logging.NewNoopLogger(), dnaStorage)
+		svc.SetStewardStore(records)
+		require.NoError(t, svc.RegisterSteward(stewardID, "tenant-a", "localhost:4433", "active"))
+		return svc
+	}
+	node, peerNode := newNode(), newNode()
+	require.NoError(t, records.RegisterSteward(ctx, &business.StewardRecord{
+		ID: stewardID, TenantID: "tenant-a", Status: business.StewardStatusActive,
+	}))
+	svc := service.NewConfigurationServiceV2(logging.NewNoopLogger(), storageManager, peerNode)
+	for _, tenantID := range []string{"tenant-a", "tenant-b"} {
+		require.NoError(t, storageManager.GetTenantStore().CreateTenant(ctx,
+			&business.TenantData{ID: tenantID, Name: tenantID, Status: business.TenantStatusActive}))
+		cfg := minimalStewardConfig(stewardID)
+		cfg.Resources[0].Name = tenantID + "-dir"
+		require.NoError(t, svc.SetConfiguration(ctx, tenantID, stewardID, cfg))
+	}
+
+	ca := newTestCA(t)
+	h := NewConfigHandler(svc, logging.NewNoopLogger(), newTestSignerFromCA(t, ca)).WithControllerService(peerNode)
+	syncedResources := func() []string {
+		t.Helper()
+		stream := &testConfigStream{}
+		require.NoError(t, h.HandleGRPC(peerContextWithCA(t, ca, stewardID), &transportpb.ConfigSyncRequest{StewardId: stewardID}, stream))
+		signed := &controllerpb.SignedConfig{}
+		require.NoError(t, proto.Unmarshal(assembleConfigTransfer(t, stream).Data, signed))
+		cfg, err := stewardtypes.FromProto(signed.Config)
+		require.NoError(t, err)
+		names := make([]string, 0, len(cfg.Resources))
+		for _, r := range cfg.Resources {
+			names = append(names, r.Name)
+		}
+		return names
+	}
+
+	require.Equal(t, []string{"tenant-a-dir"}, syncedResources(), "before the move")
+	require.NoError(t, records.UpdateStewardTenant(ctx, stewardID, "tenant-a", "tenant-b"))
+	require.NoError(t, node.UpdateStewardTenant(stewardID, "tenant-b"))
+	assert.Equal(t, []string{"tenant-b-dir"}, syncedResources(), "after the move")
+}
+
 // TestHandleGRPC_TenantIsolation_NoInjection_FallsBackToDefault verifies the
 // baseline: without WithControllerService, a gRPC context carries no tenant and
 // no tenant is substituted, so the config lookup fails. This confirms the
@@ -494,6 +558,15 @@ func (readFaultConfigStore) GetConfig(context.Context, *cfgconfig.ConfigKey) (*c
 	return nil, errors.New("storage backend unavailable")
 }
 
+// withConfigReadFault returns the stores of real with a config store that fails
+// every read.
+func withConfigReadFault(real *interfaces.StorageManager) *interfaces.StorageManager {
+	return interfaces.NewStorageManagerFromStores(
+		readFaultConfigStore{ConfigStore: real.GetConfigStore()}, real.GetAuditStore(), real.GetRBACStore(),
+		real.GetTenantStore(), real.GetRegistrationTokenStore(), real.GetSessionStore(), real.GetStewardStore(),
+		real.GetCommandStore(), real.GetTriggerStore(), real.GetPushStore())
+}
+
 // TestHandleGRPC_CascadeFaultIsInternal is a test for Issue #7034: a storage
 // fault while resolving the configuration cascade for a registered steward whose
 // tenant has a full record reaches the steward as codes.Internal, never as
@@ -509,11 +582,7 @@ func TestHandleGRPC_CascadeFaultIsInternal(t *testing.T) {
 	real := pkgtesting.SetupTestStorage(t)
 	require.NoError(t, real.GetTenantStore().CreateTenant(ctxkeys.WithSystem(context.Background()),
 		&business.TenantData{ID: "tenant-a", Name: "tenant-a", Status: business.TenantStatusActive}))
-	sm := interfaces.NewStorageManagerFromStores(
-		readFaultConfigStore{ConfigStore: real.GetConfigStore()}, real.GetAuditStore(), real.GetRBACStore(),
-		real.GetTenantStore(), real.GetRegistrationTokenStore(), real.GetSessionStore(), real.GetStewardStore(),
-		real.GetCommandStore(), real.GetTriggerStore(), real.GetPushStore())
-	svc := service.NewConfigurationServiceV2(logging.NewNoopLogger(), sm, controllerSvc)
+	svc := service.NewConfigurationServiceV2(logging.NewNoopLogger(), withConfigReadFault(real), controllerSvc)
 
 	logger := logging.NewCapturingLogger()
 	h := NewConfigHandler(svc, logger, newTestSignerFromCA(t, ca)).WithControllerService(controllerSvc)
@@ -527,4 +596,373 @@ func TestHandleGRPC_CascadeFaultIsInternal(t *testing.T) {
 	assert.Empty(t, stream.chunks)
 	_, logged := logger.FindError("Failed to get configuration")
 	assert.True(t, logged, "the controller must log the fault at Error")
+}
+
+// ---------------------------------------------------------------------------
+// HandleGRPC — a request that names the configuration the steward holds
+// ---------------------------------------------------------------------------
+
+const (
+	checkSteward = "steward-check"
+	checkTenant  = "default"
+)
+
+// configCheckFixture serves checkSteward from one store through any number of
+// controller nodes.
+type configCheckFixture struct {
+	t        *testing.T
+	sm       *interfaces.StorageManager
+	ca       *cfgcert.CA
+	peer     context.Context
+	signer   signature.Signer
+	verifier signature.Verifier
+}
+
+// configCheckNode is one controller node: its own registry, configuration
+// service and handler.
+type configCheckNode struct {
+	*ConfigHandler
+	verifier signature.Verifier
+}
+
+func newConfigCheckFixture(t *testing.T) *configCheckFixture {
+	t.Helper()
+	ca := newTestCA(t)
+	f := &configCheckFixture{t: t, sm: pkgtesting.SetupTestStorage(t), ca: ca, peer: peerContextWithCA(t, ca, checkSteward)}
+	f.signer, f.verifier = newTestSigningPair(t, ca)
+	require.NoError(t, f.sm.GetTenantStore().CreateTenant(ctxkeys.WithSystem(context.Background()),
+		&business.TenantData{ID: checkTenant, Name: checkTenant, Status: business.TenantStatusActive}))
+	return f
+}
+
+func (f *configCheckFixture) node(sm *interfaces.StorageManager) *configCheckNode {
+	f.t.Helper()
+	registry := service.NewControllerService(logging.NewNoopLogger())
+	require.NoError(f.t, registry.RegisterSteward(checkSteward, checkTenant, "localhost:4433", "connected"))
+	svc := service.NewConfigurationServiceV2(logging.NewNoopLogger(), sm, registry)
+	f.t.Cleanup(svc.Close)
+	return &configCheckNode{
+		ConfigHandler: NewConfigHandler(svc, logging.NewNoopLogger(), f.signer).WithControllerService(registry),
+		verifier:      f.verifier,
+	}
+}
+
+func (n *configCheckNode) store(t *testing.T, cfg *stewardtypes.StewardConfig) {
+	t.Helper()
+	require.NoError(t, n.configService.SetConfiguration(ctxkeys.WithSystem(context.Background()), checkTenant, checkSteward, cfg))
+}
+
+// requestConfig sends the request of checkSteward that names contentID.
+func requestConfig(ctx context.Context, h *ConfigHandler, contentID string) (*testConfigStream, error) {
+	stream := &testConfigStream{}
+	err := h.HandleGRPC(ctx, &transportpb.ConfigSyncRequest{StewardId: checkSteward, CurrentVersion: contentID}, stream)
+	return stream, err
+}
+
+// requireTransfer requires that the answer to a request that names contentID is
+// a whole configuration, signed by n, and returns it.
+func (n *configCheckNode) requireTransfer(t *testing.T, ctx context.Context, contentID string) *dataplaneTypes.ConfigTransfer {
+	t.Helper()
+	stream, err := requestConfig(ctx, n.ConfigHandler, contentID)
+	require.NoError(t, err)
+	for _, c := range stream.chunks {
+		require.False(t, c.GetUnchanged(), "a chunk of a transfer must not claim the configuration is unchanged")
+	}
+	transfer := assembleConfigTransfer(t, stream)
+	require.NotEmpty(t, transfer.ContentID)
+
+	var detached signature.ConfigSignature
+	require.NoError(t, json.Unmarshal(transfer.Signature, &detached))
+	require.NoError(t, n.verifier.Verify(transfer.Data, &detached))
+	signed := &controllerpb.SignedConfig{}
+	require.NoError(t, proto.Unmarshal(transfer.Data, signed))
+	_, err = signature.VerifyProtoConfig(n.verifier, signed)
+	require.NoError(t, err)
+	return transfer
+}
+
+// requireUnchanged requires that the answer to a request that names contentID is
+// the one unchanged chunk, which carries nothing else.
+func (n *configCheckNode) requireUnchanged(t *testing.T, ctx context.Context, contentID string) {
+	t.Helper()
+	stream, err := requestConfig(ctx, n.ConfigHandler, contentID)
+	require.NoError(t, err)
+	require.Len(t, stream.chunks, 1)
+	want := &transportpb.ConfigChunk{TotalChunks: 1, Unchanged: true}
+	require.True(t, proto.Equal(want, stream.chunks[0]), "got chunk %v", stream.chunks[0])
+}
+
+// checkedConfig is a configuration that sets every delivered setting a device
+// document may hold. Its maps have several keys, so an encoding that depends on
+// map order does not repeat.
+func checkedConfig() *stewardtypes.StewardConfig {
+	cfg := minimalStewardConfig(checkSteward)
+	cfg.Steward.ModulePaths = []string{"/opt/modules"}
+	cfg.Steward.Secrets = stewardtypes.SecretsConfig{SecretsDir: "/var/lib/secrets", Provider: "steward"}
+	cfg.Steward.ConvergeInterval = "30m"
+	cfg.Steward.Upgrade.DesiredVersion = "v0.5.0"
+	cfg.Steward.DriftMode = stewardtypes.DriftModeApply
+	cfg.Steward.ModuleDriftModes = map[string]stewardtypes.DriftMode{}
+	for _, module := range []string{"directory", "file", "firewall", "package", "service", "user"} {
+		cfg.Modules[module] = module
+		cfg.Steward.ModuleDriftModes[module] = stewardtypes.DriftModeApply
+	}
+	cfg.Steward.ScriptSigning = stewardtypes.ScriptSigningConfig{
+		Policy:      stewardtypes.ScriptSigningPolicyOptional,
+		TrustMode:   stewardtypes.TrustModeTrustedKeys,
+		TrustedKeys: []stewardtypes.TrustedKeyRef{{Name: "ops", Thumbprint: "aa11", PublicKeyRef: "keys/ops"}},
+	}
+	cfg.Resources = append(cfg.Resources, stewardtypes.ResourceConfig{
+		Name: "test-file", Module: "file",
+		Config: map[string]interface{}{
+			"path": "/tmp/f", "content": "one", "permissions": "644", "owner": "root", "group": "root",
+			"options": map[string]interface{}{"backup": true, "retries": 3},
+		},
+	})
+	return cfg
+}
+
+// Every node computes the same identifier for the same configuration, although
+// each signs with its own key, so a steward may ask any of them.
+func TestHandleGRPC_ContentIDIsStableAcrossRequestsAndNodes(t *testing.T) {
+	f := newConfigCheckFixture(t)
+	node, peerNode := f.node(f.sm), f.node(f.sm)
+	peerNode.signer, peerNode.verifier = newTestSigningPair(t, f.ca)
+	require.NotEqual(t, node.signer.KeyFingerprint(), peerNode.signer.KeyFingerprint())
+	node.store(t, checkedConfig())
+
+	contentID := node.requireTransfer(t, f.peer, "").ContentID
+	for range 5 {
+		for _, n := range []*configCheckNode{node, peerNode} {
+			assert.Equal(t, contentID, n.requireTransfer(t, f.peer, "").ContentID)
+			n.requireUnchanged(t, f.peer, contentID)
+		}
+	}
+}
+
+// Every change of delivered content changes the identifier, and storing the
+// former content again brings the former identifier back.
+func TestHandleGRPC_ContentIDFollowsDeliveredContent(t *testing.T) {
+	type steward = stewardtypes.StewardConfig
+	tests := []struct {
+		name   string
+		change func(*steward)
+	}{
+		{"steward ID", func(c *steward) { c.Steward.ID = "other-id" }},
+		{"logging level", func(c *steward) { c.Steward.Logging.Level = "debug" }},
+		{"module load failure action", func(c *steward) { c.Steward.ErrorHandling.ModuleLoadFailure = stewardtypes.ActionFail }},
+		{"resource failure action", func(c *steward) { c.Steward.ErrorHandling.ResourceFailure = stewardtypes.ActionFail }},
+		{"configuration error action", func(c *steward) { c.Steward.ErrorHandling.ConfigurationError = stewardtypes.ActionWarn }},
+		{"module paths", func(c *steward) { c.Steward.ModulePaths = []string{"/opt/modules", "/srv/modules"} }},
+		{"converge interval", func(c *steward) { c.Steward.ConvergeInterval = "31m" }},
+		{"desired version", func(c *steward) { c.Steward.Upgrade.DesiredVersion = "v0.5.1" }},
+		{"drift mode", func(c *steward) { c.Steward.DriftMode = stewardtypes.DriftModeMonitor }},
+		{"module drift mode", func(c *steward) { c.Steward.ModuleDriftModes["file"] = stewardtypes.DriftModeMonitor }},
+		{"script signing policy", func(c *steward) { c.Steward.ScriptSigning.Policy = stewardtypes.ScriptSigningPolicyRequired }},
+		{"script signing trust mode", func(c *steward) { c.Steward.ScriptSigning.TrustMode = stewardtypes.TrustModeTrustedKeysAndPublic }},
+		{"script signing public CA", func(c *steward) { c.Steward.ScriptSigning.AllowPublicCA = true }},
+		{"trusted key name", func(c *steward) { c.Steward.ScriptSigning.TrustedKeys[0].Name = "dev" }},
+		{"trusted key thumbprint", func(c *steward) { c.Steward.ScriptSigning.TrustedKeys[0].Thumbprint = "bb22" }},
+		{"trusted key reference", func(c *steward) { c.Steward.ScriptSigning.TrustedKeys[0].PublicKeyRef = "keys/dev" }},
+		{"module map value", func(c *steward) { c.Modules["file"] = "file-v2" }},
+		{"module map entry", func(c *steward) { c.Modules["time"] = "time" }},
+		{"resource config value", func(c *steward) { c.Resources[1].Config["content"] = "two" }},
+		{"nested resource config value", func(c *steward) {
+			c.Resources[1].Config["options"] = map[string]interface{}{"backup": true, "retries": 4}
+		}},
+		{"resource config key", func(c *steward) { delete(c.Resources[1].Config, "group") }},
+		{"resource name", func(c *steward) { c.Resources[1].Name = "renamed" }},
+		{"resource module", func(c *steward) { c.Resources[1].Module = "directory" }},
+		{"resource order", func(c *steward) { c.Resources[0], c.Resources[1] = c.Resources[1], c.Resources[0] }},
+		{"resource added", func(c *steward) {
+			c.Resources = append(c.Resources, stewardtypes.ResourceConfig{Name: "added", Module: "file", Config: map[string]interface{}{"path": "/tmp/a"}})
+		}},
+		{"resource removed", func(c *steward) { c.Resources = c.Resources[:1] }},
+	}
+
+	f := newConfigCheckFixture(t)
+	node := f.node(f.sm)
+	node.store(t, checkedConfig())
+	held := node.requireTransfer(t, f.peer, "").ContentID
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			changed := checkedConfig()
+			tt.change(changed)
+			node.store(t, changed)
+			transfer := node.requireTransfer(t, f.peer, held)
+			assert.NotEqual(t, held, transfer.ContentID)
+			node.requireUnchanged(t, f.peer, transfer.ContentID)
+
+			node.store(t, checkedConfig())
+			node.requireUnchanged(t, f.peer, held)
+		})
+	}
+}
+
+// SetConfiguration refuses the launcher settings, and the tenant cascade does not
+// deliver the secrets settings, so these compare the converted configuration.
+func TestConfigContentID_FollowsSettingsADeviceDocumentCannotDeliver(t *testing.T) {
+	contentIDOf := func(t *testing.T, cfg *stewardtypes.StewardConfig) string {
+		t.Helper()
+		converted, err := stewardtypes.ToProto(cfg)
+		require.NoError(t, err)
+		contentID, err := configContentID(checkTenant, converted)
+		require.NoError(t, err)
+		return contentID
+	}
+	tests := map[string]func(*stewardtypes.StewardSettings){
+		"secrets directory":           func(s *stewardtypes.StewardSettings) { s.Secrets.SecretsDir = "/srv/secrets" },
+		"secrets provider":            func(s *stewardtypes.StewardSettings) { s.Secrets.Provider = "other" },
+		"launcher version":            func(s *stewardtypes.StewardSettings) { s.Upgrade.DesiredLauncherVersion = "v0.2.0" },
+		"launcher downgrade approval": func(s *stewardtypes.StewardSettings) { s.Upgrade.AllowLauncherDowngrade = true },
+	}
+	base := contentIDOf(t, checkedConfig())
+	require.Equal(t, base, contentIDOf(t, checkedConfig()))
+	for name, change := range tests {
+		t.Run(name, func(t *testing.T) {
+			changed := checkedConfig()
+			change(&changed.Steward)
+			assert.NotEqual(t, base, contentIDOf(t, changed))
+		})
+	}
+}
+
+// The version counts the steward's own document only, so a change of an inherited
+// document shows in the identifier alone.
+func TestHandleGRPC_InheritedChangeKeepsVersionAndChangesContentID(t *testing.T) {
+	f := newConfigCheckFixture(t)
+	node := f.node(f.sm)
+	node.store(t, checkedConfig())
+	storeTenantDocument := func(path string) {
+		t.Helper()
+		key, ok := config.TenantLevelConfigKey(config.LevelMSP, checkTenant)
+		require.True(t, ok)
+		data, err := yaml.Marshal(stewardtypes.StewardConfig{Resources: []stewardtypes.ResourceConfig{
+			{Name: "tenant-file", Module: "file", Config: map[string]interface{}{"path": path}},
+		}})
+		require.NoError(t, err)
+		require.NoError(t, f.sm.GetConfigStore().StoreConfig(ctxkeys.WithSystem(context.Background()),
+			&cfgconfig.ConfigEntry{Key: key, Data: data, Format: cfgconfig.ConfigFormatYAML}))
+	}
+
+	storeTenantDocument("/tmp/before")
+	before := node.requireTransfer(t, f.peer, "")
+	node.requireUnchanged(t, f.peer, before.ContentID)
+
+	storeTenantDocument("/tmp/after")
+	after := node.requireTransfer(t, f.peer, before.ContentID)
+	assert.Equal(t, before.Version, after.Version)
+	assert.NotEqual(t, before.ContentID, after.ContentID)
+	assert.Contains(t, string(after.Data), "/tmp/after")
+	node.requireUnchanged(t, f.peer, after.ContentID)
+}
+
+// The identifier names the tenant too: a moved steward gets the configuration again,
+// also when the new tenant's one is equal, and reports its runs under the new tenant.
+func TestHandleGRPC_ContentIDFollowsTheTenant(t *testing.T) {
+	const newTenant = "other-tenant"
+	f := newConfigCheckFixture(t)
+	node := f.node(f.sm)
+	node.store(t, checkedConfig())
+	before := node.requireTransfer(t, f.peer, "")
+
+	require.NoError(t, f.sm.GetTenantStore().CreateTenant(ctxkeys.WithSystem(context.Background()),
+		&business.TenantData{ID: newTenant, Name: newTenant, Status: business.TenantStatusActive}))
+	require.NoError(t, node.controllerSvc.UpdateStewardTenant(checkSteward, newTenant))
+	require.NoError(t, node.configService.SetConfiguration(ctxkeys.WithSystem(context.Background()), newTenant, checkSteward, checkedConfig()))
+
+	after := node.requireTransfer(t, f.peer, before.ContentID)
+	_, contentBefore, _ := strings.Cut(before.ContentID, ".")
+	_, contentAfter, _ := strings.Cut(after.ContentID, ".")
+	assert.Equal(t, contentBefore, contentAfter)
+	assert.Equal(t, business.StewardConfigID(checkTenant, contentBefore), before.ContentID)
+	assert.Equal(t, business.StewardConfigID(newTenant, contentAfter), after.ContentID)
+	node.requireUnchanged(t, f.peer, after.ContentID)
+}
+
+// Naming the current identifier gains a refused steward nothing: the answer is
+// the refusal of a pull, so it does not confirm the identifier either.
+func TestHandleGRPC_CheckIsRefusedLikeAPull(t *testing.T) {
+	f := newConfigCheckFixture(t)
+	node := f.node(f.sm)
+	node.store(t, checkedConfig())
+	contentID := node.requireTransfer(t, f.peer, "").ContentID
+
+	stewards := f.sm.GetStewardStore()
+	require.NoError(t, stewards.RegisterSteward(ctxkeys.WithSystem(context.Background()), &business.StewardRecord{
+		ID: checkSteward, TenantID: checkTenant, Hostname: checkSteward, Platform: "linux",
+		Status: business.StewardStatusTampered, RegisteredAt: time.Now(), LastSeen: time.Now(),
+	}))
+	lockedDown := f.node(f.sm).WithLockdown(fleet.NewLockdown(stewards, logging.NewNoopLogger()))
+	_, lockdownRefusal := requestConfig(f.peer, lockedDown, contentID)
+	requireLockedDown(t, lockdownRefusal)
+	unsigned := f.node(f.sm).ConfigHandler
+	unsigned.signer = nil
+
+	tests := []struct {
+		name string
+		h    *ConfigHandler
+		ctx  context.Context
+		want codes.Code
+	}{
+		{"locked down", lockedDown, f.peer, status.Code(lockdownRefusal)},
+		{"certificate of another steward", node.ConfigHandler, peerContextWithCA(t, f.ca, "steward-other"), codes.PermissionDenied},
+		{"no peer certificate", node.ConfigHandler, ctxkeys.WithSystem(context.Background()), codes.Unauthenticated},
+		{"no signer", unsigned, f.peer, codes.FailedPrecondition},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			node.requireUnchanged(t, f.peer, contentID)
+
+			pull, pullErr := requestConfig(tt.ctx, tt.h, "")
+			check, checkErr := requestConfig(tt.ctx, tt.h, contentID)
+			require.Error(t, pullErr)
+			require.Error(t, checkErr)
+			assert.Equal(t, tt.want, status.Code(checkErr))
+			assert.True(t, proto.Equal(status.Convert(pullErr).Proto(), status.Convert(checkErr).Proto()),
+				"pull refused with %v, check with %v", pullErr, checkErr)
+			assert.NotContains(t, checkErr.Error(), contentID)
+			assert.Empty(t, pull.chunks)
+			assert.Empty(t, check.chunks)
+		})
+	}
+}
+
+func TestHandleGRPC_UnknownContentIDGetsTheConfiguration(t *testing.T) {
+	f := newConfigCheckFixture(t)
+	node := f.node(f.sm)
+	node.store(t, checkedConfig())
+	current := node.requireTransfer(t, f.peer, "")
+
+	for name, named := range map[string]string{
+		"none":                       "",
+		"another digest":             strings.Repeat("0", len(current.ContentID)),
+		"the version of the content": current.Version,
+		"a part of the current one":  current.ContentID[:len(current.ContentID)-1],
+	} {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, current.ContentID, node.requireTransfer(t, f.peer, named).ContentID)
+		})
+	}
+}
+
+// A steward that names the configuration it holds still learns that it was
+// removed, and a fault is not reported as an unchanged configuration.
+func TestHandleGRPC_CheckReportsRemovalAndFault(t *testing.T) {
+	f := newConfigCheckFixture(t)
+	node := f.node(f.sm)
+	node.store(t, checkedConfig())
+	contentID := node.requireTransfer(t, f.peer, "").ContentID
+
+	stream, err := requestConfig(f.peer, f.node(withConfigReadFault(f.sm)).ConfigHandler, contentID)
+	assert.Equal(t, codes.Internal, status.Code(err))
+	assert.Empty(t, stream.chunks)
+
+	node.requireUnchanged(t, f.peer, contentID)
+	require.NoError(t, node.configService.DeleteConfiguration(ctxkeys.WithSystem(context.Background()), checkTenant, checkSteward))
+	stream, err = requestConfig(f.peer, node.ConfigHandler, contentID)
+	assert.Equal(t, codes.NotFound, status.Code(err))
+	assert.Equal(t, service.NoConfigurationMessage, status.Convert(err).Message())
+	assert.Empty(t, stream.chunks)
 }

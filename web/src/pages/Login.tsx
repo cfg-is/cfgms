@@ -6,6 +6,7 @@
  * Design: docs/design/mockups/login.html (passkey-only login · usernameless-first hybrid).
  *
  * States (mockup): signin (default), waiting (ceremony in progress), invalid (no passkey), expired.
+ * Not in the mockup: paused (the controller is pausing changes), shown in the expired banner's style.
  *
  * "Remember Username" persists the optional username prefill to localStorage
  * (cfgms.login.username — a display preference, not auth data per A7.2).
@@ -25,6 +26,7 @@ export default function Login() {
 
   const showExpired = status === 'expired' && !submitting
   const showInvalid = status === 'invalid' && !submitting
+  const showPaused = status === 'paused' && !submitting
 
   async function handleSignIn() {
     if (submitting) return
@@ -119,6 +121,18 @@ export default function Login() {
                 ⚠
               </span>
               <span>Your session expired. Sign in again with your passkey to continue.</span>
+            </div>
+          )}
+
+          {showPaused && (
+            <div className="login-expired" role="alert">
+              <span className="mono" aria-hidden="true">
+                ⚠
+              </span>
+              <span>
+                The controller cannot check sessions or accept sign-ins at the moment. If you were
+                signed in, you may still be. Reload this page or try again in a moment.
+              </span>
             </div>
           )}
 

@@ -276,28 +276,28 @@ func TestDispatch_RejectsCrossTenantSelector(t *testing.T) {
 
 // TestDispatch_ExplicitTenantPrefix_OutsideSubtreeRejected verifies that a
 // non-admin caller whose selector carries an explicit tenant-path prefix outside
-// their authorized subtree is rejected with 403 CROSS_TENANT by the early-return
-// branch (handlers_upgrade.go:137-144), before the fleet query or approval gate.
+// their authorized subtree is rejected with 403 CROSS_TENANT, before the fleet
+// query or approval gate.
 // The existing TestDispatch_RejectsCrossTenantSelector uses a prefix-less selector
 // and hits the len(stewards)==0 path instead, leaving this branch uncovered.
 func TestDispatch_ExplicitTenantPrefix_OutsideSubtreeRejected(t *testing.T) {
 	stewards := []fleet.StewardData{
-		{ID: "steward-1", TenantID: "tenant-a", Status: "online"},
+		{ID: "steward-1", TenantID: "msp-a", Status: "online"},
 	}
-	server, _ := setupUpgradeServer(t, "tenant-a", stewards)
-	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+	server, _ := setupUpgradeServer(t, "msp-a", stewards)
+	seedTenantTree(t, server)
+	publishApprovedBinary(t, server, "msp-a", "v0.5.12", "linux", "amd64")
 
-	// Caller tenant-a, but the selector prefix targets tenant-b (outside subtree).
-	rec := doDispatchUpgrade(server, "tenant-a", "tenant-b/id:steward-1", "v0.5.12", "linux", "amd64")
+	// Caller msp-a, but the selector prefix targets its sibling msp-b.
+	rec := doDispatchUpgrade(server, "msp-a", "msp-b/id:steward-1", "v0.5.12", "linux", "amd64")
 
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Contains(t, rec.Body.String(), "CROSS_TENANT")
 }
 
 // TestDispatch_ExplicitTenantPrefix_ScopesToSubtree verifies that a valid
-// in-subtree tenant-path prefix drives filter.TenantSubtree = parsedTenantPath
-// (handlers_upgrade.go:145): dispatch resolves only stewards at or below the
-// prefixed sub-tenant, excluding sibling sub-tenants under the caller's tenant.
+// in-subtree tenant-path prefix narrows dispatch to stewards at or below the
+// named tenant, excluding sibling sub-tenants under the caller's tenant.
 func TestDispatch_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 	stewards := []fleet.StewardData{
 		{ID: "steward-c1", TenantID: "client-1", Status: "online"},
@@ -463,6 +463,29 @@ func TestDispatch_EmptySelectorReturns400(t *testing.T) {
 	rec := doDispatchUpgrade(server, "tenant-a", "", "v0.5.12", "linux", "amd64")
 
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
+}
+
+// TestDispatch_RepeatedTermRefused: a selector that repeats name: is refused with 400
+// INVALID_SELECTOR and records no upgrade, although a steward matches its last value.
+func TestDispatch_RepeatedTermRefused(t *testing.T) {
+	server, store := setupUpgradeServer(t, "tenant-a", []fleet.StewardData{
+		{ID: "steward-1", TenantID: "tenant-a", Status: "online", DNAAttributes: map[string]string{"hostname": "web-02"}},
+	})
+	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+
+	rec := doDispatchUpgrade(server, "tenant-a", "name:web-01 name:web-02", "v0.5.12", "linux", "amd64")
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "INVALID_SELECTOR", resp.Error.Code)
+	assert.Contains(t, resp.Error.Message, `"name" takes one value`)
+	recs, err := store.ListUpgradesByTenant(context.Background(), "tenant-a")
+	require.NoError(t, err)
+	assert.Empty(t, recs, "no upgrade is recorded")
+
+	// The last value alone is dispatched: the refusal is what kept it out.
+	rec = doDispatchUpgrade(server, "tenant-a", "name:web-02", "v0.5.12", "linux", "amd64")
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
 }
 
 // TestDispatch_NoMatchingStewardsReturns403 verifies 403 when selector matches
@@ -1380,4 +1403,42 @@ func TestHandleDispatchUpgrade_NoActor_Returns401(t *testing.T) {
 	events := auditEntriesByAction(t, server, auditUpgradeDispatched)
 	require.Len(t, events, 1)
 	assert.Equal(t, scope.ID, events[0].UserID)
+}
+
+// TestDispatch_LeavesOutRetiredStewards: an upgrade is neither counted nor recorded
+// for a deregistered or revoked steward, and naming one matches nothing.
+func TestDispatch_LeavesOutRetiredStewards(t *testing.T) {
+	server, _ := setupTestServerWithBlobStore(t)
+	wireTestStewardBinaryApprovalStore(t, server)
+	_, store := newTestSQLiteJobAndUpgradeStores(t)
+	server.upgradeStore = store
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+	publishApprovedBinary(t, server, "msp-a", "v0.5.12", "linux", "amd64")
+
+	recorded := func(t *testing.T) []string {
+		t.Helper()
+		records, err := store.ListUpgradesByTenant(context.Background(), "msp-a")
+		require.NoError(t, err)
+		ids := make([]string, 0, len(records))
+		for _, r := range records {
+			ids = append(ids, r.StewardID)
+		}
+		return ids
+	}
+
+	for _, id := range []string{deregistered, revoked} {
+		rec := doDispatchUpgrade(server, "msp-a", "id:"+id, "v0.5.12", "linux", "amd64")
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "CROSS_TENANT")
+		assert.Empty(t, recorded(t))
+	}
+
+	rec := doDispatchUpgrade(server, "msp-a", "all", "v0.5.12", "linux", "amd64")
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	var resp struct {
+		Data dispatchUpgradeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, 2, resp.Data.StewardCount)
+	assert.ElementsMatch(t, []string{active, lost}, recorded(t))
 }

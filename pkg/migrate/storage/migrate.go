@@ -26,6 +26,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 
@@ -218,6 +219,7 @@ const (
 	kindRBACRole            = "rbac_role"
 	kindRBACSubject         = "rbac_subject"
 	kindRBACAssignment      = "rbac_role_assignment"
+	kindRBACQuerySet        = "rbac_query_set"
 	kindTenant              = "tenant"
 	kindRegistrationToken   = "registration_token"
 	kindSession             = "session"
@@ -460,24 +462,20 @@ func exportRBAC(ctx context.Context, mgr *interfaces.StorageManager) ([]migrate.
 	if store == nil {
 		return nil, nil
 	}
-	if init, ok := store.(interface{ Initialize(context.Context) error }); ok {
-		if err := init.Initialize(ctx); err != nil {
-			return nil, fmt.Errorf("initialize RBAC store: %w", err)
-		}
-	}
-	var recs []migrate.Record
-
-	perms, err := store.ListPermissions(ctx, "")
+	recs, err := exportStore(ctx, store, kindRBACPermission, "RBAC", "list RBAC permissions",
+		func() ([]*common.Permission, error) { return store.ListPermissions(ctx, "") },
+		func(p *common.Permission) string { return p.Id })
 	if err != nil {
-		return nil, fmt.Errorf("list RBAC permissions: %w", err)
+		return nil, err
 	}
-	for _, p := range perms {
-		data, err := marshal(p)
-		if err != nil {
-			return nil, err
-		}
-		recs = append(recs, migrate.Record{Kind: kindRBACPermission, ID: p.Id, Data: data})
+
+	sets, err := exportStore(ctx, store, kindRBACQuerySet, "", "list RBAC query sets",
+		func() ([]*business.QuerySet, error) { return store.ListQuerySets(ctx, "") },
+		func(s *business.QuerySet) string { return s.ID })
+	if err != nil {
+		return nil, err
 	}
+	recs = append(recs, sets...)
 
 	roles, err := store.ListRoles(ctx, "")
 	if err != nil {
@@ -602,14 +600,54 @@ func exportTriggers(ctx context.Context, mgr *interfaces.StorageManager) ([]migr
 		func(t *business.TriggerRecord) string { return t.ID })
 }
 
-// exportPushes exports pending and in-progress push records.
-// The PushStore interface does not expose a list-all method; only
-// GetPendingPushes (pending + in_progress) is available for enumeration.
+// exportPushes exports the pending and in-progress push records, and the finished
+// ones that a pending delivery row still names: that row is sent later only when its
+// push record shows who made the push. The PushStore interface does not expose a
+// list-all method, so other finished pushes are not migrated.
 func exportPushes(ctx context.Context, mgr *interfaces.StorageManager) ([]migrate.Record, error) {
 	store := mgr.GetPushStore()
 	return exportStore(ctx, store, kindPush, "", "get pending pushes",
-		func() ([]*business.PushRecord, error) { return store.GetPendingPushes(ctx) },
+		func() ([]*business.PushRecord, error) {
+			pushes, err := store.GetPendingPushes(ctx)
+			if err != nil {
+				return nil, err
+			}
+			return appendPushesOwedDelivery(ctx, mgr.GetCommandStore(), store, pushes)
+		},
 		func(p *business.PushRecord) string { return p.ID })
+}
+
+// appendPushesOwedDelivery adds to pushes the record of every push that a pending
+// delivery row names and pushes does not hold. A row whose push record is gone adds
+// nothing.
+func appendPushesOwedDelivery(ctx context.Context, commands business.CommandStore, store business.PushStore, pushes []*business.PushRecord) ([]*business.PushRecord, error) {
+	if commands == nil {
+		return pushes, nil
+	}
+	rows, err := commands.ListCommandRecords(ctx, &business.CommandFilter{})
+	if err != nil {
+		return nil, fmt.Errorf("list commands: %w", err)
+	}
+	seen := make(map[string]bool, len(pushes))
+	for _, p := range pushes {
+		seen[p.ID] = true
+	}
+	for _, row := range rows {
+		id, _ := row.Payload["push_id"].(string)
+		if id == "" || seen[id] || row.DeliveryStatus != business.DeliveryStatusPending {
+			continue
+		}
+		seen[id] = true
+		p, err := store.GetPush(ctx, id)
+		if errors.Is(err, business.ErrPushNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("get push %s: %w", id, err)
+		}
+		pushes = append(pushes, p)
+	}
+	return pushes, nil
 }
 
 // exportIPTrust exports IP-trust entries for each of the given tenant IDs.
@@ -728,14 +766,8 @@ func importRecord(ctx context.Context, mgr *interfaces.StorageManager, rec migra
 		return importConfig(ctx, mgr, rec)
 	case kindAudit:
 		return importAudit(ctx, mgr, rec)
-	case kindRBACPermission:
-		return importRBACPermission(ctx, mgr, rec)
-	case kindRBACRole:
-		return importRBACRole(ctx, mgr, rec)
-	case kindRBACSubject:
-		return importRBACSubject(ctx, mgr, rec)
-	case kindRBACAssignment:
-		return importRBACAssignment(ctx, mgr, rec)
+	case kindRBACPermission, kindRBACRole, kindRBACSubject, kindRBACAssignment, kindRBACQuerySet:
+		return importRBACRecord(ctx, mgr, rec)
 	case kindTenant:
 		return importTenant(ctx, mgr, rec)
 	case "client_tenant":
@@ -762,6 +794,22 @@ func importRecord(ctx context.Context, mgr *interfaces.StorageManager, rec migra
 		return importPendingRegistration(ctx, mgr, rec)
 	default:
 		return fmt.Errorf("unknown record kind %q", rec.Kind)
+	}
+}
+
+// importRBACRecord writes one record of the RBAC store.
+func importRBACRecord(ctx context.Context, mgr *interfaces.StorageManager, rec migrate.Record) error {
+	switch rec.Kind {
+	case kindRBACPermission:
+		return importRBACPermission(ctx, mgr, rec)
+	case kindRBACRole:
+		return importRBACRole(ctx, mgr, rec)
+	case kindRBACSubject:
+		return importRBACSubject(ctx, mgr, rec)
+	case kindRBACAssignment:
+		return importRBACAssignment(ctx, mgr, rec)
+	default:
+		return importRBACQuerySet(ctx, mgr, rec)
 	}
 }
 
@@ -884,6 +932,50 @@ func importRBACAssignment(ctx context.Context, mgr *interfaces.StorageManager, r
 		}
 		return store.StoreRoleAssignment(ctx, a)
 	})
+}
+
+// importRBACQuerySet writes a custom query set with its version. A store creates
+// a set at version 1 and then accepts the higher version as a change of it. A set
+// the destination already holds is left when it is the same, so that a second run
+// changes nothing, and is a conflict when it differs: the destination may be in use.
+func importRBACQuerySet(ctx context.Context, mgr *interfaces.StorageManager, rec migrate.Record) error {
+	store := mgr.GetRBACStore()
+	return importDecoded(ctx, store, rbacUnavailable, "RBAC", "query set", rec, func(set *business.QuerySet) error {
+		for _, word := range []string{set.ID, set.Name} {
+			if shipped, like := business.ShippedQuerySetLike(word); like {
+				return fmt.Errorf("query set %q: its ID or name is that of the shipped set %s", set.ID, shipped)
+			}
+		}
+		held, err := store.GetQuerySet(ctx, set.ID)
+		if errors.Is(err, business.ErrQuerySetNotFound) {
+			first := *set
+			first.Version = 1
+			if err := store.StoreQuerySet(ctx, &first); err != nil {
+				return fmt.Errorf("store query set %s: %w", set.ID, err)
+			}
+			held, err = &first, nil
+		}
+		if err != nil {
+			return fmt.Errorf("get query set %s: %w", set.ID, err)
+		}
+		if !sameQuerySet(held, set) {
+			return fmt.Errorf("query set %s: the destination holds another content under this ID; nothing was changed", set.ID)
+		}
+		if held.Version >= set.Version {
+			return nil
+		}
+		if err := store.StoreQuerySet(ctx, set); err != nil {
+			return fmt.Errorf("update query set %s: %w", set.ID, err)
+		}
+		return nil
+	})
+}
+
+// sameQuerySet compares what a set grants and who owns it. The version is not
+// compared: a run that stopped between the two writes of an import left version 1.
+func sameQuerySet(a, b *business.QuerySet) bool {
+	return a.TenantID == b.TenantID && a.Name == b.Name && a.Description == b.Description && a.AllowRaw == b.AllowRaw &&
+		slices.Equal(a.FactKinds, b.FactKinds) && slices.Equal(a.Tables, b.Tables)
 }
 
 func importTenant(ctx context.Context, mgr *interfaces.StorageManager, rec migrate.Record) error {
@@ -1235,6 +1327,7 @@ func supportedKindsByManager(mgr *interfaces.StorageManager) map[string]bool {
 		kindRBACRole:            rbac,
 		kindRBACSubject:         rbac,
 		kindRBACAssignment:      rbac,
+		kindRBACQuerySet:        rbac,
 		kindTenant:              mgr.GetTenantStore() != nil,
 		kindRegistrationToken:   mgr.GetRegistrationTokenStore() != nil,
 		kindSession:             mgr.GetSessionStore() != nil,

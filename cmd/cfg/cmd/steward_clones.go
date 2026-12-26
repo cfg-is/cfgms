@@ -251,7 +251,7 @@ archived, so the next refresh is queued for approval regardless of policy.
 
 The certificate stored on the approved machine is refused immediately, including
 on streams that are already open. That machine re-admits with its device key;
-complete the rotation with 'cfg refresh approve <pending-id>'. A copy that does
+complete the rotation with 'cfg steward refresh approve <pending-id>'. A copy that does
 not hold the device key cannot complete the handshake.
 
 With a FILE-backed device key a copy that holds the key can also file a refresh

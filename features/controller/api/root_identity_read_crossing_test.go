@@ -66,8 +66,6 @@ func newIdentityReadFixture(t *testing.T) *identityReadFixture {
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	fx.mspAccountID = decodeAccountInfo(t, rec).ID
 
-	createSubjectForTenant(t, server, identityMSP, fx.mspAccountID, "msp-user")
-
 	// Certificates, each owned through its steward record.
 	for _, s := range []struct {
 		id, tenant string

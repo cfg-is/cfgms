@@ -3,6 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   apiFetch,
+  fetchWebSession,
   passkeyLoginBeginRequest,
   passkeyLoginFinishRequest,
   passkeyEnrollBeginRequest,
@@ -943,8 +944,86 @@ describe('logoutRequest', () => {
     const expired = vi.fn()
     onSessionExpired(expired)
     fetchMock.mockResolvedValue(jsonResponse(401))
-    await logoutRequest()
+    await expect(logoutRequest()).resolves.toBe(true)
     expect(expired).not.toHaveBeenCalled()
+  })
+
+  it('resolves false when the controller is pausing changes', async () => {
+    const expired = vi.fn()
+    onSessionExpired(expired)
+    fetchMock.mockResolvedValue(jsonResponse(503, { error: { code: 'CHANGES_PAUSED' } }))
+    await expect(logoutRequest()).resolves.toBe(false)
+    expect(expired).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['200', jsonResponse(200, { data: { ok: true } })],
+    ['a 503 that cleared the cookies', jsonResponse(503, { error: { code: 'SERVICE_UNAVAILABLE' } })],
+    ['a 503 without a JSON body', new Response('unavailable', { status: 503 })],
+  ])('resolves true on %s', async (_name, response) => {
+    fetchMock.mockResolvedValue(response)
+    await expect(logoutRequest()).resolves.toBe(true)
+  })
+})
+
+// ── Paused changes (503 CHANGES_PAUSED) ─────────────────────────────────────────
+
+describe('requests refused while the controller pauses changes', () => {
+  const fetchMock = vi.fn<typeof fetch>()
+
+  beforeEach(() => {
+    clearCookies()
+    fetchMock.mockReset()
+    vi.stubGlobal('fetch', fetchMock)
+    onSessionConfirmed(null)
+    onSessionExpired(null)
+  })
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  const assertion: AssertionJSON = {
+    id: 'Y3JlZA',
+    rawId: 'Y3JlZA',
+    response: { authenticatorData: 'YQ', clientDataJSON: 'Yg', signature: 'Yw', userHandle: null },
+    type: 'public-key',
+    clientExtensionResults: {},
+  }
+
+  const requests = [
+    ['passkeyLoginBeginRequest', () => passkeyLoginBeginRequest('admin@msp-a')],
+    ['passkeyLoginFinishRequest', () => passkeyLoginFinishRequest(assertion)],
+    ['fetchWebSession', () => fetchWebSession()],
+  ] as const
+
+  function answer(response: () => Response) {
+    fetchMock.mockImplementation((input) =>
+      Promise.resolve(String(input).endsWith('/api/v1/web/csrf') ? jsonResponse(204) : response()),
+    )
+  }
+
+  it.each(requests)('%s reports the pause', async (_name, send) => {
+    answer(() => jsonResponse(503, { error: { code: 'CHANGES_PAUSED' } }))
+    const result = await send()
+    expect(result.ok).toBe(false)
+    expect(result.status).toBe(503)
+    expect(result.paused).toBe(true)
+  })
+
+  it.each(requests)('%s does not take another failure for the pause', async (_name, send) => {
+    for (const response of [
+      () => jsonResponse(503, { error: { code: 'SERVICE_UNAVAILABLE' } }),
+      () => jsonResponse(503, null),
+      () => new Response('unavailable', { status: 503 }),
+      () => jsonResponse(500, { error: { code: 'CHANGES_PAUSED' } }),
+      () => jsonResponse(401, { error: { code: 'SESSION_INVALID' } }),
+    ]) {
+      answer(response)
+      const result = await send()
+      expect(result.ok).toBe(false)
+      expect(result.paused).toBe(false)
+    }
   })
 })
 

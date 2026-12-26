@@ -643,13 +643,21 @@ func entryVanished(err error) bool {
 // entryGone reports whether err, from inspecting path, says the entry no
 // longer exists or is being deleted. A delete-pending entry (deleted while a
 // handle to it is still open) cannot be opened by anyone and goes away with
-// that handle, so there is nothing left to trust in it; any other access-denied
-// error still refuses the tree.
+// that handle, so there is nothing left to trust in it. Its delete can complete
+// between the failed open and the probe, so an entry that is absent by then is
+// gone too; any other access-denied error still refuses the tree.
 func entryGone(path string, err error) bool {
 	if entryVanished(err) {
 		return true
 	}
-	return errors.Is(err, windows.ERROR_ACCESS_DENIED) && deletePending(path)
+	if !errors.Is(err, windows.ERROR_ACCESS_DENIED) {
+		return false
+	}
+	if deletePending(path) {
+		return true
+	}
+	_, statErr := os.Lstat(path)
+	return entryVanished(statErr)
 }
 
 // deletePending reports whether path names an entry whose deletion is pending.

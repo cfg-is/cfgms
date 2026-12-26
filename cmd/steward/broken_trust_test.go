@@ -374,8 +374,7 @@ func TestBuildRegistrationRequest_CloneReasonOnlyWhenSet(t *testing.T) {
 // token (not the old certificate) authenticates the registration that follows.
 func TestIdentityLifecycle_DeviceKeyUnusable_StartsBrokenTrust(t *testing.T) {
 	clearBrokenTrustReasonOnCleanup(t)
-	h := newLifecycleHarness(t, 4*time.Second, time.Hour)
-	time.Sleep(2500 * time.Millisecond)
+	h, due := newDueLifecycle(t, lifecycleInWindow)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -384,7 +383,8 @@ func TestIdentityLifecycle_DeviceKeyUnusable_StartsBrokenTrust(t *testing.T) {
 	certStoreDirResolver = func() string { return h.dir }
 	t.Cleanup(func() { certStoreDirResolver = prev })
 	lc := newConnectedIdentityLifecycle(h.tc, nil, h.controller.server.URL, trustSourceCompileBaked, "", logging.NewLogger("error"), nil, 0, 0, restart)
-	lc.mu = h.lifecycle(t).mu
+	lc.mu = due.mu
+	lc.now = due.now
 
 	require.False(t, lc.checkOnce(ctx), "no device key store: renewal cannot proceed")
 
@@ -413,17 +413,17 @@ func TestIdentityLifecycle_DeviceKeyUnusable_NoToken_NoFallback(t *testing.T) {
 	assert.Nil(t, m)
 }
 
-// An expired certificate with a working device key renews; it is not broken trust.
+// A certificate that has expired by the watcher's clock renews with a working
+// device key; it is not broken trust.
 func TestIdentityLifecycle_ExpiredCertificateWithWorkingKey_NoFallback(t *testing.T) {
-	h := newLifecycleHarness(t, 2*time.Second, time.Hour)
-	time.Sleep(2500 * time.Millisecond)
+	h, lc := newDueLifecycle(t, lifecycleExpired)
 	_, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	restart := &brokenTrustRestart{dir: h.dir, token: brokenTrustToken, trustSrc: trustSourceCompileBaked, ks: h.ks, cancel: cancel, logger: logging.NewLogger("error")}
-	lc := h.lifecycle(t)
 	lc.onDeviceKeyUnusable = restart.onDeviceKeyUnusable
 
 	assert.True(t, lc.checkOnce(context.Background()), "the expired certificate renews by proof")
+	assert.Equal(t, 1, h.controller.completes, "exactly one renewal took place")
 	assert.False(t, restart.Requested())
 	m, err := loadCloneMarker(h.dir)
 	require.NoError(t, err)
@@ -687,5 +687,28 @@ func TestBrokenTrust_NotReachableFromControllerMessages(t *testing.T) {
 			}
 			return nil
 		}))
+	}
+}
+
+// The registration token is dropped only when a latch holds the host: after a
+// lifted refusal of a pull nothing was tampered with, as after a process start.
+func TestAfterConnected_TokenIsDroppedOnlyWithALatch(t *testing.T) {
+	for name, tc := range map[string]struct {
+		relatch, rekey, latched bool
+		err                     error
+		again                   bool
+		next                    string
+	}{
+		"shutdown":          {},
+		"error":             {relatch: true, err: errors.New("failed")},
+		"locked":            {relatch: true, latched: true, again: true},
+		"refusal lifted":    {relatch: true, again: true, next: "token"},
+		"device key broken": {rekey: true, again: true, next: "token"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			again, next := afterConnected(tc.relatch, tc.rekey, tc.latched, tc.err, "token")
+			assert.Equal(t, tc.again, again)
+			assert.Equal(t, tc.next, next)
+		})
 	}
 }

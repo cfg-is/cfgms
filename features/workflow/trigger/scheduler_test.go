@@ -204,7 +204,7 @@ func TestCronScheduler_ScheduleWorkflow(t *testing.T) {
 		},
 	}
 
-	err := scheduler.ScheduleWorkflow(ctx, trigger)
+	err := scheduler.ScheduleWorkflow(ctx, trigger, time.Now())
 	assert.NoError(t, err)
 
 	// Verify trigger is scheduled
@@ -237,7 +237,7 @@ func TestCronScheduler_UnscheduleWorkflow(t *testing.T) {
 	}
 
 	// Schedule first
-	err := scheduler.ScheduleWorkflow(ctx, trigger)
+	err := scheduler.ScheduleWorkflow(ctx, trigger, time.Now())
 	assert.NoError(t, err)
 
 	// Then unschedule
@@ -294,7 +294,7 @@ func TestCronScheduler_InvalidTrigger(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := scheduler.ScheduleWorkflow(ctx, tt.trigger)
+			err := scheduler.ScheduleWorkflow(ctx, tt.trigger, time.Now())
 			assert.Error(t, err)
 		})
 	}
@@ -325,10 +325,6 @@ func TestCronScheduler_StartStop(t *testing.T) {
 }
 
 func TestCronField_Parsing(t *testing.T) {
-	triggerManager := &MockTriggerManager{}
-	workflowTrigger := &MockWorkflowTrigger{}
-	scheduler := NewCronScheduler(triggerManager, workflowTrigger)
-
 	tests := []struct {
 		name      string
 		field     string
@@ -383,7 +379,7 @@ func TestCronField_Parsing(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cronField, err := scheduler.parseCronField(tt.field, tt.min, tt.max)
+			cronField, err := parseCronField(tt.field, tt.min, tt.max)
 
 			if tt.expectErr {
 				assert.Error(t, err)

@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -142,8 +143,7 @@ func TestAPIHandler_HandleCreateTrigger(t *testing.T) {
 			expectedError:  "Invalid JSON payload",
 		},
 		{
-			// A schedule trigger with no schedule configuration fails real
-			// validation inside the manager, which the handler maps to 500.
+			// A schedule trigger with no schedule is refused, and the caller is told why.
 			name: "trigger validation failure",
 			requestBody: Trigger{
 				ID:           "test-2",
@@ -151,8 +151,8 @@ func TestAPIHandler_HandleCreateTrigger(t *testing.T) {
 				Type:         TriggerTypeSchedule,
 				WorkflowName: "test-workflow",
 			},
-			expectedStatus: http.StatusInternalServerError,
-			expectedError:  "Failed to create trigger",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "the schedule cannot run: the trigger has no schedule",
 		},
 	}
 
@@ -304,41 +304,8 @@ func TestAPIHandler_HandleListTriggers(t *testing.T) {
 // no knowledge of this runtime sanitization) and as defense-in-depth. What
 // this test DOES verify, genuinely: the trigger_id field reaches the log
 // file sanitized end-to-end.
-//
-// Global logging state is process-wide; this test cannot run t.Parallel()
-// and must be the only test in this package touching it.
 func TestAPIHandler_SanitizesTriggerIDInLogFile(t *testing.T) {
-	if manager := logging.GetGlobalLoggingManager(); manager != nil {
-		_ = manager.Close()
-	}
-	logging.InitializeGlobalLoggerFactory("", "")
-
-	tmpDir := t.TempDir()
-	loggingConfig := &logging.LoggingConfig{
-		Provider:      "file",
-		Level:         "DEBUG",
-		ServiceName:   "test-service",
-		Component:     "workflow-trigger-api",
-		AsyncWrites:   false,
-		BatchSize:     1,
-		FlushInterval: time.Second,
-		Config: map[string]interface{}{
-			"directory":        tmpDir,
-			"file_prefix":      "test",
-			"max_file_size":    1024 * 1024,
-			"max_files":        5,
-			"compress_rotated": false,
-		},
-	}
-	require.NoError(t, logging.InitializeGlobalLogging(loggingConfig))
-	logging.InitializeGlobalLoggerFactory("test-service", "workflow-trigger-api")
-
-	t.Cleanup(func() {
-		if manager := logging.GetGlobalLoggingManager(); manager != nil {
-			_ = manager.Close()
-		}
-		logging.InitializeGlobalLoggerFactory("", "")
-	})
+	tmpDir := captureAPILog(t)
 
 	handler := NewAPIHandler(newRealTriggerManager())
 	router := newTestTriggerRouter(handler)
@@ -380,6 +347,46 @@ func TestAPIHandler_SanitizesTriggerIDInLogFile(t *testing.T) {
 		require.Equal(t, logging.SanitizeLogValue(controlTriggerID), triggerID)
 	}
 	require.True(t, found, "expected a 'Trigger created successfully via API' log entry")
+}
+
+// captureAPILog points the process-wide logging manager at a file provider and returns the
+// directory it writes to, for the rest of the test. A handler takes its logger when it is
+// made, so make it after this call. A test that uses it cannot run t.Parallel().
+func captureAPILog(t *testing.T) string {
+	t.Helper()
+	if manager := logging.GetGlobalLoggingManager(); manager != nil {
+		_ = manager.Close()
+	}
+	logging.InitializeGlobalLoggerFactory("", "")
+
+	tmpDir := t.TempDir()
+	loggingConfig := &logging.LoggingConfig{
+		Provider:      "file",
+		Level:         "DEBUG",
+		ServiceName:   "test-service",
+		Component:     "workflow-trigger-api",
+		AsyncWrites:   false,
+		BatchSize:     1,
+		FlushInterval: time.Second,
+		Config: map[string]interface{}{
+			"directory":        tmpDir,
+			"file_prefix":      "test",
+			"max_file_size":    1024 * 1024,
+			"max_files":        5,
+			"compress_rotated": false,
+		},
+	}
+	require.NoError(t, logging.InitializeGlobalLogging(loggingConfig))
+	logging.InitializeGlobalLoggerFactory("test-service", "workflow-trigger-api")
+
+	t.Cleanup(func() {
+		if manager := logging.GetGlobalLoggingManager(); manager != nil {
+			_ = manager.Close()
+		}
+		logging.InitializeGlobalLoggerFactory("", "")
+	})
+
+	return tmpDir
 }
 
 // readAPILogEntries reads every JSON-lines log file under dir and decodes
@@ -506,8 +513,8 @@ func TestAPIHandler_HandleUpdateTrigger(t *testing.T) {
 			expectedError:  "Trigger not found",
 		},
 		{
-			// Updating an existing trigger with an invalid schedule config fails
-			// real validation, which the handler maps to 500.
+			// Updating a trigger to a schedule trigger with no schedule is refused,
+			// and the caller is told why.
 			name:      "update validation failure",
 			triggerID: "test-1",
 			requestBody: Trigger{
@@ -516,8 +523,8 @@ func TestAPIHandler_HandleUpdateTrigger(t *testing.T) {
 				Type:         TriggerTypeSchedule,
 				WorkflowName: "test-workflow",
 			},
-			expectedStatus: http.StatusInternalServerError,
-			expectedError:  "Failed to update trigger",
+			expectedStatus: http.StatusBadRequest,
+			expectedError:  "the schedule cannot run: the trigger has no schedule",
 		},
 	}
 
@@ -609,6 +616,42 @@ func TestAPIHandler_HandleDeleteTrigger(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestAPIHandler_DeleteAnswersNoBody goes through a real HTTP server, which refuses a body
+// with 204 where a response recorder takes one: the answer is empty and nothing is logged as
+// an error.
+func TestAPIHandler_DeleteAnswersNoBody(t *testing.T) {
+	logDir := captureAPILog(t)
+	mgr := newRealTriggerManager()
+	seedTrigger(t, mgr, &Trigger{ID: "test-1", Name: "Test Trigger", Type: TriggerTypeManual, WorkflowName: "test-workflow"})
+	router := newTestTriggerRouter(NewAPIHandler(mgr))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		router.ServeHTTP(w, withTestTenant(r))
+	}))
+	defer server.Close()
+
+	req, err := http.NewRequest(http.MethodDelete, server.URL+"/triggers/test-1", nil)
+	require.NoError(t, err)
+	resp, err := server.Client().Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusNoContent, resp.StatusCode)
+	assert.Empty(t, body)
+	assert.NotContains(t, resp.Header, "Content-Type")
+
+	server.Close() // waits for the handler, which logs after it answered
+	require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
+	deleted := 0
+	for _, entry := range readAPILogEntries(t, logDir) {
+		assert.NotEqual(t, "ERROR", entry["level"], "%v", entry)
+		if entry["message"] == "Trigger deleted successfully via API" {
+			deleted++
+		}
+	}
+	assert.Equal(t, 1, deleted)
 }
 
 func TestAPIHandler_HandleEnableDisableTrigger(t *testing.T) {
@@ -741,6 +784,33 @@ func TestAPIHandler_HandleExecuteTrigger(t *testing.T) {
 		var execution TriggerExecution
 		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &execution))
 		assert.Equal(t, "test-1", execution.TriggerID)
+	})
+
+	t.Run("a run signature is refused and nothing runs", func(t *testing.T) {
+		// Epic #6900: a person's run signature belongs only to that person's own run
+		// now of a library script; a trigger's run never carries one.
+		mgr := newRealTriggerManager()
+		seedTrigger(t, mgr, &Trigger{
+			ID: "test-1", Name: "Test Trigger", Type: TriggerTypeManual, Status: TriggerStatusActive, WorkflowName: "test-workflow",
+		})
+		router := newTestTriggerRouter(NewAPIHandler(mgr))
+
+		body := mustJSON(t, map[string]interface{}{"run_signature": map[string]interface{}{"nonce": "n-1"}})
+		req, err := http.NewRequest("POST", "/triggers/test-1/execute", bytes.NewReader(body))
+		require.NoError(t, err)
+		req = withTestTenant(req)
+		req.Header.Set("Content-Type", "application/json")
+
+		rr := httptest.NewRecorder()
+		router.ServeHTTP(rr, req)
+
+		require.Equal(t, http.StatusForbidden, rr.Code)
+		var errorResponse map[string]interface{}
+		require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &errorResponse))
+		assert.Equal(t, "RUN_SIGNATURE_NOT_ALLOWED", errorResponse["code"])
+		executions, err := mgr.GetTriggerExecutions(withTestTenant(req).Context(), "test-1", 10)
+		require.NoError(t, err)
+		assert.Empty(t, executions, "nothing ran")
 	})
 
 	t.Run("execute non-existent trigger", func(t *testing.T) {

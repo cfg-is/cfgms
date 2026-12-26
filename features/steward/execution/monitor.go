@@ -677,7 +677,7 @@ func (e *Executor) runTargetedReconcile(ctx context.Context, stopCh <-chan struc
 // #3876). Deliberately excludes StatusDeferred: a reboot-window deferral is an
 // intentional, self-clearing wait, not a hammering failure, and already carries
 // its own DeferredUntil-based re-check — counting it here would back off a
-// perfectly-behaving deferred reboot. StatusSkipped/StatusSuccess/
+// perfectly-behaving deferred reboot. StatusSuccess/
 // StatusNoChange/StatusNonCompliant are not failures either. StatusFailed,
 // StatusTimeout, and StatusRetryExhausted are: a persistent module error, a
 // wedged module call, and a module that has already exhausted its own bounded

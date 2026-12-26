@@ -1360,6 +1360,9 @@ func TestAPIServerStartStop(t *testing.T) {
 
 	err := server.Start()
 	require.NoError(t, err, "api.Server.Start() must return no error")
+	// A request that waits for the end of a pause of changes (PauseChanges) is answered.
+	assert.Greater(t, server.httpServer.WriteTimeout, 2*changePauseWait)
+	assert.Greater(t, server.metricsHTTPServer.WriteTimeout, 2*changePauseWait)
 
 	// Stop() calls http.Server.Shutdown() which drains in-flight requests and returns
 	// cleanly even if ListenAndServe hasn't bound yet — no sleep required.
@@ -1931,7 +1934,7 @@ func TestSeedTestAPIKeys(t *testing.T) {
 				[]string{
 					"steward:read", "steward:read-dna", "steward:auth-refresh",
 					"config:push",
-					"workflow:execute", "workflow:read",
+					"workflow:execute", "workflow:read", "workflow:write",
 					// Read-only HA grants so test/integration/ha can observe the
 					// cluster it starts; every HA route is permission-gated.
 					"ha:read-status", "ha:read-cluster", "ha:read-leader", "ha:read-nodes",

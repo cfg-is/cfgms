@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/pkg/operatorpayload"
 )
 
 // Run now of a library script is a trigger of a published one-step workflow (Epic
@@ -19,8 +20,10 @@ import (
 // ScriptRunTargetsInput and each parameter's literal value from the input
 // ScriptRunParamInputPrefix + the parameter's name.
 const (
-	// ScriptRunWorkflowPrefix prefixes the name of a script's one-step workflow.
-	ScriptRunWorkflowPrefix = "script-run-"
+	// ScriptRunWorkflowPrefix prefixes the name of a script's one-step workflow. It is
+	// the operator-payload constant, so a workflow binding (WorkflowBinding) can never
+	// name one.
+	ScriptRunWorkflowPrefix = operatorpayload.ScriptRunWorkflowPrefix
 	// ScriptRunTargetsInput is the run input holding the device selector, which
 	// selects devices inside the run tenant only.
 	ScriptRunTargetsInput = "targets"
@@ -298,16 +301,27 @@ const (
 	// ApprovalReasonNotApproved is the reason a caller is shown for every other
 	// decision that is not approved (CallerApprovalReason).
 	ApprovalReasonNotApproved = "not approved for automation"
+	// ApprovalReasonNotOptedIn is the reason a workflow version that does not opt in
+	// with preapproved_for_automation is not approved for automation: it names what
+	// to add. The field is part of the version's content, so setting it needs a save.
+	ApprovalReasonNotOptedIn = "workflow does not request pre-approval for automation: " +
+		"set `preapproved_for_automation: true` on the version and save it again"
 )
+
+// IsAutomationOptInMissingReason reports whether reason is exactly
+// ApprovalReasonNotOptedIn.
+func IsAutomationOptInMissingReason(reason string) bool {
+	return reason == ApprovalReasonNotOptedIn
+}
 
 // CallerApprovalReason is the reason of a decision that is not approved for
 // automation as a caller sees it (a trigger set-up refusal, a script step's error).
 // Only the reasons that are safe and actionable pass: the missing pre-approval header,
-// which names the exact line to add (script.PreapprovalMissingReason), and
-// ApprovalReasonNoApproval. Every other reason, which may carry header text or name
+// which names the exact line to add (script.PreapprovalMissingReason), the missing
+// workflow opt-in (ApprovalReasonNotOptedIn) and ApprovalReasonNoApproval. Every other reason, which may carry header text or name
 // backend state, is ApprovalReasonNotApproved; the caller's logs keep the detail.
 func CallerApprovalReason(reason string) string {
-	if reason == ApprovalReasonNoApproval || script.IsPreapprovalMissingReason(reason) {
+	if reason == ApprovalReasonNoApproval || IsAutomationOptInMissingReason(reason) || script.IsPreapprovalMissingReason(reason) {
 		return reason
 	}
 	return ApprovalReasonNotApproved

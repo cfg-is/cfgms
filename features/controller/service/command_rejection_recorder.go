@@ -46,9 +46,10 @@ var knownRejectionReasons = map[string]string{
 
 // FenceRetrier re-sends a command a steward rejected on its term fence
 // (Issue #4866). *commands.Publisher satisfies it. RetryFenced only schedules
-// the re-send and returns false once the command's retry budget is spent.
+// the re-send, under commandID, and returns false once the retry budget of delivery
+// row rowID is spent.
 type FenceRetrier interface {
-	RetryFenced(commandID, stewardID string, cmdType controlplaneTypes.CommandType, params map[string]interface{}, onSent func(attempt int, err error)) bool
+	RetryFenced(rowID, commandID, stewardID string, cmdType controlplaneTypes.CommandType, params map[string]interface{}, onSent func(attempt int, err error)) bool
 }
 
 // UnrecordedRejectionHandler ends the work behind a command that a steward
@@ -64,7 +65,12 @@ type UnrecordedRejectionHandler interface {
 // command on the command's delivery record (Issue #4569): DeliveryStatus
 // rejected and DeliveryDetail set to the reason code, except that a
 // duplicate_id report means the steward already holds the command, so the
-// record moves to delivered instead.
+// record moves to delivered instead. For a sync_config that report changes
+// nothing: the steward holds the command but may not have applied it, so the
+// record keeps waiting for the steward's own report (ConfirmConfigSync).
+//
+// A response names the command ID the steward received, which for a repeated
+// sync_config is not the record's ID (DeliveryRow).
 //
 // Responses reach only the controller node holding the steward's stream; the
 // command store is shared, so that node can update the record directly.
@@ -190,7 +196,7 @@ func (r *CommandRejectionRecorder) HandleResponse(ctx context.Context, resp *con
 		return nil
 	}
 
-	rec, err := r.store.GetCommandRecord(ctx, resp.CommandID)
+	rec, err := DeliveryRow(ctx, r.store, resp.CommandID)
 	if err != nil {
 		return r.handleLoadFailure(ctx, resp, reason, err)
 	}
@@ -206,7 +212,7 @@ func (r *CommandRejectionRecorder) HandleResponse(ctx context.Context, resp *con
 
 	r.count(reason)
 
-	if rec.DeliveryStatus != business.DeliveryStatusPending && rec.DeliveryStatus != business.DeliveryStatusDelivered {
+	if !awaitsAnswer(rec) || (reason == RejectionDuplicateID && isConfigSync(rec)) {
 		r.logger.Debug("Command rejection left record unchanged",
 			"command_id", logging.SanitizeLogValue(resp.CommandID),
 			"delivery_status", string(rec.DeliveryStatus),
@@ -217,7 +223,12 @@ func (r *CommandRejectionRecorder) HandleResponse(ctx context.Context, resp *con
 	if r.retryFenced(rec, resp, reason) {
 		return nil
 	}
+	return r.recordRejection(ctx, rec, resp, reason)
+}
 
+// recordRejection writes the outcome of a rejection to the row it answers. A row that
+// became final, or was deleted, in the meantime is left as it is.
+func (r *CommandRejectionRecorder) recordRejection(ctx context.Context, rec *business.CommandRecord, resp *controlplaneTypes.Response, reason string) error {
 	status := business.DeliveryStatusRejected
 	if reason == RejectionDuplicateID {
 		// The steward already holds this ID, so the command was delivered.
@@ -277,13 +288,14 @@ func (r *CommandRejectionRecorder) offerUnrecorded(ctx context.Context, resp *co
 
 // retryFenced re-sends a term_fenced rejection the steward marked retryable with a
 // freshly read term, and reports whether it did. Both the reason and the flag are
-// required: the flag comes from a steward that may be compromised.
+// required: the flag comes from a steward that may be compromised. So does the command
+// ID, whose repeat suffix it can vary: the retries are counted per row.
 func (r *CommandRejectionRecorder) retryFenced(rec *business.CommandRecord, resp *controlplaneTypes.Response, reason string) bool {
 	retrier := r.getRetrier()
 	if retrier == nil || reason != RejectionTermFenced || !retryableOf(resp) {
 		return false
 	}
-	if retrier.RetryFenced(rec.ID, rec.StewardID, controlplaneTypes.CommandType(rec.Type), rec.Payload, r.fenceRetrySent(rec.ID)) {
+	if retrier.RetryFenced(rec.ID, resp.CommandID, rec.StewardID, controlplaneTypes.CommandType(rec.Type), rec.Payload, r.fenceRetrySent(rec)) {
 		r.logger.Info("Retrying fence-rejected command with a fresh term",
 			"command_id", logging.SanitizeLogValue(resp.CommandID),
 			"steward_id", logging.SanitizeLogValue(resp.StewardID))
@@ -306,30 +318,41 @@ func (r *CommandRejectionRecorder) detailFor(reason string, rec *business.Comman
 
 // fenceRetrySent returns the onSent callback for one record's fence retries. It
 // runs on the publisher's timer goroutine, so it uses its own context.
-func (r *CommandRejectionRecorder) fenceRetrySent(recordID string) func(attempt int, err error) {
+func (r *CommandRejectionRecorder) fenceRetrySent(rec *business.CommandRecord) func(attempt int, err error) {
 	return func(attempt int, sendErr error) {
 		ctx, cancel := context.WithTimeout(context.Background(), fenceRetryWriteTimeout)
 		defer cancel()
 
-		status := business.DeliveryStatusDelivered
-		detail := fmt.Sprintf("%s: delivered on retry %d", RejectionTermFenced, attempt)
-		if sendErr != nil {
-			// Back to pending so the on-connect drain picks it up.
-			status = business.DeliveryStatusPending
-			detail = logging.SanitizeLogValue(sendErr.Error())
-		}
-		if err := r.store.UpdateDeliveryStatus(ctx, recordID, status, detail); err != nil {
+		if err := r.recordFenceRetry(ctx, rec, attempt, sendErr); err != nil {
 			if errors.Is(err, business.ErrDeliveryStatusTerminal) {
 				r.logger.Debug("Fence retry outcome not recorded",
-					"command_id", logging.SanitizeLogValue(recordID),
+					"command_id", logging.SanitizeLogValue(rec.ID),
 					"error", logging.SanitizeLogValue(err.Error()))
 				return
 			}
 			r.logger.Warn("Failed to record fence retry outcome",
-				"command_id", logging.SanitizeLogValue(recordID),
+				"command_id", logging.SanitizeLogValue(rec.ID),
 				"error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
+}
+
+// recordFenceRetry writes the outcome of one fence retry send onto rec's row.
+func (r *CommandRejectionRecorder) recordFenceRetry(ctx context.Context, rec *business.CommandRecord, attempt int, sendErr error) error {
+	if isConfigSync(rec) {
+		if sendErr != nil {
+			// The retrier logged the error.
+			return MarkNotSent(ctx, r.store, rec, sendErr)
+		}
+		_, err := MarkSent(ctx, r.store, rec)
+		return err
+	}
+	if sendErr != nil {
+		// Back to pending so the on-connect drain picks it up.
+		return r.store.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusPending, logging.SanitizeLogValue(sendErr.Error()))
+	}
+	return r.store.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusDelivered,
+		fmt.Sprintf("%s: delivered on retry %d", RejectionTermFenced, attempt))
 }
 
 func (r *CommandRejectionRecorder) count(reason string) {

@@ -4,10 +4,13 @@
 package business
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -92,6 +95,20 @@ const (
 	StewardStatusTampered StewardStatus = "tampered"
 )
 
+// MayConnect reports whether a steward whose record has this status may connect to the
+// controller, reconnect and make calls. It is the one list of these states. A status
+// that only the registration-refresh flow (ADR-010 §3/§4) ends is not in it. The locked
+// state is, because such a steward must keep reporting; what it may receive is a separate
+// decision.
+func (s StewardStatus) MayConnect() bool {
+	switch s {
+	case StewardStatusRegistered, StewardStatusActive, StewardStatusLost, StewardStatusTampered:
+		return true
+	default:
+		return false
+	}
+}
+
 // StewardRecord holds the durable fleet registration data for a single steward.
 // Fields that are only meaningful during the current process lifetime (task latency
 // counters, recovery attempt counters) belong in HealthMetrics, not here.
@@ -132,7 +149,9 @@ type StewardRecord struct {
 	// LastSeen is the time of any steward activity (registration, heartbeat, or other RPC).
 	LastSeen time.Time `json:"last_seen"`
 
-	// LastHeartbeatAt is the time of the last explicit heartbeat RPC.
+	// LastHeartbeatAt is the time of the last heartbeat or authenticated connect that a
+	// controller node recorded (UpdateHeartbeat). A connect of a tampered steward is not
+	// recorded.
 	// Distinct from LastSeen: a steward may be visible (last_seen recent) without sending heartbeats.
 	LastHeartbeatAt time.Time `json:"last_heartbeat_at"`
 
@@ -184,11 +203,53 @@ type StewardRecord struct {
 	LauncherChangeState   string `json:"launcher_change_state,omitempty"`
 	LauncherChangeVersion string `json:"launcher_change_version,omitempty"`
 
+	// LauncherDeclaredVersion, LauncherPlacementState and LauncherPlacementError
+	// are the launcher version declared in the last config the steward applied
+	// and whether placing it failed ("none", "ok" or "failed", with the reason
+	// only for "failed"), as the steward last reported them. Written only by SetLauncherIdentity. All
+	// three are empty when none was reported and for records written before the
+	// fields existed.
+	LauncherDeclaredVersion string `json:"launcher_declared_version,omitempty"`
+	LauncherPlacementState  string `json:"launcher_placement_state,omitempty"`
+	LauncherPlacementError  string `json:"launcher_placement_error,omitempty"`
+
 	// Capabilities is the steward's durable capability record, keyed to the
 	// connection that wrote it. It is nil (absent) for records written before the
 	// field existed and for stewards that have never connected since. Written only
 	// by ResetCapabilities and DeclareCapabilities.
 	Capabilities *StewardCapabilityRecord `json:"capabilities,omitempty"`
+
+	// LastRun is the result of the latest configuration run the steward
+	// reported, or nil when none was recorded. Written only by RecordRun.
+	LastRun *StewardRunResult `json:"last_run,omitempty"`
+}
+
+// LauncherReport is the launcher report SetLauncherIdentity writes onto a
+// steward record. Each field is stored in the StewardRecord field of the same
+// name.
+type LauncherReport struct {
+	LauncherVersion string
+	LauncherSHA256  string
+
+	LauncherChangeState   string
+	LauncherChangeVersion string
+
+	LauncherDeclaredVersion string
+	LauncherPlacementState  string
+	LauncherPlacementError  string
+}
+
+// LauncherReportOf returns the launcher report stored on rec.
+func LauncherReportOf(rec *StewardRecord) LauncherReport {
+	return LauncherReport{
+		LauncherVersion:         rec.LauncherVersion,
+		LauncherSHA256:          rec.LauncherSHA256,
+		LauncherChangeState:     rec.LauncherChangeState,
+		LauncherChangeVersion:   rec.LauncherChangeVersion,
+		LauncherDeclaredVersion: rec.LauncherDeclaredVersion,
+		LauncherPlacementState:  rec.LauncherPlacementState,
+		LauncherPlacementError:  rec.LauncherPlacementError,
+	}
 }
 
 // Capability record states.
@@ -226,6 +287,11 @@ type StewardCapabilityRecord struct {
 	// SigningPayloadVersions is the declared set of signing payload versions.
 	SigningPayloadVersions []uint32 `json:"signing_payload_versions,omitempty"`
 
+	// Features is the declared set of feature names. It is additive: a record
+	// written before the field existed reads as declaring none, and an older
+	// reader ignores it.
+	Features []string `json:"features,omitempty"`
+
 	// UpdatedAt is when the record was last written.
 	UpdatedAt time.Time `json:"updated_at"`
 }
@@ -248,6 +314,7 @@ func (c *StewardCapabilityRecord) Clone() *StewardCapabilityRecord {
 	out := *c
 	out.CommandTypes = append([]int32(nil), c.CommandTypes...)
 	out.SigningPayloadVersions = append([]uint32(nil), c.SigningPayloadVersions...)
+	out.Features = append([]string(nil), c.Features...)
 	return &out
 }
 
@@ -335,6 +402,190 @@ func NewPendingStewardCapabilities(connectionID string, now time.Time) (*Steward
 	}, nil
 }
 
+// Run statuses that mean a configuration run did not complete.
+const (
+	stewardRunStatusError          = "ERROR"
+	stewardRunStatusRetryExhausted = "RETRY_EXHAUSTED"
+)
+
+// StewardResourceNotApplied names one resource a configuration run did not
+// apply. Resource is empty for a required module that no resource uses, and
+// Module too for a run that failed as a whole. Values originate from the steward
+// and are bounded by the controller before they reach the store.
+type StewardResourceNotApplied struct {
+	Resource string `json:"resource"`
+	Module   string `json:"module"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// StewardRunResult is the result of one configuration run of a steward.
+type StewardRunResult struct {
+	// ReportedAt is the time the steward gave its report, by its own clock: it
+	// orders the reports of one steward and is not comparable to controller time.
+	ReportedAt time.Time `json:"reported_at"`
+	// ReceivedAt is the time the controller received the report.
+	ReceivedAt    time.Time `json:"received_at"`
+	ConfigVersion string    `json:"config_version,omitempty"`
+	Status        string    `json:"status"`
+	// NotApplied lists the resources the run did not apply, and NotAppliedOmitted
+	// counts those left out of the list: beyond its size limit, or all of them when
+	// the steward's tenant may not read them (NextStewardRun).
+	NotApplied        []StewardResourceNotApplied `json:"not_applied,omitempty"`
+	NotAppliedOmitted int                         `json:"not_applied_omitted,omitempty"`
+	// TenantID is the steward's tenant when RecordRun stored the result; only that
+	// tenant reads the details (ForTenant).
+	TenantID string `json:"tenant_id,omitempty"`
+	// ConfigID is the identifier (StewardConfigID) of the configuration the run
+	// applied, as the steward reports it. RecordRun reads it and does not store it.
+	ConfigID string `json:"-"`
+}
+
+// StewardConfigID identifies a configuration tenantID delivers, by the tenant and
+// by contentDigest. The steward returns it with the report of a run, which so tells
+// whose configuration the run applied.
+func StewardConfigID(tenantID, contentDigest string) string {
+	return fmt.Sprintf("%x.%s", sha256.Sum256([]byte(tenantID)), contentDigest)
+}
+
+// ofTenant reports whether the run applied a configuration that tenantID delivered.
+// It is false when the report does not say whose configuration that was: a steward or
+// a controller of an earlier version gives no identifier that names a tenant.
+func (r *StewardRunResult) ofTenant(tenantID string) bool {
+	_, digest, ok := strings.Cut(r.ConfigID, ".")
+	return ok && tenantID != "" && r.ConfigID == StewardConfigID(tenantID, digest)
+}
+
+// Incomplete reports whether the run left the configuration not fully applied.
+// A nil receiver (no run recorded) is not incomplete.
+func (r *StewardRunResult) Incomplete() bool {
+	if r == nil {
+		return false
+	}
+	return r.Status == stewardRunStatusError || r.Status == stewardRunStatusRetryExhausted ||
+		len(r.NotApplied) > 0 || r.NotAppliedOmitted > 0
+}
+
+// WithoutDetails returns the result without what the configuration contained:
+// whether the run was incomplete stays, and the resources are counted as omitted.
+func (r *StewardRunResult) WithoutDetails() *StewardRunResult {
+	if r == nil {
+		return nil
+	}
+	return &StewardRunResult{
+		ReportedAt:        r.ReportedAt,
+		ReceivedAt:        r.ReceivedAt,
+		Status:            r.Status,
+		NotAppliedOmitted: len(r.NotApplied) + r.NotAppliedOmitted,
+	}
+}
+
+// ForTenant returns the result as tenantID, the steward's tenant, reads it: without
+// details when it was stored under another one. UpdateStewardTenant has removed them
+// already, except in a move made by a controller version that does not know this
+// result, which can run beside this one during an upgrade.
+func (r *StewardRunResult) ForTenant(tenantID string) *StewardRunResult {
+	if r == nil || r.TenantID == tenantID {
+		return r
+	}
+	return r.WithoutDetails()
+}
+
+// Clone returns a deep copy of the result, or nil for a nil receiver.
+func (r *StewardRunResult) Clone() *StewardRunResult {
+	if r == nil {
+		return nil
+	}
+	out := *r
+	out.NotApplied = append([]StewardResourceNotApplied(nil), r.NotApplied...)
+	return &out
+}
+
+// stewardRunOrderPeriod is how long a stored run result is protected from a
+// report with an earlier time.
+const stewardRunOrderPeriod = 10 * time.Minute
+
+// StewardRunSupersedes reports whether run replaces the stored result existing.
+//
+// A steward delivers queued reports after a reconnect, possibly behind a newer
+// one, and the controller handles events in parallel, so a report with an
+// earlier ReportedAt does not replace a result received less than 10 minutes
+// before it. After that period the report counts, because an earlier time then
+// most likely means that the steward's clock went back.
+func StewardRunSupersedes(existing *StewardRunResult, run StewardRunResult) bool {
+	return existing == nil || !run.ReportedAt.Before(existing.ReportedAt) ||
+		run.ReceivedAt.Sub(existing.ReceivedAt) >= stewardRunOrderPeriod
+}
+
+// NextStewardRun returns the result to store for a steward of tenantID that
+// reported run, or nil when existing must stay (StewardRunSupersedes).
+//
+// A tenant reads only what its own configuration contained, so the result keeps its
+// details only when the run applied a configuration of tenantID. After a move a
+// steward still reports runs of the configuration it held before.
+func NextStewardRun(existing *StewardRunResult, tenantID string, run StewardRunResult) *StewardRunResult {
+	if !StewardRunSupersedes(existing, run) {
+		return nil
+	}
+	next := run.Clone()
+	if !run.ofTenant(tenantID) {
+		next = next.WithoutDetails()
+	}
+	next.TenantID, next.ConfigID = tenantID, ""
+	return next
+}
+
+// ApplyStewardRun is NextStewardRun for the providers that store the result as
+// JSON: applied=false means the stored value must stay unchanged.
+func ApplyStewardRun(existingJSON, tenantID string, run StewardRunResult) (encoded string, applied bool, err error) {
+	next := NextStewardRun(DecodeStewardRun(existingJSON, tenantID), tenantID, run)
+	if next == nil {
+		return "", false, nil
+	}
+	encoded, err = EncodeStewardRun(next)
+	if err != nil {
+		return "", false, err
+	}
+	return encoded, true, nil
+}
+
+// MovedStewardRun is the stored value of existingJSON after the steward moved to
+// another tenant (StewardRunResult.WithoutDetails).
+func MovedStewardRun(existingJSON string) (string, error) {
+	return EncodeStewardRun(DecodeStewardRun(existingJSON, "").WithoutDetails())
+}
+
+// EncodeStewardRun serialises a run result as JSON for the SQL providers; a nil
+// result is stored as "" (absent).
+func EncodeStewardRun(r *StewardRunResult) (string, error) {
+	if r == nil {
+		return "", nil
+	}
+	// Without HTML escaping the stored size stays close to the size limits of the
+	// values, which a steward could otherwise multiply.
+	var b bytes.Buffer
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(r); err != nil {
+		return "", fmt.Errorf("failed to encode steward run result: %w", err)
+	}
+	return strings.TrimSuffix(b.String(), "\n"), nil
+}
+
+// DecodeStewardRun parses the stored JSON of a steward of tenantID (ForTenant); "" is
+// absent (nil). A value that
+// cannot be read is an incomplete run without details, so that the steward does
+// not read as compliant, and its zero times let the next report replace it.
+func DecodeStewardRun(s, tenantID string) *StewardRunResult {
+	if s == "" {
+		return nil
+	}
+	var r StewardRunResult
+	if err := json.Unmarshal([]byte(s), &r); err != nil || r.Status == "" {
+		return &StewardRunResult{Status: stewardRunStatusError}
+	}
+	return r.ForTenant(tenantID)
+}
+
 // HealthReasonRecord is one persisted health reason. Values originate from the
 // steward and are bounded by the controller before they reach the store.
 type HealthReasonRecord struct {
@@ -364,7 +615,8 @@ type StewardStore interface {
 
 	// UpdateHeartbeat records a heartbeat for the given steward, updating both
 	// last_heartbeat_at and last_seen to the current time. A non-empty version
-	// replaces the stored Version; an empty version leaves it unchanged.
+	// replaces the stored Version; an empty version leaves it unchanged. A record
+	// that is lost becomes active in the same write; every other status is kept.
 	// Returns ErrStewardNotFound if no record exists for the ID.
 	UpdateHeartbeat(ctx context.Context, stewardID, version string) error
 
@@ -437,12 +689,13 @@ type StewardStore interface {
 	// rewrites the whole record. Returns ErrStewardNotFound if no record exists.
 	SetHealthReasons(ctx context.Context, stewardID string, reasons []HealthReasonRecord) error
 
-	// SetLauncherIdentity replaces the launcher identity on the steward's record
-	// with the given values (any may be empty): the launcher version and hash,
-	// and the state and target version of its most recent launcher change. It
-	// touches only those fields and not the heartbeat timestamps. Returns
-	// ErrStewardNotFound if no record exists.
-	SetLauncherIdentity(ctx context.Context, stewardID, launcherVersion, launcherSHA256, changeState, changeVersion string) error
+	// SetLauncherIdentity replaces the launcher report on the steward's record
+	// with r (any value may be empty): the launcher version and hash, the state
+	// and target version of its most recent launcher change, and the declared
+	// launcher version with its placement state and error. It touches only
+	// those fields and not the heartbeat timestamps. Returns ErrStewardNotFound
+	// if no record exists.
+	SetLauncherIdentity(ctx context.Context, stewardID string, r LauncherReport) error
 
 	// ResetCapabilities starts a new connection's capability record: state
 	// pending, the given connection ID, connect time now, no declared sets. It
@@ -463,6 +716,15 @@ type StewardStore interface {
 	// empty connectionID is an error. Returns ErrStewardNotFound if no record
 	// exists. Read the result through GetSteward.
 	DeclareCapabilities(ctx context.Context, stewardID, connectionID string, c StewardCapabilityRecord) (applied bool, err error)
+
+	// RecordRun replaces the steward's LastRun with run, evaluated atomically
+	// with the write. It touches only that field (not last_seen). It returns
+	// applied=false with a nil error, leaving the record unchanged, when
+	// StewardRunSupersedes refuses run as older than the stored result. It
+	// stores the details of run only when run.ConfigID names a configuration of the
+	// steward's tenant (NextStewardRun). Returns
+	// ErrStewardNotFound if no record exists.
+	RecordRun(ctx context.Context, stewardID string, run StewardRunResult) (applied bool, err error)
 
 	// SetStewardProvenance replaces the steward's recorded provenance baseline
 	// (LastProvenanceJSON) with provenanceJSON (ADR-034 §2). It is written at

@@ -15,7 +15,6 @@ import (
 	"regexp"
 	"strings"
 	"text/tabwriter"
-	"unicode"
 
 	"github.com/spf13/cobra"
 )
@@ -259,8 +258,8 @@ func runModuleList(cmd *cobra.Command, _ []string) error {
 	}
 	for _, m := range result.Modules {
 		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
-			terminalSafe(m.Publisher), terminalSafe(m.Name), terminalSafe(m.Version), terminalSafe(m.Status),
-			terminalSafe(shortHash(m.ContentHash)), formatModuleSignatures(m.Signatures)); err != nil {
+			sanitizeTerminal(m.Publisher), sanitizeTerminal(m.Name), sanitizeTerminal(m.Version), sanitizeTerminal(m.Status),
+			sanitizeTerminal(shortHash(m.ContentHash)), formatModuleSignatures(m.Signatures)); err != nil {
 			return err
 		}
 	}
@@ -305,17 +304,6 @@ func fetchModuleApprovalQueue(client *APIClient) ([]moduleApprovalQueueEntry, er
 	return queue.Pending, nil
 }
 
-// terminalSafe replaces control characters in a controller-supplied value so it
-// cannot inject terminal escape sequences into the output.
-func terminalSafe(v string) string {
-	return strings.Map(func(r rune) rune {
-		if unicode.IsControl(r) {
-			return '?'
-		}
-		return r
-	}, v)
-}
-
 // formatModuleSignatures renders "publisher[key=fingerprint12]:valid" per signature.
 func formatModuleSignatures(sigs []moduleSignatureView) string {
 	if len(sigs) == 0 {
@@ -323,15 +311,15 @@ func formatModuleSignatures(sigs []moduleSignatureView) string {
 	}
 	parts := make([]string, 0, len(sigs))
 	for _, sg := range sigs {
-		part := terminalSafe(sg.Publisher)
+		part := sanitizeTerminal(sg.Publisher)
 		if sg.KeyFingerprint != "" {
-			fp := terminalSafe(sg.KeyFingerprint)
+			fp := sanitizeTerminal(sg.KeyFingerprint)
 			if len(fp) > 12 {
 				fp = fp[:12]
 			}
 			part += "[key=" + fp + "]"
 		}
-		parts = append(parts, part+":"+terminalSafe(sg.SignatureValid))
+		parts = append(parts, part+":"+sanitizeTerminal(sg.SignatureValid))
 	}
 	return strings.Join(parts, ",")
 }

@@ -2,7 +2,7 @@
 // Copyright 2026 Jordan Ritz
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { useEffect } from 'react'
+import { useEffect, useState } from 'react'
 import { AuthProvider, RequireAuth, useAuth } from './AuthContext.tsx'
 import { apiFetch } from '../api/client.ts'
 
@@ -57,15 +57,19 @@ function makePublicKeyCredential(id = 'cred-id-b64u'): PublicKeyCredential {
 /** Probe component exposing auth state + actions to the tests. */
 function Probe() {
   const auth = useAuth()
+  const [logoutResult, setLogoutResult] = useState('')
   return (
     <div>
       <output data-testid="status">{auth.status}</output>
+      <output data-testid="logout-result">{logoutResult}</output>
       <output data-testid="principal">{auth.principal?.username ?? ''}</output>
       <output data-testid="tenantId">{auth.principal?.tenantId ?? ''}</output>
       <button onClick={() => void auth.login('admin@msp-a')}>
         do-login
       </button>
-      <button onClick={() => void auth.logout()}>do-logout</button>
+      <button onClick={() => void auth.logout().then((ended) => setLogoutResult(String(ended)))}>
+        do-logout
+      </button>
     </div>
   )
 }
@@ -90,7 +94,11 @@ const fetchMock = vi.fn<typeof fetch>()
  * Also stubs navigator.credentials.get with a synthetic public-key credential.
  * finishBody must include data.username so the principal is set correctly.
  */
-function mockPasskeyLoginEndpoints(finishStatus: number, finishBody: unknown = {}) {
+function mockPasskeyLoginEndpoints(
+  finishStatus: number,
+  finishBody: unknown = {},
+  answerLogout: () => Promise<Response> = () => Promise.resolve(jsonResponse(204)),
+) {
   vi.stubGlobal('navigator', {
     credentials: { get: vi.fn().mockResolvedValue(makePublicKeyCredential()) },
   })
@@ -107,7 +115,7 @@ function mockPasskeyLoginEndpoints(finishStatus: number, finishBody: unknown = {
       return Promise.resolve(jsonResponse(finishStatus, finishBody))
     }
     if (url.endsWith('/api/v1/web/logout')) {
-      return Promise.resolve(jsonResponse(204))
+      return answerLogout()
     }
     return Promise.resolve(jsonResponse(200))
   })
@@ -258,6 +266,58 @@ describe('AuthProvider state transitions', () => {
     expect(screen.getByTestId('principal')).toHaveTextContent('')
   })
 
+  /** Without a session: the read on mount answers 401, so its result cannot replace the login's. */
+  function withoutSession() {
+    const answer = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) =>
+      String(input).endsWith('/api/v1/web/session')
+        ? Promise.resolve(jsonResponse(401))
+        : answer(input, init),
+    )
+  }
+
+  it.each([
+    ['begin', 'CHANGES_PAUSED', 'paused'],
+    ['finish', 'CHANGES_PAUSED', 'paused'],
+    ['begin', 'SERVICE_UNAVAILABLE', 'invalid'],
+    ['finish', 'SERVICE_UNAVAILABLE', 'invalid'],
+  ])('login whose %s answers 503 %s → %s', async (step, code, status) => {
+    mockPasskeyLoginEndpoints(200)
+    withoutSession()
+    const answerLogin = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) =>
+      String(input).endsWith(`/api/v1/web/passkey/login/${step}`)
+        ? Promise.resolve(jsonResponse(503, { error: { code } }))
+        : answerLogin(input, init),
+    )
+    render(
+      <AuthProvider>
+        <Probe />
+      </AuthProvider>,
+    )
+    act(() => screen.getByText('do-login').click())
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent(status))
+    expect(screen.getByTestId('principal')).toHaveTextContent('')
+  })
+
+  it('a login after the pause signs in', async () => {
+    mockPasskeyLoginEndpoints(503, { error: { code: 'CHANGES_PAUSED' } })
+    withoutSession()
+    render(
+      <AuthProvider>
+        <Probe />
+      </AuthProvider>,
+    )
+    act(() => screen.getByText('do-login').click())
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('paused'))
+    mockPasskeyLoginEndpoints(200, {
+      data: { ok: true, username: 'admin@msp-a', tenant_id: '', root_scope: false },
+    })
+    act(() => screen.getByText('do-login').click())
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('signedIn'))
+    expect(screen.getByTestId('principal')).toHaveTextContent('admin@msp-a')
+  })
+
   it('a plain 401 (no step-up header) after sign-in → expired', async () => {
     mockPasskeyLoginEndpoints(200, {
       data: { ok: true, username: 'admin@msp-a', tenant_id: '', root_scope: false },
@@ -306,6 +366,60 @@ describe('AuthProvider state transitions', () => {
     )
     expect(logoutCall).toBeDefined()
     expect(logoutCall?.[1]?.method).toBe('POST')
+  })
+
+  /** Signs in with a stored expiry, then clicks do-logout against answerLogout. */
+  async function signInThenLogout(answerLogout: () => Promise<Response>) {
+    mockPasskeyLoginEndpoints(
+      200,
+      {
+        data: {
+          ok: true,
+          username: 'admin@msp-a',
+          tenant_id: '',
+          root_scope: false,
+          expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+        },
+      },
+      answerLogout,
+    )
+    render(
+      <AuthProvider>
+        <Probe />
+      </AuthProvider>,
+    )
+    act(() => screen.getByText('do-login').click())
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('signedIn'))
+    act(() => screen.getByText('do-logout').click())
+    await waitFor(() => expect(screen.getByTestId('logout-result')).not.toBeEmptyDOMElement())
+  }
+
+  it.each([200, 401])('logout answered %i ends signedOut, not expired', async (status) => {
+    await signInThenLogout(() => Promise.resolve(jsonResponse(status)))
+    expect(screen.getByTestId('logout-result')).toHaveTextContent('true')
+    expect(screen.getByTestId('status')).toHaveTextContent('signedOut')
+    expect(screen.getByTestId('principal')).toHaveTextContent('')
+    expect(window.sessionStorage.getItem('cfgms.session.expiresAt')).toBeNull()
+  })
+
+  it('a logout refused while changes are paused keeps the session signed in', async () => {
+    await signInThenLogout(() => Promise.resolve(jsonResponse(503, { error: { code: 'CHANGES_PAUSED' } })))
+    expect(screen.getByTestId('logout-result')).toHaveTextContent('false')
+    expect(screen.getByTestId('status')).toHaveTextContent('signedIn')
+    expect(screen.getByTestId('principal')).toHaveTextContent('admin@msp-a')
+    expect(window.sessionStorage.getItem('cfgms.session.expiresAt')).not.toBeNull()
+  })
+
+  it('a logout sent again after a refusal signs out', async () => {
+    let answer = jsonResponse(503, { error: { code: 'CHANGES_PAUSED' } })
+    await signInThenLogout(() => Promise.resolve(answer))
+    expect(screen.getByTestId('status')).toHaveTextContent('signedIn')
+    answer = jsonResponse(200)
+    act(() => screen.getByText('do-logout').click())
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('signedOut'))
+    expect(
+      fetchMock.mock.calls.filter((c) => String(c[0]).endsWith('/api/v1/web/logout')),
+    ).toHaveLength(2)
   })
 
   it('never writes auth state to localStorage or sessionStorage', async () => {
@@ -915,6 +1029,38 @@ describe('AuthProvider — principal restore on mount (Issue #6473)', () => {
     )
     await waitFor(() => expect(screen.getByTestId('probing')).toHaveTextContent('false'))
     expect(screen.getByTestId('status')).toHaveTextContent('signedOut')
+    expect(screen.getByTestId('username')).toHaveTextContent('null')
+  })
+
+  it('a session read refused while changes are paused ends paused: login screen, stored expiry kept', async () => {
+    const expiry = String(Date.now() + 3_600_000)
+    window.sessionStorage.setItem('cfgms.session.expiresAt', expiry)
+    mockSessionEndpoint(() => jsonResponse(503, { error: { code: 'CHANGES_PAUSED' } }))
+    render(
+      <AuthProvider>
+        <PrincipalProbe />
+        <RequireAuth>
+          <div>PROTECTED-CONTENT</div>
+        </RequireAuth>
+      </AuthProvider>,
+    )
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('paused'))
+    expect(screen.getByTestId('probing')).toHaveTextContent('false')
+    expect(screen.getByTestId('username')).toHaveTextContent('null')
+    expect(screen.queryByText('PROTECTED-CONTENT')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /sign in/i })).toBeInTheDocument()
+    expect(window.sessionStorage.getItem('cfgms.session.expiresAt')).toBe(expiry)
+  })
+
+  it('another 503 from the endpoint still ends signedOut', async () => {
+    mockSessionEndpoint(() => jsonResponse(503, { error: { code: 'SERVICE_UNAVAILABLE' } }))
+    render(
+      <AuthProvider>
+        <PrincipalProbe />
+      </AuthProvider>,
+    )
+    await waitFor(() => expect(screen.getByTestId('status')).toHaveTextContent('signedOut'))
+    await waitFor(() => expect(screen.getByTestId('probing')).toHaveTextContent('false'))
     expect(screen.getByTestId('username')).toHaveTextContent('null')
   })
 

@@ -167,7 +167,7 @@ func (sp *SIEMProcessor) RegisterSIEMTrigger(ctx context.Context, trigger *Trigg
 		"window_size", trigger.SIEM.WindowSize.String())
 
 	// Validate SIEM configuration
-	if err := sp.validateSIEMConfig(trigger.SIEM); err != nil {
+	if err := validateSIEMConfig(trigger.SIEM); err != nil {
 		logger.ErrorCtx(ctx, "Invalid SIEM configuration",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
@@ -868,24 +868,31 @@ func (sp *SIEMProcessor) performCleanup(ctx context.Context, logger *logging.Mod
 	}
 }
 
+// validateSIEMConditions refuses a condition with no field or no operator.
+func validateSIEMConditions(conditions []*SIEMCondition) error {
+	for i, condition := range conditions {
+		if condition == nil || condition.Field == "" {
+			return fmt.Errorf("condition %d: field is required", i)
+		}
+		if condition.Operator == "" {
+			return fmt.Errorf("condition %d: operator is required", i)
+		}
+	}
+	return nil
+}
+
 // validateSIEMConfig validates SIEM trigger configuration
-func (sp *SIEMProcessor) validateSIEMConfig(config *SIEMConfig) error {
+func validateSIEMConfig(config *SIEMConfig) error {
 	if config.WindowSize <= 0 {
-		return fmt.Errorf("window size must be greater than zero")
+		return fmt.Errorf("window_size must be greater than 0")
 	}
 
 	if config.WindowSize > 24*time.Hour {
 		return fmt.Errorf("window_size cannot exceed 24 hours")
 	}
 
-	// Validate conditions
-	for i, condition := range config.Conditions {
-		if condition.Field == "" {
-			return fmt.Errorf("condition %d: field is required", i)
-		}
-		if condition.Operator == "" {
-			return fmt.Errorf("condition %d: operator is required", i)
-		}
+	if err := validateSIEMConditions(config.Conditions); err != nil {
+		return err
 	}
 
 	// Validate threshold

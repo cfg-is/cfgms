@@ -368,8 +368,9 @@ func TestFileProvider_CloseWaitsForCompressOldFilesGoroutine(t *testing.T) {
 	_, err := os.Stat(oldFilePath)
 	assert.True(t, os.IsNotExist(err), "original rotated file %s should have been removed by compression", oldFilePath)
 
-	_, err = os.Stat(oldFilePath + ".gz")
-	assert.NoError(t, err, "compressed replacement %s.gz should exist", oldFilePath)
+	compressed, err := os.Stat(oldFilePath + ".gz")
+	require.NoError(t, err, "compressed replacement %s.gz should exist", oldFilePath)
+	assert.WithinDuration(t, oldTime, compressed.ModTime(), 2*time.Second, "it is as old as its entries")
 }
 
 // TestFileProvider_CloseIsFinalUnderConcurrentWrites reproduces Issue #4145.

@@ -98,7 +98,9 @@ these names.
 | `cfgms_heap_bytes` | gauge |
 
 A storage series the configured provider does not instrument is omitted rather
-than reported as zero. Before the collector's first snapshot only the registered
+than reported as zero. `cfgms_memory_percent` and `cfgms_memory_bytes` are
+omitted when the controller cannot read host memory statistics (as under the
+shipped service unit). Before the collector's first snapshot only the registered
 signals are rendered.
 
 ## Limits
@@ -199,7 +201,8 @@ signals are rendered.
   `cfgms_osquery_*` instruments register the first time the controller
   dispatches a live fleet osquery request, so a controller that has dispatched
   none exports no `cfgms_osquery_*` series. A request rejected before dispatch
-  records nothing. No catalog identifier, query text or steward identifier is a
+  records nothing. A steward that returned only a part of its rows counts as
+  `steward_ok`. No catalog identifier, query text or steward identifier is a
   label value.
 - **Tenant-scoped rollouts write a marker as well as an audit event.** A rollout
   scoped to a tenant writes its audit event under the owning tenant and a

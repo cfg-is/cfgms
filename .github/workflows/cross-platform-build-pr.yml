@@ -27,7 +27,10 @@ name: Cross-Platform Build Validation (PR)
 # with no change filter on the default branch (CI trim, founder decision
 # F1 = A, 2026-12-02): pull requests skip a Windows leg whose package closure
 # they do not touch (scripts/windows-pr-filter.sh), so a daily full run
-# catches flakes and anything the filter misses. Neither event is a merge
+# catches flakes and anything the filter misses. The same two events also run
+# the three live launcher jobs (linux-, macos- and windows-launcher-guard-live).
+# A pull request runs those only when it changes launcher or install code
+# (scripts/live-launcher-pr-filter.sh). Neither event is a merge
 # queue event, so the invariant above holds. Neither posts a `Build Gate`
 # check either: build-gate-pr-stub is skipped on them, and a job skipped by its
 # `if:` posts the raw `${{ ... }}` text of its name expression, not the
@@ -62,8 +65,9 @@ on:
       - 'LICENSE'
       - '.gitignore'
       - '.editorconfig'
-  # Daily full Windows run (see the file-level comment). The macOS legs are
-  # not part of it: `changes` emits macos=false on these events.
+  # Daily full Windows run and daily live launcher run (see the file-level
+  # comment). The eight macOS unit-test legs are not part of it: `changes`
+  # emits macos=false on these events.
   schedule:
     - cron: '0 4 * * *'
   workflow_dispatch:
@@ -103,6 +107,15 @@ jobs:
   # accepts a skipped Windows leg only through scripts/macos-gate-rule.sh with
   # that leg's output. On `schedule` / `workflow_dispatch` every `win_*` output
   # is `true` and `macos` is `false`.
+  #
+  # `live_launcher` says whether the three live launcher jobs run. On
+  # `schedule` / `workflow_dispatch` it is `true`. On a pull request it is
+  # `false` only when scripts/live-launcher-pr-filter.sh ran to completion on
+  # the full file list (renamed files' old names included) and no changed file
+  # is launcher or install code, and for a docs-only pull request. It fails
+  # closed the same way as `macos`: any defect yields `true`. The `Build Gate`
+  # accepts a skipped live job only through scripts/macos-gate-rule.sh with
+  # this output.
   changes:
     permissions:
       contents: read
@@ -118,6 +131,7 @@ jobs:
       win_cmd: ${{ steps.windows.outputs.win_cmd }}
       win_cmd_steward: ${{ steps.windows.outputs.win_cmd_steward }}
       win_rest: ${{ steps.windows.outputs.win_rest }}
+      live_launcher: ${{ steps.live_launcher.outputs.live_launcher }}
     steps:
       # Checkout (the PR merge ref) and Go are only for the macOS and Windows
       # filters below, which evaluate the GOOS=darwin / GOOS=windows package
@@ -368,6 +382,59 @@ jobs:
             echo "::warning::Windows filter exited ${win_filter_status} with unexpected output '${result}' — running every Windows leg"
             emit_all true
             exit 0
+          fi
+          echo "$result"
+          echo "$result" >> "$GITHUB_OUTPUT"
+
+      # Decide whether the three live launcher jobs run. FAILS CLOSED: every
+      # path that is not a completed "no launcher or install file changed" run
+      # of scripts/live-launcher-pr-filter.sh emits live_launcher=true.
+      - name: Detect launcher and install code changes
+        id: live_launcher
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          CODE: ${{ steps.filter.outputs.code }}
+          CODE_DEFECT: ${{ steps.filter.outputs.defect }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -uo pipefail
+
+          # The daily / manual run runs the live jobs.
+          if [ "$EVENT_NAME" != "pull_request" ]; then
+            echo "${EVENT_NAME} run — the live launcher jobs run, no filter"
+            echo "live_launcher=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ "$CODE" = "false" ]; then
+            echo "Documentation-only PR — the live launcher jobs will be skipped"
+            echo "live_launcher=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$CODE" != "true" ] || [ "$CODE_DEFECT" = "true" ]; then
+            echo "::warning::code classification was unresolved or defective (code=${CODE:-<unset>}, defect=${CODE_DEFECT:-<unset>}) — running the live launcher jobs"
+            echo "live_launcher=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Pre-rename names go in their own file so the `listed ==
+          # changed_files` completeness check above is not affected.
+          live_rename_status=0
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files?per_page=100" \
+            --paginate --jq '.[] | select(.previous_filename != null) | .previous_filename' \
+            > live_renamed_files.txt || live_rename_status=$?
+          if [ "$live_rename_status" -ne 0 ]; then
+            echo "::warning::gh api exited ${live_rename_status} listing renamed files — running the live launcher jobs"
+            echo "live_launcher=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          live_filter_status=0
+          result=$(bash scripts/live-launcher-pr-filter.sh --files changed_files.txt --renamed live_renamed_files.txt) || live_filter_status=$?
+          if [ "$live_filter_status" -ne 0 ] || { [ "$result" != "live_launcher=true" ] && [ "$result" != "live_launcher=false" ]; }; then
+            echo "::warning::live launcher filter exited ${live_filter_status} with unexpected output '${result}' — running the live launcher jobs"
+            result="live_launcher=true"
           fi
           echo "$result"
           echo "$result" >> "$GITHUB_OUTPUT"
@@ -1297,7 +1364,9 @@ jobs:
     # (hosted runners allow it without a password), from the package
     # directory, because the tests `go build` their helper programs from
     # ./testdata. -buildvcs=false: root may not run git on the runner-owned
-    # checkout.
+    # checkout. The three live launcher jobs run on the daily schedule and on
+    # a manual run, and on a pull request that changes launcher or install code
+    # (`changes.outputs.live_launcher`).
     name: Linux Live Launcher Guard (root, real systemd)
     permissions:
       contents: read
@@ -1311,7 +1380,7 @@ jobs:
     # placement only after the upgraded steward ran 45 seconds and a commit one
     # startup window after the guard's restart).
     timeout-minutes: 90
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.live_launcher == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -1431,7 +1500,7 @@ jobs:
     # 50, not 25: after the real launchd tests (up to 20 minutes) the live
     # steward rollout test runs for up to 25 more (see the Linux job).
     timeout-minutes: 50
-    if: always() && needs.changes.outputs.macos == 'true'
+    if: always() && needs.changes.outputs.live_launcher == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -1508,9 +1577,9 @@ jobs:
   windows-launcher-guard-live:
     # Epic #6896: the launcher guard's real-mechanism tests on Windows (Service
     # Control Manager, SYSTEM scheduled task, rename-aside at the fixed path),
-    # in a dedicated job like the Linux and macOS ones above, so they run on
-    # every code change and not only when the windows-steward leg's closure
-    # changed. Hosted Windows runners are elevated; the test binary runs from
+    # in a dedicated job like the Linux and macOS ones above, so they run when
+    # `live_launcher` is true and not only when the windows-steward leg's
+    # closure changed. Hosted Windows runners are elevated; the test binary runs from
     # the package directory because the tests `go build` their helper programs
     # from ./testdata.
     name: Windows Live Launcher Guard (elevated, real SCM)
@@ -1522,7 +1591,7 @@ jobs:
     # steward rollout test runs for up to 25 more (see the Linux job), and the
     # Windows builds are slower.
     timeout-minutes: 60
-    if: always() && needs.changes.outputs.code == 'true'
+    if: always() && needs.changes.outputs.live_launcher == 'true'
     steps:
     - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
@@ -1676,6 +1745,7 @@ jobs:
         CHANGES_RESULT: ${{ needs.changes.result }}
         CODE_CHANGES: ${{ needs.changes.outputs.code }}
         MACOS_CHANGES: ${{ needs.changes.outputs.macos }}
+        LIVE_LAUNCHER_CHANGES: ${{ needs.changes.outputs.live_launcher }}
         WIN_API_CHANGES: ${{ needs.changes.outputs.win_api }}
         WIN_CONTROLLER_CHANGES: ${{ needs.changes.outputs.win_controller }}
         WIN_STEWARD_CHANGES: ${{ needs.changes.outputs.win_steward }}
@@ -1710,7 +1780,7 @@ jobs:
         echo "| Windows: live launcher guard, elevated (SCM) | $WINDOWS_LAUNCHER_GUARD_LIVE_RESULT |" >> $GITHUB_STEP_SUMMARY
         echo "| Cross-compile, macOS test compile, E2E (no Docker) | \`validator\` required status |" >> $GITHUB_STEP_SUMMARY
         echo "| Docker Integration + Queue Re-validation | deferred to merge queue |" >> $GITHUB_STEP_SUMMARY
-        echo "| Change detection (\`changes\`) | $CHANGES_RESULT (code=${CODE_CHANGES:-<unset>}, macos=${MACOS_CHANGES:-<unset>}) |" >> $GITHUB_STEP_SUMMARY
+        echo "| Change detection (\`changes\`) | $CHANGES_RESULT (code=${CODE_CHANGES:-<unset>}, macos=${MACOS_CHANGES:-<unset>}, live_launcher=${LIVE_LAUNCHER_CHANGES:-<unset>}) |" >> $GITHUB_STEP_SUMMARY
         echo "| Windows change detection | api=${WIN_API_CHANGES:-<unset>}, controller=${WIN_CONTROLLER_CHANGES:-<unset>}, steward=${WIN_STEWARD_CHANGES:-<unset>}, cmd=${WIN_CMD_CHANGES:-<unset>}, cmd/steward=${WIN_CMD_STEWARD_CHANGES:-<unset>}, rest=${WIN_REST_CHANGES:-<unset>} |" >> $GITHUB_STEP_SUMMARY
         echo "" >> $GITHUB_STEP_SUMMARY
 
@@ -1761,11 +1831,13 @@ jobs:
         # judged by its own call, not by the unit-leg loop above.
         bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$MACOS_CHANGES" "$MACOS_BREW_LIVE_RESULT" || fail=1
 
-        # The live launcher guard jobs (Epic #6896): macOS skips with the macOS
-        # closure, Linux and Windows only on a PR with no code change.
-        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$MACOS_CHANGES" "$MACOS_LAUNCHER_GUARD_LIVE_RESULT" || fail=1
-        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$CODE_CHANGES" "$LINUX_LAUNCHER_GUARD_LIVE_RESULT" Linux || fail=1
-        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$CODE_CHANGES" "$WINDOWS_LAUNCHER_GUARD_LIVE_RESULT" Windows || fail=1
+        # The three live launcher guard jobs (Epic #6896) are skipped on a PR
+        # that changes no launcher or install code. The same rule script
+        # accepts `skipped` only when `changes` succeeded AND the live_launcher
+        # output is exactly `false`.
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$LIVE_LAUNCHER_CHANGES" "$MACOS_LAUNCHER_GUARD_LIVE_RESULT" || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$LIVE_LAUNCHER_CHANGES" "$LINUX_LAUNCHER_GUARD_LIVE_RESULT" Linux || fail=1
+        bash scripts/macos-gate-rule.sh "$CHANGES_RESULT" "$LIVE_LAUNCHER_CHANGES" "$WINDOWS_LAUNCHER_GUARD_LIVE_RESULT" Windows || fail=1
 
         if [ "$fail" -eq 0 ]; then
           echo "### BUILD GATE PASSED (PR stub)" >> $GITHUB_STEP_SUMMARY
