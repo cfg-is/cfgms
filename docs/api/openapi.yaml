@@ -6887,7 +6887,7 @@ components:
             not set the trigger up to fire.
         tenant_id: {type: string, readOnly: true, example: root/msp-a/client-1}
         workflow_name: {type: string}
-        workflow_path: {type: string}
+        workflow_path: {type: string, description: Only stored with the trigger and answered as sent}
         variables:
           type: object
           additionalProperties: true
@@ -6908,6 +6908,7 @@ components:
           type: array
           items:
             $ref: '#/components/schemas/TriggerCondition'
+          description: Only stored with the trigger and answered as sent
         error_handling:
           $ref: '#/components/schemas/TriggerErrorHandling'
         monitoring:
@@ -7003,7 +7004,12 @@ components:
         current_runs: {type: integer, description: Runs counted by the node that runs the schedule; the count starts at the value a create or an update sends}
         enabled: {type: boolean, description: The schedule fires only when true}
         jitter: {type: integer, description: Random delay in seconds}
-        last_execution: {type: string, format: date-time, readOnly: true, description: When the schedule last started a run}
+        last_execution:
+          type: string
+          format: date-time
+          description: >-
+            When the schedule last started a run, from the stored fire history; a trigger
+            with no such run in its history answers the value a create or an update sent
         next_execution: {type: string, format: date-time, readOnly: true, description: Next due time (UTC) computed on reads; absent when none}
     TriggerWebhookConfig:
       type: object
@@ -7014,13 +7020,14 @@ components:
         method:
           type: array
           items: {type: string}
-          description: Allowed HTTP methods; POST when omitted
+          description: Only stored with the trigger and answered as sent
         authentication:
           $ref: '#/components/schemas/TriggerWebhookAuth'
         headers:
           type: object
           additionalProperties: {type: string}
-        content_type: {type: string, description: application/json when omitted}
+          description: Only stored with the trigger and answered as sent
+        content_type: {type: string, description: Only stored with the trigger and answered as sent}
         payload_mapping:
           type: object
           additionalProperties: {type: string}
@@ -7031,6 +7038,7 @@ components:
         allowed_ips:
           type: array
           items: {type: string}
+          description: Only stored with the trigger and answered as sent
         enabled: {type: boolean}
         statistics:
           $ref: '#/components/schemas/TriggerWebhookStatistics'
@@ -7065,6 +7073,7 @@ components:
         max_size: {type: integer, format: int64, description: Bytes}
     TriggerWebhookRateLimit:
       type: object
+      description: Only stored with the trigger and answered as sent
       properties:
         requests_per_minute: {type: integer}
         burst_size: {type: integer}
@@ -7079,6 +7088,7 @@ components:
         average_response_time: {type: integer, format: int64, description: Nanoseconds}
     TriggerSIEMConfig:
       type: object
+      description: How log entries handed to the SIEM processor inside the controller are matched
       required: [event_types, window_size]
       properties:
         event_types:
@@ -7087,6 +7097,7 @@ components:
           items: {type: string}
         conditions:
           type: array
+          nullable: true
           items:
             $ref: '#/components/schemas/TriggerSIEMCondition'
         aggregation:
@@ -7100,7 +7111,7 @@ components:
           maximum: 86400000000000
           description: Analysis window in nanoseconds; above 0 and at most 24 hours
         enabled: {type: boolean}
-        priority: {type: integer, description: Higher is more important}
+        priority: {type: integer, description: Only stored with the trigger and answered as sent}
     TriggerSIEMCondition:
       type: object
       required: [field, operator]
@@ -7116,8 +7127,9 @@ components:
       properties:
         group_by:
           type: array
+          nullable: true
           items: {type: string}
-        count_by: {type: string}
+        count_by: {type: string, description: Only stored with the trigger and answered as sent}
         sum_by:
           type: array
           items: {type: string}
@@ -7134,16 +7146,19 @@ components:
         average: {type: number}
     TriggerConcurrencyConfig:
       type: object
+      description: Only stored with the trigger and answered as sent
       properties:
         max_concurrent: {type: integer}
         queue_size: {type: integer}
         strategy:
           type: string
-          enum: [queue, drop, replace]
+          enum: [queue, drop, replace, '']
+          description: Empty in an answer when none was sent
         current_executions: {type: integer}
         queued_executions: {type: integer}
     TriggerCondition:
       type: object
+      description: Only stored with the trigger and answered as sent
       properties:
         type:
           type: string
@@ -7159,13 +7174,14 @@ components:
           $ref: '#/components/schemas/TriggerRetryPolicy'
         on_error:
           type: string
-          enum: [continue, pause, disable]
+          enum: [continue, pause, disable, '']
           description: >-
             What the schedule does after a start that failed: pause and disable stop it on
             the node that ran it, until the trigger is updated, claimed, or disabled and
             enabled, or a node loads it again.
             notify is refused with notify_unsupported on every create and update; a trigger
             an earlier release stored with it is answered with continue, which is what it does.
+            Empty in an answer when none was sent, which is the same as continue.
         notification_channels:
           type: array
           items: {type: string}
@@ -7186,6 +7202,7 @@ components:
             followed by an enable, and a restart of the node begin the count again.
     TriggerRetryPolicy:
       type: object
+      description: Only stored with the trigger and answered as sent
       properties:
         max_attempts: {type: integer}
         initial_delay: {type: integer, format: int64, description: Nanoseconds}
@@ -7193,6 +7210,7 @@ components:
         backoff_multiplier: {type: number}
     TriggerMonitoring:
       type: object
+      description: Only stored with the trigger and answered as sent
       properties:
         metrics:
           type: array
