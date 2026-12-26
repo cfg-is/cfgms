@@ -2739,7 +2739,7 @@ Full compliance report for a specific steward.
 
 #### GET /api/v1/compliance/summary
 
-Fleet-wide compliance summary across all stewards.
+Fleet-wide compliance summary across all stewards except deregistered ones. A decommissioned steward leaves the counts at once. Stewards of every other status are counted, and hidden ones too. The [default steward list](#steward-list-defaults) leaves out hidden and quarantined stewards, so it can be shorter.
 
 **Authentication:** Required  
 **Required permission:** `compliance:read-summary`
@@ -2771,7 +2771,7 @@ Per-device compliance list for one tenant — the drill-down behind a By-tenant 
 **Response fields:**
 
 - `devices`: array of `{steward_id, hostname, status}` sorted by steward ID. `status` is `compliant`, `warning` or `critical`, from the drift signal and the last configuration run exactly as in the summary.
-- `total`, `limit`, `offset`: pagination envelope; `total` is the tenant's full device count.
+- `total`, `limit`, `offset`: pagination envelope; `total` is the number of the tenant's devices on all pages. The list holds the same devices as the summary counts, so no deregistered ones.
 
 Per-device policy deadlines and outstanding patches are on the steward's Compliance tab, not here.
 
