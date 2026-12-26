@@ -212,8 +212,22 @@ func TestErrorHandling_AChangeLiftsTheStop(t *testing.T) {
 
 // TestErrorHandling_CountsFailuresInARow: the failures count on whichever node runs the
 // schedule. A start and a change begin the count again; a run now and a body do not touch it.
+// The stored error_handling never holds the count: it is computed on a read.
 func TestErrorHandling_CountsFailuresInARow(t *testing.T) {
 	ts := sqliteTriggers(t)
+	assertNoCountInErrorHandling := func(when string) {
+		t.Helper()
+		record, err := ts.GetTrigger(context.Background(), "t1")
+		require.NoError(t, err)
+		var payload struct {
+			Trigger struct {
+				ErrorHandling map[string]any `json:"error_handling"`
+			} `json:"trigger"`
+		}
+		require.NoError(t, json.Unmarshal(record.ConfigPayload, &payload))
+		assert.Equal(t, map[string]any{"on_error": "continue", "max_consecutive_failures": 3.0},
+			payload.Trigger.ErrorHandling, when)
+	}
 	a, b := newFiringNode(t, ts), newFiringNode(t, ts)
 	body := definition(t, "t1", "schedule", map[string]any{
 		"schedule":          map[string]any{"cron_expression": "0 2 * * *", "enabled": true},
@@ -222,12 +236,14 @@ func TestErrorHandling_CountsFailuresInARow(t *testing.T) {
 	})
 	code, answer := apiCall(t, a.TriggerManagerImpl, "POST", "/triggers", body)
 	require.Equal(t, http.StatusCreated, code, "%v", answer)
+	assertNoCountInErrorHandling("after a create that sends one")
 	assertStopped(t, a, 0, false)
 	require.NoError(t, b.reconcileFromStore(context.Background()))
 
 	a.due(t, 1, true)
 	b.due(t, 2, true)
 	assertStopped(t, a, 2, false)
+	assertNoCountInErrorHandling("after two failed starts")
 	b.refuse.Store(false)
 	_, err := b.ExecuteTrigger(ownerCtx(), "t1", nil)
 	require.NoError(t, err)
@@ -241,6 +257,7 @@ func TestErrorHandling_CountsFailuresInARow(t *testing.T) {
 
 	code, answer = apiCall(t, b.TriggerManagerImpl, "PUT", "/triggers/t1", body)
 	require.Equal(t, http.StatusOK, code, "%v", answer)
+	assertNoCountInErrorHandling("after an update that sends one")
 	assertStopped(t, a, 0, false)
 	for day := 6; day <= 8; day++ {
 		assertStopped(t, a, day-6, false)

@@ -225,7 +225,8 @@ no issue number, no `@name`, no link. The supervisor adds the reference.
 
 ## Advances
 <the epic success criteria this slice moves forward, quoted; say "completes"
-or "part of" for each>
+or "part of" for each. In a private run, never quote: name each criterion by
+its number and say in your own words what the slice does>
 
 ## What changed
 <behaviour first, then the main files>
@@ -370,7 +371,9 @@ a test that lies, why an obvious approach fails, how two parts really connect.
 - One note, one file, in `/memory/areas/<area>/memory/`. Just write the file.
   A host script saves it; there is no git step.
 - Never edit or delete another agent's note. If it is wrong, write a new note
-  that names it in `replaces`.
+  that names it in `replaces`. The one shared list is
+  `/memory/areas/shared/memory/wording-points.md`: you may add your own lines to
+  it, and you never change a line of another agent.
 - Start each note with: `area`, `author` (`owner/<epic>`), `date`, `commit`
   (the code commit it is true for), `replaces`, `expires`.
 - **No secrets. Ever.** Not tokens, not keys, not passwords, not the content

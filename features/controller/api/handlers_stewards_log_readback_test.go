@@ -6,10 +6,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"encoding/pem"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -25,6 +28,7 @@ import (
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	loggingInterfaces "github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
 
 // readbackLogStream is a minimal real-shaped client stream feeding entries to
@@ -124,4 +128,44 @@ func TestGetStewardLogs_ReadsBackEntryWrittenByLogStreamHandler(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Contains(t, rec.Body.String(), msg,
 		"entry written by the log-stream handler must be readable through the API without an explicit Flush")
+}
+
+// TestGetStewardLogs_ReadsEntriesUnderTheControllerPrefix reads steward entries
+// from a file with the prefix of the controller's own log, together with those
+// in the files of the steward log.
+func TestGetStewardLogs_ReadsEntriesUnderTheControllerPrefix(t *testing.T) {
+	server := setupTestServer(t)
+	apiKey := NewTestKey(t, server, []string{"steward:read-logs"})
+	stewardID := registerTestSteward(t, server.controllerService, map[string]string{
+		"hostname": "log-files-host", "os": "linux",
+	})
+
+	dir := t.TempDir()
+	at := time.Now().Add(-time.Hour)
+	line, err := json.Marshal(loggingInterfaces.LogEntry{Timestamp: at, Level: "INFO", Message: "older-entry-7443",
+		Fields: map[string]interface{}{"steward_id": stewardID}})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "cfgms-"+at.Format("2006-01-02-15-04-05")+".log"), append(line, '\n'), 0o600))
+
+	mgr, err := logging.NewLoggingManager(&logging.LoggingConfig{
+		Provider: "file",
+		Config: map[string]interface{}{
+			"directory": dir, "file_prefix": "steward-events", "read_prefixes": []string{"cfgms"},
+		},
+		Level: "INFO", ServiceName: "test-controller", Component: "steward-events",
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, mgr.Close()) })
+	server.SetStewardEventLoggingManager(mgr)
+	require.NoError(t, mgr.WriteEntry(context.Background(), loggingInterfaces.LogEntry{Timestamp: time.Now(), Level: "INFO",
+		Message: "new-entry-7443", Fields: map[string]interface{}{"steward_id": stewardID}}))
+
+	req := httptest.NewRequest("GET", "/api/v1/stewards/"+stewardID+"/logs", nil)
+	req.Header.Set("X-API-Key", apiKey)
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "older-entry-7443")
+	assert.Contains(t, rec.Body.String(), "new-entry-7443")
 }

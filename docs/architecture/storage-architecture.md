@@ -489,7 +489,8 @@ What entries written now do not have is cut or is `[removed]`. Every other entry
 
 - **Which files.** Those of the configured directory and prefix, and those of the default
   directory (`/var/log/cfgms`, prefix `cfgms`) when the controller now logs elsewhere;
-  rotated and compressed files too. Only names in the provider's own form count.
+  rotated and compressed files too. Only names in the provider's own form count. The files
+  of the entries that stewards send (prefix `steward-events`) are not among them.
 - **When.** A pass runs when the controller starts, then every hour, and 5 minutes after a
   pass that failed in a way that the one before did not. A file that changed in the last hour waits for a later pass, because
   another process may still write to it; so does the last file of the process before a

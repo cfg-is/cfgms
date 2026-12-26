@@ -224,12 +224,11 @@ func (e *editError) Unwrap() error { return e.err }
 // temporary files that an interrupted pass left behind, and forgets the state of
 // files that no longer exist.
 func (e *editPass) listFiles() ([]string, error) {
-	prefix := regexp.QuoteMeta(e.config.FilePrefix)
-	stored, err := regexp.Compile(`^` + prefix + `-\d{4}(-\d{2}){5}\.log(\.gz)?$`)
+	stored, err := logFilePattern(e.config.FilePrefix)
 	if err != nil {
-		return nil, errors.New("the log file prefix is not valid text")
+		return nil, err
 	}
-	leftover, err := regexp.Compile(`^\.` + prefix + `-edit-\d+\.tmp$`)
+	leftover, err := regexp.Compile(`^\.` + regexp.QuoteMeta(e.config.FilePrefix) + `-edit-\d+\.tmp$`)
 	if err != nil {
 		return nil, errors.New("the log file prefix is not valid text")
 	}
