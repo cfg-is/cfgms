@@ -529,7 +529,9 @@ type TriggerErrorHandling struct {
 	// MaxConsecutiveFailures defines when to disable the trigger
 	MaxConsecutiveFailures int `json:"max_consecutive_failures,omitempty" yaml:"max_consecutive_failures,omitempty"`
 
-	// CurrentConsecutiveFailures tracks current consecutive failures
+	// CurrentConsecutiveFailures is the failures in a row this node counted
+	// (Scheduler.ConsecutiveFailures). It is computed on returned copies, never taken from a
+	// request body and never persisted.
 	CurrentConsecutiveFailures int `json:"current_consecutive_failures,omitempty" yaml:"current_consecutive_failures,omitempty"`
 }
 
@@ -770,6 +772,10 @@ type Scheduler interface {
 	// AnsweredSchedule returns a copy of the trigger's schedule with NextExecution set to
 	// the next time after now it is due, nil when there is none
 	AnsweredSchedule(trigger *Trigger, now time.Time) *ScheduleConfig
+
+	// ConsecutiveFailures returns how many starts of the trigger's armed schedule failed in a
+	// row on this node, 0 when none is armed
+	ConsecutiveFailures(triggerID string) int
 
 	// Start starts the scheduler
 	Start(ctx context.Context) error

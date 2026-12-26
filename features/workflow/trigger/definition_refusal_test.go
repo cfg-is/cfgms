@@ -3,7 +3,6 @@
 package trigger
 
 import (
-	"context"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -204,29 +203,32 @@ func TestErrorNotify_IsRefused(t *testing.T) {
 }
 
 // TestErrorNotify_StoredStaysReadable: a trigger an earlier release stored with on_error
-// notify and channels loads, is answered and stays armed, and takes a change made to what a
-// read answered.
+// notify and channels loads, is armed, is answered as one that goes on after an error, goes on
+// after one, and takes the update that sends back what a read answered.
 func TestErrorNotify_StoredStaysReadable(t *testing.T) {
 	ts := sqliteTriggers(t)
 	stored := scheduleTrigger("old")
 	stored.TenantID, stored.Status = testTenantID, TriggerStatusActive
-	stored.ErrorHandling = &TriggerErrorHandling{OnError: TriggerErrorActionNotify, NotificationChannels: []string{"ops"}}
+	stored.ErrorHandling = &TriggerErrorHandling{OnError: TriggerErrorActionNotify, NotificationChannels: []string{"ops"}, MaxConsecutiveFailures: 3}
 	storeAsIs(t, ts, stored)
-	m := newRealTriggerManager()
-	m.SetPersistence(ts, nil)
-	require.NoError(t, m.Start(context.Background()))
-	t.Cleanup(func() { _ = m.Stop(context.Background()) })
+	m := loadedNode(t, ts)
 
+	want := map[string]any{"on_error": "continue", "max_consecutive_failures": 3.0}
 	code, answer := apiCall(t, m, "GET", "/triggers/old", "")
 	require.Equal(t, http.StatusOK, code)
 	assert.Equal(t, "active", answer["status"])
 	assert.NotContains(t, answer, "status_reason")
-	assert.Contains(t, m.scheduler.(*CronScheduler).GetScheduledTriggers(), "old")
+	assert.Equal(t, want, answer["error_handling"])
 
+	failStart(t, m, "old")
+	assert.NotNil(t, nextExecution(t, m, "old"), "it goes on after an error")
+
+	_, answer = apiCall(t, m, "GET", "/triggers/old", "")
 	answer["description"] = "changed"
 	body, err := json.Marshal(answer)
 	require.NoError(t, err)
 	code, answer = apiCall(t, m, "PUT", "/triggers/old", string(body))
 	require.Equal(t, http.StatusOK, code, "%v", answer)
 	assert.Equal(t, "changed", answer["description"])
+	assert.Equal(t, want, answer["error_handling"])
 }

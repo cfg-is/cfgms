@@ -1946,6 +1946,10 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		trigger.Timeout = stored.Timeout
 		trigger.Concurrency = stored.Concurrency
 		trigger.Conditions = stored.Conditions
+		trigger.WorkflowPath = stored.WorkflowPath
+		trigger.ErrorHandling = loadedErrorHandling(stored.ErrorHandling)
+		trigger.Monitoring = stored.Monitoring
+		trigger.Tags = stored.Tags
 		// Owner record: not a record column, so it survives a restart only if copied
 		// back here.
 		trigger.CreatedBy = stored.CreatedBy

@@ -62,7 +62,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed. `GET
   /api/v1/stewards/{id}` has a new part `compliance` with the verdict and these resources, or an
   `error` for a caller without `steward:read-compliance`, so `cfg steward status` sends one
-  request for each steward.
+  request for each steward. The compliance summary and the tenant device list do not count
+  decommissioned stewards.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -307,7 +308,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A trigger that asks for a notification on an error (`error_handling.on_error` `notify`, or
   `error_handling.notification_channels`) is refused with `400` `notify_unsupported` on a create and
   an update (Epic #6490). Before, it was stored and no notification was sent. A stored one still
-  loads and runs.
+  loads and runs, and is answered with no channels and with `on_error` `continue` in place of
+  `notify`.
 - `cfg steward run-script --wait` ends with the results `cfg steward run-result` shows, and
   `run-script --wait --json` now waits for the run and prints its results (Epic #6900).
   **Action for scripts:** with both flags cfg returned at once with the run ID; leave out `--wait`
@@ -543,6 +545,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The `error_handling`, `tags`, `monitoring` and `workflow_path` of a trigger are kept after a
+  controller restart and on every node (Epic #6490). They were lost when a trigger was loaded from
+  the store, and the first fire after that removed them from the store too. **Action:** read the
+  triggers that should have them and set them again where they are missing. A trigger that still has
+  them stored acts on them after the upgrade: with `on_error` `pause` or `disable`, or a
+  `max_consecutive_failures`, its schedule can stop at a failed start.
+- `max_consecutive_failures` of a trigger counts the failed starts of its schedule in a row: a
+  scheduled run that starts begins the count again (Epic #6490). Before, every failure since the trigger was last changed counted. The
+  count is no longer taken from a request body.
+- A trigger edited in the web console keeps the settings that the form does not show, such as
+  `tags`, `error_handling`, `timeout`, `concurrency` and the `siem` block (Epic #6490).
 - Deleting a trigger answers `204` with no body, and the controller logs no error for it (#7312).
 - The help of `cfg workflow execute` and `cfg workflow fanout`, the trigger form of the web
   console, and the API and architecture documents say what a run may do: your permissions, or the

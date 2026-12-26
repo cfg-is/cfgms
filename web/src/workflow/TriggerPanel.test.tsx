@@ -380,6 +380,37 @@ describe('TriggerPanel — edit', () => {
     expect(body.variables).toEqual({ targets: 'all' })
   })
 
+  it('sends the settings the form does not show back as stored, and nothing the controller sets', async () => {
+    const hidden = {
+      workflow_path: 'a/b',
+      timeout: 60_000_000_000,
+      concurrency: { max_concurrent: 1 },
+      conditions: [{ type: 'field', field: 'user' }],
+      error_handling: { on_error: 'pause', max_consecutive_failures: 3 },
+      monitoring: { log_level: 'debug', enabled: true },
+      tags: ['nightly'],
+      siem: { event_types: ['login'], window_size: 60_000_000_000, enabled: true },
+    }
+    const stored = makeTrigger({ type: 'siem', last_disabled_at: '2026-01-01T00:00:00Z', ...hidden })
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([stored]))
+    renderTriggerPanel()
+    await waitFor(() => expect(screen.getByTestId('trigger-table')).toBeInTheDocument())
+    const answer = () =>
+      new Response(JSON.stringify(stored), { status: 200, headers: { 'Content-Type': 'application/json' } })
+    fetchMock.mockResolvedValueOnce(answer())
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    await waitFor(() => expect(screen.getByTestId('trigger-create-form')).toBeInTheDocument())
+    fetchMock.mockResolvedValueOnce(answer())
+    fetchMock.mockResolvedValueOnce(makeTriggersResponse([stored]))
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    const putCall = fetchMock.mock.calls.find(([, opts]) => (opts as RequestInit)?.method === 'PUT')
+    const body = JSON.parse((putCall![1] as RequestInit).body as string) as Record<string, unknown>
+    expect(body).toMatchObject(hidden)
+    expect(body).not.toHaveProperty('last_disabled_at')
+    expect(body).not.toHaveProperty('id')
+  })
+
   it('sends the stored inputs and schedule back with an edit, enabled as stored', async () => {
     const stored = makeTrigger({
       type: 'schedule',

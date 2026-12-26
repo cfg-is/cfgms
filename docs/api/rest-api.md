@@ -2739,7 +2739,7 @@ Full compliance report for a specific steward.
 
 #### GET /api/v1/compliance/summary
 
-Fleet-wide compliance summary across all stewards.
+Fleet-wide compliance summary across all stewards except deregistered ones. A decommissioned steward leaves the counts at once. Stewards of every other status are counted, and hidden ones too. The [default steward list](#steward-list-defaults) leaves out hidden and quarantined stewards, so it can be shorter.
 
 **Authentication:** Required  
 **Required permission:** `compliance:read-summary`
@@ -2771,7 +2771,7 @@ Per-device compliance list for one tenant — the drill-down behind a By-tenant 
 **Response fields:**
 
 - `devices`: array of `{steward_id, hostname, status}` sorted by steward ID. `status` is `compliant`, `warning` or `critical`, from the drift signal and the last configuration run exactly as in the summary.
-- `total`, `limit`, `offset`: pagination envelope; `total` is the tenant's full device count.
+- `total`, `limit`, `offset`: pagination envelope; `total` is the number of the tenant's devices on all pages. The list holds the same devices as the summary counts, so no deregistered ones.
 
 Per-device policy deadlines and outstanding patches are on the steward's Compliance tab, not here.
 
@@ -4293,7 +4293,8 @@ check every run passes.
   restart forgets the runs since the trigger was last changed), and when another node takes
   over the scheduler, which can already answer a `next_execution` for it. A change to the
   trigger (an update, a claim, or a disable followed by an enable) lifts an
-  `error_handling` stop and can start the count again. To stop a schedule for good, disable
+  `error_handling` stop and can start the count of runs again; it always starts the count of
+  failures again, and so does a scheduled run that starts (a run now does not). To stop a schedule for good, disable
   the trigger or set the schedule's `end_time`.
 
   A schedule names times on the clock of its `timezone`. A time that a clock change skips
@@ -4625,7 +4626,8 @@ because the credential is stored under a name that holds it.
 `error_handling.on_error` is `continue`, `pause` or `disable`. A trigger sends no notification:
 `on_error` `notify` and a non-empty `error_handling.notification_channels` are refused on a create
 and an update with `400` and code `notify_unsupported`. A trigger that an earlier release stored
-with them stays readable and goes on after an error.
+with them stays readable: it is answered with no channels and with `on_error` `continue` in place
+of `notify`, which is what it does, and an update can send that back.
 
 `timezone` is an IANA time zone name (`Europe/Berlin`, `UTC`). A create, and an update that
 changes the time zone, refuse `Local` (also `localtime` and `posixrules`) with
@@ -4725,6 +4727,9 @@ fire's `stopped`. The status is the one in the body; a body with no `status`, or
 `error` a read answered, keeps the stored one. A trigger revoked with its owner's
 access (`stopped.reason` `owner_access_revoked`) stays revoked and `inactive` whatever the
 body says.
+
+An update replaces the whole definition: a field the body leaves out (`tags`, `monitoring` or
+`error_handling`, for example) is cleared, so send back what a read answered.
 
 **Authentication:** Required  
 **Required permission:** `trigger:update` and `workflow:execute`  

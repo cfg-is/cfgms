@@ -244,6 +244,33 @@ func attentionMarkers(t *Trigger) []string {
 // sets and the store never holds.
 func clearComputed(t *Trigger) {
 	t.Ownerless, t.Attention, t.StatusReason = false, nil, ""
+	t.ErrorHandling = withFailures(t.ErrorHandling, 0)
+}
+
+// withFailures is a copy of h that answers failures in a row, nil for a nil h. The trigger
+// shares h with the scheduler, so it is never changed in place.
+func withFailures(h *TriggerErrorHandling, failures int) *TriggerErrorHandling {
+	if h == nil {
+		return nil
+	}
+	c := *h
+	c.CurrentConsecutiveFailures = failures
+	return &c
+}
+
+// loadedErrorHandling is the stored h as the trigger acts on it. An earlier release stored a
+// notification that refuseErrorNotify refuses now: such a trigger sends none and goes on after
+// an error, so it is loaded as one that continues, and an update can send back what was read.
+func loadedErrorHandling(h *TriggerErrorHandling) *TriggerErrorHandling {
+	c := withFailures(h, 0)
+	if c == nil {
+		return nil
+	}
+	if c.OnError == TriggerErrorActionNotify {
+		c.OnError = TriggerErrorActionContinue
+	}
+	c.NotificationChannels = nil
+	return c
 }
 
 // readCopy returns the copy of t handed to callers, with the computed fields set and
