@@ -99,7 +99,7 @@ Until a binary is approved, every path that hands it to a steward refuses it:
 | Path | Unapproved result |
 |------|-------------------|
 | `POST /api/v1/stewards/upgrade` and its rollback | 403 `NOT_APPROVED` |
-| `POST /api/v1/rollout` (rollout start) | 403 `NOT_APPROVED`, and no rollout is created. Every platform and arch among the stewards in the rollout's tenant needs an approved binary for the target version. |
+| `POST /api/v1/rollout` (rollout start) | 403 `NOT_APPROVED`, and no rollout is created. Every platform and arch among the stewards in the rollout's tenant needs an approved binary for the target version; a deregistered or revoked steward is not counted. |
 | steward binary download, pushed or self-fetched (`GET /api/v1/public/steward-binaries-authenticated/...`, and the anonymous `GET /api/v1/public/steward-binaries/...` a self-fetch falls back to) | 404 |
 
 If the approval store is not configured or cannot be read, these paths refuse with 503
@@ -212,7 +212,8 @@ answers 403 unless all four conditions hold:
 Every node of a controller cluster applies the same four conditions, so the download
 succeeds whichever node answers it. A node that does not hold the steward in its live
 registry (the steward registered or is connected through a peer node) reads the
-steward's record from the shared steward store, and checks its status there.
+steward's record from the shared steward store, and checks its status there. A node that
+cannot read the steward's record answers 403, whether or not it holds the steward.
 
 `?tenant=` selects the namespace the same way it does on the anonymous
 `/api/v1/public/steward-binaries/...` route. Only published and approved binaries are
@@ -387,6 +388,53 @@ The steward API returns them as `launcher_version`, `launcher_sha256`,
 `Launcher change:  rolled back (v1.4.0)`. In the web UI, the fleet view has optional
 **Launcher** and **Launcher change** columns and the steward drawer shows both values.
 
+The heartbeat also carries the launcher version declared to the steward and whether placing
+it failed: `launcher_declared_version` (the `steward.upgrade.desired_launcher_version` in the
+last config the steward applied), `launcher_placement_state` and, only with `failed`,
+`launcher_placement_error` (the reason, at most 256 bytes). The state is `none` as soon as
+the applied config declares no launcher version; `ok` when a launcher convergence run in the
+steward process placed the declared version, found it running or found a change pending; and
+`failed` when a run found that placing it failed or cannot run on that host. Until a run in
+the current steward process has judged the declared version (after the steward starts, which
+waits at least 45 s, or after the declaration changes, or while runs are skipped because
+another run, a steward binary upgrade or the startup wait is in progress) the steward reports
+no placement status, and the controller keeps the last values it stored. Older stewards never
+report it. A convergence tick that started before a newer config was applied does not report
+or act on the older declaration.
+
+The reason is a fixed phrase; it never carries command output, account names, SIDs or local
+paths, which stay in the steward's own warn log:
+
+| Reason | Cause |
+|---|---|
+| `steward is not launcher-managed` | The steward runs without a launcher. |
+| `the declared launcher version is not a valid version` | The declaration is not a semantic version. |
+| `no launcher guard can run on this host` | The OS mechanism refused before any download. With `: systemd is not available` (Linux), `: launchd is not available` (macOS) or `: Task Scheduler is not available` (Windows) when the facility is missing, or `: a steward or launcher directory can be changed by another account`. |
+| `the controller download address is not configured on this steward`, `the launcher download cannot be prepared on this steward`, `the launcher download from the controller failed`, `the controller answered HTTP <code> to the launcher download`, `launcher <version> not found for <os>/<arch> under any tenant` | The download did not produce a launcher. |
+| `the publisher signature of the downloaded launcher did not verify` | The signature check failed. |
+| `the launcher could not be placed at the fixed path` | A placement step failed (staging, the copy of the previous launcher, `pending.json`, the move into the fixed path). With `: the launcher fixed path may be empty`, `: the staged launcher does not match the verified SHA-256` or the untrusted-directory detail when that is the cause. |
+| `the launcher guard could not be started` | The new launcher was placed but its guard did not start; the previous launcher was put back or the change was left to a guard that may still act. With `: another launcher guard is running and did not take the change`, `: the guard did not report running in time` or the untrusted-directory detail when that is the cause. |
+| `downgrade from the running launcher <version> is not authorized (allow_launcher_downgrade is not set)` | The declared version is older than the running launcher (without `<version>` when the placement itself refused it). |
+| `the last change to this version rolled back; it is retried after the declaration changes` | The last change to the declared version rolled back; followed by `: ` and the reason the guard recorded, when it recorded one. |
+| `cannot read the pending launcher change`, `cannot read the last launcher change result` | A launcher marker cannot be read. |
+| `the launcher committed at the fixed path runs as <version>, not the declared version; not placed again` | The committed launcher reports another version. |
+| `the launcher placement failed` | Any other error. |
+
+The controller drops a report with an unknown state, blanks a declared version that is not a
+semantic version, and removes control and other non-printable characters and invalid UTF-8
+from the reason before it stores it. The steward API returns `launcher_declared_version`,
+`launcher_placement_state` and `launcher_placement_error`. Every `steward.launcher.*` fleet
+attribute (`version`, `sha256`, `change_state`, `change_version`, `declared_version`,
+`placement_state`, `placement_error`) is set from these validated heartbeat values; a DNA
+fragment the steward publishes with such a key is dropped. `GET /api/v1/stewards/{id}/dna`
+includes the same `steward.launcher.*` attributes, from the durable steward record or, for
+values the record does not hold, the registry entry of the controller node that answers.
+`cfg steward status` prints, after the `Launcher change:` line, `Launcher target:  <version>`
+when a declared version is reported and `Launcher error:   placement of <version> failed:
+<reason>` when placing it failed. In the web UI, the fleet view has an optional **Launcher
+target** column and the steward drawer, which reads `GET /api/v1/stewards/{id}/dna`, shows the
+launcher version, the launcher change, the declared version and the placement error.
+
 ### Sign a launcher
 
 The launcher signature covers `cfgms-launcher-v1|content_hash|version|platform|arch`. The
@@ -475,8 +523,9 @@ cfg steward launcher show --tenant acme-corp
 The command calls `POST /api/v1/launcher-rollout` with
 `{"steward_id": "<id>", "version": "<version>"}` or `{"tenant_id": "<tenant>", "version": "<version>"}`
 (exactly one of the two; `400` `INVALID_TARGET` otherwise). `GET /api/v1/launcher-rollout?steward_id=<id>`
-or `?tenant_id=<tenant>` reads the declaration stored at that level. Every route answers with
-`{"steward_id" or "tenant_id", "version", "allow_downgrade", "declared"}`.
+or `?tenant_id=<tenant>` reads the declaration stored at that level. The tenant is named by its tenant
+ID (for example `acme-corp`), not by a slash-separated path. Every route answers with
+`{"data": {"steward_id" or "tenant_id", "version", "allow_downgrade", "declared"}, "timestamp": ...}`.
 
 - The version must be a semantic version of the form the publish route accepts (`400`
   `INVALID_VERSION`). Every platform and arch among the stewards the declaration reaches needs
@@ -485,7 +534,8 @@ or `?tenant_id=<tenant>` reads the declaration stored at that level. Every route
   own tenant's namespace and then `default`, so each platform and arch is covered when either
   holds an approved launcher. A declaration on one steward reaches that steward. A declaration
   on a tenant reaches every steward in the tenant and in the tenants under it. A steward that
-  has not reported its platform and arch is skipped. When the declaration reaches no steward
+  has not reported its platform and arch is skipped, and so is a deregistered or revoked
+  steward, which no declaration reaches. When the declaration reaches no steward
   with a known platform and arch, the version must be approved for at least one platform and
   arch in `default`, or else in the namespace of the tenant and of every tenant with a
   reached steward. An approved steward binary of the same version does not count. If the fleet
@@ -513,11 +563,16 @@ or `?tenant_id=<tenant>` reads the declaration stored at that level. Every route
   only the declaration.
 - **When it arrives:** every write that changes the declaration is delivered the way a
   per-steward config update is: a `sync_config` delivery record and an immediate sync trigger.
-  A write on one steward goes to that steward before the response. A write on a tenant goes,
-  in the background after the response, to every registered steward in that tenant or any
-  tenant under it, except stewards that are lost, deregistered, quarantined or tampered. A
-  steward that is offline, or not reached before a controller shutdown, receives its config
-  when it connects. A failed delivery is logged and never undoes the stored declaration.
+  A write on one steward goes to that steward before the response. A write on a tenant
+  records a delivery for every registered steward in that tenant or any tenant under it,
+  except stewards that are deregistered, revoked, quarantined or tampered, and sends them in
+  the background. The delivery stays `pending` until the steward reports that it fetched and
+  ran its configuration, and is then `acknowledged` (the placement itself is reported
+  separately, see [Follow a launcher rollout](#follow-a-launcher-rollout)). So a steward that has no connection
+  or is `lost`, whose connection went silent before the controller noticed, or that is not
+  reached before a controller shutdown gets the config sync when it connects again, without
+  a restart. `GET /api/v1/stewards/{id}/pending-deliveries` lists what is still open. A failed
+  delivery is logged and never undoes the stored declaration.
 - **Repeating a write is a no-op:** declaring the version a level already declares (with the
   same downgrade setting), or halting a level with no declaration, stores, audits and
   delivers nothing, and still answers `200`.
@@ -533,10 +588,15 @@ cfg steward launcher halt --tenant acme-corp
 
 The command calls `POST /api/v1/launcher-rollout/halt` with `{"steward_id": "<id>"}` or
 `{"tenant_id": "<tenant>"}`. It removes the launcher declaration (the version and the downgrade
-authorization) stored at that level; every other field is kept. Halt does not revert anything:
-stewards keep the launcher they run, and a steward still under a declaration at another level
-(for example a parent tenant) keeps converging to that one. Halting a level that declares
-nothing answers `200` and writes nothing.
+authorization) stored at that level; every other field is kept, and the stewards under that
+level get a config sync. From then on they no longer place the removed version: a connected
+steward at once, one that is offline, or whose connection had gone silent, when it reconnects. This holds also for a steward whose only
+configuration was the declaration: the controller answers it "no configuration" and the steward
+stops enforcing the configuration it had. A change a steward already placed (its guard is
+running) finishes or rolls back as usual. Halt does not revert anything: stewards keep the
+launcher they run, and a steward still under a declaration at another level (a parent tenant, or
+the steward's own document when a tenant is halted) keeps converging to that one. Halting a level
+that declares nothing answers `200` and writes nothing.
 
 Halt needs `installer:dispatch:steward` and no passkey tap, so it stays fast during an
 incident; the rollout credential may halt whether or not unattended rollouts are on. Audited as
@@ -571,7 +631,12 @@ Progress is what each steward reports (see [Which launcher a steward runs](#whic
 `cfg steward status <id>` prints the `Launcher:` and `Launcher change:` lines, and the web fleet
 view has the **Launcher** and **Launcher change** columns. A steward that places the declared
 launcher shows `Launcher change:  pending (<version>)` and then `committed`, or `rolled back`
-when the new launcher did not come up and the guard put the previous one back.
+when the new launcher did not come up and the guard put the previous one back. A steward that
+cannot place the declared launcher shows `Launcher target:  <version>` with a `Launcher error:`
+line naming the reason (the **Launcher target** column and the steward drawer in the web UI);
+it reports the failure once a convergence run for that declaration has judged it, which is no
+earlier than the 45 s the steward waits after it starts (see below). Until then the steward
+reports no placement status and the previous values stay.
 
 ### How a steward replaces its launcher
 
@@ -604,7 +669,10 @@ still at the fixed path, even if the running launcher reports another version or
 does not retry a version whose last change rolled back until it has seen the declaration
 change (to another version, or to none) and name that version again. To retry the same
 version on a steward where it rolled back, halt the rollout and roll it out again. A failed
-download or placement is logged and tried again on the next tick.
+download or placement is logged and tried again on the next tick. Each of these refusals and
+failures is reported in the steward's heartbeat as the placement error (see [Which launcher a
+steward runs](#which-launcher-a-steward-runs)); a wait for a steward binary upgrade, for
+another run or for the startup window is not, and a pending change reports `ok`.
 
 A steward places a new launcher itself; nothing is asked of the running launcher. The files
 live under the launcher root (`/opt/cfgms` on Linux and macOS, `C:\Program Files\CFGMS` on

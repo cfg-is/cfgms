@@ -188,7 +188,10 @@ The app authenticates against the controller's web session endpoints
   requests are exempt — a 401 there is invalid credentials / an
   already-dead session, not expiry.
 - **Logout.** `POST /api/v1/web/logout` (CSRF-checked) revokes the session
-  server-side; the client returns to the fresh signin state.
+  server-side; the client returns to the fresh signin state. While the
+  controller pauses changes it refuses the request (`503`,
+  `CHANGES_PAUSED`): the user stays signed in and is told to try again.
+  A session read or sign-in refused this way shows a neutral notice on the login screen.
 - **In-memory state only (security A7.2).** The signed-in principal lives
   in React context. Nothing auth-related is ever written to web storage —
   enforced by both a runtime test and a source-scan test. A page reload
@@ -359,7 +362,8 @@ Section 2's follow-on epic.
 
 Defined in [`src/fleet/columns.ts`](src/fleet/columns.ts). Default columns:
 Name, Company, Last user, IP, Health, Last check-in; opt-in: OS, Agent,
-Ring, Model, Serial, MAC. Missing values render an em-dash placeholder.
+Launcher, Launcher change, Launcher target, Ring, Model, Serial, MAC. Missing
+values render an em-dash placeholder.
 
 | Column        | Source (payload field / `dna.attributes` key)                                           |
 |---------------|-----------------------------------------------------------------------------------------|
@@ -371,6 +375,9 @@ Ring, Model, Serial, MAC. Missing values render an em-dash placeholder.
 | Last check-in | `last_seen`, relative (`12s ago` … `3d ago`; `—` = never)                               |
 | OS            | `dna.os`, fallback `os_pretty_name`                                                     |
 | Agent         | `version`, fallback `steward.version`                                                   |
+| Launcher      | `launcher_version` / `launcher_sha256`, fallback `steward.launcher.version` / `steward.launcher.sha256` |
+| Launcher change | `launcher_change_state` + `launcher_change_version`, else `steward.launcher.change_state` + `steward.launcher.change_version` |
+| Launcher target | `launcher_declared_version` + `launcher_placement_state` + `launcher_placement_error`, else the `steward.launcher.declared_version` / `placement_state` / `placement_error` attributes; a failed placement shows its reason |
 | Ring          | `deployment_ring`                                                                       |
 | Model         | `system_model`, fallback `hardware_model`                                               |
 | Serial        | `system_serial_number`, fallback `motherboard_serial`                                   |

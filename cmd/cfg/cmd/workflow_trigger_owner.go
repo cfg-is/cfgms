@@ -19,7 +19,7 @@ import (
 const maxTriggerScopeTenants = 200
 
 // triggerAttentionValues are the values of list --attention.
-var triggerAttentionValues = []string{"owner_unknown", "not_pinned", "stopped", "any"}
+var triggerAttentionValues = []string{"owner_unknown", "not_pinned", "stopped", "cannot_run", "any"}
 
 var (
 	// workflowTriggerAttention is the --attention flag of cfg workflow trigger list.
@@ -38,7 +38,7 @@ type triggerScopeView struct {
 	Tenants []string `json:"tenants,omitempty"`
 }
 
-// triggerAuthorityView is whose authority a trigger runs with.
+// triggerAuthorityView is whose authority a trigger's runs start under.
 type triggerAuthorityView struct {
 	Kind        string `json:"kind"`
 	GrantID     string `json:"grant_id,omitempty"`
@@ -55,13 +55,14 @@ type triggerStoppedView struct {
 
 // triggerLastFireView is the outcome of the last time a trigger fired.
 type triggerLastFireView struct {
-	At           *time.Time `json:"at"`
-	Outcome      string     `json:"outcome"`
-	Reason       string     `json:"reason"`
-	Since        *time.Time `json:"since"`
-	Targets      []string   `json:"targets"`
-	ExecutionIDs []string   `json:"execution_ids"`
-	FanoutID     string     `json:"fanout_id"`
+	Publication  *publicationStateView `json:"publication"`
+	At           *time.Time            `json:"at"`
+	Outcome      string                `json:"outcome"`
+	Reason       string                `json:"reason"`
+	Since        *time.Time            `json:"since"`
+	Targets      []string              `json:"targets"`
+	ExecutionIDs []string              `json:"execution_ids"`
+	FanoutID     string                `json:"fanout_id"`
 	Dropped      []struct {
 		Tenant string `json:"tenant"`
 		Reason string `json:"reason"`
@@ -70,6 +71,7 @@ type triggerLastFireView struct {
 		Tenant      string `json:"tenant"`
 		ExecutionID string `json:"execution_id"`
 		ErrorReason string `json:"error_reason"`
+		ErrorDetail string `json:"error_detail"`
 	} `json:"runs"`
 }
 
@@ -94,29 +96,33 @@ var triggerCodeSentences = map[string]string{
 	"grant_unavailable":        "that automation grant is not available to you",
 	"audit_failed":             "the controller could not record the change, so nothing changed; try again",
 	"inputs_invalid":           "the pinned version does not take the trigger's stored inputs",
+	// Set-up and fire-time.
+	"calls_other_workflows": "the pinned version calls other workflows its publication does not bind; a run calls each workflow at the version its publication binds, so publish it again to bind the workflows it calls",
 	// Fire-time codes.
-	"trigger_not_active":         "the trigger is not active",
-	"owner_unknown":              "the trigger has no known owner; claim it with 'cfg workflow trigger claim <id> --version <version>'",
-	"no_pinned_version":          "the trigger has no pinned workflow version; claim it or set one with 'cfg workflow trigger set <id> --version <version>'",
-	"owner_deleted":              "the owner's account was deleted",
-	"owner_disabled":             "the owner's account is disabled",
-	"owner_lost_access":          "the owner no longer has access to run this workflow",
-	"version_not_verified":       "the pinned version no longer verifies",
-	"authorization_unavailable":  "the controller could not check the authorization, so nothing ran",
-	"tenant_unavailable":         "a tenant the trigger runs in is not available",
-	"over_limit":                 "the trigger reaches more tenants than allowed",
-	"no_target":                  "the trigger's scope reaches no tenant",
-	"record_unavailable":         "the controller could not record the run, so nothing ran",
-	"owner_access_revoked":       "revoked with its owner's access; a person must claim it to resume it ('cfg workflow trigger claim <id> --version <version>')",
-	"TRIGGER_REVOKED":            "this trigger was revoked with its owner's access, so it cannot be enabled; a person must claim it to resume it ('cfg workflow trigger claim <id> --version <version>')",
-	"grant_revoked":              "the automation grant the trigger runs as was revoked",
-	"grant_expired":              "the automation grant the trigger runs as has expired",
-	"outside_grant_reach":        "the trigger's scope reaches beyond what its automation grant allows",
-	"event_tenant_outside_scope": "the event came from a tenant outside the trigger's scope",
-	"grant_run_refused":          "the automation grant refused the run",
-	"run_now_not_permitted":      "you are not the trigger's owner and may not run its workflow (workflow:execute) in a tenant it runs in",
-	"removed_field":              "this request sends a field the controller no longer accepts; update cfg",
-	"start_failed":               "the workflow failed to start",
+	"trigger_not_active":           "the trigger is not active",
+	"owner_unknown":                "the trigger has no known owner; claim it with 'cfg workflow trigger claim <id> --version <version>'",
+	"no_pinned_version":            "the trigger has no pinned workflow version; claim it or set one with 'cfg workflow trigger set <id> --version <version>'",
+	"owner_deleted":                "the owner's account was deleted",
+	"owner_disabled":               "the owner's account is disabled",
+	"owner_lost_access":            "the owner, an account of the root tenant, may not run in the tenant now (it needs an active access crossing there)",
+	"version_not_verified":         "the pinned version, or a workflow it calls at the version its publication binds, no longer verifies, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all",
+	"authorization_unavailable":    "the controller could not check the authorization, so nothing ran",
+	"tenant_unavailable":           "a tenant the trigger runs in is not available",
+	"over_limit":                   "the trigger reaches more tenants than allowed",
+	"no_target":                    "the trigger's scope reaches no tenant",
+	"record_unavailable":           "the controller could not record the run, so nothing ran",
+	"owner_access_revoked":         "revoked with its owner's access; a person must claim it to resume it ('cfg workflow trigger claim <id> --version <version>')",
+	"TRIGGER_REVOKED":              "this trigger was revoked with its owner's access, so it cannot be enabled; a person must claim it to resume it ('cfg workflow trigger claim <id> --version <version>')",
+	"grant_revoked":                "the automation grant the trigger runs as was revoked",
+	"grant_expired":                "the automation grant the trigger runs as has expired",
+	"outside_grant_reach":          "the trigger's scope reaches beyond what its automation grant allows",
+	"event_tenant_outside_scope":   "the event came from a tenant outside the trigger's scope",
+	"grant_run_refused":            "the automation grant refused the run",
+	"run_now_not_permitted":        "you are not the trigger's owner and may not run its workflow (workflow:execute) in a tenant it runs in",
+	"removed_field":                "this request sends a field the controller no longer accepts; update cfg",
+	"start_failed":                 "the workflow failed to start",
+	"step_not_permitted":           "the pinned version's permission list does not allow one of its steps",
+	"step_permissions_unavailable": "the pinned version's permission list could not be read, so nothing ran",
 }
 
 // triggerCodeSentence is the sentence of a refusal code, or the controller's text with control
@@ -146,6 +152,9 @@ func triggerRefusal(action, id string, res *workflowResult) error {
 		return fmt.Errorf("%s: controller returned status %d", action, e.status)
 	}
 	text += triggerRefusalDetail(e.code, e.message)
+	if why := publicationMessage(e.publication); why != "" {
+		text += ": " + why
+	}
 	if _, known := triggerCodeSentences[e.code]; known {
 		return fmt.Errorf("%s: %s (%s)", action, text, e.code)
 	}
@@ -269,7 +278,8 @@ func triggerStoppedText(s *triggerStoppedView) string {
 	return triggerCodeSentence(s.Reason, "") + " (" + triggerTime(s.At) + ")"
 }
 
-// triggerOwnershipRows are the owner, version, scope, authority, attention and stopped rows of show.
+// triggerOwnershipRows are the owner, version, scope, authority, attention, status reason and
+// stopped rows of show.
 func triggerOwnershipRows(t triggerRecord) [][]string {
 	scope := triggerRunsIn(t.Scope)
 	if t.Scope != nil && len(t.Scope.Tenants) > 0 {
@@ -284,13 +294,33 @@ func triggerOwnershipRows(t triggerRecord) [][]string {
 		{"runs_in:", scope}, {"runs_as:", authority},
 		{"authorized_by:", triggerCell(t.AuthorizedBy)}, {"authorized_at:", triggerTime(t.AuthorizedAt)},
 	}
-	rows = append(rows, []string{"attention:", triggerAttentionText(t.Attention)})
+	rows = append(rows, []string{"attention:", triggerListAttention(t)})
+	rows = append(rows, triggerStatusReasonRows(t)...)
+	if why := publicationMessage(t.PinnedPublication); why != "" {
+		rows = append(rows, []string{"pinned_publication:", why})
+	}
 	if s := t.Stopped; s != nil {
 		rows = append(rows, []string{"stopped:", triggerStoppedText(s)})
 	} else {
 		rows = append(rows, []string{"stopped:", "-"})
 	}
 	return append(rows, triggerLastFireRows(t.LastFire)...)
+}
+
+// triggerRunResult is the text of one run of the last fire: its execution, or why it did
+// not start, the controller's detail and the refused execution when there is one.
+func triggerRunResult(executionID, reason, detail string) string {
+	if reason == "" {
+		return "execution " + triggerCell(executionID)
+	}
+	result := "failed: " + triggerCodeSentence(reason, "")
+	if detail != "" {
+		result += ": " + triggerText(cutText(detail, maxWorkflowErrorText))
+	}
+	if executionID != "" {
+		result += " (execution " + triggerText(executionID) + ")"
+	}
+	return result
 }
 
 // triggerLastFireRows are the last fire rows of show.
@@ -303,15 +333,14 @@ func triggerLastFireRows(f *triggerLastFireView) [][]string {
 		line += ": " + triggerCodeSentence(f.Reason, "")
 	}
 	rows := [][]string{{"last_fire:", line}}
+	if why := publicationMessage(f.Publication); why != "" {
+		rows = append(rows, []string{"  publication:", why})
+	}
 	if f.Since != nil {
 		rows = append(rows, []string{"  since:", triggerTime(f.Since)})
 	}
 	for _, r := range f.Runs {
-		result := "execution " + triggerCell(r.ExecutionID)
-		if r.ErrorReason != "" {
-			result = "failed: " + triggerCodeSentence(r.ErrorReason, "")
-		}
-		rows = append(rows, []string{"  run:", triggerCell(r.Tenant) + " " + result})
+		rows = append(rows, []string{"  run:", triggerCell(r.Tenant) + " " + triggerRunResult(r.ExecutionID, r.ErrorReason, r.ErrorDetail)})
 	}
 	for _, d := range f.Dropped {
 		rows = append(rows, []string{"  dropped:", triggerCell(d.Tenant) + " " + triggerCodeSentence(d.Reason, "")})
@@ -340,7 +369,7 @@ var workflowTriggerClaimCmd = &cobra.Command{
 pinned version does not fire; claiming it makes it fire again, and a trigger the controller had stopped
 becomes active again.
 
-Without --scope, --tenants or --grant the trigger runs in your own tenant, your access authorizing each start. --scope
+Without --scope, --tenants or --grant the trigger runs in your own tenant, on your authority as its owner. --scope
 clients runs it in your client tenants; --tenants a,b runs it in exactly those tenants (at most 200);
 --grant has a named automation grant authorize the start instead of your own access.
 
@@ -400,7 +429,7 @@ Example:
 
 func init() {
 	workflowTriggerListCmd.Flags().StringVar(&workflowTriggerAttention, "attention", "",
-		"Only triggers that need attention: owner_unknown, not_pinned, stopped or any")
+		"Only triggers that need attention: owner_unknown, not_pinned, stopped, cannot_run or any")
 	for _, c := range []*cobra.Command{workflowTriggerClaimCmd, workflowTriggerSetCmd, workflowTriggerRunCmd} {
 		addWorkflowTriggerConnectionFlags(c)
 		addWorkflowTriggerTenantFlag(c)
@@ -507,10 +536,20 @@ func writeTriggerOwnership(cmd *cobra.Command, body []byte, title string) error 
 	if err := writeTriggerLine(cmd.OutOrStdout(), "%s", title); err != nil {
 		return err
 	}
-	return writeTriggerRows(cmd.OutOrStdout(), [][]string{
+	rows := [][]string{
 		{"id:", triggerCell(t.ID)}, {"owner:", triggerCell(t.Owner)}, {"version:", triggerCell(t.WorkflowVersion)},
 		{"runs_in:", triggerRunsIn(t.Scope)}, {"runs_as:", triggerRunsAs(t.Authority)}, {"status:", triggerCell(t.Status)},
-	})
+	}
+	return writeTriggerRows(cmd.OutOrStdout(), append(rows, triggerStatusReasonRows(t)...))
+}
+
+// triggerStatusReasonRows is the row that says why a trigger could not be set up to fire, or why
+// its schedule is stopped; none when the controller gave no reason.
+func triggerStatusReasonRows(t triggerRecord) [][]string {
+	if t.StatusReason == "" {
+		return nil
+	}
+	return [][]string{{"status_reason:", triggerText(cutText(t.StatusReason, maxWorkflowErrorText))}}
 }
 
 // triggerSetChanges is the fields set changes, encoded, keyed by their JSON name.

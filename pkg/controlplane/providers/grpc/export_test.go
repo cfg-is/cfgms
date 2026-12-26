@@ -3,6 +3,15 @@
 
 package grpc
 
+import (
+	"google.golang.org/grpc"
+
+	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+)
+
+// controlClientStream is the client side of a ControlChannel stream.
+type controlClientStream = grpc.BidiStreamingClient[transportpb.ControlMessage, transportpb.ControlMessage]
+
 // GetState exposes the private getState method for test-only connection state inspection.
 var GetState = (*Provider).getState
 
@@ -11,5 +20,13 @@ var GetState = (*Provider).getState
 var SetAddrUnderSendMu = func(p *Provider, addr string) {
 	p.sendMu.Lock()
 	p.addr = addr
+	p.sendMu.Unlock()
+}
+
+// WrapControlStreamUnderSendMu replaces the current client stream with wrap(stream)
+// under sendMu. The stream's send slot stays in place.
+var WrapControlStreamUnderSendMu = func(p *Provider, wrap func(controlClientStream) controlClientStream) {
+	p.sendMu.Lock()
+	p.controlStream = wrap(p.controlStream)
 	p.sendMu.Unlock()
 }

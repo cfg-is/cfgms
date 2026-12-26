@@ -21,12 +21,13 @@ import (
 
 // stagingParent readies base for a new staging directory under the staging
 // lock and returns the directory to create it in. For the system context that
-// is base, secured with security.EnsureAdminOnlyDir. For a directory shared
+// is base, secured with security.EnsureAdminOnlyStagingBase, which checks the
+// base and never opens another run's directory in it. For a directory shared
 // with runAs it is this process's own subdirectory of the user staging base
 // (processStager, sharedDirs.prepare).
 func stagingParent(base string, runAs *ExecutionUser) (string, error) {
 	if runAs == nil {
-		if err := security.EnsureAdminOnlyDir(base); err != nil {
+		if err := security.EnsureAdminOnlyStagingBase(base); err != nil {
 			return "", fmt.Errorf("secure script staging directory: %w", err)
 		}
 		return base, nil

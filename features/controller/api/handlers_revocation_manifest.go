@@ -7,13 +7,13 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
-	"encoding/pem"
 	"fmt"
 	"net/http"
 	"sort"
 	"time"
 
 	"github.com/cfgis/cfgms/features/config/signature"
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
@@ -22,10 +22,10 @@ import (
 
 // terminalStewardManifestStatuses are the ControllerService steward statuses that must
 // never reach the manifest, mirroring the terminal set EnsureSteward already refuses to
-// promote out of (controller_service.go, Issue #3403). A steward's mTLS certificate is
+// promote a durable record out of (controller_service.go, Issue #3403). A steward's mTLS certificate is
 // never revoked or removed on decommission (handleDecommissionSteward tombstones the
-// durable record and best-effort updates this in-memory Status, but issues no
-// certManager.Revoke call and never deletes the registry entry), so a decommissioned
+// durable record and best-effort updates the in-memory Status of its own node, but issues
+// no certManager.Revoke call and never deletes the registry entry), so a decommissioned
 // device keeps a fully chain-valid client certificate indefinitely. Without this check,
 // TenantForDevice's existence-only test would keep answering "known" for that
 // certificate forever, handing a decommissioned steward the live WebAuthn operator
@@ -347,7 +347,8 @@ func (s *Server) accountsHoldingOperatorPayloadSigning(ctx context.Context) ([]*
 // A certificate is listed only when it is unexpired, carries the payload-signing marker and
 // names the owning account in its own account-binding extension; a certificate with no
 // binding (issued before the extension existed) is never listed, matching the verifiers that
-// refuse it. A nil certManager or secretStore yields an empty roster, which is a valid,
+// refuse it. The certificates come from the cluster-wide records (signingCertificatesOf), so
+// every node builds the same roster whichever node issued a certificate. A nil certManager or secretStore yields an empty roster, which is a valid,
 // signable state. Entries are sorted by Serial so the manifest serializes to identical bytes
 // regardless of enumeration order.
 func (s *Server) buildAuthorizedX509Signers(ctx context.Context) ([]AuthorizedX509Signer, error) {
@@ -361,20 +362,21 @@ func (s *Server) buildAuthorizedX509Signers(ctx context.Context) ([]AuthorizedX5
 	if len(accounts) == 0 {
 		return nil, nil
 	}
-	infos, err := s.certManager.ListCertificates()
-	if err != nil {
-		return nil, fmt.Errorf("list certificates: %w", err)
-	}
 	byOwner := make(map[string]*account, len(accounts))
 	for _, acct := range accounts {
 		byOwner[acct.ID] = acct
 	}
 
+	candidates, err := s.signingCertificatesOf(ctx, byOwner)
+	if err != nil {
+		return nil, err
+	}
+
 	var entries []AuthorizedX509Signer
 	coveredByTenant := map[string][]string{}
-	for _, info := range infos {
-		acct := byOwner[info.ClientID]
-		parsed := s.boundSigningCertificate(info, acct)
+	for _, candidate := range candidates {
+		acct := byOwner[candidate.ClientID]
+		parsed := boundSigningCertificate(candidate, acct)
 		if parsed == nil {
 			continue
 		}
@@ -392,23 +394,38 @@ func (s *Server) buildAuthorizedX509Signers(ctx context.Context) ([]AuthorizedX5
 	return entries, nil
 }
 
-// boundSigningCertificate returns the parsed certificate for info when it is a live
+// signingCertificatesOf returns the certificates that may belong on the roster: every recorded
+// payload-signing certificate, whichever node issued it, and the unexpired certificates in this
+// node's certificate directory that are issued to an account in byOwner and have no record.
+func (s *Server) signingCertificatesOf(ctx context.Context, byOwner map[string]*account) ([]*cert.Certificate, error) {
+	candidates, err := s.signingCertificateRecords(ctx)
+	if err != nil {
+		return nil, err
+	}
+	local, err := s.unrecordedLocalCertificates(candidates)
+	if err != nil {
+		return nil, err
+	}
+	for _, info := range local {
+		if byOwner[info.ClientID] == nil || !info.IsValid {
+			continue
+		}
+		if stored, err := s.certManager.GetCertificate(info.SerialNumber); err == nil && stored != nil {
+			candidates = append(candidates, stored)
+		}
+	}
+	return candidates, nil
+}
+
+// boundSigningCertificate returns the parsed certificate for candidate when it is a live
 // payload-signing certificate whose account-binding extension names acct, and nil otherwise
 // (no owning account, expired, unreadable, not a payload-signing certificate, or bound to a
 // different account or to none).
-func (s *Server) boundSigningCertificate(info *cert.CertificateInfo, acct *account) *x509.Certificate {
-	if acct == nil || !info.IsValid {
+func boundSigningCertificate(candidate *cert.Certificate, acct *account) *x509.Certificate {
+	if acct == nil || !candidate.IsValid {
 		return nil
 	}
-	stored, err := s.certManager.GetCertificate(info.SerialNumber)
-	if err != nil || stored == nil {
-		return nil
-	}
-	block, _ := pem.Decode(stored.CertificatePEM)
-	if block == nil {
-		return nil
-	}
-	parsed, err := x509.ParseCertificate(block.Bytes)
+	parsed, err := cert.ParseCertificateFromPEM(candidate.CertificatePEM)
 	if err != nil || !cert.HasPayloadSigningMarker(parsed) {
 		return nil
 	}
@@ -569,14 +586,13 @@ func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Requ
 //
 // Second, the certificate's CommonName must resolve to a known device — the same
 // "known identity, not just a valid chain" bar pkg/transport/quic.PeerStewardID applies
-// on the gRPC control plane (registeredStewardTenant). The node's live registry
-// (controllerService.GetStewardInfo) is asked first and its entry takes precedence. A
-// steward not in the node's live registry is resolved from the durable steward store
-// (durableStewardRecord), so this check accepts a steward that registered through a
-// peer node of a controller cluster on every node (Issue #6806); a durable record with
-// no tenant is refused. Third, that device's Status — from the live entry or the
-// durable record alike — must not be one of the terminal states
-// (terminalStewardManifestStatuses). The status check is required because
+// on the gRPC control plane (registeredStewardTenant). The durable steward store and the
+// node's live registry are both asked, so this check accepts a steward that registered
+// through a peer node of a controller cluster on every node (Issue #6806). A durable
+// record that cannot be read is refused, and so is one with no tenant when the node has
+// no entry. Third, that device's fleet status (service.FleetStatus, or the
+// status of the durable record when the node has no entry) must not be one of the
+// terminal states (terminalStewardManifestStatuses). The status check is required because
 // decommissioning a steward never revokes its mTLS certificate or removes its registry
 // entry (see terminalStewardManifestStatuses), so certificate validity and chain trust
 // alone would keep a decommissioned device "known" forever. A revoked certificate, an
@@ -616,27 +632,31 @@ func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID str
 }
 
 // registeredStewardTenant is the identity step of stewardTenantFromPeerCertificate: it
-// returns the tenant of a registered, non-terminal steward. The node's live registry
-// answers first and its entry takes precedence. A steward that registered or is
+// returns the tenant of a registered, non-terminal steward. The durable record is read
+// first, and a record that cannot be read refuses the steward, whatever the node's live
+// registry holds: the record is where a status that another node set is found. For a
+// steward in the live registry the fleet status decides (service.FleetStatus), with the
+// entry's own status when there is no store or no record. A steward that registered or is
 // connected through a peer node of a controller cluster is not in this node's live
-// registry; it is resolved read-only from the shared durable steward store, the same
-// fallback stewardOwnerTenant uses (Issue #6806). A nil record (no store, not found,
-// or a store read error), a terminal status, or a record with no tenant is refused.
+// registry; its record alone decides, the same fallback stewardOwnerTenant uses (Issue
+// #6806). Without a record, or with one that names no tenant, that steward is refused.
 func (s *Server) registeredStewardTenant(ctx context.Context, stewardID string) (string, bool) {
+	rec, err := s.readStewardRecord(ctx, stewardID)
+	if err != nil {
+		return "", false
+	}
+	var tenantID, status string
 	if info, known := s.controllerService.GetStewardInfo(stewardID); known {
-		if _, terminal := terminalStewardManifestStatuses[info.Status]; terminal {
-			return "", false
-		}
-		return info.TenantID, true
-	}
-	rec := s.durableStewardRecord(ctx, stewardID)
-	if rec == nil || rec.TenantID == "" {
+		tenantID, status = info.TenantID, service.FleetStatus(info.Status, info.LastContact, rec)
+	} else if rec != nil && rec.TenantID != "" {
+		tenantID, status = rec.TenantID, string(rec.Status)
+	} else {
 		return "", false
 	}
-	if _, terminal := terminalStewardManifestStatuses[string(rec.Status)]; terminal {
+	if _, terminal := terminalStewardManifestStatuses[status]; terminal {
 		return "", false
 	}
-	return rec.TenantID, true
+	return tenantID, true
 }
 
 // filterWebAuthnCredentialsForSteward narrows creds to the entries a requesting steward

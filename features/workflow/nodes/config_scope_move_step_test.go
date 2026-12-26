@@ -141,7 +141,7 @@ func TestMoveResourceToCluster_NormalFirstRun(t *testing.T) {
 			{Name: "other-vm", Module: "hyperv.vm", Config: map[string]interface{}{"memory_mb": 2048}},
 		}))
 
-	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc)
+	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteMoveResourceToClusterStep(ctx, newMoveStep("move-vm"),
 		newMoveExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -197,7 +197,7 @@ func TestMoveResourceToCluster_ClusterDocNotExists(t *testing.T) {
 	// Confirm no cluster doc exists before the step.
 	assert.False(t, clusterConfigExists(t, store, tenantID, clusterName))
 
-	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc)
+	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteMoveResourceToClusterStep(ctx, newMoveStep("move-vm-new"),
 		newMoveExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -261,7 +261,7 @@ func TestMoveResourceToCluster_NoOpFullyMigrated(t *testing.T) {
 
 	clusterBefore := readClusterConfig(t, store, tenantID, clusterName)
 
-	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc)
+	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteMoveResourceToClusterStep(ctx, newMoveStep("noop-move"),
 		newMoveExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -325,7 +325,7 @@ func TestMoveResourceToCluster_ResumePartialIdenticalConfig(t *testing.T) {
 		fanoutCallCount++
 	})
 
-	executor := NewMoveResourceToClusterNodeExecutor(countingStore, configSvc)
+	executor := NewMoveResourceToClusterNodeExecutor(countingStore, configSvc, nil)
 	result, err := executor.ExecuteMoveResourceToClusterStep(ctx, newMoveStep("resume-partial"),
 		newMoveExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -395,7 +395,7 @@ func TestMoveResourceToCluster_ConflictingConfigs(t *testing.T) {
 		fanoutCalled = true
 	})
 
-	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc)
+	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteMoveResourceToClusterStep(ctx, newMoveStep("conflict-move"),
 		newMoveExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -444,7 +444,7 @@ func TestMoveResourceToCluster_ResourceMissingFromBoth(t *testing.T) {
 		},
 	})
 
-	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc)
+	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteMoveResourceToClusterStep(ctx, newMoveStep("miss-both"),
 		newMoveExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -455,7 +455,8 @@ func TestMoveResourceToCluster_ResourceMissingFromBoth(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
-	assert.Contains(t, err.Error(), vmName, "error must mention the missing resource name")
+	assert.Contains(t, err.Error(), "vm_name", "the error names the variable")
+	assert.Contains(t, err.Error(), "nothing to migrate")
 }
 
 // TestMoveResourceToCluster_ResourceMissingFromBoth_NoClusterDoc verifies the same hard
@@ -477,7 +478,7 @@ func TestMoveResourceToCluster_ResourceMissingFromBoth_NoClusterDoc(t *testing.T
 	storeInitialStewardConfig(t, store, tenantID, stewardID,
 		minimalStewardCfg(stewardID, nil))
 
-	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc)
+	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteMoveResourceToClusterStep(ctx, newMoveStep("miss-both-no-cluster"),
 		newMoveExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -488,7 +489,8 @@ func TestMoveResourceToCluster_ResourceMissingFromBoth_NoClusterDoc(t *testing.T
 
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
-	assert.Contains(t, err.Error(), vmName)
+	assert.Contains(t, err.Error(), "vm_name")
+	assert.Contains(t, err.Error(), "nothing to migrate")
 }
 
 // TestMoveResourceToCluster_TenantMismatch_Refused mirrors the REQUIRED AC test
@@ -516,7 +518,7 @@ func TestMoveResourceToCluster_TenantMismatch_Refused(t *testing.T) {
 			{Name: vmName, Module: "hyperv.vm", Config: map[string]interface{}{"memory_mb": 4096}},
 		}))
 
-	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc)
+	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc, nil)
 
 	execution := &workflow.WorkflowExecution{
 		ID:          "exec-cross-tenant-move",
@@ -535,7 +537,7 @@ func TestMoveResourceToCluster_TenantMismatch_Refused(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
 	assert.Contains(t, err.Error(), authenticatedTenant)
-	assert.Contains(t, err.Error(), attackerTenant)
+	assert.NotContains(t, err.Error(), attackerTenant, "the error does not repeat the tenant that was asked for")
 
 	// Tenant B's device config must be unchanged, and no cluster-policies doc
 	// must have been created under tenant B — the step must not have acted on it.
@@ -553,7 +555,7 @@ func TestMoveResourceToCluster_MissingVariable(t *testing.T) {
 
 	configSvc := controllersvc.NewConfigurationServiceV2(logger, sm, nil)
 	store := sm.GetConfigStore()
-	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc)
+	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc, nil)
 
 	fullVars := map[string]interface{}{
 		"steward_id":   "s1",
@@ -602,7 +604,7 @@ func TestMoveResourceToCluster_WriteOrder(t *testing.T) {
 			{Name: vmName, Module: "hyperv.vm", Config: vmConfig},
 		}))
 
-	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc)
+	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteMoveResourceToClusterStep(ctx, newMoveStep("order-move"),
 		newMoveExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -621,4 +623,26 @@ func TestMoveResourceToCluster_WriteOrder(t *testing.T) {
 	// Device doc has the resource removed (written second).
 	deviceCfg := readStewardConfig(t, store, tenantID, stewardID)
 	assert.Nil(t, findResourceInCfg(deviceCfg, vmName), "resource must be absent from device doc after move")
+}
+
+// The move delivers the steward's configuration after it removed the resource from it, and
+// nothing when the resource had already been moved.
+func TestMoveResourceToCluster_DeliversAfterAWrite(t *testing.T) {
+	const tenantID, stewardID = "tenant-move", "steward-move-deliver"
+	ctx := context.Background()
+	sm := pkgtesting.SetupTestStorage(t)
+	store := sm.GetConfigStore()
+	configSvc := controllersvc.NewConfigurationServiceV2(logging.NewNoopLogger(), sm, nil)
+	storeInitialStewardConfig(t, store, tenantID, stewardID, minimalStewardCfg(stewardID, []stewardtypes.ResourceConfig{
+		{Name: "vm-1", Module: "hyperv.vm", Config: map[string]interface{}{"memory_mb": 2048}},
+	}))
+	var calls deliveryCalls
+	executor := NewMoveResourceToClusterNodeExecutor(store, configSvc, calls.deliver)
+	for range 2 {
+		_, err := executor.ExecuteMoveResourceToClusterStep(ctx, newMoveStep("move-vm"), newMoveExecution(map[string]interface{}{
+			"steward_id": stewardID, "tenant_id": tenantID, "vm_name": "vm-1", "cluster_name": "cluster-prod",
+		}))
+		require.NoError(t, err)
+	}
+	assert.Equal(t, deliveryCalls{tenantID + "/" + stewardID}, calls)
 }

@@ -27,6 +27,7 @@ package osquery
 import (
 	"context"
 	"fmt"
+	"runtime"
 
 	"github.com/cfgis/cfgms/features/modules"
 )
@@ -158,40 +159,29 @@ var kindToQuery = map[string]string{
 	"host:bios":   queryBIOS,
 }
 
-// binPathResolver returns the on-disk path of an osquery binary that has just
-// passed integrity verification, or an error if no verified path can be
-// produced. getHostFact calls it exactly once per invocation — this is how
-// exec.go's stated invariant ("callers are responsible for calling
-// PreExecVerifier.VerifyBeforeExec before each invocation") is satisfied on the
-// production Get() path. Passing a resolver rather than a plain string makes it
-// impossible to reach runQuery with a path nobody verified.
-type binPathResolver func() (string, error)
-
-// getHostFact runs the appropriate osquery query for kind against the binary
-// resolved by resolveBinPath and returns a stable, non-ephemeral ConfigState.
+// getHostFact runs the query for kind and returns a stable, non-ephemeral
+// ConfigState.
 //
-// The kind is validated before the resolver is called, so an unsupported kind
-// costs no verification work and starts no process.
+// The kind is validated first, so an unsupported kind costs no verification work
+// and starts no process.
 //
-// Fail-closed: a resolver error (no verified installation, failed trust gate,
-// or a binary tampered with since installation) aborts before any process is
-// started. Zero rows from osquery means collection failed; an error is returned
-// and no (even empty) ConfigState is emitted. All-empty rows also fail closed.
-func getHostFact(ctx context.Context, resolveBinPath binPathResolver, kind string) (modules.ConfigState, error) {
-	query, ok := kindToQuery[kind]
+// Fail-closed: an error of the Runner is returned as it is. Zero rows from
+// osquery means collection failed; an error is returned and no (even empty)
+// ConfigState is emitted. All-empty rows also fail closed.
+func getHostFact(ctx context.Context, runner *Runner, kind string) (modules.ConfigState, error) {
+	sql, ok := kindToQuery[kind]
 	if !ok {
 		return nil, fmt.Errorf("osquery: unsupported fact kind %q", kind)
 	}
-
-	binPath, err := resolveBinPath()
-	if err != nil {
-		return nil, fmt.Errorf("osquery: resolve verified binary for %s: %w", kind, err)
-	}
-
-	rows, err := runQuery(ctx, binPath, query)
+	query, err := CheckQuery(runtime.GOOS, SafeTables(), sql)
 	if err != nil {
 		return nil, fmt.Errorf("osquery: query for %s: %w", kind, err)
 	}
+	res, err := runner.Run(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("osquery: query for %s: %w", kind, err)
+	}
+	rows := res.Rows
 
 	// Fail-closed: zero rows means the query ran but the table was empty —
 	// this indicates a collection failure. Never emit an empty-but-present

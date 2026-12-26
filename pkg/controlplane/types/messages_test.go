@@ -3,6 +3,7 @@
 package types
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -282,4 +283,53 @@ func TestTruncateHealthReasons_UTF8Boundary(t *testing.T) {
 	assert.LessOrEqual(t, len(got[0].Component), MaxHealthReasonComponent)
 	assert.True(t, utf8.ValidString(got[0].Component))
 	assert.Nil(t, TruncateHealthReasons(nil))
+}
+
+func TestTruncateLauncherPlacementError_UTF8Boundary(t *testing.T) {
+	short := "no launcher guard can run"
+	assert.Equal(t, short, TruncateLauncherPlacementError(short))
+	// 3-byte rune repeated: 256 is not a multiple of 3, so the cut backs off.
+	got := TruncateLauncherPlacementError(strings.Repeat("€", 100))
+	assert.Len(t, got, 255)
+	assert.True(t, utf8.ValidString(got))
+	assert.Len(t, TruncateLauncherPlacementError(strings.Repeat("a", 300)), MaxLauncherPlacementErrorLen)
+}
+
+// TestTruncateLauncherPlacementError_InvalidUTF8 verifies bytes that are not
+// valid UTF-8 (raw command output in a non-UTF-8 code page) are dropped, also
+// at the cut.
+func TestTruncateLauncherPlacementError_InvalidUTF8(t *testing.T) {
+	got := TruncateLauncherPlacementError("schtasks \x81\x82 failed\xff")
+	assert.Equal(t, "schtasks  failed", got)
+	assert.True(t, utf8.ValidString(got))
+
+	long := TruncateLauncherPlacementError(strings.Repeat("\x81", 100) + strings.Repeat("a", 300))
+	assert.True(t, utf8.ValidString(long))
+	assert.Equal(t, strings.Repeat("a", MaxLauncherPlacementErrorLen), long)
+}
+
+func TestSignedCommand_PositionIsNotInJSON(t *testing.T) {
+	sc := SignedCommand{Command: Command{ID: "cmd-1", Type: CommandPushSigningCert, StewardID: "steward-1"}}
+	without, err := json.Marshal(sc)
+	require.NoError(t, err)
+
+	sc.Position = NewStreamPosition(make(chan struct{}), func() {})
+	with, err := json.Marshal(sc)
+	require.NoError(t, err)
+	assert.Equal(t, string(without), string(with))
+
+	var decoded SignedCommand
+	require.NoError(t, json.Unmarshal(with, &decoded))
+	assert.Equal(t, "cmd-1", decoded.Command.ID)
+	assert.Nil(t, decoded.Position)
+}
+
+func TestStreamPosition_NilWaitsForNothing(t *testing.T) {
+	var position *StreamPosition
+	select {
+	case <-position.EarlierPushesEnded():
+	default:
+		t.Fatal("a command without a position must not wait")
+	}
+	assert.NotPanics(t, position.EndPush)
 }

@@ -11,11 +11,19 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 )
 
+// BuildWebAuthnManifestForSteward is buildWebAuthnManifestForSteward for the
+// workflow run step, which records it on the queue entry of a person's WebAuthn
+// run signature over a library script run (Epic #6900).
+func (s *Server) BuildWebAuthnManifestForSteward(ctx context.Context, stewardID string) (string, error) {
+	return s.buildWebAuthnManifestForSteward(ctx, stewardID)
+}
+
 // buildWebAuthnManifestForSteward returns the CA-signed WebAuthn roster manifest JSON
 // (a SignedRevocationManifest) a steward needs to independently re-verify a
 // WebAuthn-signed operator envelope, for attaching to the forwarded command as
 // "webauthn_manifest". The roster is narrowed to the operators whose tenant scope covers
-// the steward, exactly as handleGetStewardRevocationManifest does.
+// the steward, exactly as handleGetStewardRevocationManifest does. A steward whose fleet
+// status (service.FleetStatus) is terminal is refused, on every controller node alike.
 //
 // It is built at API enqueue time; the steward's webauthnManifestMaxAge (15 minutes)
 // comfortably covers the queue dwell. The controller signs the manifest only; the
@@ -27,7 +35,7 @@ func (s *Server) buildWebAuthnManifestForSteward(ctx context.Context, stewardID 
 	if s.controllerService == nil {
 		return "", fmt.Errorf("steward registry not available")
 	}
-	info, known := s.controllerService.GetStewardInfo(stewardID)
+	info, known := s.fleetStewardInfo(ctx, stewardID)
 	if !known {
 		return "", fmt.Errorf("steward is not registered")
 	}

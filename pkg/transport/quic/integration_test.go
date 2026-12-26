@@ -212,12 +212,18 @@ func (e *echoMsg) ProtoSize() int {
 // ---------------------------------------------------------------------------
 
 // startEchoServer creates a gRPC server on a QUIC listener and starts serving.
-// Returns the server, the listener address, and a cleanup function.
+// Returns the server and the listener address.
 func startEchoServer(t *testing.T, tlsPair *testTLSPair) (*grpc.Server, string) {
 	t.Helper()
 
 	lis, err := Listen("127.0.0.1:0", tlsPair.server, nil)
 	require.NoError(t, err)
+	return serveEcho(t, lis), lis.Addr().String()
+}
+
+// serveEcho starts the echo server on lis and stops it when the test ends.
+func serveEcho(t *testing.T, lis *Listener) *grpc.Server {
+	t.Helper()
 
 	srv := grpc.NewServer()
 	srv.RegisterService(&echoServiceDesc, &echoServer{})
@@ -231,7 +237,7 @@ func startEchoServer(t *testing.T, tlsPair *testTLSPair) (*grpc.Server, string) 
 		srv.GracefulStop()
 	})
 
-	return srv, lis.Addr().String()
+	return srv
 }
 
 // newEchoClient dials the echo server over QUIC and returns a gRPC ClientConn.
@@ -453,4 +459,124 @@ func TestAddr_NetworkAndString(t *testing.T) {
 	a := newAddr("127.0.0.1:4433")
 	assert.Equal(t, "quic", a.Network())
 	assert.Equal(t, "127.0.0.1:4433", a.String())
+}
+
+// stopNoticeLimit is far below the QUIC idle timeout, which is what a client
+// waits for when the server stops without closing the connection.
+const stopNoticeLimit = 5 * time.Second
+
+// connectEchoClient returns a client whose connection has carried one call. It
+// gives a failed or slow dial up to three attempts, each on a new connection.
+//
+// The attempt limit is on this call only: a deadline on the stream that a test
+// opens later would end that stream without a server stop.
+func connectEchoClient(t *testing.T, addr string, tlsPair *testTLSPair) *grpc.ClientConn {
+	t.Helper()
+
+	const (
+		maxAttempts  = 3
+		attemptLimit = 10 * time.Second
+	)
+	var err error
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		cc := newEchoClient(t, addr, tlsPair)
+		ctx, cancel := context.WithTimeout(t.Context(), attemptLimit)
+		_, err = invokeUnary(ctx, cc, []byte("connect"))
+		cancel()
+		if err == nil {
+			return cc
+		}
+		_ = cc.Close()
+		t.Logf("client connection attempt %d of %d failed: %v", attempt, maxAttempts, err)
+	}
+	require.NoError(t, err, "no client connection after %d attempts", maxAttempts)
+	return nil
+}
+
+// openEchoStream opens a BidiStream on cc and exchanges one message, so the
+// stream is established on both sides.
+func openEchoStream(t *testing.T, cc *grpc.ClientConn) grpc.ClientStream {
+	t.Helper()
+
+	stream, err := cc.NewStream(t.Context(), &grpc.StreamDesc{ServerStreams: true, ClientStreams: true}, "/test.Echo/BidiStream")
+	require.NoError(t, err)
+	require.NoError(t, stream.SendMsg(&echoMsg{Payload: []byte("hello")}))
+	var msg echoMsg
+	require.NoError(t, stream.RecvMsg(&msg))
+	require.Equal(t, []byte("hello"), msg.Payload)
+	return stream
+}
+
+// requireStreamsEndOnStop runs stop and requires every stream to end with an
+// error within stopNoticeLimit of the call.
+func requireStreamsEndOnStop(t *testing.T, streams []grpc.ClientStream, stop func()) {
+	t.Helper()
+
+	ended := make(chan error, len(streams))
+	for _, stream := range streams {
+		go func() {
+			var msg echoMsg
+			ended <- stream.RecvMsg(&msg)
+		}()
+	}
+
+	limit := time.After(stopNoticeLimit)
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		stop()
+	}()
+
+	for i := range streams {
+		select {
+		case err := <-ended:
+			require.Error(t, err)
+		case <-limit:
+			require.FailNow(t, "a client did not see the server stop",
+				"%d of %d streams ended within %s", i, len(streams), stopNoticeLimit)
+		}
+	}
+	select {
+	case <-stopped:
+	case <-time.After(stopNoticeLimit):
+		require.FailNow(t, "the server did not finish its stop")
+	}
+}
+
+// TestGRPCOverQUIC_ServerStopEndsClientStream verifies that a client with an
+// open stream learns of a server stop at once, for both ways gRPC can stop.
+func TestGRPCOverQUIC_ServerStopEndsClientStream(t *testing.T) {
+	tlsPair := newTestTLSPair(t)
+	for name, stop := range map[string]func(*grpc.Server){
+		"GracefulStop": (*grpc.Server).GracefulStop,
+		"Stop":         (*grpc.Server).Stop,
+	} {
+		t.Run(name, func(t *testing.T) {
+			srv, addr := startEchoServer(t, tlsPair)
+			stream := openEchoStream(t, newEchoClient(t, addr, tlsPair))
+			requireStreamsEndOnStop(t, []grpc.ClientStream{stream}, func() { stop(srv) })
+		})
+	}
+}
+
+// TestGRPCOverQUIC_GracefulStopEndsEveryClient uses more clients than the
+// listener closes in parallel, so a client beyond the first batch is covered.
+// The listener's parallelism is lowered to keep the number of handshakes small.
+//
+// Limit: the test relies on Listener.Close passing the listener's
+// closeParallelism field to closeAll and cannot detect that it passes the
+// constant instead: all clients then fit in the first batch and still end.
+func TestGRPCOverQUIC_GracefulStopEndsEveryClient(t *testing.T) {
+	tlsPair := newTestTLSPair(t)
+	lis, err := Listen("127.0.0.1:0", tlsPair.server, nil)
+	require.NoError(t, err)
+	require.Equal(t, closeParallelism, lis.closeParallelism, "the default of a listener")
+	lis.closeParallelism = 4
+	srv := serveEcho(t, lis)
+
+	streams := make([]grpc.ClientStream, lis.closeParallelism+2)
+	for i := range streams {
+		streams[i] = openEchoStream(t, connectEchoClient(t, lis.Addr().String(), tlsPair))
+	}
+	requireStreamsEndOnStop(t, streams, srv.GracefulStop)
 }

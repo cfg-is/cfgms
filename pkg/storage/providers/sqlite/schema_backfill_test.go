@@ -936,14 +936,14 @@ func TestBackfillCommandDeliveryColumns_LegacyTable(t *testing.T) {
 	// The migrated table must actually be usable by the live outbox paths — a
 	// column that exists but carries the wrong name or affinity would still
 	// break dispatch after a successful startup.
-	pending, err := store.ListPendingDeliveries(ctx, "steward-legacy", "tenant-legacy")
+	pending, err := store.ListPendingDeliveries(ctx, "steward-legacy", []string{"tenant-legacy"})
 	require.NoError(t, err)
 	require.Len(t, pending, 1, "the legacy row must be drainable on reconnect")
 	assert.Equal(t, "cmd-legacy", pending[0].ID)
 
 	require.NoError(t, store.UpdateDeliveryStatus(ctx, "cmd-legacy", business.DeliveryStatusDelivered, ""),
 		"back-filled table must accept a delivery transition")
-	drained, err := store.ListPendingDeliveries(ctx, "steward-legacy", "tenant-legacy")
+	drained, err := store.ListPendingDeliveries(ctx, "steward-legacy", []string{"tenant-legacy"})
 	require.NoError(t, err)
 	assert.Empty(t, drained, "a delivered row must leave the pending set")
 
@@ -1616,4 +1616,38 @@ func TestBackfillRegistrationTokenLabel_LegacyRowsGetEmptyLabel(t *testing.T) {
 
 	// Idempotent re-run.
 	require.NoError(t, backfillRegistrationTokenID(ctx, db))
+}
+
+// An existing database gains rbac_roles.query_set_id: its roles get the default
+// set, and the previous version still writes the table without clearing a set.
+func TestInitializeSchema_AddsRoleQuerySet(t *testing.T) {
+	ctx := context.Background()
+	db := openMemDB(t)
+	_, err := db.ExecContext(ctx, `CREATE TABLE rbac_roles (
+		id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL DEFAULT '',
+		permission_ids TEXT NOT NULL DEFAULT '[]', is_system_role INTEGER NOT NULL DEFAULT 0,
+		tenant_id TEXT NOT NULL DEFAULT '', parent_role_id TEXT NOT NULL DEFAULT '',
+		child_role_ids TEXT NOT NULL DEFAULT '[]', inheritance_type INTEGER NOT NULL DEFAULT 0,
+		created_at INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL DEFAULT 0)`)
+	require.NoError(t, err)
+	const oldUpsert = `INSERT INTO rbac_roles (id, name, tenant_id) VALUES (?, ?, 'tenant-a')
+		ON CONFLICT(id) DO UPDATE SET name = excluded.name`
+	_, err = db.ExecContext(ctx, oldUpsert, "old-role", "Old")
+	require.NoError(t, err)
+
+	require.NoError(t, initializeSchema(ctx, db))
+	require.NoError(t, initializeSchema(ctx, db), "a second open")
+
+	store := &SQLiteRBACStore{db: db}
+	role, err := store.GetRole(ctx, "old-role")
+	require.NoError(t, err)
+	assert.Equal(t, business.DefaultQuerySetID, role.QuerySetId)
+
+	role.QuerySetId = "all"
+	require.NoError(t, store.UpdateRole(ctx, role))
+	_, err = db.ExecContext(ctx, oldUpsert, "old-role", "Renamed")
+	require.NoError(t, err)
+	role, err = store.GetRole(ctx, "old-role")
+	require.NoError(t, err)
+	assert.Equal(t, "all", role.QuerySetId)
 }

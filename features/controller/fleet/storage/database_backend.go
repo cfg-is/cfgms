@@ -49,39 +49,17 @@ func (b *DatabaseBackend) GetLatestByDeviceID(ctx context.Context, deviceID stri
 		LIMIT 1
 	`, deviceID)
 
-	var rec DNARecord
-	var storedAt time.Time
-	var dnaJSON string
-	if err := row.Scan(
-		&rec.DeviceID,
-		&rec.TenantID,
-		new(string), // os — available via DNA fragments
-		new(string), // architecture
-		new(string), // hostname
-		&rec.Status,
-		&rec.Version,
-		&storedAt,
-		&dnaJSON,
-		&rec.ContentHash,
-		&rec.OriginalSize,
-		&rec.CompressedSize,
-		&rec.CompressionRatio,
-		&rec.ShardID,
-	); err != nil {
-		if err == sql.ErrNoRows {
-			return nil, fmt.Errorf("database: no DNA record found for device %s", deviceID)
-		}
-		return nil, fmt.Errorf("database: failed to retrieve latest DNA for device %s: %w", deviceID, err)
-	}
-	rec.StoredAt = storedAt
+	return scanLatestDNARecord(row, deviceID, "database: ")
+}
 
-	var dna commonpb.DNA
-	if err := json.Unmarshal([]byte(dnaJSON), &dna); err != nil {
-		return nil, fmt.Errorf("database: failed to unmarshal DNA JSON for device %s: %w", deviceID, err)
+// GetNextVersion returns the version for the next record of a device: the highest
+// version stored by any controller node plus 1.
+func (b *DatabaseBackend) GetNextVersion(ctx context.Context, deviceID string) (int64, error) {
+	var nextVersion int64
+	if err := b.stmts.getNextVersion.QueryRowContext(ctx, deviceID).Scan(&nextVersion); err != nil {
+		return 0, fmt.Errorf("database: failed to get next version for device %s: %w", deviceID, err)
 	}
-	rec.DNA = &dna
-
-	return &rec, nil
+	return nextVersion, nil
 }
 
 // setDeviceTenant upserts (device_id, tenant_id) into the device_tenant table.

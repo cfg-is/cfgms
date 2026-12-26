@@ -70,6 +70,27 @@ if cfg.Debug {
 
 Never set `UnredactedSensitiveValues: true` in production code paths or as a default value.
 
+## Changing Stored Entries
+
+A provider that implements `interfaces.StoredEntryEditor` can change the message
+and fields of entries it has already stored. `EditStored` takes the edit and
+returns a function that makes one pass; the caller decides when to run it. The
+file provider implements it:
+
+- A file in which nothing changes is not touched. A changed file is replaced in
+  one step and keeps its modification time and, except on Windows, its owner and mode; all other lines and
+  all other parts of a changed line stay byte for byte.
+- The file being written to is rotated first, and only when an entry changes that
+  was in it before the provider opened it.
+- Any other file is left for a later pass until it has been unchanged for one hour.
+- A file that cannot be edited (damaged gzip, a line over 16 MiB) stays as it is.
+  The pass goes on with the other files and returns the error.
+- Later passes of the same function skip files that have not changed since.
+
+`file.NewStoredFiles(config)` edits the files of a directory that no provider of
+the process writes to. `FileProvider.WritesTo(config)` tells whether a provider
+uses the directory and prefix of a configuration.
+
 ## Local System Log Subscriber (`systemlog`)
 
 `pkg/logging/subscribers/systemlog` writes to the local system log so a steward

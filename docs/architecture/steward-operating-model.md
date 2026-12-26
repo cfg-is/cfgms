@@ -127,8 +127,13 @@ The steward runs three concurrent activities:
 
 The first message a steward sends on every control-channel stream is a
 `StewardCapabilities` control message (`ControlMessage.capabilities`, field 7): the
-command type numbers and signing payload versions this build handles, plus its own
-steward ID. It is a message of its own rather than a heartbeat field because
+command type numbers and signing payload versions this build handles, the named
+features of the build (`features`, field 4) and its own steward ID. A feature names a
+behaviour that no command type or payload version shows; this build declares
+`locked_library_run_v1` ([library-script runs](#operator-tools-on-a-locked-steward)
+while locked) and `person_run_verified_v1` (an unlocked steward
+[verifies a person's run signature](#a-persons-run-of-a-library-script-epic-6900) on a
+library script). It is a message of its own rather than a heartbeat field because
 heartbeats go through the controller's admission queues and can be dropped, and a
 declaration must not be.
 
@@ -165,7 +170,8 @@ below. Moving the floor is a support-window change; see ADR-037 §8.
 
 1. Complete any in-progress resource operations
 2. Flush queued reports (to controller if connected, otherwise ensure local logs are written)
-3. Disconnect from controller cleanly (gRPC-over-QUIC transport close)
+3. Disconnect from controller cleanly (gRPC-over-QUIC transport close). The flush over the
+   log stream is bounded: see [Convergence Event Emitter](#convergence-event-emitter-adr-012)
 4. Exit
 
 ### Operator Actions on a Detected Clone (Issue #4951, ADR-034 §5)
@@ -178,7 +184,7 @@ The operator decides which machine is the original; each action leaves the stewa
 | Removal | `cfg registration deny <pending-id>` (plus `cfg steward rotate-credentials` if the original's credentials may be stolen) | Original unchanged; after rotate it is `archived` and every certificate for the ID is revoked. |
 | Move | `cfg steward move-identity <steward-id> --to <pending-id>` | Same ID, `DeviceID`/`IdentityKeyPub`/`KeyProtectionLevel` of the queued machine, provenance baseline cleared; old certificates revoked. |
 
-After a rotate the approved machine finds its stored certificate refused, runs the re-admission handshake with its device key (ADR-011 Amendment 1) and waits for `cfg refresh approve`. With a file-backed device key a copy holding the key can also file a request, so approve only after checking the machine; hardware-backed keys remove that case.
+After a rotate the approved machine finds its stored certificate refused, runs the re-admission handshake with its device key (ADR-011 Amendment 1) and waits for `cfg steward refresh approve`. The approval also replaces the steward's signing certificates with the controller's current one (not when a scheduled renewal of an expired certificate collects it), so the same steps recover a steward that missed two or more signing certificate rotations ([Offline Steward Recovery](../security/certificate-rotation.md#offline-steward-recovery)). With a file-backed device key a copy holding the key can also file a request, so approve only after checking the machine; hardware-backed keys remove that case.
 
 ### Planned Clones (ADR-034 §6)
 
@@ -201,10 +207,48 @@ This is the steward's core activity. It runs on startup, on schedule, and in res
 | Trigger | Description |
 |---------|-------------|
 | **Startup** | Full convergence immediately on start (both standalone and controller-connected) |
-| **Schedule** | Periodic re-check at the `converge_interval` defined in the cfg (default: 30 minutes) |
+| **Schedule** | Periodic run at the `converge_interval` defined in the cfg (default: 30 minutes). A connected steward first [asks the controller for a changed cfg](#scheduled-configuration-check) and applies that one; otherwise the run re-applies the cfg it holds |
 | **Cfg change** | New cfg received from controller, or local cfg file modified |
 | **Event hook** | Module-defined monitor detects a relevant change (e.g., file modified, service stopped) |
 | **Controller command** | Controller sends `sync_config` — immediate convergence trigger, an optimization not a dependency |
+
+### Scheduled Configuration Check
+
+A scheduled run of a connected steward starts with one question to the controller: is the configuration you would serve me now the one I hold? The steward asks with the same `SyncConfig` call as a pull, over the data plane, and names the **content identifier** of the configuration it holds in `current_version`.
+
+The controller computes the identifier from the effective configuration as it delivers it (merged from the tenant chain, clusters, roles and device, without controller-kind resources), before any signature or timestamp, and sends it with each transfer. It is the same on every controller node and after a restart, and it changes when any delivered content changes. The `version` of a transfer counts the changes of the device document only, so it says nothing about the other levels. The identifier also depends on the tenant that delivers the configuration, so it changes when the steward moves to another tenant. The steward keeps the identifier with the configuration, never computes it, and sends it back in `config_id` with the report of each run. The controller keeps the names and reasons of a run only when the identifier is of the steward's present tenant.
+
+| Answer | What the run does |
+|--------|-------------------|
+| Unchanged: one chunk without data | Applies the configuration it holds, once. Module monitors keep running. |
+| A configuration: the content differs | Verifies its signature and applies it as a `sync_config` does. The older configuration is not applied in this run. |
+| "No configuration" | Stops enforcing the one it held; see [No Configuration Assigned](#no-configuration-assigned). |
+| A lockdown refusal | Enters report-only and applies nothing. |
+| No answer, a fault, or a transfer that cannot be verified | Logs a warning and applies the configuration it holds. The next run asks again. |
+
+So a change that sends no `sync_config` (a git sync import, an edit of an inherited level), or whose `sync_config` never arrives, is in force within one `converge_interval`.
+
+- **Bounds.** The call ends after 10 seconds without a connection, after 15 seconds in which the controller sends nothing, and after 60 seconds in all.
+- **Clock.** Only the steward's own convergence schedule starts a check. A lost connection that comes back, also after a controller restart, starts none: the steward asks at its next scheduled run. It can fetch its cfg sooner for another reason ([Cfg Delivery](#cfg-delivery)): a `sync_config` waited for it, it came back through an approved re-admission, or an earlier fetch failed signature verification and the `push_signing_cert` it gets when it connects is applied.
+- **No check.** A steward without a controller connection, and one whose controller sent no identifier with the configuration it holds, applies that configuration and asks nothing; the checks start with the next configuration that arrives with an identifier. A report-only steward asks nothing and applies none. A connected steward that holds no configuration has no identifier to name, so its run pulls.
+- **Authorization.** The controller answers a check only where it would answer a pull: the same certificate, steward ID and lockdown rules apply, and a refused steward learns no identifier. A request that names no identifier gets the whole configuration.
+
+### No Configuration Assigned
+
+The controller answers a config pull with "no configuration" (gRPC `NotFound`) only for a known steward that has no configuration at any level: none was assigned yet, its last config document was deleted (`DELETE /api/v1/stewards/{id}/config`, which also sends the steward a `sync_config`), or a halt removed a launcher declaration that was its only configuration. The steward then stops enforcing the configuration it had and is in the state of a steward that never received one:
+
+- convergence ticks no longer apply the last configuration, and its `desired_version` is no longer converged;
+- the monitors that configuration started stop, and the module DNA of its resources is dropped;
+- no launcher declaration is in force: a placement waiting for the steward to settle does not run, and the heartbeat reports the placement state `none`;
+- `converge_interval` returns to 30 minutes, the drift modes and the required-module installer are cleared, and `allow_downgrade` returns to its `steward.cfg` value.
+
+Nothing already applied on the host is reverted. The removal of a configuration that was in force is logged at warning level; a steward that never had one logs "no configuration assigned" at info level.
+
+While no configuration is in force, each convergence tick of a connected steward pulls the configuration (the same pull as a `sync_config`). So a steward that never had a configuration applies the first one its tenant gets, and a removal caused by a transient controller fault ends, within one convergence interval (30 minutes).
+
+Config applications are serialized: a sync, a removal and a convergence tick's apply never run at the same time, and a later one waits for the one in progress; one that gets its turn after the steward started stopping or became report-only is skipped. The steward version and launcher steps of a sync or a tick run after its application, so a sync or a removal that arrives during a steward binary or launcher download is applied at once, and each step acts only while the configuration it belongs to is still in force. The result of a pull (a configuration or "no configuration") is discarded when a pull that started after it already had its result applied. A fetched configuration's launcher declaration (none for "no configuration") is in force from the moment the steward accepts the fetch (its signature verified, or the "no configuration" answer received), before its apply and before it waits for an application in progress; of two fetches, the later one's declaration wins. A launcher placement checks, right before it places the downloaded launcher, that its version is still the declared one (for a version older than the running launcher, still with its downgrade authorization), and no fetch is accepted between that check and the end of the placement. Once the steward accepted a halt or a removal, it therefore places no launcher of the earlier declaration, also while a download or a settle wait is in progress or the halt's own apply is still running; a placement that ended before the acceptance is a change already placed, which finishes or rolls back.
+
+Every other failed pull (an unknown steward, a cross-tenant refusal, a controller or storage fault, a transport error, a missing session or a signature failure) keeps the last configuration in force; the next pull tries again. The controller answers "no configuration" only from reads that succeeded: a config store, cluster membership or controller tag read that fails is a controller fault, not an absent configuration. A flat-file config store whose root directory is gone is such a fault; an existing but empty root (such as the mount point of a volume that is not mounted) reads as a store without configurations. A steward whose stored DNA the controller could not read gets failed pulls until that DNA can be read again or the steward syncs its DNA.
 
 ### Tiered Convergence (ADR-024 Amendment 1)
 
@@ -246,11 +290,13 @@ Get → Compare → Set → Verify
 
 ### Required-Module Pull (Issue #4987)
 
-Before any resource runs, `ApplyConfiguration` checks the applied configuration's `required_modules` (`publisher/name`, exact version) against the installed bundles. A module that is not installed at that exact publisher, name and version is fetched, verified under the configured `module_trust.mode` and installed by the module installer; the resources that use it then load through the normal installed-bundle path in the same apply. A module that is already installed at that version is not fetched. A failed pull fails only the resources whose `module` names that module, with a sanitized error in the `ConfigStatusReport`; sibling resources converge. A strict-mode verification refusal is reported as a security failure and is not retried until the next config sync delivers a new configuration. A required module already installed under a different publisher is that module's failure, and a name in the stdlib set is never fetched: its resources fail with "provided by the installer, not by required_modules". A steward with no installer (standalone) or no `required_modules` behaves as before.
+Before any resource runs, `ApplyConfiguration` checks the applied configuration's `required_modules` (`publisher/name`, exact version) against the installed bundles. A module that is not installed at that exact publisher, name and version is fetched, verified under the configured `module_trust.mode` and installed by the module installer; the resources that use it then load through the normal installed-bundle path in the same apply. A module that is already installed at that version is not fetched. A failed pull fails only the resources whose `module` names that module, with a sanitized error in the `ConfigStatusReport`; sibling resources converge. The report names the module as `ERROR` also when no resource uses it, because a module can serve something else, such as live queries. One fetch and install ends after 15 minutes at the latest. `drift_mode: monitor` does not stop it: the steward needs the module to report. A strict-mode verification refusal is reported as a security failure and is not retried until the next config sync delivers a new configuration. A required module already installed under a different publisher is that module's failure, and a name in the stdlib set is never fetched: its resources fail with "provided by the installer, not by required_modules". A steward with no installer (standalone) or no `required_modules` behaves as before.
 
 ### Convergence Event Emitter (ADR-012)
 
 For every resource check that reaches the drift-comparison step, the execution engine emits a correlated detection+outcome event pair over an out-of-band `LogStream` channel to the controller. The emitter runs on its own goroutine, independent of the module-execution goroutine; the convergence loop enqueues events via a non-blocking call and never waits for the send to complete. When the buffer is full, entries are dropped and counted. The emitter reconnects automatically with exponential back-off if the `LogStream` RPC fails.
+
+When a client disconnects, at shutdown or before the steward changes to or from its report-only link, the emitter first sends what is queued over its open stream and waits for the controller to acknowledge it. The wait ends with the time the disconnect was given, at most 15 seconds, and is never shorter than 2 seconds. A controller that is connected but does not acknowledge the stream therefore does not keep a steward from its next connection. The stream is then cancelled, and the entries that were not acknowledged are given up. They and the entries queued while no stream was open are counted as lost and reported with one `WARN` that gives their number.
 
 **Detection event** — enqueued immediately before `module.Get()`, carrying a newly generated `correlation_id`, the `resource_id`, and the active `drift_mode`. A detection event with no matching outcome event signals that convergence hung inside a module (ADR-012 §2 crash-isolation).
 
@@ -268,7 +314,7 @@ Controlled by the cfg's `error_handling` settings (three independent fields: `mo
 
 The default for `resource_failure` is `warn` (not `continue`). `module_load_failure` defaults to `continue`; `configuration_error` defaults to `fail`.
 
-Failed resources are reported individually — a failure on one resource does not mask the status of others.
+Failed resources are reported individually — a failure on one resource does not mask the status of others. A resource whose module did not load under any `module_load_failure` setting, and a resource that a cancelled run did not reach, are reported as failed with the reason, and the run reports `ERROR`.
 
 ### Idempotency
 
@@ -537,6 +583,8 @@ Fragments are sourced by class:
 
 **Prefix-allowlisted keys.** The partition step admits a `host:*` attribute either by exact key or, where a key family is dynamic, by a declared prefix (`fragmentSpec.prefixes`). Matching keys are selected in sorted order, so a fragment hash changes only when its keys or values change. `host:os` carries the prefix `windows_feature.`: every Windows steward reports each enabled optional feature as `windows_feature.<Name>` = `enabled` on every DNA collection, where `<Name>` is the WMI `Name` of `Win32_OptionalFeature` with `InstallState` 1 (for example `windows_feature.Microsoft-Hyper-V`, `windows_feature.DirectoryServices-DomainController`, `windows_feature.DNS-Server-Full-Role`). On Server SKUs, roles such as AD DS, DNS and Hyper-V appear as optional features. The list is not truncated. If the query fails or times out (30 s limit), no `windows_feature.*` key is emitted for that collection. A role selector matches one with `dna.windows_feature.Microsoft-Hyper-V:enabled`. Feature collection runs in the background software pass, not the baseline fast path, and is absent on the osquery source path, which builds `host:os` from osquery state.
 
+**Installed software (`host:software`).** A Windows steward reports the programs installed for the whole machine (name, version, publisher) as one fragment; store apps and programs installed for one user are not included. The fragment holds `programs` (a list of `name`, `version`, `publisher`), `total` and `complete`; the shape is defined in `pkg/dna/software.go`, and every reader decodes it with `DecodeSoftwareInventory`, which refuses a wrong shape. It is read at the first DNA collection and again in each slow pass (below). The list is de-duplicated and sorted, so the hash changes only when the software changes. It is bounded to 5000 entries, 512 KiB of canonical bytes and 512 bytes per value; a cut list has `complete: false` and `total` gives the number found. An entry that cannot be read counts in `total` and sets `complete: false`. When an uninstall key itself cannot be opened or listed, the last good list is kept with its own `observed_at` (the time the list was read), and no fragment is emitted before the first good read; a device with no programs has a fragment with an empty list. The list is not a flat attribute, so role selectors cannot match on it. It comes from the gatherer on both source paths.
+
 **Slow software/security refresh.** The background software and security pass (packages, services, processes, security facts) starts on the first DNA collection and is re-collected on an interval (default 30 minutes, `dna.DefaultSlowCollectionInterval`; overridable in code with `dna.WithSlowCollectionInterval`, not yet configurable from steward config), so software installed or removed after the steward started is reflected in DNA within one interval. Only one slow collection runs at a time per collector. Each full controller connection builds its own collector, so no cached facts pass from one connection or steward identity to the next, and the connection's slow run is cancelled when that connection is disconnected (`Collector.Stop`): a cancelled run keeps no partial result, and repeated full connects in one process never leave an earlier connection's run going. Report-only links share one collector for the life of the process. A DNA refresh or unmanaged-drift comparison never waits for the slow run: it merges the result of the last completed run. A re-run that hits its 5-minute bound keeps the previous result and the next attempt waits one interval. The completion time of the last kept run is available through `Collector.SlowCollectedAt()`; it is not carried in the attributes or fragment payloads, so it does not alter fragment hashes.
 
 Ephemeral runtime values (utilisation, PIDs, per-process metrics, health) are **not DNA** (ADR-017 clause 4) — see [Performance](#performance) below. DNA serves two purposes:
@@ -685,7 +733,7 @@ Stewards send heartbeats at a base interval of **20 seconds**, with **uniform pe
 
 - **NGFW UDP idle timeout survival**: Most Next-Generation Firewalls and NAT devices expire UDP pinholes after 30 s of silence. With a maximum effective interval of 30 s (exclusive), and QUIC keepalives at 20 s, at least one keepalive or heartbeat always fires before the 30 s timeout — keeping the QUIC connection alive through NGFW/NAT devices without requiring shorter (more expensive) keepalives.
 - **Herd prevention**: Jitter prevents 50 k stewards from synchronising their heartbeats, which would create CPU spikes on the controller. Uniform jitter distributes heartbeat load evenly across the 10 s window.
-- **Controller offline threshold**: The controller marks a steward offline after **60 s of silence** (3 missed heartbeats at 20 s base). The 3-miss threshold provides tolerance for transient network blips while detecting genuinely lost stewards within 60–90 s.
+- **Controller offline threshold**: The controller marks a steward offline (`lost`) after **60 s of silence** (3 missed heartbeats at 20 s base). The steward's durable record decides: it holds the heartbeats and connects that any controller node received, so a steward that moves to another node within that time stays online, and one that was already silent when a controller node started or stopped is still marked. A steward that goes silent while its node runs is detected within 60–90 s. A controller that has just started first gives the stewards 6 minutes to reconnect. See [who writes `lost`](controller-operating-model.md#who-writes-lost).
 
 The QUIC `KeepAlivePeriod` is set to **20 s** (aligned with the heartbeat base) so the QUIC layer and application layer cooperate — a QUIC PING fires at 20 s regardless of jitter, ensuring the UDP pinhole never reaches 30 s idle even when the heartbeat fires at its maximum interval.
 
@@ -702,11 +750,11 @@ When the controller connection is lost:
 
 The controller channel is an **additive overlay** on top of the convergence loop, not a replacement for it. A controller-connected steward behaves identically to a standalone steward for all convergence operations — the connection adds:
 
-1. **Cfg delivery** — the controller pushes cfg updates over the gRPC data plane
+1. **Cfg delivery** — the steward fetches its cfg over the gRPC data plane: on a `sync_config`, on a scheduled run when the controller's cfg [differs from the one it holds](#scheduled-configuration-check), when it starts, after an approved re-admission, and after a signing certificate push when a cfg had failed verification (see [Cfg Delivery](#cfg-delivery))
 2. **Near-real-time reporting** — convergence results, events, and heartbeats are forwarded upstream
-3. **Out-of-band `sync_config` trigger** — the controller can request immediate convergence (optimization only; the loop continues on schedule regardless)
+3. **Out-of-band `sync_config` trigger** — the controller can request immediate convergence (optimization only; the loop continues on schedule regardless, and each scheduled run asks for a changed cfg)
 
-If the controller connection is lost, the steward continues converging on schedule against its last-received cfg and queues reports locally until reconnection.
+If the controller connection is lost, the steward continues converging on schedule against its last-received cfg, without asking for a newer one, and queues reports locally until reconnection.
 
 The `--regtoken-file` flag establishes the controller channel — it does not change the steward's fundamental convergence behaviour.
 
@@ -835,14 +883,24 @@ These behaviors require an active controller connection and are not available in
 
 ### Cfg Delivery
 
-The steward receives new cfgs via two paths, both arriving over the gRPC data plane service:
+The steward receives new cfgs in five ways, all over the gRPC data plane service:
 
 - **Controller-initiated sync** — after a save-IS-deploy ConfigStore write on the controller, the controller fans out a `CommandSyncConfig` to the steward, prompting it to fetch the new cfg immediately.
-- **Heartbeat-driven discovery** — every heartbeat carries the steward's current cfg version. If the controller's view diverges (newer cfg available), the next heartbeat response triggers the same sync path.
+- **Scheduled check** — each scheduled convergence run [asks the controller](#scheduled-configuration-check) whether the cfg differs from the one the steward holds, and fetches it only when it does.
+- **Start** — the steward pulls its cfg when its process connects for the first time.
+- **Re-admission** — the steward pulls its cfg when its control connection is up again after an approved re-admission.
+- **Signing certificate push** — when the signature of a fetched cfg does not verify against the signing certificates the steward trusts, it fetches the cfg again once a `push_signing_cert` has been applied. A push without such a failure before it starts no fetch.
 
-Either path lands the same outcome: the steward fetches the new cfg, verifies the controller's signature, stores it locally, and triggers a convergence run. Cfgs are signed by the controller's signing certificate — the steward verifies the signature before applying, ensuring cfgs cannot be tampered with in transit or injected by a rogue source.
+Each lands the same outcome: the steward fetches the new cfg, verifies the controller's signature, stores it locally, and triggers a convergence run. Cfgs are signed by the controller's signing certificate — the steward verifies the signature before applying, ensuring cfgs cannot be tampered with in transit or injected by a rogue source.
 
 The steward's signing trust set is de-duplicated by certificate fingerprint. A certificate pushed to it by `push_signing_cert` is applied only if the command is signed by an already-trusted key **and** the certificate chains to the controller CA the steward pins (CodeSigning usage, intermediates taken from the pushed bundle); the command can also name serials to remove with `retire_serials`, never the pushed certificate and never leaving the set empty. See [Certificate Rotation](../security/certificate-rotation.md#steward-trust-set-rules).
+
+The steward handles commands concurrently, but it keeps the order of its control stream where the signing trust set depends on it. The control plane gives every received command its position among the `push_signing_cert` commands before it starts to handle it, also for commands held until the steward subscribes and across a reconnect of the stream.
+
+- **Pushes** are checked and applied one after another, in stream order. A push is checked only when every push before it has ended: applied, failed or refused. Two or three rotations directly after each other are therefore all applied, also when their pushes arrive at the same moment. A refused push gives its place free at once.
+- **Any other command** is checked at once and runs without a wait when it verifies. When its signature check fails, it waits until the pushes that came before it have ended. If one of them changed the trust set, the command is checked one more time, including the term fence; otherwise it is refused as `unauthenticated`. A failed script or operator signature check never waits.
+- **Limits**: one command waits at most 10 seconds, and at most 8 commands, pushes included, wait at the same time. A push that reaches either limit is checked once at that moment, and that result is final. Another command that reaches either limit is checked again only if a push has changed the trust set since its first check. The stream order is guaranteed within these limits only. Commands held until the steward subscribes are handed over one at a time, so a held command that waits also delays the ones behind it.
+- The term fence is checked when a push's turn comes. A waiting command does not raise the term that other commands are fenced against, and a push that waited while a newer leader's command was accepted is refused as `term_fenced`. A steward that enters report-only mode or stops refuses every command that it has received and not yet accepted.
 
 In a controller cluster any node can sign what the steward verifies, because every node signs with the same shared certificate; a steward enrolled through one node keeps working when it reconnects through another. Three things reach the steward as `push_signing_cert` commands, each signed by a key the steward already trusts: a rotation (the new certificate, added to the trust set), the move of an existing cluster to the shared certificate (a legacy node key is replaced by the shared certificate once the steward confirms it, and the controller records the confirmation), and a retirement or emergency revoke (`retire_serials` names the serials to remove). A steward that was offline for any of these receives them in the single push it gets when it reconnects, so the order of connections never matters. While a cluster is moving to the shared certificate, a steward that has not yet confirmed and trusts only a legacy node key rejects commands signed by the shared key until its confirmation completes; see [Cluster Signing Identity Migration](../operations/cluster-signing-migration.md#transition-window).
 
@@ -856,6 +914,9 @@ The controller can push a one-off script for immediate execution, outside the cf
 - One-time operations that don't belong in desired state
 
 Results are reported back to the controller. Ad-hoc scripts do not modify the cfg.
+An `execute_script` whose executor fails reports `command_failed`; when the script's process
+had started (for example a script killed at its timeout), its details carry `script_started`,
+the string `"true"`.
 
 #### Script API Relay
 
@@ -876,7 +937,12 @@ list or change it) and refuses it when it is a symlink, not a directory or not o
 the steward user; the helper directory has an unpredictable name, mode 0700 and files
 0700/0600 (a `logged_in_user` run shares it with the user, see below). On Windows it is
 created in the admin-only `%ProgramData%\cfgms\script-staging`, or for a `logged_in_user`
-run in the user staging base `%ProgramData%\cfgms\script-user-staging` (see below):
+run in the user staging base `%ProgramData%\cfgms\script-user-staging` (see below). A
+staging call in the admin-only base checks the base itself (a plain directory owned by
+SYSTEM or Administrators with the protected admin-only DACL; a missing or unsound base
+is secured, and walked entry by entry, as `security.EnsureAdminOnlyDir` does) and then
+the script or directory it created, never the entries of other runs, so a run that ends
+in another process cannot fail the next one's start:
 - bash, sh and zsh get the `/bin/sh` command `cfgms_api METHOD PATH [curl args...]`,
   with its directory first on `PATH`. It prints the body and exits 0 below HTTP 400,
   22 from 400, 2 for a missing, empty or space/CR/LF-carrying METHOD or PATH, and with
@@ -895,7 +961,8 @@ Each call is sent as a `relay_request` event; the controller answers with a sign
 term-stamped `relay_response` command, and the relay writes it to the script. A call
 the controller does not answer within 30 seconds returns 504. The controller serves
 the call only while the run's grant lasts, only in the run's tenant and only for the
-permissions the grant holds; see [Script API relay](controller-operating-model.md#script-api-relay).
+permissions the grant holds, and serves none for a locked steward; see
+[Script API relay](controller-operating-model.md#script-api-relay).
 
 **Only the run's process tree is served.** The executor reports the script's root
 process to the relay the moment it has started (`script.Executor.SetOnStart`, called
@@ -1107,6 +1174,74 @@ command:
   relaxation: the public key has no other source, so it fails closed rather than silently
   skipping verification.
 
+#### A Person's Run of a Library Script (Epic #6900)
+
+A person who runs a library script now signs that exact run. The signed content
+(`operatorpayload.LibraryRunContent`) holds the script id, the SHA-256 of the exact
+script bytes, the interpreter (`shell`), the parameter values the person gave and,
+when there are any, the names of the parameters whose values the controller fills at
+dispatch (DNA-bound parameters), as a sorted `controller_parameters` list. A name is
+either a signed value or a controller-filled name, never both. A run with no
+controller-filled names encodes byte for byte as it did before the list existed, so a
+steward that predates it verifies the same bytes. The envelope around the content
+binds the signed target stewards, a single-use nonce, an expiry and the execution
+context, and its shell is the reserved value `library-script-run`. The proof travels
+under `run_signature_algorithm`, `run_signature_value` and `run_signature_public_key`
+(X.509) or the `webauthn_*` params, never under the publisher signature params.
+
+The signature covers the script id, the exact script bytes, the interpreter, the
+parameter values, the controller-filled parameter names, the target stewards, the
+nonce, the expiry and the execution context. It does not cover the run timeout or an
+API scope (`required_api_scope`); the controller sets both outside the signed run.
+
+A steward of this build verifies a person's signature over the run, before the script
+starts, whenever a command carries one: a locked steward
+[requires one](#operator-tools-on-a-locked-steward), and an unlocked steward verifies
+one when the command carries it (`verifyLibraryScript`,
+`features/steward/commands/execute_script.go`):
+
+- The publisher signature over the script bytes must still verify against the
+  trusted keys, as for every library script; a person's run does not replace it.
+- When any `run_signature_*` or `webauthn_*` param is present, the proof must verify
+  in full: through the same routine and the same trust as an inline script on an
+  unlocked steward (the controller CA roots, the signer roster and the revocation
+  manifest), with the envelope shell `library-script-run` over the content the steward
+  rebuilds from the script bytes, interpreter, `script_id` and parameters it is about
+  to run. The steward must be a signed target, the envelope must not be expired or
+  valid for more than five minutes, and its nonce must be unused. A proof that is
+  present but incomplete or fails any check refuses the command.
+- Without a proof (a schedule, an event or a grant run) the publisher signature alone
+  decides, as before.
+
+**Controller-filled parameters.** The command's `parameters` param holds every value
+the script is given: the person's signed values plus one value for each
+controller-filled name. The `controller_parameters` param lists those names (a list
+of strings). The steward takes the listed values out of the delivered set, rebuilds
+the content from the rest and the listed names, and verifies it, so the signature
+binds the names: a value under any name that is neither signed nor listed, a listed
+name the person did not sign, a signed value relabelled as controller-filled, or a
+dropped list all fail verification. A listed name with no delivered value runs
+without it: the person signed the names the controller may fill, and a device that
+resolves no value for one (an optional DNA-bound parameter it lacks) is given none, as
+a run no person signed would be. The script receives every delivered value. A locked steward refuses any run that lists controller-filled names
+(`library_run_controller_param`): while locked it runs only values the person signed.
+
+An unlocked steward of this build declares `person_run_verified_v1` in its
+[capability declaration](#capability-declaration-issue-6310). An unlocked steward
+without it checks only the publisher signature and ignores a person's proof. The
+controller sends a person's run proof with every person's run now, locked or not; it
+sends a person's run to an unlocked steward only when the steward declares this
+feature (otherwise the job ends `run_unsupported` and nothing is sent).
+
+**What this does not protect.** On an unlocked steward the controller decides whether
+a proof is attached: a library command without one is checked against the publisher
+signature only, so a compromised controller can send a publisher-signed library
+script with parameters, targets and an API scope of its choosing and no person's
+proof, and the unlocked steward runs it. A person's signature therefore does not
+protect an unlocked steward against a compromised controller; it binds only a run
+that carries it. A locked steward refuses any library script without a person's
+signature and any library run with an API scope.
+
 Residual-risk profile (Issue #3695's own note, restated here for the verifying side): a
 WebAuthn private key is hardware-bound and never exists server-side at all, so the
 "controller durably retains an extractable private key indefinitely" problem the
@@ -1134,10 +1269,11 @@ steward's mTLS certificate carries no CFGMS admin marker and cannot authenticate
 `certificate:list` at all. The steward route instead authorizes the caller from its own
 peer certificate: the controller resolves the certificate's CommonName to a registered
 steward via the fleet registry, and refuses any certificate — admin-marked or not — that
-does not resolve to one. This holds on any controller node of a cluster: the node looks
-in its own live registry first and, when the steward is not there (it registered or is
-connected through a peer node), in the shared durable steward store, with the same
-terminal-status bar.
+does not resolve to one, or to one in a terminal status. This holds on any controller node
+of a cluster: a steward in the node's own live registry is judged by its
+[fleet status](controller-operating-model.md#fleet-status), and one that is not there (it
+registered or is connected through a peer node) by its record in the shared durable
+steward store. A steward whose record cannot be read is refused in both cases.
 
 The response is filtered per requesting steward, unlike the fleet-wide manifest:
 `revoked_serials` is served in full (a narrower list could only reduce coverage, and
@@ -1154,7 +1290,22 @@ per-steward filtering never requires an unsigned or re-signed-by-a-relay payload
 A fetch failure only logs and leaves the verifier holding whatever manifest, if any, it
 last verified — script execution availability never depends on this round trip
 succeeding. X.509 operator payloads do depend on a recent success: they are refused once
-the last verified manifest is older than the freshness bound (see below). Epic #3571,
+the last verified manifest is older than the freshness bound (see below).
+
+A command with an X.509 operator proof can arrive while the steward holds no fresh
+manifest, for example on a new connection whose first fetch still runs. When the
+controller's signature on it verifies and it is for this steward and recent, the steward
+waits for a fetch before it checks the certificate
+(`TransportClient.awaitRevocationManifest`). Commands that wait at the same
+time share one fetch, and none waits longer than 10 seconds after the start of that fetch.
+The steward starts one when none runs, except in the 2 seconds after the last one ended;
+one fetch may take a minute. At most 32 commands wait; one more is checked at once. A
+waiting command holds up no other command. The check after the wait is the same as without
+it: with no fresh manifest the command is refused. A command whose client was locked or
+disconnected during the wait does not run. A steward with a fresh manifest makes no extra
+fetch. The refresh ends when the client disconnects.
+
+Epic #3571,
 previously cited here as the tracker for this gap, is closed with all sub-issues
 complete and did not add this delivery path; #4400 is the issue that did.
 
@@ -1334,6 +1485,30 @@ When a rolling batch job runs, the `DnaRoleQuorumChecker` partitions the fleet s
 
 Stewards without a `cluster_role` are placed freely into available slots alongside role-bearing stewards, filling up to the requested batch size.
 
+### Live Query Stream
+
+In normal mode the steward opens the `OsqueryQuery` stream after the control plane is connected
+and keeps it open (`features/steward/client/osquery_stream.go`). The controller sends queries on
+it. The steward checks each one itself, runs it with the installed osquery bundle and, while the
+stream lives, sends exactly one answer. One query runs at a time; a second one gets `BUSY` at once,
+and so does a query after 30 in one minute. A request has 9 seconds from its receipt to its answer.
+
+- **Start:** before the first stream the steward removes the work folders that a crashed run left.
+
+- **Reconnect:** a stream that ends is opened again with the back-off of the other client loops
+  (1 second, doubled, at most 60 seconds). The count starts again after a stream that stayed up. A
+  controller that does not know the stream is asked again at the slowest pace.
+- **Flood:** more than 120 requests in one minute, refused ones included, end the stream with one
+  warning in the log. The steward opens it again at the slowest pace.
+- **End:** `Disconnect` and the change to report-only mode stop a running query and close the
+  stream. A steward in report-only mode never opens it. The change to report-only cancels the query
+  first and waits for its process only after every other step is done, so a query that hangs
+  cannot delay a lockdown. `Disconnect` waits for it at most until its own time limit.
+- **Panic:** a panic in a query becomes one `FAILED` answer and a health reason of the component
+  `osquery_stream`. The next query without a panic clears the reason.
+
+[The osquery module](modules/osquery.md) describes the check, the limits and the outcomes.
+
 ### Live Telemetry Snapshots (#2763 / #2764 / epic #2738)
 
 For the Web UI live-operations ("task manager") view, the steward exposes an
@@ -1500,9 +1675,9 @@ On every subsequent startup the steward first reconnects with its stored identit
 
    The address dialed is the stored `transport_address`. The controller advertises its configured transport address with an `advertise_transport_address` command on every connect; the steward validates it as `host:port` (syntax only — it is not resolved or dialed) and, when it differs from the stored one, rewrites the identity record atomically with the new `transport_address` and the replaced one as `previous_transport_address`. The learned address takes effect the next time the steward reconnects with its stored identity; the running connection keeps the address it was built with. The stored address is refreshed on every controller connect, so a connect through the previous address does not revert the pair. If the connect to the stored address fails as unreachable, the steward tries `previous_transport_address` once, with its own 5-minute budget, before going to step 2 — a wrong advertised address (for example a name the controller's transport certificate does not cover) therefore never strands the steward. A refusal (`ErrIdentityRejected`) is not retried on the previous address. Worst case with a previous address on record: both addresses unreachable for a full budget each, about 10 minutes (plus the same up-to-20 s overrun per address) before step 2. Identities written by registration or re-admission start with no previous address.
 2. **Re-admission with the device key.** If the stored identity was refused, is locally unusable (e.g. an expired client certificate), or stayed unreachable for the whole budget, the steward asks to be re-admitted through the registration-refresh handshake (ADR-011), proving its identity with the device key. It ties back to the same steward record, so it never creates a duplicate. Tenant policy decides:
-   - **Issued:** a new certificate; the steward reconnects with it.
+   - **Issued:** a new certificate; the steward reconnects with it. The response also carries the controller's current signing certificate; the steward stores it as its only one after the check a pushed certificate gets (unexpired, CodeSigning usage, chain to the pinned controller CA). A certificate that fails the check is not stored, and a certificate-only response (a tampered steward's) changes nothing: the stored signing certificates stay.
    - **Queued for approval:** the steward keeps the pending ID and the private key of the CSR it submitted (`steward-refresh-pending.json`, 0600), and each later cycle collects the outcome through `POST /api/v1/stewards/{device_id}/refresh/claim` instead of filing a new request. Approval delivers the certificate signed from that CSR.
-   - **Refused** (revoked, tenant policy `reject`, or an operator rejected it): the refusal holds, but the steward keeps running and asks again every hour, so a later approval needs no one at the device.
+   - **Refused** (revoked, deregistered, tenant policy `reject`, or an operator rejected it): the refusal holds, but the steward keeps running and asks again every hour, so a later approval needs no one at the device. For a revoked or deregistered steward the refusal does not depend on the tenant policy and no approval can follow; the device of a deregistered steward has to enroll again, with its [stored identity removed](../deployment/steward-refresh-management.md#decommissioned-stewards).
    - **Lost delivery:** an approved certificate is delivered once; if that response is lost, the claim answers "not available" and the steward files a new request — one more approval under `require_approval`.
    - **Unknown device** (the controller has no record of it): go to step 3.
    - **No answer** (the controller's HTTPS side is unreachable too): retry the stored identity next cycle.
@@ -1525,7 +1700,7 @@ The marker is cleared once the new identity is connected. A steward that stops a
 
 The controller sends nothing when it admits a control channel; a refusal arrives on the first receive. The stored-identity connect therefore waits up to a fixed **10-second admission window** after the stream opens: a refusal inside the window is a refusal, and silence for the full window counts as admitted. Every admitted stored-identity reconnect pays that 10 s before the connect completes (heartbeats do not end the wait). Connects right after a fresh registration use no window and no budget.
 
-A refusal that arrives mid-session (a steward deregistered while connected) is answered in process: the steward reports `identity.refused` and re-admits with its device key on the same connection (see [Failure Modes](#failure-modes-table)).
+A refusal that arrives mid-session (for example, a steward deregistered while connected) is answered in process: the steward reports `identity.refused` and asks for re-admission with its device key without a restart (see [Failure Modes](#failure-modes-table)). For a deregistered or revoked steward the controller refuses that too.
 
 The only state that needs someone at the device is an install-pinned steward whose controller now presents a certificate from a different CA: the steward cannot trust that controller over HTTPS, by design, and is reinstalled with the new CA.
 
@@ -1540,7 +1715,7 @@ Operators can also write custom workflows that implement arbitrary policy (e.g.,
 
 ### Bootstrap TLS Trust
 
-The initial registration call is an HTTPS request to a controller whose TLS certificate is signed by a CA the steward has never seen. By default the steward validates against system root CAs. For MSPs that deploy controllers with a private CA (self-signed or internal PKI), set:
+The initial registration call is an HTTPS request to a controller whose TLS certificate is issued by the controller CA, which the steward has never seen. Without a CA file the steward validates against the system root CAs, which do not hold the controller CA. Set:
 
 ```
 CFGMS_HTTP_CA_CERT_PATH=/path/to/controller-ca.crt
@@ -1572,19 +1747,19 @@ file content or token.
 
 | Fault | Steward behavior | Controller-visible reason code | Operator action |
 |-------|------------------|--------------------------------|-----------------|
-| The Windows data directory is not secure (owned by a non-admin principal, holds a link or a foreign write grant), or the tamper latch file is unreadable, corrupt or of an unknown version | Latches. Reads no config, module cache or token from the directory and drops the registration token. Opens the [report-only link](#locked-mode-the-report-only-link) on the stored identity; if no identity loads, the reason goes to the local system log only and the link is retried every 30 s. The fault is re-checked at start and hourly; once it has cleared the steward reports `tamper.locked` until restored | `tamper.data_dir` | Inspect and remove the foreign entry; `cfg steward tamper restore` succeeds once the fault has cleared; or `cfg steward tamper repair` (resets rights on the declared paths) when the controller still shows the fault; or `cfg steward tamper ban` |
-| The configured trust source is weaker than the one the steward enrolled with (`trust downgrade rejected`) | Latches; same alarm behavior as above | `tamper.trust_downgrade` | Reinstall with the trust source the steward enrolled with (or wipe the identity to change the anchor deliberately), then restore; repair is refused with `repair.anchor_untrusted` on a host with no usable baked root (see [Repair](#repair)); or ban |
+| The Windows data directory is not secure (owned by a non-admin principal, holds a link or a foreign write grant), or the tamper latch file is unreadable, corrupt or of an unknown version | Latches. Reads no config, module cache or token from the directory and drops the registration token. Opens the [report-only link](#locked-mode-the-report-only-link) on the stored identity; if no identity loads, the reason goes to the local system log only and the link is retried every 30 s. The fault is re-checked at start, hourly, before each retry of the link, after a repair request and before a release; once it has cleared **and** the controller has acknowledged the lock, the steward reports `tamper.locked` until restored. Until the acknowledgement it keeps reporting the fault code, also when the fault is already gone | `tamper.data_dir` | Inspect and remove the foreign entry; `cfg steward tamper restore` succeeds once the fault has cleared; or `cfg steward tamper repair` (resets rights on the declared paths) when the controller still shows the fault; or `cfg steward tamper ban`. For a steward that holds the latch while the controller shows it `active`, see [Latched but Shown Active on an Older Build](#latched-but-shown-active-on-an-older-build) |
+| The configured trust source is weaker than the one the steward enrolled with (`trust downgrade rejected`) | Latches; same alarm behavior as above | `tamper.trust_downgrade` | Reinstall with the trust source the steward enrolled with, which restarts it; wait until it reports `tamper.locked`; then restore. To change the anchor deliberately, wipe the identity instead, then restore. The code stays when the steward [cannot prove its trust source](#clearing-a-trust-downgrade); a restore is then accepted only after more than 5 minutes without a heartbeat. Repair is refused with `repair.anchor_untrusted` on a host with no usable baked root (see [Repair](#repair)); or ban |
 | The pinned controller CA is unreadable, or does not re-derive to its pin (including a same-level re-enroll against a different CA) | Latches. With a registration token and a compile-baked or install-pinned trust source, and when this is the only latched code, it re-keys and registers as a new device naming the old one ([Broken Trust](#broken-trust-new-identity)). Otherwise stays latched with the reason kept locally | `tamper.ca_mismatch`; then `identity.broken_trust` after the re-key | Restore the installer CA file and restore; or link or ban the locked new identity |
 | The security profile is invalid, or the environment profile downgrades a compiled `public-beta` profile | Latches; the alarm path runs with the strictest (`public-beta`) settings | `tamper.security_profile` | Correct the profile, then restore; or ban |
-| The controller reports the host locked (`TamperState{locked: true}`) or refuses a pull with the typed `controller.locked_down` error | Enters report-only on the same connection. A `TamperState` lock is also persisted in the latch, so a restart stays locked and the steward holds until the controller restores it; a pull refusal alone ends the process's pulls, and the controller sends `TamperState` again on every connect | `tamper.locked` (under component `report_only`; `controller.locked_down` when a pull refusal caused it) | Investigate with [locked-mode tools](#operator-tools-on-a-locked-steward); then restore, repair and restore, or ban |
-| The local steward config is rejected (parse or validation failure, or a value the security profile forbids) | Connects with the strictest settings: `module_trust.mode: strict`, signed ad-hoc commands required, remote terminal off. The file is re-read on every connect attempt, so fixing it clears the fault on the next reconnect | `config.invalid` (component `config`; status `degraded`) | Fix the config file |
+| The controller reports the host locked (`TamperState{locked: true}`) or refuses a pull with the typed `controller.locked_down` error | Enters report-only on the same connection. A `TamperState` lock is also persisted in the latch, so a restart stays locked and the steward holds until the controller restores it; after a pull refusal alone there is no latch: the steward stops pulling, and when the controller then sends `TamperState{locked: false}` it waits 5 to 10 s, ends its connections and connects again in the same process | `tamper.locked` (under component `report_only`; `controller.locked_down` when a pull refusal caused it) | Investigate with [locked-mode tools](#operator-tools-on-a-locked-steward); then restore, repair and restore, or ban |
+| The local steward config is rejected (parse or validation failure, a value the security profile forbids, or a file that may exist but cannot be reached, such as a link whose target is missing) | Connects with the strictest settings: `module_trust.mode: strict`, signed ad-hoc commands required, remote terminal off. The file is re-read on every connect attempt, so fixing it clears the fault on the next reconnect | `config.invalid` (component `config`; status `degraded`) | Fix the config file |
 | A registration token file is missing, empty, unsafe to read or unusable, and a stored identity exists | Starts on the stored identity with an empty token; the unsafe file's content is never used | `token_file.missing`, `token_file.empty`, `token_file.permissions` or `token_file.invalid` (component `registration_token`) | Repair the token file before the next enrollment or re-registration |
 | No controller URL is configured and a stored identity exists | Uses the address recorded in the stored identity with the stored trust mode, never a weaker one | `controller_url.missing` (component `trust`) | Configure the controller URL |
 | No stored identity, no usable identity and no registration token | Keeps running without connecting. Retries with a backoff of 5 s doubling to a 5 min cap (up to 10% jitter), writes the reason to the local system log, rewrites an unchanged reason once an hour, and enrolls through the normal path as soon as a valid token file appears. It never creates an identity itself | None (not connected). Local system log keys: `no_registration_token`, `identity_unreadable`, `token_file.<kind>` | Supply a valid registration token file |
 | The stored identity or clone marker cannot be read, or the device key becomes unusable | With a registration token and a compile-baked or install-pinned trust source, re-keys and registers as a new device naming the old one. Without a token, it logs, retries and keeps the stored identity | `identity.broken_trust` after the re-key; `client_cert.device_key_unusable` for an unusable key | Link or ban the locked new identity; or supply a token |
 | The client certificate renewal fails | Renews when less than the greater of 25% of its lifetime or 7 days remains, or when no valid client certificate is left; the check runs every 10 min plus up to 1 min jitter, and after a wake from sleep. Failure retries with a backoff of 1 min doubling to a 10 min cap, never from a weaker credential, and re-dials on the same connection after success | `client_cert.renewal_failed` | Check controller reachability and the tenant refresh policy |
-| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored and the same connection re-dials with it | `identity.refused` | Approve the queued refresh (`cfg refresh approve`) or leave the refusal in place |
-| A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
+| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration (a report-only steward re-dials the control connection only). The control connection re-dial after an approval does not wait for the end of a reconnect wait that was already running: it starts after the first, short backoff interval. A fetch that gets no answer ends and is repeated, three attempts in all; a data connection that was not established is dialed again for that. A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place. For a revoked or decommissioned steward nothing is queued; to use the device again, [enroll it again](../deployment/steward-refresh-management.md#decommissioned-stewards) |
+| A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`, `osquery_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
 | The steward runs under a non-default account that lacks rights the default account has | Runs, reports the missing rights and never claims compliance it cannot establish | `account.insufficient_rights` (component `run_account`; status `degraded`) | Run the steward as SYSTEM or root, or grant the listed rights |
 | The Windows service exits with a failure | The service manager restarts it; see [Windows Service Recovery](#windows-service-recovery-and-launcher-backoff) | None; the controller sees a heartbeat gap | None |
 | The launcher cannot start or keep the steward running | It never exits on a fault: it logs to stderr, backs off and retries | None; the controller sees a heartbeat gap | Fix the named fault (missing binary, unreadable version state) |
@@ -1602,20 +1777,47 @@ written atomically. It holds the codes raised and whether the controller locked
 the host. A latch file that is present but unreadable, not a regular file,
 corrupt or of an unknown version counts as latched under `tamper.data_dir`; a
 missing file is recovered when the controller sends `TamperState{locked: true}`
-on connect. While the fault is present the heartbeat reports the first code
-raised. The alarm re-checks the local fault at the start of each run and at the
-hourly interval; once a re-check finds nothing, the heartbeat reports
-`tamper.locked` (a code `IsTamperCode` does not accept) with the message "the
-local fault has cleared; awaiting operator restore", so the controller accepts a
-restore. A fault that reappears is reported under its own code again at the next
-re-check. The exception is `tamper.trust_downgrade`: it can also be raised by a
-connect attempt, which a re-check cannot see, so while the latch holds it the
-heartbeat keeps reporting the code. Nothing is enforced either way until the
-controller restores the host.
+on connect. While the fault is present the heartbeat reports the first local fault
+code raised, also when the controller had locked the host before the fault was
+found; a latch that only records the controller's lock reports `tamper.locked`.
+
+The alarm re-checks the local fault at the start of each run, at the hourly
+interval, before each retry of a link that could not be opened, after it has handled
+a repair request and before a release. A changed result is reported at once. What the
+heartbeat reports once a re-check finds nothing depends on whether the controller has
+acknowledged the lock with `TamperState{locked: true}`:
+
+- **Not acknowledged:** the heartbeat keeps reporting the latched fault code, with
+  the message "the local fault has cleared; waiting for the controller to record
+  the lock". Only a fault code moves the steward to `tampered` on the controller,
+  so a fault that is gone before the controller has heard of it (for example a
+  corrupt latch file in a sound data directory) still raises the alarm and can be
+  restored.
+- **Acknowledged:** the heartbeat reports `tamper.locked` (a code `IsTamperCode`
+  does not accept) with the message "the local fault has cleared; awaiting operator
+  restore", so the controller accepts a restore and this report does not undo it.
+
+The acknowledgement is persisted in the latch file, so it survives a restart (when
+the file cannot be written it holds until the process ends), and the controller
+sends it again on every connect while the steward is `tampered`. If it never reached
+the steward and an operator restores the host while it is offline, the next report
+makes it `tampered` once more; the second restore releases it.
+
+If the controller has restored a host whose fault has cleared but the latch file
+cannot be removed, the steward stays latched. The heartbeat keeps `tamper.locked`,
+with the message "the controller restored this host, but its tamper latch could not
+be removed; nothing is enforced", and the removal is retried at every hourly
+re-check.
+
+A fault that reappears is reported under its own code again at the next
+re-check; when that re-check is the one before a release, the restored steward
+returns to `tampered`. For `tamper.trust_downgrade` a re-check that finds no fault is
+not enough; see [Clearing a Trust Downgrade](#clearing-a-trust-downgrade). Nothing is
+enforced either way until the controller restores the host.
 
 The latch releases only when **both** hold:
 
-1. the local fault has cleared (re-checked at a one-hour interval and again just
+1. a re-check finds no local fault (at a one-hour interval and again just
    before release; a fault still present is latched again under its own code), and
 2. the controller has sent `TamperState{locked: false}` **after** it had
    acknowledged the lock with `TamperState{locked: true}` for this latch.
@@ -1631,6 +1833,50 @@ pulled again on that connect.
 `TamperState{locked: false}` and `RepairRequest` are honored only on a session
 whose server certificate verified against the steward's recorded trust anchor.
 
+#### Clearing a Trust Downgrade
+
+`tamper.trust_downgrade` can also be raised by a connect attempt, whose reason a
+re-check cannot see. A latch that holds it therefore counts as cleared only when the
+steward has **started again** since the code was raised and its re-check proves the
+trust source. The proof needs all of these:
+
+- the re-check finds no local fault of any kind;
+- the stored identity loads and records `install-pinned` or `compile-baked`;
+- a controller URL is compiled in or installed, so the current trust source does not
+  come from the stored identity itself;
+- the current trust source is at least as strict as the recorded one;
+- when both are `install-pinned`, the identity records a CA pin and the installed CA
+  matches it.
+
+With the proof the steward reports `tamper.locked` once the controller has
+acknowledged the lock, as for any other cleared fault, and one restore releases it.
+The proof changes only what is reported: the start never releases the latch. Without
+it, and in the process that raised the code, the heartbeat keeps
+`tamper.trust_downgrade`. The controller then accepts a restore only when the
+steward's last heartbeat is more than 5 minutes old. After the release, a connect
+attempt that refuses with a trust downgrade latches again.
+
+An older steward build reports `tamper.trust_downgrade` for as long as the latch holds
+it, also after it was reinstalled with the enrolled trust source. A latched steward
+refuses pushed upgrades: install a build that clears the code on the host itself, and
+keep the steward's data directory.
+
+#### Latched but Shown Active on an Older Build
+
+Some older steward builds report `tamper.locked` as soon as a fault other than
+`tamper.trust_downgrade` has cleared, acknowledged or not. If the controller never
+received the fault code, it shows the steward `active` with the reason
+`tamper.locked`, `cfg steward tamper restore` answers `409` "Steward is active, not
+tampered", and the steward refuses pushed commands, so the controller cannot upgrade
+it. The way out is on the host:
+
+1. Install a steward build that reports the fault code until the acknowledgement on
+   the host itself, and keep the steward's data directory: it holds the identity
+   and the latch.
+2. Restart the steward service. The steward reports the latched fault code and the
+   controller shows it `tampered`.
+3. Run `cfg steward tamper restore <steward-id>`.
+
 ### Locked Mode: the Report-Only Link
 
 A latched or locked steward holds a **report-only link**: the mTLS identity it
@@ -1645,9 +1891,9 @@ replacement does not strand a locked host.
 |------|--------------------|
 | Heartbeat (status `error` plus the reasons) | Convergence loop, config executor and monitors |
 | DNA inventory, **host facts only** (no module DNA, no osquery source, nothing from the module cache) | Every pull: config, module bundles, bulk transfer and the initial credential |
-| Log and event emitter, so local log output leaves the host; its queue is memory-only and nothing is written to disk | Command subscription, on-connect sync, data plane session, offline-queue drain |
+| Log and event emitter, so local log output leaves the host; its queue is memory-only and nothing is written to disk | Command subscription, on-connect sync, data plane session, live query stream, offline-queue drain |
 | Revocation-manifest refresh for operator tools | Every inbound payload other than `TamperState`, `RepairRequest` and `Command` (dropped and counted) |
-| Operator commands, scripts and the remote shell, verified [only against the baked root](#operator-tools-on-a-locked-steward) | Library scripts |
+| Operator commands, inline scripts, library-script runs a person signed for that exact run, and the remote shell, verified [only against the baked root](#operator-tools-on-a-locked-steward) | Library scripts without a person's signature over the run (a schedule, an event or a grant run) |
 
 Module DNA, config and anything read from the module cache never leave a locked
 host. An unresolved fault that stops the link from opening (no identity, no valid
@@ -1684,18 +1930,81 @@ the only trust a locked steward uses for operator tools and the repair signature
 
 ### Operator Tools on a Locked Steward
 
-A locked steward still runs three kinds of operator-signed action, verified
-**only** against the baked root. Nothing from the data folder (the persisted CA,
-cached signing certificates) is consulted, and the locked handler has no verifier
-or fallback of its own.
+A locked steward still runs four kinds of operator-signed action, verified
+**only** against the baked root: an inline script, a library script a person signed
+for that exact run, a steward action and a remote shell. Nothing from the data
+folder (the persisted CA, cached signing certificates) is consulted, and the locked
+handler has no verifier or fallback of its own.
 
 | Command type | Locked steward |
 |--------------|----------------|
 | `execute_script` (inline, operator-signed) | Accepted |
+| `execute_script` with `script_id` set (library script) | Accepted only with a person's signature over that exact run (below) |
 | `steward_action` (operator-signed envelope) | Accepted |
 | `open_terminal` (remote shell) | Accepted unless the local config disables the remote terminal; config can only restrict, and a config that cannot be read counts as disabling it |
 | Every other type (`sync_config`, `push_signing_cert`, `push_steward_binary`, `observe_modules`, `sync_dna`, `reconnect`, `relay_response` and any unknown type) | Refused (`type_not_allowed:<type>`) |
-| Library scripts (`script_id` or `required_api_scope` set) | Refused, not dropped and run |
+| `steward_action` or `open_terminal` with `script_id` set, or any command other than a library run with a non-empty `required_api_scope` | Refused, not dropped and run |
+
+**Library-script runs.** A locked steward runs a library script only when the
+command carries a person's signature over that exact run. The signed content
+(`operatorpayload.LibraryRunContent`, described under
+[A Person's Run of a Library Script](#a-persons-run-of-a-library-script-epic-6900))
+holds the script id, the SHA-256 of the exact script bytes, the interpreter (`shell`)
+and the parameter values (at most 64, each a string). The envelope around it binds the signed target stewards, a single-use
+nonce, an expiry of at most five minutes and the execution context, and its shell
+is the reserved value `library-script-run`. The proof is an X.509 signature under
+`run_signature_algorithm`, `run_signature_value` and `run_signature_public_key`, or a
+WebAuthn assertion under the `webauthn_*` params. It is verified exactly like an
+inline script's operator envelope: only against the baked controller root, with the
+signer roster and the revocation manifest verified under that root. The steward
+rebuilds the signed content from the script, interpreter and parameters it is about
+to run, so any change to them, to the targets or to the execution context breaks the
+signature.
+
+The publisher signature a library command carries (`signature_algorithm`,
+`signature_value`, `signature_public_key`) is not what authorizes the run: it is
+allowed and never read while locked, and a valid person signature sent under those
+keys is refused. The `environment` param is never read. A library run is refused
+when it asks for an API scope (a non-empty `required_api_scope`; a locked steward
+starts no API relay), carries a param outside its allowlist, lists parameters the
+controller fills (a non-empty or malformed `controller_parameters`; a locked steward
+runs only values the person signed), has a non-string `script_id`, names a reserved envelope shell (`library-script-run`, `steward-action`,
+`terminal-open`, `workflow-version`) as its interpreter, or carries no person
+signature. A schedule, an event or a grant run carries none, so it is refused. An
+inline script whose shell is `library-script-run` is refused too, so a person's
+library-run signature never authorizes an inline script.
+
+These runs need a controller that sends a person-signed run. A steward whose build
+runs them declares the `locked_library_run_v1` feature in its
+[capability declaration](#capability-declaration-issue-6310); a steward without it
+refuses every library script while locked. The controller does not send it one.
+It decides only from a settled connection: one that declared, or one the end of
+its grace period settled at the floor profile. A connection still pending is
+waited on until its start plus 7 s, a little past the 5 s grace period. A person's
+library run for a locked steward whose settled connection does not declare the
+feature (the floor profile included) ends `failed` with result code
+`locked_run_unsupported`, and any relay grant an earlier send of it left live is
+ended. When the capabilities cannot be read (this node holds no
+connection for the steward, or the connection is still pending after the wait)
+nothing is sent, the job is not ended and the queue entry stays dispatched. The
+queue's maintenance sweep, every 5 minutes, re-queues a dispatched entry that has
+had no completion for the dispatch timeout (1 hour by default), so the run is
+tried again after about an hour.
+
+The controller sends a person-signed run only for a person's run now whose execute
+request carried a verified `run_signature` naming the steward
+([Run Now of a Library Script](controller-operating-model.md#run-now-of-a-library-script));
+it forwards the proof intact with exactly the signed parameter values. Any other
+library run for a locked steward (a schedule, event or grant run, a trigger's run now
+or an API key run) is refused by the lockdown gate, and a job it tracks ends `failed`
+with result code `refused`. A person's run whose queue entry carries no readable
+signature naming that steward (or a passkey signature with no roster manifest) ends
+`locked_run_unsigned`, a signed run whose signature expired before the controller
+could send it ends `expired`, with the text that the person's signature for this run
+expired and the run must be started again, and a signed run of a script with a
+DNA-bound parameter ends `locked_run_dna_parameter`; in each case nothing is sent. A
+person's run is never retried: the person signed one attempt. The retry of an
+idempotent run no person signed is refused for a locked steward like its first attempt.
 
 Each command passes these steps in order; the first failure refuses it:
 
@@ -1709,9 +2018,10 @@ Each command passes these steps in order; the first failure refuses it:
 5. the controller's outer signature verifies through the chain leaf (code-signing
    usage);
 6. steward ID, timestamp window, replay and size rules, then an allowlist of
-   parameters and an operator envelope (X.509 or WebAuthn proof) are required;
-7. an inline script's envelope validity does not exceed the five-minute action
-   ceiling;
+   parameters and an operator envelope (X.509 or WebAuthn proof; for a library
+   run, the X.509 proof is under `run_signature_*`) are required;
+7. an inline script's or a library run's envelope validity does not exceed the
+   five-minute action ceiling;
 8. a **fresh revocation manifest** verified against that root exists, then the
    operator envelope is verified under the same root.
 
@@ -1740,7 +2050,19 @@ Reason codes a locked steward reports under component `locked_tools`:
 | `locked_tools.revocation_stale` | No fresh verified revocation manifest | A command was refused |
 
 The reason clears when a later action is accepted. Every other refusal is counted
-and logged without a reason code. The controller side of these tools is in the
+and logged without a reason code. The library-run refusals are counted under these
+keys:
+
+| Key | Refused command |
+|-----|-----------------|
+| `library_script` | A library run with no person signature (no proof, or only the publisher signature), one whose signature does not verify for this exact run (changed script, interpreter, parameters, targets or execution context; replayed nonce; expired; signer not trusted, not in the roster or revoked), more than 64 parameters, a non-string `script_id`, or a reserved envelope shell other than `library-script-run` as its interpreter; also a `script_id` or non-empty `required_api_scope` on a command that is not a library run |
+| `library_run_api_scope` | A library run with a non-empty `required_api_scope` |
+| `library_run_param` | A library run carrying a param outside its allowlist |
+| `library_run_controller_param` | A library run whose `controller_parameters` lists any name, or is not a list of strings |
+| `library_run_shell` | An `execute_script` whose `shell` is `library-script-run` |
+| `envelope_ttl` | An inline script or library run whose expiry is more than five minutes ahead |
+
+The controller side of these tools is in the
 [controller operating model](controller-operating-model.md#tampered-state-epic-5621).
 
 ### Repair

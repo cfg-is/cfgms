@@ -10,6 +10,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -258,6 +259,24 @@ func (e *Executor) SetModuleDriftModes(modes map[string]config.DriftMode) {
 	e.mu.Unlock()
 }
 
+// ForgetConfiguration returns the executor to the state of one that has applied
+// no controller config: it stops the module monitors, drops the module DNA of
+// the resources it managed, and clears the drift modes and the module installer
+// a config sync set. Nothing applied on the host is changed.
+func (e *Executor) ForgetConfiguration() {
+	e.stopMonitorEngine()
+	e.pruneModuleDNAState(nil)
+	e.monitorStateMu.Lock()
+	clear(e.monitorState)
+	e.monitorStateMu.Unlock()
+	e.mu.Lock()
+	e.driftMode = ""
+	e.moduleDriftModes = nil
+	e.moduleInstaller = nil
+	e.securityFailures = nil
+	e.mu.Unlock()
+}
+
 // ExecuteConfiguration executes the complete configuration for all resources.
 func (e *Executor) ExecuteConfiguration(ctx context.Context, cfg config.StewardConfig) ExecutionReport {
 	return e.executeConfiguration(ctx, cfg, nil)
@@ -279,11 +298,13 @@ func (e *Executor) executeConfiguration(ctx context.Context, cfg config.StewardC
 
 	e.handDeclaredResources(cfg.Resources, failedModules)
 
-	for _, resource := range cfg.Resources {
+	for i, resource := range cfg.Resources {
 		select {
 		case <-ctx.Done():
 			e.logger.Warn("Configuration execution cancelled")
-			report.Errors = append(report.Errors, "execution cancelled: "+ctx.Err().Error())
+			reason := "execution cancelled: " + ctx.Err().Error()
+			report.Errors = append(report.Errors, reason)
+			report.failUnreached(cfg.Resources[i:], reason)
 			return report
 		default:
 			var result ResourceResult
@@ -304,8 +325,6 @@ func (e *Executor) executeConfiguration(ctx context.Context, cfg config.StewardC
 				report.SuccessfulCount++
 			case StatusFailed, StatusTimeout:
 				report.FailedCount++
-			case StatusSkipped:
-				report.SkippedCount++
 			case StatusNonCompliant:
 				report.NonCompliantCount++
 			case StatusDeferred:
@@ -331,13 +350,26 @@ func (e *Executor) executeConfiguration(ctx context.Context, cfg config.StewardC
 		"total", report.TotalResources,
 		"successful", report.SuccessfulCount,
 		"failed", report.FailedCount,
-		"skipped", report.SkippedCount,
 		"non_compliant", report.NonCompliantCount,
 		"deferred", report.DeferredCount,
 		"retry_exhausted", report.RetryExhaustedCount,
 		"duration", report.EndTime.Sub(report.StartTime))
 
 	return report
+}
+
+// failUnreached records each resource that a cancelled run did not reach as
+// failed, so that the report names it.
+func (r *ExecutionReport) failUnreached(resources []config.ResourceConfig, reason string) {
+	for _, resource := range resources {
+		r.ResourceResults = append(r.ResourceResults, ResourceResult{
+			ResourceName: resource.Name,
+			ModuleName:   resource.Module,
+			Status:       StatusFailed,
+			Error:        "not run: " + reason,
+		})
+		r.FailedCount++
+	}
 }
 
 // handDeclaredResources gives every module implementing
@@ -366,8 +398,8 @@ func (e *Executor) handDeclaredResources(resources []config.ResourceConfig, fail
 		if failedModules[bundle] != "" {
 			continue
 		}
-		module, err := e.factory.CreateModuleInstance(bundle)
-		if err != nil || module == nil {
+		module, err := e.factory.LoadModule(bundle)
+		if err != nil {
 			continue
 		}
 		if aware, ok := module.(modules.DeclaredResourceAware); ok {
@@ -422,48 +454,16 @@ func (e *Executor) ExecuteResource(ctx context.Context, resource config.Resource
 		"resource_id", resourceID,
 		"module", resource.Module)
 
-	module, err := e.factory.CreateModuleInstance(bundle)
-	if err != nil {
-		result.Error = fmt.Sprintf("failed to load module: %v", err)
-		result.ExecutionTime = time.Since(startTime)
-		if rerr := e.handleResourceError(resource, err); rerr != nil {
-			result.Error = rerr.Error()
-			return result
-		}
-		return result
-	}
-
-	if module == nil {
-		// Module loading failed but error handling allowed continuation
-		result.Status = StatusSkipped
-		result.Error = "module loading failed but continuing per configuration"
+	module, ok := e.loadResourceModule(&result, resource, bundle)
+	if !ok {
 		result.ExecutionTime = time.Since(startTime)
 		return result
 	}
 
-	desiredState, err := e.createConfigState(resource.Config)
-	if err != nil {
-		result.Error = fmt.Sprintf("failed to create config state: %v", err)
+	desiredState, ok := e.prepareDesiredState(&result, resource, module)
+	if !ok {
 		result.ExecutionTime = time.Since(startTime)
-		if rerr := e.handleResourceError(resource, err); rerr != nil {
-			result.Error = rerr.Error()
-			return result
-		}
 		return result
-	}
-
-	// If the module requires initialization before Get() (e.g., file module needs
-	// AllowedBasePath to validate paths before reading), configure it now.
-	if configurable, ok := module.(modules.Configurable); ok {
-		if err := configurable.Configure(desiredState); err != nil {
-			result.Error = fmt.Sprintf("failed to configure module: %v", err)
-			result.ExecutionTime = time.Since(startTime)
-			if rerr := e.handleResourceError(resource, err); rerr != nil {
-				result.Error = rerr.Error()
-				return result
-			}
-			return result
-		}
 	}
 
 	// Detection event: enqueued before module.Get so a module hang still leaves
@@ -683,9 +683,67 @@ func (e *Executor) ExecuteResource(ctx context.Context, resource config.Resource
 	return result
 }
 
-// createConfigState converts a map[string]interface{} to a ConfigState.
-func (e *Executor) createConfigState(configData map[string]interface{}) (modules.ConfigState, error) {
-	return &genericConfigState{data: configData}, nil
+// loadResourceModule returns the module of a resource. When it does not load, the
+// resource stays failed, the reason is recorded in result and false is returned.
+// The resource-failure policy applies only when the module-load policy does not
+// continue past the failure.
+func (e *Executor) loadResourceModule(result *ResourceResult, resource config.ResourceConfig, bundle string) (modules.Module, bool) {
+	module, err := e.factory.CreateModuleInstance(bundle)
+	if err == nil {
+		return module, true
+	}
+	// The reason can hold text from the installed tree or the module process, and
+	// goes to the controller once per resource: keep it on one line and bounded.
+	reason := logging.SanitizeLogValue(err.Error())
+	if errors.Is(err, factory.ErrModuleLoadSkipped) {
+		result.Error = reason
+		return nil, false
+	}
+	result.Error = "failed to load module: " + reason
+	if rerr := e.handleResourceError(resource, err); rerr != nil {
+		result.Error = logging.SanitizeLogValue(rerr.Error())
+	}
+	return nil, false
+}
+
+// prepareDesiredState builds the desired state of a resource and configures the
+// module with it. When either step fails it records the error in result, handled by
+// the resource-failure policy, and returns false.
+func (e *Executor) prepareDesiredState(result *ResourceResult, resource config.ResourceConfig, module modules.Module) (modules.ConfigState, bool) {
+	fail := func(action string, err error) (modules.ConfigState, bool) {
+		result.Error = fmt.Sprintf("%s: %v", action, err)
+		if rerr := e.handleResourceError(resource, err); rerr != nil {
+			result.Error = rerr.Error()
+		}
+		return nil, false
+	}
+
+	desiredState, err := createConfigState(module, resource.Config)
+	if err != nil {
+		return fail("failed to create config state", err)
+	}
+
+	// If the module requires initialization before Get() (e.g., file module needs
+	// AllowedBasePath to validate paths before reading), configure it now.
+	if configurable, ok := module.(modules.Configurable); ok {
+		if err := configurable.Configure(desiredState); err != nil {
+			return fail("failed to configure module", err)
+		}
+	}
+	return desiredState, true
+}
+
+// createConfigState converts a resource config to the desired state, in the
+// module's canonical form when the module defines one.
+func createConfigState(module modules.Module, configData map[string]interface{}) (modules.ConfigState, error) {
+	if normalizer, ok := module.(modules.DesiredStateNormalizer); ok {
+		normalized, err := normalizer.NormalizeDesired(configData)
+		if err != nil {
+			return nil, err
+		}
+		configData = normalized
+	}
+	return NewConfigState(configData), nil
 }
 
 // GetResourceID returns the module-internal resource identifier for the given
@@ -802,16 +860,16 @@ func (e *Executor) handleResourceError(resource config.ResourceConfig, err error
 	switch e.config.ResourceFailure {
 	case config.ActionContinue:
 		e.logger.Error("Resource execution failed, continuing",
-			"resource", resource.Name,
-			"error", err)
+			"resource", logging.SanitizeLogValue(resource.Name),
+			"error", logging.SanitizeLogValue(err.Error()))
 	case config.ActionWarn:
 		e.logger.Warn("Resource execution failed",
-			"resource", resource.Name,
-			"error", err)
+			"resource", logging.SanitizeLogValue(resource.Name),
+			"error", logging.SanitizeLogValue(err.Error()))
 	case config.ActionFail:
 		e.logger.Error("Resource execution failed",
-			"resource", resource.Name,
-			"error", err)
+			"resource", logging.SanitizeLogValue(resource.Name),
+			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("convergence aborted by ActionFail policy: %w", err)
 	}
 	return nil
@@ -866,136 +924,9 @@ func (e *Executor) ApplyConfiguration(ctx context.Context, configData []byte, ve
 
 	report.ExecutionTimeMs = execReport.EndTime.Sub(execReport.StartTime).Milliseconds()
 
-	hasErrors := false
-	hasNonCompliant := false
-	hasRetryExhausted := false
-
-	// Group per-resource results into per-module statuses
-	for _, result := range execReport.ResourceResults {
-		moduleName := result.ModuleName
-
-		moduleStatus, exists := report.Modules[moduleName]
-		if !exists {
-			moduleStatus = cpTypes.ModuleStatus{
-				Name:      moduleName,
-				Status:    "OK",
-				Timestamp: time.Now(),
-				Details:   make(map[string]interface{}),
-			}
-		}
-
-		successCount, _ := moduleStatus.Details["success_count"].(int)
-		errorCount, _ := moduleStatus.Details["error_count"].(int)
-		nonCompliantCount, _ := moduleStatus.Details["non_compliant_count"].(int)
-		deferredCount, _ := moduleStatus.Details["deferred_count"].(int)
-		retryExhaustedCount, _ := moduleStatus.Details["retry_exhausted_count"].(int)
-		totalCount, _ := moduleStatus.Details["total_count"].(int)
-		totalCount++
-
-		switch result.Status {
-		case StatusSuccess, StatusNoChange:
-			successCount++
-		case StatusFailed, StatusTimeout:
-			errorCount++
-			hasErrors = true
-			moduleStatus.Status = "ERROR"
-			if result.Error != "" {
-				errList, _ := moduleStatus.Details["errors"].([]string)
-				moduleStatus.Details["errors"] = append(errList, fmt.Sprintf("%s: %s", result.ResourceName, result.Error))
-			}
-		case StatusSkipped:
-			// Skipped resources are counted but don't set ERROR status
-		case StatusNonCompliant:
-			// Drift detected in monitor mode — not corrected, not an execution error.
-			nonCompliantCount++
-			hasNonCompliant = true
-			if moduleStatus.Status == "OK" {
-				moduleStatus.Status = "NON_COMPLIANT"
-			}
-		case StatusDeferred:
-			// Reboot-gated action deferred outside window — not an error; retried next pass.
-			deferredCount++
-			if moduleStatus.Status == "OK" {
-				moduleStatus.Status = "DEFERRED"
-			}
-		case StatusRetryExhausted:
-			// Bounded auto-retry gave up — a distinct, operator-actionable terminal state,
-			// not a generic error and not an automatic-retry-next-pass deferral.
-			retryExhaustedCount++
-			hasRetryExhausted = true
-			if moduleStatus.Status == "OK" {
-				moduleStatus.Status = "RETRY_EXHAUSTED"
-			}
-			if result.Error != "" {
-				errList, _ := moduleStatus.Details["retry_exhausted_errors"].([]string)
-				moduleStatus.Details["retry_exhausted_errors"] = append(errList, fmt.Sprintf("%s: %s", result.ResourceName, result.Error))
-			}
-		}
-
-		moduleStatus.Details["success_count"] = successCount
-		moduleStatus.Details["error_count"] = errorCount
-		moduleStatus.Details["non_compliant_count"] = nonCompliantCount
-		moduleStatus.Details["deferred_count"] = deferredCount
-		moduleStatus.Details["retry_exhausted_count"] = retryExhaustedCount
-		moduleStatus.Details["total_count"] = totalCount
-
-		if errorCount > 0 {
-			moduleStatus.Message = fmt.Sprintf("Applied %d/%d resources (%d errors)", successCount, totalCount, errorCount)
-		} else if nonCompliantCount > 0 {
-			moduleStatus.Message = fmt.Sprintf("Monitored %d resources (%d non-compliant)", totalCount, nonCompliantCount)
-		} else if retryExhaustedCount > 0 {
-			moduleStatus.Message = fmt.Sprintf("Applied %d/%d resources (%d retry-exhausted)", successCount, totalCount, retryExhaustedCount)
-		} else if deferredCount > 0 {
-			moduleStatus.Message = fmt.Sprintf("Deferred %d/%d resources (outside reboot_window)", deferredCount, totalCount)
-		} else {
-			moduleStatus.Message = fmt.Sprintf("Applied %d resources", totalCount)
-		}
-
-		report.Modules[moduleName] = moduleStatus
-
-		// Per-resource apply-outcome record (ADR-022 §6, Issue #3375).
-		// Status classification mirrors the per-module aggregation above so the two
-		// views stay consistent. Does not modify the Modules aggregation.
-		// A module that reported audited writes contributes one record per write
-		// (Operation + Changed); otherwise a single record with both empty.
-		outcomeStatus := applyOutcomeStatus(result.Status)
-		outcomeTime := time.Now()
-		ops := result.Operations
-		if len(ops) == 0 {
-			ops = []string{""}
-		}
-		for _, op := range ops {
-			report.ApplyOutcomes = append(report.ApplyOutcomes, cpTypes.ApplyOutcomeRecord{
-				ResourceID: result.ResourceName,
-				ModuleName: moduleName,
-				Status:     outcomeStatus,
-				Error:      result.Error,
-				Operation:  op,
-				Changed:    op != "",
-				Timestamp:  outcomeTime,
-			})
-		}
-	}
-
-	if len(execReport.Errors) > 0 {
-		hasErrors = true
-	}
-
-	hasDeferred := execReport.DeferredCount > 0
-
-	if hasErrors {
-		report.Status = "ERROR"
-		report.Message = "Configuration applied with errors"
-	} else if hasNonCompliant {
-		report.Status = "NON_COMPLIANT"
-		report.Message = "Configuration monitored: drift detected but not corrected"
-	} else if hasRetryExhausted {
-		report.Status = "RETRY_EXHAUSTED"
-		report.Message = "Configuration applied: bounded auto-retry exhausted for at least one resource, needs an operator"
-	} else if hasDeferred {
-		report.Status = "DEFERRED"
-		report.Message = "Configuration partially deferred: reboot-gated actions outside window"
-	}
+	moduleFailed := addFailedModules(report.Modules, failedModules)
+	addResourceResults(report, execReport.ResourceResults)
+	setReportStatus(report, execReport, moduleFailed)
 
 	report.ExecutionTimeMs = time.Since(startTime).Milliseconds()
 
@@ -1009,16 +940,16 @@ func (e *Executor) ApplyConfiguration(ctx context.Context, configData []byte, ve
 
 // applyOutcomeStatus maps a ResourceStatus to the apply-outcome status string used
 // in ApplyOutcomeRecord (ADR-022 §6, Issue #3375; "retry_exhausted" added by Issue
-// #3803). The classification mirrors the per-module aggregation in the same loop.
+// #3803). The classification mirrors the per-module aggregation in addModuleResult.
 func applyOutcomeStatus(s ResourceStatus) string {
 	switch s {
 	case StatusSuccess, StatusNoChange:
 		return "applied"
-	case StatusNonCompliant, StatusSkipped, StatusDeferred:
+	case StatusNonCompliant, StatusDeferred:
 		return "partial"
 	case StatusRetryExhausted:
 		// Deliberately its own bucket, not "partial": a retry-exhausted resource will
-		// NOT be retried again automatically (unlike deferred/skipped/non-compliant),
+		// NOT be retried again automatically (unlike deferred/non-compliant),
 		// and not "failed": it is a known, already-explained gate, not an
 		// unclassified convergence bug — this is exactly the distinction Issue #3803
 		// exists to make queryable.
@@ -1035,6 +966,40 @@ type ModuleInstaller interface {
 }
 
 const stdlibRequiredMessage = "provided by the installer, not by required_modules"
+
+// moduleInstallTimeout bounds the fetch and install of one required module. The rest of
+// the configuration waits for it, so a fetch that stands still must end. It leaves
+// time for a large bundle on a slow line.
+const moduleInstallTimeout = 15 * time.Minute
+
+func installModule(ctx context.Context, installer ModuleInstaller, publisher, name, version string) error {
+	ctx, cancel := context.WithTimeout(ctx, moduleInstallTimeout)
+	defer cancel()
+	_, err := installer.Install(ctx, publisher, name, version)
+	return err
+}
+
+// addFailedModules reports each required module that is not usable, also when no resource
+// names it: a module can serve something other than a resource, such as live queries. It
+// returns whether it added one. A stdlib name is left to the resources that use it: the
+// module is there, only the entry in required_modules is of no use.
+func addFailedModules(modules map[string]cpTypes.ModuleStatus, failed map[string]string) bool {
+	added := false
+	for name, message := range failed {
+		if slices.Contains(install.StdlibModuleNames(), name) {
+			continue
+		}
+		modules[name] = cpTypes.ModuleStatus{
+			Name:      name,
+			Status:    "ERROR",
+			Message:   message,
+			Timestamp: time.Now(),
+			Details:   map[string]interface{}{"errors": []string{message}},
+		}
+		added = true
+	}
+	return added
+}
 
 // ensureRequiredModules pulls every required module that is not installed at its
 // exact publisher/name/version. It returns, keyed by module name, the failure
@@ -1054,10 +1019,6 @@ func (e *Executor) ensureRequiredModules(ctx context.Context, required []steward
 		// A broken sibling tree must not hide the modules that did load.
 		e.logger.Warn("Installed module discovery reported errors", "error", logging.SanitizeLogValue(discErr.Error()))
 	}
-	stdlib := make(map[string]struct{})
-	for _, n := range install.StdlibModuleNames() {
-		stdlib[n] = struct{}{}
-	}
 
 	failed := make(map[string]string)
 	for _, rm := range required {
@@ -1067,43 +1028,68 @@ func (e *Executor) ensureRequiredModules(ctx context.Context, required []steward
 			e.logger.Warn("Ignoring required module without publisher/name form", "module", logging.SanitizeLogValue(rm.Name))
 			continue
 		}
-		coord := fmt.Sprintf("%s/%s@%s", publisher, name, rm.Version)
-		label := logging.SanitizeLogValue(coord)
-
-		if _, isStdlib := stdlib[name]; isStdlib {
-			failed[name] = fmt.Sprintf("required module %s: %s", label, stdlibRequiredMessage)
-			continue
+		if failure := e.ensureRequiredModule(ctx, installer, installed[name], publisher, name, rm.Version); failure != "" {
+			failed[name] = failure
 		}
-		if ib, found := installed[name]; found && ib.Bundle != nil && ib.Bundle.Manifest != nil &&
-			ib.Bundle.Manifest.Publisher == publisher && ib.Bundle.Manifest.Version == rm.Version {
-			continue
-		}
-
-		e.mu.RLock()
-		prior := e.securityFailures[coord]
-		e.mu.RUnlock()
-		if prior != "" {
-			failed[name] = prior
-			continue
-		}
-
-		if _, err := installer.Install(ctx, publisher, name, rm.Version); err != nil {
-			msg := fmt.Sprintf("required module %s could not be installed: %s", label, logging.SanitizeLogValue(err.Error()))
-			if errors.Is(err, install.ErrTrustRefused) || errors.Is(err, install.ErrBinaryDigestMismatch) ||
-				errors.Is(err, install.ErrContentHashMismatch) || errors.Is(err, install.ErrIdentityMismatch) {
-				msg = "security failure: " + msg
-				e.mu.Lock()
-				if e.securityFailures == nil {
-					e.securityFailures = make(map[string]string)
-				}
-				e.securityFailures[coord] = msg
-				e.mu.Unlock()
-			}
-			e.logger.Warn("Required module install failed", "module", label, "error", logging.SanitizeLogValue(err.Error()))
-			failed[name] = msg
-			continue
-		}
-		e.logger.Info("Required module installed", "module", label)
 	}
 	return failed
+}
+
+// ensureRequiredModule pulls one module unless installed, the bundle present under its name
+// or nil, is the required one. It returns the failure message, or "" when the module is
+// usable. A security failure is not tried again before the next configuration sync.
+func (e *Executor) ensureRequiredModule(ctx context.Context, installer ModuleInstaller, installed *bundle.InstalledBundle, publisher, name, version string) string {
+	coord := fmt.Sprintf("%s/%s@%s", publisher, name, version)
+	label := logging.SanitizeLogValue(coord)
+
+	if slices.Contains(install.StdlibModuleNames(), name) {
+		e.logger.Warn("Required module refused", "module", label, "reason", stdlibRequiredMessage)
+		return fmt.Sprintf("required module %s: %s", label, stdlibRequiredMessage)
+	}
+	if isInstalledAs(installed, publisher, version) {
+		return ""
+	}
+	if prior := e.keptSecurityFailure(coord); prior != "" {
+		return prior
+	}
+
+	if err := installModule(ctx, installer, publisher, name, version); err != nil {
+		msg := fmt.Sprintf("required module %s could not be installed: %s", label, logging.SanitizeLogValue(err.Error()))
+		if isSecurityRefusal(err) {
+			msg = "security failure: " + msg
+			e.keepSecurityFailure(coord, msg)
+		}
+		e.logger.Warn("Required module install failed", "module", label, "error", logging.SanitizeLogValue(err.Error()))
+		return msg
+	}
+	e.logger.Info("Required module installed", "module", label)
+	return ""
+}
+
+// isInstalledAs reports whether the installed bundle is of this publisher and version.
+func isInstalledAs(ib *bundle.InstalledBundle, publisher, version string) bool {
+	return ib != nil && ib.Bundle != nil && ib.Bundle.Manifest != nil &&
+		ib.Bundle.Manifest.Publisher == publisher && ib.Bundle.Manifest.Version == version
+}
+
+// isSecurityRefusal reports whether the installer refused what it fetched for a security
+// reason. Any other failure is tried again at the next apply.
+func isSecurityRefusal(err error) bool {
+	return errors.Is(err, install.ErrTrustRefused) || errors.Is(err, install.ErrBinaryDigestMismatch) ||
+		errors.Is(err, install.ErrContentHashMismatch) || errors.Is(err, install.ErrIdentityMismatch)
+}
+
+func (e *Executor) keptSecurityFailure(coord string) string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.securityFailures[coord]
+}
+
+func (e *Executor) keepSecurityFailure(coord, msg string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.securityFailures == nil {
+		e.securityFailures = make(map[string]string)
+	}
+	e.securityFailures[coord] = msg
 }

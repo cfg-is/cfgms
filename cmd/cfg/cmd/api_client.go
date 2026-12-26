@@ -828,14 +828,14 @@ func (c *APIClient) buildRequest(ctx context.Context, r apiRequest, presenceToke
 
 	// Split path from query string — only the path portion needs RawPath treatment.
 	rawPath, rawQuery, _ := strings.Cut(r.path, "?")
+	if err := checkRequestPath(rawPath); err != nil {
+		return nil, err
+	}
 
 	// Decode the path-only portion so we can set both Path and RawPath correctly.
 	// url.URL.RequestURI() uses RawPath when set (and when it differs from the
 	// escaped form of Path), which is exactly what we need to preserve %2F.
-	decodedPath, decErr := url.PathUnescape(rawPath)
-	if decErr != nil {
-		decodedPath = rawPath
-	}
+	decodedPath, _ := url.PathUnescape(rawPath) // checkRequestPath has refused a path that does not decode
 	base.Path = base.Path + decodedPath
 	base.RawPath = base.RawPath + rawPath
 	base.RawQuery = rawQuery
@@ -865,6 +865,27 @@ func (c *APIClient) buildRequest(ctx context.Context, r apiRequest, presenceToke
 	}
 	c.setCredentialHeaders(req, presenceToken)
 	return req, nil
+}
+
+// checkRequestPath refuses a path with a "." or ".." component, also one hidden in a
+// percent-encoded segment ("%2e%2e", "..%2Fx", "a%5C..%5Cb"): url.PathEscape leaves
+// dots alone and the controller decodes and cleans the path, so such a request would
+// reach a different route. An encoded "/" by itself is allowed (the IP-trust CIDRs).
+func checkRequestPath(rawPath string) error {
+	for _, seg := range strings.Split(rawPath, "/") {
+		decoded, err := url.PathUnescape(seg)
+		if err != nil {
+			return fmt.Errorf("request path \"%s\" is not valid percent-encoding; nothing was sent", escapeControl(rawPath))
+		}
+		for _, part := range strings.FieldsFunc(decoded, func(r rune) bool { return r == '/' || r == '\\' }) {
+			if part == "." || part == ".." {
+				decodedPath, _ := url.PathUnescape(rawPath)
+				return fmt.Errorf("request path \"%s\" has a %q component, which the controller would read as a different path; nothing was sent",
+					escapeControl(decodedPath), part)
+			}
+		}
+	}
+	return nil
 }
 
 // requestHeadersKey is the context key of the extra headers one call sends (X-Justification).
@@ -2638,6 +2659,9 @@ type OsqueryCatalogParam struct {
 type OsqueryCatalogEntry struct {
 	ID     string                `json:"id"`
 	Params []OsqueryCatalogParam `json:"params"`
+	// Platforms names the platforms the entry exists for; empty from an older
+	// controller.
+	Platforms []string `json:"platforms,omitempty"`
 }
 
 // ListOsqueryCatalog calls GET /api/v1/osquery/catalog.
@@ -2666,7 +2690,10 @@ type OsqueryStewardResult struct {
 	StewardID string              `json:"steward_id"`
 	Rows      []map[string]string `json:"rows"`
 	Error     string              `json:"error,omitempty"`
-	// Outcome is answered, not_connected or failed; empty from an older controller.
+	// Reason says why the rows of a partial result are not complete.
+	Reason string `json:"reason,omitempty"`
+	// Outcome is answered, partial, not_connected or failed; empty from an older
+	// controller.
 	Outcome string `json:"outcome,omitempty"`
 	// LastSeen is the steward's last check-in; set only on not_connected, and
 	// absent when the steward has never checked in.
@@ -2677,6 +2704,7 @@ type OsqueryStewardResult struct {
 type OsquerySummary struct {
 	Matched      int        `json:"matched"`
 	Answered     int        `json:"answered"`
+	Partial      int        `json:"partial"`
 	NotConnected int        `json:"not_connected"`
 	Failed       int        `json:"failed"`
 	QueriedAt    *time.Time `json:"queried_at,omitempty"`

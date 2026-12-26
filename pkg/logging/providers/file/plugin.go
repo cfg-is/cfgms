@@ -16,6 +16,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cfgis/cfgms/pkg/diskspace"
 	"github.com/cfgis/cfgms/pkg/logging/interfaces"
 )
 
@@ -23,6 +24,7 @@ import (
 type FileProvider struct {
 	config       *FileConfig
 	currentFile  *os.File
+	sizeAtOpen   int64 // size of currentFile when it was opened; above zero only when the file existed
 	writer       *bufio.Writer
 	mutex        sync.RWMutex
 	stats        interfaces.ProviderStats
@@ -475,8 +477,8 @@ func (p *FileProvider) GetStats(ctx context.Context) (interfaces.ProviderStats, 
 
 	// Calculate disk usage if possible
 	if p.config != nil {
-		if usage, err := p.calculateDiskUsage(); err == nil {
-			stats.DiskUsagePercent = usage
+		if usage, err := diskspace.Of(p.config.Directory); err == nil {
+			stats.DiskUsagePercent = usage.UsedPercent()
 		}
 	}
 

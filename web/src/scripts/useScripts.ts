@@ -43,9 +43,10 @@ import {
   type VersionPermissionsCore,
 } from '../permissions/versionPermissions.ts'
 import { apiFetch } from '../api/client.ts'
+import type { SignedProof } from '../fleet/signAction.ts'
 import { RunError, startWorkflowRun } from '../workflow/runInputs.ts'
 import { parseApiError } from '../workflow/workflowErrors.ts'
-import { parseWorkflowExecution, workflowQuery } from '../workflow/useWorkflows.ts'
+import { parseWorkflowExecution, workflowQuery, type WorkflowTarget } from '../workflow/useWorkflows.ts'
 
 // ── Primitive coercers ────────────────────────────────────────────────────────
 
@@ -120,6 +121,14 @@ export interface RunRecord {
   /** The workflow execution whose script step started the run; '' on every other run. */
   workflow_execution_id: string
   workflow_name: string
+  /**
+   * The kind of a person's signature over the run ('passkey' or 'certificate') and the
+   * account that signed it; both '' on every other run.
+   */
+  signature_kind: string
+  signed_by: string
+  /** The username of signed_by; '' when the controller did not send it to this reader. */
+  signed_by_name: string
 }
 
 export interface JobRecord {
@@ -134,6 +143,7 @@ export interface JobRecord {
   stderr: string
   exit_code: number | null
   result_detail: string
+  note: string
   script_version: string
   script_hash: string
 }
@@ -272,6 +282,9 @@ export function parseRunRecord(value: unknown): RunRecord | null {
     script_version_requested: str(r.script_version_requested),
     workflow_execution_id: str(r.workflow_execution_id),
     workflow_name: str(r.workflow_name),
+    signature_kind: str(r.signature_kind),
+    signed_by: str(r.signed_by),
+    signed_by_name: str(r.signed_by_name),
   }
 }
 
@@ -285,10 +298,19 @@ export function parseRunList(data: unknown): RunRecord[] {
   return list
 }
 
-// The job statuses for which the controller has recorded a result. Only then
-// does exit_code mean anything; the controller omits the key when it is 0, so
-// a missing key reads as 0 for these statuses and as "no exit code" otherwise.
+// The job statuses for which the controller has recorded a result.
 export const JOB_RESULT_STATUSES = new Set(['completed', 'failed'])
+
+// jobExitCode is the exit code the script ended with, or null when it reported none, by
+// the rule of cfg steward run-result. A job with a result_code has the controller's
+// result in its place. The controller omits an exit code of 0, and a script that ends
+// with 0 ends its job completed, so a failed job without one had none to report (the
+// script timed out, for example).
+function jobExitCode(status: string, r: Record<string, unknown>): number | null {
+  if (!JOB_RESULT_STATUSES.has(status) || str(r.result_code) !== '') return null
+  const code = num(r.exit_code)
+  return status === 'failed' && code === 0 ? null : code
+}
 
 export function parseJobRecord(value: unknown): JobRecord | null {
   if (typeof value !== 'object' || value === null) return null
@@ -306,8 +328,9 @@ export function parseJobRecord(value: unknown): JobRecord | null {
     completed_at: r.completed_at !== undefined ? str(r.completed_at) : '',
     output: str(r.output),
     stderr: str(r.stderr),
-    exit_code: JOB_RESULT_STATUSES.has(status) ? num(r.exit_code) : null,
+    exit_code: jobExitCode(status, r),
     result_detail: str(r.result_detail),
+    note: str(r.note),
     script_version: str(r.script_version),
     script_hash: str(r.script_hash),
   }
@@ -451,22 +474,41 @@ export function useScriptList(): UseScriptListResult {
 
 // ── useRunList ────────────────────────────────────────────────────────────────
 
+/** Runs on one page of the run list. */
+export const RUN_LIST_PAGE = 50
+
+export interface UseRunListOptions {
+  /** The tenant below the person's own to list; '' (the default) sends no ?tenant=. */
+  tenant?: string
+  /** Runs to skip, newest first. */
+  offset?: number
+  /** False: nothing is read yet and the list is loading. */
+  enabled?: boolean
+}
+
 export interface UseRunListResult {
   runs: RunRecord[]
+  /** Runs follow this page. */
+  hasMore: boolean
   loading: boolean
   error: string | null
   retry: () => void
 }
 
-export function useRunList(): UseRunListResult {
+/** One page of GET /api/v1/runs. It asks for one run more than it returns, to know whether a page follows. */
+export function useRunList({ tenant = '', offset = 0, enabled = true }: UseRunListOptions = {}): UseRunListResult {
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<FetchOutcome<RunRecord[]> | null>(null)
   const retry = useCallback(() => setAttempt((n) => n + 1), [])
-  const key = `runs:${attempt}`
+  const query = new URLSearchParams({ limit: String(RUN_LIST_PAGE + 1), offset: String(offset) })
+  if (tenant !== '') query.set('tenant', tenant)
+  const url = `/api/v1/runs?${query.toString()}`
+  const key = `${url}:${attempt}`
 
   useEffect(() => {
+    if (!enabled) return
     let cancelled = false
-    apiFetch('/api/v1/runs')
+    apiFetch(url)
       .then(async (response) => {
         if (!response.ok) throw new Error(`GET /api/v1/runs — ${response.status}`)
         const body: unknown = await response.json()
@@ -488,11 +530,12 @@ export function useRunList(): UseRunListResult {
     return () => {
       cancelled = true
     }
-  }, [key, attempt])
+  }, [key, url, enabled])
 
   const current = outcome?.key === key ? outcome : null
   return {
-    runs: current?.data ?? [],
+    runs: (current?.data ?? []).slice(0, RUN_LIST_PAGE),
+    hasMore: (current?.data?.length ?? 0) > RUN_LIST_PAGE,
     loading: current === null,
     error: current?.error ?? null,
     retry,
@@ -862,8 +905,9 @@ export async function controlBatchJob(jobId: string, action: BatchJobAction): Pr
 // Running a library script version now is one act: the controller derives the
 // one-step workflow script-run-<script id> (numbered as the script version) from the
 // script version, and it runs only when a person published or approved that version
-// with a tap. Reading the state and running it (a tap) are the only acts here;
-// nothing is saved or published at run time.
+// with a tap. Reading the state and running it are the only acts here; a person's run
+// carries their passkey signature over that exact run (signLibraryRun), which is its
+// one tap. Nothing is saved or published at run time.
 
 export type RunWorkflowState = 'published' | 'unpublished'
 
@@ -902,9 +946,9 @@ export function scriptRunWorkflowName(scriptId: string): string {
 export async function getScriptRunWorkflow(
   scriptId: string,
   version: string,
-  origin?: string,
+  target: WorkflowTarget = {},
 ): Promise<ScriptRunWorkflow> {
-  const path = `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(version)}/run-workflow${workflowQuery({ origin })}`
+  const path = `/api/v1/scripts/${encodeURIComponent(scriptId)}/versions/${encodeURIComponent(version)}/run-workflow${workflowQuery(target)}`
   const response = await apiFetch(path)
   if (!response.ok) {
     const errBody: unknown = await response.json().catch(() => null)
@@ -935,23 +979,26 @@ export interface UseScriptRunWorkflowResult {
 }
 
 /**
- * The run-workflow state of one script version; idle when version is null. origin
- * names the library meant when more than one library of the chain holds the script.
+ * The run-workflow state of one script version; idle when version is null. tenant
+ * names the run tenant below the caller's own ('' is the caller's own, sent as no
+ * ?tenant=); origin names the library meant when more than one library of the run
+ * tenant's chain holds the script.
  */
 export function useScriptRunWorkflow(
   scriptId: string,
   version: string | null,
   origin?: string,
+  tenant?: string,
 ): UseScriptRunWorkflowResult {
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<(FetchOutcome<ScriptRunWorkflow> & { holders?: string[] }) | null>(null)
   const reload = useCallback(() => setAttempt((n) => n + 1), [])
-  const key = `run-workflow:${scriptId}:${version ?? ''}:${origin ?? ''}:${attempt}`
+  const key = `run-workflow:${scriptId}:${version ?? ''}:${tenant ?? ''}:${origin ?? ''}:${attempt}`
 
   useEffect(() => {
     if (version === null) return
     let cancelled = false
-    getScriptRunWorkflow(scriptId, version, origin)
+    getScriptRunWorkflow(scriptId, version, { tenant, origin })
       .then((wf) => {
         if (!cancelled) setOutcome({ key, data: wf, fetchedAtMs: Date.now() })
       })
@@ -967,7 +1014,7 @@ export function useScriptRunWorkflow(
     return () => {
       cancelled = true
     }
-  }, [key, scriptId, version, origin])
+  }, [key, scriptId, version, origin, tenant])
 
   const current = outcome?.key === key ? outcome : null
   return {
@@ -994,16 +1041,18 @@ export function scriptRunInputs(targets: string, params: Record<string, string>)
 /**
  * Runs the published one-step workflow at its exact version with the targets (a
  * selector inside the caller's tenant) and each parameter value as run inputs
- * (workflow:execute, a tap). Returns the execution ID.
+ * (workflow:execute), with the person's signature over this run as run_signature;
+ * the signature stands in for the presence tap. Returns the execution ID.
  */
 export async function startScriptRun(
   wf: ScriptRunWorkflow,
   targets: string,
   params: Record<string, string>,
-  origin?: string,
+  runSignature: SignedProof,
+  target: WorkflowTarget = {},
 ): Promise<string> {
   const inputs = scriptRunInputs(targets, params)
-  const execId = await startWorkflowRun(wf.workflow_id, inputs, {}, origin ? { origin } : undefined, undefined, wf.workflow_version, wf.content_hash)
+  const execId = await startWorkflowRun(wf.workflow_id, inputs, {}, target, undefined, wf.workflow_version, wf.content_hash, runSignature)
   if (execId === null) throw new Error('The controller accepted the run but named no execution')
   return execId
 }
@@ -1027,15 +1076,17 @@ export const RUN_ID_WAIT_LIMIT = 60_000
 /**
  * Reads the execution until its run step names the run (variables.run_id) and
  * returns the run ID. An execution that ends without one started no run; the wait
- * is bounded by limitMs.
+ * is bounded by limitMs. tenant is the run tenant below the caller's own ('' is the
+ * caller's own, sent as no ?tenant=), where the execution is read.
  */
 export async function awaitScriptRunId(
   workflowId: string,
   execId: string,
+  tenant = '',
   intervalMs = RUN_ID_POLL_INTERVAL,
   limitMs = RUN_ID_WAIT_LIMIT,
 ): Promise<string> {
-  const path = `/api/v1/workflows/${encodeURIComponent(workflowId)}/executions/${encodeURIComponent(execId)}`
+  const path = `/api/v1/workflows/${encodeURIComponent(workflowId)}/executions/${encodeURIComponent(execId)}${workflowQuery({ tenant })}`
   const deadline = Date.now() + limitMs
   for (;;) {
     const response = await apiFetch(path)

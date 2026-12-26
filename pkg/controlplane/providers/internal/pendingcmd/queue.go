@@ -37,6 +37,16 @@ type Queue struct {
 	backlog  []*types.SignedCommand
 	draining bool
 	limit    int
+
+	// pushes holds the open places of the admitted push_signing_cert commands,
+	// oldest first.
+	pushes []*pushPlace
+}
+
+// pushPlace is the place of one push_signing_cert command in stream order.
+type pushPlace struct {
+	ended  bool
+	passed chan struct{} // closed when this push and every one before it have ended
 }
 
 // New returns a Queue holding at most limit commands (DefaultLimit if limit <= 0).
@@ -51,17 +61,65 @@ func New(limit int) *Queue {
 // should be dispatched now. It returns nil when the command was held instead —
 // no handler yet, or a backlog still draining ahead of it — with dropped set if
 // the backlog was full and the command was discarded.
+//
+// Admit sets the command's stream position, so a provider calls it from its receive
+// loop, in stream order, before it starts a goroutine for the command. A dropped
+// command gets no position.
 func (q *Queue) Admit(sc *types.SignedCommand) (h Handler, dropped bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	if q.handler != nil && !q.draining {
+		sc.Position = q.nextPosition(sc)
 		return q.handler, false
 	}
 	if len(q.backlog) >= q.limit {
 		return nil, true
 	}
+	sc.Position = q.nextPosition(sc)
 	q.backlog = append(q.backlog, sc)
 	return nil, false
+}
+
+// nextPosition returns the position behind every push admitted so far and, when sc is a
+// push itself, opens its place. q.mu must be held.
+func (q *Queue) nextPosition(sc *types.SignedCommand) *types.StreamPosition {
+	var earlier <-chan struct{}
+	if n := len(q.pushes); n > 0 {
+		earlier = q.pushes[n-1].passed
+	}
+	if sc.Command.Type != types.CommandPushSigningCert {
+		return types.NewStreamPosition(earlier, nil)
+	}
+	place := &pushPlace{passed: make(chan struct{})}
+	q.pushes = append(q.pushes, place)
+	return types.NewStreamPosition(earlier, func() { q.endPush(place) })
+}
+
+// endPush ends place. The places behind it pass once every earlier one has ended too.
+func (q *Queue) endPush(place *pushPlace) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	place.ended = true
+	for len(q.pushes) > 0 && q.pushes[0].ended {
+		close(q.pushes[0].passed)
+		q.pushes[0] = nil
+		q.pushes = q.pushes[1:]
+	}
+}
+
+// Deliver runs h for sc and returns its error. It ends the place of a push that h did
+// not accept, because h returned an error or panicked; a panic goes on to the caller.
+// The place of an accepted push stays open until the handler ends it.
+func Deliver(ctx context.Context, h Handler, sc *types.SignedCommand) error {
+	accepted := false
+	defer func() {
+		if !accepted {
+			sc.Position.EndPush()
+		}
+	}()
+	err := h(ctx, sc)
+	accepted = err == nil
+	return err
 }
 
 // Subscribe sets the handler. It reports whether held commands are waiting; if
@@ -99,11 +157,16 @@ func (q *Queue) Drain(dispatch func(h Handler, sc *types.SignedCommand)) {
 	}
 }
 
-// Reset clears the handler and discards held commands (provider Stop).
+// Reset clears the handler, discards held commands and closes every open place
+// (provider Stop).
 func (q *Queue) Reset() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 	q.handler = nil
 	q.backlog = nil
 	q.draining = false
+	for _, place := range q.pushes {
+		close(place.passed)
+	}
+	q.pushes = nil
 }

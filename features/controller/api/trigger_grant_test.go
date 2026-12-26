@@ -223,7 +223,9 @@ func TestTriggerGrantFire_RunsRestrictedGrantRuns(t *testing.T) {
 // that opened it when the execution finishes, and does not panic on the cleared store.
 func TestTriggerGrantFire_RunEndsAfterGrantStoreCleared(t *testing.T) {
 	slow := approvedVersion("1.0.0")
-	slow.Steps[0].Delay.Duration = 500 * time.Millisecond
+	// The run must still be in progress when the grant store is cleared: long enough for
+	// a fire on a loaded runner (500ms was not, on a Windows runner), inside waitDoneIn's bound.
+	slow.Steps[0].Delay.Duration = 5 * time.Second
 	f, alice, grantID := newGrantFireFixture(t, slow)
 	saved := f.server.AutomationGrantStore()
 	t.Cleanup(func() { f.server.SetAutomationGrantStore(saved) })
@@ -289,6 +291,134 @@ func TestTriggerGrantFire_ServerCloseStopsRunEnd(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	assert.False(t, runs[0].Ended, "the binding of the fire stays open after Close")
+}
+
+// newGrantRunEndFixture opens a real run binding for a grant in ms-a on the fixture's
+// run store and returns a starter for it, so a test can drive the run-end goroutine
+// against Close in a chosen order. The binding is the only one of the grant.
+func newGrantRunEndFixture(t *testing.T) (*triggerSetupFixture, *grantFireStarter, *AutomationRunStore, *RunBinding, string) {
+	t.Helper()
+	f := newTriggerSetupFixture(t)
+	grantID := f.newGrant(t, tsMSPA, nil)
+	grant, err := f.grants.Get(context.Background(), tsMSPA, grantID)
+	require.NoError(t, err)
+	store := f.server.automationRunStore()
+	require.NotNil(t, store)
+	run, err := store.Begin(context.Background(), grant, tsClient1, triggerEventSource, "run-end/"+t.Name())
+	require.NoError(t, err)
+	starter := &grantFireStarter{s: f.server, grant: grant, trig: &trigger.Trigger{ID: "g"}}
+	return f, starter, store, run, grantID
+}
+
+// finishedExecution returns an execution that has reached a terminal state.
+func finishedExecution() *workflow.WorkflowExecution {
+	exec := &workflow.WorkflowExecution{Status: workflow.StatusCompleted, Done: make(chan struct{})}
+	close(exec.Done)
+	return exec
+}
+
+// grantRunEnded reads whether the grant's only run binding has ended.
+func grantRunEnded(t *testing.T, store *AutomationRunStore, grantID string) bool {
+	t.Helper()
+	runs, err := store.listForGrant(context.Background(), tsMSPA, grantID)
+	require.NoError(t, err)
+	require.Len(t, runs, 1)
+	return runs[0].Ended
+}
+
+// assertGrantRunStaysOpen checks for a while, off the test goroutine, that the grant's
+// only run binding is not ended, then reads it once more on the test goroutine.
+func assertGrantRunStaysOpen(t *testing.T, store *AutomationRunStore, grantID, msg string) {
+	t.Helper()
+	assert.Never(t, func() bool {
+		runs, err := store.listForGrant(context.Background(), tsMSPA, grantID)
+		return err == nil && len(runs) == 1 && runs[0].Ended
+	}, 300*time.Millisecond, 20*time.Millisecond, msg)
+	assert.False(t, grantRunEnded(t, store, grantID), msg)
+}
+
+// TestTriggerGrantFire_RunEndNotStartedAfterClose: once Close has begun, no run-end
+// goroutine is counted or started, so a run that finishes afterwards leaves its
+// binding open (it expires after MaxAutomationRunLifetime).
+func TestTriggerGrantFire_RunEndNotStartedAfterClose(t *testing.T) {
+	f, starter, store, run, grantID := newGrantRunEndFixture(t)
+	closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, f.server.Close(closeCtx))
+
+	assert.False(t, f.server.trackGrantRunEnd(), "no run-end goroutine is counted after Close")
+	starter.endRunWhenDone(context.Background(), store, run, finishedExecution())
+	assertGrantRunStaysOpen(t, store, grantID, "a run-end that would start after Close does not end the binding")
+}
+
+// TestTriggerGrantFire_RunEndAndShutdownTogether: when the run has finished and
+// shutdown has begun by the time the run-end goroutine looks, select may pick either
+// case; whichever it picks, the binding is not ended. The same call with no shutdown
+// ends it.
+func TestTriggerGrantFire_RunEndAndShutdownTogether(t *testing.T) {
+	_, starter, store, run, grantID := newGrantRunEndFixture(t)
+	exec := finishedExecution()
+	shutdown, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	// Each pass is a fresh select over two ready cases: a missing shutdown check
+	// before the write ends the binding on about half of them.
+	for i := 0; i < 64; i++ {
+		starter.awaitRunEnd(context.Background(), shutdown, store, run, exec)
+	}
+	assert.False(t, grantRunEnded(t, store, grantID), "a run that ends as shutdown begins is not ended")
+
+	starter.awaitRunEnd(context.Background(), context.Background(), store, run, exec)
+	assert.True(t, grantRunEnded(t, store, grantID), "without shutdown the finished run is ended")
+}
+
+// TestTriggerGrantFire_RunEndCheckedAgainstShutdown: a run-end whose start reaches
+// the gate after shutdown has begun is not counted, even while Close has not yet
+// closed the gate.
+func TestTriggerGrantFire_RunEndCheckedAgainstShutdown(t *testing.T) {
+	f, _, _, _, _ := newGrantRunEndFixture(t)
+	require.NotNil(t, f.server.shutdownCancel)
+	f.server.shutdownCancel()
+	assert.False(t, f.server.trackGrantRunEnd(), "no run-end is counted once the shutdown context is cancelled")
+}
+
+// TestTriggerGrantFire_RunEndStartRacingClose: run-end starts that are at the gate
+// when Close begins either see shutdown and start nothing, or are counted before Close
+// waits; neither is left to end the binding. The test holds the gate so that both
+// starts and Close meet there in a known order: the starts block on it, Close cancels
+// the shutdown context and blocks on it, then the gate opens.
+func TestTriggerGrantFire_RunEndStartRacingClose(t *testing.T) {
+	f, starter, store, run, grantID := newGrantRunEndFixture(t)
+
+	f.server.grantRunEndMu.Lock()
+	counted := make(chan bool, 1)
+	go func() {
+		ok := f.server.trackGrantRunEnd()
+		if ok {
+			f.server.grantRunEndWG.Done()
+		}
+		counted <- ok
+	}()
+	started := make(chan struct{})
+	go func() {
+		defer close(started)
+		starter.endRunWhenDone(context.Background(), store, run, finishedExecution())
+	}()
+	assert.Never(t, func() bool { return len(counted) > 0 }, 100*time.Millisecond, 10*time.Millisecond,
+		"the shutdown check and the count are made under the gate")
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	closed := make(chan error, 1)
+	go func() { closed <- f.server.Close(closeCtx) }()
+	require.Eventually(t, func() bool { return f.server.shutdownContext().Err() != nil },
+		5*time.Second, 5*time.Millisecond, "Close cancels the shutdown context")
+	f.server.grantRunEndMu.Unlock()
+
+	assert.False(t, <-counted, "a start that waited at the gate while Close began is not counted")
+	<-started
+	require.NoError(t, <-closed)
+	assertGrantRunStaysOpen(t, store, grantID, "a run-end that waited at the gate while Close began does not end the binding")
 }
 
 // grantFireFixture is a fire fixture with a grant-bound trigger over client-1.

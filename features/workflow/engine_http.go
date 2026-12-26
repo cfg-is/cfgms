@@ -5,7 +5,9 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/url"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -75,7 +77,7 @@ func (e *Engine) executeAPIStep(ctx context.Context, step Step, execution *Workf
 	// Use provider registry for API operations
 	response, err := e.providerRegistry.ExecuteOperation(ctx, renderedAPI)
 	if err != nil {
-		return fmt.Errorf("API operation failed: %w", err)
+		return apiStepError(err)
 	}
 
 	// Store API response in variables safely
@@ -87,14 +89,22 @@ func (e *Engine) executeAPIStep(ctx context.Context, step Step, execution *Workf
 	execution.SetVariable(step.Name+"_api_metadata", response.Metadata)
 	e.mutex.Unlock()
 
-	e.logger.Info("API step completed",
-		"step", step.Name,
-		"provider", renderedAPI.Provider,
-		"service", renderedAPI.Service,
-		"operation", renderedAPI.Operation,
-		"success", response.Success)
+	e.logger.Info("API step completed", "step", step.Name, "success", response.Success)
 
 	return nil
+}
+
+// apiStepError is the error of an API step whose operation failed with err. Its start has
+// none of business.StoredErrorValueMarkers, which an older one has. A provider names
+// no rendered field of the step in its errors; the URL of a failed request, which can hold
+// one, is reduced here for every provider.
+func apiStepError(err error) error {
+	err = fmt.Errorf("API operation failed, reason: %w", err)
+	var requestFailed *url.Error
+	if errors.As(err, &requestFailed) {
+		return sanitizeOutboundError(err, requestFailed.URL)
+	}
+	return err
 }
 
 // executeWebhookStep executes a webhook-based workflow step

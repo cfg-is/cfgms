@@ -12,6 +12,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -96,8 +97,28 @@ type Provider struct {
 	grpcConn      *grpc.ClientConn
 	grpcClient    transportpb.StewardTransportClient
 	controlStream grpc.BidiStreamingClient[transportpb.ControlMessage, transportpb.ControlMessage]
-	sendMu        sync.Mutex // serializes writes to controlStream
-	reconnectMu   sync.Mutex // ensures only one reconnectLoop runs at a time
+	// controlSendSlot is a one-place send slot: its holder is the only sender inside
+	// controlStream.Send. Each stream has its own, so a send stuck on an old stream
+	// cannot hold back the new one.
+	controlSendSlot chan struct{}
+	// sendMu guards the fields of the current connection (grpcConn, grpcClient,
+	// controlStream, controlSendSlot, the stream* facts), the reconnect facts
+	// (credGen, dialedGen, dialing, dialWake, dials, closing) and addr while the client
+	// reconnects. It does not serialize sends. Never hold it while waiting for the
+	// slot or inside Send: closing the connection takes it and ends a stuck Send.
+	sendMu sync.Mutex
+	// dialing is true while a goroutine owns the reconnect: at most one runs
+	// reconnectLoop. The owner gives it up only while a stream is published or when
+	// the provider stops, so a lost stream always finds or becomes an owner. The first
+	// dials of Start own nothing: a Reconnect during them starts a loop beside them.
+	dialing bool
+	// dialWake is closed by Reconnect to end the backoff wait in progress.
+	dialWake chan struct{}
+	// dials holds the connection of every dial in progress: a dial of Start and one of the
+	// loop can run together. Reconnect closes them, because their results would not count.
+	dials map[*grpc.ClientConn]struct{}
+	// closing is closed when every connection that Reconnect has dropped is closed.
+	closing       chan struct{}
 	connState     atomic.Int32
 	onStateChange func(ConnectionState)
 
@@ -125,8 +146,14 @@ type Provider struct {
 	// the value current when its dial began (streamGen, under sendMu); a refusal on
 	// a stream dialled before the latest Reconnect may have presented the old
 	// credentials, so it is not a verdict on the new ones and starts no episode.
-	credGen        atomic.Uint64
-	streamGen      uint64
+	// credGen changes only under sendMu, together with the clearing of the stream.
+	credGen   atomic.Uint64
+	streamGen uint64
+	// dialedGen is the credGen of the latest dial. While it is behind credGen, a
+	// Reconnect still waits for its dial.
+	dialedGen uint64
+	// streamReceived is true once a receive loop has taken the published stream.
+	streamReceived bool
 	rejectOnce     sync.Once
 	rejectedCh     chan struct{}
 	rejectErr      error
@@ -147,13 +174,8 @@ type Provider struct {
 	// that opens and is then rejected on its first Recv re-enters reconnectLoop,
 	// so a per-call backoff restarts at the initial interval every cycle and
 	// never grows (Issue #3481).
-	//
-	// Guarded by its own backoffMu rather than reconnectMu, because reconnectMu
-	// is TryLock-ed to mean "a reconnect is already running": briefly holding it
-	// to reset the backoff would make a concurrent reconnectLoop see a false
-	// positive and skip reconnecting altogether.
-	backoffMu          sync.Mutex
 	reconnectBackoff   *backoff
+	backoffMu          sync.Mutex // guards reconnectBackoff
 	quicConfigOverride *quicgo.Config
 
 	// approvalChecker gates reconnecting stewards on the ControlChannel path.
@@ -166,7 +188,7 @@ type Provider struct {
 	// always injects cert.Manager via WithRevocationChecker.
 	revocationChecker CertRevocationChecker
 	// revocationRecheckInterval is how often an open ControlChannel re-checks
-	// its peer serial. Zero means defaultRevocationRecheckInterval.
+	// its peer serial and the approval of its steward. Zero means defaultRevocationRecheckInterval.
 	revocationRecheckInterval time.Duration
 
 	// onConnectHook is called after a steward successfully registers, before the
@@ -583,7 +605,9 @@ func (p *Provider) startServer() error {
 func (p *Provider) startClient() error {
 	p.setState(StateConnecting)
 
-	if err := p.dialInitial(); err != nil {
+	// A Reconnect meanwhile makes the dial in progress fail and has its own loop, which
+	// may have connected the client by the time dialInitial gives up.
+	if err := p.dialInitial(); err != nil && p.getState() != StateConnected {
 		p.setState(StateDisconnected)
 		return err
 	}
@@ -648,20 +672,33 @@ func (p *Provider) noteStreamRefusal(err error, gen uint64) {
 		return
 	}
 	_ = p.markIdentityRejected(err)
-	if gen == p.credGen.Load() {
-		p.notifyIdentityRejected(err)
+	if p.beginRejection(gen) && p.onIdentityRejected != nil {
+		// On its own goroutine, so it can never stall the receive loop.
+		go p.onIdentityRejected(err)
 	}
 }
 
-// notifyIdentityRejected calls the identity-rejected callback for the first
-// refusal of an episode. Further refusals while the episode lasts (the reconnect
-// loop being refused again) are silent. The callback runs on its own goroutine so
-// it can never stall the receive loop.
-func (p *Provider) notifyIdentityRejected(cause error) {
-	if !p.identityRejected.CompareAndSwap(false, true) || p.onIdentityRejected == nil {
+// beginRejection starts a rejection episode for a refusal at generation gen. It reports
+// false when the refusal is older than the latest Reconnect or an episode lasts already
+// (the reconnect loop being refused again). A Reconnect cannot come between the look at
+// the generation and the start: it would end the episode it never saw.
+func (p *Provider) beginRejection(gen uint64) bool {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	return gen == p.credGen.Load() && p.identityRejected.CompareAndSwap(false, true)
+}
+
+// endRejection ends the rejection episode and the escalation of the backoff for a message
+// received at generation gen. A message of a stream older than the latest Reconnect says
+// nothing about the new credentials.
+func (p *Provider) endRejection(gen uint64) {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if gen != p.credGen.Load() {
 		return
 	}
-	go p.onIdentityRejected(cause)
+	p.resetReconnectBackoff()
+	p.identityRejected.Store(false)
 }
 
 // IdentityRejectionActive reports whether the controller's refusal of this
@@ -790,7 +827,9 @@ func (p *Provider) dialInitial() error {
 }
 
 // dialAndOpenStream creates a new gRPC client connection over QUIC and opens the
-// ControlChannel bidi stream. On failure, any partially created connection is closed.
+// ControlChannel bidi stream. On failure, or when the provider was stopped or Reconnect was
+// called meanwhile, the new connection is closed. On success, a connection it replaces is
+// closed.
 func (p *Provider) dialAndOpenStream() error {
 	// Check context before attempting to dial
 	select {
@@ -799,14 +838,13 @@ func (p *Provider) dialAndOpenStream() error {
 	default:
 	}
 
-	// Read addr under sendMu (not mu) because this function is called from
-	// startClient which already holds mu. sendMu serializes with the test
-	// helper restartServerAndRepoint which updates addr under sendMu.
+	// sendMu serializes the read of addr with the test helper restartServerAndRepoint.
 	p.sendMu.Lock()
 	addr := p.addr
+	gen := p.credGen.Load()
+	p.dialedGen = gen
 	p.sendMu.Unlock()
 
-	gen := p.credGen.Load()
 	dialer := quictransport.NewDialer(p.tlsConfig, p.quicConfig())
 
 	conn, err := grpc.NewClient(
@@ -817,61 +855,132 @@ func (p *Provider) dialAndOpenStream() error {
 	if err != nil {
 		return fmt.Errorf("failed to create gRPC client: %w", err)
 	}
-
-	streamCtx := p.ctx
-	if p.hostAttributes != nil {
-		if enc := encodeHostAttrs(p.hostAttributes()); enc != "" {
-			streamCtx = metadata.AppendToOutgoingContext(streamCtx, HostAttrsHeader, enc)
-		}
+	if !p.registerDial(conn, gen) {
+		_ = conn.Close()
+		return errDialSuperseded
 	}
-	stream, err := transportpb.NewStewardTransportClient(conn).ControlChannel(streamCtx)
+	defer p.unregisterDial(conn)
+
+	stream, err := transportpb.NewStewardTransportClient(conn).ControlChannel(p.streamContext())
 	if err != nil {
 		_ = conn.Close()
 		return fmt.Errorf("failed to open ControlChannel: %w", err)
 	}
 
-	var chain []*x509.Certificate
-	if pr, ok := peer.FromContext(stream.Context()); ok {
-		if ti, ok := pr.AuthInfo.(credentials.TLSInfo); ok {
-			chain = ti.State.PeerCertificates
-		}
-	}
-	anchorOK := p.anchorCheck(chain)
+	chain := peerCertChain(stream.Context())
 
 	// The declaration is the stream's first message, sent before the stream is
 	// published for any other send.
 	p.declareCapabilitiesOnStream(stream)
 
+	return p.publishStream(conn, stream, gen, chain)
+}
+
+// errDialSuperseded ends a dial that began before the latest Reconnect: it may have
+// presented the old credentials.
+var errDialSuperseded = errors.New("reconnect was requested during the dial")
+
+// registerDial records conn, dialled at generation gen, so that the next Reconnect ends the
+// dial. It reports false when Reconnect was called since the dial began.
+func (p *Provider) registerDial(conn *grpc.ClientConn, gen uint64) bool {
 	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if gen != p.credGen.Load() {
+		return false
+	}
+	if p.dials == nil {
+		p.dials = make(map[*grpc.ClientConn]struct{})
+	}
+	p.dials[conn] = struct{}{}
+	return true
+}
+
+// unregisterDial forgets conn when its dial has ended.
+func (p *Provider) unregisterDial(conn *grpc.ClientConn) {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	delete(p.dials, conn)
+}
+
+// publishStream makes stream, dialled at generation gen, the current one and closes the
+// connection it replaces. When the provider was stopped or Reconnect was called since the
+// dial began, it closes conn instead and returns an error.
+func (p *Provider) publishStream(conn *grpc.ClientConn, stream grpc.BidiStreamingClient[transportpb.ControlMessage, transportpb.ControlMessage], gen uint64, chain []*x509.Certificate) error {
+	anchorOK := p.anchorCheck(chain)
+
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	// Stop cancels p.ctx before it closes the published connection under sendMu. A
+	// connection published after that would never be closed.
+	err := p.ctx.Err()
+	if err == nil && gen != p.credGen.Load() {
+		err = errDialSuperseded
+	}
+	if err != nil {
+		_ = conn.Close()
+		return err
+	}
+	if replaced := p.withdrawConnLocked(); replaced != nil {
+		_ = replaced.Close()
+	}
 	p.grpcConn = conn
 	p.grpcClient = transportpb.NewStewardTransportClient(conn)
 	p.controlStream = stream
+	p.controlSendSlot = make(chan struct{}, 1)
 	p.streamGen = gen
 	p.streamChain = chain
 	p.streamAnchorOK = anchorOK
-	p.sendMu.Unlock()
-
+	p.streamReceived = false
 	return nil
 }
 
-// clientReceiveLoop reads messages from the ControlChannel and dispatches them.
-// When the stream breaks, it triggers the reconnection loop unless the provider
-// is shutting down.
+// streamContext returns the provider context, carrying the host attributes header when
+// this host reports any.
+func (p *Provider) streamContext() context.Context {
+	if p.hostAttributes == nil {
+		return p.ctx
+	}
+	enc := encodeHostAttrs(p.hostAttributes())
+	if enc == "" {
+		return p.ctx
+	}
+	return metadata.AppendToOutgoingContext(p.ctx, HostAttrsHeader, enc)
+}
+
+// peerCertChain returns the certificate chain the stream's peer presented, or nil
+// when ctx carries no TLS peer.
+func peerCertChain(ctx context.Context) []*x509.Certificate {
+	pr, ok := peer.FromContext(ctx)
+	if !ok {
+		return nil
+	}
+	ti, ok := pr.AuthInfo.(credentials.TLSInfo)
+	if !ok {
+		return nil
+	}
+	return ti.State.PeerCertificates
+}
+
+// clientReceiveLoop reads messages from the published ControlChannel stream and
+// dispatches them. When that stream breaks, it runs the reconnection loop unless the
+// provider is shutting down or the stream is no longer the published one. It returns
+// at once when no stream is published or another receive loop has taken it: after a
+// Reconnect in between, the owner of the reconnect starts the next receive loop.
 func (p *Provider) clientReceiveLoop() {
-	// Capture the stream reference at goroutine start to avoid reading the
-	// field concurrently with closeClientConn/dialAndOpenStream writes.
+	// The stream's facts are captured once: the fields change with the next dial.
 	p.sendMu.Lock()
+	if p.controlStream == nil || p.streamReceived {
+		p.sendMu.Unlock()
+		return
+	}
+	p.streamReceived = true
+	conn := p.grpcConn
 	stream := p.controlStream
 	gen := p.streamGen
 	chain := p.streamChain
 	anchorOK := p.streamAnchorOK
 	p.sendMu.Unlock()
 	peerChain := interfaces.PeerChain(func() []*x509.Certificate { return chain })
-
-	if stream == nil {
-		p.logger.Error("clientReceiveLoop started with nil stream")
-		return
-	}
 
 	for {
 		msg, err := stream.Recv()
@@ -881,33 +990,67 @@ func (p *Provider) clientReceiveLoop() {
 			// Doing it here rather than at stream-open is what keeps a
 			// persistently-refused steward escalating while leaving an ordinary
 			// transport drop reconnecting promptly (Issue #3481).
-			p.resetReconnectBackoff()
-			p.identityRejected.Store(false) // a message ends the rejection episode
+			p.endRejection(gen)
 			p.firstRecvOnce.Do(func() { close(p.firstRecvCh) })
 		}
 		if err != nil {
-			// Record a refusal for awaitAdmission. Reconnection below is unchanged:
-			// a steward refused mid-session keeps retrying, as before (Issue #4532).
+			// The stream is withdrawn before the refusal is recorded: Start returns on the
+			// record, and a refused client must not look connected then.
+			reconnect := p.closeEndedConn(conn)
+			// Reconnection below is unchanged by a refusal: a steward refused mid-session
+			// keeps retrying (Issue #4532).
 			p.noteStreamRefusal(err, gen)
-			select {
-			case <-p.ctx.Done():
-				p.setState(StateDisconnected)
+			if !reconnect {
 				return
-			default:
 			}
-			p.logger.Error("ControlChannel receive error", "error", logging.SanitizeLogValue(err.Error()))
-			p.setState(StateDisconnected)
-			p.mu.Lock()
-			p.lastDisconnectedAt = time.Now()
-			p.mu.Unlock()
-
-			p.closeClientConn()
-			p.reconnectLoop()
+			if p.ctx.Err() == nil {
+				p.logger.Error("ControlChannel receive error", "error", logging.SanitizeLogValue(err.Error()))
+			}
+			// Ends at once when the provider stops.
+			p.reconnectLost()
 			return
 		}
 
 		p.dispatchInbound(msg, peerChain, anchorOK)
 	}
+}
+
+// closeEndedConn closes conn, whose stream has ended, and withdraws it. It reports true when
+// the caller now owns the reconnect. It reports false when conn is no longer the published
+// connection (another one replaced it, or Reconnect or Stop withdrew it) or when the
+// reconnect has an owner already. A second reconnect would only take down the new one.
+//
+// It closes conn before it releases sendMu. Otherwise a Stop in between would find no
+// connection to close and return while conn is still open.
+func (p *Provider) closeEndedConn(conn *grpc.ClientConn) (reconnect bool) {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.grpcConn != conn {
+		return false
+	}
+	p.withdrawConnLocked()
+	_ = conn.Close()
+	return p.claimReconnectLocked()
+}
+
+// withdrawConnLocked clears the published connection and its stream and returns the
+// connection, or nil without one. The caller holds sendMu and closes the connection, which
+// ends the stream. CloseSend would race with the Recv in clientReceiveLoop.
+func (p *Provider) withdrawConnLocked() *grpc.ClientConn {
+	conn := p.grpcConn
+	p.controlStream = nil
+	p.grpcConn = nil
+	return conn
+}
+
+// claimReconnectLocked makes the caller the owner of the reconnect and reports true, or
+// reports false when it has an owner already. The caller holds sendMu.
+func (p *Provider) claimReconnectLocked() bool {
+	if p.dialing {
+		return false
+	}
+	p.dialing = true
+	return true
 }
 
 // dispatchInbound is the client receive switch. Command goes to the normal
@@ -1130,6 +1273,21 @@ func lossCodesValid(codes []string) bool {
 func (p *Provider) nextReconnectBackoff() (time.Duration, int) {
 	p.backoffMu.Lock()
 	defer p.backoffMu.Unlock()
+	b := p.reconnectBackoffLocked()
+	return b.next(), b.attempt
+}
+
+// firstReconnectBackoff returns the wait of a first attempt and leaves the escalation
+// as it is.
+func (p *Provider) firstReconnectBackoff() time.Duration {
+	p.backoffMu.Lock()
+	defer p.backoffMu.Unlock()
+	first := *p.reconnectBackoffLocked()
+	first.reset()
+	return first.next()
+}
+
+func (p *Provider) reconnectBackoffLocked() *backoff {
 	if p.reconnectBackoff == nil {
 		p.reconnectBackoff = defaultBackoff()
 		if p.backoffOverride != nil {
@@ -1141,7 +1299,7 @@ func (p *Provider) nextReconnectBackoff() (time.Duration, int) {
 			}
 		}
 	}
-	return p.reconnectBackoff.next(), p.reconnectBackoff.attempt
+	return p.reconnectBackoff
 }
 
 // resetReconnectBackoff clears the escalating reconnect backoff after a stream
@@ -1154,53 +1312,26 @@ func (p *Provider) resetReconnectBackoff() {
 	}
 }
 
+// reconnectLost reports the loss of the connection and dials a new one. The caller owns
+// the reconnect.
+func (p *Provider) reconnectLost() {
+	p.setState(StateDisconnected)
+	p.mu.Lock()
+	p.lastDisconnectedAt = time.Now()
+	p.mu.Unlock()
+
+	p.reconnectLoop()
+}
+
 // reconnectLoop attempts to re-establish the ControlChannel with exponential backoff.
-// It runs until either a connection is established or the provider context is cancelled.
-// TryLock ensures only one reconnectLoop is active at a time: when Reconnect() closes
-// the connection, both the new goroutine and the existing clientReceiveLoop race to call
-// reconnectLoop; the loser returns immediately, letting the winner own reconnection.
+// The caller owns the reconnect (claimReconnectLocked). The loop gives it up when a stream
+// dialled after the latest Reconnect is published, or when the provider stops.
 func (p *Provider) reconnectLoop() {
-	if !p.reconnectMu.TryLock() {
-		return
-	}
-	defer p.reconnectMu.Unlock()
-
 	for {
-		select {
-		case <-p.ctx.Done():
-			p.setState(StateDisconnected)
-			return
-		default:
+		attempt, ok := p.waitToDial()
+		if !ok {
+			break
 		}
-
-		p.setState(StateReconnecting)
-		p.reconnectAttempts.Add(1)
-
-		wait, attempt := p.nextReconnectBackoff()
-
-		// Read addr under sendMu — restartServerAndRepoint writes p.addr under sendMu,
-		// so reads outside sendMu are a data race (same pattern as dialAndOpenStream).
-		p.sendMu.Lock()
-		addr := p.addr
-		p.sendMu.Unlock()
-
-		p.logger.Info("reconnecting to controller",
-			"attempt", attempt,
-			"backoff", wait,
-			"addr", logging.SanitizeLogValue(addr),
-		)
-
-		// Wait for backoff duration or cancellation
-		timer := time.NewTimer(wait)
-		select {
-		case <-p.ctx.Done():
-			timer.Stop()
-			p.setState(StateDisconnected)
-			return
-		case <-timer.C:
-		}
-
-		// Attempt to reconnect
 		if err := p.dialAndOpenStream(); err != nil {
 			p.logger.Warn("reconnection failed", "error", logging.SanitizeLogValue(err.Error()), "attempt", attempt)
 			continue
@@ -1217,49 +1348,150 @@ func (p *Provider) reconnectLoop() {
 		p.lastConnectedAt = time.Now()
 		p.mu.Unlock()
 
-		// Re-read addr under sendMu for the success log — addr may have changed
-		// if restartServerAndRepoint updated it during the backoff window.
-		p.sendMu.Lock()
-		addr = p.addr
-		p.sendMu.Unlock()
-
+		addr, ok := p.releaseReconnect()
+		if !ok {
+			continue
+		}
 		p.logger.Info("reconnected to controller", "addr", logging.SanitizeLogValue(addr), "steward_id", logging.SanitizeLogValue(p.stewardID))
 
-		// Restart the receive loop (which will call reconnectLoop again if it breaks)
+		// The receive loop starts only after the release, so when its stream breaks it
+		// can become the next owner.
 		go p.clientReceiveLoop()
 		return
 	}
+
+	p.sendMu.Lock()
+	p.dialing = false
+	p.sendMu.Unlock()
+	p.setState(StateDisconnected)
+}
+
+// releaseReconnect gives up the ownership of the reconnect and reports the address when a
+// stream dialled after the latest Reconnect is published. Otherwise ok is false and the
+// caller stays the owner: it has to dial again.
+func (p *Provider) releaseReconnect() (addr string, ok bool) {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.controlStream == nil || p.streamGen != p.credGen.Load() {
+		return "", false
+	}
+	p.dialing = false
+	return p.addr, true
+}
+
+// waitToDial waits out the backoff before the next dial and returns the attempt number.
+// ok is false when the provider stops. A Reconnect that has not had its dial yet cuts the
+// wait to that of a first attempt, also when it arrives during the wait. The escalation
+// still takes its step, so a client that stays refused is not back to its first waits
+// (Issue #3481).
+func (p *Provider) waitToDial() (attempt int, ok bool) {
+	if p.ctx.Err() != nil {
+		return attempt, false
+	}
+	p.setState(StateReconnecting)
+	p.reconnectAttempts.Add(1)
+
+	wait, attempt := p.nextReconnectBackoff()
+	addr, wake := p.armDialWake()
+	if wake == nil {
+		wait = p.firstReconnectBackoff()
+	}
+	p.logger.Info("reconnecting to controller",
+		"attempt", attempt,
+		"backoff", wait,
+		"addr", logging.SanitizeLogValue(addr),
+	)
+
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case <-p.ctx.Done():
+		return attempt, false
+	case <-timer.C:
+		return attempt, true
+	case <-wake:
+	}
+
+	wait = p.firstReconnectBackoff()
+	p.logger.Info("reconnect requested during the backoff", "attempt", attempt, "backoff", wait)
+	timer.Reset(wait)
+	select {
+	case <-p.ctx.Done():
+		return attempt, false
+	case <-timer.C:
+		return attempt, true
+	}
+}
+
+// armDialWake returns the address of the next dial and a channel that the next Reconnect
+// closes. The channel is nil when a Reconnect already waits for that dial.
+func (p *Provider) armDialWake() (addr string, wake <-chan struct{}) {
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.dialedGen != p.credGen.Load() {
+		return p.addr, nil
+	}
+	p.dialWake = make(chan struct{})
+	return p.addr, p.dialWake
 }
 
 // Reconnect tears down the current connection and re-establishes it without
 // cancelling p.ctx. Only valid in client mode; returns an error in server mode.
-// Closes the gRPC connection (via closeClientConn) then launches reconnectLoop
-// so the provider re-dials and restarts clientReceiveLoop on success.
+// A reconnectLoop that runs already dials again for this call; otherwise Reconnect
+// starts one.
 func (p *Provider) Reconnect(_ context.Context) error {
 	if p.mode != ModeClient {
 		return fmt.Errorf("Reconnect called on server-mode provider")
 	}
+	p.sendMu.Lock()
 	// New credentials are being presented, so a refusal of them is a new episode.
 	p.credGen.Add(1)
 	p.identityRejected.Store(false)
-	p.closeClientConn()
-	go p.reconnectLoop()
+	dropped := []*grpc.ClientConn{p.withdrawConnLocked()}
+	for conn := range p.dials {
+		dropped = append(dropped, conn)
+	}
+	p.dials = nil
+	closed, earlier := make(chan struct{}), p.closing
+	p.closing = closed
+	if p.dialWake != nil {
+		close(p.dialWake)
+		p.dialWake = nil
+	}
+	if p.claimReconnectLocked() {
+		go p.reconnectLost()
+	}
+	p.sendMu.Unlock()
+
+	// Closing waits up to 5 s for a send that is stuck on a dead path. The new dial does not
+	// wait for it, and neither does the caller: it would see a refusal of the new
+	// credentials only after that.
+	go func() {
+		defer close(closed)
+		for _, conn := range dropped {
+			if conn != nil {
+				_ = conn.Close()
+			}
+		}
+		if earlier != nil {
+			<-earlier
+		}
+	}()
 	return nil
 }
 
-// closeClientConn closes the current gRPC connection and clears the stream reference.
+// closeClientConn closes the current gRPC connection and clears the stream reference. It
+// returns when the connections that Reconnect dropped are closed too.
 func (p *Provider) closeClientConn() {
 	p.sendMu.Lock()
-	// Nil the stream reference first to prevent new sends. Don't call
-	// CloseSend — it races with concurrent Recv in clientReceiveLoop.
-	// Closing the gRPC conn below will terminate the stream.
-	p.controlStream = nil
-	conn := p.grpcConn
-	p.grpcConn = nil
+	conn, closing := p.withdrawConnLocked(), p.closing
 	p.sendMu.Unlock()
 
 	if conn != nil {
 		_ = conn.Close()
+	}
+	if closing != nil {
+		<-closing
 	}
 }
 
@@ -1276,22 +1508,48 @@ func (p *Provider) setState(state ConnectionState) {
 	}
 }
 
-// getState returns the current connection state.
+// getState returns the current connection state. A client is connected exactly while a
+// stream is published. The reported state follows a little later, and out of order when a
+// Reconnect overlaps Start.
 func (p *Provider) getState() ConnectionState {
-	return ConnectionState(p.connState.Load())
+	p.sendMu.Lock()
+	published := p.controlStream != nil
+	p.sendMu.Unlock()
+	if published {
+		return StateConnected
+	}
+	if state := ConnectionState(p.connState.Load()); state != StateConnected {
+		return state
+	}
+	return StateDisconnected
 }
 
-// sendControlMessage sends a ControlMessage on the client stream under sendMu.
-// It handles the TOCTOU race where closeClientConn may nil the stream between
-// the checkClientConnected call and the actual send.
-func (p *Provider) sendControlMessage(msg *transportpb.ControlMessage) error {
+// sendControlMessage sends msg on the client stream that is current when it is called.
+// sendMu covers only reading the stream and its slot; the slot keeps at most one
+// Send running on that stream. A free slot is taken even when ctx has ended. ctx
+// bounds the wait for a taken slot, not a Send in progress, which ends when it
+// completes or its stream ends. msg never moves to a later stream: once its stream
+// has ended, Send returns an error and the caller handles it.
+func (p *Provider) sendControlMessage(ctx context.Context, msg *transportpb.ControlMessage) error {
 	p.sendMu.Lock()
-	stream := p.controlStream
+	stream, slot := p.controlStream, p.controlSendSlot
 	p.sendMu.Unlock()
 
+	// The stream may have been cleared after the caller's checkClientConnected.
 	if stream == nil {
 		return fmt.Errorf("provider is %s", p.getState())
 	}
+
+	select {
+	case slot <- struct{}{}:
+	default:
+		select {
+		case slot <- struct{}{}:
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for the control stream: %w", ctx.Err())
+		}
+	}
+	defer func() { <-slot }()
 	return stream.Send(msg)
 }
 
@@ -1559,7 +1817,7 @@ func (p *Provider) handleCommand(handler pendingcmd.Handler, sc *types.SignedCom
 			}
 		}
 	}()
-	if err := handler(p.ctx, sc); err != nil {
+	if err := pendingcmd.Deliver(p.ctx, handler, sc); err != nil {
 		p.logger.Error("command handler error",
 			"command_id", logging.SanitizeLogValue(sc.Command.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
@@ -1584,7 +1842,7 @@ func (p *Provider) PublishEvent(ctx context.Context, event *types.Event) error {
 		Payload: &transportpb.ControlMessage_Event{Event: eventToProto(event)},
 	}
 
-	if err := p.sendControlMessage(msg); err != nil {
+	if err := p.sendControlMessage(ctx, msg); err != nil {
 		p.deliveryFailures.Add(1)
 		return fmt.Errorf("failed to publish event: %w", err)
 	}
@@ -1626,7 +1884,7 @@ func (p *Provider) SendHeartbeat(ctx context.Context, heartbeat *types.Heartbeat
 		Payload: &transportpb.ControlMessage_Heartbeat{Heartbeat: heartbeatToProto(heartbeat)},
 	}
 
-	if err := p.sendControlMessage(msg); err != nil {
+	if err := p.sendControlMessage(ctx, msg); err != nil {
 		p.deliveryFailures.Add(1)
 		return fmt.Errorf("failed to send heartbeat: %w", err)
 	}
@@ -1649,6 +1907,7 @@ func (p *Provider) SendCapabilities(ctx context.Context, caps *types.StewardCapa
 	cp := *caps
 	cp.CommandTypes = append([]int32(nil), caps.CommandTypes...)
 	cp.SigningPayloadVersions = append([]uint32(nil), caps.SigningPayloadVersions...)
+	cp.Features = append([]string(nil), caps.Features...)
 	p.declaredCapsMu.Lock()
 	p.declaredCaps = &cp
 	p.declaredCapsMu.Unlock()
@@ -1660,7 +1919,7 @@ func (p *Provider) SendCapabilities(ctx context.Context, caps *types.StewardCapa
 	msg := &transportpb.ControlMessage{
 		Payload: &transportpb.ControlMessage_Capabilities{Capabilities: capabilitiesToProto(&cp)},
 	}
-	if err := p.sendControlMessage(msg); err != nil {
+	if err := p.sendControlMessage(ctx, msg); err != nil {
 		p.deliveryFailures.Add(1)
 		return fmt.Errorf("failed to send capabilities: %w", err)
 	}
@@ -1736,7 +1995,7 @@ func (p *Provider) SendResponse(ctx context.Context, response *types.Response) e
 		Payload: &transportpb.ControlMessage_Response{Response: responseToProto(response)},
 	}
 
-	if err := p.sendControlMessage(msg); err != nil {
+	if err := p.sendControlMessage(ctx, msg); err != nil {
 		p.deliveryFailures.Add(1)
 		return fmt.Errorf("failed to send response: %w", err)
 	}
@@ -2189,9 +2448,9 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 		go s.runOnConnectHook(stream.Context(), stewardID)
 	}
 
-	// Close the stream if the peer serial is revoked while it is open. Returning
-	// from the handler cancels the stream context, which unblocks Recv.
-	tick, stopTick := s.revocationTick(peerSerial)
+	// Close the stream once its steward is no longer admitted. Returning from the
+	// handler cancels the stream context, which unblocks Recv.
+	tick, stopTick := s.provider.admissionTick(peerSerial)
 	defer stopTick()
 	for {
 		select {
@@ -2200,34 +2459,11 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 		case evictErr := <-evictCh:
 			return evictErr
 		case <-tick:
-			revoked, rErr := s.provider.revocationChecker.IsRevoked(peerSerial)
-			if rErr != nil {
-				// A transient store error must not tear down the whole fleet;
-				// the next tick retries and new admissions still fail closed.
-				s.provider.logger.Error("revocation re-check failed, keeping stream open",
-					"steward_id", logging.SanitizeLogValue(stewardID),
-					"error", logging.SanitizeLogValue(rErr.Error()))
-				continue
-			}
-			if revoked {
-				s.provider.logger.Warn("closing steward ControlChannel: certificate revoked",
-					"steward_id", logging.SanitizeLogValue(stewardID),
-					"serial", logging.SanitizeLogValue(peerSerial))
-				return status.Error(codes.PermissionDenied, "client certificate revoked")
+			if err := s.provider.recheckAdmission(stream.Context(), stewardID, peerSerial); err != nil {
+				return err
 			}
 		}
 	}
-}
-
-// revocationTick returns the channel on which an open stream re-checks its peer
-// serial, and a function that stops it. The channel is nil, and never fires, when
-// there is no serial or no revocation checker.
-func (s *transportServer) revocationTick(peerSerial string) (<-chan time.Time, func()) {
-	if peerSerial == "" || s.provider.revocationChecker == nil {
-		return nil, func() {}
-	}
-	ticker := time.NewTicker(s.provider.recheckInterval())
-	return ticker.C, ticker.Stop
 }
 
 // runOnConnectHook runs the on-connect hook for an admitted ControlChannel. A

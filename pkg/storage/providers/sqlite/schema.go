@@ -9,12 +9,16 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
-const currentSchemaVersion = 2
+// currentSchemaVersion is the version recordSchemaVersion writes. Version 7 records that
+// a database that an earlier version wrote was marked for compaction once. An earlier
+// version has fewer or no triggers on workflow_executions (executionEraseTriggersDDL), so
+// a payload that was changed or deleted may have left bytes in the file without a mark.
+const currentSchemaVersion = 7
 
 // tableExists reports whether the named table is present in the SQLite catalog.
 func tableExists(ctx context.Context, db *sql.DB, name string) (bool, error) {
@@ -88,9 +92,11 @@ func backfillAuditEntries(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-// backfillPushRecords adds the authorized-target column to a pre-existing
-// push_records table. Existing rows read back with no targets, so a pending
-// push written before the column existed is failed on resume. Idempotent.
+// backfillPushRecords adds the authorized-target and crossing-boundary columns to a
+// pre-existing push_records table. A row written before the first column existed reads
+// back with no targets, so a pending push is failed on resume. A row written before the
+// second reads back with an unknown crossing boundary, so it is not delivered below root
+// after the request. Idempotent.
 func backfillPushRecords(ctx context.Context, db *sql.DB) error {
 	exists, err := tableExists(ctx, db, "push_records")
 	if err != nil {
@@ -99,16 +105,21 @@ func backfillPushRecords(ctx context.Context, db *sql.DB) error {
 	if !exists {
 		return nil
 	}
-	present, err := columnExists(ctx, db, "push_records", "target_steward_ids")
-	if err != nil {
-		return fmt.Errorf("sqlite: push record back-fill column probe failed: %w", err)
-	}
-	if present {
-		return nil
-	}
-	const ddl = `ALTER TABLE push_records ADD COLUMN target_steward_ids TEXT NOT NULL DEFAULT ''`
-	if _, err := db.ExecContext(ctx, ddl); err != nil {
-		return fmt.Errorf("sqlite: push_records back-fill failed: %w\nSQL: %s", err, ddl)
+	for _, c := range [][2]string{
+		{"target_steward_ids", `ALTER TABLE push_records ADD COLUMN target_steward_ids TEXT NOT NULL DEFAULT ''`},
+		{"crossing_boundary", `ALTER TABLE push_records ADD COLUMN crossing_boundary TEXT NOT NULL DEFAULT ''`},
+	} {
+		column, ddl := c[0], c[1]
+		present, err := columnExists(ctx, db, "push_records", column)
+		if err != nil {
+			return fmt.Errorf("sqlite: push record back-fill column probe failed (%s): %w", column, err)
+		}
+		if present {
+			continue
+		}
+		if _, err := db.ExecContext(ctx, ddl); err != nil {
+			return fmt.Errorf("sqlite: push_records back-fill failed: %w\nSQL: %s", err, ddl)
+		}
 	}
 	return nil
 }
@@ -175,40 +186,10 @@ func backfillTenantCrossings(ctx context.Context, db *sql.DB) error {
 // connection, so the write lock is taken up front (modernc.org/sqlite does not always
 // honour busy_timeout for a lock upgrade inside a deferred transaction).
 func execImmediate(ctx context.Context, db *sql.DB, query string, args ...any) error {
-	return inImmediateTx(ctx, db, func(conn *sql.Conn) error {
+	return sqlitefile.InImmediateTx(ctx, db, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(ctx, query, args...)
 		return err
 	})
-}
-
-// inImmediateTx runs fn inside a BEGIN IMMEDIATE transaction on a dedicated connection
-// and commits when fn returns nil; otherwise it rolls back. The write lock is taken
-// before fn reads, so no other writer can commit between fn's read and its write.
-func inImmediateTx(ctx context.Context, db *sql.DB, fn func(conn *sql.Conn) error) error {
-	conn, err := db.Conn(ctx)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = conn.Close() }()
-	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
-		return err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			rollbackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			_, _ = conn.ExecContext(rollbackCtx, `ROLLBACK`)
-		}
-	}()
-	if err := fn(conn); err != nil {
-		return err
-	}
-	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
-		return err
-	}
-	committed = true
-	return nil
 }
 
 // backfillStewardColumns adds the four registration-refresh identity columns and
@@ -238,6 +219,26 @@ func backfillStewardColumns(ctx context.Context, db *sql.DB) error {
 		{"launcher_sha256", `ALTER TABLE stewards ADD COLUMN launcher_sha256 TEXT NOT NULL DEFAULT ''`},
 		{"launcher_change_state", `ALTER TABLE stewards ADD COLUMN launcher_change_state TEXT NOT NULL DEFAULT ''`},
 		{"launcher_change_version", `ALTER TABLE stewards ADD COLUMN launcher_change_version TEXT NOT NULL DEFAULT ''`},
+		{"launcher_declared_version", `ALTER TABLE stewards ADD COLUMN launcher_declared_version TEXT NOT NULL DEFAULT ''`},
+		{"launcher_placement_state", `ALTER TABLE stewards ADD COLUMN launcher_placement_state TEXT NOT NULL DEFAULT ''`},
+		{"launcher_placement_error", `ALTER TABLE stewards ADD COLUMN launcher_placement_error TEXT NOT NULL DEFAULT ''`},
+		{"last_run", `ALTER TABLE stewards ADD COLUMN last_run TEXT NOT NULL DEFAULT ''`},
+	})
+}
+
+// backfillRoleQuerySet adds rbac_roles.query_set_id to a database created
+// without it. Existing rows get the default, and an earlier version, which does
+// not name the column, still opens and writes the table.
+func backfillRoleQuerySet(ctx context.Context, db *sql.DB) error {
+	exists, err := tableExists(ctx, db, "rbac_roles")
+	if err != nil {
+		return fmt.Errorf("sqlite: role back-fill probe failed: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+	return addMissingColumns(ctx, db, "rbac_roles", []columnDDL{
+		{"query_set_id", `ALTER TABLE rbac_roles ADD COLUMN query_set_id TEXT NOT NULL DEFAULT 'minimal-technician'`},
 	})
 }
 
@@ -705,6 +706,7 @@ func runSchemaBackfills(ctx context.Context, db *sql.DB) error {
 		backfillCaseColumns,
 		backfillCommandDeliveryColumns,
 		backfillPendingRefreshCSR,
+		backfillRoleQuerySet,
 	}
 	for _, backfill := range backfills {
 		if err := backfill(ctx, db); err != nil {
@@ -716,7 +718,7 @@ func runSchemaBackfills(ctx context.Context, db *sql.DB) error {
 
 // initializeSchema creates all tables and tracks schema version.
 // It is safe to call multiple times (all statements use IF NOT EXISTS).
-// All DDL statements are executed inside a single transaction to reduce WAL
+// All DDL statements and the version record run in a single transaction to reduce WAL
 // write cycles — particularly important on Windows where each individual
 // transaction requires a full file-lock round-trip via the WAL SHM mechanism.
 func initializeSchema(ctx context.Context, db *sql.DB) error {
@@ -849,10 +851,28 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			child_role_ids   TEXT NOT NULL DEFAULT '[]',
 			inheritance_type INTEGER NOT NULL DEFAULT 0,
 			created_at       INTEGER NOT NULL DEFAULT 0,
-			updated_at       INTEGER NOT NULL DEFAULT 0
+			updated_at       INTEGER NOT NULL DEFAULT 0,
+			query_set_id     TEXT NOT NULL DEFAULT 'minimal-technician'
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_rbac_roles_tenant_id      ON rbac_roles(tenant_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_rbac_roles_is_system_role  ON rbac_roles(is_system_role)`,
+
+		// Custom query sets; the shipped sets are defined in code.
+		`CREATE TABLE IF NOT EXISTS rbac_query_sets (
+			id          TEXT PRIMARY KEY,
+			tenant_id   TEXT NOT NULL,
+			name        TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			fact_kinds  TEXT NOT NULL DEFAULT '[]',
+			table_names TEXT NOT NULL DEFAULT '[]',
+			allow_raw   INTEGER NOT NULL DEFAULT 0,
+			version     INTEGER NOT NULL,
+			created_at  INTEGER NOT NULL,
+			updated_at  INTEGER NOT NULL
+		)`,
+		// A name is unique in its tenant, ignoring letter case; the index also serves
+		// the listing by tenant.
+		`CREATE UNIQUE INDEX IF NOT EXISTS idx_rbac_query_sets_tenant_name ON rbac_query_sets(tenant_id, name COLLATE NOCASE)`,
 
 		// RBAC subjects
 		`CREATE TABLE IF NOT EXISTS rbac_subjects (
@@ -943,7 +963,11 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			launcher_version     TEXT NOT NULL DEFAULT '',
 			launcher_sha256      TEXT NOT NULL DEFAULT '',
 			launcher_change_state   TEXT NOT NULL DEFAULT '',
-			launcher_change_version TEXT NOT NULL DEFAULT ''
+			launcher_change_version TEXT NOT NULL DEFAULT '',
+			launcher_declared_version TEXT NOT NULL DEFAULT '',
+			launcher_placement_state  TEXT NOT NULL DEFAULT '',
+			launcher_placement_error  TEXT NOT NULL DEFAULT '',
+			last_run             TEXT NOT NULL DEFAULT ''
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_stewards_status    ON stewards(status)`,
 		`CREATE INDEX IF NOT EXISTS idx_stewards_last_seen ON stewards(last_seen)`,
@@ -1016,6 +1040,7 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			basic_pass_ref   TEXT NOT NULL DEFAULT '',
 			payload          BLOB NOT NULL DEFAULT ''
 		)`,
+		createTriggerScheduleClaims,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_tenant_id ON triggers(tenant_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_type      ON triggers(type)`,
 		`CREATE INDEX IF NOT EXISTS idx_triggers_status    ON triggers(status)`,
@@ -1032,6 +1057,7 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			initiated_by TEXT NOT NULL,
 			data         BLOB NOT NULL,
 			target_steward_ids TEXT NOT NULL DEFAULT '',
+			crossing_boundary  TEXT NOT NULL DEFAULT '',
 			created_at   TEXT NOT NULL,
 			updated_at   TEXT NOT NULL
 		)`,
@@ -1349,49 +1375,105 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 		`CREATE INDEX IF NOT EXISTS idx_case_content_case_id ON case_content(case_id)`,
 	}
 
+	statements = append(statements, sessionProofIDsDDL, sqlitefile.EraseTablesDDL)
+	statements = append(statements, sqlitefile.EraseTriggersDDL("triggers", "id", "payload", business.SealedTriggerConfigPrefix)...)
+	statements = append(statements, executionEraseTriggersDDL()...)
+	create := func(conn sqlConn) error { return createSchema(ctx, conn, statements) }
+
+	// A database that has the schema is only read, so it opens while another connection
+	// holds the write lock. A deferred transaction that has read cannot wait for that
+	// lock when it has something to write after all, so it starts over with the lock.
+	err := inDeferredTx(ctx, db, create)
+	if isBusyErr(err) {
+		err = retryOnBusy(ctx, func() error {
+			return sqlitefile.InImmediateTx(ctx, db, func(conn *sql.Conn) error { return create(conn) })
+		})
+	}
+	return err
+}
+
+// executionEraseTriggersDDL returns the SQL triggers for what the background cleanup
+// changes in a stored execution: a run signature in the run origin, and texts with one of
+// business.StoredErrorValueMarkers in the errors of the run and of its steps.
+func executionEraseTriggersDDL() []string {
+	const table = "workflow_executions"
+	key := []string{"tenant_id", "execution_id"}
+	errorsOf := func(json string) string {
+		return sqlitefile.JSONFields(json, "error", "error_details", "retry_attempts")
+	}
+	withErrors := func(json string) string {
+		return errorsOf(json) + " || coalesce((SELECT group_concat(" + errorsOf("step.value") +
+			") FROM json_each(" + json + ", '$.step_results') AS step WHERE step.type = 'object'), '')"
+	}
+	statements := sqlitefile.EraseMarkedTriggersDDL(table, table, key, "payload", business.StoredRunSignatureMarker,
+		func(json string) string { return sqlitefile.JSONFields(json, "run_origin") })
+	for i, marker := range business.StoredErrorValueMarkers {
+		name := fmt.Sprintf("%s_error_text%d", table, i)
+		statements = append(statements, sqlitefile.EraseMarkedTriggersDDL(name, table, key, "payload", marker, withErrors)...)
+	}
+	return statements
+}
+
+// sqlConn is what createSchema uses of a transaction and of a connection in one.
+type sqlConn interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+func inDeferredTx(ctx context.Context, db *sql.DB, fn func(conn sqlConn) error) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("schema: failed to begin initialization transaction: %w", err)
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_ = tx.Rollback()
-		}
-	}()
-
-	statements = append(statements, sessionProofIDsDDL)
-
-	for _, stmt := range statements {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("schema statement failed: %w\nSQL: %s", err, stmt)
-		}
+	defer func() { _ = tx.Rollback() }()
+	if err := fn(tx); err != nil {
+		return err
 	}
-
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("schema: failed to commit initialization: %w", err)
 	}
-	committed = true
-
-	// Record or verify schema version (runs after DDL is committed).
-	if err := recordSchemaVersion(ctx, db); err != nil {
-		return fmt.Errorf("failed to record schema version: %w", err)
-	}
-
 	return nil
 }
 
-func recordSchemaVersion(ctx context.Context, db *sql.DB) error {
-	var count int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_version").Scan(&count); err != nil {
-		return fmt.Errorf("failed to count schema versions: %w", err)
+// createSchema runs the statements and records the schema version in the transaction
+// of conn, so that another opener finds either an empty database or a complete one.
+func createSchema(ctx context.Context, conn sqlConn, statements []string) error {
+	var tables int
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'`).Scan(&tables); err != nil {
+		return fmt.Errorf("schema: failed to count tables: %w", err)
 	}
-	if count > 0 {
+	for _, stmt := range statements {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("schema statement failed: %w\nSQL: %s", err, stmt)
+		}
+	}
+	if err := recordSchemaVersion(ctx, conn, tables > 0); err != nil {
+		return fmt.Errorf("failed to record schema version: %w", err)
+	}
+	return nil
+}
+
+// recordSchemaVersion records currentSchemaVersion. existed says that the database had
+// tables before this build opened it. Such a database is marked for compaction, once,
+// whatever is converted in it later: values that were changed or deleted before leave
+// older bytes in the file too. The run store of the same file compacts it
+// (RunStoreSQL.eraseReplaced in features/controller/run).
+func recordSchemaVersion(ctx context.Context, conn sqlConn, existed bool) error {
+	var version int
+	err := conn.QueryRowContext(ctx, `SELECT version FROM schema_version WHERE id = 1`).Scan(&version)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("failed to read the schema version: %w", err)
+	}
+	if version >= currentSchemaVersion {
 		return nil // already recorded
 	}
-	_, err := db.ExecContext(ctx,
-		`INSERT INTO schema_version (id, version, applied_at) VALUES (1, ?, ?)`,
-		currentSchemaVersion, formatTime(nowUTC()),
-	)
+	if existed {
+		if _, err := conn.ExecContext(ctx, sqlitefile.MarkForCompaction); err != nil {
+			return fmt.Errorf("failed to mark the database for compaction: %w", err)
+		}
+	}
+	_, err = conn.ExecContext(ctx, `INSERT INTO schema_version (id, version, applied_at) VALUES (1, ?, ?)
+		ON CONFLICT (id) DO UPDATE SET version = excluded.version, applied_at = excluded.applied_at`,
+		currentSchemaVersion, formatTime(nowUTC()))
 	return err
 }

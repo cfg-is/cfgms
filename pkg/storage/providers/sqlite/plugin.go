@@ -156,8 +156,7 @@ func (p *SQLiteProvider) Available() (bool, error) {
 // pool connection and the pragma never propagates to siblings. Under
 // concurrent load (TestSQLite_TwoStoreInstances_ConcurrentWrites_NoCorruption
 // hit this on Windows CI) a sibling connection without busy_timeout would
-// return SQLITE_BUSY immediately on lock contention, defeating the 5s
-// retry budget. modernc.org/sqlite applies _pragma= tokens at every
+// return SQLITE_BUSY immediately on lock contention. modernc.org/sqlite applies _pragma= tokens at every
 // connection open via its ConnectionHook, so every pool connection ends
 // up with the pragmas applied.
 //
@@ -169,15 +168,10 @@ func (p *SQLiteProvider) Available() (bool, error) {
 // at openAndInit" (the Linux CI failure mode in
 // TestSQLite_TwoProcesses_ConcurrentWrites_NoCorruption).
 func openDB(path string) (*sql.DB, error) {
-	// busy_timeout 15s (was 5s): TestSQLite_TwoProcesses_ConcurrentWrites
-	// occasionally failed on Windows CI runners with SQLITE_BUSY mid-loop
-	// (e.g. iter 25 of 500). The 5s budget was sometimes exhausted by a
-	// single contended commit on CI's I/O. 15s is still small relative to
-	// real-world controller batch commits and gives Windows CI's I/O
-	// variance enough headroom without hiding genuine deadlocks (those
-	// would still surface after 15s).
+	// How long a connection waits for a lock, and why, is documented at
+	// sqlitefile.LockWait; every pool on the file uses the same value.
 	// File-backed databases use WAL for genuine multi-connection concurrency.
-	const filePragmas = "_pragma=busy_timeout(15000)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(on)"
+	filePragmas := sqlitefile.LockWaitPragma() + "&_pragma=journal_mode(WAL)&_pragma=foreign_keys(on)"
 	// In-memory databases are pinned to a single connection (pinToOneConnection), so
 	// neither WAL nor shared-cache buys anything: one connection can never
 	// contend with itself. Shared-cache in-memory is actively harmful — it
@@ -191,7 +185,7 @@ func openDB(path string) (*sql.DB, error) {
 	// the default rollback journal removes the shared-cache lock manager from
 	// the picture entirely while preserving per-pool isolation and data sharing
 	// across all stores that hold the same *sql.DB.
-	const memPragmas = "_pragma=busy_timeout(15000)&_pragma=foreign_keys(on)"
+	memPragmas := sqlitefile.LockWaitPragma() + "&_pragma=foreign_keys(on)"
 
 	// In memory exactly when SQLite would open path in memory (see
 	// sqlitefile.IsMemoryDSN); any other path, whatever text it holds, is a file.
@@ -602,14 +596,33 @@ func (p *SQLiteProvider) CreateAlertStore(_ map[string]interface{}) (business.Al
 
 // OpenBusinessStores implements interfaces.BusinessStoreOpener.
 // It opens the SQLite database at path exactly once, runs schema initialisation,
-// and returns all seven business stores sharing the same *sql.DB connection pool.
-// This prevents WAL read-lock slot exhaustion on Windows CI where opening seven
-// separate *sql.DB connections to the same file causes lock contention.
+// and returns every business store, plus the durable session-token store
+// (Issue #6672) and the upgrade and batch job stores (whose own Initialize runs
+// on the shared handle), all sharing that one *sql.DB connection pool. Sharing
+// the handle avoids the WAL read-lock contention that separate connections to
+// the same file cause on Windows. The session-token store is a view over that
+// handle: the StorageManager owns it and closes it with the other stores.
 // database/sql.DB.Close is idempotent, so StorageManager.Close safely calls it
 // on every store without error even though they share the underlying handle.
 func (p *SQLiteProvider) OpenBusinessStores(path string) (*interfaces.BusinessStoreBundle, error) {
 	db, err := openAndInit(path)
 	if err != nil {
+		return nil, err
+	}
+	// The upgrade and batch job stores keep their own schema; each runs its
+	// Initialize unchanged on the shared handle, after the business schema, in
+	// the order the per-store creators ran (upgrade, then batch job). A failure
+	// closes the handle and fails the open, as a failing creator failed manager
+	// construction.
+	ctx := context.Background()
+	upgrade := &SQLiteUpgradeStore{db: db}
+	if err := upgrade.Initialize(ctx); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	batchJob := &SQLiteBatchJobStore{db: db}
+	if err := batchJob.Initialize(ctx); err != nil {
+		_ = db.Close()
 		return nil, err
 	}
 	return &interfaces.BusinessStoreBundle{
@@ -631,6 +644,9 @@ func (p *SQLiteProvider) OpenBusinessStores(path string) (*interfaces.BusinessSt
 		Approval:            &SQLiteApprovalStore{db: db},
 		ReportTemplate:      &SQLiteReportTemplateStore{db: db},
 		WorkflowExecution:   &SQLiteWorkflowExecutionStore{db: db},
+		SessionToken:        NewSessionTokenStore(db),
+		Upgrade:             upgrade,
+		BatchJob:            batchJob,
 	}, nil
 }
 

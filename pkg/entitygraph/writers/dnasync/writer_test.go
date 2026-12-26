@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
+	pkgdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/entitygraph/interfaces"
 	sqliteprovider "github.com/cfgis/cfgms/pkg/entitygraph/providers/sqlite"
 	"github.com/cfgis/cfgms/pkg/entitygraph/types"
@@ -1317,4 +1318,33 @@ func TestWriteFragmentDelta_CompleteSetStillRetractsOmittedFragment(t *testing.T
 		[]*commonpb.Fragment{fragFile}, nil, types.DefaultTaxonomy()))
 	require.False(t, entityRetracted(t, p, eidFile))
 	require.True(t, entityRetracted(t, p, eidSSHD), "complete write must retract the omitted fragment")
+}
+
+// TestSoftwareFragment_Ingest verifies that a well-formed host:software fragment
+// is stored and a hostile one is refused, whatever authority it claims.
+func TestSoftwareFragment_Ingest(t *testing.T) {
+	p := newTestProvider(t)
+	w := newTestWriter(t, p)
+	ctx := context.Background()
+
+	inventory := pkgdna.SoftwareInventory{
+		Programs: []pkgdna.SoftwareProgram{{Name: "Agent", Version: "1", Publisher: "acme-corp"}},
+		Total:    1,
+		Complete: true,
+	}
+	good, err := pkgdna.NewFragment(pkgdna.SoftwareFragmentKind, "gatherer", inventory.State())
+	require.NoError(t, err)
+	require.NoError(t, w.WriteFragmentDelta(ctx, "steward-S1",
+		[]*commonpb.Fragment{good}, nil, types.DefaultTaxonomy()))
+	require.Len(t, stateHistory(t, p, mustParseEID(t, "host:steward-S1/host:software")), 1)
+
+	for _, authority := range []string{"gatherer", "osquery"} {
+		bad := &commonpb.Fragment{
+			FragmentId:     pkgdna.SoftwareFragmentKind,
+			Authority:      authority,
+			CanonicalBytes: makeTestCanonBytes(map[string]string{"programs": "a; b"}),
+		}
+		require.Error(t, w.WriteFragmentDelta(ctx, "steward-S2",
+			[]*commonpb.Fragment{bad}, nil, types.DefaultTaxonomy()))
+	}
 }

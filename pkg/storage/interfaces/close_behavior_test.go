@@ -59,3 +59,25 @@ func TestStorageManagerClose_ClosesStoreOwningItsOwnHandle(t *testing.T) {
 	require.Error(t, err, "Close must shut down the blast-radius store's own connection pool")
 	assert.Contains(t, err.Error(), "database is closed")
 }
+
+// TestCreateOSSStorageManager_ExposesSessionTokenStore proves the OSS manager
+// surfaces the bundle's durable session-token store (Issue #6672) and that
+// Close shuts its shared handle.
+func TestCreateOSSStorageManager_ExposesSessionTokenStore(t *testing.T) {
+	dir := t.TempDir()
+	sm, err := interfaces.CreateOSSStorageManager(filepath.Join(dir, "flatfile"), filepath.Join(dir, "cfgms.db"))
+	require.NoError(t, err)
+
+	store := sm.GetSessionTokenStore()
+	require.NotNil(t, store)
+
+	ctx := context.Background()
+	_, err = store.Get(ctx, "absent-hash")
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "database is closed")
+
+	require.NoError(t, sm.Close())
+	_, err = store.Get(ctx, "absent-hash")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "database is closed")
+}

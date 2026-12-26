@@ -323,7 +323,7 @@ func TestServerlifecycleChar_New_SeedTestAPIKeys(t *testing.T) {
 		assert.Equal(t, []string{
 			"steward:read", "steward:read-dna", "steward:auth-refresh",
 			"config:push",
-			"workflow:execute", "workflow:read",
+			"workflow:execute", "workflow:read", "workflow:write",
 			"ha:read-status", "ha:read-cluster", "ha:read-leader", "ha:read-nodes",
 		}, east.Permissions)
 		assert.NotNil(t, apiKey(server, "lifecycle-char-west"))
@@ -532,6 +532,32 @@ func TestServerlifecycleChar_Close_WaitsForInFlightWork(t *testing.T) {
 		err := s.Close(serverlifecycleCharShortCtx(t))
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "api server close: timed out waiting for cert-binding last-used persistence")
+	})
+
+	t.Run("grant run bindings", func(t *testing.T) {
+		s := serverlifecycleCharLiteral(true)
+		s.grantRunEndWG.Add(1)
+		defer s.grantRunEndWG.Done()
+		err := s.Close(serverlifecycleCharShortCtx(t))
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "api server close: timed out waiting for grant run bindings")
+		assert.False(t, s.trackGrantRunEnd(), "no grant run-end is counted once Close has begun")
+	})
+
+	t.Run("a grant run-end counted as Close begins is waited for", func(t *testing.T) {
+		s := serverlifecycleCharLiteral(true)
+		// A run-end start that is counting holds the gate (trackGrantRunEnd).
+		s.grantRunEndMu.Lock()
+		closed := make(chan error, 1)
+		go func() { closed <- s.Close(serverlifecycleCharCloseCtx(t)) }()
+		assert.Never(t, func() bool { return len(closed) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+			"Close cannot finish while a start holds the gate")
+		s.grantRunEndWG.Add(1)
+		s.grantRunEndMu.Unlock()
+		assert.Never(t, func() bool { return len(closed) > 0 }, 200*time.Millisecond, 10*time.Millisecond,
+			"Close waits for the run-end counted before it closed the gate")
+		s.grantRunEndWG.Done()
+		require.NoError(t, <-closed)
 	})
 
 	t.Run("a goroutine that finishes during Close does not fail it", func(t *testing.T) {
