@@ -35,18 +35,28 @@ func captureStdout(t *testing.T, fn func()) string {
 	r, w, err := os.Pipe()
 	require.NoError(t, err)
 
+	// Read while fn writes: a pipe holds 64 KB, and a longer output would block fn.
+	type captured struct {
+		data []byte
+		err  error
+	}
+	done := make(chan captured, 1)
+	go func() {
+		data, err := io.ReadAll(r)
+		done <- captured{data, err}
+	}()
+
 	orig := os.Stdout
 	os.Stdout = w
-
-	fn()
+	func() {
+		defer func() { os.Stdout = orig }()
+		fn()
+	}()
 
 	require.NoError(t, w.Close())
-	os.Stdout = orig
-
-	data, err := io.ReadAll(r)
-	require.NoError(t, err)
-
-	return string(data)
+	got := <-done
+	require.NoError(t, got.err)
+	return string(got.data)
 }
 
 // newTokenServer creates an httptest server that serves canned token API responses.

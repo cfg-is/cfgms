@@ -167,17 +167,26 @@ func TestGuard_DNARefresh_ReasonClearsAfterSuccess(t *testing.T) {
 	assert.Empty(t, c.HealthReasons())
 }
 
-// panicInfoLogger is a real logging.Logger whose Info panics with panicSecret.
-// As an executor's logger it makes ApplyConfiguration raise a Go panic at its
-// first log call, so the guard recovers a known value rather than a runtime fault.
-type panicInfoLogger struct{ *logging.CapturingLogger }
+// panicInfoLogger is a real logging.Logger whose Info panics with panicSecret for the
+// message on, or for every message when on is empty. As an executor's logger it makes
+// ApplyConfiguration raise a Go panic at its first log call, so the guard recovers a
+// known value rather than a runtime fault.
+type panicInfoLogger struct {
+	*logging.CapturingLogger
+	on string
+}
 
-func (panicInfoLogger) Info(string, ...interface{}) { panic(panicSecret) }
+func (l panicInfoLogger) Info(msg string, kv ...interface{}) {
+	if l.on == "" || l.on == msg {
+		panic(panicSecret)
+	}
+	l.CapturingLogger.Info(msg, kv...)
+}
 
 func TestGuard_Convergence_PanicRecordedAndHeartbeatContinues(t *testing.T) {
 	c, hc := newGuardClient(t)
 	executor, err := execution.NewExecutor(&execution.ExecutorConfig{
-		Logger: panicInfoLogger{logging.NewCapturingLogger()},
+		Logger: panicInfoLogger{CapturingLogger: logging.NewCapturingLogger()},
 	})
 	require.NoError(t, err)
 	c.configExecutor = executor

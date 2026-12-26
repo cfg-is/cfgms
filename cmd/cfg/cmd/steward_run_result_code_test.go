@@ -35,9 +35,18 @@ func writeRunResultAPI(w http.ResponseWriter, r *http.Request, run map[string]in
 	writeRunAPIResponse(w, run)
 }
 
+// runResultOutput is the job table of run-result: its stdout up to the first device block.
 func runResultOutput(t *testing.T, jobs []map[string]interface{}) string {
 	t.Helper()
-	return runResultOutputFor(t, nil, jobs)
+	return runResultTable(t, runResultOutputFor(t, nil, jobs))
+}
+
+// runResultTable is the part of a run-result report above its device blocks.
+func runResultTable(t *testing.T, report string) string {
+	t.Helper()
+	table, _, found := strings.Cut(report, "\n=== ")
+	require.True(t, found, "the report has a device block: %s", report)
+	return table
 }
 
 // runResultOutputFor is the stdout of run-result for a run the API answers with run
@@ -249,7 +258,7 @@ func TestStewardRunResult_NamesTheSignerAndTheKind(t *testing.T) {
 		"passkey":     "Signed by alice with a passkey",
 		"certificate": "Signed by alice with a certificate",
 	} {
-		lines := strings.Split(strings.TrimSpace(runResultOutputFor(t, signedRun(kind, "alice"), jobs)), "\n")
+		lines := strings.Split(strings.TrimSpace(runResultTable(t, runResultOutputFor(t, signedRun(kind, "alice"), jobs))), "\n")
 		require.Len(t, lines, 4, kind)
 		assert.Equal(t, want, lines[0], kind)
 		assert.Equal(t, []string{"DEVICE", "STATUS", "JOB", "ID", "EXECUTION", "ID"}, strings.Fields(lines[1]), kind)

@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"text/template"
@@ -30,7 +31,7 @@ func renderStepString(s string, vars map[string]interface{}) (string, error) {
 
 	var buf strings.Builder
 	if err := tmpl.Execute(&buf, vars); err != nil {
-		return "", fmt.Errorf("template render error: %w", err)
+		return "", errors.New(templateRenderError + shortErrorText(err.Error()))
 	}
 
 	return buf.String(), nil

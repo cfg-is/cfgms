@@ -115,6 +115,7 @@ type Server struct {
 	mspEmailExtra                   map[string]interface{}                   // extra provider keys for the MSP sender (tests only, same role as emailExtra)
 	emailExtra                      map[string]interface{}                   // Issue #4710: extra provider keys (tests only, e.g. root_ca_pem for an in-process SMTP server)
 	secretStore                     secretsif.SecretStore                    // M-AUTH-1: Central secrets provider for API keys
+	payloadDigester                 *controllerrun.PayloadDigester           // Keyed digest of a signed payload in its audit entry
 	accounts                        map[string]*account                      // Issue #2490: web-admin account cache (lazy-init, guarded by mu; durable copy lives in secretStore)
 	registrationTokenStore          registration.Store                       // Registration token store for steward registration
 	corsConfig                      *CORSConfig                              // CORS configuration
@@ -245,6 +246,7 @@ type Server struct {
 	watchPingInterval               time.Duration                            // Issue #3613: cockpit watch ping cadence; 0 = defaultWatchPingInterval
 	absentCapabilities              []interfaces.AbsentCapability            // Issue #3409: declared-optional capabilities absent in this deployment
 	osqueryDispatcher               stewardOsqueryDispatcher                 // Issue #3569: controller-side dispatch to steward OsqueryQuery streams
+	osqueryQuestions                atomic.Int32                             // live osquery requests on this node now, at most maxLiveOsqueryQuestions
 	enrolmentTokenMintLimiter       *sourceRateLimiter                       // Issue #3717: per-source rate limit on enrolment-token mint
 	credentialRequestLodgeLimiter   *sourceRateLimiter                       // Issue #3717: per-source rate limit on credential-request lodge
 	stopCredentialRequestSweep      chan struct{}                            // Issue #3717: signals runCredentialRequestExpirySweep to exit
@@ -465,6 +467,7 @@ func New(
 		stopCredentialRequestSweep:    make(chan struct{}),
 		credentialRequestSweepDone:    make(chan struct{}),
 		credentialRequestSweepLease:   leases.credentialRequest,
+		payloadDigester:               controllerrun.NewPayloadDigester(secretStore, logger),
 
 		stopTenantCrossingExpirySweep:  make(chan struct{}),
 		tenantCrossingExpirySweepDone:  make(chan struct{}),

@@ -31,7 +31,9 @@
 //
 // Skips cleanly when CFGMS_E2E_OSQUERY_LINUX_BIN is unset, following the
 // env-var-gate convention get_windows_test.go established: the real pinned
-// osquery binary is not vendored in this repo, so the live run is opt-in.
+// osquery binary is not vendored in this repo, so the live run is opt-in. The
+// fleet suite in the merge queue downloads the binary and runs these tests
+// (test/e2e/fleet/osquerylive).
 //
 //	CFGMS_E2E_OSQUERY_LINUX_BIN   path to the osqueryd binary of the pinned .deb (release.go)
 package osquery

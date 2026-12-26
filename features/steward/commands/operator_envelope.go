@@ -74,6 +74,46 @@ func (h *Handler) verifyOperatorEnvelopeWith(cmd *cpTypes.Command, content []byt
 	return h.checkEnvelopeBinding(envelope)
 }
 
+// HasX509OperatorProof reports whether signed is of a type that carries an operator
+// envelope and has an X.509 proof in it, so that HandleCommand checks an operator
+// certificate for revocation. It verifies nothing and changes nothing in signed.
+func HasX509OperatorProof(signed *cpTypes.SignedCommand) bool {
+	keys := inlineProofKeys
+	switch signed.Command.Type {
+	case cpTypes.CommandStewardAction, cpTypes.CommandOpenTerminal:
+	case cpTypes.CommandExecuteScript:
+		if wireParam(signed, "script_id") != "" {
+			keys = runProofKeys
+		}
+	default:
+		return false
+	}
+	return keys.allSet(func(key string) string { return wireParam(signed, key) })
+}
+
+// wireParam returns the string the controller sent for key (restoreRawStringParams), or
+// the param of a command built in process.
+func wireParam(signed *cpTypes.SignedCommand, key string) string {
+	if signed.RawParams != nil {
+		return signed.RawParams[key]
+	}
+	return stringParam(&signed.Command, key)
+}
+
+// PrecheckOrigin applies three checks of HandleCommand that record nothing: the
+// controller's signature, the steward ID and the age of the command. A caller that holds
+// a command before HandleCommand uses it, so that only a command of the controller for
+// this steward is held. Without a verifier no command passes.
+func (h *Handler) PrecheckOrigin(signed *cpTypes.SignedCommand) error {
+	if !h.HasVerifier() {
+		return fmt.Errorf("%w: no verifier is configured", ErrUnauthenticatedCommand)
+	}
+	if err := h.verifyCommandSignature(signed); err != nil {
+		return err
+	}
+	return h.checkAddressAndAge(&signed.Command)
+}
+
 // revocationStateUnknownReason is the Details["reason"] of the status event emitted when an
 // X.509 operator payload is refused because the steward cannot say whether the signing
 // certificate has been revoked.
@@ -108,6 +148,11 @@ type operatorProof struct {
 // x509ProofKeys names the three params that carry an X.509 operator proof.
 type x509ProofKeys struct {
 	algorithm, value, publicKey string
+}
+
+// allSet reports whether param returns a value for each of the three.
+func (k x509ProofKeys) allSet(param func(key string) string) bool {
+	return param(k.algorithm) != "" && param(k.value) != "" && param(k.publicKey) != ""
 }
 
 // inlineProofKeys carry the X.509 proof of an inline script, a steward action and

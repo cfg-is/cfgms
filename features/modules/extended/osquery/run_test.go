@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/cfgis/cfgms/features/config/stewardtypes"
@@ -218,21 +219,118 @@ func TestRun_FailedQueryIsAnError(t *testing.T) {
 	}
 }
 
-// TestRun_StderrIsSanitizedAndShort covers the text osquery adds to an error.
-func TestRun_StderrIsSanitizedAndShort(t *testing.T) {
+// TestRun_ErrorHoldsNoStderr covers the text osquery prints: it can repeat the
+// query, so only its size may be in the error.
+func TestRun_ErrorHoldsNoStderr(t *testing.T) {
 	_, err := standinRunner(t).Run(context.Background(), standinQuery("fail"))
 	if err == nil {
 		t.Fatal("Run succeeded")
 	}
 	msg := err.Error()
-	if !strings.Contains(msg, "no such column: x") {
-		t.Errorf("the error does not say why: %q", msg)
+	for _, text := range []string{"no such column", "FORGED", "yyy"} {
+		if strings.Contains(msg, text) {
+			t.Errorf("the error repeats stderr: %q", msg)
+		}
 	}
-	if strings.ContainsAny(msg, "\r\n") {
-		t.Errorf("the error has line breaks: %q", msg)
+	if !strings.Contains(msg, "exit status 1") || !strings.Contains(msg, "bytes on stderr") || strings.Contains(msg, "(0 bytes") {
+		t.Errorf("the error lacks the exit state or the size of stderr: %q", msg)
 	}
-	if len(msg) > maxStderrBytes+500 {
-		t.Errorf("the error has %d bytes", len(msg))
+}
+
+// TestStopError_OutOfMemoryText covers the one use of the text of stderr.
+func TestStopError_OutOfMemoryText(t *testing.T) {
+	r := standinRunner(t)
+	_, err := r.Run(context.Background(), standinQuery("nomemory"))
+	if !errors.Is(err, ErrMemoryLimit) || strings.Contains(err.Error(), "out of memory") {
+		t.Errorf("Run = %v, want ErrMemoryLimit without the text of stderr", err)
+	}
+}
+
+// TestRun_DeadlineBoundsTheChecks has checks before the start that do not end.
+func TestRun_DeadlineBoundsTheChecks(t *testing.T) {
+	r := standinRunner(t)
+	install, blocked := r.install, make(chan struct{})
+	r.locate = func() (Installation, error) {
+		<-blocked
+		return install, nil
+	}
+	ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(50*time.Millisecond), ErrTimeLimit)
+	defer cancel()
+	if _, err := r.Run(ctx, standinQuery("rows3")); !errors.Is(err, ErrTimeLimit) {
+		t.Errorf("Run = %v, want ErrTimeLimit", err)
+	}
+	if _, err := r.Run(context.Background(), standinQuery("rows3")); !errors.Is(err, ErrBusy) {
+		t.Errorf("Run during the old checks = %v, want ErrBusy", err)
+	}
+	close(blocked)
+	runWhenFree(t, r)
+	assertNothingLeft(t, r)
+}
+
+// runWhenFree runs a query as soon as the last run is over.
+func runWhenFree(t *testing.T, r *Runner) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for {
+		_, err := r.Run(context.Background(), standinQuery("rows3"))
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, ErrBusy) || time.Now().After(deadline) {
+			t.Fatalf("Run after the last run ended: %v", err)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// TestRunner_TimesFitTheDeadline proves that the process is stopped, and the wait
+// for its end is over, before the time of the caller is.
+func TestRunner_TimesFitTheDeadline(t *testing.T) {
+	r := newRunner(nil, Installation{})
+	near, cancelNear := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancelNear()
+	far, cancelFar := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelFar()
+
+	end, _ := near.Deadline()
+	if got := r.processDeadline(near); !got.Equal(end.Add(-killReserve)) {
+		t.Errorf("the process may run until %v, the caller waits until %v", got, end)
+	}
+	if got := r.waitAfterKill(near); got > 3*time.Second {
+		t.Errorf("wait after a kill = %v, but the caller has 3 s", got)
+	}
+	for _, ctx := range []context.Context{far, context.Background()} {
+		if got := time.Until(r.processDeadline(ctx)); got > r.limits.Timeout || got < r.limits.Timeout-time.Second {
+			t.Errorf("the process may run for %v, want %v", got, r.limits.Timeout)
+		}
+		if got := r.waitAfterKill(ctx); got != killWait {
+			t.Errorf("wait after a kill = %v, want %v", got, killWait)
+		}
+	}
+}
+
+// TestRun_PanicIsAnError panics before the start and while the process exists.
+func TestRun_PanicIsAnError(t *testing.T) {
+	r := standinRunner(t)
+	install, waitExit := r.install, r.waitExit
+	r.locate = func() (Installation, error) { panic("SELECT secret") }
+	_, err := r.Run(context.Background(), standinQuery("rows3"))
+	if !errors.Is(err, ErrPanicked) || strings.Contains(err.Error(), "secret") {
+		t.Errorf("Run = %v, want ErrPanicked without the value of the panic", err)
+	}
+	r.locate = func() (Installation, error) { return install, nil }
+
+	r.waitExit = func(*processGuard) {
+		var none []int
+		_ = none[len(none)]
+	}
+	if _, err := r.Run(context.Background(), standinQuery("rows3")); !errors.Is(err, ErrPanicked) || !strings.Contains(err.Error(), "index out of range") {
+		t.Errorf("Run = %v, want ErrPanicked with the runtime error", err)
+	}
+	assertNothingLeft(t, r)
+	r.waitExit = waitExit
+	if _, err := r.Run(context.Background(), standinQuery("rows3")); err != nil {
+		t.Errorf("Run after a panic = %v, want an answer", err)
 	}
 }
 
@@ -244,7 +342,7 @@ func TestRun_CancelKillsTheProcess(t *testing.T) {
 		_, err := r.Run(ctx, standinQuery("loop"))
 		done <- err
 	}()
-	waitForRunFolder(t, r)
+	waitForQuery(t, r)
 	cancel()
 	select {
 	case err := <-done:
@@ -277,7 +375,7 @@ func TestRun_SecondRunIsBusy(t *testing.T) {
 		_, err := r.Run(ctx, standinQuery("sleep"))
 		done <- err
 	}()
-	waitForRunFolder(t, r)
+	waitForQuery(t, r)
 	if _, err := r.Run(context.Background(), standinQuery("rows3")); !errors.Is(err, ErrBusy) {
 		t.Errorf("second Run = %v, want ErrBusy", err)
 	}
@@ -290,17 +388,18 @@ func TestRun_SecondRunIsBusy(t *testing.T) {
 	}
 }
 
-// waitForRunFolder returns once a run created its private folder.
-func waitForRunFolder(t *testing.T, r *Runner) {
+// waitForQuery returns once the stand-in of a run has its query. The process is
+// watched by then. It needs a mode that calls reportQuery.
+func waitForQuery(t *testing.T, r *Runner) {
 	t.Helper()
 	deadline := time.Now().Add(30 * time.Second)
 	for time.Now().Before(deadline) {
-		if found, _ := filepath.Glob(filepath.Join(r.install.WorkRoot, "run-*")); len(found) > 0 {
+		if _, err := os.Stat(filepath.Join(r.install.WorkRoot, "query.received")); err == nil {
 			return
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatal("no run started")
+	t.Fatal("no process received its query")
 }
 
 func TestRun_RefusesBadInstallation(t *testing.T) {
@@ -401,6 +500,12 @@ func TestRun_RefusesBadWorkFolder(t *testing.T) {
 		}
 	}
 
+	r = standinRunner(t)
+	r.install.CheckParents = nil
+	if _, err := r.Run(context.Background(), standinQuery("rows3")); !errors.Is(err, ErrWorkFolder) {
+		t.Errorf("Run without a check of the parents = %v, want ErrWorkFolder", err)
+	}
+
 	// The check passes for the two given folders and fails for the private one.
 	r = standinRunner(t)
 	root, workRoot := r.install.Root, r.install.WorkRoot
@@ -434,7 +539,7 @@ func TestRun_RefusesWorkFolderOfOthers(t *testing.T) {
 	}
 	link.install.CheckTree = func(string) error { return nil } // the link is refused by itself
 	for name, r := range map[string]*Runner{"writable by others": open, "link": link} {
-		if err := checkWorkRoot(r.install.WorkRoot, r.install.CheckTree); !errors.Is(err, ErrWorkFolder) {
+		if err := checkWorkRoot(r.install); !errors.Is(err, ErrWorkFolder) {
 			t.Errorf("%s: checkWorkRoot = %v, want ErrWorkFolder", name, err)
 		}
 		if _, err := r.Run(context.Background(), standinQuery("rows3")); !errors.Is(err, ErrWorkFolder) {
@@ -460,7 +565,7 @@ func TestRun_ProcessThatDoesNotEnd(t *testing.T) {
 		_, err := r.Run(ctx, standinQuery("sleep"))
 		done <- err
 	}()
-	waitForRunFolder(t, r)
+	waitForQuery(t, r)
 	cancel()
 	select {
 	case err := <-done:
@@ -475,17 +580,7 @@ func TestRun_ProcessThatDoesNotEnd(t *testing.T) {
 	}
 
 	close(ended)
-	deadline := time.Now().Add(30 * time.Second)
-	for {
-		_, err := r.Run(context.Background(), standinQuery("rows3"))
-		if err == nil {
-			break
-		}
-		if !errors.Is(err, ErrBusy) || time.Now().After(deadline) {
-			t.Fatalf("Run after the old process ended: %v", err)
-		}
-		time.Sleep(5 * time.Millisecond)
-	}
+	runWhenFree(t, r)
 	assertNothingLeft(t, r)
 }
 
@@ -507,7 +602,7 @@ func TestRun_RefusesUncheckedQuery(t *testing.T) {
 
 func TestRun_StartFailure(t *testing.T) {
 	r := standinRunner(t)
-	dir, err := newRunDir(r.install.WorkRoot, r.install.CheckTree)
+	dir, err := newRunDir(r.install)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -531,5 +626,40 @@ func TestProductQueriesPassTheCheck(t *testing.T) {
 				t.Errorf("%s on %s: %v", kind, platform, err)
 			}
 		}
+	}
+}
+
+// TestAwaitExit covers a process that cannot be measured, on a clock of the test.
+func TestAwaitExit(t *testing.T) {
+	measureErr := errors.New("measurement refused")
+	for _, tt := range []struct {
+		name     string
+		end      time.Duration // when the process ends
+		deadline time.Duration // of the run
+		want     error
+		took     time.Duration
+	}{
+		{"ended before", 0, time.Minute, nil, 0},
+		{"ends a moment later", exitGrace / 2, time.Minute, nil, exitGrace / 2},
+		{"runs on", time.Hour, time.Minute, ErrLimitNotApplied, exitGrace},
+		{"runs on until the time limit", time.Hour, exitGrace / 4, ErrTimeLimit, exitGrace / 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				ctx, cancel := context.WithDeadlineCause(t.Context(), start.Add(tt.deadline), ErrTimeLimit)
+				defer cancel()
+				err := awaitExit(ctx, func() bool { return time.Since(start) >= tt.end }, measureErr)
+				if !errors.Is(err, tt.want) {
+					t.Errorf("awaitExit = %v, want %v", err, tt.want)
+				}
+				if errors.Is(tt.want, ErrLimitNotApplied) && !errors.Is(err, measureErr) {
+					t.Errorf("awaitExit = %v, want the failed measurement in it", err)
+				}
+				if took := time.Since(start); took != tt.took {
+					t.Errorf("it took %s, want %s", took, tt.took)
+				}
+			})
+		})
 	}
 }

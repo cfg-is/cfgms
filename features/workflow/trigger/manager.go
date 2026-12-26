@@ -328,7 +328,7 @@ func (tm *TriggerManagerImpl) dropReplacedRefs(ctx context.Context, before, afte
 // of a secret name or a path: one containing a path separator or "..".
 func validateTriggerID(id string) error {
 	if strings.ContainsAny(id, "/\\") || strings.Contains(id, "..") {
-		return fmt.Errorf("invalid trigger id %q: must not contain '/', '\\' or '..'", id)
+		return invalidDefinition("invalid trigger id: must not contain '/', '\\' or '..': %q", id)
 	}
 	return nil
 }
@@ -1154,42 +1154,51 @@ func (tm *TriggerManagerImpl) generateExecutionID() string {
 	return fmt.Sprintf("exec_%s", uuid.New().String())
 }
 
+// validateTrigger refuses a definition that is not valid, with a SetupError whose message
+// names the field and the reason.
 func (tm *TriggerManagerImpl) validateTrigger(ctx context.Context, trigger *Trigger) error {
 	if trigger.Name == "" {
-		return fmt.Errorf("trigger name is required")
+		return invalidDefinition("trigger name is required")
 	}
 
 	if trigger.WorkflowName == "" {
-		return fmt.Errorf("workflow name is required")
+		return invalidDefinition("workflow name is required")
 	}
 
 	if trigger.Type == "" {
-		return fmt.Errorf("trigger type is required")
+		return invalidDefinition("trigger type is required")
 	}
 
-	// Type-specific validation
+	if err := refuseErrorNotify(trigger.ErrorHandling); err != nil {
+		return err
+	}
+	return validateTypeConfig(trigger)
+}
+
+// validateTypeConfig is validateTrigger for the configuration block of the trigger's type.
+func validateTypeConfig(trigger *Trigger) error {
 	switch trigger.Type {
 	case TriggerTypeSchedule:
 		return checkSchedule(trigger)
 
 	case TriggerTypeWebhook:
 		if trigger.Webhook == nil {
-			return fmt.Errorf("webhook configuration is required for webhook triggers")
+			return invalidDefinition("webhook configuration is required for webhook triggers")
 		}
-		return tm.validateWebhookConfig(trigger.Webhook)
+		return validateWebhookConfig(trigger.ID, trigger.Webhook)
 
 	case TriggerTypeSIEM:
 		if trigger.SIEM == nil {
-			return fmt.Errorf("SIEM configuration is required for SIEM triggers")
+			return invalidDefinition("SIEM configuration is required for SIEM triggers")
 		}
-		return tm.validateSIEMConfig(trigger.SIEM)
+		return validateSIEMDefinition(trigger.SIEM)
 
 	case TriggerTypeManual:
 		// Manual triggers don't require additional configuration
 		return nil
 
 	default:
-		return fmt.Errorf("unsupported trigger type: %s", trigger.Type)
+		return invalidDefinition("unsupported trigger type: %q", trigger.Type)
 	}
 }
 
@@ -1231,23 +1240,41 @@ func refuseNodeTimezone(proposed, stored *Trigger) error {
 	return scheduleRefusal(fmt.Sprintf("time zone %q is that of a controller node: name one, for example \"Europe/Berlin\" or \"UTC\"", proposed.Schedule.Timezone))
 }
 
-func (tm *TriggerManagerImpl) validateWebhookConfig(config *WebhookConfig) error {
+func validateWebhookConfig(triggerID string, config *WebhookConfig) error {
 	if config.Path == "" {
-		return fmt.Errorf("webhook path is required")
+		return invalidDefinition("webhook path is required")
 	}
-
+	if config.Authentication.holdsCredential() {
+		return validateCredentialID(triggerID)
+	}
 	return nil
 }
 
-func (tm *TriggerManagerImpl) validateSIEMConfig(config *SIEMConfig) error {
+// maxCredentialIDBytes is the longest id of a trigger with a webhook credential: the name of
+// its secret (triggerCredentialRef) must fit in a file name on every secret store.
+const maxCredentialIDBytes = 190
+
+// validateCredentialID refuses the id of a trigger with a webhook credential when no secret
+// can be stored under a name that holds it.
+func validateCredentialID(id string) error {
+	if strings.ContainsAny(id, ":*?<>|\"\x00") {
+		return invalidDefinition("invalid trigger id: with a webhook credential it must not contain any of : * ? < > | \" or a null byte: %q", id)
+	}
+	if len(id) > maxCredentialIDBytes {
+		return invalidDefinition("invalid trigger id: with a webhook credential it must be at most %d bytes long: %q", maxCredentialIDBytes, id)
+	}
+	return nil
+}
+
+// validateSIEMDefinition checks a siem block with the rules its registration has, before
+// anything is stored.
+func validateSIEMDefinition(config *SIEMConfig) error {
 	if len(config.EventTypes) == 0 {
-		return fmt.Errorf("at least one event type is required")
+		return invalidDefinition("at least one event type is required (event_types)")
 	}
-
-	if config.WindowSize <= 0 {
-		return fmt.Errorf("window size must be greater than 0")
+	if err := validateSIEMConfig(config); err != nil {
+		return invalidDefinition("%s", err.Error())
 	}
-
 	return nil
 }
 
@@ -1919,6 +1946,10 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		trigger.Timeout = stored.Timeout
 		trigger.Concurrency = stored.Concurrency
 		trigger.Conditions = stored.Conditions
+		trigger.WorkflowPath = stored.WorkflowPath
+		trigger.ErrorHandling = loadedErrorHandling(stored.ErrorHandling)
+		trigger.Monitoring = stored.Monitoring
+		trigger.Tags = stored.Tags
 		// Owner record: not a record column, so it survives a restart only if copied
 		// back here.
 		trigger.CreatedBy = stored.CreatedBy

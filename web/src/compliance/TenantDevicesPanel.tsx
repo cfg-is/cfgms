@@ -26,8 +26,8 @@ interface Page {
 }
 
 const STATUS_LABEL: Record<string, { label: string; cls: string }> = {
-  compliant: { label: 'No drift', cls: 'ok' },
-  warning: { label: 'Drift', cls: 'warn' },
+  compliant: { label: 'Compliant', cls: 'ok' },
+  warning: { label: 'Warning', cls: 'warn' },
   critical: { label: 'Critical', cls: 'crit' },
 }
 
@@ -187,7 +187,7 @@ export default function TenantDevicesPanel({
       <div className="cs-table-head">
         <div>
           <h2>{tenantId}</h2>
-          <p className="cs-panel-sub">Devices and drift status</p>
+          <p className="cs-panel-sub">Devices and compliance status</p>
         </div>
         <button type="button" className="cs-btn" onClick={onClose}>
           Close

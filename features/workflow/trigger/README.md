@@ -9,7 +9,7 @@ This package implements a comprehensive workflow trigger system for CFGMS that s
 - **Timezone Support**: Schedule workflows in any timezone
 - **Jitter Support**: Add randomness to execution times
 - **Time Windows**: Define start/end times and maximum runs
-- **Error Handling**: Configurable retry policies and failure actions
+- **Error Handling**: `on_error` (`continue`, `pause`, `disable`) and a limit of failed starts in a row that stops the schedule
 
 ### ✅ Webhook Triggers
 - **In-process delivery**: `HTTPWebhookHandler.HandleWebhook` takes a delivered payload; the package opens no listener and serves no HTTP route
@@ -19,17 +19,15 @@ This package implements a comprehensive workflow trigger system for CFGMS that s
 - **Payload Mapping**: Map webhook data to workflow variables
 
 ### ✅ SIEM Integration Triggers
-- **Log Analysis**: Real-time log processing and pattern matching
+- **Log Analysis**: Pattern matching over the log entries handed to `SIEMProcessor.ProcessLogEntry`
 - **Aggregation**: Count, sum, average operations over time windows
 - **Thresholds**: Configurable trigger thresholds
 - **Event Types**: Filter by log levels, sources, and custom fields
 - **Complex Conditions**: Multiple operators and field matching
 
-### ✅ Management & Monitoring
-- **REST API**: Complete CRUD operations for triggers
-- **Execution History**: Track trigger executions and results
-- **Statistics**: Performance and success metrics
-- **Health Checks**: Monitor system health and status
+### ✅ Management
+- **REST API**: Create, read, update, delete, enable, disable, claim and run triggers
+- **Execution History**: The recent fires of a trigger and their results
 
 ## Quick Start
 
@@ -57,12 +55,11 @@ err := triggerManager.CreateTrigger(ctx, trigger)
 
 ```go
 trigger := &trigger.Trigger{
-    Name:         "GitHub Webhook",
+    Name:         "Repository Push",
     Type:         trigger.TriggerTypeWebhook,
     WorkflowName: "deploy-workflow",
     Webhook: &trigger.WebhookConfig{
-        Path:    "/webhook/github",
-        Method:  []string{"POST"},
+        Path:    "/hooks/repository-push",
         Enabled: true,
         Authentication: &trigger.WebhookAuth{
             Type:   trigger.WebhookAuthHMAC,
@@ -152,7 +149,7 @@ The trigger system is built with a modular architecture:
 - Fires the workflow through `WorkflowTrigger.TriggerWorkflow`
 
 #### SIEM Processor
-- Real-time log processing
+- Processes the log entries handed to `ProcessLogEntry`
 - Pattern matching and aggregation
 - Threshold-based triggering
 - Sliding time windows
@@ -166,42 +163,14 @@ The trigger system is built with a modular architecture:
 - **API Security**: Tenant-aware REST API endpoints
 
 ### Input Validation
-- **Trigger Validation**: Comprehensive configuration validation
+- **Trigger Validation**: An invalid definition is refused before it is stored, with the field and the reason
 - **Payload Validation**: JSON schema and field validation
 - **SQL Injection Prevention**: Parameterized queries only
 - **Auth-failure Rate Limiting**: Repeated bearer-token failures are refused
 
 ### Audit & Monitoring
-- **Execution Tracking**: Complete audit trail of executions
+- **Execution Tracking**: The recent fires of a trigger are stored with their results
 - **Error Logging**: Structured error logging and reporting
-- **Performance Metrics**: Latency and success rate monitoring
-- **Health Checks**: System health and status monitoring
-
-## Configuration
-
-### Environment Variables
-
-```bash
-# Scheduler
-SCHEDULER_CHECK_INTERVAL=1m
-SCHEDULER_MAX_CONCURRENT=100
-
-# SIEM Processor
-SIEM_BUFFER_SIZE=10000
-SIEM_CLEANUP_INTERVAL=5m
-```
-
-### Storage Configuration
-
-The trigger system integrates with CFGMS's pluggable storage architecture:
-
-```yaml
-storage:
-  provider: "git"  # or "database"
-  config:
-    repository: "triggers"
-    encryption: true
-```
 
 ## Testing
 
@@ -226,105 +195,10 @@ is not a production guarantee. Use the adjacent benchmarks/tests and a named
 revision/environment for a capacity claim. Buffer sizes and timeouts are settings,
 not evidence that a workload was sustained.
 
-## REST API Reference
+## REST API
 
-### Trigger Operations
-
-#### Create Trigger
-```http
-POST /triggers
-Content-Type: application/json
-X-Tenant-ID: your-tenant-id
-
-{
-  "name": "My Trigger",
-  "type": "schedule",
-  "workflow_name": "my-workflow",
-  "schedule": {
-    "cron_expression": "0 9 * * *",
-    "timezone": "UTC",
-    "enabled": true
-  }
-}
-```
-
-#### List Triggers
-```http
-GET /triggers?type=schedule&status=active&limit=10
-X-Tenant-ID: your-tenant-id
-```
-
-#### Update Trigger
-```http
-PUT /triggers/{id}
-Content-Type: application/json
-X-Tenant-ID: your-tenant-id
-
-{
-  "name": "Updated Trigger",
-  "status": "active"
-}
-```
-
-#### Execute Trigger
-```http
-POST /triggers/{id}/execute
-Content-Type: application/json
-X-Tenant-ID: your-tenant-id
-
-{
-  "custom_variable": "value"
-}
-```
-
-#### Get Execution History
-```http
-GET /triggers/{id}/executions?limit=50
-X-Tenant-ID: your-tenant-id
-```
-
-## Error Handling
-
-The trigger system provides comprehensive error handling:
-
-### Trigger Errors
-- **Validation Errors**: Configuration validation with detailed messages
-- **Authentication Errors**: Webhook authentication failures
-- **Rate Limit Errors**: Repeated bearer-token failures for one trigger are refused
-- **Storage Errors**: Persistent storage operation failures
-
-### Workflow Errors
-- **Execution Failures**: Workflow execution errors with context
-- **Timeout Errors**: Configurable execution timeouts
-- **Variable Errors**: Missing or invalid workflow variables
-- **Permission Errors**: RBAC permission failures
-
-### Error Recovery
-- **Retry Policies**: Configurable retry with exponential backoff
-- **Circuit Breakers**: Automatic failure detection and recovery
-- **Fallback Actions**: Configurable fallback behaviors
-- **Dead Letter Queues**: Failed execution tracking and analysis
-
-## Monitoring & Metrics
-
-### Key Metrics
-- **Trigger Execution Count**: Total number of executions
-- **Execution Success Rate**: Percentage of successful executions
-- **Execution Duration**: Average and P95 execution times
-- **Error Rate**: Percentage of failed executions
-- **Queue Depth**: Number of pending executions
-
-### Health Checks
-- **Component Health**: Scheduler, webhook handler, SIEM processor
-- **Storage Health**: Database/storage connectivity
-- **Resource Usage**: CPU, memory, disk usage
-- **Performance**: Response times and throughput
-
-### Alerting
-- **Execution Failures**: Alert on failed workflow executions
-- **Performance Degradation**: Alert on high latency or low throughput
-- **Resource Exhaustion**: Alert on high resource usage
-- **Storage Issues**: Alert on storage connectivity problems
+The routes, fields and refusals are in [the REST API reference](../../../docs/api/rest-api.md)
+(section "Workflow Triggers") and in [the OpenAPI description](../../../docs/api/openapi.yaml).
 
 ## Integration Examples
 
@@ -336,39 +210,24 @@ workflowTrigger := &MyWorkflowTrigger{
     engine: workflowEngine,
 }
 
-// Create components
-scheduler := trigger.NewCronScheduler(triggerManager, workflowTrigger)
-webhookHandler := trigger.NewHTTPWebhookHandler(triggerManager, workflowTrigger)
-siemProcessor := trigger.NewSIEMProcessor(triggerManager, workflowTrigger)
-
-// Create trigger manager
-triggerManager := trigger.NewTriggerManager(
-    storageProvider,
-    scheduler,
-    webhookHandler,
-    siemProcessor,
-    workflowTrigger,
-)
+// Create the trigger manager with its scheduler, webhook handler and SIEM processor
+triggerManager := trigger.NewControllerTriggerManager(storageProvider, workflowTrigger)
 
 // Start the system
 ctx := context.Background()
 err := triggerManager.Start(ctx)
 ```
 
-### Integration with Logging System
+### Handing a Log Entry to the SIEM Processor
 
 ```go
-// Forward logs to SIEM processor
-logger.AddSubscriber(func(entry logging.LogEntry) {
-    logData := map[string]interface{}{
-        "timestamp": entry.Timestamp,
-        "level":     entry.Level,
-        "message":   entry.Message,
-        "fields":    entry.Fields,
-    }
-    // ctx must carry the authenticated tenant (ctxkeys.TenantID)
-    tenantCtx := context.WithValue(ctx, ctxkeys.TenantID, tenantID)
-    siemProcessor.ProcessLogEntry(tenantCtx, logData)
+// ctx must carry the authenticated tenant (ctxkeys.TenantID)
+tenantCtx := context.WithValue(ctx, ctxkeys.TenantID, tenantID)
+err := siemProcessor.ProcessLogEntry(tenantCtx, map[string]interface{}{
+    "timestamp": entry.Timestamp,
+    "level":     entry.Level,
+    "message":   entry.Message,
+    "fields":    entry.Fields,
 })
 ```
 

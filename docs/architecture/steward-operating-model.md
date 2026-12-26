@@ -170,7 +170,8 @@ below. Moving the floor is a support-window change; see ADR-037 §8.
 
 1. Complete any in-progress resource operations
 2. Flush queued reports (to controller if connected, otherwise ensure local logs are written)
-3. Disconnect from controller cleanly (gRPC-over-QUIC transport close)
+3. Disconnect from controller cleanly (gRPC-over-QUIC transport close). The flush over the
+   log stream is bounded: see [Convergence Event Emitter](#convergence-event-emitter-adr-012)
 4. Exit
 
 ### Operator Actions on a Detected Clone (Issue #4951, ADR-034 §5)
@@ -294,6 +295,8 @@ Before any resource runs, `ApplyConfiguration` checks the applied configuration'
 ### Convergence Event Emitter (ADR-012)
 
 For every resource check that reaches the drift-comparison step, the execution engine emits a correlated detection+outcome event pair over an out-of-band `LogStream` channel to the controller. The emitter runs on its own goroutine, independent of the module-execution goroutine; the convergence loop enqueues events via a non-blocking call and never waits for the send to complete. When the buffer is full, entries are dropped and counted. The emitter reconnects automatically with exponential back-off if the `LogStream` RPC fails.
+
+When a client disconnects, at shutdown or before the steward changes to or from its report-only link, the emitter first sends what is queued over its open stream and waits for the controller to acknowledge it. The wait ends with the time the disconnect was given, at most 15 seconds, and is never shorter than 2 seconds. A controller that is connected but does not acknowledge the stream therefore does not keep a steward from its next connection. The stream is then cancelled, and the entries that were not acknowledged are given up. They and the entries queued while no stream was open are counted as lost and reported with one `WARN` that gives their number.
 
 **Detection event** — enqueued immediately before `module.Get()`, carrying a newly generated `correlation_id`, the `resource_id`, and the active `drift_mode`. A detection event with no matching outcome event signals that convergence hung inside a module (ADR-012 §2 crash-isolation).
 
@@ -1287,7 +1290,22 @@ per-steward filtering never requires an unsigned or re-signed-by-a-relay payload
 A fetch failure only logs and leaves the verifier holding whatever manifest, if any, it
 last verified — script execution availability never depends on this round trip
 succeeding. X.509 operator payloads do depend on a recent success: they are refused once
-the last verified manifest is older than the freshness bound (see below). Epic #3571,
+the last verified manifest is older than the freshness bound (see below).
+
+A command with an X.509 operator proof can arrive while the steward holds no fresh
+manifest, for example on a new connection whose first fetch still runs. When the
+controller's signature on it verifies and it is for this steward and recent, the steward
+waits for a fetch before it checks the certificate
+(`TransportClient.awaitRevocationManifest`). Commands that wait at the same
+time share one fetch, and none waits longer than 10 seconds after the start of that fetch.
+The steward starts one when none runs, except in the 2 seconds after the last one ended;
+one fetch may take a minute. At most 32 commands wait; one more is checked at once. A
+waiting command holds up no other command. The check after the wait is the same as without
+it: with no fresh manifest the command is refused. A command whose client was locked or
+disconnected during the wait does not run. A steward with a fresh manifest makes no extra
+fetch. The refresh ends when the client disconnects.
+
+Epic #3571,
 previously cited here as the tracker for this gap, is closed with all sub-issues
 complete and did not add this delivery path; #4400 is the issue that did.
 
@@ -1467,6 +1485,30 @@ When a rolling batch job runs, the `DnaRoleQuorumChecker` partitions the fleet s
 
 Stewards without a `cluster_role` are placed freely into available slots alongside role-bearing stewards, filling up to the requested batch size.
 
+### Live Query Stream
+
+In normal mode the steward opens the `OsqueryQuery` stream after the control plane is connected
+and keeps it open (`features/steward/client/osquery_stream.go`). The controller sends queries on
+it. The steward checks each one itself, runs it with the installed osquery bundle and, while the
+stream lives, sends exactly one answer. One query runs at a time; a second one gets `BUSY` at once,
+and so does a query after 30 in one minute. A request has 9 seconds from its receipt to its answer.
+
+- **Start:** before the first stream the steward removes the work folders that a crashed run left.
+
+- **Reconnect:** a stream that ends is opened again with the back-off of the other client loops
+  (1 second, doubled, at most 60 seconds). The count starts again after a stream that stayed up. A
+  controller that does not know the stream is asked again at the slowest pace.
+- **Flood:** more than 120 requests in one minute, refused ones included, end the stream with one
+  warning in the log. The steward opens it again at the slowest pace.
+- **End:** `Disconnect` and the change to report-only mode stop a running query and close the
+  stream. A steward in report-only mode never opens it. The change to report-only cancels the query
+  first and waits for its process only after every other step is done, so a query that hangs
+  cannot delay a lockdown. `Disconnect` waits for it at most until its own time limit.
+- **Panic:** a panic in a query becomes one `FAILED` answer and a health reason of the component
+  `osquery_stream`. The next query without a panic clears the reason.
+
+[The osquery module](modules/osquery.md) describes the check, the limits and the outcomes.
+
 ### Live Telemetry Snapshots (#2763 / #2764 / epic #2738)
 
 For the Web UI live-operations ("task manager") view, the steward exposes an
@@ -1635,7 +1677,7 @@ On every subsequent startup the steward first reconnects with its stored identit
 2. **Re-admission with the device key.** If the stored identity was refused, is locally unusable (e.g. an expired client certificate), or stayed unreachable for the whole budget, the steward asks to be re-admitted through the registration-refresh handshake (ADR-011), proving its identity with the device key. It ties back to the same steward record, so it never creates a duplicate. Tenant policy decides:
    - **Issued:** a new certificate; the steward reconnects with it. The response also carries the controller's current signing certificate; the steward stores it as its only one after the check a pushed certificate gets (unexpired, CodeSigning usage, chain to the pinned controller CA). A certificate that fails the check is not stored, and a certificate-only response (a tampered steward's) changes nothing: the stored signing certificates stay.
    - **Queued for approval:** the steward keeps the pending ID and the private key of the CSR it submitted (`steward-refresh-pending.json`, 0600), and each later cycle collects the outcome through `POST /api/v1/stewards/{device_id}/refresh/claim` instead of filing a new request. Approval delivers the certificate signed from that CSR.
-   - **Refused** (revoked, tenant policy `reject`, or an operator rejected it): the refusal holds, but the steward keeps running and asks again every hour, so a later approval needs no one at the device.
+   - **Refused** (revoked, deregistered, tenant policy `reject`, or an operator rejected it): the refusal holds, but the steward keeps running and asks again every hour, so a later approval needs no one at the device. For a revoked or deregistered steward the refusal does not depend on the tenant policy and no approval can follow; the device of a deregistered steward has to enroll again, with its [stored identity removed](../deployment/steward-refresh-management.md#decommissioned-stewards).
    - **Lost delivery:** an approved certificate is delivered once; if that response is lost, the claim answers "not available" and the steward files a new request — one more approval under `require_approval`.
    - **Unknown device** (the controller has no record of it): go to step 3.
    - **No answer** (the controller's HTTPS side is unreachable too): retry the stored identity next cycle.
@@ -1658,7 +1700,7 @@ The marker is cleared once the new identity is connected. A steward that stops a
 
 The controller sends nothing when it admits a control channel; a refusal arrives on the first receive. The stored-identity connect therefore waits up to a fixed **10-second admission window** after the stream opens: a refusal inside the window is a refusal, and silence for the full window counts as admitted. Every admitted stored-identity reconnect pays that 10 s before the connect completes (heartbeats do not end the wait). Connects right after a fresh registration use no window and no budget.
 
-A refusal that arrives mid-session (a steward deregistered while connected) is answered in process: the steward reports `identity.refused` and re-admits with its device key on the same connection (see [Failure Modes](#failure-modes-table)).
+A refusal that arrives mid-session (for example, a steward deregistered while connected) is answered in process: the steward reports `identity.refused` and asks for re-admission with its device key without a restart (see [Failure Modes](#failure-modes-table)). For a deregistered or revoked steward the controller refuses that too.
 
 The only state that needs someone at the device is an install-pinned steward whose controller now presents a certificate from a different CA: the steward cannot trust that controller over HTTPS, by design, and is reinstalled with the new CA.
 
@@ -1716,8 +1758,8 @@ file content or token.
 | No stored identity, no usable identity and no registration token | Keeps running without connecting. Retries with a backoff of 5 s doubling to a 5 min cap (up to 10% jitter), writes the reason to the local system log, rewrites an unchanged reason once an hour, and enrolls through the normal path as soon as a valid token file appears. It never creates an identity itself | None (not connected). Local system log keys: `no_registration_token`, `identity_unreadable`, `token_file.<kind>` | Supply a valid registration token file |
 | The stored identity or clone marker cannot be read, or the device key becomes unusable | With a registration token and a compile-baked or install-pinned trust source, re-keys and registers as a new device naming the old one. Without a token, it logs, retries and keeps the stored identity | `identity.broken_trust` after the re-key; `client_cert.device_key_unusable` for an unusable key | Link or ban the locked new identity; or supply a token |
 | The client certificate renewal fails | Renews when less than the greater of 25% of its lifetime or 7 days remains, or when no valid client certificate is left; the check runs every 10 min plus up to 1 min jitter, and after a wake from sleep. Failure retries with a backoff of 1 min doubling to a 10 min cap, never from a weaker credential, and re-dials on the same connection after success | `client_cert.renewal_failed` | Check controller reachability and the tenant refresh policy |
-| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration (a report-only steward re-dials the control connection only). The control connection re-dial after an approval does not wait for the end of a reconnect wait that was already running: it starts after the first, short backoff interval. A fetch that gets no answer ends and is repeated, three attempts in all; a data connection that was not established is dialed again for that. A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place |
-| A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
+| The controller refuses the identity mid-session | Re-admits in process with the device key. A refusal is retried every hour and a request queued for an operator is polled every 15 s; an approved credential is stored, the steward's signing certificates are replaced with the one in the response when it carries one (same check as a pushed certificate), and the same client re-dials its control and data connections with the new certificate and fetches its configuration (a report-only steward re-dials the control connection only). The control connection re-dial after an approval does not wait for the end of a reconnect wait that was already running: it starts after the first, short backoff interval. A fetch that gets no answer ends and is repeated, three attempts in all; a data connection that was not established is dialed again for that. A failed replacement is logged, keeps the previous signing certificates and does not stop the reconnect. The stored CA, server certificate, transport address and identity stay as they are | `identity.refused` | Approve the queued refresh (`cfg steward refresh approve`) or leave the refusal in place. For a revoked or decommissioned steward nothing is queued; to use the device again, [enroll it again](../deployment/steward-refresh-management.md#decommissioned-stewards) |
+| A long-running component panics | The panic is contained and logged with a sanitized value and stack; the loop continues. The next clean iteration clears the reason | `panic` under the component name (`heartbeat`, `convergence`, `dna_refresh`, `config_refetch`, `on_connect_sync`, `command_handler`, `event_emitter`, `telemetry_stream`, `osquery_stream`) with the message `<component> recovered from a panic` | Report the recurring component; the panic value never leaves the host |
 | The steward runs under a non-default account that lacks rights the default account has | Runs, reports the missing rights and never claims compliance it cannot establish | `account.insufficient_rights` (component `run_account`; status `degraded`) | Run the steward as SYSTEM or root, or grant the listed rights |
 | The Windows service exits with a failure | The service manager restarts it; see [Windows Service Recovery](#windows-service-recovery-and-launcher-backoff) | None; the controller sees a heartbeat gap | None |
 | The launcher cannot start or keep the steward running | It never exits on a fault: it logs to stderr, backs off and retries | None; the controller sees a heartbeat gap | Fix the named fault (missing binary, unreadable version state) |
@@ -1849,7 +1891,7 @@ replacement does not strand a locked host.
 |------|--------------------|
 | Heartbeat (status `error` plus the reasons) | Convergence loop, config executor and monitors |
 | DNA inventory, **host facts only** (no module DNA, no osquery source, nothing from the module cache) | Every pull: config, module bundles, bulk transfer and the initial credential |
-| Log and event emitter, so local log output leaves the host; its queue is memory-only and nothing is written to disk | Command subscription, on-connect sync, data plane session, offline-queue drain |
+| Log and event emitter, so local log output leaves the host; its queue is memory-only and nothing is written to disk | Command subscription, on-connect sync, data plane session, live query stream, offline-queue drain |
 | Revocation-manifest refresh for operator tools | Every inbound payload other than `TamperState`, `RepairRequest` and `Command` (dropped and counted) |
 | Operator commands, inline scripts, library-script runs a person signed for that exact run, and the remote shell, verified [only against the baked root](#operator-tools-on-a-locked-steward) | Library scripts without a person's signature over the run (a schedule, an event or a grant run) |
 

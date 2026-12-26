@@ -106,10 +106,10 @@ func (f *rwTriggers) assertQueuedStored(t *testing.T) {
 	t.Helper()
 	for device, site := range rwDevices {
 		var queued []*script.QueuedExecution
-		require.Eventually(t, func() bool {
+		await(t, 10*time.Millisecond, func() bool {
 			queued = f.queue.PeekForDevice(device)
 			return len(queued) > 0
-		}, 10*time.Second, 10*time.Millisecond, device)
+		}, "a command is queued for "+device)
 		require.Len(t, queued, 1, device)
 		assert.Equal(t, map[string]string{"site": site, "zone": "eu"}, queued[0].Parameters,
 			"the stored literal value and this device's DNA-bound value, never the event's")
@@ -123,11 +123,11 @@ func (f *rwTriggers) assertQueuedStored(t *testing.T) {
 func (f *rwTriggers) finishedExec(t *testing.T, id string) *workflow.WorkflowExecution {
 	t.Helper()
 	var exec *workflow.WorkflowExecution
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		var err error
 		exec, err = f.engine.GetExecution(context.Background(), publishTenant, id)
 		return err == nil && exec.GetStatus() != workflow.StatusRunning && exec.GetStatus() != workflow.StatusPending
-	}, 10*time.Second, 10*time.Millisecond)
+	}, "the execution has left running")
 	return exec
 }
 
@@ -206,10 +206,10 @@ func TestRunWorkflowTrigger_EventPayloadNeverSetsRunInputs(t *testing.T) {
 	f.assertQueuedStored(t)
 
 	var fired *trigger.Trigger
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		fired, err = f.mgr.GetTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), tr.ID)
 		return err == nil && fired.LastFire != nil && len(fired.LastFire.ExecutionIDs) == 1
-	}, 10*time.Second, 10*time.Millisecond)
+	}, "the trigger has fired one execution")
 	done := f.finishedExec(t, fired.LastFire.ExecutionIDs[0])
 	require.Equal(t, workflow.StatusCompleted, done.GetStatus(), done.GetError())
 	for k, v := range storedInputs() {

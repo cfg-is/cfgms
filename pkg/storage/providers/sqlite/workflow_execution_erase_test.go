@@ -18,14 +18,52 @@ import (
 // to be compacted. A write that brings the stored payload again, and one of a payload
 // without a signature, does not.
 func TestWorkflowExecutions_ReplacedSignaturesMarkTheFileForCompaction(t *testing.T) {
+	const marker = business.StoredRunSignatureMarker
+	testReplacedPayloadsMarkTheFile(t, []string{
+		`{"run_origin":{"by":{"by":{` + marker + `:{}}}}}`,
+		`{"run_origin":{` + marker + `:{`,
+		`{"run_origin":{` + marker + `:{}}}`,
+	}, []string{
+		`{"error":"older"}`,
+		`{"run_origin":{"kind":"person"},"step_results":{"run_signature":{"output":{"run_signature":"x"}}}}`,
+		`{"current_step":"run_signature"}`,
+	})
+}
+
+// The same holds for a payload with an older error text, in any field that the background
+// cleanup shortens.
+func TestWorkflowExecutions_ReplacedErrorTextsMarkTheFileForCompaction(t *testing.T) {
+	for _, marker := range business.StoredErrorValueMarkers {
+		t.Run(marker, func(t *testing.T) {
+			testReplacedPayloadsMarkTheFile(t, []string{
+				`{"error":"step a: ` + marker + `x"}`,
+				`{"error_details":{"child_errors":[{"cause_message":"` + marker + `x"}]}}`,
+				`{"step_results":{"a":{"output":1},"b":{"error":"` + marker + `x"}}}`,
+				`{"step_results":{"b":{"error_details":{"details":{"try_catch_error":"` + marker + `x"}}}}}`,
+				`{"step_results":{"b":{"retry_attempts":[{"error":null},{"error":{"message":"` + marker + `x"}}]}}}`,
+				`{"error":"` + marker + `x`,
+			}, []string{
+				`{"error":"unable to parse expression as written: x"}`,
+				`{"error":"template render error in step text: x"}`,
+				`{"error":null,"step_results":null}`,
+				`{"step_results":{"a":{"output":{"error":"` + marker + `x"}}}}`,
+				`{"step_results":{"a":"` + marker + `x"}}`,
+				`{"current_step":"` + marker + `"}`,
+			})
+		})
+	}
+}
+
+// testReplacedPayloadsMarkTheFile runs each statement that changes or deletes a stored
+// payload over each of marking, which leaves the file to be compacted, and each of
+// others, which does not.
+func testReplacedPayloadsMarkTheFile(t *testing.T, marking, others []string) {
+	t.Helper()
 	ctx := context.Background()
 	db, err := openAndInit(filepath.Join(t.TempDir(), "business.db"))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = db.Close() })
 	store := &SQLiteWorkflowExecutionStore{db: db}
-	signed := []byte(`{"run_origin":{` + business.StoredRunSignatureMarker + `:{}}}`)
-	nested := []byte(`{"run_origin":{"by":{"by":{` + business.StoredRunSignatureMarker + `:{}}}}}`)
-	damaged := []byte(`{"run_origin":{` + business.StoredRunSignatureMarker + `:{`)
 	plain := []byte(`{"run_origin":{}}`)
 	var stored []byte // what "replace" expects to be stored
 	key := business.WorkflowExecutionKey{TenantID: "tenant-x", ExecutionID: "e"}
@@ -68,7 +106,8 @@ func TestWorkflowExecutions_ReplacedSignaturesMarkTheFileForCompaction(t *testin
 		t.Run(name, func(t *testing.T) {
 			exec(`DELETE FROM workflow_executions`)
 			marked()
-			for _, old := range [][]byte{nested, damaged, signed} {
+			for _, payload := range marking {
+				old := []byte(payload)
 				stored = old
 				save("running", old)
 				require.False(t, marked(), "a new record replaces nothing")
@@ -79,14 +118,11 @@ func TestWorkflowExecutions_ReplacedSignaturesMarkTheFileForCompaction(t *testin
 				exec(`DELETE FROM workflow_executions`)
 				marked()
 			}
-			for _, unsigned := range []string{
-				`{"error":"older"}`,
-				`{"run_origin":{"kind":"person"},"step_results":{"run_signature":{"output":{"run_signature":"x"}}}}`,
-				`{"current_step":"run_signature"}`,
-			} {
-				save("running", []byte(unsigned))
+			for _, payload := range others {
+				stored = []byte(payload)
+				save("running", stored)
 				write()
-				assert.False(t, marked(), "no signature was replaced: %s", unsigned)
+				assert.False(t, marked(), "nothing to erase was replaced: %s", payload)
 				exec(`DELETE FROM workflow_executions`)
 				marked()
 			}

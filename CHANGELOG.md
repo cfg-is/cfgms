@@ -9,17 +9,61 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfg steward run-result` shows each device's exit code, output and error text under the job
+  table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
+  device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB
+  is cut with a line that says so. A script that failed without an exit code (it timed out, for
+  example) says that; the web run detail showed `0` for it and now shows no exit code.
+  `cfg steward exec` also shows a bidirectional control in a device's error text as `?`, and its
+  64 KB cut splits no character. The one-line texts of `cfg steward` and `cfg module` (health
+  reasons, launcher state, run results, module names) show a bidirectional control as `?` too.
+- A run a person signed names the signer by username beside the account ID, in `cfg steward
+  run-status`, `run-result` and the web run detail (Epic #6900). `GET /api/v1/runs/{run_id}`
+  carries it as `signed_by_name`, only for the signer and for a caller who may read the account.
+- The run list reaches the runs of a client tenant and more than the newest 50 (Epic #6900).
+  `cfg steward run-list` is new and takes `--tenant`, `--limit` and `--offset`; Run history in the
+  web UI has a Runs of select, opens on the tenant of the last run and has pages; `GET /api/v1/runs`
+  takes `?tenant=`. Without a tenant the list is the same as before. `cfg steward run-result
+  --device` with a device the run has no job for is now an error.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
   (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
   files, output and rows, and starts only the pinned osquery binary. `go run
   ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
-  Nothing uses the check and the runner yet: no steward contains the module, and live queries
-  still reach no steward.
 - A Windows device reports its installed software as DNA, in a new fragment `host:software`
   (name, version and publisher of the programs installed for the whole machine; store apps and
   programs installed for one user are not included). The steward no longer reports the
   attributes `installed_program_count` and `installed_programs_sample`.
+- Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
+  open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
+  /api/v1/osquery/query`, `cfg osquery query` and the web page show the rows. Before, no steward
+  opened the stream and every steward was `not_connected`. A steward runs one query at a time and at
+  most 30 in a minute, and ends its stream after 120 requests in a minute. An answer over 5000 rows or
+  4 MiB is cut and has the new outcome `partial` with a `reason`, and the summary has a `partial`
+  count. The rows of all devices of one question share 32 MiB, 8 MiB for one device; what does not
+  fit is left out and those devices are `partial`. A controller node answers at most 8 live questions
+  at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. A device whose certificate is revoked
+  loses its query stream, and a device in report-only mode has none. The catalog names the platforms of
+  each query; `installed_packages` exists only for Linux. The path was run with the real osquery on
+  Linux; Windows and macOS are built and unit-tested only.
+- Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
+  whether it allows raw queries: with such a set a person and an agent account alike may write
+  one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
+  read-only; a tenant can add its own with `/api/v1/rbac/query-sets` or
+  `cfg query-set`. Every role names a set (`query_set_id`, `minimal-technician` unless an
+  operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
+  and changing a role's set need a presence tap and are audited, changing a role's set needs
+  a justification, and automation can do none of them. The set is stored and managed now; the
+  query workspace that follows enforces it.
+- A device whose last configuration run failed to apply a resource is no longer called compliant
+  (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
+  status`, and the compliance report, the Compliance tab and `cfg steward status` name such
+  resources (up to 100) with module and reason. A resource whose module did not load counts as
+  failed. `GET
+  /api/v1/stewards/{id}` has a new part `compliance` with the verdict and these resources, or an
+  `error` for a caller without `steward:read-compliance`, so `cfg steward status` sends one
+  request for each steward. The compliance summary and the tenant device list do not count
+  decommissioned stewards.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -256,6 +300,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A trigger with an invalid definition is refused with `400`, code `trigger_invalid` and a message
+  that names the field and the reason (Epic #6490, #7266): on a create and on an update, also for a
+  trigger that is not active. Before, the answer was `500` with no reason, and an inactive `siem`
+  trigger with an invalid condition or threshold was stored. The `id` of a trigger with a webhook
+  credential that no secret can be named after is refused in the same way.
+- A trigger that asks for a notification on an error (`error_handling.on_error` `notify`, or
+  `error_handling.notification_channels`) is refused with `400` `notify_unsupported` on a create and
+  an update (Epic #6490). Before, it was stored and no notification was sent. A stored one still
+  loads and runs, and is answered with no channels and with `on_error` `continue` in place of
+  `notify`.
+- `cfg steward run-script --wait` ends with the results `cfg steward run-result` shows, and
+  `run-script --wait --json` now waits for the run and prints its results (Epic #6900).
+  **Action for scripts:** with both flags cfg returned at once with the run ID; leave out `--wait`
+  to keep that. The exit status now reflects the run, and is also non-zero when the run has no
+  job for a matched steward.
 - A refused manual workflow start (`POST /api/v1/workflows/{id}/execute`, including a script's run
   now and a start a script asks through the relay) answers each definite reason of the one start
   check with its own status and code: `403 START_NOT_PERMITTED`, `409 SHARED_VERSION_NOT_VERIFIED`,
@@ -486,6 +545,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The `error_handling`, `tags`, `monitoring` and `workflow_path` of a trigger are kept after a
+  controller restart and on every node (Epic #6490). They were lost when a trigger was loaded from
+  the store, and the first fire after that removed them from the store too. **Action:** read the
+  triggers that should have them and set them again where they are missing. A trigger that still has
+  them stored acts on them after the upgrade: with `on_error` `pause` or `disable`, or a
+  `max_consecutive_failures`, its schedule can stop at a failed start.
+- `max_consecutive_failures` of a trigger counts the failed starts of its schedule in a row: a
+  scheduled run that starts begins the count again (Epic #6490). Before, every failure since the trigger was last changed counted. The
+  count is no longer taken from a request body.
+- A trigger edited in the web console keeps the settings that the form does not show, such as
+  `tags`, `error_handling`, `timeout`, `concurrency` and the `siem` block (Epic #6490).
+- Deleting a trigger answers `204` with no body, and the controller logs no error for it (#7312).
+- The help of `cfg workflow execute` and `cfg workflow fanout`, the trigger form of the web
+  console, and the API and architecture documents say what a run may do: your permissions, or the
+  grant, authorize the start, and the run acts with the permission list of its version (Epic #6490).
+  `docs/api/openapi.yaml` describes the `/triggers` routes and fields.
 - A connected steward installs the modules that `required_modules` names (Epic #6542). The
   controller checked and approved them, but the list was missing in the message that carries the
   configuration, so the steward never saw it and installed nothing. Both sides need this version;
@@ -494,6 +569,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Take names that the steward installer provides, such as `firewall`, off the list first: resources
   of such a module fail while it is listed. A module that cannot be installed is reported as `ERROR`
   also when no resource uses it, and one install ends after 15 minutes at the latest.
+- A workflow step that runs another workflow and waits for it (`workflow`, `error_workflow` and every
+  `composite` strategy) ends only after that run has ended, also when a timeout or a failed component
+  cancels it (Epic #6900). It returned at the cancel, so the cancelled run could still be going while
+  the next step ran. A run cancelled at a debugger breakpoint also ends, and the step it was paused on
+  does not run.
 - Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
   command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
   a single controller and on a cluster, whichever node served the cancel. The same holds after the
@@ -510,6 +590,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the connection of every connected steward. Before, a steward noticed the stop only when its idle
   timeout ended, 30 to 40 seconds later in measured runs, and a `sync_config` or `sync_dna` that
   arrived in that time failed.
+
+- The controller serves a steward's calls only while the steward's record is in a state in which it may
+  connect, on every controller node.
 
 - A selector that gives a single-value term more than once is refused (Issue #7334). `name:` (a bare
   hostname included), `os:`, `platform:`, `arch:` and each `dna.<key>:` take one value. Before, the
@@ -692,6 +775,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is `500`, never an older answer.
 
 ### Removed
+
+- The catalog query `file_info` is removed from the osquery catalog, the web page and the
+  documents (Epic #6542). It read a path that the caller chose, which the review of the osquery
+  tables blocks. It never gave an answer, because no steward opened the query stream.
 
 - **Breaking:** the external public API certificate source is removed (Issue #7294). Stewards and
   `cfg` trust only the controller CA, so they could not use a listener with a certificate from

@@ -94,6 +94,10 @@ type StewardInfo struct {
 	// reasons. Read from the latest steward_tamper_alarm audit event, capped and
 	// sanitized; present only for a tampered steward.
 	TamperCodes []string `json:"tamper_codes,omitempty"`
+	// Compliance is the steward's compliance verdict. Only GET /stewards/{id} sets it,
+	// and there it is always present; a caller who may not read the verdict gets the
+	// reason in its Error field.
+	Compliance *StewardComplianceInfo `json:"compliance,omitempty"`
 }
 
 // HealthReasonInfo is one machine-readable health reason in an API response.
@@ -176,13 +180,16 @@ type CertificateProvisionResult struct {
 
 // RoleInfo represents role information
 type RoleInfo struct {
-	ID          string    `json:"id"`
-	Name        string    `json:"name"`
-	Description string    `json:"description"`
-	Permissions []string  `json:"permissions"`
-	TenantID    string    `json:"tenant_id"`
-	CreatedAt   time.Time `json:"created_at"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	ID          string   `json:"id"`
+	Name        string   `json:"name"`
+	Description string   `json:"description"`
+	Permissions []string `json:"permissions"`
+	TenantID    string   `json:"tenant_id"`
+	// QuerySetID is the query set of the role. Omitted in a create it is the
+	// minimal technician set; omitted in an update the set is kept.
+	QuerySetID string    `json:"query_set_id,omitempty"`
+	CreatedAt  time.Time `json:"created_at"`
+	UpdatedAt  time.Time `json:"updated_at"`
 }
 
 // SubjectInfo represents subject information

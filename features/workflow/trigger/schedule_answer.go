@@ -7,13 +7,15 @@ import "time"
 
 // answeredCopy is readCopy of t with its schedule as every node answers it: when it is due
 // next (Scheduler.AnsweredSchedule) and when it last started a run, read from the stored
-// fire history. A trigger with no such fire in its history keeps the time it carries.
+// fire history. A trigger with no such fire in its history keeps the time it carries. Its
+// failures in a row are the ones this node counted.
 func (tm *TriggerManagerImpl) answeredCopy(t *Trigger) *Trigger {
 	c := readCopy(t)
 	if t.Schedule == nil || tm.scheduler == nil {
 		return c
 	}
 	c.Schedule = tm.scheduler.AnsweredSchedule(t, time.Now())
+	c.ErrorHandling = withFailures(t.ErrorHandling, tm.scheduler.ConsecutiveFailures(t.ID))
 	if at := lastScheduledStart(t.RecentFires); at != nil {
 		c.Schedule.LastExecution = at
 	}

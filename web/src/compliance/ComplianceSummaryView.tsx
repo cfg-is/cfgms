@@ -2,15 +2,15 @@
 // Copyright 2026 Jordan Ritz
 
 /*
- * Compliance summary view (Story #3272) — fleet-wide drift posture from
+ * Compliance summary view (Story #3272) — fleet-wide compliance from
  * GET /api/v1/compliance/summary.
  *
  * Four data states: Loading (skeleton), Error (notice + retry), Empty
  * (zero devices), Ready (hero + stat tiles + sortable per-tenant table).
  *
- * Labelling: this screen measures observed drift from DNA snapshot history,
- * NOT convergence verdicts. A steward that never reports is NOT counted as
- * clean. The hero note makes this limitation explicit (founder ruling).
+ * Labelling: a status has two causes, drift observed in the last 24 hours and the
+ * result of the last configuration run, so no label names only one of them. A device
+ * that never reported is counted as compliant; the hero note says so.
  *
  * Palette: state pills use --state-ok/warn/crit/neutral tokens; no hardcoded
  * colour values.
@@ -127,7 +127,7 @@ function PageHeader() {
     <div className="cs-header">
       <div>
         <h1>Compliance</h1>
-        <p>Observed drift across the fleet, from DNA snapshot history.</p>
+        <p>Observed drift and the last configuration run of each device, across the fleet.</p>
       </div>
     </div>
   )
@@ -206,7 +206,7 @@ export default function ComplianceSummaryView() {
         <div className="cs-notice" data-testid="compliance-empty">
           <p>No devices in scope.</p>
           <p className="cs-notice-np">
-            No stewards are enrolled in this scope. Enrol a steward to see drift posture.
+            No stewards are enrolled in this scope. Enrol a steward to see its compliance.
           </p>
         </div>
       </div>
@@ -225,7 +225,7 @@ export default function ComplianceSummaryView() {
       <div className="cs-panel">
         <div className="cs-hero-wrap">
           <div>
-            <span className="cs-hero-label">No drift observed</span>
+            <span className="cs-hero-label">Compliant devices</span>
             <div className="cs-hero" data-testid="compliance-hero-pct">
               {pct}%
             </div>
@@ -238,9 +238,9 @@ export default function ComplianceSummaryView() {
             </span>
           </div>
           <p className="cs-hero-note">
-            Computed by comparing consecutive DNA snapshots. This measures{' '}
-            <b>observed change</b>, not a convergence verdict — a steward that never reports is
-            not counted as clean.
+            A device is compliant when <b>little or no drift</b> was observed in the last 24 hours
+            and its <b>last configuration run</b> did not fail. A device that never reported is
+            counted as compliant too.
           </p>
         </div>
       </div>
@@ -255,27 +255,27 @@ export default function ComplianceSummaryView() {
         </div>
 
         <div className="cs-tile" data-testid="kpi-compliant">
-          <span className="cs-tile-label">No drift observed</span>
+          <span className="cs-tile-label">Compliant</span>
           <div className="cs-tile-row">
             <span className="cs-tile-value">{data.compliant_devices.toLocaleString()}</span>
           </div>
-          <span className="cs-tile-sub">unchanged since last snapshot</span>
+          <span className="cs-tile-sub">little or no drift, no failed run</span>
         </div>
 
         <div className="cs-tile" data-testid="kpi-warning">
-          <span className="cs-tile-label">Drift observed</span>
+          <span className="cs-tile-label">Warning</span>
           <div className="cs-tile-row">
             <span className="cs-tile-value cs-val-warn">{data.warning_devices.toLocaleString()}</span>
           </div>
-          <span className="cs-tile-sub">attributes changed</span>
+          <span className="cs-tile-sub">drift, or a failed last run</span>
         </div>
 
         <div className="cs-tile" data-testid="kpi-critical">
-          <span className="cs-tile-label">Critical drift</span>
+          <span className="cs-tile-label">Critical</span>
           <div className="cs-tile-row">
             <span className="cs-tile-value cs-val-crit">{data.critical_devices.toLocaleString()}</span>
           </div>
-          <span className="cs-tile-sub">critical-severity change</span>
+          <span className="cs-tile-sub">critical or heavy drift</span>
         </div>
 
         <div className="cs-tile" data-testid="kpi-breached">
@@ -292,16 +292,16 @@ export default function ComplianceSummaryView() {
         <div className="cs-table-head">
           <div>
             <h2>By tenant</h2>
-            <p className="cs-panel-sub">Drift mix per tenant</p>
+            <p className="cs-panel-sub">Compliance status per tenant</p>
           </div>
           <div className="cs-legend">
             <span className="cs-legend-key">
               <span className="cs-swatch ok" />
-              No drift
+              Compliant
             </span>
             <span className="cs-legend-key">
               <span className="cs-swatch warn" />
-              Drift
+              Warning
             </span>
             <span className="cs-legend-key">
               <span className="cs-swatch crit" />
@@ -331,14 +331,14 @@ export default function ComplianceSummaryView() {
                   align="right"
                 />
                 <SortableTh
-                  label="No drift"
+                  label="Compliant"
                   sortKey="compliant_devices"
                   sort={sort}
                   onSort={handleSort}
                   align="right"
                 />
                 <SortableTh
-                  label="Drift"
+                  label="Warning"
                   sortKey="warning_devices"
                   sort={sort}
                   onSort={handleSort}

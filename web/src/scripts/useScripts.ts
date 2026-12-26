@@ -127,6 +127,8 @@ export interface RunRecord {
    */
   signature_kind: string
   signed_by: string
+  /** The username of signed_by; '' when the controller did not send it to this reader. */
+  signed_by_name: string
 }
 
 export interface JobRecord {
@@ -282,6 +284,7 @@ export function parseRunRecord(value: unknown): RunRecord | null {
     workflow_name: str(r.workflow_name),
     signature_kind: str(r.signature_kind),
     signed_by: str(r.signed_by),
+    signed_by_name: str(r.signed_by_name),
   }
 }
 
@@ -295,10 +298,19 @@ export function parseRunList(data: unknown): RunRecord[] {
   return list
 }
 
-// The job statuses for which the controller has recorded a result. Only then
-// does exit_code mean anything; the controller omits the key when it is 0, so
-// a missing key reads as 0 for these statuses and as "no exit code" otherwise.
+// The job statuses for which the controller has recorded a result.
 export const JOB_RESULT_STATUSES = new Set(['completed', 'failed'])
+
+// jobExitCode is the exit code the script ended with, or null when it reported none, by
+// the rule of cfg steward run-result. A job with a result_code has the controller's
+// result in its place. The controller omits an exit code of 0, and a script that ends
+// with 0 ends its job completed, so a failed job without one had none to report (the
+// script timed out, for example).
+function jobExitCode(status: string, r: Record<string, unknown>): number | null {
+  if (!JOB_RESULT_STATUSES.has(status) || str(r.result_code) !== '') return null
+  const code = num(r.exit_code)
+  return status === 'failed' && code === 0 ? null : code
+}
 
 export function parseJobRecord(value: unknown): JobRecord | null {
   if (typeof value !== 'object' || value === null) return null
@@ -316,7 +328,7 @@ export function parseJobRecord(value: unknown): JobRecord | null {
     completed_at: r.completed_at !== undefined ? str(r.completed_at) : '',
     output: str(r.output),
     stderr: str(r.stderr),
-    exit_code: JOB_RESULT_STATUSES.has(status) ? num(r.exit_code) : null,
+    exit_code: jobExitCode(status, r),
     result_detail: str(r.result_detail),
     note: str(r.note),
     script_version: str(r.script_version),
@@ -462,22 +474,41 @@ export function useScriptList(): UseScriptListResult {
 
 // ── useRunList ────────────────────────────────────────────────────────────────
 
+/** Runs on one page of the run list. */
+export const RUN_LIST_PAGE = 50
+
+export interface UseRunListOptions {
+  /** The tenant below the person's own to list; '' (the default) sends no ?tenant=. */
+  tenant?: string
+  /** Runs to skip, newest first. */
+  offset?: number
+  /** False: nothing is read yet and the list is loading. */
+  enabled?: boolean
+}
+
 export interface UseRunListResult {
   runs: RunRecord[]
+  /** Runs follow this page. */
+  hasMore: boolean
   loading: boolean
   error: string | null
   retry: () => void
 }
 
-export function useRunList(): UseRunListResult {
+/** One page of GET /api/v1/runs. It asks for one run more than it returns, to know whether a page follows. */
+export function useRunList({ tenant = '', offset = 0, enabled = true }: UseRunListOptions = {}): UseRunListResult {
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<FetchOutcome<RunRecord[]> | null>(null)
   const retry = useCallback(() => setAttempt((n) => n + 1), [])
-  const key = `runs:${attempt}`
+  const query = new URLSearchParams({ limit: String(RUN_LIST_PAGE + 1), offset: String(offset) })
+  if (tenant !== '') query.set('tenant', tenant)
+  const url = `/api/v1/runs?${query.toString()}`
+  const key = `${url}:${attempt}`
 
   useEffect(() => {
+    if (!enabled) return
     let cancelled = false
-    apiFetch('/api/v1/runs')
+    apiFetch(url)
       .then(async (response) => {
         if (!response.ok) throw new Error(`GET /api/v1/runs — ${response.status}`)
         const body: unknown = await response.json()
@@ -499,11 +530,12 @@ export function useRunList(): UseRunListResult {
     return () => {
       cancelled = true
     }
-  }, [key, attempt])
+  }, [key, url, enabled])
 
   const current = outcome?.key === key ? outcome : null
   return {
-    runs: current?.data ?? [],
+    runs: (current?.data ?? []).slice(0, RUN_LIST_PAGE),
+    hasMore: (current?.data?.length ?? 0) > RUN_LIST_PAGE,
     loading: current === null,
     error: current?.error ?? null,
     retry,

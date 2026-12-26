@@ -6,6 +6,7 @@ package osquery
 import (
 	"fmt"
 	"maps"
+	"regexp"
 	"slices"
 	"testing"
 
@@ -137,4 +138,24 @@ func TestSets(t *testing.T) {
 	review, ok = ReviewOf("linux", "no_such_table")
 	assert.False(t, ok)
 	assert.Equal(t, TableReview{}, review)
+}
+
+// commandColumns names the columns that hold a command line or script text.
+// services.path is one too, which only its review can know.
+var commandColumns = regexp.MustCompile(`^(cmdline|command|command_line|program_arguments|args|script|script_text|uninstall_string)$`)
+
+func TestCommandLineTables_CoverTheSchema(t *testing.T) {
+	want := []string{"services"}
+	for name, table := range testSchema(t) {
+		review := tableReviews[name]
+		if review.Verdict == VerdictSafe && !review.Private &&
+			slices.ContainsFunc(table.Columns, func(c schemaColumn) bool { return commandColumns.MatchString(c.Name) }) {
+			want = append(want, name)
+		}
+	}
+	assert.ElementsMatch(t, want, commandLineTables)
+	for _, name := range commandLineTables {
+		assert.Equal(t, VerdictSafe, tableReviews[name].Verdict, name)
+		assert.False(t, tableReviews[name].Private, name)
+	}
 }

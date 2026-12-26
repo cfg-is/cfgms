@@ -25,17 +25,12 @@ const compileTimeout = 5 * time.Second
 func compileQuery(ctx context.Context, platform, query string, tables map[string]schemaTable) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, compileTimeout)
 	defer cancel()
-	db, err := sqlitefile.Open(":memory:")
+	db, err := openEmptyTables(ctx, platform, tables)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = db.Close() }() // in memory, nothing to lose
 
-	for name, table := range tables {
-		if _, err := db.ExecContext(ctx, createStatement(name, table.columnsOn(platform))); err != nil {
-			return nil, err
-		}
-	}
 	roots, err := rootPages(ctx, db)
 	if err != nil {
 		return nil, err
@@ -45,6 +40,22 @@ func compileQuery(ctx context.Context, platform, query string, tables map[string
 		return nil, err
 	}
 	return openedTables(program, roots)
+}
+
+// openEmptyTables opens a private in-memory database that holds the given
+// tables, empty. The caller closes it.
+func openEmptyTables(ctx context.Context, platform string, tables map[string]schemaTable) (*sql.DB, error) {
+	db, err := sqlitefile.Open(":memory:")
+	if err != nil {
+		return nil, err
+	}
+	for name, table := range tables {
+		if _, err := db.ExecContext(ctx, createStatement(name, table.columnsOn(platform))); err != nil {
+			_ = db.Close() // in memory, nothing to lose
+			return nil, err
+		}
+	}
+	return db, nil
 }
 
 // createStatement builds a table from the embedded schema. The tool that writes

@@ -16,7 +16,7 @@ import (
 )
 
 // ADR-036 Amendment 3 (Epic #6490): every trigger records its owner, the tenants its
-// runs may target, the authority it runs under and a pinned workflow version. This
+// runs may target, the authority its runs start under and a pinned workflow version. This
 // file holds the stored types, their structural validation and the seams the
 // controller fills in: a SetupAuthorizer that checks a person's right to set a
 // trigger up, and a SetupAuditor that records every set-up action. The trigger
@@ -42,17 +42,17 @@ type TriggerScope struct {
 	Tenants []string         `json:"tenants,omitempty" yaml:"tenants,omitempty"`
 }
 
-// TriggerAuthorityKind names whose authority a trigger's runs act under.
+// TriggerAuthorityKind names whose authority a trigger's runs start under.
 type TriggerAuthorityKind string
 
 const (
 	// AuthorityOwner starts runs attributed to the trigger's owner (the default when Authority is nil).
 	AuthorityOwner TriggerAuthorityKind = "owner"
-	// AuthorityGrant runs under the named automation grant (ADR-036 section 3).
+	// AuthorityGrant starts runs under the named automation grant (ADR-036 section 3).
 	AuthorityGrant TriggerAuthorityKind = "grant"
 )
 
-// TriggerAuthority is the authority a trigger's runs act under.
+// TriggerAuthority is the authority a trigger's runs start under.
 type TriggerAuthority struct {
 	Kind    TriggerAuthorityKind `json:"kind" yaml:"kind"`
 	GrantID string               `json:"grant_id,omitempty" yaml:"grant_id,omitempty"`
@@ -119,6 +119,14 @@ func (e *SetupError) Unwrap() error { return e.Kind }
 
 // ReasonScheduleInvalid is the reason code of a schedule that cannot run.
 const ReasonScheduleInvalid = "schedule_invalid"
+
+// ReasonTriggerInvalid is the reason code of a trigger definition that is not valid in
+// something other than its schedule.
+const ReasonTriggerInvalid = "trigger_invalid"
+
+// ReasonNotifyUnsupported is the reason code of a trigger that asks for a notification on an
+// error, which no trigger sends.
+const ReasonNotifyUnsupported = "notify_unsupported"
 
 // NewSetupError returns a SetupError of the given kind.
 func NewSetupError(kind error, reason, message string) *SetupError {
@@ -236,6 +244,33 @@ func attentionMarkers(t *Trigger) []string {
 // sets and the store never holds.
 func clearComputed(t *Trigger) {
 	t.Ownerless, t.Attention, t.StatusReason = false, nil, ""
+	t.ErrorHandling = withFailures(t.ErrorHandling, 0)
+}
+
+// withFailures is a copy of h that answers failures in a row, nil for a nil h. The trigger
+// shares h with the scheduler, so it is never changed in place.
+func withFailures(h *TriggerErrorHandling, failures int) *TriggerErrorHandling {
+	if h == nil {
+		return nil
+	}
+	c := *h
+	c.CurrentConsecutiveFailures = failures
+	return &c
+}
+
+// loadedErrorHandling is the stored h as the trigger acts on it. An earlier release stored a
+// notification that refuseErrorNotify refuses now: such a trigger sends none and goes on after
+// an error, so it is loaded as one that continues, and an update can send back what was read.
+func loadedErrorHandling(h *TriggerErrorHandling) *TriggerErrorHandling {
+	c := withFailures(h, 0)
+	if c == nil {
+		return nil
+	}
+	if c.OnError == TriggerErrorActionNotify {
+		c.OnError = TriggerErrorActionContinue
+	}
+	c.NotificationChannels = nil
+	return c
 }
 
 // readCopy returns the copy of t handed to callers, with the computed fields set and
@@ -290,6 +325,26 @@ var scopeTenantIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,25
 
 func invalidSetup(reason, format string, args ...interface{}) error {
 	return NewSetupError(ErrSetupInvalid, reason, fmt.Sprintf(format, args...))
+}
+
+// invalidDefinition refuses a trigger definition with the field and the reason, which may
+// quote what was sent.
+func invalidDefinition(format string, args ...interface{}) error {
+	return NewSetupError(ErrSetupInvalid, ReasonTriggerInvalid, capDetail(fmt.Sprintf(format, args...)))
+}
+
+// refuseErrorNotify refuses a notification on an error (on_error notify, or channels): a
+// trigger sends none.
+func refuseErrorNotify(h *TriggerErrorHandling) error {
+	switch {
+	case h == nil:
+		return nil
+	case h.OnError == TriggerErrorActionNotify:
+		return invalidSetup(ReasonNotifyUnsupported, "error_handling.on_error notify is not supported: a trigger sends no notification; use continue, pause or disable")
+	case len(h.NotificationChannels) != 0:
+		return invalidSetup(ReasonNotifyUnsupported, "error_handling.notification_channels is not supported: a trigger sends no notification")
+	}
+	return nil
 }
 
 // validateSetupFields checks the set-up fields of t structurally. It knows nothing

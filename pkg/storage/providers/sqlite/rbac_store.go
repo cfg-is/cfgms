@@ -122,6 +122,15 @@ func (s *SQLiteRBACStore) DeletePermission(ctx context.Context, id string) error
 // ---- Roles ------------------------------------------------------------------
 
 func (s *SQLiteRBACStore) StoreRole(ctx context.Context, role *common.Role) error {
+	return storeRole(ctx, s.db, role)
+}
+
+// roleExecutor is a *sql.DB or a *sql.Tx.
+type roleExecutor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func storeRole(ctx context.Context, db roleExecutor, role *common.Role) error {
 	if role == nil {
 		return fmt.Errorf("role cannot be nil")
 	}
@@ -138,11 +147,11 @@ func (s *SQLiteRBACStore) StoreRole(ctx context.Context, role *common.Role) erro
 	if createdAt == 0 {
 		createdAt = now
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO rbac_roles
 			(id, name, description, permission_ids, is_system_role, tenant_id,
-			 parent_role_id, child_role_ids, inheritance_type, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?)
+			 parent_role_id, child_role_ids, inheritance_type, created_at, updated_at, query_set_id)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?, COALESCE(NULLIF(?, ''), ?))
 		ON CONFLICT(id) DO UPDATE SET
 			name             = excluded.name,
 			description      = excluded.description,
@@ -152,21 +161,24 @@ func (s *SQLiteRBACStore) StoreRole(ctx context.Context, role *common.Role) erro
 			parent_role_id   = excluded.parent_role_id,
 			child_role_ids   = excluded.child_role_ids,
 			inheritance_type = excluded.inheritance_type,
-			updated_at       = excluded.updated_at`,
+			updated_at       = excluded.updated_at,
+			query_set_id     = COALESCE(NULLIF(?, ''), rbac_roles.query_set_id)`,
 		role.Id, role.Name, role.Description, permIDs,
 		boolToInt(role.IsSystemRole), role.TenantId,
 		role.ParentRoleId, childIDs, int32(role.InheritanceType),
 		createdAt, now,
+		role.QuerySetId, business.DefaultQuerySetID, role.QuerySetId,
 	)
 	return wrapErr(err, "store role")
 }
 
+const selectRoleSQL = `
+	SELECT id, name, description, permission_ids, is_system_role, tenant_id,
+	       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at, query_set_id
+	FROM rbac_roles WHERE id = ?`
+
 func (s *SQLiteRBACStore) GetRole(ctx context.Context, id string) (*common.Role, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, description, permission_ids, is_system_role, tenant_id,
-		       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at
-		FROM rbac_roles WHERE id = ?`, id)
-	return scanRole(row)
+	return scanRole(s.db.QueryRowContext(ctx, selectRoleSQL, id))
 }
 
 func (s *SQLiteRBACStore) ListRoles(ctx context.Context, tenantID string) ([]*common.Role, error) {
@@ -177,12 +189,12 @@ func (s *SQLiteRBACStore) ListRoles(ctx context.Context, tenantID string) ([]*co
 	if tenantID == "" {
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, name, description, permission_ids, is_system_role, tenant_id,
-			       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at
+			       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at, query_set_id
 			FROM rbac_roles ORDER BY name`)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, name, description, permission_ids, is_system_role, tenant_id,
-			       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at
+			       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at, query_set_id
 			FROM rbac_roles WHERE tenant_id = ? OR is_system_role = 1 ORDER BY name`, tenantID)
 	}
 	if err != nil {
@@ -203,6 +215,54 @@ func (s *SQLiteRBACStore) ListRoles(ctx context.Context, tenantID string) ([]*co
 
 func (s *SQLiteRBACStore) UpdateRole(ctx context.Context, role *common.Role) error {
 	return s.StoreRole(ctx, role)
+}
+
+// SetRoleQuerySet implements business.RBACStore.
+func (s *SQLiteRBACStore) SetRoleQuerySet(ctx context.Context, roleID, previous, next string) error {
+	return s.setRoleQuerySet(ctx, roleID, previous, next, nil)
+}
+
+// UpdateRoleAndQuerySet implements business.RBACStore.
+func (s *SQLiteRBACStore) UpdateRoleAndQuerySet(ctx context.Context, role *common.Role, previous string) error {
+	if role == nil {
+		return fmt.Errorf("role cannot be nil")
+	}
+	return s.setRoleQuerySet(ctx, role.Id, previous, role.QuerySetId, role)
+}
+
+// setRoleQuerySet changes the set of a role that holds previous and, when role is
+// not nil, writes the rest of the role in the same transaction.
+func (s *SQLiteRBACStore) setRoleQuerySet(ctx context.Context, roleID, previous, next string, role *common.Role) error {
+	if next == "" {
+		return fmt.Errorf("query set ID cannot be empty")
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return wrapErr(err, "begin role query set tx")
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx,
+		`UPDATE rbac_roles SET query_set_id = ?, updated_at = ? WHERE id = ? AND query_set_id = ?`,
+		next, time.Now().UTC().UnixNano(), roleID, previous)
+	if err != nil {
+		return wrapErr(err, "set role query set")
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return wrapErr(err, "set role query set")
+	}
+	if n == 0 {
+		if _, err := scanRole(tx.QueryRowContext(ctx, selectRoleSQL, roleID)); err != nil {
+			return err
+		}
+		return business.ErrRoleQuerySetChanged
+	}
+	if role != nil {
+		if err := storeRole(ctx, tx, role); err != nil {
+			return err
+		}
+	}
+	return wrapErr(tx.Commit(), "commit role query set")
 }
 
 func (s *SQLiteRBACStore) DeleteRole(ctx context.Context, id string) error {
@@ -479,8 +539,8 @@ func (s *SQLiteRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.Ro
 	stmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO rbac_roles
 				(id, name, description, permission_ids, is_system_role, tenant_id,
-				 parent_role_id, child_role_ids, inheritance_type, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)
+				 parent_role_id, child_role_ids, inheritance_type, created_at, updated_at, query_set_id)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?, COALESCE(NULLIF(?, ''), ?))
 			ON CONFLICT(id) DO UPDATE SET
 				name             = excluded.name,
 				description      = excluded.description,
@@ -517,7 +577,7 @@ func (s *SQLiteRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.Ro
 			r.Id, r.Name, r.Description, permIDs,
 			boolToInt(r.IsSystemRole), r.TenantId,
 			r.ParentRoleId, childIDs, int32(r.InheritanceType),
-			createdAt, now); err != nil {
+			createdAt, now, r.QuerySetId, business.DefaultQuerySetID); err != nil {
 			return wrapErr(err, "bulk store role")
 		}
 	}
@@ -632,7 +692,7 @@ func scanRole(row interface{ Scan(dest ...any) error }) (*common.Role, error) {
 	err := row.Scan(
 		&r.Id, &r.Name, &r.Description, &permIDsStr,
 		&isSystem, &r.TenantId, &r.ParentRoleId, &childIDsStr,
-		&inheritType, &r.CreatedAt, &r.UpdatedAt,
+		&inheritType, &r.CreatedAt, &r.UpdatedAt, &r.QuerySetId,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("role not found")

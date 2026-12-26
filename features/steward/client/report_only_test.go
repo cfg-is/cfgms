@@ -59,7 +59,14 @@ type reportOnlyController struct {
 	fetchCalls      atomic.Int64
 	lockdownPulls   atomic.Bool
 	silentPulls     atomic.Bool // SyncConfig holds its stream open and sends nothing
+	silentLogs      atomic.Bool // LogStream holds its stream open and answers nothing
+	silentStreams   atomic.Int64
+
+	// osquery serves the live query stream; nil answers Unimplemented.
+	osquery atomic.Pointer[osqueryServe]
 }
+
+type osqueryServe func(grpc.BidiStreamingServer[transportpb.OsqueryQueryResponse, transportpb.OsqueryQueryRequest]) error
 
 type reportOnlyTransport struct {
 	transportpb.StewardTransportServer
@@ -96,7 +103,19 @@ func (s *reportOnlyTransport) FetchModuleBundle(_ *transportpb.FetchModuleBundle
 	return status.Error(codes.NotFound, "no bundle")
 }
 
+func (s *reportOnlyTransport) OsqueryQuery(stream grpc.BidiStreamingServer[transportpb.OsqueryQueryResponse, transportpb.OsqueryQueryRequest]) error {
+	if serve := s.ctl.osquery.Load(); serve != nil {
+		return (*serve)(stream)
+	}
+	return status.Error(codes.Unimplemented, "this controller has no live queries")
+}
+
 func (s *reportOnlyTransport) LogStream(stream grpc.ClientStreamingServer[transportpb.LogEntry, transportpb.LogStreamResponse]) error {
+	if s.ctl.silentLogs.Load() {
+		s.ctl.silentStreams.Add(1)
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	}
 	for {
 		entry, err := stream.Recv()
 		if err != nil {

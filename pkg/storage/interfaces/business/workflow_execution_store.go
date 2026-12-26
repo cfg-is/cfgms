@@ -83,6 +83,11 @@ type WorkflowExecutionStore interface {
 // is here so that a provider, which does not interpret a payload, can find such bytes.
 const StoredRunSignatureMarker = `"run_signature"`
 
+// StoredErrorValueMarkers are in the error texts of older versions and in none written
+// now. The controller's background cleanup brings a stored error text with one of them to
+// the present form.
+var StoredErrorValueMarkers = []string{"unable to parse expression: ", "for loop iteration ", "template render error: "}
+
 // WorkflowExecutionKey names one execution record. The zero key is before every record.
 type WorkflowExecutionKey struct {
 	TenantID    string

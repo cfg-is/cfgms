@@ -95,6 +95,20 @@ const (
 	StewardStatusTampered StewardStatus = "tampered"
 )
 
+// MayConnect reports whether a steward whose record has this status may connect to the
+// controller, reconnect and make calls. It is the one list of these states. A status
+// that only the registration-refresh flow (ADR-010 §3/§4) ends is not in it. The locked
+// state is, because such a steward must keep reporting; what it may receive is a separate
+// decision.
+func (s StewardStatus) MayConnect() bool {
+	switch s {
+	case StewardStatusRegistered, StewardStatusActive, StewardStatusLost, StewardStatusTampered:
+		return true
+	default:
+		return false
+	}
+}
+
 // StewardRecord holds the durable fleet registration data for a single steward.
 // Fields that are only meaningful during the current process lifetime (task latency
 // counters, recovery attempt counters) belong in HealthMetrics, not here.

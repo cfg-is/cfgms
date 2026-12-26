@@ -289,6 +289,60 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
 
+  /stewards/{stewardId}/compliance:
+    get:
+      summary: Get steward compliance status
+      description: |
+        The compliance status of one steward, by the same rule as the compliance
+        report, which also names the resources that were not applied. A steward
+        outside the caller's tenant subtree returns 404. Requires
+        `steward:read-compliance`.
+      operationId: getStewardComplianceStatus
+      tags:
+        - Compliance
+      parameters:
+        - $ref: '#/components/parameters/stewardId'
+      responses:
+        '200':
+          description: Compliance status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  device_id:
+                    type: string
+                  device_name:
+                    type: string
+                    description: Same value as `device_id`
+                  status:
+                    type: string
+                    enum: [compliant, warning, critical]
+                  connection_status:
+                    type: string
+                    description: Fleet status of the steward; not part of the compliance status
+                  days_until_breach:
+                    type: integer
+                    description: Always 0; policy deadlines are not evaluated here
+                  last_checked:
+                    type: string
+                    format: date-time
+                    description: Same time as `last_seen` of the steward
+                  alert_level:
+                    type: string
+                    enum: [info, warning, critical]
+                    description: Severity of `status`; `info` for compliant
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/ComplianceStewardNotFound'
+        '500':
+          $ref: '#/components/responses/ComplianceReadFailed'
+        '503':
+          $ref: '#/components/responses/ComplianceUnavailable'
+
   /stewards/{stewardId}/compliance/report:
     get:
       summary: Get steward compliance report
@@ -387,34 +441,19 @@ paths:
                         type: string
                         format: date-time
                   resources_not_applied:
-                    type: array
-                    description: What the last configuration run did not apply; empty when there is nothing
-                    maxItems: 100
-                    items:
-                      type: object
-                      properties:
-                        resource:
-                          type: string
-                          description: At most 256 bytes; empty for a required module that no resource uses
-                        module:
-                          type: string
-                          description: At most 128 bytes; empty, with an empty resource, when the run failed and its report names no resource and no module
-                        reason:
-                          type: string
-                          description: At most 512 bytes
+                    $ref: '#/components/schemas/ResourcesNotApplied'
                   resources_not_applied_omitted:
-                    type: integer
-                    description: Number of entries the list does not show (beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant); absent when zero
+                    $ref: '#/components/schemas/ResourcesNotAppliedOmitted'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
           $ref: '#/components/responses/Forbidden'
         '404':
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/ComplianceStewardNotFound'
         '500':
-          description: Compliance data could not be read
+          $ref: '#/components/responses/ComplianceReadFailed'
         '503':
-          description: Compliance data provider unavailable
+          $ref: '#/components/responses/ComplianceUnavailable'
 
   /stewards/{stewardId}/config:
     get:
@@ -1661,6 +1700,53 @@ paths:
         '503':
           description: WORKFLOW_UNAVAILABLE or SERVICE_UNAVAILABLE
 
+  /runs:
+    get:
+      summary: List runs
+      description: >-
+        Returns the runs of the caller's own tenant, newest first; a root-scoped
+        caller without tenant gets every run it may read. tenant lists the runs of
+        exactly the named tenant instead: a tenant-scoped caller names its own
+        tenant or one below it, a root-scoped caller the root tenant or a tenant
+        its crossing covers; a tenant-scoped caller of the root tenant needs a
+        crossing for a tenant below it too. Requires steward:read-scripts.
+      operationId: listRuns
+      tags:
+        - Steward Actions
+      parameters:
+        - name: tenant
+          in: query
+          required: false
+          description: Tenant whose runs are listed
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Runs on a page; a value outside 1-500 is clamped
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          description: Runs to skip
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: The runs of the page
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: TENANT_NOT_FOUND, for a tenant the caller may not list
+        '503':
+          description: SERVICE_UNAVAILABLE; the run service or the tenants could not be read
+
   /runs/{runId}:
     get:
       summary: Get a run
@@ -1678,6 +1764,12 @@ paths:
         proof) and signed_by, the account that signed the run, which is the run's
         created_by. The run stores the kind only, never the signature. Both are
         absent on every other run and on a run created before the fields existed.
+        signed_by_name, the username of that account, is present only for a caller
+        who may read the account: the signer, or a caller that holds account:get,
+        meets its assurance requirement without a step-up or a tap, and has the
+        account in its scope as GET /accounts/{username} decides it. It is absent
+        when the account no longer exists or could not be read, and GET /runs never
+        carries it.
         Requires steward:read-scripts; a
         caller without it that holds workflow:read reaches only a run a workflow
         execution started (any other run is a 404).
@@ -2161,8 +2253,9 @@ paths:
         request without one is 400 RUN_SIGNATURE_REQUIRED (a tenant assurance policy
         that requires presence for workflow:execute takes the tap as well). A request without an authenticated
         principal is 401 AUTHENTICATION_REQUIRED. The run acts in one tenant (the tenant
-        query parameter, default the caller's own) with the caller's permissions, at the
-        version the name resolves to. A shared version runs at its pin after its
+        query parameter, default the caller's own), where the caller's permissions authorize the
+        start. Its version is the one the name resolves to, and the run acts with that version's
+        permission list. A shared version runs at its pin after its
         publication verifies in the owner tenant. The body is optional; a body that
         is not valid JSON is treated as empty. Audit action workflow.run under the run
         tenant, and workflow.run.finished when the run ends.
@@ -2712,6 +2805,257 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+
+  /rbac/roles/{id}/query-set:
+    put:
+      summary: Set the query set of a role
+      description: >-
+        Changes the query set of a role and nothing else. Takes rbac:update-role with a
+        presence tap. Refused for automation callers.
+      operationId: setRoleQuerySet
+      tags:
+        - RBAC
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Role ID
+          schema:
+            type: string
+        - name: X-Justification
+          in: header
+          required: true
+          description: Why the change is made
+          schema:
+            type: string
+            minLength: 10
+            maxLength: 1000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query_set_id
+              properties:
+                query_set_id:
+                  type: string
+      responses:
+        '200':
+          description: The role names the set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      query_set_id:
+                        type: string
+                  timestamp:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The query set of the role was changed in between (VERSION_CONFLICT)
+
+  /rbac/query-sets:
+    get:
+      summary: List query sets
+      description: >-
+        Returns the shipped sets, the sets of the caller's tenant, the sets of each tenant
+        under an active crossing, and, read-only and without version and times, the sets of
+        the tenants above the caller's.
+      operationId: listQuerySets
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: List of query sets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/QuerySet'
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      summary: Create query set
+      description: Creates a custom query set. Takes a presence tap. Refused for automation callers.
+      operationId: createQuerySet
+      tags:
+        - RBAC
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuerySetRequest'
+      responses:
+        '201':
+          description: Query set created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuerySetResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The name is taken (QUERY_SET_NAME_TAKEN) or the tenant holds the most sets it may (QUERY_SET_LIMIT)
+
+  /rbac/query-sets/kinds:
+    get:
+      summary: List fact kinds and safe tables
+      description: The catalogue from which a query set is built
+      operationId: listQueryFactKinds
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: Fact kinds and safe tables
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      kinds:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/QueryFactKind'
+                      tables:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/QueryTable'
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /rbac/query-sets/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Query set ID
+        schema:
+          type: string
+    get:
+      summary: Get query set
+      description: >-
+        Returns what the set grants now. A set of a tenant above the caller's is read-only
+        and has no version and no times, as in the list.
+      operationId: getQuerySet
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: The query set
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuerySetResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    put:
+      summary: Update query set
+      description: >-
+        Replaces a custom set. The body carries the version it was made from. Takes a
+        presence tap. Refused for automation callers.
+      operationId: updateQuerySet
+      tags:
+        - RBAC
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuerySetRequest'
+      responses:
+        '200':
+          description: Query set updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuerySetResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The set was changed (VERSION_CONFLICT) or the name is taken (QUERY_SET_NAME_TAKEN)
+
+    delete:
+      summary: Delete query set
+      description: Deletes a custom set that no role uses. Takes a presence tap. Refused for automation callers.
+      operationId: deleteQuerySet
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: Query set deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      deleted:
+                        type: boolean
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A role uses the set (QUERY_SET_IN_USE)
 
   /rbac/check:
     post:
@@ -3390,13 +3734,91 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /compliance/summary:
+    get:
+      summary: Count devices by compliance status, in total and per tenant
+      description: |
+        Counts the stewards the caller may read, from the drift signal and each
+        steward's last configuration run (the same buckets as the compliance
+        report). Connection status is not part of it. Deregistered stewards are not
+        counted; stewards of every other status are, and so are hidden ones. For a
+        root session subject to the tenant-crossing boundary, the stewards of a
+        client tenant are counted only while a crossing covers it. Requires
+        `compliance:read-summary`.
+      operationId: getComplianceSummary
+      tags:
+        - Compliance
+      parameters:
+        - name: tenant_id
+          in: query
+          required: false
+          description: >-
+            Count only the stewards of this tenant, without its descendants. For
+            root-scoped callers; ignored for a tenant-scoped caller, who always gets
+            its own tenant and the descendants.
+          schema:
+            type: string
+      responses:
+        '200':
+          description: Compliance summary
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  total_devices:
+                    type: integer
+                  compliant_devices:
+                    type: integer
+                  warning_devices:
+                    type: integer
+                  critical_devices:
+                    type: integer
+                  breached_devices:
+                    type: integer
+                    description: Always 0; policy deadlines are not evaluated here
+                  by_tenant:
+                    type: array
+                    description: One entry for each tenant with a counted steward, in no fixed order
+                    items:
+                      type: object
+                      properties:
+                        tenant_id:
+                          type: string
+                        tenant_name:
+                          type: string
+                          description: Same value as `tenant_id`
+                        total_devices:
+                          type: integer
+                        compliant_devices:
+                          type: integer
+                        warning_devices:
+                          type: integer
+                        critical_devices:
+                          type: integer
+                        breached_devices:
+                          type: integer
+                          description: Always 0
+                  generated_at:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '500':
+          $ref: '#/components/responses/ComplianceReadFailed'
+        '503':
+          $ref: '#/components/responses/ComplianceUnavailable'
+
   /compliance/tenants/{tenantId}/devices:
     get:
       summary: List a tenant's devices with compliance status
       description: |
         Returns a page of one tenant's devices with their compliance status, from
         the drift signal and each steward's last configuration run (the same
-        buckets as the compliance summary). Devices are sorted by
+        buckets as the compliance summary). Deregistered stewards are not listed;
+        hidden and quarantined ones are. Devices are sorted by
         steward ID. A tenant outside the caller's scope returns 404 without
         disclosing whether it exists. Requires `compliance:read-summary`.
       operationId: getTenantComplianceDevices
@@ -3455,8 +3877,10 @@ paths:
           description: Invalid limit or offset
         '404':
           description: Tenant not found or outside the caller's scope
+        '500':
+          $ref: '#/components/responses/ComplianceReadFailed'
         '503':
-          description: Compliance data provider unavailable
+          $ref: '#/components/responses/ComplianceUnavailable'
 
   /web/passkey/login/finish:
     post:
@@ -5271,6 +5695,722 @@ paths:
           description: workflow fan-out not found
         '503':
           description: No workflow engine or config store is wired (workflow engine not available)
+  /triggers/health:
+    get:
+      summary: Trigger subsystem health
+      description: >-
+        Requires trigger:manage: Strong assurance and no presence tap for a human session; a
+        scoped API key needs neither.
+
+        A fixed healthy answer while the trigger routes are registered.
+      operationId: getTriggerHealth
+      tags:
+        - Triggers
+      parameters:
+        - $ref: '#/components/parameters/triggerTenant'
+      responses:
+        '200':
+          description: Healthy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status, timestamp, service]
+                properties:
+                  status: {type: string, enum: [healthy]}
+                  timestamp: {type: string, format: date-time}
+                  service: {type: string, enum: [workflow-trigger-api]}
+        '400':
+          $ref: '#/components/responses/TriggerTenantRequired'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          $ref: '#/components/responses/TriggerForbidden'
+        '404':
+          $ref: '#/components/responses/TriggerTenantNotFound'
+        '503':
+          $ref: '#/components/responses/TriggerUnavailable'
+  /triggers:
+    post:
+      summary: Create a trigger
+      description: >-
+        Requires trigger:create and workflow:execute: Strong assurance and a presence tap
+        for a human session (a fresh X-Presence-Token for each request); an API key is
+        refused with 403, also one that holds the permission.
+
+        workflow_version is required. The controller generates id unless the body names one,
+        and always sets tenant_id and owner. status defaults to active.
+
+        The answer is the trigger as stored. It carries scope and authority only when the body sent them, and no ownerless or attention.
+      operationId: createTrigger
+      tags:
+        - Triggers
+      parameters:
+        - $ref: '#/components/parameters/triggerTenant'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TriggerDefinition'
+      responses:
+        '201':
+          description: Trigger created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Trigger'
+        '400':
+          description: >-
+            Invalid JSON payload (no code). removed_field: the body sends setup_grant.
+            trigger_invalid: an invalid definition (missing name, workflow_name or type; unknown
+            type; missing webhook or siem configuration; a webhook without path; SIEM without
+            event_types; window_size not above 0 and at most 24 hours; a SIEM condition without
+            field or operator; a SIEM threshold with no value above 0; an id containing '/', '\'
+            or '..', and with a webhook credential also one over 190 bytes or with a null byte or
+            any of : * ? < > | "); error names the field and the reason. schedule_invalid: a schedule that
+            cannot run, or the time zone Local, localtime or posixrules. notify_unsupported:
+            error_handling.on_error notify, or a non-empty error_handling.notification_channels.
+            not_pinned, version_invalid, version_not_found, version_not_approved (grant
+            authority), inputs_invalid, calls_other_workflows (with publication),
+            scope_mode_invalid, scope_tenants_empty, scope_tenants_unexpected,
+            scope_tenants_too_many, scope_tenant_duplicate, scope_root_unsupported,
+            authority_kind_invalid, authority_grant_missing, authority_grant_unexpected,
+            authority_grant_invalid. A request with no resolvable tenant is also 400.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          description: >-
+            The permission or assurance is not met (error.code), or workflow:execute is missing
+            (error only). Set-up refusals with code: not_a_person, no_principal, no_authorizer,
+            permission_missing (the caller lacks the permission, or the owner would be refused
+            at fire time), tenants_unavailable, version_not_published, version_not_verified (a
+            called workflow no longer holds at the bound version; with publication). Nothing is
+            stored.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ErrorResponse'
+                  - $ref: '#/components/schemas/TriggerError'
+        '404':
+          description: >-
+            scope_tenant_unavailable (a tenant in the scope is not available; it does not say
+            which or why) or grant_unavailable (the automation grant is not available for this
+            trigger). TENANT_NOT_FOUND for a tenant query parameter the caller may not act in.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/TriggerError'
+                  - $ref: '#/components/schemas/ErrorResponse'
+        '500':
+          description: >-
+            Failed to create trigger. An id that is already taken, in any tenant, gets this same
+            answer.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '503':
+          description: >-
+            audit_failed (the change could not be audited; error says whether to reload the
+            trigger) or authorization_unavailable (the workflows the pinned version calls could
+            not be read). Also when tenant resolution or the permission check is not available.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/TriggerError'
+                  - $ref: '#/components/schemas/ErrorResponse'
+    get:
+      summary: List the triggers of a tenant
+      description: >-
+        Requires trigger:manage: Strong assurance and no presence tap for a human session; a
+        scoped API key needs neither.
+
+        The answer is not wrapped in data. triggers is always an array. Without limit every
+        matching trigger is answered.
+      operationId: listTriggers
+      tags:
+        - Triggers
+      parameters:
+        - name: type
+          in: query
+          schema: {type: string, enum: [schedule, webhook, siem, manual]}
+        - name: status
+          in: query
+          schema: {type: string, enum: [active, inactive, paused, error, deleted]}
+        - name: tenant_id
+          in: query
+          description: Only triggers of exactly this tenant, within the tenant the request acts in
+          schema: {type: string}
+        - name: attention
+          in: query
+          description: Only triggers with this marker; any matches a trigger with at least one
+          schema: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run, any]}
+        - name: tags
+          in: query
+          description: Comma-separated list
+          schema: {type: string}
+        - name: created_after
+          in: query
+          description: A value that is not RFC 3339 is ignored
+          schema: {type: string, format: date-time}
+        - name: created_before
+          in: query
+          description: A value that is not RFC 3339 is ignored
+          schema: {type: string, format: date-time}
+        - name: limit
+          in: query
+          schema: {type: integer, minimum: 1}
+        - name: offset
+          in: query
+          schema: {type: integer, minimum: 0}
+        - $ref: '#/components/parameters/triggerTenant'
+      responses:
+        '200':
+          description: Matching triggers
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [triggers, count, filter]
+                properties:
+                  triggers:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TriggerListed'
+                  count: {type: integer, description: Number of triggers in this answer}
+                  filter:
+                    $ref: '#/components/schemas/TriggerFilter'
+        '400':
+          description: >-
+            Invalid query parameters (attention, limit or offset; details says why), or no
+            tenant can be resolved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          $ref: '#/components/responses/TriggerForbidden'
+        '404':
+          $ref: '#/components/responses/TriggerTenantNotFound'
+        '503':
+          $ref: '#/components/responses/TriggerUnavailable'
+  /triggers/{id}:
+    get:
+      summary: Get a trigger
+      description: >-
+        Requires trigger:manage: Strong assurance and no presence tap for a human session; a
+        scoped API key needs neither.
+
+        The route acts in one tenant; a trigger of another tenant answers the same 404 as an
+        unknown ID.
+      operationId: getTrigger
+      tags:
+        - Triggers
+      parameters:
+        - $ref: '#/components/parameters/triggerId'
+        - $ref: '#/components/parameters/triggerTenant'
+      responses:
+        '200':
+          description: The trigger
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerListed'
+        '400':
+          $ref: '#/components/responses/TriggerTenantRequired'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          $ref: '#/components/responses/TriggerForbidden'
+        '404':
+          $ref: '#/components/responses/TriggerNotFound'
+        '503':
+          $ref: '#/components/responses/TriggerUnavailable'
+    put:
+      summary: Update a trigger
+      description: >-
+        Requires trigger:update and workflow:execute: Strong assurance and a presence tap
+        for a human session (a fresh X-Presence-Token for each request); an API key is
+        refused with 403, also one that holds the permission.
+
+        Only the trigger's owner may update it. The body is the whole definition: an omitted
+        field is cleared, webhook credentials included. The path ID replaces any id in the
+        body. An omitted status, or error, keeps the stored one; owner and last_fire are
+        kept. A successful update clears a fire's stop; a trigger stopped with
+        owner_access_revoked stays inactive.
+
+        The answer is the trigger as written. It carries
+        scope and authority only when the body sent them, and no ownerless or attention.
+      operationId: updateTrigger
+      tags:
+        - Triggers
+      parameters:
+        - $ref: '#/components/parameters/triggerId'
+        - $ref: '#/components/parameters/triggerTenant'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TriggerDefinition'
+      responses:
+        '200':
+          description: Trigger updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Trigger'
+        '400':
+          description: >-
+            Invalid JSON payload (no code). removed_field: the body sends setup_grant.
+            trigger_invalid: an invalid definition (missing name, workflow_name or type; unknown
+            type; missing webhook or siem configuration; a webhook without path; SIEM without
+            event_types; window_size not above 0 and at most 24 hours; a SIEM condition without
+            field or operator; a SIEM threshold with no value above 0; an id containing '/', '\'
+            or '..', and with a webhook credential also one over 190 bytes or with a null byte or
+            any of : * ? < > | "); error names the field and the reason. schedule_invalid: a schedule that
+            cannot run, or the time zone Local, localtime or posixrules. notify_unsupported:
+            error_handling.on_error notify, or a non-empty error_handling.notification_channels.
+            not_pinned, version_invalid, version_not_found, version_not_approved (grant authority),
+            inputs_invalid, calls_other_workflows (with publication), scope_mode_invalid,
+            scope_tenants_empty, scope_tenants_unexpected, scope_tenants_too_many,
+            scope_tenant_duplicate, scope_root_unsupported, authority_kind_invalid,
+            authority_grant_missing, authority_grant_unexpected, authority_grant_invalid. A
+            request with no resolvable tenant is also 400.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          description: >-
+            The permission or assurance is not met (error.code), or workflow:execute is missing
+            (error only). Set-up refusals with code: not_a_person, no_principal, no_authorizer,
+            permission_missing (the caller lacks the permission, or the owner would be refused
+            at fire time), tenants_unavailable, version_not_published, version_not_verified (a
+            called workflow no longer holds at the bound version; with publication). Nothing is
+            stored.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ErrorResponse'
+                  - $ref: '#/components/schemas/TriggerError'
+        '404':
+          description: >-
+            Trigger not found. scope_tenant_unavailable (a tenant in the scope is not available;
+            it does not say which or why) or grant_unavailable (the automation grant is not
+            available for this trigger). TENANT_NOT_FOUND for a tenant query parameter the
+            caller may not act in.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/TriggerError'
+                  - $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            not_owner (claim the trigger first) or TRIGGER_CHANGED (the trigger changed while it
+            was being written).
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '500':
+          description: >-
+            Failed to update trigger
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '503':
+          description: >-
+            audit_failed (the change could not be audited; error says whether to reload the
+            trigger) or authorization_unavailable (the workflows the pinned version calls could
+            not be read). Also when tenant resolution or the permission check is not available.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/TriggerError'
+                  - $ref: '#/components/schemas/ErrorResponse'
+    delete:
+      summary: Delete a trigger
+      description: >-
+        Requires trigger:manage: Strong assurance and no presence tap for a human session; a
+        scoped API key needs neither.
+
+        The route acts in one tenant; a trigger of another tenant answers the same 404 as an
+        unknown ID.
+      operationId: deleteTrigger
+      tags:
+        - Triggers
+      parameters:
+        - $ref: '#/components/parameters/triggerId'
+        - $ref: '#/components/parameters/triggerTenant'
+      responses:
+        '204':
+          description: Deleted; no body
+        '400':
+          $ref: '#/components/responses/TriggerTenantRequired'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          $ref: '#/components/responses/TriggerForbidden'
+        '404':
+          $ref: '#/components/responses/TriggerNotFound'
+        '500':
+          description: >-
+            Failed to delete trigger
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '503':
+          $ref: '#/components/responses/TriggerUnavailable'
+  /triggers/{id}/enable:
+    post:
+      summary: Enable a trigger
+      description: >-
+        Requires trigger:manage: Strong assurance and a presence tap for a human session (a
+        fresh X-Presence-Token for each request), no tap and no Strong session for a scoped
+        API key.
+
+        Sets status active and clears a fire's stop. The route acts in one tenant; a trigger
+        of another tenant answers the same 404 as an unknown ID.
+      operationId: enableTrigger
+      tags:
+        - Triggers
+      parameters:
+        - $ref: '#/components/parameters/triggerId'
+        - $ref: '#/components/parameters/triggerTenant'
+      responses:
+        '200':
+          description: The trigger is enabled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message, trigger_id, status]
+                properties:
+                  message: {type: string}
+                  trigger_id: {type: string}
+                  status: {type: string, enum: [active]}
+        '400':
+          description: >-
+            schedule_invalid: the stored schedule cannot run. A request with no resolvable
+            tenant is also 400.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          $ref: '#/components/responses/TriggerForbidden'
+        '404':
+          $ref: '#/components/responses/TriggerNotFound'
+        '409':
+          description: >-
+            TRIGGER_REVOKED (set-up revoked with the owner's access; claim the trigger) or
+            TRIGGER_CHANGED.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '500':
+          description: >-
+            Failed to enable trigger
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '503':
+          $ref: '#/components/responses/TriggerUnavailable'
+  /triggers/{id}/disable:
+    post:
+      summary: Disable a trigger
+      description: >-
+        Requires trigger:manage: Strong assurance and no presence tap for a human session; a
+        scoped API key needs neither.
+
+        Sets status inactive and keeps the trigger. The route acts in one tenant; a trigger
+        of another tenant answers the same 404 as an unknown ID.
+      operationId: disableTrigger
+      tags:
+        - Triggers
+      parameters:
+        - $ref: '#/components/parameters/triggerId'
+        - $ref: '#/components/parameters/triggerTenant'
+      responses:
+        '200':
+          description: The trigger is disabled
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [message, trigger_id, status]
+                properties:
+                  message: {type: string}
+                  trigger_id: {type: string}
+                  status: {type: string, enum: [inactive]}
+        '400':
+          $ref: '#/components/responses/TriggerTenantRequired'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          $ref: '#/components/responses/TriggerForbidden'
+        '404':
+          $ref: '#/components/responses/TriggerNotFound'
+        '409':
+          description: >-
+            TRIGGER_CHANGED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '500':
+          description: >-
+            Failed to disable trigger
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '503':
+          $ref: '#/components/responses/TriggerUnavailable'
+  /triggers/{id}/execute:
+    post:
+      summary: Run a trigger now
+      description: >-
+        Requires trigger:manage and workflow:execute: Strong assurance and a presence tap
+        for a human session (a fresh X-Presence-Token for each request), no tap and no
+        Strong session for a scoped API key.
+
+        A caller who is not the owner also needs workflow:execute in every tenant the scope
+        names. The fire passes the fire-time check and runs the pinned version under the
+        trigger's authority. The route acts in one tenant; a trigger of another tenant
+        answers the same 404 as an unknown ID.
+
+        The body is optional data for the run; a body that is not a JSON object does not
+        fail the request. A start that fails after the check answers 200 with status failed;
+        error is the reason code when the answer may not name called workflows.
+      operationId: executeTrigger
+      tags:
+        - Triggers
+      parameters:
+        - $ref: '#/components/parameters/triggerId'
+        - $ref: '#/components/parameters/triggerTenant'
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: true
+      responses:
+        '200':
+          description: The run now
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerExecution'
+        '400':
+          $ref: '#/components/responses/TriggerTenantRequired'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          description: >-
+            The permission or assurance is not met; workflow:execute is missing;
+            run_now_not_permitted (the caller may not start the workflow in a tenant of the
+            scope); or RUN_SIGNATURE_NOT_ALLOWED (the body has run_signature).
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ErrorResponse'
+                  - $ref: '#/components/schemas/TriggerError'
+        '404':
+          $ref: '#/components/responses/TriggerNotFound'
+        '409':
+          description: >-
+            The fire-time check refused the run and nothing started. code: trigger_not_active,
+            owner_unknown, no_pinned_version, owner_deleted, authorization_unavailable,
+            owner_lost_access, no_target, record_unavailable, version_not_found,
+            version_not_verified, calls_other_workflows (these two can carry publication),
+            version_not_approved (grant authority),
+            grant_revoked, grant_expired or grant_unavailable.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '503':
+          $ref: '#/components/responses/TriggerUnavailable'
+  /triggers/{id}/claim:
+    post:
+      summary: Become the owner of a trigger
+      description: >-
+        Requires trigger:update and workflow:execute: Strong assurance and a presence tap
+        for a human session (a fresh X-Presence-Token for each request); an API key is
+        refused with 403, also one that holds the permission.
+
+        A full set-up check for the caller, for a trigger with no owner or another owner.
+        workflow_version is required; scope and authority are reset to own and owner unless
+        the body names them. A stop is cleared, and a trigger that a fire or a revocation
+        stopped while active becomes active again.
+      operationId: claimTrigger
+      tags:
+        - Triggers
+      parameters:
+        - $ref: '#/components/parameters/triggerId'
+        - $ref: '#/components/parameters/triggerTenant'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TriggerClaimRequest'
+      responses:
+        '200':
+          description: Trigger claimed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Trigger'
+        '400':
+          description: >-
+            Invalid JSON payload (also an unknown field or a body over 64 KiB; no code),
+            removed_field, not_pinned, version_invalid, version_not_found, version_not_approved
+            (grant authority), inputs_invalid, calls_other_workflows (with publication),
+            scope_mode_invalid, scope_tenants_empty, scope_tenants_unexpected,
+            scope_tenants_too_many, scope_tenant_duplicate, scope_root_unsupported,
+            authority_kind_invalid, authority_grant_missing, authority_grant_unexpected,
+            authority_grant_invalid. A request with no resolvable tenant is also 400.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          description: >-
+            The permission or assurance is not met (error.code), or workflow:execute is missing
+            (error only). Set-up refusals with code: not_a_person, no_principal, no_authorizer,
+            permission_missing (the caller lacks the permission, or the owner would be refused
+            at fire time), tenants_unavailable, version_not_published, version_not_verified (a
+            called workflow no longer holds at the bound version; with publication). Nothing is
+            stored.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/ErrorResponse'
+                  - $ref: '#/components/schemas/TriggerError'
+        '404':
+          description: >-
+            Trigger not found. scope_tenant_unavailable (a tenant in the scope is not available;
+            it does not say which or why) or grant_unavailable (the automation grant is not
+            available for this trigger). TENANT_NOT_FOUND for a tenant query parameter the
+            caller may not act in.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/TriggerError'
+                  - $ref: '#/components/schemas/ErrorResponse'
+        '409':
+          description: >-
+            TRIGGER_CHANGED
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '500':
+          description: >-
+            Failed to claim trigger
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '503':
+          description: >-
+            audit_failed (the change could not be audited; error says whether to reload the
+            trigger) or authorization_unavailable (the workflows the pinned version calls could
+            not be read). Also when tenant resolution or the permission check is not available.
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - $ref: '#/components/schemas/TriggerError'
+                  - $ref: '#/components/schemas/ErrorResponse'
+  /triggers/{id}/executions:
+    get:
+      summary: List the recent fires of a trigger
+      description: >-
+        Requires trigger:manage: Strong assurance and no presence tap for a human session; a
+        scoped API key needs neither.
+
+        Newest first, one entry per run of a fire, from the last 50 fires of the stored
+        history. The route acts in one tenant; a trigger of another tenant answers the same
+        404 as an unknown ID.
+      operationId: listTriggerExecutions
+      tags:
+        - Triggers
+      parameters:
+        - name: limit
+          in: query
+          description: Maximum entries (runs, not fires)
+          schema: {type: integer, minimum: 1, default: 50}
+        - $ref: '#/components/parameters/triggerId'
+        - $ref: '#/components/parameters/triggerTenant'
+      responses:
+        '200':
+          description: Fire history
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [trigger_id, executions, count, limit]
+                properties:
+                  trigger_id: {type: string}
+                  executions:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TriggerExecution'
+                  count: {type: integer}
+                  limit: {type: integer}
+        '400':
+          description: >-
+            Invalid limit parameter, or no tenant can be resolved.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '401':
+          $ref: '#/components/responses/TriggerUnauthorized'
+        '403':
+          $ref: '#/components/responses/TriggerForbidden'
+        '404':
+          $ref: '#/components/responses/TriggerNotFound'
+        '500':
+          description: >-
+            Failed to get trigger executions
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TriggerError'
+        '503':
+          $ref: '#/components/responses/TriggerUnavailable'
 
 components:
   securitySchemes:
@@ -5356,6 +6496,23 @@ components:
       schema:
         type: string
 
+    triggerId:
+      name: id
+      in: path
+      required: true
+      description: Trigger ID
+      schema:
+        type: string
+    triggerTenant:
+      name: tenant
+      in: query
+      required: false
+      description: >-
+        For a root-scoped caller, the tenant to act in (default the deployment's root
+        tenant); a client tenant needs an active tenant crossing. Ignored for a
+        tenant-scoped caller, who acts in its own tenant.
+      schema:
+        type: string
   schemas:
     Marker:
       type: object
@@ -5746,7 +6903,7 @@ components:
           properties:
             kind: {type: string, enum: [user, api_key, relay, automation_grant, trigger]}
             id: {type: string}
-        authority: {type: string, enum: [caller, grant, owner]}
+        authority: {type: string, enum: [caller, grant, owner], description: Who authorized the start; the run acts with the permission list of its version}
         version: {type: string, description: The semantic version that ran}
         owner_tenant: {type: string, description: Present only when the version belongs to another tenant}
         shared: {type: boolean, description: True when the run went through its owner's share}
@@ -5837,6 +6994,518 @@ components:
         justification:
           type: string
 
+    Trigger:
+      type: object
+      description: >-
+        A workflow trigger. Answers are not wrapped in data. id and status are always
+        present in answers. No list or read answers what a request body sent for a readOnly
+        field.
+      required: [name, type, workflow_name, tenant_id, created_at, updated_at]
+      properties:
+        id:
+          type: string
+          description: >-
+            A create may name it (no '/', '\' or '..'); otherwise the controller generates
+            it. An update takes it from the path.
+        name: {type: string}
+        description: {type: string}
+        type:
+          type: string
+          enum: [schedule, webhook, siem, manual]
+        status:
+          type: string
+          enum: [active, inactive, paused, error, deleted]
+          description: >-
+            active when a create names none. error on a read means the answering node could
+            not set the trigger up to fire.
+        tenant_id: {type: string, readOnly: true, example: root/msp-a/client-1}
+        workflow_name: {type: string}
+        workflow_path: {type: string, description: Only stored with the trigger and answered as sent}
+        variables:
+          type: object
+          additionalProperties: true
+          description: Stored and passed to every run
+        schedule:
+          $ref: '#/components/schemas/TriggerScheduleConfig'
+        webhook:
+          $ref: '#/components/schemas/TriggerWebhookConfig'
+        siem:
+          $ref: '#/components/schemas/TriggerSIEMConfig'
+        timeout:
+          type: integer
+          format: int64
+          description: Maximum execution time of a triggered run, in nanoseconds
+        concurrency:
+          $ref: '#/components/schemas/TriggerConcurrencyConfig'
+        conditions:
+          type: array
+          items:
+            $ref: '#/components/schemas/TriggerCondition'
+          description: Only stored with the trigger and answered as sent
+        error_handling:
+          $ref: '#/components/schemas/TriggerErrorHandling'
+        monitoring:
+          $ref: '#/components/schemas/TriggerMonitoring'
+        created_at: {type: string, format: date-time, readOnly: true}
+        updated_at: {type: string, format: date-time, readOnly: true}
+        created_by: {type: string, readOnly: true, description: Principal that created the trigger}
+        updated_by: {type: string, readOnly: true, description: Principal that last updated, claimed, enabled or disabled it}
+        ownerless: {type: boolean, readOnly: true, description: True on a read of a trigger with no owner}
+        owner: {type: string, readOnly: true, description: Account the trigger runs for; set by create and claim}
+        scope:
+          $ref: '#/components/schemas/TriggerScope'
+        authority:
+          $ref: '#/components/schemas/TriggerAuthority'
+        workflow_version:
+          type: string
+          description: >-
+            The pinned exact semantic version of workflow_name. A create, update and claim
+            require it.
+        workflow_hash: {type: string, readOnly: true, description: Content hash of the pinned version at set-up}
+        authorized_by: {type: string, readOnly: true, description: Who last set the owner, workflow, scope, authority, version or pinned content}
+        authorized_at: {type: string, format: date-time, readOnly: true, description: The zero time 0001-01-01T00:00:00Z when never set}
+        last_disabled_at: {type: string, format: date-time, readOnly: true, description: When the trigger was last made inactive or active again; the zero time when never}
+        scheduled_at: {type: string, format: date-time, readOnly: true, description: When the schedule was set}
+        attention:
+          type: array
+          readOnly: true
+          items: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run]}
+          description: What an administrator must look at; computed on read
+        status_reason: {type: string, readOnly: true, description: Why the trigger does not fire when status is error; computed, never stored}
+        last_fire:
+          allOf:
+            - $ref: '#/components/schemas/TriggerFireRecord'
+          readOnly: true
+        recent_fires:
+          type: array
+          readOnly: true
+          items:
+            $ref: '#/components/schemas/TriggerFireRecord'
+          description: >-
+            The stored fire history. No answer carries this field; GET
+            /triggers/{id}/executions lists it.
+        stopped:
+          allOf:
+            - $ref: '#/components/schemas/TriggerStopRecord'
+          readOnly: true
+        tags:
+          type: array
+          items: {type: string}
+    TriggerDefinition:
+      description: The body of a create or an update
+      allOf:
+        - $ref: '#/components/schemas/Trigger'
+        - type: object
+          required: [workflow_version]
+    TriggerListed:
+      description: A trigger as the list and the read by ID answer it
+      allOf:
+        - $ref: '#/components/schemas/Trigger'
+        - type: object
+          properties:
+            pinned_publication:
+              allOf:
+                - $ref: '#/components/schemas/PublicationState'
+              readOnly: true
+              description: >-
+                Publication state of the pinned version of an active trigger; absent for a
+                script's one-step workflow and a version that cannot be read
+    TriggerFilter:
+      type: object
+      description: The filter the list applied, from its query parameters; an empty object when none
+      properties:
+        tenant_id: {type: string}
+        type: {type: string, description: As sent}
+        status: {type: string, description: As sent}
+        tags:
+          type: array
+          items: {type: string}
+        created_after: {type: string, format: date-time}
+        created_before: {type: string, format: date-time}
+        attention: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run, any]}
+        limit: {type: integer}
+        offset: {type: integer}
+    TriggerScheduleConfig:
+      type: object
+      required: [cron_expression]
+      properties:
+        cron_expression: {type: string, description: '5 fields, or 6 with seconds first', example: '0 2 * * *'}
+        timezone: {type: string, description: IANA time zone name; UTC when omitted}
+        start_time: {type: string, format: date-time}
+        end_time: {type: string, format: date-time}
+        max_runs: {type: integer, description: 0 is unlimited}
+        current_runs: {type: integer, description: Runs counted by the node that runs the schedule; the count starts at the value a create or an update sends}
+        enabled: {type: boolean, description: The schedule fires only when true}
+        jitter: {type: integer, description: Random delay in seconds}
+        last_execution:
+          type: string
+          format: date-time
+          description: >-
+            When the schedule last started a run, from the stored fire history; a trigger
+            with no such run in its history answers the value a create or an update sent
+        next_execution: {type: string, format: date-time, readOnly: true, description: Next due time (UTC) computed on reads; absent when none}
+    TriggerWebhookConfig:
+      type: object
+      description: Stored configuration; the controller serves no route at path
+      required: [path]
+      properties:
+        path: {type: string}
+        method:
+          type: array
+          items: {type: string}
+          description: Only stored with the trigger and answered as sent
+        authentication:
+          $ref: '#/components/schemas/TriggerWebhookAuth'
+        headers:
+          type: object
+          additionalProperties: {type: string}
+          description: Only stored with the trigger and answered as sent
+        content_type: {type: string, description: Only stored with the trigger and answered as sent}
+        payload_mapping:
+          type: object
+          additionalProperties: {type: string}
+        payload_validation:
+          $ref: '#/components/schemas/TriggerPayloadValidation'
+        rate_limit:
+          $ref: '#/components/schemas/TriggerWebhookRateLimit'
+        allowed_ips:
+          type: array
+          items: {type: string}
+          description: Only stored with the trigger and answered as sent
+        enabled: {type: boolean}
+        statistics:
+          $ref: '#/components/schemas/TriggerWebhookStatistics'
+    TriggerWebhookAuth:
+      type: object
+      description: >-
+        How a payload is authenticated. The controller keeps the credential values (secret,
+        api_key, bearer_token, basic_auth) in the secret store.
+      properties:
+        type:
+          type: string
+          enum: [none, hmac, api_key, bearer, basic]
+        secret: {type: string, description: HMAC secret}
+        signature_header: {type: string}
+        api_key: {type: string}
+        api_key_header: {type: string}
+        bearer_token: {type: string}
+        basic_auth:
+          $ref: '#/components/schemas/TriggerWebhookBasicAuth'
+    TriggerWebhookBasicAuth:
+      type: object
+      properties:
+        username: {type: string}
+        password: {type: string}
+    TriggerPayloadValidation:
+      type: object
+      properties:
+        json_schema: {type: string}
+        required_fields:
+          type: array
+          items: {type: string}
+        max_size: {type: integer, format: int64, description: Bytes}
+    TriggerWebhookRateLimit:
+      type: object
+      description: Only stored with the trigger and answered as sent
+      properties:
+        requests_per_minute: {type: integer}
+        burst_size: {type: integer}
+        window_size: {type: integer, format: int64, description: Nanoseconds}
+    TriggerWebhookStatistics:
+      type: object
+      properties:
+        total_calls: {type: integer, format: int64}
+        successful_calls: {type: integer, format: int64}
+        failed_calls: {type: integer, format: int64}
+        last_call: {type: string, format: date-time}
+        average_response_time: {type: integer, format: int64, description: Nanoseconds}
+    TriggerSIEMConfig:
+      type: object
+      description: How log entries handed to the SIEM processor inside the controller are matched
+      required: [event_types, window_size]
+      properties:
+        event_types:
+          type: array
+          minItems: 1
+          items: {type: string}
+        conditions:
+          type: array
+          nullable: true
+          items:
+            $ref: '#/components/schemas/TriggerSIEMCondition'
+        aggregation:
+          $ref: '#/components/schemas/TriggerSIEMAggregation'
+        threshold:
+          $ref: '#/components/schemas/TriggerSIEMThreshold'
+        window_size:
+          type: integer
+          format: int64
+          minimum: 1
+          maximum: 86400000000000
+          description: Analysis window in nanoseconds; above 0 and at most 24 hours
+        enabled: {type: boolean}
+        priority: {type: integer, description: Only stored with the trigger and answered as sent}
+    TriggerSIEMCondition:
+      type: object
+      required: [field, operator]
+      properties:
+        field: {type: string}
+        operator:
+          type: string
+          enum: [equals, not_equals, contains, not_contains, starts_with, ends_with, regex, greater_than, less_than, exists, not_exists]
+        value: {description: Any JSON value}
+        case_sensitive: {type: boolean}
+    TriggerSIEMAggregation:
+      type: object
+      properties:
+        group_by:
+          type: array
+          nullable: true
+          items: {type: string}
+        count_by: {type: string, description: Only stored with the trigger and answered as sent}
+        sum_by:
+          type: array
+          items: {type: string}
+        average_by:
+          type: array
+          items: {type: string}
+    TriggerSIEMThreshold:
+      type: object
+      description: When present, at least one value is above 0
+      properties:
+        count: {type: integer}
+        rate: {type: number, description: Entries per minute}
+        sum: {type: number}
+        average: {type: number}
+    TriggerConcurrencyConfig:
+      type: object
+      description: Only stored with the trigger and answered as sent
+      properties:
+        max_concurrent: {type: integer}
+        queue_size: {type: integer}
+        strategy:
+          type: string
+          enum: [queue, drop, replace, '']
+          description: Empty in an answer when none was sent
+        current_executions: {type: integer}
+        queued_executions: {type: integer}
+    TriggerCondition:
+      type: object
+      description: Only stored with the trigger and answered as sent
+      properties:
+        type:
+          type: string
+          enum: [expression, field, time]
+        expression: {type: string}
+        field: {type: string}
+        operator: {type: string}
+        value: {description: Any JSON value}
+    TriggerErrorHandling:
+      type: object
+      properties:
+        retry_policy:
+          $ref: '#/components/schemas/TriggerRetryPolicy'
+        on_error:
+          type: string
+          enum: [continue, pause, disable, '']
+          description: >-
+            What the schedule does after a start that failed: pause and disable stop it on
+            the node that ran it, until the trigger is updated, claimed, or disabled and
+            enabled, or a node loads it again.
+            notify is refused with notify_unsupported on every create and update; a trigger
+            an earlier release stored with it is answered with continue, which is what it does.
+            Empty in an answer when none was sent, which is the same as continue.
+        notification_channels:
+          type: array
+          items: {type: string}
+          description: >-
+            A non-empty list is refused with notify_unsupported on every create and
+            update, because a trigger sends no notification. Never in an answer.
+        max_consecutive_failures:
+          type: integer
+          description: >-
+            Failed starts of the schedule in a row that stop it, whatever on_error is; 0 or absent
+            sets no limit
+        current_consecutive_failures:
+          type: integer
+          readOnly: true
+          description: >-
+            Failed starts of the schedule in a row counted by the node that answers, absent
+            when it counted none. A scheduled run that starts, an update, a claim, a disable
+            followed by an enable, and a restart of the node begin the count again.
+    TriggerRetryPolicy:
+      type: object
+      description: Only stored with the trigger and answered as sent
+      properties:
+        max_attempts: {type: integer}
+        initial_delay: {type: integer, format: int64, description: Nanoseconds}
+        max_delay: {type: integer, format: int64, description: Nanoseconds}
+        backoff_multiplier: {type: number}
+    TriggerMonitoring:
+      type: object
+      description: Only stored with the trigger and answered as sent
+      properties:
+        metrics:
+          type: array
+          items:
+            type: string
+            enum: [execution_count, execution_duration, success_rate, error_rate, trigger_latency]
+        alerts:
+          type: array
+          items:
+            $ref: '#/components/schemas/TriggerAlert'
+        log_level: {type: string}
+        enabled: {type: boolean}
+    TriggerAlert:
+      type: object
+      properties:
+        name: {type: string}
+        condition: {type: string}
+        threshold: {type: number}
+        window: {type: integer, format: int64, description: Nanoseconds}
+        actions:
+          type: array
+          items: {type: string}
+        enabled: {type: boolean}
+    TriggerScope:
+      type: object
+      description: The tenants the runs target; reads answer mode own when none is stored
+      required: [mode]
+      properties:
+        mode:
+          type: string
+          enum: [own, tenants, clients]
+          description: >-
+            own is the trigger's tenant; tenants is the named list; clients is the active
+            direct child tenants at each fire.
+        tenants:
+          type: array
+          maxItems: 200
+          uniqueItems: true
+          items: {type: string}
+          description: Only and required with mode tenants; each is the trigger's tenant or inside its subtree
+          example: [root/msp-a/client-1]
+    TriggerAuthority:
+      type: object
+      description: Who authorizes a start; reads answer kind owner when none is stored
+      required: [kind]
+      properties:
+        kind:
+          type: string
+          enum: [owner, grant]
+        grant_id: {type: string, description: Only and required with kind grant}
+        grant_tenant: {type: string, readOnly: true, description: Tenant of the bound grant}
+    TriggerClaimRequest:
+      type: object
+      additionalProperties: false
+      required: [workflow_version]
+      properties:
+        scope:
+          $ref: '#/components/schemas/TriggerScope'
+        authority:
+          $ref: '#/components/schemas/TriggerAuthority'
+        workflow_version: {type: string}
+    TriggerFireRecord:
+      type: object
+      description: Outcome of one fire
+      required: [at, outcome]
+      properties:
+        at: {type: string, format: date-time}
+        outcome:
+          type: string
+          enum: [started, refused, failed]
+        reason: {type: string, description: Reason code of a refused or failed fire}
+        targets:
+          type: array
+          items: {type: string}
+        dropped:
+          type: array
+          items:
+            $ref: '#/components/schemas/TriggerFireDroppedTenant'
+        execution_ids:
+          type: array
+          items: {type: string}
+        runs:
+          type: array
+          items:
+            $ref: '#/components/schemas/TriggerFireRun'
+        fanout_id: {type: string}
+        since: {type: string, format: date-time, description: Start of the current series of fires with this outcome and reason}
+        run_now_by: {type: string, description: Who asked for a run now}
+        kind:
+          type: string
+          enum: [manual, schedule, webhook, siem]
+        runs_omitted: {type: integer, description: Runs a history entry does not list; absent on last_fire}
+        publication:
+          $ref: '#/components/schemas/PublicationState'
+    TriggerFireDroppedTenant:
+      type: object
+      required: [tenant, reason]
+      properties:
+        tenant: {type: string}
+        reason: {type: string}
+    TriggerFireRun:
+      type: object
+      required: [tenant]
+      properties:
+        tenant: {type: string}
+        execution_id: {type: string}
+        error_reason: {type: string}
+        error_detail: {type: string, description: At most 512 bytes; absent when the answer may not name called workflows}
+    TriggerStopRecord:
+      type: object
+      required: [reason, at]
+      properties:
+        reason:
+          type: string
+          enum: [owner_deleted, grant_revoked, grant_expired, grant_unavailable, owner_access_revoked, owner_disabled]
+          description: owner_disabled appears only on triggers stopped by an earlier release
+        at: {type: string, format: date-time}
+        by: {type: string, description: Administrator who revoked the owner's set-up; absent for a stop by a fire}
+        resume_active: {type: boolean, description: The trigger was active when stopped, so a claim makes it active}
+    TriggerExecution:
+      type: object
+      required: [id, trigger_id, status, start_time]
+      properties:
+        id: {type: string, description: A run now answers a generated ID; the history lists a started run by its workflow execution ID}
+        trigger_id: {type: string}
+        workflow_execution_id: {type: string}
+        tenant_id: {type: string, description: Tenant of the run in the history}
+        status:
+          type: string
+          enum: [pending, running, success, failed, skipped]
+        start_time: {type: string, format: date-time}
+        end_time: {type: string, format: date-time}
+        duration: {type: integer, format: int64, description: Nanoseconds}
+        trigger_data:
+          type: object
+          additionalProperties: true
+        error: {type: string}
+        metadata:
+          type: object
+          additionalProperties: true
+    TriggerError:
+      type: object
+      description: Error body of the trigger handlers; not wrapped in data
+      required: [error]
+      properties:
+        error: {type: string}
+        code: {type: string}
+        publication:
+          $ref: '#/components/schemas/PublicationState'
+        details: {type: string}
+        timestamp: {type: string, format: date-time}
+    TriggerStepUp:
+      type: object
+      required: [error]
+      properties:
+        error: {type: string}
+        required_assurance: {type: string}
+        presence_required: {type: boolean}
+        break_glass_endpoint: {type: string}
+        reason_categories:
+          type: array
+          items: {type: string}
     RegistrationToken:
       type: object
       properties:
@@ -6473,6 +8142,49 @@ components:
           type: array
           items:
             type: string
+        compliance:
+          $ref: '#/components/schemas/StewardCompliance'
+    StewardCompliance:
+      type: object
+      description: |
+        Compliance of one steward. Present in the answer of
+        `GET /stewards/{stewardId}` only. It holds either `status` and
+        `resources_not_applied`, or only `error`.
+      properties:
+        status:
+          type: string
+          enum: [compliant, warning, critical]
+        resources_not_applied:
+          $ref: '#/components/schemas/ResourcesNotApplied'
+        resources_not_applied_omitted:
+          $ref: '#/components/schemas/ResourcesNotAppliedOmitted'
+        error:
+          type: string
+          enum: [not_permitted, assurance_required, unavailable]
+          description: >-
+            `not_permitted`: the caller does not hold `steward:read-compliance`.
+            `assurance_required`: the caller holds it and does not meet its
+            assurance requirement in this request.
+            `unavailable`: the verdict cannot be determined.
+    ResourcesNotApplied:
+      type: array
+      description: What the last configuration run did not apply; empty when there is nothing
+      maxItems: 100
+      items:
+        type: object
+        properties:
+          resource:
+            type: string
+            description: At most 256 bytes; empty for a required module that no resource uses
+          module:
+            type: string
+            description: At most 128 bytes; empty, with an empty resource, when the run failed and its report names no resource and no module
+          reason:
+            type: string
+            description: At most 512 bytes
+    ResourcesNotAppliedOmitted:
+      type: integer
+      description: Number of entries the list does not show (beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant); absent when zero
     DNAInfo:
       type: object
       properties:
@@ -6649,6 +8361,9 @@ components:
             type: string
         tenant_id:
           type: string
+        query_set_id:
+          type: string
+          description: Query set of the role
 
     RoleRequest:
       type: object
@@ -6665,6 +8380,133 @@ components:
             type: string
         tenant_id:
           type: string
+        query_set_id:
+          type: string
+          description: >-
+            Query set of the role. Omitted in a create it is minimal-technician;
+            omitted in an update the set is kept.
+
+    QuerySet:
+      type: object
+      properties:
+        id:
+          type: string
+        tenant_id:
+          type: string
+          description: Absent for a shipped set
+        name:
+          type: string
+        description:
+          type: string
+        fact_kinds:
+          type: array
+          items:
+            type: string
+        tables:
+          type: array
+          items:
+            type: string
+        allow_raw:
+          type: boolean
+          description: >-
+            The set allows raw queries: a caller with the set may write one, a person or an
+            agent account alike. API keys and scripts may not. Stored now; the query
+            workspace that follows enforces it.
+        version:
+          type: integer
+          format: int64
+          description: Absent for a set of a tenant above the caller's
+        read_only:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    QuerySetRequest:
+      type: object
+      required:
+        - name
+      properties:
+        tenant_id:
+          type: string
+          description: Create only. Omitted, it is the session tenant.
+        name:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9 _.-]*$'
+        description:
+          type: string
+        fact_kinds:
+          type: array
+          items:
+            type: string
+        tables:
+          type: array
+          items:
+            type: string
+        allow_raw:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          description: Update only. The version the change was made from.
+
+    QuerySetResponse:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/QuerySet'
+        timestamp:
+          type: string
+          format: date-time
+
+    QueryFactKind:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        source:
+          type: string
+        columns:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              description:
+                type: string
+        tables:
+          type: array
+          items:
+            type: string
+        platforms:
+          type: array
+          items:
+            type: string
+        private:
+          type: boolean
+
+    QueryTable:
+      type: object
+      properties:
+        name:
+          type: string
+        minimal:
+          type: boolean
+        private:
+          type: boolean
+        command_lines:
+          type: boolean
+          description: The table is not private but shows command lines or script text
+        platforms:
+          type: array
+          items:
+            type: string
 
     PermissionCheckRequest:
       type: object
@@ -6836,6 +8678,35 @@ components:
               message: Resource not found
             timestamp: "2025-07-27T16:00:00Z"
 
+    ComplianceStewardNotFound:
+      description: Steward not found or outside the caller's tenant subtree
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: steward not found
+
+    ComplianceReadFailed:
+      description: The compliance status of a requested or counted steward cannot be determined
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: internal server error
+
+    ComplianceUnavailable:
+      description: >-
+        Compliance data provider unavailable, as plain text; or the permission check
+        is not available, as JSON
+      content:
+        text/plain:
+          schema:
+            type: string
+          example: compliance data unavailable
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
     NotImplemented:
       description: Not implemented
       content:
@@ -6847,3 +8718,54 @@ components:
               code: NOT_IMPLEMENTED
               message: This feature is not yet implemented
             timestamp: "2025-07-27T16:00:00Z"
+    TriggerUnauthorized:
+      description: >-
+        Authentication is required; or a step-up challenge (error step_up_required or a
+        presence_token_ code) for the assurance level or presence tap; or, for a root-scoped
+        caller, tenant_crossing_required.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: '#/components/schemas/ErrorResponse'
+              - $ref: '#/components/schemas/TriggerStepUp'
+    TriggerForbidden:
+      description: >-
+        The permission or assurance is not met (error.code).
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    TriggerNotFound:
+      description: >-
+        Trigger not found (also a trigger of another tenant), or TENANT_NOT_FOUND for the
+        tenant query parameter.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: '#/components/schemas/TriggerError'
+              - $ref: '#/components/schemas/ErrorResponse'
+    TriggerTenantNotFound:
+      description: >-
+        TENANT_NOT_FOUND for the tenant query parameter.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    TriggerTenantRequired:
+      description: >-
+        No tenant can be resolved for a root-scoped caller; pass the tenant query parameter.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/TriggerError'
+    TriggerUnavailable:
+      description: >-
+        The permission check or tenant resolution is not available.
+      content:
+        application/json:
+          schema:
+            anyOf:
+              - $ref: '#/components/schemas/ErrorResponse'
+              - $ref: '#/components/schemas/TriggerError'
