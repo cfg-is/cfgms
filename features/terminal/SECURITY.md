@@ -307,16 +307,17 @@ frame, `RecordData` gives one of these results:
 
 | Result | When | What follows |
 |---|---|---|
-| Accepted (`nil`) | The recording is active | The frame is written to the `.rec` file before `EndRecording` or `Close` returns |
+| Accepted (`nil`) | The recording is active | The frame is written to the `.rec` file before `EndRecording` or `Close` returns, except when a disk write fails (this frame or one queued before it) or when it does not fit under `MaxRecordingMB` |
 | Refused (`ErrNoActiveRecording`) | The recording has ended, or was never started | No file is created. An open session is terminated |
 | Refused (`ErrRecordingWriteFailed`) | An earlier frame could not be written to disk | The session is terminated. The recording keeps the frames before the failed one |
 | Dropped (`nil`, with a warning in the log) | 4096 frames are waiting for the disk | The session goes on |
 
 Acceptance and end are ordered by one lock, so a frame that arrives while the
-recording ends is either accepted and written, or refused. A recording grows up
-to the configured maximum size (`MaxRecordingMB`). After a disk write error the
-log has the number of accepted frames that were not written. A session logs one
-line for the frames that arrive after it has closed, not one per frame.
+recording ends is either accepted or refused; it is never queued after the last
+write-out. After a disk write error the log has the number of accepted frames that
+were not written. For each frame that does not fit under `MaxRecordingMB` the log
+has a warning. A session logs one line for the frames that arrive after it has
+closed, not one per frame.
 
 ### File Format
 

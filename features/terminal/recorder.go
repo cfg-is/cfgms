@@ -696,8 +696,9 @@ func (r *DefaultSessionRecorder) cleanupLegacyFiles() {
 
 // enqueue copies data and hands it to the pump goroutine via a non-blocking
 // channel send, so callers on the terminal output path never block on disk I/O. It
-// returns true when the frame is accepted: it is in the queue, and the pump writes out
-// the whole queue before close returns.
+// returns true when the frame is accepted: it is in the queue, and the pump writes it
+// before close returns. The exceptions are a frame that does not fit under maxSize, and
+// the failed frame and all frames behind it when a disk write fails (see abandon).
 // It returns false when the recording refuses frames or the backlog is full.
 func (w *recordingWriter) enqueue(data []byte, direction DataDirection) bool {
 	// Own a copy: the caller may reuse its buffer as soon as this returns.
@@ -905,7 +906,7 @@ func (w *recordingWriter) writeData(data []byte, direction DataDirection) error 
 	return nil
 }
 
-// close refuses further frames, waits for every accepted frame to reach disk, then
+// close refuses further frames, waits until the pump has handled every accepted frame, then
 // finalises the recording file and writes the metadata JSON. It is idempotent.
 func (w *recordingWriter) close() error {
 	w.closeOnce.Do(func() {
