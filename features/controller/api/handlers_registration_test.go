@@ -18,6 +18,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -4450,4 +4451,235 @@ func TestLockedAdmission_NoticeSenderFollowsOwningMSP(t *testing.T) {
 			assert.Equal(t, tc.wantSender, events[0].Details["sender"])
 		})
 	}
+}
+
+// --- Steward status and registration entries ---
+
+// serveAdmin sends a request as a root administrator through the server's router.
+func serveAdmin(t *testing.T, server *Server, method, path, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, makeAdminRequest(t, method, path, strings.NewReader(body)))
+	return rec
+}
+
+// statusChanges are routes that change the status of a locked steward.
+var statusChanges = []struct {
+	status business.StewardStatus
+	apply  func(t *testing.T, server *Server, stewardID string)
+}{
+	{business.StewardStatusDeregistered, deleteSteward},
+	{business.StewardStatusRevoked, banLocked},
+}
+
+// banLocked calls the ban handler as a root administrator.
+func banLocked(t *testing.T, server *Server, stewardID string) {
+	t.Helper()
+	rec := callClone(server.handleBanTamperedSteward, http.MethodPost, "/", map[string]string{"id": stewardID}, "", nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+}
+
+// pollRegistration asks for the result of a pending registration, as the steward does.
+func (e *cloneEnv) pollRegistration(pendingID string) *httptest.ResponseRecorder {
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/registration/status/"+pendingID, nil)
+	req.Header.Set("Authorization", "Bearer "+e.regToken)
+	rec := httptest.NewRecorder()
+	e.server.router.ServeHTTP(rec, req)
+	return rec
+}
+
+func (e *cloneEnv) entryStatus(t *testing.T, pendingID string) string {
+	t.Helper()
+	entry, err := e.server.pendingStore.GetPendingByID(context.Background(), pendingID)
+	require.NoError(t, err)
+	return entry.Status
+}
+
+// approvedLockedEntry admits a locked steward and marks its entry approved in the store.
+func (e *cloneEnv) approvedLockedEntry(t *testing.T) (string, *business.PendingRegistrationEntry) {
+	t.Helper()
+	e.addSteward(t, "steward-original", cloneTenant, cloneDeviceA, business.StewardStatusActive)
+	stewardID, entry := e.admitLocked(t, "steward-original")
+	require.NoError(t, e.server.pendingStore.UpdateStatus(context.Background(), entry.PendingID, business.PendingRegistrationStatusApproved))
+	return stewardID, entry
+}
+
+func (e *cloneEnv) requireRefusedClaim(t *testing.T, rec *httptest.ResponseRecorder, pendingID string, status business.StewardStatus) {
+	t.Helper()
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "the steward of this registration is "+string(status))
+	requireNoCertificate(t, rec)
+	events := e.auditActions(t, "registration_rejected")
+	require.Len(t, events, 1)
+	assert.Equal(t, string(status), events[0].Details["rejection_reason"])
+	assert.Empty(t, e.auditActions(t, "registration_claimed"))
+	assert.Equal(t, business.PendingRegistrationStatusClaimed, e.entryStatus(t, pendingID))
+}
+
+// TestRegistrationApprove_StatusCheck runs the status check of the single and bulk
+// approvals and of the CIDR preview.
+func TestRegistrationApprove_StatusCheck(t *testing.T) {
+	for _, tc := range statusChanges {
+		t.Run(string(tc.status), func(t *testing.T) {
+			env := newTamperEnv(t)
+			env.addSteward(t, "steward-original", cloneTenant, cloneDeviceA, business.StewardStatusActive)
+			stewardID, entry := env.admitLocked(t, "steward-original")
+			tc.apply(t, env.server, stewardID)
+			require.Equal(t, tc.status, env.status(t, stewardID))
+
+			rec := serveAdmin(t, env.server, http.MethodPost, "/api/v1/registration/"+entry.PendingID+"/approve", "")
+			assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "revoked or deregistered")
+
+			// The locked entry's source address is 192.0.2.1; the ordinary entries share its range.
+			const cidr = "192.0.2.0/24"
+			approved := func(rec *httptest.ResponseRecorder) int {
+				require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+				var result struct {
+					Approved int `json:"approved"`
+				}
+				require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &result))
+				return result.Approved
+			}
+			addPendingEntry(t, env.server.pendingStore, "pending-ordinary-1", "steward-ordinary-1", cloneTenant, "192.0.2.50")
+
+			rec = serveAdmin(t, env.server, http.MethodGet, "/api/v1/registration/approve-by-cidr/preview?cidr="+cidr, "")
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			var preview approveByCIDRPreviewResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &preview))
+			assert.Equal(t, 1, preview.Count)
+			assert.Equal(t, []string{"pending-ordinary-1"}, preview.PendingIDs)
+
+			rec = httptest.NewRecorder()
+			env.server.router.ServeHTTP(rec, makeAdminRequestWithPresence(t, env.server, http.MethodPost,
+				"/api/v1/registration/approve-by-cidr", strings.NewReader(`{"cidr":"`+cidr+`"}`), "registration:approve-by-cidr"))
+			assert.Equal(t, 1, approved(rec), "only the ordinary entry")
+			assert.Equal(t, business.PendingRegistrationStatusApproved, env.entryStatus(t, "pending-ordinary-1"))
+
+			addPendingEntry(t, env.server.pendingStore, "pending-ordinary-2", "steward-ordinary-2", cloneTenant, "192.0.2.51")
+			rec = serveAdmin(t, env.server, http.MethodPost, "/api/v1/registration/approve-all", "")
+			assert.Equal(t, 1, approved(rec), "only the ordinary entry")
+			assert.Equal(t, business.PendingRegistrationStatusApproved, env.entryStatus(t, "pending-ordinary-2"))
+
+			assert.Equal(t, business.PendingRegistrationStatusPending, env.entryStatus(t, entry.PendingID))
+		})
+	}
+}
+
+// TestRegistrationClaim_StatusCheck runs the status check of the claim of an approved
+// entry.
+func TestRegistrationClaim_StatusCheck(t *testing.T) {
+	for _, tc := range statusChanges {
+		t.Run(string(tc.status), func(t *testing.T) {
+			env := newTamperEnv(t)
+			stewardID, entry := env.approvedLockedEntry(t)
+			tc.apply(t, env.server, stewardID)
+			before, err := env.steward.GetSteward(context.Background(), stewardID)
+			require.NoError(t, err)
+			listed, ok := env.server.controllerService.GetStewardInfo(stewardID)
+			require.True(t, ok)
+			listedStatus := listed.Status
+
+			rec := env.pollRegistration(entry.PendingID)
+
+			env.requireRefusedClaim(t, rec, entry.PendingID, tc.status)
+			after, err := env.steward.GetSteward(context.Background(), stewardID)
+			require.NoError(t, err)
+			assert.Equal(t, before, after, "the durable record is unchanged")
+			listed, ok = env.server.controllerService.GetStewardInfo(stewardID)
+			require.True(t, ok)
+			assert.Equal(t, listedStatus, listed.Status)
+		})
+	}
+}
+
+// TestRegistrationClaim_StatusChangesDuringCall changes the stored status inside the
+// claim, before and after the certificate is signed. The second read of the record is
+// the one after the signature.
+func TestRegistrationClaim_StatusChangesDuringCall(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		signed bool
+		hook   func(*hookedStewardStore, func())
+	}{
+		{"before the signature", false, func(h *hookedStewardStore, change func()) { h.onRegister = change }},
+		{"after the signature", true, func(h *hookedStewardStore, change func()) { h.onRead = change }},
+	} {
+		for _, status := range refusedStatuses {
+			t.Run(tc.name+"/"+string(status), func(t *testing.T) {
+				env := newCloneEnv(t)
+				entry := env.addPending(t, "pending-during", cloneTenant, "", cloneDeviceB)
+				require.NoError(t, env.server.pendingStore.UpdateStatus(context.Background(), entry.PendingID, business.PendingRegistrationStatusApproved))
+				hooked := &hookedStewardStore{StewardStore: env.steward}
+				tc.hook(hooked, func() {
+					require.NoError(t, env.steward.UpdateStewardStatus(context.Background(), entry.StewardID, status))
+				})
+				env.server.SetStewardStore(hooked)
+
+				rec := env.pollRegistration(entry.PendingID)
+
+				require.True(t, hooked.ran, "the status changed inside the claim")
+				assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+				requireNoCertificate(t, rec)
+				rejected := env.auditActions(t, "registration_rejected")
+				require.Len(t, rejected, 1)
+				assert.Equal(t, string(status), rejected[0].Details["rejection_reason"])
+				claimed := env.auditActions(t, "registration_claimed")
+				if !tc.signed {
+					assert.Empty(t, claimed)
+					assert.NotContains(t, rejected[0].Details, "withheld_cert_serial")
+					return
+				}
+				require.Len(t, claimed, 1)
+				assert.NotEmpty(t, claimed[0].Details["cert_serial"])
+				assert.Equal(t, claimed[0].Details["cert_serial"], rejected[0].Details["withheld_cert_serial"])
+			})
+		}
+	}
+}
+
+// unreadableStewardStore is the real steward store whose record reads fail, and whose
+// registrations fail too with failWrites.
+type unreadableStewardStore struct {
+	business.StewardStore
+	failWrites bool
+}
+
+func (unreadableStewardStore) GetSteward(context.Context, string) (*business.StewardRecord, error) {
+	return nil, errors.New("steward read failed")
+}
+
+func (s unreadableStewardStore) RegisterSteward(ctx context.Context, record *business.StewardRecord) error {
+	if s.failWrites {
+		return errors.New("steward write failed")
+	}
+	return s.StewardStore.RegisterSteward(ctx, record)
+}
+
+func TestRegistrationClaim_UnreadableRecord(t *testing.T) {
+	for name, failWrites := range map[string]bool{"the record exists": false, "it is not known if the record exists": true} {
+		t.Run(name, func(t *testing.T) {
+			env := newCloneEnv(t)
+			_, entry := env.approvedLockedEntry(t)
+			env.server.SetStewardStore(unreadableStewardStore{env.steward, failWrites})
+
+			rec := env.pollRegistration(entry.PendingID)
+
+			assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			requireNoCertificate(t, rec)
+			assert.Empty(t, env.auditActions(t, "registration_claimed"))
+		})
+	}
+}
+
+func TestRegistrationDeny_AfterStatusChange(t *testing.T) {
+	env := newCloneEnv(t)
+	env.addSteward(t, "steward-original", cloneTenant, cloneDeviceA, business.StewardStatusActive)
+	stewardID, entry := env.admitLocked(t, "steward-original")
+	deleteSteward(t, env.server, stewardID)
+
+	rec := serveAdmin(t, env.server, http.MethodPost, "/api/v1/registration/"+entry.PendingID+"/deny", "")
+
+	assert.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, business.PendingRegistrationStatusDenied, env.entryStatus(t, entry.PendingID))
 }

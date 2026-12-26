@@ -387,24 +387,9 @@ paths:
                         type: string
                         format: date-time
                   resources_not_applied:
-                    type: array
-                    description: What the last configuration run did not apply; empty when there is nothing
-                    maxItems: 100
-                    items:
-                      type: object
-                      properties:
-                        resource:
-                          type: string
-                          description: At most 256 bytes; empty for a required module that no resource uses
-                        module:
-                          type: string
-                          description: At most 128 bytes; empty, with an empty resource, when the run failed and its report names no resource and no module
-                        reason:
-                          type: string
-                          description: At most 512 bytes
+                    $ref: '#/components/schemas/ResourcesNotApplied'
                   resources_not_applied_omitted:
-                    type: integer
-                    description: Number of entries the list does not show (beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant); absent when zero
+                    $ref: '#/components/schemas/ResourcesNotAppliedOmitted'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -1661,6 +1646,53 @@ paths:
         '503':
           description: WORKFLOW_UNAVAILABLE or SERVICE_UNAVAILABLE
 
+  /runs:
+    get:
+      summary: List runs
+      description: >-
+        Returns the runs of the caller's own tenant, newest first; a root-scoped
+        caller without tenant gets every run it may read. tenant lists the runs of
+        exactly the named tenant instead: a tenant-scoped caller names its own
+        tenant or one below it, a root-scoped caller the root tenant or a tenant
+        its crossing covers; a tenant-scoped caller of the root tenant needs a
+        crossing for a tenant below it too. Requires steward:read-scripts.
+      operationId: listRuns
+      tags:
+        - Steward Actions
+      parameters:
+        - name: tenant
+          in: query
+          required: false
+          description: Tenant whose runs are listed
+          schema:
+            type: string
+        - name: limit
+          in: query
+          required: false
+          description: Runs on a page; a value outside 1-500 is clamped
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 500
+            default: 50
+        - name: offset
+          in: query
+          required: false
+          description: Runs to skip
+          schema:
+            type: integer
+            minimum: 0
+            default: 0
+      responses:
+        '200':
+          description: The runs of the page
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          description: TENANT_NOT_FOUND, for a tenant the caller may not list
+        '503':
+          description: SERVICE_UNAVAILABLE; the run service or the tenants could not be read
+
   /runs/{runId}:
     get:
       summary: Get a run
@@ -1678,6 +1710,12 @@ paths:
         proof) and signed_by, the account that signed the run, which is the run's
         created_by. The run stores the kind only, never the signature. Both are
         absent on every other run and on a run created before the fields existed.
+        signed_by_name, the username of that account, is present only for a caller
+        who may read the account: the signer, or a caller that holds account:get,
+        meets its assurance requirement without a step-up or a tap, and has the
+        account in its scope as GET /accounts/{username} decides it. It is absent
+        when the account no longer exists or could not be read, and GET /runs never
+        carries it.
         Requires steward:read-scripts; a
         caller without it that holds workflow:read reaches only a run a workflow
         execution started (any other run is a 404).
@@ -2713,6 +2751,257 @@ paths:
         '401':
           $ref: '#/components/responses/Unauthorized'
 
+  /rbac/roles/{id}/query-set:
+    put:
+      summary: Set the query set of a role
+      description: >-
+        Changes the query set of a role and nothing else. Takes rbac:update-role with a
+        presence tap. Refused for automation callers.
+      operationId: setRoleQuerySet
+      tags:
+        - RBAC
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Role ID
+          schema:
+            type: string
+        - name: X-Justification
+          in: header
+          required: true
+          description: Why the change is made
+          schema:
+            type: string
+            minLength: 10
+            maxLength: 1000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query_set_id
+              properties:
+                query_set_id:
+                  type: string
+      responses:
+        '200':
+          description: The role names the set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      query_set_id:
+                        type: string
+                  timestamp:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The query set of the role was changed in between (VERSION_CONFLICT)
+
+  /rbac/query-sets:
+    get:
+      summary: List query sets
+      description: >-
+        Returns the shipped sets, the sets of the caller's tenant, the sets of each tenant
+        under an active crossing, and, read-only and without version and times, the sets of
+        the tenants above the caller's.
+      operationId: listQuerySets
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: List of query sets
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/QuerySet'
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+    post:
+      summary: Create query set
+      description: Creates a custom query set. Takes a presence tap. Refused for automation callers.
+      operationId: createQuerySet
+      tags:
+        - RBAC
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuerySetRequest'
+      responses:
+        '201':
+          description: Query set created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuerySetResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '409':
+          description: The name is taken (QUERY_SET_NAME_TAKEN) or the tenant holds the most sets it may (QUERY_SET_LIMIT)
+
+  /rbac/query-sets/kinds:
+    get:
+      summary: List fact kinds and safe tables
+      description: The catalogue from which a query set is built
+      operationId: listQueryFactKinds
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: Fact kinds and safe tables
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      kinds:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/QueryFactKind'
+                      tables:
+                        type: array
+                        items:
+                          $ref: '#/components/schemas/QueryTable'
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+
+  /rbac/query-sets/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        description: Query set ID
+        schema:
+          type: string
+    get:
+      summary: Get query set
+      description: >-
+        Returns what the set grants now. A set of a tenant above the caller's is read-only
+        and has no version and no times, as in the list.
+      operationId: getQuerySet
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: The query set
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuerySetResponse'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+
+    put:
+      summary: Update query set
+      description: >-
+        Replaces a custom set. The body carries the version it was made from. Takes a
+        presence tap. Refused for automation callers.
+      operationId: updateQuerySet
+      tags:
+        - RBAC
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QuerySetRequest'
+      responses:
+        '200':
+          description: Query set updated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QuerySetResponse'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The set was changed (VERSION_CONFLICT) or the name is taken (QUERY_SET_NAME_TAKEN)
+
+    delete:
+      summary: Delete query set
+      description: Deletes a custom set that no role uses. Takes a presence tap. Refused for automation callers.
+      operationId: deleteQuerySet
+      tags:
+        - RBAC
+      responses:
+        '200':
+          description: Query set deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      deleted:
+                        type: boolean
+                  timestamp:
+                    type: string
+                    format: date-time
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: A role uses the set (QUERY_SET_IN_USE)
+
   /rbac/check:
     post:
       summary: Check permission
@@ -3396,7 +3685,8 @@ paths:
       description: |
         Returns a page of one tenant's devices with their compliance status, from
         the drift signal and each steward's last configuration run (the same
-        buckets as the compliance summary). Devices are sorted by
+        buckets as the compliance summary). Deregistered stewards are not listed;
+        hidden and quarantined ones are. Devices are sorted by
         steward ID. A tenant outside the caller's scope returns 404 without
         disclosing whether it exists. Requires `compliance:read-summary`.
       operationId: getTenantComplianceDevices
@@ -6473,6 +6763,49 @@ components:
           type: array
           items:
             type: string
+        compliance:
+          $ref: '#/components/schemas/StewardCompliance'
+    StewardCompliance:
+      type: object
+      description: |
+        Compliance of one steward. Present in the answer of
+        `GET /stewards/{stewardId}` only. It holds either `status` and
+        `resources_not_applied`, or only `error`.
+      properties:
+        status:
+          type: string
+          enum: [compliant, warning, critical]
+        resources_not_applied:
+          $ref: '#/components/schemas/ResourcesNotApplied'
+        resources_not_applied_omitted:
+          $ref: '#/components/schemas/ResourcesNotAppliedOmitted'
+        error:
+          type: string
+          enum: [not_permitted, assurance_required, unavailable]
+          description: >-
+            `not_permitted`: the caller does not hold `steward:read-compliance`.
+            `assurance_required`: the caller holds it and does not meet its
+            assurance requirement in this request.
+            `unavailable`: the verdict cannot be determined.
+    ResourcesNotApplied:
+      type: array
+      description: What the last configuration run did not apply; empty when there is nothing
+      maxItems: 100
+      items:
+        type: object
+        properties:
+          resource:
+            type: string
+            description: At most 256 bytes; empty for a required module that no resource uses
+          module:
+            type: string
+            description: At most 128 bytes; empty, with an empty resource, when the run failed and its report names no resource and no module
+          reason:
+            type: string
+            description: At most 512 bytes
+    ResourcesNotAppliedOmitted:
+      type: integer
+      description: Number of entries the list does not show (beyond 100, or all of them when the report does not state that the run applied a configuration of the steward's present tenant); absent when zero
     DNAInfo:
       type: object
       properties:
@@ -6649,6 +6982,9 @@ components:
             type: string
         tenant_id:
           type: string
+        query_set_id:
+          type: string
+          description: Query set of the role
 
     RoleRequest:
       type: object
@@ -6665,6 +7001,133 @@ components:
             type: string
         tenant_id:
           type: string
+        query_set_id:
+          type: string
+          description: >-
+            Query set of the role. Omitted in a create it is minimal-technician;
+            omitted in an update the set is kept.
+
+    QuerySet:
+      type: object
+      properties:
+        id:
+          type: string
+        tenant_id:
+          type: string
+          description: Absent for a shipped set
+        name:
+          type: string
+        description:
+          type: string
+        fact_kinds:
+          type: array
+          items:
+            type: string
+        tables:
+          type: array
+          items:
+            type: string
+        allow_raw:
+          type: boolean
+          description: >-
+            The set allows raw queries: a caller with the set may write one, a person or an
+            agent account alike. API keys and scripts may not. Stored now; the query
+            workspace that follows enforces it.
+        version:
+          type: integer
+          format: int64
+          description: Absent for a set of a tenant above the caller's
+        read_only:
+          type: boolean
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+
+    QuerySetRequest:
+      type: object
+      required:
+        - name
+      properties:
+        tenant_id:
+          type: string
+          description: Create only. Omitted, it is the session tenant.
+        name:
+          type: string
+          pattern: '^[A-Za-z0-9][A-Za-z0-9 _.-]*$'
+        description:
+          type: string
+        fact_kinds:
+          type: array
+          items:
+            type: string
+        tables:
+          type: array
+          items:
+            type: string
+        allow_raw:
+          type: boolean
+        version:
+          type: integer
+          format: int64
+          description: Update only. The version the change was made from.
+
+    QuerySetResponse:
+      type: object
+      properties:
+        data:
+          $ref: '#/components/schemas/QuerySet'
+        timestamp:
+          type: string
+          format: date-time
+
+    QueryFactKind:
+      type: object
+      properties:
+        name:
+          type: string
+        description:
+          type: string
+        source:
+          type: string
+        columns:
+          type: array
+          items:
+            type: object
+            properties:
+              name:
+                type: string
+              description:
+                type: string
+        tables:
+          type: array
+          items:
+            type: string
+        platforms:
+          type: array
+          items:
+            type: string
+        private:
+          type: boolean
+
+    QueryTable:
+      type: object
+      properties:
+        name:
+          type: string
+        minimal:
+          type: boolean
+        private:
+          type: boolean
+        command_lines:
+          type: boolean
+          description: The table is not private but shows command lines or script text
+        platforms:
+          type: array
+          items:
+            type: string
 
     PermissionCheckRequest:
       type: object

@@ -19,6 +19,12 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
+// The cleanups of the controller.
+var (
+	signatureCleanup = ExecutionCleanup{Marker: business.StoredRunSignatureMarker, Remove: workflow.WithoutStoredRunSignature}
+	errorCleanup     = ExecutionCleanup{Marker: business.StoredErrorValueMarkers[0], Remove: workflow.WithoutStoredErrorValues}
+)
+
 // signedPayload is an execution payload with the person's run signature, which names
 // value, on the run's origin and on the origin behind it.
 func signedPayload(value string) []byte {
@@ -76,7 +82,7 @@ func eachExecutionStore(t *testing.T, test func(t *testing.T, store business.Wor
 // startCleanup starts the cleanup as the controller does, at the given pace.
 func startCleanup(t *testing.T, store business.WorkflowExecutionStore, pace conversionPace) (stop func()) {
 	t.Helper()
-	stop = startExecutionCleanup(store, business.StoredRunSignatureMarker, workflow.WithoutStoredRunSignature, nil, pace)
+	stop = startExecutionCleanup(store, nil, pace, signatureCleanup, errorCleanup)
 	t.Cleanup(stop)
 	return stop
 }
@@ -125,6 +131,35 @@ func TestExecutionCleanup_RemovesTheRunSignatureFromStoredExecutions(t *testing.
 	})
 }
 
+// What follows the marker is removed from the errors of stored executions, in the same
+// passes as the signature, also when one record holds both or is written later.
+func TestExecutionCleanup_ShortensOlderErrorTexts(t *testing.T) {
+	eachExecutionStore(t, func(t *testing.T, store business.WorkflowExecutionStore) {
+		value := randomValue(t)
+		text := business.StoredErrorValueMarkers[0] + value
+		saveExecution(t, store, "tenant-x", "failed", "failed", []byte(`{"error":"step a: `+text+`"}`))
+		saveExecution(t, store, "tenant-x/child", "caught", "completed",
+			[]byte(`{"step_results":{"a":{"status":"failed","error":"`+text+`"}}}`))
+		saveExecution(t, store, "tenant-x", "both", "running",
+			[]byte(`{"error":"`+text+`","run_origin":{"kind":"person","run_signature":{"nonce":"`+value+`"}}}`))
+		cleaned := func(tenant, id, want string) {
+			t.Helper()
+			require.Eventually(t, func() bool {
+				return !strings.Contains(string(getExecution(t, store, tenant, id).Payload), value)
+			}, 30*time.Second, 10*time.Millisecond)
+			assert.JSONEq(t, want, string(getExecution(t, store, tenant, id).Payload))
+		}
+
+		startCleanup(t, store, quickPace)
+		cleaned("tenant-x", "failed", `{"error":"step a: unable to parse expression"}`)
+		cleaned("tenant-x/child", "caught",
+			`{"step_results":{"a":{"status":"failed","error":"unable to parse expression"}}}`)
+		cleaned("tenant-x", "both", `{"error":"unable to parse expression","run_origin":{"kind":"person"}}`)
+		saveExecution(t, store, "tenant-x", "later", "failed", []byte(`{"error":"`+text+`"}`))
+		cleaned("tenant-x", "later", `{"error":"unable to parse expression"}`)
+	})
+}
+
 // A record that is saved again between the read and the replacement keeps what was
 // saved, and the next pass cleans that.
 func TestExecutionCleanup_KeepsANewerPayload(t *testing.T) {
@@ -132,10 +167,9 @@ func TestExecutionCleanup_KeepsANewerPayload(t *testing.T) {
 		saveExecution(t, store, "tenant-x", "e", "running", signedPayload("older"))
 		newer := []byte(`{"current_step":"s2","run_origin":{"kind":"person","run_signature":{}}}`)
 		saves := 0
-		c := &executionCleanup{
-			store:  store.(business.WorkflowExecutionCleanupStore),
-			marker: business.StoredRunSignatureMarker,
-			remove: func(payload []byte) ([]byte, bool, error) {
+		c := ExecutionCleanup{
+			Marker: business.StoredRunSignatureMarker,
+			Remove: func(payload []byte) ([]byte, bool, error) {
 				if saves++; saves == 1 {
 					saveExecution(t, store, "tenant-x", "e", "completed", newer)
 				}
@@ -143,12 +177,12 @@ func TestExecutionCleanup_KeepsANewerPayload(t *testing.T) {
 			},
 		}
 
-		require.NoError(t, c.pass(context.Background()))
+		require.NoError(t, c.pass(context.Background(), store.(business.WorkflowExecutionCleanupStore)))
 		got := getExecution(t, store, "tenant-x", "e")
 		assert.Equal(t, newer, got.Payload)
 		assert.Equal(t, "completed", got.Status)
 
-		require.NoError(t, c.pass(context.Background()))
+		require.NoError(t, c.pass(context.Background(), store.(business.WorkflowExecutionCleanupStore)))
 		assert.JSONEq(t, `{"current_step":"s2","run_origin":{"kind":"person"}}`,
 			string(getExecution(t, store, "tenant-x", "e").Payload))
 	})
@@ -178,7 +212,7 @@ func TestExecutionCleanup_FailingRecordDoesNotStopThePass(t *testing.T) {
 	saveExecution(t, store, "tenant-x", "a-damaged", "completed", damaged)
 	saveExecution(t, store, "tenant-x", "b", "completed", signedPayload(value))
 	logger, logged := captureLogger(t)
-	stop := startExecutionCleanup(store, business.StoredRunSignatureMarker, workflow.WithoutStoredRunSignature, logger, defaultConversionPace)
+	stop := startExecutionCleanup(store, logger, defaultConversionPace, signatureCleanup, errorCleanup)
 	t.Cleanup(stop)
 
 	require.Eventually(t, func() bool { return strings.Contains(logged(), "not all cleaned yet") }, 30*time.Second, 10*time.Millisecond)
@@ -196,12 +230,13 @@ func TestStartExecutionCleanup_StoreWithoutCleanup(t *testing.T) {
 		t.Error("nothing to read")
 		return nil, false, nil
 	}
-	StartExecutionCleanup(nil, business.StoredRunSignatureMarker, remove, nil)()
+	cleanup := ExecutionCleanup{Marker: business.StoredRunSignatureMarker, Remove: remove}
+	StartExecutionCleanup(nil, nil, cleanup)()
 	store := newSQLiteExecutionStore(t)
 	saveExecution(t, store, "tenant-x", "e", "completed", signedPayload("v"))
 	stop := StartExecutionCleanup(struct {
 		business.WorkflowExecutionStore
-	}{store}, business.StoredRunSignatureMarker, remove, nil)
+	}{store}, nil, cleanup)
 	stop()
 	stop()
 }
@@ -209,6 +244,17 @@ func TestStartExecutionCleanup_StoreWithoutCleanup(t *testing.T) {
 // Neither the payloads that the cleanup replaced nor one that was pruned before it are
 // left in the database file once the run store has compacted it.
 func TestExecutionCleanup_FileKeepsNothingOfTheSignature(t *testing.T) {
+	testCleanedFileKeepsNothing(t, signatureCleanup, signedPayload)
+}
+
+func TestExecutionCleanup_FileKeepsNothingOfTheErrorText(t *testing.T) {
+	testCleanedFileKeepsNothing(t, errorCleanup, func(value string) []byte {
+		return []byte(`{"current_step":"s1","step_results":{"a":{"error":"` + business.StoredErrorValueMarkers[0] + value + `"}}}`)
+	})
+}
+
+func testCleanedFileKeepsNothing(t *testing.T, cleanup ExecutionCleanup, payload func(value string) []byte) {
+	t.Helper()
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "business.db")
 	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), path)
@@ -226,21 +272,19 @@ func TestExecutionCleanup_FileKeepsNothingOfTheSignature(t *testing.T) {
 		return n
 	}
 
-	saveExecution(t, store, "tenant-pruned", "e", "completed", signedPayload(pruned))
+	saveExecution(t, store, "tenant-pruned", "e", "completed", payload(pruned))
 	require.Zero(t, marks(), "a new record replaces nothing")
 	n, err := store.Prune(ctx, "tenant-pruned", 0)
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
-	require.Equal(t, 1, marks(), "a pruned payload with a signature")
+	require.Equal(t, 1, marks(), "a pruned payload to clean")
 	require.NoError(t, runs.eraseReplaced(ctx))
 	assert.False(t, inFiles(t, path, pruned[:100]))
 
-	saveExecution(t, store, "tenant-x", "e", "completed", signedPayload(kept))
+	saveExecution(t, store, "tenant-x", "e", "completed", payload(kept))
 	require.Zero(t, marks())
-	c := &executionCleanup{store: store.(business.WorkflowExecutionCleanupStore),
-		marker: business.StoredRunSignatureMarker, remove: workflow.WithoutStoredRunSignature}
-	require.NoError(t, c.pass(ctx))
-	require.Equal(t, 1, marks(), "a replaced payload with a signature")
+	require.NoError(t, cleanup.pass(ctx, store.(business.WorkflowExecutionCleanupStore)))
+	require.Equal(t, 1, marks(), "a replaced payload to clean")
 	require.True(t, inFiles(t, path, kept[:100]), "the bytes are still in the files")
 	require.NoError(t, runs.eraseReplaced(ctx))
 	assert.False(t, inFiles(t, path, kept[:100]))

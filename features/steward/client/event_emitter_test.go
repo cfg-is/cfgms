@@ -94,6 +94,15 @@ type testLogStreamServer struct {
 	// refuse, when set, makes the next received entry fail the stream, as a
 	// controller that cannot take logs would.
 	refuse atomic.Bool
+	// refuseAfter is the number of entries a refusing stream takes first.
+	refuseAfter int
+	// hold, when non-nil, keeps a stream open with nothing read from it until it is closed.
+	hold chan struct{}
+	// silent, when set, makes the next streams stay open: nothing is read from them and
+	// they are not answered, as when the controller's log store stalls.
+	silent atomic.Bool
+	// answerAfter delays the acknowledgement of a stream.
+	answerAfter time.Duration
 }
 
 func (s *testLogStreamServer) LogStream(
@@ -108,7 +117,18 @@ func (s *testLogStreamServer) LogStream(
 		}
 	}
 	s.mu.Unlock()
-	for {
+	if s.silent.Load() {
+		<-stream.Context().Done()
+		return stream.Context().Err()
+	}
+	if s.hold != nil {
+		select {
+		case <-s.hold:
+		case <-stream.Context().Done():
+			return stream.Context().Err()
+		}
+	}
+	for taken := 0; ; taken++ {
 		entry, err := stream.Recv()
 		if err == io.EOF {
 			break
@@ -116,7 +136,7 @@ func (s *testLogStreamServer) LogStream(
 		if err != nil {
 			return err
 		}
-		if s.refuse.Load() {
+		if s.refuse.Load() && taken >= s.refuseAfter {
 			return status.Error(codes.Unavailable, "log stream refused")
 		}
 		s.mu.Lock()
@@ -130,6 +150,7 @@ func (s *testLogStreamServer) LogStream(
 		}
 		s.mu.Unlock()
 	}
+	time.Sleep(s.answerAfter)
 	return stream.SendAndClose(&transportpb.LogStreamResponse{
 		EntriesReceived: int64(len(s.entries)),
 		Acknowledged:    true,
@@ -180,7 +201,9 @@ func newEmitterTestEnv(t *testing.T) *emitterTestEnv {
 	serverCreds, clientCreds := emitterMTLSCreds(t)
 
 	srv := &testLogStreamServer{ready: make(chan struct{})}
-	grpcSrv := grpc.NewServer(grpc.Creds(serverCreds))
+	// A fixed window: otherwise it grows, and a send that must block for a test does not.
+	grpcSrv := grpc.NewServer(grpc.Creds(serverCreds),
+		grpc.StaticStreamWindowSize(64*1024), grpc.StaticConnWindowSize(64*1024))
 	transportpb.RegisterStewardTransportServer(grpcSrv, srv)
 
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -219,7 +242,7 @@ func TestEventEmitter_EnqueueAndDeliver(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	emitter.Start(ctx)
-	defer emitter.Close()
+	defer emitter.Close(context.Background())
 
 	// Wait for the send goroutine to open the LogStream before enqueueing.
 	select {
@@ -255,7 +278,7 @@ func TestEventEmitter_EnqueueAndDeliver(t *testing.T) {
 
 	// Close flushes remaining channel entries before calling CloseAndRecv,
 	// so all enqueued entries are delivered before the test asserts.
-	emitter.Close()
+	emitter.Close(context.Background())
 
 	collected := env.srv.Collected()
 	require.Len(t, collected, 2, "both enqueued entries must be delivered")
@@ -371,7 +394,7 @@ func TestEventEmitter_ReconnectsOnStreamError(t *testing.T) {
 	// Cancel the context to break the reconnect backoff loop, then close the
 	// emitter and verify Close() returns without hanging.
 	cancel()
-	emitter.Close()
+	emitter.Close(context.Background())
 
 	// Verify the entry before the crash was received by the server (reconnect
 	// path exercised).
@@ -391,7 +414,7 @@ func TestEventEmitter_Close_BeforeStart(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		emitter.Close()
+		emitter.Close(context.Background())
 	}()
 	select {
 	case <-done:
@@ -447,7 +470,7 @@ func TestEventEmitter_FollowsClientSourceAcrossReconnect(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	emitter.Start(ctx)
-	defer emitter.Close()
+	defer emitter.Close(context.Background())
 
 	select {
 	case <-env1.srv.ready:
@@ -491,7 +514,7 @@ func TestEventEmitter_NilClientSource(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	emitter.Start(ctx)
-	defer emitter.Close()
+	defer emitter.Close(context.Background())
 
 	emitter.Enqueue(&transportpb.LogEntry{StewardId: "queued-while-nil"})
 	time.Sleep(300 * time.Millisecond)
@@ -512,7 +535,7 @@ func startFlushEmitter(t *testing.T, src func() transportpb.StewardTransportClie
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
 	emitter.Start(ctx)
-	t.Cleanup(emitter.Close)
+	t.Cleanup(func() { emitter.Close(context.Background()) })
 	return emitter
 }
 
@@ -603,7 +626,7 @@ func TestEventEmitter_Flush_NotRunning(t *testing.T) {
 
 	env := newEmitterTestEnv(t)
 	started := startFlushEmitter(t, func() transportpb.StewardTransportClient { return env.client })
-	started.Close()
+	started.Close(context.Background())
 	// A fresh context: the one above began before the test environment was
 	// built, and under load it can already be expired, which makes Flush's
 	// select between the closed emitter and the dead context a coin flip.
@@ -617,7 +640,7 @@ func TestEventEmitter_Flush_NotRunning(t *testing.T) {
 // between the closed done channel and the dead context at random.
 func TestEventEmitter_FlushAfterClose_CancelledContext(t *testing.T) {
 	emitter := startFlushEmitter(t, nil)
-	emitter.Close()
+	emitter.Close(context.Background())
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()

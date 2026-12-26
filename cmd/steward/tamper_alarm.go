@@ -594,7 +594,7 @@ func closeTamperLink(tc *client.TransportClient) {
 	if tc == nil {
 		return
 	}
-	dctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	dctx, cancel := context.WithTimeout(context.Background(), disconnectLimit)
 	defer cancel()
 	_ = tc.Disconnect(dctx)
 }

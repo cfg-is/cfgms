@@ -17,7 +17,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/controller/health"
 )
 
@@ -52,7 +51,7 @@ func osquerySignalText(t *testing.T, collector *health.Collector) string {
 }
 
 func TestOsqueryQuerySignalsOk(t *testing.T) {
-	disp := &stubOsqueryDispatcher{rows: []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}}}
+	disp := &stubOsqueryDispatcher{rows: []map[string]string{{"hostname": "h"}}}
 	server, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2")
 
 	rec := postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info", Selector: "all"})
@@ -76,7 +75,7 @@ func TestOsqueryQuerySignalsPartial(t *testing.T) {
 	disp := &partialOsqueryDispatcher{
 		failSteward: "steward-2",
 		failErr:     errors.New("steward not connected to osquery stream"),
-		rows:        []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}},
+		rows:        []map[string]string{{"hostname": "h"}},
 	}
 	server, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2", "steward-3")
 
@@ -115,7 +114,7 @@ func TestOsqueryQuerySignalsFailed(t *testing.T) {
 }
 
 func TestOsqueryQuerySignalsNilCollector(t *testing.T) {
-	disp := &stubOsqueryDispatcher{rows: []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}}}
+	disp := &stubOsqueryDispatcher{rows: []map[string]string{{"hostname": "h"}}}
 	server, _ := osquerySignalsServer(t, disp, false, "steward-1")
 	require.Nil(t, server.healthCollector)
 
@@ -153,7 +152,7 @@ func TestOsqueryQuerySignalsMatchDoc(t *testing.T) {
 	disp := &partialOsqueryDispatcher{
 		failSteward: "steward-2",
 		failErr:     errors.New("steward not connected to osquery stream"),
-		rows:        []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}},
+		rows:        []map[string]string{{"hostname": "h"}},
 	}
 	server, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2")
 	rec := postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info", Selector: "all"})

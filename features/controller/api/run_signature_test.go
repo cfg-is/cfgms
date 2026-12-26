@@ -682,6 +682,10 @@ func TestRunSignature_SignedTargetsHeldToTheTenantBound(t *testing.T) {
 			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 			assert.Equal(t, errCodeBlastRadiusExceeded, rwCode(t, rec))
 			f.assertNothingStarted(t)
+			entries := auditEntriesByAction(t, f.srv, "operator_payload.dispatch")
+			require.Len(t, entries, 1)
+			requireKeyedPayloadDigest(t, f.srv, entries[0], f.signedContent(t, "1.0.0", "eu"))
+			assert.NotContains(t, entries[0].Details, "payload_bytes", "left out for a library run")
 			_, err := f.cs.GetConfig(context.Background(), runSignatureNonceKey(req.Nonce))
 			assert.ErrorIs(t, err, cfgconfig.ErrConfigNotFound, "the refused signature's nonce is not claimed")
 
@@ -1036,6 +1040,10 @@ func TestRunSignature_EnvelopeRefusalsMore(t *testing.T) {
 		rec := f.envelopeAs(t, f.signerPrincipal(), OperatorPayloadSignBeginRequest{Selector: "all", LibraryRun: lr})
 		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 		assert.Equal(t, "BLAST_RADIUS_EXCEEDED", errCode(t, rec.Body.Bytes()))
+		entries := auditEntriesByAction(t, f.srv, "operator_payload.dispatch")
+		require.Len(t, entries, 1)
+		requireKeyedPayloadDigest(t, f.srv, entries[0], f.signedContent(t, "1.0.0", "eu"))
+		assert.NotContains(t, entries[0].Details, "payload_bytes", "left out for a library run")
 	})
 	for name, tc := range map[string]struct{ selector, code string }{
 		"a device of another tenant": {"id:" + rwOtherDev, "NO_TARGETS_MATCHED"},

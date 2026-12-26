@@ -25,9 +25,10 @@ import (
 
 // The controller's execution-queue sealing key is one secret shared by every
 // node. The keys derived from it encrypt queue entries, key the stored
-// de-duplication value, encrypt the command text of a run record, and encrypt the
-// configuration of a trigger. Its directory is part of the tenant because the
-// database and flat-file secret backends both reject "/" in a secret name.
+// de-duplication value and the digest of a signed payload in an audit entry, and
+// encrypt the command text of a run record, the configuration of a trigger and the
+// entries of the nonce store that need it. Its directory is part of the tenant because
+// the database and flat-file secret backends both reject "/" in a secret name.
 const (
 	queueKeyTenant    = "system/execution-queue"
 	queueKeyName      = "sealing-key"
@@ -39,6 +40,8 @@ const (
 	queueKeyIDInfo      = "cfgms/execution-queue/key-id/v1"
 	runTextKeyInfo      = "cfgms/run-store/command-text/v1"
 	triggerKeyInfo      = "cfgms/trigger-store/config/v1"
+	nonceKeyInfo        = "cfgms/nonce-store/entry/v1"
+	auditDigestKeyInfo  = "cfgms/audit/signed-payload/v1"
 	queueKeyIDSize      = 8
 	queueSealAAD        = "cfgms/execution-queue/v1"
 	queueSealVersion    = 1
@@ -67,7 +70,9 @@ type queueKeys struct {
 	aead     cipher.AEAD
 	runText  cipher.AEAD // the command text of a run record (run_seal.go)
 	trigger  cipher.AEAD // the configuration of a trigger (trigger_seal.go)
+	nonce    cipher.AEAD // an entry of the nonce store (nonce_seal.go)
 	dedupKey []byte
+	auditKey []byte // the digest of a signed payload in an audit entry (audit_digest.go)
 }
 
 // sealedPayload is the stored form of an encrypted queue entry. It is JSON so
@@ -315,15 +320,26 @@ func deriveQueueKeys(secret []byte) (*queueKeys, error) {
 	if err != nil {
 		return nil, err
 	}
+	nonce, err := deriveAEAD(secret, nonceKeyInfo)
+	if err != nil {
+		return nil, err
+	}
 	dedupKey, err := hkdf.Key(sha256.New, secret, nil, queueDedupKeyInfo, queueKeySize)
 	if err != nil {
 		return nil, fmt.Errorf("derive de-duplication key: %w", err)
+	}
+	auditKey, err := hkdf.Key(sha256.New, secret, nil, auditDigestKeyInfo, queueKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive audit digest key: %w", err)
 	}
 	keyID, err := hkdf.Key(sha256.New, secret, nil, queueKeyIDInfo, queueKeyIDSize)
 	if err != nil {
 		return nil, fmt.Errorf("derive key identifier: %w", err)
 	}
-	return &queueKeys{id: hex.EncodeToString(keyID), aead: aead, runText: runText, trigger: trigger, dedupKey: dedupKey}, nil
+	return &queueKeys{
+		id: hex.EncodeToString(keyID), aead: aead, runText: runText, trigger: trigger, nonce: nonce,
+		dedupKey: dedupKey, auditKey: auditKey,
+	}, nil
 }
 
 // deriveAEAD derives the AES-256-GCM key named by info.

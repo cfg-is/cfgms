@@ -27,6 +27,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/service"
 	controllerTransport "github.com/cfgis/cfgms/features/controller/transport"
 	"github.com/cfgis/cfgms/pkg/cert"
+	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
@@ -42,6 +43,7 @@ type credentialRevocationEnv struct {
 	pool   *x509.CertPool
 	ctrl   *service.ControllerService
 	cfgSvc *service.ConfigurationServiceV2
+	store  business.StewardStore
 }
 
 // startCredentialRevocationServer serves the real StewardTransport composite
@@ -107,7 +109,11 @@ func startCredentialRevocationServer(t *testing.T, checker streamRevocationCheck
 			ClientAuth: tls.RequireAndVerifyClientCert, MinVersion: tls.VersionTLS13,
 		})),
 		grpc.ChainUnaryInterceptor(controllerTransport.NewUnaryAccessLogInterceptor(logger)),
-		grpc.ChainUnaryInterceptor(newUnaryRevocationInterceptor(checker, logger)),
+		grpc.ChainUnaryInterceptor(newUnaryRevocationInterceptor(&stewardCallGate{
+			revocation: checker,
+			approval:   grpcCP.NewStewardStoreApprovalChecker(sm.GetStewardStore()),
+			logger:     logger,
+		})),
 	)
 	transportpb.RegisterStewardTransportServer(s, composite)
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
@@ -115,15 +121,16 @@ func startCredentialRevocationServer(t *testing.T, checker streamRevocationCheck
 	go func() { _ = s.Serve(lis) }()
 	t.Cleanup(s.Stop)
 
-	return &credentialRevocationEnv{mgr: mgr, addr: lis.Addr().String(), pool: pool, ctrl: ctrl, cfgSvc: cfgSvc}
+	return &credentialRevocationEnv{mgr: mgr, addr: lis.Addr().String(), pool: pool, ctrl: ctrl, cfgSvc: cfgSvc, store: sm.GetStewardStore()}
 }
 
-// steward registers stewardID under the test tenant with one declared
+// steward registers stewardID, with an admitted steward record, under the test tenant with one declared
 // activedirectory.user resource and returns a client for a freshly issued
 // certificate whose CN is stewardID, plus that certificate's serial.
 func (e *credentialRevocationEnv) steward(t *testing.T, stewardID, resource string) (transportpb.StewardTransportClient, string) {
 	t.Helper()
 	require.NoError(t, e.ctrl.RegisterSteward(stewardID, unaryRevocationTenant, "localhost:4433", "connected"))
+	admitStewardRecord(t, e.store, stewardID, business.StewardStatusActive)
 	cfg := &stewardtypes.StewardConfig{
 		Steward: stewardtypes.StewardSettings{
 			ID:      stewardID,
@@ -192,7 +199,7 @@ func TestUnaryRevocation_LookupErrorFailsClosed(t *testing.T) {
 }
 
 func TestUnaryRevocation_NoPeerCertificateUnauthenticated(t *testing.T) {
-	interceptor := newUnaryRevocationInterceptor(errChecker{}, logging.NewNoopLogger())
+	interceptor := newUnaryRevocationInterceptor(&stewardCallGate{revocation: errChecker{}, logger: logging.NewNoopLogger()})
 	_, err := interceptor(context.Background(), issueRequest("svc-account"),
 		&grpc.UnaryServerInfo{FullMethod: transportpb.StewardTransport_IssueInitialCredential_FullMethodName},
 		func(context.Context, interface{}) (interface{}, error) {

@@ -3,6 +3,7 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -150,9 +151,19 @@ func (e *Engine) evaluateExpression(expression string, variables map[string]inte
 	// Then replace any remaining ${variable} placeholders.
 	resolvedExpression := e.replaceVariables(rendered, variables)
 
-	// Parse and evaluate the expression
-	return e.parseExpression(resolvedExpression, variables)
+	// Parse and evaluate the expression. The error names it as it was written: the
+	// resolved one holds values of the run, and the error is stored with the run.
+	result, err := e.parseExpression(resolvedExpression, variables)
+	if err != nil {
+		return false, fmt.Errorf("%w: %s", err, expression)
+	}
+	return result, nil
 }
+
+// errUnparsableExpression means that an expression is none of the supported forms after
+// its variables were replaced. The text has none of business.StoredErrorValueMarkers: an
+// error with one of them is shortened in the stored executions.
+var errUnparsableExpression = errors.New("unable to parse expression as written")
 
 // replaceVariables replaces ${variable} placeholders with actual values
 func (e *Engine) replaceVariables(expression string, variables map[string]interface{}) string {
@@ -231,18 +242,10 @@ func (e *Engine) parseComparison(expression string, variables map[string]interfa
 	operators := []string{"==", "!=", ">=", "<=", ">", "<", "contains"}
 
 	for _, op := range operators {
-		if strings.Contains(expression, fmt.Sprintf(" %s ", op)) {
-			parts := strings.SplitN(expression, fmt.Sprintf(" %s ", op), 2)
-			if len(parts) != 2 {
-				continue
-			}
-
-			left := strings.TrimSpace(parts[0])
-			right := strings.TrimSpace(parts[1])
-
+		if left, right, found := strings.Cut(expression, " "+op+" "); found {
 			// Get variable value or use literal
-			leftValue := e.getValueFromExpression(left, variables)
-			rightValue := e.getValueFromExpression(right, variables)
+			leftValue := e.getValueFromExpression(strings.TrimSpace(left), variables)
+			rightValue := e.getValueFromExpression(strings.TrimSpace(right), variables)
 
 			// Perform comparison
 			switch op {
@@ -264,7 +267,7 @@ func (e *Engine) parseComparison(expression string, variables map[string]interfa
 		}
 	}
 
-	return false, fmt.Errorf("unable to parse expression: %s", expression)
+	return false, errUnparsableExpression
 }
 
 // getValueFromExpression extracts value from expression part (variable or literal)

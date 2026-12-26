@@ -43,7 +43,9 @@ const (
 	//   - 4: reads encrypted trigger configurations
 	//   - 5: writes encrypted trigger configurations, once the contract step of this
 	//     version has raised the floor to 4
-	SchemaVersion = 5
+	//   - 6: reads encrypted nonce store entries, and writes them while every live node
+	//     is at 6 or later
+	SchemaVersion = 6
 
 	// MinToleratedSchemaVersion is the oldest recorded schema version this build
 	// still starts against. Version 0 is a database created before versions were

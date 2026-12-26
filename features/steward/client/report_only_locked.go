@@ -160,11 +160,12 @@ func (c *TransportClient) refreshLockedRevocation(ctx context.Context, trust *co
 	if err != nil {
 		return err
 	}
+	defer httpClient.CloseIdleConnections()
 	return trust.Revocation().FetchAndVerify(ctx, httpClient, url, stewardtypes.ModuleTrustModeStrict)
 }
 
-// startLockedRevocationRefresh runs the periodic manifest refresh for the life
-// of ctx. The first fetch before any command has no root to verify with and
+// startLockedRevocationRefresh runs the periodic manifest refresh until ctx ends or
+// the client disconnects. The first fetch before any command has no root to verify with and
 // fails; the on-demand refresh in the command path covers that gap.
 func (c *TransportClient) startLockedRevocationRefresh(ctx context.Context) {
 	c.reportOnlyMu.Lock()
@@ -185,9 +186,14 @@ func (c *TransportClient) startLockedRevocationRefresh(ctx context.Context) {
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
-	go trust.Revocation().RunPeriodicRefresh(ctx, httpClient, url, stewardtypes.ModuleTrustModeStrict,
-		trust.RevocationRefreshInterval(), func(err error) {
-			c.logger.Debug("Locked revocation manifest fetch failed",
-				"error", logging.SanitizeLogValue(err.Error()))
-		})
+	ctx, cancel := c.untilDisconnect(ctx)
+	go func() {
+		defer cancel()
+		defer httpClient.CloseIdleConnections()
+		trust.Revocation().RunPeriodicRefresh(ctx, httpClient, url, stewardtypes.ModuleTrustModeStrict,
+			trust.RevocationRefreshInterval(), func(err error) {
+				c.logger.Debug("Locked revocation manifest fetch failed",
+					"error", logging.SanitizeLogValue(err.Error()))
+			})
+	}()
 }

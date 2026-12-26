@@ -417,6 +417,11 @@ func (c *TransportClient) launcherConvergenceContext() (context.Context, context
 	if base == nil {
 		base = context.Background()
 	}
+	return c.untilDisconnect(base)
+}
+
+// untilDisconnect derives a context from base that also ends when the client disconnects.
+func (c *TransportClient) untilDisconnect(base context.Context) (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(base)
 	if stop := c.convergenceStop; stop != nil {
 		go func() {

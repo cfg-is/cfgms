@@ -1,12 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 Jordan Ritz
 //
-// Delivery-path wiring for RevocationVerifier (Issue #4400). revocation.go's
-// FetchAndVerify/RunPeriodicRefresh have existed since Issue #3699 but had no
-// production caller — this file adds the piece that was missing: building the URL a
-// steward fetches its manifest from. The caller (features/steward/client) still
-// builds the mTLS *http.Client and starts the refresh loop; this package continues to
-// hold no network client of its own.
+// Delivery-path wiring for RevocationVerifier (Issue #4400): building the URL a steward
+// fetches its manifest from. The caller (features/steward/client) builds the mTLS
+// *http.Client and starts the refresh loop (RevocationVerifier.RunPeriodicRefresh or
+// ManifestRefresher.Run); this package builds no network client of its own.
 package operatorroster
 
 import (
@@ -24,7 +22,7 @@ import (
 // GET /api/v1/certificates/revocation-manifest.
 const ManifestPath = "/api/v1/public/steward-revocation-manifest"
 
-// BuildManifestURL builds the full URL FetchAndVerify/RunPeriodicRefresh fetch from,
+// BuildManifestURL builds the full URL RevocationVerifier.FetchAndVerify fetches from,
 // given the steward's configured controller HTTPS REST base — the same
 // ControllerHTTPSBaseURL used for the self-fetch upgrade download
 // (features/steward/client/client_transport_upgrade.go). Refuses an empty, unparsable,
