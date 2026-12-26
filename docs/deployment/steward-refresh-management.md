@@ -84,6 +84,43 @@ for a refresh again every hour. To enroll the device again, on the device:
 An archived steward is different: it comes back through a refresh that you approve, with
 the same steward ID.
 
+## Controller root of an enrolled steward
+
+An enrolled steward accepts a refresh, a certificate renewal and a new registration only
+from a controller under the root CA it is pinned to. This holds in every trust mode (see
+[Controller root pin](../architecture/steward-operating-model.md#controller-root-pin)).
+
+**Rebuilding a controller.** Rebuild it under the same root CA to get its stewards back. A
+new intermediate CA under that root is fine. When the rebuilt controller has no record of a
+device, the steward sends a registration with its token, through the tenant's normal registration
+approval. A controller under another root does not get its stewards back.
+
+**What you see when a steward refuses a controller:**
+
+- On the device, the local system log holds one entry: "a controller response did not match
+  the controller root this steward is pinned to and was refused; nothing in that response
+  was stored and the steward retries". The steward log names the operation `controller_root_refused` and
+  the fingerprints.
+- The steward keeps running and keeps trying. Its next heartbeat that reaches the controller
+  carries the reason `trust.controller_root_refused`.
+- An approved refresh request of that steward does not bring it back. Its next request
+  appears in the queue again.
+
+### Moving a steward to another controller root
+
+This is a new enrollment. A person starts it on the device; the controller cannot do it.
+You need the CA certificate of the new controller and a registration token of it.
+
+1. On the device, run `cfgms-steward prepare-image`. It stops the service and removes the
+   stored identity with its pinned root. It needs the registration token file to be present
+   (see [Preparing a Steward Image](steward-image-preparation.md)).
+2. Install with the new root:
+   `cfgms-steward install --regtoken-file <path> --controller-url <url> --controller-ca <ca.crt>`.
+   `prepare-image` keeps the installed CA file of the old controller, so name the new CA in
+   every trust mode. A build with a baked root list must also be a binary whose list holds
+   the new root.
+3. Approve the device on the new controller. It is a new steward with a new steward ID.
+
 ## Refresh Policy
 
 The refresh policy controls how the controller handles incoming refresh requests for

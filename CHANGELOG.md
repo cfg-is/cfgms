@@ -550,6 +550,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workflows without the hash of that version's bindings (`called_bindings_hash_missing`), stays
   refused until it is published again; publish the called workflows first, from the bottom up, then
   each caller.
+- An enrolled steward stays with the controller root CA it is pinned to; to move it, enroll it again on the
+  device (`docs/deployment/steward-refresh-management.md`).
 
 ### Fixed
 

@@ -4,10 +4,14 @@ package main
 
 import (
 	"errors"
+	"slices"
 
 	"github.com/cfgis/cfgms/cmd/steward/service"
 	"github.com/cfgis/cfgms/features/steward/client"
+	"github.com/cfgis/cfgms/features/steward/registration"
+	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/logging/subscribers/systemlog"
 )
 
 // A stored identity is enough to start: a token file defect or a missing
@@ -23,6 +27,12 @@ const (
 	// controllerURLMissingCode is the reason code when no controller URL is
 	// configured and the stored identity's address is used instead.
 	controllerURLMissingCode = "controller_url.missing"
+
+	// controllerRootReasonComponent has its own component: a component holds one
+	// reason, and trustReasonComponent may hold controllerURLMissingCode.
+	controllerRootReasonComponent = "controller_root"
+	controllerRootRefusedCode     = "trust.controller_root_refused"
+	controllerRootRefusedMessage  = "a controller response did not match the controller root this steward is pinned to and was refused; nothing in that response was stored and the steward retries"
 )
 
 // startupReasons holds the reasons found while starting. They are applied to the
@@ -93,6 +103,42 @@ func applyStartupReasons(tc *client.TransportClient) bool {
 		tc.SetHealthReason(r.Component, r.Code, r.Message)
 	}
 	return len(list) > 0
+}
+
+// reportControllerRoot keeps the controller-root reason current after a connect or
+// renewal attempt that ended with err. A refused root sets it, on tc too when there
+// is a client, and writes the local system log once until the reason is cleared.
+// Success clears it: the first heartbeat of that connection still carried it.
+func reportControllerRoot(tc *client.TransportClient, err error, logger logging.Logger) {
+	if err == nil {
+		startupReasons.Clear(controllerRootReasonComponent)
+		if tc != nil {
+			tc.ClearHealthReason(controllerRootReasonComponent)
+		}
+		return
+	}
+	if !errors.Is(err, registration.ErrControllerRootRefused) {
+		return
+	}
+	reported := slices.ContainsFunc(startupReasons.List(), func(r cpTypes.HealthReason) bool {
+		return r.Component == controllerRootReasonComponent
+	})
+	startupReasons.Set(controllerRootReasonComponent, controllerRootRefusedCode, controllerRootRefusedMessage)
+	if tc != nil {
+		tc.SetHealthReason(controllerRootReasonComponent, controllerRootRefusedCode, controllerRootRefusedMessage)
+	}
+	if reported {
+		return
+	}
+	logger.Error("Controller response refused: it does not match the controller root pin",
+		"operation", "controller_root_refused",
+		"error", logging.SanitizeLogValue(err.Error()))
+	if sink := newSystemLogSink(); sink != nil {
+		if writeErr := sink.WriteOnce(systemlog.LevelError, controllerRootRefusedCode, controllerRootRefusedMessage); writeErr != nil {
+			logger.Warn("system log write failed", "operation", "controller_root_refused",
+				"error", logging.SanitizeLogValue(writeErr.Error()))
+		}
+	}
 }
 
 // errNoRegistrationToken is returned by the register and refresh fallbacks when
