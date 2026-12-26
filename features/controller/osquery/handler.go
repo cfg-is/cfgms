@@ -209,8 +209,8 @@ func (h *OsqueryHandler) HandleGRPC(stream serverStream) error {
 		// The end of this call ends the stream, and with it the receiver.
 		return status.Error(codes.Aborted, "replaced by a newer stream of this steward")
 	case <-stream.Context().Done():
-		// The check for a revoked certificate ends only this context: Recv reads the
-		// one below it and would go on.
+		// The admission check of the server cancels this context when it ends the call.
+		// It lies above the one Recv reads, so it can end first.
 		return status.FromContextError(stream.Context().Err()).Err()
 	}
 }

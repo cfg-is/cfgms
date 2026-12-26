@@ -233,6 +233,7 @@ type Server struct {
 	lockdown                controlplaneInterfaces.LockdownChecker
 	logStreamHandler        *controllerTransport.LogStreamHandler // Issue #2140: LogStream ingestion handler
 	grpcServer              *grpc.Server                          // Shared gRPC server for CP+DP (Story #515)
+	callGate                *stewardCallGate                      // Admission check of grpcServer's steward calls, set with it
 	quicListener            *quictransport.Listener               // Shared QUIC listener (Story #515)
 	signerCertSerial        string                                // Serial number of server cert used for config signing (Story #378)
 	healthCollector         *health.Collector
@@ -3711,7 +3712,7 @@ func (s *Server) listenSharedTransport(grpcTLSConfig *tls.Config) error {
 		// IssueInitialCredential never reaches a payload log or a span attribute.
 		grpc.ChainUnaryInterceptor(controllerTransport.NewUnaryAccessLogInterceptor(s.logger)),
 	}
-	grpcOpts = append(grpcOpts, s.revocationServerOptions()...)
+	grpcOpts = append(grpcOpts, s.stewardCallServerOptions()...)
 	s.grpcServer = grpc.NewServer(append(grpcOpts, dataplaneGRPC.ServerOptions()...)...)
 	ql, err := quictransport.ListenWithLimits(
 		s.cfg.Transport.ListenAddr,
@@ -4411,6 +4412,7 @@ func (s *Server) stopControlAndDataPlanes() {
 	// Stop shared gRPC server and QUIC listener (Story #515)
 	if s.grpcServer != nil {
 		s.grpcServer.GracefulStop()
+		s.callGate.handlers.Wait()
 	}
 	if s.quicListener != nil {
 		_ = s.quicListener.Close()
@@ -7475,26 +7477,40 @@ func (s *Server) wirePullHandlers(composite *compositeTransportServer, tenantQue
 	}
 	// Issue #5555: IssueInitialCredential is a unary RPC so a password never
 	// passes through the steward offline queue (which persists to disk). It is
-	// wired only with a certificate manager: without one the unary revocation
-	// interceptor is not installed, and a revoked steward must never be able
-	// to collect a plaintext initial password.
+	// wired only with a certificate manager: without one the unary interceptor
+	// does not check the certificate serial, and a revoked steward must never
+	// be able to collect a plaintext initial password.
 	if s.certManager != nil && s.credentialService != nil && s.configService != nil && s.controllerService != nil {
 		composite.SetCredentialHandler(controllerTransport.NewCredentialHandler(
 			s.credentialService, s.configService, s.controllerService, s.logger).WithLockdown(s.lockdown))
 	}
 }
 
-// revocationServerOptions returns the unary and stream revocation interceptors of
-// the steward gRPC server, or none when there is no certificate manager.
-func (s *Server) revocationServerOptions() []grpc.ServerOption {
-	if s.certManager == nil {
-		s.logger.Warn("no certificate manager; steward unary and stream revocation checks are not installed, IssueInitialCredential is disabled")
-		return nil
+// stewardCallGate returns the admission check for steward calls. The steward's status is
+// always checked, with the admission function of the control channel; the certificate
+// serial only with a certificate manager.
+func (s *Server) stewardCallGate() *stewardCallGate {
+	gate := &stewardCallGate{
+		approval: grpcCP.NewStewardStoreApprovalChecker(s.storageManager.GetStewardStore()),
+		logger:   s.logger,
 	}
+	if s.certManager != nil {
+		gate.revocation = s.certManager
+	} else {
+		s.logger.Warn("no certificate manager; the certificate revocation check of steward calls is not installed, IssueInitialCredential is disabled")
+	}
+	return gate
+}
+
+// stewardCallServerOptions returns the unary and stream interceptors of the steward
+// gRPC server that admit a steward's calls.
+func (s *Server) stewardCallServerOptions() []grpc.ServerOption {
+	gate := s.stewardCallGate()
+	s.callGate = gate
 	return []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(newUnaryRevocationInterceptor(s.certManager, s.logger)),
+		grpc.ChainUnaryInterceptor(newUnaryRevocationInterceptor(gate)),
 		grpc.ChainStreamInterceptor(
-			newStreamRevocationInterceptor(s.certManager, s.logger, s.streamRevocationRecheckInterval, s.revokedPeerObserver())),
+			newStreamRevocationInterceptor(gate, s.streamRevocationRecheckInterval, s.revokedPeerObserver())),
 	}
 }
 

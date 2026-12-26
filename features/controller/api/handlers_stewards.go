@@ -1609,7 +1609,8 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 			"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
 	}
 
-	// Drop any active QUIC/gRPC connection.
+	// Close the control channel this node holds, then drop its registry entry.
+	s.evictStewardStream(stewardID, "steward deregistered")
 	s.mu.RLock()
 	reg := s.registry
 	s.mu.RUnlock()
