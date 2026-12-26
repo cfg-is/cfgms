@@ -2705,7 +2705,7 @@ Compliance status for a specific steward.
 - `status`: compliance status from the drift signal and the last configuration run — `"compliant"`, `"warning"`, or `"critical"`.
 - `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
-- `last_checked`: ISO 8601 timestamp, the same time as the steward's `last_seen` (see [Steward Management](#steward-management)): its last heartbeat or authenticated connection. It does not say when the steward last sent DNA.
+- `last_checked`: ISO 8601 timestamp, the same time as the steward's `last_seen` (see [Steward Management](#steward-management)).
 - `days_until_breach`: reserved for future patch-deadline integration; currently always `0`.
 
 **Error responses:**
