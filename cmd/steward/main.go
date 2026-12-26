@@ -371,28 +371,7 @@ func repairPersistedCAFile(path, pin string) (string, error) {
 	if canonical == string(data) {
 		return canonical, nil
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".ca-repair-*")
-	if err != nil {
-		return "", fmt.Errorf("repair persisted CA: %w", err)
-	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	if _, err := tmp.WriteString(canonical); err != nil {
-		_ = tmp.Close()
-		return "", fmt.Errorf("repair persisted CA: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return "", fmt.Errorf("repair persisted CA: %w", err)
-	}
-	// #nosec G302 -- a CA certificate is public verification material; 0444 matches the installer.
-	if err := os.Chmod(tmp.Name(), 0444); err != nil {
-		return "", fmt.Errorf("repair persisted CA: %w", err)
-	}
-	// Windows refuses to rename over a read-only file; the 0444 target must be
-	// removed first. The directory is service-owned, so this is not a trust change.
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("repair persisted CA: %w", err)
-	}
-	if err := os.Rename(tmp.Name(), path); err != nil {
+	if err := service.ReplaceCACertFile(path, []byte(canonical)); err != nil {
 		return "", fmt.Errorf("repair persisted CA: %w", err)
 	}
 	return canonical, nil
