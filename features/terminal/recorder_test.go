@@ -3,10 +3,14 @@
 package terminal
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/terminal/shell"
+	"github.com/cfgis/cfgms/pkg/logging"
 	testutil "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -82,6 +87,7 @@ func TestDataRecording(t *testing.T) {
 	}()
 
 	sessionID := "test-session-001"
+	require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 
 	// Test recording input data
 	inputData := []byte("echo 'hello world'\n")
@@ -222,6 +228,7 @@ func TestRecordingCompression(t *testing.T) {
 			}()
 
 			sessionID := "test-session-compression"
+			require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 
 			// Record large amounts of repetitive data (compresses well)
 			largeData := make([]byte, 1024)
@@ -273,6 +280,7 @@ func TestRecordingSizeLimit(t *testing.T) {
 	}()
 
 	sessionID := "test-session-size-limit"
+	require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 
 	// Try to record more data than the limit
 	largeData := make([]byte, 512*1024) // 512KB chunks
@@ -312,6 +320,11 @@ func TestConcurrentRecording(t *testing.T) {
 
 	// Record to multiple sessions concurrently
 	done := make(chan bool, 3)
+
+	for i := 0; i < 3; i++ {
+		sessionID := "concurrent-session-" + string(rune('0'+i))
+		require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
+	}
 
 	for i := 0; i < 3; i++ {
 		go func(sessionNum int) {
@@ -364,6 +377,7 @@ func TestRecordingPersistence(t *testing.T) {
 	recorder1, err := NewSessionRecorder(config, logger)
 	require.NoError(t, err)
 
+	require.NoError(t, recorder1.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 	err = recorder1.RecordData(sessionID, testData, DataDirectionInput)
 	assert.NoError(t, err)
 
@@ -398,6 +412,7 @@ func TestRecordingCleanup(t *testing.T) {
 	require.NoError(t, err)
 
 	sessionID := "test-cleanup-session"
+	require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 
 	// Record some data
 	testData := []byte("cleanup test data\n")
@@ -445,6 +460,7 @@ func TestHMACChainRoundTrip(t *testing.T) {
 			require.NoError(t, err)
 
 			sessionID := "hmac-roundtrip-" + name
+			require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 			eventContent := []byte("test event data for HMAC chain integrity verification")
 
 			for i := 0; i < 100; i++ {
@@ -472,6 +488,7 @@ func TestHMACChainTamperDetection(t *testing.T) {
 	require.NoError(t, err)
 
 	sessionID := "hmac-tamper-session"
+	require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 	// 100 bytes per event so offset 50 is firmly inside first event content
 	eventContent := make([]byte, 100)
 	for i := range eventContent {
@@ -508,6 +525,7 @@ func TestHMACChainMissingMetadata(t *testing.T) {
 	require.NoError(t, err)
 
 	sessionID := "hmac-missing-meta-session"
+	require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 	for i := 0; i < 100; i++ {
 		require.NoError(t, recorder.RecordData(sessionID, []byte("event data"), DataDirectionInput))
 	}
@@ -541,6 +559,7 @@ func TestGetRecordingNewFormat(t *testing.T) {
 			require.NoError(t, err)
 
 			sessionID := "get-recording-format-" + name
+			require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 			parts := [][]byte{
 				[]byte("first event content"),
 				[]byte("second event content"),
@@ -581,6 +600,7 @@ func TestRecordingArtifactsAreOwnerOnly(t *testing.T) {
 	require.NoError(t, err)
 
 	sessionID := "perm-check-session"
+	require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
 	require.NoError(t, recorder.RecordData(sessionID, []byte("secret-password\n"), DataDirectionInput))
 	require.NoError(t, recorder.EndRecording(sessionID))
 	require.NoError(t, recorder.Close())
@@ -795,4 +815,344 @@ func TestGetRecordingConcurrentWithActiveWrites(t *testing.T) {
 	valid, err := recorder.VerifyRecording(sessionID)
 	require.NoError(t, err)
 	assert.True(t, valid, "HMAC chain must remain intact across concurrent reads")
+}
+
+// holdPump blocks the writer goroutine of w before its next disk write and returns
+// the function that lets it go on. Frames accepted meanwhile stay in the backlog. A
+// test that fails early releases the pump in its cleanup, so Close can finish.
+func holdPump(t *testing.T, w *recordingWriter) (release func()) {
+	t.Helper()
+	w.mu.Lock()
+	release = sync.OnceFunc(w.mu.Unlock)
+	t.Cleanup(release)
+	return release
+}
+
+// newUncompressedRecorder returns a recorder and its storage directory, with a
+// recording started for sessionID. Every recording is finalized before the
+// directory is removed.
+func newUncompressedRecorder(t *testing.T, logger logging.Logger, sessionID string) (*DefaultSessionRecorder, string) {
+	t.Helper()
+	storagePath := t.TempDir()
+	recorder, err := NewSessionRecorder(&RecorderConfig{StoragePath: storagePath, MaxRecordingMB: 10}, logger)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, recorder.Close()) })
+	require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
+	return recorder, storagePath
+}
+
+func fileNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name())
+	}
+	return names
+}
+
+// TestRecordDataAcceptedFramesAreWrittenWhenRecordingEnds ends a recording while
+// every accepted frame is still in the backlog.
+func TestRecordDataAcceptedFramesAreWrittenWhenRecordingEnds(t *testing.T) {
+	const sessionID = "accepted-then-end"
+
+	for name, end := range map[string]func(*DefaultSessionRecorder) error{
+		"EndRecording": func(r *DefaultSessionRecorder) error { return r.EndRecording(sessionID) },
+		"Close":        (*DefaultSessionRecorder).Close,
+	} {
+		t.Run(name, func(t *testing.T) {
+			recorder, _ := newUncompressedRecorder(t, logging.NewNoopLogger(), sessionID)
+			writer := recorder.activeWrites[sessionID]
+
+			release := holdPump(t, writer)
+			for _, frame := range []string{"one ", "two ", "three"} {
+				require.NoError(t, recorder.RecordData(sessionID, []byte(frame), DataDirectionOutput))
+			}
+
+			endErr := make(chan error, 1)
+			go func() { endErr <- end(recorder) }()
+			<-writer.stop // the end has begun and the frames are not on disk
+			release()
+			require.NoError(t, <-endErr)
+
+			recording, err := recorder.GetRecording(sessionID)
+			require.NoError(t, err)
+			assert.Equal(t, "one two three", string(recording.Data))
+			valid, err := recorder.VerifyRecording(sessionID)
+			require.NoError(t, err)
+			assert.True(t, valid)
+		})
+	}
+}
+
+// TestRecordDataWritesFrameWhenEndArrivesDuringAcceptance starts EndRecording between
+// the refusal check of a frame and its send, and lets it run as far as it can go before
+// the frame is sent.
+func TestRecordDataWritesFrameWhenEndArrivesDuringAcceptance(t *testing.T) {
+	const sessionID = "end-during-accept"
+	recorder, _ := newUncompressedRecorder(t, logging.NewNoopLogger(), sessionID)
+	writer := recorder.activeWrites[sessionID]
+
+	endErr := make(chan error, 1)
+	writer.setAcceptHook(func() {
+		go func() { endErr <- recorder.EndRecording(sessionID) }()
+		// TryRLock keeps failing once EndRecording waits for this frame. One failure
+		// is not enough: EndRecording also holds the lock for a moment when it does
+		// not wait. A closed drained means that the frame would be lost.
+		for failures := 0; failures < 1000; {
+			if writer.acceptMu.TryRLock() {
+				writer.acceptMu.RUnlock()
+				failures = 0
+			} else {
+				failures++
+			}
+			select {
+			case <-writer.drained:
+				return
+			default:
+				runtime.Gosched()
+			}
+		}
+	})
+
+	require.True(t, writer.enqueue([]byte("last frame"), DataDirectionOutput))
+	require.NoError(t, <-endErr)
+
+	recording, err := recorder.GetRecording(sessionID)
+	require.NoError(t, err)
+	assert.Equal(t, "last frame", string(recording.Data))
+}
+
+// TestRecordDataConcurrentWithEndWritesExactlyTheAcceptedFrames races enqueue with
+// EndRecording and compares the accepted count with what is on disk.
+func TestRecordDataConcurrentWithEndWritesExactlyTheAcceptedFrames(t *testing.T) {
+	const (
+		rounds  = 20
+		senders = 4
+		frames  = 64
+	)
+	recorder, _ := newUncompressedRecorder(t, logging.NewNoopLogger(), "race-base")
+
+	for round := 0; round < rounds; round++ {
+		sessionID := fmt.Sprintf("race-%d", round)
+		require.NoError(t, recorder.StartRecording(sessionID, &SessionMetadata{SessionID: sessionID}))
+		writer := recorder.activeWrites[sessionID]
+
+		var (
+			accepted atomic.Int64
+			sending  sync.WaitGroup
+			started  = make(chan struct{}, senders)
+		)
+		for i := 0; i < senders; i++ {
+			sending.Add(1)
+			go func() {
+				defer sending.Done()
+				started <- struct{}{}
+				for i := 0; i < frames; i++ {
+					if writer.enqueue([]byte("x"), DataDirectionOutput) {
+						accepted.Add(1)
+					}
+				}
+			}()
+		}
+		for i := 0; i < senders; i++ {
+			<-started
+		}
+		require.NoError(t, recorder.EndRecording(sessionID))
+		sending.Wait()
+
+		recording, err := recorder.GetRecording(sessionID)
+		require.NoError(t, err)
+		require.Len(t, recording.Events, int(accepted.Load()), "round %d", round)
+	}
+}
+
+// TestRecordDataRefusesFrameAfterRecordingEnded sends frames after the end, with the
+// recording files in place and again after they were deleted.
+func TestRecordDataRefusesFrameAfterRecordingEnded(t *testing.T) {
+	const sessionID = "end-then-frame"
+
+	for name, end := range map[string]func(*DefaultSessionRecorder) error{
+		"EndRecording": func(r *DefaultSessionRecorder) error { return r.EndRecording(sessionID) },
+		"Close":        (*DefaultSessionRecorder).Close,
+	} {
+		t.Run(name, func(t *testing.T) {
+			recorder, storagePath := newUncompressedRecorder(t, logging.NewNoopLogger(), sessionID)
+			writer := recorder.activeWrites[sessionID]
+			require.NoError(t, recorder.RecordData(sessionID, []byte("in time"), DataDirectionOutput))
+			require.NoError(t, end(recorder))
+
+			filesAtEnd := fileNames(t, storagePath)
+			require.ElementsMatch(t, []string{sessionID + ".rec", sessionID + ".rec.meta"}, filesAtEnd)
+
+			assert.False(t, writer.enqueue([]byte("late"), DataDirectionOutput))
+			require.ErrorIs(t, recorder.RecordData(sessionID, []byte("late"), DataDirectionOutput), ErrNoActiveRecording)
+			assert.Equal(t, filesAtEnd, fileNames(t, storagePath))
+			assert.Empty(t, recorder.activeWrites)
+
+			recording, err := recorder.GetRecording(sessionID)
+			require.NoError(t, err)
+			assert.Equal(t, "in time", string(recording.Data))
+
+			require.NoError(t, recorder.DeleteRecording(sessionID))
+			require.ErrorIs(t, recorder.RecordData(sessionID, []byte("late"), DataDirectionInput), ErrNoActiveRecording)
+			assert.Empty(t, fileNames(t, storagePath))
+			assert.Empty(t, recorder.activeWrites)
+		})
+	}
+}
+
+// TestRecordDataRefusesFrameWhileRecordingIsEnding covers the frame that found the
+// writer in the registry just before EndRecording ended it.
+func TestRecordDataRefusesFrameWhileRecordingIsEnding(t *testing.T) {
+	const sessionID = "ending-writer"
+	logger := &kvCapturingLogger{}
+	recorder, _ := newUncompressedRecorder(t, logger, sessionID)
+	require.NoError(t, recorder.activeWrites[sessionID].close())
+	linesBefore := len(logger.allEntries())
+
+	require.ErrorIs(t, recorder.RecordData(sessionID, []byte("late"), DataDirectionOutput), ErrNoActiveRecording)
+	assert.Len(t, logger.allEntries(), linesBefore, "the refusal is returned, not logged as a dropped frame")
+}
+
+// TestRecordDataDropsFrameWithWarningWhenBacklogIsFull asserts that a full backlog
+// is not a refusal: the caller gets no error and the session goes on.
+func TestRecordDataDropsFrameWithWarningWhenBacklogIsFull(t *testing.T) {
+	const sessionID = "full-backlog"
+	logger := &kvCapturingLogger{}
+	recorder, _ := newUncompressedRecorder(t, logger, sessionID)
+	writer := recorder.activeWrites[sessionID]
+
+	release := holdPump(t, writer)
+	// The pump takes one frame out of the queue and blocks on it, so the backlog is
+	// full for good only after one frame more than the queue holds.
+	accepted := 0
+	deadline := time.Now().Add(30 * time.Second)
+	for accepted < recordQueueDepth+1 {
+		require.True(t, time.Now().Before(deadline), "the backlog accepted only %d frames", accepted)
+		if writer.enqueue([]byte("x"), DataDirectionOutput) {
+			accepted++
+		} else {
+			runtime.Gosched()
+		}
+	}
+
+	linesBefore := len(logger.allEntries())
+	require.NoError(t, recorder.RecordData(sessionID, []byte("x"), DataDirectionOutput))
+	lines := logger.allEntries()[linesBefore:]
+	require.Len(t, lines, 1)
+	assert.Contains(t, lines[0].msg, "frame dropped")
+
+	release()
+	require.NoError(t, recorder.EndRecording(sessionID))
+	recording, err := recorder.GetRecording(sessionID)
+	require.NoError(t, err)
+	assert.Len(t, recording.Events, accepted)
+}
+
+// TestRecordDataRefusesFramesAfterWriteError makes the disk write of the second frame
+// fail while a third is queued behind it.
+func TestRecordDataRefusesFramesAfterWriteError(t *testing.T) {
+	const sessionID = "write-error"
+	logger := &kvCapturingLogger{}
+	recorder, _ := newUncompressedRecorder(t, logger, sessionID)
+	writer := recorder.activeWrites[sessionID]
+
+	require.NoError(t, recorder.RecordData(sessionID, []byte("on disk"), DataDirectionOutput))
+	writer.flush()
+
+	release := holdPump(t, writer)
+	require.NoError(t, writer.file.Close())
+	require.NoError(t, recorder.RecordData(sessionID, []byte("fails"), DataDirectionOutput))
+	require.NoError(t, recorder.RecordData(sessionID, []byte("queued"), DataDirectionOutput))
+	release()
+	writer.flush()
+
+	require.ErrorIs(t, recorder.RecordData(sessionID, []byte("late"), DataDirectionOutput), ErrRecordingWriteFailed)
+
+	require.NoError(t, recorder.EndRecording(sessionID))
+	require.ErrorIs(t, recorder.RecordData(sessionID, []byte("late"), DataDirectionOutput), ErrNoActiveRecording)
+	assert.Contains(t, fmt.Sprint(logger.allEntries()), "2 accepted frames not written")
+	failureLines := 0
+	for _, entry := range logger.allEntries() {
+		if strings.Contains(entry.msg, "recording write failed") {
+			failureLines++
+			assert.Contains(t, fmt.Sprint(entry.kvs), os.ErrClosed.Error(), "the log must have the cause")
+			assert.NotContains(t, fmt.Sprint(entry.kvs), sessionID, "the log must not have the file name")
+		}
+	}
+	assert.Equal(t, 1, failureLines, "the first failed write is logged, not every queued frame")
+
+	recording, err := recorder.GetRecording(sessionID)
+	require.NoError(t, err)
+	assert.Equal(t, "on disk", string(recording.Data))
+	valid, err := recorder.VerifyRecording(sessionID)
+	require.NoError(t, err)
+	assert.True(t, valid, "the frames before the failed write must still verify")
+}
+
+// TestRecordingAbandonCutsOffIncompleteFrame abandons a recording whose last write
+// stopped in the middle of a frame.
+func TestRecordingAbandonCutsOffIncompleteFrame(t *testing.T) {
+	const sessionID = "incomplete-frame"
+	recorder, _ := newUncompressedRecorder(t, logging.NewNoopLogger(), sessionID)
+	writer := recorder.activeWrites[sessionID]
+	require.NoError(t, recorder.RecordData(sessionID, []byte("complete"), DataDirectionOutput))
+	writer.flush()
+
+	_, err := writer.file.Write([]byte{0, 0, 0, 9, 'p', 'a', 'r', 't'})
+	require.NoError(t, err)
+	writer.abandon(errors.New("no space left"))
+
+	require.ErrorIs(t, recorder.RecordData(sessionID, []byte("late"), DataDirectionOutput), ErrRecordingWriteFailed)
+	require.NoError(t, recorder.EndRecording(sessionID))
+	recording, err := recorder.GetRecording(sessionID)
+	require.NoError(t, err)
+	assert.Equal(t, "complete", string(recording.Data))
+	valid, err := recorder.VerifyRecording(sessionID)
+	require.NoError(t, err)
+	assert.True(t, valid)
+}
+
+// TestRecorderStartupKeepsRecordingsWithoutReadableSidecar opens a second recorder on a
+// directory with recordings in each sidecar state. Only the pre-HMAC-chain recording,
+// which its readable sidecar identifies, is removed.
+func TestRecorderStartupKeepsRecordingsWithoutReadableSidecar(t *testing.T) {
+	tests := map[string]struct {
+		changeSidecar func(t *testing.T, path string)
+		wantKept      bool
+	}{
+		"complete sidecar": {func(*testing.T, string) {}, true},
+		"missing sidecar":  {func(t *testing.T, path string) { require.NoError(t, os.Remove(path)) }, true},
+		"empty sidecar":    {func(t *testing.T, path string) { require.NoError(t, os.Truncate(path, 0)) }, true},
+		"cut-off sidecar":  {func(t *testing.T, path string) { require.NoError(t, os.Truncate(path, 20)) }, true},
+		"sidecar without first_checksum": {func(t *testing.T, path string) {
+			require.NoError(t, os.WriteFile(path, []byte(`{"session_id":"startup"}`), 0o600))
+		}, false},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			const sessionID = "startup"
+			recorder, storagePath := newUncompressedRecorder(t, logging.NewNoopLogger(), sessionID)
+			require.NoError(t, recorder.RecordData(sessionID, []byte("recorded"), DataDirectionOutput))
+			require.NoError(t, recorder.Close())
+			recPath := filepath.Join(storagePath, sessionID+".rec")
+			before, err := os.ReadFile(recPath)
+			require.NoError(t, err)
+			tt.changeSidecar(t, recPath+".meta")
+
+			next, err := NewSessionRecorder(&RecorderConfig{StoragePath: storagePath, MaxRecordingMB: 10}, logging.NewNoopLogger())
+			require.NoError(t, err)
+			require.NoError(t, next.Close())
+
+			if !tt.wantKept {
+				assert.Empty(t, fileNames(t, storagePath))
+				return
+			}
+			after, err := os.ReadFile(recPath)
+			require.NoError(t, err)
+			assert.Equal(t, before, after)
+		})
+	}
 }

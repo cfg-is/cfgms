@@ -229,7 +229,7 @@ AuditPatterns := []string{
 
 ### Error Handling
 
-- **Graceful Degradation**: Terminal continues functioning even if recording fails
+- **Fail-Closed Recording**: A session is not created without a recording, and is terminated when its recording refuses a frame
 - **Circuit Breakers**: Prevent cascade failures in audit systems
 - **Retry Logic**: Automatic retry for transient failures
 - **Fallback Mechanisms**: Local logging when central audit unavailable
@@ -299,6 +299,24 @@ The terminal security implementation meets various compliance requirements:
 ## Session Recording Integrity
 
 Session recordings carry per-event HMAC-SHA256 chain integrity (Story #910).
+
+### Start, Acceptance and End
+
+`CreateSession` starts the recording of a session; nothing else does. For each
+frame, `RecordData` gives one of these results:
+
+| Result | When | What follows |
+|---|---|---|
+| Accepted (`nil`) | The recording is active | The frame is written to the `.rec` file before `EndRecording` or `Close` returns |
+| Refused (`ErrNoActiveRecording`) | The recording has ended, or was never started | No file is created. An open session is terminated |
+| Refused (`ErrRecordingWriteFailed`) | An earlier frame could not be written to disk | The session is terminated. The recording keeps the frames before the failed one |
+| Dropped (`nil`, with a warning in the log) | 4096 frames are waiting for the disk | The session goes on |
+
+Acceptance and end are ordered by one lock, so a frame that arrives while the
+recording ends is either accepted and written, or refused. A recording grows up
+to the configured maximum size (`MaxRecordingMB`). After a disk write error the
+log has the number of accepted frames that were not written. A session logs one
+line for the frames that arrive after it has closed, not one per frame.
 
 ### File Format
 
@@ -370,9 +388,11 @@ first/last checksums against the metadata. It returns `(false, error)` if:
 
 ### Legacy File Cleanup
 
-On `NewSessionRecorder`, any `.rec` file whose sidecar lacks
+On `NewSessionRecorder`, a `.rec` file whose sidecar is readable and has no
 `first_checksum` (written before Story #910) is deleted and an `Info` log
-entry is emitted. Pre-production only — no in-flight recordings to preserve.
+entry is emitted. A `.rec` file with a missing or unreadable sidecar is kept, and
+one `Warn` log entry has the count of these files. `VerifyRecording` returns an
+error for them.
 
 ## Future Enhancements
 
