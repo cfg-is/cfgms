@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -39,6 +40,9 @@ type scriptRunWorkflowState struct {
 	WorkflowID      string `json:"workflow_id"`
 	WorkflowVersion string `json:"workflow_version"`
 	ContentHash     string `json:"content_hash"`
+	// RunTenant is the ID of the tenant the run acts in, the only tenant whose stewards
+	// it selects; empty from a controller that does not send it.
+	RunTenant string `json:"run_tenant"`
 }
 
 var (
@@ -123,8 +127,8 @@ func callScriptRunWorkflow(client *APIClient, id, version, tenant, origin string
 	return &st, nil
 }
 
-// runWorkflowNotRunnable explains a state other than published. Nothing was run. a state other than published and names exactly what
-// to do. Nothing was run.
+// runWorkflowNotRunnable explains a state other than published and names what to do.
+// Nothing was run.
 func runWorkflowNotRunnable(st *scriptRunWorkflowState, id, version, tenant string) error {
 	where := "this tenant"
 	if tenant != "" {
@@ -134,8 +138,11 @@ func runWorkflowNotRunnable(st *scriptRunWorkflowState, id, version, tenant stri
 		return fmt.Errorf("the run state of script %s version %s is %q; nothing was run", id, version, escapeControl(st.State))
 	}
 	return fmt.Errorf("script %s version %s has not been published or approved by a person with a tap in %s, so it cannot be run now; nothing was run.\n"+
-		"A person who may publish scripts (script:publish) publishes the version in the web script library, or a person approves it in the script approvals; then run this command again",
-		id, version, where)
+		"A person who may publish scripts (script:publish) publishes the version into the library of their own tenant with "+
+		"'cfg script publish <file> --id %s --version %s --shell <shell> --platform <platform>', "+
+		"or a person approves it in the script approvals; then run this command again. "+
+		"A publish with an admin certificate that is bound to no account does not count",
+		id, version, where, id, version)
 }
 
 // runWorkflowInputs is the inputs object of an execute of the one-step workflow: the
@@ -158,14 +165,15 @@ func workflowTenantQuery(tenant string) string {
 }
 
 // startScriptRunWorkflow executes the published one-step workflow st names at its exact
-// version with the run inputs, and returns the execution ID. It sends the content hash st
-// read, so the controller refuses (CONTENT_HASH_MISMATCH) content other than that.
-func startScriptRunWorkflow(ctx context.Context, client *APIClient, st *scriptRunWorkflowState, tenant, origin, targets string, params map[string]string) (string, error) {
+// version with the run inputs and the person's signature over the run, and returns the
+// execution ID. It sends the content hash st read, so the controller refuses
+// (CONTENT_HASH_MISMATCH) content other than that.
+func startScriptRunWorkflow(ctx context.Context, client *APIClient, st *scriptRunWorkflowState, tenant, origin, targets string, params map[string]string, signature *runSignature) (string, error) {
 	if err := validateWorkflowName(st.WorkflowID); err != nil {
 		return "", err
 	}
 	body, err := json.Marshal(map[string]any{"version": st.WorkflowVersion, "content_hash": st.ContentHash,
-		"inputs": runWorkflowInputs(targets, params)})
+		"inputs": runWorkflowInputs(targets, params), "run_signature": signature})
 	if err != nil {
 		return "", fmt.Errorf("failed to encode request: %w", err)
 	}
@@ -301,11 +309,13 @@ func runStartedUnfollowable(err error) (execID string, ok bool) {
 }
 
 // resolveRunScriptTargets resolves --target inside the run tenant for the multi-host confirm.
-// A principal that may run but not list stewards (workflow:execute without steward:list) gets a
-// 403: with --yes the run goes ahead without the local preview and the matches are nil; without
-// --yes nothing runs, because there is no count to confirm.
-func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
-	matches, err := resolveOrFailFast(context.Background(), client, runScriptResolveSelector(stewardRunTarget, stewardRunTenant))
+// runTenant is the run tenant the controller named on the run-workflow read. A principal that
+// may run but not list stewards (workflow:execute without steward:list) gets a 403: with --yes
+// the run goes ahead without the local preview and the matches are nil; without --yes nothing
+// runs, because there is no count to confirm.
+func resolveRunScriptTargets(client *APIClient, runTenant string) ([]StewardInfo, error) {
+	resolved := runScriptResolveSelector(stewardRunTarget, stewardRunTenant)
+	matches, err := resolveActionTargets(context.Background(), client, resolved)
 	var refused *apiStatusError
 	if errors.As(err, &refused) && refused.Status == http.StatusForbidden {
 		if !stewardYes {
@@ -318,10 +328,102 @@ func resolveRunScriptTargets(client *APIClient) ([]StewardInfo, error) {
 	if err != nil {
 		return nil, err
 	}
+	if matches, err = runTenantMatches(matches, stewardRunTarget, resolved, previewTenant(runTenant, stewardRunTenant)); err != nil {
+		return nil, err
+	}
 	if err := confirmMultiHost(matches, stewardYes); err != nil {
 		return nil, err
 	}
 	return matches, nil
+}
+
+// previewTenant is the tenant whose matches the preview keeps: the run tenant the
+// controller named, else (a controller that does not name it) the --tenant flag as
+// given, else none, so nothing is filtered.
+func previewTenant(runTenant, flagTenant string) string {
+	if runTenant != "" {
+		return runTenant
+	}
+	return flagTenant
+}
+
+// runTenantMatches keeps the matches of runTenant, the only tenant whose devices the run
+// selects; an empty runTenant keeps every match. The resolved selector also matches
+// stewards of other tenants: their count is printed on stderr with the --tenant hint
+// (printLeftOut). A selector the run tenant's controller refuses is refused here first
+// (checkRunTenantMatches).
+func runTenantMatches(matches []StewardInfo, target, resolved, runTenant string) ([]StewardInfo, error) {
+	if runTenant == "" {
+		return matches, nil
+	}
+	kept := slices.DeleteFunc(slices.Clone(matches), func(m StewardInfo) bool { return m.TenantID != runTenant })
+	if err := checkRunTenantMatches(matches, len(kept), target, resolved, runTenant); err != nil {
+		return nil, err
+	}
+	printLeftOut(len(matches)-len(kept), runTenant)
+	return kept, nil
+}
+
+// checkRunTenantMatches refuses, before anything runs, the run the controller would
+// refuse: a --target (target) that names by id a matched device of another tenant than
+// runTenant (the controller refuses a run that names a device outside its run tenant),
+// and a resolved selector none of whose matches is a steward of runTenant (kept is how
+// many are), each with the --tenant hint.
+func checkRunTenantMatches(matches []StewardInfo, kept int, target, resolved, runTenant string) error {
+	if named := namedOtherTenantDevices(matches, target, runTenant); named > 0 {
+		return namedOtherTenantError(named, runTenant)
+	}
+	if kept == 0 {
+		return fmt.Errorf("%w of tenant %s; nothing was run.\n%s",
+			noStewardsMatchedError(resolved), escapeControl(runTenant), leftOutHint(len(matches), runTenant))
+	}
+	return nil
+}
+
+// namedOtherTenantDevices is how many of the matches target names by id (an id: term or
+// a bare steward ID, as the controller parses it) that are not devices of runTenant.
+func namedOtherTenantDevices(matches []StewardInfo, target, runTenant string) int {
+	filter, _, err := selector.Parse(target)
+	if err != nil {
+		return 0
+	}
+	named := 0
+	for _, m := range matches {
+		if m.TenantID != runTenant && slices.Contains(filter.IDs, m.ID) {
+			named++
+		}
+	}
+	return named
+}
+
+// namedOtherTenantError is the refusal of a --target that names by id named devices of
+// other tenants than runTenant.
+func namedOtherTenantError(named int, runTenant string) error {
+	what, them := fmt.Sprintf("%d devices of other tenants", named), "those devices"
+	if named == 1 {
+		what, them = "1 device of another tenant", "that device"
+	}
+	return fmt.Errorf("--target names %s by id, outside the run tenant %s; nothing was run.\n"+
+		"To run the script there, use --tenant <tenant>; to run it in %s, leave %s out of --target",
+		what, escapeControl(runTenant), escapeControl(runTenant), them)
+}
+
+// printLeftOut prints leftOutHint on stderr when the run leaves out a matched steward.
+func printLeftOut(leftOut int, runTenant string) {
+	if leftOut > 0 {
+		fmt.Fprintln(os.Stderr, leftOutHint(leftOut, runTenant))
+	}
+}
+
+// leftOutHint says how many matched stewards of other tenants the run leaves out and how
+// to run the script on them.
+func leftOutHint(leftOut int, runTenant string) string {
+	what := fmt.Sprintf("%d matched stewards of other tenants are", leftOut)
+	if leftOut == 1 {
+		what = "1 matched steward of another tenant is"
+	}
+	return fmt.Sprintf("%s left out: this run reaches only the stewards of tenant %s. "+
+		"To run the script on them, run it in their tenant with --tenant <tenant>.", what, escapeControl(runTenant))
 }
 
 // emitRunScriptJSON writes the --json output of run-script: the keyed array of

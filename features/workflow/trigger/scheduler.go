@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,14 +28,25 @@ type CronScheduler struct {
 	stopChan          chan struct{}
 	tickerInterval    time.Duration
 	leaseJob          lease.SingletonJob
+	fires             sync.WaitGroup // the starts of due triggers still running
 }
 
 // scheduledTrigger represents a scheduled trigger with its next execution time
 type scheduledTrigger struct {
-	trigger      *Trigger
-	nextRun      time.Time
+	trigger *Trigger
+	// nextRun is when this node fires next: due, plus the jitter it drew when it armed
+	// the schedule. due is a time the schedule names, so it is the same on every node.
+	nextRun time.Time
+	due     time.Time
+	// since is when this schedule was set: due is after it, except for the one time that a
+	// schedule it replaced left (dueLeftBy).
+	since        time.Time
+	timing       ScheduleConfig // the configuration it was armed with
 	cronSchedule *CronSchedule
 	enabled      bool
+	// nextDue is the next due time last answered (nextDueLocked). nextRun is not that: it
+	// moves only on the node that fires.
+	nextDue time.Time
 }
 
 // CronSchedule represents a parsed cron expression
@@ -139,10 +151,13 @@ func (cs *CronScheduler) Stop(ctx context.Context) error {
 	return nil
 }
 
-// ScheduleWorkflow schedules a workflow execution based on trigger configuration
-func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger) error {
+// ScheduleWorkflow arms trigger's schedule from since, in place of the schedule armed for it
+// (keepDue). One that cannot run is refused and leaves the trigger with none.
+func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger, since time.Time) error {
 	cs.mutex.Lock()
 	defer cs.mutex.Unlock()
+	replaced := cs.scheduledTriggers[trigger.ID]
+	delete(cs.scheduledTriggers, trigger.ID)
 
 	if trigger.Type != TriggerTypeSchedule || trigger.Schedule == nil {
 		return fmt.Errorf("trigger %s is not a schedule trigger", trigger.ID)
@@ -156,61 +171,49 @@ func (cs *CronScheduler) ScheduleWorkflow(ctx context.Context, trigger *Trigger)
 		"workflow_name", logging.SanitizeLogValue(trigger.WorkflowName),
 		"cron_expression", logging.SanitizeLogValue(trigger.Schedule.CronExpression))
 
-	// Parse cron expression
-	cronSchedule, err := cs.parseCronExpression(trigger.Schedule.CronExpression, trigger.Schedule.Timezone)
+	cronSchedule, due, err := cs.firstDue(trigger.Schedule, since)
 	if err != nil {
-		logger.ErrorCtx(ctx, "Failed to parse cron expression",
+		logger.WarnCtx(ctx, "Schedule cannot run",
 			"trigger_id", logging.SanitizeLogValue(trigger.ID),
 			"cron_expression", logging.SanitizeLogValue(trigger.Schedule.CronExpression),
 			"error", logging.SanitizeLogValue(err.Error()))
-		return fmt.Errorf("invalid cron expression: %w", err)
+		return err
 	}
-
-	// Calculate next execution time
-	now := time.Now()
-	if cronSchedule.timezone != nil {
-		now = now.In(cronSchedule.timezone)
-	}
-
-	nextRun := cs.calculateNextRun(cronSchedule, now)
-
-	// Apply jitter if configured using cryptographically secure random
-	if trigger.Schedule.Jitter > 0 {
-		// Generate secure random jitter
-		randBytes := make([]byte, 4)
-		if _, err := rand.Read(randBytes); err != nil {
-			// Fallback: no jitter if crypto/rand fails
-			cs.logger.Warn("Failed to generate secure random for jitter, skipping jitter", "error", logging.SanitizeLogValue(err.Error()))
-		} else {
-			// Convert to positive int within jitter range
-			randValue := int(randBytes[0])<<24 | int(randBytes[1])<<16 | int(randBytes[2])<<8 | int(randBytes[3])
-			if randValue < 0 {
-				randValue = -randValue
-			}
-			jitterSeconds := randValue % trigger.Schedule.Jitter
-			jitter := time.Duration(jitterSeconds) * time.Second
-			nextRun = nextRun.Add(jitter)
-		}
-	}
-
 	// Create scheduled trigger. The *Trigger is shared with the trigger manager (the
 	// scheduler updates its schedule statistics in place); the fire path never reads it
 	// beyond the ID: trigger.Firer re-reads the trigger from the store at every fire.
 	scheduledTrig := &scheduledTrigger{
 		trigger:      trigger,
-		nextRun:      nextRun,
+		nextRun:      due.Add(cs.drawJitter(trigger.Schedule.Jitter)),
+		due:          due,
+		since:        since,
+		timing:       *trigger.Schedule,
 		cronSchedule: cronSchedule,
 		enabled:      trigger.Schedule.Enabled,
 	}
+	cs.keepDue(scheduledTrig, replaced)
 
 	cs.scheduledTriggers[trigger.ID] = scheduledTrig
 
 	logger.InfoCtx(ctx, "Workflow trigger scheduled successfully",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID),
-		"next_run", nextRun.Format(time.RFC3339),
+		"next_run", logging.SanitizeLogValue(scheduledTrig.nextRun.Format(time.RFC3339)),
 		"timezone", logging.SanitizeLogValue(cronSchedule.timezone.String()))
 
 	return nil
+}
+
+// drawJitter is a random delay below jitter seconds, none when jitter is not set.
+func (cs *CronScheduler) drawJitter(jitter int) time.Duration {
+	if jitter <= 0 {
+		return 0
+	}
+	seconds, err := rand.Int(rand.Reader, big.NewInt(int64(jitter)))
+	if err != nil {
+		cs.logger.Warn("Failed to generate secure random for jitter, skipping jitter", "error", logging.SanitizeLogValue(err.Error()))
+		return 0
+	}
+	return time.Duration(seconds.Int64()) * time.Second
 }
 
 // UnscheduleWorkflow removes a scheduled workflow
@@ -323,7 +326,11 @@ func (cs *CronScheduler) executeDueTrigger(ctx context.Context, scheduled *sched
 			"current_time", now.Format(time.RFC3339))
 
 		// Calculate next run and continue
-		scheduled.nextRun = cs.calculateNextRun(scheduled.cronSchedule, now)
+		cs.advance(scheduled, now)
+		return
+	}
+
+	if !cs.claimDue(ctx, scheduled, now) {
 		return
 	}
 
@@ -339,7 +346,7 @@ func (cs *CronScheduler) executeDueTrigger(ctx context.Context, scheduled *sched
 	// Execute the workflow
 	// #nosec G118 -- scheduled workflow execution intentionally outlives this
 	// scheduler tick and applies the trigger's configured timeout when present.
-	go func() {
+	cs.fires.Go(func() {
 		// The triggered execution belongs to the trigger's own tenant, not whatever
 		// (usually absent) tenant the scheduler's own long-lived Start(ctx) carried —
 		// the caller who owns this trigger is who debug_engine.StartDebugSession
@@ -368,203 +375,169 @@ func (cs *CronScheduler) executeDueTrigger(ctx context.Context, scheduled *sched
 
 		// Update trigger statistics
 		cs.updateTriggerStatistics(trigger.ID)
-	}()
+	})
 
 	// Calculate next run time
-	scheduled.nextRun = cs.calculateNextRun(scheduled.cronSchedule, now)
+	cs.advance(scheduled, now)
 
 	logger.InfoCtx(ctx, "Next execution scheduled",
 		"trigger_id", logging.SanitizeLogValue(trigger.ID),
 		"next_run", scheduled.nextRun.Format(time.RFC3339))
 }
 
-// parseCronExpression parses a cron expression into a CronSchedule
-func (cs *CronScheduler) parseCronExpression(expression, timezone string) (*CronSchedule, error) {
-	// Split the cron expression
-	fields := strings.Fields(strings.TrimSpace(expression))
+// firstDue reads config and finds the first time after now it is due. A schedule that
+// cannot run is refused with a SetupError whose message says why.
+func (cs *CronScheduler) firstDue(config *ScheduleConfig, now time.Time) (*CronSchedule, time.Time, error) {
+	schedule, err := cs.parseCronExpression(config.CronExpression, config.Timezone)
+	if err != nil {
+		return nil, time.Time{}, scheduleRefusal(err.Error())
+	}
+	due := cs.nextDueAfter(schedule, config, now)
+	if due.IsZero() {
+		return nil, time.Time{}, scheduleRefusal("it names a date that never comes")
+	}
+	return schedule, due, nil
+}
 
-	// Support both 5-field (minute hour day month weekday) and 6-field (second minute hour day month weekday) formats
-	var cronFields []string
-	if len(fields) == 5 {
-		// Add seconds field (0) for 5-field format
-		cronFields = append([]string{"0"}, fields...)
-	} else if len(fields) == 6 {
-		cronFields = fields
-	} else {
-		return nil, fmt.Errorf("invalid cron expression: expected 5 or 6 fields, got %d", len(fields))
+// scheduleRefusal refuses a schedule that cannot run because of why.
+func scheduleRefusal(why string) *SetupError {
+	return NewSetupError(ErrSetupInvalid, ReasonScheduleInvalid, capDetail("the schedule cannot run: "+why))
+}
+
+// cronFields are the fields of a cron expression in order, with the values each takes.
+var cronFields = [...]struct {
+	name     string
+	min, max int
+}{{"second", 0, 59}, {"minute", 0, 59}, {"hour", 0, 23}, {"day", 1, 31}, {"month", 1, 12}, {"weekday", 0, 6}}
+
+// parseCronExpression parses a cron expression into a CronSchedule. Its errors are shown to
+// the person who set the schedule up.
+func (cs *CronScheduler) parseCronExpression(expression, timezone string) (*CronSchedule, error) {
+	fields := strings.Fields(expression)
+	switch len(fields) {
+	case len(cronFields):
+	case len(cronFields) - 1:
+		fields = append([]string{"0"}, fields...) // without seconds: due at second 0
+	case 0:
+		return nil, fmt.Errorf("the cron expression is missing")
+	default:
+		return nil, fmt.Errorf("a cron expression has 5 or 6 fields, this one has %d", len(fields))
 	}
 
-	// Parse timezone
-	var tz *time.Location
-	var err error
-	if timezone == "" {
-		tz = time.UTC
-	} else {
-		tz, err = time.LoadLocation(timezone)
-		if err != nil {
-			return nil, fmt.Errorf("invalid timezone %s: %w", timezone, err)
+	tz, err := time.LoadLocation(timezone) // "" is UTC
+	if err != nil {
+		return nil, fmt.Errorf("time zone %q is not known", timezone)
+	}
+
+	var parsed [len(cronFields)]CronField
+	for i, f := range cronFields {
+		if parsed[i], err = parseCronField(fields[i], f.min, f.max); err != nil {
+			return nil, fmt.Errorf("%s field: %w", f.name, err)
 		}
 	}
-
-	// Parse each field
-	second, err := cs.parseCronField(cronFields[0], 0, 59)
-	if err != nil {
-		return nil, fmt.Errorf("invalid second field: %w", err)
-	}
-
-	minute, err := cs.parseCronField(cronFields[1], 0, 59)
-	if err != nil {
-		return nil, fmt.Errorf("invalid minute field: %w", err)
-	}
-
-	hour, err := cs.parseCronField(cronFields[2], 0, 23)
-	if err != nil {
-		return nil, fmt.Errorf("invalid hour field: %w", err)
-	}
-
-	day, err := cs.parseCronField(cronFields[3], 1, 31)
-	if err != nil {
-		return nil, fmt.Errorf("invalid day field: %w", err)
-	}
-
-	month, err := cs.parseCronField(cronFields[4], 1, 12)
-	if err != nil {
-		return nil, fmt.Errorf("invalid month field: %w", err)
-	}
-
-	weekday, err := cs.parseCronField(cronFields[5], 0, 6)
-	if err != nil {
-		return nil, fmt.Errorf("invalid weekday field: %w", err)
-	}
-
 	return &CronSchedule{
-		second:   second,
-		minute:   minute,
-		hour:     hour,
-		day:      day,
-		month:    month,
-		weekday:  weekday,
+		second:   parsed[0],
+		minute:   parsed[1],
+		hour:     parsed[2],
+		day:      parsed[3],
+		month:    parsed[4],
+		weekday:  parsed[5],
 		timezone: tz,
 	}, nil
 }
 
-// parseCronField parses a single cron field
-func (cs *CronScheduler) parseCronField(field string, min, max int) (CronField, error) {
+// parseCronField parses a single cron field: *, or a comma list of values and ranges, with
+// an optional step for * and the ranges (*/5, 1-10/2).
+func parseCronField(field string, min, max int) (CronField, error) {
 	if field == "*" {
 		return CronField{wildcard: true, rangeMin: min, rangeMax: max}, nil
 	}
-
-	// Handle step values (e.g., */5, 1-10/2)
-	parts := strings.Split(field, "/")
-	var step = 1
-	var rangeExpr = parts[0]
-
-	if len(parts) == 2 {
+	items, stepText, stepped := strings.Cut(field, "/")
+	step := 1
+	if stepped {
 		var err error
-		step, err = strconv.Atoi(parts[1])
-		if err != nil || step <= 0 {
-			return CronField{}, fmt.Errorf("invalid step value: %s", parts[1])
+		if step, err = strconv.Atoi(stepText); err != nil || step <= 0 {
+			return CronField{}, fmt.Errorf("step %q is not a number above 0", stepText)
 		}
-	} else if len(parts) > 2 {
-		return CronField{}, fmt.Errorf("invalid field format: %s", field)
+	}
+	if items == "*" {
+		items = fmt.Sprintf("%d-%d", min, max)
 	}
 
 	var values []int
-
-	if rangeExpr == "*" {
-		// Generate all values in range with step
-		for i := min; i <= max; i += step {
+	for _, item := range strings.Split(items, ",") {
+		start, end, err := parseCronItem(item, min, max)
+		if err != nil {
+			return CronField{}, err
+		}
+		for i := start; i <= end; i += step {
 			values = append(values, i)
 		}
-		return CronField{values: values, step: step, rangeMin: min, rangeMax: max}, nil
 	}
-
-	// Handle ranges (e.g., 1-5) and lists (e.g., 1,3,5)
-	items := strings.Split(rangeExpr, ",")
-	for _, item := range items {
-		if strings.Contains(item, "-") {
-			// Range
-			rangeParts := strings.Split(item, "-")
-			if len(rangeParts) != 2 {
-				return CronField{}, fmt.Errorf("invalid range format: %s", item)
-			}
-
-			start, err := strconv.Atoi(rangeParts[0])
-			if err != nil {
-				return CronField{}, fmt.Errorf("invalid range start: %s", rangeParts[0])
-			}
-
-			end, err := strconv.Atoi(rangeParts[1])
-			if err != nil {
-				return CronField{}, fmt.Errorf("invalid range end: %s", rangeParts[1])
-			}
-
-			if start < min || end > max || start > end {
-				return CronField{}, fmt.Errorf("range %d-%d is outside valid range %d-%d", start, end, min, max)
-			}
-
-			for i := start; i <= end; i += step {
-				values = append(values, i)
-			}
-		} else {
-			// Single value
-			value, err := strconv.Atoi(item)
-			if err != nil {
-				return CronField{}, fmt.Errorf("invalid value: %s", item)
-			}
-
-			if value < min || value > max {
-				return CronField{}, fmt.Errorf("value %d is outside valid range %d-%d", value, min, max)
-			}
-
-			values = append(values, value)
-		}
-	}
-
 	return CronField{values: values, step: step, rangeMin: min, rangeMax: max}, nil
 }
 
-// calculateNextRun calculates the next execution time for a cron schedule
-func (cs *CronScheduler) calculateNextRun(schedule *CronSchedule, from time.Time) time.Time {
-	// Check if this is a seconds-level cron (has specific seconds defined)
-	hasSecondsLevel := !schedule.second.wildcard || schedule.second.step > 1
-
-	var next time.Time
-	var increment time.Duration
-	var maxAttempts int
-
-	if hasSecondsLevel {
-		// For second-level cron, start from the next second
-		next = from.In(schedule.timezone).Truncate(time.Second).Add(time.Second)
-		increment = time.Second
-		maxAttempts = 366 * 24 * 60 * 60 // Max one year of seconds
-	} else {
-		// For minute-level cron, start from the next minute
-		next = from.In(schedule.timezone).Truncate(time.Minute).Add(time.Minute)
-		increment = time.Minute
-		maxAttempts = 366 * 24 * 60 // Max one year of minutes
+// parseCronItem parses one value, or a range of them, inside min-max.
+func parseCronItem(item string, min, max int) (start, end int, err error) {
+	first, last, isRange := strings.Cut(item, "-")
+	if start, err = strconv.Atoi(first); err != nil {
+		return 0, 0, fmt.Errorf("%q is not a number", first)
 	}
-
-	// Find the next matching time
-	for attempts := 0; attempts < maxAttempts; attempts++ {
-		if cs.timeMatches(schedule, next) {
-			return next
+	end = start
+	if isRange {
+		if end, err = strconv.Atoi(last); err != nil || last[0] == '-' {
+			return 0, 0, fmt.Errorf("%q is not a number", last)
 		}
-		next = next.Add(increment)
 	}
-
-	// Fallback: if no match found, schedule for next hour
-	return from.Add(time.Hour)
+	if start < min || end > max || start > end {
+		return 0, 0, fmt.Errorf("%s is not inside %d-%d", item, min, max)
+	}
+	return start, end, nil
 }
 
-// timeMatches checks if a time matches the cron schedule
-func (cs *CronScheduler) timeMatches(schedule *CronSchedule, t time.Time) bool {
-	return cs.fieldMatches(schedule.second, t.Second()) &&
-		cs.fieldMatches(schedule.minute, t.Minute()) &&
-		cs.fieldMatches(schedule.hour, t.Hour()) &&
+// cronSearchYears bounds the search for a schedule's next time. The rarest date a cron
+// expression can name, 29 February on a given weekday, comes back within 40 years.
+const cronSearchYears = 40
+
+// calculateNextRun is the first time after from that schedule names; the zero time when
+// it names none (31 February, for example).
+func (cs *CronScheduler) calculateNextRun(schedule *CronSchedule, from time.Time) time.Time {
+	unit := time.Second
+	if schedule.second.wildcard {
+		unit = time.Minute // any second: the schedule is due once in a minute it names
+	}
+	next := from.In(schedule.timezone).Truncate(unit).Add(unit)
+	limit := next.AddDate(cronSearchYears, 0, 0)
+	for next.Before(limit) {
+		switch {
+		case !cs.hourMatches(schedule, next):
+			// To the next hour of the clock on the wall, which a time zone can start at any minute.
+			next = next.Add(time.Hour - time.Duration(next.Minute())*time.Minute - time.Duration(next.Second())*time.Second)
+		case !cs.fieldMatches(schedule.minute, next.Minute()):
+			next = next.Add(time.Minute - time.Duration(next.Second())*time.Second)
+		case !cs.fieldMatches(schedule.second, next.Second()):
+			next = next.Add(time.Second)
+		default:
+			return next
+		}
+	}
+	return time.Time{}
+}
+
+// hourMatches checks if the date and hour of t match the cron schedule
+func (cs *CronScheduler) hourMatches(schedule *CronSchedule, t time.Time) bool {
+	return cs.fieldMatches(schedule.hour, t.Hour()) &&
 		cs.fieldMatches(schedule.day, t.Day()) &&
 		cs.fieldMatches(schedule.month, int(t.Month())) &&
 		cs.fieldMatches(schedule.weekday, int(t.Weekday()))
+}
+
+// nextDueAfter is the first due time of a schedule after from, none before its start time.
+func (cs *CronScheduler) nextDueAfter(schedule *CronSchedule, config *ScheduleConfig, from time.Time) time.Time {
+	if config.StartTime != nil && from.Before(*config.StartTime) {
+		from = config.StartTime.Add(-time.Nanosecond) // a schedule due at its start time runs
+	}
+	return cs.calculateNextRun(schedule, from)
 }
 
 // fieldMatches checks if a value matches a cron field
@@ -614,7 +587,6 @@ func (cs *CronScheduler) updateTriggerStatistics(triggerID string) {
 		scheduled.trigger.Schedule.CurrentRuns++
 		scheduled.trigger.Schedule.LastExecution = &time.Time{}
 		*scheduled.trigger.Schedule.LastExecution = time.Now()
-		scheduled.trigger.Schedule.NextExecution = &scheduled.nextRun
 	}
 }
 

@@ -5,9 +5,11 @@ package workflow
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -78,14 +80,11 @@ func (p *GitHubAppProvider) GetAuthenticationMethods() []AuthType {
 
 // ValidateConfig verifies the service, operation, and required parameters are present.
 func (p *GitHubAppProvider) ValidateConfig(config *APIConfig) error {
-	if config.Service == "" {
-		return fmt.Errorf("service is required")
-	}
-	if config.Service != "runners" {
-		return fmt.Errorf("unsupported service: %s", config.Service)
+	if err := requireService(config, p); err != nil {
+		return err
 	}
 	if config.Operation != "registration-token" {
-		return fmt.Errorf("unsupported operation %q for service %q", config.Operation, config.Service)
+		return fmt.Errorf("unsupported operation for service %q (want registration-token)", config.Service)
 	}
 	if config.Parameters == nil {
 		return fmt.Errorf("parameters are required: owner, repo")
@@ -129,24 +128,10 @@ func (p *GitHubAppProvider) ExecuteOperation(ctx context.Context, config *APICon
 		baseURL = githubAPIBase
 	}
 
-	appIDRecord, err := p.secrets.GetSecret(ctx, storeKeyGitHubAppID)
+	appID, installationID, privateKeyPEM, err := p.appCredentials(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("github provider: loading %s: %w", storeKeyGitHubAppID, err)
+		return nil, err
 	}
-
-	installIDRecord, err := p.secrets.GetSecret(ctx, storeKeyGitHubInstallationID)
-	if err != nil {
-		return nil, fmt.Errorf("github provider: loading %s: %w", storeKeyGitHubInstallationID, err)
-	}
-
-	pemRecord, err := p.secrets.GetSecret(ctx, storeKeyGitHubPrivateKeyPEM)
-	if err != nil {
-		return nil, fmt.Errorf("github provider: loading %s: %w", storeKeyGitHubPrivateKeyPEM, err)
-	}
-
-	appID := appIDRecord.Value
-	installationID := installIDRecord.Value
-	privateKeyPEM := pemRecord.Value
 
 	appJWT, err := generateGitHubAppJWT(appID, privateKeyPEM)
 	if err != nil {
@@ -170,9 +155,7 @@ func (p *GitHubAppProvider) ExecuteOperation(ctx context.Context, config *APICon
 		return nil, fmt.Errorf("github provider: minting registration token: %w", err)
 	}
 
-	logger.Info("github runner registration token minted",
-		"owner", logging.SanitizeLogValue(owner),
-		"repo", logging.SanitizeLogValue(repo))
+	logger.Info("github runner registration token minted")
 
 	return &APIResponse{
 		Success:    true,
@@ -182,6 +165,23 @@ func (p *GitHubAppProvider) ExecuteOperation(ctx context.Context, config *APICon
 			"expires_at": regToken.ExpiresAt,
 		},
 	}, nil
+}
+
+// appCredentials loads the App's credentials from the secrets store.
+func (p *GitHubAppProvider) appCredentials(ctx context.Context) (appID, installationID, privateKeyPEM string, err error) {
+	for _, credential := range []struct {
+		key   string
+		value *string
+	}{
+		{storeKeyGitHubAppID, &appID}, {storeKeyGitHubInstallationID, &installationID}, {storeKeyGitHubPrivateKeyPEM, &privateKeyPEM},
+	} {
+		record, err := p.secrets.GetSecret(ctx, credential.key)
+		if err != nil {
+			return "", "", "", fmt.Errorf("github provider: loading %s: %w", credential.key, err)
+		}
+		*credential.value = record.Value
+	}
+	return appID, installationID, privateKeyPEM, nil
 }
 
 // generateGitHubAppJWT signs a short-lived JWT identifying this GitHub App.
@@ -210,7 +210,8 @@ func generateGitHubAppJWT(appID, privateKeyPEM string) (string, error) {
 	return signed, nil
 }
 
-type installationTokenResponse struct {
+// githubToken is a token that the GitHub API minted.
+type githubToken struct {
 	Token     string `json:"token"`
 	ExpiresAt string `json:"expires_at"`
 }
@@ -219,78 +220,63 @@ type installationTokenResponse struct {
 // baseURL is the GitHub API root (e.g. "https://api.github.com"); pass a stub server
 // URL in tests.
 func mintInstallationToken(ctx context.Context, client *http.Client, baseURL, installationID, appJWT string) (string, error) {
-	url := fmt.Sprintf("%s/app/installations/%s/access_tokens", baseURL, installationID)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
+	target := fmt.Sprintf("%s/app/installations/%s/access_tokens", baseURL, installationID)
+	tok, err := mintGitHubToken(ctx, client, target, appJWT, "installation")
 	if err != nil {
 		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+appJWT)
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return "", fmt.Errorf("reading installation token response: %w", err)
-	}
-	if resp.StatusCode != http.StatusCreated {
-		return "", fmt.Errorf("installation token request: HTTP %d: %s", resp.StatusCode, body)
-	}
-
-	var tok installationTokenResponse
-	if err := json.Unmarshal(body, &tok); err != nil {
-		return "", fmt.Errorf("decoding installation token response: %w", err)
-	}
-	if tok.Token == "" {
-		return "", fmt.Errorf("installation token response missing 'token' field")
 	}
 	return tok.Token, nil
-}
-
-type registrationTokenResponse struct {
-	Token     string `json:"token"`
-	ExpiresAt string `json:"expires_at"`
 }
 
 // mintRunnerRegistrationToken mints a single-use runner registration token for the
 // given repo. Registration tokens are not cached; callers must mint fresh per use.
 // baseURL is the GitHub API root (e.g. "https://api.github.com"); pass a stub server
 // URL in tests.
-func mintRunnerRegistrationToken(ctx context.Context, client *http.Client, baseURL, owner, repo, installToken string) (*registrationTokenResponse, error) {
-	url := fmt.Sprintf("%s/repos/%s/%s/actions/runners/registration-token", baseURL, owner, repo)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, nil)
-	if err != nil {
-		return nil, err
+func mintRunnerRegistrationToken(ctx context.Context, client *http.Client, baseURL, owner, repo, installToken string) (*githubToken, error) {
+	target := fmt.Sprintf("%s/repos/%s/%s/actions/runners/registration-token", baseURL, owner, repo)
+	return mintGitHubToken(ctx, client, target, installToken, "registration")
+}
+
+// mintGitHubToken posts to target with bearer and returns the token of the answer. kind names
+// the token in the errors. They have the status of an answer, but neither its body nor the
+// path of target: the path can hold values of a run, and a server can repeat it.
+func mintGitHubToken(ctx context.Context, client *http.Client, target, bearer, kind string) (*githubToken, error) {
+	failed := func(err error) error {
+		// After a redirect the error has the URL that the server chose.
+		var requestFailed *url.Error
+		if errors.As(err, &requestFailed) {
+			err = &url.Error{Op: requestFailed.Op, URL: target, Err: requestFailed.Err}
+		}
+		return sanitizeOutboundError(fmt.Errorf("%s token request: %w", kind, err), target)
 	}
-	req.Header.Set("Authorization", "Bearer "+installToken)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, target, nil)
+	if err != nil {
+		return nil, failed(err)
+	}
+	req.Header.Set("Authorization", "Bearer "+bearer)
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, failed(err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("reading registration token response: %w", err)
+		return nil, failed(&url.Error{Op: "read answer of", URL: target, Err: err})
 	}
 	if resp.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("registration token request: HTTP %d: %s", resp.StatusCode, body)
+		return nil, fmt.Errorf("%s token request: HTTP %d", kind, resp.StatusCode)
 	}
 
-	var tok registrationTokenResponse
+	var tok githubToken
 	if err := json.Unmarshal(body, &tok); err != nil {
-		return nil, fmt.Errorf("decoding registration token response: %w", err)
+		return nil, fmt.Errorf("%s token response is not readable JSON", kind)
 	}
 	if tok.Token == "" {
-		return nil, fmt.Errorf("registration token response missing 'token' field")
+		return nil, fmt.Errorf("%s token response missing 'token' field", kind)
 	}
 	return &tok, nil
 }

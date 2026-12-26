@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -15,13 +16,16 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	configsignature "github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
+	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/operatorpayload"
 	"github.com/cfgis/cfgms/pkg/session"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
@@ -59,6 +63,21 @@ type runWorkflowFixture struct {
 	person *Principal
 	// tech is an account of publishTenant that holds workflow:execute and nothing else.
 	tech *Principal
+	// signSelector, when set, is the selector the run signature executeReq adds to a
+	// person's run now is built for, in place of the request's targets input. A test
+	// whose targets input the envelope route refuses (so no client could sign it)
+	// sets it explicitly to show what the execute does with a signature over other
+	// devices; nothing falls back to it silently.
+	signSelector string
+	// operators holds, by account ID, the operator signing certificate each person
+	// signs a run now with (operatorSigner).
+	operators map[string]*runOperator
+}
+
+// runOperator is an operator signing certificate bound to one account, and its signer.
+type runOperator struct {
+	signer  *configsignature.ConfigSigner
+	certPEM string
 }
 
 func newRunWorkflowFixture(t *testing.T) *runWorkflowFixture {
@@ -98,12 +117,23 @@ func newRunWorkflowFixture(t *testing.T) *runWorkflowFixture {
 	for _, s := range stewards {
 		c.relay.state.register(t, s.ID)
 	}
-	c.steps.SetFleetQuery(fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: stewards}))
+	// Every other steward of the fleet is connected and verifies a person's run, as
+	// the chain's own steward does: a person's signed run now is sent to it.
+	for _, s := range stewards {
+		if s.ID != c.device {
+			c.connectPersonRunVerified(t, s.ID)
+		}
+	}
+	fq := fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: stewards})
+	c.steps.SetFleetQuery(fq)
+	// The library-run envelope route resolves a selector through the server's query.
+	srv.fleetQuery = fq
 	c.steps.SetRunManager(c.runs)
 	c.steps.SetParamBindingLookup(srv.ScriptParamBindings)
 	h := NewWorkflowHandler(c.engine, c.cs, nil, logging.NewNoopLogger())
 	h.SetRunStartCheck(srv.authorizeRunStart)
 	h.scriptRuns = srv
+	h.runSignatures = srv // as SetWorkflowHandler wires it
 	srv.workflowHandler = h
 	h.SetTargetTenantResolution(srv.selectWorkflowTargetTenant, srv.workflowLibraryChain)
 	c.f.handler = h
@@ -118,7 +148,7 @@ func newRunWorkflowFixture(t *testing.T) *runWorkflowFixture {
 	tech := &Principal{ID: c.origin.ID, Name: "chain-runner", Channel: AuthChannelWebCookie, Assurance: session.AssuranceStrong,
 		TenantID: publishTenant, Permissions: []string{"workflow:execute"}, AccountBound: true}
 	f := &runWorkflowFixture{stepScopeChain: c, srv: srv, name: workflow.ScriptRunWorkflowName(rwScriptID),
-		approvals: approvals, person: person, tech: tech}
+		approvals: approvals, person: person, tech: tech, operators: map[string]*runOperator{}}
 	f.publishScript(t, "1.0.0", "#!/bin/bash\necho probe\n")
 	return f
 }
@@ -254,14 +284,111 @@ func (f *runWorkflowFixture) executeIn(t *testing.T, p *Principal, target, versi
 }
 
 // executeReq posts body to the execute route of workflow name, with query ("" or
-// "?...") on the path, as p.
+// "?...") on the path, as p. A person's run now of a library script carries the
+// person's run signature (signRunAs) over the request's targets input, or over
+// f.signSelector when a test sets it, unless req carries one.
 func (f *runWorkflowFixture) executeReq(t *testing.T, p *Principal, name, query string, req ExecuteWorkflowRequest) *httptest.ResponseRecorder {
 	t.Helper()
+	if req.RunSignature == nil && isPerson(p) && personMustSignRun(p, name) {
+		selector, _ := req.suppliedValues()["targets"].(string)
+		if f.signSelector != "" {
+			selector = f.signSelector
+		}
+		req.RunSignature = f.signRunAs(t, p, name, query, req, selector)
+	}
 	body, err := json.Marshal(req)
 	require.NoError(t, err)
 	path := "/api/v1/workflows/" + name + "/execute" + query
 	return f.serve(t, p, http.MethodPost, rwExecRoute, path, string(body), "workflow:execute",
 		f.srv.requirePermission("workflow", "execute"), f.srv.workflowHandler.handleExecuteWorkflow)
+}
+
+// rwEnvelopeRoute is the route of the library-run envelope a client signs locally.
+const rwEnvelopeRoute = "/api/v1/operator-payload/library-run/envelope"
+
+// libraryRunEnvelope posts to the library-run envelope route, as p holding
+// operator-payload:sign, the run now of name with req's version and parameter
+// inputs, for selector, with query ("" or "?...") on the path.
+func (f *runWorkflowFixture) libraryRunEnvelope(t *testing.T, p *Principal, name, query string, req ExecuteWorkflowRequest,
+	selector string) *httptest.ResponseRecorder {
+	t.Helper()
+	params := map[string]string{}
+	for k, v := range req.suppliedValues() {
+		if param, ok := strings.CutPrefix(k, workflow.ScriptRunParamInputPrefix); ok {
+			if s, ok := v.(string); ok {
+				params[param] = s
+			}
+		}
+	}
+	signer := *p
+	signer.Permissions = append(slices.Clone(p.Permissions), OperatorPayloadSignGrant)
+	body, err := json.Marshal(OperatorPayloadSignBeginRequest{Selector: selector, LibraryRun: &OperatorPayloadSignLibraryRun{
+		ScriptID: strings.TrimPrefix(name, workflow.ScriptRunWorkflowPrefix), Version: req.Version, Parameters: params}})
+	require.NoError(t, err)
+	return f.serve(t, &signer, http.MethodPost, rwEnvelopeRoute, rwEnvelopeRoute+query, string(body), "",
+		f.srv.requirePermission("operator-payload", "sign"), f.srv.handleLibraryRunEnvelope)
+}
+
+// signRunAs is the run_signature p's run now of name with req carries, as a client
+// signs it: the library-run envelope route builds the envelope for the run (the same
+// ?tenant= and ?origin=, the run's parameter inputs and selector), and p signs it
+// with an operator certificate bound to p's account. It is nil when the route builds
+// none (it refuses the selector, the version or the caller); the run is then refused
+// for the same reason, or for carrying no signature.
+func (f *runWorkflowFixture) signRunAs(t *testing.T, p *Principal, name, query string, req ExecuteWorkflowRequest, selector string) *RunSignatureRequest {
+	t.Helper()
+	rec := f.libraryRunEnvelope(t, p, name, query, req, selector)
+	if rec.Code != http.StatusOK {
+		return nil
+	}
+	var out struct {
+		Data OperatorPayloadLibraryRunEnvelopeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+	env := out.Data.Envelope
+	op := f.operatorSigner(t, p.ID)
+	canonical, err := operatorpayload.CanonicalBytes(operatorpayload.Envelope{Content: env.Content, Shell: env.Shell,
+		Targets: env.Targets, Nonce: env.Nonce, ExpiresAt: env.ExpiresAt, ExecutionContext: env.ExecutionContext})
+	require.NoError(t, err)
+	sig, err := op.signer.Sign(canonical)
+	require.NoError(t, err)
+	return &RunSignatureRequest{Targets: env.Targets, Nonce: env.Nonce, ExpiresAt: env.ExpiresAt.UTC().Format(time.RFC3339),
+		OperatorProof: OperatorProof{X509: &OperatorX509Proof{Algorithm: string(sig.Algorithm), Value: sig.Signature, PublicKey: op.certPEM}}}
+}
+
+// operatorSigner is the operator signing certificate of accountID, issued by the
+// server's certificate manager with the payload-signing marker bound to the
+// account, which is given operator-payload:sign (created holding it when it does
+// not exist).
+func (f *runWorkflowFixture) operatorSigner(t *testing.T, accountID string) *runOperator {
+	t.Helper()
+	if op, ok := f.operators[accountID]; ok {
+		return op
+	}
+	if f.srv.certManager == nil {
+		f.srv.certManager = newTLSTestCertManager(t)
+	}
+	ctx := context.Background()
+	acct, err := f.srv.getAccountByID(ctx, accountID)
+	if err != nil || acct == nil {
+		seedOperatorAccount(t, f.srv, accountID, true)
+	} else if !accountHoldsOperatorPayloadSigning(acct) {
+		acct.Permissions = append(acct.Permissions, OperatorPayloadSignGrant)
+		require.NoError(t, f.srv.persistAccount(ctx, acct, "test"))
+		f.srv.cacheAccount(acct)
+	}
+	issued, err := f.srv.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+		CommonName: "run-operator", ValidityDays: 1, KeySize: 2048, ClientID: "run-operator",
+		TemplateModifier: boundSigningMarker(accountID),
+	})
+	require.NoError(t, err)
+	signer, err := configsignature.NewSigner(&configsignature.SignerConfig{
+		PrivateKeyPEM: issued.PrivateKeyPEM, CertificatePEM: issued.CertificatePEM,
+	})
+	require.NoError(t, err)
+	op := &runOperator{signer: signer, certPEM: string(issued.CertificatePEM)}
+	f.operators[accountID] = op
+	return op
 }
 
 func rwInputs(targets string) map[string]interface{} {
@@ -356,7 +483,7 @@ func TestRunWorkflow_PublishedScriptRunsNowInOneRequest(t *testing.T) {
 
 	st := f.state(t, "1.0.0")
 	assert.Equal(t, ScriptRunWorkflowResponse{State: runWorkflowPublished, WorkflowID: f.name, WorkflowVersion: "1.0.0",
-		ContentHash: hash}, st)
+		ContentHash: hash, RunTenant: publishTenant}, st)
 
 	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("id:rw-dev-a,rw-dev-b")))
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())
@@ -691,8 +818,17 @@ func TestRunWorkflow_StartRefusals(t *testing.T) {
 	noExecute.Permissions = []string{"workflow:read"}
 	assert.Equal(t, http.StatusForbidden, f.execute(t, noExecute, "1.0.0", rwInputs("all")).Code)
 
+	// A target input naming another tenant: no client can sign it (the envelope
+	// route refuses the selector), and a run signed over the run tenant's devices
+	// fails at its step with the selector error, nothing started.
+	refused := f.libraryRunEnvelope(t, f.tech, f.name, "", ExecuteWorkflowRequest{Version: "1.0.0", Inputs: rwInputs("tenant-b/all")},
+		"tenant-b/all")
+	require.Equal(t, http.StatusBadRequest, refused.Code, refused.Body.String())
+	assert.Equal(t, "INVALID_SELECTOR", errCode(t, refused.Body.Bytes()))
+	f.signSelector = "all"
 	exec := f.finished(t, f.execute(t, f.tech, "1.0.0", rwInputs("tenant-b/all")))
 	assert.Equal(t, workflow.StatusFailed, exec.GetStatus(), "a target input naming another tenant")
+	assert.Contains(t, exec.GetError(), "it never names a tenant")
 	f.assertNothingStarted(t)
 }
 
@@ -706,6 +842,15 @@ func TestRunWorkflow_StateNeedsOnlyTheExecutePermission(t *testing.T) {
 	assert.Equal(t, runWorkflowPublished, rwStateView(t, f.getState(t, f.tech, "1.0.0")).State)
 	assert.Equal(t, http.StatusNotFound, f.getState(t, f.person, "9.9.9").Code)
 	assert.Equal(t, http.StatusBadRequest, f.getState(t, f.person, "latest").Code)
+}
+
+// The state names the run tenant the same request runs in (Epic #6900): a
+// tenant-scoped caller's own tenant without ?tenant=, the named child with it.
+func TestRunWorkflow_StateNamesTheRunTenant(t *testing.T) {
+	f := newRunWorkflowFixture(t)
+	assert.Equal(t, publishTenant, rwStateView(t, f.getState(t, f.tech, "1.0.0")).RunTenant)
+	assert.Equal(t, rwChildTenant,
+		rwStateView(t, f.getStateQuery(t, f.tech, "1.0.0", "?tenant="+rwChildTenant)).RunTenant)
 }
 
 // run_id names the run a run step starts; a caller never supplies it.

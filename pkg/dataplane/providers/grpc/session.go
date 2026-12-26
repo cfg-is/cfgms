@@ -4,11 +4,18 @@ package grpc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
+	"time"
+
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	"github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/dataplane/types"
 )
 
@@ -28,7 +35,8 @@ type Session struct {
 	remoteAddr string
 
 	// Client mode
-	client transportpb.StewardTransportClient
+	client    transportpb.StewardTransportClient
+	stewardID string // the steward this session fetches for
 
 	// Provider back-reference for stats
 	provider *Provider
@@ -69,32 +77,47 @@ func (s *Session) SendConfig(_ context.Context, _ *types.ConfigTransfer) error {
 // Client mode: calls the SyncConfig RPC and collects config chunks.
 // Server mode: not the typical direction; returns an error.
 func (s *Session) ReceiveConfig(ctx context.Context) (*types.ConfigTransfer, error) {
+	return s.ReceiveConfigIfChanged(ctx, "")
+}
+
+// ReceiveConfigIfChanged is ReceiveConfig that names the configuration the
+// steward holds, so the controller can answer that it is unchanged.
+func (s *Session) ReceiveConfigIfChanged(ctx context.Context, contentID string) (*types.ConfigTransfer, error) {
 	if s.closed.Load() {
 		return nil, fmt.Errorf("session closed")
 	}
 
 	switch s.mode {
 	case "client":
-		return s.clientReceiveConfig(ctx)
+		return s.clientReceiveConfig(ctx, contentID)
 	default:
 		return nil, fmt.Errorf("ReceiveConfig is a client-side operation (steward receives config from controller); use SendConfig on the server side")
 	}
 }
 
-func (s *Session) clientReceiveConfig(ctx context.Context) (*types.ConfigTransfer, error) {
-	req := &transportpb.ConfigSyncRequest{
-		StewardId: s.provider.stewardID,
-	}
+// configConnectBound is how long a config fetch waits for its stream to open,
+// which includes the handshake of a connection that is not up yet.
+// configIdleBound is how long an open stream may deliver nothing, before the
+// first chunk and between two chunks. It is the longer one: the controller
+// resolves and signs the configuration before it sends the first chunk. Both
+// are variables so tests can lower them.
+var (
+	configConnectBound = 10 * time.Second
+	configIdleBound    = 15 * time.Second
+)
 
+func (s *Session) clientReceiveConfig(ctx context.Context, contentID string) (*types.ConfigTransfer, error) {
 	// Cancelling on return tears the RPC down when a bound trips mid-stream.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
 
-	stream, err := s.client.SyncConfig(ctx, req)
+	bound := time.AfterFunc(configConnectBound, func() { cancel(interfaces.ErrConfigNoAnswer) })
+	defer bound.Stop()
+	stream, err := s.openConfigStream(ctx, contentID)
 	if err != nil {
-		s.provider.stats.transferErrors.Add(1)
-		return nil, fmt.Errorf("failed to initiate SyncConfig RPC: %w", err)
+		return nil, err
 	}
+	bound.Reset(configIdleBound)
 
 	var chunks []*transportpb.ConfigChunk
 	var budget configRecvBudget
@@ -104,25 +127,55 @@ func (s *Session) clientReceiveConfig(ctx context.Context) (*types.ConfigTransfe
 			break
 		}
 		if err != nil {
-			s.provider.stats.transferErrors.Add(1)
-			return nil, fmt.Errorf("failed to receive config chunk: %w", err)
+			return nil, s.configFetchError(ctx, "failed to receive config chunk", err, interfaces.ErrConfigNoAnswer)
 		}
+		bound.Reset(configIdleBound)
 		if err := budget.admit(chunk); err != nil {
-			s.provider.stats.transferErrors.Add(1)
-			return nil, fmt.Errorf("config stream rejected: %w", err)
+			return nil, s.configFetchError(ctx, "config stream rejected", err, interfaces.ErrConfigNoAnswer)
 		}
 		chunks = append(chunks, chunk)
 		s.provider.stats.bytesReceived.Add(int64(len(chunk.Data)))
 	}
 
+	if contentID != "" && len(chunks) == 1 && chunks[0].GetUnchanged() {
+		return nil, interfaces.ErrConfigUnchanged
+	}
+
 	cfg, err := chunksToConfigTransfer(chunks)
 	if err != nil {
-		s.provider.stats.transferErrors.Add(1)
-		return nil, fmt.Errorf("failed to reassemble config: %w", err)
+		return nil, s.configFetchError(ctx, "failed to reassemble config", err, interfaces.ErrConfigNoAnswer)
 	}
 
 	s.provider.stats.configsReceived.Add(1)
 	return cfg, nil
+}
+
+// openConfigStream asks the controller for the configuration, unless it is the
+// one with contentID. It waits for the connection when that is not up yet.
+func (s *Session) openConfigStream(ctx context.Context, contentID string) (grpc.ServerStreamingClient[transportpb.ConfigChunk], error) {
+	stream, err := s.client.SyncConfig(ctx, &transportpb.ConfigSyncRequest{StewardId: s.stewardID, CurrentVersion: contentID})
+	if err == nil {
+		return stream, nil
+	}
+	if status.Code(err) == codes.Unavailable {
+		// The dial failed. Another transfer can have started it, so it can fail
+		// before this fetch's own bound.
+		err = fmt.Errorf("%w: %w", interfaces.ErrConfigNotConnected, err)
+	}
+	return nil, s.configFetchError(ctx, "failed to initiate SyncConfig RPC", err, interfaces.ErrConfigNotConnected)
+}
+
+// configFetchError counts a failed config fetch and returns its error. When the
+// session's bound ended the fetch, that is atBound and not the cancellation gRPC
+// reports for it. Any other failure stays as it is, also when the bound passed
+// at the same moment: callers act on the controller's status.
+func (s *Session) configFetchError(ctx context.Context, step string, err, atBound error) error {
+	s.provider.stats.transferErrors.Add(1)
+	if status.Code(err) == codes.Canceled && errors.Is(context.Cause(ctx), interfaces.ErrConfigNoAnswer) {
+		s.provider.stats.timeoutErrors.Add(1)
+		err = atBound
+	}
+	return fmt.Errorf("%s: %w", step, err)
 }
 
 // --- DNA Transfers ---

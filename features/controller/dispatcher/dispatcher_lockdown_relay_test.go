@@ -14,6 +14,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/run"
 	script "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -30,7 +31,7 @@ func (h *lockdownHarness) startLibraryRun(t *testing.T, device string) string {
 		TenantID: "tenant-a", CreatedBy: "alice", ScriptRef: "lib-script", Shell: script.ShellBash,
 		Pin:               h.libraryPin(t, "tenant-a", "lib-script"),
 		Workflow:          &run.WorkflowOrigin{ExecutionID: "wf-exec-1", Name: "script-run-lib-script"},
-		OperatorPrincipal: "alice",
+		OperatorPrincipal: "alice", PersonRun: signedRun(device),
 	})
 	require.NoError(t, err)
 	return h.onlyJob(t, runID).ExecutionID
@@ -40,6 +41,7 @@ func (h *lockdownHarness) startLibraryRun(t *testing.T, device string) string {
 // grant and names its scope.
 func TestDispatcher_Lockdown_UnlockedLibraryRunGetsGrantAndScope(t *testing.T) {
 	h := newLockdownHarness(t, true)
+	h.connectDeclared(t, "dev-open", controlplaneTypes.FeaturePersonRunVerified)
 	execID := h.startLibraryRun(t, "dev-open")
 
 	h.d.dispatchForDevice(context.Background(), "dev-open")
@@ -52,6 +54,7 @@ func TestDispatcher_Lockdown_UnlockedLibraryRunGetsGrantAndScope(t *testing.T) {
 
 func TestDispatcher_Lockdown_LockedStewardGetsNoGrantAndNoScope(t *testing.T) {
 	h := newLockdownHarness(t, true)
+	h.connectDeclared(t, "locked-lib", controlplaneTypes.FeatureLockedLibraryRun)
 	h.pred.lock("locked-lib")
 	execID := h.startLibraryRun(t, "locked-lib")
 
@@ -65,6 +68,7 @@ func TestDispatcher_Lockdown_LockedStewardGetsNoGrantAndNoScope(t *testing.T) {
 
 func TestDispatcher_Lockdown_LockedStewardEndsALiveGrant(t *testing.T) {
 	h := newLockdownHarness(t, true)
+	h.connectDeclared(t, "locked-lib", controlplaneTypes.FeatureLockedLibraryRun)
 	execID := h.startLibraryRun(t, "locked-lib")
 	// The grant an earlier send of this execution left live.
 	require.NoError(t, h.manager.CreateGrant("locked-lib", "tenant-a", execID, []string{"runs:read"}, time.Minute, business.RunOrigin{}))

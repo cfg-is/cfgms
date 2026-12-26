@@ -15,6 +15,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -158,7 +159,8 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 }
 
 // resolveJobTargets parses the job selector, scopes it to the caller's subtree,
-// resolves it against the fleet and authorizes every matched steward. It writes
+// resolves it against the fleet, leaves out the stewards that can never receive the
+// job (fleet.Reachable) and authorizes every other matched steward. It writes
 // the error response and returns ok=false on any failure. safeSelector is the
 // log-safe form of rawSelector.
 func (s *Server) resolveJobTargets(w http.ResponseWriter, r *http.Request, rawSelector, safeSelector, tenantID string) ([]string, bool) {
@@ -174,20 +176,9 @@ func (s *Server) resolveJobTargets(w http.ResponseWriter, r *http.Request, rawSe
 		return nil, false
 	}
 
-	// Scope to the caller's subtree. An explicit selector prefix must be within
-	// the caller's subtree; absent prefix defaults to tenantID and all descendants.
-	// Global-scope callers (empty tenantID) are unrestricted.
-	if parsedTenantPath != "" {
-		if access := s.tenantAccessForScope(r.Context(), callerTenantScope(r), parsedTenantPath, "POST /api/v1/jobs"); access != tenantAuthAllowed {
-			if !s.writeTenantCrossingIfNeeded(w, access, parsedTenantPath) {
-				s.writeErrorResponse(w, http.StatusForbidden,
-					"Target tenant is outside the caller's authorized subtree", "CROSS_TENANT")
-			}
-			return nil, false
-		}
-		filter.TenantSubtree = parsedTenantPath
-	} else if tenantID != "" { //architecture:allow-root-scope -- selector narrowing for tenant callers; the matched stewards then pass authorizeFleetTargets
-		s.scopeFilterToTenantSubtree(r.Context(), &filter, tenantID)
+	if rerr := s.scopeSelector(r, &filter, parsedTenantPath, selectorScope{bound: tenantID, actionRoute: "POST /api/v1/jobs"}); rerr != nil {
+		s.writeSelectorResolveError(w, rerr)
+		return nil, false
 	}
 
 	results, err := s.fleetQuery.Search(r.Context(), filter)
@@ -196,6 +187,7 @@ func (s *Server) resolveJobTargets(w http.ResponseWriter, r *http.Request, rawSe
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
 		return nil, false
 	}
+	results = fleet.OnlyReachable(results)
 	// A batch job writes to every matched steward: each one's tenant must pass the
 	// caller's tenant decision, crossing included (Issue #4665).
 	if !s.authorizeFleetTargets(w, r, results, "POST /api/v1/jobs") {

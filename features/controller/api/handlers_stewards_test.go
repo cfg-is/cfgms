@@ -36,7 +36,10 @@ import (
 	_ "github.com/cfgis/cfgms/pkg/logging/providers/file"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // ---- handleDecommissionSteward tests (Issue #2408) ----
@@ -235,6 +238,43 @@ func TestHandleDecommissionSteward_RegistryConnectionDropped(t *testing.T) {
 	assert.Equal(t, 0, reg.Count(), "registry must be empty after decommission")
 	_, found := reg.Get(stewardID)
 	assert.False(t, found, "registry.Get must return false for decommissioned steward")
+}
+
+// TestHandleDecommissionSteward_ControlChannelEvicted verifies that decommission
+// calls the connection's Evict once, with PermissionDenied, before it drops the
+// registry entry.
+func TestHandleDecommissionSteward_ControlChannelEvicted(t *testing.T) {
+	server, st := setupDecommissionServer(t)
+
+	stewardID := "s-conn-evict"
+	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID:       stewardID,
+		TenantID: "test-tenant",
+		Status:   business.StewardStatusActive,
+	}))
+
+	reg := registry.NewRegistry()
+	var evictions []error
+	var registeredAtEviction []bool
+	require.NoError(t, reg.Register(&registry.StewardConnection{
+		StewardID:   stewardID,
+		Sender:      &noopSender{},
+		ConnectedAt: time.Now(),
+		Evict: func(err error) {
+			_, ok := reg.Get(stewardID)
+			evictions = append(evictions, err)
+			registeredAtEviction = append(registeredAtEviction, ok)
+		},
+	}))
+	server.SetRegistry(reg)
+
+	rec := deleteDecommissionSteward(server, stewardID)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	require.Len(t, evictions, 1)
+	assert.Equal(t, codes.PermissionDenied, status.Code(evictions[0]))
+	assert.Equal(t, []bool{true}, registeredAtEviction, "the channel is closed before its entry is dropped")
+	assert.Zero(t, reg.Count())
 }
 
 // TestHandleDecommissionSteward_ExcludedFromList verifies that after decommission the steward
@@ -477,7 +517,7 @@ func TestBuildFleetFilter_AllParams(t *testing.T) {
 	assert.Equal(t, "windows", filter.OS)
 	assert.Equal(t, "server", filter.Platform)
 	assert.Equal(t, "amd64", filter.Architecture)
-	assert.Equal(t, "online", filter.Status)
+	assert.Equal(t, "active", filter.Status)
 	assert.Equal(t, "web", filter.Hostname)
 	// Issue #2919: buildFleetFilter uses TenantSubtree (subtree-aware) not TenantID (exact).
 	assert.Equal(t, "tenant-a", filter.TenantSubtree) // comes from context, not query param
@@ -503,11 +543,31 @@ func TestBuildFleetFilter_TenantID_FromContext_NotQueryParam(t *testing.T) {
 	assert.Empty(t, filter.TenantID)
 }
 
+// TestBuildFleetFilter_Status: every status the list can show is accepted as it is, and
+// online and offline select the active and the lost stewards.
+func TestBuildFleetFilter_Status(t *testing.T) {
+	want := map[string]string{"": "", "any": "any", "online": "active", "offline": "lost"}
+	for _, status := range []string{
+		"registered", "active", "lost", "deregistered", "archived", "dormant", "revoked", "tampered", "quarantined",
+	} {
+		want[status] = status
+	}
+	for param, status := range want {
+		req := httptest.NewRequest("GET", "/api/v1/stewards?status="+param, nil)
+		filter, err := buildFleetFilter(req, "")
+		require.NoError(t, err, param)
+		assert.Equal(t, status, filter.Status, param)
+	}
+}
+
 func TestBuildFleetFilter_InvalidStatus_ReturnsError(t *testing.T) {
-	req := httptest.NewRequest("GET", "/api/v1/stewards?status=invalid", nil)
-	_, err := buildFleetFilter(req, "")
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "invalid status")
+	for _, status := range []string{"invalid", "LOST", "lost,active"} {
+		req := httptest.NewRequest("GET", "/api/v1/stewards?status="+status, nil)
+		_, err := buildFleetFilter(req, "")
+		require.Error(t, err, status)
+		assert.Contains(t, err.Error(), "invalid status")
+		assert.Contains(t, err.Error(), "lost", "the message names the accepted values")
+	}
 }
 
 func TestBuildFleetFilter_FieldTooLong_ReturnsError(t *testing.T) {
@@ -777,28 +837,41 @@ func TestHandleListStewards_FilterByOS_ReturnsSubset(t *testing.T) {
 	}
 }
 
+// TestHandleListStewards_FilterByStatus_ReturnsOnlineOnly: online selects the steward that
+// is connected, not one that only registered.
 func TestHandleListStewards_FilterByStatus_ReturnsOnlineOnly(t *testing.T) {
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:list"})
 
-	registerTestSteward(t, server.controllerService, map[string]string{
-		"hostname": "host-1", "os": "linux",
+	registered := registerTestSteward(t, server.controllerService, map[string]string{
+		"hostname": "host-registered", "os": "linux",
 	})
+	connected := registerTestSteward(t, server.controllerService, map[string]string{
+		"hostname": "host-connected", "os": "linux",
+	})
+	server.controllerService.EnsureSteward(connected, "", "active")
 
-	req := httptest.NewRequest("GET", "/api/v1/stewards?status=online", nil)
-	req.Header.Set("X-API-Key", apiKey)
-	rec := httptest.NewRecorder()
-	server.router.ServeHTTP(rec, req)
+	assert.Equal(t, map[string]string{connected: "active"}, listedStatuses(t, server, apiKey, "?status=online"))
+	assert.Equal(t, map[string]string{registered: "registered"}, listedStatuses(t, server, apiKey, "?status=registered"))
+	assert.Empty(t, listedStatuses(t, server, apiKey, "?status=offline"))
+}
 
-	// Registered stewards have status "registered", not "online", so filter returns none
-	require.Equal(t, http.StatusOK, rec.Code)
-	var resp struct {
-		Data []StewardInfo `json:"data"`
-	}
-	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
-	// No stewards with status=online; empty result is correct behavior
-	assert.NotNil(t, resp.Data)
-	assert.Empty(t, resp.Data)
+// TestHandleListStewards_FilterByStatus_ReturnsWhatTheDefaultListLeavesOut: a requested
+// status returns the hidden and the deregistered stewards that have it, and a selector
+// ignores the status parameter.
+func TestHandleListStewards_FilterByStatus_ReturnsWhatTheDefaultListLeavesOut(t *testing.T) {
+	server := setupTestServer(t)
+	apiKey := NewTestKey(t, server, []string{"steward:list"})
+	svc := server.controllerService
+	require.NoError(t, svc.RegisterSteward("s-hidden", "test-tenant", "addr-1", "active"))
+	require.NoError(t, svc.SetStewardHidden("s-hidden", true))
+	require.NoError(t, svc.RegisterSteward("s-gone", "test-tenant", "addr-2", "active"))
+	require.NoError(t, svc.UpdateStewardStatus("s-gone", "deregistered"))
+
+	assert.Equal(t, map[string]string{"s-hidden": "active"}, listedStatuses(t, server, apiKey, "?status=active"))
+	assert.Equal(t, map[string]string{"s-gone": "deregistered"}, listedStatuses(t, server, apiKey, "?status=deregistered"))
+	assert.Equal(t, map[string]string{"s-hidden": "active", "s-gone": "deregistered"},
+		listedStatuses(t, server, apiKey, "?q=all&status=lost"))
 }
 
 func TestHandleListStewards_FilterByHostname_SubstringMatch(t *testing.T) {
@@ -919,7 +992,7 @@ func TestHandleListStewards_HTTPRegistration_NoDuplicates(t *testing.T) {
 	require.NoError(t, server.controllerService.RegisterSteward("dup-steward", "test-tenant", "addr-1", "registered"))
 	require.NoError(t, server.controllerService.RegisterSteward("dup-steward", "test-tenant", "addr-2", "quarantined"))
 
-	req := httptest.NewRequest("GET", "/api/v1/stewards", nil)
+	req := httptest.NewRequest("GET", "/api/v1/stewards?include_quarantined=true", nil)
 	req.Header.Set("X-API-Key", apiKey)
 	rec := httptest.NewRecorder()
 	server.router.ServeHTTP(rec, req)
@@ -929,7 +1002,7 @@ func TestHandleListStewards_HTTPRegistration_NoDuplicates(t *testing.T) {
 		Data []StewardInfo `json:"data"`
 	}
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
-	assert.Len(t, resp.Data, 1, "duplicate steward ID should produce exactly one entry")
+	require.Len(t, resp.Data, 1, "duplicate steward ID should produce exactly one entry")
 	assert.Equal(t, "quarantined", resp.Data[0].Status)
 }
 
@@ -1293,6 +1366,43 @@ func TestServer_ConfigStatusRouteDeregistered(t *testing.T) {
 	assert.NotEqual(t, http.StatusOK, rec.Code, "config/status route must not return 200 after deregistration")
 	assert.True(t, rec.Code == http.StatusNotFound || rec.Code == http.StatusMethodNotAllowed,
 		"expected 404 or 405, got %d", rec.Code)
+}
+
+// TestHandleDeleteStewardConfig_DeliversConfigSync verifies a deleted steward
+// config reaches the steward: like a config update, the delete records a durable
+// sync_config delivery for the steward and attempts it, so the steward pulls
+// its config again and stops enforcing the deleted document.
+func TestHandleDeleteStewardConfig_DeliversConfigSync(t *testing.T) {
+	server := setupTestServer(t)
+	commandStore := pkgtesting.SetupTestStorage(t).GetCommandStore()
+	require.NotNil(t, commandStore)
+	server.SetCommandStore(commandStore)
+	storeTestConfig(t, server, "test-tenant", "steward-deleted-cfg")
+
+	req := httptest.NewRequest(http.MethodDelete, "/api/v1/stewards/steward-deleted-cfg/config", nil)
+	req = withPrincipal(req, &Principal{ID: "admin", Assurance: session.AssuranceStrong, TenantID: "test-tenant", Permissions: []string{"steward:delete-config"}})
+	req = withVars(req, map[string]string{"id": "steward-deleted-cfg"})
+	rec := httptest.NewRecorder()
+	server.handleDeleteStewardConfig(rec, req)
+	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
+
+	recs, err := commandStore.ListCommandRecords(context.Background(), &business.CommandFilter{StewardID: "steward-deleted-cfg"})
+	require.NoError(t, err)
+	require.Len(t, recs, 1, "the delete records one config delivery")
+	assert.Equal(t, string(controlplaneTypes.CommandSyncConfig), recs[0].Type)
+	assert.Equal(t, "admin", recs[0].IssuedBy)
+	assert.Equal(t, "test-tenant", recs[0].TenantID)
+
+	// A delete that finds nothing to delete delivers nothing.
+	req = httptest.NewRequest(http.MethodDelete, "/api/v1/stewards/steward-deleted-cfg/config", nil)
+	req = withPrincipal(req, &Principal{ID: "admin", Assurance: session.AssuranceStrong, TenantID: "test-tenant", Permissions: []string{"steward:delete-config"}})
+	req = withVars(req, map[string]string{"id": "steward-deleted-cfg"})
+	rec = httptest.NewRecorder()
+	server.handleDeleteStewardConfig(rec, req)
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	recs, err = commandStore.ListCommandRecords(context.Background(), &business.CommandFilter{StewardID: "steward-deleted-cfg"})
+	require.NoError(t, err)
+	assert.Len(t, recs, 1)
 }
 
 func TestHandleDeleteStewardConfig(t *testing.T) {
@@ -3468,8 +3578,6 @@ func TestListStewards_SurfacesLostStatusFromStore(t *testing.T) {
 // fleet-query path sets TenantID and injects dna.attributes["tenant"] on each result.
 func TestHandleListStewards_FilteredPath_TenantIDPopulated(t *testing.T) {
 	server := setupTestServer(t)
-	// NewTestKey creates a "test-tenant"-scoped key, which sets filter.TenantID and
-	// drives the filtered (fleetQuery) code path.
 	apiKey := NewTestKey(t, server, []string{"steward:list"})
 
 	registerTestSteward(t, server.controllerService, map[string]string{
@@ -3715,13 +3823,14 @@ func TestHandleListStewards_Selector_MalformedKey_Returns400(t *testing.T) {
 // 200 with an empty set, never existence disclosure).
 func TestHandleListStewards_Selector_CrossTenant_Returns403(t *testing.T) {
 	server := setupTestServer(t)
+	seedSelectorFleetTree(t, server)
 	server.fleetQuery = seededFleetQuery(
 		makeSeedSteward("s1", "host-a", "linux", "amd64", "prod"),
 	)
 
-	// Caller is scoped to "msp-a/client-1"; selector targets "msp-a/client-2" (sibling).
+	// Caller is scoped to client-1; selector targets msp-a/client-2 (its sibling).
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards?q=msp-a%2Fclient-2%2Fall", nil)
-	req = req.WithContext(context.WithValue(req.Context(), ctxkeys.TenantID, "msp-a/client-1"))
+	req = req.WithContext(context.WithValue(req.Context(), ctxkeys.TenantID, "client-1"))
 	rec := httptest.NewRecorder()
 	server.handleListStewards(rec, req)
 
@@ -3928,7 +4037,6 @@ func TestListStewards_RootScopedSession_SeesAllTenants(t *testing.T) {
 
 // TestListStewards_NonRootAccount_NoCrossTenantLeakage verifies that a non-root
 // web (or API-key) session scoped to "msp-a" never sees stewards from "msp-b".
-// Uses TenantSubtree filtering (Issue #2919: buildFleetFilter switched from TenantID).
 func TestListStewards_NonRootAccount_NoCrossTenantLeakage(t *testing.T) {
 	server := setupTestServer(t)
 
@@ -3955,6 +4063,115 @@ func TestListStewards_NonRootAccount_NoCrossTenantLeakage(t *testing.T) {
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
 	assert.Len(t, resp.Data, 1, "msp-a-scoped account must see only msp-a stewards")
 	assert.Equal(t, "msp-a", resp.Data[0].TenantID, "returned steward must be in msp-a")
+}
+
+// ---- List defaults of a tenant-scoped caller (Issue #7328) ----
+
+// newTenantDefaultsServer returns a server wired as in production and a steward:list key
+// of msp-a. The msp-a subtree holds one steward of each kind the list tells apart, and
+// s-child of client-1, which has a durable record only. The sibling tenant msp-b and the
+// parent tenant hold one active steward each.
+func newTenantDefaultsServer(t *testing.T) (*Server, string) {
+	t.Helper()
+	server := setupTestServer(t)
+	seedTenantTree(t, server)
+	st := wireSharedStewardStore(t, server)
+	server.controllerService.SetTenantAncestry(server.tenantManager.IsTenantAncestor)
+
+	for _, s := range []struct{ id, tenantID, status string }{
+		{"s-active", "msp-a", "active"},
+		{"s-lost", "msp-a", "lost"},
+		{"s-tampered", "msp-a", "tampered"},
+		{"s-gone", "msp-a", "deregistered"},
+		{"s-quarantined", "msp-a", "quarantined"},
+		{"s-hidden", "msp-a", "active"},
+		{"s-sibling", "msp-b", "active"},
+		{"s-parent", testRootTenantID, "active"},
+	} {
+		seedSteward(t, st, &business.StewardRecord{ID: s.id, TenantID: s.tenantID, Status: business.StewardStatus(s.status)})
+		require.NoError(t, server.controllerService.RegisterSteward(s.id, s.tenantID, "addr-"+s.id, s.status))
+	}
+	seedSteward(t, st, &business.StewardRecord{ID: "s-child", TenantID: "client-1", Status: business.StewardStatusActive})
+	require.Equal(t, http.StatusOK, patchVisibility(server, "s-hidden", true).Code)
+
+	return server, NewEphemeralTestKey(t, server, []string{"steward:list"}, "msp-a", 5*time.Minute)
+}
+
+// tenantDefaultRows are the rows msp-a lists by default on newTenantDefaultsServer, plus extra.
+func tenantDefaultRows(extra map[string]string) map[string]string {
+	rows := map[string]string{"s-active": "active", "s-lost": "lost", "s-tampered": "tampered", "s-child": "active"}
+	for id, status := range extra {
+		rows[id] = status
+	}
+	return rows
+}
+
+func TestHandleListStewards_TenantCaller_DefaultLeavesOutGoneQuarantinedAndHidden(t *testing.T) {
+	server, key := newTenantDefaultsServer(t)
+	want := tenantDefaultRows(nil)
+
+	assert.Equal(t, want, listedStatuses(t, server, key, ""))
+	assert.Equal(t, want, listedStatuses(t, server, key,
+		"?include_deregistered=false&include_quarantined=false&include_hidden=false"))
+
+	page := getStewardsPage(t, server, key, "?limit=200")
+	assert.Equal(t, want, statusByID(page.Stewards))
+	assert.Len(t, page.Stewards, len(want), "one row for each steward")
+	assert.Equal(t, 4, page.Total)
+
+	first := getStewardsPage(t, server, key, "?limit=1")
+	assert.Len(t, first.Stewards, 1)
+	assert.Equal(t, 4, first.Total, "total counts the rows of every page")
+}
+
+func TestHandleListStewards_TenantCaller_IncludeParamAddsItsOwnKind(t *testing.T) {
+	server, key := newTenantDefaultsServer(t)
+
+	for param, extra := range map[string]map[string]string{
+		"include_deregistered": {"s-gone": "deregistered"},
+		"include_quarantined":  {"s-quarantined": "quarantined"},
+		"include_hidden":       {"s-hidden": "active"},
+	} {
+		t.Run(param, func(t *testing.T) {
+			listed := listedStewards(t, server, key, "?"+param+"=true")
+			assert.Equal(t, tenantDefaultRows(extra), statusByID(listed))
+			for _, s := range listed {
+				assert.Equal(t, s.ID == "s-hidden", s.Hidden, "hidden of %s", s.ID)
+			}
+		})
+	}
+}
+
+func TestHandleListStewards_TenantCaller_FilteredListStaysInSubtree(t *testing.T) {
+	server, key := newTenantDefaultsServer(t)
+
+	listed := listedStatuses(t, server, key, "?status=any")
+	assert.NotContains(t, listed, "s-sibling")
+	assert.NotContains(t, listed, "s-parent")
+	assert.Equal(t, tenantDefaultRows(map[string]string{
+		"s-gone": "deregistered", "s-quarantined": "quarantined", "s-hidden": "active",
+	}), listed, "a filtered list returns every status")
+}
+
+// TestHandleListStewards_ExactTenantLock_LeavesOutChildTenants: a caller locked to
+// exactly its own tenant, as a relayed script run is, lists no child tenant's steward.
+func TestHandleListStewards_ExactTenantLock_LeavesOutChildTenants(t *testing.T) {
+	server, _ := newTenantDefaultsServer(t)
+	req := withTenant(httptest.NewRequest(http.MethodGet, "/api/v1/stewards", nil), "msp-a")
+	req = req.WithContext(ctxkeys.WithExactTenantLock(req.Context(), "msp-a"))
+
+	assert.Equal(t, map[string]string{"s-active": "active", "s-lost": "lost", "s-tampered": "tampered"},
+		statusByID(stewardRows(t, http.HandlerFunc(server.handleListStewards), req)))
+}
+
+// TestHandleListStewards_NoUsableScope_ListsNothing: a request that carries no tenant
+// scope is not taken for a root caller.
+func TestHandleListStewards_NoUsableScope_ListsNothing(t *testing.T) {
+	server, _ := newTenantDefaultsServer(t)
+	for _, query := range []string{"", "?status=any"} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards"+query, nil)
+		assert.Empty(t, stewardRows(t, http.HandlerFunc(server.handleListStewards), req), "query %q", query)
+	}
 }
 
 // ---- handleSetStewardVisibility tests (Issue #2918) ----
@@ -5597,6 +5814,49 @@ func TestStewards_LauncherPlacementFromHeartbeat(t *testing.T) {
 	assert.Empty(t, state)
 }
 
+// TestStewards_StoredPlacementFailureShownSettled: a durable record that
+// holds a placement failure for declared version V beside a committed change
+// to V is shown by a node that never saw the steward (get and list read the
+// record) as "ok" without the error when the reported running launcher is V,
+// and as the failure when it is an older launcher (a reinstall with an older
+// launcher after the commit).
+func TestStewards_StoredPlacementFailureShownSettled(t *testing.T) {
+	_, _, st := versionTestServer(t)
+	ctx := ctxkeys.WithSystem(context.Background())
+	sum := strings.Repeat("ab", 32)
+	const reason = "the launcher guard could not be started"
+	for id, running := range map[string]string{"s-runs-v": "v1.4.0", "s-reinstalled": "v1.3.0"} {
+		require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+			ID: id, TenantID: "test-tenant", Status: business.StewardStatusActive, RegisteredAt: time.Now().UTC(),
+		}))
+		require.NoError(t, st.SetLauncherIdentity(ctx, id, business.LauncherReport{
+			LauncherVersion: running, LauncherSHA256: sum,
+			LauncherChangeState: "committed", LauncherChangeVersion: "v1.4.0",
+			LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed", LauncherPlacementError: reason,
+		}))
+	}
+
+	peer := setupTestServer(t)
+	peerSvc := service.NewControllerService(logging.NewNoopLogger())
+	peerSvc.SetStewardStore(st)
+	peer.controllerService = peerSvc
+	peer.SetStewardStore(st)
+	peer.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: peerSvc})
+
+	list := listStewardsAsRoot(t, peer, "")
+	for id, want := range map[string][2]string{"s-runs-v": {"ok", ""}, "s-reinstalled": {"failed", reason}} {
+		got := getStewardAsRoot(t, peer, id)
+		assert.Equal(t, want[0], got.LauncherPlacementState, id+" get")
+		assert.Equal(t, want[1], got.LauncherPlacementError, id+" get")
+		assert.Equal(t, "v1.4.0", got.LauncherDeclaredVersion, id+" get")
+		declared, state, text, found := launcherPlacementOf(list, id)
+		require.True(t, found, id+" list")
+		assert.Equal(t, "v1.4.0", declared, id+" list")
+		assert.Equal(t, want[0], state, id+" list")
+		assert.Equal(t, want[1], text, id+" list")
+	}
+}
+
 // TestApplyLauncherPlacement_OneSourcePerGroup verifies the placement group is
 // taken whole from one source keyed on its state: the attributes when they
 // carry a state (an empty error or declared version there clears the view's),
@@ -5864,5 +6124,148 @@ func TestStewards_HostileLauncherFragmentCannotOverrideValidatedValues(t *testin
 		for k := range attrs {
 			assert.False(t, strings.HasPrefix(k, service.FleetLauncherAttrPrefix), "fragment key %q survived", k)
 		}
+	}
+}
+
+// failingTombstoneStore is a real steward store on which DeregisterSteward fails.
+type failingTombstoneStore struct{ business.StewardStore }
+
+func (failingTombstoneStore) DeregisterSteward(context.Context, string) error {
+	return errors.New("store unavailable")
+}
+
+// TestHandleDecommissionSteward_FailedTombstoneDoesNotAdmitQuarantined: a quarantined
+// steward has no record, so its decommission writes one before the tombstone. When the
+// tombstone write then fails, that record must not make the steward a registered one.
+func TestHandleDecommissionSteward_FailedTombstoneDoesNotAdmitQuarantined(t *testing.T) {
+	server := setupTestServer(t)
+	st, _ := newTestStewardDurableStore(t)
+	server.SetStewardStore(failingTombstoneStore{st})
+	server.controllerService.SetStewardStore(st)
+	const id = "s-quarantined"
+	require.NoError(t, server.controllerService.RegisterSteward(id, "test-tenant", "addr", "quarantined"))
+
+	rec := deleteDecommissionSteward(server, id)
+	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+
+	info, ok := server.fleetStewardInfo(context.Background(), id)
+	require.True(t, ok)
+	assert.Equal(t, "deregistered", info.Status)
+
+	server.SetStewardStore(st)
+	rec = deleteDecommissionSteward(server, id)
+	assert.Equal(t, http.StatusOK, rec.Code, "a retry completes the decommission: %s", rec.Body.String())
+}
+
+// ---- Refresh requests of the device -------------------------------------------
+
+// failingRefreshStore wraps a real PendingRefreshStore and fails the listing or the
+// status update. failed counts the calls that it failed.
+type failingRefreshStore struct {
+	business.PendingRefreshStore
+	failList, failUpdate bool
+	failed               int
+}
+
+func (s *failingRefreshStore) ListPendingRefresh(ctx context.Context, tenantID string) ([]*business.PendingRefreshEntry, error) {
+	if s.failList {
+		s.failed++
+		return nil, errors.New("listing unavailable")
+	}
+	return s.PendingRefreshStore.ListPendingRefresh(ctx, tenantID)
+}
+
+func (s *failingRefreshStore) UpdateRefreshStatus(ctx context.Context, pendingID, status string) error {
+	if s.failUpdate {
+		s.failed++
+		return errors.New("update unavailable")
+	}
+	return s.PendingRefreshStore.UpdateRefreshStatus(ctx, pendingID, status)
+}
+
+func addDeviceRefresh(t *testing.T, store business.PendingRefreshStore, pendingID, deviceID, tenantID, status string) {
+	t.Helper()
+	require.NoError(t, store.AddPendingRefresh(context.Background(), &business.PendingRefreshEntry{
+		PendingID: pendingID, DeviceID: deviceID, TenantID: tenantID, Status: status,
+		CreatedAt: time.Now().UTC(), ExpiresAt: time.Now().UTC().Add(time.Hour),
+	}))
+}
+
+func requireRefreshStatus(t *testing.T, store business.PendingRefreshStore, pendingID, want string) {
+	t.Helper()
+	entry, err := store.GetPendingRefreshByID(context.Background(), pendingID)
+	require.NoError(t, err)
+	assert.Equal(t, want, entry.Status, pendingID)
+}
+
+// setupDecommissionRefreshServer is setupDecommissionServer with a real pending
+// refresh store and one active steward "s-old" holding "device-a".
+func setupDecommissionRefreshServer(t *testing.T) (*Server, business.StewardStore, business.PendingRefreshStore) {
+	t.Helper()
+	server, st := setupDecommissionServer(t)
+	pending := pkgtesting.SetupTestStorage(t).GetPendingRefreshStore()
+	require.NotNil(t, pending)
+	server.SetPendingRefreshStore(pending)
+	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "s-old", DeviceID: "device-a", TenantID: "test-tenant", Status: business.StewardStatusActive,
+	}))
+	return server, st, pending
+}
+
+func TestHandleDecommissionSteward_RefreshRequests(t *testing.T) {
+	server, _, pending := setupDecommissionRefreshServer(t)
+	cases := []struct{ id, device, tenant, status, want string }{
+		{"waiting", "device-a", "test-tenant", business.PendingRefreshStatusPending, business.PendingRefreshStatusExpired},
+		{"approved", "device-a", "test-tenant", business.PendingRefreshStatusApproved, business.PendingRefreshStatusExpired},
+		{"rejected", "device-a", "test-tenant", business.PendingRefreshStatusRejected, business.PendingRefreshStatusRejected},
+		{"claimed", "device-a", "test-tenant", business.PendingRefreshStatusClaimed, business.PendingRefreshStatusClaimed},
+		{"other-device", "device-b", "test-tenant", business.PendingRefreshStatusPending, business.PendingRefreshStatusPending},
+		{"other-tenant", "device-a", "other-tenant", business.PendingRefreshStatusPending, business.PendingRefreshStatusPending},
+	}
+	for _, c := range cases {
+		addDeviceRefresh(t, pending, c.id, c.device, c.tenant, c.status)
+	}
+
+	rec := deleteDecommissionSteward(server, "s-old")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	for _, c := range cases {
+		requireRefreshStatus(t, pending, c.id, c.want)
+	}
+}
+
+func TestHandleDecommissionSteward_RefreshRequestsOnRepeat(t *testing.T) {
+	server, st, pending := setupDecommissionRefreshServer(t)
+	require.Equal(t, http.StatusOK, deleteDecommissionSteward(server, "s-old").Code)
+	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: "s-new", DeviceID: "device-a", TenantID: "test-tenant", Status: business.StewardStatusRegistered,
+	}))
+	addDeviceRefresh(t, pending, "of-new", "device-a", "test-tenant", business.PendingRefreshStatusPending)
+
+	rec := deleteDecommissionSteward(server, "s-old")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	requireRefreshStatus(t, pending, "of-new", business.PendingRefreshStatusPending)
+}
+
+func TestHandleDecommissionSteward_RefreshStoreError(t *testing.T) {
+	for name, failing := range map[string]*failingRefreshStore{
+		"listing fails": {failList: true},
+		"update fails":  {failUpdate: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, st, pending := setupDecommissionRefreshServer(t)
+			addDeviceRefresh(t, pending, "waiting", "device-a", "test-tenant", business.PendingRefreshStatusPending)
+			failing.PendingRefreshStore = pending
+			server.SetPendingRefreshStore(failing)
+
+			rec := deleteDecommissionSteward(server, "s-old")
+
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+			got, err := st.GetSteward(context.Background(), "s-old")
+			require.NoError(t, err)
+			assert.Equal(t, 1, failing.failed, "the store was called")
+			assert.Equal(t, business.StewardStatusDeregistered, got.Status)
+		})
 	}
 }

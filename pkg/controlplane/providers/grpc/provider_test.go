@@ -481,10 +481,12 @@ func TestCapabilitiesDeclaringStewardSettlesOnFirstMessage(t *testing.T) {
 	assert.Equal(t, local.CommandTypes, snap.CommandTypes)
 	assert.Equal(t, local.SigningPayloadVersions, snap.SigningPayloadVersions)
 	assert.Contains(t, snap.SigningPayloadVersions, types.SigningPayloadV2)
+	assert.Equal(t, local.Features, snap.Features)
 
 	require.Eventually(t, func() bool { return len(rec.snapshot()) == 2 }, 5*time.Second, 10*time.Millisecond)
 	assert.Equal(t, []string{"reset:pending", "declare:declared"}, rec.states())
 	events := rec.snapshot()
+	assert.True(t, events[1].profile.SupportsFeature(types.FeatureLockedLibraryRun), "the durable write carries the features")
 	assert.NotEmpty(t, events[0].connectionID)
 	assert.Equal(t, events[0].connectionID, events[1].connectionID, "every write carries the connection's ID")
 	assert.Equal(t, env.conn.ConnectionID, events[0].connectionID)
@@ -816,6 +818,33 @@ func TestCapabilitiesUnknownAndOversizedListsAreIgnoredOrCapped(t *testing.T) {
 		require.NoError(t, env.client.SendCapabilities(context.Background(), &good))
 		requireSettled(t, env.conn)
 		assert.Equal(t, []int32{1}, env.conn.CapabilitySnapshot().CommandTypes)
+	})
+
+	t.Run("malformed feature names are dropped and the list capped", func(t *testing.T) {
+		t.Parallel()
+		env := newCapEnv(t, "steward-cap-features", []option{WithCapabilityGrace(time.Minute)}, nil)
+		caps := types.StewardCapabilities{CommandTypes: []int32{1}, SigningPayloadVersions: []uint32{1},
+			Features: []string{"Bad-Name", "", strings.Repeat("a", types.MaxDeclaredFeatureNameLength+1), types.FeatureLockedLibraryRun}}
+		for i := 0; i < 2*types.MaxDeclaredFeatures; i++ {
+			caps.Features = append(caps.Features, fmt.Sprintf("z_%03d", i))
+		}
+		require.NoError(t, env.client.SendCapabilities(context.Background(), &caps))
+		requireSettled(t, env.conn)
+		snap := env.conn.CapabilitySnapshot()
+		require.Len(t, snap.Features, types.MaxDeclaredFeatures)
+		assert.Equal(t, types.FeatureLockedLibraryRun, snap.Features[0])
+		for _, f := range snap.Features {
+			assert.Regexp(t, `^[a-z0-9_]+$`, f)
+		}
+	})
+
+	t.Run("a declaration without features has none", func(t *testing.T) {
+		t.Parallel()
+		env := newCapEnv(t, "steward-cap-nofeatures", []option{WithCapabilityGrace(time.Minute)}, nil)
+		caps := types.StewardCapabilities{CommandTypes: []int32{1}, SigningPayloadVersions: []uint32{1}}
+		require.NoError(t, env.client.SendCapabilities(context.Background(), &caps))
+		requireSettled(t, env.conn)
+		assert.Empty(t, env.conn.CapabilitySnapshot().Features)
 	})
 
 	t.Run("oversized lists are capped", func(t *testing.T) {

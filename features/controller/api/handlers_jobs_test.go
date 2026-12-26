@@ -199,6 +199,25 @@ func TestHandleCreateJob_InvalidSelector_Returns400(t *testing.T) {
 	assert.Equal(t, "INVALID_SELECTOR", resp.Error.Code)
 }
 
+// TestHandleCreateJob_RepeatedTermRefused: a selector that repeats name: is refused with
+// 400 INVALID_SELECTOR and stores no job.
+func TestHandleCreateJob_RepeatedTermRefused(t *testing.T) {
+	server := setupTestServer(t)
+	store := newTestBatchJobStoreForAPI()
+	server.batchJobStore = store
+	setRealJobExecutor(server, store)
+
+	rec := postCreateJob(server, `{"selector":"name:web-01 name:web-02","batch_size":3}`)
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "INVALID_SELECTOR", resp.Error.Code)
+	assert.Contains(t, resp.Error.Message, `"name" takes one value`)
+	jobs, err := store.ListBatchJobs(context.Background(), "", 100, 0)
+	require.NoError(t, err)
+	assert.Empty(t, jobs, "no job is stored")
+}
+
 // ── handleCreateJob: required acceptance-criteria test ───────────────────────
 
 // TestHandleCreateJob_AllSelector_Returns202AndPersists is the REQUIRED test from
@@ -306,14 +325,14 @@ func TestHandleCreateJob_TenantScoped(t *testing.T) {
 // TestHandleCreateJob_ExplicitTenantPrefix_CrossTenantRejected verifies that a
 // non-admin caller whose selector carries an explicit tenant-path prefix outside
 // their authorized subtree is rejected with 403 CROSS_TENANT before any fleet
-// query runs (handlers_jobs.go:85-92). The existing bare-selector tests never
-// exercise this branch because they carry no leading tenant prefix.
+// query runs. The existing bare-selector tests never exercise this branch because they carry no leading tenant prefix.
 func TestHandleCreateJob_ExplicitTenantPrefix_CrossTenantRejected(t *testing.T) {
 	server := setupTestServer(t)
+	seedTenantTree(t, server)
 	server.batchJobStore = newTestBatchJobStoreForAPI()
 
-	// Caller is scoped to tenant-a but the selector prefix targets tenant-b.
-	rec := postCreateJobWithTenant(server, `{"selector":"tenant-b/all","batch_size":3}`, "tenant-a")
+	// Caller is scoped to msp-a but the selector prefix targets its sibling msp-b.
+	rec := postCreateJobWithTenant(server, `{"selector":"msp-b/all","batch_size":3}`, "msp-a")
 	require.Equal(t, http.StatusForbidden, rec.Code)
 
 	var resp ErrorResponse
@@ -322,9 +341,8 @@ func TestHandleCreateJob_ExplicitTenantPrefix_CrossTenantRejected(t *testing.T) 
 }
 
 // TestHandleCreateJob_ExplicitTenantPrefix_ScopesToSubtree verifies that a valid
-// in-subtree tenant-path prefix drives filter.TenantSubtree = parsedTenantPath
-// (handlers_jobs.go:93): the resolved target set is scoped to the prefixed
-// sub-tenant, excluding sibling sub-tenants under the same caller tenant.
+// in-subtree tenant-path prefix narrows the resolved target set to the named
+// tenant's subtree, excluding sibling sub-tenants under the same caller tenant.
 func TestHandleCreateJob_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 	server := setupTestServer(t)
 	store := newTestBatchJobStoreForAPI()
@@ -1926,4 +1944,41 @@ func TestJobControl_ResumeWithoutFleetQuery_Returns503(t *testing.T) {
 	assert.Equal(t, "SERVICE_UNAVAILABLE", code)
 	assert.Equal(t, "Fleet query not available", msg)
 	assert.Empty(t, env.stored(t, "job-nofleet").ControlActions)
+}
+
+// TestHandleCreateJob_LeavesOutRetiredStewards: a job neither counts nor stores a
+// deregistered or revoked steward; a job naming one has no target.
+func TestHandleCreateJob_LeavesOutRetiredStewards(t *testing.T) {
+	server := setupTestServer(t)
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+	store, _ := newTestSQLiteJobAndUpgradeStores(t)
+	server.batchJobStore = store
+	setRealJobExecutor(server, store)
+
+	create := func(t *testing.T, sel string) (int, []string) {
+		t.Helper()
+		rec := postCreateJobWithTenant(server, `{"selector":"`+sel+`","batch_size":5}`, "msp-a")
+		require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+		var resp struct {
+			Data createJobResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+		var job *business.BatchJob
+		require.Eventually(t, func() bool {
+			var err error
+			job, err = store.GetBatchJob(context.Background(), resp.Data.JobID)
+			return err == nil && job.Status == business.BatchJobStatusCompleted
+		}, 10*time.Second, 10*time.Millisecond, "the job runs to its end")
+		return resp.Data.TargetCount, job.Targets
+	}
+
+	count, targets := create(t, "all")
+	assert.Equal(t, 2, count)
+	assert.ElementsMatch(t, []string{active, lost}, targets)
+
+	for _, id := range []string{deregistered, revoked} {
+		count, targets := create(t, "id:"+id)
+		assert.Zero(t, count)
+		assert.Empty(t, targets)
+	}
 }

@@ -134,7 +134,7 @@ func liveTamperCodes(record *business.StewardRecord, now time.Time) []string {
 }
 
 // handleRestoreTamperedSteward handles POST /api/v1/stewards/{id}/tamper/restore.
-// The steward returns to trusted (active, or registered if it never heartbeated)
+// The steward returns to trusted (active, or registered if it never heartbeated or connected)
 // and normal traffic resumes. A steward that still reports a tamper code is
 // refused: nothing overrides that check.
 func (s *Server) handleRestoreTamperedSteward(w http.ResponseWriter, r *http.Request) {
@@ -315,7 +315,7 @@ func (s *Server) handleBanTamperedSteward(w http.ResponseWriter, r *http.Request
 				"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
-	s.evictStewardStream(record.ID)
+	s.evictStewardStream(record.ID, "steward banned")
 	s.emitIdentityOperatorAudit(ctx, principal.ID, auditActionTamperBanned, record, map[string]interface{}{
 		"previous_status": string(record.Status),
 		"revoked_serials": serials,
@@ -331,9 +331,10 @@ func (s *Server) handleBanTamperedSteward(w http.ResponseWriter, r *http.Request
 	})
 }
 
-// evictStewardStream closes the steward's live control stream on this node. The
-// periodic revocation re-check closes streams held by other nodes.
-func (s *Server) evictStewardStream(stewardID string) {
+// evictStewardStream closes the steward's live control stream on this node with
+// PermissionDenied and reason. A stream on another node closes at that node's next
+// periodic re-check (certificate revocation or steward status).
+func (s *Server) evictStewardStream(stewardID, reason string) {
 	s.mu.RLock()
 	reg := s.registry
 	s.mu.RUnlock()
@@ -341,6 +342,6 @@ func (s *Server) evictStewardStream(stewardID string) {
 		return
 	}
 	if conn, ok := reg.Get(stewardID); ok && conn.Evict != nil {
-		conn.Evict(status.Error(codes.PermissionDenied, "steward banned"))
+		conn.Evict(status.Error(codes.PermissionDenied, reason))
 	}
 }

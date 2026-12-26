@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,6 +29,13 @@ import (
 const (
 	wfRunName   = "tidy-disk"
 	wfRunScript = "inventory"
+
+	// noResultWait is the fixture's default result wait. Most tests have no steward, so
+	// their script step ends when this wait does.
+	noResultWait = 300 * time.Millisecond
+	// completedResultWait is the result wait of a test whose steward answers. The step
+	// ends as soon as the result arrives, so the length costs a passing test nothing.
+	completedResultWait = 30 * time.Second
 )
 
 // afterApprovalReadStore is a real config store that runs a hook once, straight after
@@ -37,6 +45,12 @@ type afterApprovalReadStore struct {
 	cfgconfig.ConfigStore
 	mu   sync.Mutex
 	hook func()
+}
+
+// AtomicLockRoot passes the store's lock directory through: an approval is written by
+// an atomic update (ContentApprovalStore.StoreApprovalIfUnchanged).
+func (s *afterApprovalReadStore) AtomicLockRoot() string {
+	return s.ConfigStore.(cfgconfig.AtomicLockDirProvider).AtomicLockRoot()
 }
 
 func (s *afterApprovalReadStore) arm(hook func()) {
@@ -178,14 +192,18 @@ func (s *runGuardHookStore) GetConfig(ctx context.Context, key *cfgconfig.Config
 // tenant (msp-a, the grant tenant); the run tenant is client-1.
 type workflowRunFixture struct {
 	*scriptRunFixture
-	engine *workflow.Engine
-	trip   *afterApprovalReadStore
-	raw    cfgconfig.ConfigStore
-	queue2 *script.ExecutionQueue
+	engine   *workflow.Engine
+	executor *workflownodes.ScriptStepExecutor
+	trip     *afterApprovalReadStore
+	raw      cfgconfig.ConfigStore
+	queue2   *script.ExecutionQueue
 	// recorded keeps every entry the run queue accepted. A restricted script step
 	// cancels its queued command once the result wait ends, after which the queue no
 	// longer lists it; the record is what persists.
 	recorded *recordingQueueStore
+	// beforeEngineVerify, when set, runs once before the engine's next Publication
+	// verification at admission: what changes after the start check.
+	beforeEngineVerify atomic.Pointer[func()]
 }
 
 // recordingQueueStore wraps a real in-memory queue store and keeps a copy of every
@@ -243,17 +261,74 @@ func newWorkflowRunFixture(t *testing.T) *workflowRunFixture {
 	t.Cleanup(f.queue2.Stop)
 	f.srv.SetRunManager(controllerrun.NewManager(f.runStore, f.queue2), f.queue2)
 
-	executor := workflownodes.NewScriptStepExecutor(f.repo, monitor)
-	executor.SetExecutionQueue(f.queue2)
-	executor.SetFleetQuery(f.srv.fleetQuery)
-	executor.SetApprover(f.srv.AutomationScriptApprover())
-	executor.SetResultWaitTimeout(300 * time.Millisecond)
+	f.executor = workflownodes.NewScriptStepExecutor(f.repo, monitor)
+	f.executor.SetExecutionQueue(f.queue2)
+	f.executor.SetFleetQuery(f.srv.fleetQuery)
+	f.executor.SetApprover(f.srv.AutomationScriptApprover())
+	f.executor.SetResultWaitTimeout(noResultWait)
 
 	f.engine = workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil,
-		workflow.WithScriptStepExecutor(executor), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.raw)))
+		workflow.WithScriptStepExecutor(f.executor), workflow.WithContentPermissionLookup(workflowStepPermissionsIn(f.raw)),
+		workflow.WithPublicationVerifier(func(ctx context.Context, vw *workflow.VersionedWorkflow) error {
+			if hook := f.beforeEngineVerify.Swap(nil); hook != nil {
+				(*hook)()
+			}
+			return engineVerifierOf(f.srv)(ctx, vw)
+		}))
 	t.Cleanup(f.engine.Shutdown)
 	f.srv.SetWorkflowHandler(NewWorkflowHandler(f.engine, f.trip, nil, logging.NewNoopLogger()))
 	return f
+}
+
+// expectResults gives the script steps of later runs the long result wait. A test that
+// needs a run to complete calls it before it starts the run.
+func (f *workflowRunFixture) expectResults() {
+	f.executor.SetResultWaitTimeout(completedResultWait)
+}
+
+// answerCommands is the client device's steward session until the test ends: it dequeues
+// and prepares each command, and acknowledges it as completed after the given delay.
+func (f *workflowRunFixture) answerCommands(t *testing.T, delay time.Duration) {
+	t.Helper()
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	t.Cleanup(func() { close(stop); <-done })
+	pause := func(d time.Duration) bool {
+		select {
+		case <-stop:
+			return false
+		case <-time.After(d):
+			return true
+		}
+	}
+	go func() {
+		defer close(done)
+		for pause(5 * time.Millisecond) {
+			entries, err := f.queue2.DequeueForDevice(f.c1Steward)
+			if !assert.NoError(t, err) {
+				return
+			}
+			for _, e := range entries {
+				_, err := f.queue2.PrepareExecutionForDevice(context.Background(), f.c1Steward, runClient1, e)
+				assert.NoError(t, err)
+				if !pause(delay) {
+					return
+				}
+				assert.NoError(t, f.queue2.AcknowledgeCompletion(e.ExecutionID, f.c1Steward, script.QueueStateCompleted, &script.ExecutionResult{ExitCode: 0, Stdout: "ok\n"}))
+			}
+		}
+	}()
+}
+
+// stageApprovedScriptRun publishes and approves the script and a one-step workflow that
+// runs it on the client device, opens a run, and returns the run id and the script.
+func (f *workflowRunFixture) stageApprovedScriptRun(t *testing.T) (string, *script.VersionedScript) {
+	t.Helper()
+	f.setMode(t, runMSP, ApprovalModeApprove)
+	vs := f.publish(t, runMSP, wfRunScript, requestedBody, nil)
+	f.approve(t, runMSP, vs)
+	f.stageApproved(t, versionedWorkflow(t, wfRunName, "1.0.0", nil, f.scriptStep("collect", wfRunScript, "1.0.0")))
+	return f.beginOK(t, f.cred, runClient1, "ticket-1"), vs
 }
 
 // hookRunGuard rebuilds the grant store over a hooking wrapper of the same config store
@@ -357,6 +432,8 @@ func (f *workflowRunFixture) executionsOfRunTenant(t *testing.T) []*workflow.Wor
 	return all
 }
 
+// waitStatus polls the execution until done accepts its status. Its limit is longer than
+// the long result wait, so a missing result is reported by the step's own error.
 func (f *workflowRunFixture) waitStatus(t *testing.T, id string, done func(workflow.ExecutionStatus) bool) *workflow.WorkflowExecution {
 	t.Helper()
 	var got *workflow.WorkflowExecution
@@ -367,7 +444,7 @@ func (f *workflowRunFixture) waitStatus(t *testing.T, id string, done func(workf
 		}
 		got = ex
 		return done(ex.Status)
-	}, 20*time.Second, 25*time.Millisecond)
+	}, completedResultWait+10*time.Second, 25*time.Millisecond)
 	return got
 }
 
@@ -503,7 +580,10 @@ func TestAutomationWorkflowRun_EditedUnpublishedVersionIsRefused(t *testing.T) {
 	noOptIn.PreapprovedForAutomation = false
 	f.approveWorkflow(t, runMSP, f.putWorkflow(t, runMSP, noOptIn))
 	rec = f.start(runID, "no-opt-in", map[string]any{"version": "1.0.0"})
-	assert.Contains(t, []int{http.StatusConflict, http.StatusForbidden}, rec.Code, rec.Body.String())
+	assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Equal(t, "APPROVAL_PENDING", codeOf(t, rec))
+	assert.Contains(t, rec.Body.String(), "This workflow version is not approved for automation: ")
+	assert.Contains(t, rec.Body.String(), "preapproved_for_automation: true")
 	assert.Empty(t, f.executionsOfRunTenant(t))
 }
 
@@ -914,36 +994,10 @@ func TestAutomationWorkflowRun_RoutesAreAdmittedAndGuarded(t *testing.T) {
 // execution read returns both.
 func TestAutomationWorkflowRun_ScriptStepOutputRecordsPinnedVersionAndHash(t *testing.T) {
 	f := newWorkflowRunFixture(t)
-	f.setMode(t, runMSP, ApprovalModeApprove)
-	vs := f.publish(t, runMSP, wfRunScript, requestedBody, nil)
+	runID, vs := f.stageApprovedScriptRun(t)
 	require.NotEmpty(t, vs.Hash)
-	f.approve(t, runMSP, vs)
-	f.approveWorkflow(t, runMSP, f.putWorkflow(t, runMSP, versionedWorkflow(t, wfRunName, "1.0.0", nil, f.scriptStep("collect", wfRunScript, "1.0.0"))))
-	require.NoError(t, f.approvals.SetMode(context.Background(), runMSP, LibraryKindWorkflow, ApprovalModeApprove, "admin"))
-	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
-
-	// The steward session: dequeue, prepare and acknowledge the one command.
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	t.Cleanup(func() { close(stop); <-done })
-	go func() {
-		defer close(done)
-		for {
-			select {
-			case <-stop:
-				return
-			case <-time.After(5 * time.Millisecond):
-			}
-			entries, err := f.queue2.DequeueForDevice(f.c1Steward)
-			if err != nil {
-				continue
-			}
-			for _, e := range entries {
-				_, _ = f.queue2.PrepareExecutionForDevice(context.Background(), f.c1Steward, runClient1, e)
-				_ = f.queue2.AcknowledgeCompletion(e.ExecutionID, f.c1Steward, script.QueueStateCompleted, &script.ExecutionResult{ExitCode: 0, Stdout: "ok\n"}) //nolint:errcheck // a cancelled entry is already terminal
-			}
-		}
-	}()
+	f.expectResults()
+	f.answerCommands(t, 0)
 
 	resp := f.startOK(t, runID, wfRunName, "1.0.0", nil)
 	ex := f.waitStatus(t, resp.ExecutionID, finished)
@@ -962,6 +1016,22 @@ func TestAutomationWorkflowRun_ScriptStepOutputRecordsPinnedVersionAndHash(t *te
 		assert.Equal(t, vs.Hash, out["script_hash"])
 		assert.NotEqual(t, script.ScriptApprovalHash(runMSP, vs), out["script_hash"])
 	}
+}
+
+// [REQUIRED TEST] A run whose steward answers later than the fixture's default result wait
+// still completes: a test that expects a result does not race that wait.
+func TestAutomationWorkflowRun_ScriptStepCompletesWhenResultArrivesAfterShortWait(t *testing.T) {
+	const answerAfter = time.Second
+	require.Greater(t, answerAfter, noResultWait)
+	f := newWorkflowRunFixture(t)
+	runID, vs := f.stageApprovedScriptRun(t)
+	f.expectResults()
+	f.answerCommands(t, answerAfter)
+
+	resp := f.startOK(t, runID, wfRunName, "1.0.0", nil)
+	ex := f.waitStatus(t, resp.ExecutionID, finished)
+	require.Equal(t, workflow.StatusCompleted, ex.Status, ex.Error)
+	f.assertPinnedEntry(t, runID, vs)
 }
 
 func TestStartGrantRun_RecordsArtifactOnGivenStoreAfterGrantStoreCleared(t *testing.T) {

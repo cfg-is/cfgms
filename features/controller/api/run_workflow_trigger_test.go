@@ -106,10 +106,10 @@ func (f *rwTriggers) assertQueuedStored(t *testing.T) {
 	t.Helper()
 	for device, site := range rwDevices {
 		var queued []*script.QueuedExecution
-		require.Eventually(t, func() bool {
+		await(t, 10*time.Millisecond, func() bool {
 			queued = f.queue.PeekForDevice(device)
 			return len(queued) > 0
-		}, 10*time.Second, 10*time.Millisecond, device)
+		}, "a command is queued for "+device)
 		require.Len(t, queued, 1, device)
 		assert.Equal(t, map[string]string{"site": site, "zone": "eu"}, queued[0].Parameters,
 			"the stored literal value and this device's DNA-bound value, never the event's")
@@ -123,11 +123,11 @@ func (f *rwTriggers) assertQueuedStored(t *testing.T) {
 func (f *rwTriggers) finishedExec(t *testing.T, id string) *workflow.WorkflowExecution {
 	t.Helper()
 	var exec *workflow.WorkflowExecution
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		var err error
 		exec, err = f.engine.GetExecution(context.Background(), publishTenant, id)
 		return err == nil && exec.GetStatus() != workflow.StatusRunning && exec.GetStatus() != workflow.StatusPending
-	}, 10*time.Second, 10*time.Millisecond)
+	}, "the execution has left running")
 	return exec
 }
 
@@ -206,10 +206,10 @@ func TestRunWorkflowTrigger_EventPayloadNeverSetsRunInputs(t *testing.T) {
 	f.assertQueuedStored(t)
 
 	var fired *trigger.Trigger
-	require.Eventually(t, func() bool {
+	await(t, 10*time.Millisecond, func() bool {
 		fired, err = f.mgr.GetTrigger(context.WithValue(context.Background(), ctxkeys.TenantID, publishTenant), tr.ID)
 		return err == nil && fired.LastFire != nil && len(fired.LastFire.ExecutionIDs) == 1
-	}, 10*time.Second, 10*time.Millisecond)
+	}, "the trigger has fired one execution")
 	done := f.finishedExec(t, fired.LastFire.ExecutionIDs[0])
 	require.Equal(t, workflow.StatusCompleted, done.GetStatus(), done.GetError())
 	for k, v := range storedInputs() {
@@ -367,4 +367,43 @@ func TestRunWorkflowTrigger_RunOfATriggerStartsAPublishedScriptRunThroughTheRela
 	refusal = check("1.0.0")
 	require.NotNil(t, refusal, "a publish that no longer stands is refused")
 	assert.Equal(t, trigger.FireReasonVersionNotVerified, refusal.Reason)
+}
+
+// A trigger's run now of a script's one-step workflow is unchanged by the person's
+// run signature (Epic #6900): POST /api/v1/triggers/{id}/execute still takes the
+// trigger:manage presence tap, needs no run signature, and its entries carry none.
+func TestRunWorkflowTrigger_RunNowOfATriggerStillTakesTheTapAndNoSignature(t *testing.T) {
+	f := newRWTriggers(t)
+	tr := f.created(t, map[string]interface{}{
+		"name": "on-demand-probe", "type": "schedule", "variables": storedInputs(),
+		"schedule": map[string]interface{}{"cron_expression": "0 2 * * *", "timezone": "UTC", "enabled": true},
+	})
+	gated := mux.NewRouter()
+	f.srv.workflowHandler.RegisterTriggerRoutes(gated.PathPrefix("/api/v1/triggers").Subrouter(), f.srv.requirePermission)
+	owner := *f.person
+	owner.Permissions = append(append([]string(nil), f.person.Permissions...), "trigger:manage", "workflow:execute")
+	runNow := func(tap bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/triggers/"+tr.ID+"/execute", bytes.NewReader([]byte(`{}`)))
+		req.Header.Set("Content-Type", "application/json")
+		req = withPrincipal(req, &owner)
+		if tap {
+			req.Header.Set(presenceTokenHeader, mintPresenceTokenFor(t, f.srv, owner.ID, req, "trigger:manage"))
+		}
+		rec := httptest.NewRecorder()
+		gated.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := runNow(false)
+	require.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Header().Get("WWW-Authenticate"), `presence="required"`)
+	assert.Zero(t, f.queue.GetTotalQueueDepth())
+
+	rec = runNow(true)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	f.assertQueuedStored(t)
+	for device := range rwDevices {
+		_, signed := f.queue.PeekForDevice(device)[0].PersonRunSignature()
+		assert.False(t, signed, device)
+	}
 }

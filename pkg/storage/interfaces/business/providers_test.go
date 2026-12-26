@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -251,6 +252,41 @@ func TestStewardStoreContract_DeregisteredReleasesDeviceID(t *testing.T) {
 	t.Run("database", func(t *testing.T) {
 		assertDeregisteredStewardReleasesDeviceID(t, newContractDatabaseStewardStoreOrSkip(t))
 	})
+}
+
+// assertHeartbeatEndsOnlyLost: a heartbeat moves a lost record to active and keeps
+// every other status, whoever set it.
+func assertHeartbeatEndsOnlyLost(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	for status, want := range map[business.StewardStatus]business.StewardStatus{
+		business.StewardStatusLost:         business.StewardStatusActive,
+		business.StewardStatusRegistered:   business.StewardStatusRegistered,
+		business.StewardStatusActive:       business.StewardStatusActive,
+		business.StewardStatusTampered:     business.StewardStatusTampered,
+		business.StewardStatusDeregistered: business.StewardStatusDeregistered,
+		business.StewardStatusRevoked:      business.StewardStatusRevoked,
+		business.StewardStatusArchived:     business.StewardStatusArchived,
+		business.StewardStatusDormant:      business.StewardStatusDormant,
+	} {
+		id := "steward-hb-" + string(status) + "-" + suffix
+		require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, "tenant-hb-"+suffix, "dev-hb-"+string(status)+"-"+suffix)))
+		require.NoError(t, store.UpdateStewardStatus(ctx, id, status))
+		require.NoError(t, store.UpdateHeartbeat(ctx, id, "v3.0.0"))
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, want, got.Status, "status after a heartbeat of a %s steward", status)
+		assert.Equal(t, "v3.0.0", got.Version)
+	}
+}
+
+// TestStewardStoreContract_HeartbeatEndsOnlyLost runs the contract across all three
+// StewardStore providers.
+func TestStewardStoreContract_HeartbeatEndsOnlyLost(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractDatabaseStewardStoreOrSkip(t)) })
 }
 
 // assertHealthReasonsRoundTrip is the Issue #5651 contract: SetHealthReasons is
@@ -572,6 +608,219 @@ func TestStewardStoreContract_LauncherIdentity(t *testing.T) {
 	})
 }
 
+// assertStewardRunRoundTrip is the last run contract: RecordRun is read back by
+// GetSteward and by every list path and changes nothing else on the record, a
+// later report replaces it, an older report is refused while the stored one was
+// received less than 10 minutes before and applies after that, RegisterSteward
+// persists a result, UpdateStewardTenant strips its details, a report after it keeps
+// them only for a configuration of the new tenant, and an unknown
+// steward reports ErrStewardNotFound.
+func assertStewardRunRoundTrip(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	tenant := "tenant-run-" + suffix
+	id := "steward-run-" + suffix
+	require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, tenant, "dev-run-"+suffix)))
+
+	before, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Nil(t, before.LastRun)
+
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	failed := business.StewardRunResult{
+		ReportedAt: base, ReceivedAt: base.Add(time.Second), ConfigVersion: "v7", Status: "ERROR",
+		NotApplied:        []business.StewardResourceNotApplied{{Resource: "motd", Module: "file", Reason: "no such directory"}},
+		NotAppliedOmitted: 3, TenantID: tenant,
+	}
+	record := func(run business.StewardRunResult) bool {
+		run.ConfigID = business.StewardConfigID(tenant, "c0")
+		applied, err := store.RecordRun(ctx, id, run)
+		require.NoError(t, err)
+		return applied
+	}
+	stored := func() *business.StewardRunResult {
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		return got.LastRun
+	}
+	require.True(t, record(failed))
+	after, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, &failed, after.LastRun)
+	after.LastRun = nil
+	assert.Equal(t, before, after, "RecordRun must change no other field")
+
+	byStatus, err := store.ListStewardsByStatus(ctx, before.Status)
+	require.NoError(t, err)
+	all, err := store.ListStewards(ctx)
+	require.NoError(t, err)
+	seen, err := store.GetStewardsSeen(ctx, before.LastSeen.Add(-time.Hour))
+	require.NoError(t, err)
+	byDevice, err := store.GetStewardByDeviceID(ctx, "dev-run-"+suffix)
+	require.NoError(t, err)
+	forTenant, err := store.GetStewardByDeviceIDForTenant(ctx, "dev-run-"+suffix, tenant)
+	require.NoError(t, err)
+	assert.Equal(t, &failed, byDevice.LastRun)
+	assert.Equal(t, &failed, forTenant.LastRun)
+	for name, list := range map[string][]*business.StewardRecord{"by status": byStatus, "all": all, "seen": seen} {
+		found := false
+		for _, r := range list {
+			if r.ID == id {
+				found = true
+				assert.Equal(t, &failed, r.LastRun, name)
+			}
+		}
+		assert.True(t, found, name)
+	}
+
+	clean := business.StewardRunResult{ReportedAt: base.Add(time.Minute), ReceivedAt: base.Add(time.Minute), Status: "OK", TenantID: tenant}
+	require.True(t, record(clean))
+	assert.Equal(t, &clean, stored())
+
+	older := failed
+	older.ReceivedAt = clean.ReceivedAt.Add(10*time.Minute - time.Second)
+	assert.False(t, record(older), "an older report within the period is refused")
+	assert.Equal(t, &clean, stored())
+
+	older.ReceivedAt = clean.ReceivedAt.Add(10 * time.Minute)
+	assert.True(t, record(older), "an older report counts after the period")
+	assert.Equal(t, &older, stored())
+
+	given := contractStewardRec("steward-run-reg-"+suffix, tenant, "dev-run2-"+suffix)
+	given.LastRun = &failed
+	require.NoError(t, store.RegisterSteward(ctx, given))
+	got, err := store.GetSteward(ctx, given.ID)
+	require.NoError(t, err)
+	assert.Equal(t, &failed, got.LastRun)
+
+	// A move keeps that the run was incomplete and drops what it contained.
+	movedTo := "tenant-run-to-" + suffix
+	require.NoError(t, store.UpdateStewardTenant(ctx, given.ID, tenant, movedTo))
+	got, err = store.GetSteward(ctx, given.ID)
+	require.NoError(t, err)
+	assert.Equal(t, movedTo, got.TenantID)
+	assert.Equal(t, &business.StewardRunResult{ReportedAt: failed.ReportedAt, ReceivedAt: failed.ReceivedAt,
+		Status: "ERROR", NotAppliedOmitted: 4}, got.LastRun)
+	assert.True(t, got.LastRun.Incomplete())
+	assertRunsAfterMove(t, store, given.ID, tenant, movedTo, failed)
+
+	_, err = store.RecordRun(ctx, "ghost-"+suffix, clean)
+	assert.ErrorIs(t, err, business.ErrStewardNotFound)
+}
+
+// assertRunsAfterMove requires that a steward that moved from tenant from to tenant
+// to keeps the details of a report only when it is of a configuration of to, in any
+// order of the reports.
+func assertRunsAfterMove(t *testing.T, store business.StewardStore, id, from, to string, run business.StewardRunResult) {
+	t.Helper()
+	at := run.ReportedAt
+	for _, step := range []struct {
+		name, configID string
+		named          bool
+	}{
+		{"queued run of the previous tenant", business.StewardConfigID(from, "c1"), false},
+		{"steward that names no configuration", "", false},
+		{"identifier without a tenant", "c1", false},
+		{"run of the new tenant", business.StewardConfigID(to, "c1"), true},
+		{"late run of the previous tenant", business.StewardConfigID(from, "c1"), false},
+		{"next run of the new tenant", business.StewardConfigID(to, "c2"), true},
+	} {
+		at = at.Add(time.Minute)
+		run.ReportedAt, run.ReceivedAt, run.ConfigID = at, at, step.configID
+		applied, err := store.RecordRun(context.Background(), id, run)
+		require.NoError(t, err)
+		require.True(t, applied, step.name)
+		got, err := store.GetSteward(context.Background(), id)
+		require.NoError(t, err)
+
+		want := business.StewardRunResult{ReportedAt: at, ReceivedAt: at, Status: run.Status,
+			NotAppliedOmitted: len(run.NotApplied) + run.NotAppliedOmitted}
+		if step.named {
+			want = run
+			want.ConfigID = ""
+		}
+		want.TenantID = to
+		assert.Equal(t, &want, got.LastRun, step.name)
+	}
+}
+
+func TestStewardStoreContract_LastRun(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
+
+func TestStewardRunResult_Incomplete(t *testing.T) {
+	var none *business.StewardRunResult
+	assert.False(t, none.Incomplete())
+	assert.False(t, (&business.StewardRunResult{Status: "OK"}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "ERROR"}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "OK", NotAppliedOmitted: 1}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "RETRY_EXHAUSTED"}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "OK",
+		NotApplied: []business.StewardResourceNotApplied{{Resource: "r"}}}).Incomplete())
+}
+
+func TestDecodeStewardRun_UnreadableIsNotCompliantUntilTheNextReport(t *testing.T) {
+	assert.Nil(t, business.DecodeStewardRun("", "t"))
+	for _, stored := range []string{"not json", "{}", "null"} {
+		run := business.DecodeStewardRun(stored, "t")
+		assert.True(t, run.Incomplete(), stored)
+		assert.True(t, business.StewardRunSupersedes(run, business.StewardRunResult{ReportedAt: time.Now(), Status: "OK"}), stored)
+	}
+}
+
+func TestEncodeStewardRun_DoesNotGrowMarkup(t *testing.T) {
+	reason := strings.Repeat("<&>", 100)
+	run := &business.StewardRunResult{Status: "ERROR", TenantID: "t", NotApplied: []business.StewardResourceNotApplied{{Resource: "r", Reason: reason}}}
+	encoded, err := business.EncodeStewardRun(run)
+	require.NoError(t, err)
+	assert.Contains(t, encoded, reason)
+	assert.Equal(t, run, business.DecodeStewardRun(encoded, "t"))
+}
+
+// A controller version that does not know the last run moves a steward without
+// changing the stored result.
+func TestDecodeStewardRun_OfAnotherTenantHasNoDetails(t *testing.T) {
+	encoded, applied, err := business.ApplyStewardRun("", "from", business.StewardRunResult{
+		Status: "ERROR", ReceivedAt: time.Now(), ConfigID: business.StewardConfigID("from", "c1"),
+		NotApplied: []business.StewardResourceNotApplied{{Resource: "r", Module: "file", Reason: "x"}}})
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Len(t, business.DecodeStewardRun(encoded, "from").NotApplied, 1)
+
+	stored := business.DecodeStewardRun(encoded, "to")
+	assert.Empty(t, stored.NotApplied)
+	assert.Equal(t, 1, stored.NotAppliedOmitted)
+}
+
+// Only a report that names a configuration of the record's tenant keeps its details,
+// whatever the record says about earlier runs.
+func TestNextStewardRun_KeepsDetailsOnlyForTheTenantOfTheConfiguration(t *testing.T) {
+	const tenant = "tenant-a"
+	previous := &business.StewardRunResult{Status: "ERROR", TenantID: tenant}
+	for _, tc := range []struct {
+		name, recordTenant, configID string
+		named                        bool
+	}{
+		{"identifier of the tenant", tenant, business.StewardConfigID(tenant, "c1"), true},
+		{"identifier of another tenant", tenant, business.StewardConfigID("tenant-b", "c1"), false},
+		{"no identifier", tenant, "", false},
+		{"identifier without a tenant", tenant, "c1", false},
+		{"record without a tenant", "", business.StewardConfigID("", "c1"), false},
+	} {
+		for _, existing := range []*business.StewardRunResult{nil, previous} {
+			run := business.StewardRunResult{Status: "ERROR", ReceivedAt: time.Now(), ConfigID: tc.configID,
+				NotApplied: []business.StewardResourceNotApplied{{Resource: "r", Module: "file", Reason: "x"}}}
+			next := business.NextStewardRun(existing, tc.recordTenant, run)
+			assert.True(t, next.Incomplete(), tc.name)
+			assert.Equal(t, 1, len(next.NotApplied)+next.NotAppliedOmitted, tc.name)
+			assert.Equal(t, tc.named, len(next.NotApplied) == 1, tc.name)
+		}
+	}
+}
+
 // assertRebindStewardIdentityIf is the Issue #5722 contract: the compare-and-swap
 // rebind applies only while the stored identity key equals the expected old key,
 // reports ErrIdentityKeyChanged otherwise without changing anything, lets exactly
@@ -819,5 +1068,110 @@ func TestAuditStoreContract_AppendChainedEntry(t *testing.T) {
 	t.Run("database", func(t *testing.T) {
 		store := newContractDatabaseAuditStoreOrSkip(t)
 		assertAuditChainAppendGapFreeAndLinked(t, store)
+	})
+}
+
+// TestTriggerStoreContract_ConfigUpgrade runs the shared TriggerConfigUpgradeStore
+// contract against every provider that has a trigger store.
+func TestTriggerStoreContract_ConfigUpgrade(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		store, err := (&sqlite.SQLiteProvider{}).CreateTriggerStore(map[string]interface{}{"path": ":memory:"})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		allowed, err := store.(business.TriggerConfigUpgradeStore).SealedConfigAllowed(context.Background())
+		require.NoError(t, err)
+		assert.True(t, allowed, "one controller owns the database")
+		business.TriggerConfigUpgradeStoreContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		business.TriggerConfigUpgradeStoreContract(t, newContractDatabaseTriggerStoreOrSkip(t))
+	})
+}
+
+// TestNonceStoreContract_Expiry runs the shared expiry contract against every provider
+// that has a nonce store.
+func TestNonceStoreContract_Expiry(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) {
+		store, err := flatfile.NewFlatFileNonceStore(t.TempDir())
+		require.NoError(t, err)
+		business.NonceStoreExpiryContract(t, store)
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		store, err := (&sqlite.SQLiteProvider{}).CreateNonceStore(map[string]interface{}{"path": ":memory:"})
+		require.NoError(t, err)
+		if closer, ok := store.(interface{ Close() error }); ok {
+			t.Cleanup(func() { _ = closer.Close() })
+		}
+		business.NonceStoreExpiryContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		store, err := newContractDatabaseProviderOrSkip(t).CreateNonceStore(contractDatabaseConfig())
+		require.NoError(t, err)
+		business.NonceStoreExpiryContract(t, store)
+	})
+}
+
+// newContractDatabaseTriggerStoreOrSkip returns a trigger store that the database
+// provider opened, or skips as newContractDatabaseStewardStoreOrSkip does. The store
+// answers from the schema version record, which only the provider creates.
+func newContractDatabaseTriggerStoreOrSkip(t *testing.T) business.TriggerStore {
+	t.Helper()
+	store, err := newContractDatabaseProviderOrSkip(t).CreateTriggerStore(contractDatabaseConfig())
+	require.NoError(t, err)
+	return store
+}
+
+// newContractDatabaseProviderOrSkip returns a database provider for
+// contractDatabaseConfig, or skips as newContractDatabaseStewardStoreOrSkip does.
+func newContractDatabaseProviderOrSkip(t *testing.T) *database.DatabaseProvider {
+	t.Helper()
+	newContractDatabaseStewardStoreOrSkip(t)
+	provider := &database.DatabaseProvider{}
+	t.Cleanup(func() { _ = provider.Close() })
+	return provider
+}
+
+func contractDatabaseConfig() map[string]interface{} {
+	port := 5432
+	if p, err := strconv.Atoi(os.Getenv("CFGMS_TEST_DB_PORT")); err == nil {
+		port = p
+	}
+	return map[string]interface{}{
+		"host": "localhost", "port": port, "database": "cfgms_test", "username": "cfgms_test",
+		"password": os.Getenv("CFGMS_TEST_DB_PASSWORD"), "sslmode": "disable",
+	}
+}
+
+// TestWorkflowExecutionStoreContract_Cleanup runs the shared
+// WorkflowExecutionCleanupStore contract against every provider that implements it.
+func TestWorkflowExecutionStoreContract_Cleanup(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "executions.db")
+		store, err := (&sqlite.SQLiteProvider{}).CreateWorkflowExecutionStore(map[string]interface{}{"path": path})
+		require.NoError(t, err)
+		sqliteStore, ok := store.(*sqlite.SQLiteWorkflowExecutionStore)
+		require.True(t, ok)
+		t.Cleanup(func() {
+			require.NoError(t, sqliteStore.Close())
+			// SQLite removes the log with the last connection. Windows does not remove an
+			// open file, so a connection left open fails the test only there.
+			require.NoFileExists(t, path+"-wal", "a connection to the database is still open")
+		})
+		business.WorkflowExecutionCleanupStoreContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		newContractDatabaseStewardStoreOrSkip(t)
+		port := 5432
+		if p, err := strconv.Atoi(os.Getenv("CFGMS_TEST_DB_PORT")); err == nil {
+			port = p
+		}
+		provider := &database.DatabaseProvider{}
+		t.Cleanup(func() { _ = provider.Close() })
+		store, err := provider.CreateWorkflowExecutionStore(map[string]interface{}{
+			"host": "localhost", "port": port, "database": "cfgms_test", "username": "cfgms_test",
+			"password": os.Getenv("CFGMS_TEST_DB_PASSWORD"), "sslmode": "disable",
+		})
+		require.NoError(t, err)
+		business.WorkflowExecutionCleanupStoreContract(t, store)
 	})
 }

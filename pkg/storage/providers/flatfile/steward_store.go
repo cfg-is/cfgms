@@ -77,6 +77,7 @@ func (s *FlatFileStewardStore) readSteward(stewardID string) (*business.StewardR
 	if err := json.Unmarshal(raw, &record); err != nil {
 		return nil, fmt.Errorf("flatfile: failed to unmarshal steward record: %w", err)
 	}
+	record.LastRun = record.LastRun.ForTenant(record.TenantID)
 	return &record, nil
 }
 
@@ -117,6 +118,7 @@ func (s *FlatFileStewardStore) RegisterSteward(_ context.Context, record *busine
 	now := time.Now().UTC()
 	r := *record
 	r.Capabilities = record.Capabilities.Clone()
+	r.LastRun = record.LastRun.Clone()
 	r.RegisteredAt = now
 	r.LastSeen = now
 	if r.Status == "" {
@@ -148,7 +150,7 @@ func (s *FlatFileStewardStore) checkDeviceIDConflict(record *business.StewardRec
 }
 
 // UpdateHeartbeat records a heartbeat for the steward, updating last_heartbeat_at and last_seen.
-// An empty version leaves the stored version unchanged.
+// An empty version leaves the stored version unchanged. A lost record becomes active.
 func (s *FlatFileStewardStore) UpdateHeartbeat(_ context.Context, stewardID, version string) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
@@ -162,6 +164,9 @@ func (s *FlatFileStewardStore) UpdateHeartbeat(_ context.Context, stewardID, ver
 	record.LastSeen = now
 	if version != "" {
 		record.Version = version
+	}
+	if record.Status == business.StewardStatusLost {
+		record.Status = business.StewardStatusActive
 	}
 	return s.writeSteward(record)
 }
@@ -277,6 +282,7 @@ func (s *FlatFileStewardStore) readAllStewards() ([]*business.StewardRecord, err
 		if err := json.Unmarshal(raw, &record); err != nil {
 			continue // skip malformed files
 		}
+		record.LastRun = record.LastRun.ForTenant(record.TenantID)
 		records = append(records, &record)
 	}
 	return records, nil
@@ -432,6 +438,27 @@ func (s *FlatFileStewardStore) DeclareCapabilities(_ context.Context, stewardID,
 	return true, nil
 }
 
+// RecordRun replaces the steward's last run result unless run is older than the
+// stored one; the compare and the write happen under one lock.
+func (s *FlatFileStewardStore) RecordRun(_ context.Context, stewardID string, run business.StewardRunResult) (bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	record, err := s.readSteward(stewardID)
+	if err != nil {
+		return false, err
+	}
+	next := business.NextStewardRun(record.LastRun, record.TenantID, run)
+	if next == nil {
+		return false, nil
+	}
+	record.LastRun = next
+	if err := s.writeSteward(record); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // SetStewardProvenance replaces the steward's provenance baseline.
 func (s *FlatFileStewardStore) SetStewardProvenance(_ context.Context, stewardID, provenanceJSON string) error {
 	s.mutex.Lock()
@@ -513,6 +540,7 @@ func (s *FlatFileStewardStore) UpdateStewardTenant(_ context.Context, stewardID,
 		return business.ErrStewardNotFound
 	}
 	record.TenantID = newTenantID
+	record.LastRun = record.LastRun.WithoutDetails()
 	return s.writeSteward(record)
 }
 

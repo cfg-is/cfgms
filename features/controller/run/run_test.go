@@ -19,6 +19,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	_ "modernc.org/sqlite"
 )
 
@@ -105,12 +106,12 @@ func TestNewRunStoreSQLFromDSN_HappyPath(t *testing.T) {
 	t.Cleanup(func() { _ = store.Close() })
 
 	// The store must be usable: Init creates the schema, and the pool's
-	// connections carry the 15000 ms busy_timeout from the DSN.
+	// connections carry the busy_timeout from the DSN.
 	require.NoError(t, store.Init(context.Background()), "Init must succeed on store from DSN")
 
 	var busyTimeout int
 	require.NoError(t, store.db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
-	assert.Equal(t, 15000, busyTimeout, "busy_timeout must be 15000 ms on a connection from the constructor's pool")
+	assert.Equal(t, int(sqlitefile.LockWait.Milliseconds()), busyTimeout, "busy_timeout on a connection from the constructor's pool")
 
 	// And the store must accept writes via the normal API.
 	require.NoError(t, store.CreateRun(sampleRun("run-dsn-1", "tenant-dsn")))
@@ -632,7 +633,7 @@ func TestManager_RecordActionResult_ExpiredJobKeepsResultCode(t *testing.T) {
 	job := sampleJob("job-late-2", "run-late-2", "dev-a")
 	job.Status = JobStatusPending
 	require.NoError(t, store.CreateJob(job))
-	changed, err := store.ExpireJobIfStatus("job-late-2", JobStatusPending, ResultCodeExpired, time.Now().UTC())
+	changed, err := store.ExpireJobIfStatus("job-late-2", JobStatusPending, ResultCodeExpired, "", time.Now().UTC())
 	require.NoError(t, err)
 	require.True(t, changed)
 
@@ -1034,7 +1035,7 @@ func TestNewRunStoreSQLFromDSN_BusyTimeoutOnEveryPooledConnection(t *testing.T) 
 	for i, c := range conns {
 		var busyTimeout int
 		require.NoError(t, c.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&busyTimeout))
-		assert.Equal(t, 15000, busyTimeout, "pooled connection %d", i)
+		assert.Equal(t, int(sqlitefile.LockWait.Milliseconds()), busyTimeout, "pooled connection %d", i)
 	}
 }
 

@@ -33,13 +33,9 @@ func (e *Engine) executeForStep(ctx context.Context, step Step, execution *Workf
 		return fmt.Errorf("invalid end value: %w", err)
 	}
 
-	stepValue := 1
-	if step.Loop.Step != nil {
-		resolvedStep, err := e.resolveLoopValue(step.Loop.Step, execution)
-		if err != nil {
-			return fmt.Errorf("invalid step value: %w", err)
-		}
-		stepValue = resolvedStep
+	stepValue, err := e.resolveLoopStep(step.Loop, execution)
+	if err != nil {
+		return err
 	}
 
 	// Safety check for maximum iterations
@@ -50,10 +46,7 @@ func (e *Engine) executeForStep(ctx context.Context, step Step, execution *Workf
 
 	e.logger.Info("Starting for loop",
 		"step", step.Name,
-		"variable", step.Loop.Variable,
-		"start", start,
-		"end", end,
-		"step", stepValue)
+		"variable", step.Loop.Variable)
 
 	// Execute loop
 	iterations := 0
@@ -79,15 +72,15 @@ func (e *Engine) executeForStep(ctx context.Context, step Step, execution *Workf
 				switch loopErr.Type {
 				case LoopControlBreak:
 					// Break out of the loop
-					e.logger.Debug("Breaking out of for loop", "step", loopErr.StepName, "iteration", i)
+					e.logger.Debug("Breaking out of for loop", "step", loopErr.StepName, "iterations", iterations)
 					goto forLoopComplete // Use goto to break out of the for loop
 				case LoopControlContinue:
 					// Continue to next iteration
-					e.logger.Debug("Continuing for loop", "step", loopErr.StepName, "iteration", i)
+					e.logger.Debug("Continuing for loop", "step", loopErr.StepName, "iterations", iterations)
 					continue
 				}
 			}
-			return fmt.Errorf("for loop iteration %d failed: %w", i, err)
+			return fmt.Errorf("for loop failed at iteration %d: %w", iterations, err)
 		}
 	}
 
@@ -278,6 +271,18 @@ foreachLoopComplete:
 		"iterations", len(items))
 
 	return nil
+}
+
+// resolveLoopStep returns the increment of a for loop, 1 when none is set.
+func (e *Engine) resolveLoopStep(loop *LoopConfig, execution *WorkflowExecution) (int, error) {
+	if loop.Step == nil {
+		return 1, nil
+	}
+	value, err := e.resolveLoopValue(loop.Step, execution)
+	if err != nil {
+		return 0, fmt.Errorf("invalid step value: %w", err)
+	}
+	return value, nil
 }
 
 // resolveLoopValue resolves a loop value from variables or returns the literal value

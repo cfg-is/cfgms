@@ -19,6 +19,7 @@ import (
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
+	"github.com/cfgis/cfgms/pkg/cache"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -33,7 +34,13 @@ type WorkflowHandler struct {
 	triggerManager trigger.TriggerManager
 	triggerAPI     *trigger.APIHandler
 	logger         logging.Logger
-	fleetQuery     fleet.FleetQuery // Issue #609: fleet query for script dispatch targeting
+	// publicationStates keeps the publication states the workflow and trigger lists
+	// show, and the detail a refusal adds, for a short time. It never decides a start.
+	publicationStates *cache.Cache
+	// mayListWorkflowsFn reports whether a run's authority may list workflows in a
+	// tenant (SetWorkflowListCheck).
+	mayListWorkflowsFn func(ctx context.Context, origin business.RunOrigin, tenantID string) bool
+	fleetQuery         fleet.FleetQuery // Issue #609: fleet query for script dispatch targeting
 	// requirePermFn gates workflow routes by permission. When nil, routes are ungated (test use only).
 	// Wired from Server.requirePermission via SetRequirePermFn in SetWorkflowHandler (Issue #2725).
 	requirePermFn func(resourceType, action string) func(http.Handler) http.Handler
@@ -73,7 +80,11 @@ type WorkflowHandler struct {
 	// (script-run-<id>, Epic #6900) from the script library; it is never read from the
 	// workflow store (Server, wired in SetWorkflowHandler). While unset, a run of such a
 	// name is refused.
-	scriptRuns      scriptRunDeriver
+	scriptRuns scriptRunDeriver
+	// runSignatures verifies a person's run signature on a run now of a library
+	// script (Server, wired in SetWorkflowHandler). While unset a request that
+	// carries one is refused.
+	runSignatures   runSignatureVerifier
 	fanoutTargetsFn func(w http.ResponseWriter, r *http.Request, req fanoutTargetRequest) (fanoutTargetSet, fanoutTargetOutcome)
 	fanoutRecheckFn func(r *http.Request, own, target string) bool
 	// fanoutsStarting holds the caller tenants with a fan-out being started in this
@@ -93,6 +104,8 @@ func NewWorkflowHandler(
 		configStore:    configStore,
 		triggerManager: triggerManager,
 		logger:         logger,
+
+		publicationStates: workflow.NewPublicationStateStore(),
 	}
 	if triggerManager != nil {
 		h.triggerAPI = trigger.NewAPIHandler(triggerManager)
@@ -526,6 +539,10 @@ type workflowListItem struct {
 	TriggerCount        int                    `json:"trigger_count"`
 	EnabledTriggerCount int                    `json:"enabled_trigger_count"`
 	LastExecution       *workflowLastExecution `json:"last_execution"`
+	// PublicationState says whether the entry's publication verifies now, its bound
+	// versions included, and if not why (listPublicationState). It is absent for a version
+	// with no publication and for an entry an ancestor shares.
+	PublicationState *workflow.PublicationState `json:"publication_state,omitempty"`
 }
 
 // handleListWorkflows handles GET /api/v1/workflows
@@ -556,12 +573,14 @@ func (h *WorkflowHandler) handleListWorkflows(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	lookup := h.listPublicationLookup()
 	items := workflowListItems(rs, workflows, ownShares, func(entry workflow.InheritedWorkflow) workflowListItem {
 		name := entry.Workflow.Name
 		return workflowListItem{
 			TriggerCount:        triggerCounts[name],
 			EnabledTriggerCount: enabledCounts[name],
 			LastExecution:       lastRuns.of(entry),
+			PublicationState:    listPublicationState(r.Context(), rs, entry, lookup, h.publicationStates),
 		}
 	})
 
@@ -569,6 +588,69 @@ func (h *WorkflowHandler) handleListWorkflows(w http.ResponseWriter, r *http.Req
 		"workflows": items,
 		"count":     len(items),
 	})
+}
+
+// listPublicationLookup is the lookup one list answer checks publications with: the
+// handler's config store and its publication verifier remembered for that answer
+// (memoVerifier), so a version several entries bind is verified once. Its Verify is nil
+// while no verifier is wired.
+func (h *WorkflowHandler) listPublicationLookup() workflow.WorkflowBindingLookup {
+	lookup := workflow.WorkflowBindingLookup{ConfigStore: h.configStore}
+	if h.verifyPublicationFn != nil {
+		lookup.Verify = memoVerifier(h.verifyPublicationFn)
+	}
+	return lookup
+}
+
+// listPublicationState is the publication state of a list entry
+// (workflow.PublicationStateOf in the tenant that holds it): none for a version with no
+// publication or an entry an ancestor shares; with the called workflows' names for an
+// entry of the tenant the request acts in, without them for an entry an ancestor holds
+// (workflow.PublicationState.WithoutNames), as a refused start answers.
+func listPublicationState(ctx context.Context, rs workflowRunScope, entry workflow.InheritedWorkflow, lookup workflow.WorkflowBindingLookup, states *cache.Cache) *workflow.PublicationState {
+	if entry.Share != nil || entry.Workflow == nil || entry.Workflow.Publication == nil {
+		return nil
+	}
+	owner := entry.OwnerTenant
+	if owner == "" {
+		owner = rs.tenant
+	}
+	state := workflow.KeptPublicationState(states, publicationStateOfKind, owner, entry.Workflow, func() *workflow.PublicationState {
+		return workflow.PublicationStateOf(ctx, owner, entry.Workflow, lookup)
+	})
+	return publicationAnswer(state, false, owner == rs.tenant)
+}
+
+// Kinds of state the handler's publicationStates keep (workflow.KeptPublicationState): workflow.PublicationStateOf of a list
+// entry, and a trigger's pinned version as a fire finds it (pinnedVersionState).
+const (
+	publicationStateOfKind = "publication"
+	pinnedVersionStateKind = "pinned"
+)
+
+// memoVerifier is verify remembered for one answer: a version, named by its tenant, name,
+// version, current canonical content hash and Publication, is verified once. It is used
+// by one goroutine.
+func memoVerifier(verify workflow.CalledVersionVerifier) workflow.CalledVersionVerifier {
+	type key struct{ tenant, name, version, contentHash, nonce, signature string }
+	seen := map[key]error{}
+	return func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error {
+		if vw == nil || vw.Publication == nil {
+			return verify(ctx, tenantID, vw)
+		}
+		hash, err := workflow.CanonicalWorkflowHash(vw)
+		if err != nil {
+			return verify(ctx, tenantID, vw)
+		}
+		p := vw.Publication
+		k := key{tenantID, vw.Name, vw.SemanticVersion.String(), hash, p.Nonce, p.Signature}
+		if err, ok := seen[k]; ok {
+			return err
+		}
+		err = verify(ctx, tenantID, vw)
+		seen[k] = err
+		return err
+	}
 }
 
 // workflowListItems builds the list rows: each entry's definition as the caller may see
@@ -585,12 +667,14 @@ func workflowListItems(rs workflowRunScope, workflows []workflow.InheritedWorkfl
 	items := make([]workflowListItem, 0, len(workflows))
 	for _, entry := range workflows {
 		wf := entry.Workflow
+		// summarize reads the definition as stored (its publication state hashes it), so
+		// it runs before the step IDs are assigned for the answer.
+		item := summarize(entry)
 		workflow.AssignStepIDs(wf.Steps)
 		origin := originOf(rs, entry, ownShares)
 		if entry.Share == nil && origin.OriginTenant == "" && sharedNames[wf.Name] {
 			origin.OriginTenant = entry.OwnerTenant
 		}
-		item := summarize(entry)
 		item.VersionedWorkflow = sharedDefinitionView(entry)
 		item.workflowOrigin = origin
 		items = append(items, item)
@@ -1020,6 +1104,14 @@ type ExecuteWorkflowRequest struct {
 	// (409 CONTENT_HASH_MISMATCH) unless the version the request resolves has exactly that
 	// content, so a client never runs content other than what it showed.
 	ContentHash string `json:"content_hash,omitempty"`
+	// RunSignature is the caller's signature over this run now of a library script
+	// (script-run-<id> only, Epic #6900), which every steward the run reaches
+	// verifies before the script starts. A person's run now of a library script
+	// requires it (requireRunSignature: it is that run's per-action proof, in place
+	// of a presence tap); an API key's carries none. The run is refused, with
+	// nothing started, unless it verifies as the caller's signature over exactly the
+	// run this request starts (admitRunSignature).
+	RunSignature *RunSignatureRequest `json:"run_signature,omitempty"`
 }
 
 // suppliedValues merges the request's variables and inputs into one map; an input
@@ -1069,6 +1161,9 @@ func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.R
 	}
 	run, ok := h.resolveManualRun(w, r, principal, rs, name, &req)
 	if !ok {
+		return
+	}
+	if !h.admitPersonRunSignature(w, r, principal, name, &run, &req) {
 		return
 	}
 	h.startManualRun(w, r, principal, run, req.suppliedValues())
@@ -1615,9 +1710,16 @@ func (h *WorkflowHandler) sendJSON(w http.ResponseWriter, status int, data inter
 	}
 }
 
-// sendError writes a JSON error response.
+// sendError writes a JSON error response. A 503 (the request cannot be decided now)
+// carries the code SERVICE_UNAVAILABLE, as the permission gate's own 503 does.
 func (h *WorkflowHandler) sendError(w http.ResponseWriter, status int, message string) {
-	h.sendJSON(w, status, map[string]interface{}{
-		"error": message,
-	})
+	body := map[string]interface{}{"error": message}
+	if status == http.StatusServiceUnavailable {
+		body["code"] = errCodeServiceUnavailable
+	}
+	h.sendJSON(w, status, body)
 }
+
+// errCodeServiceUnavailable is the code of a 503 answer: the request cannot be
+// decided now (a store, the tenant tree or a verifier could not be read).
+const errCodeServiceUnavailable = "SERVICE_UNAVAILABLE"

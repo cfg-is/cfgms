@@ -2612,12 +2612,12 @@ test_ci_path_filter_matches_workflows() {
     local -a wfs=("$xpb" "$xpb" "$pg")
     local -a lines=(
         '        go test -race -timeout=10m ./pkg/testing/storage/... ./features/controller/server/...'
-        '        go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...'
+        '        go test -v -race -p 1 -tags=integration -timeout=20m ./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/... ./features/controller/fleet/storage/...'
         '            go test -v -race -timeout=10m $(go list ./test/integration/... | grep -v "test/integration$" | grep -v "test/integration/ha$")'
     )
     local -a specs=(
         'test||./pkg/testing/storage/... ./features/controller/server/...'
-        'test|integration|./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/...'
+        'test|integration|./pkg/cert/... ./pkg/storage/providers/database/... ./features/controller/run/... ./features/controller/fleet/storage/...'
         'test||CI_TEST_PACKAGES'
     )
     local i
@@ -5325,6 +5325,380 @@ test_macos_pr_filter() {
     log_pass "macos-pr-filter.sh: closure of $(echo "$closure" | wc -l | tr -d ' ') dirs; docs skip, closure/testdata/go.mod trigger, controller test-only skips, every defect fails closed"
 }
 
+# scripts/live-launcher-pr-filter.sh against the real repository: the three live
+# launcher jobs run on a pull request only when it changes launcher or install
+# code, and the filter fails closed. Every entry of its list must match
+# something in the checkout, so a rename cannot silently empty the rule.
+test_live_launcher_pr_filter() {
+    log_test "Testing live-launcher-pr-filter.sh: every list entry exists, each entry triggers, unrelated files do not, every defect fails closed..."
+
+    local filter=scripts/live-launcher-pr-filter.sh
+    if [[ ! -f "$filter" ]]; then
+        log_fail "$filter is missing"
+        return
+    fi
+
+    local tmp
+    tmp=$(mktemp -d)
+    local entries
+    entries=$(bash "$filter" --print-entries 2>/dev/null) || entries=""
+    if [[ -z "$entries" ]]; then
+        log_fail "live-launcher-pr-filter: --print-entries printed no entries"
+        rm -rf "$tmp"
+        return
+    fi
+
+    # Each entry must match something in this checkout: a directory for a
+    # trailing '/', at least one file for a trailing '*', a file otherwise.
+    local entry prefix sample
+    local -a samples=()
+    while IFS= read -r entry; do
+        case "$entry" in
+            */)
+                if [[ ! -d "$entry" ]]; then
+                    log_fail "live-launcher-pr-filter: list entry '$entry' is not a directory in the repository"
+                    rm -rf "$tmp"
+                    return
+                fi
+                samples+=("${entry}zz_changed.go")
+                ;;
+            *\*)
+                prefix="${entry%\*}"
+                if ! compgen -G "${prefix}*" > /dev/null; then
+                    log_fail "live-launcher-pr-filter: list entry '$entry' matches no file in the repository"
+                    rm -rf "$tmp"
+                    return
+                fi
+                samples+=("${prefix}zz_changed.go")
+                ;;
+            *)
+                if [[ ! -f "$entry" ]]; then
+                    log_fail "live-launcher-pr-filter: list entry '$entry' is not a file in the repository"
+                    rm -rf "$tmp"
+                    return
+                fi
+                samples+=("$entry")
+                ;;
+        esac
+    done <<< "$entries"
+
+    # decide <file>...: the filter's stdout for that changed set.
+    decide() {
+        printf '%s\n' "$@" > "$tmp/files.txt"
+        bash "$filter" --files "$tmp/files.txt" 2>/dev/null
+    }
+    local out
+    check() {
+        local want="$1" label="$2"
+        shift 2
+        out=$(decide "$@") || out="<filter error>"
+        if [[ "$out" != "live_launcher=${want}" ]]; then
+            log_fail "live-launcher-pr-filter: ${label}: want live_launcher=${want}, got '${out}'"
+            return 1
+        fi
+    }
+
+    # An entry matches alone and beside unrelated files.
+    for sample in "${samples[@]}"; do
+        check true "entry sample ${sample}" "$sample" || { rm -rf "$tmp"; return; }
+        check true "entry sample ${sample} beside docs" docs/a.md "$sample" || { rm -rf "$tmp"; return; }
+    done
+
+    check false "docs only" docs/development/ci-test-tiers.md docs/product/vision.md || { rm -rf "$tmp"; return; }
+    check false "go.mod (the daily run covers it)" go.mod || { rm -rf "$tmp"; return; }
+    check false "go.sum (the daily run covers it)" go.sum || { rm -rf "$tmp"; return; }
+    check false "an unrelated package" pkg/cert/zz_changed.go || { rm -rf "$tmp"; return; }
+    check false "cmd/steward/main.go (not in the list)" cmd/steward/main.go || { rm -rf "$tmp"; return; }
+    check false "a sibling of a prefix entry" features/controller/api/handlers_users.go || { rm -rf "$tmp"; return; }
+    check false "a directory name that only starts like an entry" features/steward/launcherupdate_extra/zz.go || { rm -rf "$tmp"; return; }
+    check false "a CRLF-terminated unrelated name" $'pkg/cert/zz_changed.go\r' || { rm -rf "$tmp"; return; }
+    check true "a CRLF-terminated entry name" $'features/steward/launcherupdate/zz.go\r' || { rm -rf "$tmp"; return; }
+    check true "a leading ./ on an entry name" ./features/steward/launcherupdate/zz.go || { rm -rf "$tmp"; return; }
+
+    # A rename out of an entry: the new name is unrelated, the old name is not.
+    printf '%s\n' docs/new-name.md > "$tmp/files.txt"
+    printf '%s\n' features/steward/launcherupdate/old.go > "$tmp/renamed.txt"
+    out=$(bash "$filter" --files "$tmp/files.txt" --renamed "$tmp/renamed.txt" 2>/dev/null) || out="<filter error>"
+    if [[ "$out" != "live_launcher=true" ]]; then
+        log_fail "live-launcher-pr-filter: a rename out of an entry: want live_launcher=true, got '${out}'"
+        rm -rf "$tmp"; return
+    fi
+    printf '%s\n' docs/old-name.md > "$tmp/renamed.txt"
+    out=$(bash "$filter" --files "$tmp/files.txt" --renamed "$tmp/renamed.txt" 2>/dev/null) || out="<filter error>"
+    if [[ "$out" != "live_launcher=false" ]]; then
+        log_fail "live-launcher-pr-filter: a docs-to-docs rename: want live_launcher=false, got '${out}'"
+        rm -rf "$tmp"; return
+    fi
+
+    # Every defect resolves to true. The list below holds only a docs file, so
+    # a `true` cannot come from a match.
+    local defect_files="$tmp/docs-only.txt"
+    printf '%s\n' docs/a.md > "$defect_files"
+    : > "$tmp/empty.txt"
+    printf '  \n\n' > "$tmp/blank.txt"
+    want_true() {
+        local label="$1"
+        shift
+        out=$("$@" 2>/dev/null) || out="<filter error>"
+        if [[ "$out" != "live_launcher=true" ]]; then
+            log_fail "live-launcher-pr-filter: ${label}: want live_launcher=true, got '${out}'"
+            return 1
+        fi
+    }
+    want_true "an empty input list" bash "$filter" --files "$tmp/empty.txt" || { rm -rf "$tmp"; return; }
+    want_true "a whitespace-only input list" bash "$filter" --files "$tmp/blank.txt" || { rm -rf "$tmp"; return; }
+    want_true "an unreadable input list" bash "$filter" --files "$tmp/does-not-exist.txt" || { rm -rf "$tmp"; return; }
+    want_true "no --files argument" bash "$filter" || { rm -rf "$tmp"; return; }
+    want_true "--files without a value" bash "$filter" --files || { rm -rf "$tmp"; return; }
+    want_true "an unknown argument" bash "$filter" --files "$defect_files" --bogus || { rm -rf "$tmp"; return; }
+    want_true "an unreadable renamed list" bash "$filter" --files "$defect_files" --renamed "$tmp/does-not-exist.txt" || { rm -rf "$tmp"; return; }
+    want_true "a nonexistent module root" bash "$filter" --files "$defect_files" --root "$tmp/no-such-root" || { rm -rf "$tmp"; return; }
+    mkdir -p "$tmp/emptyroot"
+    want_true "a module root where no entry exists" bash "$filter" --files "$defect_files" --root "$tmp/emptyroot" || { rm -rf "$tmp"; return; }
+
+    # A root that has every entry except one: a missing entry is a defect.
+    local root="$tmp/fullroot"
+    while IFS= read -r entry; do
+        case "$entry" in
+            */) mkdir -p "$root/$entry" ;;
+            *\*) mkdir -p "$(dirname "$root/${entry%\*}")"; : > "$root/${entry%\*}zz.go" ;;
+            *) mkdir -p "$(dirname "$root/$entry")"; : > "$root/$entry" ;;
+        esac
+    done <<< "$entries"
+    out=$(bash "$filter" --files "$defect_files" --root "$root" 2>/dev/null) || out="<filter error>"
+    if [[ "$out" != "live_launcher=false" ]]; then
+        log_fail "live-launcher-pr-filter: a root with every entry and a docs-only list: want live_launcher=false, got '${out}'"
+        rm -rf "$tmp"; return
+    fi
+    local victim
+    while IFS= read -r entry; do
+        victim="$entry"
+        case "$entry" in
+            */) rm -rf "${root:?}/$entry" ;;
+            *\*) rm -f "$root/${entry%\*}"* ;;
+            *) rm -f "$root/$entry" ;;
+        esac
+        # Another entry may share a directory with the removed one; only the
+        # removed entry's own match is gone, so the root is still incomplete.
+        want_true "a root missing the entry '${victim}'" bash "$filter" --files "$defect_files" --root "$root" || { rm -rf "$tmp"; return; }
+        case "$entry" in
+            */) mkdir -p "$root/$entry" ;;
+            *\*) : > "$root/${entry%\*}zz.go" ;;
+            *) : > "$root/$entry" ;;
+        esac
+    done <<< "$entries"
+
+    # Output is exactly one line, and a `::` in a file name does not reach the
+    # log as a workflow command.
+    printf '%s\n' 'features/steward/launcherupdate/::error::x.go' > "$tmp/files.txt"
+    bash "$filter" --files "$tmp/files.txt" > "$tmp/stdout.txt" 2> "$tmp/stderr.txt" || true
+    if [[ $(wc -l < "$tmp/stdout.txt") -ne 1 ]]; then
+        log_fail "live-launcher-pr-filter: stdout is not exactly one line: '$(cat "$tmp/stdout.txt")'"
+        rm -rf "$tmp"; return
+    fi
+    if grep -qF '::error::' "$tmp/stderr.txt"; then
+        log_fail "live-launcher-pr-filter: a '::' in a changed file name reached the log unsanitized: $(head -1 "$tmp/stderr.txt")"
+        rm -rf "$tmp"; return
+    fi
+
+    rm -rf "$tmp"
+    log_pass "live-launcher-pr-filter.sh: $(wc -l <<< "$entries" | tr -d ' ') list entries all exist and each triggers; unrelated files, go.mod and go.sum skip; a rename counts by its old name; every defect, including a missing entry, fails closed"
+}
+
+# The three live launcher jobs and the PR-side Build Gate. Each job runs only
+# when changes.outputs.live_launcher is 'true'; the output is made by
+# scripts/live-launcher-pr-filter.sh and fails closed; the gate accepts a
+# skipped job only through macos-gate-rule.sh with that output. The gate step
+# is run for real, so removing the gate line of one job turns a case red.
+# $1 is the workflow file to test (default: the real one).
+test_build_gate_live_launcher_jobs() {
+    log_test "Testing the live launcher jobs run on live_launcher and build-gate-pr-stub judges each with macos-gate-rule.sh..."
+
+    local wf="${1:-.github/workflows/cross-platform-build-pr.yml}"
+    local gate changes
+    gate=$(awk '/^  build-gate-pr-stub:/ { on = 1 } on' "$wf")
+    changes=$(awk '$0 == "  changes:" { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$wf")
+    if [[ -z "$gate" || -z "$changes" ]]; then
+        log_fail "build-gate-pr-stub or changes not found in $wf"
+        return
+    fi
+
+    # job|result var|label argument (empty for the default macOS)
+    local -a jobs=(
+        "linux-launcher-guard-live|LINUX_LAUNCHER_GUARD_LIVE_RESULT| Linux"
+        "macos-launcher-guard-live|MACOS_LAUNCHER_GUARD_LIVE_RESULT|"
+        "windows-launcher-guard-live|WINDOWS_LAUNCHER_GUARD_LIVE_RESULT| Windows"
+    )
+    local row job var label jobblock
+    for row in "${jobs[@]}"; do
+        IFS='|' read -r job var label <<< "$row"
+        jobblock=$(awk -v j="  ${job}:" '$0 == j { on = 1; next } on && /^  [a-z0-9-]+:$/ { exit } on' "$wf")
+        if [[ -z "$jobblock" ]]; then
+            log_fail "${job} not found in $wf"
+            return
+        fi
+        if ! grep -qxF "    if: always() && needs.changes.outputs.live_launcher == 'true'" <<< "$jobblock"; then
+            log_fail "${job} if: is not exactly: always() && needs.changes.outputs.live_launcher == 'true'"
+            return
+        fi
+        if ! grep -qxF '    needs: changes' <<< "$jobblock"; then
+            log_fail "${job} does not need changes"
+            return
+        fi
+        if ! grep -qxF "      - ${job}" <<< "$gate"; then
+            log_fail "build-gate-pr-stub does not list ${job} in needs:"
+            return
+        fi
+        if ! grep -qF "${var}: \${{ needs.${job}.result }}" <<< "$gate"; then
+            log_fail "build-gate-pr-stub does not pass needs.${job}.result as ${var}"
+            return
+        fi
+        if ! grep -qxF "        bash scripts/macos-gate-rule.sh \"\$CHANGES_RESULT\" \"\$LIVE_LAUNCHER_CHANGES\" \"\$${var}\"${label} || fail=1" <<< "$gate"; then
+            log_fail "build-gate-pr-stub does not pass ${var} to macos-gate-rule.sh with the changes result and the live_launcher output"
+            return
+        fi
+        local row_re='echo "\| .* \| \$'"${var}"' \|"'
+        if ! grep -qE "$row_re" <<< "$gate"; then
+            log_fail "build-gate-pr-stub summary has no row for ${var}"
+            return
+        fi
+        if grep -E '^[[:space:]]*for result in ' <<< "$gate" | grep -qF "$var"; then
+            log_fail "${var} is in a for-result loop of build-gate-pr-stub"
+            return
+        fi
+    done
+    if ! grep -qF 'LIVE_LAUNCHER_CHANGES: ${{ needs.changes.outputs.live_launcher }}' <<< "$gate"; then
+        log_fail "build-gate-pr-stub does not pass needs.changes.outputs.live_launcher through env:"
+        return
+    fi
+    if ! grep -qF 'live_launcher: ${{ steps.live_launcher.outputs.live_launcher }}' <<< "$changes"; then
+        log_fail "the changes job does not export the live_launcher output from the live_launcher step"
+        return
+    fi
+
+    # The step that makes the output: runs the filter, true off pull_request,
+    # false only on a docs-only PR. Run its own script against a stand-in
+    # filter and a stand-in gh.
+    local step
+    step=$(awk '/- name: Detect launcher and install code changes/ { on = 1 } on && /^      - name: / && !/Detect launcher/ { exit } on' <<< "$changes")
+    if ! grep -qF 'bash scripts/live-launcher-pr-filter.sh --files changed_files.txt --renamed live_renamed_files.txt' <<< "$step"; then
+        log_fail "the live_launcher step does not run scripts/live-launcher-pr-filter.sh over the PR file list and the renamed list"
+        return
+    fi
+    local tmp
+    tmp=$(mktemp -d)
+    awk '/- name: Detect launcher and install code changes/ { on = 1 }
+         on && /^        run: \|/ { r = 1; next }
+         r { if ($0 ~ /^          / || $0 ~ /^[[:space:]]*$/) { sub(/^          /, ""); print } else exit }' <<< "$changes" > "$tmp/step.sh"
+    if [[ ! -s "$tmp/step.sh" ]]; then
+        log_fail "cannot extract the run: block of the live_launcher step"
+        rm -rf "$tmp"; return
+    fi
+    mkdir -p "$tmp/ws/scripts" "$tmp/bin"
+    printf '#!/bin/bash\nexit "${FAKE_GH_RC:-0}"\n' > "$tmp/bin/gh"
+    chmod +x "$tmp/bin/gh"
+    printf '#!/bin/bash\nprintf "%%s\\n" "$FAKE_OUT"\nexit "${FAKE_RC:-0}"\n' > "$tmp/ws/scripts/live-launcher-pr-filter.sh"
+    : > "$tmp/ws/changed_files.txt"
+    # step_out <event> <code> <defect> <gh exit> <filter stdout> <filter exit>
+    step_out() {
+        : > "$tmp/out"
+        (cd "$tmp/ws" && PATH="$tmp/bin:$PATH" EVENT_NAME="$1" CODE="$2" CODE_DEFECT="$3" FAKE_GH_RC="$4" FAKE_OUT="$5" FAKE_RC="$6" \
+            PR_NUMBER=1 GITHUB_REPOSITORY=acme-corp/zz GH_TOKEN=zz GITHUB_OUTPUT="$tmp/out" bash "$tmp/step.sh" >/dev/null 2>&1)
+        cat "$tmp/out"
+    }
+    local got want
+    # label|event|code|defect|gh rc|filter out|filter rc|want
+    local -a cases=(
+        "schedule|schedule|true|false|0|live_launcher=false|0|live_launcher=true"
+        "workflow_dispatch|workflow_dispatch||| 0|live_launcher=false|0|live_launcher=true"
+        "docs-only PR|pull_request|false|false|0|live_launcher=true|0|live_launcher=false"
+        "filter false|pull_request|true|false|0|live_launcher=false|0|live_launcher=false"
+        "filter true|pull_request|true|false|0|live_launcher=true|0|live_launcher=true"
+        "code output unset|pull_request||false|0|live_launcher=false|0|live_launcher=true"
+        "code output odd|pull_request|maybe|false|0|live_launcher=false|0|live_launcher=true"
+        "code defect|pull_request|true|true|0|live_launcher=false|0|live_launcher=true"
+        "rename listing fails|pull_request|true|false|1|live_launcher=false|0|live_launcher=true"
+        "filter exits non-zero|pull_request|true|false|0|live_launcher=false|1|live_launcher=true"
+        "filter prints junk|pull_request|true|false|0|maybe|0|live_launcher=true"
+        "filter prints nothing|pull_request|true|false|0||0|live_launcher=true"
+    )
+    for row in "${cases[@]}"; do
+        local c_label c_event c_code c_defect c_gh c_out c_rc
+        IFS='|' read -r c_label c_event c_code c_defect c_gh c_out c_rc want <<< "$row"
+        c_gh="${c_gh// /}"
+        got=$(step_out "$c_event" "$c_code" "$c_defect" "$c_gh" "$c_out" "$c_rc")
+        if [[ "$got" != "$want" ]]; then
+            log_fail "the live_launcher step, ${c_label}: want '${want}', got '${got}'"
+            rm -rf "$tmp"; return
+        fi
+    done
+
+    got=$(step_out pull_request true false 0 $'live_launcher=false\nlive_launcher=false' 0)
+    if [[ "$got" != "live_launcher=true" ]]; then
+        log_fail "the live_launcher step, filter prints two lines: want 'live_launcher=true', got '${got}'"
+        rm -rf "$tmp"; return
+    fi
+
+    # The gate step, run for real. Every leg result is `success` and every
+    # output `true` unless a case overrides it.
+    awk '/- name: Check PR-time Build Results/ { on = 1 }
+         on && /^      run: \|/ { r = 1; next }
+         r { if ($0 ~ /^        / || $0 ~ /^[[:space:]]*$/) { sub(/^        /, ""); print } else exit }' <<< "$gate" > "$tmp/gate.sh"
+    if [[ ! -s "$tmp/gate.sh" ]]; then
+        log_fail "cannot extract the run: block of the Build Gate step"
+        rm -rf "$tmp"; return
+    fi
+    local -a base_env=(
+        CHANGES_RESULT=success CODE_CHANGES=true MACOS_CHANGES=true LIVE_LAUNCHER_CHANGES=true
+        WIN_API_CHANGES=true WIN_CONTROLLER_CHANGES=true WIN_STEWARD_CHANGES=true WIN_CMD_CHANGES=true
+        WIN_CMD_STEWARD_CHANGES=true WIN_REST_CHANGES=true
+        WINDOWS_API_RESULT=success WINDOWS_CONTROLLER_RESULT=success WINDOWS_STEWARD_RESULT=success
+        WINDOWS_CMD_RESULT=success WINDOWS_CMD_STEWARD_1_RESULT=success WINDOWS_CMD_STEWARD_2_RESULT=success
+        WINDOWS_CMD_STEWARD_3_RESULT=success WINDOWS_CMD_STEWARD_4_RESULT=success WINDOWS_REST_RESULT=success
+        MACOS_PROVIDERS_RESULT=success MACOS_STEWARD_RESULT=success MACOS_CMD_STEWARD_1_RESULT=success
+        MACOS_CMD_STEWARD_2_RESULT=success MACOS_CMD_STEWARD_3_RESULT=success MACOS_CMD_STEWARD_4_RESULT=success
+        MACOS_REST_1_RESULT=success MACOS_REST_2_RESULT=success MACOS_BREW_LIVE_RESULT=success
+        LINUX_LAUNCHER_GUARD_LIVE_RESULT=success MACOS_LAUNCHER_GUARD_LIVE_RESULT=success
+        WINDOWS_LAUNCHER_GUARD_LIVE_RESULT=success
+    )
+    # gate_rc <VAR=value>...: the gate step's exit code with those overrides.
+    gate_rc() {
+        local rc=0
+        env "${base_env[@]}" "$@" GITHUB_STEP_SUMMARY="$tmp/summary" bash "$tmp/gate.sh" >/dev/null 2>&1 || rc=$?
+        echo "$rc"
+    }
+    # expect <pass|fail> <label> <VAR=value>...
+    expect() {
+        local want_rc="$1" label="$2" rc
+        shift 2
+        rc=$(gate_rc "$@")
+        if [[ "$want_rc" == pass && "$rc" != 0 ]] || [[ "$want_rc" == fail && "$rc" == 0 ]]; then
+            log_fail "build-gate-pr-stub, ${label}: want ${want_rc}, exit ${rc}"
+            return 1
+        fi
+    }
+    local all_skipped=(LINUX_LAUNCHER_GUARD_LIVE_RESULT=skipped MACOS_LAUNCHER_GUARD_LIVE_RESULT=skipped WINDOWS_LAUNCHER_GUARD_LIVE_RESULT=skipped)
+    local v
+    expect pass "every job succeeded" || { rm -rf "$tmp"; return; }
+    expect pass "all three skipped, live_launcher=false" "${all_skipped[@]}" LIVE_LAUNCHER_CHANGES=false || { rm -rf "$tmp"; return; }
+    for v in LINUX MACOS WINDOWS; do
+        expect pass "only ${v} skipped, live_launcher=false" "${v}_LAUNCHER_GUARD_LIVE_RESULT=skipped" LIVE_LAUNCHER_CHANGES=false || { rm -rf "$tmp"; return; }
+        expect fail "${v} skipped while live_launcher=true" "${v}_LAUNCHER_GUARD_LIVE_RESULT=skipped" LIVE_LAUNCHER_CHANGES=true || { rm -rf "$tmp"; return; }
+        expect fail "${v} skipped with an empty live_launcher" "${v}_LAUNCHER_GUARD_LIVE_RESULT=skipped" LIVE_LAUNCHER_CHANGES= || { rm -rf "$tmp"; return; }
+        expect fail "${v} skipped with an odd live_launcher" "${v}_LAUNCHER_GUARD_LIVE_RESULT=skipped" LIVE_LAUNCHER_CHANGES=maybe || { rm -rf "$tmp"; return; }
+        expect fail "${v} skipped but changes failed" "${v}_LAUNCHER_GUARD_LIVE_RESULT=skipped" LIVE_LAUNCHER_CHANGES=false CHANGES_RESULT=failure || { rm -rf "$tmp"; return; }
+        expect fail "${v} failed (live_launcher=true)" "${v}_LAUNCHER_GUARD_LIVE_RESULT=failure" || { rm -rf "$tmp"; return; }
+        expect fail "${v} failed (live_launcher=false)" "${v}_LAUNCHER_GUARD_LIVE_RESULT=failure" LIVE_LAUNCHER_CHANGES=false || { rm -rf "$tmp"; return; }
+        expect fail "${v} cancelled" "${v}_LAUNCHER_GUARD_LIVE_RESULT=cancelled" || { rm -rf "$tmp"; return; }
+    done
+    expect fail "all three skipped with an empty live_launcher" "${all_skipped[@]}" LIVE_LAUNCHER_CHANGES= || { rm -rf "$tmp"; return; }
+    # The unit legs keep their own outputs: macos=false does not skip a live job.
+    expect fail "a live job skipped because macos=false" MACOS_LAUNCHER_GUARD_LIVE_RESULT=skipped MACOS_CHANGES=false || { rm -rf "$tmp"; return; }
+    rm -rf "$tmp"
+
+    log_pass "the three live launcher jobs run on live_launcher; the live_launcher step fails closed; build-gate-pr-stub accepts a skipped job only when changes succeeded and the output is exactly false, and fails on a failed or cancelled job"
+}
+
 # scripts/agent-image-filter.sh (Issue #6228): the real Agent Image Build must
 # run when a file the Dockerfile COPYs from the cfgms context changes.
 test_agent_image_filter() {
@@ -6351,6 +6725,8 @@ DISPATCH_TABLE=(
     "test_macos_groups_cover_exactly_shipped_packages:core"
     "test_macos_gate_rule:core"
     "test_macos_pr_filter:core"
+    "test_live_launcher_pr_filter:core"
+    "test_build_gate_live_launcher_jobs:core"
     "test_windows_pr_filter:core"
     "test_build_gate_windows_legs:core"
     "test_agent_image_filter:core"

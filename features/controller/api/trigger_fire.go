@@ -13,6 +13,7 @@ import (
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
+	"github.com/cfgis/cfgms/pkg/cache"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
@@ -42,6 +43,9 @@ const triggerFireAuditAction = "trigger.fire"
 var (
 	errPinnedVersionNotFound    = errors.New("pinned workflow version not found")
 	errPinnedVersionNotVerified = errors.New("pinned workflow version is not published")
+	// errPinnedVersionCallsUnbound: the version calls other workflows and its
+	// Publication binds none of them (callsUnbound): published before bindings existed.
+	errPinnedVersionCallsUnbound = errors.New("pinned workflow version calls workflows its publication does not bind")
 )
 
 // loadPublishedVersion loads exactly version of name from tenantID's workflow store,
@@ -49,10 +53,11 @@ var (
 // hash (the hash the Publication covers, workflow.CanonicalWorkflowHash) and the tenant
 // that owns it. It is the one "load version X and verify its Publication" step of both
 // the trigger set-up check (which pins the hash) and the start check (which compares
-// it). An unparsable version or a missing one is errPinnedVersionNotFound; a version
-// without a Publication, whose Publication no longer verifies or whose content cannot be
-// hashed is errPinnedVersionNotVerified. A script-run workflow is never read from the
-// store: it is derived from the script library (loadScriptRunVersion).
+// it). An unparsable version or a missing one is errPinnedVersionNotFound; a version that
+// calls other workflows its Publication does not bind is errPinnedVersionCallsUnbound; a
+// version without a Publication, whose Publication no longer verifies or whose content
+// cannot be hashed is errPinnedVersionNotVerified. A script-run workflow is never read
+// from the store: it is derived from the script library (loadScriptRunVersion).
 func (s *Server) loadPublishedVersion(ctx context.Context, store cfgconfig.ConfigStore, tenantID, name, version string) (*workflow.VersionedWorkflow, string, string, error) {
 	if scriptID, ok := scriptRunID(name); ok {
 		return s.loadScriptRunVersion(ctx, tenantID, scriptID, version)
@@ -64,6 +69,9 @@ func (s *Server) loadPublishedVersion(ctx context.Context, store cfgconfig.Confi
 	vw, err := workflow.NewWorkflowStore(store, tenantID).GetWorkflow(ctx, name, *sv)
 	if err != nil || vw == nil {
 		return nil, "", "", errPinnedVersionNotFound
+	}
+	if callsUnbound(vw) {
+		return nil, "", "", errPinnedVersionCallsUnbound
 	}
 	hash, err := s.publishedContentHash(ctx, tenantID, vw)
 	if err != nil {
@@ -190,8 +198,18 @@ type runStart struct {
 	// automatic is set by relayStart for a start a trigger's run asks through the relay
 	// when no grant applies to it: the start stays a person start, and the version it
 	// names is held to the rule of a trigger's run, published with a Publication that
-	// verifies now and calling no other workflow.
+	// verifies now and that binds every workflow it calls.
 	automatic bool
+}
+
+// runsOnlyItsVersion reports whether the start runs only a version a pin, a share, an
+// approval or a trigger's rule covers: a trigger's fire or run now, a start under an
+// automation grant, a run of a version pinned by its owner's share, and a start a
+// trigger's run asks through the relay (automatic). Such a start calls other workflows
+// only at the versions its version's Publication binds.
+func (st runStart) runsOnlyItsVersion(plan *runStartPlan) bool {
+	return st.origin == runOriginTrigger || st.origin == runOriginGrant ||
+		st.actsUnderGrant(plan) || st.content.pinnedHash != "" || st.automatic
 }
 
 // actsUnderGrant reports whether the start runs under a grant: a grant start or a
@@ -275,7 +293,9 @@ type runStartPlan struct {
 // narrowed to the event's tenant; the content (a trigger's pinned version exists, its Publication verifies
 // now and its content hash is the pinned one; a person's pinned version likewise, and a
 // person's unpinned version that carries a Publication verifies now; a trigger's, a
-// grant's and a pinned version calls no other workflow; under a
+// grant's and a pinned version calls other workflows only when its Publication binds
+// them, and every start of a version whose Publication binds the workflows it calls
+// passes only while each bound version, at every depth, verifies; under a
 // grant the version is approved for automation in every target). On a refusal the plan
 // is nil before the targets are resolved and carries the targets and dropped tenants
 // after.
@@ -688,70 +708,126 @@ func (s *Server) unboundMayTriggerIn(ctx context.Context, p *Principal, tenantID
 }
 
 // runStartContent checks the content and records it on plan: a trigger's pinned version
-// (triggerContent); the version a person or grant start names (namedContentRefusal); a
-// start that runs only the one version it names, and a start a trigger's run asks
-// through the relay, calls no other workflow (callsOtherWorkflowsRefusal); under a grant (a grant start, or a trigger under grant
+// (triggerContent); the version a person or grant start names (namedContentRefusal); the
+// workflows the version calls (boundCallsRefusal: a run calls each workflow at the
+// version its publication binds); under a grant (a grant start, or a trigger under grant
 // authority) the version must be approved for automation in every target, the way the
 // grant workflow route evaluates it, with the content's owner tenant as the owner of the
-// version.
+// version. The versions it calls need no approval of their own: they need only verify.
 func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runStartPlan) *trigger.FireRefusal {
 	vw, owner := start.content.vw, start.content.owner
-	switch start.origin {
-	case runOriginTrigger:
-		var refusal *trigger.FireRefusal
-		if vw, owner, refusal = s.triggerContent(ctx, start.trig); refusal != nil {
-			return refusal
-		}
-	default:
-		if refusal := s.namedContentRefusal(ctx, start); refusal != nil {
-			return refusal
-		}
+	var refusal *trigger.FireRefusal
+	if start.origin == runOriginTrigger {
+		vw, owner, refusal = s.triggerContent(ctx, start.trig)
+	} else {
+		refusal = s.namedContentRefusal(ctx, start, plan)
 	}
-	if refusal := callsOtherWorkflowsRefusal(start, plan, vw); refusal != nil {
+	if refusal == nil {
+		refusal = s.boundCallsRefusal(ctx, vw, owner)
+	}
+	if refusal == nil && start.actsUnderGrant(plan) {
+		refusal = s.approvedForAutomation(ctx, start.env, plan, vw, owner)
+	}
+	if refusal != nil {
 		return refusal
-	}
-	if start.actsUnderGrant(plan) {
-		if refusal := s.approvedForAutomation(ctx, start.env, plan, vw, owner); refusal != nil {
-			return refusal
-		}
 	}
 	plan.version, plan.versionOwner = vw, owner
 	return nil
 }
 
-// callsOtherWorkflowsRefusal refuses, with calls_other_workflows, a start of a version
-// that calls other workflows (callsOtherWorkflows: a definition that cannot be inspected
-// counts as calling) when the start runs only the one version it names: a trigger's fire
-// or run now (pinned at set-up), a start under an automation grant (approved for
-// automation), a run of a version pinned by its owner's share, and a start a trigger's
-// run asks through the relay (automatic), which is held to the rule of the trigger's run
-// that asks. A called workflow
-// resolves at the latest version of its name, which no pin or approval covers. A
-// person's own run (an unpinned version of the person's own or an inherited library, and
-// each target of a fan-out of it) is not refused here: the engine checks each version it
-// calls when it loads (workflow.NewComposedWorkflowCheck).
-func callsOtherWorkflowsRefusal(start runStart, plan *runStartPlan, vw *workflow.VersionedWorkflow) *trigger.FireRefusal {
-	pinned := start.origin == runOriginTrigger || start.origin == runOriginGrant ||
-		start.actsUnderGrant(plan) || start.content.pinnedHash != "" || start.automatic
+// unboundCallsRefusal refuses, with calls_other_workflows, a start that runs only its
+// version (runsOnlyItsVersion) of a version that calls other workflows its Publication
+// does not bind (callsUnbound: a draft, or a version published before a publication bound
+// the workflows it calls; publishing it again binds them). Without a Publication that
+// binds them, a called workflow would resolve at the latest version of its name, which
+// no pin or approval covers. A person's own run (an unpinned version of the person's own
+// or an inherited library, and each target of a fan-out of it) is not refused here: the
+// engine checks each version an unpublished one calls when it loads
+// (workflow.NewComposedWorkflowCheck). The refusal carries the state that names the
+// called workflows to publish first (workflow.UnboundCallsState, in owner).
+func (s *Server) unboundCallsRefusal(ctx context.Context, start runStart, plan *runStartPlan, vw *workflow.VersionedWorkflow, owner string) *trigger.FireRefusal {
 	switch {
-	case !pinned:
+	case !start.runsOnlyItsVersion(plan):
 		return nil
 	case vw == nil:
 		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
-	case callsOtherWorkflows(vw):
-		return fireRefused(trigger.FireReasonCallsOtherWorkflows)
+	case callsUnbound(vw):
+		refusal := fireRefused(trigger.FireReasonCallsOtherWorkflows)
+		refusal.Publication = workflow.UnboundCallsState(ctx, owner, vw, s.publicationLookup())
+		return refusal
 	}
 	return nil
 }
 
-// namedContentRefusal checks the content a person or grant start names: a pinned version
+// publicationLookup is the lookup the start check reads called versions with: the
+// workflow handler's config store and VerifyWorkflowPublication. Its ConfigStore is nil
+// while no workflow handler is wired.
+func (s *Server) publicationLookup() workflow.WorkflowBindingLookup {
+	s.mu.RLock()
+	h := s.workflowHandler
+	s.mu.RUnlock()
+	lookup := workflow.WorkflowBindingLookup{Verify: s.VerifyWorkflowPublication}
+	if h != nil {
+		lookup.ConfigStore = h.configStore
+	}
+	return lookup
+}
+
+// notVerifiedRefusal is the version_not_verified refusal of vw, held by owner, whose
+// Publication or a version it binds failed with err: it carries the state that says why
+// (workflow.DescribePublicationFailure).
+func (s *Server) notVerifiedRefusal(ctx context.Context, vw *workflow.VersionedWorkflow, owner string, err error) *trigger.FireRefusal {
+	refusal := fireRefused(trigger.FireReasonVersionNotVerified)
+	refusal.Publication = workflow.DescribePublicationFailure(ctx, owner, vw, s.publicationLookup(), err)
+	return refusal
+}
+
+// boundCallsRefusal refuses, with version_not_verified, a start of a version whose
+// Publication binds the workflows it calls when a bound version does not hold
+// (workflow.VerifyBoundWorkflows, in owner, the tenant that holds vw and in which its
+// calls resolve): each bound version, at every depth, must be stored in owner, be the
+// bound content, and carry a Publication that verifies now (revocation included). Every
+// start is held to it, a person's included: the engine runs each call at its bound
+// version. A check that could not be made (workflow.ErrBoundWorkflowsUnavailable: a
+// store read failed) is authorization_unavailable, never version_not_verified. A
+// version whose Publication binds nothing is not checked here.
+func (s *Server) boundCallsRefusal(ctx context.Context, vw *workflow.VersionedWorkflow, owner string) *trigger.FireRefusal {
+	if vw == nil || !bindsCalls(vw) {
+		return nil
+	}
+	s.mu.RLock()
+	h := s.workflowHandler
+	s.mu.RUnlock()
+	if h == nil || h.configStore == nil {
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	err := workflow.VerifyBoundWorkflows(ctx, owner, vw, workflow.WorkflowBindingLookup{
+		ConfigStore: h.configStore, Verify: s.VerifyWorkflowPublication})
+	if err == nil {
+		return nil
+	}
+	s.logger.Warn("Run start: a workflow the version calls does not hold at its bound version",
+		"workflow", logging.SanitizeLogValue(vw.Name), "error", logging.SanitizeLogValue(err.Error()))
+	if errors.Is(err, workflow.ErrBoundWorkflowsUnavailable) {
+		// The check could not be made (a store read failed): not a finding against the
+		// version, so a trigger is not told its version no longer verifies.
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	return s.notVerifiedRefusal(ctx, vw, owner, err)
+}
+
+// namedContentRefusal checks the content a person or grant start names: a start that
+// runs only its version must bind what it calls (unboundCallsRefusal); a pinned version
 // (a share record's) must carry a Publication of the pinned hash that verifies now; a
 // version a trigger's run names through the relay (automatic) must be published now
 // (automaticPublicationRefusal); and a person's unpinned version must pass
 // personPublicationRefusal.
-func (s *Server) namedContentRefusal(ctx context.Context, start runStart) *trigger.FireRefusal {
+func (s *Server) namedContentRefusal(ctx context.Context, start runStart, plan *runStartPlan) *trigger.FireRefusal {
 	content := start.content
 	vw, owner := content.vw, content.owner
+	if refusal := s.unboundCallsRefusal(ctx, start, plan, vw, owner); refusal != nil {
+		return refusal
+	}
 	switch {
 	case content.pinnedHash != "":
 		if vw.Publication == nil || vw.Publication.ContentHash != content.pinnedHash {
@@ -815,7 +891,7 @@ func (s *Server) personPublicationRefusal(ctx context.Context, vw *workflow.Vers
 	if err := s.VerifyWorkflowPublication(ctx, owner, vw); err != nil {
 		s.logger.Warn("Run start: the version's publication does not verify",
 			"workflow", logging.SanitizeLogValue(vw.Name), "error", logging.SanitizeLogValue(err.Error()))
-		return fireRefused(trigger.FireReasonVersionNotVerified)
+		return s.notVerifiedRefusal(ctx, vw, owner, err)
 	}
 	return nil
 }
@@ -1240,17 +1316,103 @@ func (s *Server) triggerContent(ctx context.Context, trig *trigger.Trigger) (*wo
 		return nil, "", fireRefused(trigger.FireReasonAuthorizationUnavailable)
 	}
 	vw, hash, owner, err := s.loadPublishedVersion(ctx, h.configStore, trig.TenantID, trig.WorkflowName, trig.WorkflowVersion)
+	var refusal *trigger.FireRefusal
 	switch {
+	case errors.Is(err, errPinnedVersionCallsUnbound):
+		refusal = fireRefused(trigger.FireReasonCallsOtherWorkflows)
 	case errors.Is(err, errPinnedVersionNotVerified):
-		return nil, "", fireRefused(trigger.FireReasonVersionNotVerified)
+		refusal = fireRefused(trigger.FireReasonVersionNotVerified)
 	case err != nil:
 		return nil, "", fireRefused(trigger.FireReasonVersionNotFound)
 	case hash != trig.WorkflowHash:
 		// The version was changed in place since it was pinned (and published again):
 		// it is not the content the owner pinned.
-		return nil, "", fireRefused(trigger.FireReasonVersionNotVerified)
+		refusal = fireRefused(trigger.FireReasonVersionNotVerified)
+	default:
+		return vw, owner, nil
 	}
-	return vw, owner, nil
+	if state := s.pinnedPublicationState(ctx, trig, s.publicationLookup()); state != nil && !state.Verifies {
+		refusal.Publication = state
+	}
+	return nil, "", refusal
+}
+
+// pinnedPublicationFor is the trigger.PinnedPublicationFunc: for one list or get answer,
+// pinnedPublicationState with a verifier remembered for that answer (memoVerifier). The
+// state names the called workflows; the answer's triggerNamesWorkflows decides
+// whether the caller sees them.
+func (s *Server) pinnedPublicationFor(ctx context.Context) func(*trigger.Trigger) *workflow.PublicationState {
+	lookup := s.publicationLookup()
+	lookup.Verify = memoVerifier(lookup.Verify)
+	return func(trig *trigger.Trigger) *workflow.PublicationState {
+		return s.pinnedPublicationState(ctx, trig, lookup)
+	}
+}
+
+// pinnedPublicationState is the publication state of trig's pinned version, held by
+// trig's tenant, as a fire finds it (triggerContent, then boundCallsRefusal): nil for a
+// trigger with no pinned version, pinned to a script's one-step workflow (it calls no
+// workflow and has no Publication of its own) or to a version that is not stored or
+// cannot be read; for a version that calls workflows its Publication does not bind,
+// workflow.UnboundCallsState; for one with no Publication, not_published; else
+// workflow.PublicationStateOf, and pinned_content_changed when that verifies but the
+// version is not the content trig pinned. The state of the version is kept in the
+// handler's publicationStates (workflow.KeptPublicationState): it is for display and for the detail a refusal adds,
+// never for the decision, which the fire's own check makes.
+func (s *Server) pinnedPublicationState(ctx context.Context, trig *trigger.Trigger, lookup workflow.WorkflowBindingLookup) *workflow.PublicationState {
+	vw := pinnedWorkflowVersion(ctx, trig, lookup)
+	if vw == nil {
+		return nil
+	}
+	s.mu.RLock()
+	h := s.workflowHandler
+	s.mu.RUnlock()
+	var states *cache.Cache
+	if h != nil {
+		states = h.publicationStates
+	}
+	state := workflow.KeptPublicationState(states, pinnedVersionStateKind, trig.TenantID, vw, func() *workflow.PublicationState {
+		return pinnedVersionState(ctx, trig.TenantID, vw, lookup)
+	})
+	if hash, err := workflow.CanonicalWorkflowHash(vw); state.Verifies && (err != nil || hash != trig.WorkflowHash) {
+		return workflow.PinnedContentChangedState()
+	}
+	return state
+}
+
+// pinnedVersionState is the state of vw, a trigger's pinned version held by tenantID, as
+// a fire finds it: workflow.UnboundCallsState for a version that calls workflows its
+// Publication does not bind, not_published for one with no Publication, else
+// workflow.PublicationStateOf.
+func pinnedVersionState(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow, lookup workflow.WorkflowBindingLookup) *workflow.PublicationState {
+	switch {
+	case callsUnbound(vw):
+		return workflow.UnboundCallsState(ctx, tenantID, vw, lookup)
+	case vw.Publication == nil:
+		return workflow.NotPublishedState(nil)
+	}
+	return workflow.PublicationStateOf(ctx, tenantID, vw, lookup)
+}
+
+// pinnedWorkflowVersion is trig's pinned version as stored in trig's tenant, or nil for a
+// trigger with no pinned version, pinned to a script's one-step workflow, or to a version
+// that is not stored or cannot be read.
+func pinnedWorkflowVersion(ctx context.Context, trig *trigger.Trigger, lookup workflow.WorkflowBindingLookup) *workflow.VersionedWorkflow {
+	if trig == nil || trig.WorkflowVersion == "" || lookup.ConfigStore == nil {
+		return nil
+	}
+	if _, ok := scriptRunID(trig.WorkflowName); ok {
+		return nil
+	}
+	sv, err := workflow.ParseSemanticVersion(trig.WorkflowVersion)
+	if err != nil {
+		return nil
+	}
+	vw, err := workflow.NewWorkflowStore(lookup.ConfigStore, trig.TenantID).GetWorkflow(ctx, trig.WorkflowName, *sv)
+	if err != nil {
+		return nil
+	}
+	return vw
 }
 
 // AuditTriggerFire implements trigger.FireAuditor: trigger.fire under the trigger's
@@ -1417,7 +1579,8 @@ type relayGrantRef struct{ tenant, id string }
 // keeps the trigger's own checks and is held to every grant of the run that asks. A
 // person's start asked by a trigger's run under no grant stays a person start held to
 // the rule of the trigger's run (automatic): the version it names is published, its
-// Publication verifies now, and it calls no other workflow. A start by a person's or a
+// Publication verifies now, and it calls other workflows only when that Publication binds
+// them (a run calls each workflow at the version its publication binds). A start by a person's or a
 // key's run is the start it was. The trigger and the grants are read fresh; when that
 // cannot be decided the start is refused.
 func (s *Server) relayStart(ctx context.Context, start runStart) (runStart, *trigger.FireRefusal) {

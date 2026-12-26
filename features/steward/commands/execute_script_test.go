@@ -1204,6 +1204,18 @@ func longRunningScriptBody(secs int) string {
 	return fmt.Sprintf("sleep %d; echo done", secs)
 }
 
+// timedOutScriptBody returns a script that sleeps secs seconds in its own shell
+// process, for a test that kills it at its timeout. On unix the shell execs
+// sleep, so no child is left holding the output pipes after the kill and the
+// executor reaps the script at once instead of after its reap grace period.
+// PowerShell's Start-Sleep runs inside the shell process.
+func timedOutScriptBody(secs int) string {
+	if runtime.GOOS == "windows" {
+		return fmt.Sprintf("Start-Sleep -Seconds %d", secs)
+	}
+	return fmt.Sprintf("exec sleep %d", secs)
+}
+
 // TestExecuteScriptHandler_TimeoutSeconds45_RunsPast30s is a required test (Issue
 // #5393): a script sent with timeout_seconds=45 that runs for 32s completes; the
 // generic 30s fallback must not kill it.
@@ -1234,7 +1246,7 @@ func TestExecuteScriptHandler_Timeout_ErrorNamesFiredTimeout(t *testing.T) {
 	require.NoError(t, err)
 	h.RegisterExecuteScriptHandler()
 
-	params := signedInlineEnvelopeParams(t, []byte(longRunningScriptBody(30)), platformShell(), "steward-test")
+	params := signedInlineEnvelopeParams(t, []byte(timedOutScriptBody(30)), platformShell(), "steward-test")
 	params["execution_id"] = "esc-timeout-2s"
 	params["timeout_seconds"] = float64(2)
 	sc := testSignedCommandWithParams("esc-timeout-2s", cpTypes.CommandExecuteScript, params)
@@ -1246,6 +1258,54 @@ func TestExecuteScriptHandler_Timeout_ErrorNamesFiredTimeout(t *testing.T) {
 	require.NotNil(t, evt, "timed-out script must emit a failure event")
 	assert.Contains(t, evt.Details["error"], "timed out after 2s")
 	assert.Equal(t, 2, evt.Details["timeout_seconds"])
+}
+
+// TestExecuteScriptHandler_Timeout_ReportsScriptStarted verifies that a script
+// whose process started and was then killed at its timeout says so on its
+// command_failed event (script_started "true", a string as event details travel
+// over gRPC), so the controller knows the script ran (Epic #6900).
+func TestExecuteScriptHandler_Timeout_ReportsScriptStarted(t *testing.T) {
+	cb, getEvents := collectEvents()
+	h, err := New(&Config{StewardID: "steward-test", OnStatus: cb, Logger: newTestLogger(t), ControllerCARoots: inlineTestCARoots(t), RevocationVerifier: inlineTestRevocationVerifier(t)})
+	require.NoError(t, err)
+	h.RegisterExecuteScriptHandler()
+
+	params := signedInlineEnvelopeParams(t, []byte(timedOutScriptBody(30)), platformShell(), "steward-test")
+	params["execution_id"] = "esc-timeout-started"
+	params["timeout_seconds"] = float64(1)
+	sc := testSignedCommandWithParams("esc-timeout-started", cpTypes.CommandExecuteScript, params)
+
+	require.NoError(t, h.HandleCommand(context.Background(), sc))
+	h.Wait()
+
+	evt := firstEventOfType(getEvents(), cpTypes.EventCommandFailed)
+	require.NotNil(t, evt, "a timed-out script must emit a failure event")
+	assert.Contains(t, evt.Details["error"], "timed out after 1s")
+	assert.Equal(t, "true", evt.Details["script_started"])
+}
+
+// TestExecuteScriptHandler_ExecutorFailsBeforeStart_NoScriptStarted verifies that
+// a command whose executor fails before the script's process starts (an
+// unsupported shell) carries no script_started detail on its command_failed
+// event (Epic #6900).
+func TestExecuteScriptHandler_ExecutorFailsBeforeStart_NoScriptStarted(t *testing.T) {
+	cb, getEvents := collectEvents()
+	h, err := New(&Config{StewardID: "steward-test", OnStatus: cb, Logger: newTestLogger(t), ControllerCARoots: inlineTestCARoots(t), RevocationVerifier: inlineTestRevocationVerifier(t)})
+	require.NoError(t, err)
+	h.RegisterExecuteScriptHandler()
+
+	params := signedInlineEnvelopeParams(t, []byte("echo hi"), "nushell", "steward-test")
+	params["execution_id"] = "esc-not-started"
+	sc := testSignedCommandWithParams("esc-not-started", cpTypes.CommandExecuteScript, params)
+
+	require.NoError(t, h.HandleCommand(context.Background(), sc))
+	h.Wait()
+
+	evt := firstEventOfType(getEvents(), cpTypes.EventCommandFailed)
+	require.NotNil(t, evt, "an unsupported shell must produce EventCommandFailed")
+	assert.Contains(t, evt.Details["error"], "unsupported shell")
+	assert.Contains(t, evt.Details, "timeout_seconds", "the failure comes from the executor")
+	assert.NotContains(t, evt.Details, "script_started")
 }
 
 // newRevocationGateHandler builds a handler with controller CA roots and the given revocation

@@ -9,6 +9,125 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfg steward run-result` shows each device's exit code, output and error text under the job
+  table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
+  device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB
+  is cut with a line that says so. A script that failed without an exit code (it timed out, for
+  example) says that; the web run detail showed `0` for it and now shows no exit code.
+  `cfg steward exec` also shows a bidirectional control in a device's error text as `?`, and its
+  64 KB cut splits no character. The one-line texts of `cfg steward` and `cfg module` (health
+  reasons, launcher state, run results, module names) show a bidirectional control as `?` too.
+- A run a person signed names the signer by username beside the account ID, in `cfg steward
+  run-status`, `run-result` and the web run detail (Epic #6900). `GET /api/v1/runs/{run_id}`
+  carries it as `signed_by_name`, only for the signer and for a caller who may read the account.
+- The run list reaches the runs of a client tenant and more than the newest 50 (Epic #6900).
+  `cfg steward run-list` is new and takes `--tenant`, `--limit` and `--offset`; Run history in the
+  web UI has a Runs of select, opens on the tenant of the last run and has pages; `GET /api/v1/runs`
+  takes `?tenant=`. Without a tenant the list is the same as before. `cfg steward run-result
+  --device` with a device the run has no job for is now an error.
+- The osquery module checks every query against a review of all 295 osquery tables and runs it
+  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
+  (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
+  files, output and rows, and starts only the pinned osquery binary. `go run
+  ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
+- A Windows device reports its installed software as DNA, in a new fragment `host:software`
+  (name, version and publisher of the programs installed for the whole machine; store apps and
+  programs installed for one user are not included). The steward no longer reports the
+  attributes `installed_program_count` and `installed_programs_sample`.
+- Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
+  open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
+  /api/v1/osquery/query`, `cfg osquery query` and the web page show the rows. Before, no steward
+  opened the stream and every steward was `not_connected`. A steward runs one query at a time and at
+  most 30 in a minute, and ends its stream after 120 requests in a minute. An answer over 5000 rows or
+  4 MiB is cut and has the new outcome `partial` with a `reason`, and the summary has a `partial`
+  count. The rows of all devices of one question share 32 MiB, 8 MiB for one device; what does not
+  fit is left out and those devices are `partial`. A controller node answers at most 8 live questions
+  at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. A device whose certificate is revoked
+  loses its query stream, and a device in report-only mode has none. The catalog names the platforms of
+  each query; `installed_packages` exists only for Linux. The path was run with the real osquery on
+  Linux; Windows and macOS are built and unit-tested only.
+- Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
+  whether it allows raw queries: with such a set a person and an agent account alike may write
+  one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
+  read-only; a tenant can add its own with `/api/v1/rbac/query-sets` or
+  `cfg query-set`. Every role names a set (`query_set_id`, `minimal-technician` unless an
+  operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
+  and changing a role's set need a presence tap and are audited, changing a role's set needs
+  a justification, and automation can do none of them. The set is stored and managed now; the
+  query workspace that follows enforces it.
+- A device whose last configuration run failed to apply a resource is no longer called compliant
+  (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
+  status`, and the compliance report, the Compliance tab and `cfg steward status` name such
+  resources (up to 100) with module and reason. A resource whose module did not load counts as
+  failed. `GET
+  /api/v1/stewards/{id}` has a new part `compliance` with the verdict and these resources, or an
+  `error` for a caller without `steward:read-compliance`, so `cfg steward status` sends one
+  request for each steward.
+- An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
+  so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
+  `revoke` and `assigned`) work for it, on every controller node and after a restart.
+  Accounts stored earlier get a subject at controller start, with no role. A reset that
+  moves an account to another tenant and a delete remove its role assignments. Assigning is
+  audited as `account.role_assigned`. A role grants an account no permission: those still come
+  from its own permission list.
+- A schedule does not fire again when another controller node takes over the scheduler, for
+  example when the leading node restarts (Epic #6490). The node that fires claims the due time
+  in the trigger store first (new table `cfgms_trigger_schedule_claims`, migration 022). The
+  next node still fires, late, a due time that no node claimed, when it had armed the schedule
+  before that time. While nodes of the previous release still run, a takeover can fire the
+  last due time again.
+- A schedule runs only at the times it names. A cron expression whose next date is more than a
+  year away (`0 0 29 2 *`) ran every hour until then; it now waits for its date, and one whose
+  date never comes (`0 0 31 2 *`) is refused.
+- A refused schedule says why (Epic #6490). A create, an update or an enable with a schedule
+  that cannot run answered `500` with no reason; it now answers `400` `schedule_invalid` with
+  the reason, which `cfg` and the web show. An enable was accepted before, and the trigger
+  showed `active` and never fired. A stored trigger with such a schedule shows the reason in
+  the new `status_reason` and the new `attention` value `cannot_run`; `cfg workflow trigger
+  claim` and `set` print the reason too.
+- A change to an active schedule trigger no longer loses a run that is due (Epic #6490). Each
+  controller node armed the schedule again from the moment it took the change over, so a time
+  that had passed by then, and had not started its run yet, was dropped. Such a run now starts
+  once, with the trigger as changed, also when the change is to the schedule (unless the
+  changed schedule may not run then); from the change on only the new schedule's times are due. The first run of a new trigger, or of one made
+  active, is kept in the same way. A trigger answers when its schedule was set
+  (`scheduled_at`).
+- A create, and an update that changes the time zone, refuse `Local` (`400`
+  `schedule_invalid`): it was the time zone of whichever node ran the schedule (Epic #6490). A
+  stored one still runs that way.
+- `cfg workflow trigger create --cron ""` names `--cron` in its error, not `--webhook-path`.
+- The trigger form of the web console has a time zone for a schedule (Epic #6490), so a trigger
+  whose time zone is not known can be repaired there. Empty means UTC.
+- Editing a trigger in the web console no longer stops it (Epic #6490). The edit sends no
+  `status`, and the controller stored none, so an active trigger did not fire again. An
+  update whose body has no `status`, or has `error`, now keeps the stored one. **Action for
+  administrators:** a trigger that such an update stopped showed an empty status, or `error`.
+  It now shows `inactive`; enable it to make it fire again.
+- Every controller node answers when a trigger's schedule is due next
+  (`schedule.next_execution`), also before its first run, and when it last started a run
+  (`schedule.last_execution`); `cfg workflow trigger list` and `show` and the web trigger
+  list show the next run (Epic #6490). Before, only the node that had fired the schedule
+  answered them.
+- Publishing a workflow names the published callers it stops, before the tap (Epic #6490).
+  When a version is published again with other workflow bindings, `publish/begin` returns
+  `stopped_callers`: the published workflows of the tenant that bind it, directly or through
+  others, and stop until each is published again, in that order, with `enabled_trigger` on the
+  ones an enabled trigger pins. `cfg workflow publish` prints them before it signs and the web
+  console lists them before the passkey prompt. The publish is not refused for them. The web
+  builder now offers "Publish again" for a verifying published version that calls other
+  workflows, which binds their newest published versions.
+- A trigger says why its last fire was refused or failed, on every controller node
+  (Epic #6490). A node answers the stored `last_fire` on its next list or read, whichever node
+  fired. A start the engine refuses is recorded with its reason (`step_not_permitted`,
+  `step_permissions_unavailable`, `inputs_invalid`, `version_not_verified`,
+  `grant_run_refused` or `start_failed`), the refused execution's id and, for a refused step or
+  refused inputs, one sentence (`error_detail`); the executions route lists it as `failed`, and
+  a run now answers its reason code as `error` where the answer may not name called workflows.
+  `GET /api/v1/triggers/{id}` answers `pinned_publication` as the list does, every trigger
+  answer follows one rule for who sees the names of called workflows, and `cfg workflow trigger
+  show` and the web console show these. The publication message reads right for one workflow to
+  publish first.
+
 - The scheme, host and port of an outbound step's URL are written literally in the workflow
   (Epic #6900). For every `http`, `webhook` and `notify` step of every run, whether run now,
   schedule, event or automation grant, no input, variable, trigger payload or earlier step output
@@ -180,6 +299,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `cfg steward run-script --wait` ends with the results `cfg steward run-result` shows, and
+  `run-script --wait --json` now waits for the run and prints its results (Epic #6900).
+  **Action for scripts:** with both flags cfg returned at once with the run ID; leave out `--wait`
+  to keep that. The exit status now reflects the run, and is also non-zero when the run has no
+  job for a matched steward.
 - A refused manual workflow start (`POST /api/v1/workflows/{id}/execute`, including a script's run
   now and a start a script asks through the relay) answers each definite reason of the one start
   check with its own status and code: `403 START_NOT_PERMITTED`, `409 SHARED_VERSION_NOT_VERIFIED`,
@@ -377,8 +501,183 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   creator is not taken as the owner. `POST /api/v1/triggers` and the claim need `workflow_version`, an
   exact published version of the workflow, and a trigger runs that version instead of the latest. Run now
   of a trigger the check refuses answers `409` with the reason as `code` (Issue #6490).
+- A refused start or trigger fire of a published workflow version whose publication does not
+  verify now, or does not bind the workflows it calls, says why and what to publish (Issue #6490).
+  The refusal carries a `publication` state with a `reason` (`calls_not_bound`,
+  `called_not_verified`, `called_bindings_hash_missing`, `called_bindings_changed`,
+  `calls_over_limit`, `revoked`, `not_verified`, `not_published`, `unavailable`,
+  `pinned_content_changed`) and, where the caller acts in the tenant that holds the version, the
+  called workflow at fault with its bound version and the workflows to publish first (bottom up, in
+  order, for the reasons about a bound version; in no particular order for `calls_not_bound` and
+  `not_published`); on the automation grant route and for a start or trigger run now a script asks
+  through the relay, only when the run's authority also holds `workflow:list` there. A client
+  running a version through a share sees none of it, and an answer without names reads `revoked` as
+  `not_verified`. It is on the execute route (top-level `publication`), the automation grant route
+  (`error.details.publication`), trigger run now and setup refusals, and a trigger's
+  `last_fire.publication`. A trigger set-up or claim of a version whose own publication does not
+  verify still answers `version_not_published`, and a refusal the engine makes at admission
+  carries no state. `GET /api/v1/workflows` gives each listed published version, other than one
+  an ancestor shares, its `publication_state`, and `GET /api/v1/triggers` gives each active
+  trigger with a pinned version, other than a script's one-step workflow or a pinned version that
+  cannot be read, its `pinned_publication` (`pinned_content_changed` when the pinned version was
+  published again with other content). `cfg workflow list` shows it in NOTE, `cfg workflow trigger
+  list` in ATTENTION, `cfg workflow execute` and the `cfg workflow trigger` commands print the
+  message, and the web workflow list, trigger panel and builder show it; the builder offers to
+  publish again a version whose publication no longer counts (not one whose check could not be
+  made). The controller keeps a computed state for 30 seconds for the lists and a trigger's
+  refusals; a start always checks again. What is refused, the refusal codes, the audit records and
+  the run-record texts are unchanged. Upgrading: a version published before publications bound the
+  workflows it calls (`calls_not_bound`), or that binds a called version that itself calls
+  workflows without the hash of that version's bindings (`called_bindings_hash_missing`), stays
+  refused until it is published again; publish the called workflows first, from the bottom up, then
+  each caller.
 
 ### Fixed
+
+- A connected steward installs the modules that `required_modules` names (Epic #6542). The
+  controller checked and approved them, but the list was missing in the message that carries the
+  configuration, so the steward never saw it and installed nothing. Both sides need this version;
+  an older steward still accepts the configuration and installs nothing. After the upgrade a steward
+  whose configuration already has the list installs the modules, also with `drift_mode: monitor`.
+  Take names that the steward installer provides, such as `firewall`, off the list first: resources
+  of such a module fail while it is listed. A module that cannot be installed is reported as `ERROR`
+  also when no resource uses it, and one install ends after 15 minutes at the latest.
+- A workflow step that runs another workflow and waits for it (`workflow`, `error_workflow` and every
+  `composite` strategy) ends only after that run has ended, also when a timeout or a failed component
+  cancels it (Epic #6900). It returned at the cancel, so the cancelled run could still be going while
+  the next step ran. A run cancelled at a debugger breakpoint also ends, and the step it was paused on
+  does not run.
+- Cancelling a run frees the device for its next command (Issue #7439). The device's next queued
+  command is now sent within one dispatcher poll interval (30 seconds by default) after the cancel, on
+  a single controller and on a cluster, whichever node served the cancel. The same holds after the
+  controller closes an expired job. Before, the next command waited until the lock of the cancelled
+  execution ended: two times the execution timeout for a script.
+
+- A steward's configuration fetch that gets no answer no longer waits without end (Issue #7384). It
+  fails when its stream does not open within 10 seconds or an open stream delivers nothing for 15
+  seconds. A fetch at connect, after a re-admission or after a change of the trusted signing
+  certificates is then repeated, three attempts in all. A data connection that was not
+  established is dialed again for that.
+
+- Stewards reconnect at once after a controller stop (Issue #7364). A controller that stops now closes
+  the connection of every connected steward. Before, a steward noticed the stop only when its idle
+  timeout ended, 30 to 40 seconds later in measured runs, and a `sync_config` or `sync_dna` that
+  arrived in that time failed.
+
+- The controller serves a steward's calls only while the steward's record is in a state in which it may
+  connect, on every controller node.
+
+- A selector that gives a single-value term more than once is refused (Issue #7334). `name:` (a bare
+  hostname included), `os:`, `platform:`, `arch:` and each `dna.<key>:` take one value. Before, the
+  last value silently replaced the earlier ones, so the selector acted on other stewards than the one
+  who wrote it meant; a tenant path with a space before its separator (`client-1 / name:web-01`) was
+  read this way too. Every route and command that takes a selector now refuses it like any selector
+  that does not parse, and nothing runs. Upgrading: a stored role config with such a selector applies
+  to no steward. Its resources leave the resolved configuration and are no longer enforced; what is
+  already on a host is not removed. `GET /api/v1/roles`, `GET /api/v1/roles/{name}`, `cfg role ls` and
+  `cfg role show` report such a role, and any stored role whose selector does not parse, with
+  `not_applied`. Create the role again with a corrected selector, or correct the file at the git
+  origin when git sync wrote the role. A stored schedule or trigger whose `targets` input repeats a
+  term fails at each fire with nothing queued; correct its `targets` with
+  `PUT /api/v1/triggers/{id}`, or delete the trigger and create it again.
+
+- A role config applies only where its selector says, within its own tenant (Issue #7302). Before, a
+  selector with a tenant path was accepted and the path was ignored, so the role reached every
+  steward of its own tenant that the rest of the selector matched. `POST /api/v1/roles` and `cfg
+  role create` now refuse a selector that carries a tenant path with `400` `INVALID_SELECTOR`, and
+  git sync refuses such a role file: it is not stored, the role already stored under that name is
+  kept, and the refusal is logged and audited as `git_sync_config_refused`. Remove the path from the
+  selector of a synced role file, also one that names the role's own tenant, before you change or
+  rename the file: until then a change is not imported, and a renamed file loses the role.
+  Upgrading: a stored role whose path names a tenant other than its own is applied to no steward.
+  Its resources leave the resolved configuration and are no longer enforced; what is already on a
+  host is not removed. `GET /api/v1/roles` and `GET /api/v1/roles/{name}` report such a role with
+  `not_applied`, and `cfg role ls` and `cfg role show` print a warning. Create the role again with a
+  selector without a tenant path, or correct the file at the git origin when git sync wrote the
+  role.
+
+- On a controller with several nodes, a steward that was moved to another tenant is listed, and
+  matched by a target selector, under its new tenant on every node (Issue #7316). Before, a node
+  that did not handle the move could keep the former tenant until it restarted. A config push is
+  refused with `500` when the steward records, which hold the tenants, cannot be read.
+
+- On a controller with several nodes, a steward that was moved to another tenant gets the
+  configuration and the roles of its new tenant from every node, at its next sync, and the routes
+  for one steward show and use the new tenant on every node (Issue #7358). Before, a node that did
+  not handle the move used the former tenant for them until it restarted. When a node cannot read
+  the steward's tenant, a configuration sync fails and the steward keeps the configuration it has.
+  A sync that runs while the steward is moved may fail in the same way, or may still deliver the
+  former tenant's configuration, never a mix of the two; the next sync delivers the new tenant's.
+
+- A selector with a tenant path (`msp-a/client-1/all`) selects the stewards of the named tenant and
+  of every tenant below it, on every controller route that takes a target selector (Epic #7297).
+  Before, a path of several segments matched nothing, a single tenant ID left out its child
+  tenants, and an ad-hoc command ignored the path and reached the caller's whole subtree. A
+  tenant-scoped caller gets one `403` for a path outside its subtree and for one that does not
+  resolve. `docs/administration/cli-selectors.md` has the path forms and the answers a root
+  caller gets.
+
+- A configuration change reaches its steward also when the steward's connection had gone silent
+  before the controller noticed (Epic #6896). Before, a config sync sent into such a connection
+  was recorded `delivered` and never sent again, so a config upload, a config push, a tag or role
+  change or a launcher rollout, halt or rollback was lost until the next change or a steward
+  restart. A `sync_config` delivery now stays `pending` until the steward reports that it fetched
+  and ran its configuration, is then `acknowledged`, and is sent again when the steward
+  reconnects without having reported it. **API change:** `PUT /api/v1/stewards/{id}/config` and
+  `POST /api/v1/config/push` normally answer `pending` where they answered `delivered`, with the
+  reason in `delivery_detail` (`detail` for a push); read `GET /api/v1/commands/{id}` for the
+  outcome. For these deliveries `delivery_detail` holds a fixed code instead of the raw send error.
+  It works with stewards already installed, and in a cluster once every node is upgraded. The
+  workflow steps `set_ha_role` and `move_resource_to_cluster` now record a delivery too.
+
+- A tenant-level launcher rollout, halt or rollback reaches a steward that was `lost` when it was
+  written (Epic #6896). Before, the write left such a steward out and it heard nothing when it
+  connected again. The controller now records a config delivery for every steward of the tenant's
+  subtree together, also for a lost one, and sends it when the steward reconnects; the
+  steward does not need a restart. The deliveries are recorded before they are sent, so
+  a controller shutdown in between no longer drops them. Deregistered, revoked, quarantined and tampered stewards are still
+  left out.
+
+- A steward that connects or heartbeats again is no longer shown as `lost` (Epic #6896). A
+  controller that restarted while a steward was lost kept that status after the steward was back,
+  and in a cluster a node the steward had left could record it lost after it connected to another
+  node. A status set by an operator, and `tampered`, do not change, and one set through another
+  node of the cluster now shows on every node.
+
+- A steward stops enforcing a configuration the controller no longer assigns to it (Epic #6896).
+  When its last config document is deleted, or a launcher halt removes a declaration that was its
+  only configuration, the controller answers its config pull "no configuration"; the steward now
+  drops the configuration it had instead of applying it again on every convergence tick: it stops
+  that configuration's monitors, places no launcher it declared (a halted launcher version is no
+  longer placed after it is approved again), no longer converges its `desired_version`, and
+  reports the launcher placement state `none`. Nothing applied on the host is reverted. The
+  removal of a configuration that was in force is logged at warning level. While no configuration
+  is in force after such a removal, each convergence tick pulls the configuration again, so a
+  removal caused by a transient controller fault ends within one convergence interval; a steward
+  that never had a configuration keeps waiting for a `sync_config`. Every other failed pull keeps
+  the configuration in force. A config sync or removal that arrives while a configuration is being
+  applied (by a sync or a convergence tick) waits for that apply, and the result of a pull that
+  started before a pull whose result was already applied is discarded. Once the steward accepted a
+  launcher halt or a removal, it places no launcher of the earlier declaration, also when a
+  download or a settle wait is in progress or the halt's own apply is still running. `DELETE /api/v1/stewards/{id}/config`
+  now sends the steward a `sync_config`, as a config update does. The controller shows a stored
+  launcher placement error for version V as `ok` once the steward's launcher change committed V
+  and the steward reports V as its running launcher, so `cfg steward status` no longer shows a
+  stale "Launcher error" next to "Launcher change: committed"; after a reinstall with an older
+  launcher the error stays. When the controller evicts a git config source's clone, a read already
+  in progress through that source finishes before the clone is removed and any later read through
+  it fails, and a document read that finds the clone gone fails, instead of reporting the
+  documents absent. A launcher placement interrupted by the steward stopping is logged at info
+  level, not as a placement failure. The `cfg steward launcher halt` and web halt texts say what
+  the stewards do after a halt.
+
+- A steward's config pull fails, instead of answering "no configuration", when the controller
+  cannot read what the answer depends on: the flat-file config store root directory is gone (an
+  existing but empty root, such as the mount point of a volume that is not mounted, still reads as
+  no configuration), the DNA store its cluster membership is read from fails, or the tag store a
+  role selector needs cannot be read. The steward keeps its configuration in force and pulls again
+  (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
+  pull until that DNA can be read again or the steward syncs its DNA.
 
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no
@@ -391,6 +690,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exit code for a host whose job the controller ended without running it (de-duplicated, refused
   or rejected; a de-duplicated host showed `Exit code: 0`), and its `--json` payload carries
   `result_code` and `result_detail` for such a job.
+
+- An inline command or library script run queued after the upgrade whose queue entry expires (24
+  hours after it was queued, by default) no longer leaves its job `pending` and its run `running`
+  (Epic #7178). The job ends `no_result` ("sent, no result reported") when the controller recorded
+  sending the command, and otherwise `expired` ("expired in the queue, no record that it was
+  sent"), and the run is recomputed. A script job now shows `dispatched_at`, the time its command
+  was first handed to the steward. The retry of an idempotent run is now recorded on its job, so
+  cancelling the run also cancels a queued retry.
+
+- A database failure while the outcome of a script job is recorded, or in a cluster a stop of the
+  node that records it, no longer leaves the job `pending` or its run `running` for good (Epic
+  #7178). In a cluster, one timed-out execution with an identical one already queued no longer keeps
+  the timed-out executions of every device from being sent again or expiring, and a failure of the
+  queue maintenance is logged. A run whose jobs have all ended is finished by the next sweep. A
+  script job queued after the upgrade whose outcome could not be stored is closed after the queue
+  limit (24 hours by default), with the result code already stored for it or else as `no_result`
+  ("its queue entry ended, the controller holds no result"). A script job whose run was still being
+  started when the controller stopped, and that has no queue entry, is closed the same way
+  ("starting its run did not finish, the controller holds no result"). Cancelling a run no longer
+  overwrites the outcome of a job that ended in the meantime. A failed idempotent script whose retry
+  cannot be queued ends `failed` instead of staying `pending`.
 
 - A library script run started for a device whose queue already holds the same execution, not
   yet sent, no longer stays `running` (Epic #7176). The new run's job for that device ends at
@@ -411,11 +731,47 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web trigger form creates a schedule or webhook with `"enabled": true` (Epic #6900): a
   schedule created there was stored disabled and never fired, and a webhook trigger answered
   every event as disabled. An edit in the form, a full replace, now sends the stored
-  `variables`, schedule and webhook back whole (time zone, authentication, allowed IPs,
-  methods, payload validation, rate limit and `enabled` as stored) with only the edited cron
-  expression or path; before, it sent only the expression or path and lost the rest.
+  `variables`, schedule and webhook back whole (authentication, allowed IPs, methods,
+  payload validation, rate limit and `enabled` as stored) with only the edited cron
+  expression, time zone or path; before, it sent only the expression or path and lost the rest.
+
+- `GET /api/v1/stewards/{id}/dna` gives the same DNA on every controller node of a cluster: the DNA
+  that was stored last for the steward (Issue #7367). Before, a node without the steward answered
+  `500`, and a node that had loaded the steward earlier answered with the DNA of that time. In a
+  cluster (PostgreSQL) a DNA record stored after a controller restart, or after the steward connected
+  to another node, now follows the newest stored one; before, it could replace an older record and
+  the older DNA was still read as the latest. A status change of a steward (a claimed registration, a
+  tamper alarm or restore, a repair) no longer stores the older DNA of the node that handles it as
+  the newest. The `steward.launcher.*` attributes in the answer come from the durable steward record
+  first, so they are the same on every node too. A steward that is known and has sent no DNA is `404 DNA_NOT_FOUND` on every node (before,
+  a node that held the steward could answer `200` with empty DNA), and stored DNA that cannot be read
+  is `500`, never an older answer.
 
 ### Removed
+
+- The catalog query `file_info` is removed from the osquery catalog, the web page and the
+  documents (Epic #6542). It read a path that the caller chose, which the review of the osquery
+  tables blocks. It never gave an answer, because no steward opened the query stream.
+
+- **Breaking:** the external public API certificate source is removed (Issue #7294). Stewards and
+  `cfg` trust only the controller CA, so they could not use a listener with a certificate from
+  another CA. The controller now refuses to start when `certificate.public_api.source` or
+  `CFGMS_CERT_PUBLIC_API_SOURCE` is anything but `internal`; a mistyped value used to mean
+  `internal` without a word. `certificate.public_api.cert_path` and `key_path`,
+  `CFGMS_CERT_PUBLIC_API_CERT_PATH` and `CFGMS_CERT_PUBLIC_API_KEY_PATH` are gone, and so are
+  `certificate.public_api.common_name` and `dns_names`, which nothing read. Upgrading: set
+  `source: internal` or remove it, and set the names of the API certificate under
+  `certificate.server`.
+
+- **Breaking:** the four per-steward script read routes are removed (Epic #7265):
+  `GET /api/v1/stewards/{id}/scripts/executions`,
+  `GET /api/v1/stewards/{id}/scripts/executions/{execution_id}`,
+  `GET /api/v1/stewards/{id}/scripts/metrics` and `GET /api/v1/stewards/{id}/scripts/status`.
+  No running controller wired the components they read, so every call answered `503` "Script
+  module not available"; they now answer `404`. Library script runs are read through the run
+  routes: `GET /api/v1/runs` requires `steward:read-scripts`; `/runs/{run_id}` and
+  `/runs/{run_id}/jobs` require `steward:read-scripts`, or `workflow:read` for a run a workflow
+  execution started.
 
 - The tenant notify channel registry is removed (Epic #6900): `POST`, `GET` and `DELETE
   /api/v1/automation/notify-channels`, the permissions `notify-channel:create`, `notify-channel:delete`

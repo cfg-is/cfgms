@@ -157,7 +157,7 @@ see docs/administration/cli-selectors.md for the full reference.
 Selector forms:
   hv01                   bare hostname (exact match)
   name:es-hv0*           hostname glob
-  acme-corp/hv01         tenant-path/hostname (unambiguous cross-tenant)
+  acme-corp/hv01         hostname in the named tenant or a tenant below it
   id:<steward-id>        exact steward ID
 
 The selector MUST resolve to exactly one steward; a selector matching zero or
@@ -374,7 +374,7 @@ func runWorkflow(cmd *cobra.Command, args []string) error {
 // requireSingleSteward enforces the single-target constraint for promote-hv-role.
 // It returns the one matching steward when len(matches) == 1, and a hard error
 // listing all candidates when len(matches) > 1. len(matches) == 0 is never
-// reached here because resolveOrFailFast already errors before this is called.
+// reached here because resolveActionTargets already errors before this is called.
 func requireSingleSteward(matches []StewardInfo) (StewardInfo, error) {
 	if len(matches) == 1 {
 		return matches[0], nil
@@ -447,7 +447,7 @@ func runWorkflowPromoteHVRole(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
-	matches, err := resolveOrFailFast(context.Background(), client, selector)
+	matches, err := resolveActionTargets(context.Background(), client, selector)
 	if err != nil {
 		return err
 	}

@@ -50,7 +50,7 @@ The previous architecture treated Git as a first-class storage backend (one comm
 5. Unbound scopes live natively in the backend.
 6. The read path is always the backend. Git is the *editing surface* for bound scopes, not a query target.
 
-**v1 is strictly one-way, read-only** (git → backend). The controller never writes to the git origin. For bound scopes, all edits happen at the git origin — the admin opens a PR, merges it, and git-sync pulls the result. A config file deleted or renamed at the origin is removed from the store on the next sync; only entries written by git-sync are removed. A launcher declaration (`steward.upgrade.desired_launcher_version` and `allow_launcher_downgrade`) is the exception: it is set only through the launcher rollout API, so the controller's git sync applies the general config write rule to every document it stores in a namespace the resolver reads the declaration from (`stewards`, `msp-policies`, `client-policies` and `group-policies`; `pkg/config.IsLauncherDeclarationNamespace`). Documents in other namespaces are stored as the repository holds them; the resolver never applies their launcher fields. A repository document that sets, changes or downgrade-authorizes a declaration differing from the stored one is refused (the stored entry is kept, the other files still sync, and the refusal is logged, audited as `git_sync_config_refused` and listed in the scope status, whose `LastError` names the refused files although the commit counts as synced). A refused file is kept at its stored content and is imported again with the next commit after the stored declaration has changed (for example after a halt); a document that leaves the fields out has the stored declaration carried in; and a removed file whose stored document declares a launcher is replaced by a document holding only the declaration (Source `launcher-declaration-retained`, audited as `git_sync_config_retained`), which later syncs do not remove. UI-initiated edits on bound scopes are not supported in v1; they either fail or fall through to unbound scopes. Bidirectional sync is out of scope for v1 and will be a future ADR if demand emerges.
+**v1 is strictly one-way, read-only** (git → backend). The controller never writes to the git origin. For bound scopes, all edits happen at the git origin — the admin opens a PR, merges it, and git-sync pulls the result. A config file deleted or renamed at the origin is removed from the store on the next sync; only entries written by git-sync are removed. A launcher declaration (`steward.upgrade.desired_launcher_version` and `allow_launcher_downgrade`) is the exception: it is set only through the launcher rollout API, so the controller's git sync applies the general config write rule to every document it stores in a namespace the resolver reads the declaration from (`stewards`, `msp-policies`, `client-policies` and `group-policies`; `pkg/config.IsLauncherDeclarationNamespace`). The resolver never applies the launcher fields of a document in another namespace. A repository document that sets, changes or downgrade-authorizes a declaration differing from the stored one is refused (the stored entry is kept, the other files still sync, and the refusal is logged, audited as `git_sync_config_refused` and listed in the scope status, whose `LastError` names the refused files although the commit counts as synced). A refused file is kept at its stored content and is imported again with the next commit after the stored declaration has changed (for example after a halt); a document that leaves the fields out has the stored declaration carried in; and a removed file whose stored document declares a launcher is replaced by a document holding only the declaration (Source `launcher-declaration-retained`, audited as `git_sync_config_retained`), which later syncs do not remove. A role config (namespace `role-policies`) whose selector carries a tenant path, the role's own tenant included, is refused too, as `POST /api/v1/roles` refuses it, and the refusal is reported in the same places; the file is imported once its selector has no tenant path. All other documents are stored as the repository holds them. UI-initiated edits on bound scopes are not supported in v1; they either fail or fall through to unbound scopes. Bidirectional sync is out of scope for v1 and will be a future ADR if demand emerges.
 
 ### One sync path across storage backends
 
@@ -89,7 +89,7 @@ The git-sync component lives in `pkg/gitsync/` and is wired into the controller 
 
 **Idempotency:** The syncer tracks the last-synced commit SHA per scope in the `BindingStore`. Re-syncing the same commit is a no-op — `ConfigStore.StoreConfig` is not called a second time.
 
-**Document guard:** `gitsync.WithDocumentGuard` makes each store and prune one atomic read-modify-write of the entry (`cfgconfig.AtomicUpdate` / `AtomicDelete`) judged by the guard against the entry stored at that moment. The controller wires `service.LauncherDeclarationGuard`, which applies the launcher declaration rule above; a document without launcher fields, with none stored, is stored as the repository holds it.
+**Document guard:** `gitsync.WithDocumentGuard` makes each store and prune one atomic read-modify-write of the entry (`cfgconfig.AtomicUpdate` / `AtomicDelete`) judged by the guard against the entry stored at that moment. The controller wires `service.GitSyncGuard`, which applies the launcher declaration rule and the role selector rule above. A document that neither rule concerns is stored as the repository holds it.
 
 **Conflict detection:** v1 does not merge; if the remote has diverged from the last-synced commit in a non-fast-forward way, the sync is logged and skipped for that scope.
 
@@ -252,7 +252,7 @@ Per ADR-003, the providers and interfaces above are **not all implemented today*
 
 `StewardStore` is the durable fleet registry. The controller persists per-steward data (ID, hostname, platform, arch, version, IP address, status, `registered_at`, `last_seen`, `last_heartbeat_at`) so the fleet view survives controller restarts without waiting for all stewards to re-register.
 
-**Status values**: `registered` → `active` → `lost` / `deregistered`. Records are never deleted; `lost` and `deregistered` stewards are retained for audit history.
+**Status values**: `registered` → `active` → `lost` / `deregistered`. Records are never deleted; `lost` and `deregistered` stewards are retained for audit history. `UpdateHeartbeat` moves a `lost` record to `active` in the same write and keeps every other status.
 
 **Capability record**: `StewardRecord.Capabilities` (`StewardCapabilityRecord`: `State` of `pending`, `declared` or `floor`, `ConnectionID`, `ConnectedAt`, `CommandTypes`, `SigningPayloadVersions`, `UpdatedAt`) is shared durable state, so any controller node reads the same record. `ResetCapabilities(stewardID, connectionID)` starts a connection's record as `pending`. `DeclareCapabilities(stewardID, connectionID, record)` is a compare-and-set on the stored connection ID: it applies only while that ID equals the argument and otherwise returns `applied=false` and leaves the record unchanged, so a late write from an old stream cannot overwrite a newer connection. Records written before the field existed read back with `Capabilities == nil`. The store holds the record only; it defines no capability semantics.
 
@@ -267,6 +267,8 @@ Per ADR-003, the providers and interfaces above are **not all implemented today*
 
 On Linux and macOS the SQLite provider creates the database file and its `-wal` / `-shm` side files `0600`. An existing database file keeps its current mode. The controller's other SQLite databases (fleet DNA, run store, tag store, entity graph) are created with the same modes through `pkg/storage/sqlitefile`; the fleet DNA data directory is created `0700`.
 
+Every connection to the SQLite business database waits up to 10 minutes for the write lock (`sqlitefile.LockWait`; 2 seconds while the run store empties the write-ahead log), because the controller compacts that file while it runs (see [Command Text in the Run Store](controller-operating-model.md#command-text-in-the-run-store)); the lock is not free before the compaction is over. A request to the API that can write does not wait for the lock: the controller refuses it after 5 seconds. A write that has to end earlier gets a context with a deadline and fails when it passes; if that happens just as the write takes effect, it is stored all the same. The stores of the runs and of the batch jobs do not pass a deadline on. SQLite does not wait for a transaction that has read before it writes: it fails as soon as another connection holds the lock. Such a transaction therefore takes the lock at its start, through `sqlitefile.InImmediateTx`. The schema initialization, which rarely has something to write, does so only after a first try that found the lock held.
+
 ### CommandStore (Issue #665; delivery lifecycle: Issue #3757, ADR-031 Decision 2)
 
 `CommandStore` is the durable command dispatch state backend. It persists two
@@ -276,14 +278,16 @@ independent lifecycles on the same `CommandRecord`:
   has executed the command: `pending` → `executing` → `completed` / `failed` /
   `cancelled`. Owned and transitioned by `features/steward/commands.Handler` on
   the steward side.
-- **Delivery status** (`DeliveryStatus`, Issue #3757) — whether the *dispatching
-  controller* has gotten the command onto the wire to that steward at all:
-  `pending` → `delivered` → `acknowledged`, with terminal failures recorded
-  distinctly as `failed`. Owned and transitioned by the controller (e.g.
+- **Delivery status** (`DeliveryStatus`, Issue #3757) — whether the command
+  reached the steward: `pending` → `delivered` → `acknowledged`, with terminal
+  failures recorded distinctly as `failed` or `rejected`. `delivered` means that the
+  dispatching controller's send succeeded. A `sync_config` row skips it: it stays
+  `pending` until the steward reports that it ran the sync and is then `acknowledged`
+  (see [Controller operating model](controller-operating-model.md)). Owned and transitioned by the controller (e.g.
   `handleConfigPush` in `features/controller/api`).
 
 The two are orthogonal: a record can be execution-`pending` and
-delivery-`delivered` (the steward has it but hasn't started on it yet), or
+delivery-`delivered` (sent to the steward, no outcome reported yet), or
 execution-`completed` with delivery history irrelevant on the steward's own
 copy of the record (a steward only ever writes its own execution status).
 
@@ -321,19 +325,23 @@ copy of the record (a steward only ever writes its own execution status).
   `push` (nil when no `PushStore` is configured) and the per-steward delivery
   `records` (empty when no steward matched) to this single call instead of two
   independently-committing writes.
-- `ListPendingDeliveries(ctx, stewardID, stewardTenant)` returns every record
-  targeting a steward whose `DeliveryStatus` is still `pending` — the set a
-  steward drains on reconnect. Delivery to an offline endpoint is deferred,
-  never lost. `stewardTenant` is mandatory and implementations must apply it in
-  the query: results are limited to records stamped with the steward's current
-  tenant or one of its ancestors (`business.TenantPathChain`), the only tenants
-  a subtree push targeting that steward can have been issued under. `steward_id`
+- `ListPendingDeliveries(ctx, stewardID, tenantChain)` returns every record
+  targeting a steward whose `DeliveryStatus` is still `pending` — the set the
+  drain on reconnect chooses from. Delivery to an offline endpoint is deferred,
+  never lost. `tenantChain` is the steward's current tenant followed by its
+  ancestors, leaf first. The caller builds it from the tenant hierarchy
+  (`tenant.AncestorChain`, over `TenantStore.GetTenantPath`), because a tenant ID
+  says nothing about its parents; when the hierarchy cannot be read the caller
+  fails and lists nothing. The chain is mandatory and implementations must apply
+  it in the query, as bound values compared for equality: results are limited to
+  records labelled with a tenant of the chain, the only tenants a subtree push
+  targeting that steward can have been issued under. `steward_id`
   alone is not a tenant boundary — the binding is mutable (steward move), so
   rows written under a previous tenant stay attached to the same `steward_id`,
   and neither backend compensates (the Postgres read path does not set
   `app.current_tenant`, whose absence makes the `command_records` SELECT policy
-  permissive; SQLite has no RLS). An empty `stewardTenant` is refused with
-  `ErrCommandTenantIDRequired` rather than widening the query.
+  permissive; SQLite has no RLS). An empty chain, or one that holds an empty ID,
+  is refused with `ErrCommandTenantIDRequired` rather than widening the query.
 - **Startup sweep — inverted under ADR-031 Decision 2.** Previously, restarting
   `features/steward/commands.Handler` with a configured `CommandStore` flipped
   *every* `executing` record to `failed` with error `"controller_restart"`,
@@ -355,8 +363,9 @@ copy of the record (a steward only ever writes its own execution status).
   for in-flight cancellation — durable state is entirely in the store.
 
 **Status values**: execution `pending` → `executing` → `completed` / `failed` /
-`cancelled`. Delivery `pending` → `delivered` → `acknowledged`, or `pending` →
-`failed` (terminal).
+`cancelled`. Delivery `pending` → `delivered` → `acknowledged`, `pending` →
+`acknowledged` for a `sync_config` row, or `failed` / `rejected`. `acknowledged` and
+`rejected` are never left again.
 
 **Implementations**:
 - `pkg/storage/providers/sqlite`: `commands` and `command_transitions` tables in
@@ -378,41 +387,148 @@ queue that every controller node of a cluster dispatches from: pending script
 runs, inline commands and steward actions, one entry per device. The store
 selects and transitions entries on their columns (`execution_id`, `device_id`,
 `param_hash`, `state`, `queued_at`, `expires_at`, `dispatched_at`,
-`completed_at`) and keeps `payload` as opaque bytes.
+`completed_at`).
 
-**What the store holds.** The controller writes every entry through one adapter,
-`run.NewSharedQueueStore` (`features/controller/run`), which encrypts the payload
-with a key held in the secrets provider and replaces the de-duplication value by
-a keyed hash before the store sees either (see
+**What the store holds.** One adapter, `run.NewSharedQueueStore`
+(`features/controller/run`), encrypts `payload` with a key held in the secrets
+provider and replaces the de-duplication value by a keyed hash before the store
+sees either (see
 [Execution Queue Entries at Rest](controller-operating-model.md#execution-queue-entries-at-rest)).
-A store implementation therefore never holds a parameter value in any column or
-index, and must not decode the payload. An entry that cannot be encrypted is not
-handed to the store.
+No column or index of an encrypted entry holds a parameter value. A store must not
+interpret `payload`; it may only test for the field
+`business.SealedExecutionQueueField`, which marks an encrypted one.
 
-**Implementations**:
-- `pkg/storage/providers/database`: tables `cfgms_execution_queue_v2` (written)
-  and `cfgms_execution_queue` (entries a previous version wrote). Both carry the
-  same columns; `payload` is `BYTEA` in the first and `JSONB` in the second. A
-  queued entry is unique per device and `param_hash` (an exclusion constraint on
-  `cfgms_execution_queue_v2`, a partial unique index on `cfgms_execution_queue`);
-  each insert into `cfgms_execution_queue_v2` takes a transaction-scoped advisory
-  lock on the device and value, so concurrent duplicates are refused rather than
-  deadlocked. Every method covers both tables; a statement that changes one entry
-  runs on `cfgms_execution_queue` first and then on `cfgms_execution_queue_v2`,
-  and reads use one statement over both, so an entry being moved between them is
-  never missed.
+**Implementation**: `pkg/storage/providers/database`, table
+`cfgms_execution_queue`. A queued entry is unique per device and `param_hash`
+(a partial unique index). One execution has a different `param_hash` in each
+stored format, so `Enqueue` also compares `AlternateParamHash`, the value of the
+other format, which it never stores. Inserts for one device, and the
+conversion of its older entries, run one at a time under a transaction-scoped
+advisory lock, so when two nodes that write different formats enqueue the same
+execution, one of them is refused.
 
-**Upgrade from the previous format.** The store also implements
-`business.ExecutionQueueOlderFormatStore`: `ListOlderFormat` pages through the
-entries of `cfgms_execution_queue` that are not dispatched, and
-`ReplaceOlderFormat` deletes one of them and inserts its encrypted form into
-`cfgms_execution_queue_v2` in one transaction, keeping its state and times. The
-adapter runs this on every queue maintenance cycle, so entries a previous
-version wrote, finished ones included, are encrypted and moved; a dispatched
-entry follows once it is acknowledged or re-queued. Previous-version nodes, which
-may still run during a rolling upgrade, use only `cfgms_execution_queue` and its
-original index, both unchanged. The new table is an expansion under
-[Schema evolution (N / N-1)](#schema-evolution-n--n-1).
+**Upgrade from the older format.** A store that a node of an earlier version may share
+also implements `business.ExecutionQueueUpgradeStore`:
+
+- `SealedEntriesAllowed` tells the adapter whether it may write encrypted entries. The
+  database store answers from the contract floor (`min_node_version` at 2 or above).
+- `AllowSealedEntries` tries the pending contract step again. The adapter calls it from
+  the maintenance cycle, so the change-over needs no restart.
+- `ListOlderFormat` pages through the entries that are not encrypted, in any state,
+  and `ReplaceOlderFormat` overwrites the payload and `param_hash` of one of them in
+  a single statement that leaves its state and times alone.
+
+A store that never held the older format does not implement the interface and is
+given encrypted entries only.
+
+## Run Store Command Text
+
+The run store keeps the command text of an inline command run in `inline_content`
+(`script_runs` in SQLite, `cfgms_script_runs` in PostgreSQL). A wrapper in
+`features/controller/run` encrypts and opens it, with a key derived from the
+execution queue's controller secret; the store sees only the column value. The
+stored texts are converted in the background after an upgrade (see
+[Command Text in the Run Store](controller-operating-model.md#command-text-in-the-run-store)).
+
+Both stores implement `business.ScriptRunTextUpgradeStore`: `SealedTextAllowed` tells
+the wrapper whether it may write encrypted texts, `AllowSealedText` tries to make that
+so from the background conversion, `ListUnsealedText` pages through the other texts, and `ReplaceText` overwrites one that has not changed since it was read.
+SQLite has one controller and always allows them; the database store answers from the
+contract floor, as for the queue.
+
+## Nonce Store Entries
+
+A nonce store must not interpret an entry. A wrapper in `features/controller/run`
+encrypts the pending records that `api.SealedNonceKeyPrefixes` names, with a key derived
+from the execution queue's controller secret (see
+[Pending Signature Records](controller-operating-model.md#pending-signature-records)).
+
+`business.NonceStore.RemoveNoncesExpiredBefore` removes entries that expired and were
+never consumed; the controller calls it in the background, for every provider. The
+database store also implements `business.SealedNonceStore`: `SealedNoncesAllowed` is true
+while no live node has a `SchemaVersion` below 6. It asks at each write and raises no
+floor, because an entry lives for minutes. A store without the interface is given
+encrypted entries only.
+
+## Cleanup of Stored Executions
+
+A workflow execution payload can hold a person's run signature (the key `run_signature`
+in `run_origin`, and in its nested `by`). The controller removes it in the background from
+the records of every tenant and status. It also shortens older error texts there: in the
+error fields of a run and of its steps and retries, at any depth, a text with one of
+`business.StoredErrorValueMarkers` gets the form of those written now. Error texts written
+now name a condition or a template as the workflow's author wrote it, count the passes of a
+for loop from 1, and name the run variable or the field of a step that was refused, not its
+value. Nothing else in a record changes. A pass runs
+when the controller starts, then every hour, and 5 minutes after a pass that failed. A
+payload that contains the key or a marker and is not readable JSON, or whose `run_origin`
+or nested `by` is no JSON object while the key is looked for, is left as it is; each pass
+fails on it and logs a warning. The controller writes no such payload.
+
+The SQLite and the database workflow execution store implement
+`business.WorkflowExecutionCleanupStore`: `ListExecutionsContaining` pages through the
+payloads that contain the bytes `"run_signature"` or a marker, and `ReplaceExecutionPayload`
+overwrites a payload only while it has not changed since it was read.
+
+A cluster needs no schema version for this, because the field is optional and an error is
+free text. A later pass removes what an older node still writes.
+
+On SQLite, SQL triggers on `workflow_executions` record in `script_run_text_erase` that the
+database file has to be compacted when a payload that contains those bytes in its run
+origin, or a marker in its errors, is changed or deleted, by whatever write: the
+cleanup, a later state of the execution, or pruning. The first open of an older database
+(schema version 7 of the SQLite provider) records it too. The script run store compacts
+the file afterwards.
+
+## Cleanup of Stored Log Entries
+
+The controller brings older entries of the workflow engine, its API providers and the
+webhook trigger in its own log files to the form of those written now (`workflow.PresentLogForm`): an entry names
+variables and expressions, and a full error keeps its time, step, error and stack trace.
+What entries written now do not have is cut or is `[removed]`. Every other entry stays byte for byte.
+
+- **Which files.** Those of the configured directory and prefix, and those of the default
+  directory (`/var/log/cfgms`, prefix `cfgms`) when the controller now logs elsewhere;
+  rotated and compressed files too. Only names in the provider's own form count.
+- **When.** A pass runs when the controller starts, then every hour, and 5 minutes after a
+  pass that failed in a way that the one before did not. A file that changed in the last hour waits for a later pass, because
+  another process may still write to it; so does the last file of the process before a
+  restart. The open file of this controller is rotated only when it had such an entry
+  when the controller opened it. A file that has not changed since a pass is not read again until the controller restarts.
+- **How a file is replaced.** The new content is written beside the file, synced, given the
+  modification time and, except on Windows, the owner and mode of the file, and renamed
+  over it. After a crash there is
+  the old or the new file. A pass reads line by line and needs free space for one file.
+- **What cannot be read.** A line that is no readable entry is shortened in its text. A
+  damaged compressed file, or one with a line of more than 16 MiB, stays as it is. A warning
+  names the first such files, or the directory when it cannot be listed. It is logged once
+  for as long as every pass fails in the same way, and again after a restart.
+- **Log and audit trail.** The first pass after a start, and each later one that changed an
+  entry, has one log line and one audit entry `log_entries_cleaned` in the system tenant,
+  with the number of changed entries (`entries_changed`) and nothing of their content.
+
+Nothing is configured for this, and a node of the previous version can be started again.
+
+## Trigger Store Configuration
+
+A store must not interpret `business.TriggerRecord.ConfigPayload`. One that starts with
+`business.SealedTriggerConfigPrefix` is encrypted; a wrapper in `features/controller/run`
+encrypts and opens it with a key derived from the execution queue's controller secret
+(see
+[Trigger Configuration at Rest](controller-operating-model.md#trigger-configuration-at-rest)).
+
+The SQLite and the database trigger store implement
+`business.TriggerConfigUpgradeStore`: `SealedConfigAllowed` tells the wrapper whether it
+may write encrypted configurations, `AllowSealedConfig` tries to make that so from the
+background conversion, `ListUnsealedConfigs` pages through the other configurations by
+trigger ID, and `ReplaceConfig` overwrites one that has not changed since it was read and
+leaves `updated_at` and every other column alone. SQLite has one controller and always
+allows them. SQL triggers on its table record in `script_run_text_erase` that the
+database file has to be compacted when a configuration that is not encrypted is replaced
+or deleted; the first open of a database with an older schema version records it too, for
+trigger configurations as for stored executions. The database store answers from the contract floor
+(`min_node_version` at 4 or above). A store without the interface is given encrypted
+configurations only.
 
 ## Cluster Mode Provider Compatibility
 
@@ -459,6 +575,13 @@ matching numbers in the single-row table `cfgms_schema_version`:
 | `MinToleratedSchemaVersion` | build constant | The oldest recorded schema version this build still starts against. |
 | `version` | `cfgms_schema_version` | The highest `SchemaVersion` any node has applied. It only rises. |
 | `min_node_version` | `cfgms_schema_version` | The floor: the lowest node `SchemaVersion` that may still use the database. Only a contract step raises it. |
+
+`SchemaVersion` also rises, without a table change, when a build becomes able to read
+or write a new stored format, so that a build can tell when every node reads it.
+Version 2 reads encrypted execution queue entries and encrypted command texts in the
+script run store, and version 3 writes both. Version 4 reads encrypted trigger
+configurations, and version 5 writes them. Version 6 reads encrypted nonce store entries,
+and writes them while no node below it is live (Issue #7273).
 
 Each node also reports its own `SchemaVersion` and `MinToleratedSchemaVersion` in the
 shared node registry (`cfgms_node_registry.schema_required` and
@@ -574,8 +697,12 @@ that a build under a lock with a blocked waiter runs into the time limit.
 A `ContractStep` carries `Version`, `UnusedSince` (the contract marker), a description
 and the statements. It is valid only when `1 <= UnusedSince < Version <= SchemaVersion`.
 `ApplyContractSteps` runs after the gate, in ascending `Version` order, each step in its
-own transaction under a 5 second `lock_timeout`. The production list `contractSteps` is
-empty today.
+own transaction under a 5 second `lock_timeout`. A step without statements only raises
+the floor: it guards a stored format rather than a table shape. The production list
+`contractSteps` holds two such steps. Version 3 with `UnusedSince` 2 must apply
+before any node writes encrypted execution queue entries or, in the shared run store,
+encrypted command texts. Version 5 with `UnusedSince` 4 must apply before any node writes
+encrypted trigger configurations; while it is blocked, the formats of version 3 are not.
 
 The floor is the marker. A step is applied only when no live node has a schema version
 below `UnusedSince`. A node exactly at `UnusedSince` does not block, so N-1 beside N
@@ -594,7 +721,8 @@ A blocked step changes nothing, logs a warning and lets the node start. Nothing 
 it on a timer. It is retried on a later node start, once the older nodes' registry rows
 have gone stale; the restarting node's own pre-restart row also blocks it for up to the
 staleness window. A contract therefore ships a release after the expansion it follows.
-Any other step failure (a statement error, a lock timeout) rolls the step back and
+The execution queue store, the script run store and the trigger store are the exception:
+while one waits for its floor it tries the steps again itself (`allowSealedFormats`). Any other step failure (a statement error, a lock timeout) rolls the step back and
 refuses the pool.
 
 ### Markers
@@ -615,7 +743,9 @@ only when the change that adds it records it at a `SchemaVersion` above 1.
 
 A marker is refused once `SchemaVersion` rises above its `since`. The change that raises
 `SchemaVersion` brings each marked statement to its online form; the lock-hazard baseline
-is not a way around that, because it may only shrink. In a store constructor the online
+is not a way around that, because it may only shrink. A unique index that the store
+depends on becomes a named constraint in `CREATE TABLE` instead, under the same name, so
+that a new table has it from the start and an existing one keeps its index. In a store constructor the online
 form of an index is a `CREATE INDEX CONCURRENTLY` statement in the online phase of
 `createSchemaUnderAdvisoryLockThenOnline`. The build runs after the store's create
 phase and holds the store's schema advisory lock, which the helper takes by polling, so

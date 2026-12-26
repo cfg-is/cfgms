@@ -765,10 +765,9 @@ func runStewardInternal(ctx context.Context, regToken, controllerURL, configPath
 			continue
 		}
 		relatch, rekey, err := runControllerConnected(ctx, regToken, facts, cf, latch, logger)
-		if again, keepToken := afterConnected(relatch, rekey, err); !again {
+		var again bool
+		if again, regToken = afterConnected(relatch, rekey, latch.isLatched(), err, regToken); !again {
 			return err
-		} else if !keepToken {
-			regToken = ""
 		}
 	}
 }
@@ -834,8 +833,10 @@ func startFileLogging(earlyLog *log.Logger) (logging.Logger, func()) {
 }
 
 // runControllerConnected connects to the controller and runs until ctx ends. It
-// returns relatch=true when the steward must go back to the tamper alarm: the
-// controller locked it, or a connect attempt hit a trust downgrade. It returns
+// returns relatch=true when the steward must start over from the latch: the
+// controller locked it or lifted the refusal of a pull, or a connect attempt hit a
+// trust downgrade. The tamper alarm runs next when the latch holds, else a new
+// connect. It returns
 // rekey=true when the device key became unusable and the broken-trust fallback
 // began: the caller connects again with the same token.
 func runControllerConnected(ctx context.Context, regToken string, facts startupFacts, cf connectFuncT, latch *tamperLatch, logger logging.Logger) (relatch, rekey bool, err error) {
@@ -930,7 +931,7 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 
 	// A TamperState{locked: true} latches the host: it stays report-only across
 	// restarts until the controller restores it (tamper_alarm.go).
-	controllerLocked := watchControllerLock(transportCl, latch)
+	controllerState := watchControllerLock(transportCl, latch)
 	watchRepairWhileNotLocked(transportCl, latch)
 
 	logger.Info("Steward registered and connected successfully via gRPC transport",
@@ -990,11 +991,11 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 
 	// Wait for context cancellation (signal, SCM stop, or a pushed-upgrade
 	// graceful self-exit request via SetShutdownFunc → runCancel).
-	relatched := waitAndDisconnect(runCtx, controllerLocked, transportCl, logger)
+	again := waitAndDisconnect(runCtx, controllerState, transportCl, logger)
 	if restart.Requested() && ctx.Err() == nil {
 		return false, true, nil
 	}
-	return relatched, false, nil
+	return again, false, nil
 }
 
 // newConnectedIdentityLifecycle builds the runner that keeps the client
@@ -1026,24 +1027,47 @@ func newConnectedIdentityLifecycle(
 	}
 }
 
-// waitAndDisconnect blocks until ctx ends or the controller locks this host,
-// then disconnects. It returns true when the controller locked the host.
-func waitAndDisconnect(ctx context.Context, controllerLocked <-chan struct{}, transportCl *client.TransportClient, logger logging.Logger) bool {
-	relatched := false
+// refusalLiftedPause is the shortest wait before a steward replaces its client
+// after the controller lifted the refusal of a pull; up to as much again is added at
+// random. It keeps a steward whose pulls are refused again and again from
+// reconnecting in a tight loop, and the stewards that one fault of the controller
+// refused from reconnecting together. A variable so tests can shorten it.
+var refusalLiftedPause = 5 * time.Second
+
+// awaitDisconnect blocks until this client has to be disconnected and returns
+// whether the steward goes on after that: false when ctx ended.
+func awaitDisconnect(ctx context.Context, controllerState <-chan bool, logger logging.Logger) bool {
 	select {
 	case <-ctx.Done():
-	case <-controllerLocked:
-		relatched = true
+	case locked := <-controllerState:
+		if locked {
+			logger.Warn("Controller locked this host; holding report-only until it is restored",
+				"operation", "tamper_relatch")
+			return true
+		}
+		wait := refusalLiftedPause + randomJitter(refusalLiftedPause)
+		logger.Info("Controller refused a pull and now reports this host not locked; connecting again",
+			"operation", "refusal_lifted_reconnect", "retry_in", wait)
+		if sleepUnlessDone(ctx, wait) {
+			return true
+		}
 	}
-	if relatched {
-		logger.Warn("Controller locked this host; holding report-only until it is restored",
-			"operation", "tamper_relatch")
-	} else {
-		logger.Info("Shutdown signal received, disconnecting...",
-			"operation", "steward_shutdown")
-	}
+	logger.Info("Shutdown signal received, disconnecting...",
+		"operation", "steward_shutdown")
+	return false
+}
 
-	disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), 15*time.Second)
+// disconnectLimit is the time the disconnect of a client is given. The steward opens its
+// next connection only after the disconnect. A variable so tests can shorten it.
+var disconnectLimit = 15 * time.Second
+
+// waitAndDisconnect blocks until ctx ends, the controller locks this host or it
+// lifts the refusal of a pull (watchControllerLock), then disconnects. It returns
+// whether the steward goes on: false when ctx ended.
+func waitAndDisconnect(ctx context.Context, controllerState <-chan bool, transportCl *client.TransportClient, logger logging.Logger) bool {
+	again := awaitDisconnect(ctx, controllerState, logger)
+
+	disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), disconnectLimit)
 	defer disconnectCancel()
 	if err := transportCl.Disconnect(disconnectCtx); err != nil {
 		logger.Error("Error during transport disconnect",
@@ -1052,7 +1076,7 @@ func waitAndDisconnect(ctx context.Context, controllerLocked <-chan struct{}, tr
 	}
 
 	logger.Info("Steward shutdown completed", "operation", "steward_shutdown", "status", "completed")
-	return relatched
+	return again
 }
 
 // controllerConnectLoop is the non-fatal background connect with backoff: it
@@ -1221,18 +1245,27 @@ Install is idempotent: running it again updates the binary and restarts the serv
 Linux/macOS, SYSTEM and Administrators only on Windows) and its content is
 copied to the service's own root-only token file.
 
-Compile-baked URL (default — binary built with -ldflags):
+The controller CA issues the controller's TLS certificate, and the steward verifies
+that certificate before it registers. Pass the controller CA certificate with
+--controller-ca, unless this host already has it in its system trust store or from
+an earlier install.
 
-  cfgms-steward install --regtoken-file /path/to/token
+Compile-baked URL (default — binary built with -ldflags; the build carries the URL,
+not the controller CA certificate):
 
-Install-pinned (private CA, self-hosted deployments — ADR-013 §3):
+  cfgms-steward install --regtoken-file /path/to/token \
+    --controller-ca /path/to/ca.crt \
+    --fingerprint HEXFP
+
+Install-pinned (controller CA supplied at install, self-hosted deployments — ADR-013 §3):
 
   cfgms-steward install --regtoken-file /path/to/token \
     --controller-url https://ctrl.example.com \
     --controller-ca /path/to/ca.crt \
     --fingerprint HEXFP
 
-TOFU — trust-on-first-use (lab environments):
+TOFU — trust-on-first-use (lab environments; the controller CA certificate must
+already be in this host's system trust store):
 
   cfgms-steward install --regtoken-file /path/to/token \
     --controller-url https://ctrl.example.com`,
@@ -1243,7 +1276,7 @@ TOFU — trust-on-first-use (lab environments):
 
 	cmd.Flags().StringVar(&regTokenFile, "regtoken-file", "", "Path to a root-only file holding the registration token (required)")
 	cmd.Flags().StringVar(&controllerURL, "controller-url", "", "Controller URL (install-pinned and TOFU modes; omit to use compile-time URL)")
-	cmd.Flags().StringVar(&caCertPath, "controller-ca", "", "Path to controller CA certificate PEM file (install-pinned mode)")
+	cmd.Flags().StringVar(&caCertPath, "controller-ca", "", "Path to controller CA certificate PEM file (needed unless this host already has it)")
 	cmd.Flags().StringVar(&fingerprint, "fingerprint", "", "Expected SHA-256 fingerprint of the CA certificate (hex, from controller --init output)")
 
 	return cmd
@@ -1605,12 +1638,17 @@ type approvedRegistration struct {
 	// by the registration client from the keypair it generated for the CSR. For
 	// the registration-refresh path it comes from the fresh keypair
 	// refreshAndConnect generates locally before submitting the refresh CSR.
-	ClientKey      string
-	CACert         string
-	ServerCert     string
-	SigningCert    string
-	DeviceID       string // stable device identity ID (Issue #2094)
-	IdentityKeyPub string // base64 public key: raw for ed25519, PKIX DER for ecdsa-p256 (Issue #2094)
+	ClientKey   string
+	CACert      string
+	ServerCert  string
+	SigningCert string
+	// SigningCertPEMs and OverlapExpiresAt are the signing trust set of a
+	// re-admission (readmittedSigningTrust). They are stored and used for this
+	// process. A registration leaves them empty.
+	SigningCertPEMs  []string
+	OverlapExpiresAt *time.Time
+	DeviceID         string // stable device identity ID (Issue #2094)
+	IdentityKeyPub   string // base64 public key: raw for ed25519, PKIX DER for ecdsa-p256 (Issue #2094)
 	// KeyAlgorithm and KeyProtectionLevel describe the device key (ADR-034 §7).
 	KeyAlgorithm       string
 	KeyProtectionLevel string
@@ -1618,6 +1656,38 @@ type approvedRegistration struct {
 	// to (but not including) CACert (Issue #3778). Empty for a self-hosted,
 	// root-only controller.
 	IssuerChain string
+}
+
+// loadConnectedRuntimeConfig loads the local configuration of a connected
+// steward. With no local file it returns the defaults an empty file gets, so
+// installed modules load under the default module trust mode; the public-beta
+// profile then requires signed ad-hoc commands on top. A file that is rejected
+// is returned as an error, never as defaults.
+func loadConnectedRuntimeConfig(publicBeta bool) (stewardconfig.StewardConfig, error) {
+	cfg, err := stewardconfig.LoadConfiguration("")
+	if err != nil {
+		if !errors.Is(err, stewardconfig.ErrNoConfiguration) {
+			// A configuration that failed to parse or validate is never used,
+			// in any security profile: the decoded value may carry settings
+			// (e.g. module_trust.mode: bypass) that validation rejected.
+			if publicBeta {
+				return stewardconfig.StewardConfig{}, fmt.Errorf("public-beta connected configuration is invalid: %w", err)
+			}
+			return stewardconfig.StewardConfig{}, fmt.Errorf("connected configuration is invalid: %w", err)
+		}
+		cfg = stewardconfig.DefaultConfiguration()
+		if publicBeta {
+			cfg.Steward.ScriptSigning = stewardconfig.ScriptSigningConfig{
+				Policy:             stewardconfig.ScriptSigningPolicyOptional,
+				RequireSignedAdhoc: true,
+			}
+		}
+		return cfg, nil
+	}
+	if publicBeta && !cfg.Steward.ScriptSigning.RequireSignedAdhoc {
+		return cfg, fmt.Errorf("public-beta connected configuration rejects require_signed_adhoc: false or omitted")
+	}
+	return cfg, nil
 }
 
 // registerAndConnect registers the steward using HTTP REST API
@@ -1638,32 +1708,6 @@ type approvedRegistration struct {
 //
 // trustSrc and installCAPEM implement the ADR-013 §3 trust anchoring model (Issue #1517).
 // installCAPEM is non-empty only for install-pinned mode; TOFU and compile-baked pass "".
-func loadConnectedRuntimeConfig(publicBeta bool) (stewardconfig.StewardConfig, error) {
-	cfg, err := stewardconfig.LoadConfiguration("")
-	if err != nil {
-		if !errors.Is(err, stewardconfig.ErrNoConfiguration) {
-			// A configuration that failed to parse or validate is never used,
-			// in any security profile: the decoded value may carry settings
-			// (e.g. module_trust.mode: bypass) that validation rejected.
-			if publicBeta {
-				return stewardconfig.StewardConfig{}, fmt.Errorf("public-beta connected configuration is invalid: %w", err)
-			}
-			return stewardconfig.StewardConfig{}, fmt.Errorf("connected configuration is invalid: %w", err)
-		}
-		if publicBeta {
-			cfg.Steward.ScriptSigning = stewardconfig.ScriptSigningConfig{
-				Policy:             stewardconfig.ScriptSigningPolicyOptional,
-				RequireSignedAdhoc: true,
-			}
-		}
-		return cfg, nil
-	}
-	if publicBeta && !cfg.Steward.ScriptSigning.RequireSignedAdhoc {
-		return cfg, fmt.Errorf("public-beta connected configuration rejects require_signed_adhoc: false or omitted")
-	}
-	return cfg, nil
-}
-
 func registerAndConnect(ctx context.Context, token, controllerURL string, trustSrc TrustSource, installCAPEM string, ks identity.KeyStore, publicBeta bool, logger logging.Logger) (*client.TransportClient, error) {
 	logger.Info("Starting steward connect sequence")
 
@@ -2116,6 +2160,8 @@ func connectWithApprovedRegistration(
 		CACertPEM:          reg.CACert,
 		ServerCertPEM:      reg.ServerCert,
 		SigningCertPEM:     reg.SigningCert,
+		SigningCertPEMs:    reg.SigningCertPEMs,
+		OverlapExpiresAt:   reg.OverlapExpiresAt,
 		DeviceID:           reg.DeviceID,
 		IdentityKeyPub:     reg.IdentityKeyPub,
 		KeyAlgorithm:       reg.KeyAlgorithm,
@@ -2165,6 +2211,7 @@ func connectWithApprovedRegistration(
 		CACertPEM:                       reg.CACert,
 		ClientCertPEM:                   reg.ClientCert,
 		ServerCertPEM:                   reg.ServerCert,
+		SigningCertPEMs:                 reg.SigningCertPEMs,
 		CertManager:                     certMgr,
 		SecretStore:                     secretStore,
 		SignedCommandReplayWindow:       commandReplayWindow,
@@ -2209,6 +2256,9 @@ func connectWithApprovedRegistration(
 	applyPendingRuntimeConfigFault(transportClient)
 
 	if err := transportClient.Connect(ctx); err != nil {
+		// Ends what the attempt left running, as in storedIdentityDialer.connect:
+		// the next attempt builds a new client.
+		_ = transportClient.Disconnect(context.Background())
 		dnaAdapter.stop()
 		return nil, fmt.Errorf("failed to connect to controller: %w", err)
 	}
@@ -2220,9 +2270,8 @@ func connectWithApprovedRegistration(
 
 	sendInitialHeartbeat(ctx, transportClient, "Failed to send initial heartbeat", logger)
 
-	if err := transportClient.InitializeConfigExecutor(reg.TenantID); err != nil {
-		dnaAdapter.stop()
-		return nil, fmt.Errorf("failed to initialize config executor: %w", err)
+	if err := startConfigExecutor(transportClient, reg.TenantID); err != nil {
+		return nil, err
 	}
 
 	logger.Info("Configuration executor initialized", "tenant_id", reg.TenantID)
@@ -2234,6 +2283,20 @@ func connectWithApprovedRegistration(
 	dnaAdapter.setModuleDNASource(transportClient)
 
 	return transportClient, nil
+}
+
+// initializeConfigExecutor is a variable so a test can make it fail.
+var initializeConfigExecutor = (*client.TransportClient).InitializeConfigExecutor
+
+// startConfigExecutor initializes the config executor of a connected client. On
+// failure it disconnects the client, because the caller returns none; the disconnect
+// hook stops the DNA collector as well.
+func startConfigExecutor(tc *client.TransportClient, tenantID string) error {
+	if err := initializeConfigExecutor(tc, tenantID); err != nil {
+		_ = tc.Disconnect(context.Background())
+		return fmt.Errorf("failed to initialize config executor: %w", err)
+	}
+	return nil
 }
 
 // storedIdentityAdmissionWindow is how long the stored-identity reconnect waits,
@@ -2487,9 +2550,8 @@ func tryReconnectWithStoredIdentity(ctx context.Context, certStoreDir, token, co
 
 	sendInitialHeartbeat(ctx, transportClient, "Failed to send initial heartbeat after reconnect", logger)
 
-	if err := transportClient.InitializeConfigExecutor(id.TenantID); err != nil {
-		dnaAdapterReconnect.stop()
-		return nil, fmt.Errorf("failed to initialize config executor: %w", err)
+	if err := startConfigExecutor(transportClient, id.TenantID); err != nil {
+		return nil, err
 	}
 
 	logger.Info("Configuration executor initialized after reconnect", "tenant_id", logging.SanitizeLogValue(id.TenantID))
@@ -2850,6 +2912,7 @@ func readmitWithDeviceKey(
 	if err != nil {
 		return nil, err
 	}
+	readmittedSigningTrust(cred, id, logger)
 	tc, err := connectWithApprovedRegistration(ctx, cred.bundle, certStoreDir, token, controllerURL, cred.trustSrc, cred.pinCAPEM, cred.priorCAPin, runtimeCfg, publicBeta, logger)
 	if adopted {
 		// The identity is rewritten under the old steward ID before connecting,
@@ -2875,6 +2938,9 @@ type refreshedCredential struct {
 	trustSrc          TrustSource
 	pinCAPEM          string
 	priorCAPin        string
+	// signingBundle is the signing certificate the response itself carried,
+	// followed by the issuer chain; empty when the response carried none.
+	signingBundle string
 }
 
 // nextConnectBackoff doubles the connect-retry backoff, capped at maxBackoff.
@@ -2952,7 +3018,7 @@ func requestRefreshedCredential(
 	if refreshTrustSrc == trustSourceInstallPinned {
 		pinCAPEM = installCAPEM
 	}
-	return &refreshedCredential{responseStewardID: completeResp.StewardID, bundle: bundle, trustSrc: refreshTrustSrc, pinCAPEM: pinCAPEM, priorCAPin: priorCAPin}, nil
+	return &refreshedCredential{responseStewardID: completeResp.StewardID, bundle: bundle, trustSrc: refreshTrustSrc, pinCAPEM: pinCAPEM, priorCAPin: priorCAPin, signingBundle: responseSigningBundle(completeResp)}, nil
 }
 
 // refreshProof is the signed answer to one refresh challenge.
@@ -3097,10 +3163,52 @@ func refreshedBundle(resp *registration.RefreshCompleteResponse, clientKeyPEM st
 	bundle.ServerCert = firstNonEmpty(bundle.ServerCert, id.ServerCertPEM)
 	// A certificate-only response (a tampered steward's) omits the CA and
 	// signing certificate: the stored values stay, so an empty CA is never
-	// persisted over the pinned one.
+	// persisted over the pinned one. readmittedSigningTrust does the same for
+	// the signing certificates.
 	bundle.CACert = firstNonEmpty(bundle.CACert, id.CACertPEM)
-	bundle.SigningCert = firstNonEmpty(bundle.SigningCert, id.SigningCertPEM)
 	return bundle
+}
+
+// readmittedSigningTrust sets the signing certificates of a steward re-admitted at
+// process start. The one the approved response carried becomes the only one when
+// it passes the check a running steward applies: usable for code signing and
+// chained to the pinned controller CA. A response without one, or with one that
+// fails, leaves every stored signing certificate as it is, the pushed ones too.
+// With nothing stored a refused one leaves the steward connected without a
+// verifier: it refuses commands until the re-admission is repeated.
+func readmittedSigningTrust(cred *refreshedCredential, id *StewardIdentity, logger logging.Logger) {
+	bundle := &cred.bundle
+	if id == nil {
+		id = &StewardIdentity{}
+	}
+	bundle.SigningCert, bundle.SigningCertPEMs, bundle.OverlapExpiresAt = id.SigningCertPEM, id.SigningCertPEMs, id.OverlapExpiresAt
+	if cred.signingBundle == "" {
+		return
+	}
+	caPEM := firstNonEmpty(id.CACertPEM, firstNonEmpty(cred.pinCAPEM, bundle.CACert))
+	leafPEM, err := client.CheckedSigningCertificate(cred.signingBundle, caPEM)
+	if err != nil {
+		logger.Error("Signing certificate of the re-admission response refused and not stored",
+			"operation", "readmit_signing_certs",
+			"error", logging.SanitizeLogValue(err.Error()))
+		// The controller sends the same certificate as its server certificate,
+		// which verifies commands when there is no signing certificate.
+		bundle.ServerCert = id.ServerCertPEM
+		return
+	}
+	bundle.SigningCert, bundle.SigningCertPEMs, bundle.OverlapExpiresAt = leafPEM, []string{leafPEM}, nil
+}
+
+// responseSigningBundle returns the signing certificate of resp followed by
+// candidate intermediates, or "" when resp carries no signing certificate. The
+// controller sends the certificate with its own issuer chain; an older one sends
+// the leaf alone, which the chain of the client certificate verifies while the
+// same intermediate CA issued both.
+func responseSigningBundle(resp *registration.RefreshCompleteResponse) string {
+	if resp.SigningCert == "" {
+		return ""
+	}
+	return resp.SigningCert + "\n" + resp.IssuerChain
 }
 
 // firstNonEmpty returns v when set, and fallback otherwise.
@@ -3111,13 +3219,22 @@ func firstNonEmpty(v, fallback string) string {
 	return fallback
 }
 
+// renewedCredential is what renewIntoCertStore reports about a stored renewal.
+type renewedCredential struct {
+	serial string // serial of the new client certificate
+	// signingBundle is refreshedCredential.signingBundle. An approved
+	// re-admission replaces the signing certificates with it; the scheduled
+	// renewal ignores it.
+	signingBundle string
+}
+
 // renewIntoCertStore renews the client certificate of a steward that is already
 // running: it performs the refresh exchange and imports the new certificate and
 // its freshly generated key into certMgr, so the next TLS handshake presents
 // them. It creates no client and leaves the stored identity untouched — CA,
 // server certificate, signing certificates and transport address all stay as
 // pinned — and it never persists material the controller did not sign for this
-// device. Returns the serial of the new certificate.
+// device. The signing certificate of the response is returned, not stored.
 func renewIntoCertStore(
 	ctx context.Context,
 	id *StewardIdentity,
@@ -3127,26 +3244,26 @@ func renewIntoCertStore(
 	trustSrc TrustSource,
 	installCAPEM string,
 	logger logging.Logger,
-) (string, error) {
+) (renewedCredential, error) {
 	if id == nil {
-		return "", fmt.Errorf("no stored identity to renew")
+		return renewedCredential{}, fmt.Errorf("no stored identity to renew")
 	}
 	if certMgr == nil {
-		return "", fmt.Errorf("no certificate manager to store the renewed certificate in")
+		return renewedCredential{}, fmt.Errorf("no certificate manager to store the renewed certificate in")
 	}
 	cred, err := requestRefreshedCredential(ctx, id, ks, certStoreDir, controllerURL, trustSrc, installCAPEM, logger)
 	if err != nil {
-		return "", err
+		return renewedCredential{}, err
 	}
 	if cred.bundle.ClientCert == "" || cred.bundle.ClientKey == "" {
-		return "", fmt.Errorf("renewal response carries no usable client certificate")
+		return renewedCredential{}, fmt.Errorf("renewal response carries no usable client certificate")
 	}
 	fullChain := cred.bundle.ClientCert + cred.bundle.IssuerChain
 	imported, err := certMgr.ImportCertificate([]byte(fullChain), []byte(cred.bundle.ClientKey), cert.CertificateTypeClient)
 	if err != nil {
-		return "", fmt.Errorf("store renewed client certificate: %w", err)
+		return renewedCredential{}, fmt.Errorf("store renewed client certificate: %w", err)
 	}
-	return imported.SerialNumber, nil
+	return renewedCredential{serial: imported.SerialNumber, signingBundle: cred.signingBundle}, nil
 }
 
 // hasOpenReadmission reports whether a re-admission request is already filed and

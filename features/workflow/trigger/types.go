@@ -158,10 +158,17 @@ type Trigger struct {
 	// revoked when the trigger is enabled again (Epic #6900). Zero when it never was;
 	// a trigger stored before the field existed reads zero.
 	LastDisabledAt time.Time `json:"last_disabled_at,omitempty" yaml:"-"`
+	// ScheduledAt is when Schedule was set: at the create, and at an update that changed when
+	// it is due (sameTimes). Server-set only. Zero on a trigger stored before the field existed.
+	ScheduledAt time.Time `json:"scheduled_at,omitzero" yaml:"-"`
 
-	// Attention lists what an admin must look at (owner_unknown, not_pinned, stopped).
-	// It is computed on returned copies and never persisted.
+	// Attention lists what an admin must look at (owner_unknown, not_pinned, stopped,
+	// cannot_run). It is computed on returned copies and never persisted.
 	Attention []string `json:"attention,omitempty" yaml:"-"`
+
+	// StatusReason says why this node could not set the trigger up to fire (status error).
+	// It is found when the trigger is loaded and never persisted.
+	StatusReason string `json:"status_reason,omitempty" yaml:"-"`
 
 	// LastFire is the outcome of the trigger's last fire (fire.go). Server-set only.
 	LastFire *FireRecord `json:"last_fire,omitempty" yaml:"-"`
@@ -210,10 +217,12 @@ type ScheduleConfig struct {
 	// Jitter adds randomness to execution time (in seconds)
 	Jitter int `json:"jitter,omitempty" yaml:"jitter,omitempty"`
 
-	// LastExecution records the last execution time
+	// LastExecution is when the schedule last started a run; reads take it from the
+	// trigger's stored fire history
 	LastExecution *time.Time `json:"last_execution,omitempty" yaml:"last_execution,omitempty"`
 
-	// NextExecution predicts the next execution time
+	// NextExecution is the next time the schedule is due. Reads compute it
+	// (Scheduler.AnsweredSchedule); a value sent or stored is never answered by them
 	NextExecution *time.Time `json:"next_execution,omitempty" yaml:"next_execution,omitempty"`
 }
 
@@ -635,6 +644,10 @@ type TriggerExecution struct {
 	// Error contains error information if execution failed
 	Error string `json:"error,omitempty"`
 
+	// failureReason is the reason code of a run now that did not start. An answer that may
+	// not name called workflows carries it as Error (see answeredExecution).
+	failureReason string
+
 	// Metadata contains additional execution metadata
 	Metadata map[string]interface{} `json:"metadata,omitempty"`
 }
@@ -715,7 +728,7 @@ type TriggerFilter struct {
 	// CreatedBefore filters by creation date
 	CreatedBefore *time.Time `json:"created_before,omitempty"`
 
-	// Attention filters by attention marker: owner_unknown, not_pinned, stopped or any.
+	// Attention filters by attention marker: owner_unknown, not_pinned, stopped, cannot_run or any.
 	Attention string `json:"attention,omitempty"`
 
 	// Limit limits the number of results
@@ -723,15 +736,29 @@ type TriggerFilter struct {
 
 	// Offset specifies the result offset
 	Offset int `json:"offset,omitempty"`
+
+	// RequireStore makes the listing fail when the trigger store cannot be read, instead
+	// of answering from this node's copy, which can be older.
+	RequireStore bool `json:"-"`
 }
 
 // Scheduler defines the interface for scheduling workflow executions
 type Scheduler interface {
-	// ScheduleWorkflow schedules a workflow execution
-	ScheduleWorkflow(ctx context.Context, trigger *Trigger) error
+	// ScheduleWorkflow arms the trigger's schedule, whose first due time is the first one
+	// after since: when the schedule was set. It replaces the trigger's armed schedule and
+	// keeps a due time of that one from before since that has not been fired
+	ScheduleWorkflow(ctx context.Context, trigger *Trigger, since time.Time) error
+
+	// KeepArmed returns a function that puts back the schedule that is armed for the trigger
+	// now
+	KeepArmed(triggerID string) (putBack func())
 
 	// UnscheduleWorkflow removes a scheduled workflow
 	UnscheduleWorkflow(ctx context.Context, triggerID string) error
+
+	// AnsweredSchedule returns a copy of the trigger's schedule with NextExecution set to
+	// the next time after now it is due, nil when there is none
+	AnsweredSchedule(trigger *Trigger, now time.Time) *ScheduleConfig
 
 	// Start starts the scheduler
 	Start(ctx context.Context) error

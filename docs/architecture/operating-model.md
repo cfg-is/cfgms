@@ -73,10 +73,10 @@ Any source that writes a cfg to the controller's ConfigStore (CLI, web UI, GitOp
 - **Single write path.** All sources write to ConfigStore via the same path.
 - **Write triggers fanout.** A successful ConfigStore write inside `ConfigurationServiceV2.SetConfiguration` invokes the registered fanout callback (`RegisterFanoutCallback`) synchronously. Burst edits each trigger fanout, and idempotency (below) absorbs the repeats.
 - **Durable queue.** Fanout uses the controller's durable job queue — the same primitive used for retries, deferred operations, and HA failover replay.
-- **Idempotency carries load.** A steward already at the target DNA hash treats a sync command as a no-op.
+- **Idempotency carries load.** A sync command for a configuration the steward already has changes nothing on the host: each module compares the current state with the declared one and writes only a difference.
 - **Resource-bounded fanout.** Fanout is bounded by controller capacity (CPU, outbound bandwidth) to prevent thundering-herd saturation.
 
-Stewards' own heartbeat-driven loops also notice config divergence via DNA hash mismatch — the fanout command is an optimization on top of that steady-state loop, not a dependency for correctness.
+Each scheduled convergence run of a connected steward also asks the controller whether the configuration it would serve differs from the one the steward holds, and fetches and applies it when it does. The fanout command is an optimization on top of that check, not a dependency for correctness: a write that sends no command, or whose command never arrives, is in force within one `converge_interval`. See [Scheduled Configuration Check](steward-operating-model.md#scheduled-configuration-check).
 
 ## Safety Primitives
 
@@ -173,7 +173,7 @@ Controller                              Steward
 
 Both planes use the unified **gRPC-over-QUIC** transport (port 4433, mTLS). All controller-steward communication flows over a single multiplexed QUIC connection with distinct gRPC services for control and data operations.
 
-The controller can tell a steward to sync its cfg immediately (e.g., after an admin pushes a change). But the steward also re-checks on its own schedule. The command is an optimization, not a dependency.
+The controller can tell a steward to sync its cfg immediately (e.g., after an admin pushes a change). But the steward also asks the controller for a changed cfg at each scheduled convergence run. The command is an optimization, not a dependency.
 
 ### Trust Model
 
@@ -251,17 +251,25 @@ risk instead, and both are enforced, not advisory:
   through.
 - **Every operator payload dispatch is audited**, accepted or rejected, via
   `audit.NewEventBuilder` (`emitOperatorPayloadDispatchAudit`,
-  `features/controller/api/handlers_runs.go`), recording the payload's SHA-256 digest and
-  byte length (never its literal text — an operator payload is arbitrary script text and
-  routinely carries credentials inline, so storing it verbatim would violate the rule
-  against writing secrets to disk; a digest still lets an investigator holding a candidate
-  payload prove or disprove that it is the one dispatched), the
+  `features/controller/api/handlers_runs.go`), recording a keyed digest of the payload
+  (`payload_hmac_sha256`, never its literal text, because an operator payload is arbitrary
+  script text and routinely carries credentials inline) with the identifier of the
+  controller secret its key is derived from (`payload_key_id`), the byte length of an
+  inline payload (`payload_bytes`, left out for a library run), the
   resolved target list using each steward's cfg-declared resource id (never a live
   hostname), the signing credential's identifier (the X.509 certificate serial or the
   WebAuthn credential id), and the caller identity. A rejected-for-exceeding-the-bound
   attempt is itself audited as a bound violation, not silently dropped — an operator
   attempting to exceed the bound is a signal worth keeping in the trail, not a benign
-  no-op.
+  no-op. The digest is the HMAC-SHA256 of the entry's tenant ID, a zero byte and the
+  payload, so equal payloads of one tenant have equal digests. Its key is derived with
+  HKDF-SHA256 (info `cfgms/audit/signed-payload/v1`) from the controller secret
+  `sealing-key` of the tenant `system/execution-queue`. While the key cannot be
+  loaded the event is still recorded, with `unavailable` as the digest. Entries written by
+  an earlier version stay as they are.
+  [ADR-004](decisions/004-audit-chain-integrity.md) and
+  [ADR-021](decisions/021-identity-assurance-levels.md) say what the audit trail
+  establishes and what it does not.
 
 ## Failure Modes
 

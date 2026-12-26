@@ -9,6 +9,7 @@ import (
 
 	notifif "github.com/cfgis/cfgms/pkg/notification/interfaces"
 	_ "github.com/cfgis/cfgms/pkg/notification/providers/smtp" // registers the "smtp" notification provider
+	"github.com/cfgis/cfgms/pkg/testutil/logcapture"
 )
 
 const (
@@ -109,7 +110,7 @@ func TestSendEmailNotificationUnreachableServer(t *testing.T) {
 }
 
 func TestEvaluateMetricsLogsAlertEmailFailureWithoutSecrets(t *testing.T) {
-	readLogs := captureHealthLogs(t)
+	readLogs := logcapture.Start(t, "controller.health")
 	thresholds := []Threshold{{MetricName: "cpu_percent", Value: 50, Operator: ">", Severity: SeverityCritical}}
 	m := NewAlertManager(thresholds, unreachableSMTPConfig(t, false))
 
@@ -120,7 +121,7 @@ func TestEvaluateMetricsLogsAlertEmailFailureWithoutSecrets(t *testing.T) {
 		t.Fatalf("active alerts = %d, want 1", got)
 	}
 
-	logged := entriesWith(readLogs(), "WARN", "Failed to send alert email")
+	logged := logcapture.With(readLogs(), "WARN", "Failed to send alert email")
 	if len(logged) != 1 {
 		t.Fatalf("logged %d %q warnings, want 1", len(logged), "Failed to send alert email")
 	}

@@ -45,6 +45,14 @@ type ScriptStep struct {
 	// operator-origin marker. Only the workflow script step sets it, from the run's
 	// recorded origin; empty for every other run.
 	OperatorPrincipal string
+	// PersonRun is the person's verified signature over this run (Epic #6900); the
+	// queue entries record it (scriptmodule.MetaPersonRunSignature) so a locked
+	// target can be sent the proof. Only the workflow run step sets it, under the
+	// same condition as OperatorPrincipal; nil for every other run.
+	PersonRun *scriptmodule.PersonRunSignature
+	// PersonRunManifests are the signed WebAuthn roster manifests of a WebAuthn
+	// PersonRun, by device ID: each device's entry records its own.
+	PersonRunManifests map[string]string
 }
 
 // ScriptRunPin binds a script step's run to the library object it delivers.
@@ -145,7 +153,22 @@ func (s *ScriptStep) runRecord(runID string, now time.Time) *RunRecord {
 	}
 	run.WorkflowExecutionID = s.Workflow.ExecutionID
 	run.WorkflowName = s.Workflow.Name
+	run.SignatureKind = s.signatureKind()
 	return run
+}
+
+// signatureKind is the kind of the person's signature the run records, under the
+// condition personRunFor sends it: business.RunSignatureKindPasskey for a WebAuthn
+// proof, business.RunSignatureKindCertificate for an X.509 proof, and empty when
+// the run carries no person's signature.
+func (s *ScriptStep) signatureKind() string {
+	if s.PersonRun == nil || s.OperatorPrincipal == "" {
+		return ""
+	}
+	if s.PersonRun.IsWebAuthn() {
+		return business.RunSignatureKindPasskey
+	}
+	return business.RunSignatureKindCertificate
 }
 
 // queueDevice creates the job of one device and queues its execution. When the
@@ -172,6 +195,7 @@ func (s *ScriptStep) queueDevice(manager *Manager, executionQueue *scriptmodule.
 	spec := scriptExecutionSpec{
 		executionID: executionID, runID: runID, jobID: jobID, tenantID: s.TenantID,
 		scriptRef: s.ScriptRef, shell: s.Shell, params: params, pin: s.Pin, workflow: s.Workflow, operatorPrincipal: s.OperatorPrincipal,
+		personRun: s.personRunFor(device.ID),
 	}
 	if s.ScriptMeta != nil {
 		spec.idempotent = s.ScriptMeta.Idempotent
@@ -184,6 +208,17 @@ func (s *ScriptStep) queueDevice(manager *Manager, executionQueue *scriptmodule.
 		return fmt.Errorf("synthesize script run: enqueue for device %s: %w", device.ID, err)
 	}
 	return nil
+}
+
+// personRunFor is the person run signature device's entry records: PersonRun with
+// the device's own WebAuthn manifest. nil when the run carries none.
+func (s *ScriptStep) personRunFor(deviceID string) *scriptmodule.PersonRunSignature {
+	if s.PersonRun == nil || s.OperatorPrincipal == "" {
+		return nil
+	}
+	sig := *s.PersonRun
+	sig.WebAuthnManifest = s.PersonRunManifests[deviceID]
+	return &sig
 }
 
 // resolveDeviceParams resolves the parameters of every device, failing on the first
@@ -211,6 +246,7 @@ type scriptExecutionSpec struct {
 	pin                                 ScriptRunPin
 	workflow                            *WorkflowOrigin
 	operatorPrincipal                   string
+	personRun                           *scriptmodule.PersonRunSignature
 	timeout                             time.Duration // the script's declared timeout; zero means the default
 }
 
@@ -226,11 +262,15 @@ func newScriptExecution(spec scriptExecutionSpec) *scriptmodule.QueuedExecution 
 		"tenant_id":             spec.tenantID,
 		"workflow_execution_id": spec.workflow.ExecutionID,
 		"workflow_name":         spec.workflow.Name,
+		// The job records when the script is sent and is closed when the queue
+		// entry expires.
+		scriptmodule.MetaJobSendTracked: true,
 	}
 	if spec.idempotent {
 		meta["idempotent"] = true
 	}
 	stampOperatorPrincipal(meta, spec.operatorPrincipal)
+	scriptmodule.StampPersonRunSignature(meta, spec.personRun)
 	// Every entry records the run's origin (Epic #6900): the dispatcher sends it only
 	// while that origin is live, and its relay grant carries it.
 	qe := (&scriptmodule.QueuedExecution{

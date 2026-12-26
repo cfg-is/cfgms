@@ -207,3 +207,80 @@ func WorkflowExecutionStoreContract(t *testing.T, store WorkflowExecutionStore) 
 		assert.Error(t, store.Save(ctx, nil))
 	})
 }
+
+// WorkflowExecutionCleanupStoreContract verifies that a WorkflowExecutionStore pages
+// through the records of every tenant whose payload contains a marker, and replaces a
+// payload without touching anything else. The marker is unique per call, so the store
+// need not be empty.
+func WorkflowExecutionCleanupStoreContract(t *testing.T, store WorkflowExecutionStore) {
+	t.Helper()
+	ctx := context.Background()
+	cleanup, ok := store.(WorkflowExecutionCleanupStore)
+	require.True(t, ok, "the store must implement WorkflowExecutionCleanupStore")
+
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	marker := `"m%_` + suffix + `"`
+	started := time.Now().UTC().Truncate(time.Millisecond).Add(-time.Hour)
+	holding := []byte(`{` + marker + `:1}`)
+	save := func(tenant, id, status string, payload []byte) WorkflowExecutionKey {
+		t.Helper()
+		r := &WorkflowExecutionRecord{
+			TenantID: tenant, ExecutionID: id + "-" + suffix, WorkflowName: "wf", Status: status,
+			StartTime: started, Payload: payload,
+		}
+		if IsTerminalWorkflowExecutionStatus(status) {
+			r.EndTime = started.Add(time.Second)
+		}
+		require.NoError(t, store.Save(ctx, r))
+		return WorkflowExecutionKey{TenantID: r.TenantID, ExecutionID: r.ExecutionID}
+	}
+	// In the order of (tenant_id, execution_id); the root tenant is the empty one.
+	want := []WorkflowExecutionKey{
+		save("", "a", "running", holding),
+		save("", "b", WorkflowExecutionStatusCompleted, holding),
+		save("t-a-"+suffix, "a", WorkflowExecutionStatusFailed, holding),
+		save("t-a-"+suffix, "c", WorkflowExecutionStatusCancelled, holding),
+		save("t-b-"+suffix, "a", "running", holding),
+	}
+	// A wildcard of a pattern match is an ordinary byte of the marker.
+	save("t-a-"+suffix, "none", "running", []byte(`{"mXY`+suffix+`":1}`))
+
+	list := func(after WorkflowExecutionKey, limit int) []WorkflowExecutionPayload {
+		t.Helper()
+		got, err := cleanup.ListExecutionsContaining(ctx, marker, after, limit)
+		require.NoError(t, err)
+		return got
+	}
+	keys := func(payloads []WorkflowExecutionPayload) (keys []WorkflowExecutionKey) {
+		for _, p := range payloads {
+			assert.Equal(t, holding, p.Payload)
+			keys = append(keys, p.Key)
+		}
+		return keys
+	}
+	assert.Equal(t, want, keys(list(WorkflowExecutionKey{}, 100)))
+	assert.Equal(t, want[:2], keys(list(WorkflowExecutionKey{}, 2)))
+	assert.Equal(t, want[2:4], keys(list(want[1], 2)))
+	assert.Equal(t, want[4:], keys(list(want[3], 2)))
+	assert.Empty(t, list(want[4], 2))
+
+	get := func(key WorkflowExecutionKey) *WorkflowExecutionRecord {
+		t.Helper()
+		r, err := store.Get(ctx, key.TenantID, key.ExecutionID)
+		require.NoError(t, err)
+		return r
+	}
+	for _, key := range []WorkflowExecutionKey{want[0], want[1]} {
+		before := get(key)
+		require.NoError(t, cleanup.ReplaceExecutionPayload(ctx, key, []byte(`{"not":"stored"}`), []byte(`{"n":0}`)))
+		assert.Equal(t, before, get(key), "the payload is no longer the one that was read")
+		replaced := []byte(`{"n":1}`)
+		require.NoError(t, cleanup.ReplaceExecutionPayload(ctx, key, holding, replaced))
+		before.Payload = replaced
+		assert.Equal(t, before, get(key), "only the payload changes, of a finished record too")
+	}
+	assert.Equal(t, holding, get(want[2]).Payload, "no other record changes")
+	require.NoError(t, cleanup.ReplaceExecutionPayload(ctx,
+		WorkflowExecutionKey{TenantID: "t-absent-" + suffix, ExecutionID: "absent"}, holding, holding))
+	assert.Equal(t, want[2:], keys(list(WorkflowExecutionKey{}, 100)))
+}

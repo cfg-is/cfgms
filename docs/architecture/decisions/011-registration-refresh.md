@@ -81,10 +81,11 @@ The existing steward lifecycle (`registered` → `active` → `lost` / `deregist
 | `dormant` | dormancy backstop (default OFF) | Same policy-governed path as `active`; when the backstop is enabled and the device is past `MaxDormancyDays`, the decision is **escalated to `require_approval`** (202) for that request. Never re-register — identity is preserved (R3). |
 | `archived` | **explicit admin action** | **Always 202 queued for approval, regardless of policy** (R1). Archive is how an admin says "this device must not silently come back." |
 | `revoked` | **explicit admin action** | **Always 403, checked before PoP** (§5). Terminal — return to service requires a deliberate admin action, not a refresh. |
+| `deregistered` | **explicit admin action** (decommission) | **Always 403, checked before PoP** (§5), whatever the tenant policy. Terminal for this record: the device comes back only as a new registration, never as this record. |
 
 This satisfies all three requirements: a normal long-offline device rehydrates per policy and can be seamless (R2: operator sets `auto_accept`); an admin-archived device always needs approval (R1); every returning device is matched to its existing record and never loses identity (R3).
 
-**State transitions are monotonic (non-promoting):** a refresh can never move a steward to a *less*-restricted state. An archived/revoked device is never auto-promoted to `active` by the refresh path; promotion to `active` happens only through a completed, approved refresh that issues a cert (for `archived`) or an explicit admin action (for `revoked`). This monotonicity is a separate property from §7 provenance — do not conflate the two.
+**State transitions are monotonic (non-promoting):** a refresh can never move a steward to a *less*-restricted state. An archived, revoked or deregistered device is never auto-promoted to `active` by the refresh path; promotion to `active` happens only through a completed, approved refresh that issues a cert (for `archived`) or an explicit admin action (for `revoked`). A `deregistered` record is never promoted; the device returns only as a new registration. This monotonicity is a separate property from §7 provenance — do not conflate the two.
 
 **Dormancy backstop** (`MaxDormancyDays`): an optional per-tenant config knob. Default **OFF** (`nil`) — stewards rehydrate per policy indefinitely, honoring R2 out of the box. When set, a device past the threshold is escalated to `require_approval` for its next refresh (it is *not* rejected and *not* forced to re-register). MSPs with stricter blast-radius requirements opt in; it is never a silent default.
 
@@ -110,7 +111,7 @@ Request: `{ "device_id": "<64-char hex>" }`
 
 Before issuing a nonce, the controller checks:
 1. `GetStewardByDeviceID(device_id)` — not found → **404**
-2. `record.Status == revoked` → **403 immediately** (no nonce issued — a revoked device gets no cryptographic feedback)
+2. `record.Status` is `revoked` or `deregistered` → **403 immediately** (no nonce issued — such a device gets no cryptographic feedback)
 3. any other state (`active` / `registered` / `dormant` / `archived`) → **200 + nonce** (a refresh candidate; the lifecycle/policy decision is made at `/complete`)
 
 Response (200):
@@ -172,7 +173,7 @@ The controller `/refresh/complete` handler MUST follow this order; each step sho
 
 ```
 1. GetStewardByDeviceID(device_id)        → 404 if not found
-2. record.Status == revoked               → 403 BEFORE any ed25519.Verify call
+2. record.Status is revoked or deregistered → 403 BEFORE any ed25519.Verify call
 3. tenant check: record.TenantID != req   → 403 (not 404 — 404 leaks existence)
 4. consume nonce (delete; 401 if absent/expired/used)
 5. PoPVerifier.Verify(alg, pubkey, digest, pop) → 401 if signature invalid (Amendment 3 adds the algorithm check before this step)
@@ -192,7 +193,7 @@ type PoPVerifier interface {
 
 ### 6. Refresh policy — per-tenant, safe default
 
-Policy governs only the `active` / `dormant` path (`archived` and `revoked` are policy-independent per §3).
+Policy governs only the `active` / `dormant` path (`archived`, `revoked` and `deregistered` are policy-independent per §3).
 
 | Policy `Mode` | Default? | Outcome for active/dormant |
 |---------------|----------|----------------------------|
@@ -208,7 +209,7 @@ On `/refresh/complete`, the steward includes a `host_attributes` map (SMBIOS/mac
 
 Provenance is strictly **demote-only**:
 - A below-threshold score **demotes** an `auto_accept` decision to `require_approval` (202), so a device whose hardware fingerprint looks wrong gets a human in the loop even under `auto_accept`. The admin sees the attribute diff in the pending-refresh queue.
-- Provenance can **never promote**: an `archived` or `revoked` device is never auto-rehydrated regardless of a perfect provenance score. The revocation/lifecycle gates (§3, §5) run *before* provenance is consulted. (Required test: revoked + perfect score → 403, `PoPVerifier.Verify` call count == 0.)
+- Provenance can **never promote**: an `archived`, `revoked` or `deregistered` device is never auto-rehydrated regardless of a perfect provenance score. The revocation/lifecycle gates (§3, §5) run *before* provenance is consulted. (Required test: revoked + perfect score → 403, `PoPVerifier.Verify` call count == 0.)
 - **DNA is explicitly not a provenance input.** Config/managed-state DNA (`dna_hash`, `dna_aggregate`) is non-secret and shared across a ring — it has near-zero per-device entropy and is excluded from `FuzzyMatch` inputs (enforced by test).
 
 Provenance is corroboration, not proof: the cryptographic identity proof is the PoP (§4–5). A device-image attacker holds both the key and the attributes, so provenance only ever *adds* friction (demote), never removes a gate.
@@ -218,7 +219,7 @@ Provenance is corroboration, not proof: the cryptographic identity proof is the 
 ### Amendment 1 — Re-admission for any failed stored identity; approvals are delivered (Issue #4532)
 
 - **Trigger.** The handshake is no longer reserved for an expired client certificate. A steward runs it whenever its stored identity cannot reconnect — refused by the controller, locally unusable, or unreachable for a bounded connect budget while the controller's HTTPS side answers — and after a `409` from registration (the controller already holds the device's record). The device key ties the request to the existing record; the lifecycle gate and policy (§3, §6) decide the outcome exactly as before.
-- **Delivery.** `POST /api/v1/stewards/{device_id}/refresh/claim` lets a steward collect a queued request's outcome, proving possession with a fresh challenge exactly as `/refresh/complete` does. The steward keeps the queued CSR's private key and pending ID and claims instead of re-submitting; an approved entry is delivered once and marked `claimed`. Before this, an approval was signed and stored but never delivered, so under `require_approval` (the default) and for every archived steward the device queued forever.
+- **Delivery.** `POST /api/v1/stewards/{device_id}/refresh/claim` lets a steward collect a queued request's outcome, proving possession with a fresh challenge exactly as `/refresh/complete` does. The steward keeps the queued CSR's private key and pending ID and claims instead of re-submitting; an approved entry is delivered once and marked `claimed`. Before this, an approval was signed and stored but never delivered, so under `require_approval` (the default) and for every archived steward the device queued forever. An approval of, or a claim for, a request whose record is `deregistered` is refused and audited; no certificate is issued.
 - **Refusal.** A `403` is no longer terminal for the steward process: the refusal holds, and the steward asks again hourly so a later approval needs no one at the device.
 - **Not for copies (Issue #4950, ADR-034 §4).** A control channel refused with the `IDENTITY_IN_USE` reason does not use this path. The device key was copied, so re-presenting it for re-admission would only re-present the copy. The steward generates a new device key and registers as a new device with `clone_of`; see the steward operating model.
 - **Identity in the response.** The issued response carries `steward_id`, `tenant_id` and `transport_address`, so a steward that lost its identity record can rebuild it.

@@ -3,15 +3,19 @@
 package memory
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/rbac/ports"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Import the actual protobuf types
@@ -137,6 +141,7 @@ func (s *Store) LoadRoles(roles []*common.Role) {
 			ChildRoleIds:    append([]string{}, role.ChildRoleIds...),
 			InheritanceType: role.InheritanceType,
 			IsSystemRole:    role.IsSystemRole,
+			QuerySetId:      s.loadedQuerySetID(role),
 			CreatedAt:       now,
 			UpdatedAt:       now,
 		}
@@ -154,6 +159,13 @@ func (s *Store) LoadRoles(roles []*common.Role) {
 			}
 		}
 	}
+}
+
+// loadedQuerySetID is the set of a role that LoadRoles takes over. A role that
+// is already loaded keeps its set, so that loading the default roles does not
+// replace a chosen one. The caller holds s.mu.
+func (s *Store) loadedQuerySetID(role *common.Role) string {
+	return cmp.Or(s.roles[role.Id].GetQuerySetId(), role.QuerySetId, business.DefaultQuerySetID)
 }
 
 // Permission Store Implementation
@@ -227,12 +239,13 @@ func (s *Store) CreateRole(ctx context.Context, role *common.Role) error {
 	defer s.mu.Unlock()
 
 	if _, exists := s.roles[role.Id]; exists {
-		return fmt.Errorf("role %s already exists", role.Id)
+		return fmt.Errorf("role already exists: %s", role.Id)
 	}
 
 	now := time.Now().Unix()
 	role.CreatedAt = now
 	role.UpdatedAt = now
+	role.QuerySetId = cmp.Or(role.QuerySetId, business.DefaultQuerySetID)
 	s.roles[role.Id] = role
 	return nil
 }
@@ -264,13 +277,20 @@ func (s *Store) ListRoles(ctx context.Context, tenantID string) ([]*common.Role,
 	return roles, nil
 }
 
-func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
+// CheckRoleUpdate returns the error UpdateRole would return for role, and changes
+// nothing. The caller that writes the durable store first asks it before that.
+func (s *Store) CheckRoleUpdate(role *common.Role) error {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	_, err := s.updatableRole(role)
+	return err
+}
 
+// updatableRole returns the loaded role that role may replace. s.mu must be held.
+func (s *Store) updatableRole(role *common.Role) (*common.Role, error) {
 	existing, exists := s.roles[role.Id]
 	if !exists {
-		return fmt.Errorf("role %s not found", role.Id)
+		return nil, fmt.Errorf("role %s not found", role.Id)
 	}
 
 	// An update is a whole-record replacement, so tenant scope and system-role
@@ -279,10 +299,21 @@ func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
 	// IsSystemRole would make a tenant-owned role visible to every tenant.
 	// Callers that need to move a role delete and recreate it.
 	if role.TenantId != existing.TenantId {
-		return fmt.Errorf("role %s tenant cannot be changed", role.Id)
+		return nil, fmt.Errorf("role %s tenant cannot be changed", role.Id)
 	}
 	if role.IsSystemRole != existing.IsSystemRole {
-		return fmt.Errorf("role %s system-role status cannot be changed", role.Id)
+		return nil, fmt.Errorf("role %s system-role status cannot be changed", role.Id)
+	}
+	return existing, nil
+}
+
+func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	existing, err := s.updatableRole(role)
+	if err != nil {
+		return err
 	}
 
 	// Preserve the creation timestamp when the caller supplies a partial record.
@@ -291,7 +322,13 @@ func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
 	}
 
 	role.UpdatedAt = time.Now().Unix()
-	s.roles[role.Id] = role
+	// A role that names no set keeps the current one.
+	stored := role
+	if role.QuerySetId == "" {
+		stored = proto.Clone(role).(*common.Role)
+		stored.QuerySetId = existing.QuerySetId
+	}
+	s.roles[role.Id] = stored
 	return nil
 }
 
@@ -397,7 +434,67 @@ func (s *Store) DeleteSubject(ctx context.Context, id string) error {
 	}
 
 	delete(s.subjects, id)
+	s.deleteAssignmentsOf(id)
 	return nil
+}
+
+// deleteAssignmentsOf removes every assignment of a subject. s.mu must be held.
+func (s *Store) deleteAssignmentsOf(subjectID string) {
+	for id, assignment := range s.assignments {
+		if assignment.SubjectId == subjectID {
+			delete(s.assignments, id)
+		}
+	}
+}
+
+// ReplaceRole stores a record read from the durable store in place of the role.
+func (s *Store) ReplaceRole(role *common.Role) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.replaceRole(role)
+}
+
+// replaceRole is ReplaceRole for a caller that holds s.mu. The hierarchy of a role this
+// store holds stays as it is: SetRoleParent changes it here only, so the durable record
+// does not know it.
+func (s *Store) replaceRole(role *common.Role) {
+	if held := s.roles[role.Id]; held != nil {
+		role.ParentRoleId = held.ParentRoleId
+		role.InheritanceType = held.InheritanceType
+		role.ChildRoleIds = slices.Clone(held.ChildRoleIds)
+	}
+	s.roles[role.Id] = role
+}
+
+// ReplaceSubject replaces, in one step, a subject, its assignments and the roles they
+// name with the given records. A nil subject drops the subject and its assignments; a
+// nil role drops that role. The subject's role list is derived from the assignments.
+// Records are replaced, never changed in place, so a reader that holds an earlier
+// pointer is not raced.
+func (s *Store) ReplaceSubject(subjectID string, subject *common.Subject, assignments []*common.RoleAssignment, roles map[string]*common.Role) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.deleteAssignmentsOf(subjectID)
+	for id, role := range roles {
+		if role == nil {
+			delete(s.roles, id)
+			continue
+		}
+		s.replaceRole(role)
+	}
+	if subject == nil {
+		delete(s.subjects, subjectID)
+		return
+	}
+	subject.RoleIds = nil
+	for _, assignment := range assignments {
+		s.assignments[assignment.Id] = assignment
+		if !contains(subject.RoleIds, assignment.RoleId) {
+			subject.RoleIds = append(subject.RoleIds, assignment.RoleId)
+		}
+	}
+	s.subjects[subjectID] = subject
 }
 
 func (s *Store) GetSubjectRoles(ctx context.Context, subjectID string, tenantID string) ([]*common.Role, error) {
@@ -448,7 +545,9 @@ func (s *Store) AssignRole(ctx context.Context, assignment *common.RoleAssignmen
 
 	// Update subject's role list
 	subject := s.subjects[assignment.SubjectId]
-	subject.RoleIds = append(subject.RoleIds, assignment.RoleId)
+	if !contains(subject.RoleIds, assignment.RoleId) {
+		subject.RoleIds = append(subject.RoleIds, assignment.RoleId)
+	}
 	subject.UpdatedAt = time.Now().Unix()
 
 	return nil
@@ -458,20 +557,18 @@ func (s *Store) RevokeRole(ctx context.Context, subjectID, roleID, tenantID stri
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	// Find and remove assignment
-	var assignmentID string
+	// Remove every assignment of the role: the durable delete removes them all.
+	removed := false
 	for id, assignment := range s.assignments {
 		if assignment.SubjectId == subjectID && assignment.RoleId == roleID && assignment.TenantId == tenantID {
-			assignmentID = id
-			break
+			delete(s.assignments, id)
+			removed = true
 		}
 	}
 
-	if assignmentID == "" {
+	if !removed {
 		return fmt.Errorf("role assignment not found")
 	}
-
-	delete(s.assignments, assignmentID)
 
 	// Update subject's role list
 	if subject, exists := s.subjects[subjectID]; exists {

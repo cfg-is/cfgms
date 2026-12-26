@@ -75,8 +75,8 @@ func checkProtectedTree(root string) error {
 
 // checkACL refuses a path whose DACL is absent (everyone full access), whose
 // owner is neither SYSTEM, Administrators, TrustedInstaller nor the process's own
-// user (an owner can always rewrite the DACL), or that has an allow entry
-// granting write-class rights to any other principal.
+// user (an owner can always rewrite the DACL), or that has an allow entry, other
+// than an inherit-only one, granting write-class rights to any other principal.
 func checkACL(path string) error {
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
 		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)

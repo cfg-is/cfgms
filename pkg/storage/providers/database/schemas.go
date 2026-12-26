@@ -392,6 +392,13 @@ func (s DatabaseSchemas) CreateRBACTables(ctx context.Context, db schemaExecutor
 	if err := s.CreateRBACRolesTable(ctx, db); err != nil {
 		return err
 	}
+	if err := s.AddRBACRolesQuerySetColumn(ctx, db); err != nil {
+		return err
+	}
+
+	if err := s.CreateRBACQuerySetsTable(ctx, db); err != nil {
+		return err
+	}
 
 	// Create subjects table
 	if err := s.CreateRBACSubjectsTable(ctx, db); err != nil {
@@ -602,6 +609,46 @@ func (s DatabaseSchemas) CreateRBACRolesTable(ctx context.Context, db schemaExec
 	}
 
 	return nil
+}
+
+// AddRBACRolesQuerySetColumn adds query_set_id to new and existing rbac_roles
+// tables. Its default gives existing rows their set and serves a node of the
+// previous version, which does not name the column (migration 023).
+func (s DatabaseSchemas) AddRBACRolesQuerySetColumn(ctx context.Context, db schemaExecutor) error {
+	if _, err := lockSafe(db).ExecContext(ctx,
+		`ALTER TABLE rbac_roles ADD COLUMN IF NOT EXISTS query_set_id VARCHAR(255) NOT NULL DEFAULT 'minimal-technician'`,
+	); err != nil {
+		return fmt.Errorf("failed to add rbac_roles.query_set_id: %w", err)
+	}
+	return nil
+}
+
+// CreateRBACQuerySetsTable creates the rbac_query_sets table with RLS: the
+// custom query sets. Idempotent. Migration 023 documents this schema. The unique
+// name is part of the table, because the store depends on it and an index of the
+// online phase can be missing for a time. A table without name_key, from the first
+// build that had it, has a unique index of the same name on lower(name).
+func (s DatabaseSchemas) CreateRBACQuerySetsTable(ctx context.Context, db schemaExecutor) error {
+	db = lockSafe(db)
+	if _, err := db.ExecContext(ctx, `
+		CREATE TABLE IF NOT EXISTS rbac_query_sets (
+			id          TEXT NOT NULL PRIMARY KEY,
+			tenant_id   TEXT NOT NULL,
+			name        TEXT NOT NULL,
+			description TEXT NOT NULL DEFAULT '',
+			fact_kinds  JSONB NOT NULL DEFAULT '[]',
+			table_names JSONB NOT NULL DEFAULT '[]',
+			allow_raw   BOOLEAN NOT NULL DEFAULT FALSE,
+			version     BIGINT NOT NULL,
+			created_at  TIMESTAMP WITH TIME ZONE NOT NULL,
+			updated_at  TIMESTAMP WITH TIME ZONE NOT NULL,
+			name_key    TEXT GENERATED ALWAYS AS (lower(name)) STORED,
+			CONSTRAINT rbac_query_sets_tenant_key UNIQUE (tenant_id, id),
+			CONSTRAINT idx_rbac_query_sets_tenant_name UNIQUE (tenant_id, name_key)
+		);`); err != nil {
+		return fmt.Errorf("failed to create rbac_query_sets table: %w", err)
+	}
+	return applyTenantRLSVia(ctx, db, "rbac_query_sets", standardTenantPolicies())
 }
 
 // CreateRBACSubjectsTable creates the rbac_subjects table
@@ -933,7 +980,8 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 			script_hash    TEXT NOT NULL DEFAULT '',
 			script_version_requested TEXT NOT NULL DEFAULT '',
 			workflow_execution_id TEXT NOT NULL DEFAULT '',
-			workflow_name TEXT NOT NULL DEFAULT ''
+			workflow_name TEXT NOT NULL DEFAULT '',
+			signature_kind TEXT NOT NULL DEFAULT ''
 		);`,
 		// Migration for tables created before steward actions (Issue #4625): existing
 		// rows take the 'script' default.
@@ -945,6 +993,9 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 		// A run started by a workflow script step names its execution (Epic #6900).
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS workflow_execution_id TEXT NOT NULL DEFAULT '';",
 		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS workflow_name TEXT NOT NULL DEFAULT '';",
+		// A person's signed run now records the kind of its signature (Epic #6900);
+		// existing rows read empty (no signature recorded).
+		"ALTER TABLE cfgms_script_runs ADD COLUMN IF NOT EXISTS signature_kind TEXT NOT NULL DEFAULT '';",
 		"CREATE INDEX IF NOT EXISTS idx_script_runs_tenant_created ON cfgms_script_runs(tenant_id, created_at DESC);",
 		`CREATE TABLE IF NOT EXISTS cfgms_script_run_jobs (
 			job_id       TEXT PRIMARY KEY,
@@ -966,6 +1017,9 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS dispatched_at TIMESTAMP WITH TIME ZONE;",
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS script_version TEXT NOT NULL DEFAULT '';",
 		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS script_hash TEXT NOT NULL DEFAULT '';",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS api_access_withheld BOOLEAN NOT NULL DEFAULT FALSE;",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS api_access_command TEXT NOT NULL DEFAULT '';",
+		"ALTER TABLE cfgms_script_run_jobs ADD COLUMN IF NOT EXISTS api_access_prev_command TEXT NOT NULL DEFAULT '';",
 		"CREATE INDEX IF NOT EXISTS idx_script_run_jobs_run_id ON cfgms_script_run_jobs(run_id);",
 		"CREATE INDEX IF NOT EXISTS idx_script_run_jobs_open ON cfgms_script_run_jobs(status) WHERE status IN ('pending', 'dispatched');",
 		`CREATE TABLE IF NOT EXISTS cfgms_execution_grants (
@@ -997,17 +1051,11 @@ func (s DatabaseSchemas) CreateScriptRunTables(ctx context.Context, db schemaExe
 	return nil
 }
 
-// CreateExecutionQueueTable creates the tables backing
+// CreateExecutionQueueTable creates the cfgms_execution_queue table backing
 // business.ExecutionQueueStore (Issue #4528). payload holds the feature's full
 // queue entry; the remaining columns are what the store selects and
-// transitions on.
-//
-// cfgms_execution_queue_v2 takes every new entry; its payload is opaque bytes.
-// cfgms_execution_queue holds entries in the older format and stays exactly as
-// it is, because a previous build's nodes run their SQL against it during a
-// rolling upgrade. Each table enforces "one queued entry per device and
-// parameter hash" across every node. Every index of the v2 table is declared in
-// its CREATE TABLE, so creating it needs no separate index statement.
+// transitions on. The partial unique index enforces "one queued entry per
+// device and parameter hash" across every node.
 func (s DatabaseSchemas) CreateExecutionQueueTable(ctx context.Context, db schemaExecutor) error {
 	db = lockSafe(db)
 	stmts := []string{
@@ -1025,24 +1073,10 @@ func (s DatabaseSchemas) CreateExecutionQueueTable(ctx context.Context, db schem
 		"CREATE INDEX IF NOT EXISTS idx_execution_queue_device_state ON cfgms_execution_queue(device_id, state);",
 		"CREATE INDEX IF NOT EXISTS idx_execution_queue_state ON cfgms_execution_queue(state);",
 		"CREATE UNIQUE INDEX IF NOT EXISTS idx_execution_queue_queued_dedup ON cfgms_execution_queue(device_id, param_hash) WHERE state = 'queued';",
-		`CREATE TABLE IF NOT EXISTS cfgms_execution_queue_v2 (
-			execution_id  TEXT PRIMARY KEY,
-			device_id     TEXT NOT NULL,
-			param_hash    TEXT NOT NULL,
-			state         TEXT NOT NULL,
-			queued_at     TIMESTAMP WITH TIME ZONE NOT NULL,
-			expires_at    TIMESTAMP WITH TIME ZONE NOT NULL,
-			dispatched_at TIMESTAMP WITH TIME ZONE,
-			completed_at  TIMESTAMP WITH TIME ZONE,
-			payload       BYTEA NOT NULL,
-			CONSTRAINT cfgms_execution_queue_v2_device_state UNIQUE (device_id, state, execution_id),
-			CONSTRAINT cfgms_execution_queue_v2_state UNIQUE (state, execution_id),
-			CONSTRAINT cfgms_execution_queue_v2_queued_dedup EXCLUDE USING btree (device_id WITH =, param_hash WITH =) WHERE (state = 'queued')
-		);`,
 	}
 	for _, stmt := range stmts {
 		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("failed to create execution queue tables: %w", err)
+			return fmt.Errorf("failed to create cfgms_execution_queue table: %w", err)
 		}
 	}
 	return nil
@@ -1592,7 +1626,8 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 			launcher_change_version TEXT NOT NULL DEFAULT '',
 			launcher_declared_version TEXT NOT NULL DEFAULT '',
 			launcher_placement_state  TEXT NOT NULL DEFAULT '',
-			launcher_placement_error  TEXT NOT NULL DEFAULT ''
+			launcher_placement_error  TEXT NOT NULL DEFAULT '',
+			last_run             TEXT NOT NULL DEFAULT ''
 		);`
 	if _, err := db.ExecContext(ctx, ddl); err != nil {
 		return fmt.Errorf("failed to create steward_records table: %w", err)
@@ -1614,6 +1649,7 @@ func (s DatabaseSchemas) CreateStewardRecordsTable(ctx context.Context, db schem
 		{"launcher_declared_version", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_declared_version TEXT NOT NULL DEFAULT '';`},
 		{"launcher_placement_state", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_placement_state TEXT NOT NULL DEFAULT '';`},
 		{"launcher_placement_error", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS launcher_placement_error TEXT NOT NULL DEFAULT '';`},
+		{"last_run", `ALTER TABLE steward_records ADD COLUMN IF NOT EXISTS last_run TEXT NOT NULL DEFAULT '';`},
 	}
 	for _, col := range addedColumns {
 		if _, err := db.ExecContext(ctx, col.ddl); err != nil {
@@ -2043,7 +2079,6 @@ func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) e
 		"DROP TABLE IF EXISTS cfgms_leases;",
 		"DROP TABLE IF EXISTS cfgms_routing;",
 		"DROP TABLE IF EXISTS cfgms_execution_queue;",
-		"DROP TABLE IF EXISTS cfgms_execution_queue_v2;",
 		"DROP TABLE IF EXISTS cfgms_execution_grants;",
 		"DROP TABLE IF EXISTS cfgms_rollout_records;",
 		"DROP TABLE IF EXISTS cfgms_upgrade_records;",
@@ -2056,6 +2091,7 @@ func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) e
 		"DROP TABLE IF EXISTS rbac_subjects;",
 		"DROP TABLE IF EXISTS rbac_roles;", // Has self-reference foreign key
 		"DROP TABLE IF EXISTS rbac_permissions;",
+		"DROP TABLE IF EXISTS rbac_query_sets;",
 		"DROP TABLE IF EXISTS assurance_policy_overrides;",
 		"DROP TABLE IF EXISTS pending_refresh_requests;",
 		"DROP TABLE IF EXISTS refresh_policies;",
@@ -2065,6 +2101,7 @@ func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) e
 		"DROP TABLE IF EXISTS sessions;",
 		"DROP TABLE IF EXISTS session_token_store;",
 		"DROP TABLE IF EXISTS session_proof_ids;",
+		"DROP TABLE IF EXISTS cfgms_trigger_schedule_claims;",
 		"DROP TABLE IF EXISTS cfgms_alert_states;",
 		"DROP TABLE IF EXISTS cfgms_workflow_approvals;",
 		"DROP TABLE IF EXISTS cfgms_report_templates;",
@@ -2145,6 +2182,23 @@ func (s DatabaseSchemas) CreateTriggersTable(ctx context.Context, db schemaExecu
 	return nil
 }
 
+// CreateTriggerScheduleClaimsTable creates cfgms_trigger_schedule_claims (Issue #6490):
+// the time, in Unix microseconds, through which a schedule's due times are claimed by a
+// controller node that fires them. It holds no tenant data, and the primary key serves
+// its only access, by trigger ID.
+func (s DatabaseSchemas) CreateTriggerScheduleClaimsTable(ctx context.Context, db schemaExecutor) error {
+	db = lockSafe(db)
+	ddl := `
+		CREATE TABLE IF NOT EXISTS cfgms_trigger_schedule_claims (
+			trigger_id         TEXT NOT NULL PRIMARY KEY,
+			claimed_through_us BIGINT NOT NULL
+		);`
+	if _, err := db.ExecContext(ctx, ddl); err != nil {
+		return fmt.Errorf("failed to create cfgms_trigger_schedule_claims table: %w", err)
+	}
+	return nil
+}
+
 // CreatePushRecordsTable creates the cfgms_push_records table for durable push-state persistence (Issue #3402).
 // A new leader reads this table to resume pending and in-progress pushes after failover.
 func (s DatabaseSchemas) CreatePushRecordsTable(ctx context.Context, db schemaExecutor) error {
@@ -2159,6 +2213,7 @@ func (s DatabaseSchemas) CreatePushRecordsTable(ctx context.Context, db schemaEx
 			initiated_by TEXT NOT NULL DEFAULT '',
 			data         BYTEA,
 			target_steward_ids TEXT NOT NULL DEFAULT '',
+			crossing_boundary  TEXT NOT NULL DEFAULT '',
 			created_at   TIMESTAMPTZ NOT NULL,
 			updated_at   TIMESTAMPTZ NOT NULL
 		);`
@@ -2166,10 +2221,13 @@ func (s DatabaseSchemas) CreatePushRecordsTable(ctx context.Context, db schemaEx
 		return fmt.Errorf("failed to create cfgms_push_records table: %w", err)
 	}
 	// CREATE TABLE IF NOT EXISTS leaves an existing table untouched; add the
-	// authorized-target column to upgraded databases. Existing rows read as empty.
+	// authorized-target and crossing-boundary columns to upgraded databases.
+	// Existing rows read as empty: no targets, and an unknown crossing boundary.
 	if _, err := db.ExecContext(ctx, `ALTER TABLE cfgms_push_records ADD COLUMN IF NOT EXISTS target_steward_ids TEXT NOT NULL DEFAULT ''`); err != nil {
 		return fmt.Errorf("failed to add cfgms_push_records.target_steward_ids: %w", err)
-		//duplication:justified pkg/storage/providers/database/schemas.go -- repeated schema-creation scaffold; the lock-safe wrapper line (Issue #6101) lifted this run over the clone threshold and the DDL text is unchanged
+	}
+	if _, err := db.ExecContext(ctx, `ALTER TABLE cfgms_push_records ADD COLUMN IF NOT EXISTS crossing_boundary TEXT NOT NULL DEFAULT ''`); err != nil {
+		return fmt.Errorf("failed to add cfgms_push_records.crossing_boundary: %w", err)
 	}
 	indexes := []string{
 		"CREATE INDEX IF NOT EXISTS idx_cfgms_push_records_tenant_id  ON cfgms_push_records(tenant_id);",

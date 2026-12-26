@@ -55,7 +55,8 @@ var (
 var stewardServiceCmd = &cobra.Command{
 	Use:   "service <selector> <start|stop|restart> --name <service> --justification <text>",
 	Short: "Start, stop or restart a service on the stewards a selector matches",
-	Long: `Run an operator-signed service action on every steward the selector matches.
+	Long: `Run an operator-signed service action on every steward the selector matches,
+except a deregistered or revoked one, which can never receive it.
 
 One envelope is signed per steward with your payload-signing credential and
 submitted as its own action; each run is polled and a result printed per
@@ -77,7 +78,8 @@ Examples:
 var stewardProcessCmd = &cobra.Command{
 	Use:   "process <selector> <end|suspend|resume> --pid <n> --image <name> --justification <text>",
 	Short: "End, suspend or resume a process on the stewards a selector matches",
-	Long: `Run an operator-signed process action on every steward the selector matches.
+	Long: `Run an operator-signed process action on every steward the selector matches,
+except a deregistered or revoked one, which can never receive it.
 
 The process is identified by PID and by the image name you saw; the steward
 refuses the action if the process at that PID is not the one named.
@@ -200,9 +202,15 @@ var stewardActionResultTexts = map[string]string{
 	"not_delivered":   "not delivered",
 	"rejected":        "rejected by steward",
 	"deduplicated":    "not run: already queued",
-	"failed":          "failed",
-	"expired":         "expired, not run",
-	"no_result":       "sent, no result reported: the action may have run",
+	"locked_run_unsupported": "this steward's version cannot run a library script while it is locked down; " +
+		"update the steward",
+	"locked_run_unsigned":      "a locked steward runs a library script only when the person who runs it signs that run",
+	"locked_run_dna_parameter": "a DNA-bound parameter cannot be signed for a locked steward",
+	"run_unsupported": "this steward's version cannot verify a person's run of a library script; " +
+		"update the steward",
+	"failed":    "failed",
+	"expired":   "expired, not run",
+	"no_result": "sent, no result reported: the action may have run",
 }
 
 // stewardActionResultText is the plain-words text for a controller result code.
@@ -265,7 +273,7 @@ func runStewardAction(ctx context.Context, client *APIClient, selector string, s
 		progressW = os.Stderr
 	}
 
-	matches, err := resolveOrFailFast(ctx, client, selector)
+	matches, err := resolveActionTargets(ctx, client, selector)
 	if err != nil {
 		return err
 	}

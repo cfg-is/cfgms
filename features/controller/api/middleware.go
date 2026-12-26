@@ -16,6 +16,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -865,22 +866,28 @@ func (s *Server) accountPrincipalTenant(ctx context.Context, acct *account) stri
 // string-prefix test). It fails closed: a nil tenant manager, an empty ID, an
 // unknown tenant, a dangling ParentID or any lookup error all deny.
 func (s *Server) tenantSubtreeContains(ctx context.Context, callerTenant, resourceTenant string) bool {
-	if callerTenant == "" || resourceTenant == "" {
-		return false
-	}
-	if resourceTenant == callerTenant {
-		return true
-	}
-	if s.tenantManager == nil {
-		return false
-	}
-	ok, err := s.tenantManager.IsTenantAncestor(ctx, callerTenant, resourceTenant)
+	ok, err := s.tenantSubtreeContainsErr(ctx, callerTenant, resourceTenant)
 	if err != nil {
 		s.logger.Warn("Tenant ancestry lookup failed; denying",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return false
 	}
 	return ok
+}
+
+// tenantSubtreeContainsErr is tenantSubtreeContains for a caller that must tell a
+// failed lookup from a tenant outside the subtree.
+func (s *Server) tenantSubtreeContainsErr(ctx context.Context, callerTenant, resourceTenant string) (bool, error) {
+	if callerTenant == "" || resourceTenant == "" {
+		return false, nil
+	}
+	if resourceTenant == callerTenant {
+		return true, nil
+	}
+	if s.tenantManager == nil {
+		return false, nil
+	}
+	return s.tenantManager.IsTenantAncestor(ctx, callerTenant, resourceTenant)
 }
 
 // tenantSubtreeSet is the set of tenant IDs in a caller's subtree (the caller
@@ -954,18 +961,35 @@ func (s *Server) scopeFilterToTenantSubtree(ctx context.Context, f *fleet.Filter
 	f.TenantSubtreeIDs = s.tenantDescendantIDs(ctx, tenantID)
 }
 
-// tenantDescendantIDs returns the IDs of tenantID's ParentID descendants,
-// excluding tenantID itself, for layers that take the tenant and its resolved
-// descendants as separate inputs. It is empty when tenantID is empty, the tenant
-// manager is unavailable or the walk fails (fail closed).
-func (s *Server) tenantDescendantIDs(ctx context.Context, tenantID string) []string {
+// scopeFilterToTenantSubtreeErr is scopeFilterToTenantSubtree for a caller that must
+// refuse, rather than narrow, when the subtree cannot be resolved: f is unchanged on
+// error.
+func (s *Server) scopeFilterToTenantSubtreeErr(ctx context.Context, f *fleet.Filter, tenantID string) error {
+	set, err := s.tenantSubtreeIDsErr(ctx, tenantID)
+	if err != nil {
+		return err
+	}
+	f.TenantSubtree, f.TenantSubtreeIDs = tenantID, set.descendants(tenantID)
+	return nil
+}
+
+// descendants returns the IDs in the set other than tenantID itself.
+func (t tenantSubtreeSet) descendants(tenantID string) []string {
 	var ids []string
-	for id := range s.tenantSubtreeIDs(ctx, tenantID) {
+	for id := range t {
 		if id != tenantID {
 			ids = append(ids, id)
 		}
 	}
 	return ids
+}
+
+// tenantDescendantIDs returns the IDs of tenantID's ParentID descendants,
+// excluding tenantID itself, for layers that take the tenant and its resolved
+// descendants as separate inputs. It is empty when tenantID is empty, the tenant
+// manager is unavailable or the walk fails (fail closed).
+func (s *Server) tenantDescendantIDs(ctx context.Context, tenantID string) []string {
+	return s.tenantSubtreeIDs(ctx, tenantID).descendants(tenantID)
 }
 
 // isWithinTenantScope reports whether resourceTenant is within callerTenant's
@@ -977,13 +1001,6 @@ func (s *Server) isWithinTenantScope(ctx context.Context, callerTenant, resource
 		return true
 	}
 	return s.tenantSubtreeContains(ctx, callerTenant, resourceTenant)
-}
-
-// selectorPathWithinCaller reports whether selectorPath is callerPath or beneath
-// it. It compares slash-separated fleet selector paths (features/controller/fleet/selector Parse),
-// NOT tenant IDs; tenant containment goes through tenantSubtreeContains.
-func selectorPathWithinCaller(callerPath, selectorPath string) bool {
-	return selectorPath == callerPath || strings.HasPrefix(selectorPath, callerPath+"/") //architecture:allow-path-prefix -- selector path, not a tenant ID
 }
 
 // tenantAccessForScope answers "may this caller act on resourceTenant" for the
@@ -1200,7 +1217,30 @@ func serveIfAuthenticated(next http.Handler, w http.ResponseWriter, req *http.Re
 // mTLS admin certificate, automation grant, Bearer session token, web session cookie,
 // API key. Each is its own method returning authSourceSkipped (not this source's
 // credential), authSourceRejected (response written) or authSourceAuthenticated.
+//
+// The check of a session writes, so a request that only reads passes the change gate for
+// the time of the check; one that can change something has passed it already
+// (changeGateMiddleware).
 func (s *Server) authenticationMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if canChange(r) || !presentsSession(r) {
+			s.authenticate(next).ServeHTTP(w, r)
+			return
+		}
+		leave, ok := s.passChangeGate(w, r)
+		if !ok {
+			return
+		}
+		defer leave()
+		s.authenticate(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			leave()
+			next.ServeHTTP(w, r)
+		})).ServeHTTP(w, r)
+	})
+}
+
+// authenticate tries the credential sources, see authenticationMiddleware.
+func (s *Server) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if req, outcome := s.authenticateRelayPrincipal(w, r); outcome != authSourceSkipped {
 			serveIfAuthenticated(next, w, req, outcome)
@@ -2404,7 +2444,8 @@ func (s *Server) writePresenceRejection(w http.ResponseWriter, levelName, permis
 // continuous session cannot fake a present human (ADR-021 Decision 4 threat model).
 func (s *Server) checkUserPresence(w http.ResponseWriter, r *http.Request, pr *permissionRequest) bool {
 	req := pr.assuranceReq
-	if !pr.assuranceFound || pr.floorsLifted() || !req.RequireUserPresence || presenceExemptForRequest(r, req) {
+	if !pr.assuranceFound || pr.floorsLifted() || !req.RequireUserPresence || presenceExemptForRequest(r, req) ||
+		signedRunExemptForRequest(r, pr.principal, req) {
 		return true
 	}
 	levelName := req.Min.String()
@@ -3074,6 +3115,7 @@ func applyAssuranceOverrides(result Requirement, found bool, overrides []busines
 		if ov.RequireUserPresence {
 			result.RequireUserPresence = true
 			result.PresenceExemptRoutes = nil
+			result.SignedRunRoutes = nil
 		}
 	}
 	return result, found
@@ -3132,13 +3174,29 @@ func (s *Server) adminCertRecheck(peerCert *x509.Certificate) authRecheck {
 	}
 }
 
+// signedRunExemptForRequest reports whether the presence check of req is replaced,
+// for this request, by the person's run signature its handler requires: the matched
+// route is listed in req.SignedRunRoutes and principal must sign the run of the
+// workflow the route's {id} names (personMustSignRun, the predicate the handler
+// applies). It fails closed as presenceExemptForRequest does.
+func signedRunExemptForRequest(r *http.Request, principal *Principal, req Requirement) bool {
+	if len(req.SignedRunRoutes) == 0 || !matchedRouteListed(r, req.SignedRunRoutes) {
+		return false
+	}
+	return personMustSignRun(principal, mux.Vars(r)["id"])
+}
+
 // presenceExemptForRequest reports whether the matched route is listed in
 // req.PresenceExemptRoutes. It fails closed: with no current route (a wrapper
 // called without a router) or an unreadable template, nothing is exempt.
 func presenceExemptForRequest(r *http.Request, req Requirement) bool {
-	if len(req.PresenceExemptRoutes) == 0 {
-		return false
-	}
+	return len(req.PresenceExemptRoutes) > 0 && matchedRouteListed(r, req.PresenceExemptRoutes)
+}
+
+// matchedRouteListed reports whether "<METHOD> <path template>" of the request's
+// matched route is in routes. With no current route or an unreadable template it
+// is false.
+func matchedRouteListed(r *http.Request, routes []string) bool {
 	route := mux.CurrentRoute(r)
 	if route == nil {
 		return false
@@ -3147,11 +3205,90 @@ func presenceExemptForRequest(r *http.Request, req Requirement) bool {
 	if err != nil || tmpl == "" {
 		return false
 	}
-	key := r.Method + " " + tmpl
-	for _, e := range req.PresenceExemptRoutes {
-		if e == key {
-			return true
+	return slices.Contains(routes, r.Method+" "+tmpl)
+}
+
+const (
+	// changePauseWait is how long a request waits for the end of a pause before it is
+	// refused. It leaves the larger part of the 15 seconds in which the HTTP servers
+	// answer (WriteTimeout in Server.Start) for the request itself. The refusal has as
+	// long again to reach the client.
+	changePauseWait = 5 * time.Second
+
+	// changeDrainLimit is how long PauseChanges waits for the changes in progress.
+	changeDrainLimit = 10 * time.Second
+
+	// changePauseRetryAfter is the Retry-After of a refused request.
+	changePauseRetryAfter = 30 * time.Second
+)
+
+// PauseChanges stops the requests that can write to the controller's database: those that
+// can change something (canChange), and the check of a session, which writes. It returns
+// once the ones in progress are over. Until resume is called, a new one waits for a moment
+// and is then refused with 503 and Retry-After, and nothing of it is carried out later.
+// Other requests go on.
+//
+// When a change takes too long to wait for, or ctx ends, PauseChanges returns an error
+// (changegate.ErrInProgress or that of ctx) and nothing is paused.
+func (s *Server) PauseChanges(ctx context.Context) (resume func(), err error) {
+	return s.changes.Pause(ctx, changeDrainLimit)
+}
+
+// changeGateMiddleware applies the pause of PauseChanges to the requests that can change
+// something. authenticationMiddleware applies it to the check of a session.
+func (s *Server) changeGateMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !canChange(r) {
+			next.ServeHTTP(w, r)
+			return
 		}
+		if leave, ok := s.passChangeGate(w, r); ok {
+			defer leave()
+			next.ServeHTTP(w, r)
+		}
+	})
+}
+
+// passChangeGate passes the gate or answers the request with a refusal.
+func (s *Server) passChangeGate(w http.ResponseWriter, r *http.Request) (leave func(), ok bool) {
+	if leave = s.changes.Enter(r.Context(), changePauseWait); leave != nil {
+		return leave, true
 	}
-	return false
+	// The body may have taken most of the time in which the server answers. A writer without
+	// a deadline, as in a test, needs none.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(changePauseWait))
+	w.Header().Set("Retry-After", strconv.Itoa(int(changePauseRetryAfter.Seconds())))
+	s.writeErrorResponse(w, http.StatusServiceUnavailable,
+		"The controller is not accepting changes at the moment. This request was not carried out; send it again later",
+		"CHANGES_PAUSED")
+	return nil, false
+}
+
+// registrationStatusPath is the prefix of the one read that changes something without a
+// session: the poll of an approved registration claims it (handleRegistrationStatus).
+const registrationStatusPath = "/api/v1/registration/status/"
+
+// canChange reports whether r can change something by itself, apart from its session.
+func canChange(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodOptions:
+		return false
+	case http.MethodGet, http.MethodHead:
+		return strings.HasPrefix(r.URL.Path, registrationStatusPath)
+	default:
+		return true
+	}
+}
+
+// presentsSession reports whether r carries a session credential, valid or not, that
+// authenticate looks at: a cookie beside a header credential is not one.
+func presentsSession(r *http.Request) bool {
+	if _, _, present := sessionBearerToken(r); present {
+		return true
+	}
+	if hasHeaderCredentials(r) {
+		return false
+	}
+	_, err := r.Cookie(cookieWebSession)
+	return err == nil
 }

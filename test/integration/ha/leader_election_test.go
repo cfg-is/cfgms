@@ -57,6 +57,7 @@ func TestLeaderElection(t *testing.T) {
 		for _, url := range controllers {
 			instance, err := getControllerState(url)
 			if err != nil {
+				pollLogf(t, "state of %s: %v", url, err)
 				return false
 			}
 			if instance.IsLeader {
@@ -72,49 +73,19 @@ func TestLeaderElection(t *testing.T) {
 
 	// Test leader failover by stopping the leader
 	t.Run("LeaderFailover", func(t *testing.T) {
-		// Find which service is the leader
-		var leaderService string
-		for i, url := range controllers {
-			instance, err := getControllerState(url)
-			require.NoError(t, err)
-			if instance.IsLeader {
-				services := []string{"controller-east", "controller-central", "controller-west"}
-				leaderService = services[i]
-				break
-			}
-		}
-
-		require.NotEmpty(t, leaderService, "Could not identify leader service")
-		t.Logf("Stopping leader service: %s", leaderService)
-
-		// Stop the leader
-		require.NoError(t, helper.RestartService(ctx, leaderService))
+		failOverLeader(ctx, t, helper, controllers, requireLeader(t, controllers), 1*time.Minute)
 
 		// Wait for new leader election
 		t.Log("Waiting for new leader election...")
 		var newLeader string
 		require.Eventually(t, func() bool {
-			healthyCount := 0
-			leaderCount := 0
-
-			for _, url := range controllers {
-				if err := waitForHealthy(ctx, url, 5*time.Second); err != nil {
-					continue
-				}
-				healthyCount++
-
-				instance, err := getControllerState(url)
-				if err != nil {
-					continue
-				}
-				if instance.IsLeader {
-					leaderCount++
-					newLeader = instance.NodeID
-				}
-			}
-
+			seen := observeCluster(ctx, t, 5*time.Second, controllers)
 			// Should have at least 2 healthy controllers and exactly 1 leader
-			return healthyCount >= 2 && leaderCount == 1
+			if seen.Healthy < 2 || len(seen.Leaders) != 1 {
+				return false
+			}
+			newLeader = seen.Leaders[0].NodeID
+			return true
 		}, 1*time.Minute, 2*time.Second, "New leader election failed")
 
 		assert.NotEqual(t, initialLeader, newLeader, "New leader should be different from initial leader")
@@ -132,27 +103,9 @@ func TestLeaderElection(t *testing.T) {
 		for i := 0; i < 10; i++ {
 			time.Sleep(2 * time.Second)
 
-			currentLeader := ""
-			leaderCount := 0
-
-			for _, url := range controllers {
-				if err := waitForHealthy(ctx, url, 5*time.Second); err != nil {
-					continue
-				}
-
-				instance, err := getControllerState(url)
-				if err != nil {
-					continue
-				}
-
-				if instance.IsLeader {
-					leaderCount++
-					currentLeader = instance.NodeID
-				}
-			}
-
-			if leaderCount > 0 {
-				leaderCounts[currentLeader]++
+			seen := observeCluster(ctx, t, 5*time.Second, controllers)
+			if leaderCount := len(seen.Leaders); leaderCount > 0 {
+				leaderCounts[seen.Leaders[leaderCount-1].NodeID]++
 				assert.Equal(t, 1, leaderCount, "Multiple leaders detected at iteration %d", i)
 			}
 		}
@@ -196,26 +149,9 @@ func TestLeaderElectionTiming(t *testing.T) {
 	start := time.Now()
 
 	require.Eventually(t, func() bool {
-		healthyCount := 0
-		leaderCount := 0
-
-		for _, url := range controllers {
-			if err := waitForHealthy(ctx, url, 5*time.Second); err != nil {
-				continue
-			}
-			healthyCount++
-
-			instance, err := getControllerState(url)
-			if err != nil {
-				continue
-			}
-			if instance.IsLeader {
-				leaderCount++
-			}
-		}
-
+		seen := observeCluster(ctx, t, 5*time.Second, controllers)
 		// Need minimum quorum (2) and exactly 1 leader
-		return healthyCount >= 2 && leaderCount == 1
+		return seen.Healthy >= 2 && len(seen.Leaders) == 1
 	}, 1*time.Minute, 1*time.Second, "Quorum-based leader election failed")
 
 	electionTime := time.Since(start)

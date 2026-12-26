@@ -26,6 +26,14 @@ import type {
   WorkflowApprovalEntry,
 } from './useWorkflowApprovals.ts'
 
+/* A version that does not opt in to automation cannot be approved: the controller
+ * refuses it (409 WORKFLOW_NOT_OPTED_IN), so Approve stays disabled and the reason,
+ * shown above, says what to add. */
+const NOT_OPTED_IN_PREFIX = 'workflow does not request pre-approval for automation'
+function notOptedIn(reason: string): boolean {
+  return reason.startsWith(NOT_OPTED_IN_PREFIX)
+}
+
 const STATE_LABEL: Record<ApprovalState, string> = {
   approved: 'Approved',
   pending: 'Pending',
@@ -118,7 +126,7 @@ function VersionCard({
           <button
             type="button"
             className="cfg-btn"
-            disabled={busy || entry.approval_hash === '' || definition === null}
+            disabled={busy || entry.approval_hash === '' || definition === null || notOptedIn(entry.reason)}
             onClick={onApprove}
             aria-label={`Approve ${entry.workflow_id} ${entry.version}`}
             data-testid="workflow-approve-btn"
@@ -169,7 +177,7 @@ export default function WorkflowApprovalPanel({
     setNotice(null)
     const result = await action()
     setBusyKey(null)
-    if (result.ok) setNotice(done)
+    if (result.ok) setNotice(result.summary ?? done)
     else setActionError(result.error)
   }
 
