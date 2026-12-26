@@ -5,6 +5,7 @@ package api
 
 import (
 	"bytes"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -115,4 +116,50 @@ func TestStewardRevocationManifest_PeerNodeServesStewardRegisteredElsewhere(t *t
 	require.False(t, known, "precondition: unknown steward has no live entry")
 	rec, _ = getStewardRevocationManifest(t, server, certMgr, unknownID)
 	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+}
+
+// TestStewardCertificateRoutes_EntryOnNodeAndRecord: a steward with an active entry on the
+// node is served or refused by its durable record, and by the entry when no record exists.
+func TestStewardCertificateRoutes_EntryOnNodeAndRecord(t *testing.T) {
+	server, fix := setupStewardBinaryDownloadServer(t, nil)
+	ensureSharedSigningCertificate(t, server.certManager)
+	store := wireSharedStewardStore(t, server)
+	content := []byte("entry-and-record-steward-binary-bytes")
+	publishAndApprove(t, server, fix, authDownloadTenant, authDownloadVersion, content)
+	path := authDownloadPath(authDownloadVersion, authDownloadTenant)
+	unreadable := unreadableStewardStore{StewardStore: store}
+
+	cases := []struct {
+		name   string
+		store  business.StewardStore
+		record business.StewardStatus // empty: no record
+		want   int
+	}{
+		{"active record", store, business.StewardStatusActive, http.StatusOK},
+		{"deregistered record", store, business.StewardStatusDeregistered, http.StatusForbidden},
+		{"active record, read fails", unreadable, business.StewardStatusActive, http.StatusForbidden},
+		{"deregistered record, read fails", unreadable, business.StewardStatusDeregistered, http.StatusForbidden},
+		{"no record", store, "", http.StatusOK},
+		{"no store", nil, "", http.StatusOK},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id := fmt.Sprintf("steward-entry-and-record-%d", i)
+			steward := newTestSteward(t, server, id, "client-1")
+			if tc.record != "" {
+				seedSteward(t, store, &business.StewardRecord{ID: id, TenantID: "client-1", Status: tc.record})
+			}
+			info, known := server.controllerService.GetStewardInfo(id)
+			require.True(t, known, "precondition: the node has an entry")
+			require.Equal(t, "active", info.Status, "precondition: the entry is active")
+			server.SetStewardStore(tc.store)
+
+			manifest, _ := getStewardRevocationManifest(t, server, server.certManager, id)
+			assert.Equal(t, tc.want, manifest.Code, "manifest: %s", manifest.Body.String())
+
+			download := serveRequest(server, steward.download(path))
+			assert.Equal(t, tc.want, download.Code, "download")
+			assert.Equal(t, tc.want == http.StatusOK, bytes.Equal(download.Body.Bytes(), content), "download body")
+		})
+	}
 }
