@@ -38,6 +38,8 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // ---- handleDecommissionSteward tests (Issue #2408) ----
@@ -236,6 +238,43 @@ func TestHandleDecommissionSteward_RegistryConnectionDropped(t *testing.T) {
 	assert.Equal(t, 0, reg.Count(), "registry must be empty after decommission")
 	_, found := reg.Get(stewardID)
 	assert.False(t, found, "registry.Get must return false for decommissioned steward")
+}
+
+// TestHandleDecommissionSteward_ControlChannelEvicted verifies that decommission
+// calls the connection's Evict once, with PermissionDenied, before it drops the
+// registry entry.
+func TestHandleDecommissionSteward_ControlChannelEvicted(t *testing.T) {
+	server, st := setupDecommissionServer(t)
+
+	stewardID := "s-conn-evict"
+	require.NoError(t, st.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID:       stewardID,
+		TenantID: "test-tenant",
+		Status:   business.StewardStatusActive,
+	}))
+
+	reg := registry.NewRegistry()
+	var evictions []error
+	var registeredAtEviction []bool
+	require.NoError(t, reg.Register(&registry.StewardConnection{
+		StewardID:   stewardID,
+		Sender:      &noopSender{},
+		ConnectedAt: time.Now(),
+		Evict: func(err error) {
+			_, ok := reg.Get(stewardID)
+			evictions = append(evictions, err)
+			registeredAtEviction = append(registeredAtEviction, ok)
+		},
+	}))
+	server.SetRegistry(reg)
+
+	rec := deleteDecommissionSteward(server, stewardID)
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	require.Len(t, evictions, 1)
+	assert.Equal(t, codes.PermissionDenied, status.Code(evictions[0]))
+	assert.Equal(t, []bool{true}, registeredAtEviction, "the channel is closed before its entry is dropped")
+	assert.Zero(t, reg.Count())
 }
 
 // TestHandleDecommissionSteward_ExcludedFromList verifies that after decommission the steward

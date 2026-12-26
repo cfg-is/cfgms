@@ -1041,7 +1041,7 @@ func (s *Server) rotateIdentity(w http.ResponseWriter, r *http.Request, record *
 		s.abortRepairRotation(w, r, record, rot, req.RepairID, err, "revoke_failed", "failed to revoke the previous certificates")
 		return nil, nil, "", false
 	}
-	s.evictStewardStream(record.ID)
+	s.evictStewardStream(record.ID, "steward credentials replaced")
 	if s.pendingRefreshStore != nil {
 		s.supersedeOpenRefreshes(ctx, record.DeviceID, record.TenantID)
 	}

@@ -2676,13 +2676,14 @@ func TestRefreshClaim_StatusCheck(t *testing.T) {
 
 // TestRefreshClaim_BundleNamesSteward: the claim compares the steward that the bundle
 // names with the steward of the device.
+// An expired request answers before that comparison.
 func TestRefreshClaim_BundleNamesSteward(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		approvedStatus business.StewardStatus
 		approvedBack   bool
 	}{
-		{"expired request", business.StewardStatusActive, false},
+		{"expired request, answered before the comparison", business.StewardStatusActive, false},
 		{"approved request", business.StewardStatusActive, true},
 		{"certificate-only bundle of a locked steward", business.StewardStatusTampered, true},
 	} {

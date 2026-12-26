@@ -849,7 +849,7 @@ func (l *linkRun) retireCopy() bool {
 				"steward_id", logging.SanitizeLogValue(l.lk.copyID), "error", logging.SanitizeLogValue(uErr.Error()))
 		}
 	}
-	l.s.evictStewardStream(l.lk.copyID)
+	l.s.evictStewardStream(l.lk.copyID, "steward deregistered")
 	l.step(linkStepRetireCopy, map[string]interface{}{"revoked_serials": copySerials})
 	return true
 }
