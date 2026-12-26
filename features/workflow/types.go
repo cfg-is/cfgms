@@ -515,6 +515,13 @@ type WorkflowExecution struct {
 	// (retryTerminalSave).
 	terminalRetry atomic.Bool `json:"-"`
 
+	// gates are the approvals that can start steps of this run. gateMu is held while a gate
+	// is stored and while a cancel closes them, so neither misses the other. waitsFor is the
+	// last of them the run began to wait for; a reader takes it without the lock.
+	gateMu   sync.Mutex
+	gates    []*approvalGate
+	waitsFor atomic.Pointer[approvalGate]
+
 	// Done is closed when executeWorkflowAsync fully completes (including all logging).
 	// Tests wait on this channel instead of polling status to avoid race conditions
 	// where goroutines are still writing logs after status reaches a terminal state.
@@ -597,11 +604,16 @@ func (we *WorkflowExecution) GetExecutionTrace() []ExecutionStep {
 	return result
 }
 
-// SetStatus safely sets the execution status
-func (we *WorkflowExecution) SetStatus(status ExecutionStatus) {
+// SetStatus moves the execution to status and reports whether it did. An execution that has
+// ended keeps the status it ended with, also when it ended before its goroutine started it.
+func (we *WorkflowExecution) SetStatus(status ExecutionStatus) bool {
 	we.mutex.Lock()
 	defer we.mutex.Unlock()
+	if we.Status.IsTerminal() {
+		return false
+	}
 	we.Status = status
+	return true
 }
 
 // GetStatus safely gets the execution status
@@ -696,6 +708,12 @@ func (s ExecutionStatus) IsTerminal() bool {
 	return s == StatusCompleted || s == StatusFailed || s == StatusCancelled
 }
 
+// endedUncancelled reports whether the execution completed or failed.
+func (we *WorkflowExecution) endedUncancelled() bool {
+	status := we.GetStatus()
+	return status.IsTerminal() && status != StatusCancelled
+}
+
 // Finish moves the execution to a terminal status in one locked write: status,
 // end time and, when given, the error message and details land together, so no
 // reader sees an end time on a non-terminal execution. An execution that is
@@ -719,6 +737,21 @@ func (we *WorkflowExecution) Finish(status ExecutionStatus, endTime time.Time, e
 		we.ErrorDetails = errorDetails
 	}
 	return true
+}
+
+// cancelUnlessWaiting ends the execution as cancelled, unless it has ended or waits at an
+// approval gate. It reports whether the execution waits.
+func (we *WorkflowExecution) cancelUnlessWaiting(endTime time.Time) (waits bool) {
+	we.mutex.Lock()
+	defer we.mutex.Unlock()
+	if we.Status == StatusAwaitingApproval {
+		return true
+	}
+	if !we.Status.IsTerminal() {
+		we.Status = StatusCancelled
+		we.EndTime = &endTime
+	}
+	return false
 }
 
 // terminalSnapshot is a consistent view of the fields Finish writes together.
@@ -817,7 +850,8 @@ type WorkflowEngine interface {
 	// ListExecutions returns all workflow executions
 	ListExecutions(ctx context.Context, tenantID string) ([]*WorkflowExecution, error)
 
-	// CancelExecution cancels a running workflow execution
+	// CancelExecution cancels a workflow execution this node runs, or one that waits for an
+	// approval, which it closes so that no node continues the run
 	CancelExecution(executionID string) error
 
 	// PauseExecution pauses a running workflow execution

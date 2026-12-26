@@ -153,6 +153,46 @@ func TestWorkflowApproval_RejectFailsRun(t *testing.T) {
 		10*time.Second, 10*time.Millisecond, "rejected run must fail")
 }
 
+// A run cancelled while it waits for its approval has no approval to decide any more, and an
+// approver who still has it on the screen is refused.
+func TestWorkflowApproval_CancelledRunTakesNoDecision(t *testing.T) {
+	f := newApprovalFixture(t)
+	exec, rec := f.startGatedRun("workflow:approve")
+	do := func(method, path string) *httptest.ResponseRecorder {
+		w := httptest.NewRecorder()
+		f.router.ServeHTTP(w, withTenantContext(httptest.NewRequest(method, path, nil), approvalTenant))
+		return w
+	}
+	resp := do(http.MethodPost, "/workflows/gated/executions/"+exec.ID+"/cancel")
+	require.Equal(t, http.StatusOK, resp.Code, resp.Body.String())
+
+	resp = do(http.MethodGet, "/workflows/approvals")
+	require.Equal(t, http.StatusOK, resp.Code)
+	assert.NotContains(t, resp.Body.String(), rec.ApprovalID)
+	for _, decision := range []string{"approve", "reject"} {
+		resp = f.decide(approvalTenant, approvalDecider, rec.ApprovalID, decision, "workflow:approve")
+		assert.Equal(t, http.StatusConflict, resp.Code, resp.Body.String())
+	}
+	assert.Equal(t, workflow.StatusCancelled, f.status(exec.ID))
+}
+
+// A cancel that comes after the decision is refused and says so: the run goes on.
+func TestWorkflowApproval_CancelAfterTheDecisionIsRefused(t *testing.T) {
+	f := newApprovalFixture(t)
+	exec, rec := f.startGatedRun("workflow:approve")
+	require.NoError(t, f.store.DecideApproval(context.Background(), approvalTenant, rec.ApprovalID,
+		business.ApprovalStatusApproved, approvalDecider, "", time.Now()))
+	w := httptest.NewRecorder()
+	f.router.ServeHTTP(w, withTenantContext(httptest.NewRequest(http.MethodPost, "/workflows/gated/executions/"+exec.ID+"/cancel", nil), approvalTenant))
+	assert.Equal(t, http.StatusConflict, w.Code)
+	assert.Contains(t, w.Body.String(), "EXECUTION_NOT_WAITING")
+
+	resumed, err := f.engine.ResumeFromApproval(context.Background(), approvalTenant, rec.ApprovalID)
+	require.NoError(t, err)
+	<-resumed.Done
+	assert.Equal(t, workflow.StatusCompleted, resumed.GetStatus())
+}
+
 func TestWorkflowApproval_ListPendingScopedToTenant(t *testing.T) {
 	f := newApprovalFixture(t)
 	_, rec := f.startGatedRun("")

@@ -147,9 +147,8 @@ func (s *SQLiteApprovalStore) classify(ctx context.Context, tenantID, approvalID
 
 // DecideApproval implements business.ApprovalStore.
 func (s *SQLiteApprovalStore) DecideApproval(ctx context.Context, tenantID, approvalID, status, principal, justification string, at time.Time) error {
-	if status != business.ApprovalStatusApproved && status != business.ApprovalStatusRejected {
-		return fmt.Errorf("sqlite: a decision must be %q or %q, got %q",
-			business.ApprovalStatusApproved, business.ApprovalStatusRejected, status)
+	if !business.CanCloseApproval(status) {
+		return fmt.Errorf("sqlite: an approval cannot be decided as %q", status)
 	}
 	res, err := s.db.ExecContext(ctx, `UPDATE workflow_approvals
 		SET status = ?, decided_by = ?, decided_at = ?, justification = ?

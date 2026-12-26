@@ -135,7 +135,7 @@ func ApprovalStoreContract(t *testing.T, store ApprovalStore) {
 		decidedAt := now.Add(time.Minute)
 
 		assert.Error(t, store.DecideApproval(ctx, tenant, id, ApprovalStatusPending, "bob", "", decidedAt),
-			"only approved or rejected are valid decisions")
+			"pending is no decision")
 		assert.Error(t, store.DecideApproval(ctx, tenant, id, ApprovalStatusExpired, "bob", "", decidedAt),
 			"expiry is not a decision a principal can make")
 		require.NoError(t, store.DecideApproval(ctx, tenant, id, ApprovalStatusApproved, "bob", "looks good", decidedAt))
@@ -162,46 +162,16 @@ func ApprovalStoreContract(t *testing.T, store ApprovalStore) {
 		assert.ErrorIs(t, err, ErrApprovalNotFound)
 	})
 
+	t.Run("the approval of a cancelled run is closed", func(t *testing.T) {
+		tenant, id := "t-can-"+suffix, "a-can-"+suffix
+		create(t, tenant, id, now.Add(time.Hour))
+		cancelledApprovalContract(t, store, tenant, id, now)
+	})
+
 	t.Run("concurrent decisions: exactly one wins", func(t *testing.T) {
 		tenant, id := "t-race-"+suffix, "a-race-"+suffix
 		create(t, tenant, id, now.Add(time.Hour))
-		const callers = 8
-		var won, lost atomic.Int32
-		errs := make(chan error, callers)
-		var wg sync.WaitGroup
-		start := make(chan struct{})
-		for c := 0; c < callers; c++ {
-			wg.Add(1)
-			go func(c int) {
-				defer wg.Done()
-				<-start
-				status := ApprovalStatusApproved
-				if c%2 == 1 {
-					status = ApprovalStatusRejected
-				}
-				err := store.DecideApproval(ctx, tenant, id, status, fmt.Sprintf("p%d", c), "", now.Add(time.Duration(c)*time.Second))
-				switch {
-				case err == nil:
-					won.Add(1)
-				case errors.Is(err, ErrApprovalAlreadyDecided):
-					lost.Add(1)
-				default:
-					errs <- err
-				}
-			}(c)
-		}
-		close(start)
-		wg.Wait()
-		close(errs)
-		for err := range errs {
-			require.NoError(t, err)
-		}
-		assert.EqualValues(t, 1, won.Load(), "exactly one concurrent decision succeeds")
-		assert.EqualValues(t, callers-1, lost.Load(), "every other decision gets ErrApprovalAlreadyDecided")
-		got, err := store.GetApproval(ctx, tenant, id)
-		require.NoError(t, err)
-		assert.NotEqual(t, ApprovalStatusPending, got.Status)
-		assert.NotEmpty(t, got.DecidedBy)
+		concurrentDecisionsContract(t, store, tenant, id, now)
 	})
 
 	t.Run("ExpireDue flips only pending approvals past expiry", func(t *testing.T) {
@@ -357,4 +327,75 @@ func ApprovalStoreContract(t *testing.T, store ApprovalStore) {
 		assert.EqualValues(t, 1, won.Load(), "exactly one concurrent claim succeeds")
 		assert.EqualValues(t, callers-1, lost.Load(), "every other claim gets ErrApprovalAlreadyClaimed")
 	})
+}
+
+// cancelledApprovalContract cancels the pending approval (tenant, id), which nothing decides,
+// resumes or expires after that.
+func cancelledApprovalContract(t *testing.T, store ApprovalStore, tenant, id string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	require.NoError(t, store.DecideApproval(ctx, tenant, id, ApprovalStatusCancelled, "", "the run was cancelled", now))
+
+	pending, err := store.ListPending(ctx, tenant)
+	require.NoError(t, err)
+	assert.Empty(t, pending)
+	assert.ErrorIs(t, store.DecideApproval(ctx, tenant, id, ApprovalStatusApproved, "bob", "", now), ErrApprovalAlreadyDecided)
+	assert.ErrorIs(t, store.ClaimResume(ctx, tenant, id, "node-1", now, time.Minute), ErrApprovalNotDecided)
+	assert.ErrorIs(t, store.MarkResumed(ctx, tenant, id, now), ErrApprovalNotDecided)
+	later := now.Add(48 * time.Hour)
+	flipped, err := store.ExpireDue(ctx, later)
+	require.NoError(t, err)
+	unresumed, err := store.ListUnresumed(ctx, later, time.Minute)
+	require.NoError(t, err)
+	for _, a := range append(flipped, unresumed...) {
+		assert.NotEqual(t, id, a.ApprovalID)
+	}
+	got, err := store.GetApproval(ctx, tenant, id)
+	require.NoError(t, err)
+	assert.Equal(t, ApprovalStatusCancelled, got.Status)
+	assert.True(t, got.ResumedAt.IsZero())
+}
+
+// concurrentDecisionsContract decides the pending approval (tenant, id) from many callers at
+// once: exactly one of them wins.
+func concurrentDecisionsContract(t *testing.T, store ApprovalStore, tenant, id string, now time.Time) {
+	t.Helper()
+	ctx := context.Background()
+	const callers = 8
+	var won, lost atomic.Int32
+	errs := make(chan error, callers)
+	var wg sync.WaitGroup
+	start := make(chan struct{})
+	for c := 0; c < callers; c++ {
+		wg.Add(1)
+		go func(c int) {
+			defer wg.Done()
+			<-start
+			status := ApprovalStatusApproved
+			if c%2 == 1 {
+				status = ApprovalStatusRejected
+			}
+			err := store.DecideApproval(ctx, tenant, id, status, fmt.Sprintf("p%d", c), "", now.Add(time.Duration(c)*time.Second))
+			switch {
+			case err == nil:
+				won.Add(1)
+			case errors.Is(err, ErrApprovalAlreadyDecided):
+				lost.Add(1)
+			default:
+				errs <- err
+			}
+		}(c)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+	assert.EqualValues(t, 1, won.Load(), "exactly one concurrent decision succeeds")
+	assert.EqualValues(t, callers-1, lost.Load(), "every other decision gets ErrApprovalAlreadyDecided")
+	got, err := store.GetApproval(ctx, tenant, id)
+	require.NoError(t, err)
+	assert.NotEqual(t, ApprovalStatusPending, got.Status)
+	assert.NotEmpty(t, got.DecidedBy)
 }
