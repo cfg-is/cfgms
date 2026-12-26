@@ -731,13 +731,9 @@ func TestWorkflowShare_ExecutionVisibilityAndUnshare(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	assert.Equal(t, workflow.StatusCancelled, f.waitTerminal(t, f.engine, mrClient1, clientRun).Status)
 
-	// The engine creates a run as pending and marks it running from the goroutine it
-	// starts; wait until keptRun has started so the check after the unshare tests that
-	// a started run continues, not how fast the engine starts it.
-	require.Eventually(t, func() bool {
-		ex, err := f.engine.GetExecution(context.Background(), mrClient1, keptRun)
-		return err == nil && ex.GetStatus() == workflow.StatusRunning
-	}, 10*time.Second, 10*time.Millisecond, "keptRun reaches running before the unshare")
+	// The check after the unshare tests that a started run continues, not how fast the
+	// engine starts it.
+	f.waitRunning(t, mrClient1, keptRun)
 
 	// Unshare.
 	rec = f.do(t, http.MethodDelete, "/workflows/slow/share", shareAdmin("sharer-msp-a", mrMSP), nil)
