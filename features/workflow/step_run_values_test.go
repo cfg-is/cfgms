@@ -75,7 +75,8 @@ func TestEveryStepKind_LogsAndStoresNoRunValue(t *testing.T) {
 	}
 }
 
-// executedByNodes reports whether the executor of a step kind is injected.
+// executedByNodes reports whether the executor of a step kind is injected. The tests of
+// features/workflow/nodes ask for a case of each such kind (TestEveryInjectedStepKind_HasACase).
 func executedByNodes(kind StepType) bool {
 	switch kind {
 	case StepTypeTransform, StepTypeQueryRingHealth, StepTypeSetHARole, StepTypeMoveResourceToCluster, StepTypeScript:
@@ -92,7 +93,7 @@ func answerRunValueRequest(w http.ResponseWriter, r *http.Request) {
 		"/repos/" + runTextValue + "/" + runTextValue + "/actions/runners/registration-token":
 		w.WriteHeader(http.StatusCreated)
 		_, _ = fmt.Fprint(w, `{"token":"t","expires_at":"2026-12-31T00:00:00Z"}`)
-	case "/repos/" + runTextValue + "/dropped/actions/runners/registration-token":
+	case "/repos/" + runTextValue + "/dropped/actions/runners/registration-token", "/dropped/" + runTextValue:
 		panic(http.ErrAbortHandler) // ends the connection without an answer
 	case "/broken/" + runTextValue:
 		// A trailer line without a colon, which the client's error quotes.
@@ -109,6 +110,23 @@ func answerRunValueRequest(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.Error(w, "nothing at "+r.URL.Path, http.StatusNotFound)
 	}
+}
+
+// requestingProvider is a provider that returns the error of its request as it is.
+type requestingProvider struct{ *GitHubAppProvider }
+
+func (requestingProvider) ValidateConfig(*APIConfig) error { return nil }
+
+func (p requestingProvider) ExecuteOperation(ctx context.Context, config *APIConfig) (*APIResponse, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.baseURL+"/dropped/"+config.Operation+"?q="+config.Operation, nil)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	return &APIResponse{Success: true, StatusCode: resp.StatusCode}, resp.Body.Close()
 }
 
 // fileModuleLoader loads the real file module, whatever name a step has.
@@ -145,6 +163,7 @@ func assertStepShowsNoRunValue(t *testing.T, tc stepRunValueCase, serverURL stri
 	require.NoError(t, err)
 	github := provider.(*GitHubAppProvider)
 	github.baseURL = serverURL
+	require.NoError(t, e.providerRegistry.RegisterProvider("requesting", requestingProvider{github}))
 	for _, called := range calledWorkflows() {
 		e.RegisterWorkflow(called)
 	}
@@ -266,6 +285,8 @@ func stepRunValueCases(filePath, serverURL, closedURL string) map[StepType][]ste
 				Parameters: map[string]interface{}{"owner": "{{ .text }}", "repo": "dropped"}}}, fails: "registration token request: Post"},
 			{name: "url", step: Step{API: &APIConfig{Provider: "github", Service: "runners", Operation: "registration-token",
 				Parameters: map[string]interface{}{"owner": "{{ .text }}%zz", "repo": "{{ .text }}"}}}, fails: "registration token request: parse"},
+			{name: "request of a provider", step: Step{API: &APIConfig{Provider: "requesting", Service: "any", Operation: "{{ .text }}"}},
+				fails: "Get \"" + serverURL + "\": request failed"},
 		},
 		StepTypeDelay: {
 			{name: "ok", step: Step{Delay: &DelayConfig{Duration: time.Millisecond, Message: "wait"}}},

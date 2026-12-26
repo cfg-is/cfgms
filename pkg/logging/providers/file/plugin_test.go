@@ -602,3 +602,36 @@ func TestFileProvider_PrefixWithDirectory(t *testing.T) {
 	assert.FileExists(t, older+".gz")
 	assert.FileExists(t, p.currentFileName())
 }
+
+// The log directory can be the current one. Every task finds the files there.
+func TestFileProvider_CurrentDirectory(t *testing.T) {
+	for _, directory := range []string{".", "./", "x/.."} {
+		t.Run(directory, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			require.NoError(t, os.Mkdir("x", 0o700))
+			older := putFile(t, dir, storedName, keptLine+"\n")
+			oldest := putFile(t, dir, "test-2026-01-01-03-04-05.log", keptLine+"\n")
+			setAge(t, older, 90*24*time.Hour)
+			setAge(t, oldest, 91*24*time.Hour)
+
+			p := openProvider(t, directory, map[string]interface{}{"max_files": 2})
+			at := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+			entries, err := p.QueryTimeRange(context.Background(), interfaces.TimeRangeQuery{StartTime: at, EndTime: at})
+			require.NoError(t, err)
+			assert.Len(t, entries, 2)
+			size, err := p.calculateTotalStorageSize()
+			require.NoError(t, err)
+			assert.EqualValues(t, 2*len(keptLine+"\n"), size)
+
+			p.cleanupOldFiles()
+			assert.NoFileExists(t, oldest)
+			assert.FileExists(t, older)
+			p.compressOldFiles(true, directory, "test")
+			assert.FileExists(t, older+".gz")
+			require.NoError(t, p.ApplyRetentionPolicy(context.Background(), interfaces.RetentionPolicy{RetentionDays: 30}))
+			assert.NoFileExists(t, older+".gz")
+			assert.FileExists(t, p.currentFileName(), "the open file stays")
+		})
+	}
+}

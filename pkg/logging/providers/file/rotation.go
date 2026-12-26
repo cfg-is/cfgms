@@ -55,8 +55,10 @@ func logFilePattern(prefix string) (*regexp.Regexp, error) {
 func listLogFiles(directory string, prefixes ...string) ([]string, error) {
 	var files []string
 	for _, prefix := range prefixes {
-		dir, base := filepath.Split(filepath.Join(directory, prefix+"-"))
-		pattern, err := logFilePattern(strings.TrimSuffix(base, "-"))
+		// Dir, not Split: it gives "." for the current directory, not "".
+		start := filepath.Join(directory, prefix+"-")
+		dir := filepath.Dir(start)
+		pattern, err := logFilePattern(strings.TrimSuffix(filepath.Base(start), "-"))
 		if err != nil {
 			return nil, err
 		}

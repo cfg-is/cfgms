@@ -17,6 +17,7 @@ import (
 
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
 	controllersvc "github.com/cfgis/cfgms/features/controller/service"
+	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
@@ -48,10 +49,11 @@ func everyValue() []string {
 // names of stored objects of the run tenant, which the services (not the engine) name in
 // the log.
 type valueStepCase struct {
-	name  string
-	vars  map[string]interface{}
-	shown []string
-	fails string
+	name   string
+	config map[string]interface{} // the config of the step, which its author writes
+	vars   map[string]interface{}
+	shown  []string
+	fails  string
 }
 
 // stepVars are the variables of a step that succeeds, with changes.
@@ -109,13 +111,22 @@ func moveResourceCases() []valueStepCase {
 	)
 }
 
-// The steps that change a steward's configuration write no value of a run variable to the
-// log or to the stored execution. The one exception is the name of a steward whose stored
+// The health step reads its config only: no variable of the run is an input of it.
+func ringHealthCases() []valueStepCase {
+	return []valueStepCase{
+		{name: "ok", config: map[string]interface{}{"ring": "canary", "desired_version": "v2"}, vars: stepVars(nil)},
+		{name: "no version", config: map[string]interface{}{"ring": "canary"}, vars: stepVars(nil), fails: "desired_version must not be empty"},
+	}
+}
+
+// The steps that read or change a steward's configuration write no value of a run variable to
+// the log or to the stored execution. The one exception is the name of a steward whose stored
 // config the step found: the services name it when they store and deliver the config.
 func TestConfigSteps_LogAndStoreNoRunValue(t *testing.T) {
 	for kind, cases := range map[workflow.StepType][]valueStepCase{
 		workflow.StepTypeSetHARole:             setHARoleCases(),
 		workflow.StepTypeMoveResourceToCluster: moveResourceCases(),
+		workflow.StepTypeQueryRingHealth:       ringHealthCases(),
 	} {
 		for _, tc := range cases {
 			t.Run(string(kind)+"/"+tc.name, func(t *testing.T) {
@@ -124,16 +135,15 @@ func TestConfigSteps_LogAndStoreNoRunValue(t *testing.T) {
 				storeValueConfigs(t, sm)
 				logger := logging.ForComponent("controller")
 				configSvc := controllersvc.NewConfigurationServiceV2(logger, sm, nil)
-				engine := workflow.NewEngine(nil, logger, nil, nil, nil,
+				engine := workflow.NewEngine(nil, logger, nil, nil,
+					NewRingHealthNodeExecutor(dnaFleet(map[string]map[string]string{paramDeviceA: {"deployment_ring": "canary"}}), nil),
 					NewSetHARoleNodeExecutor(sm.GetConfigStore(), configSvc, nil),
 					NewMoveResourceToClusterNodeExecutor(sm.GetConfigStore(), configSvc, nil),
 					workflow.WithExecutionStore(sm.GetWorkflowExecutionStore()),
-					workflow.WithContentPermissionLookup(func(context.Context, string, string, string, string) (bool, []string, error) {
-						return true, workflow.StepPermissionIDs(), nil
-					}))
+					everyStepPermission())
 				t.Cleanup(engine.Shutdown)
 
-				wf := workflow.Workflow{Name: "values", Steps: []workflow.Step{{Name: "checked", Type: kind}}}
+				wf := workflow.Workflow{Name: "values", Steps: []workflow.Step{{Name: "checked", Type: kind, Config: tc.config}}}
 				ctx := workflow.WithPermissionListOf(tenantCtx(), &workflow.VersionedWorkflow{Workflow: wf}, rsRunTenant)
 				exec, err := engine.ExecuteWorkflow(ctx, wf, tc.vars)
 				require.NoError(t, err)
@@ -144,13 +154,14 @@ func TestConfigSteps_LogAndStoreNoRunValue(t *testing.T) {
 	}
 }
 
-// The script step of a script run takes its targets and parameter values from the run
-// inputs. A device that the targets name is shown once it is found in the run tenant.
-func TestRunStep_LogsAndStoresNoRunValue(t *testing.T) {
+// runStepCases are script steps of a script run, which take their targets and parameter
+// values from the run inputs. A device that the targets name is shown once it is found in
+// the run tenant.
+func runStepCases() []valueStepCase {
 	inputs := func(targets string) map[string]interface{} {
 		return map[string]interface{}{"targets": targets, "param_zone": valueZone}
 	}
-	for _, tc := range []valueStepCase{
+	return []valueStepCase{
 		{name: "ok", vars: inputs("id:" + paramDeviceA)},
 		{name: "device that is not here", vars: inputs("id:" + paramDeviceA + "," + valueOther), fails: "2 of 2"},
 		{name: "device of another tenant", vars: inputs("id:" + paramDeviceA + "," + otherTenantDevice), fails: "2 of 2"},
@@ -158,26 +169,121 @@ func TestRunStep_LogsAndStoresNoRunValue(t *testing.T) {
 		{name: "path", vars: inputs(valuePath), fails: "targets"},
 		{name: "text before a colon", vars: inputs(valueOther + ":x"), fails: "not a device selector"},
 		{name: "text after a term", vars: inputs("os:linux " + valueOther + ":x"), fails: "not a device selector"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			logDir := pkgtesting.LogToFile(t)
-			f := newRunStepFixture(t, true)
-			sm := pkgtesting.SetupTestStorage(t)
-			f.engine = workflow.NewEngine(nil, logging.ForComponent("controller"), nil, nil, nil, nil, nil,
-				workflow.WithExecutionStore(sm.GetWorkflowExecutionStore()),
-				workflow.WithScriptStepExecutor(f.executor), workflow.WithPublicationVerifier(f.publisher.verifier()),
-				workflow.WithScriptRunVerifier(f.scriptRunVerifier))
-			t.Cleanup(f.engine.Shutdown)
-			exec, err := f.start(f.publishedRunWorkflow(t), tc.vars)
-			require.NoError(t, err)
-			waitExecution(t, exec)
-			assertRunShowsNoValue(t, sm, exec, logDir, tc)
-			if tc.fails != "" {
-				assert.NotContains(t, exec.GetError(), otherTenantDevice)
-				f.assertNothingStarted(t)
-			}
-		})
 	}
+}
+
+// workflowScriptStepCases are script steps that a person writes in a workflow: the parameter
+// values are in the config of the step, and the variables of the run are no input of it.
+func workflowScriptStepCases() []valueStepCase {
+	step := func(parameters map[string]interface{}) map[string]interface{} {
+		return map[string]interface{}{"script_id": "restart", "script_version": "1.0.0",
+			"devices": []interface{}{paramDeviceA}, "parameters": parameters}
+	}
+	return []valueStepCase{
+		{name: "ok", config: step(map[string]interface{}{"zone": valueZone, "note": valueOther}), vars: stepVars(nil)},
+		{name: "value that is not allowed", config: step(map[string]interface{}{"zone": valueRefused}), vars: stepVars(nil),
+			fails: "is not one of its allowed values"},
+		{name: "number that is not allowed", config: step(map[string]interface{}{"zone": valueNumber}), vars: stepVars(nil),
+			fails: "is not one of its allowed values"},
+		{name: "no value", config: step(map[string]interface{}{"note": valueOther}), vars: stepVars(nil), fails: "has no value from any source"},
+	}
+}
+
+// Both forms of the script step write no run input and no parameter value to the log or to
+// the stored execution.
+func TestScriptStep_LogsAndStoresNoRunValue(t *testing.T) {
+	for form, cases := range map[string][]valueStepCase{"run": runStepCases(), "workflow": workflowScriptStepCases()} {
+		for _, tc := range cases {
+			t.Run(form+"/"+tc.name, func(t *testing.T) {
+				logDir := pkgtesting.LogToFile(t)
+				f := newRunStepFixture(t, true)
+				sm := pkgtesting.SetupTestStorage(t)
+				f.engine = workflow.NewEngine(nil, logging.ForComponent("controller"), nil, nil, nil, nil, nil,
+					workflow.WithExecutionStore(sm.GetWorkflowExecutionStore()),
+					workflow.WithScriptStepExecutor(f.executor), workflow.WithPublicationVerifier(f.publisher.verifier()),
+					workflow.WithScriptRunVerifier(f.scriptRunVerifier))
+				t.Cleanup(f.engine.Shutdown)
+				var vw *workflow.VersionedWorkflow
+				if tc.config == nil {
+					vw = f.publishedRunWorkflow(t)
+				} else {
+					vw = f.publishedScriptWorkflow(t, tc.config)
+				}
+				exec, err := f.start(vw, tc.vars)
+				require.NoError(t, err)
+				waitExecution(t, exec)
+				assertRunShowsNoValue(t, sm, exec, logDir, tc)
+				if tc.fails != "" {
+					assert.NotContains(t, exec.GetError(), otherTenantDevice)
+					f.assertNothingStarted(t)
+				}
+			})
+		}
+	}
+}
+
+// publishedScriptWorkflow stores the script "restart" and returns a published workflow whose
+// one step runs it with config.
+func (f *runStepFixture) publishedScriptWorkflow(t *testing.T, config map[string]interface{}) *workflow.VersionedWorkflow {
+	t.Helper()
+	f.put(t, rsRunTenant, "restart", "echo ok\n",
+		script.ScriptParameter{Name: "zone", Type: "string", Required: true, AllowedValues: []string{valueZone}},
+		script.ScriptParameter{Name: "note", Type: "string"})
+	vw := &workflow.VersionedWorkflow{
+		Workflow: workflow.Workflow{Name: "restarts", Steps: []workflow.Step{
+			{Name: "checked", Type: workflow.StepTypeScript, Config: config}}},
+		SemanticVersion: workflow.SemanticVersion{Major: 1},
+	}
+	f.publisher.publish(t, rsRunTenant, vw)
+	return vw
+}
+
+// everyStepPermission gives each workflow version a list with every permission of a step.
+func everyStepPermission() workflow.EngineOption {
+	return workflow.WithContentPermissionLookup(func(context.Context, string, string, string, string) (bool, []string, error) {
+		return true, workflow.StepPermissionIDs(), nil
+	})
+}
+
+// Every step kind that the engine runs through an executor of this package has a case in the
+// tests above. An engine without executors names such a kind in its refusal. A transform
+// step is the one kind whose executor is not in this package.
+func TestEveryInjectedStepKind_HasACase(t *testing.T) {
+	cases := map[workflow.StepType]int{
+		workflow.StepTypeSetHARole:             len(setHARoleCases()),
+		workflow.StepTypeMoveResourceToCluster: len(moveResourceCases()),
+		workflow.StepTypeQueryRingHealth:       len(ringHealthCases()),
+		workflow.StepTypeScript:                min(len(runStepCases()), len(workflowScriptStepCases())),
+	}
+	f := newRunStepFixture(t, true)
+	f.put(t, rsRunTenant, "restart", "echo ok\n")
+	f.engine = workflow.NewEngine(nil, logging.NewNoopLogger(), nil, nil, nil, nil, nil,
+		workflow.WithPublicationVerifier(f.publisher.verifier()), everyStepPermission())
+	t.Cleanup(f.engine.Shutdown)
+	injected := map[workflow.StepType]bool{}
+	for _, value := range pkgtesting.StringConstants(t, "../types.go", "StepType") {
+		kind := workflow.StepType(value)
+		vw := &workflow.VersionedWorkflow{
+			Workflow: workflow.Workflow{Name: "kinds", Steps: []workflow.Step{{Name: "checked", Type: kind,
+				Config: map[string]interface{}{"script_id": "restart", "script_version": "1.0.0"}}}},
+			SemanticVersion: workflow.SemanticVersion{Major: 1},
+		}
+		f.publisher.publish(t, rsRunTenant, vw)
+		exec, err := f.start(vw, nil)
+		if err != nil {
+			continue // refused for its missing config, before an executor is asked
+		}
+		waitExecution(t, exec)
+		if strings.Contains(exec.GetError(), "executor not configured") {
+			injected[kind] = true
+		}
+	}
+	require.True(t, injected[workflow.StepTypeTransform])
+	delete(injected, workflow.StepTypeTransform)
+	for kind := range injected {
+		assert.NotZero(t, cases[kind], "step type %s has no case", kind)
+	}
+	assert.Len(t, injected, len(cases))
 }
 
 // assertRunShowsNoValue looks for the run values in the error of the run, in the stored

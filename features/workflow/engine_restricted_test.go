@@ -6,13 +6,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"go/ast"
-	"go/parser"
-	"go/token"
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -22,6 +18,7 @@ import (
 
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 const restrictedTestTenant = "tenant-a"
@@ -73,30 +70,10 @@ func notifyStep(name, url string) Step {
 // from the source so a type added later is enumerated without editing the test.
 func stepTypeConstants(t *testing.T) map[string]StepType {
 	t.Helper()
-	file, err := parser.ParseFile(token.NewFileSet(), "types.go", nil, 0)
-	require.NoError(t, err)
 	found := map[string]StepType{}
-	for _, decl := range file.Decls {
-		gen, ok := decl.(*ast.GenDecl)
-		if !ok || gen.Tok != token.CONST {
-			continue
-		}
-		for _, spec := range gen.Specs {
-			vs := spec.(*ast.ValueSpec)
-			ident, ok := vs.Type.(*ast.Ident)
-			if !ok || ident.Name != "StepType" {
-				continue
-			}
-			for i, name := range vs.Names {
-				lit, ok := vs.Values[i].(*ast.BasicLit)
-				require.True(t, ok, "StepType constant %s must be a string literal", name.Name)
-				value, err := strconv.Unquote(lit.Value)
-				require.NoError(t, err)
-				found[name.Name] = StepType(value)
-			}
-		}
+	for name, value := range pkgtesting.StringConstants(t, "types.go", "StepType") {
+		found[name] = StepType(value)
 	}
-	require.NotEmpty(t, found)
 	return found
 }
 
