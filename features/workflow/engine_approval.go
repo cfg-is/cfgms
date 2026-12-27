@@ -134,8 +134,24 @@ func approvalID(executionID, stepID string) string {
 	return "appr-" + executionID + "-" + stepID
 }
 
+// checkpointName begins the name of a checkpoint in the secrets provider. A name has no "/":
+// the controller's provider stores it as a config name.
+const checkpointName = "workflow-approval-"
+
+// checkpointKey is the reference to the checkpoint of an approval: the tenant and the name, as
+// GetSecret takes them. Earlier releases read it with GetSecret.
 func checkpointKey(tenantID, approvalID string) string {
-	return tenantID + "/workflow-approvals/" + approvalID + "/checkpoint"
+	return tenantID + "/" + checkpointName + approvalID
+}
+
+// tenantCheckpoint returns the provider and the name to address the checkpoint ref of tenantID
+// with, when the provider takes the tenant apart from the name: a tenant ID can contain "/",
+// which makes the reference ambiguous. ok is false for a provider that does not, and for a
+// reference of an earlier release; both take the reference as it is.
+func (e *Engine) tenantCheckpoint(tenantID, ref string) (acc secretsif.TenantSecretAccessor, name string, ok bool) {
+	acc, ok = e.secrets.(secretsif.TenantSecretAccessor)
+	name, inTenant := strings.CutPrefix(ref, tenantID+"/")
+	return acc, name, ok && inTenant && strings.HasPrefix(name, checkpointName)
 }
 
 // executeApprovalStep validates the gate and unwinds the step loop. The gate is
@@ -167,12 +183,15 @@ func (e *Engine) suspendAtApprovalGate(execution *WorkflowExecution, workflow Wo
 		approval, err := e.persistApprovalGate(execution, workflow)
 		if err != nil {
 			e.failExecution(execution, fmt.Errorf("approval gate could not be recorded: %w", err))
+			execution.setOver() // stored at the end of the run: the approval can be there all the same
 			return false
 		}
 		gate := &approvalGate{approval: approval}
 		execution.gates = append(execution.gates, gate)
 		execution.waitsFor.Store(gate)
-		return execution.SetStatus(StatusAwaitingApproval)
+		waits := execution.SetStatus(StatusAwaitingApproval)
+		execution.unsettled.Store(!waits) // cancelled while the gate was stored
+		return waits
 	}()
 	if !waits {
 		return
@@ -240,8 +259,12 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 	ref := checkpointKey(execution.TenantID, id)
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(execution.Context), approvalStoreTimeout)
 	defer cancel()
+	key := ref
+	if _, name, ok := e.tenantCheckpoint(execution.TenantID, ref); ok {
+		key = name
+	}
 	if err := e.secrets.StoreSecret(ctx, &secretsif.SecretRequest{
-		Key:         ref,
+		Key:         key,
 		Value:       string(payload),
 		CreatedBy:   "workflow-engine",
 		TenantID:    execution.TenantID,
@@ -268,7 +291,7 @@ func (e *Engine) persistApprovalGate(execution *WorkflowExecution, workflow Work
 		CheckpointRef:      ref,
 	}
 	if err := e.approvalStore.CreateApproval(ctx, record); err != nil {
-		e.deleteCheckpoint(ref)
+		e.deleteCheckpoint(record)
 		return nil, fmt.Errorf("approval could not be stored: %w", err)
 	}
 	return record, nil
@@ -292,7 +315,8 @@ var errRunContinued = fmt.Errorf("the run no longer waits here: %w", business.Er
 // run was resumed from. The end of the run tries again, and then every recovery of this node.
 const cancelMarkTimeout = 5 * time.Second
 
-// overdueClaimWindow bounds one try of a recovery to end an overdue claim.
+// overdueClaimWindow bounds one try of a recovery to end an overdue claim, and one read of a
+// claim by a cancel.
 const overdueClaimWindow = time.Second
 
 // closeGates closes every approval of a run that is being cancelled, so that no node starts
@@ -320,7 +344,7 @@ func (e *Engine) dropCheckpoint(execution *WorkflowExecution) {
 		return
 	}
 	gate.dropped = true
-	e.deleteCheckpoint(gate.approval.CheckpointRef)
+	e.deleteCheckpoint(gate.approval)
 }
 
 // closeGate closes one approval. ended says that the run is cancelled already, not waiting.
@@ -337,21 +361,71 @@ func (e *Engine) closeGate(gate *approvalGate, ended bool) error {
 		return nil
 	}
 	if errors.Is(err, business.ErrApprovalAlreadyDecided) {
-		// An earlier try can have closed it and lost the answer.
-		cur, getErr := e.approvalStore.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
-		switch {
-		case getErr != nil:
-			err = getErr
-		case cur.Status == business.ApprovalStatusCancelled:
-			return nil
-		case ended && cur.ResumeClaimedBy == "":
-			// Decided between the storing of the gate and this cancel: no node has the run.
-			return e.endCancelledClaim(rec, ended)
-		default:
-			return errRunContinued
-		}
+		return e.closeDecided(ctx, rec, ended)
 	}
-	return fmt.Errorf("the approval of the run could not be closed: %w", err)
+	if cur, getErr := e.approvalStore.GetApproval(ctx, rec.TenantID, rec.ApprovalID); getErr == nil && cur.Status == business.ApprovalStatusCancelled {
+		return nil // the write landed, only its answer was lost
+	}
+	return errGateNotClosed(err)
+}
+
+// takenOver reports whether another node holds a live claim on the approval that a run at work
+// here was resumed from, or ran its steps to their end: the claim of this node had lapsed. When
+// that cannot be read, and when the claim of the other node has lapsed too, the run counts as
+// this node's.
+func (e *Engine) takenOver(execution *WorkflowExecution) bool {
+	gate, status := execution.resumedFrom, execution.GetStatus()
+	if gate == nil || status == StatusAwaitingApproval || status.IsTerminal() {
+		return false
+	}
+	rec := gate.approval
+	ctx, cancel := context.WithTimeout(context.Background(), overdueClaimWindow)
+	defer cancel()
+	cur, err := e.approvalStore.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
+	if err != nil || cur.ResumeClaimedBy == "" || cur.ResumeClaimedBy == e.nodeID {
+		return false
+	}
+	return !cur.ResumedAt.IsZero() || time.Since(cur.ResumeClaimedAt) < e.approvalLease
+}
+
+// letGoOf gives up this node's copy of a run that another node continues. From then on the
+// stored state answers for the run.
+func (e *Engine) letGoOf(execution *WorkflowExecution) {
+	execution.letGo.Store(true)
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	if e.executions[execution.ID] == execution {
+		delete(e.executions, execution.ID)
+	}
+}
+
+func errGateNotClosed(cause error) error {
+	return fmt.Errorf("the approval of the run could not be closed: %w", cause)
+}
+
+// closeDecided is closeGate for an approval that is not pending any more.
+func (e *Engine) closeDecided(ctx context.Context, rec *business.WorkflowApproval, ended bool) error {
+	cur, err := e.approvalStore.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
+	switch {
+	case err != nil:
+		return errGateNotClosed(err)
+	case cur.Status == business.ApprovalStatusCancelled:
+		return nil // an earlier try closed it and lost the answer
+	case !ended:
+		return errRunContinued
+	}
+	// Decided between the storing of the gate and this cancel. A claim shows that no other
+	// node has the run.
+	err = e.approvalStore.ClaimResume(ctx, rec.TenantID, rec.ApprovalID, e.nodeID, time.Now(), e.approvalLease)
+	switch {
+	case err == nil:
+		return e.endCancelledClaim(rec, ended)
+	case errors.Is(err, business.ErrApprovalNotDecided):
+		return nil // expired: it starts nothing
+	case errors.Is(err, business.ErrApprovalAlreadyClaimed):
+		return errRunContinued
+	}
+	return errGateNotClosed(err)
 }
 
 // endCancelledClaim is endClaim for the approval of a run that is being cancelled. ended says
@@ -397,7 +471,7 @@ func (e *Engine) endOverdueClaims() error {
 		if err := e.endClaim(rec, overdueClaimWindow); err != nil && !errors.Is(err, business.ErrApprovalNotFound) {
 			return fmt.Errorf("end the claim of an approval whose steps are over: %w", err)
 		}
-		e.deleteCheckpoint(rec.CheckpointRef)
+		e.deleteCheckpoint(rec)
 	}
 	return nil
 }
@@ -477,13 +551,17 @@ func (e *Engine) failExecution(execution *WorkflowExecution, cause error) {
 		"error", logging.SanitizeLogValue(cause.Error()))
 }
 
-func (e *Engine) deleteCheckpoint(ref string) {
-	if ref == "" || e.secrets == nil {
+func (e *Engine) deleteCheckpoint(rec *business.WorkflowApproval) {
+	if rec.CheckpointRef == "" || e.secrets == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), approvalStoreTimeout)
 	defer cancel()
-	if err := e.secrets.DeleteSecret(ctx, ref); err != nil {
+	remove := func() error { return e.secrets.DeleteSecret(ctx, rec.CheckpointRef) }
+	if acc, name, ok := e.tenantCheckpoint(rec.TenantID, rec.CheckpointRef); ok {
+		remove = func() error { return acc.DeleteTenantSecret(ctx, rec.TenantID, name) }
+	}
+	if err := remove(); err != nil {
 		e.logger.Warn("Approval checkpoint could not be deleted",
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
@@ -500,7 +578,7 @@ func (e *Engine) deleteCheckpoint(ref string) {
 //
 // It returns business.ErrApprovalAlreadyClaimed when another claim is live,
 // business.ErrApprovalNotDecided while the approval is pending or expired, and
-// ErrRunCancelled when a cancel ended the run.
+// ErrRunOver when a cancel ended the run or it came to its end.
 func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID string) (*WorkflowExecution, error) {
 	if e.approvalStore == nil || e.secrets == nil {
 		return nil, fmt.Errorf("approval store is not configured")
@@ -530,11 +608,11 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 
 	guard, guardErr := e.resumeGuard(ctx, cp, rec.TenantID)
 	execution := e.restoredExecution(rec, cp, guard)
-	execution.gates = []*approvalGate{{approval: rec, resumed: true}}
+	execution.resumedFrom = &approvalGate{approval: rec, resumed: true}
+	execution.gates = []*approvalGate{execution.resumedFrom}
 	e.restoreCallBindings(ctx, execution, cp)
 
 	workflow := cp.Workflow
-	AssignStepIDs(workflow.Steps)
 	gate := workflow.Steps[cp.GateIndex]
 	tail := workflow.Steps[cp.GateIndex+1:]
 
@@ -555,21 +633,38 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 		close(execution.Done)
 		execution.Cancel()
 		e.endGrantBinding(execution)
-		e.finishResume(rec, release, true)
+		e.finishResume(execution, rec, release, true)
 		return execution, nil
 	}
 
 	e.background.Add(1)
 	go func() {
 		defer e.background.Done()
-		e.runWorkflowSteps(execution, workflow, tail, func() {
-			// A run cut short by engine shutdown keeps its claim so the lease
-			// lapses and another engine finishes it; anything else is done.
-			e.endGrantBinding(execution)
-			e.finishResume(rec, release, e.tailIsDone(execution))
-		})
+		e.runWorkflowSteps(execution, workflow, tail, func() { e.endTail(execution, rec, release) })
 	}()
 	return execution, nil
+}
+
+// endTail is what the end of a resumed run does. A run cut short by engine shutdown keeps its
+// claim, so the lease lapses and another engine finishes it. A run this node let go of belongs
+// to another node with its claim and its grant binding.
+func (e *Engine) endTail(execution *WorkflowExecution, rec *business.WorkflowApproval, release func()) {
+	if execution.letGo.Load() || execution.unsettled.Load() {
+		release()
+		return
+	}
+	e.endGrantBinding(execution)
+	e.finishResume(execution, rec, release, e.tailIsDone(execution))
+}
+
+// endCancelledTail is endTail for a run that a cancel ended while it stored its next
+// gate, once the cancel has settled that no other node has the run. An approval that is not closed
+// keeps its checkpoint until a recovery closes it.
+func (e *Engine) endCancelledTail(execution *WorkflowExecution) {
+	e.endGrantBinding(execution)
+	if execution.resumedFrom != nil && execution.resumedFrom.closed {
+		e.deleteCheckpoint(execution.resumedFrom.approval)
+	}
 }
 
 // startResume marks a resume of rec as in flight on this node until release is called. A
@@ -591,43 +686,62 @@ func (e *Engine) startResume(rec *business.WorkflowApproval) (release func(), er
 	}, nil
 }
 
-// claimResume claims the decided approval rec for this node. The approval of a run that a
-// cancel ended is not claimed: its claim cycle ends and nothing is resumed. When
-// that cannot be told now, nothing is claimed either and recovery tries again.
+// claimResume claims the decided approval rec for this node. The approval of a run that is over
+// is not claimed: its claim cycle ends and nothing is resumed. When that cannot be told now,
+// nothing is claimed either and recovery tries again.
 func (e *Engine) claimResume(ctx context.Context, rec *business.WorkflowApproval) error {
-	cancelled, err := e.wasCancelled(ctx, rec)
+	over, err := e.runIsOver(ctx, rec)
 	if err != nil {
 		return fmt.Errorf("the state of the run could not be read: %w", err)
 	}
-	if !cancelled {
+	if !over {
 		return e.approvalStore.ClaimResume(ctx, rec.TenantID, rec.ApprovalID, e.nodeID, time.Now(), e.approvalLease)
 	}
 	if err := e.approvalStore.MarkResumed(ctx, rec.TenantID, rec.ApprovalID, time.Now()); err != nil {
-		return fmt.Errorf("%w; the approval could not be closed: %w", ErrRunCancelled, err)
+		return fmt.Errorf("%w; the approval could not be closed: %w", ErrRunOver, err)
 	}
 	e.endCheckpointBinding(rec)
-	e.deleteCheckpoint(rec.CheckpointRef)
-	return ErrRunCancelled
+	e.deleteCheckpoint(rec)
+	return ErrRunOver
 }
 
 // checkpointToResume loads the checkpoint of the claimed approval rec. When it cannot be
-// restored the run fails and the claim cycle of the approval ends.
+// restored the run fails and the claim cycle of the approval ends. The claim cycle ends too,
+// with business.ErrApprovalAlreadyClaimed, when an earlier claimer had got as far as a later
+// gate: what is left of the run belongs to the approval of that gate.
 func (e *Engine) checkpointToResume(ctx context.Context, rec *business.WorkflowApproval) (*approvalCheckpoint, error) {
 	cp, err := e.loadCheckpoint(ctx, rec)
+	if rec.ResumeClaimedBy != "" && errors.Is(err, errCheckpointNotRead) {
+		// An earlier claimer can have got as far as a later gate, which only the checkpoint
+		// tells. The claim lapses, and a later recovery tries again.
+		return nil, err
+	}
 	if err != nil {
 		e.failUnrestorable(rec, err)
 		return nil, fmt.Errorf("checkpoint cannot be restored: %w", err)
 	}
+	AssignStepIDs(cp.Workflow.Steps)
+	if rec.ResumeClaimedBy == "" {
+		return cp, nil // rec was read before this claim: nobody ran the steps before
+	}
+	switch over, err := e.reachedLaterGate(ctx, rec, cp.Workflow.Steps[cp.GateIndex+1:]); {
+	case err != nil:
+		return nil, fmt.Errorf("the later approvals of the run could not be read: %w", err)
+	case over:
+		if e.endClaimLogged(rec, overdueClaimWindow) {
+			e.deleteCheckpoint(rec)
+		}
+		return nil, business.ErrApprovalAlreadyClaimed
+	}
 	return cp, nil
 }
 
-// wasCancelled reports whether a cancel ended the run behind rec, so that no node resumes it.
-// A shutdown stores a run as cancelled too, and another node finishes that one. The stored
-// run says which of the two it was (executionPayload.CancelRequested). A node of an earlier
-// release did not store that and left the approval pending: an approval that no node ever
+// runIsOver reports whether the run behind rec has ended for good, so that no node resumes it.
+// The stored run says so (executionPayload.Over). A node of an earlier release did not store
+// that and left the approval of a run it cancelled pending: an approval that no node ever
 // claimed tells its cancel from a shutdown, which leaves a waiting run waiting and cuts short
 // only a run that was resumed.
-func (e *Engine) wasCancelled(ctx context.Context, rec *business.WorkflowApproval) (bool, error) {
+func (e *Engine) runIsOver(ctx context.Context, rec *business.WorkflowApproval) (bool, error) {
 	if e.executionStore == nil {
 		return false, nil
 	}
@@ -635,15 +749,34 @@ func (e *Engine) wasCancelled(ctx context.Context, rec *business.WorkflowApprova
 	if errors.Is(err, business.ErrWorkflowExecutionNotFound) {
 		return false, nil
 	}
-	if err != nil || stored.Status != string(StatusCancelled) {
+	if err != nil {
 		return false, err
 	}
-	if run, err := executionFromRecord(stored); err == nil && run.cancelRequested {
+	if run, err := executionFromRecord(stored); err == nil && run.over && run.Status.IsTerminal() {
 		return true, nil
+	}
+	if stored.Status != string(StatusCancelled) {
+		return false, nil
 	}
 	// The claim is read again after the run: a node can have claimed and stopped since.
 	cur, err := e.approvalStore.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
 	return err == nil && cur.ResumeClaimedBy == "", err
+}
+
+// reachedLaterGate reports whether the run behind rec stored the approval of a gate after the
+// one of rec. The steps up to that gate are then over, whatever became of the run since: it
+// waits there, was continued from there, or has ended. steps are the steps after rec's gate.
+func (e *Engine) reachedLaterGate(ctx context.Context, rec *business.WorkflowApproval, steps []Step) (bool, error) {
+	for _, step := range steps {
+		if step.Approval == nil {
+			continue
+		}
+		_, err := e.approvalStore.GetApproval(ctx, rec.TenantID, approvalID(rec.ExecutionID, step.ID))
+		if !errors.Is(err, business.ErrApprovalNotFound) {
+			return err == nil, err
+		}
+	}
+	return false, nil
 }
 
 // restoredExecution rebuilds the suspended run behind rec from its checkpoint, under
@@ -773,14 +906,18 @@ func decideGateResult(gateResult StepResult, rec *business.WorkflowApproval, gat
 }
 
 // finishResume releases the in-flight marker and, when the run finished, ends the
-// approval's claim cycle and drops the checkpoint.
-func (e *Engine) finishResume(rec *business.WorkflowApproval, release func(), finished bool) {
+// approval's claim cycle and drops the checkpoint. The end of the run is stored first: while
+// the claim cannot be ended, the stored run tells every node that it is over.
+func (e *Engine) finishResume(execution *WorkflowExecution, rec *business.WorkflowApproval, release func(), finished bool) {
 	defer release()
 	if !finished {
 		return
 	}
+	if execution.setOver() {
+		e.saveExecution(execution)
+	}
 	if e.endClaimLogged(rec, e.claimEndWindow) {
-		e.deleteCheckpoint(rec.CheckpointRef)
+		e.deleteCheckpoint(rec)
 	}
 }
 
@@ -833,13 +970,26 @@ func (e *Engine) markResumedWithRetry(ctx context.Context, rec *business.Workflo
 	}, business.ErrApprovalNotFound, business.ErrApprovalNotDecided)
 }
 
+func (e *Engine) readCheckpoint(ctx context.Context, rec *business.WorkflowApproval) (*secretsif.Secret, error) {
+	if acc, name, ok := e.tenantCheckpoint(rec.TenantID, rec.CheckpointRef); ok {
+		return acc.GetTenantSecret(ctx, rec.TenantID, name)
+	}
+	return e.secrets.GetSecret(ctx, rec.CheckpointRef)
+}
+
+// errCheckpointNotRead is a failed read of a checkpoint that may still be there.
+var errCheckpointNotRead = errors.New("checkpoint unavailable")
+
 func (e *Engine) loadCheckpoint(ctx context.Context, rec *business.WorkflowApproval) (*approvalCheckpoint, error) {
 	if rec.CheckpointRef == "" {
 		return nil, fmt.Errorf("approval has no checkpoint reference")
 	}
-	secret, err := e.secrets.GetSecret(ctx, rec.CheckpointRef)
-	if err != nil {
+	secret, err := e.readCheckpoint(ctx, rec)
+	switch {
+	case errors.Is(err, secretsif.ErrSecretNotFound), errors.Is(err, secretsif.ErrSecretExpired), errors.Is(err, secretsif.ErrSecretUndecryptable):
 		return nil, fmt.Errorf("checkpoint unavailable: %w", err)
+	case err != nil:
+		return nil, fmt.Errorf("%w: %w", errCheckpointNotRead, err)
 	}
 	var cp approvalCheckpoint
 	if err := json.Unmarshal([]byte(secret.Value), &cp); err != nil {
@@ -867,55 +1017,77 @@ func (e *Engine) failUnrestorable(rec *business.WorkflowApproval, cause error) {
 // never claimed, so a run that is stored as ended then ended while it waited, and stays as it
 // is. The run of a claimed approval can be stored as cancelled by a shutdown, and is failed.
 func (e *Engine) failRunOfApproval(rec *business.WorkflowApproval, reason string) {
-	e.mutex.Lock()
-	execution, exists := e.executions[rec.ExecutionID]
-	e.mutex.Unlock()
-
-	if !exists {
-		// The rebuilt execution replaces the stored one, so it must carry the stored
-		// run record. When that record cannot be read the run is not rewritten: a
-		// write without it would make a run another tenant owns look owned by the run
-		// tenant for good.
-		stored, err := e.storedRun(rec.TenantID, rec.ExecutionID)
-		if err != nil {
+	execution := e.heldAtGate(rec)
+	if execution == nil {
+		var err error
+		if execution, err = e.restoreToFail(rec); err != nil {
 			e.logger.Warn("Run of an approval not marked failed: its stored record could not be read",
 				"execution_id", logging.SanitizeLogValue(rec.ExecutionID),
 				"error", logging.SanitizeLogValue(err.Error()))
 			return
 		}
-		var record *RunRecord
-		if stored != nil {
-			if rec.Status == business.ApprovalStatusExpired && stored.Status.IsTerminal() {
-				e.endCheckpointBinding(rec)
-				return
-			}
-			record = stored.Record
+		if execution == nil {
+			e.endCheckpointBinding(rec)
+			return
 		}
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		execution = &WorkflowExecution{
-			ID:           rec.ExecutionID,
-			WorkflowName: rec.WorkflowName,
-			TenantID:     rec.TenantID,
-			Record:       record,
-			StartTime:    rec.RequestedAt,
-			StepResults:  make(map[string]StepResult),
-			Variables:    make(map[string]any),
-			Context:      ctx,
-			Cancel:       func() {},
-			Done:         make(chan struct{}),
-		}
-		close(execution.Done)
-		execution.SetCurrentStep(rec.StepID)
-		e.mutex.Lock()
-		e.executions[execution.ID] = execution
-		e.mutex.Unlock()
-		e.persistExecution(execution)
-	} else if execution.GetStatus() != StatusAwaitingApproval && execution.GetStatus() != StatusPending {
+	} else if status := execution.GetStatus(); status != StatusAwaitingApproval && status != StatusPending {
 		return
 	}
 	e.failExecution(execution, errors.New(reason))
 	e.endBindingOfApproval(rec, execution)
+}
+
+// heldAtGate returns the execution this node holds for the run behind rec, or nil. A copy that
+// waits at another gate is old, since another node took the run on from there: it is nil too.
+func (e *Engine) heldAtGate(rec *business.WorkflowApproval) *WorkflowExecution {
+	e.mutex.RLock()
+	execution := e.executions[rec.ExecutionID]
+	e.mutex.RUnlock()
+	if execution == nil || execution.GetStatus() != StatusAwaitingApproval {
+		return execution
+	}
+	if gate := execution.waitsFor.Load(); gate != nil && gate.approval.ApprovalID != rec.ApprovalID {
+		return nil
+	}
+	return execution
+}
+
+// restoreToFail rebuilds the run behind rec from its stored record, to be failed, and holds it
+// on this node. It returns nil for a run that had ended before its approval expired. The
+// rebuilt execution replaces the stored one, so it carries the stored run record and steps.
+// When these cannot be read the run is not rewritten: a write without them would make a run
+// another tenant owns look owned by the run tenant for good.
+func (e *Engine) restoreToFail(rec *business.WorkflowApproval) (*WorkflowExecution, error) {
+	stored, err := e.storedRun(rec.TenantID, rec.ExecutionID)
+	switch {
+	case err != nil:
+		return nil, err
+	case stored == nil:
+		stored = &WorkflowExecution{Record: nil, StartTime: rec.RequestedAt, StepResults: make(map[string]StepResult)}
+	case rec.Status == business.ApprovalStatusExpired && stored.Status.IsTerminal():
+		return nil, nil
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	execution := &WorkflowExecution{
+		ID:             rec.ExecutionID,
+		WorkflowName:   rec.WorkflowName,
+		TenantID:       rec.TenantID,
+		Record:         stored.Record,
+		StartTime:      stored.StartTime,
+		StepResults:    stored.StepResults,
+		ExecutionTrace: stored.ExecutionTrace,
+		Variables:      make(map[string]any),
+		Context:        ctx,
+		Cancel:         func() {},
+		Done:           make(chan struct{}),
+	}
+	close(execution.Done)
+	execution.SetCurrentStep(rec.StepID)
+	e.mutex.Lock()
+	e.executions[execution.ID] = execution
+	e.mutex.Unlock()
+	return execution, nil
 }
 
 // endBindingOfApproval ends the run binding of a run an approval failed (expired,
@@ -964,7 +1136,7 @@ func (e *Engine) RecoverApprovals(ctx context.Context) error {
 	}
 	for _, rec := range expired {
 		e.failRunOfApproval(rec, "approval timed out before a decision was made")
-		e.deleteCheckpoint(rec.CheckpointRef)
+		e.deleteCheckpoint(rec)
 	}
 
 	unresumed, err := e.approvalStore.ListUnresumed(ctx, now, e.approvalLease)

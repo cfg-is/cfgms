@@ -1598,13 +1598,28 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 	}
 
 	justification := strings.TrimSpace(req.Justification)
-	if err := store.DecideApproval(r.Context(), tenantID, approvalID, status, principalID, justification, time.Now()); err != nil {
+	at := time.Now().Truncate(time.Microsecond) // as every store keeps it
+	err = store.DecideApproval(r.Context(), tenantID, approvalID, status, principalID, justification, at)
+	// A caller who hangs up now does not keep a recorded decision out of the audit log.
+	recorded, done := context.WithTimeout(context.WithoutCancel(r.Context()), decisionRecordTimeout)
+	defer done()
+	if err != nil && !decisionLanded(recorded, store, rec, principalID, status, at) {
 		h.refuseDecision(w, err)
 		return
 	}
-	h.emitApprovalDecisionAudit(r.Context(), rec, req.Decision, principalID, justification)
+	h.emitApprovalDecisionAudit(recorded, rec, req.Decision, principalID, justification)
 
 	h.resumeDecided(w, r, rec, req.Decision)
+}
+
+// decisionRecordTimeout bounds the read and the audit of a decision after its write.
+const decisionRecordTimeout = 10 * time.Second
+
+// decisionLanded reports whether a store holds a decision whose write answered an error. The
+// run then goes by that decision, so it is audited and answered as made.
+func decisionLanded(ctx context.Context, store business.ApprovalStore, rec *business.WorkflowApproval, principalID, status string, at time.Time) bool {
+	cur, err := store.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
+	return err == nil && cur.Status == status && cur.DecidedBy == principalID && cur.DecidedAt.Equal(at)
 }
 
 // resumeDecided resumes the run of rec after its decision was recorded, and answers the
@@ -1614,11 +1629,11 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 // nothing resumes then, and the answer is a 409 that says so.
 func (h *WorkflowHandler) resumeDecided(w http.ResponseWriter, r *http.Request, rec *business.WorkflowApproval, decision string) {
 	exec, err := h.engine.ResumeFromApproval(r.Context(), rec.TenantID, rec.ApprovalID)
-	if errors.Is(err, workflow.ErrRunCancelled) {
-		h.logger.Warn("Decision on the approval of a cancelled workflow run; nothing is resumed",
+	if errors.Is(err, workflow.ErrRunOver) {
+		h.logger.Warn("Decision on the approval of a workflow run that is over; nothing is resumed",
 			"approval_id", logging.SanitizeLogValue(rec.ApprovalID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		h.sendError(w, http.StatusConflict, "the run of this approval was cancelled; nothing is resumed")
+		h.sendError(w, http.StatusConflict, "the run of this approval was cancelled or has ended; nothing is resumed")
 		return
 	}
 	var executionStatus string

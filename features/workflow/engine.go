@@ -1611,7 +1611,8 @@ func (e *Engine) executeConditionalStep(ctx context.Context, step Step, executio
 // and a run at work is stopped and its approval closed by the next recovery that can. Only
 // when the run could not be stored either does a restart, or the end of the claim lease,
 // resume it. An execution that completed or failed before the cancel is ErrExecutionEnded; a
-// second cancel of a cancelled one is not an error.
+// second cancel of a cancelled one is not an error. A run that another node continues is
+// business.ErrApprovalAlreadyDecided, and goes on there.
 func (e *Engine) CancelExecution(executionID string) error {
 	e.mutex.RLock()
 	execution, exists := e.executions[executionID]
@@ -1624,6 +1625,10 @@ func (e *Engine) CancelExecution(executionID string) error {
 	if execution.Cancel == nil {
 		return nil
 	}
+	takenOver := e.takenOver(execution)
+	if takenOver {
+		e.letGoOf(execution) // before it is stopped: its end must not end the claim of the other node
+	}
 	// A run at work is cancelled before its context is, so a step that swallows the
 	// interruption cannot complete the run in between.
 	waits := execution.cancelUnlessWaiting(time.Now())
@@ -1633,11 +1638,32 @@ func (e *Engine) CancelExecution(executionID string) error {
 	if execution.endedUncancelled() {
 		return ErrExecutionEnded
 	}
-	if waits {
+	switch {
+	case takenOver:
+		return errRunContinued
+	case waits:
 		return e.cancelWaiting(execution)
 	}
-	e.persistExecution(execution)
+	return e.closeCancelled(execution)
+}
+
+// closeCancelled stores a run that was cancelled at work and closes its approvals. The caller
+// holds execution.gateMu.
+func (e *Engine) closeCancelled(execution *WorkflowExecution) error {
+	atGate := execution.waitsFor.Load() != nil
+	if !atGate {
+		e.persistExecution(execution) // first: it says that the run is over when the claim stays open
+	}
 	err := e.closeGates(execution)
+	if errors.Is(err, errRunContinued) {
+		e.letGoOf(execution)
+		return err
+	}
+	if atGate {
+		execution.unsettled.Store(false)
+		e.persistExecution(execution)
+		e.endCancelledTail(execution)
+	}
 	e.dropCheckpoint(execution)
 	return err
 }

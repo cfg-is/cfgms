@@ -109,7 +109,7 @@ func (g *grantFireStarter) awaitRunEnd(ctx, shutdown context.Context, store *Aut
 	}
 	// A run suspended at an approval gate has not ended: its tail resumes under the
 	// same run binding, which expires after MaxAutomationRunLifetime.
-	if shutdown.Err() != nil || exec.GetStatus() == workflow.StatusAwaitingApproval {
+	if shutdown.Err() != nil || exec.GoesOn() {
 		return
 	}
 	g.endRun(ctx, store, run)

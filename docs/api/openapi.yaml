@@ -2475,16 +2475,18 @@ paths:
         '409':
           description: >-
             The execution is already completed, failed or cancelled, or (EXECUTION_NOT_WAITING) its
-            approval was decided or has expired since it began to wait on this node
+            approval was decided or has expired, or another controller node has claimed the steps
+            after it; this cancel does not end the execution
         '500':
           description: >-
             The approval of the execution could not be closed. An execution that waited for it still
-            waits. An execution at work is stopped and cancelled, and the controller node closes the
-            approval itself when the store works again. The stored execution says that it was
-            cancelled, so no controller of this release resumes it while it is in the run history, also
-            after a restart. Beside that, only when the controller could store neither the approval nor
-            the execution before it stopped, or before the claim lapsed (10 minutes after it was
-            resumed), can a controller run its remaining steps.
+            waits, and the cancel can be repeated. An execution at work is stopped and cancelled: no
+            controller of this release continues it while it is in the run history, also after a restart,
+            and the controller node closes the approval that it was resumed from itself when the store
+            works again. An approval that the execution was just creating can stay pending until it is
+            decided (409) or expires. Only when the execution could not be stored either can a controller
+            run its remaining steps: after a restart, or once the claim has lapsed, 10 minutes after it
+            was resumed.
         '503':
           description: Workflow engine not available
 
@@ -2737,7 +2739,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Approval already decided or expired, or its run was cancelled and is not resumed, now or later
+          description: Approval already decided or expired, or its run was cancelled or has ended and is not resumed, now or later
 
   /rbac/permissions:
     get:

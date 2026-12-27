@@ -560,12 +560,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
   later entries were not on disk. A start now uses one file of each log, where it could
   use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
+- A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
+  failed at the step with "checkpoint could not be stored", because the controller's secret store
+  does not take the name the checkpoint had.
 - A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
   an approval step continued when the approval was approved later. The cancel now closes the
   approval, which then takes no decision (`409`), and an approval that is still pending for a run
-  cancelled before the upgrade starts nothing: a decision on it is answered `409`. A cancel that
-  comes after the decision is refused with `409` `EXECUTION_NOT_WAITING`. A run cancelled right
+  cancelled before the upgrade starts nothing: a decision on it is answered `409`. A cancel of a
+  waiting run is refused with `409` `EXECUTION_NOT_WAITING` when its approval was decided or has
+  expired. A run cancelled right
   after its start no longer shows `running` for a moment.
+- A workflow run that ended, or that waits at a later approval step, is not continued from an
+  earlier approval after a controller restart (Epic #6490). It could run its steps a second time
+  when the approval store had failed at the end of those steps.
+- An approval decision that was stored although the store answered an error is now audited and
+  answered as made (Epic #6490).
+- A run whose second approval expires keeps the results of the steps before it (Epic #6490).
 - The state of a run that waited at an approval step is the same on every controller node after the
   approval (Epic #6490). The node that started it kept showing `awaiting_approval`.
 - Running a trigger now with no input no longer logs a warning about the request body (Epic #6490).

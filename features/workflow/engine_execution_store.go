@@ -45,9 +45,9 @@ var ErrExecutionNotFound = errors.New("execution not found")
 // before the cancel.
 var ErrExecutionEnded = errors.New("execution has already ended")
 
-// ErrRunCancelled is returned by ResumeFromApproval for the approval of a run that was
-// cancelled. The run is not resumed, now or later.
-var ErrRunCancelled = errors.New("the run was cancelled")
+// ErrRunOver is returned by ResumeFromApproval for the approval of a run that was cancelled or
+// has ended. The run is not resumed, now or later.
+var ErrRunOver = errors.New("the run was cancelled or has ended")
 
 // WithExecutionStore gives the engine the durable store execution history is written
 // through to, which makes it readable from every controller node and across restarts.
@@ -86,9 +86,9 @@ type executionPayload struct {
 	// has no run signature: that names the parameter values of the run, which are left
 	// out for the same reason as Variables.
 	RunOrigin *business.RunOrigin `json:"run_origin,omitempty"`
-	// CancelRequested says that a cancel ended the run, so no node finishes it. Additive like
+	// Over says that no node continues the ended run (WorkflowExecution.over). Additive like
 	// RunRecord.
-	CancelRequested bool `json:"cancel_requested,omitempty"`
+	Over bool `json:"over,omitempty"`
 }
 
 // scrubErrorDetails returns a copy of err without variable state or stack frames,
@@ -288,7 +288,7 @@ func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecu
 		RunRecord:      execution.Record,
 		RunOrigin:      withoutRunSignature(storedOrigin(execution.Record)),
 
-		CancelRequested: terminal.CancelRequested,
+		Over: terminal.Over,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal execution payload: %w", err)
@@ -332,7 +332,7 @@ func executionFromRecord(rec *business.WorkflowExecutionRecord) (*WorkflowExecut
 		ErrorDetails:   scrubErrorDetails(p.ErrorDetails),
 		Record:         withStoredOrigin(p.RunRecord, p.RunOrigin),
 
-		cancelRequested: p.CancelRequested,
+		over: p.Over,
 	}
 	if ex.StepResults == nil {
 		ex.StepResults = make(map[string]StepResult)
@@ -417,6 +417,9 @@ func (e *Engine) writeExecution(execution *WorkflowExecution) (terminal bool, er
 	}
 	execution.persistMu.Lock()
 	defer execution.persistMu.Unlock()
+	if execution.letGo.Load() || execution.unsettled.Load() {
+		return false, nil
+	}
 
 	rec, err := buildExecutionRecord(execution)
 	if err != nil {

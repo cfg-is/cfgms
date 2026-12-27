@@ -87,6 +87,8 @@ type cancelAtGate struct {
 	business.ApprovalStore
 	at        int
 	approve   bool // the approval is approved before the cancel can close it
+	claim     bool // another node claims it too
+	then      func(rec *business.WorkflowApproval) error
 	engine    *Engine
 	created   int
 	cancelled chan error
@@ -103,7 +105,15 @@ func (s *cancelAtGate) CreateApproval(ctx context.Context, rec *business.Workflo
 		go func() { s.cancelled <- s.engine.CancelExecution(rec.ExecutionID) }()
 		<-run.Context.Done()
 		if s.approve {
-			return s.DecideApproval(ctx, rec.TenantID, rec.ApprovalID, business.ApprovalStatusApproved, "alice", "", time.Now())
+			if err := s.DecideApproval(ctx, rec.TenantID, rec.ApprovalID, business.ApprovalStatusApproved, "alice", "", time.Now()); err != nil {
+				return err
+			}
+		}
+		if s.then != nil {
+			return s.then(rec)
+		}
+		if s.claim {
+			return s.ClaimResume(ctx, rec.TenantID, rec.ApprovalID, "other-node", time.Now(), time.Minute)
 		}
 	}
 	return nil
@@ -124,6 +134,199 @@ func TestCancel_AnApprovalDuringTheCancelStartsNothing(t *testing.T) {
 	unresumed, err := h.store.ListUnresumed(context.Background(), time.Now().Add(time.Hour), time.Minute)
 	require.NoError(t, err)
 	assert.Empty(t, unresumed)
+}
+
+// A cancel that comes while another node takes the run on from its gate is refused: this node
+// lets go of its copy, and the claim of the other node stays.
+func TestCancel_ARunClaimedElsewhereDuringTheCancelIsNotCancelled(t *testing.T) {
+	h := newApprovalHarness(t)
+	store := &cancelAtGate{ApprovalStore: h.store, at: 1, approve: true, claim: true, cancelled: make(chan error, 1)}
+	e := h.engine()
+	e.approvalStore, store.engine = store, e
+	run, err := runEdited(e, tenantCtx(), gatedWorkflow(time.Millisecond), nil)
+	require.NoError(t, err)
+	awaitDone(t, run)
+	require.ErrorIs(t, <-store.cancelled, business.ErrApprovalAlreadyDecided)
+	assert.Nil(t, heldExecution(e, run.ID), "the stored state answers for the run")
+	assertOpenClaims(t, h, 1)
+}
+
+// A run that another node took on during such a cancel goes on there past its next gate: this
+// node stores nothing of its own copy.
+func TestCancel_ARunClaimedElsewhereReachesItsNextGate(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	store := &cancelAtGate{ApprovalStore: h.store, at: 1, approve: true, cancelled: make(chan error, 1)}
+	e, other := h.engine(WithExecutionStore(runs)), h.engine(WithExecutionStore(runs))
+	permitEveryStep(other)
+	resumed := make(chan *WorkflowExecution, 1)
+	store.then = func(rec *business.WorkflowApproval) error {
+		run, err := other.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+		resumed <- run
+		return err
+	}
+	e.approvalStore, store.engine = store, e
+	run, err := runEdited(e, tenantCtx(), twoGateWorkflow(time.Millisecond), nil)
+	require.NoError(t, err)
+	awaitDone(t, run)
+	require.ErrorIs(t, <-store.cancelled, business.ErrApprovalAlreadyDecided)
+	awaitDone(t, <-resumed)
+	assert.Equal(t, StatusAwaitingApproval, execStatus(e, run.ID), "both nodes answer the stored state")
+
+	second := approvalID(run.ID, "s3")
+	require.NoError(t, h.store.DecideApproval(ctx, approvalTestTenant, second, business.ApprovalStatusApproved, "alice", "", time.Now()))
+	done, err := other.ResumeFromApproval(ctx, approvalTestTenant, second)
+	require.NoError(t, err)
+	awaitDone(t, done)
+	assert.Equal(t, StatusCompleted, done.GetStatus())
+}
+
+// A claim of another node that has lapsed, because that node stopped or could not start, does
+// not keep a run from being cancelled on the node that still runs its steps.
+func TestCancel_ALapsedClaimOfAnotherNodeDoesNotStopTheCancel(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	e := h.engine(WithExecutionStore(runs))
+	_, rec := h.runToGate(e, gatedWorkflow(time.Minute), nil)
+	h.decide(rec, business.ApprovalStatusApproved)
+	run, err := e.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+	require.NoError(t, err)
+	e.approvalLease = 50 * time.Millisecond
+	time.Sleep(60 * time.Millisecond)
+	require.NoError(t, h.store.ClaimResume(ctx, rec.TenantID, rec.ApprovalID, "gone", time.Now(), e.approvalLease))
+	time.Sleep(60 * time.Millisecond)
+
+	require.NoError(t, e.CancelExecution(run.ID))
+	awaitDone(t, run)
+	assert.Equal(t, StatusCancelled, execStatus(e, run.ID))
+	assertOpenClaims(t, h, 0)
+}
+
+// A run whose steps another node ran to their end is not cancelled on the node whose claim had
+// lapsed, however long ago that was. The stored end stays.
+func TestCancel_ARunFinishedByAnotherNodeKeepsItsEnd(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	slow, other := h.engine(WithExecutionStore(runs)), h.engine(WithExecutionStore(runs), WithApprovalLease(time.Nanosecond))
+	_, rec := h.runToGate(slow, gatedWorkflow(time.Minute), nil)
+	h.decide(rec, business.ApprovalStatusApproved)
+	run, err := slow.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+	require.NoError(t, err)
+	stored, err := runs.Get(ctx, rec.TenantID, run.ID)
+	require.NoError(t, err)
+	stored.Status = string(StatusCompleted)
+	require.NoError(t, runs.Save(ctx, stored))
+	require.NoError(t, h.store.ClaimResume(ctx, rec.TenantID, rec.ApprovalID, other.nodeID, time.Now(), time.Nanosecond))
+	require.NoError(t, h.store.MarkResumed(ctx, rec.TenantID, rec.ApprovalID, time.Now()))
+	slow.approvalLease = time.Nanosecond
+
+	require.ErrorIs(t, slow.CancelExecution(run.ID), business.ErrApprovalAlreadyDecided)
+	awaitDone(t, run)
+	assert.Equal(t, StatusCompleted, execStatus(slow, run.ID))
+}
+
+// A run bound to a grant that is cancelled while it stores its gate ends its binding once,
+// after the cancel found that no other node has the run. Until then the run goes on for whoever
+// started it.
+func TestCancel_AtAGateSettlesTheGrantBinding(t *testing.T) {
+	for _, elsewhere := range []bool{false, true} {
+		t.Run(fmt.Sprintf("elsewhere=%t", elsewhere), func(t *testing.T) {
+			h := newApprovalHarness(t)
+			ended := 0
+			e := h.engine(WithRunBindingEnd(func(context.Context, RestrictedRun) { ended++ }))
+			_, rec := h.runToGate(h.engine(), gatedWorkflow(time.Millisecond), nil)
+			run := &WorkflowExecution{ID: rec.ExecutionID, TenantID: rec.TenantID, Status: StatusRunning,
+				Context: context.Background(), Cancel: func() {}, Restricted: &RestrictedRun{}}
+			gate := &approvalGate{approval: rec}
+			run.gates = []*approvalGate{gate}
+			run.waitsFor.Store(gate)
+			run.unsettled.Store(true)
+			e.executions[run.ID] = run
+			if elsewhere {
+				h.decide(rec, business.ApprovalStatusApproved)
+				require.NoError(t, h.store.ClaimResume(context.Background(), rec.TenantID, rec.ApprovalID, "other-node", time.Now(), time.Minute))
+			}
+			assert.True(t, run.GoesOn(), "not settled")
+			err := e.CancelExecution(run.ID)
+			assert.Equal(t, elsewhere, run.GoesOn())
+			if elsewhere {
+				require.ErrorIs(t, err, business.ErrApprovalAlreadyDecided)
+				assert.Zero(t, ended, "the binding is the other node's")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, 1, ended)
+		})
+	}
+}
+
+// overBeforeMark is a real approval store that reads the stored run before each MarkResumed.
+type overBeforeMark struct {
+	business.ApprovalStore
+	engine *Engine
+	over   []bool
+}
+
+func (s *overBeforeMark) MarkResumed(ctx context.Context, tenantID, approvalID string, now time.Time) error {
+	rec, err := s.GetApproval(ctx, tenantID, approvalID)
+	if err != nil {
+		return err
+	}
+	stored, err := s.engine.storedExecution(ctx, tenantID, rec.ExecutionID)
+	if err != nil {
+		return err
+	}
+	s.over = append(s.over, stored.over)
+	return s.ApprovalStore.MarkResumed(ctx, tenantID, approvalID, now)
+}
+
+// The stored run says that it is over before its approval is closed, so a node that stops in
+// between leaves nothing that another node would continue.
+func TestCancel_StoresTheRunBeforeItClosesTheClaim(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	store := &overBeforeMark{ApprovalStore: h.store}
+	e := h.engine(WithExecutionStore(openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))))
+	e.approvalStore, store.engine = store, e
+	_, rec := h.runToGate(e, gatedWorkflow(time.Minute), nil)
+	h.decide(rec, business.ApprovalStatusApproved)
+	run, err := e.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+	require.NoError(t, err)
+	require.NoError(t, e.CancelExecution(run.ID))
+	awaitDone(t, run)
+	e.Shutdown()
+	require.NotEmpty(t, store.over)
+	assert.NotContains(t, store.over, false)
+}
+
+// A cancel on a node whose claim lapsed while its steps were still running, so that another
+// node runs them now, is refused. It stops this node's steps and leaves the run of the other
+// node, its claim and the stored state alone.
+func TestCancel_ARunTakenOverByAnotherNodeIsNotCancelled(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	slow := h.engine(WithExecutionStore(runs))
+	other := h.engine(WithExecutionStore(runs), WithApprovalLease(time.Nanosecond))
+	_, rec := h.runToGate(slow, gatedWorkflow(500*time.Millisecond), nil)
+	h.decide(rec, business.ApprovalStatusApproved)
+	run, err := slow.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+	require.NoError(t, err)
+	taken, err := other.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+	require.NoError(t, err)
+
+	require.ErrorIs(t, slow.CancelExecution(run.ID), business.ErrApprovalAlreadyDecided)
+	awaitDone(t, run)
+	got, err := h.store.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
+	require.NoError(t, err)
+	assert.True(t, got.ResumedAt.IsZero(), "the claim of the other node is open")
+	assert.NotEqual(t, StatusCancelled, execStatus(slow, run.ID))
+	awaitDone(t, taken)
+	assert.Equal(t, StatusCompleted, taken.GetStatus())
+	assert.Equal(t, StatusCompleted, execStatus(slow, run.ID), "both nodes answer the same")
 }
 
 // A run cancelled while an approval gate is stored stays cancelled and does not wait for the
@@ -187,7 +390,7 @@ func TestCancel_AWaitingRunIsContinuedByNoNode(t *testing.T) {
 	require.NoError(t, first.CancelExecution(run.ID))
 	stored, err := first.storedExecution(context.Background(), approvalTestTenant, run.ID)
 	require.NoError(t, err)
-	assert.True(t, stored.cancelRequested, "the stored run says that a cancel ended it")
+	assert.True(t, stored.over, "the stored run says that no node continues it")
 	require.NoError(t, first.CancelExecution(run.ID), "a second cancel changes nothing")
 	assertApprovalClosed(t, h, run.ID, "s1")
 	for name, e := range map[string]*Engine{"first": first, "other": other, "started later": h.engine(WithExecutionStore(runs))} {
@@ -208,12 +411,10 @@ func TestCancel_FailsWhenTheApprovalCannotBeClosed(t *testing.T) {
 	require.Error(t, e.CancelExecution(run.ID))
 	assert.Equal(t, StatusAwaitingApproval, run.GetStatus())
 
-	// A write that landed although its answer was an error is seen by the next cancel.
+	// A write that landed although its answer was an error is a cancel.
 	lost, _ := h.runToGate(h.engine(), gatedWorkflow(time.Millisecond), nil)
 	e.executions[lost.ID] = lost
 	e.approvalStore = &cancelRefusingStore{ApprovalStore: h.store, writes: true}
-	require.Error(t, e.CancelExecution(lost.ID))
-	assert.Equal(t, StatusAwaitingApproval, lost.GetStatus())
 	require.NoError(t, e.CancelExecution(lost.ID))
 	assert.Equal(t, StatusCancelled, lost.GetStatus())
 
@@ -385,7 +586,7 @@ func TestResume_ARunCancelledByAnEarlierReleaseStaysCancelled(t *testing.T) {
 			} else {
 				h.decide(rec, decision)
 				_, err = e.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
-				require.ErrorIs(t, err, ErrRunCancelled)
+				require.ErrorIs(t, err, ErrRunOver)
 			}
 			assert.Equal(t, StatusCancelled, execStatus(e, run.ID))
 			unresumed, err := h.store.ListUnresumed(ctx, time.Now().Add(time.Hour), time.Minute)
@@ -649,6 +850,425 @@ func TestResume_ACancelledRunWithAnOpenClaimIsNotResumedAfterARestart(t *testing
 	unresumed, err = h.store.ListUnresumed(ctx, time.Now().Add(time.Hour), time.Minute)
 	require.NoError(t, err)
 	assert.Empty(t, unresumed, "the approval is closed")
+}
+
+// A resumed run that completed, or failed, while its approval could not be marked is not run
+// again after a restart: the stored run says that it is over.
+func TestResume_AnEndedRunWithAnOpenClaimIsNotRepeatedAfterARestart(t *testing.T) {
+	ctx := context.Background()
+	for decision, want := range map[string]ExecutionStatus{
+		business.ApprovalStatusApproved: StatusCompleted,
+		business.ApprovalStatusRejected: StatusFailed,
+	} {
+		t.Run(string(want), func(t *testing.T) {
+			h := newApprovalHarness(t)
+			store := &tailStore{ApprovalStore: h.store}
+			runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+			first := h.engine(WithExecutionStore(runs))
+			first.approvalStore, first.claimEndWindow = store, 20*time.Millisecond
+			_, rec := h.runToGate(first, gatedWorkflow(time.Millisecond), nil)
+			h.decide(rec, decision)
+			store.down.Store(true)
+			run, err := first.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+			require.NoError(t, err)
+			awaitDone(t, run)
+			first.Shutdown()
+
+			later := h.engine(WithExecutionStore(runs), WithApprovalLease(time.Millisecond))
+			time.Sleep(5 * time.Millisecond) // the claim of the first engine has lapsed
+			assertOpenClaims(t, h, 1)
+			require.NoError(t, later.RecoverApprovals(ctx))
+			assert.Nil(t, heldExecution(later, run.ID), "the run is not started")
+			assert.Equal(t, want, execStatus(later, run.ID))
+			assertOpenClaims(t, h, 0)
+		})
+	}
+}
+
+// assertOpenClaims: that many decided approvals would be resumed once every claim has lapsed.
+func assertOpenClaims(t *testing.T, h *approvalHarness, want int) {
+	t.Helper()
+	unresumed, err := h.store.ListUnresumed(context.Background(), time.Now().Add(time.Hour), time.Minute)
+	require.NoError(t, err)
+	assert.Len(t, unresumed, want)
+}
+
+// twoGateWorkflow is a gate, a step, a second gate and a last step that takes tail.
+func twoGateWorkflow(tail time.Duration) Workflow {
+	wf := gatedWorkflow(time.Millisecond)
+	wf.Steps = append(wf.Steps, gateStep("second gate", time.Hour), delayStep("last", tail))
+	return wf
+}
+
+// atSecondGate runs wf on e to its second gate while the approval of the first one cannot be
+// marked, and stops e. It returns both approvals. The claim of the first one is open.
+func atSecondGate(t *testing.T, h *approvalHarness, e *Engine, wf Workflow) (first, second *business.WorkflowApproval) {
+	t.Helper()
+	ctx := context.Background()
+	store := &tailStore{ApprovalStore: h.store}
+	e.approvalStore, e.claimEndWindow = store, 20*time.Millisecond
+	_, first = h.runToGate(e, wf, nil)
+	h.decide(first, business.ApprovalStatusApproved)
+	store.down.Store(true)
+	run, err := e.ResumeFromApproval(ctx, first.TenantID, first.ApprovalID)
+	require.NoError(t, err)
+	awaitDone(t, run)
+	require.Equal(t, StatusAwaitingApproval, run.GetStatus())
+	second, err = h.store.GetApproval(ctx, first.TenantID, approvalID(run.ID, "s3"))
+	require.NoError(t, err)
+	return first, second
+}
+
+// A node that takes over the lapsed claim of the first gate leaves a run alone that got to its
+// second gate: while it waits there, and while the steps after that gate run on another node.
+func TestRecover_ALapsedClaimLeavesARunAtALaterGateAlone(t *testing.T) {
+	ctx := context.Background()
+	for name, continued := range map[string]bool{"waits": false, "runs after the second gate": true} {
+		t.Run(name, func(t *testing.T) {
+			h := newApprovalHarness(t)
+			runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+			stopped := h.engine(WithExecutionStore(runs))
+			first, second := atSecondGate(t, h, stopped, twoGateWorkflow(300*time.Millisecond))
+			stopped.Shutdown()
+
+			node := h.engine(WithExecutionStore(runs))
+			if continued {
+				h.decide(second, business.ApprovalStatusApproved)
+				_, err := node.ResumeFromApproval(ctx, second.TenantID, second.ApprovalID)
+				require.NoError(t, err)
+			}
+			later := h.engine(WithExecutionStore(runs), WithApprovalLease(time.Nanosecond))
+			_, err := later.ResumeFromApproval(ctx, first.TenantID, first.ApprovalID)
+			require.ErrorIs(t, err, business.ErrApprovalAlreadyClaimed)
+			assert.Nil(t, heldExecution(later, first.ExecutionID), "the run is not started")
+			got, err := h.store.GetApproval(ctx, first.TenantID, first.ApprovalID)
+			require.NoError(t, err)
+			assert.False(t, got.ResumedAt.IsZero(), "the first approval is closed")
+
+			if !continued {
+				assert.Equal(t, StatusAwaitingApproval, execStatus(later, first.ExecutionID))
+				h.decide(second, business.ApprovalStatusApproved)
+				_, err := node.ResumeFromApproval(ctx, second.TenantID, second.ApprovalID)
+				require.NoError(t, err, "the second gate still has its checkpoint")
+			}
+			eventually(t, "the run completes", func() bool { return execStatus(node, first.ExecutionID) == StatusCompleted })
+		})
+	}
+}
+
+// A run that ended at its second gate, by a cancel, a rejection or an expiry, is not continued
+// from the open claim of its first gate after a restart.
+func TestRecover_ALapsedClaimDoesNotReopenARunThatEndedAtALaterGate(t *testing.T) {
+	ctx := context.Background()
+	for name, want := range map[string]ExecutionStatus{"cancelled": StatusCancelled, "rejected": StatusFailed, "expired": StatusFailed} {
+		t.Run(name, func(t *testing.T) {
+			h := newApprovalHarness(t)
+			runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+			node := h.engine(WithExecutionStore(runs))
+			wf := twoGateWorkflow(time.Millisecond)
+			if name == "expired" {
+				wf.Steps[3].Approval.Timeout = time.Millisecond
+			}
+			first, second := atSecondGate(t, h, node, wf)
+			switch name {
+			case "cancelled":
+				require.ErrorContains(t, node.CancelExecution(first.ExecutionID), "the run still waits")
+				require.Equal(t, StatusAwaitingApproval, execStatus(node, first.ExecutionID))
+				node.approvalStore = h.store
+				require.NoError(t, node.CancelExecution(first.ExecutionID))
+				assertApprovalClosed(t, h, first.ExecutionID, "s3")
+				assertOpenClaims(t, h, 0)
+			case "rejected":
+				h.decide(second, business.ApprovalStatusRejected)
+				require.NoError(t, h.engine(WithExecutionStore(runs)).RecoverApprovals(ctx))
+			case "expired":
+				time.Sleep(5 * time.Millisecond)
+				require.NoError(t, h.engine(WithExecutionStore(runs)).RecoverApprovals(ctx))
+			}
+			node.Shutdown()
+
+			later := h.engine(WithExecutionStore(runs), WithApprovalLease(time.Nanosecond))
+			require.NoError(t, later.RecoverApprovals(ctx))
+			assert.Nil(t, heldExecution(later, first.ExecutionID), "the run is not started")
+			assert.Equal(t, want, execStatus(later, first.ExecutionID))
+			assertOpenClaims(t, h, 0)
+		})
+	}
+}
+
+// secretsDown is a real secrets store whose next GetSecret fails once.
+type secretsDown struct {
+	secretsif.SecretStore
+	failed atomic.Bool
+}
+
+func (s *secretsDown) GetSecret(ctx context.Context, key string) (*secretsif.Secret, error) {
+	if s.failed.CompareAndSwap(false, true) {
+		return nil, errors.New("injected secrets outage")
+	}
+	return s.SecretStore.GetSecret(ctx, key)
+}
+
+// One failed read of the checkpoint by a node that takes over the lapsed claim of the first
+// gate does not fail a run that waits at its second gate.
+func TestRecover_AFailedCheckpointReadLeavesARunAtALaterGateAlone(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	stopped := h.engine(WithExecutionStore(runs))
+	first, _ := atSecondGate(t, h, stopped, twoGateWorkflow(time.Millisecond))
+	stopped.Shutdown()
+
+	later := h.engine(WithExecutionStore(runs), WithApprovalLease(time.Nanosecond))
+	later.secrets = &secretsDown{SecretStore: h.secrets}
+	require.NoError(t, later.RecoverApprovals(ctx))
+	assert.Equal(t, StatusAwaitingApproval, execStatus(later, first.ExecutionID))
+	assertOpenClaims(t, h, 1)
+	require.NoError(t, later.RecoverApprovals(ctx))
+	assert.Equal(t, StatusAwaitingApproval, execStatus(later, first.ExecutionID))
+	assertOpenClaims(t, h, 0)
+}
+
+// The node a run first waited on fails it when its second approval expires. The steps that
+// another node ran in between stay in the history.
+func TestRecover_AnExpiryKeepsTheStepsAnotherNodeRan(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	first, other := h.engine(WithExecutionStore(runs)), h.engine(WithExecutionStore(runs))
+	permitEveryStep(other)
+	wf := twoGateWorkflow(time.Millisecond)
+	wf.Steps[3].Approval.Timeout = time.Millisecond
+	_, rec := h.runToGate(first, wf, nil)
+	h.decide(rec, business.ApprovalStatusApproved)
+	run, err := other.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+	require.NoError(t, err)
+	awaitDone(t, run)
+	require.Equal(t, StatusAwaitingApproval, run.GetStatus())
+	time.Sleep(5 * time.Millisecond)
+
+	require.NoError(t, first.RecoverApprovals(ctx))
+	stored, err := first.storedExecution(ctx, approvalTestTenant, run.ID)
+	require.NoError(t, err)
+	assert.Equal(t, StatusFailed, stored.Status)
+	assert.Equal(t, "s3", stored.CurrentStep)
+	assert.Equal(t, StatusCompleted, stored.StepResults["s2"].Status, "the step between the gates")
+}
+
+// tenantSecrets is a real secret store that takes the tenant apart from the name. It lists the
+// names it was asked for.
+type tenantSecrets struct {
+	secretsif.SecretStore
+	names []string
+}
+
+func (s *tenantSecrets) GetTenantSecret(ctx context.Context, _, name string) (*secretsif.Secret, error) {
+	s.names = append(s.names, name)
+	return s.GetSecret(ctx, name)
+}
+
+func (s *tenantSecrets) DeleteTenantSecret(ctx context.Context, _, name string) error {
+	s.names = append(s.names, name)
+	return s.DeleteSecret(ctx, name)
+}
+
+// An approval that an earlier release stored keeps its reference: the run is resumed from it.
+func TestResume_ReadsTheCheckpointReferenceOfAnEarlierRelease(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	old := h.engine()
+	_, rec := h.runToGate(old, gatedWorkflow(time.Millisecond), nil)
+	secret, err := h.secrets.GetSecret(ctx, rec.CheckpointRef)
+	require.NoError(t, err)
+	ref := rec.TenantID + "/workflow-approvals/" + rec.ApprovalID + "/checkpoint"
+	require.NoError(t, h.secrets.StoreSecret(ctx, &secretsif.SecretRequest{Key: ref, Value: secret.Value, TenantID: rec.TenantID, CreatedBy: "test"}))
+	rec.CheckpointRef = ref
+
+	e := h.engine()
+	store := &tenantSecrets{SecretStore: h.secrets}
+	e.secrets = store
+	cp, err := e.loadCheckpoint(ctx, rec)
+	require.NoError(t, err)
+	assert.Equal(t, "s1", cp.GateStepID)
+	e.deleteCheckpoint(rec)
+	_, err = h.secrets.GetSecret(ctx, ref)
+	require.Error(t, err)
+	assert.Empty(t, store.names, "the reference is taken as it is")
+}
+
+// createLost is a real approval store that answers an error to a CreateApproval it wrote.
+type createLost struct{ business.ApprovalStore }
+
+func (s createLost) CreateApproval(ctx context.Context, rec *business.WorkflowApproval) error {
+	if err := s.ApprovalStore.CreateApproval(ctx, rec); err != nil {
+		return err
+	}
+	return errors.New("injected lost answer")
+}
+
+// The approval of a run that failed while it stored its gate can be there all the same. A
+// decision on it resumes nothing, also after a restart.
+func TestResume_TheApprovalOfARunThatFailedAtItsGateStartsNothing(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	first := h.engine(WithExecutionStore(runs))
+	first.approvalStore = createLost{h.store}
+	run, err := runEdited(first, tenantCtx(), gatedWorkflow(time.Millisecond), nil)
+	require.NoError(t, err)
+	awaitDone(t, run)
+	require.Equal(t, StatusFailed, run.GetStatus())
+	first.Shutdown()
+
+	later := h.engine(WithExecutionStore(runs))
+	id := approvalID(run.ID, "s1")
+	require.NoError(t, h.store.DecideApproval(ctx, approvalTestTenant, id, business.ApprovalStatusApproved, "alice", "", time.Now()))
+	_, err = later.ResumeFromApproval(ctx, approvalTestTenant, id)
+	require.ErrorIs(t, err, ErrRunOver)
+	assert.Equal(t, StatusFailed, execStatus(later, run.ID))
+	assertOpenClaims(t, h, 0)
+}
+
+// decideDownStore is a real approval store whose DecideApproval fails while down is set.
+type decideDownStore struct {
+	business.ApprovalStore
+	down atomic.Bool
+}
+
+func (s *decideDownStore) DecideApproval(ctx context.Context, tenantID, approvalID, status, principal, justification string, at time.Time) error {
+	if s.down.Load() {
+		return errors.New("injected approval store outage")
+	}
+	return s.ApprovalStore.DecideApproval(ctx, tenantID, approvalID, status, principal, justification, at)
+}
+
+// A run cancelled while it stores its gate is stopped also when that approval cannot be closed.
+// The approval stays in the list then, and neither a decision on it nor its expiry changes the
+// run, on this node and after a restart.
+func TestCancel_AnApprovalLeftOpenByACancelStartsNothing(t *testing.T) {
+	ctx := context.Background()
+	for _, end := range []string{business.ApprovalStatusApproved, business.ApprovalStatusExpired} {
+		for _, restart := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, restart=%t", end, restart), func(t *testing.T) {
+				h := newApprovalHarness(t)
+				runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+				down := &decideDownStore{ApprovalStore: h.store}
+				down.down.Store(true)
+				store := &cancelAtGate{ApprovalStore: down, at: 1, cancelled: make(chan error, 1)}
+				e := h.engine(WithExecutionStore(runs))
+				e.approvalStore, store.engine = store, e
+				wf := gatedWorkflow(time.Millisecond)
+				if end == business.ApprovalStatusExpired {
+					wf.Steps[1].Approval.Timeout = time.Millisecond
+				}
+				run, err := runEdited(e, tenantCtx(), wf, nil)
+				require.NoError(t, err)
+				awaitDone(t, run)
+				require.Error(t, <-store.cancelled, "the caller is told that the approval is still open")
+				require.Equal(t, StatusCancelled, run.GetStatus())
+				down.down.Store(false)
+				if restart {
+					e.Shutdown()
+					e = h.engine(WithExecutionStore(runs))
+				}
+
+				id := approvalID(run.ID, "s1")
+				if end == business.ApprovalStatusExpired {
+					time.Sleep(5 * time.Millisecond)
+					require.NoError(t, e.RecoverApprovals(ctx))
+				} else {
+					require.NoError(t, h.store.DecideApproval(ctx, approvalTestTenant, id, end, "alice", "", time.Now()))
+					_, err = e.ResumeFromApproval(ctx, approvalTestTenant, id)
+					require.ErrorIs(t, err, ErrRunOver)
+				}
+				assert.Equal(t, StatusCancelled, execStatus(e, run.ID))
+				assertOpenClaims(t, h, 0)
+				_, err = h.secrets.GetSecret(ctx, checkpointKey(approvalTestTenant, id))
+				assert.Error(t, err, "the checkpoint is deleted")
+			})
+		}
+	}
+}
+
+// saveDownStore is a real execution store whose Save fails while down is set.
+type saveDownStore struct {
+	business.WorkflowExecutionStore
+	down atomic.Bool
+}
+
+func (s *saveDownStore) Save(ctx context.Context, rec *business.WorkflowExecutionRecord) error {
+	if s.down.Load() {
+		return errors.New("injected execution store outage")
+	}
+	return s.WorkflowExecutionStore.Save(ctx, rec)
+}
+
+// A cancel whose run could not be stored holds after a restart: at the gate its approval is
+// closed, and after the approval its claim has ended.
+func TestCancel_ARunThatCouldNotBeStoredIsNotResumed(t *testing.T) {
+	ctx := context.Background()
+	for _, resumed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("resumed=%t", resumed), func(t *testing.T) {
+			h := newApprovalHarness(t)
+			runs := &saveDownStore{WorkflowExecutionStore: openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))}
+			first := h.engine(WithExecutionStore(runs))
+			_, rec := h.runToGate(first, gatedWorkflow(time.Minute), nil)
+			if resumed {
+				h.decide(rec, business.ApprovalStatusApproved)
+				run, err := first.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+				require.NoError(t, err)
+				eventually(t, "the tail runs", func() bool { return run.GetStatus() == StatusRunning })
+			}
+			runs.down.Store(true)
+			require.NoError(t, first.CancelExecution(rec.ExecutionID))
+			first.Shutdown()
+			runs.down.Store(false)
+
+			later := h.engine(WithExecutionStore(runs), WithApprovalLease(time.Nanosecond))
+			require.NoError(t, later.RecoverApprovals(ctx))
+			assert.Nil(t, heldExecution(later, rec.ExecutionID), "the run is not started")
+			if !resumed {
+				err := h.store.DecideApproval(ctx, rec.TenantID, rec.ApprovalID, business.ApprovalStatusApproved, "alice", "", time.Now())
+				assert.ErrorIs(t, err, business.ErrApprovalAlreadyDecided)
+			}
+			assertOpenClaims(t, h, 0)
+		})
+	}
+}
+
+// claimDownStore is a real approval store whose next ClaimResume fails once.
+type claimDownStore struct {
+	business.ApprovalStore
+	failed atomic.Bool
+}
+
+func (s *claimDownStore) ClaimResume(ctx context.Context, tenantID, approvalID, node string, now time.Time, lease time.Duration) error {
+	if s.failed.CompareAndSwap(false, true) {
+		return errors.New("injected approval store write failure")
+	}
+	return s.ApprovalStore.ClaimResume(ctx, tenantID, approvalID, node, now, lease)
+}
+
+// A decision whose claim, or whose read of the run before it, fails is not lost: the next recovery resumes the run.
+func TestResume_AFailedClaimIsMadeByTheNextRecovery(t *testing.T) {
+	ctx := context.Background()
+	for _, fails := range []string{"claim", "read"} {
+		t.Run(fails, func(t *testing.T) {
+			h := newApprovalHarness(t)
+			runs := &failOnce{WorkflowExecutionStore: openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))}
+			e := h.engine(WithExecutionStore(runs))
+			_, rec := h.runToGate(e, gatedWorkflow(time.Millisecond), nil)
+			h.decide(rec, business.ApprovalStatusApproved)
+			if runs.get = fails == "read"; !runs.get {
+				e.approvalStore = &claimDownStore{ApprovalStore: h.store}
+			}
+			_, err := e.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+			require.ErrorContains(t, err, "injected")
+			assert.Equal(t, StatusAwaitingApproval, execStatus(e, rec.ExecutionID))
+			require.NoError(t, e.RecoverApprovals(ctx))
+			eventually(t, "the run completes", func() bool { return execStatus(e, rec.ExecutionID) == StatusCompleted })
+		})
+	}
 }
 
 // A cancel of a run that waits at its second gate, when the approval of the first one cannot
