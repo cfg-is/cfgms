@@ -163,7 +163,8 @@ Change the plan when the code teaches you something; write the change down.
   additions"). `slice-submit` refuses an added line that holds one, also
   inside a longer word or a test name. The refusal names the line and uses no
   round. Two kinds of line pass: one that also holds `Deferred: tracked in
-  #<issue>`, and one that the same diff only moves.
+  #<issue>`, and one that the same diff only moves. The reviewer also checks
+  that this issue is open and is a `story` or an `epic`.
 - **Claim check (a trial).** Skip this in [a private run](#a-private-run).
   Add the number of your epic or fix issue and the slice number. When the sum
   is odd, start one fresh Sonnet helper before you submit. Give it only the
@@ -174,7 +175,10 @@ Change the plan when the code teaches you something; write the change down.
   that shows it. Repair what is false. When the sum is even, start no such
   helper. A new round follows the same rule as the first. In both cases write
   one line in `state.md` when you submit: `claim-check: slice <n> round <r>
-  odd|even, <checked> checked, <false> false`.
+  odd|even, <checked> checked, <false> false`. The trial ends after 10 merged
+  slices of each kind. The tooling session then compares review rounds for each
+  slice and findings that can hurt. It takes this rule out when odd is not
+  better.
 - Run the suites that cover the files you changed, in the foreground.
 
 ## Findings to repair
@@ -198,7 +202,9 @@ A slice PR can merge with a PASS review that lists findings under `### Findings 
 3. Run `slice-check` in `/workspace`, with `timeout: 3300000`. It runs the
    short checks of the validator. Fix what it names and run it again.
    Exit 3 means that its time budget is over: run it again, it goes on from
-   there. It does not run the tests, the build or `security-gosec`.
+   there. It does not run the tests, the build or `security-gosec`. A
+   `timing-tests` finding is a test that fails on a slow Windows or macOS
+   runner: wait for an event, or poll with a limit of 30 seconds or more.
    `slice-submit` sends nothing until it has passed for the files as they are
    now. Use `slice-submit --unchecked "<why>"` only when a check is broken on
    `origin/main` too, or its process was killed again on a second run.
@@ -230,6 +236,21 @@ slice has merged, the event says the same: commit your work, fetch
 `origin/main`, merge it and commit the merge. `--builds-on <m>` names an earlier slice of yours that has not
 merged and that this one needs; the diff of this slice is then measured
 against slice `m`.
+
+When slice `m` gets one new round, the supervisor puts the slice that builds
+on it onto that round by itself: no round is used, and a note in your next turn
+says so. Your workspace does not hold that merge. When the two do not fit, or
+slice `m` gets a second new round, the slice goes to `STALE` and an event wakes
+you: do what it names, then submit.
+
+A slice can merge in a newer round than the one in your workspace. Then the
+`MERGED` event names the files that differ. Look at them before the next
+submit: a merge of `origin/main` does not take out what the newer round had
+taken out. `slice-submit` refuses a new slice that would bring such lines back,
+uses no round and says what to run. Follow it, and keep your own changes in
+these files. When you moved that work to this slice on purpose, submit with
+`--brings-back "<why>"`. The answer names every file that comes back: read it,
+and take out what you did not mean.
 
 The supervisor then brings the snapshot onto current `main` (SYNC),
 validates the result once in a clean container, and publishes it as one pull request
