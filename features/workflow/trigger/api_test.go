@@ -1219,18 +1219,33 @@ func TestAPIHandler_TriggerResponsesCarryNoFireHistory(t *testing.T) {
 }
 
 // The log line about an execution body that does not decode has nothing of the body, which
-// is the input of the run.
+// is the input of the run. A run now with no body has no input, which is no reason to log.
 func TestAPIHandler_LogsNoExecutionInput(t *testing.T) {
-	logDir := captureAPILog(t)
-	router := newTestTriggerRouter(NewAPIHandler(newRealTriggerManager()))
-	req := withTestTenant(httptest.NewRequest(http.MethodPost, "/triggers/test-id/execute", strings.NewReader(`{"n":48215577e999}`)))
-	router.ServeHTTP(httptest.NewRecorder(), req)
+	for name, tc := range map[string]struct {
+		body   string
+		logged bool
+	}{
+		"not JSON":   {`{"n":48215577e999}`, true},
+		"cut short":  {`{"n":48215577`, true},
+		"empty":      {"", false},
+		"only space": {" \n", false},
+		"an object":  {`{"n":48215577}`, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			logDir := captureAPILog(t)
+			router := newTestTriggerRouter(NewAPIHandler(newRealTriggerManager()))
+			req := withTestTenant(httptest.NewRequest(http.MethodPost, "/triggers/test-id/execute", strings.NewReader(tc.body)))
+			answer := httptest.NewRecorder()
+			router.ServeHTTP(answer, req)
+			assert.Equal(t, http.StatusNotFound, answer.Code, "the body did not stop the request")
 
-	require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
-	logged := false
-	for _, entry := range readAPILogEntries(t, logDir) {
-		logged = logged || entry["message"] == "Failed to decode execution data"
-		assert.NotContains(t, fmt.Sprint(entry), "48215577")
+			require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
+			logged := false
+			for _, entry := range readAPILogEntries(t, logDir) {
+				logged = logged || entry["message"] == "Failed to decode execution data"
+				assert.NotContains(t, fmt.Sprint(entry), "48215577")
+			}
+			assert.Equal(t, tc.logged, logged)
+		})
 	}
-	assert.True(t, logged)
 }

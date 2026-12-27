@@ -1406,6 +1406,35 @@ func (h *WorkflowHandler) handleGetExecution(w http.ResponseWriter, r *http.Requ
 	h.sendJSON(w, http.StatusOK, found.execution)
 }
 
+// refuseCancel answers a cancel the engine did not do.
+func (h *WorkflowHandler) refuseCancel(w http.ResponseWriter, workflowName, execID string, cancelErr error) {
+	switch {
+	case errors.Is(cancelErr, workflow.ErrExecutionNotFound):
+		// A record read from the store has no live owner on this node: only the node
+		// running the execution can cancel it.
+		h.sendError(w, http.StatusNotFound, fmt.Sprintf("execution %q not found", execID))
+	case errors.Is(cancelErr, workflow.ErrExecutionEnded):
+		h.sendError(w, http.StatusConflict, "execution is already in a terminal state")
+	case errors.Is(cancelErr, business.ErrApprovalAlreadyDecided):
+		h.sendJSON(w, http.StatusConflict, map[string]interface{}{
+			"error": "the approval of the execution was decided or has expired; read the execution again",
+			"code":  "EXECUTION_NOT_WAITING",
+		})
+	default:
+		// Sequential-reassignment form required for CodeQL's ReplaceSanitizer to
+		// recognise these values as sanitized, as in lookupRouteExecution.
+		nameForLog := logging.SanitizeLogValue(workflowName)
+		nameForLog = strings.ReplaceAll(nameForLog, "\n", "_")
+		nameForLog = strings.ReplaceAll(nameForLog, "\r", "_")
+		execIDForLog := logging.SanitizeLogValue(execID)
+		execIDForLog = strings.ReplaceAll(execIDForLog, "\n", "_")
+		execIDForLog = strings.ReplaceAll(execIDForLog, "\r", "_")
+		h.logger.Error("Failed to cancel execution", "name", nameForLog, "exec_id", execIDForLog,
+			"error", logging.SanitizeLogValue(cancelErr.Error()))
+		h.sendError(w, http.StatusInternalServerError, "failed to cancel execution")
+	}
+}
+
 // handleCancelExecution handles POST /api/v1/workflows/{id}/executions/{exec_id}/cancel
 func (h *WorkflowHandler) handleCancelExecution(w http.ResponseWriter, r *http.Request) {
 	// Pre-check existence before acting. CancelExecution returns nil for already-terminal
@@ -1426,23 +1455,7 @@ func (h *WorkflowHandler) handleCancelExecution(w http.ResponseWriter, r *http.R
 	}
 
 	if cancelErr := h.engine.CancelExecution(execID); cancelErr != nil {
-		// A record read from the store has no live owner on this node: only the node
-		// running the execution can cancel it.
-		if errors.Is(cancelErr, workflow.ErrExecutionNotFound) {
-			h.sendError(w, http.StatusNotFound, fmt.Sprintf("execution %q not found", execID))
-			return
-		}
-		// Sequential-reassignment form required for CodeQL's ReplaceSanitizer to
-		// recognise these values as sanitized, as in lookupRouteExecution.
-		nameForLog := logging.SanitizeLogValue(execution.WorkflowName)
-		nameForLog = strings.ReplaceAll(nameForLog, "\n", "_")
-		nameForLog = strings.ReplaceAll(nameForLog, "\r", "_")
-		execIDForLog := logging.SanitizeLogValue(execID)
-		execIDForLog = strings.ReplaceAll(execIDForLog, "\n", "_")
-		execIDForLog = strings.ReplaceAll(execIDForLog, "\r", "_")
-		h.logger.Error("Failed to cancel execution", "name", nameForLog, "exec_id", execIDForLog,
-			"error", logging.SanitizeLogValue(cancelErr.Error()))
-		h.sendError(w, http.StatusInternalServerError, "failed to cancel execution")
+		h.refuseCancel(w, execution.WorkflowName, execID, cancelErr)
 		return
 	}
 
@@ -1585,20 +1598,47 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 	}
 
 	justification := strings.TrimSpace(req.Justification)
-	if err := store.DecideApproval(r.Context(), tenantID, approvalID, status, principalID, justification, time.Now()); err != nil {
+	at := time.Now().Truncate(time.Microsecond) // as every store keeps it
+	err = store.DecideApproval(r.Context(), tenantID, approvalID, status, principalID, justification, at)
+	// A caller who hangs up now does not keep a recorded decision out of the audit log.
+	recorded, done := context.WithTimeout(context.WithoutCancel(r.Context()), decisionRecordTimeout)
+	defer done()
+	if err != nil && !decisionLanded(recorded, store, rec, principalID, status, at) {
 		h.refuseDecision(w, err)
 		return
 	}
-	h.emitApprovalDecisionAudit(r.Context(), rec, req.Decision, principalID, justification)
+	h.emitApprovalDecisionAudit(recorded, rec, req.Decision, principalID, justification)
 
-	// The decision is durable. A resume that cannot start now is retried by engine
-	// recovery, so the caller is told the decision stands rather than that it failed.
-	resumed := true
-	var executionStatus string
+	h.resumeDecided(w, r, rec, req.Decision)
+}
+
+// decisionRecordTimeout bounds the read and the audit of a decision after its write.
+const decisionRecordTimeout = 10 * time.Second
+
+// decisionLanded reports whether a store holds a decision whose write answered an error. The
+// run then goes by that decision, so it is audited and answered as made.
+func decisionLanded(ctx context.Context, store business.ApprovalStore, rec *business.WorkflowApproval, principalID, status string, at time.Time) bool {
+	cur, err := store.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
+	return err == nil && cur.Status == status && cur.DecidedBy == principalID && cur.DecidedAt.Equal(at)
+}
+
+// resumeDecided resumes the run of rec after its decision was recorded, and answers the
+// decision. The decision is durable: a resume that does not start now is not a failed
+// decision, and engine recovery tries it again while the run can be resumed. The run of an
+// approval that a controller of an earlier release left pending can be cancelled already:
+// nothing resumes then, and the answer is a 409 that says so.
+func (h *WorkflowHandler) resumeDecided(w http.ResponseWriter, r *http.Request, rec *business.WorkflowApproval, decision string) {
 	exec, err := h.engine.ResumeFromApproval(r.Context(), rec.TenantID, rec.ApprovalID)
+	if errors.Is(err, workflow.ErrRunOver) {
+		h.logger.Warn("Decision on the approval of a workflow run that is over; nothing is resumed",
+			"approval_id", logging.SanitizeLogValue(rec.ApprovalID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		h.sendError(w, http.StatusConflict, "the run of this approval was cancelled or has ended; nothing is resumed")
+		return
+	}
+	var executionStatus string
 	if err != nil {
-		resumed = false
-		h.logger.Warn("Approved workflow run could not be resumed; recovery will retry",
+		h.logger.Warn("Workflow run was not resumed with the decision; recovery tries again while it can be resumed",
 			"approval_id", logging.SanitizeLogValue(rec.ApprovalID),
 			"error", logging.SanitizeLogValue(err.Error()))
 	} else if exec != nil {
@@ -1606,9 +1646,9 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 	}
 	h.sendJSON(w, http.StatusOK, map[string]interface{}{
 		"approval_id":      rec.ApprovalID,
-		"decision":         req.Decision,
+		"decision":         decision,
 		"execution_id":     rec.ExecutionID,
-		"resumed":          resumed,
+		"resumed":          err == nil,
 		"execution_status": executionStatus,
 	})
 }
