@@ -145,16 +145,21 @@ step holds the run now.
 
 A run that a controller of an earlier release cancelled at its gate is stored as `cancelled` with
 an approval that is still pending and was never claimed. A decision on it resumes nothing
-(`ErrRunCancelledAtGate`, answered as `409`), and the run stays `cancelled` when the approval expires.
+(`ErrRunCancelled`, answered as `409`), and the run stays `cancelled` when the approval expires.
 
 A cancel of a run after its approval marks the approval resumed, so no other node finishes the
-run. A run that only a controller shutdown cut short is not marked, and another node finishes it.
+run. When the store fails at that moment the run is stopped all the same and the cancel answers
+`500`. A node remembers each approval whose steps are over but which it could not mark: it never
+claims that approval again, and each of its recovery sweeps tries the mark again. That holds for a
+run that completed, failed or reached its next gate too. A run that only a controller shutdown cut
+short is not marked, and another node finishes it. Until the mark, another node can also finish
+the run once the claim has lapsed: the lease counts from the resume and is not renewed.
 
 ### Restart and recovery
 
 `(*Engine).RecoverApprovals` runs when the controller starts and then every 30 seconds on
-every node. It expires approvals past their deadline (`ExpireDue`) and fails their runs,
-and resumes decided approvals whose claim is absent or older than the lease
+every node. It marks the approvals the node could not mark before (see above), expires
+approvals past their deadline (`ExpireDue`) and fails their runs, and resumes decided approvals whose claim is absent or older than the lease
 (`ListUnresumed`). The store's compare-and-set decides which node acts on each approval.
 
 - A node that dies mid-resume leaves its claim. Once the lease (default 10 minutes,

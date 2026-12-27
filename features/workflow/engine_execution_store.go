@@ -45,9 +45,9 @@ var ErrExecutionNotFound = errors.New("execution not found")
 // before the cancel.
 var ErrExecutionEnded = errors.New("execution has already ended")
 
-// ErrRunCancelledAtGate is returned by ResumeFromApproval for the approval of a run that was
-// cancelled while it waited. The run is not resumed, now or later.
-var ErrRunCancelledAtGate = errors.New("the run was cancelled while it waited for this approval")
+// ErrRunCancelled is returned by ResumeFromApproval for the approval of a run that was
+// cancelled. The run is not resumed, now or later.
+var ErrRunCancelled = errors.New("the run was cancelled")
 
 // WithExecutionStore gives the engine the durable store execution history is written
 // through to, which makes it readable from every controller node and across restarts.

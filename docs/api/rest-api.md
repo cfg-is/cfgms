@@ -4014,7 +4014,7 @@ A run another tenant started is `404`, as it is not in the request tenant; a run
 - `403 Forbidden` — the run's definition owner is not a holder of the name for the request
 - `409 Conflict` — execution is already in a terminal state (`completed`, `failed`, or `cancelled`)
 - `409 Conflict` `EXECUTION_NOT_WAITING` — the execution waited at an approval step on this node, and its approval was decided or has expired since. Nothing was cancelled; read the execution again
-- `500 Internal Server Error` — the approval of the execution could not be closed. An execution that waited still waits
+- `500 Internal Server Error` — the approval of the execution could not be closed. An execution that waited still waits. An execution at work (its approval was given before) is stopped and `cancelled`: a repeated cancel answers `409`, and the controller node closes the approval itself when the store works again. Until then another node can finish the execution once its claim has lapsed, 10 minutes after the execution was resumed
 
 ### Workflow Version Permissions
 
