@@ -162,7 +162,19 @@ Change the plan when the code teaches you something; write the change down.
   `.claude/agents/acceptance-reviewer.md` ("Banned-phrase scan on diff
   additions"). `slice-submit` refuses an added line that holds one, also
   inside a longer word or a test name. The refusal names the line and uses no
-  round.
+  round. Two kinds of line pass: one that also holds `Deferred: tracked in
+  #<issue>`, and one that the same diff only moves.
+- **Claim check (a trial).** Skip this in [a private run](#a-private-run).
+  Add the number of your epic or fix issue and the slice number. When the sum
+  is odd, start one fresh Sonnet helper before you submit. Give it only the
+  claim file and the diff of the slice, not your view of them. Its task is to
+  prove wrong each sentence of the claim, each document or comment sentence
+  that the diff adds, and each criterion that the claim calls complete. It
+  returns one line for each: the sentence, true or false, and the `file:line`
+  that shows it. Repair what is false. When the sum is even, start no such
+  helper. A new round follows the same rule as the first. In both cases write
+  one line in `state.md` when you submit: `claim-check: slice <n> round <r>
+  odd|even, <checked> checked, <false> false`.
 - Run the suites that cover the files you changed, in the foreground.
 
 ## Findings to repair
@@ -183,7 +195,14 @@ A slice PR can merge with a PASS review that lists findings under `### Findings 
    it is now". The supervisor reads your files; from git history it reads one
    fact, the base (below).
 2. Write the slice claim to a file (format below).
-3. Run the submit command and wait for it:
+3. Run `slice-check` in `/workspace`, with `timeout: 3300000`. It runs the
+   short checks of the validator. Fix what it names and run it again.
+   Exit 3 means that its time budget is over: run it again, it goes on from
+   there. It does not run the tests, the build or `security-gosec`.
+   `slice-submit` sends nothing until it has passed for the files as they are
+   now. Use `slice-submit --unchecked "<why>"` only when a check is broken on
+   `origin/main` too, or its process was killed again on a second run.
+4. Run the submit command and wait for it:
 
    ```
    slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \
@@ -195,11 +214,12 @@ A slice PR can merge with a PASS review that lists findings under `### Findings 
    - Exit 1: refused, with the reason. A filter or the secret scan refused
      the files (`rejected.md` has the list), the request was wrong, or the
      workspace has no change. Fix it and submit again.
-   - Exit 2: nothing was sent. The arguments were wrong, a merge,
+   - Exit 2: nothing was sent, and no round is used. `slice-check` has not
+     passed for these files, the arguments were wrong, a merge,
      cherry-pick, revert or rebase is not finished, or a fetched
      `origin/main` is not merged into `HEAD`. Finish or merge, then submit.
    - Exit 3: no answer in time. Read `status.json` before you submit again.
-4. Update `state.md`.
+5. Update `state.md`.
 
 The command reads the base from git: `git merge-base HEAD origin/main` in
 `/workspace`. To catch up with `main`, run `git fetch origin main`, then
@@ -303,6 +323,24 @@ Then work from the check names and conclusions of the pull request.
   Name the dependency under "Builds on".
 - **End your turn only when nothing useful is left to do** until a result
   arrives. Before you do, update `state.md`.
+
+### Wait once, not many times
+
+Each time you look again, you pay for your whole context. So do not wait with
+`sleep` and a second look. In this order:
+
+1. Do other work of your plan that does not need the result.
+2. Only a slice, a check, a review or a merge is left to wait for: end your
+   turn. The supervisor wakes you.
+3. You need a helper's result: start the helper in the foreground
+   (`run_in_background: false`). The call returns when the helper is done.
+   Start helpers that can run at the same time in one message.
+4. You need a test or another command: run it in the foreground, with a
+   `timeout` that fits it (up to 3300000 ms, 55 minutes).
+5. Something already runs in the background: wait for it with one
+   `owner-wait` command and `timeout: 3300000`. It returns when a log line
+   matches, a process ends, a local branch moves or a slice wants you, after
+   50 minutes at most. `owner-wait --help` has the arguments.
 
 ### How your turns end
 
