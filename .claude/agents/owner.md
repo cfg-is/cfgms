@@ -163,7 +163,8 @@ Change the plan when the code teaches you something; write the change down.
   additions"). `slice-submit` refuses an added line that holds one, also
   inside a longer word or a test name. The refusal names the line and uses no
   round. Two kinds of line pass: one that also holds `Deferred: tracked in
-  #<issue>`, and one that the same diff only moves.
+  #<issue>`, and one that the same diff only moves. The reviewer also checks
+  that this issue is open and is a `story` or an `epic`.
 - **Claim check (a trial).** Skip this in [a private run](#a-private-run).
   Add the number of your epic or fix issue and the slice number. When the sum
   is odd, start one fresh Sonnet helper before you submit. Give it only the
@@ -174,7 +175,10 @@ Change the plan when the code teaches you something; write the change down.
   that shows it. Repair what is false. When the sum is even, start no such
   helper. A new round follows the same rule as the first. In both cases write
   one line in `state.md` when you submit: `claim-check: slice <n> round <r>
-  odd|even, <checked> checked, <false> false`.
+  odd|even, <checked> checked, <false> false`. The trial ends after 10 merged
+  slices of each kind. The tooling session then compares review rounds for each
+  slice and findings that can hurt. It takes this rule out when odd is not
+  better.
 - Run the suites that cover the files you changed, in the foreground.
 
 ## Findings to repair
