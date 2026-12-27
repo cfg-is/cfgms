@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"slices"
 	"strings"
@@ -288,8 +289,11 @@ type approvalGate struct {
 var errRunContinued = fmt.Errorf("the run no longer waits here: %w", business.ErrApprovalAlreadyDecided)
 
 // cancelMarkTimeout bounds how long a cancel tries to end the claim of the approval that the
-// run was resumed from. The end of the run tries again.
+// run was resumed from. The end of the run tries again, and then every recovery of this node.
 const cancelMarkTimeout = 5 * time.Second
+
+// overdueClaimWindow bounds one try of a recovery to end an overdue claim.
+const overdueClaimWindow = time.Second
 
 // closeGates closes every approval of a run that is being cancelled, so that no node starts
 // steps of the run after the cancel. A run that a shutdown ends does not come here: another
@@ -323,7 +327,7 @@ func (e *Engine) dropCheckpoint(execution *WorkflowExecution) {
 func (e *Engine) closeGate(gate *approvalGate, ended bool) error {
 	rec := gate.approval
 	if gate.resumed {
-		return e.endClaim(rec)
+		return e.endCancelledClaim(rec)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), approvalStoreTimeout)
 	defer cancel()
@@ -342,7 +346,7 @@ func (e *Engine) closeGate(gate *approvalGate, ended bool) error {
 			return nil
 		case ended && cur.ResumeClaimedBy == "":
 			// Decided between the storing of the gate and this cancel: no node has the run.
-			return e.endClaim(rec)
+			return e.endCancelledClaim(rec)
 		default:
 			return errRunContinued
 		}
@@ -350,20 +354,56 @@ func (e *Engine) closeGate(gate *approvalGate, ended bool) error {
 	return fmt.Errorf("the approval of the run could not be closed: %w", err)
 }
 
-// endClaim ends the claim cycle of the approval of a run that is cancelled, so that no node
-// resumes the run. An expired approval has none.
-func (e *Engine) endClaim(rec *business.WorkflowApproval) error {
-	ctx, cancel := context.WithTimeout(context.Background(), cancelMarkTimeout)
-	defer cancel()
-	err := e.markResumedWithRetry(ctx, rec)
-	if err != nil && !errors.Is(err, business.ErrApprovalNotDecided) {
+// endCancelledClaim is endClaim for the approval of a run that is being cancelled.
+func (e *Engine) endCancelledClaim(rec *business.WorkflowApproval) error {
+	if err := e.endClaim(rec, min(cancelMarkTimeout, e.claimEndWindow)); err != nil {
 		return fmt.Errorf("the run was stopped, but its approval could not be closed: %w", err)
 	}
 	return nil
 }
 
+// endClaim ends the claim cycle of an approval whose steps are over, so that no node resumes
+// the run from it. When the store fails for the whole window, it returns the error and keeps
+// the approval in overdueClaims. An approval that is not decided has no claim to end.
+func (e *Engine) endClaim(rec *business.WorkflowApproval, window time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), window)
+	defer cancel()
+	err := e.markResumedWithRetry(ctx, rec)
+	if errors.Is(err, business.ErrApprovalNotDecided) {
+		err = nil
+	}
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	if err != nil && !errors.Is(err, business.ErrApprovalNotFound) {
+		e.overdueClaims[approvalKey(rec)] = rec
+	} else {
+		delete(e.overdueClaims, approvalKey(rec))
+	}
+	return err
+}
+
+// endOverdueClaims ends the claims that endClaim could not end. It stops at the first
+// failure: the next recovery goes on.
+func (e *Engine) endOverdueClaims() error {
+	e.mutex.RLock()
+	overdue := slices.Collect(maps.Values(e.overdueClaims))
+	e.mutex.RUnlock()
+	for _, rec := range overdue {
+		if err := e.endClaim(rec, overdueClaimWindow); err != nil && !errors.Is(err, business.ErrApprovalNotFound) {
+			return fmt.Errorf("end the claim of an approval whose steps are over: %w", err)
+		}
+		e.deleteCheckpoint(rec.CheckpointRef)
+	}
+	return nil
+}
+
+func approvalKey(rec *business.WorkflowApproval) string {
+	return rec.TenantID + "/" + rec.ApprovalID
+}
+
 // tailIsDone reports whether no other node may finish a resumed run that ended here: true
-// unless the shutdown of this node cut it short and no cancel had ended it.
+// unless the shutdown of this node cut it short and no cancel had ended it. The status does
+// not tell: a try step can swallow the interruption, and the run then ends as completed.
 func (e *Engine) tailIsDone(execution *WorkflowExecution) bool {
 	if e.baseCtx.Err() == nil {
 		return true
@@ -455,7 +495,7 @@ func (e *Engine) deleteCheckpoint(ref string) {
 //
 // It returns business.ErrApprovalAlreadyClaimed when another claim is live,
 // business.ErrApprovalNotDecided while the approval is pending or expired, and
-// ErrRunCancelledAtGate when the run was cancelled while it waited.
+// ErrRunCancelled when the run was cancelled while it waited.
 func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID string) (*WorkflowExecution, error) {
 	if e.approvalStore == nil || e.secrets == nil {
 		return nil, fmt.Errorf("approval store is not configured")
@@ -468,21 +508,10 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 		return nil, err
 	}
 
-	// A claim by this node's own in-flight resume is not a stale claim.
-	flightKey := tenantID + "/" + approvalID
-	e.mutex.Lock()
-	if _, busy := e.resuming[flightKey]; busy {
-		e.mutex.Unlock()
-		return nil, business.ErrApprovalAlreadyClaimed
+	release, err := e.startResume(rec)
+	if err != nil {
+		return nil, err
 	}
-	e.resuming[flightKey] = struct{}{}
-	e.mutex.Unlock()
-	release := func() {
-		e.mutex.Lock()
-		delete(e.resuming, flightKey)
-		e.mutex.Unlock()
-	}
-
 	if err := e.claimResume(ctx, rec); err != nil {
 		release()
 		return nil, err
@@ -538,6 +567,25 @@ func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID st
 	return execution, nil
 }
 
+// startResume marks a resume of rec as in flight on this node until release is called. A
+// claim by this node's own in-flight resume is not a stale claim, nor is one whose steps are
+// over here: both are business.ErrApprovalAlreadyClaimed.
+func (e *Engine) startResume(rec *business.WorkflowApproval) (release func(), err error) {
+	key := approvalKey(rec)
+	e.mutex.Lock()
+	defer e.mutex.Unlock()
+	_, busy := e.resuming[key]
+	if _, overdue := e.overdueClaims[key]; busy || overdue {
+		return nil, business.ErrApprovalAlreadyClaimed
+	}
+	e.resuming[key] = struct{}{}
+	return func() {
+		e.mutex.Lock()
+		defer e.mutex.Unlock()
+		delete(e.resuming, key)
+	}, nil
+}
+
 // claimResume claims the decided approval rec for this node. The approval of a run that was
 // cancelled while it waited is not claimed: its claim cycle ends and nothing is resumed. When
 // that cannot be told now, nothing is claimed either and recovery tries again.
@@ -550,11 +598,11 @@ func (e *Engine) claimResume(ctx context.Context, rec *business.WorkflowApproval
 		return e.approvalStore.ClaimResume(ctx, rec.TenantID, rec.ApprovalID, e.nodeID, time.Now(), e.approvalLease)
 	}
 	if err := e.approvalStore.MarkResumed(ctx, rec.TenantID, rec.ApprovalID, time.Now()); err != nil {
-		return fmt.Errorf("%w; the approval could not be closed: %w", ErrRunCancelledAtGate, err)
+		return fmt.Errorf("%w; the approval could not be closed: %w", ErrRunCancelled, err)
 	}
 	e.endCheckpointBinding(rec)
 	e.deleteCheckpoint(rec.CheckpointRef)
-	return ErrRunCancelledAtGate
+	return ErrRunCancelled
 }
 
 // checkpointToResume loads the checkpoint of the claimed approval rec. When it cannot be
@@ -721,15 +769,21 @@ func (e *Engine) finishResume(rec *business.WorkflowApproval, release func(), fi
 	if !finished {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), approvalStoreTimeout)
-	defer cancel()
-	if err := e.markResumedWithRetry(ctx, rec); err != nil {
+	if e.endClaimLogged(rec, e.claimEndWindow) {
+		e.deleteCheckpoint(rec.CheckpointRef)
+	}
+}
+
+// endClaimLogged is endClaim for a caller that has nobody to tell: it logs a failure and
+// reports whether the claim ended.
+func (e *Engine) endClaimLogged(rec *business.WorkflowApproval, window time.Duration) bool {
+	err := e.endClaim(rec, window)
+	if err != nil {
 		e.logger.Warn("Approval could not be marked resumed",
 			"approval_id", logging.SanitizeLogValue(rec.ApprovalID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		return
 	}
-	e.deleteCheckpoint(rec.CheckpointRef)
+	return err == nil
 }
 
 // storeRetryBackoff is the first wait between attempts of retryStoreCall, doubled each
@@ -794,13 +848,7 @@ func (e *Engine) loadCheckpoint(ctx context.Context, rec *business.WorkflowAppro
 // list, and ends the approval's claim cycle so recovery does not retry it forever.
 func (e *Engine) failUnrestorable(rec *business.WorkflowApproval, cause error) {
 	e.failRunOfApproval(rec, "approval checkpoint could not be restored: "+cause.Error())
-	ctx, cancel := context.WithTimeout(context.Background(), approvalStoreTimeout)
-	defer cancel()
-	if err := e.approvalStore.MarkResumed(ctx, rec.TenantID, rec.ApprovalID, time.Now()); err != nil {
-		e.logger.Warn("Approval could not be marked resumed",
-			"approval_id", logging.SanitizeLogValue(rec.ApprovalID),
-			"error", logging.SanitizeLogValue(err.Error()))
-	}
+	e.endClaimLogged(rec, overdueClaimWindow)
 }
 
 // failRunOfApproval fails the run behind rec with reason. It updates the execution
@@ -887,8 +935,8 @@ func (e *Engine) endCheckpointBinding(rec *business.WorkflowApproval) {
 	}
 }
 
-// RecoverApprovals expires approvals past their deadline and fails their runs, and
-// resumes decided approvals nobody is resuming. Every node runs it at start and
+// RecoverApprovals ends the claims this node could not end before, expires approvals past
+// their deadline and fails their runs, and resumes decided approvals nobody is resuming. Every node runs it at start and
 // periodically; the store's compare-and-set decides which node acts on each approval.
 func (e *Engine) RecoverApprovals(ctx context.Context) error {
 	if e.approvalStore == nil {
@@ -896,6 +944,9 @@ func (e *Engine) RecoverApprovals(ctx context.Context) error {
 	}
 	now := time.Now()
 	var errs []error
+	if err := e.endOverdueClaims(); err != nil {
+		errs = append(errs, err)
+	}
 
 	expired, err := e.approvalStore.ExpireDue(ctx, now)
 	if err != nil {

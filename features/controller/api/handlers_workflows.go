@@ -1614,7 +1614,7 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 // nothing resumes then, and the answer is a 409 that says so.
 func (h *WorkflowHandler) resumeDecided(w http.ResponseWriter, r *http.Request, rec *business.WorkflowApproval, decision string) {
 	exec, err := h.engine.ResumeFromApproval(r.Context(), rec.TenantID, rec.ApprovalID)
-	if errors.Is(err, workflow.ErrRunCancelledAtGate) {
+	if errors.Is(err, workflow.ErrRunCancelled) {
 		h.logger.Warn("Decision on the approval of a cancelled workflow run; nothing is resumed",
 			"approval_id", logging.SanitizeLogValue(rec.ApprovalID),
 			"error", logging.SanitizeLogValue(err.Error()))

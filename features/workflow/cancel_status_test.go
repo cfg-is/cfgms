@@ -11,6 +11,7 @@ import (
 	"math"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -381,7 +382,7 @@ func TestResume_ARunCancelledByAnEarlierReleaseStaysCancelled(t *testing.T) {
 			} else {
 				h.decide(rec, decision)
 				_, err = e.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
-				require.ErrorIs(t, err, ErrRunCancelledAtGate)
+				require.ErrorIs(t, err, ErrRunCancelled)
 			}
 			assert.Equal(t, StatusCancelled, execStatus(e, run.ID))
 			unresumed, err := h.store.ListUnresumed(ctx, time.Now().Add(time.Hour), time.Minute)
@@ -545,6 +546,136 @@ func TestCancel_AnApprovedRunIsNotFinishedByAnotherNode(t *testing.T) {
 	assert.Empty(t, unresumed)
 	first.Shutdown()
 	assert.True(t, first.tailIsDone(tail), "the shutdown that follows does not reopen it")
+	for _, status := range []ExecutionStatus{StatusCompleted, StatusAwaitingApproval, StatusCancelled, StatusFailed} {
+		assert.False(t, first.tailIsDone(&WorkflowExecution{Status: status}), "a shutdown can have cut short a run that is %s", status)
+	}
+}
+
+// tailStore is a real approval store whose MarkResumed fails while down is set.
+type tailStore struct {
+	business.ApprovalStore
+	down atomic.Bool
+}
+
+func (s *tailStore) MarkResumed(ctx context.Context, tenantID, approvalID string, now time.Time) error {
+	if s.down.Load() {
+		return errors.New("injected approval store outage")
+	}
+	return s.ApprovalStore.MarkResumed(ctx, tenantID, approvalID, now)
+}
+
+// A run that ended on a node that stays up is not run again after an outage of the approval
+// store that outlasts the end of the run and the lease of its claim. Nobody has to cancel it
+// again: the recovery of the node ends the claim when the store works.
+func TestRecover_AnOutageAtTheEndOfAResumedRunDoesNotRepeatIt(t *testing.T) {
+	ctx := context.Background()
+	for _, end := range []ExecutionStatus{StatusCancelled, StatusCompleted} {
+		t.Run(string(end), func(t *testing.T) {
+			h := newApprovalHarness(t)
+			store := &tailStore{ApprovalStore: h.store}
+			runs := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+			e := h.engine(WithExecutionStore(runs), WithApprovalLease(time.Millisecond))
+			e.approvalStore, e.claimEndWindow = store, 20*time.Millisecond
+			tail := time.Millisecond
+			if end == StatusCancelled {
+				tail = time.Minute
+			}
+			_, rec := h.runToGate(e, gatedWorkflow(tail), nil)
+			h.decide(rec, business.ApprovalStatusApproved)
+			store.down.Store(true)
+			run, err := e.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+			require.NoError(t, err)
+			if end == StatusCancelled {
+				eventually(t, "the tail runs", func() bool { return run.GetStatus() == StatusRunning })
+				require.Error(t, e.CancelExecution(run.ID), "the caller is told that the approval is still open")
+			}
+			awaitDone(t, run)
+			require.Equal(t, end, run.GetStatus())
+			eventually(t, "the end of the run gives up", func() bool {
+				e.mutex.RLock()
+				defer e.mutex.RUnlock()
+				return len(e.resuming) == 0
+			})
+
+			require.Error(t, e.RecoverApprovals(ctx), "the store is still down")
+			unresumed, err := h.store.ListUnresumed(ctx, time.Now().Add(time.Hour), time.Minute)
+			require.NoError(t, err)
+			require.Len(t, unresumed, 1, "the claim has lapsed and is open")
+			assert.Same(t, run, heldExecution(e, run.ID), "the run is not started again")
+
+			store.down.Store(false)
+			require.NoError(t, e.RecoverApprovals(ctx))
+			assert.Same(t, run, heldExecution(e, run.ID), "the run is not started again")
+			assert.Equal(t, end, execStatus(e, run.ID))
+			unresumed, err = h.store.ListUnresumed(ctx, time.Now().Add(time.Hour), time.Minute)
+			require.NoError(t, err)
+			assert.Empty(t, unresumed, "no other node resumes it")
+			_, err = h.secrets.GetSecret(ctx, rec.CheckpointRef)
+			assert.Error(t, err, "the checkpoint is deleted")
+		})
+	}
+}
+
+// The steps after the first gate are over when the run waits at the second one. An outage of
+// the approval store at that moment does not run them again, also not after the run ended.
+func TestRecover_AnOutageAtASecondGateDoesNotRepeatTheStepsBeforeIt(t *testing.T) {
+	ctx := context.Background()
+	h := newApprovalHarness(t)
+	store := &tailStore{ApprovalStore: h.store}
+	e := h.engine(WithExecutionStore(openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))), WithApprovalLease(time.Millisecond))
+	e.approvalStore, e.claimEndWindow = store, 20*time.Millisecond
+	wf := gatedWorkflow(time.Millisecond)
+	second := wf.Steps[1]
+	second.ID, second.Name = "", "second-gate"
+	last := wf.Steps[2]
+	last.ID, last.Name = "", "last"
+	wf.Steps = append(wf.Steps, second, last)
+	_, rec := h.runToGate(e, wf, nil)
+	h.decide(rec, business.ApprovalStatusApproved)
+	store.down.Store(true)
+	run, err := e.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+	require.NoError(t, err)
+	awaitDone(t, run)
+	require.Equal(t, StatusAwaitingApproval, run.GetStatus())
+	store.down.Store(false)
+
+	pending, err := h.store.ListPending(ctx, approvalTestTenant)
+	require.NoError(t, err)
+	require.Len(t, pending, 1)
+	h.decide(pending[0], business.ApprovalStatusApproved)
+	done, err := e.ResumeFromApproval(ctx, rec.TenantID, pending[0].ApprovalID)
+	require.NoError(t, err)
+	awaitDone(t, done)
+	require.Equal(t, StatusCompleted, done.GetStatus())
+
+	_, err = e.ResumeFromApproval(ctx, rec.TenantID, rec.ApprovalID)
+	require.ErrorIs(t, err, business.ErrApprovalAlreadyClaimed, "the lapsed claim of the first gate is not taken again")
+	require.NoError(t, e.RecoverApprovals(ctx))
+	assert.Same(t, done, heldExecution(e, run.ID), "the run is not started again")
+	assert.Equal(t, StatusCompleted, execStatus(e, run.ID))
+	unresumed, err := h.store.ListUnresumed(ctx, time.Now().Add(time.Hour), time.Minute)
+	require.NoError(t, err)
+	assert.Empty(t, unresumed, "no other node resumes it")
+}
+
+// A step that panics fails the run and ends it like any other failure: what the caller does at
+// the end of the run, such as ending the claim of its approval, is done once.
+func TestRunWorkflowSteps_APanicEndsTheRun(t *testing.T) {
+	h := newApprovalHarness(t)
+	e := h.engine()
+	run := &WorkflowExecution{ID: "run", TenantID: approvalTestTenant, Status: StatusPending, Done: make(chan struct{})}
+	ended := 0
+	// The run has no context, which the first step needs.
+	e.runWorkflowSteps(run, Workflow{Name: "wf"}, []Step{delayStep("s", time.Millisecond)}, func() { ended++ })
+	assert.Equal(t, StatusFailed, run.GetStatus())
+	assert.Contains(t, run.GetError(), "workflow panicked")
+	assert.Equal(t, 1, ended)
+}
+
+func heldExecution(e *Engine, id string) *WorkflowExecution {
+	e.mutex.RLock()
+	defer e.mutex.RUnlock()
+	return e.executions[id]
 }
 
 // A run that waits here is answered from this node's copy while its approval is pending, also

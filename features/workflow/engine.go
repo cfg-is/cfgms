@@ -154,6 +154,13 @@ type Engine struct {
 	secrets       secretsif.SecretStore
 	approvalStore business.ApprovalStore
 	approvalLease time.Duration
+	// claimEndWindow is how long the end of a resumed run tries to end the claim of its
+	// approval.
+	claimEndWindow time.Duration
+	// overdueClaims are the approvals whose steps are over on this node while the store
+	// could not end their claim (endClaim). This node does not claim them again, and its
+	// recovery ends them (endOverdueClaims). By approvalKey, guarded by mutex.
+	overdueClaims map[string]*business.WorkflowApproval
 	nodeID        string
 	baseCtx       context.Context
 	baseCancel    context.CancelFunc
@@ -206,8 +213,10 @@ func NewEngine(moduleFactory ModuleLoader, logger logging.Logger, secrets secret
 		moveResourceToClusterExecutor: moveResourceToClusterExecutor,
 		secrets:                       secrets,
 		approvalLease:                 defaultApprovalLease,
+		claimEndWindow:                approvalStoreTimeout,
 		nodeID:                        defaultApprovalNodeID(),
 		resuming:                      make(map[string]struct{}),
+		overdueClaims:                 make(map[string]*business.WorkflowApproval),
 		executionRetention:            DefaultExecutionRetention,
 		terminalSaveWindow:            terminalSaveWindow,
 		terminalSavePause:             terminalSavePause,
@@ -898,6 +907,12 @@ func (e *Engine) runWorkflowSteps(execution *WorkflowExecution, workflow Workflo
 		e.persistExecution(execution)
 	}
 
+	var once sync.Once
+	finish := func() {
+		if onFinished != nil {
+			once.Do(onFinished) // a panic in onFinished itself does not call it again
+		}
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			panicErr := NewWorkflowError(
@@ -912,6 +927,7 @@ func (e *Engine) runWorkflowSteps(execution *WorkflowExecution, workflow Workflo
 			e.logger.Error("Workflow execution panicked",
 				"execution_id", execution.ID,
 				"error", panicErr.FullError())
+			finish()
 		}
 	}()
 
@@ -919,9 +935,7 @@ func (e *Engine) runWorkflowSteps(execution *WorkflowExecution, workflow Workflo
 	err := e.executeSteps(execution.Context, steps, execution)
 
 	if e.endEarly(execution, workflow, err) {
-		if onFinished != nil {
-			onFinished()
-		}
+		finish()
 		return
 	}
 
@@ -962,9 +976,7 @@ func (e *Engine) runWorkflowSteps(execution *WorkflowExecution, workflow Workflo
 			"execution_id", execution.ID,
 			"duration", endTime.Sub(execution.StartTime))
 	}
-	if onFinished != nil {
-		onFinished()
-	}
+	finish()
 }
 
 // endEarly ends the run without the failed/completed bookkeeping when it has
@@ -1595,8 +1607,8 @@ func (e *Engine) executeConditionalStep(ctx context.Context, step Step, executio
 
 // CancelExecution cancels a workflow execution this node runs, or one that waits for an
 // approval. A cancelled run stays cancelled on every node and after a restart: its approval
-// is closed in the store. When that fails it returns an error, and a run that waits still
-// waits. An execution that completed or failed before the cancel is ErrExecutionEnded; a
+// is closed in the store. When that fails it returns an error: a run that waits still waits,
+// and a run at work is stopped and its approval closed by the next recovery that can. An execution that completed or failed before the cancel is ErrExecutionEnded; a
 // second cancel of a cancelled one is not an error.
 func (e *Engine) CancelExecution(executionID string) error {
 	e.mutex.RLock()

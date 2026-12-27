@@ -2477,7 +2477,11 @@ paths:
             The execution is already completed, failed or cancelled, or (EXECUTION_NOT_WAITING) its
             approval was decided or has expired since it began to wait on this node
         '500':
-          description: The cancel failed; an execution that waited for an approval still waits
+          description: >-
+            The approval of the execution could not be closed. An execution that waited for it still
+            waits. An execution at work is stopped and cancelled, and the controller node closes the
+            approval itself when the store works again. Until then another node can finish it once its
+            claim has lapsed, 10 minutes after it was resumed.
         '503':
           description: Workflow engine not available
 
