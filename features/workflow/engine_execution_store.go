@@ -86,6 +86,9 @@ type executionPayload struct {
 	// has no run signature: that names the parameter values of the run, which are left
 	// out for the same reason as Variables.
 	RunOrigin *business.RunOrigin `json:"run_origin,omitempty"`
+	// CancelRequested says that a cancel ended the run, so no node finishes it. Additive like
+	// RunRecord.
+	CancelRequested bool `json:"cancel_requested,omitempty"`
 }
 
 // scrubErrorDetails returns a copy of err without variable state or stack frames,
@@ -273,16 +276,19 @@ func editTexts(value any, edit func(string) (string, bool)) (edited any, changed
 
 // buildExecutionRecord snapshots execution through its thread-safe getters.
 func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecutionRecord, error) {
+	terminal := execution.snapshotTerminal()
 	results := scrubStepResults(execution.GetStepResults())
 	trace := scrubTrace(execution.GetExecutionTrace())
 	payload, err := json.Marshal(executionPayload{
 		CurrentStep:    execution.GetCurrentStep(),
 		StepResults:    results,
 		ExecutionTrace: trace,
-		Error:          execution.GetError(),
-		ErrorDetails:   scrubErrorDetails(execution.GetErrorDetails()),
+		Error:          terminal.Error,
+		ErrorDetails:   scrubErrorDetails(terminal.ErrorDetails),
 		RunRecord:      execution.Record,
 		RunOrigin:      withoutRunSignature(storedOrigin(execution.Record)),
+
+		CancelRequested: terminal.CancelRequested,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("marshal execution payload: %w", err)
@@ -291,11 +297,11 @@ func buildExecutionRecord(execution *WorkflowExecution) (*business.WorkflowExecu
 		TenantID:     execution.TenantID,
 		ExecutionID:  execution.ID,
 		WorkflowName: execution.WorkflowName,
-		Status:       string(execution.GetStatus()),
+		Status:       string(terminal.Status),
 		StartTime:    execution.StartTime.UTC(),
 		Payload:      payload,
 	}
-	if end := execution.GetEndTime(); end != nil {
+	if end := terminal.EndTime; end != nil {
 		rec.EndTime = end.UTC()
 	}
 	return rec, nil
@@ -325,6 +331,8 @@ func executionFromRecord(rec *business.WorkflowExecutionRecord) (*WorkflowExecut
 		Error:          p.Error,
 		ErrorDetails:   scrubErrorDetails(p.ErrorDetails),
 		Record:         withStoredOrigin(p.RunRecord, p.RunOrigin),
+
+		cancelRequested: p.CancelRequested,
 	}
 	if ex.StepResults == nil {
 		ex.StepResults = make(map[string]StepResult)

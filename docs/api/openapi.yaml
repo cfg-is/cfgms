@@ -2480,8 +2480,11 @@ paths:
           description: >-
             The approval of the execution could not be closed. An execution that waited for it still
             waits. An execution at work is stopped and cancelled, and the controller node closes the
-            approval itself when the store works again. Until then another node can finish it once its
-            claim has lapsed, 10 minutes after it was resumed.
+            approval itself when the store works again. The stored execution says that it was
+            cancelled, so no controller of this release resumes it while it is in the run history, also
+            after a restart. Beside that, only when the controller could store neither the approval nor
+            the execution before it stopped, or before the claim lapsed (10 minutes after it was
+            resumed), can a controller run its remaining steps.
         '503':
           description: Workflow engine not available
 

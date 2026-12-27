@@ -152,8 +152,15 @@ run. When the store fails at that moment the run is stopped all the same and the
 `500`. A node remembers each approval whose steps are over but which it could not mark: it never
 claims that approval again, and each of its recovery sweeps tries the mark again. That holds for a
 run that completed, failed or reached its next gate too. A run that only a controller shutdown cut
-short is not marked, and another node finishes it. Until the mark, another node can also finish
-the run once the claim has lapsed: the lease counts from the resume and is not renewed.
+short is not marked, and another node finishes it.
+
+The stored run says that a cancel ended it (`cancel_requested` in its payload), which tells it from
+a run that a shutdown cut short, stored as `cancelled` too. No node claims the approval of such a
+run while its record is in the run history, also after a restart; a node of an earlier release does
+not know the mark. When neither the approval nor the run can be stored before the node
+stops, or before the claim lapses, nothing tells: a node then runs the remaining steps. For a run
+that completed, failed or reached its next gate only the memory of the node counts, which a restart
+loses. The lease of a claim counts from the resume and is not renewed.
 
 ### Restart and recovery
 

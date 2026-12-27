@@ -522,6 +522,10 @@ type WorkflowExecution struct {
 	gates    []*approvalGate
 	waitsFor atomic.Pointer[approvalGate]
 
+	// cancelRequested is set when a cancel ended the run, guarded by mutex. A shutdown also
+	// leaves a run as cancelled, and another node finishes that one. It is stored with the run.
+	cancelRequested bool
+
 	// Done is closed when executeWorkflowAsync fully completes (including all logging).
 	// Tests wait on this channel instead of polling status to avoid race conditions
 	// where goroutines are still writing logs after status reaches a terminal state.
@@ -751,23 +755,26 @@ func (we *WorkflowExecution) cancelUnlessWaiting(endTime time.Time) (waits bool)
 		we.Status = StatusCancelled
 		we.EndTime = &endTime
 	}
+	we.cancelRequested = we.Status == StatusCancelled
 	return false
 }
 
-// terminalSnapshot is a consistent view of the fields Finish writes together.
+// terminalSnapshot is a consistent view of the fields Finish and a cancel write together.
 type terminalSnapshot struct {
 	Status       ExecutionStatus
 	EndTime      *time.Time
 	Error        string
 	ErrorDetails *WorkflowError
+
+	CancelRequested bool
 }
 
-// snapshotTerminal reads status, end time and error fields under one lock
+// snapshotTerminal reads status, end time, error and cancel fields under one lock
 // acquisition. The returned end time is a copy.
 func (we *WorkflowExecution) snapshotTerminal() terminalSnapshot {
 	we.mutex.RLock()
 	defer we.mutex.RUnlock()
-	snap := terminalSnapshot{Status: we.Status, Error: we.Error, ErrorDetails: we.ErrorDetails}
+	snap := terminalSnapshot{Status: we.Status, Error: we.Error, ErrorDetails: we.ErrorDetails, CancelRequested: we.cancelRequested}
 	if we.EndTime != nil {
 		end := *we.EndTime
 		snap.EndTime = &end

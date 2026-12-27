@@ -1608,7 +1608,9 @@ func (e *Engine) executeConditionalStep(ctx context.Context, step Step, executio
 // CancelExecution cancels a workflow execution this node runs, or one that waits for an
 // approval. A cancelled run stays cancelled on every node and after a restart: its approval
 // is closed in the store. When that fails it returns an error: a run that waits still waits,
-// and a run at work is stopped and its approval closed by the next recovery that can. An execution that completed or failed before the cancel is ErrExecutionEnded; a
+// and a run at work is stopped and its approval closed by the next recovery that can. Only
+// when the run could not be stored either does a restart, or the end of the claim lease,
+// resume it. An execution that completed or failed before the cancel is ErrExecutionEnded; a
 // second cancel of a cancelled one is not an error.
 func (e *Engine) CancelExecution(executionID string) error {
 	e.mutex.RLock()
@@ -1647,6 +1649,7 @@ func (e *Engine) cancelWaiting(execution *WorkflowExecution) error {
 		return err
 	}
 	execution.Finish(StatusCancelled, time.Now(), "", nil)
+	execution.cancelUnlessWaiting(time.Now()) // stores that a cancel ended it
 	e.persistExecution(execution)
 	e.dropCheckpoint(execution)
 	e.endGrantBinding(execution)

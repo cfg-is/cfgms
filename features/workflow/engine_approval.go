@@ -327,7 +327,7 @@ func (e *Engine) dropCheckpoint(execution *WorkflowExecution) {
 func (e *Engine) closeGate(gate *approvalGate, ended bool) error {
 	rec := gate.approval
 	if gate.resumed {
-		return e.endCancelledClaim(rec)
+		return e.endCancelledClaim(rec, ended)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), approvalStoreTimeout)
 	defer cancel()
@@ -346,7 +346,7 @@ func (e *Engine) closeGate(gate *approvalGate, ended bool) error {
 			return nil
 		case ended && cur.ResumeClaimedBy == "":
 			// Decided between the storing of the gate and this cancel: no node has the run.
-			return e.endCancelledClaim(rec)
+			return e.endCancelledClaim(rec, ended)
 		default:
 			return errRunContinued
 		}
@@ -354,12 +354,17 @@ func (e *Engine) closeGate(gate *approvalGate, ended bool) error {
 	return fmt.Errorf("the approval of the run could not be closed: %w", err)
 }
 
-// endCancelledClaim is endClaim for the approval of a run that is being cancelled.
-func (e *Engine) endCancelledClaim(rec *business.WorkflowApproval) error {
-	if err := e.endClaim(rec, min(cancelMarkTimeout, e.claimEndWindow)); err != nil {
+// endCancelledClaim is endClaim for the approval of a run that is being cancelled. ended says
+// that the run is stopped already, not waiting.
+func (e *Engine) endCancelledClaim(rec *business.WorkflowApproval, ended bool) error {
+	err := e.endClaim(rec, min(cancelMarkTimeout, e.claimEndWindow))
+	switch {
+	case err == nil:
+		return nil
+	case ended:
 		return fmt.Errorf("the run was stopped, but its approval could not be closed: %w", err)
 	}
-	return nil
+	return fmt.Errorf("the run still waits: an earlier approval of it could not be closed: %w", err)
 }
 
 // endClaim ends the claim cycle of an approval whose steps are over, so that no node resumes
@@ -495,7 +500,7 @@ func (e *Engine) deleteCheckpoint(ref string) {
 //
 // It returns business.ErrApprovalAlreadyClaimed when another claim is live,
 // business.ErrApprovalNotDecided while the approval is pending or expired, and
-// ErrRunCancelled when the run was cancelled while it waited.
+// ErrRunCancelled when a cancel ended the run.
 func (e *Engine) ResumeFromApproval(ctx context.Context, tenantID, approvalID string) (*WorkflowExecution, error) {
 	if e.approvalStore == nil || e.secrets == nil {
 		return nil, fmt.Errorf("approval store is not configured")
@@ -586,11 +591,11 @@ func (e *Engine) startResume(rec *business.WorkflowApproval) (release func(), er
 	}, nil
 }
 
-// claimResume claims the decided approval rec for this node. The approval of a run that was
-// cancelled while it waited is not claimed: its claim cycle ends and nothing is resumed. When
+// claimResume claims the decided approval rec for this node. The approval of a run that a
+// cancel ended is not claimed: its claim cycle ends and nothing is resumed. When
 // that cannot be told now, nothing is claimed either and recovery tries again.
 func (e *Engine) claimResume(ctx context.Context, rec *business.WorkflowApproval) error {
-	cancelled, err := e.cancelledAtItsGate(ctx, rec)
+	cancelled, err := e.wasCancelled(ctx, rec)
 	if err != nil {
 		return fmt.Errorf("the state of the run could not be read: %w", err)
 	}
@@ -616,12 +621,14 @@ func (e *Engine) checkpointToResume(ctx context.Context, rec *business.WorkflowA
 	return cp, nil
 }
 
-// cancelledAtItsGate reports whether the run behind rec was cancelled while it waited. A
-// cancel closes the approval, but a node of an earlier release did not. An approval that no
-// node ever claimed tells such a cancel from a shutdown, which also stores a run as cancelled:
-// a shutdown leaves a waiting run waiting, and cuts short only a run that was resumed.
-func (e *Engine) cancelledAtItsGate(ctx context.Context, rec *business.WorkflowApproval) (bool, error) {
-	if e.executionStore == nil || rec.ResumeClaimedBy != "" {
+// wasCancelled reports whether a cancel ended the run behind rec, so that no node resumes it.
+// A shutdown stores a run as cancelled too, and another node finishes that one. The stored
+// run says which of the two it was (executionPayload.CancelRequested). A node of an earlier
+// release did not store that and left the approval pending: an approval that no node ever
+// claimed tells its cancel from a shutdown, which leaves a waiting run waiting and cuts short
+// only a run that was resumed.
+func (e *Engine) wasCancelled(ctx context.Context, rec *business.WorkflowApproval) (bool, error) {
+	if e.executionStore == nil {
 		return false, nil
 	}
 	stored, err := e.executionStore.Get(ctx, rec.TenantID, rec.ExecutionID)
@@ -630,6 +637,9 @@ func (e *Engine) cancelledAtItsGate(ctx context.Context, rec *business.WorkflowA
 	}
 	if err != nil || stored.Status != string(StatusCancelled) {
 		return false, err
+	}
+	if run, err := executionFromRecord(stored); err == nil && run.cancelRequested {
+		return true, nil
 	}
 	// The claim is read again after the run: a node can have claimed and stopped since.
 	cur, err := e.approvalStore.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
