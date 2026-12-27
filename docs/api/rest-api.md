@@ -4013,6 +4013,8 @@ A run another tenant started is `404`, as it is not in the request tenant; a run
 - `404 Not Found` — execution ID does not exist in the request tenant or does not belong to the named workflow
 - `403 Forbidden` — the run's definition owner is not a holder of the name for the request
 - `409 Conflict` — execution is already in a terminal state (`completed`, `failed`, or `cancelled`)
+- `409 Conflict` `EXECUTION_NOT_WAITING` — the approval of the execution was decided or has expired, or another controller node has claimed the steps after it. This cancel does not end the execution: read it again. When it is then at work on the node that answers, a new cancel can end it
+- `500 Internal Server Error` — the approval of the execution could not be closed. Read the execution again. `awaiting_approval`: it still waits, and the cancel can be repeated. `cancelled`: it was at work and is stopped, a repeated cancel answers `409`, and no controller of this release continues it while it is in the run history, also after a restart; the controller closes the approval that the execution was resumed from itself when the store works again. An approval that the execution was just creating can stay in the pending list until it is decided (`409`) or expires. Only when the execution could not be stored either (the whole store was down) can a controller run its remaining steps: after a restart, or once the claim has lapsed, 10 minutes after the execution was resumed
 
 ### Workflow Version Permissions
 
@@ -4133,7 +4135,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/workflows/approvals/{approval_id}/decision
 
-Approve or reject a pending approval. Approving resumes the suspended run; rejecting fails it.
+Approve or reject a pending approval. Approving resumes the suspended run; rejecting fails it. Cancelling the run closes its approval: it leaves the list and takes no decision any more.
 
 **Authentication:** Required. The `workflow:approve` permission requires strong assurance: a caller below it receives `401` with a `WWW-Authenticate: CFGMS-StepUp` challenge. If the approval step names an `approver_permission`, the caller must also hold that permission.
 
@@ -4142,7 +4144,7 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 
 **Response:** `200 OK`
 
-`resumed` is `false` when the decision was recorded but the resume could not start immediately; engine recovery resumes it.
+`resumed` is `false` when the decision was recorded but this request did not resume the run. Engine recovery tries again while the run can be resumed. A run whose saved state cannot be restored is not resumed and is recorded as `failed`. Read the execution for its state.
 
 **Error responses:**
 
@@ -4150,7 +4152,8 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 - `401 Unauthorized` — step-up required
 - `403 Forbidden` — the caller lacks the step's `approver_permission`, or started the run (`code: SELF_APPROVAL`)
 - `404 Not Found` — no such approval in the caller's tenant (or the tenant named with `?tenant=`), or a `?tenant=` the caller may not act in (`TENANT_NOT_FOUND`)
-- `409 Conflict` — the approval was already decided or has expired
+- `500 Internal Server Error` — the approval could not be read, or the decision could not be recorded. When the store fails for longer, the decision can be recorded all the same, without an audit event: read the execution again
+- `409 Conflict` — the approval was already decided or has expired, or its run was cancelled or has ended. Such a run is not resumed, now or later. The approval of a cancelled run can still be pending when a controller of an earlier release cancelled it, or when the cancel answered `500`: the decision is then recorded and audited, and the answer is this `409`. When this request cannot find that out (for example, a read fails or recovery handles the approval at that moment), the answer is `200` with `resumed` `false`, and recovery closes the approval without resuming the run
 
 Every decision writes a `workflow.approval_decided` audit event recording the principal, approval, decision and justification.
 

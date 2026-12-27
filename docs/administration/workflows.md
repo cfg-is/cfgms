@@ -212,13 +212,15 @@ shared:        yes (runs exactly the version its owner shares)
 
 ### cfg workflow cancel
 
-Cancel a running workflow execution.
+Cancel a workflow execution that runs or waits for an approval.
 
 ```bash
 cfg workflow cancel <execution-id> --workflow <name> [--tenant <id>] [--origin <id>]
 ```
 
 Returns an error if the execution is already in a terminal state (completed, failed, or cancelled).
+A cancelled run stays cancelled: when it waited at an approval step, its approval is closed and can
+no longer be approved or rejected.
 
 On success:
 

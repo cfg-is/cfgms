@@ -450,10 +450,10 @@ func (api *APIHandler) handleExecuteTrigger(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	// Parse optional execution data
+	// Parse optional execution data; an empty body is a run with no input
 	var executionData map[string]interface{}
 	if r.Body != nil {
-		if err := json.NewDecoder(r.Body).Decode(&executionData); err != nil {
+		if err := json.NewDecoder(r.Body).Decode(&executionData); err != nil && !errors.Is(err, io.EOF) {
 			// Log it but continue with empty data. The decoder's error can quote a number of
 			// the body, which is an input of the run.
 			logger.WarnCtx(ctx, "Failed to decode execution data", "reason", "the body is no JSON object")

@@ -196,9 +196,8 @@ func (s *FlatFileApprovalStore) ListPending(_ context.Context, tenantID string) 
 
 // DecideApproval implements business.ApprovalStore.
 func (s *FlatFileApprovalStore) DecideApproval(_ context.Context, tenantID, approvalID, status, principal, justification string, at time.Time) error {
-	if status != business.ApprovalStatusApproved && status != business.ApprovalStatusRejected {
-		return fmt.Errorf("flatfile: a decision must be %q or %q, got %q",
-			business.ApprovalStatusApproved, business.ApprovalStatusRejected, status)
+	if !business.CanCloseApproval(status) {
+		return fmt.Errorf("flatfile: an approval cannot be decided as %q", status)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

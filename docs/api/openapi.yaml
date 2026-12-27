@@ -2444,10 +2444,11 @@ paths:
 
   /workflows/{id}/executions/{exec_id}/cancel:
     post:
-      summary: Cancel a running workflow execution
+      summary: Cancel a workflow execution that runs or waits for an approval
       description: >-
         Requires workflow:cancel. The execution is found as on get; only the controller
-        node running it can cancel it.
+        node that runs it, or on which it began to wait, can cancel it. The approval of a
+        cancelled execution takes no decision any more.
       operationId: cancelWorkflowExecution
       tags:
         - Workflows
@@ -2472,9 +2473,20 @@ paths:
         '404':
           description: As on get, or no live owner of the execution on this node
         '409':
-          description: The execution is already completed, failed or cancelled
+          description: >-
+            The execution is already completed, failed or cancelled, or (EXECUTION_NOT_WAITING) its
+            approval was decided or has expired, or another controller node has claimed the steps
+            after it; this cancel does not end the execution
         '500':
-          description: The cancel failed
+          description: >-
+            The approval of the execution could not be closed. An execution that waited for it still
+            waits, and the cancel can be repeated. An execution at work is stopped and cancelled: no
+            controller of this release continues it while it is in the run history, also after a restart,
+            and the controller node closes the approval that it was resumed from itself when the store
+            works again. An approval that the execution was just creating can stay pending until it is
+            decided (409) or expires. Only when the execution could not be stored either can a controller
+            run its remaining steps: after a restart, or once the claim has lapsed, 10 minutes after it
+            was resumed.
         '503':
           description: Workflow engine not available
 
@@ -2712,7 +2724,10 @@ paths:
                     type: string
                   resumed:
                     type: boolean
-                    description: false when the decision is recorded but the resume is left to engine recovery
+                    description: >-
+                      false when the decision is recorded but this request did not resume the run. Engine
+                      recovery tries again while the run can be resumed; a run whose saved state cannot be
+                      restored is recorded as failed.
                   execution_status:
                     type: string
         '400':
@@ -2724,7 +2739,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Approval already decided or expired
+          description: Approval already decided or expired, or its run was cancelled or has ended and is not resumed, now or later
 
   /rbac/permissions:
     get:
@@ -6989,7 +7004,7 @@ components:
           type: string
         status:
           type: string
-          enum: [pending, approved, rejected, expired]
+          enum: [pending, approved, rejected, expired, cancelled]
         requested_at:
           type: string
           format: date-time

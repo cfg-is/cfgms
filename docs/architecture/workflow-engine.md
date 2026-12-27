@@ -106,8 +106,9 @@ contain several gates.
    `awaiting_approval`, and returns. If either write fails the run fails; a gate that
    cannot be resumed never looks like a waiting run.
 2. The checkpoint holds the workflow snapshot, the gate's index, the variables, the step
-   results and the ids of completed steps. It is encrypted by the secrets provider. The
-   approval record keeps only the reference (`checkpoint_ref`), so the approval store never
+   results and the ids of completed steps. It is encrypted by the secrets provider and kept
+   under the run's tenant as `workflow-approval-<approval id>`. The
+   approval record keeps only the reference (`checkpoint_ref`, `<tenant>/<name>`), so the approval store never
    holds variables or step output. Checkpoint contents are never logged.
 3. A decision is written to the approval store. `(*Engine).ResumeFromApproval(ctx,
    tenantID, approvalID)` then claims the approval with the store's compare-and-set
@@ -130,15 +131,58 @@ On resume:
   gate stays recorded as failed.
 - A timeout is a rejection: the approval expires and the run fails with a recorded reason.
   `on_failure: continue` does not apply to a timeout.
-- Executions are node-local. The resuming node lists the run in its own executions;
-  other nodes do not. Authorization of a decision reads the tenant and state from the
+- Executions are node-local. The resuming node runs the steps after the gate; the node the
+  run waited on then answers its stored state. Authorization of a decision reads the tenant and state from the
   approval record, never from the engine's execution map.
+
+### Cancel at a gate
+
+`(*Engine).CancelExecution` of a run that waits at a gate first closes its approval in the
+store (status `cancelled`, a compare-and-set from pending) and deletes the checkpoint. The
+approval then leaves the pending list, and no node takes a decision on it or resumes the run.
+When the approval cannot be closed the cancel fails and the run still waits. When it was
+decided or expired before the cancel, the cancel is refused (`409` `EXECUTION_NOT_WAITING`): the
+decision or the expiry stands. So is a cancel on a node whose claim lapsed while its steps still
+ran, while another node holds a live claim on the approval: the steps on this node stop, and the
+other node runs them.
+
+A node that stops after it closed the approval and before it stored the run leaves the run stored
+as it was, `awaiting_approval` or `running`. Its approval is `cancelled`, so no step of it runs any more.
+
+A cancel of a run after its approval marks the approval resumed, so no other node finishes the
+run. When the store fails at that moment the run is stopped all the same and the cancel answers
+`500`.
+
+### Which ended runs are continued
+
+A run that only a controller shutdown cut short is finished by another node: its approval is not
+marked resumed, and its claim lapses. A shutdown stores such a run as `cancelled`, as a cancel does.
+Three rules keep every other run from being continued when its approval could not be marked:
+
+- The stored run says that it is over (`over` in its payload): a cancel ended it, or its steps
+  after the approval came to their end. No node claims the approval of such a run while its record
+  is in the run history, also after a restart. A decision on its approval resumes nothing
+  (`ErrRunOver`, answered as `409`). A run that is stored as `cancelled` without `over`, and whose
+  approval was never claimed, was cancelled by a controller of an earlier release: it is over too.
+- A node that takes over a lapsed claim leaves the run alone when the run stored the approval of a
+  later gate: the steps in between are done, and the later approval holds what is left. When the
+  checkpoint cannot be read at that moment, the node changes nothing, and a later recovery tries again.
+- A node remembers each approval whose steps are over but which it could not mark. It never claims
+  that approval again, and each of its recovery sweeps tries the mark again.
+
+A run whose approval expires stays as it is when it had ended before.
+
+Steps can run a second time in these cases. The lease of a claim counts from the resume and is not
+renewed, so it must be longer than the steps after a gate: when two nodes run them and both claims
+have lapsed, a cancel ends the steps on its own node only. A shutdown at the moment a run ends
+does not tell whether a step was cut short. A node that stops when neither the approval nor the run
+could be stored leaves nothing that tells. A node of an earlier release does not know `over`.
 
 ### Restart and recovery
 
 `(*Engine).RecoverApprovals` runs when the controller starts and then every 30 seconds on
-every node. It expires approvals past their deadline (`ExpireDue`) and fails their runs,
-and resumes decided approvals whose claim is absent or older than the lease
+every node. It marks the approvals the node could not mark before (see above), expires
+approvals past their deadline (`ExpireDue`) and fails their runs, and resumes decided approvals whose claim is absent or older than the lease
 (`ListUnresumed`). The store's compare-and-set decides which node acts on each approval.
 
 - A node that dies mid-resume leaves its claim. Once the lease (default 10 minutes,
