@@ -54,6 +54,7 @@ function makeScript(overrides: Partial<ScriptMetadata> = {}): ScriptMetadata {
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
     idempotent: true,
+    timeout: 0,
     run_pick: false,
     ...overrides,
   }
@@ -412,6 +413,9 @@ describe('RunPanel — the run workflow state', () => {
       expect(screen.getByTestId('run-workflow-state')).toHaveTextContent(
         'has not been published or approved by a person with a tap',
       ),
+    )
+    expect(screen.getByTestId('run-workflow-state')).toHaveTextContent(
+      'a person with script:publish publishes it with "Publish a script version" on the Scripts page',
     )
     expect(screen.queryByTestId('run-workflow-publish-btn')).not.toBeInTheDocument()
     fireEvent.change(screen.getByRole('textbox', { name: /target selector/i }), {

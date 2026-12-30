@@ -11,10 +11,14 @@
  *
  * Security A9.1: script names and descriptions are untrusted-origin data.
  * Every value reaches the DOM as a JSX text node — never dangerouslySetInnerHTML.
+ *
+ * "Publish a script version" opens PublishPanel above the list, whatever the list
+ * answered: script:publish does not include reading the library.
  */
 import { useState } from 'react'
 import { formatScriptVersion, useScriptList, type ScriptMetadata } from './useScripts.ts'
 import RunPanel from './RunPanel.tsx'
+import PublishPanel from './PublishPanel.tsx'
 import ScriptPrivilegePanel from './ScriptPrivilegePanel.tsx'
 import ScriptApprovalPanel from './ScriptApprovalPanel.tsx'
 import LibraryModePanel from './LibraryModePanel.tsx'
@@ -41,7 +45,7 @@ function ScriptsEmpty() {
     <div className="notice empty" data-testid="scripts-empty">
       <div className="ic">◍</div>
       <h3>No scripts in the library</h3>
-      <p>The script library is empty. Add scripts via the controller CLI.</p>
+      <p>The script library is empty. Add a script with “Publish a script version” on the Scripts page.</p>
     </div>
   )
 }
@@ -91,8 +95,20 @@ function ApprovalsSection({ scriptId }: { scriptId: string | null }) {
 }
 
 export default function ScriptsView() {
-  const { scripts, loading, error, retry } = useScriptList()
-  const [selectedScript, setSelectedScript] = useState<ScriptMetadata | null>(null)
+  const { scripts, loading, error, refreshError, retry, refresh } = useScriptList()
+  // The selected script is read from the current list, so the panels get a new version.
+  const [selectedId, setSelectedId] = useState<string | null>(null)
+  const selectedScript = scripts.find((s) => s.id === selectedId) ?? null
+  // The publish form while it is open; `from` is the script it opens a new version of.
+  const [publishForm, setPublishForm] = useState<{ from: ScriptMetadata | null } | null>(null)
+  // How often each script was published here, or may have been. The run panel reads its state again when it rises.
+  const [publishes, setPublishes] = useState<ReadonlyMap<string, number>>(new Map())
+  // The version the open publish form's script has in the list now.
+  const source = publishForm?.from ?? null
+  const sourceVersion =
+    source === null
+      ? null
+      : formatScriptVersion(scripts.find((s) => s.id === source.id)?.version ?? source.version)
   const [showHistory, setShowHistory] = useState(false)
   // The tenant of the last run started here: Run history opens on it.
   const [lastRunTenant, setLastRunTenant] = useState('')
@@ -102,8 +118,14 @@ export default function ScriptsView() {
   const runPickOnly = scripts.some((s) => s.run_pick)
 
   function handleRowClick(script: ScriptMetadata) {
-    setSelectedScript((prev) => (prev?.id === script.id ? null : script))
+    setSelectedId((prev) => (prev === script.id ? null : script.id))
     setShowHistory(false)
+  }
+
+  function handlePublished(id: string) {
+    // Counted by id: the selection may have changed while the publish was under way.
+    setPublishes((prev) => new Map(prev).set(id, (prev.get(id) ?? 0) + 1))
+    refresh()
   }
 
   return (
@@ -120,12 +142,29 @@ export default function ScriptsView() {
             className={showHistory ? 'wf-btn' : 'wf-btn-secondary'}
             onClick={() => {
               setShowHistory((v) => !v)
-              setSelectedScript(null)
+              setSelectedId(null)
             }}
             data-testid="toggle-history-btn"
           >
             {showHistory ? 'Close history' : 'Run history'}
           </button>
+          <button
+            type="button"
+            className="wf-btn-secondary"
+            disabled={publishForm !== null}
+            onClick={() => setPublishForm({ from: null })}
+          >
+            Publish a script version
+          </button>
+          {selectedScript !== null && publishForm === null && (
+            <button
+              type="button"
+              className="wf-btn-secondary"
+              onClick={() => setPublishForm({ from: selectedScript })}
+            >
+              Publish a new version of {selectedScript.name}
+            </button>
+          )}
           {!runPickOnly && (
             <button
               type="button"
@@ -143,7 +182,27 @@ export default function ScriptsView() {
           )}
         </div>
 
+        {publishForm !== null && (
+          <PublishPanel
+            from={publishForm.from}
+            listedVersion={sourceVersion}
+            onClose={() => setPublishForm(null)}
+            onPublished={handlePublished}
+          />
+        )}
+
         {showHistory && <RunsView initialTenant={lastRunTenant} />}
+
+        {refreshError !== null && (
+          <div className="ptool" role="alert" data-testid="scripts-refresh-error">
+            <span className="cfg-validation-err">
+              The list could not be read again, so it may be out of date: {refreshError}
+            </span>
+            <button type="button" className="wf-btn-secondary" onClick={refresh}>
+              Try again
+            </button>
+          </div>
+        )}
 
         {loading ? (
           <LoadingRows />
@@ -167,7 +226,7 @@ export default function ScriptsView() {
                 <ScriptRow
                   key={s.id}
                   script={s}
-                  selected={selectedScript?.id === s.id}
+                  selected={selectedId === s.id}
                   onClick={() => handleRowClick(s)}
                 />
               ))}
@@ -179,7 +238,8 @@ export default function ScriptsView() {
       {selectedScript !== null && (
         <RunPanel
           script={selectedScript}
-          onClose={() => setSelectedScript(null)}
+          publishSeq={publishes.get(selectedScript.id) ?? 0}
+          onClose={() => setSelectedId(null)}
           onStarted={setLastRunTenant}
         />
       )}

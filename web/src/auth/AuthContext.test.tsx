@@ -661,6 +661,47 @@ describe('AuthProvider — step-up (Story #2786)', () => {
   })
 })
 
+describe('AuthProvider — step-up replay with no answer', () => {
+  it('makes apiFetch reject with the network error when the modal is closed', async () => {
+    const lost = new TypeError('Failed to fetch')
+    let calls = 0
+    vi.stubGlobal('navigator', {
+      credentials: { get: vi.fn().mockResolvedValue(makePublicKeyCredential()) },
+    })
+    fetchMock.mockImplementation((input) => {
+      const url = String(input)
+      if (url.includes('presence/begin')) {
+        return Promise.resolve(jsonResponse(200, envelope({ publicKey: { challenge: 'Y2g', allowCredentials: [] } })))
+      }
+      if (url.includes('presence/finish')) {
+        return Promise.resolve(jsonResponse(200, envelope({ presence_token: 't' })))
+      }
+      if (url !== '/api/v1/thing') return Promise.resolve(jsonResponse(200))
+      if (++calls > 1) return Promise.reject(lost)
+      return Promise.resolve(
+        jsonResponse(401, {}, {
+          'WWW-Authenticate': 'CFGMS-StepUp realm="cfgms", required="strong", presence="required"',
+        }),
+      )
+    })
+    render(
+      <AuthProvider>
+        <Probe />
+      </AuthProvider>,
+    )
+
+    const request = apiFetch('/api/v1/thing', { method: 'POST' })
+    const outcome = expect(request).rejects.toBe(lost)
+    const verify = await screen.findByTestId('step-up-verify-btn')
+    act(() => verify.click())
+    await screen.findByTestId('step-up-error')
+    act(() => screen.getByTestId('step-up-cancel-btn').click())
+
+    await outcome
+    expect(screen.queryByTestId('step-up-overlay')).not.toBeInTheDocument()
+  })
+})
+
 describe('AuthProvider — tenant crossing (Story #4723)', () => {
   const crossingHeaders = { 'WWW-Authenticate': 'CFGMS-StepUp realm="cfgms", required="tenant-crossing"' }
   const challengeBody = {
