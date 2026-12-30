@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   web UI has a Runs of select, opens on the tenant of the last run and has pages; `GET /api/v1/runs`
   takes `?tenant=`. Without a tenant the list is the same as before. `cfg steward run-result
   --device` with a device the run has no job for is now an error.
+- The web Scripts view publishes a script version into your own tenant's library with one
+  passkey tap: **Publish a script version**, or **Publish a new version of** a selected script.
+  `cfg` is not needed.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
   (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
