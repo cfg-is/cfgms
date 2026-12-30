@@ -160,14 +160,21 @@ func (s *Server) handleGetSubjectRoles(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var roles []RoleInfo
-	for _, role := range resp.Roles {
-		roles = append(roles, RoleInfo{
-			ID:          role.Id,
-			Name:        role.Name,
-			Description: role.Description,
-			Permissions: role.PermissionIds,
-			TenantID:    role.TenantId,
-		})
+	for _, assigned := range resp.Roles {
+		// The assigned roles come from this node's memory, which misses a set or a limit
+		// that another node changed: each is shown as the store holds it now.
+		stored, err, storeErr := s.getStoredRole(r.Context(), assigned.Id)
+		if storeErr != nil {
+			s.logger.Error("Failed to read a role of the subject from the store",
+				"role_id", logging.SanitizeLogValue(assigned.Id),
+				"error", logging.SanitizeLogValue(storeErr.Error()))
+			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to get subject roles", "STORE_ERROR")
+			return
+		}
+		if err != nil || stored.Role == nil {
+			continue // deleted since the assignments were read
+		}
+		roles = append(roles, roleInfoOf(stored.Role, stored.Role.QuerySetId))
 	}
 
 	s.writeSuccessResponse(w, roles)

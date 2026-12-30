@@ -62,6 +62,7 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"PUT", "/api/v1/rbac/roles/test-id", "rbac:update-role"},
 	{"DELETE", "/api/v1/rbac/roles/test-id", "rbac:delete-role"},
 	{"PUT", "/api/v1/rbac/roles/test-id/query-set", "rbac:update-role"},
+	{"PUT", "/api/v1/rbac/roles/test-id/query-limit", "rbac:update-role"},
 	{"GET", "/api/v1/rbac/query-sets", "rbac:list-query-sets"},
 	{"GET", "/api/v1/rbac/query-sets/kinds", "rbac:list-query-sets"},
 	{"GET", "/api/v1/rbac/query-sets/test-id", "rbac:read-query-set"},

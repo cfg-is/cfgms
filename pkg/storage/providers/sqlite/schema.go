@@ -226,10 +226,10 @@ func backfillStewardColumns(ctx context.Context, db *sql.DB) error {
 	})
 }
 
-// backfillRoleQuerySet adds rbac_roles.query_set_id to a database created
-// without it. Existing rows get the default, and an earlier version, which does
-// not name the column, still opens and writes the table.
-func backfillRoleQuerySet(ctx context.Context, db *sql.DB) error {
+// backfillRoleQueryColumns adds rbac_roles.query_set_id and query_limit to a
+// database created without them. Existing rows get the defaults, and an earlier
+// version, which does not name the columns, still opens and writes the table.
+func backfillRoleQueryColumns(ctx context.Context, db *sql.DB) error {
 	exists, err := tableExists(ctx, db, "rbac_roles")
 	if err != nil {
 		return fmt.Errorf("sqlite: role back-fill probe failed: %w", err)
@@ -239,6 +239,7 @@ func backfillRoleQuerySet(ctx context.Context, db *sql.DB) error {
 	}
 	return addMissingColumns(ctx, db, "rbac_roles", []columnDDL{
 		{"query_set_id", `ALTER TABLE rbac_roles ADD COLUMN query_set_id TEXT NOT NULL DEFAULT 'minimal-technician'`},
+		{"query_limit", `ALTER TABLE rbac_roles ADD COLUMN query_limit INTEGER NOT NULL DEFAULT 60`},
 	})
 }
 
@@ -706,7 +707,7 @@ func runSchemaBackfills(ctx context.Context, db *sql.DB) error {
 		backfillCaseColumns,
 		backfillCommandDeliveryColumns,
 		backfillPendingRefreshCSR,
-		backfillRoleQuerySet,
+		backfillRoleQueryColumns,
 	}
 	for _, backfill := range backfills {
 		if err := backfill(ctx, db); err != nil {
@@ -852,7 +853,8 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			inheritance_type INTEGER NOT NULL DEFAULT 0,
 			created_at       INTEGER NOT NULL DEFAULT 0,
 			updated_at       INTEGER NOT NULL DEFAULT 0,
-			query_set_id     TEXT NOT NULL DEFAULT 'minimal-technician'
+			query_set_id     TEXT NOT NULL DEFAULT 'minimal-technician',
+			query_limit      INTEGER NOT NULL DEFAULT 60
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_rbac_roles_tenant_id      ON rbac_roles(tenant_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_rbac_roles_is_system_role  ON rbac_roles(is_system_role)`,

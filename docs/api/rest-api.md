@@ -2031,6 +2031,9 @@ ID or a list of more than 100 is refused with `400 VALIDATION_ERROR`. An empty o
 **Query set:** `query_set_id` is optional; a role created without it has
 `minimal-technician`. See [Query sets](#query-sets).
 
+**Query limit:** `query_limit` is optional, 1 to 6000; a role created without it, or with 0,
+has 60. Another value is `400 INVALID_QUERY_LIMIT`. See [Query limit](#query-limit).
+
 A refused request stores nothing.
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
@@ -2072,7 +2075,7 @@ request
 
 - `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
   and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
-  read-only
+  read-only, except for the [query limit](#query-limit) of a default tenant role
 
 **Justification:** as for `POST /api/v1/rbac/roles`.
 
@@ -2085,7 +2088,10 @@ time are carried over from the stored role.
 **Request Body:** `name`, `description` and `permissions`, validated as for
 POST /api/v1/rbac/roles, and optionally `query_set_id`. They replace the stored values. An ID
 that is not listed is refused also when the role already holds it: leave it out to remove it.
-Without `query_set_id`, or with an empty one, the role keeps its query set.
+Without `query_set_id`, or with an empty one, the role keeps its query set. An update does
+not change the query limit: a `query_limit` that is neither 0 nor the stored value is
+`400 INVALID_QUERY_LIMIT`. Change it with
+[`PUT /api/v1/rbac/roles/{id}/query-limit`](#query-limit).
 
 #### DELETE /api/v1/rbac/roles/{id}
 
@@ -2098,7 +2104,7 @@ Delete a role of the caller's own tenant or a tenant below it.
 
 - `id` (path): Role ID: letters, digits, `-` and `_`. The ID of a built-in role holds a `.`
   and is refused with `400 VALIDATION_ERROR`: built-in roles, the system roles included, are
-  read-only
+  read-only, except for the [query limit](#query-limit) of a default tenant role
 
 **Justification:** as for `POST /api/v1/rbac/roles`.
 
@@ -2155,6 +2161,9 @@ tenant or of a tenant above it; any other ID is `400 INVALID_QUERY_SET`, with th
 as an ID that does not exist. A set that a role uses is not deleted
 (`409 QUERY_SET_IN_USE`). Deleting a tenant deletes its sets.
 
+A create that names a tenant that does not exist is `400 INVALID_QUERY_SET`; a caller whose
+scope does not hold the named ID gets the scope refusal instead.
+
 **People only:** a script relay run and every other automation caller is refused with
 `403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set or changes the set
 of a role, whatever its permission list says.
@@ -2178,6 +2187,50 @@ overwritten.
 
 With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
 `cfg role set-query-set <role-id> --query-set <set-id> --justification <text>`.
+
+#### Query limit
+
+Every role has a query limit (`query_limit` in the role create, read, list and update bodies
+and in `GET /api/v1/rbac/subjects/{id}/roles`): the number of questions one holder of the
+role may ask in a minute, 1 to 6000, 60 unless another is chosen. The limit is stored and
+managed now; the question service that counts questions is the part that enforces it.
+
+**`PUT /api/v1/rbac/roles/{id}/query-limit`** changes the limit of a role and nothing else,
+with the body `{"query_limit": 120}`. It takes `rbac:update-role` with a presence tap, a
+`X-Justification` header (10 to 1000 characters) and the tenant rules of a role update;
+system roles are refused, and so is an automation caller (`403 INSUFFICIENT_PERMISSIONS`).
+A value outside 1 to 6000 or an unknown body field is `400 INVALID_QUERY_LIMIT`. The stored
+value given again is `200` and nothing is written. When the limit was changed by someone
+else in between, the answer is `409 QUERY_LIMIT_CONFLICT` and nothing changes.
+
+**Audit:** `role.query_limit_change`, with the previous limit, the new limit and the
+justification, is stored before the change, and a failure record follows when the change is
+not made. When it cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE`. A
+role create with a limit other than 0 or 60 needs a person and is recorded the same way (previous
+limit 0); when it also names a query set, the one record is `role.query_set_change` and
+holds both.
+
+With `cfg`: `cfg role set-query-limit <role-id> --per-minute <n> --justification <text>`;
+`cfg role assigned --account <username>` shows the set and limit of each role.
+
+**Agent role:** each new tenant gets the default role Tenant Agent
+(`<tenant>.tenant.agent`): read-only, query set `agent-default`, 600 per minute. The limit of a
+default tenant role can be changed as above; its name, permissions and query set cannot. For
+an existing tenant a person creates a role with that set and limit with
+`POST /api/v1/rbac/roles` (no `cfg` command creates an RBAC role):
+
+```json
+{"name": "Agent", "tenant_id": "<tenant-id>",
+ "permissions": ["steward.read", "config.read", "module.read", "tenant.read"],
+ "query_set_id": "agent-default", "query_limit": 600}
+```
+
+To give an existing custom role that set and limit:
+
+```bash
+cfg role set-query-set <role-id> --query-set agent-default --justification "<text>"
+cfg role set-query-limit <role-id> --per-minute 600 --justification "<text>"
+```
 
 ### API Key Management
 

@@ -16,7 +16,8 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
-// roleReloadTimeout bounds the reload of a role after its query set was changed.
+// roleReloadTimeout bounds the reload of a role after its query set or limit was
+// changed.
 const roleReloadTimeout = 10 * time.Second
 
 // SetRoleQuerySet changes the query set of a role from previous to next and nothing
@@ -28,16 +29,33 @@ const roleReloadTimeout = 10 * time.Second
 // write does not depend on ctx, and its failure is only logged: a reader of the query
 // set reads the store.
 func (m *Manager) SetRoleQuerySet(ctx context.Context, roleID, previous, next string) error {
+	return m.changeRole(ctx, roleID, "query set", func() error {
+		return m.rbacStore.SetRoleQuerySet(ctx, roleID, previous, next)
+	})
+}
+
+// SetRoleQueryLimit is SetRoleQuerySet for the query limit of a role. When the role
+// does not have the limit previous it returns business.ErrRoleQueryLimitChanged.
+func (m *Manager) SetRoleQueryLimit(ctx context.Context, roleID string, previous, next int32) error {
+	return m.changeRole(ctx, roleID, "query limit", func() error {
+		return m.rbacStore.SetRoleQueryLimit(ctx, roleID, previous, next)
+	})
+}
+
+// changeRole makes a change of one field of a role in the store and then reloads the
+// role into this node's memory. changed names the field in the log.
+func (m *Manager) changeRole(ctx context.Context, roleID, changed string, change func() error) error {
 	if m.rbacStore == nil {
 		return errors.New("no RBAC store")
 	}
-	if err := m.rbacStore.SetRoleQuerySet(ctx, roleID, previous, next); err != nil {
+	if err := change(); err != nil {
 		return err
 	}
 	reloadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), roleReloadTimeout)
 	defer cancel()
 	if err := m.ReloadRole(reloadCtx, roleID); err != nil {
-		slog.Warn("rbac: failed to reload a role after its query set was changed",
+		slog.Warn("rbac: failed to reload a role after it was changed",
+			"changed", changed,
 			"role_id", logging.SanitizeLogValue(roleID),
 			"error", logging.SanitizeLogValue(err.Error()))
 	}

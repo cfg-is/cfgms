@@ -28,13 +28,11 @@ import (
 )
 
 // Query sets: the shipped sets of features/controller/osquery and the custom
-// sets of a tenant. The set of a role is stored here and in handlers_rbac.go; no
-// handler or service enforces it yet.
+// sets of a tenant. The set and the question limit of a role are stored here and in
+// handlers_rbac.go; no handler or service enforces them yet.
 
 const (
 	querySetMaxBody = 64 << 10
-	// maxQuerySetsPerTenant bounds the custom sets of one tenant.
-	maxQuerySetsPerTenant = 200
 	// roleChangeTimeout bounds a store write that no longer depends on the request.
 	roleChangeTimeout = 30 * time.Second
 
@@ -42,6 +40,7 @@ const (
 	querySetAuditUpdate  = "query_set.update"
 	querySetAuditDelete  = "query_set.delete"
 	roleQuerySetAudit    = "role.query_set_change"
+	roleQueryLimitAudit  = "role.query_limit_change"
 	querySetResourceType = "query_set"
 )
 
@@ -476,6 +475,9 @@ func (s *Server) saveQuerySet(w http.ResponseWriter, r *http.Request, store busi
 		s.writeErrorResponse(w, http.StatusConflict, "Query set was changed; read it again", "VERSION_CONFLICT")
 	case errors.Is(err, business.ErrQuerySetNameTaken):
 		s.writeErrorResponse(w, http.StatusConflict, "The tenant has another query set with this name", "QUERY_SET_NAME_TAKEN")
+	case errors.Is(err, business.ErrQuerySetLimit):
+		s.writeErrorResponse(w, http.StatusConflict,
+			"A tenant holds at most "+strconv.Itoa(business.MaxQuerySetsPerTenant)+" query sets; delete one that no role uses", "QUERY_SET_LIMIT")
 	case err != nil:
 		s.querySetFailure(w, "Failed to save query set", err)
 	default:
@@ -485,9 +487,8 @@ func (s *Server) saveQuerySet(w http.ResponseWriter, r *http.Request, store busi
 
 // newQuerySetTenant returns the tenant that owns a set to be created: requested, or the
 // tenant of the session, which for a root caller is the root tenant. It writes the
-// refusal and returns false when the caller may not create there or the tenant holds
-// the most sets it may.
-func (s *Server) newQuerySetTenant(w http.ResponseWriter, r *http.Request, store business.RBACStore, requested string) (string, bool) {
+// refusal and returns false when the caller may not create there.
+func (s *Server) newQuerySetTenant(w http.ResponseWriter, r *http.Request, requested string) (string, bool) {
 	own, _ := callerOwnTenant(r.Context())
 	tenantID := cmp.Or(requested, own)
 	if tenantID == "" {
@@ -501,14 +502,19 @@ func (s *Server) newQuerySetTenant(w http.ResponseWriter, r *http.Request, store
 		}
 		return "", false
 	}
-	held, err := store.ListQuerySets(r.Context(), tenantID)
-	if err != nil {
-		s.querySetFailure(w, "Failed to list query sets", err)
+	// Asked only of a caller whose scope holds the tenant: the answer says whether it exists.
+	// A tenant that is deleted between this and the write is not noticed.
+	if s.tenantManager == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Tenant service not available", "SERVICE_UNAVAILABLE")
 		return "", false
 	}
-	if len(held) >= maxQuerySetsPerTenant {
-		s.writeErrorResponse(w, http.StatusConflict,
-			"A tenant holds at most "+strconv.Itoa(maxQuerySetsPerTenant)+" query sets; delete one that no role uses", "QUERY_SET_LIMIT")
+	_, err := s.tenantManager.GetTenant(r.Context(), tenantID)
+	if errors.Is(err, tenant.ErrTenantNotFound) {
+		s.writeErrorResponse(w, http.StatusBadRequest, "Tenant does not exist", "INVALID_QUERY_SET")
+		return "", false
+	}
+	if err != nil {
+		s.querySetFailure(w, "Failed to read the tenant", err)
 		return "", false
 	}
 	return tenantID, true
@@ -528,7 +534,7 @@ func (s *Server) handleCreateQuerySet(w http.ResponseWriter, r *http.Request) {
 	if !s.checkQuerySetContent(w, set) {
 		return
 	}
-	if set.TenantID, ok = s.newQuerySetTenant(w, r, store, request.TenantID); !ok {
+	if set.TenantID, ok = s.newQuerySetTenant(w, r, request.TenantID); !ok {
 		return
 	}
 	now := time.Now().UTC()
@@ -656,20 +662,15 @@ func (s *Server) handleSetRoleQuerySet(w http.ResponseWriter, r *http.Request) {
 	var request struct {
 		QuerySetID string `json:"query_set_id"`
 	}
-	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, querySetMaxBody))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&request); err != nil || request.QuerySetID == "" {
+	if err := decodeRoleSetting(w, r, &request); err != nil || request.QuerySetID == "" {
 		s.writeErrorResponse(w, http.StatusBadRequest, "query_set_id is required", "INVALID_QUERY_SET")
 		return
 	}
-	if _, ok := s.requireRoleJustification(w, r); !ok {
-		return
-	}
-	roleID := mux.Vars(r)["id"]
-	role, ok := s.loadRoleForWrite(w, r, roleID, callerTenantFilter(r.Context()), "modified")
+	role, _, ok := s.loadRoleForSetting(w, r)
 	if !ok {
 		return
 	}
+	roleID := role.Id
 	previous, ok := s.authorizeRoleSetChange(w, r, role, request.QuerySetID)
 	if !ok {
 		return
@@ -682,11 +683,74 @@ func (s *Server) handleSetRoleQuerySet(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// decodeRoleSetting reads the body of a route that changes one setting of a role into
+// request. An unknown field is an error.
+func decodeRoleSetting(w http.ResponseWriter, r *http.Request, request any) error {
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, querySetMaxBody))
+	decoder.DisallowUnknownFields()
+	return decoder.Decode(request)
+}
+
+// loadRoleForSetting checks the justification of a change of one setting of a role and
+// loads the role the caller may change (loadRoleForWrite), or writes the refusal.
+func (s *Server) loadRoleForSetting(w http.ResponseWriter, r *http.Request) (*common.Role, string, bool) {
+	justification, ok := s.requireRoleJustification(w, r)
+	if !ok {
+		return nil, "", false
+	}
+	role, ok := s.loadRoleForWrite(w, r, mux.Vars(r)["id"], callerTenantFilter(r.Context()), "modified")
+	return role, justification, ok
+}
+
+// writeInvalidQueryLimit answers a query limit that a role cannot be given.
+func (s *Server) writeInvalidQueryLimit(w http.ResponseWriter, message string) {
+	s.writeErrorResponse(w, http.StatusBadRequest, message, "INVALID_QUERY_LIMIT")
+}
+
+// queryLimitRangeText says which limits a role may have.
+var queryLimitRangeText = "query_limit must be a number from 1 to " + strconv.Itoa(int(business.MaxQueryLimit))
+
+// handleSetRoleQueryLimit handles PUT /api/v1/rbac/roles/{id}/query-limit. It
+// changes the query limit of a role and nothing else.
+func (s *Server) handleSetRoleQueryLimit(w http.ResponseWriter, r *http.Request) {
+	if s.rbacService == nil || s.rbacManager == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "RBAC service not available", "SERVICE_UNAVAILABLE")
+		return
+	}
+	var request struct {
+		QueryLimit int32 `json:"query_limit"`
+	}
+	if err := decodeRoleSetting(w, r, &request); err != nil || !business.ValidQueryLimit(request.QueryLimit) {
+		s.writeInvalidQueryLimit(w, queryLimitRangeText)
+		return
+	}
+	role, justification, ok := s.loadRoleForSetting(w, r)
+	if !ok {
+		return
+	}
+	previous, next := role.QueryLimit, request.QueryLimit
+	if next != previous {
+		made, err := s.auditedChange(w, r, querySetAuditEvent{roleQueryLimitAudit, role.TenantId, "role", role.Id, map[string]any{
+			"previous_query_limit": previous, "new_query_limit": next, "justification": justification,
+		}}, func(ctx context.Context) error {
+			return s.rbacManager.SetRoleQueryLimit(ctx, role.Id, previous, next)
+		})
+		if !made {
+			return
+		}
+		if err != nil {
+			s.writeRoleWriteError(w, "Failed to set the query limit of the role", role.Id, err)
+			return
+		}
+	}
+	s.writeSuccessResponse(w, map[string]any{"id": role.Id, "query_limit": next})
+}
+
 // changeRole runs write on a stored role as writeRoleWithQuerySet does, and writes every
 // refusal and failure, with message for the 500. It reports whether the change was made.
 func (s *Server) changeRole(w http.ResponseWriter, r *http.Request, message string, role *common.Role, previous, next string,
 	write func(context.Context) error) bool {
-	made, err := s.writeRoleWithQuerySet(w, r, role.TenantId, role.Id, previous, next, write)
+	made, err := s.writeRoleWithQuerySet(w, r, role.TenantId, role.Id, previous, next, 0, write)
 	if made && err != nil {
 		s.writeRoleWriteError(w, message, role.Id, err)
 	}
@@ -707,12 +771,14 @@ func (s *Server) requireRoleJustification(w http.ResponseWriter, r *http.Request
 }
 
 // writeRoleWithQuerySet runs write, which creates or updates a role, with the context
-// of roleChangeContext. When next names a set and is not previous (empty for a new
-// role), the change of the set needs a justification and a person, and is audited
-// first. It reports false when a response was written.
+// of roleChangeContext. A change needs a justification and a person, and is audited
+// first, in one event: next names a set and is not previous (empty for a new role), or
+// limit is the limit of a new role that is not the default (0 otherwise). It reports
+// false when a response was written.
 func (s *Server) writeRoleWithQuerySet(w http.ResponseWriter, r *http.Request, tenantID, roleID, previous, next string,
-	write func(context.Context) error) (bool, error) {
-	if next == "" || next == previous {
+	limit int32, write func(context.Context) error) (bool, error) {
+	namesSet := next != "" && next != previous
+	if !namesSet && limit == 0 {
 		ctx, cancel := roleChangeContext(r, tenantID)
 		defer cancel()
 		return true, write(ctx)
@@ -725,7 +791,13 @@ func (s *Server) writeRoleWithQuerySet(w http.ResponseWriter, r *http.Request, t
 	if !ok {
 		return false, nil
 	}
-	return s.auditedChange(w, r, querySetAuditEvent{roleQuerySetAudit, tenantID, "role", roleID, map[string]any{
-		"previous_query_set": previous, "new_query_set": next, "justification": justification,
-	}}, write)
+	action, details := roleQueryLimitAudit, map[string]any{"justification": justification}
+	if limit != 0 {
+		details["previous_query_limit"], details["new_query_limit"] = int32(0), limit
+	}
+	if namesSet {
+		action = roleQuerySetAudit
+		details["previous_query_set"], details["new_query_set"] = previous, next
+	}
+	return s.auditedChange(w, r, querySetAuditEvent{action, tenantID, "role", roleID, details}, write)
 }
