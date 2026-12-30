@@ -555,7 +555,7 @@ not raw bytes). Checksum renders in the monospace token, truncated to 16 chars
 with the full value available on hover (title attribute). Each Download cell
 links to `GET /api/v1/installer/download/{platform}/{arch}` — the public
 endpoint that returns a tar.gz package including the binary and an install
-README.
+README. The package holds no launcher.
 
 **Download scope disclosure.** The table rows are tenant-scoped
 (`handleListInstallerArtifacts` reads `ctxkeys.TenantID`) but the download
@@ -580,14 +580,18 @@ password-type registration-token input, and a read-only assembled-command
 output with a copy button. The operator pastes in a registration token they
 already hold (minted via `cfg` CLI) and the page assembles a copy-paste
 one-liner. The binary name matches `installerFilename` and the `sudo` prefix
-matches `readmeText` (both in `handlers_installer.go`); the subcommand and
-flags come from `buildInstallCommand` in `cmd/steward/main.go`, which the
-packaged `README.txt` does not spell out:
+and the flags match `readmeText` (both in `handlers_installer.go`); the
+subcommand and flags come from `buildInstallCommand` in `cmd/steward/main.go`.
+The command runs in the directory of the steward binary in the extracted
+package, so the CA files are one directory up. The steps above the form
+(`assembler-preparation`) say what to put in place first: the launcher, which
+the package does not hold, execute permission on Linux and macOS, and the OS
+user `cfgms` on Linux:
 
 | Platform | Assembled command |
 |---|---|
-| `linux` / `darwin` | `CFGMS_TOKEN_FILE=$(sudo mktemp) && printf '%s' '{token}' \| sudo tee "$CFGMS_TOKEN_FILE" >/dev/null && sudo ./cfgms-steward-{arch} install --regtoken-file "$CFGMS_TOKEN_FILE" --controller-url {origin}; sudo rm -f "$CFGMS_TOKEN_FILE"` |
-| `windows` (elevated PowerShell) | `$f = Join-Path $env:TEMP 'cfgms-regtoken'; New-Item -ItemType File -Path $f -Force \| Out-Null; icacls $f /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' \| Out-Null; Set-Content -LiteralPath $f -Value '{token}' -NoNewline; .\cfgms-steward-{arch}.exe install --regtoken-file $f --controller-url {origin}; Remove-Item -LiteralPath $f -Force` |
+| `linux` / `darwin` | `CFGMS_CA_FP=$(grep . ../ca.fingerprint) && CFGMS_TOKEN_FILE=$(sudo mktemp) && printf '%s' '{token}' \| sudo tee "$CFGMS_TOKEN_FILE" >/dev/null && sudo ./cfgms-steward-{arch} install --regtoken-file "$CFGMS_TOKEN_FILE" --controller-url {origin} --controller-ca ../ca.crt --fingerprint "$CFGMS_CA_FP"; sudo rm -f "$CFGMS_TOKEN_FILE"` |
+| `windows` (elevated PowerShell) | `$f = Join-Path $env:TEMP ([IO.Path]::GetRandomFileName()); New-Item -ItemType File -Path $f -Force \| Out-Null; icacls $f /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' \| Out-Null; icacls $f /setowner '*S-1-5-32-544' \| Out-Null; Set-Content -LiteralPath $f -Value '{token}' -NoNewline; .\cfgms-steward-{arch}.exe install --regtoken-file $f --controller-url {origin} --controller-ca ..\ca.crt --fingerprint (Get-Content ..\ca.fingerprint); Remove-Item -LiteralPath $f -Force` |
 
 The `install` subcommand and the `--regtoken-file` / `--controller-url` flag
 names are those of the real steward CLI (`buildInstallCommand` in
@@ -595,7 +599,8 @@ names are those of the real steward CLI (`buildInstallCommand` in
 root/admin-only temp file through shell builtins only, so it never appears in a
 process argument list, and the temp file is removed afterwards. `sudo mktemp`
 creates a root-owned 0600 file; on Windows the ACL is restricted to SYSTEM and
-BUILTIN\Administrators before the token is written. The Windows command must be
+BUILTIN\Administrators and the owner is set to Administrators before the token
+is written. The Windows command must be
 run in an elevated PowerShell; `cmd.exe` is not supported.
 
 `{origin}` is `window.location.origin` (the controller's own URL). The copy

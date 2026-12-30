@@ -94,7 +94,8 @@ var installerCmd = &cobra.Command{
 var installerUploadCmd = &cobra.Command{
 	Use:   "upload <file>",
 	Short: "Upload an installer artifact to the controller",
-	Long: `Upload a platform-specific installer artifact to the controller.
+	Long: `Upload the steward binary of one platform to the controller. The install package of
+that platform holds the upload of the root tenant. An MSI or a .pkg is not a steward binary.
 
 Streams the file to PUT /api/v1/installer/artifacts/{platform}/{arch} using
 the admin bundle mTLS auth. Prints the uploaded size and SHA-256 checksum on success.
@@ -107,8 +108,8 @@ the same version); to undo a release, re-sign the older code under a higher vers
   go run ./scripts/sign-steward-binary --installer <file> <version> <platform> <arch> > installer.sig
 
 Examples:
-  cfg installer upload steward-windows-amd64.exe --platform windows --arch amd64 --version v0.9.41 --signature installer.sig
-  cfg installer upload steward-darwin-arm64.pkg --platform darwin --arch arm64 --version v0.9.41 --signature installer.sig`,
+  cfg installer upload cfgms-steward.exe --platform windows --arch amd64 --version v0.9.41 --signature installer.sig
+  cfg installer upload cfgms-steward --platform darwin --arch arm64 --version v0.9.41 --signature installer.sig`,
 	Args: cobra.ExactArgs(1),
 	RunE: runInstallerUpload,
 }

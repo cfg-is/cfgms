@@ -715,6 +715,83 @@ func TestHandleDownloadInstallPackage_WithoutCA(t *testing.T) {
 	assert.Contains(t, files, "installer/README.txt")
 }
 
+// TestInstallPackageReadme_NamesWhatInstallNeeds downloads the package for each platform
+// and checks that its README names what the package lacks and what an install needs.
+func TestInstallPackageReadme_NamesWhatInstallNeeds(t *testing.T) {
+	download := func(t *testing.T, platform string, withCA bool) map[string][]byte {
+		t.Helper()
+		server, store := setupTestServerWithBlobStore(t)
+		if withCA {
+			caPath := t.TempDir()
+			server.certManager, _ = setupTestCertManager(t, caPath)
+			server.cfg.Certificate = &config.CertificateConfig{CAPath: caPath}
+		}
+		artifact := []byte("steward-binary-" + platform)
+		require.NoError(t, store.PutBlob(
+			context.Background(),
+			blob.BlobKey{TenantID: testRootTenantID, Namespace: "installers", Name: platform + "-amd64"},
+			bytes.NewReader(artifact),
+			signedInstallerMeta(t, artifact, testInstallerVersion, platform, "amd64"),
+		))
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/installer/download/"+platform+"/amd64", nil)
+		req = withVars(req, map[string]string{"platform": platform, "arch": "amd64"})
+		rec := httptest.NewRecorder()
+		server.handleDownloadInstallPackage(rec, req)
+		require.Equal(t, http.StatusOK, rec.Code)
+		return extractTarGz(t, rec.Body.Bytes())
+	}
+
+	// parts splits the README into what the package holds, what it lacks and the steps.
+	parts := func(t *testing.T, readme string) (holds, lacks, steps string) {
+		t.Helper()
+		holds, rest, found := strings.Cut(readme, "This package does not hold:")
+		require.True(t, found, "README must say what the package does not hold")
+		lacks, steps, found = strings.Cut(rest, "To install:")
+		require.True(t, found, "README must give the install steps")
+		return holds, lacks, steps
+	}
+
+	for platform, want := range map[string]struct{ launcher, binary, ca string }{
+		"linux":   {"cfgms-steward-launcher", "sudo ./cfgms-steward-amd64 install", "--controller-ca ../ca.crt"},
+		"darwin":  {"cfgms-steward-launcher", "sudo ./cfgms-steward-amd64 install", "--controller-ca ../ca.crt"},
+		"windows": {"cfgms-steward-launcher.exe", `.\cfgms-steward-amd64.exe install`, `--controller-ca ..\ca.crt`},
+	} {
+		t.Run(platform, func(t *testing.T) {
+			files := download(t, platform, true)
+			holds, lacks, steps := parts(t, string(files["installer/README.txt"]))
+
+			assert.Contains(t, lacks, "the launcher, "+want.launcher+".")
+			assert.NotContains(t, holds, "launcher")
+			for name := range files {
+				assert.NotContains(t, name, "launcher", "the README says that the package has no launcher")
+			}
+			assert.Contains(t, steps, "Put "+want.launcher+" into")
+			assert.Contains(t, steps, "beside")
+			assert.Contains(t, steps, want.binary)
+			assert.Contains(t, steps, want.ca)
+			for _, flag := range []string{"--regtoken-file", "--controller-url", "--controller-ca", "--fingerprint"} {
+				assert.Contains(t, steps, flag)
+			}
+			assert.Equal(t, platform == "linux", strings.Contains(steps, "useradd"),
+				"only the Linux install needs the cfgms OS user")
+			assert.Equal(t, platform != "windows", strings.Contains(steps, "chmod +x"),
+				"package files have mode 0644, so Linux and macOS need chmod")
+
+			require.Contains(t, files, "installer/ca.crt")
+			assert.Contains(t, holds, "ca.crt")
+			assert.NotContains(t, lacks, "ca.crt")
+		})
+	}
+
+	t.Run("package without CA files", func(t *testing.T) {
+		files := download(t, "linux", false)
+		require.NotContains(t, files, "installer/ca.crt")
+		holds, lacks, _ := parts(t, string(files["installer/README.txt"]))
+		assert.NotContains(t, holds, "ca.crt", "the package has no CA certificate")
+		assert.Contains(t, lacks, "ca.crt")
+	})
+}
+
 func TestHandleDownloadInstallPackage_CacheValidatorsAndRanges(t *testing.T) {
 	server, store := setupTestServerWithBlobStore(t)
 	require.NoError(t, store.PutBlob(
