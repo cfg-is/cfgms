@@ -5,8 +5,9 @@
  * Fleet query page (Issue #6542) — the /query route, built to
  * docs/design/mockups/fleet-query.html. The person picks a fact kind, adds
  * filters, names the devices and asks. The controller answers from stored facts
- * or from the connected devices, by the kind. An answer can be narrowed: the next
- * question goes to the ids of its devices that have rows.
+ * or from the connected devices, by the kind. An account that may send raw
+ * queries can write one in SQL in place of the kind and the filters. An answer can
+ * be narrowed: the next question goes to the ids of its devices that have rows.
  *
  * Security A9.1: host names, cells and reasons render as JSX text, never as HTML.
  */
@@ -14,11 +15,13 @@ import { useState } from 'react'
 import { Link } from 'react-router'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import { formatLastSeen, parseLastSeen } from '../fleet/health.ts'
+import RawFields from './RawFields.tsx'
 import {
   useFleetQuestion,
   useQueryKinds,
   type Answer,
   type DeviceAnswer,
+  type FactKind,
   type Failure,
   type Outcome,
   type Question,
@@ -63,9 +66,16 @@ const queryStyles = `
 .fq-form{display:flex;flex-direction:column;gap:14px;padding:var(--space-4);}
 .fq-field{display:flex;flex-direction:column;gap:5px;min-width:0;}
 .fq-lbl{font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--text-faint);}
-.fq-form select,.fq-form input{font:inherit;font-family:var(--font-mono);font-size:13px;color:var(--text-primary);background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--radius);padding:8px 11px;min-width:0;}
-.fq-form select:focus-visible,.fq-form input:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+.fq-form select,.fq-form input,.fq-form textarea{font:inherit;font-family:var(--font-mono);font-size:13px;color:var(--text-primary);background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--radius);padding:8px 11px;min-width:0;}
+.fq-form select:focus-visible,.fq-form input:focus-visible,.fq-form textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
 .fq-form .fq-kind{max-width:320px;}
+.fq-form textarea{resize:vertical;min-height:92px;line-height:1.5;}
+.fq-mode{border:0;margin:0;padding:0;}
+.fq-mode label{display:inline-flex;gap:6px;align-items:center;font-size:var(--text-sm);}
+.fq-mode input{margin:0;padding:0;}
+.fq-tables{list-style:none;margin:0;padding:0;max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--radius);}
+.fq-tables li{display:flex;flex-direction:column;gap:2px;padding:6px 11px;font-family:var(--font-mono);font-size:12px;overflow-wrap:anywhere;}
+.fq-tables li + li{border-top:1px solid var(--border);}
 .fq-hint{font-size:var(--text-sm);color:var(--text-faint);}
 .fq-filter{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,160px) minmax(0,2fr) auto;gap:8px;align-items:center;}
 .fq-btn-row{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;}
@@ -266,6 +276,110 @@ function FailureMessage({ failure }: { failure: Failure }) {
   )
 }
 
+/** The fields of a question over a fact kind: the kind and the filters on its columns. */
+function KindFields({ kinds, kind, operators, filters, onKind, onFilters }: {
+  kinds: FactKind[]
+  kind: FactKind
+  operators: string[]
+  filters: QueryFilter[]
+  onKind: (name: string) => void
+  onFilters: (update: (all: QueryFilter[]) => QueryFilter[]) => void
+}) {
+  function change(index: number, part: Partial<QueryFilter>) {
+    onFilters((all) => all.map((f, i) => (i === index ? { ...f, ...part } : f)))
+  }
+
+  return (
+    <>
+      <div className="fq-field">
+        <label className="fq-lbl" htmlFor="fq-kind">
+          Fact kind
+        </label>
+        <select id="fq-kind" className="fq-kind" value={kind.name} onChange={(e) => onKind(e.target.value)}>
+          {kinds.map((k) => (
+            <option key={k.name} value={k.name}>
+              {k.name}
+            </option>
+          ))}
+        </select>
+        <span className="fq-hint">
+          {kind.description}{' '}
+          {kind.source === 'live' ? 'Answered live by the connected devices.' : 'Answered from stored facts.'}
+        </span>
+      </div>
+
+      <div className="fq-field" role="group" aria-label="Filters">
+        <span className="fq-lbl">Filters</span>
+        {filters.map((filter, i) => (
+          <div className="fq-filter" key={i}>
+            <select
+              aria-label={`Filter ${i + 1} column`}
+              value={filter.column}
+              onChange={(e) => change(i, { column: e.target.value })}
+            >
+              {kind.columns.map((c) => (
+                <option key={c}>{c}</option>
+              ))}
+            </select>
+            <select
+              aria-label={`Filter ${i + 1} operator`}
+              value={filter.op}
+              onChange={(e) => change(i, { op: e.target.value })}
+            >
+              {operators.map((op) => (
+                <option key={op} value={op}>
+                  {operatorLabels.get(op) ?? op}
+                </option>
+              ))}
+            </select>
+            <input
+              type="text"
+              aria-label={`Filter ${i + 1} value`}
+              maxLength={256}
+              value={filter.value}
+              onChange={(e) => change(i, { value: e.target.value })}
+            />
+            <button
+              type="button"
+              className="wf-btn-sm"
+              aria-label={`Remove filter ${i + 1}`}
+              onClick={() => onFilters((all) => all.filter((_, j) => j !== i))}
+            >
+              Remove
+            </button>
+          </div>
+        ))}
+        <div className="fq-btn-row">
+          <button
+            type="button"
+            className="wf-btn-sm"
+            disabled={filters.length >= maxFilters || kind.columns.length === 0 || operators.length === 0}
+            onClick={() =>
+              onFilters((all) => [...all, { column: kind.columns[0] ?? '', op: operators[0] ?? '', value: '' }])
+            }
+          >
+            Add filter
+          </button>
+        </div>
+      </div>
+    </>
+  )
+}
+
+/** The choice between a question over a fact kind and a raw query. */
+function ModeChoice({ raw, onChange }: { raw: boolean; onChange: (raw: boolean) => void }) {
+  return (
+    <fieldset className="fq-mode fq-btn-row" aria-label="Kind of question">
+      {[false, true].map((value) => (
+        <label key={String(value)}>
+          <input type="radio" name="fq-mode" checked={raw === value} onChange={() => onChange(value)} />
+          {value ? 'Raw query' : 'By kind'}
+        </label>
+      ))}
+    </fieldset>
+  )
+}
+
 export default function QueryView() {
   const { state: kindsState, retry } = useQueryKinds()
   const { state, ask } = useFleetQuestion()
@@ -274,10 +388,18 @@ export default function QueryView() {
   const [selector, setSelector] = useState('')
   const [narrowed, setNarrowed] = useState<string[] | null>(null)
   const [selectorMissing, setSelectorMissing] = useState(false)
+  const [rawChosen, setRawChosen] = useState(false)
+  const [sql, setSql] = useState('')
+  const [sqlMissing, setSqlMissing] = useState(false)
 
   const ready = kindsState.phase === 'ready' ? kindsState : null
   const kind = ready?.kinds.find((k) => k.name === chosen) ?? ready?.kinds[0]
+  // Without a kind to ask, an account that may send raw queries has only those.
+  const rawMode = ready?.raw === true && (rawChosen || kind === undefined)
+  const canChoose = ready?.raw === true && kind !== undefined
   const asking = state.phase === 'asking'
+  // A refusal is shown with the fields of the question that was refused.
+  const failure = state.phase === 'failed' && 'sql' in state.question === rawMode ? state : null
   const answer = state.phase === 'done' ? state.answer : null
   const withRows = [...new Set(answer?.devices.filter((d) => d.rows.length > 0 && d.deviceId).map((d) => d.deviceId))]
   const showTenant = new Set(answer?.devices.map((d) => d.tenantId)).size > 1
@@ -288,13 +410,14 @@ export default function QueryView() {
     setFilters((all) => all.filter((f) => columns.includes(f.column)))
   }
 
-  function change(index: number, part: Partial<QueryFilter>) {
-    setFilters((all) => all.map((f, i) => (i === index ? { ...f, ...part } : f)))
-  }
-
   function submit() {
-    if (kind === undefined) return
-    const question = { kind: kind.name, filters }
+    if (asking) return
+    if (rawMode && sql.trim() === '') {
+      setSqlMissing(true)
+      return
+    }
+    // Without raw mode there is a kind to ask.
+    const question = rawMode ? { sql } : { kind: kind?.name ?? '', filters }
     if (narrowed !== null) {
       void ask({ ...question, devices: narrowed })
     } else if (selector.trim() === '') {
@@ -342,7 +465,7 @@ export default function QueryView() {
             {kindsState.message !== '' && <p>{kindsState.message}</p>}
           </div>
         )}
-        {ready !== null && kind !== undefined && (
+        {ready !== null && (
           <form
             onSubmit={(e) => {
               e.preventDefault()
@@ -350,82 +473,34 @@ export default function QueryView() {
             }}
           >
             <div className="fq-form">
-              <div className="fq-field">
-                <label className="fq-lbl" htmlFor="fq-kind">
-                  Fact kind
-                </label>
-                <select id="fq-kind" className="fq-kind" value={kind.name} onChange={(e) => chooseKind(e.target.value)}>
-                  {ready.kinds.map((k) => (
-                    <option key={k.name} value={k.name}>
-                      {k.name}
-                    </option>
-                  ))}
-                </select>
-                <span className="fq-hint">
-                  {kind.description}{' '}
-                  {kind.source === 'live'
-                    ? 'Answered live by the connected devices.'
-                    : 'Answered from stored facts.'}
-                </span>
-              </div>
-
-              <div className="fq-field" role="group" aria-label="Filters">
-                <span className="fq-lbl">Filters</span>
-                {filters.map((filter, i) => (
-                  <div className="fq-filter" key={i}>
-                    <select
-                      aria-label={`Filter ${i + 1} column`}
-                      value={filter.column}
-                      onChange={(e) => change(i, { column: e.target.value })}
-                    >
-                      {kind.columns.map((c) => (
-                        <option key={c}>{c}</option>
-                      ))}
-                    </select>
-                    <select
-                      aria-label={`Filter ${i + 1} operator`}
-                      value={filter.op}
-                      onChange={(e) => change(i, { op: e.target.value })}
-                    >
-                      {ready.operators.map((op) => (
-                        <option key={op} value={op}>
-                          {operatorLabels.get(op) ?? op}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      aria-label={`Filter ${i + 1} value`}
-                      maxLength={256}
-                      value={filter.value}
-                      onChange={(e) => change(i, { value: e.target.value })}
-                    />
-                    <button
-                      type="button"
-                      className="wf-btn-sm"
-                      aria-label={`Remove filter ${i + 1}`}
-                      onClick={() => setFilters((all) => all.filter((_, j) => j !== i))}
-                    >
-                      Remove
-                    </button>
-                  </div>
-                ))}
-                <div className="fq-btn-row">
-                  <button
-                    type="button"
-                    className="wf-btn-sm"
-                    disabled={filters.length >= maxFilters || kind.columns.length === 0 || ready.operators.length === 0}
-                    onClick={() =>
-                      setFilters((all) => [
-                        ...all,
-                        { column: kind.columns[0] ?? '', op: ready.operators[0] ?? '', value: '' },
-                      ])
-                    }
-                  >
-                    Add filter
-                  </button>
-                </div>
-              </div>
+              {canChoose && <ModeChoice raw={rawMode} onChange={setRawChosen} />}
+              {kind === undefined || rawMode ? (
+                <RawFields
+                  sql={sql}
+                  onChange={(v) => {
+                    setSql(v)
+                    setSqlMissing(false)
+                  }}
+                  onAsk={submit}
+                  tables={ready.rawTables}
+                >
+                  {sqlMissing && (
+                    <span className="fq-msg" role="alert">
+                      A query is required
+                    </span>
+                  )}
+                  {failure !== null && <FailureMessage failure={failure} />}
+                </RawFields>
+              ) : (
+                <KindFields
+                  kinds={ready.kinds}
+                  kind={kind}
+                  operators={ready.operators}
+                  filters={filters}
+                  onKind={chooseKind}
+                  onFilters={setFilters}
+                />
+              )}
 
               <div className="fq-field">
                 <span className="fq-lbl">Devices</span>
@@ -455,7 +530,7 @@ export default function QueryView() {
                 )}
               </div>
 
-              {state.phase === 'failed' && <FailureMessage failure={state} />}
+              {!rawMode && failure !== null && <FailureMessage failure={failure} />}
             </div>
             <div className="fq-runbar">
               <span className="fq-hint">Questions only read. You confirm with your passkey.</span>
@@ -482,7 +557,7 @@ export default function QueryView() {
                   {parseLastSeen(state.answer.askedAt) === null
                     ? 'at an unknown time'
                     : new Date(state.answer.askedAt).toLocaleTimeString()}{' '}
-                  · {state.question.kind} · {target(state.question)}
+                  · {'sql' in state.question ? 'raw query' : state.question.kind} · {target(state.question)}
                 </span>
               </>
             )}

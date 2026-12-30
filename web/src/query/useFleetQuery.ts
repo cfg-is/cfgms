@@ -4,8 +4,10 @@
 /*
  * Questions about the fleet (Issue #6542).
  *
- *   GET  /api/v1/query/kinds → useQueryKinds (the fact kinds this account may ask, and the operators)
+ *   GET  /api/v1/query/kinds → useQueryKinds (the fact kinds this account may ask, the
+ *                              operators, and the tables of its raw queries)
  *   POST /api/v1/query       → useFleetQuestion (Strong assurance with a presence tap)
+ *   POST /api/v1/query/raw   → useFleetQuestion, for a question in SQL
  *
  * apiFetch and StepUpModal handle the presence tap and the tenant crossing. A
  * cancelled one comes back as the original 401, which is the 'cancelled' failure.
@@ -19,6 +21,7 @@ import { apiFetch, unwrapEnvelope } from '../api/client.ts'
 
 const kindsPath = '/api/v1/query/kinds'
 const queryPath = '/api/v1/query'
+const rawQueryPath = '/api/v1/query/raw'
 
 export interface FactKind {
   name: string
@@ -27,9 +30,19 @@ export interface FactKind {
   columns: string[]
 }
 
+/** A table that a raw query may name. */
+export interface RawTable {
+  name: string
+  platforms: string[]
+  columns: string[]
+}
+
 export interface Kinds {
   kinds: FactKind[]
   operators: string[]
+  /** Whether this account may send raw queries. */
+  raw: boolean
+  rawTables: RawTable[]
 }
 
 export interface QueryFilter {
@@ -39,7 +52,10 @@ export interface QueryFilter {
 }
 
 /** A question names its devices by a selector or, to narrow an answer, by their ids. */
-export type Question = { kind: string; filters: QueryFilter[] } & ({ selector: string } | { devices: string[] })
+export type Target = { selector: string } | { devices: string[] }
+
+/** A question over a fact kind, or a raw query. It is the body of the request. */
+export type Question = ({ kind: string; filters: QueryFilter[] } | { sql: string }) & Target
 
 const outcomes = ['answered', 'partial', 'not_reached', 'not_available', 'no_data', 'failed', 'refused'] as const
 export type Outcome = (typeof outcomes)[number]
@@ -92,7 +108,16 @@ export function parseKinds(data: unknown): Kinds {
       columns: strings(list(k.columns).map((c) => record(c).name)),
     }
   })
-  return { kinds: kinds.filter((k) => k.name !== ''), operators: strings(payload.operators) }
+  const rawTables = list(payload.raw_tables).map((item): RawTable => {
+    const t = record(item)
+    return { name: str(t.name), platforms: strings(t.platforms), columns: strings(t.columns) }
+  })
+  return {
+    kinds: kinds.filter((k) => k.name !== ''),
+    operators: strings(payload.operators),
+    raw: payload.raw === true,
+    rawTables: rawTables.filter((t) => t.name !== ''),
+  }
 }
 
 function parseDevice(item: unknown): DeviceAnswer {
@@ -144,7 +169,8 @@ async function loadKinds(): Promise<KindsState> {
     return { phase: 'error', message: message || `GET ${kindsPath} — ${response.status}` }
   }
   const kinds = parseKinds(unwrapEnvelope<unknown>(await response.json()))
-  return kinds.kinds.length === 0 ? { phase: 'no-role', message: '' } : { phase: 'ready', ...kinds }
+  const nothingToAsk = kinds.kinds.length === 0 && !kinds.raw
+  return nothingToAsk ? { phase: 'no-role', message: '' } : { phase: 'ready', ...kinds }
 }
 
 export function useQueryKinds(): { state: KindsState; retry: () => void } {
@@ -180,11 +206,11 @@ export interface Failure {
 export type AskState =
   | { phase: 'idle' }
   | { phase: 'asking' }
-  | ({ phase: 'failed' } & Failure)
+  | ({ phase: 'failed'; question: Question } & Failure)
   | { phase: 'done'; answer: Answer; question: Question; seq: number }
 
-async function postQuestion(question: Question): Promise<Answer | Failure> {
-  const response = await apiFetch(queryPath, {
+async function postQuestion(path: string, question: Question): Promise<Answer | Failure> {
+  const response = await apiFetch(path, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(question),
@@ -192,7 +218,7 @@ async function postQuestion(question: Question): Promise<Answer | Failure> {
   if (!response.ok) {
     return {
       status: response.status,
-      message: (await refusal(response)).message || `POST ${queryPath} — ${response.status}`,
+      message: (await refusal(response)).message || `POST ${path} — ${response.status}`,
       retryAfter: Math.max(0, Number(response.headers.get('Retry-After')) || 0),
     }
   }
@@ -203,15 +229,16 @@ export function useFleetQuestion(): { state: AskState; ask: (question: Question)
   const [state, setState] = useState<AskState>({ phase: 'idle' })
   const ask = useCallback(async (question: Question) => {
     setState({ phase: 'asking' })
+    const path = 'sql' in question ? rawQueryPath : queryPath
     try {
-      const result = await postQuestion(question)
+      const result = await postQuestion(path, question)
       setState(
         'devices' in result
           ? { phase: 'done', answer: result, question, seq: Date.now() }
-          : { phase: 'failed', ...result },
+          : { phase: 'failed', question, ...result },
       )
     } catch {
-      setState({ phase: 'failed', status: 0, message: `POST ${queryPath} — no usable answer`, retryAfter: 0 })
+      setState({ phase: 'failed', question, status: 0, message: `POST ${path} — no usable answer`, retryAfter: 0 })
     }
   }, [])
   return { state, ask }
