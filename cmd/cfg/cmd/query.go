@@ -168,8 +168,8 @@ func parseWhere(expr string) (FleetFilter, error) {
 	return FleetFilter{Column: column, Op: op, Value: strings.TrimLeft(value, " ")}, nil
 }
 
-// devicesWithRows reads a saved answer and returns the ids of its devices with rows.
-func devicesWithRows(cmd *cobra.Command, path string) ([]string, error) {
+// readSavedAnswer reads the text of a saved answer from path, or from standard input for -.
+func readSavedAnswer(cmd *cobra.Command, path string) ([]byte, error) {
 	var raw []byte
 	var err error
 	if path == "-" {
@@ -183,6 +183,15 @@ func devicesWithRows(cmd *cobra.Command, path string) ([]string, error) {
 	}
 	if err != nil {
 		return nil, fmt.Errorf("--within: cannot read the answer: %w", err)
+	}
+	return raw, nil
+}
+
+// devicesWithRows reads a saved answer and returns the ids of its devices with rows.
+func devicesWithRows(cmd *cobra.Command, path string) ([]string, error) {
+	raw, err := readSavedAnswer(cmd, path)
+	if err != nil {
+		return nil, err
 	}
 	notAnAnswer := fmt.Errorf("--within %s: this is not an answer that 'cfg query <kind> --json' saved", escapeControl(path))
 	var answer FleetAnswer
