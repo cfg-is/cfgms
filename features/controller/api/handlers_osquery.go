@@ -570,8 +570,9 @@ const (
 	questionTime        = 12 * time.Second
 	fleetQuestionAction = "fleet.question"
 	rawQueryResource    = "raw_query"
-	// maxAuditDeviceIDs bounds the device ids in one audit record.
-	maxAuditDeviceIDs = 10
+	// maxAuditDeviceIDs bounds the device ids in one audit record. The devices of a tenant
+	// that are more have further records.
+	maxAuditDeviceIDs = 1000
 )
 
 type fleetQueryRequest struct {
@@ -621,7 +622,9 @@ type fleetQuestion struct {
 	// asker to act on, the ADR-025 decision included.
 	devices    []fleet.StewardResult
 	unknownIDs int
-	started    time.Time
+	// selector is the expression that named the devices, empty when their ids did.
+	selector string
+	started  time.Time
 	// origin adds to an audit record where the question came from. It may be nil.
 	origin func(*audit.AuditEventBuilder)
 }
@@ -704,7 +707,7 @@ func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (answ
 		}
 	}()
 
-	if err := s.auditFleetQuestion(ctx, q, kind, prepared.query); err != nil {
+	if err := s.auditFleetQuestion(ctx, q, kind, prepared.query, slices.Concat(refused, prepared.refused)); err != nil {
 		s.logger.Error("Question refused: the audit record could not be stored",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, nil, errQuestionNotAudited
@@ -868,47 +871,32 @@ func questionDetails(q fleetQuestion, kind stewardosquery.FactKind, raw *osquery
 	return "fact_kind", details
 }
 
-// auditFleetQuestion stores one record in the tenant of the asker and one in each
-// other tenant that has a device in the question. It stops at the first record that
-// is not stored.
-func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, kind stewardosquery.FactKind, raw *osquerymodule.CheckedQuery) error {
+// auditFleetQuestion stores the records of a question: in the tenant of the asker, and in
+// each other tenant that has a device in it. Together the records of a tenant name all its
+// devices, those in refused apart. It stops at the first record that is not stored.
+func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, kind stewardosquery.FactKind,
+	raw *osquerymodule.CheckedQuery, refused []stewardosquery.DeviceAnswer) error {
 	if s.auditManager == nil {
 		return errors.New("no audit manager")
 	}
-	devices := map[string][]string{q.asker.tenantID: nil}
-	for _, device := range q.devices {
-		devices[device.TenantID] = append(devices[device.TenantID], device.ID)
-	}
-	resource, details := questionDetails(q, kind, raw)
-	// The record of the asker's tenant is first.
-	tenants := slices.Sorted(maps.Keys(devices))
-	slices.SortStableFunc(tenants, func(a, b string) int {
-		switch q.asker.tenantID {
-		case a:
-			return -1
-		case b:
-			return 1
-		}
-		return 0
-	})
+	resource, asked := questionDetails(q, kind, raw)
 	auditCtx, cancel := detachedAuditContext(ctx) // one time limit for all records
 	defer cancel()
-	for _, tenantID := range tenants {
-		ids := make([]string, 0, maxAuditDeviceIDs)
-		for _, id := range devices[tenantID][:min(len(devices[tenantID]), maxAuditDeviceIDs)] {
-			ids = append(ids, logging.SanitizeLogValue(id))
-		}
+	for _, targets := range questionTargetsByTenant(q, refused) {
 		event := audit.NewEventBuilder().
-			Tenant(tenantID).
+			Tenant(targets.tenantID).
 			Type(business.AuditEventSystemAccess).
 			Action(fleetQuestionAction).
 			User(q.asker.accountID, q.actorType).
 			Resource(resource, kind.Name, "").
-			Result(business.AuditResultSuccess).
+			Result(targets.result()).
 			Severity(business.AuditSeverityHigh).
-			Details(details).
-			Detail("device_count", len(devices[tenantID])).
-			Detail("device_ids", ids)
+			Details(asked).
+			Details(targets.details())
+		// The selector can name other tenants, so only the tenant of the asker has it.
+		if q.selector != "" && targets.tenantID == q.asker.tenantID {
+			event.Detail("selector", logging.SanitizeLogValue(q.selector))
+		}
 		if q.origin != nil {
 			q.origin(event)
 		}
@@ -917,6 +905,83 @@ func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, kind s
 		}
 	}
 	return nil
+}
+
+// questionTargets are devices of one tenant for one audit record of a question.
+type questionTargets struct {
+	tenantID string
+	// asked and refused are the ids of this record. The counts are those of all records of
+	// the tenant, and part is the number of this one, from 1.
+	asked, refused           []string
+	askedCount, refusedCount int
+	part, parts              int
+}
+
+// result says denied when the question has devices of the tenant and all are refused.
+func (t questionTargets) result() business.AuditResult {
+	if t.askedCount == 0 && t.refusedCount > 0 {
+		return business.AuditResultDenied
+	}
+	return business.AuditResultSuccess
+}
+
+func (t questionTargets) details() map[string]any {
+	return map[string]any{
+		"device_count": t.askedCount, "device_ids": t.asked,
+		"refused_count": t.refusedCount, "refused_device_ids": t.refused,
+		"record": t.part, "records": t.parts,
+	}
+}
+
+// questionTargetsByTenant parts the devices of a question into audit records, those of the
+// tenant of the asker first. That tenant has a record also without a device.
+func questionTargetsByTenant(q fleetQuestion, refused []stewardosquery.DeviceAnswer) []questionTargets {
+	isRefused := make(map[string]bool, len(refused))
+	for _, entry := range refused {
+		isRefused[entry.DeviceID] = true
+	}
+	asked, notAsked := map[string][]string{q.asker.tenantID: nil}, map[string][]string{}
+	for _, device := range q.devices {
+		ids := asked
+		if isRefused[device.ID] {
+			ids = notAsked
+		}
+		ids[device.TenantID] = append(ids[device.TenantID], logging.SanitizeLogValue(device.ID))
+	}
+	tenants := slices.Collect(maps.Keys(asked))
+	for tenantID := range notAsked {
+		if _, known := asked[tenantID]; !known {
+			tenants = append(tenants, tenantID)
+		}
+	}
+	slices.Sort(tenants)
+	records := tenantRecords(q.asker.tenantID, asked[q.asker.tenantID], notAsked[q.asker.tenantID])
+	for _, tenantID := range tenants {
+		if tenantID == q.asker.tenantID {
+			continue
+		}
+		records = append(records, tenantRecords(tenantID, asked[tenantID], notAsked[tenantID])...)
+	}
+	return records
+}
+
+// tenantRecords parts the devices of one tenant into records of at most maxAuditDeviceIDs.
+func tenantRecords(tenantID string, asked, refused []string) []questionTargets {
+	total := len(asked) + len(refused)
+	parts := max(1, (total+maxAuditDeviceIDs-1)/maxAuditDeviceIDs)
+	records := make([]questionTargets, parts)
+	for i := range records {
+		from, to := i*maxAuditDeviceIDs, min(total, (i+1)*maxAuditDeviceIDs)
+		within := func(ids []string, offset int) []string {
+			start, end := min(max(from-offset, 0), len(ids)), min(max(to-offset, 0), len(ids))
+			return append([]string{}, ids[start:end]...)
+		}
+		records[i] = questionTargets{
+			tenantID: tenantID, asked: within(asked, 0), refused: within(refused, len(asked)),
+			askedCount: len(asked), refusedCount: len(refused), part: i + 1, parts: parts,
+		}
+	}
+	return records
 }
 
 func newDeviceAnswer(device fleet.StewardResult, source stewardosquery.FactSource) stewardosquery.DeviceAnswer {
@@ -1062,6 +1127,7 @@ func (s *Server) serveFleetQuestion(w http.ResponseWriter, r *http.Request, targ
 	if !ok {
 		return
 	}
+	q.selector = target.selector
 	q.origin = func(event *audit.AuditEventBuilder) {
 		event.Request(s.getRequestID(r), r.Method, r.URL.Path, extractSourceIP(r, s.trustedProxies), r.Header.Get("User-Agent"))
 	}
