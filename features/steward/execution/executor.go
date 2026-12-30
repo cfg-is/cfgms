@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/google/uuid"
@@ -145,6 +146,9 @@ type Executor struct {
 	// reconnect; NewExecutor allocates a private one when none is supplied.
 	moduleDNA *ModuleDNASnapshot
 
+	// closed is set for good by Close; a closed executor starts no monitor.
+	closed atomic.Bool
+
 	// Monitor engine fields (Issue #2435). Protected by monitorMu except where noted.
 	monitorFields
 }
@@ -275,6 +279,23 @@ func (e *Executor) ForgetConfiguration() {
 	e.moduleInstaller = nil
 	e.securityFailures = nil
 	e.mu.Unlock()
+}
+
+// ReplaceModule runs swap, which replaces the installed files of the bundle
+// module name, while the executor runs no process of it. See
+// factory.ModuleFactory.ReplaceModule.
+func (e *Executor) ReplaceModule(ctx context.Context, name string, swap func() error) error {
+	return e.factory.ReplaceModule(ctx, name, swap)
+}
+
+// Close stops the module monitors and every module process of the executor.
+// After it the executor starts no monitor and no module process, also for an
+// apply that is still running. See factory.ModuleFactory.Close for the wait on
+// running module calls.
+func (e *Executor) Close(ctx context.Context) {
+	e.closed.Store(true)
+	e.stopMonitorEngine()
+	e.factory.Close(ctx)
 }
 
 // ExecuteConfiguration executes the complete configuration for all resources.
@@ -1028,11 +1049,30 @@ func (e *Executor) ensureRequiredModules(ctx context.Context, required []steward
 			e.logger.Warn("Ignoring required module without publisher/name form", "module", logging.SanitizeLogValue(rm.Name))
 			continue
 		}
-		if failure := e.ensureRequiredModule(ctx, installer, installed[name], publisher, name, rm.Version); failure != "" {
+		failure := e.ensureRequiredModule(ctx, installer, installed[name], publisher, name, rm.Version)
+		if failure == "" {
+			failure = e.moduleStartFailure(name)
+		}
+		if failure != "" {
 			failed[name] = failure
 		}
 	}
 	return failed
+}
+
+// moduleStartFailure starts the installed version of a module that is in use and has no
+// process of that version, and returns the reason when it does not start. A module that
+// nothing has used is not started: some bundles hold no module process.
+func (e *Executor) moduleStartFailure(name string) string {
+	if !slices.Contains(e.factory.GetLoadedModules(), name) {
+		return ""
+	}
+	if _, err := e.factory.LoadModule(name); err != nil {
+		label, reason := logging.SanitizeLogValue(name), logging.SanitizeLogValue(err.Error())
+		e.logger.Warn("Required module does not start", "module", label, "error", reason)
+		return fmt.Sprintf("required module %s is installed and does not start: %s", label, reason)
+	}
+	return ""
 }
 
 // ensureRequiredModule pulls one module unless installed, the bundle present under its name

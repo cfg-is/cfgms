@@ -71,8 +71,8 @@ func (inv SoftwareInventory) State() MapState {
 }
 
 // DecodeSoftwareInventory reads the canonical bytes of a host:software fragment.
-// The bytes come from a steward, which may be compromised: wrong types and
-// content over the bounds are errors.
+// The bytes come from a steward, which may be compromised: wrong types, unknown
+// keys and content over the bounds are errors, and no error quotes the bytes.
 func DecodeSoftwareInventory(canonical []byte) (SoftwareInventory, error) {
 	var inv SoftwareInventory
 	if len(canonical) > MaxSoftwareCanonicalBytes {
@@ -81,7 +81,8 @@ func DecodeSoftwareInventory(canonical []byte) (SoftwareInventory, error) {
 	}
 	fields, err := DecodeCanonicalFragment(canonical)
 	if err != nil {
-		return inv, fmt.Errorf("software inventory: %w", err)
+		// The cause quotes keys of the bytes at full length, so it is not wrapped.
+		return inv, fmt.Errorf("software inventory: malformed canonical bytes")
 	}
 	programs, err := decodeSoftwarePrograms(fields[softwareKeyPrograms])
 	if err != nil {
@@ -91,6 +92,10 @@ func DecodeSoftwareInventory(canonical []byte) (SoftwareInventory, error) {
 	complete, completeOK := fields[softwareKeyComplete].(bool)
 	if !totalOK || !completeOK {
 		return inv, fmt.Errorf("software inventory: total or complete is missing or has the wrong type")
+	}
+	// programs, total and complete are present, so any further key is unknown.
+	if len(fields) != 3 {
+		return inv, fmt.Errorf("software inventory: unknown top-level key")
 	}
 	if total < int64(len(programs)) || (complete && total != int64(len(programs))) {
 		return inv, fmt.Errorf("software inventory: total %d does not match %d programs", total, len(programs))
@@ -133,6 +138,10 @@ func decodeSoftwareProgram(v interface{}) (SoftwareProgram, error) {
 			return SoftwareProgram{}, fmt.Errorf("%s is missing or invalid", key)
 		}
 		*dst = s
+	}
+	// The three known keys are present, so any further key is unknown.
+	if len(entry) != 3 {
+		return SoftwareProgram{}, fmt.Errorf("unknown key")
 	}
 	if p.Name == "" {
 		return SoftwareProgram{}, fmt.Errorf("name is empty")

@@ -96,6 +96,14 @@ func newInMemoryLoader(mods map[string]modules.Module) *inMemoryObserveModuleLoa
 	}
 }
 
+// ReplaceModule runs swap: the loader starts no process.
+func (l *inMemoryObserveModuleLoader) ReplaceModule(_ context.Context, _ string, swap func() error) error {
+	return swap()
+}
+
+// Close does nothing: the loader starts no process.
+func (l *inMemoryObserveModuleLoader) Close(context.Context) {}
+
 func (l *inMemoryObserveModuleLoader) LoadModule(name string) (modules.Module, error) {
 	l.mu.RLock()
 	defer l.mu.RUnlock()
