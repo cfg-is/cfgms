@@ -1460,15 +1460,17 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 Before anything is read or asked, the controller stores a `fleet.question` record in the
 tenant of the account and one in each other tenant that has a device in the question. A
 record holds the account, the kind, its source, the filters, and the address and user agent
-of the client. The record in the tenant of the account also holds the `selector` when the
-request had one. A record does not hold the answer.
+of the client. The record in the tenant of the account also holds the first 1024 bytes of
+the `selector` when the request had one. A record does not hold the answer.
 
-`device_count` and `device_ids` are the devices of that tenant that the controller asks or
-whose stored facts it reads. `refused_count` and `refused_device_ids` are those that the roles
-of the account do not cover. The result is `denied` when all devices of the tenant are
+`device_count` and `device_ids` are the devices of that tenant in the question for which the
+roles of the account allow it, also when a device is not connected or has no stored fact.
+`refused_count` and `refused_device_ids` are the other ones. The result is `denied` when all devices of the tenant are
 refused, else `success`. One record holds at most 1000 ids: a tenant with more devices has
 more records, numbered with `record` and `records`, and the counts in each are those of the
-whole tenant. A question that is refused as a whole has no record.
+whole tenant. A question that is refused as a whole has no record. When a record cannot be
+stored, the answer is 503 `AUDIT_UNAVAILABLE` and nothing is asked; records of the question
+that were stored before it stay.
 
 ### Steward Service and Process Actions
 

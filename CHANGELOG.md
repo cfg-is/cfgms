@@ -74,8 +74,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   record before anything is read or asked. `GET /api/v1/query/kinds` lists what the caller may
   ask. People and agent accounts only. `POST /api/v1/osquery/query` does not use the sets or the
   limit. `cfg query` and `cfg query kinds` take the place of `cfg osquery query` and
-  `cfg osquery catalog`: one table of all rows, every other device with its outcome and reason,
-  and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
+  `cfg osquery catalog`: one table of all rows, the devices without a whole answer listed by
+  outcome, and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
   place of `/osquery` and narrows an answer in the same way.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward

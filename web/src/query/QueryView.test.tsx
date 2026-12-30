@@ -199,7 +199,7 @@ describe('QueryView answer', () => {
     expect(screen.getByText(/Stored facts · asked .* · os · tag:edge/)).toBeInTheDocument()
     expect(group('Partial')).toHaveTextContent(/host-b.*8 MiB/)
     expect(group('Answered, no matching rows')).toHaveTextContent(/host-c.*facts: 1h ago/)
-    expect(group('Not reached')).toHaveTextContent(/host-d.*last seen 1d ago/)
+    expect(group('Not reached')).toHaveTextContent(/host-d.*last seen 1d ago · no connection/)
     expect(group('Not reached')).toHaveTextContent(/host-e.*no check-in recorded/)
     expect(group('Failed')).toHaveTextContent(/host-f.*it broke/)
     expect(group('Failed')).toHaveTextContent(/host-j.*no outcome this page knows/)
