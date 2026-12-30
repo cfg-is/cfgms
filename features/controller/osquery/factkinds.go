@@ -174,8 +174,7 @@ var storedFactKinds = []FactKind{
 		"total_bytes", "total physical memory in bytes",
 		"module_count", "number of memory modules",
 	)),
-	stored("custom_properties", "Tags an operator assigned to the device; a key=value tag is split.", columns(
-		"name", "property name",
-		"value", "property value, empty for a plain tag",
+	stored("custom_properties", "Tags an operator assigned to the device, one row per tag.", columns(
+		"name", "the tag",
 	)),
 }

@@ -53,31 +53,44 @@ var storedRows = map[string]storedKind{
 	"memory":   {fragment: "host:memory", row: memoryRow},
 }
 
+// StoredSource is what the controller has stored about one device.
+type StoredSource struct {
+	// DNA is the DNA stored last.
+	DNA *common.DNA
+	// StoredAt is the time the DNA was stored.
+	StoredAt time.Time
+	// Tags are the operator tags.
+	Tags []string
+	// TagsChangedAt is the time the tags were last changed.
+	TagsChangedAt time.Time
+}
+
 // StoredFacts returns the rows of a stored fact kind of one device, keyed by the
 // column names of the kind, and the time the facts were observed. Every column
 // is present and is empty when the device reported no value.
 //
 // The kind custom_properties comes from the operator tags: one row per tag, in
-// the order of the sorted tags, with a zero time. Every other kind comes from
-// one fragment of the DNA and has one row. The time is that of the fragment's
-// envelope, else that of the last DNA update, else zero.
+// the order of the sorted tags, with the time of the last tag change, which is
+// zero when there is none. Every other kind comes from one fragment of the DNA
+// and has one row. The time is that of the fragment's envelope, else that of the
+// last DNA update, else the time the DNA was stored.
 //
 // It returns ErrNoStoredFact when the DNA is nil or lacks the fragment, an
 // *UnknownFactKindError for a name outside the registry, and another error for a
 // live kind or a fragment that cannot be decoded.
-func StoredFacts(kind FactKind, dna *common.DNA, tags []string) ([]map[string]string, time.Time, error) {
+func StoredFacts(kind FactKind, stored StoredSource) ([]map[string]string, time.Time, error) {
 	known, err := LookupFactKind(kind.Name)
 	if err != nil {
 		return nil, time.Time{}, &UnknownFactKindError{Name: shown(kind.Name)}
 	}
 	if known.Name == customPropertiesKind {
-		return tagRows(tags), time.Time{}, nil
+		return tagRows(stored.Tags), stored.TagsChangedAt, nil
 	}
 	source, ok := storedRows[known.Name]
 	if !ok {
 		return nil, time.Time{}, fmt.Errorf("osquery: fact kind %s is not a stored kind", known.Name)
 	}
-	fragment := findFragment(dna, source.fragment)
+	fragment := findFragment(stored.DNA, source.fragment)
 	if fragment == nil {
 		return nil, time.Time{}, ErrNoStoredFact
 	}
@@ -86,7 +99,7 @@ func StoredFacts(kind FactKind, dna *common.DNA, tags []string) ([]map[string]st
 		return nil, time.Time{}, fmt.Errorf("osquery: fragment %s: %w", source.fragment, err)
 	}
 	row := source.row(values, fragment.GetAuthority())
-	return []map[string]string{row}, observedTime(dna, source.fragment), nil
+	return []map[string]string{row}, observedTime(stored, source.fragment), nil
 }
 
 func findFragment(dna *common.DNA, id string) *common.Fragment {
@@ -115,14 +128,15 @@ func fragmentAttributes(fragment *common.Fragment) (attributes, error) {
 	return values, nil
 }
 
-func observedTime(dna *common.DNA, fragmentID string) time.Time {
+func observedTime(stored StoredSource, fragmentID string) time.Time {
+	dna := stored.DNA
 	for _, stamp := range []*timestamppb.Timestamp{dna.GetEnvelopes()[fragmentID].GetObservedAt(), dna.GetLastUpdated()} {
 		// A missing time and the Unix epoch both mean that none was recorded.
 		if stamp.GetSeconds() != 0 || stamp.GetNanos() != 0 {
 			return stamp.AsTime()
 		}
 	}
-	return time.Time{}
+	return stored.StoredAt
 }
 
 // The attribute names below are those of the steward's gatherers (Linux, macOS
@@ -220,13 +234,12 @@ func product(left, right string) string {
 	return strconv.FormatUint(a*b, 10)
 }
 
-// tagRows splits each tag at its first "=".
+// tagRows returns one row per tag, sorted.
 func tagRows(tags []string) []map[string]string {
 	sorted := slices.Sorted(slices.Values(tags))
 	rows := make([]map[string]string, len(sorted))
 	for i, tag := range sorted {
-		name, value, _ := strings.Cut(tag, "=")
-		rows[i] = map[string]string{"name": name, "value": value}
+		rows[i] = map[string]string{"name": tag}
 	}
 	return rows
 }

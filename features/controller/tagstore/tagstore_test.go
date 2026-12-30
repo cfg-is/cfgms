@@ -410,3 +410,61 @@ func waitOrFatal(t *testing.T, ctx context.Context, wg *sync.WaitGroup, msg stri
 		t.Fatal(msg)
 	}
 }
+
+func TestStore_TaggedFor(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "tags.db")
+	store, err := tagstore.NewFromDSN("file:"+dbPath, logging.NewNoopLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	require.NoError(t, store.Initialize(ctx))
+
+	before := time.Now()
+	ids := make([]string, 0, 2500)
+	for i := range 2500 {
+		ids = append(ids, fmt.Sprintf("steward-%04d", i))
+	}
+	for _, id := range []string{ids[0], ids[1200], ids[2499], ids[7]} {
+		require.NoError(t, store.Set(ctx, id, []string{"env-prod"}))
+	}
+	require.NoError(t, store.Set(ctx, ids[7], nil))
+	require.NoError(t, store.Set(ctx, "not-asked", []string{"env-prod"}))
+
+	tagged, err := store.TaggedFor(ctx, ids)
+	require.NoError(t, err)
+	require.Len(t, tagged, 4)
+	assert.Equal(t, []string{"env-prod"}, tagged[ids[1200]].Tags)
+	assert.Empty(t, tagged[ids[7]].Tags)
+	for id, entry := range tagged {
+		assert.False(t, entry.ChangedAt.Before(before), id)
+		assert.False(t, entry.ChangedAt.After(time.Now()), id)
+	}
+
+	first := tagged[ids[0]].ChangedAt
+	require.NoError(t, store.Set(ctx, ids[0], []string{"env-test"}))
+	tagged, err = store.TaggedFor(ctx, ids[:1])
+	require.NoError(t, err)
+	assert.True(t, tagged[ids[0]].ChangedAt.After(first))
+
+	db, err := sql.Open("sqlite", "file:"+dbPath)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	_, err = db.Exec(`UPDATE steward_tags SET tags = '{' WHERE steward_id = ?`, ids[0])
+	require.NoError(t, err)
+	_, err = db.Exec(`UPDATE steward_tags SET updated_at = 'never' WHERE steward_id = ?`, ids[1200])
+	require.NoError(t, err)
+	tagged, err = store.TaggedFor(ctx, ids)
+	require.NoError(t, err)
+	assert.Equal(t, tagstore.Tagged{Unreadable: true}, tagged[ids[0]])
+	assert.Equal(t, tagstore.Tagged{Unreadable: true}, tagged[ids[1200]])
+	assert.Equal(t, []string{"env-prod"}, tagged[ids[2499]].Tags)
+
+	none, err := store.TaggedFor(ctx, nil)
+	require.NoError(t, err)
+	assert.Empty(t, none)
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = store.TaggedFor(cancelled, ids)
+	assert.ErrorIs(t, err, context.Canceled)
+}

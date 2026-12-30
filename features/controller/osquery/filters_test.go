@@ -123,10 +123,10 @@ func TestFilters_GoAndSQLiteAgree(t *testing.T) {
 
 func TestMatch_AllFiltersMustHold(t *testing.T) {
 	q, err := NewQuestion("custom_properties", []Filter{
-		{"name", OpEquals, "site"}, {"value", OpStartsWith, "ber"},
+		{"name", OpStartsWith, "site-"}, {"name", OpContains, "ber"},
 	})
 	require.NoError(t, err)
-	assert.True(t, q.Match(map[string]string{"name": "Site", "value": "Berlin"}))
-	assert.False(t, q.Match(map[string]string{"name": "site", "value": "Bonn"}))
-	assert.False(t, q.Match(map[string]string{"name": "role", "value": "Berlin"}))
+	assert.True(t, q.Match(map[string]string{"name": "Site-Berlin"}))
+	assert.False(t, q.Match(map[string]string{"name": "site-bonn"}))
+	assert.False(t, q.Match(map[string]string{"name": "role-berlin"}))
 }

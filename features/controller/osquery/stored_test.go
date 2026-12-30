@@ -49,7 +49,7 @@ func queried(t *testing.T, id string, state map[string]interface{}) *common.DNA 
 func oneRow(t *testing.T, name string, dna *common.DNA) map[string]string {
 	t.Helper()
 	kind := storedKind(t, name)
-	rows, _, err := osquery.StoredFacts(kind, dna, nil)
+	rows, _, err := osquery.StoredFacts(kind, osquery.StoredSource{DNA: dna})
 	require.NoError(t, err)
 	require.Len(t, rows, 1)
 	want := make([]string, len(kind.Columns))
@@ -155,7 +155,8 @@ func TestStoredFactsNothingStored(t *testing.T) {
 			dnas = append(dnas, cpuOnly)
 		}
 		for _, dna := range dnas {
-			rows, observed, err := osquery.StoredFacts(storedKind(t, name), dna, []string{"a"})
+			rows, observed, err := osquery.StoredFacts(storedKind(t, name),
+				osquery.StoredSource{DNA: dna, StoredAt: time.Now(), Tags: []string{"a"}, TagsChangedAt: time.Now()})
 			assert.ErrorIs(t, err, osquery.ErrNoStoredFact, name)
 			assert.Nil(t, rows)
 			assert.True(t, observed.IsZero())
@@ -172,7 +173,7 @@ func TestStoredFactsBrokenFragment(t *testing.T) {
 		"empty": nil, "truncated": whole[:len(whole)-1], "not text": notText.CanonicalBytes,
 	} {
 		dna := &common.DNA{Fragments: []*common.Fragment{{FragmentId: "host:cpu", CanonicalBytes: encoded}}}
-		rows, _, err := osquery.StoredFacts(storedKind(t, "cpu"), dna, nil)
+		rows, _, err := osquery.StoredFacts(storedKind(t, "cpu"), osquery.StoredSource{DNA: dna})
 		require.Error(t, err, label)
 		assert.NotErrorIs(t, err, osquery.ErrNoStoredFact, label)
 		assert.Nil(t, rows, label)
@@ -182,11 +183,13 @@ func TestStoredFactsBrokenFragment(t *testing.T) {
 func TestStoredFactsTime(t *testing.T) {
 	envelope := time.Date(2026, 3, 4, 5, 6, 7, 8, time.UTC)
 	updated := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	storedAt := time.Date(2026, 2, 3, 4, 5, 6, 0, time.UTC)
 	dna := gathered(t, map[string]string{"cpu_arch": "amd64"})
 	dna.LastUpdated = timestamppb.New(updated)
 	dna.Envelopes["host:cpu"].ObservedAt = timestamppb.New(envelope)
 	observed := func() time.Time {
-		_, at, err := osquery.StoredFacts(storedKind(t, "cpu"), dna, nil)
+		_, at, err := osquery.StoredFacts(storedKind(t, "cpu"),
+			osquery.StoredSource{DNA: dna, StoredAt: storedAt, TagsChangedAt: time.Now()})
 		require.NoError(t, err)
 		return at
 	}
@@ -197,28 +200,29 @@ func TestStoredFactsTime(t *testing.T) {
 	dna.Envelopes = nil
 	assert.Equal(t, updated, observed())
 	dna.LastUpdated = &timestamppb.Timestamp{}
-	assert.True(t, observed().IsZero())
+	assert.Equal(t, storedAt, observed())
 	dna.LastUpdated = nil
+	assert.Equal(t, storedAt, observed())
+	storedAt = time.Time{}
 	assert.True(t, observed().IsZero())
 }
 
 func TestStoredFactsTags(t *testing.T) {
 	kind := storedKind(t, "custom_properties")
-	tags := []string{"site=north", "kiosk", "expr=a=b", "owner="}
-	rows, observed, err := osquery.StoredFacts(kind, &common.DNA{LastUpdated: timestamppb.Now()}, tags)
+	tags := []string{"site-north", "kiosk"}
+	changed := time.Date(2026, 5, 6, 7, 8, 9, 0, time.UTC)
+	rows, observed, err := osquery.StoredFacts(kind, osquery.StoredSource{
+		DNA: &common.DNA{LastUpdated: timestamppb.Now()}, StoredAt: time.Now(), Tags: tags, TagsChangedAt: changed,
+	})
 	require.NoError(t, err)
-	assert.True(t, observed.IsZero())
-	assert.Equal(t, []map[string]string{
-		{"name": "expr", "value": "a=b"},
-		{"name": "kiosk", "value": ""},
-		{"name": "owner", "value": ""},
-		{"name": "site", "value": "north"},
-	}, rows)
-	assert.Equal(t, []string{"site=north", "kiosk", "expr=a=b", "owner="}, tags, "the tags are not reordered")
+	assert.Equal(t, changed, observed)
+	assert.Equal(t, []map[string]string{{"name": "kiosk"}, {"name": "site-north"}}, rows)
+	assert.Equal(t, []string{"site-north", "kiosk"}, tags, "the tags are not reordered")
 
-	rows, _, err = osquery.StoredFacts(kind, nil, nil)
+	rows, observed, err = osquery.StoredFacts(kind, osquery.StoredSource{StoredAt: time.Now()})
 	require.NoError(t, err)
 	assert.Empty(t, rows)
+	assert.True(t, observed.IsZero())
 }
 
 func TestStoredFactsRefusesOtherKinds(t *testing.T) {
@@ -228,13 +232,13 @@ func TestStoredFactsRefusesOtherKinds(t *testing.T) {
 			continue
 		}
 		liveKinds++
-		_, _, err := osquery.StoredFacts(kind, &common.DNA{}, nil)
+		_, _, err := osquery.StoredFacts(kind, osquery.StoredSource{DNA: &common.DNA{}})
 		require.Error(t, err, kind.Name)
 		assert.NotErrorIs(t, err, osquery.ErrNoStoredFact, kind.Name)
 	}
 	assert.Positive(t, liveKinds)
 
-	_, _, err := osquery.StoredFacts(osquery.FactKind{Name: "nothing"}, nil, nil)
+	_, _, err := osquery.StoredFacts(osquery.FactKind{Name: "nothing"}, osquery.StoredSource{})
 	var unknown *osquery.UnknownFactKindError
 	assert.ErrorAs(t, err, &unknown)
 }
