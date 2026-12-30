@@ -222,7 +222,7 @@ func TestQuestionAlarm_SendsOneMailAndAnswersTheQuestion(t *testing.T) {
 	assert.Equal(t, "platform", alarms[0].Details["sender"])
 	msgs := smtp.Messages()
 	require.Len(t, msgs, 1)
-	for _, want := range []string{"admin@acme-corp.example", "fq-person", person.ID, asMSPA, "questions", "1001", "1000", "200", "limit of the role"} {
+	for _, want := range []string{"admin@acme-corp.example", "fq-person", person.ID, asMSPA, "questions", "1001", "1000", "200", "query limit"} {
 		assert.Contains(t, msgs[0], want)
 	}
 	for _, not := range []string{"secret-device", "secret-filter"} {

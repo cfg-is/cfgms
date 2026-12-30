@@ -1022,10 +1022,10 @@ type questionAlarm struct {
 	limit                        int32
 }
 
-// countForQuestionAlarm adds amount to a measure of the account and raises the alarm
-// when this addition takes the count of the window from at most the line to above it.
-// Only one addition does that, on whichever node, so nothing else is remembered. It
-// refuses nothing.
+// countForQuestionAlarm adds amount to a measure of the account and raises the alarm when
+// the count of the window is above the line and no alarm was raised in this window. The
+// first addition to a second counter, of this window, is the one that raises it, on
+// whichever node. The caller going away does not end the count. It refuses nothing.
 func (s *Server) countForQuestionAlarm(ctx context.Context, asker *queryAsker, measure string, amount int) {
 	if amount < 1 {
 		return
@@ -1036,8 +1036,15 @@ func (s *Server) countForQuestionAlarm(ctx context.Context, asker *queryAsker, m
 		factor = deviceAlarmFactor
 	}
 	line := factor * int(limit)
-	count := s.addInWindow(ctx, questionAlarmKey(measure, asker.accountID), questionAlarmWindow, amount)
-	if count > line && count-amount <= line {
+	countCtx, cancel := detachedAuditContext(ctx)
+	defer cancel()
+	key := questionAlarmKey(measure, asker.accountID)
+	count, start := s.addInWindow(countCtx, key, questionAlarmWindow, amount)
+	if count <= line {
+		return
+	}
+	raisedKey := fmt.Sprintf("%s:raised:%d", key, start.UnixMicro())
+	if raised, _ := s.addInWindow(countCtx, raisedKey, questionAlarmWindow, 1); raised == 1 {
 		alarm := questionAlarm{accountID: asker.accountID, tenantID: asker.tenantID,
 			measure: measure, count: count, line: line, limit: limit}
 		s.raiseQuestionAlarm(alarm)
@@ -1067,7 +1074,10 @@ func (s *Server) raiseQuestionAlarm(alarm questionAlarm) {
 			func(contacts []string) notifif.Message {
 				return s.composeQuestionAlarmEmail(ctx, alarm, at, contacts)
 			})
-		s.recordQuestionAlarmAudit(ctx, alarm, outcome, source)
+		// The mail may have used up the time of ctx.
+		auditCtx, cancelAudit := detachedAuditContext(ctx)
+		defer cancelAudit()
+		s.recordQuestionAlarmAudit(auditCtx, alarm, outcome, source)
 	}()
 }
 
@@ -1100,7 +1110,7 @@ Alarm line: %d
 Query limit of the account's roles: %d questions in a minute
 Time: %s
 
-The fleet.question audit records of the account show what was asked. If this use is expected, the query limit of the role can be changed; the alarm line follows it.
+The fleet.question audit records of the account show what was asked; a question that was refused may have none. If this use is expected, the query limit of the role can be changed; the alarm line follows it.
 `, headerSafe(account), tenantName, headerSafe(alarm.tenantID), alarm.measure, counted, alarm.count,
 		alarm.line, alarm.limit, at.Format(time.RFC3339))
 

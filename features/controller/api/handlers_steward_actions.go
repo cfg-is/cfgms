@@ -405,23 +405,22 @@ func (s *Server) admitInWindow(ctx context.Context, key string, window time.Dura
 		}
 		s.logSharedCounterFailure(err)
 	}
-	count, remaining := s.addLocalRate(key, window, 1)
-	return count <= bound, remaining
+	count, start := s.addLocalRate(key, window, 1)
+	return count <= bound, window - time.Since(start)
 }
 
 // addInWindow adds amount to the count of key in the current fixed window and returns
-// the count. It is admitInWindow for a count that refuses nothing: every error of the
+// the count and the start of the window. It is admitInWindow for a count that refuses nothing: every error of the
 // shared store, also a full store, falls back to the node-local counter.
-func (s *Server) addInWindow(ctx context.Context, key string, window time.Duration, amount int) int {
+func (s *Server) addInWindow(ctx context.Context, key string, window time.Duration, amount int) (int, time.Time) {
 	if s.rateCounterStore != nil {
-		count, _, err := s.rateCounterStore.AddWindow(ctx, key, window, amount)
+		count, start, err := s.rateCounterStore.AddWindow(ctx, key, window, amount)
 		if err == nil {
-			return count
+			return count, start
 		}
 		s.logSharedCounterFailure(err)
 	}
-	count, _ := s.addLocalRate(key, window, amount)
-	return count
+	return s.addLocalRate(key, window, amount)
 }
 
 func (s *Server) logSharedCounterFailure(err error) {
@@ -429,9 +428,9 @@ func (s *Server) logSharedCounterFailure(err error) {
 		"error", logging.SanitizeLogValue(err.Error()))
 }
 
-// addLocalRate adds amount to the node-local count of key, and returns the count and
-// the time until the window ends.
-func (s *Server) addLocalRate(key string, window time.Duration, amount int) (int, time.Duration) {
+// addLocalRate adds amount to the node-local count of key, and returns the count and the
+// start of the window.
+func (s *Server) addLocalRate(key string, window time.Duration, amount int) (int, time.Time) {
 	raw, _ := s.localRateCounts.LoadOrStore(key, &localRateRecord{})
 	rec := raw.(*localRateRecord)
 	rec.mu.Lock()
@@ -441,5 +440,5 @@ func (s *Server) addLocalRate(key string, window time.Duration, amount int) (int
 		rec.start, rec.count = now, 0
 	}
 	rec.count += min(amount, business.MaxRateCounterCount-rec.count)
-	return rec.count, window - now.Sub(rec.start)
+	return rec.count, rec.start
 }

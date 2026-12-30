@@ -125,7 +125,7 @@ func (s *inMemRateCounterStore) IncrementWindow(ctx context.Context, key string,
 
 // AddWindow implements business.RateCounterStore.AddWindow: amount attempts are
 // recorded against key's current window, a window whose duration has fully
-// elapsed restarts at 1, and a brand-new key is declined once maxKeys distinct keys
+// elapsed restarts at amount, and a brand-new key is declined once maxKeys distinct keys
 // are tracked. The returned windowStart is the stored entry's, the same for every
 // view of the store.
 func (s *inMemRateCounterStore) AddWindow(_ context.Context, key string, window time.Duration, amount int) (int, time.Time, error) {

@@ -1476,9 +1476,9 @@ be used, the node counts by itself and logs a warning.
 | `devices` | The devices that the questions target, also those that are refused | 1000 times the query limit |
 
 The query limit is the highest of the account's roles at the time of the question. The alarm
-is raised by the question that takes the count from at most the line to above it, so once in a
-window for each measure. A limit that is lowered below the count already reached in a window
-raises no alarm in that window.
+is raised once in a window for each measure, by the first question that finds the count above
+the line. When the shared counter fails within a window, a node may raise it once more by its
+own count, or count too few questions to raise it.
 
 The controller logs a warning, sends one mail to the administrator contacts of the tenant of
 the account through the controller-wide sender, and stores a `fleet.question_alarm` record
