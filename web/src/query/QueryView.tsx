@@ -95,6 +95,11 @@ const queryStyles = `
 }
 `
 
+/** "1 device", "2 devices". */
+function plural(n: number, noun: string): string {
+  return `${n} ${noun}${n === 1 ? '' : 's'}`
+}
+
 /** "3h ago" at the time of the question, or "time unknown". */
 function age(time: string, askedAt: string): string {
   const askedMs = parseLastSeen(askedAt)
@@ -123,7 +128,10 @@ function detail(device: DeviceAnswer, askedAt: string): string {
       : `last seen ${age(device.lastSeen, askedAt)}`
   }
   if (device.outcome === 'answered') return `facts: ${age(device.observedAt, askedAt)}`
-  if (device.outcome === 'partial') return `${device.rows.length} rows · ${device.reason}`
+  if (device.outcome === 'partial') {
+    const facts = device.rows.length === 0 ? ` · facts: ${age(device.observedAt, askedAt)}` : ''
+    return `${plural(device.rows.length, 'row')} · ${device.reason}${facts}`
+  }
   return device.reason
 }
 
@@ -231,13 +239,13 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
 /** The counts over the entries of the answer, the same as the controller's summary. */
 function counts(answer: Answer): string {
   const total = answer.devices.length
-  const parts = [`${total} ${total === 1 ? 'device' : 'devices'}`]
+  const parts = [plural(total, 'device')]
   parts.push(`${answer.devices.filter((d) => d.rows.length > 0).length} with rows`)
   for (const { outcome, title } of groups) {
     const n = answer.devices.filter((d) => d.outcome === outcome).length
     if (n > 0) parts.push(`${n} ${outcome === 'answered' ? 'answered' : title.toLowerCase()}`)
   }
-  if (answer.unknownIds > 0) parts.push(`${answer.unknownIds} ids named no device you can see`)
+  if (answer.unknownIds > 0) parts.push(`${plural(answer.unknownIds, 'id')} named no device you can see`)
   return parts.join(' · ')
 }
 
@@ -253,7 +261,7 @@ function FailureMessage({ failure }: { failure: Failure }) {
   return (
     <div className="fq-msg" role="alert">
       <b>{failureTitle(failure.status)}</b> {failure.status !== 401 && failure.message}
-      {failure.retryAfter > 0 && ` Try again in ${failure.retryAfter} seconds.`}
+      {failure.retryAfter > 0 && ` (in ${plural(failure.retryAfter, 'second')})`}
     </div>
   )
 }
@@ -297,7 +305,7 @@ export default function QueryView() {
   }
 
   function target(question: Question): string {
-    return 'selector' in question ? question.selector : `${question.devices.length} devices of an earlier answer`
+    return 'selector' in question ? question.selector : `${plural(question.devices.length, 'device')} of an earlier answer`
   }
 
   return (
@@ -434,7 +442,7 @@ export default function QueryView() {
                   />
                 ) : (
                   <div className="fq-btn-row">
-                    <b>{narrowed.length} devices of the last answer</b>
+                    <b>{plural(narrowed.length, 'device')} of an earlier answer</b>
                     <button type="button" className="wf-btn-sm" onClick={() => setNarrowed(null)}>
                       Use a selector instead
                     </button>
@@ -495,7 +503,7 @@ export default function QueryView() {
                     disabled={withRows.length > maxDevices}
                     onClick={() => setNarrowed(withRows)}
                   >
-                    Ask only these {withRows.length} devices
+                    Ask only {withRows.length === 1 ? 'this device' : `these ${withRows.length} devices`}
                   </button>
                   {withRows.length > maxDevices && (
                     <span className="fq-hint">One question names at most {maxDevices} devices.</span>

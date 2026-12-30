@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	xunicode "golang.org/x/text/encoding/unicode"
 
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 )
@@ -147,11 +148,21 @@ func TestQueryCommandJSONAndWithin(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, map[string]any{"kind": "os", "devices": []any{"d-1", "d-3"}}, bodies[1])
 
+	// Windows PowerShell 5.1 writes UTF-16 or UTF-8 with a byte order mark.
+	utf16le, err := xunicode.UTF16(xunicode.LittleEndian, xunicode.UseBOM).NewEncoder().String(out)
+	require.NoError(t, err)
+	for _, text := range []string{utf16le, "\ufeff" + out} {
+		require.NoError(t, os.WriteFile(file, []byte(text), 0o600))
+		_, err = runQueryCfg(t, srv.URL, "query", "os", "--within", file)
+		require.NoError(t, err)
+		assert.Equal(t, []any{"d-1", "d-3"}, bodies[len(bodies)-1]["devices"])
+	}
+
 	rootCmd.SetIn(strings.NewReader(out))
 	t.Cleanup(func() { rootCmd.SetIn(nil) })
 	_, err = runQueryCfg(t, srv.URL, "query", "os", "--within", "-")
 	require.NoError(t, err)
-	assert.Equal(t, []any{"d-1", "d-3"}, bodies[2]["devices"])
+	assert.Equal(t, []any{"d-1", "d-3"}, bodies[len(bodies)-1]["devices"])
 }
 
 func TestQueryCommandRefusals(t *testing.T) {
