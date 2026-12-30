@@ -44,12 +44,19 @@ import (
 // - Historical queries and analysis
 // - Retention policy enforcement
 // - Storage optimization
+//
+// Every exported method except SetMaintenanceLease and Close enters calls once and
+// does its work in an unexported method where another exported method needs it too,
+// so a call that has begun is never refused halfway. Once Close has begun, they
+// return ErrStoreClosed.
 type Manager struct {
 	logger     logging.Logger
 	config     *Config
 	storage    Backend
 	compressor Compressor
 	indexer    Indexer
+	calls      callGate
+	closeOnce  sync.Once
 	pruneWg    sync.WaitGroup
 
 	// maintenanceLeaseMu guards maintenanceLease, read by startMaintenanceTasks'
@@ -130,6 +137,42 @@ const (
 // ErrDNARecordNotFound is returned (wrapped) by GetLatestByDeviceID when the
 // device has no stored DNA record. Any other error is a read fault.
 var ErrDNARecordNotFound = errors.New("no DNA record found")
+
+// ErrStoreClosed is returned by the methods of a Manager once its Close has begun,
+// with every backend.
+var ErrStoreClosed = errors.New("DNA store is closed")
+
+// callGate counts the running calls of a Manager and refuses new ones once it is
+// closed. The zero value is open. The check and the count are one step under mu, so
+// no call is counted after closeAndWait has begun to wait.
+type callGate struct {
+	mu      sync.Mutex
+	closed  bool
+	running sync.WaitGroup
+}
+
+// enter counts a call, which ends with leave, or returns ErrStoreClosed.
+func (g *callGate) enter() error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.closed {
+		return ErrStoreClosed
+	}
+	g.running.Add(1)
+	return nil
+}
+
+func (g *callGate) leave() {
+	g.running.Done()
+}
+
+// closeAndWait refuses new calls and returns when the running ones have ended.
+func (g *callGate) closeAndWait() {
+	g.mu.Lock()
+	g.closed = true
+	g.mu.Unlock()
+	g.running.Wait()
+}
 
 // DNARecord represents a stored DNA record with metadata
 type DNARecord struct {
@@ -248,6 +291,14 @@ type StoreOptions struct {
 // 4. Index updates for fast queries
 // 5. Retention policy enforcement
 func (m *Manager) Store(ctx context.Context, deviceID string, dna *commonpb.DNA, opts *StoreOptions) error {
+	if err := m.calls.enter(); err != nil {
+		return err
+	}
+	defer m.calls.leave()
+	return m.store(ctx, deviceID, dna, opts)
+}
+
+func (m *Manager) store(ctx context.Context, deviceID string, dna *commonpb.DNA, opts *StoreOptions) error {
 	startTime := time.Now()
 
 	// Generate content hash for deduplication
@@ -264,22 +315,11 @@ func (m *Manager) Store(ctx context.Context, deviceID string, dna *commonpb.DNA,
 		}
 	}
 
-	// Compress DNA data
-	compressed, originalSize, err := m.compressor.Compress(dna)
+	compressed, originalSize, compressionRatio, err := m.compress(deviceID, dna)
 	if err != nil {
-		return fmt.Errorf("failed to compress DNA data: %w", err)
+		return err
 	}
-
 	compressedSize := int64(len(compressed))
-	compressionRatio := float64(compressedSize) / float64(originalSize)
-
-	// Validate compression efficiency
-	if compressionRatio > (1.0 - m.config.TargetCompressionRatio) {
-		m.logger.Warn("DNA compression below target",
-			"device_id", deviceID,
-			"target_ratio", m.config.TargetCompressionRatio,
-			"actual_ratio", compressionRatio)
-	}
 
 	// Determine shard for storage
 	shardID := m.getShardID(deviceID, time.Now())
@@ -324,7 +364,8 @@ func (m *Manager) Store(ctx context.Context, deviceID string, dna *commonpb.DNA,
 	}
 
 	// Trigger retention policy if needed; WaitGroup ensures Close() waits before
-	// the database connection is torn down.
+	// the database connection is torn down. This call is still counted in m.calls
+	// here, so Add runs before Close waits for pruneWg.
 	m.pruneWg.Add(1)
 	go func() {
 		defer m.pruneWg.Done()
@@ -343,6 +384,24 @@ func (m *Manager) Store(ctx context.Context, deviceID string, dna *commonpb.DNA,
 		"duration", duration)
 
 	return nil
+}
+
+// compress returns the compressed DNA, its original size and the compression ratio. It
+// logs a warning when the ratio misses the configured target.
+func (m *Manager) compress(deviceID string, dna *commonpb.DNA) (compressed []byte, originalSize int64, ratio float64, err error) {
+	compressed, originalSize, err = m.compressor.Compress(dna)
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("failed to compress DNA data: %w", err)
+	}
+
+	ratio = float64(len(compressed)) / float64(originalSize)
+	if ratio > (1.0 - m.config.TargetCompressionRatio) {
+		m.logger.Warn("DNA compression below target",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"target_ratio", m.config.TargetCompressionRatio,
+			"actual_ratio", ratio)
+	}
+	return compressed, originalSize, ratio, nil
 }
 
 // versionSource is a backend that derives a device's next version from its stored
@@ -370,68 +429,39 @@ func (m *Manager) nextVersion(ctx context.Context, deviceID string) (int64, erro
 // 3. Decompression of stored data
 // 4. Result aggregation and formatting
 func (m *Manager) GetHistory(ctx context.Context, deviceID string, options *QueryOptions) (*HistoryResult, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
+	return m.getHistory(ctx, deviceID, options)
+}
+
+func (m *Manager) getHistory(ctx context.Context, deviceID string, options *QueryOptions) (*HistoryResult, error) {
 	startTime := time.Now()
 
 	if options == nil {
 		options = &QueryOptions{IncludeData: true}
 	}
 
+	stored, totalCount, recordsScanned, err := m.historyRecords(ctx, deviceID, options)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query DNA records: %w", err)
+	}
+
 	var records []*DNARecord
-	var totalCount int64
 	var bytesProcessed int64
 	var compressionSavings int64
-	var recordsScanned int64
-
-	switch backend := m.storage.(type) {
-	case *SQLiteBackend:
-		// Read directly from the durable store — the in-memory indexer starts empty
-		// after every controller restart, so using it here would make GetHistory return
-		// zero records for any device that was not seen in the current process lifetime.
-		durableRecords, count, err := backend.GetHistoryByDeviceID(ctx, deviceID, options)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query DNA records: %w", err)
-		}
-		totalCount = count
-		recordsScanned = int64(len(durableRecords))
-		for _, record := range durableRecords {
-			if options.IncludeData {
-				if err := m.decompressRecord(record); err != nil {
-					m.logger.Error("Failed to decompress DNA record", "error", err, "content_hash", record.ContentHash)
-					continue
-				}
-			}
-			records = append(records, record)
-			bytesProcessed += record.OriginalSize
-			compressionSavings += (record.OriginalSize - record.CompressedSize)
-		}
-	default:
-		// Fall back to in-memory indexer for non-durable backends (file, memory).
-		recordRefs, count, err := m.indexer.QueryRecords(ctx, deviceID, options)
-		if err != nil {
-			return nil, fmt.Errorf("failed to query DNA records: %w", err)
-		}
-		totalCount = count
-		recordsScanned = int64(len(recordRefs))
-		for _, ref := range recordRefs {
-			record, err := m.storage.GetRecord(ctx, ref.ContentHash, ref.ShardID)
-			if err != nil {
-				m.logger.Error("Failed to retrieve DNA record", "error", err, "content_hash", ref.ContentHash)
+	for _, record := range stored {
+		if options.IncludeData {
+			if err := m.decompressRecord(record); err != nil {
+				m.logger.Error("Failed to decompress DNA record", "error", logging.SanitizeLogValue(err.Error()),
+					"content_hash", shortHash(record.ContentHash))
 				continue
 			}
-			// Override the device ID with the one from the reference (for deduplication support)
-			record.DeviceID = ref.DeviceID
-			record.Version = ref.Version
-			record.StoredAt = ref.StoredAt
-			if options.IncludeData {
-				if err := m.decompressRecord(record); err != nil {
-					m.logger.Error("Failed to decompress DNA record", "error", err, "content_hash", ref.ContentHash)
-					continue
-				}
-			}
-			records = append(records, record)
-			bytesProcessed += record.OriginalSize
-			compressionSavings += (record.OriginalSize - record.CompressedSize)
 		}
+		records = append(records, record)
+		bytesProcessed += record.OriginalSize
+		compressionSavings += (record.OriginalSize - record.CompressedSize)
 	}
 
 	executionTime := time.Since(startTime)
@@ -460,19 +490,64 @@ func (m *Manager) GetHistory(ctx context.Context, deviceID string, options *Quer
 	return result, nil
 }
 
+// historyRecords returns the stored records of a device that match options, how many
+// match before pagination, and how many were read. A record that the index names and the
+// backend cannot read is logged and left out.
+func (m *Manager) historyRecords(ctx context.Context, deviceID string, options *QueryOptions) (records []*DNARecord, totalCount, scanned int64, err error) {
+	if backend, ok := m.storage.(*SQLiteBackend); ok {
+		// Read directly from the durable store — the in-memory indexer starts empty
+		// after every controller restart, so using it here would make GetHistory return
+		// zero records for any device that was not seen in the current process lifetime.
+		records, totalCount, err = backend.GetHistoryByDeviceID(ctx, deviceID, options)
+		return records, totalCount, int64(len(records)), err
+	}
+
+	// The other backends are read through the in-memory indexer.
+	recordRefs, totalCount, err := m.indexer.QueryRecords(ctx, deviceID, options)
+	if err != nil {
+		return nil, 0, 0, err
+	}
+	for _, ref := range recordRefs {
+		record, err := m.storage.GetRecord(ctx, ref.ContentHash, ref.ShardID)
+		if err != nil {
+			m.logger.Error("Failed to retrieve DNA record", "error", logging.SanitizeLogValue(err.Error()),
+				"content_hash", shortHash(ref.ContentHash))
+			continue
+		}
+		// Override the device ID with the one from the reference (for deduplication support)
+		record.DeviceID = ref.DeviceID
+		record.Version = ref.Version
+		record.StoredAt = ref.StoredAt
+		records = append(records, record)
+	}
+	return records, totalCount, int64(len(recordRefs)), nil
+}
+
 // GetLatest retrieves the most recent DNA record for a device (alias for GetCurrent).
 func (m *Manager) GetLatest(ctx context.Context, deviceID string) (*DNARecord, error) {
-	return m.GetCurrent(ctx, deviceID)
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
+	return m.getCurrent(ctx, deviceID)
 }
 
 // GetCurrent retrieves the most recent DNA record for a device.
 func (m *Manager) GetCurrent(ctx context.Context, deviceID string) (*DNARecord, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
+	return m.getCurrent(ctx, deviceID)
+}
+
+func (m *Manager) getCurrent(ctx context.Context, deviceID string) (*DNARecord, error) {
 	options := &QueryOptions{
 		Limit:       1,
 		IncludeData: true,
 	}
 
-	result, err := m.GetHistory(ctx, deviceID, options)
+	result, err := m.getHistory(ctx, deviceID, options)
 	if err != nil {
 		return nil, err
 	}
@@ -486,12 +561,28 @@ func (m *Manager) GetCurrent(ctx context.Context, deviceID string) (*DNARecord, 
 
 // GetStorageStats returns storage statistics for monitoring and optimization.
 func (m *Manager) GetStorageStats(ctx context.Context) (*StorageStats, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
 	return m.storage.GetStats(ctx)
 }
 
-// Close gracefully shuts down the storage manager and flushes pending operations.
+// Close shuts down the storage manager. From its start on, the other methods return
+// ErrStoreClosed (SetMaintenanceLease still sets its field). It waits for the calls
+// that are already running and for the prune goroutines they started, then closes the
+// index, the compressor and the backend; a fault while closing one of them is logged.
+// Every Close returns nil after the first one has finished, and only the first closes
+// anything. The maintenance goroutine is not waited for.
 func (m *Manager) Close() error {
 	m.logger.Info("Shutting down DNA storage manager")
+
+	m.closeOnce.Do(m.shutdown)
+	return nil
+}
+
+func (m *Manager) shutdown() {
+	m.calls.closeAndWait()
 
 	// Wait for any in-flight per-device prune goroutines so that all database
 	// transactions are committed before we tear down the connection pool.
@@ -509,8 +600,6 @@ func (m *Manager) Close() error {
 	if err := m.storage.Close(); err != nil {
 		m.logger.Error("Failed to close storage backend", "error", err)
 	}
-
-	return nil
 }
 
 // DefaultConfig returns a default configuration for DNA storage
