@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -858,11 +859,130 @@ func TestGetConfiguration_StewardWithoutEntry_UnreadableDNAIsAnError(t *testing.
 	assert.ErrorIs(t, err, errFleetSourcesUnreadable)
 }
 
-// A node whose DNA storage did not open does not know the DNA of the steward.
-func TestGetConfiguration_StewardWithoutEntry_NoDNAStorageIsAnError(t *testing.T) {
-	f := newRecordOnlyFixture(t)
-	f.svc.controllerSvc.dnaStorage = nil
-	assertConfigReadFails(t, f.svc)
+// The tags of a steward that a node knows only from its record are not known when the nodes
+// hold their own tags, or when the node has no tag store. A role that selects by tag then
+// fails the reads: the steward is neither served without the role nor told that it has no
+// configuration.
+func TestGetConfiguration_StewardWithoutEntry_UnknownTagsAreAnError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		selector  string
+		tagStore  bool
+		nodeLocal bool
+		wantErr   bool
+	}{
+		"tag term, tags of this node only":      {selector: "tag:kiosk", tagStore: true, nodeLocal: true, wantErr: true},
+		"dna.tags term, tags of this node only": {selector: "dna.tags:kiosk", tagStore: true, nodeLocal: true, wantErr: true},
+		"tag term, no tag store":                {selector: "os:linux tag:kiosk", wantErr: true},
+		"tag term, tags of every node":          {selector: "tag:kiosk", tagStore: true},
+		"no tag term, tags of this node only":   {selector: "os:linux", tagStore: true, nodeLocal: true},
+		"tag term of a role for another os":     {selector: "os:windows tag:kiosk", tagStore: true, nodeLocal: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRecordOnlyFixture(t)
+			if tc.tagStore {
+				f.svc.controllerSvc.SetTagStore(newTestTagStore(t))
+			}
+			f.svc.controllerSvc.SetTagsNodeLocal(tc.nodeLocal)
+			storeRoleConfig(t, f.svc.GetConfigStore(), "child", "added-role", tc.selector, stewardtypes.StewardConfig{})
+
+			ctx := tenantScopeCtx("child")
+			resp, err := f.svc.GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: "dev-recorded"})
+			eff, effErr := f.svc.GetEffectiveConfiguration(ctx, "child", "dev-recorded")
+			if tc.wantErr {
+				assert.ErrorIs(t, err, errStewardTagsUnknown)
+				assert.Nil(t, resp)
+				assert.ErrorIs(t, effErr, errStewardTagsUnknown)
+				assert.Nil(t, eff)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, commonpb.Status_OK, resp.Status.Code)
+			require.NoError(t, effErr)
+			assert.NotNil(t, eff)
+		})
+	}
+}
+
+// A node that has the registry entry may hold DNA that was not stored. Without stored DNA a
+// node that has only the record knows neither the clusters of the steward nor the attributes
+// that roles select by: a configuration that depends on them is an error, never "no
+// configuration". One that does not depend on them is served.
+func TestGetConfiguration_StewardWithoutEntry_AbsentDNA(t *testing.T) {
+	layer := map[string]func(t *testing.T, cs cfgconfig.ConfigStore){
+		"no role and no cluster policy": func(*testing.T, cfgconfig.ConfigStore) {},
+		"an id role of the steward": func(t *testing.T, cs cfgconfig.ConfigStore) {
+			storeRoleConfig(t, cs, "tenant-n", "id-role", "id:dev-no-dna", stewardtypes.StewardConfig{})
+		},
+		"a role of another steward": func(t *testing.T, cs cfgconfig.ConfigStore) {
+			storeRoleConfig(t, cs, "tenant-n", "other-role", "id:dev-other os:linux", stewardtypes.StewardConfig{})
+		},
+		"a role": func(t *testing.T, cs cfgconfig.ConfigStore) {
+			storeRoleConfig(t, cs, "tenant-n", "linux-role", "os:linux", stewardtypes.StewardConfig{})
+		},
+		"a cluster policy": func(t *testing.T, cs cfgconfig.ConfigStore) {
+			require.NoError(t, cs.StoreConfig(ctxkeys.WithSystem(context.Background()), &cfgconfig.ConfigEntry{
+				Key:    &cfgconfig.ConfigKey{TenantID: "tenant-n", Namespace: "cluster-policies", Name: "some-cluster"},
+				Data:   marshalStewardConfigYAML(t, stewardtypes.StewardConfig{}),
+				Format: cfgconfig.ConfigFormatYAML,
+			}))
+		},
+	}
+	served := []string{"no role and no cluster policy", "an id role of the steward", "a role of another steward"}
+	for name, store := range layer {
+		for _, storage := range []string{"no stored DNA", "no DNA storage"} {
+			t.Run(name+", "+storage, func(t *testing.T) {
+				ctx := ctxkeys.WithSystem(context.Background())
+				sm := pkgtesting.SetupTestStorage(t)
+				require.NoError(t, sm.GetTenantStore().CreateTenant(ctx,
+					&business.TenantData{ID: "tenant-n", Name: "tenant-n", Status: business.TenantStatusActive}))
+				require.NoError(t, sm.GetStewardStore().RegisterSteward(ctx,
+					&business.StewardRecord{ID: "dev-no-dna", TenantID: "tenant-n", Status: business.StewardStatusActive}))
+				store(t, sm.GetConfigStore())
+				node := NewControllerService(logging.NewNoopLogger())
+				if storage == "no stored DNA" {
+					dnaStorage := openFleetStorageAt(t, t.TempDir())
+					t.Cleanup(func() { _ = dnaStorage.Close() })
+					node = NewControllerServiceWithStorage(logging.NewNoopLogger(), dnaStorage)
+				}
+				node.SetStewardStore(sm.GetStewardStore())
+				svc := NewConfigurationServiceV2(logging.NewNoopLogger(), sm, node)
+				t.Cleanup(svc.Close)
+
+				resp, err := svc.GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: "dev-no-dna"})
+				_, effErr := svc.GetEffectiveConfiguration(ctx, "tenant-n", "dev-no-dna")
+				if slices.Contains(served, name) {
+					require.NoError(t, err)
+					assert.Equal(t, NoConfigurationMessage, resp.Status.Message)
+					assert.NoError(t, effErr)
+					return
+				}
+				assert.ErrorIs(t, err, errStewardDNAUnknown)
+				assert.Nil(t, resp)
+				assert.ErrorIs(t, effErr, errStewardDNAUnknown)
+			})
+		}
+	}
+}
+
+// noPolicyDirStore answers a list of cluster policies as the store of a git-sourced tenant
+// whose repository has no cluster-policies directory.
+type noPolicyDirStore struct{ cfgconfig.ConfigStore }
+
+func (s noPolicyDirStore) ListConfigs(ctx context.Context, filter *cfgconfig.ConfigFilter) ([]*cfgconfig.ConfigEntry, error) {
+	_, err := os.OpenRoot(filepath.Join(os.TempDir(), "cfgms-no-such-directory"))
+	return nil, fmt.Errorf("open config search root: %w", err)
+}
+
+func TestMemberClustersChecked_NoPolicyDirectoryIsNoPolicy(t *testing.T) {
+	ctx := ctxkeys.WithSystem(context.Background())
+	sm := pkgtesting.SetupTestStorage(t)
+	require.NoError(t, sm.GetStewardStore().RegisterSteward(ctx,
+		&business.StewardRecord{ID: "dev-no-dna", TenantID: "tenant-n", Status: business.StewardStatusActive}))
+	node := NewControllerService(logging.NewNoopLogger())
+	node.SetStewardStore(sm.GetStewardStore())
+	clusters, err := (&clusterRegistryAdapter{controllerSvc: node, configStore: noPolicyDirStore{sm.GetConfigStore()}}).MemberClustersChecked(ctx, "dev-no-dna")
+	require.NoError(t, err)
+	assert.Empty(t, clusters)
 }
 
 // A record that names no tenant does not say whose configuration the steward gets.

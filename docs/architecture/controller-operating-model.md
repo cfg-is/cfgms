@@ -425,7 +425,7 @@ ConfigKey{TenantID: "<tenant>", Namespace: "role-policies", Name: "<roleName>"}
 
 **Authoring:** `POST /api/v1/roles` (requires `role:write`), `GET /api/v1/roles` / `GET /api/v1/roles/{name}` (requires `role:read`), `DELETE /api/v1/roles/{name}` (requires `role:write`). Cross-tenant authoring is rejected with 403. See `cfg role --help` for CLI usage.
 
-**Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role entry that is malformed, or whose stored selector does not parse, is skipped with a WARN. A role-provider error (the role configs, the steward's DNA or its tags cannot be read) fails the resolution: a failed read never yields a configuration without the role layer.
+**Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role entry that is malformed, or whose stored selector does not parse, is skipped with a WARN. A role-provider error (the role configs, the steward's DNA or its tags cannot be read) fails the resolution: a failed read never yields a configuration without the role layer. For a steward that the node knows only from its durable record, two more cases are errors: no DNA attributes of it are stored and its tenant has a cluster policy or a role that the DNA decides (`errStewardDNAUnknown`), and a role whose other terms match it selects by tag (`tag:` or `dna.tags:`) in a cluster, where the tag store is a file of the node, or on a node without a tag store (`stewardTagsKnown`). A pull is then answered `codes.Internal`, so the steward keeps the configuration in force.
 
 A role applies to stewards of its own tenant only, so its selector takes no tenant path and `POST /api/v1/roles` refuses one. Git sync into `role-policies` refuses such a role file too: nothing is stored, a role already stored under that name is kept, and the refusal is logged with a WARN and audited as `git_sync_config_refused`. A stored role config whose selector carries a path applies only when the last path segment is the role's own tenant. With any other path it matches no steward: resolution skips it with a WARN and continues, and the read routes and `cfg role ls` / `cfg role show` report it as not applied, with the reason. A stored role config whose selector does not parse is treated the same way: it matches no steward, resolution skips it with a WARN, and the read routes and both commands report it as not applied, with a fixed reason that holds no part of the selector. The usual cause is a term that takes one value (`name`, `os`, `platform`, `arch` or the same `dna.<key>`) given more than once: `selector.Parse` refuses that for every caller, and no value replaces an earlier one. The rule for a new selector is `service.ParseNewRoleSelector`, the rule for a stored one `service.ParseRoleSelector`. A resource that leaves the resolved configuration this way is no longer enforced; what is already on the host is not removed.
 
@@ -831,6 +831,22 @@ Tenant resolution for a steward is backed by a dedicated `device_tenant` table (
 2. **StewardStore** (Issue #3403): `ListStewards()` is called after the DNA enumeration. Any steward present in `StewardStore` but absent from DNA storage (enrolled but never connected) is added to the in-memory registry using the tenant and status from its `StewardRecord`. This source is the fix for a validation lab incident where 3 HV-host stewards enrolled on 2026-08-01, never reconnected, and became invisible after the 2026-08-05 Postgres cutover that wiped DNA storage.
 
 A device with no resolvable tenant from either source is skipped rather than warm-loaded with a fabricated tenant, per the Issue #2008 no-fabrication contract.
+
+### DNA History Retention
+
+The fleet DNA store (`features/controller/fleet/storage`) keeps the DNA records of each device in the table `dna_history`. SQLite and PostgreSQL follow the same rule.
+
+- **Current record.** The row of a device with the highest version, and the row with the newest stored time. Usually they are one row. They differ when the versions do not follow the stored times: in data written before versions followed the order of the stores, or when the clocks of two nodes differ. Neither is ever removed, however old it is.
+- **Historical records.** Every other row of the device. One is removed when it was stored more than 90 days ago, or when the device has more than 1000 of them; the oldest go first. The limits are the values of `storage.DefaultConfig`; the controller has no setting for them.
+- **References.** With deduplication, which the controller does not turn on, the rows in `dna_references` follow the same rule, and the historical records of both tables count together. A `dna_history` row stays while a `dna_references` row has its content hash.
+
+**The sweep.** The DNA storage maintenance cycle runs every 5 minutes and removes what is over the limits, at most 100 rows in one transaction. In a cluster only the node that holds the lease `controller-dna-storage-maintenance` sweeps, and it starts no further transaction when it loses the lease. There is no progress record: each sweep selects again what is over the limits, so the next one goes on after a stop. A row that gets a new record between the selection and the removal stays. A fault on one device is logged, the other devices are swept, and the next cycle tries again. On SQLite, which has one node, the controller also removes the old records of a device after it stores a new one. On PostgreSQL a store removes nothing.
+
+When the controller stops, it cancels a running cycle and waits for it before it closes the database.
+
+**Disk space.** PostgreSQL uses the space of removed rows again for new rows, but does not give it back to the operating system.
+
+`cfgms_dna_history_removed_records_total` and `cfgms_dna_history_sweep_failures_total` count the removed records and the failed sweeps (see [Service-Level Signals and Markers](../operations/service-level-signals.md)).
 
 ### Controller-Side Tag Store (Issue #2542)
 
@@ -1295,6 +1311,12 @@ For each steward, the controller tracks:
 | DNA fragments | Full sync (initial) or partial-sync deltas (data plane); stored **versioned/append-only** | On root mismatch, initial registration, or as changes occur |
 | Steward version | Heartbeat `Version` field + `steward.version` DNA attribute | With each heartbeat and DNA delta |
 | Performance metrics | Steward metric uploads | Periodic + on-demand |
+
+A full sync sets the aggregate root that the controller expects in the steward's heartbeats. When
+the store write of a full sync fails, the write error is logged and the expected root stays as it
+was, so a later heartbeat with the new root requests the full sync again; while the root stays the
+same, no more than once in the sync-request interval (2 minutes by default). Until a sync is
+stored, every read of the stored DNA gives the older DNA.
 
 Every committed DNA fragment set (full sync or partial-sync delta) is also written
 into the entity graph by `pkg/entitygraph/writers/dnasync.Writer`, chained onto
@@ -2129,9 +2151,10 @@ reaches already-connected stewards on their next connect.
   hook returns `ErrStewardStatusUnavailable`, which the connect path logs.
 - **Signed only.** The hook is registered only where a command signer is configured
   (a certificate manager exists).
-- **Unresolvable address sends nothing.** When `listen_addr` binds `0.0.0.0` and
-  neither `transport.external_address` nor `CFGMS_EXTERNAL_HOSTNAME` is set, the hook
-  logs a warning and sends no command.
+- **Unresolvable address sends nothing.** When `listen_addr` is a wildcard bind
+  (`0.0.0.0:4433`, `[::]:4433` or `:4433`) and neither `transport.external_address` nor
+  `CFGMS_EXTERNAL_HOSTNAME` gives an address to dial, the hook logs a warning and sends
+  no command. The controller start check refuses the same config.
 - **Older stewards ignore it.** An unknown proto enum value maps to the zero command
   type, which no handler acts on.
 - **Connect only.** A config change does not push the address to connected stewards.
@@ -3307,7 +3330,7 @@ since no other node can acquire it before then regardless.
 | Manual-review pending expiry (`ManualReviewApprovalHook`) | `controller-manual-review-pending-expiry` | True singleton — a second, independent sweep of the same `PendingRegistrationStore.ExpireStale`, pre-existing and out of scope to merge with the above (this story does not redesign loop business logic) |
 | Credential-request / enrolment-token expiry sweep | `controller-credential-request-expiry` | True singleton — one tick covers both the enrolment-token and orphaned-collected-certificate sweeps |
 | CLI-login request expiry sweep | `controller-cli-login-request-expiry` | True singleton |
-| DNA storage maintenance (`dnaStorage.Manager.runMaintenance`: flush, optimize, retention) | `controller-dna-storage-maintenance` | True singleton — the longest-running cycle of the set (see the renewal-under-load test below) |
+| DNA storage maintenance (`dnaStorage.Manager.runMaintenance`: flush, [retention sweep](#dna-history-retention), optimize) | `controller-dna-storage-maintenance` | True singleton — the longest-running cycle of the set (see the renewal-under-load test below) |
 | Workflow trigger cron scheduler (`CronScheduler.checkAndExecuteDueTriggers`) | `controller-workflow-trigger-scheduler` | True singleton — a due trigger must fire once per cluster, not once per node. Every node arms every schedule, so the holder also claims each due time in the trigger store before it fires (`TriggerManagerImpl.ClaimDue`, `business.TriggerScheduleClaimer`; one atomic write to `cfgms_trigger_schedule_claims`, `trigger_schedule_claims` on SQLite): a node that takes the lease later skips a due time already claimed, and fires, late, one that no node claimed if it had armed the schedule before that time. A claimed due time is not fired again, also when its node stopped before the run started or the fire was refused; a trigger that is no longer stored gets no claim and does not fire, and its claim is deleted with it; a claim the store cannot make does not hold the fire back |
 | Git-sync per-scope polling (`pkg/gitsync.Syncer`) | `controller-gitsync-scope-<tenant_path>/<namespace>` | True singleton, **one lease per scope** — scopes are independent (many may legitimately poll concurrently across a cluster), so this is many small singletons rather than one global sweep or a claimable work queue. Webhook-triggered syncs (`pkg/gitsync/webhook.go`) are **not** gated: a webhook must run on whichever node received the HTTP request, never wherever a different scope's polling lease happens to be held. |
 

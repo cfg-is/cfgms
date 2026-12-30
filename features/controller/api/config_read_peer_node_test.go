@@ -178,6 +178,31 @@ func TestStewardConfigAndRebootWindow_ServedFromDurableRecord(t *testing.T) {
 	requireNoEntry(t, nodeB)
 }
 
+// Each node of a cluster has a tag store of its own, so node B does not know the tag that was
+// set through node A. It does not answer with a configuration that lacks the role the tag
+// selects.
+func TestStewardConfigAndRebootWindow_TagsOfThePeerNodeAreNotKnown(t *testing.T) {
+	nodeA, nodeB := setupConfigPeerNodes(t)
+	own, err := tagstore.NewFromDSN(filepath.Join(t.TempDir(), "tags-b.db"), logging.NewNoopLogger())
+	require.NoError(t, err)
+	require.NoError(t, own.Initialize(ctxkeys.WithSystem(context.Background())))
+	t.Cleanup(func() { _ = own.Close() })
+	nodeB.controllerService.SetTagStore(own)
+	for _, node := range []*Server{nodeA, nodeB} {
+		node.controllerService.SetTagsNodeLocal(true)
+	}
+
+	for _, route := range configPeerRoutes {
+		t.Run(route, func(t *testing.T) {
+			requireConfigPeerAnswer(t, getConfigPeerRoute(t, nodeA, "client-1", route))
+			rec := getConfigPeerRoute(t, nodeB, "client-1", route)
+			requireErrorCode(t, rec, http.StatusInternalServerError, "INTERNAL_ERROR")
+			assert.NotContains(t, rec.Body.String(), "own-document")
+		})
+	}
+	requireNoEntry(t, nodeB)
+}
+
 func TestStewardConfigAndRebootWindow_RecordOnlyStewardKeepsTheTenantBoundary(t *testing.T) {
 	_, nodeB := setupConfigPeerNodes(t)
 

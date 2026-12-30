@@ -14,6 +14,7 @@ import (
 	"strings"
 
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
+	"github.com/cfgis/cfgms/features/steward/removal"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -161,7 +162,7 @@ func writeAndLoadDaemon(token, controllerURL string) error {
 
 // loadDaemon loads the steward daemon from its plist.
 func loadDaemon() error {
-	if out, err := exec.Command("launchctl", "load", darwinPlistPath).CombinedOutput(); err != nil {
+	if out, err := exec.Command(launcherupdate.LaunchctlPath(), "load", darwinPlistPath).CombinedOutput(); err != nil {
 		return fmt.Errorf("launchctl load failed: %w\n%s", err, out)
 	}
 	return nil
@@ -173,7 +174,7 @@ func unloadDaemon(path string) {
 	if _, err := os.Stat(path); err == nil {
 		fmt.Println("Unloading daemon...")
 		// #nosec G204 -- fixed launchctl verb; path is the fixed LaunchDaemon plist path.
-		_ = exec.Command("launchctl", "unload", path).Run()
+		_ = exec.Command(launcherupdate.LaunchctlPath(), "unload", path).Run()
 	}
 }
 
@@ -252,7 +253,8 @@ func unloadAndRemovePlist(path string) error {
 // purgeInstalledBinaries removes the launcher binary, its versioned staging
 // layout and the legacy bare-steward binary. Uninstall calls it on purge.
 func (m *darwinManager) purgeInstalledBinaries() error {
-	return purgeLauncherInstall(darwinLauncherPath, darwinLauncherRoot, darwinInstallPath)
+	return purgeLauncherInstall(darwinLauncherPath, darwinLauncherRoot, darwinInstallPath,
+		removal.ControllerInstalled(removal.DefaultInput()))
 }
 
 // Stop unloads the launchd daemon so launchd does not restart it. The plist
@@ -266,13 +268,21 @@ func (m *darwinManager) Stop() error {
 	}
 	// launchctl unload fails when the daemon is not loaded; that is already
 	// the state Stop wants.
-	if out, err := exec.Command("launchctl", "unload", darwinPlistPath).CombinedOutput(); err != nil {
-		listOut, listErr := exec.Command("launchctl", "list", darwinServiceName).Output()
+	if out, err := exec.Command(launcherupdate.LaunchctlPath(), "unload", darwinPlistPath).CombinedOutput(); err != nil {
+		listOut, listErr := exec.Command(launcherupdate.LaunchctlPath(), "list", darwinServiceName).Output()
 		if listErr == nil && !strings.Contains(string(listOut), "Could not find service") {
 			return fmt.Errorf("launchctl unload %s failed: %w\n%s", darwinPlistPath, err, out)
 		}
 	}
 	return nil
+}
+
+// Start loads the launchd daemon, which starts it (RunAtLoad).
+func (m *darwinManager) Start() error {
+	if !m.IsElevated() {
+		return fmt.Errorf("start requires root privileges: re-run with sudo")
+	}
+	return loadDaemon()
 }
 
 // RegistrationTokenConfigured reports whether the registration token file exists and is non-empty.
@@ -294,7 +304,7 @@ func darwinServiceStatus(plistPath string, elevated bool) *ServiceStatus {
 		InstallPath: darwinLauncherPath,
 	}
 
-	out, err := exec.Command("launchctl", "list", darwinServiceName).Output()
+	out, err := exec.Command(launcherupdate.LaunchctlPath(), "list", darwinServiceName).Output()
 	if err == nil && !strings.Contains(string(out), "Could not find service") {
 		status.Running = true
 	} else if !elevated {

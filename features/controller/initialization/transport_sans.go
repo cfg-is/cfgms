@@ -22,7 +22,8 @@ import (
 //   - operator-configured internal SANs (certificate.internal.dns_names /
 //     certificate.internal.ip_addresses), if set
 //   - the CFGMS_EXTERNAL_HOSTNAME env value, classified as IP SAN if it parses
-//     as an IP literal and DNS SAN otherwise
+//     as an IP literal (an IPv6 literal with or without brackets) and DNS SAN
+//     otherwise
 //   - cfg.Transport.ExternalAddress, classified the same way (both sources are
 //     honored and de-duped; neither overrides the other)
 //
@@ -50,21 +51,16 @@ func TransportCertSANs(cfg *config.Config) (dnsNames, ipAddresses []string) {
 		}
 	}
 
-	if hostname := strings.TrimSpace(os.Getenv("CFGMS_EXTERNAL_HOSTNAME")); hostname != "" {
-		if net.ParseIP(hostname) != nil {
-			ipAddresses = append(ipAddresses, hostname)
-		} else {
-			dnsNames = append(dnsNames, hostname)
-		}
-	}
-
+	external := []string{os.Getenv("CFGMS_EXTERNAL_HOSTNAME")}
 	if cfg != nil && cfg.Transport != nil {
-		if addr := strings.TrimSpace(cfg.Transport.ExternalAddress); addr != "" {
-			if net.ParseIP(addr) != nil {
-				ipAddresses = append(ipAddresses, addr)
-			} else {
-				dnsNames = append(dnsNames, addr)
-			}
+		external = append(external, cfg.Transport.ExternalAddress)
+	}
+	for _, addr := range external {
+		addr = config.NormalizeExternalAddress(addr)
+		if net.ParseIP(addr) != nil {
+			ipAddresses = append(ipAddresses, addr)
+		} else {
+			dnsNames = append(dnsNames, addr) // dedupeSANs drops an unset one
 		}
 	}
 
