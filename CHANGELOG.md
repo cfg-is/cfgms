@@ -604,6 +604,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
   later entries were not on disk. A start now uses one file of each log, where it could
   use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
+- A Windows device without `wmic` (Windows Server 2025, Windows 11 24H2 and later) stores the
+  processor facts (`cpu_name`, `cpu_manufacturer`, `cpu_max_clock_speed`, `cpu_cores`,
+  `cpu_logical_processors`, `cpu_architecture`) and the memory total (`memory_total_bytes`,
+  `memory_total_gb`) that a device with `wmic` stores (Issue #7424). On a device with `wmic`, the
+  processor manufacturer and clock speed are no longer in each other's place, and with more than one
+  processor these facts are those of the first one, as without `wmic`. A comma in a vendor or model
+  text no longer moves parts of it into the next facts of the system, BIOS, motherboard or disk.
 - A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
   failed at the step with "checkpoint could not be stored", because the controller's secret store
   does not take the name the checkpoint had.

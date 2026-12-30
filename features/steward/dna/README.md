@@ -37,7 +37,10 @@ The collector covers host identity/hardware, network interfaces/routing/DNS,
 software/packages/services/processes, and local security facts. A platform stub,
 permission failure or unfinished background pass can leave facts unavailable;
 do not treat a table's GREEN/YELLOW marker as a completeness/freshness guarantee.
-Do not duplicate the hundreds of generated keys in a manually maintained matrix.
+Do not duplicate the hundreds of generated keys in a manually maintained matrix. The
+one exception is the short table of
+[Windows hardware facts](#hardware-facts-of-a-windows-steward), which tests compare
+with the code.
 
 [`Assembler`](assembler.go) composes module observations into canonical fragments.
 Module Get output must be deterministic and exclude ephemeral runtime fields
@@ -82,6 +85,52 @@ The following attributes contain raw values that must be sanitized before any lo
 
 ---
 
+
+## Hardware facts of a Windows steward
+
+These are all the facts that a Windows steward puts into the fragments `host:cpu`,
+`host:memory` and `host:bios` when its own collector is the source. Facts that the
+collector reads with `wmic` are read with `Get-CimInstance` where `wmic` is absent.
+`always` marks the facts that Windows has a value for on every device. A fact whose
+read fails is left out. A machine with more than one processor reports the first one in `cpu_name`, `cpu_manufacturer`,
+`cpu_max_clock_speed`, `cpu_cores`, `cpu_logical_processors` and `cpu_architecture`.
+
+`fragments_test.go` checks that each key of this table is in the stored list in
+`fragments.go`, and `hardware_windows_test.go` compares the table with the facts of a real Windows host. Change the
+table and the code together.
+
+| Fragment | Attribute Key | Stored | Value |
+|---|---|---|---|
+| `host:cpu` | `cpu_count` | always | processors that the steward process can use |
+| `host:cpu` | `cpu_arch` | always | architecture the steward is built for (`amd64`) |
+| `host:cpu` | `cpu_name` | always | model name |
+| `host:cpu` | `cpu_manufacturer` | always | vendor |
+| `host:cpu` | `cpu_max_clock_speed` | always | `<n>MHz` |
+| `host:cpu` | `cpu_cores` | always | number of cores |
+| `host:cpu` | `cpu_logical_processors` | always | number of logical processors |
+| `host:cpu` | `cpu_architecture` | always | `Win32_Processor` architecture code (`9` is x64) |
+| `host:memory` | `memory_total_bytes` | always | physical memory in bytes |
+| `host:memory` | `memory_total_gb` | always | the same in GiB, two decimals |
+| `host:memory` | `memory_module_count` | when the device reports it | number of memory modules |
+| `host:memory` | `memory_modules_total_capacity` | when the device reports it | sum of the module capacities in bytes |
+| `host:memory` | `memory_module_capacity` | when the device reports it | capacity of the first module in bytes |
+| `host:memory` | `memory_module_form_factor` | when the device reports it | form factor code of the first module |
+| `host:memory` | `memory_module_type` | when the device reports it | memory type code of the first module |
+| `host:memory` | `memory_module_speed` | when the device reports it | `<n>MHz`, first module |
+| `host:bios` | `system_manufacturer` | when the device reports it | computer vendor |
+| `host:bios` | `system_model` | when the device reports it | computer model |
+| `host:bios` | `system_uuid` | when the device reports it | system UUID |
+| `host:bios` | `bios_manufacturer` | when the device reports it | BIOS vendor |
+| `host:bios` | `bios_version` | when the device reports it | BIOS version |
+| `host:bios` | `bios_release_date` | when the device reports it | BIOS release date, in the format of the source |
+| `host:bios` | `motherboard_manufacturer` | when the device reports it | baseboard vendor |
+| `host:bios` | `motherboard_product` | when the device reports it | baseboard product |
+| `host:bios` | `motherboard_serial` | when the device reports it | baseboard serial number |
+| `host:bios` | `motherboard_version` | when the device reports it | baseboard version |
+| `host:bios` | `virtualization_type` | always | `none`, `hyperv`, `vmware`, `virtualbox` or `kvm` |
+| `host:bios` | `virtualization_role` | always | `guest`, `host` or `baremetal` |
+| `host:bios` | `hyperv_role_installed` | always | `true` or `false` |
+| `host:bios` | `hyperv_enabled` | when the device reports it | `true` or `false`; the query needs an elevated steward |
 
 ## Must-Collect Attributes
 
