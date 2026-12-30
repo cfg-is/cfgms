@@ -315,9 +315,6 @@ type TransportClient struct {
 	// remoteTerminalDisabled mirrors TransportConfig.RemoteTerminalDisabled.
 	remoteTerminalDisabled bool
 
-	// remover is TransportConfig.Remover; set only at construction.
-	remover commands.Remover
-
 	// moduleTrustAdditionalPublishers mirrors
 	// TransportConfig.ModuleTrustAdditionalPublishers — steward.cfg's
 	// module_trust.additional_publishers, forwarded to every executor's
@@ -790,10 +787,6 @@ type TransportConfig struct {
 	// The zero value keeps remote terminal enabled. (Issue #5146)
 	RemoteTerminalDisabled bool
 
-	// Remover runs the steward.remove action. When nil that action is answered as
-	// unsupported and the steward does not declare FeatureRemoteRemoval.
-	Remover commands.Remover
-
 	// ModuleTrustAdditionalPublishers is steward.cfg's
 	// module_trust.additional_publishers — publisher names trusted in addition
 	// to the baked-in CFGMS identity, consulted only when ModuleTrustMode is
@@ -1035,7 +1028,6 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		scriptSigning:                   cfg.ScriptSigning,
 		moduleTrustMode:                 cfg.ModuleTrustMode,
 		remoteTerminalDisabled:          cfg.RemoteTerminalDisabled,
-		remover:                         cfg.Remover,
 		moduleTrustAdditionalPublishers: cfg.ModuleTrustAdditionalPublishers,
 		publicBeta:                      cfg.PublicBeta,
 		identityPersistFunc:             cfg.IdentityPersistFunc,
@@ -1363,20 +1355,11 @@ func (c *TransportClient) declareCapabilities(ctx context.Context, cp controlpla
 	if !ok {
 		return
 	}
-	caps := c.localCapabilities(stewardID)
+	caps := grpcCP.LocalCapabilities(stewardID)
 	if err := sender.SendCapabilities(ctx, &caps); err != nil {
 		c.logger.Warn("Failed to declare capabilities to controller",
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
-}
-
-// localCapabilities is what this client declares to the controller: the
-// capabilities of the build, and remote removal when the client has a Remover.
-func (c *TransportClient) localCapabilities(stewardID string) cpTypes.StewardCapabilities {
-	if c.remover == nil {
-		return grpcCP.LocalCapabilities(stewardID)
-	}
-	return grpcCP.LocalCapabilities(stewardID, cpTypes.FeatureRemoteRemoval)
 }
 
 // newControlPlaneProvider creates and initializes the steward's gRPC control
@@ -1392,7 +1375,7 @@ func (c *TransportClient) newControlPlaneProvider(ctx context.Context, stewardID
 		// capability declaration, derived from what this build handles. The
 		// controller never replies and nothing here waits for it, so an older
 		// controller, which ignores the message, is unaffected.
-		grpcCP.WithStewardCapabilities(c.localCapabilities(stewardID)),
+		grpcCP.WithStewardCapabilities(grpcCP.LocalCapabilities(stewardID)),
 		grpcCP.WithPanicHook(func(component string, recovered interface{}) {
 			// The provider has already logged the sanitized panic; only the
 			// fixed-string reason reaches the heartbeat.
@@ -2187,7 +2170,6 @@ func (c *TransportClient) setupCommandHandler(ctx context.Context, stewardID str
 	// Register steward_action handler — structured, operator-signed actions from a
 	// closed verb allowlist (service start/stop/restart) via in-process OS APIs. (Issue #4623)
 	handler.RegisterStewardActionHandler()
-	handler.SetRemover(c.remover)
 
 	// Register push_signing_cert handler — controller pushes current signing cert on connect
 	// or after rotation. The handler persists before updating in-memory state (Issue #1816).

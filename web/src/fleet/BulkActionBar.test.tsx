@@ -414,6 +414,12 @@ describe('bulk decommission', () => {
     expect(screen.getByRole('button', { name: 'Confirm decommission' })).toBeInTheDocument()
   })
 
+  it('the decommission confirmation says that the agent stays installed on a device that still runs', () => {
+    render(<BulkActionBar selectedIds={new Set(['s1', 's2'])} onClear={vi.fn()} />)
+    fireEvent.click(screen.getByRole('button', { name: 'Decommission selected' }))
+    expect(screen.getByText(/does not remove software.*agent stays installed/)).toBeInTheDocument()
+  })
+
   it('"Cancel" returns to bar mode from the decommission confirmation', () => {
     render(<BulkActionBar selectedIds={new Set(['s1'])} onClear={vi.fn()} />)
     fireEvent.click(screen.getByRole('button', { name: 'Decommission selected' }))

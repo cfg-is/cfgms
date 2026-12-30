@@ -49,16 +49,16 @@ func (f fullRemoval) run(hook func(error)) error {
 }
 
 func (f fullRemoval) removeProgram() error {
-	status, err := f.status()
+	installed, wasRunning, err := f.serviceState()
 	if err != nil {
-		return fmt.Errorf("failed to query service status: %w", err)
+		return err
 	}
 	// Before anything is stopped: what the engine refuses changes nothing.
 	if err := f.engine.Check(); err != nil {
 		return err
 	}
-	if err := f.beforePurge(status.Installed); err != nil {
-		return f.restart(status.Running, err)
+	if err := f.beforePurge(installed); err != nil {
+		return f.restart(wasRunning, err)
 	}
 	if err := f.uninstall(); err != nil {
 		return err
@@ -67,6 +67,20 @@ func (f fullRemoval) removeProgram() error {
 		return err
 	}
 	return f.engine.Run(removal.StageProgram)
+}
+
+// serviceState reports whether the service is installed and whether it runs. An
+// installed service whose state cannot be read counts as running, so that a
+// removal that stops half way does not leave the device without its agent.
+func (f fullRemoval) serviceState() (installed, running bool, err error) {
+	status, err := f.status()
+	if err != nil {
+		return false, false, fmt.Errorf("failed to query service status: %w", err)
+	}
+	if status.InstalledErr != nil {
+		return false, false, fmt.Errorf("failed to find out whether the service is installed: %w", status.InstalledErr)
+	}
+	return status.Installed, status.Installed && (status.Running || status.RunningErr != nil), nil
 }
 
 // beforePurge is every step before the service is removed. After a failure of

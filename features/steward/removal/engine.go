@@ -420,14 +420,17 @@ func removeGone(root *os.Root, rel string, remove func(string) error) error {
 	return errStillPresent
 }
 
-// list returns what is in the folder rel. The caller has checked that rel is one.
+// list returns what is in the folder rel, sorted by name: a folder of the OS has
+// no fixed order. The caller has checked that rel is one.
 func list(root *os.Root, rel string) ([]os.DirEntry, error) {
 	dir, err := root.Open(rel)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = dir.Close() }()
-	return dir.ReadDir(-1)
+	children, err := dir.ReadDir(-1)
+	slices.SortFunc(children, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return children, err
 }
 
 // removeChildren removes the matching children of the folder rel. It tries all

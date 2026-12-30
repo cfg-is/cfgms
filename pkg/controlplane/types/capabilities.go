@@ -50,11 +50,6 @@ const (
 	// verify (Epic #6900). The signed run may name parameters the controller
 	// fills at dispatch. A steward without it ignores the proof while unlocked.
 	FeaturePersonRunVerified = "person_run_verified_v1"
-
-	// FeatureRemoteRemoval means the steward can remove itself from the device on
-	// the steward_action verb steward.remove. A steward declares it only when it
-	// was built with the means to do so.
-	FeatureRemoteRemoval = "remote_removal_v1"
 )
 
 // maxRawDeclaredEntries bounds how many entries of a declared list are examined

@@ -86,6 +86,10 @@ func TestQuerySetJourney(t *testing.T) {
 	assert.Contains(t, kinds, "listening_ports")
 	assert.Regexp(t, `(?m)^processes +false +false +true +`, kinds, "command lines are marked")
 	assert.Regexp(t, `(?m)^uptime +true +false +false +`, kinds)
+	assert.Regexp(t, `(?m)^file +darwin,linux +shows the facts of any file`, kinds, "a risky table has its reason")
+	assert.Contains(t, kinds, "a set cannot hold one that is safe nowhere")
+	_, refused := run("query-set", "create", "--name", "risky", "--table", "file")
+	require.ErrorContains(t, refused, "table file is risky")
 
 	_, err := run("role", "set-query-set", roleID, "--query-set", created.ID)
 	require.ErrorContains(t, err, "--justification is required")

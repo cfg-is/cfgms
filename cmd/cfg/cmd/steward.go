@@ -493,6 +493,12 @@ var stewardDecommissionCmd = &cobra.Command{
 	Short: "Decommission matching stewards from the fleet",
 	Long: `Mark one or more stewards as deregistered after their hosts or VMs have been torn down.
 
+This does not remove any software. On a device that still runs, the agent stays installed
+and can go on applying the configuration it received last. After the decommission the
+controller refuses it, so no command reaches it. To remove the agent, first run
+"cfgms-steward uninstall --purge --all" on the device (on Windows from a copy of the
+program outside its install folder), then decommission the steward.
+
 The selector is resolved against the fleet before any mutation occurs. A selector
 that matches more than one steward triggers the --yes confirmation gate; a
 single-match selector proceeds without prompting.
@@ -518,6 +524,11 @@ Examples:
 	Args: cobra.ExactArgs(1),
 	RunE: runStewardDecommission,
 }
+
+// decommissionKeepsSoftwareNote follows the decommissioned stewards in the text output.
+const decommissionKeepsSoftwareNote = `Decommission does not remove software: on a device that still runs, the agent stays installed
+and can go on applying its last configuration. To remove it, run on the device:
+cfgms-steward uninstall --purge --all (on Windows from a copy outside the install folder)`
 
 // decommissionRefusal words the controller's refusal to decommission the steward. A 503 is
 // the fleet store, unless the controller says that it accepts no changes at the moment.
@@ -579,20 +590,7 @@ func runStewardDecommission(_ *cobra.Command, args []string) error {
 		return overallErr
 	}
 
-	for _, m := range matches {
-		key := stewardKey(m)
-		r := results[key]
-		if r.Err != nil {
-			// Multi-host: print per-steward errors to stderr so partial failures
-			// are visible while the generic overallErr signals the non-zero exit.
-			// Single-host: skip printing here; the specific error is returned below.
-			if len(matches) > 1 {
-				fmt.Fprintf(os.Stderr, "error: %s: %v\n", key, r.Err)
-			}
-			continue
-		}
-		fmt.Printf("Steward %s decommissioned.\n", m.ID)
-	}
+	printDecommissionResults(matches, results)
 
 	// For single-host failure, surface the specific per-steward error from RunE
 	// (cobra prints it) — preserves the pre-selector single-ID error semantics.
@@ -604,6 +602,27 @@ func runStewardDecommission(_ *cobra.Command, args []string) error {
 		}
 	}
 	return overallErr
+}
+
+// printDecommissionResults prints one line per decommissioned steward, then the note that
+// the software stays on the devices. The error of a refused steward goes to stderr when
+// there are several stewards; the caller returns the error of a single one.
+func printDecommissionResults(matches []StewardInfo, results map[string]fanOutResult) {
+	decommissioned := false
+	for _, m := range matches {
+		key := stewardKey(m)
+		if err := results[key].Err; err != nil {
+			if len(matches) > 1 {
+				fmt.Fprintf(os.Stderr, "error: %s: %v\n", key, err)
+			}
+			continue
+		}
+		fmt.Printf("Steward %s decommissioned.\n", m.ID)
+		decommissioned = true
+	}
+	if decommissioned {
+		fmt.Println(decommissionKeepsSoftwareNote)
+	}
 }
 
 // stewardLogsCmd pulls recent log entries from one or more stewards via the controller REST API.
