@@ -247,6 +247,7 @@ type Server struct {
 	absentCapabilities              []interfaces.AbsentCapability            // Issue #3409: declared-optional capabilities absent in this deployment
 	osqueryDispatcher               stewardOsqueryDispatcher                 // Issue #3569: controller-side dispatch to steward OsqueryQuery streams
 	osqueryQuestions                atomic.Int32                             // live osquery requests on this node now, at most maxLiveOsqueryQuestions
+	storedQuestions                 atomic.Int32                             // questions that read stored facts on this node now, at most maxStoredQuestions
 	enrolmentTokenMintLimiter       *sourceRateLimiter                       // Issue #3717: per-source rate limit on enrolment-token mint
 	credentialRequestLodgeLimiter   *sourceRateLimiter                       // Issue #3717: per-source rate limit on credential-request lodge
 	stopCredentialRequestSweep      chan struct{}                            // Issue #3717: signals runCredentialRequestExpirySweep to exit

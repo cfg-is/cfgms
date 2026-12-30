@@ -32,9 +32,9 @@ var (
 	// ErrPlatformUnknown is the error of a device whose operating system is not
 	// known. The tables differ per platform, so no query can be checked for it.
 	ErrPlatformUnknown = errors.New("the operating system of the steward is not known yet")
-	// ErrQuestionTimeLimit is the cause of a context that ended because the live
+	// ErrQuestionTimeLimit is the cause of a context that ended because the
 	// work of a question reached its time limit.
-	ErrQuestionTimeLimit = errors.New("the time limit of the question was reached before the device answered")
+	ErrQuestionTimeLimit = errors.New("the time limit of the question was reached before there was an answer for the device")
 )
 
 // Table holds the rows of one device. In JSON it is a list with one object for
@@ -209,6 +209,12 @@ func (d *DeviceAnswer) SetUnreadable() {
 	d.Outcome, d.Reason = DeviceFailed, "the stored data of this device cannot be read"
 }
 
+// SetFailed marks an entry of a question whose work ended with err before there was an
+// answer for the device.
+func (d *DeviceAnswer) SetFailed(err error) {
+	d.Outcome, d.Reason = DeviceFailed, logging.SanitizeLogValue(err.Error())
+}
+
 // SetLive fills the entry with the end of a live query of the device: the answer
 // and the time it came, or the error.
 func (d *DeviceAnswer) SetLive(answer *Answer, err error, at time.Time) {
@@ -224,7 +230,8 @@ func (d *DeviceAnswer) SetLive(answer *Answer, err error, at time.Time) {
 		}
 		return
 	case errors.Is(err, ErrStewardNotConnected):
-		d.Outcome = DeviceNotReached
+		d.Outcome, d.Reason = DeviceNotReached, "the device has no connection for live questions to this controller"
+		return
 	case errors.Is(err, ErrPlatformUnknown), errors.As(err, &noPlatform):
 		d.Outcome = DeviceNotAvailable
 	default:

@@ -1411,8 +1411,9 @@ Each step refuses before the next one runs.
    device is refused, or when no device matched and the kind is not allowed in the tenant of
    the account. Otherwise the devices of a refused tenant have the outcome `refused`.
 6. Live kinds: a filter value that the query check refuses is 400 `INVALID_QUESTION`.
-7. Live kinds: 503 `LIVE_QUERY_BUSY` when this node already runs 8 live requests, this route
-   and `POST /api/v1/osquery/query` together.
+7. 503 `QUERY_BUSY`: for a live kind when this node already runs 8 live requests, this route
+   and `POST /api/v1/osquery/query` together; for a stored kind when it already answers 8
+   questions over stored kinds.
 8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
 
 503 `SERVICE_UNAVAILABLE` means that the source of the kind or the fleet query is not
@@ -1431,7 +1432,7 @@ configured on this node.
      "observed_at": "2026-12-30T14:03:06Z", "last_seen": "2026-12-30T14:02:00Z",
      "rows": [{"days": "3", "hours": "1", "minutes": "2", "total_seconds": "262920"}]},
     {"device_id": "s-2", "hostname": "h-2", "tenant_id": "acme-corp", "outcome": "not_reached", "source": "live",
-     "last_seen": "2026-12-29T09:00:00Z", "reason": "osquery: steward not connected to osquery stream"}
+     "last_seen": "2026-12-29T09:00:00Z", "reason": "the device has no connection for live questions to this controller"}
   ]},
  "timestamp": "2026-12-30T14:03:06Z"}
 ```
@@ -1449,7 +1450,7 @@ or the time a live answer came. `last_seen` is present when a heartbeat is on re
 | `not_reached` | Live kind: the device has no open query stream on this node |
 | `not_available` | Live kind: the platform has no query for the kind, or is not known |
 | `no_data` | Stored kind: the controller holds no such fact |
-| `failed` | Any other end. Live work ends 12 seconds after the request started |
+| `failed` | Any other end; `reason` says which. The work on the devices ends 12 seconds after the request started |
 | `refused` | The query sets do not allow the kind in the tenant of the device |
 
 ##### Audit
@@ -1457,7 +1458,8 @@ or the time a live answer came. `last_seen` is present when a heartbeat is on re
 Before anything is read or asked, the controller stores a `fleet.question` record in the
 tenant of the account and one in each other tenant that has a device in the question. A
 record holds the account, the kind, its source, the filters, the number of devices of that
-tenant and at most 10 of their ids. It does not hold the answer.
+tenant, at most 10 of their ids, and the address and user agent of the client. It does not
+hold the answer.
 
 ### Steward Service and Process Actions
 

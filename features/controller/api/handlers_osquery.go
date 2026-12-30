@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
@@ -184,26 +185,23 @@ func (s *Server) handleOsqueryQuery(w http.ResponseWriter, r *http.Request) {
 // reserveOsqueryQuestion takes one of the maxLiveOsqueryQuestions places. The caller
 // gives it back with release. On false the response has been written.
 func (s *Server) reserveOsqueryQuestion(w http.ResponseWriter) (release func(), ok bool) {
-	release, ok = s.takeOsqueryPlace()
+	release, ok = takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions)
 	if !ok {
-		s.writeOsqueryBusy(w)
+		s.writeErrorResponse(w, http.StatusServiceUnavailable,
+			"Too many live queries are running on this controller, try again in a few seconds", "LIVE_QUERY_BUSY")
 	}
 	return release, ok
 }
 
-// takeOsqueryPlace is reserveOsqueryQuestion without the response.
-func (s *Server) takeOsqueryPlace() (release func(), ok bool) {
-	release = func() { s.osqueryQuestions.Add(-1) }
-	if s.osqueryQuestions.Add(1) > maxLiveOsqueryQuestions {
+// takeQuestionPlace takes one of the places that counter counts. The caller gives it
+// back with release.
+func takeQuestionPlace(counter *atomic.Int32, places int32) (release func(), ok bool) {
+	release = func() { counter.Add(-1) }
+	if counter.Add(1) > places {
 		release()
 		return nil, false
 	}
 	return release, true
-}
-
-func (s *Server) writeOsqueryBusy(w http.ResponseWriter) {
-	s.writeErrorResponse(w, http.StatusServiceUnavailable,
-		"Too many live queries are running on this controller, try again in a few seconds", "LIVE_QUERY_BUSY")
 }
 
 // decodeOsqueryQueryRequest decodes the body of POST /api/v1/osquery/query and
@@ -565,9 +563,14 @@ const (
 	fleetQueryMaxBody = 1 << 20
 	// maxQuestionDevices bounds the device ids that one request names.
 	maxQuestionDevices = 10000
-	// liveQuestionTime bounds the live work of one question, from the start of the
-	// request. It is below the write timeout of the server.
-	liveQuestionTime    = 12 * time.Second
+	// maxStoredQuestions bounds the questions that read stored facts at the same time on
+	// this controller node, and storedReadBatch the devices whose facts one of them holds
+	// at once: the whole DNA of a device is read for the few values of one kind.
+	maxStoredQuestions = 8
+	storedReadBatch    = 1000
+	// questionTime bounds the work of one question on devices or stored facts, from the
+	// start of the request. It is below the write timeout of the server.
+	questionTime        = 12 * time.Second
 	fleetQuestionAction = "fleet.question"
 	// maxAuditDeviceIDs bounds the device ids in one audit record.
 	maxAuditDeviceIDs = 10
@@ -590,7 +593,7 @@ type fleetQueryFilter struct {
 var (
 	errQuestionKindNotAllowed = errors.New("your roles do not allow this kind of question for these devices")
 	errQuestionUnavailable    = errors.New("the source of this kind of fact is not available on this controller")
-	errQuestionBusy           = errors.New("too many live questions are running")
+	errQuestionBusy           = errors.New("too many questions are running")
 	errQuestionNotAudited     = errors.New("the audit record of the question could not be stored")
 )
 
@@ -604,6 +607,8 @@ type fleetQuestion struct {
 	devices    []fleet.StewardResult
 	unknownIDs int
 	started    time.Time
+	// origin adds to an audit record where the question came from. It may be nil.
+	origin func(*audit.AuditEventBuilder)
 }
 
 // answerFleetQuestion answers a question. It refuses the devices of a tenant where
@@ -633,29 +638,23 @@ func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (_ *s
 	if err != nil {
 		return nil, nil, err
 	}
-	fail := func(err error) (*stewardosquery.FleetAnswer, func(), error) {
-		release()
-		return nil, nil, err
-	}
-
 	if err := s.auditFleetQuestion(ctx, q, kind); err != nil {
 		s.logger.Error("Question refused: the audit record could not be stored",
 			"error", logging.SanitizeLogValue(err.Error()))
-		return fail(errQuestionNotAudited)
+		release()
+		return nil, nil, errQuestionNotAudited
 	}
 
 	// In the order of the answer, so that the same devices are cut by the budget.
 	slices.SortFunc(allowed, func(a, b fleet.StewardResult) int {
 		return cmp.Or(cmp.Compare(a.Hostname, b.Hostname), cmp.Compare(a.ID, b.ID))
 	})
+	work, cancel := context.WithDeadlineCause(ctx, q.started.Add(questionTime), stewardosquery.ErrQuestionTimeLimit)
+	defer cancel()
 	if kind.Source == stewardosquery.FactLive {
-		answer.Devices = append(answer.Devices, s.askLiveQuestion(ctx, allowed, checks, q.started)...)
+		answer.Devices = append(answer.Devices, s.askLiveQuestion(work, allowed, checks)...)
 	} else {
-		entries, err := s.readStoredQuestion(ctx, allowed, q.question, kind)
-		if err != nil {
-			return fail(err)
-		}
-		answer.Devices = append(answer.Devices, entries...)
+		answer.Devices = append(answer.Devices, s.readStoredQuestion(work, allowed, q.question, kind)...)
 	}
 	stewardosquery.SortDevices(answer.Devices)
 	answer.Summary = stewardosquery.Summarize(answer.Devices, q.unknownIDs)
@@ -689,16 +688,20 @@ func (s *Server) allowedDevices(ctx context.Context, q fleetQuestion, kind stewa
 }
 
 // prepareQuestion does what must be done for a question before its audit record: the
-// source of the kind is there and, for a live kind, the query of each platform is
-// checked and one of the places for live requests is taken. release is never nil on
-// success.
+// source of the kind is there, for a live kind the query of each platform is checked,
+// and one of the places for live or for stored questions is taken. release is never nil
+// on success.
 func (s *Server) prepareQuestion(question stewardosquery.Question, kind stewardosquery.FactKind,
 	devices []fleet.StewardResult) (checks map[string]osqueryPlatformCheck, release func(), _ error) {
 	if kind.Source != stewardosquery.FactLive {
 		if s.controllerService == nil {
 			return nil, nil, errQuestionUnavailable
 		}
-		return nil, func() {}, nil
+		release, ok := takeQuestionPlace(&s.storedQuestions, maxStoredQuestions)
+		if !ok {
+			return nil, nil, errQuestionBusy
+		}
+		return nil, release, nil
 	}
 	if s.osqueryDispatcher == nil {
 		return nil, nil, errQuestionUnavailable
@@ -710,7 +713,7 @@ func (s *Server) prepareQuestion(question stewardosquery.Question, kind stewardo
 			return nil, nil, unaskable
 		}
 	}
-	release, ok := s.takeOsqueryPlace()
+	release, ok := takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions)
 	if !ok {
 		return nil, nil, errQuestionBusy
 	}
@@ -785,6 +788,9 @@ func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, kind s
 			Detail("filters", filters).
 			Detail("device_count", len(devices[tenantID])).
 			Detail("device_ids", ids)
+		if q.origin != nil {
+			q.origin(event)
+		}
 		auditCtx, cancel := detachedAuditContext(ctx)
 		err := s.auditManager.RecordEventDurable(auditCtx, event)
 		cancel()
@@ -804,9 +810,7 @@ func newDeviceAnswer(device fleet.StewardResult, source stewardosquery.FactSourc
 
 // askLiveQuestion asks the devices and records the live-query metrics.
 func (s *Server) askLiveQuestion(ctx context.Context, devices []fleet.StewardResult,
-	checks map[string]osqueryPlatformCheck, started time.Time) []stewardosquery.DeviceAnswer {
-	ctx, cancel := context.WithDeadlineCause(ctx, started.Add(liveQuestionTime), stewardosquery.ErrQuestionTimeLimit)
-	defer cancel()
+	checks map[string]osqueryPlatformCheck) []stewardosquery.DeviceAnswer {
 	entries := make([]stewardosquery.DeviceAnswer, len(devices))
 	dispatchStart := time.Now()
 	s.askStewards(ctx, devices, checks, stewardosquery.NewBudget(), func(i int, answer *stewardosquery.Answer, err error) {
@@ -823,10 +827,35 @@ func (s *Server) askLiveQuestion(ctx context.Context, devices []fleet.StewardRes
 	return entries
 }
 
-// readStoredQuestion reads what the controller has stored about the devices. It
-// contacts no steward. The only error is that of a context that ended.
+// readStoredQuestion reads what the controller has stored about the devices, one batch
+// after the other. It contacts no steward. The devices of a batch that is not read when
+// ctx ends have failed.
 func (s *Server) readStoredQuestion(ctx context.Context, devices []fleet.StewardResult,
-	question stewardosquery.Question, kind stewardosquery.FactKind) ([]stewardosquery.DeviceAnswer, error) {
+	question stewardosquery.Question, kind stewardosquery.FactKind) []stewardosquery.DeviceAnswer {
+	budget := stewardosquery.NewBudget()
+	entries := make([]stewardosquery.DeviceAnswer, 0, len(devices))
+	for batch := range slices.Chunk(devices, storedReadBatch) {
+		sources, unreadable, err := s.storedSources(ctx, batch, kind)
+		for _, device := range batch {
+			entry := newDeviceAnswer(device, kind.Source)
+			switch {
+			case err != nil:
+				entry.SetFailed(err)
+			case unreadable[device.ID]:
+				entry.SetUnreadable()
+			default:
+				entry.SetStored(question, sources[device.ID], budget)
+			}
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+// storedSources returns what the controller has stored of the devices for a kind, and
+// those whose record cannot be read. The only error is the cause of a ctx that ended.
+func (s *Server) storedSources(ctx context.Context, devices []fleet.StewardResult, kind stewardosquery.FactKind) (
+	map[string]*stewardosquery.StoredSource, map[string]bool, error) {
 	ids := make([]string, len(devices))
 	for i, device := range devices {
 		ids[i] = device.ID
@@ -836,33 +865,23 @@ func (s *Server) readStoredQuestion(ctx context.Context, devices []fleet.Steward
 	if kind.Name == "custom_properties" {
 		tagged, err := s.controllerService.StoredTagsOf(ctx, ids)
 		if err != nil {
-			return nil, err
+			return nil, nil, cmp.Or(context.Cause(ctx), err)
 		}
 		for id, entry := range tagged {
 			unreadable[id] = entry.Unreadable
 			sources[id] = &stewardosquery.StoredSource{Tags: entry.Tags, TagsChangedAt: entry.ChangedAt}
 		}
-	} else {
-		stored, err := s.controllerService.StoredDNAOf(ctx, ids)
-		if err != nil {
-			return nil, err
-		}
-		for id, record := range stored {
-			unreadable[id] = record.Unreadable
-			sources[id] = &stewardosquery.StoredSource{DNA: record.DNA, StoredAt: record.StoredAt}
-		}
+		return sources, unreadable, nil
 	}
-	budget := stewardosquery.NewBudget()
-	entries := make([]stewardosquery.DeviceAnswer, len(devices))
-	for i, device := range devices {
-		entries[i] = newDeviceAnswer(device, kind.Source)
-		if unreadable[device.ID] {
-			entries[i].SetUnreadable()
-			continue
-		}
-		entries[i].SetStored(question, sources[device.ID], budget)
+	stored, err := s.controllerService.StoredDNAOf(ctx, ids)
+	if err != nil {
+		return nil, nil, cmp.Or(context.Cause(ctx), err)
 	}
-	return entries, nil
+	for id, record := range stored {
+		unreadable[id] = record.Unreadable
+		sources[id] = &stewardosquery.StoredSource{DNA: record.DNA, StoredAt: record.StoredAt}
+	}
+	return sources, unreadable, nil
 }
 
 // handleFleetQuery handles POST /api/v1/query. Each step refuses before the next
@@ -889,6 +908,9 @@ func (s *Server) handleFleetQuery(w http.ResponseWriter, r *http.Request) {
 	answer, release, err := s.answerFleetQuestion(r.Context(), fleetQuestion{
 		asker: asker, actorType: principalAuditUserType(principal), question: question,
 		devices: devices, unknownIDs: unknownIDs, started: started,
+		origin: func(event *audit.AuditEventBuilder) {
+			event.Request(s.getRequestID(r), r.Method, r.URL.Path, extractSourceIP(r, s.trustedProxies), r.Header.Get("User-Agent"))
+		},
 	})
 	if err != nil {
 		s.writeFleetQueryError(w, err)
@@ -907,7 +929,8 @@ func (s *Server) writeFleetQueryError(w http.ResponseWriter, err error) {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"Your roles do not allow this kind of question for these devices", "KIND_NOT_ALLOWED")
 	case errors.Is(err, errQuestionBusy):
-		s.writeOsqueryBusy(w)
+		s.writeErrorResponse(w, http.StatusServiceUnavailable,
+			"Too many questions are running on this controller, try again in a few seconds", "QUERY_BUSY")
 	case errors.Is(err, errQuestionNotAudited):
 		s.writeErrorResponse(w, http.StatusServiceUnavailable,
 			"The question could not be recorded, so nothing was asked", "AUDIT_UNAVAILABLE")

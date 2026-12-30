@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -309,6 +310,9 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 		assert.NotNil(t, d.LastSeen, d.DeviceID)
 		assert.Equal(t, d.DeviceID == "l-ok" || d.DeviceID == "l-part", d.ObservedAt != nil, d.DeviceID)
 		assert.Equal(t, d.DeviceID == "l-ok", d.Reason == "", d.DeviceID)
+		if d.DeviceID == "l-off" {
+			assert.Equal(t, "the device has no connection for live questions to this controller", d.Reason)
+		}
 	}
 	mu.Lock()
 	defer mu.Unlock()
@@ -325,6 +329,9 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 		assert.Equal(t, "live", e.Details["source"])
 		assert.Contains(t, e.Details, "filters")
 		counts[e.TenantID] = e.Details["device_count"]
+		assert.Equal(t, http.MethodPost, e.Method)
+		assert.Equal(t, "/api/v1/query", e.Path)
+		assert.NotEmpty(t, e.IPAddress)
 	}
 	assert.EqualValues(t, 5, counts[asMSPA])
 	assert.EqualValues(t, 1, counts[qaClient])
@@ -341,13 +348,72 @@ func TestFleetQuery_TheTimeLimitEndsTheLiveWork(t *testing.T) {
 	answer, release, err := server.answerFleetQuestion(context.Background(), fleetQuestion{
 		asker: askerOf(t, server, person), actorType: business.AuditUserTypeHuman, question: question,
 		devices: []fleet.StewardResult{{ID: "l-slow", TenantID: asMSPA, OS: "linux"}},
-		started: time.Now().Add(-liveQuestionTime + 200*time.Millisecond),
+		started: time.Now().Add(-questionTime + 200*time.Millisecond),
 	})
 	require.NoError(t, err)
 	release()
 	require.Len(t, answer.Devices, 1)
 	assert.Equal(t, stewardosquery.DeviceFailed, answer.Devices[0].Outcome)
 	assert.Equal(t, stewardosquery.ErrQuestionTimeLimit.Error(), answer.Devices[0].Reason)
+}
+
+func TestFleetQuery_StoredFactsNotReadInTimeHaveFailed(t *testing.T) {
+	server, person := fqServer(t)
+	fqStored(t, server, map[string]map[string]string{"d-a": {"os": "linux"}}, map[string][]string{"d-a": {"prod"}})
+	for _, kind := range []string{"os", "custom_properties"} {
+		question, err := stewardosquery.NewQuestion(kind, nil)
+		require.NoError(t, err)
+		answer, release, err := server.answerFleetQuestion(context.Background(), fleetQuestion{
+			asker: askerOf(t, server, person), actorType: business.AuditUserTypeHuman, question: question,
+			devices: []fleet.StewardResult{{ID: "d-a", TenantID: asMSPA, OS: "linux"}},
+			started: time.Now().Add(-questionTime),
+		})
+		require.NoError(t, err)
+		release()
+		require.Len(t, answer.Devices, 1, "a device that was not read is in the answer")
+		assert.Equal(t, stewardosquery.DeviceFailed, answer.Devices[0].Outcome)
+		assert.Equal(t, stewardosquery.ErrQuestionTimeLimit.Error(), answer.Devices[0].Reason)
+		assert.Equal(t, 1, answer.Summary.Failed)
+	}
+}
+
+func TestFleetQuery_StoredFactsOfMoreThanOneBatch(t *testing.T) {
+	server, person := fqServer(t)
+	last := fmt.Sprintf("d-%05d", storedReadBatch)
+	fqStored(t, server, map[string]map[string]string{"d-00000": {"os": "linux"}, last: {"os": "linux"}}, nil)
+	devices := make([]fleet.StewardResult, storedReadBatch+1)
+	for i := range devices {
+		id := fmt.Sprintf("d-%05d", i)
+		devices[i] = fleet.StewardResult{ID: id, Hostname: id, TenantID: asMSPA, OS: "linux"}
+	}
+	question, err := stewardosquery.NewQuestion("os", nil)
+	require.NoError(t, err)
+	answer, release, err := server.answerFleetQuestion(context.Background(), fleetQuestion{
+		asker: askerOf(t, server, person), actorType: business.AuditUserTypeHuman, question: question,
+		devices: devices, started: time.Now(),
+	})
+	require.NoError(t, err)
+	release()
+	require.Len(t, answer.Devices, len(devices))
+	assert.Equal(t, 2, answer.Summary.Answered)
+	assert.Equal(t, last, answer.Devices[storedReadBatch].DeviceID)
+	assert.Equal(t, stewardosquery.DeviceAnswered, answer.Devices[storedReadBatch].Outcome)
+}
+
+func TestFleetQuery_StoredAndLiveQuestionsHaveTheirOwnPlaces(t *testing.T) {
+	server, person := fqServer(t, fqDevice("d-a", asMSPA, "linux"))
+	fqStored(t, server, map[string]map[string]string{"d-a": {"os": "linux"}}, nil)
+
+	server.osqueryQuestions.Store(maxLiveOsqueryQuestions)
+	refusedWith(t, postFleetQuery(t, server, person, byIDs("uptime", []string{"d-a"})), http.StatusServiceUnavailable, "QUERY_BUSY")
+	answered(t, postFleetQuery(t, server, person, byIDs("os", []string{"d-a"})))
+
+	server.storedQuestions.Store(maxStoredQuestions)
+	refusedWith(t, postFleetQuery(t, server, person, byIDs("os", []string{"d-a"})), http.StatusServiceUnavailable, "QUERY_BUSY")
+	assert.EqualValues(t, maxStoredQuestions, server.storedQuestions.Load(), "a refused question keeps no place")
+	server.storedQuestions.Store(0)
+	answered(t, postFleetQuery(t, server, person, byIDs("os", []string{"d-a"})))
+	assert.Zero(t, server.storedQuestions.Load())
 }
 
 func TestFleetQuery_DevicesOutsideTheReachAreNeverInAnAnswer(t *testing.T) {
