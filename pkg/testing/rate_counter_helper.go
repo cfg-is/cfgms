@@ -108,7 +108,7 @@ func NewTestRateCounterStoreNodeView(shared business.RateCounterStore, clockOffs
 // Increment implements business.RateCounterStore.Increment on top of
 // IncrementWindow.
 func (s *inMemRateCounterStore) Increment(ctx context.Context, key string, window time.Duration) (int, time.Duration, error) {
-	count, windowStart, err := s.incrementWindow(ctx, key, window)
+	count, windowStart, err := s.IncrementWindow(ctx, key, window)
 	if err != nil {
 		if errors.Is(err, business.ErrRateCounterCapacityExhausted) {
 			return 0, window, err
@@ -118,18 +118,22 @@ func (s *inMemRateCounterStore) Increment(ctx context.Context, key string, windo
 	return count, retryAfterFor(windowStart, s.now(), window), nil
 }
 
-// IncrementWindow implements business.RateCounterStore.IncrementWindow: one attempt
-// is recorded against key's current window, a window whose duration has fully
+// IncrementWindow implements business.RateCounterStore.IncrementWindow.
+func (s *inMemRateCounterStore) IncrementWindow(ctx context.Context, key string, window time.Duration) (int, time.Time, error) {
+	return s.AddWindow(ctx, key, window, 1)
+}
+
+// AddWindow implements business.RateCounterStore.AddWindow: amount attempts are
+// recorded against key's current window, a window whose duration has fully
 // elapsed restarts at 1, and a brand-new key is declined once maxKeys distinct keys
 // are tracked. The returned windowStart is the stored entry's, the same for every
 // view of the store.
-func (s *inMemRateCounterStore) IncrementWindow(ctx context.Context, key string, window time.Duration) (int, time.Time, error) {
-	return s.incrementWindow(ctx, key, window)
-}
-
-func (s *inMemRateCounterStore) incrementWindow(_ context.Context, key string, window time.Duration) (int, time.Time, error) {
+func (s *inMemRateCounterStore) AddWindow(_ context.Context, key string, window time.Duration, amount int) (int, time.Time, error) {
 	if key == "" {
 		return 0, time.Time{}, fmt.Errorf("rate counter store: key cannot be empty")
+	}
+	if amount < 1 {
+		return 0, time.Time{}, fmt.Errorf("rate counter store: amount must be at least 1")
 	}
 
 	s.mu.Lock()
@@ -155,7 +159,7 @@ func (s *inMemRateCounterStore) incrementWindow(_ context.Context, key string, w
 		entry.count = 0
 	}
 	entry.window = window
-	entry.count++
+	entry.count += min(amount, business.MaxRateCounterCount-entry.count)
 
 	return entry.count, entry.windowStart, nil
 }
