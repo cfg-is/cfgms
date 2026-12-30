@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attributes `installed_program_count` and `installed_programs_sample`.
 - Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
   open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
-  /api/v1/osquery/query`, `cfg osquery query` and the web page show the rows. Before, no steward
+  /api/v1/osquery/query` shows the rows. Before, no steward
   opened the stream and every steward was `not_connected`. A steward runs one query at a time and at
   most 30 in a minute, and ends its stream after 120 requests in a minute. An answer over 5000 rows or
   4 MiB is cut and has the new outcome `partial` with a `reason`, and the summary has a `partial`
@@ -73,7 +73,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query sets and the query limit of the caller's roles, and stores a `fleet.question` audit
   record before anything is read or asked. `GET /api/v1/query/kinds` lists what the caller may
   ask. People and agent accounts only. `POST /api/v1/osquery/query` does not use the sets or the
-  limit. The web page and `cfg` do not use the new routes yet.
+  limit. `cfg query` and `cfg query kinds` take the place of `cfg osquery query` and
+  `cfg osquery catalog`: one table of all rows, every other device with its outcome and reason,
+  and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
+  place of `/osquery` and narrows an answer in the same way.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such

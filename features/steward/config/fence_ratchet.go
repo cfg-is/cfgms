@@ -153,12 +153,19 @@ func (r *FenceRatchet) Save(ratchetSet bool, highestTermSeen uint64) error {
 	}
 
 	state := fenceRatchetState{RatchetSet: ratchetSet, HighestTermSeen: highestTermSeen}
-	if r.savedSet && (!ratchetSet || highestTermSeen < r.savedTerm ||
-		highestTermSeen == r.savedTerm && !r.unsynced && r.fileHolds(state)) {
+	if r.savedSet && !r.needsWrite(state) {
 		return nil
 	}
 
 	return r.writeLocked(state)
+}
+
+// needsWrite reports whether Save writes the state over the set one that is stored.
+func (r *FenceRatchet) needsWrite(state fenceRatchetState) bool {
+	if !state.RatchetSet || state.HighestTermSeen < r.savedTerm {
+		return false
+	}
+	return state.HighestTermSeen > r.savedTerm || r.unsynced || !r.fileHolds(state)
 }
 
 // fileHolds reports whether the file has the state now. It does not touch the guard: a
