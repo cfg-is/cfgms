@@ -5,13 +5,13 @@
   Accepts these MSI properties for silent RMM deployment:
     REGTOKEN_FILE   Path to a file holding the registration token (required for a new install)
     CA_FINGERPRINT  SHA-256 hex fingerprint of the controller CA cert; the cert at CA_CERT_PATH is checked against it
-    CA_CERT_PATH    Path to the controller CA cert PEM file (auto-detected from SourceDir when ca.crt is present).
-                    Needed unless the endpoint already has the controller CA cert.
+    CA_CERT_PATH    Path to the controller CA cert PEM file. Always pass it: the steward verifies the
+                    controller against this cert before it registers.
 
-  Silent install from an extracted install package (includes ca.crt next to the MSI):
-    msiexec /qn /i cfgms-steward-windows-amd64.msi REGTOKEN_FILE="C:\path\token.txt" CA_FINGERPRINT="<hex>"
+  There is no property for the controller URL. It is built into the steward binary, so
+  build the MSI with the ControllerURL parameter of build-msi.ps1.
 
-  Silent install specifying the CA cert explicitly:
+  Silent install (first copy the controller CA cert to the endpoint):
     msiexec /qn /i cfgms-steward-windows-amd64.msi REGTOKEN_FILE="C:\path\token.txt" CA_FINGERPRINT="<hex>" CA_CERT_PATH="C:\path\to\ca.crt"
 
   The token value is never an MSI property and never appears on a command line;
@@ -62,11 +62,10 @@
             Message="REGTOKEN_FILE is required: pass REGTOKEN_FILE=&quot;C:\path\token.txt&quot; naming a file that holds the registration token." />
 
     <!--
-      CA_CERT_PATH is auto-detected from the MSI source directory.
-      When the install package (tar.gz from Story 2) is extracted alongside the MSI,
-      ca.crt is present in the same directory and CA_CERT_PATH is set automatically.
-      A user-supplied CA_CERT_PATH on the msiexec command line takes precedence
-      over the auto-detected value (MSI public property semantics).
+      This search looks in the directory of the MSI for a file named ca.crt that a
+      person put there. Nothing that CFGMS builds or serves puts one beside the MSI,
+      and no test covers the search. Do not rely on it: pass CA_CERT_PATH on the
+      msiexec command line.
     -->
     <Property Id="CA_CERT_PATH" Secure="yes">
       <DirectorySearch Id="SourceCACertDirSearch" Path="[SourceDir]" Depth="0">
@@ -216,8 +215,8 @@
                   Return="check" />
 
     <!--
-      Custom action — install with CA cert (when CA_CERT_PATH is set, either via
-      auto-detection or explicit command-line property).
+      Custom action — install with CA cert (when CA_CERT_PATH is set, on the
+      command line or by the search above).
     -->
     <CustomAction Id="RunInstallWithCert"
                   FileRef="StewardExe"
@@ -244,7 +243,7 @@
       <Custom Action="RunUninstall" Before="RemoveFiles" Condition="Installed AND REMOVE~=&quot;ALL&quot;" />
       <!-- Install without CA cert when CA_CERT_PATH is not set -->
       <Custom Action="RunInstallNoCert" After="InstallFiles" Condition="NOT Installed AND NOT CA_CERT_PATH" />
-      <!-- Install with CA cert when CA_CERT_PATH is set (auto-detected or explicit) -->
+      <!-- Install with CA cert when CA_CERT_PATH is set (command line or search) -->
       <Custom Action="RunInstallWithCert" After="InstallFiles" Condition="NOT Installed AND CA_CERT_PATH" />
     </InstallExecuteSequence>
 

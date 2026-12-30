@@ -21,8 +21,7 @@ controller bring-up and the local controller-steward. This walkthrough extends t
 
 - Configuring the controller for remote steward access (transport on `0.0.0.0:4433`,
   public hostname/IP in the TLS certificate)
-- Building steward binaries with the controller URL compiled in (required for remote
-  registration)
+- Building a steward install bundle for each endpoint platform
 - Issuing registration tokens and deploying stewards on separate VMs
 - Pushing a fleet config and observing convergence across the fleet
 
@@ -70,8 +69,8 @@ walkthrough. Start there if you haven't deployed a controller yet.
 - Operator workstation can reach the controller on `9080/TCP`
 
 **Build machine** (can be the controller VM):
-- Go v1.25+
-- Git installed
+- Linux, with Git, `curl` and `openssl`
+- Go, in the version that the `toolchain` line of `go.mod` names
 
 ---
 
@@ -232,11 +231,18 @@ Token Details:
 
 Deployment Examples:
 
-Linux/macOS:
-  ./cfgms-steward-install --regtoken-file /path/to/token-file
+Store the printed token in a file that root (on Windows: Administrators) owns and that
+nobody else can access. Delete the file after install.
+Give every install the controller CA certificate (ca.crt) and its SHA-256 fingerprint.
 
-Direct execution:
-  cfgms-steward --regtoken-file /path/to/token-file
+Windows MSI (built by build/windows/build-msi.ps1 with -ControllerURL):
+  msiexec /i cfgms-steward-windows-amd64.msi /quiet REGTOKEN_FILE="<path-to-token-file>" CA_CERT_PATH="<path-to-ca.crt>" CA_FINGERPRINT="<sha256-hex>"
+
+Linux/macOS (cfgms-steward-launcher in the same directory as cfgms-steward; on Linux the OS user cfgms exists):
+  sudo ./cfgms-steward install --regtoken-file <token-file> --controller-url https://<controller>:9080 --controller-ca <ca.crt> --fingerprint <sha256-hex>
+
+Direct execution (Linux/macOS, in the foreground, not installed as a service):
+  sudo CFGMS_HTTP_CA_CERT_PATH=<ca.crt> ./cfgms-steward --regtoken-file <token-file> --controller-url https://<controller>:9080
 ```
 
 Save the token string into a root/admin-only file (mode 0600 on Linux/macOS) — you'll use it in Phase 4.
@@ -253,25 +259,90 @@ cfg token list --tenant-id=default
 
 ### 4a — Upload steward installer artifacts (`cfg installer upload`)
 
-Build a steward binary for your controller's URL and upload it to the controller so
-stewards can download a pre-packaged install bundle (binary + CA cert + fingerprint):
+One build, the install bundle, gives the steward, the launcher and the modules for an
+endpoint. The steward from it also goes to the controller, which serves it in the install
+package (4b).
+
+#### Build the install bundle
+
+`scripts/release/build-reproducible.sh` builds one archive for each platform. Run it on the
+build machine, in a clone without uncommitted or untracked files:
 
 ```bash
-# Build the steward binary with your controller URL compiled in
-make build-steward STEWARD_CONTROLLER_URL=https://<CONTROLLER_IP>:9080
+# Base64 of the 32-byte publisher seed. `openssl rand -base64 32` makes a new one.
+# Keep it secret, and use the same seed for every build and every signature.
+read -rsp "Publisher seed: " CFGMS_PUBLISHER_SEED && export CFGMS_PUBLISHER_SEED
 
-# Sign the binary with the publisher key and the steward release version (prints the
-# URL-safe base64 signature). Without CFGMS_PUBLISHER_SEED this uses the dev key,
-# trusted only by dev/lab controllers.
-go run ./scripts/sign-steward-binary --installer bin/cfgms-steward v0.9.41 linux amd64 > bin/cfgms-steward.sig
-
-# Upload the Linux amd64 binary, its signature and the same version to the controller
-cfg installer upload bin/cfgms-steward --platform linux --arch amd64 \
-  --version v0.9.41 --signature bin/cfgms-steward.sig --url=https://<CONTROLLER_IP>:9080
-
-# Verify the artifact is listed
-cfg installer list --url=https://<CONTROLLER_IP>:9080
+scripts/release/build-reproducible.sh \
+  --version v0.9.41 \
+  --commit "$(git rev-parse HEAD)" \
+  --source-date-epoch "$(git show -s --format=%ct HEAD)" \
+  --publisher-key "$(go run ./scripts/sign-module-bundle pubkey)" \
+  --platform linux/amd64 \
+  --output ../cfgms-dist \
+  --allow-untagged
+# ../cfgms-dist/cfgms-linux-amd64.tar.gz
 ```
+
+The other values of `--platform` are `linux/arm64`, `darwin/amd64`, `darwin/arm64` and
+`windows/amd64`; the option can be given more than once. The script refuses to run without
+a seed and with the development key.
+
+For an install, these files of the archive matter (`.exe` on Windows):
+
+| File | Use |
+|---|---|
+| `cfgms-steward` | The steward. It has no controller URL built in, so the install needs `--controller-url`. |
+| `cfgms-steward-launcher` | The launcher. It stays in the same directory as `cfgms-steward`. |
+| `modules/<name>/` | The signed stdlib module bundles. |
+| `install.sh` | The Linux install script (Linux archives only). |
+
+#### Upload the steward
+
+The controller accepts an upload only when its own build holds the public key of your
+publisher seed. `make build` puts a placeholder there, and such a controller refuses every
+upload with `SIGNATURE_VERIFICATION_FAILED`. This builds a controller with your key, in the shell that has the seed set:
+
+```bash
+go build -ldflags "-X github.com/cfgis/cfgms/pkg/modules/trust.cfgmsPublisherPublicKey=$(go run ./scripts/sign-module-bundle pubkey)" \
+  -o bin/controller ./cmd/controller
+```
+
+Put it in place of `/usr/local/bin/cfgms-controller` on the controller and restart the
+`cfgms-controller` service.
+
+An upload with `cfg` also needs proof that a person or agent with a passkey is present. The bundle
+of Phase 2 belongs to no account, so it cannot give that proof. Use an admin certificate
+that is bound to an account with a passkey: `cfg` prints a URL and waits until the account
+confirms there. Or pass `--authenticator <name>`: `cfg` then answers by itself. See
+[Presence-protected actions](../../administration/operator-credentials.md#presence-protected-actions).
+
+Sign the steward of the bundle and upload it, in the same shell:
+
+```bash
+mkdir -p ../cfgms-upload
+tar -xzf ../cfgms-dist/cfgms-linux-amd64.tar.gz -C ../cfgms-upload cfgms-steward
+
+# Sign the binary with the publisher seed and the steward release version (prints the
+# URL-safe base64 signature)
+go run ./scripts/sign-steward-binary --installer ../cfgms-upload/cfgms-steward \
+  v0.9.41 linux amd64 > ../cfgms-upload/cfgms-steward.sig
+
+# Upload the binary, its signature and the same version to the controller
+cfg installer upload ../cfgms-upload/cfgms-steward --platform linux --arch amd64 \
+  --version v0.9.41 --signature ../cfgms-upload/cfgms-steward.sig \
+  --url=https://<CONTROLLER_IP>:9080
+
+unset CFGMS_PUBLISHER_SEED
+```
+
+On success the upload prints `Uploaded linux/amd64 installer (<size> bytes, sha256: <hash>)`,
+and the **Installer** page of the web UI lists the artifact. Do the same for each other
+platform whose package you want to serve; on Windows the file is `cfgms-steward.exe`. The
+public download serves the artifacts of the root tenant only, so upload with an account of
+the root tenant.
+
+The procedures in 4c to 4e also work without an upload, see 4b.
 
 **Controller root CA fingerprint (optional build input).** The steward binary can carry the
 controller root CA fingerprint, set only at build time and never overridable from the data
@@ -311,14 +382,14 @@ arch (`409 INSTALLER_VERSION_NOT_NEWER`):
 
 An installer stored before version binding fails verification when served and must be
 re-signed with a version and re-uploaded. The uploaded binary is stored
-in the controller's blob store and served as a
-self-contained install package via the public download endpoint.
+in the controller's blob store and served in the install package of the public download
+endpoint (4b).
 
 ### 4b — Download the install package
 
-Retrieve the install package for a specific platform/arch. The package is a `.tar.gz`
-archive containing the steward binary, the controller CA certificate, and the CA
-fingerprint file:
+The install package is where an endpoint gets the uploaded steward binary, the controller
+CA certificate and the fingerprint of that certificate. It is a `.tar.gz` archive on every
+platform:
 
 ```bash
 curl --fail --cacert /path/to/controller-ca.crt \
@@ -331,24 +402,66 @@ tar tzf cfgms-steward-linux-amd64.tar.gz
 # installer/README.txt
 ```
 
-Extract the archive on each steward VM:
+The package is not a complete install bundle. It does not hold the launcher
+(`cfgms-steward-launcher`, on Windows `cfgms-steward-launcher.exe`), and
+`cfgms-steward install` stops when the launcher is not in the directory of the steward
+binary. It holds no stdlib module bundles and no installer for the operating system either.
+The launcher and the module bundles come from the install bundle (4a).
+
+The by-hand procedures in 4c to 4e take `ca.crt` and `ca.fingerprint` from the package and
+everything else from the bundle. These two files are the same in the package of every
+platform, so one package is enough. To install the steward binary of the package instead,
+put the launcher of the same platform beside it and follow the `README.txt` in the package.
+
+Without a package, take both files from the controller. The certificate is `ca.crt` under
+`certificate.ca_path`:
 
 ```bash
-mkdir -p /tmp/cfgms-install
-tar -C /tmp/cfgms-install -xzf cfgms-steward-linux-amd64.tar.gz
+# On the controller
+mkdir -p installer
+sudo cat /var/lib/cfgms/certs/ca/ca.crt > installer/ca.crt
+
+# Print the fingerprint and save it
+sudo openssl x509 -in /var/lib/cfgms/certs/ca/ca.crt -noout -fingerprint -sha256 |
+  cut -d= -f2 | tr -d : | tr A-F a-f | tee installer/ca.fingerprint
+
+tar -czf cfgms-steward-linux-amd64.tar.gz installer
 ```
+
+The install compares `ca.crt` with the fingerprint and stops when they differ. In the
+package both come from the same download, so also compare `ca.fingerprint` with the value
+that the `openssl` command prints on the controller.
+
+Copy the bundle for its platform and the package to each endpoint.
 
 ### 4c — Install on Linux (`install.sh`)
 
-The install package includes `build/linux/install.sh`. The preferred installation for
-self-hosted controllers uses **install-pinned** trust: the controller URL and CA cert are
-provided at install time, so the binary does not need to be rebuilt per controller
-(ADR-013 §3, Issue #1517).
+The preferred installation for self-hosted controllers uses **install-pinned** trust: the
+controller URL and CA cert are provided at install time, so the binary does not need to be
+rebuilt per controller (ADR-013 §3, Issue #1517).
+
+On each steward VM, extract the bundle and the CA files of the package into one directory:
 
 ```bash
-FINGERPRINT="$(cat /tmp/cfgms-install/installer/ca.fingerprint)"
-CA_CERT="/tmp/cfgms-install/installer/ca.crt"
+mkdir -p ~/cfgms-install && chmod 700 ~/cfgms-install && cd ~/cfgms-install
+tar -xzf /path/to/cfgms-linux-amd64.tar.gz
+tar -xzf /path/to/cfgms-steward-linux-amd64.tar.gz installer/ca.crt installer/ca.fingerprint
 
+# The launcher must be beside the steward binary
+ls cfgms-steward cfgms-steward-launcher
+```
+
+Create the OS user `cfgms`. The install gives it the steward log directory, and stops when
+the user does not exist:
+
+```bash
+id -u cfgms >/dev/null 2>&1 ||
+  sudo useradd --system --no-create-home --shell /usr/sbin/nologin cfgms
+```
+
+Install:
+
+```bash
 # Root-only file holding the registration token (keeps it out of the process list)
 sudo install -m 600 /dev/null /root/cfgms.token
 printf '%s' '<REGISTRATION_TOKEN>' | sudo tee /root/cfgms.token >/dev/null
@@ -356,19 +469,22 @@ printf '%s' '<REGISTRATION_TOKEN>' | sudo tee /root/cfgms.token >/dev/null
 sudo bash install.sh \
   --regtoken-file /root/cfgms.token \
   --controller-url https://<CONTROLLER_IP>:9080 \
-  --controller-ca "$CA_CERT" \
-  --fingerprint "$FINGERPRINT"
+  --controller-ca installer/ca.crt \
+  --fingerprint "$(cat installer/ca.fingerprint)"
+
+sudo rm /root/cfgms.token
 ```
 
 The script:
 1. Verifies the CA cert fingerprint matches the supplied value (aborts on mismatch)
-2. Copies the steward binary to `/usr/local/bin/cfgms-steward`
-3. Writes the CA cert to `/etc/cfgms/controller-ca.crt`
-4. Registers the systemd service with `--controller-url` embedded in the unit file and starts it
+2. Copies the module bundles to `/usr/local/lib/cfgms/modules/`
+3. Runs `cfgms-steward install`, which copies the launcher to `/usr/local/bin/cfgms-launcher`
+   and the steward to `/opt/cfgms/versions/<version>/`, writes the CA cert to
+   `/etc/cfgms/controller-ca.crt`, and registers and starts the systemd service with
+   `--controller-url` in the unit file
 
 > **CA fingerprint**: `install.sh` computes the fingerprint from the cert and compares it
-> against the value you provide. Retrieve the fingerprint at any time from the controller:
-> `cfg controller info --url=https://<IP>:9080 | grep fingerprint`
+> against the value you provide. 4b shows how to compute the value on the controller.
 
 > **Non-interactive install** (CI, RMM scripts): pass `--fingerprint` to skip the
 > interactive confirmation prompt.
@@ -390,76 +506,190 @@ The script:
 > fails. Only use TOFU in lab environments where the initial registration is known to be
 > untampered.
 
-### 4d — Install on Windows (MSI via RMM — `msiexec /qn`)
+### 4d — Install on Windows
 
-Download the Windows MSI install package from the controller and deploy it silently via
-your RMM tool:
+There are two ways: by hand from the install bundle, or with an MSI for silent deployment
+through an RMM tool. In both, the registration token goes into a file, and the steward and
+`msiexec` get only the path of that file. The steward accepts the file only when SYSTEM or
+Administrators own it and its access list grants access to those two alone.
 
-```bash
-# Download the Windows package (contains the MSI + CA cert)
-curl --fail --cacert /path/to/controller-ca.crt \
-  -O https://<CONTROLLER_IP>:9080/api/v1/installer/download/windows/amd64
-```
+> No automated run covers either procedure end to end.
 
-The MSI takes the registration token by file (`REGTOKEN_FILE`), never as an MSI
-property, so the token does not appear on the `msiexec` command line or in the MSI log.
-The install fails closed when `REGTOKEN_FILE` is not set. The steward accepts the token
-file only when it is owned by SYSTEM or Administrators and its access list grants access
-to those two alone; the install custom action runs as SYSTEM. Run the following as an
-administrator (or as SYSTEM from the RMM agent), and delete the token once the install
-has finished:
+Both start with a directory for the install files and the token. It is under
+`C:\Program Files`, where only administrators can create a directory, and only SYSTEM and
+administrators can use it. Run everything in an elevated PowerShell:
 
 ```powershell
-# Extract the package
-Expand-Archive cfgms-steward-windows-amd64.zip -DestinationPath C:\cfgms-install
+$dir = "C:\Program Files\cfgms-install"
+New-Item -ItemType Directory -Path $dir -Force | Out-Null
+icacls $dir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
+icacls $dir /setowner "*S-1-5-32-544"
+Set-Location $dir
+```
 
-# Admin-only folder for the token: protected access list, SYSTEM + Administrators only
-$tokenDir = "C:\cfgms-token"
-New-Item -ItemType Directory -Path $tokenDir -Force | Out-Null
-icacls $tokenDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F"
-icacls $tokenDir /setowner "*S-1-5-32-544"
+#### By hand from the install bundle
 
-# Write the token; the file inherits the folder's access list
-$tokenFile = Join-Path $tokenDir "registration-token.txt"
+Copy the bundle `cfgms-windows-amd64.tar.gz` and the package
+`cfgms-steward-linux-amd64.tar.gz` (for the CA files) into that directory and extract them
+there:
+
+```powershell
+tar -xzf cfgms-windows-amd64.tar.gz
+tar -xzf cfgms-steward-linux-amd64.tar.gz installer/ca.crt installer/ca.fingerprint
+
+# The launcher must be beside the steward binary
+Get-Item .\cfgms-steward.exe, .\cfgms-steward-launcher.exe
+```
+
+`cfgms-steward install` does not copy the module bundles. Put them where the steward looks
+for them. The steward loads no module bundle from a tree that anyone but administrators can
+write, so set the access list and the owner too:
+
+```powershell
+$modules = "C:\Program Files\CFGMS\modules"
+New-Item -ItemType Directory -Path $modules -Force | Out-Null
+icacls $modules /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX"
+Copy-Item .\modules\* $modules -Recurse -Force
+icacls $modules /setowner "*S-1-5-32-544" /T
+```
+
+Write the token, install, and remove the token. The token file inherits the access list of
+the directory:
+
+```powershell
+$tokenFile = Join-Path $dir "registration-token.txt"
+Set-Content -Path $tokenFile -Value "<registration-token>" -NoNewline
+icacls $tokenFile /setowner "*S-1-5-32-544"
+
+.\cfgms-steward.exe install `
+  --regtoken-file $tokenFile `
+  --controller-url https://<CONTROLLER_IP>:9080 `
+  --controller-ca .\installer\ca.crt `
+  --fingerprint (Get-Content .\installer\ca.fingerprint)
+Remove-Item -Force $tokenFile
+```
+
+#### With the MSI
+
+`build/windows/build-msi.ps1` builds the MSI on a Windows machine with PowerShell 7
+(`pwsh`), Go and the .NET SDK. The MSI holds the steward, the launcher and the module
+bundles. It has no property for the controller URL, so build it with `-ControllerURL`:
+
+```powershell
+# The same publisher seed as for the install bundle, and its public key
+$env:CFGMS_PUBLISHER_SEED = Read-Host "Publisher seed" -MaskInput
+.\build\windows\build-msi.ps1 `
+  -ControllerURL https://<CONTROLLER_IP>:9080 `
+  -Version v0.9.41 `
+  -PublisherKey (go run ./scripts/sign-module-bundle pubkey)
+Remove-Item Env:CFGMS_PUBLISHER_SEED
+# bin\cfgms-steward-windows-amd64.msi
+```
+
+The MSI takes the path of the token file (`REGTOKEN_FILE`), never the token, so the token
+does not appear on the `msiexec` command line or in the MSI log. The install fails closed
+when `REGTOKEN_FILE` is not set. The install custom action runs as SYSTEM.
+
+On the endpoint, make the directory as above. Copy the MSI, `ca.crt` and `ca.fingerprint`
+into it. Then run the following as an administrator (or as SYSTEM from the RMM agent).
+`Start-Process -Wait` matters: PowerShell does not wait for `msiexec` by itself, and the
+token file must stay in place until the install has finished:
+
+```powershell
+$dir = "C:\Program Files\cfgms-install"
+$tokenFile = Join-Path $dir "registration-token.txt"
 Set-Content -Path $tokenFile -Value "<registration-token>" -NoNewline
 icacls $tokenFile /setowner "*S-1-5-32-544"
 
 # Install silently, then remove the token
-msiexec /qn /i C:\cfgms-install\cfgms-steward-amd64.msi `
-  REGTOKEN_FILE="$tokenFile" `
-  CA_FINGERPRINT="<sha256-hex>"
-Remove-Item -Recurse -Force $tokenDir
+$fingerprint = Get-Content "$dir\ca.fingerprint"
+$msi = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/qn /i `"$dir\cfgms-steward-windows-amd64.msi`" REGTOKEN_FILE=`"$tokenFile`" CA_CERT_PATH=`"$dir\ca.crt`" CA_FINGERPRINT=`"$fingerprint`""
+Remove-Item -Force $tokenFile
+$msi.ExitCode   # 0 on success
 ```
 
-> **Windows E2E validation** requires real Windows runners and is not exercised by the
-> docker-compose fleet harness. See Epic #1661 for the Windows MSI roadmap.
+### 4e — Install on macOS
 
-### 4e — Install on macOS (`.pkg` via MDM)
+Extract the bundle for the Mac's architecture (`cfgms-darwin-arm64.tar.gz` or
+`cfgms-darwin-amd64.tar.gz`) and the CA files of a package (4b) into one directory:
 
 ```bash
-# Download the macOS package
-curl --fail --cacert /path/to/controller-ca.crt \
-  -O https://<CONTROLLER_IP>:9080/api/v1/installer/download/darwin/amd64
+mkdir -p ~/cfgms-install && chmod 700 ~/cfgms-install && cd ~/cfgms-install
+tar -xzf /path/to/cfgms-darwin-arm64.tar.gz
+tar -xzf /path/to/cfgms-steward-linux-amd64.tar.gz installer/ca.crt installer/ca.fingerprint
+
+# The launcher must be beside the steward binary
+ls cfgms-steward cfgms-steward-launcher
 ```
 
-Distribute the `.pkg` through your MDM tool or install manually:
+`cfgms-steward install` does not copy the module bundles. Put them where the steward looks
+for them, owned by root. The steward loads no module bundle from a tree that another user
+can write:
 
 ```bash
-sudo installer -pkg cfgms-steward-darwin-amd64.pkg -target /
+sudo rm -rf /usr/local/lib/cfgms/modules
+sudo mkdir -p /usr/local/lib/cfgms/modules
+sudo cp -R modules/. /usr/local/lib/cfgms/modules/
+sudo chown -R root:wheel /usr/local/lib/cfgms/modules
+sudo chmod -R go-w /usr/local/lib/cfgms/modules
 ```
 
-> **macOS E2E validation** requires real macOS runners and is not exercised by the
-> docker-compose fleet harness. See Epic #1661 for the macOS installer roadmap.
+Write the token, install, and remove the token:
+
+```bash
+sudo install -m 600 /dev/null /var/root/cfgms.token
+printf '%s' '<REGISTRATION_TOKEN>' | sudo tee /var/root/cfgms.token >/dev/null
+
+# grep fails when the file is missing or empty. An install with an empty fingerprint would
+# not check the certificate.
+FINGERPRINT="$(grep . installer/ca.fingerprint)" &&
+  sudo ./cfgms-steward install \
+    --regtoken-file /var/root/cfgms.token \
+    --controller-url https://<CONTROLLER_IP>:9080 \
+    --controller-ca installer/ca.crt \
+    --fingerprint "$FINGERPRINT"
+
+sudo rm /var/root/cfgms.token
+```
+
+> No automated run covers this procedure end to end.
 
 ### 4f — Verify steward registration
 
-On each steward VM, verify the service is running and registered:
+An install from the bundle does not put `cfgms-steward` on the `PATH`. Run it from the
+directory of the bundle.
+
+On Linux:
 
 ```bash
-cfgms-steward status
+~/cfgms-install/cfgms-steward status
 sudo systemctl status cfgms-steward
-sudo journalctl -u cfgms-steward -n 20 --no-pager
+sudo sh -c 'tail -n 20 /var/log/cfgms/*.log'
 ```
+
+On Windows, in an elevated PowerShell:
+
+```powershell
+& "C:\Program Files\cfgms-install\cfgms-steward.exe" status   # installed by hand
+& "C:\Program Files\CFGMS\cfgms-steward.exe" status           # installed with the MSI
+Get-Service CFGMSSteward
+Get-Content C:\ProgramData\CFGMS\logs\*.log -Tail 20
+```
+
+On macOS:
+
+```bash
+sudo ~/cfgms-install/cfgms-steward status
+sudo launchctl list com.cfgms.steward
+sudo sh -c 'tail -n 20 /usr/local/var/log/cfgms/*.log'
+```
+
+`Status: running` says that the service runs, not that the steward has registered. The
+`Controller:` line shows only a URL that is built into the binary, so it says `not set` for a
+steward from the bundle.
+
+Each start of the steward opens a new log file. When you follow the files with `tail -F`,
+start the command again after the steward restarts.
 
 Look for these log messages on successful registration and connection:
 
@@ -676,7 +906,7 @@ The default `converge_interval` is `30m`; an explicit push triggers immediate co
 Watch the steward logs for convergence activity:
 
 ```bash
-sudo journalctl -u cfgms-steward -f
+sudo sh -c 'tail -F /var/log/cfgms/*.log'
 ```
 
 Look for:
@@ -739,7 +969,7 @@ All stewards run in `apply` mode by default. On the next convergence cycle (with
 `converge_interval`, default `30m`) the steward detects the drift and corrects it:
 
 ```bash
-sudo journalctl -u cfgms-steward -f
+sudo sh -c 'tail -F /var/log/cfgms/*.log'
 ```
 
 Look for:
@@ -793,8 +1023,9 @@ with that token.
 On the endpoint being decommissioned:
 
 ```bash
-# Stop and remove the service; --purge also removes the binary
-sudo cfgms-steward uninstall --purge
+# Stop and remove the service; --purge also removes the binary.
+# Run it from the directory of the install bundle.
+sudo ./cfgms-steward uninstall --purge
 ```
 
 The steward's registration record remains in the controller until it is decommissioned
@@ -847,7 +1078,7 @@ Monitor steward reconnection:
 
 ```bash
 # On a steward VM
-sudo journalctl -u cfgms-steward -f
+sudo sh -c 'tail -F /var/log/cfgms/*.log'
 # Look for: "Registration successful via HTTP" and "Connected to controller via gRPC transport"
 ```
 
@@ -858,14 +1089,14 @@ sudo journalctl -u cfgms-steward -f
 | Symptom | Likely cause | Fix |
 |---------|-------------|-----|
 | `cfg controller status` returns cert error | Bundle CA does not match controller CA | Re-copy `admin.bundle.yaml` from controller |
-| Steward registration fails: `x509: certificate signed by unknown authority` | `CFGMS_HTTP_CA_CERT_PATH` not set or wrong path | Set env var to the controller's CA cert (`/var/lib/cfgms/certs/ca/ca.crt` on controller) |
+| Steward registration fails: `x509: certificate signed by unknown authority` | The steward does not have the controller CA certificate | Install again with `--controller-ca` and `--fingerprint` (4c to 4e). For a steward that runs in the foreground, set `CFGMS_HTTP_CA_CERT_PATH` to a copy of the certificate. |
 | Steward registration fails: `token expired` or `token not found` | Token expired or already used | `cfg token create` to issue a new token |
-| Steward registration fails: `controller URL not set` | Neither `--controller-url` nor compile-baked URL set | Pass `--controller-url` to `install.sh`, or rebuild with `make build-steward STEWARD_CONTROLLER_URL=https://<IP>:9080` |
+| Steward registration fails: `controller URL not set` | Neither `--controller-url` nor compile-baked URL set | Pass `--controller-url` to the install (4c to 4e). The MSI has no property for the URL: build it with `-ControllerURL` (4d). |
 | `Connected Stewards: 0` in controller metrics | Stewards registered but not connecting on 4433/UDP | Check firewall — port 4433 must be open for UDP |
 | `curl` REST API call returns `401` | No valid auth credentials | Extract cert/key from admin bundle; see Phase 5 |
 | Convergence not running | Managed identity, connection or convergence failed; explicit `--config` selects standalone mode | Inspect steward logs, stored-identity access and controller connectivity. A registered steward can start from its stored identity without a new token. |
 | Config not applied after push | `converge_interval` delay | Wait up to 30m, or check push was accepted (202) |
-| `cfgms-steward status` shows `not installed` | install subcommand not run as root | Re-run `sudo cfgms-steward install --regtoken-file <path>`; the token file must meet platform access controls |
+| `cfgms-steward status` shows `not installed` | The install did not finish: not run as root or Administrator, no launcher beside the steward binary, no OS user `cfgms` (Linux), or a refused token file | Run the procedure for the platform again (4c to 4e) and read its error message |
 
 ### Diagnostic commands
 
@@ -882,10 +1113,10 @@ curl --fail --cacert /var/lib/cfgms/certs/ca/ca.crt \
 sudo journalctl -u cfgms-controller -n 50 --no-pager
 
 # Steward logs (on steward VM)
-sudo journalctl -u cfgms-steward -n 50 --no-pager
+sudo sh -c 'tail -n 50 /var/log/cfgms/*.log'
 
-# Steward service state
-cfgms-steward status
+# Steward service state (on steward VM, from the directory of the install bundle)
+./cfgms-steward status
 
 # Active tokens
 cfg token list --tenant-id=default
