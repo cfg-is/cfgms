@@ -284,6 +284,7 @@ var goldenRouteTable = []string{
 	"GET /api/v1/tenants/{tenant_path:.+}/refresh-policy",
 	"GET /api/v1/terminal/ws/{steward_id}",
 	"POST /api/v1/query",
+	"POST /api/v1/query/raw",
 	"POST /api/v1/terminal/prepare/{steward_id}",
 	"POST /api/v1/terminal/tickets/{steward_id}",
 	"GET /api/v1/web/csrf",
