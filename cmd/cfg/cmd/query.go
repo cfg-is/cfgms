@@ -22,6 +22,8 @@ import (
 	"unicode/utf16"
 
 	"github.com/spf13/cobra"
+	xunicode "golang.org/x/text/encoding/unicode"
+	"golang.org/x/text/transform"
 )
 
 var (
@@ -174,6 +176,10 @@ func devicesWithRows(cmd *cobra.Command, path string) ([]string, error) {
 		raw, err = io.ReadAll(cmd.InOrStdin())
 	} else {
 		raw, err = os.ReadFile(path) // #nosec G304 -- the file the operator named
+	}
+	if err == nil {
+		// Windows PowerShell 5.1 writes redirected output as UTF-16 with a byte order mark.
+		raw, _, err = transform.Bytes(xunicode.BOMOverride(transform.Nop), raw)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("--within: cannot read the answer: %w", err)

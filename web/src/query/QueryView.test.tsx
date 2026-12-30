@@ -260,6 +260,14 @@ describe('QueryView answer', () => {
     expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull()
   })
 
+  it('gives the age of the facts of a partial device without rows', async () => {
+    serve(() => answer([device('a', 'partial', { reason: 'cut', observed_at: '2026-12-30T11:00:00Z' })]))
+    renderView()
+    await ask()
+    await screen.findByRole('region', { name: 'Partial' })
+    expect(group('Partial')).toHaveTextContent(/0 rows · cut · facts: \d+[a-z]+ ago/)
+  })
+
   it('lists 200 devices of a group at a time and still counts all of them', async () => {
     serve(() => answer(Array.from({ length: 250 }, (_, i) => device(`d-${i}`, 'not_reached'))))
     renderView()
@@ -277,7 +285,7 @@ describe('QueryView answer', () => {
     renderView()
     await ask()
     fireEvent.click(await screen.findByRole('button', { name: 'Ask only these 2 devices' }))
-    expect(screen.getByText('2 devices of the last answer')).toBeInTheDocument()
+    expect(screen.getByText('2 devices of an earlier answer')).toBeInTheDocument()
     expect(screen.queryByRole('textbox', { name: 'Devices' })).toBeNull()
     set('Fact kind', 'uptime')
     click('Add filter')
@@ -323,10 +331,10 @@ describe('QueryView refusals', () => {
   })
 
   it('shows the seconds to wait of a 429', async () => {
-    serve(() => refused(429, 'QUERY_LIMIT_REACHED', 'The query limit of your role is reached.', { 'Retry-After': '42' }))
+    serve(() => refused(429, 'QUERY_LIMIT_REACHED', 'Too many questions in a minute; try again later', { 'Retry-After': '42' }))
     renderView()
     await ask()
-    expect(await screen.findByRole('alert')).toHaveTextContent('limit of your role is reached. Try again in 42 seconds.')
+    expect(await screen.findByRole('alert')).toHaveTextContent('Too many questions in a minute; try again later (in 42 seconds)')
   })
 
   it.each([
