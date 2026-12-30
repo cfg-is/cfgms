@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attributes `installed_program_count` and `installed_programs_sample`.
 - Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
   open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
-  /api/v1/osquery/query`, `cfg osquery query` and the web page show the rows. Before, no steward
+  /api/v1/osquery/query` shows the rows. Before, no steward
   opened the stream and every steward was `not_connected`. A steward runs one query at a time and at
   most 30 in a minute, and ends its stream after 120 requests in a minute. An answer over 5000 rows or
   4 MiB is cut and has the new outcome `partial` with a `reason`, and the summary has a `partial`
@@ -73,7 +73,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query sets and the query limit of the caller's roles, and stores a `fleet.question` audit
   record before anything is read or asked. `GET /api/v1/query/kinds` lists what the caller may
   ask. People and agent accounts only. `POST /api/v1/osquery/query` does not use the sets or the
-  limit. The web page and `cfg` do not use the new routes yet.
+  limit. `cfg query` and `cfg query kinds` take the place of `cfg osquery query` and
+  `cfg osquery catalog`: one table of all rows, every other device with its outcome and reason,
+  and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
+  place of `/osquery` and narrows an answer in the same way.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such
@@ -319,6 +322,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The controller removes a historical DNA record of a device when it is older than 90 days, or when
+  the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
+  same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
+  device is never removed; before, SQLite removed it when the device was silent for 90 days. Two new
+  counters, `cfgms_dna_history_removed_records_total` and `cfgms_dna_history_sweep_failures_total`,
+  show the work. Upgrading: on PostgreSQL the first sweep, minutes after the start of the new
+  version, removes the older history for good. To keep that history, make a database backup before
+  the upgrade. PostgreSQL uses the freed space again but does not give it back to the operating system.
 - The controller's file log keeps the entries that stewards send in files with the prefix
   `steward-events`, beside its own log files with `file_prefix` (Epic #7443). `max_files` holds for
   each of the two sets, so the log directory can hold twice as many files. `GET

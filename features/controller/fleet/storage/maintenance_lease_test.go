@@ -5,6 +5,9 @@ package storage
 import (
 	"context"
 	"fmt"
+	"math"
+	"runtime"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -255,9 +258,9 @@ func TestManager_MaintenanceLease_SlowCycleRenewsAcrossTTL_NoDuplicateRun(t *tes
 
 	var nodeBAttempts int32
 	probeB := func() {
-		mgrB.getMaintenanceLease().RunIfLeader(context.Background(), func(context.Context) {
+		mgrB.getMaintenanceLease().RunIfLeader(context.Background(), func(ctx context.Context) {
 			atomic.AddInt32(&nodeBAttempts, 1)
-			mgrB.runMaintenance()
+			mgrB.runMaintenance(ctx)
 		})
 	}
 
@@ -267,7 +270,7 @@ func TestManager_MaintenanceLease_SlowCycleRenewsAcrossTTL_NoDuplicateRun(t *tes
 	go func() {
 		doneA <- mgrA.getMaintenanceLease().RunIfLeader(context.Background(), func(runCtx context.Context) {
 			runCtxCh <- runCtx
-			mgrA.runMaintenance()
+			mgrA.runMaintenance(runCtx)
 			ctxErrAfterCycle = runCtx.Err()
 		})
 	}()
@@ -406,9 +409,9 @@ func TestManager_MaintenanceLease_TransientRenewalError_DoesNotLoseLease(t *test
 
 	var nodeBAttempts int32
 	probeB := func() {
-		mgrB.getMaintenanceLease().RunIfLeader(context.Background(), func(context.Context) {
+		mgrB.getMaintenanceLease().RunIfLeader(context.Background(), func(ctx context.Context) {
 			atomic.AddInt32(&nodeBAttempts, 1)
-			mgrB.runMaintenance()
+			mgrB.runMaintenance(ctx)
 		})
 	}
 
@@ -418,7 +421,7 @@ func TestManager_MaintenanceLease_TransientRenewalError_DoesNotLoseLease(t *test
 	go func() {
 		doneA <- mgrA.getMaintenanceLease().RunIfLeader(context.Background(), func(runCtx context.Context) {
 			runCtxCh <- runCtx
-			mgrA.runMaintenance()
+			mgrA.runMaintenance(runCtx)
 			ctxErrAfterCycle = runCtx.Err()
 		})
 	}()
@@ -530,9 +533,9 @@ func TestManager_MaintenanceLease_RenewalOutageBeyondLatencyBudget_DoesNotLoseLe
 
 	var nodeBAttempts int32
 	probeB := func() {
-		mgrB.getMaintenanceLease().RunIfLeader(context.Background(), func(context.Context) {
+		mgrB.getMaintenanceLease().RunIfLeader(context.Background(), func(ctx context.Context) {
 			atomic.AddInt32(&nodeBAttempts, 1)
-			mgrB.runMaintenance()
+			mgrB.runMaintenance(ctx)
 		})
 	}
 
@@ -542,7 +545,7 @@ func TestManager_MaintenanceLease_RenewalOutageBeyondLatencyBudget_DoesNotLoseLe
 	go func() {
 		doneA <- mgrA.getMaintenanceLease().RunIfLeader(context.Background(), func(runCtx context.Context) {
 			runCtxCh <- runCtx
-			mgrA.runMaintenance()
+			mgrA.runMaintenance(runCtx)
 			ctxErrAfterCycle = runCtx.Err()
 		})
 	}()
@@ -618,13 +621,9 @@ func TestManager_MaintenanceLease_TwoNodes_OnlyOneRunsPerCycle(t *testing.T) {
 	mgrB := newMaintenanceLeaseManager(t, nil)
 	mgrB.SetMaintenanceLease(leaseJobB)
 
-	cycle := func(m *Manager) func(ctx context.Context) {
-		return func(context.Context) { m.runMaintenance() }
-	}
-
 	doneA := make(chan bool, 1)
 	go func() {
-		doneA <- mgrA.getMaintenanceLease().RunIfLeader(context.Background(), cycle(mgrA))
+		doneA <- mgrA.getMaintenanceLease().RunIfLeader(context.Background(), mgrA.runMaintenance)
 	}()
 
 	select {
@@ -633,7 +632,7 @@ func TestManager_MaintenanceLease_TwoNodes_OnlyOneRunsPerCycle(t *testing.T) {
 		t.Fatal("node-a's cycle never started")
 	}
 
-	ranB := mgrB.getMaintenanceLease().RunIfLeader(context.Background(), cycle(mgrB))
+	ranB := mgrB.getMaintenanceLease().RunIfLeader(context.Background(), mgrB.runMaintenance)
 	assert.False(t, ranB, "node-b must not run its own cycle while node-a's is still in flight")
 
 	close(blocking.release)
@@ -654,4 +653,296 @@ func TestManager_MaintenanceLease_TwoNodes_OnlyOneRunsPerCycle(t *testing.T) {
 		}
 	}, ttl*10, renew, "node-a's cycle never completed")
 	assert.True(t, ranA)
+}
+
+// putExpiredRecords gives a device four records over the age limit and a current one.
+func putExpiredRecords(t *testing.T, backend *SQLiteBackend) {
+	t.Helper()
+	for version := int64(1); version <= 4; version++ {
+		putRecord(t, backend, "device", version, daysAgo(200-int(version)))
+	}
+	putRecord(t, backend, "device", 5, time.Now())
+}
+
+// cycleRecorder counts the calls that maintenance makes to the backend, and those that
+// start after closeReturned is set. beforeFlush may be nil.
+type cycleRecorder struct {
+	hookedBackend
+	beforeFlush   func()
+	backendClosed chan struct{} // closed when the manager closes the backend
+	closeReturned atomic.Bool
+	late          atomic.Int32
+	flushes       atomic.Int32
+	optimizes     atomic.Int32
+	reads         atomic.Int32
+}
+
+func (r *cycleRecorder) note(count *atomic.Int32) {
+	count.Add(1)
+	if r.closeReturned.Load() {
+		r.late.Add(1)
+	}
+}
+
+func (r *cycleRecorder) Flush() error {
+	r.note(&r.flushes)
+	if r.beforeFlush != nil {
+		r.beforeFlush()
+	}
+	return r.hookedBackend.Flush()
+}
+
+func (r *cycleRecorder) Optimize() error {
+	r.note(&r.optimizes)
+	return r.hookedBackend.Optimize()
+}
+
+func (r *cycleRecorder) Close() error {
+	close(r.backendClosed)
+	return r.hookedBackend.Close()
+}
+
+func (r *cycleRecorder) retentionDevices(ctx context.Context, limits retentionLimits) ([]string, error) {
+	r.note(&r.reads)
+	return r.hookedBackend.retentionDevices(ctx, limits)
+}
+
+func (r *cycleRecorder) retentionRecords(ctx context.Context, table retentionTable, deviceID string) ([]retentionRecord, error) {
+	r.note(&r.reads)
+	return r.hookedBackend.retentionRecords(ctx, table, deviceID)
+}
+
+// closeWaitsForMaintenance reports whether a Close is parked on the channel receive in
+// shutdown, which is its wait for the maintenance goroutine. The goroutine dump shows
+// that without a guess about how long a Close that does not wait needs to go on.
+func closeWaitsForMaintenance() bool {
+	dump := make([]byte, 1<<20)
+	dump = dump[:runtime.Stack(dump, true)]
+	for _, goroutine := range strings.Split(string(dump), "\n\n") {
+		header, frames, _ := strings.Cut(goroutine, "\n")
+		top, _, _ := strings.Cut(frames, "\n")
+		if strings.Contains(header, "[chan receive") && strings.Contains(top, ".(*Manager).shutdown(") {
+			return true
+		}
+	}
+	return false
+}
+
+// startBlockedCycle starts the maintenance goroutine of a new manager on a store with
+// expired records, behind job. block installs the hook that holds the first cycle: it has to call
+// hold with the context of the held call.
+func startBlockedCycle(t *testing.T, job lease.SingletonJob, block func(r *cycleRecorder, hold func(context.Context))) (
+	m *Manager, config *Config, recorder *cycleRecorder, held <-chan context.Context, release func()) {
+	t.Helper()
+	config = createTestConfig(t, BackendSQLite)
+	config.FlushInterval = time.Millisecond
+	config.BatchSize = 1
+	m, err := newManager(config, logging.NewNoopLogger())
+	require.NoError(t, err)
+	backend, ok := m.storage.(*SQLiteBackend)
+	require.True(t, ok)
+	putExpiredRecords(t, backend)
+
+	started := make(chan context.Context, 1)
+	blocked := make(chan struct{})
+	release = sync.OnceFunc(func() { close(blocked) })
+	var once sync.Once
+	recorder = &cycleRecorder{
+		hookedBackend: hookedBackend{SQLiteBackend: backend},
+		backendClosed: make(chan struct{}),
+	}
+	block(recorder, func(ctx context.Context) {
+		once.Do(func() {
+			started <- ctx
+			<-blocked
+		})
+	})
+	m.storage = recorder
+	m.SetMaintenanceLease(job)
+	go m.startMaintenanceTasks()
+	t.Cleanup(func() {
+		release()
+		assert.NoError(t, m.Close())
+	})
+	return m, config, recorder, started, release
+}
+
+// awaitHeld waits until the maintenance cycle is held and returns the context of the call.
+func awaitHeld(t *testing.T, held <-chan context.Context) context.Context {
+	t.Helper()
+	select {
+	case ctx := <-held:
+		return ctx
+	case <-time.After(closeTestBound):
+		require.FailNow(t, "the maintenance cycle was not held")
+		return nil
+	}
+}
+
+// [REQUIRED TEST] Close during a maintenance cycle cancels the cycle, returns only after
+// it has ended, and no backend call follows.
+func TestManager_Close_WaitsForTheRunningMaintenanceCycle(t *testing.T) {
+	// finish checks the end of a held cycle once the test has seen Close wait.
+	finish := func(t *testing.T, m *Manager, config *Config, recorder *cycleRecorder, closed <-chan error, release func()) {
+		t.Helper()
+		select {
+		case err := <-closed:
+			require.FailNow(t, "Close returned while the cycle was running", "error: %v", err)
+		case <-recorder.backendClosed:
+			require.FailNow(t, "Close closed the backend while the cycle was running")
+		default:
+		}
+
+		release()
+		require.NoError(t, receive(t, "Close", closed))
+
+		select {
+		case <-m.maintenanceDone:
+		default:
+			require.FailNow(t, "Close returned before the maintenance goroutine ended")
+		}
+		assert.Zero(t, recorder.late.Load(), "no backend call starts after Close returned")
+		assert.Equal(t, int32(1), recorder.flushes.Load())
+		assert.Zero(t, recorder.optimizes.Load(), "the cancelled cycle starts no further step")
+
+		reopened, backend := openRetentionManager(t, config, logging.NewNoopLogger())
+		assert.Equal(t, []int64{1, 2, 3, 4, 5}, remaining(t, backend, "device"))
+		requireCurrent(t, reopened, "device", 5)
+	}
+	closeInBackground := func(m *Manager, recorder *cycleRecorder) <-chan error {
+		return goCall(func() error {
+			err := m.Close()
+			recorder.closeReturned.Store(true)
+			return err
+		})
+	}
+
+	t.Run("in a batch of the sweep", func(t *testing.T) {
+		m, config, recorder, held, release := startBlockedCycle(t, lease.SingletonJob{}, func(r *cycleRecorder, hold func(context.Context)) {
+			r.before = func(ctx context.Context, _ int32, _ []retentionRecord) { hold(ctx) }
+		})
+		batchCtx := awaitHeld(t, held)
+
+		closed := closeInBackground(m, recorder)
+		select {
+		case <-batchCtx.Done():
+		case <-time.After(closeTestBound):
+			require.FailNow(t, "Close did not cancel the running cycle")
+		}
+
+		finish(t, m, config, recorder, closed, release)
+		assert.Equal(t, int32(1), recorder.batches.Load(), "no batch follows the cancelled one")
+	})
+
+	// Flush is outside the calls that Close counts, so only the wait for the maintenance
+	// goroutine holds Close here.
+	t.Run("in the flush", func(t *testing.T) {
+		m, config, recorder, held, release := startBlockedCycle(t, lease.SingletonJob{}, func(r *cycleRecorder, hold func(context.Context)) {
+			r.beforeFlush = func() { hold(context.Background()) }
+		})
+		awaitHeld(t, held)
+
+		closed := closeInBackground(m, recorder)
+		waitUntil(t, "Close waits for the maintenance goroutine, or has gone past it", func() bool {
+			select {
+			case <-recorder.backendClosed:
+				return true
+			default:
+				return closeWaitsForMaintenance()
+			}
+		})
+
+		finish(t, m, config, recorder, closed, release)
+		assert.Zero(t, recorder.reads.Load(), "the cancelled cycle does not start the sweep")
+		assert.Zero(t, recorder.batches.Load())
+	})
+}
+
+// [REQUIRED TEST] The maintenance goroutine hands the lease context to the sweep: when
+// the node cannot renew the lease and its authority ends, the sweep ends with it.
+//
+// The lease runs on a manual clock, so its authority lasts until the test moves the time.
+func TestManager_Maintenance_SweepEndsWhenTheLeaseIsLost(t *testing.T) {
+	const ttl, renew = 2 * time.Second, 200 * time.Millisecond
+	// Only the claim of the first cycle succeeds.
+	store := &transientErrorLeaseStore{
+		LeaseStore: pkgtesting.SetupTestLeaseStore(t), holderID: "node-a", callNumber: 2, lastCallNumber: math.MaxInt32,
+	}
+	clock := newManualClock()
+	leases, err := lease.NewManagerWithClock(store, ttl, renew, renew, clock)
+	require.NoError(t, err)
+	job, err := lease.NewSingletonJob(leases, "dna-storage-maintenance-lost-test", "node-a", ttl, renew, nil)
+	require.NoError(t, err)
+
+	cancelled := make(chan struct{})
+	m, _, recorder, held, _ := startBlockedCycle(t, job, func(r *cycleRecorder, hold func(context.Context)) {
+		r.before = func(ctx context.Context, _ int32, _ []retentionRecord) {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+			}
+			go hold(ctx)
+			<-ctx.Done()
+			close(cancelled)
+		}
+	})
+	awaitHeld(t, held)
+	select {
+	case <-clock.registered: // the renewal ticker exists
+	case <-time.After(closeTestBound):
+		require.FailNow(t, "the lease is not renewed")
+	}
+
+	clock.advance(ttl)
+
+	select {
+	case <-cancelled:
+	case <-time.After(closeTestBound):
+		require.FailNow(t, "the sweep did not see that the lease was lost")
+	}
+	require.NoError(t, m.lifetime.Err(), "nothing but the lease ended the sweep")
+	require.NoError(t, m.Close())
+	assert.Equal(t, int32(1), recorder.batches.Load(), "no batch follows the cancelled one")
+	assert.Zero(t, recorder.optimizes.Load(), "the cancelled cycle starts no further step")
+	assert.Equal(t, RetentionTotals{}, m.RetentionTotals())
+	reopened, backend := openRetentionManager(t, m.config, logging.NewNoopLogger())
+	assert.Equal(t, []int64{1, 2, 3, 4, 5}, remaining(t, backend, "device"))
+	requireCurrent(t, reopened, "device", 5)
+}
+
+// Close ends a sweep that runs with a context of its caller, and the sweep does not
+// count as failed.
+func TestManager_Close_EndsARunningSweep(t *testing.T) {
+	m, backend := newRetentionManager(t, func(c *Config) { c.BatchSize = 1 })
+	putExpiredRecords(t, backend)
+
+	started := make(chan struct{})
+	hooked := &hookedBackend{SQLiteBackend: backend}
+	hooked.before = func(ctx context.Context, batch int32, _ []retentionRecord) {
+		if batch != 1 {
+			return
+		}
+		close(started)
+		select {
+		case <-ctx.Done():
+		case <-time.After(closeTestBound):
+		}
+	}
+	m.storage = hooked
+	swept := goCall(func() error {
+		_, err := m.SweepHistory(context.Background())
+		return err
+	})
+	select {
+	case <-started:
+	case <-time.After(closeTestBound):
+		require.FailNow(t, "the sweep did not reach its first batch")
+	}
+
+	require.NoError(t, receive(t, "Close", goCall(m.Close)))
+	require.ErrorIs(t, receive(t, "the sweep", swept), context.Canceled)
+
+	assert.Equal(t, int32(1), hooked.batches.Load())
+	assert.Equal(t, RetentionTotals{}, m.RetentionTotals())
 }

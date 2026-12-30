@@ -213,6 +213,29 @@ func TestFenceRatchet_SaveOfTheStoredTermWritesNothing(t *testing.T) {
 	assert.Equal(t, uint64(10), term)
 }
 
+func TestFenceRatchet_SaveRestoresAFileThatWasRemovedOrDamaged(t *testing.T) {
+	for name, damage := range map[string]func(path string) error{
+		"removed": os.Remove,
+		"damaged": func(path string) error { return os.WriteFile(path, []byte("{"), 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			r := NewFenceRatchet(dir)
+			require.NoError(t, r.Save(true, 9))
+			require.NoError(t, damage(r.filePath()))
+
+			require.NoError(t, r.Save(true, 8), "a lower term changes nothing")
+			assert.False(t, r.fileHolds(fenceRatchetState{RatchetSet: true, HighestTermSeen: 8}))
+
+			require.NoError(t, r.Save(true, 9))
+			set, term, err := NewFenceRatchet(dir).Load()
+			require.NoError(t, err)
+			assert.True(t, set)
+			assert.Equal(t, uint64(9), term)
+		})
+	}
+}
+
 // TestFenceRatchet_SaveGuardSeedsFromDisk verifies the monotonic guard holds for a
 // FenceRatchet whose first call is Save rather than Load — the state after a
 // startup Load that failed. The guard must consult disk before overwriting it.

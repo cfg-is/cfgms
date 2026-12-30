@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+
+/*
+ * QueryView test suite (Issue #6542). Real AuthProvider, apiFetch and
+ * StepUpModal; only global fetch is stubbed at the network edge.
+ */
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { MemoryRouter } from 'react-router'
+import { AuthProvider } from '../auth/AuthContext.tsx'
+import QueryView from './QueryView.tsx'
+
+const fetchMock = vi.fn<typeof fetch>()
+const kindsUrl = '/api/v1/query/kinds'
+const queryUrl = '/api/v1/query'
+
+beforeEach(() => {
+  fetchMock.mockReset()
+  vi.stubGlobal('fetch', fetchMock)
+})
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  cleanup()
+  localStorage.clear()
+  sessionStorage.clear()
+})
+
+function jsonResponse(status: number, body: unknown = {}, headers: Record<string, string> = {}): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json', ...headers } })
+}
+
+const envelope = (data: unknown) => ({ data, timestamp: '2026-12-30T14:03:06Z' })
+const refused = (status: number, code: string, message: string, headers?: Record<string, string>) =>
+  jsonResponse(status, { error: { code, message } }, headers)
+
+const columns = (...names: string[]) => names.map((name) => ({ name, description: name }))
+const kinds = {
+  kinds: [
+    { name: 'os', description: 'Operating system.', source: 'stored', columns: columns('name', 'version') },
+    { name: 'uptime', description: 'Time since start.', source: 'live', columns: columns('days', 'version') },
+  ],
+  operators: ['equals', 'not_equals', 'contains', 'starts_with', 'greater', 'less'],
+}
+
+const askedAt = '2026-12-30T14:00:00Z'
+const answer = (devices: unknown[], extra: Record<string, unknown> = {}) =>
+  jsonResponse(
+    200,
+    envelope({ kind: 'os', source: 'stored', columns: ['version', 'name'], asked_at: askedAt, devices, ...extra }),
+  )
+const device = (id: string, outcome: string, extra: Record<string, unknown> = {}) => ({
+  device_id: id,
+  hostname: `host-${id}`,
+  tenant_id: 'acme-corp',
+  outcome,
+  ...extra,
+})
+const row = { name: 'linux', version: '12' }
+
+function serve(
+  query: () => Response | Promise<Response>,
+  kindsResponse: () => Response = () => jsonResponse(200, envelope(kinds)),
+) {
+  fetchMock.mockImplementation((url) => {
+    const u = String(url)
+    if (u === kindsUrl) return Promise.resolve(kindsResponse())
+    if (u === queryUrl) return Promise.resolve(query())
+    return Promise.resolve(jsonResponse(404))
+  })
+}
+
+const queryCalls = () => fetchMock.mock.calls.filter(([u]) => String(u) === queryUrl)
+const bodyOf = (call: number): unknown => JSON.parse(String(queryCalls().at(call)?.[1]?.body))
+
+function renderView() {
+  return render(
+    <MemoryRouter>
+      <AuthProvider>
+        <QueryView />
+      </AuthProvider>
+    </MemoryRouter>,
+  )
+}
+
+const set = (label: string, value: string) => fireEvent.change(screen.getByLabelText(label), { target: { value } })
+const click = (name: string | RegExp) => fireEvent.click(screen.getByRole('button', { name }))
+const group = (name: string) => screen.getByRole('region', { name })
+
+async function ask(selector = 'tag:edge') {
+  await screen.findByLabelText('Fact kind')
+  set('Devices', selector)
+  click('Ask')
+}
+
+describe('QueryView form', () => {
+  it('offers the kinds with their description and source', async () => {
+    serve(() => answer([]))
+    renderView()
+    expect(screen.getByRole('status', { name: /loading/i })).toBeInTheDocument()
+    const kind = (await screen.findByLabelText('Fact kind')) as HTMLSelectElement
+    expect(Array.from(kind.options).map((o) => o.value)).toEqual(['os', 'uptime'])
+    expect(screen.getByText(/Operating system\. Answered from stored facts\./)).toBeInTheDocument()
+    set('Fact kind', 'uptime')
+    expect(screen.getByText(/Time since start\. Answered live/)).toBeInTheDocument()
+    expect(screen.getByText('No question asked yet.')).toBeInTheDocument()
+  })
+
+  it('sends the kind, the filters and the selector', async () => {
+    serve(() => answer([]))
+    renderView()
+    await screen.findByLabelText('Fact kind')
+    click('Add filter')
+    set('Filter 1 column', 'version')
+    set('Filter 1 operator', 'starts_with')
+    set('Filter 1 value', '12')
+    await ask('  acme-corp/tag:edge ')
+    await screen.findByText('No devices matched')
+    expect(bodyOf(0)).toEqual({
+      kind: 'os',
+      filters: [{ column: 'version', op: 'starts_with', value: '12' }],
+      selector: 'acme-corp/tag:edge',
+    })
+  })
+
+  it('allows at most eight filters, removes one, and drops those of a column the new kind lacks', async () => {
+    serve(() => answer([]))
+    renderView()
+    await screen.findByLabelText('Fact kind')
+    for (let i = 0; i < 8; i++) click('Add filter')
+    expect(screen.getByRole('button', { name: 'Add filter' })).toBeDisabled()
+    for (let i = 8; i > 2; i--) click(`Remove filter ${i}`)
+    set('Filter 2 column', 'version')
+    set('Filter 2 value', 'kept')
+    set('Fact kind', 'uptime')
+    expect(screen.getByLabelText('Filter 1 value')).toHaveValue('kept')
+    expect(screen.queryByLabelText('Filter 2 value')).toBeNull()
+  })
+
+  it('does not ask without a selector', async () => {
+    serve(() => answer([]))
+    renderView()
+    await screen.findByLabelText('Fact kind')
+    click('Ask')
+    expect(screen.getByRole('alert')).toHaveTextContent('A selector is required')
+    expect(queryCalls()).toHaveLength(0)
+  })
+
+  it('shows the error of the kinds with a working retry', async () => {
+    let attempts = 0
+    serve(
+      () => answer([]),
+      () => (++attempts === 1 ? refused(500, 'STORE_ERROR', 'Failed to read the roles') : jsonResponse(200, envelope(kinds))),
+    )
+    renderView()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Failed to read the roles')
+    click('Try again')
+    expect(await screen.findByLabelText('Fact kind')).toBeInTheDocument()
+  })
+
+  it.each([
+    ['NO_QUERY_ROLE', () => refused(403, 'NO_QUERY_ROLE', 'No role of yours allows queries')],
+    ['an empty list', () => jsonResponse(200, envelope({ kinds: [], operators: [] }))],
+  ])('says that a role is needed for %s', async (_, response) => {
+    serve(() => answer([]), response)
+    renderView()
+    expect(await screen.findByText('A role is needed')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Ask' })).toBeNull()
+  })
+})
+
+describe('QueryView answer', () => {
+  const mixed = () =>
+    answer(
+      [
+        device('a', 'answered', { observed_at: '2026-12-30T11:00:00Z', rows: [row] }),
+        device('b', 'partial', { rows: [row], reason: 'the controller cut the answer: 8 MiB' }),
+        device('c', 'answered', { observed_at: '2026-12-30T13:00:00Z' }),
+        device('d', 'not_reached', { last_seen: '2026-12-29T09:00:00Z', reason: 'no connection' }),
+        device('e', 'not_reached'),
+        device('f', 'failed', { reason: 'it broke' }),
+        device('g', 'no_data'),
+        device('h', 'not_available', { reason: 'no query for plan9' }),
+        device('i', 'refused', { reason: 'your roles do not allow this' }),
+        device('j', 'exploded'),
+      ],
+      { summary: { unknown_ids: 2 } },
+    )
+
+  it('lists every device under its outcome', async () => {
+    serve(mixed)
+    renderView()
+    await ask()
+    const head = await screen.findByText(/^10 devices/)
+    expect(head).toHaveTextContent(
+      '10 devices · 2 with rows · 1 partial · 2 answered · 2 not reached · 2 failed · 1 no data · 1 not available · 1 refused · 2 ids named no device you can see',
+    )
+    expect(screen.getByText(/Stored facts · asked .* · os · tag:edge/)).toBeInTheDocument()
+    expect(group('Partial')).toHaveTextContent(/host-b.*8 MiB/)
+    expect(group('Answered, no matching rows')).toHaveTextContent(/host-c.*facts: 1h ago/)
+    expect(group('Not reached')).toHaveTextContent(/host-d.*last seen 1d ago/)
+    expect(group('Not reached')).toHaveTextContent(/host-e.*no check-in recorded/)
+    expect(group('Failed')).toHaveTextContent(/host-f.*it broke/)
+    expect(group('Failed')).toHaveTextContent(/host-j.*no outcome this page knows/)
+    expect(group('No data')).toHaveTextContent('host-g')
+    expect(group('Not available')).toHaveTextContent(/host-h.*no query for plan9/)
+    expect(group('Refused')).toHaveTextContent(/host-i.*do not allow/)
+
+    const table = screen.getByRole('table', { name: 'Rows' })
+    expect(within(table).getAllByRole('columnheader').map((h) => h.textContent)).toEqual([
+      'Device',
+      'Age',
+      'version',
+      'name',
+    ])
+    const [, first, second] = within(table).getAllByRole('row')
+    expect(first).toHaveTextContent(/host-aa3h ago12linux/)
+    expect(second).toHaveTextContent(/host-bbpartialtime unknown/)
+    expect(within(first!).getByRole('link', { name: 'host-a' })).toHaveAttribute('href', '/stewards/a')
+    expect(screen.queryByText('acme-corp')).toBeNull()
+  })
+
+  it('renders text from devices literally and shows the tenant when there are several', async () => {
+    const hostile = '<img src=x onerror=alert(1)>'
+    serve(() =>
+      answer(
+        [
+          device('a', 'answered', { hostname: hostile, rows: [{ name: hostile, version: '' }] }),
+          device('b', 'failed', { tenant_id: 'vendor-a', reason: '<b>bad</b>' }),
+          null,
+        ],
+        { source: 'live' },
+      ),
+    )
+    const { container } = renderView()
+    await ask()
+    expect(await screen.findByRole('link', { name: hostile })).toBeInTheDocument()
+    expect(screen.getByText(/^Live · asked/)).toBeInTheDocument()
+    expect(screen.getByRole('table')).toHaveTextContent(`—${hostile}`)
+    expect(group('Failed')).toHaveTextContent('<b>bad</b>')
+    expect(group('Failed')).toHaveTextContent('unreadable entry')
+    expect(screen.getByText('vendor-a')).toBeInTheDocument()
+    expect(container.querySelector('img')).toBeNull()
+    expect(within(group('Failed')).queryByText('bad', { exact: true })).toBeNull()
+  })
+
+  it('renders 200 rows at a time', async () => {
+    serve(() => answer([device('a', 'answered', { rows: Array.from({ length: 450 }, () => row) })]))
+    renderView()
+    await ask()
+    await screen.findByRole('table')
+    // Counted in the DOM: a role query over hundreds of rows is slow in jsdom.
+    const rows = () => screen.getByRole('table').querySelectorAll('tbody tr').length
+    expect(rows()).toBe(200)
+    click('Show more')
+    expect(rows()).toBe(400)
+    click('Show more')
+    expect(rows()).toBe(450)
+    expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull()
+  })
+
+  it('gives the age of the facts of a partial device without rows', async () => {
+    serve(() => answer([device('a', 'partial', { reason: 'cut', observed_at: '2026-12-30T11:00:00Z' })]))
+    renderView()
+    await ask()
+    await screen.findByRole('region', { name: 'Partial' })
+    expect(group('Partial')).toHaveTextContent(/0 rows · cut · facts: \d+[a-z]+ ago/)
+  })
+
+  it('lists 200 devices of a group at a time and still counts all of them', async () => {
+    serve(() => answer(Array.from({ length: 250 }, (_, i) => device(`d-${i}`, 'not_reached'))))
+    renderView()
+    await ask()
+    const items = () => group('Not reached').querySelectorAll('li').length
+    await screen.findByRole('button', { name: 'Show more' })
+    expect(items()).toBe(200)
+    expect(group('Not reached')).toHaveTextContent('Not reached · 250')
+    click('Show more')
+    expect(items()).toBe(250)
+  })
+
+  it('narrows to the devices with rows, then returns to the selector', async () => {
+    serve(mixed)
+    renderView()
+    await ask()
+    fireEvent.click(await screen.findByRole('button', { name: 'Ask only these 2 devices' }))
+    expect(screen.getByText('2 devices of an earlier answer')).toBeInTheDocument()
+    expect(screen.queryByRole('textbox', { name: 'Devices' })).toBeNull()
+    set('Fact kind', 'uptime')
+    click('Add filter')
+    set('Filter 1 value', '3')
+    click('Ask')
+    await waitFor(() => expect(queryCalls()).toHaveLength(2))
+    expect(bodyOf(1)).toEqual({
+      kind: 'uptime',
+      filters: [{ column: 'days', op: 'equals', value: '3' }],
+      devices: ['a', 'b'],
+    })
+    expect(await screen.findByText(/uptime · 2 devices of an earlier answer/)).toBeInTheDocument()
+    click('Use a selector instead')
+    expect(screen.getByRole('textbox', { name: 'Devices' })).toHaveValue('tag:edge')
+  })
+
+  it('says when it is asking', async () => {
+    serve(() => new Promise<Response>(() => {}))
+    renderView()
+    await ask()
+    expect(screen.getByRole('button', { name: 'Asking…' })).toBeDisabled()
+    expect(screen.getByText(/^Asking\./)).toBeInTheDocument()
+  })
+})
+
+describe('QueryView refusals', () => {
+  it.each([
+    [400, 'INVALID_SELECTOR', 'Unknown selector key', 'Not asked.'],
+    [400, 'INVALID_QUESTION', 'The column is not known', 'Not asked.'],
+    [403, 'KIND_NOT_ALLOWED', 'Your roles do not allow this kind of question', 'Not asked.'],
+    [403, 'CROSS_TENANT', 'The tenant is outside yours', 'Not asked.'],
+    [503, 'QUERY_BUSY', 'Too many questions are running, try again in a few seconds', 'could not take'],
+    [503, 'AUDIT_UNAVAILABLE', 'The question could not be recorded', 'could not take'],
+    [500, 'INTERNAL_ERROR', 'Failed to answer the question', 'Could not ask'],
+  ])('shows the controller message of %i %s', async (status, code, message, title) => {
+    serve(() => refused(status, code, message))
+    renderView()
+    await ask()
+    const alert = await screen.findByRole('alert')
+    expect(alert).toHaveTextContent(message)
+    expect(alert).toHaveTextContent(title)
+    expect(screen.getByRole('button', { name: 'Ask' })).toBeEnabled()
+  })
+
+  it('shows the seconds to wait of a 429', async () => {
+    serve(() => refused(429, 'QUERY_LIMIT_REACHED', 'Too many questions in a minute; try again later', { 'Retry-After': '42' }))
+    renderView()
+    await ask()
+    expect(await screen.findByRole('alert')).toHaveTextContent('Too many questions in a minute; try again later (in 42 seconds)')
+  })
+
+  it.each([
+    ['a network error', () => Promise.reject<Response>(new Error('down'))],
+    ['an unexpected body', () => jsonResponse(200, envelope({ devices: 'none' }))],
+  ])('reports %s', async (_, response) => {
+    serve(response)
+    renderView()
+    await ask()
+    expect(await screen.findByRole('alert')).toHaveTextContent('no usable answer')
+  })
+
+  it('a cancelled passkey tap asks nothing', async () => {
+    serve(() =>
+      jsonResponse(
+        401,
+        { error: 'step_up_required' },
+        { 'WWW-Authenticate': 'CFGMS-StepUp realm="cfgms", required="strong", presence="required"' },
+      ),
+    )
+    renderView()
+    await ask()
+    fireEvent.click(await screen.findByTestId('step-up-cancel-btn'))
+    expect(await screen.findByRole('alert')).toHaveTextContent(/passkey check or tenant crossing was cancelled/)
+    expect(queryCalls()).toHaveLength(1)
+  })
+})

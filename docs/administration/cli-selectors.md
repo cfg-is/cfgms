@@ -63,7 +63,7 @@ can never receive it:
 
 | Command | Deregistered and revoked stewards |
 |---------|-----------------------------------|
-| `cfg steward exec`, `run-command`, `run-script`, `upgrade`, `service`, `process`; `cfg job submit`; `cfg osquery query`; `cfg workflow promote-hv-role` | Never a target. They are not in the confirmation, the signed target list or the counts |
+| `cfg steward exec`, `run-command`, `run-script`, `upgrade`, `service`, `process`; `cfg job submit`; `cfg query`; `cfg workflow promote-hv-role` | Never a target. They are not in the confirmation, the signed target list or the counts |
 | `cfg steward list`, `status`, `dna`, `logs`, `modules`, `move`, `decommission` | Matched like any other steward. `move` accepts a deregistered steward and refuses a revoked one |
 
 A selector that matches only deregistered or revoked stewards, `id:<steward id>`

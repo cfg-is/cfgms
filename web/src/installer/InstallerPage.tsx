@@ -200,16 +200,20 @@ export function assembleCommand(platform: string, arch: string, token: string): 
     // only a file that SYSTEM or BUILTIN\Administrators own and that grants access to
     // those two alone. Some administrator accounts own the files they create, so the
     // owner is set too. Both are done before the token is written. The name is random,
-    // so nobody can create the file first and keep access to it.
+    // so nobody can create the file first and keep access to it. The fingerprint is
+    // read first: without a value nothing runs and no token is written, because an
+    // install with an empty fingerprint would not check the certificate.
     return (
+      `$p = Get-Content ..\\ca.fingerprint; if ($p) { ` +
       `$f = Join-Path $env:TEMP ([IO.Path]::GetRandomFileName()); ` +
       `New-Item -ItemType File -Path $f -Force | Out-Null; ` +
       `icacls $f /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null; ` +
       `icacls $f /setowner '*S-1-5-32-544' | Out-Null; ` +
       `Set-Content -LiteralPath $f -Value '${token}' -NoNewline; ` +
       `.\\cfgms-steward-${arch}.exe install --regtoken-file $f --controller-url ${origin} ` +
-      `--controller-ca ..\\ca.crt --fingerprint (Get-Content ..\\ca.fingerprint); ` +
-      `Remove-Item -LiteralPath $f -Force`
+      `--controller-ca ..\\ca.crt --fingerprint "$p"; ` +
+      `Remove-Item -LiteralPath $f -Force ` +
+      `} else { Write-Error 'Nothing was installed: ca.fingerprint is missing or empty.' }`
     )
   }
   // `sudo mktemp` creates a root-owned 0600 file, which is what the steward's

@@ -15,7 +15,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/api/proto/common"
+	controllerConfig "github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/rbac"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -39,7 +41,12 @@ func resetQuerySetFlags() {
 }
 
 func TestQuerySetJourney(t *testing.T) {
-	c := startJourneyController(t)
+	// The transport server gives the controller its way to ask connected devices.
+	var controllerCfg *controllerConfig.Config
+	c := startJourneyController(t, func(cfg *controllerConfig.Config) {
+		controllerCfg = cfg
+		cfg.Transport = &controllerConfig.TransportConfig{ListenAddr: "127.0.0.1:0", UseCertManager: true, MaxConnections: 4}
+	})
 	c.setupJourney(t)
 	t.Cleanup(resetQuerySetFlags)
 	ctx := rbac.WithSensitiveOperationJustification(context.Background(), "journey test creates a tenant role")
@@ -128,4 +135,68 @@ func TestQuerySetJourney(t *testing.T) {
 		assert.NotEmpty(t, c.auditEntries(t, action, func(*business.AuditEntry) bool { return true }), action)
 	}
 	assert.NotContains(t, mustRun("query-set", "list"), "helpdesk")
+
+	fleetQuestionJourney(t, c, controllerCfg.Storage)
+}
+
+// fleetQuestionJourney asks the controller of the journey about two devices: a stored
+// kind, a narrower question within the saved answer, and a live kind.
+func fleetQuestionJourney(t *testing.T, c *journeyController, storage *controllerConfig.StorageConfig) {
+	t.Helper()
+	t.Cleanup(resetQueryFlags)
+	// The record of a registered steward says that it is not locked down.
+	store, err := interfaces.CreateOSSStorageManager(storage.FlatfileRoot, storage.SQLitePath)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	for id, attrs := range map[string]map[string]string{
+		"journey-web": {"os": "linux", "hostname": "web-01"},
+		"journey-db":  {"os": "windows", "hostname": "db-01"},
+	} {
+		require.NoError(t, c.ctrl.GetControllerService().RegisterStewardWithAttributes(id, journeyTenant, "", "online", attrs))
+		require.NoError(t, store.GetStewardStore().RegisterSteward(context.Background(), &business.StewardRecord{
+			ID: id, TenantID: journeyTenant, Hostname: attrs["hostname"], Platform: attrs["os"],
+			Status: business.StewardStatusActive,
+		}))
+	}
+	// A question needs a role of the person who asks.
+	const askerRole = "fleet-question-journey-role"
+	require.NoError(t, c.ctrl.GetRBACManager().CreateRole(
+		rbac.WithSensitiveOperationJustification(context.Background(), "journey test creates a role that may ask"),
+		&common.Role{Id: askerRole, Name: "Asker", Description: "asks about the fleet",
+			PermissionIds: []string{"workflow:list"}, TenantId: journeyRootTenant}))
+	resetQuerySetFlags()
+	_, _, err = c.runAdmin(t, "role", "set-query-set", askerRole, "--query-set", "all",
+		"--justification", "journey test gives the role its set")
+	require.NoError(t, err)
+	_, _, err = c.runAdmin(t, "role", "assign", askerRole, "--account", journeyAdmin,
+		"--justification", "journey test lets the administrator ask")
+	require.NoError(t, err)
+
+	run := func(args ...string) string {
+		t.Helper()
+		resetQueryFlags()
+		stdout, _, err := c.runAdmin(t, args...)
+		require.NoError(t, err, "cfg %v", args)
+		return stdout
+	}
+
+	assert.Regexp(t, `(?m)^uptime +live +`, run("query", "kinds"))
+
+	saved := run("query", "os", "--selector", "all", "--where", "os equals linux", "--json")
+	var first FleetAnswer
+	require.NoError(t, json.Unmarshal([]byte(saved), &first), saved)
+	assert.Equal(t, "stored", first.Source)
+	assert.Equal(t, 2, first.Summary.Answered)
+	assert.Equal(t, 1, first.Summary.WithRows)
+	file := filepath.Join(t.TempDir(), "a.json")
+	require.NoError(t, os.WriteFile(file, []byte(saved), 0o600))
+
+	narrowed := run("query", "os", "--within", file, "--where", "os contains nux")
+	assert.Contains(t, narrowed, "1 device: 1 answered (1 with rows). Source: stored.")
+	assert.Regexp(t, `(?m)^web-01 +journey-web +`, narrowed)
+	assert.NotContains(t, narrowed, "db-01")
+
+	live := run("query", "uptime", "--within", file)
+	assert.Contains(t, live, "1 device: 1 not reached. Source: live.")
+	assert.Regexp(t, `(?m)^NOT REACHED \(1\)\n  web-01 +journey-web +last seen `, live)
 }

@@ -1345,8 +1345,8 @@ Result fields (one entry per matched steward):
 
 A question names one fact kind and filters on its columns. It never carries SQL. A `stored`
 kind is answered from what the controller holds, so no steward is contacted and offline
-devices answer too. A `live` kind is asked of the connected devices. The web page and `cfg`
-do not use these routes yet.
+devices answer too. A `live` kind is asked of the connected devices. The web page `/query`
+and `cfg query` use these routes.
 
 A person or an agent account asks, with the [query sets](#query-sets) and the
 [query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
