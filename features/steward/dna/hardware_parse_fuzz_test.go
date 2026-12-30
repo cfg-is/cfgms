@@ -11,7 +11,7 @@ import (
 // compiles clean under GOOS=linux) so these targets run in the normal Linux CI
 // job alongside hardware_parse_test.go.
 
-// FuzzSplitCSVLine fuzzes the RFC-4180 CSV parser (hardware_parse.go:27).
+// FuzzSplitCSVLine fuzzes the RFC-4180 CSV parser.
 // Real untrusted-input boundary: if the WMI/CIM tool's output is malformed,
 // truncated, or the invoked binary is compromised, the parser must not panic.
 func FuzzSplitCSVLine(f *testing.F) {
@@ -39,7 +39,7 @@ func FuzzSplitCSVLine(f *testing.F) {
 	})
 }
 
-// FuzzCimDataRows fuzzes the multi-row CSV splitter (hardware_parse.go:55).
+// FuzzCimDataRows fuzzes the multi-row CSV splitter.
 // Exercises header-skip + blank-line-skip logic on arbitrary byte sequences.
 func FuzzCimDataRows(f *testing.F) {
 	seeds := []string{
@@ -59,10 +59,10 @@ func FuzzCimDataRows(f *testing.F) {
 	})
 }
 
-// FuzzParseCIMComputerSystem fuzzes the full parse pipeline for
-// Win32_ComputerSystem CIM output (hardware_parse.go:74), including the
-// strconv.ParseInt path on the TotalPhysicalMemory field.
-func FuzzParseCIMComputerSystem(f *testing.F) {
+// FuzzParseComputerSystem fuzzes the full parse pipeline for
+// Win32_ComputerSystem output, including the strconv.ParseInt path on the
+// TotalPhysicalMemory field.
+func FuzzParseComputerSystem(f *testing.F) {
 	seeds := []string{
 		"\"Manufacturer\",\"Model\",\"TotalPhysicalMemory\"\r\n\"HP\",\"HP ProDesk 600 G5 SFF\",\"34123063296\"\r\n",
 		"\"Manufacturer\",\"Model\",\"TotalPhysicalMemory\"\r\n\"Dell\",\"OptiPlex 7080\",\"not-a-number\"\r\n",
@@ -75,13 +75,12 @@ func FuzzParseCIMComputerSystem(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, csv string) {
 		attrs := map[string]string{}
-		parseCIMComputerSystem(csv, attrs)
+		parseComputerSystem(csv, attrs)
 	})
 }
 
-// FuzzParseCIMMemoryModules fuzzes the multi-row memory parser
-// (hardware_parse.go:157), which sums capacities and counts modules across
-// arbitrarily many rows — higher combinatorial complexity than single-row parsers.
+// FuzzParseCIMMemoryModules fuzzes the multi-row memory parser, which sums
+// capacities and counts modules across arbitrarily many rows — higher combinatorial complexity than single-row parsers.
 func FuzzParseCIMMemoryModules(f *testing.F) {
 	seeds := []string{
 		"\"Capacity\",\"FormFactor\",\"MemoryType\",\"Speed\"\r\n\"17179869184\",\"8\",\"0\",\"2667\"\r\n\"8589934592\",\"8\",\"0\",\"3200\"\r\n",
