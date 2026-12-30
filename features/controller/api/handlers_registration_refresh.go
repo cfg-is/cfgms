@@ -1073,8 +1073,7 @@ func (s *Server) supersedeOpenRefreshes(ctx context.Context, deviceID, tenantID 
 // device in record.TenantID. record is a steward that was just deregistered, or that just
 // left this tenant with a move; nil, or one without a device ID, has no requests. When
 // another live steward of the tenant holds the device, the requests count as that
-// steward's and stay. Best-effort: a failure is logged only, because every later step
-// checks the stored status itself.
+// steward's and stay. Best-effort: a failure is logged only.
 func (s *Server) expireDeviceRefreshes(ctx context.Context, record *business.StewardRecord) {
 	if s.pendingRefreshStore == nil || record == nil || record.DeviceID == "" {
 		return

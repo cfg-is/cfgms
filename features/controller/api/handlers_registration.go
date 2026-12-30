@@ -1799,8 +1799,9 @@ func (s *Server) writePendingRegistrationResponse(w http.ResponseWriter, entry *
 }
 
 // getTransportAddress returns the unified transport address for steward connections.
-// Returns an error if ListenAddr binds 0.0.0.0 and neither transport.external_address
-// nor CFGMS_EXTERNAL_HOSTNAME is configured.
+// Returns an error if ListenAddr is a wildcard bind ("0.0.0.0:4433", "[::]:4433" or
+// ":4433") and neither transport.external_address nor CFGMS_EXTERNAL_HOSTNAME gives
+// an address to dial.
 func (s *Server) getTransportAddress() (string, error) {
 	return s.cfg.Transport.ResolveAdvertisedAddress()
 }

@@ -64,8 +64,9 @@ tenant:
 
 - The steward is subject to the **destination** tenant's refresh policy. The source
   tenant's refresh schedule is no longer applied.
-- Refresh requests that the steward filed in the source tenant, waiting or approved, are set
-  to `expired` when the move succeeds.
+- After a successful move the refresh requests of the device in the source tenant, waiting or
+  approved, are set to `expired`. They stay when another active steward of that tenant is on
+  the same device.
 - Module trust and publisher trust are resolved from the **destination** tenant's
   configuration. No trust decision from the source tenant is carried over.
 - Nothing keys trust on an `(old-tenant, device-key)` tuple. The old-tenant context
