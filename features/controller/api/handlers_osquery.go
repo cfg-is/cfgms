@@ -803,13 +803,17 @@ func checkKindQuestion(question stewardosquery.Question, devices []fleet.Steward
 // read raw in the tenant of that device. Without a device it checks with the tables of
 // the asker's own tenant. The error is the refusal of a query that no device may run.
 func checkRawQuestion(q fleetQuestion, devices []fleet.StewardResult, grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
+	tables := make(map[string]stewardosquery.RawTableList, len(grants))
+	for tenantID, grant := range grants {
+		tables[tenantID] = stewardosquery.NewRawTableList(grant.RawTables)
+	}
 	targets := make([]stewardosquery.RawTarget, 0, max(1, len(devices)))
 	for _, device := range devices {
 		platform, _ := stewardBinaryPlatform(device)
-		targets = append(targets, stewardosquery.RawTarget{Platform: platform, Tables: grants[device.TenantID].RawTables})
+		targets = append(targets, stewardosquery.RawTarget{Platform: platform, Tables: tables[device.TenantID]})
 	}
 	if len(devices) == 0 {
-		targets = append(targets, stewardosquery.RawTarget{Tables: grants[q.asker.tenantID].RawTables})
+		targets = append(targets, stewardosquery.RawTarget{Tables: tables[q.asker.tenantID]})
 	}
 	checks, query, err := stewardosquery.CheckRaw(*q.raw, targets)
 	if err != nil {

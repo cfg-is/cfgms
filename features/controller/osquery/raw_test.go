@@ -15,14 +15,17 @@ import (
 	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 )
 
+func rawTables(names ...string) osquery.RawTableList { return osquery.NewRawTableList(names) }
+
 func TestCheckRaw_EachTargetHasItsOwnTables(t *testing.T) {
-	uptime, users := []string{"uptime"}, []string{"users"}
+	uptime, users := rawTables("uptime"), rawTables("users")
 	checks, passed, err := osquery.CheckRaw("SELECT username\n  FROM users", []osquery.RawTarget{
 		{Platform: "linux", Tables: uptime}, {Platform: "linux", Tables: users}, {Tables: users},
 		{Platform: "linux", Tables: users}, {Platform: "plan9", Tables: users}, {Platform: "linux"},
+		{Platform: "linux", Tables: rawTables("users")},
 	})
 	require.NoError(t, err)
-	require.Len(t, checks, 6)
+	require.Len(t, checks, 7)
 	assert.Equal(t, []string{"users"}, passed.Tables())
 	assert.Equal(t, "SELECT username FROM users", passed.SQL())
 	assert.ErrorIs(t, checks[0].Err, osquerymodule.ErrQueryRefused)
@@ -32,6 +35,7 @@ func TestCheckRaw_EachTargetHasItsOwnTables(t *testing.T) {
 	assert.Equal(t, "SELECT username FROM users", checks[1].Query.SQL())
 	assert.ErrorIs(t, checks[2].Err, osquery.ErrPlatformUnknown)
 	assert.Same(t, checks[1].Query, checks[3].Query, "one check for each distinct pair")
+	assert.Same(t, checks[1].Query, checks[6].Query, "an equal list of another tenant")
 	assert.ErrorIs(t, checks[4].Err, osquerymodule.ErrQueryRefused)
 	assert.ErrorIs(t, checks[5].Err, osquerymodule.ErrQueryRefused, "without a table nothing passes")
 }
@@ -40,19 +44,19 @@ func TestCheckRaw_EachTargetHasItsOwnTables(t *testing.T) {
 func TestCheckRaw_NoUnionOverTheTargets(t *testing.T) {
 	const join = "SELECT u.username, t.days FROM users u CROSS JOIN uptime t"
 	_, _, err := osquery.CheckRaw(join, []osquery.RawTarget{
-		{Platform: "linux", Tables: []string{"uptime"}}, {Platform: "linux", Tables: []string{"users"}},
+		{Platform: "linux", Tables: rawTables("uptime")}, {Platform: "linux", Tables: rawTables("users")},
 	})
 	assert.ErrorIs(t, err, osquerymodule.ErrQueryRefused)
-	_, passed, err := osquery.CheckRaw(join, []osquery.RawTarget{{Platform: "linux", Tables: []string{"uptime", "users"}}})
+	_, passed, err := osquery.CheckRaw(join, []osquery.RawTarget{{Platform: "linux", Tables: rawTables("uptime", "users")}})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"uptime", "users"}, passed.Tables())
 }
 
 func TestCheckRaw_RefusedForEveryTarget(t *testing.T) {
 	for name, targets := range map[string][]osquery.RawTarget{
-		"one platform":              {{Platform: "linux", Tables: []string{"uptime"}}},
-		"and one that is not known": {{Tables: []string{"uptime"}}, {Platform: "linux", Tables: []string{"uptime"}}},
-		"no platform is known":      {{Tables: []string{"uptime"}}},
+		"one platform":              {{Platform: "linux", Tables: rawTables("uptime")}},
+		"and one that is not known": {{Tables: rawTables("uptime")}, {Platform: "linux", Tables: rawTables("uptime")}},
+		"no platform is known":      {{Tables: rawTables("uptime")}},
 	} {
 		for _, sql := range []string{"", strings.Repeat(" ", 9000), "DROP TABLE uptime", "SELECT username FROM users", "SELECT 1"} {
 			checks, passed, err := osquery.CheckRaw(sql, targets)
@@ -61,8 +65,14 @@ func TestCheckRaw_RefusedForEveryTarget(t *testing.T) {
 			assert.Nil(t, passed)
 		}
 	}
+	checks, passed, err := osquery.CheckRaw("SELECT days FROM uptime", nil)
+	require.Error(t, err, "without a target")
+	assert.NotErrorIs(t, err, osquerymodule.ErrQueryRefused)
+	assert.Nil(t, checks)
+	assert.Nil(t, passed)
+
 	// deb_packages exists on Linux only, so a device without a known platform may have it.
-	checks, passed, err := osquery.CheckRaw("SELECT name FROM deb_packages", []osquery.RawTarget{{Tables: []string{"deb_packages"}}})
+	checks, passed, err = osquery.CheckRaw("SELECT name FROM deb_packages", []osquery.RawTarget{{Tables: rawTables("uptime")}, {Tables: rawTables("deb_packages")}})
 	require.NoError(t, err)
 	assert.ErrorIs(t, checks[0].Err, osquery.ErrPlatformUnknown)
 	assert.Equal(t, []string{"deb_packages"}, passed.Tables())
