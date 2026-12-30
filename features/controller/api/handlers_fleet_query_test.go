@@ -280,7 +280,7 @@ func TestFleetQuery_APanicGivesThePlaceBack(t *testing.T) {
 		_, _, _ = server.answerFleetQuestion(context.Background(), fleetQuestion{
 			asker: askerOf(t, server, person), actorType: business.AuditUserTypeHuman, question: question,
 			devices: []fleet.StewardResult{{ID: "d-a", TenantID: asMSPA, OS: "linux"}}, started: time.Now(),
-			origin: func(*audit.AuditEventBuilder) { panic("simulated") },
+			origin: func(*audit.AuditEventBuilder) { panic("of the test") },
 		})
 	})
 	assert.Zero(t, server.storedQuestions.Load())
