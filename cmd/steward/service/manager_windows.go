@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -844,36 +845,78 @@ func (m *windowsManager) RegistrationTokenConfigured() (bool, error) {
 
 // Status returns the current service state without requiring elevated privileges.
 func (m *windowsManager) Status() (*ServiceStatus, error) {
+	return windowsServiceStatus(windowsServiceName), nil
+}
+
+// windowsServiceStatus is Status for the named service, so tests can run it
+// against a throwaway service.
+func windowsServiceStatus(name string) *ServiceStatus {
 	status := &ServiceStatus{
-		ServiceName: windowsServiceName,
+		ServiceName: name,
 		// Launcher-managed: the service's exec target is the launcher
-		// (mirrors linuxManager.Status reporting linuxLauncherPath).
+		// (mirrors linuxServiceStatus reporting linuxLauncherPath).
 		InstallPath: windowsLauncherPath,
 	}
 
-	scm, err := mgr.Connect()
-	if err != nil {
-		// Cannot connect to SCM — report not installed.
-		return status, nil
+	s, err := openServiceForQuery(name)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return status
 	}
-	defer func() { _ = scm.Disconnect() }()
-
-	existing, err := scm.OpenService(windowsServiceName)
 	if err != nil {
-		// Service not registered.
-		return status, nil
+		status.InstalledErr, status.RunningErr, status.ControllerURLErr = err, err, err
+		return status
 	}
-	defer func() { _ = existing.Close() }()
-
+	defer func() { _ = s.Close() }()
 	status.Installed = true
 
-	q, err := existing.Query()
-	if err != nil {
-		return status, nil
+	if q, err := s.Query(); err != nil {
+		status.RunningErr = fmt.Errorf("query service %s: %w", name, err)
+	} else {
+		status.Running = q.State == svc.Running
 	}
-	status.Running = q.State == svc.Running
 
-	return status, nil
+	if cfg, err := s.Config(); err != nil {
+		status.ControllerURLErr = fmt.Errorf("read service %s configuration: %w", name, err)
+	} else {
+		status.ControllerURL, status.ControllerURLErr = controllerURLFromCommandLine(cfg.BinaryPathName)
+	}
+	return status
+}
+
+// openServiceForQuery opens the named service with the rights to connect to the
+// service control manager and to query the state and configuration of the service,
+// and no others: mgr.Connect and Mgr.OpenService ask for all access, which only an
+// elevated process gets.
+func openServiceForQuery(name string) (*mgr.Service, error) {
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, fmt.Errorf("service name %q: %w", name, err)
+	}
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return nil, fmt.Errorf("connect to the service control manager: %w", err)
+	}
+	defer func() { _ = windows.CloseServiceHandle(scm) }()
+
+	handle, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS|windows.SERVICE_QUERY_CONFIG)
+	if err != nil {
+		return nil, fmt.Errorf("open service %s: %w", name, err)
+	}
+	return &mgr.Service{Name: name, Handle: handle}, nil
+}
+
+// controllerURLFromCommandLine returns the --controller-url in an SCM binary path:
+// the launcher executable followed by the arguments buildLauncherServiceArgs builds.
+func controllerURLFromCommandLine(binaryPath string) (string, error) {
+	argv, err := windows.DecomposeCommandLine(binaryPath)
+	if err != nil {
+		return "", errDefinitionForm
+	}
+	i := slices.Index(argv, childArgsFlag)
+	if i < 0 || i+1 >= len(argv) {
+		return "", errDefinitionForm
+	}
+	return controllerURLFromChildArgs(argv[i+1]), nil
 }
 
 // waitForStop polls the service state until it reaches Stopped or the timeout
