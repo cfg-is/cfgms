@@ -36,6 +36,9 @@ type TableReview struct {
 	NoRead []string
 	// Accepted lists the steering columns a query over this table may name.
 	Accepted []string
+	// Paths marks a table whose path column osquery reads as a file pattern
+	// after LIKE. A query over it may hold only plain patterns.
+	Paths bool
 }
 
 // CheckedQuery is a query that passed CheckQuery. Its fields are private, so a

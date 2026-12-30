@@ -19,8 +19,8 @@ use of osquery for DNA are not implemented.
 The table review and the query check are compiled into both the controller and the steward. The
 controller checks a query before it sends it, and the steward checks every query again before it
 runs, because a controller or an administrator account can be compromised. A compromised controller
-can then read what the safe tables show, and what the risky tables show that a person opened, and
-nothing else, through this path.
+can send any query over the safe tables through this path. A risky table is refused without an
+opening.
 
 ## The way of a query
 
@@ -130,8 +130,10 @@ one platform; 11 of them are safe on another one. Counted over the tables that e
 | macOS | 132 | 40 | 21 |
 | Windows | 69 | 25 | 29 |
 
-No safe or risky table lets text of the asker choose a place on the network that the device
-contacts. The operating system may ask the directory of a joined device for the name of an account;
+No safe table lets text of the asker choose a place on the network that the device contacts. A path
+that the asker chooses in a risky table can lead to a network folder that the device mounts by itself
+(automount); that is one of the reasons why these tables are risky. The operating system may ask the
+directory of a joined device for the name of an account;
 on Windows osquery does this at every start. A question with a user or group number, for example
 over `user_groups` or `user_ssh_keys`, can make the device ask its directory for that number too.
 `shadow` passes on a user name and is closed.
@@ -167,7 +169,14 @@ accepts only a `CheckedQuery`. The rules are closed by default:
 2. Every table is reviewed as safe or risky, exists on the platform and is in the caller's set. A
    risky table is also in `opened`. A closed table is refused in every case.
 3. No `NoName` column is named, not as an alias or as a text of the same spelling either.
-4. SQLite compiles the query, without running it, against empty tables that have the real
+4. A query over `file`, `hash`, `extended_attributes`, `yara_file`, `mdls`, `plist` or
+   `signature` (`Paths` in the review) follows one more rule. On Linux and macOS osquery reads the
+   text after `LIKE` on the path column as a file pattern, in which the system expands `~` and `{`.
+   So each `LIKE` and `GLOB` of the query is followed by one text in single quotes that holds
+   neither sign, and the expression does not continue after it (no `||`, `ESCAPE` or `COLLATE`).
+   This holds for every `LIKE` and `GLOB`, whatever stands on its left. `=` and `IN` are free:
+   osquery takes their paths as they are.
+5. SQLite compiles the query, without running it, against empty tables that have the real
    columns. The compiled program may open at most four tables and nothing else.
 
 ## Runner

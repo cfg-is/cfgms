@@ -34,18 +34,24 @@ import "slices"
 //     for the person who builds a set with raw queries.
 //   - Minimal: basic facts of a device, in the smallest set of a technician.
 //
-// The columns of safe and risky entries:
+// The columns and marks of safe and risky entries:
 //   - NoName: columns that steer what the table reads. They may be visible in
 //     a result, but a query that uses the table may not name them.
 //   - NoRead: columns that make osquery open a path a local user chooses. It does
 //     so only when a query reads one of them, so a query may neither name them nor
 //     use a *.
+//   - Paths: on Linux and macOS osquery reads the text after LIKE on the path
+//     column as a file pattern, in which the system expands ~ and {. The query
+//     check limits every LIKE and GLOB of a query over such a table. = and IN
+//     take the path as it is.
 //   - Accepted: steering columns a query may name. In a safe table each one only
 //     picks rows the table lists anyway, or is an id that the table itself checks.
 //     In a risky table it is what the table is for.
 //
-// No safe or risky table lets text of the asker choose a place on the network
-// that the device contacts. The operating system may ask the directory of a
+// No safe table lets text of the asker choose a place on the network that the
+// device contacts. A path that the asker chooses in a risky table can lead to a
+// network folder that the device mounts by itself (automount); that is one of
+// the reasons why these tables are risky. The operating system may ask the directory of a
 // joined device for the name of an account; on Windows osquery does this at every
 // start. A user or group number of the query may cause such a lookup too
 // (user_groups, groups and the tables that read the home folder of a user). In
@@ -80,7 +86,7 @@ var tableReviews = map[string]TableReview{
 	"apt_sources":                      {Verdict: VerdictSafe, Private: true},
 	"arp_cache":                        {Verdict: VerdictSafe},
 	"asl":                              {Verdict: VerdictSafe, Private: true, Accepted: []string{"time", "time_nano_sec", "host", "sender", "facility", "pid", "gid", "uid", "level", "message", "ref_pid", "ref_proc"}},
-	"augeas":                           {Verdict: VerdictRisky, Reason: "returns the content of configuration files, which can hold secrets", Accepted: []string{"path"}},
+	"augeas":                           {Verdict: VerdictRisky, Reason: "returns the content of configuration files, which can hold secrets", Accepted: []string{"path", "node"}},
 	"authenticode":                     {Verdict: VerdictClosed, Reason: reasonNetworkPath},
 	"authorization_mechanisms":         {Verdict: VerdictSafe},
 	"authorizations":                   {Verdict: VerdictSafe},
@@ -118,10 +124,10 @@ var tableReviews = map[string]TableReview{
 	"deb_package_files":                {Verdict: VerdictSafe, NoName: []string{"admindir", "package"}},
 	"deb_packages":                     {Verdict: VerdictSafe, Minimal: true, NoName: []string{"admindir"}},
 	"default_environment":              {Verdict: VerdictRisky, Reason: reasonEnvironment},
-	"device_file":                      {Verdict: VerdictRisky, Reason: "reads the raw disk that the query names, with all rights", Accepted: []string{"device", "partition", "path"}},
+	"device_file":                      {Verdict: VerdictRisky, Reason: "reads the raw disk or disk image that the query names" + reasonMounted, Accepted: []string{"device", "partition", "path"}},
 	"device_firmware":                  {Verdict: VerdictSafe},
-	"device_hash":                      {Verdict: VerdictRisky, Reason: "reads the raw disk that the query names, with all rights", Accepted: []string{"device", "partition", "inode"}},
-	"device_partitions":                {Verdict: VerdictRisky, Reason: "reads the raw disk that the query names, with all rights", Accepted: []string{"device"}},
+	"device_hash":                      {Verdict: VerdictRisky, Reason: "reads the raw disk or disk image that the query names" + reasonMounted, Accepted: []string{"device", "partition", "inode"}},
+	"device_partitions":                {Verdict: VerdictRisky, Reason: "reads the raw disk or disk image that the query names" + reasonMounted, Accepted: []string{"device"}},
 	"deviceguard_status":               {Verdict: VerdictSafe},
 	"disk_encryption":                  {Verdict: VerdictSafe, Minimal: true},
 	"disk_events":                      {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
@@ -158,9 +164,9 @@ var tableReviews = map[string]TableReview{
 	"etc_services":                     {Verdict: VerdictSafe},
 	"event_taps":                       {Verdict: VerdictSafe},
 	"example":                          {Verdict: VerdictClosed, Reason: "not a real table on our platforms"},
-	"extended_attributes":              {Verdict: VerdictRisky, Reason: "reads the extended attributes of any file the query names, with all rights", Accepted: []string{"path", "directory"}},
+	"extended_attributes":              {Verdict: VerdictRisky, Reason: "reads the extended attributes of any file the query names" + reasonMounted, Accepted: []string{"path", "directory"}, Paths: true},
 	"fan_speed_sensors":                {Verdict: VerdictSafe},
-	"file":                             {Verdict: VerdictRisky, Reason: "shows the facts of any file or folder the query names, with all rights", Accepted: []string{"path", "directory"}},
+	"file":                             {Verdict: VerdictRisky, Reason: "shows the facts of any file or folder the query names" + reasonMounted, Accepted: []string{"path", "directory"}, Paths: true},
 	"file_events":                      {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
 	"firefox_addons":                   {Verdict: VerdictSafe, Private: true, Accepted: []string{"uid"}},
 	"flatpak_packages":                 {Verdict: VerdictSafe},
@@ -170,7 +176,7 @@ var tableReviews = map[string]TableReview{
 	"gpu_metrics":                      {Verdict: VerdictSafe},
 	"groups":                           {Verdict: VerdictSafe, Minimal: true},
 	"hardware_events":                  {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
-	"hash":                             {Verdict: VerdictRisky, Reason: "reads any file the query names, with all rights, and returns its hash", Accepted: []string{"path", "directory"}},
+	"hash":                             {Verdict: VerdictRisky, Reason: "returns the hash of any file the query names" + reasonMounted, Accepted: []string{"path", "directory"}, Paths: true},
 	"homebrew_packages":                {Verdict: VerdictSafe, Minimal: true, NoName: []string{"prefix", "path"}},
 	"ibridge_info":                     {Verdict: VerdictSafe},
 	"ie_extensions":                    {Verdict: VerdictRisky, Reason: reasonUserPath},
@@ -188,7 +194,7 @@ var tableReviews = map[string]TableReview{
 	"kernel_modules":                   {Verdict: VerdictSafe},
 	"kernel_panics":                    {Verdict: VerdictSafe},
 	"keychain_acls":                    {Verdict: VerdictRisky, Reason: reasonKeychain},
-	"keychain_items":                   {Verdict: VerdictRisky, Reason: reasonKeychain, Accepted: []string{"path"}},
+	"keychain_items":                   {Verdict: VerdictRisky, Reason: "returns names and details of stored keys and passwords, from any keychain file the query names" + reasonMounted, Accepted: []string{"path"}},
 	"known_hosts":                      {Verdict: VerdictRisky, Reason: reasonLinkedFile},
 	"kva_speculative_info":             {Verdict: VerdictSafe},
 	"last":                             {Verdict: VerdictSafe, Private: true},
@@ -210,13 +216,13 @@ var tableReviews = map[string]TableReview{
 	"lxd_networks":                     {Verdict: VerdictRisky, Reason: reasonLXD},
 	"lxd_storage_pools":                {Verdict: VerdictRisky, Reason: reasonLXD},
 	"macports_packages":                {Verdict: VerdictSafe, NoName: []string{"prefix"}},
-	"magic":                            {Verdict: VerdictRisky, Reason: "reads any file the query names, with all rights", Accepted: []string{"path", "magic_db_files"}},
+	"magic":                            {Verdict: VerdictRisky, Reason: "reads any file the query names" + reasonMounted, Accepted: []string{"path", "magic_db_files"}},
 	"managed_policies":                 {Verdict: VerdictRisky, Reason: "returns managed settings, which can hold secrets"},
 	"md_devices":                       {Verdict: VerdictSafe},
 	"md_drives":                        {Verdict: VerdictSafe},
 	"md_personalities":                 {Verdict: VerdictSafe},
 	"mdfind":                           {Verdict: VerdictRisky, Reason: "searches the files of all users, also by their content", Accepted: []string{"query"}},
-	"mdls":                             {Verdict: VerdictRisky, Reason: "shows the metadata of any file the query names, with all rights", Accepted: []string{"path", "valuetype"}},
+	"mdls":                             {Verdict: VerdictRisky, Reason: "shows the metadata of any file the query names" + reasonMounted, Accepted: []string{"path", "valuetype"}, Paths: true},
 	"memory_array_mapped_addresses":    {Verdict: VerdictSafe},
 	"memory_arrays":                    {Verdict: VerdictSafe},
 	"memory_device_mapped_addresses":   {Verdict: VerdictSafe},
@@ -242,7 +248,7 @@ var tableReviews = map[string]TableReview{
 	"osquery_packs":                    {Verdict: VerdictClosed, Reason: "describes the query tool, not the device"},
 	"osquery_registry":                 {Verdict: VerdictClosed, Reason: "describes the query tool, not the device"},
 	"osquery_schedule":                 {Verdict: VerdictClosed, Reason: "describes the query tool, not the device"},
-	"package_bom":                      {Verdict: VerdictRisky, Reason: "reads any package list file the query names, with all rights", Accepted: []string{"path"}},
+	"package_bom":                      {Verdict: VerdictRisky, Reason: "reads any package list file the query names" + reasonMounted, Accepted: []string{"path"}},
 	"package_install_history":          {Verdict: VerdictSafe},
 	"package_receipts":                 {Verdict: VerdictSafe, NoName: []string{"path", "package_filename"}},
 	"pacman_packages":                  {Verdict: VerdictSafe, NoName: []string{"dbpath"}},
@@ -252,13 +258,13 @@ var tableReviews = map[string]TableReview{
 	"physical_disk_performance":        {Verdict: VerdictSafe},
 	"pipes":                            {Verdict: VerdictSafe},
 	"platform_info":                    {Verdict: VerdictSafe, Minimal: true},
-	"plist":                            {Verdict: VerdictRisky, Reason: "returns the content of any settings file the query names, which can hold secrets", Accepted: []string{"path"}},
+	"plist":                            {Verdict: VerdictRisky, Reason: "returns the content of any settings file the query names, which can hold secrets" + reasonMounted, Accepted: []string{"path"}, Paths: true},
 	"portage_keywords":                 {Verdict: VerdictSafe},
 	"portage_packages":                 {Verdict: VerdictSafe},
 	"portage_use":                      {Verdict: VerdictSafe},
 	"power_sensors":                    {Verdict: VerdictSafe},
 	"powershell_events":                {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
-	"preferences":                      {Verdict: VerdictRisky, Reason: "returns the settings of applications, which can hold secrets", NoName: []string{"username"}},
+	"preferences":                      {Verdict: VerdictRisky, Reason: "returns the settings of applications, which can hold secrets", NoName: []string{"username", "domain"}},
 	"prefetch":                         {Verdict: VerdictSafe, Private: true, NoName: []string{"path"}},
 	"process_envs":                     {Verdict: VerdictRisky, Reason: reasonEnvironment},
 	"process_etw_events":               {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
@@ -300,7 +306,7 @@ var tableReviews = map[string]TableReview{
 	"shell_history":                    {Verdict: VerdictRisky, Reason: "returns typed commands, which often hold passwords", Accepted: []string{"uid"}},
 	"shellbags":                        {Verdict: VerdictSafe, Private: true},
 	"shimcache":                        {Verdict: VerdictSafe, Private: true},
-	"signature":                        {Verdict: VerdictRisky, Reason: "reads any file the query names, with all rights", Accepted: []string{"path", "hash_resources", "hash_executable"}},
+	"signature":                        {Verdict: VerdictRisky, Reason: "reads any file the query names" + reasonMounted, Accepted: []string{"path", "hash_resources", "hash_executable"}, Paths: true},
 	"sip_config":                       {Verdict: VerdictSafe, Minimal: true},
 	"smbios_tables":                    {Verdict: VerdictSafe},
 	"smc_keys":                         {Verdict: VerdictSafe, Accepted: []string{"key"}},
@@ -356,14 +362,16 @@ var tableReviews = map[string]TableReview{
 	"xprotect_meta":                    {Verdict: VerdictSafe},
 	"xprotect_reports":                 {Verdict: VerdictSafe, Private: true},
 	"yara_events":                      {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
-	"yara_file":                        {Verdict: VerdictRisky, Reason: "reads any file the query names, with all rights, and searches its content", NoName: []string{"sigurl"}, Accepted: []string{"path", "sig_group", "sigfile", "sigrule"}},
-	"yara_process":                     {Verdict: VerdictRisky, Reason: "reads the memory of running programs", NoName: []string{"sigfile", "sigurl"}, Accepted: []string{"pid", "sig_group", "sigrule"}},
+	"yara_file":                        {Verdict: VerdictRisky, Reason: "searches the content of any file the query names, and a rule can read any file of the device (include)" + reasonMounted, NoName: []string{"sigfile", "sigurl"}, Accepted: []string{"path", "sig_group", "sigrule"}, Paths: true},
+	"yara_process":                     {Verdict: VerdictRisky, Reason: "reads the memory of processes, and a rule can read any file of the device (include)" + reasonMounted, NoName: []string{"sigfile", "sigurl"}, Accepted: []string{"pid", "sig_group", "sigrule"}},
 	"ycloud_instance_metadata":         {Verdict: VerdictRisky, Reason: reasonMetadata, NoName: []string{"metadata_endpoint"}},
 	"yum_sources":                      {Verdict: VerdictSafe, Private: true},
 }
 
 // Reasons that more than one entry has.
 const (
+	// reasonMounted ends the reason of each table where the asker names a path.
+	reasonMounted = ", with all rights, also in a folder that the device mounts from the network by itself"
 	// reasonDirectory is the risk of the tables that ask the operating system for
 	// the list of all accounts, and not for one number.
 	reasonDirectory = "without a condition it can ask the directory server of a joined device for every account"

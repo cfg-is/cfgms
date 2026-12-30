@@ -114,6 +114,9 @@ func platformProblems(general, entry TableReview) []string {
 	if entry.Verdict == VerdictClosed {
 		return problems
 	}
+	if general.Paths && !entry.Paths {
+		problems = append(problems, "not marked for paths")
+	}
 	for _, c := range general.NoName {
 		if !slices.Contains(entry.NoName, c) {
 			problems = append(problems, c+" may be named")
@@ -143,6 +146,11 @@ func TestPlatformEntriesAreOnlyStricter(t *testing.T) {
 	assert.Equal(t, []string{"more open verdict"}, platformProblems(TableReview{Verdict: VerdictRisky}, TableReview{Verdict: VerdictSafe}))
 	assert.Equal(t, []string{"path may be named"},
 		platformProblems(TableReview{Verdict: VerdictSafe, NoName: []string{"path"}}, TableReview{Verdict: VerdictRisky}))
+}
+
+func TestPlatformProblems_PathsMark(t *testing.T) {
+	assert.Equal(t, []string{"not marked for paths"},
+		platformProblems(TableReview{Verdict: VerdictRisky, Paths: true}, TableReview{Verdict: VerdictRisky}))
 }
 
 func TestRiskyTables(t *testing.T) {

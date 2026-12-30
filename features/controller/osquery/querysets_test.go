@@ -83,7 +83,7 @@ func TestValidateQuerySet(t *testing.T) {
 		"upper case":      {business.QuerySet{Name: "x", Tables: []string{"Uptime"}}, `"Uptime" was not reviewed`},
 		"closed":          {business.QuerySet{Name: "x", Tables: []string{"curl"}}, "table curl is closed: sends a request"},
 		"closed, opened":  {business.QuerySet{Name: "x", Tables: []string{"curl"}, Openings: []business.QuerySetOpening{{Table: "curl"}}}, "table curl is closed"},
-		"risky":           {business.QuerySet{Name: "x", Tables: []string{"file"}}, "table file is risky: shows the facts of any file or folder the query names, with all rights; a person with the permission to open risky tables must open it for this set"},
+		"risky":           {business.QuerySet{Name: "x", Tables: []string{"file"}}, "table file is risky: shows the facts of any file or folder the query names, with all rights, also in a folder that the device mounts from the network by itself; a person with the permission to open risky tables must open it for this set"},
 		"missing table":   {business.QuerySet{Name: "x", FactKinds: []string{"listening_ports"}, Tables: []string{"listening_ports"}}, "not in the set: processes"},
 		"too many tables": {business.QuerySet{Name: "x", Tables: long(1000)}, "at most"},
 		"too many kinds":  {business.QuerySet{Name: "x", FactKinds: long(100)}, "at most"},

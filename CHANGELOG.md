@@ -26,9 +26,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   takes `?tenant=`. Without a tenant the list is the same as before. `cfg steward run-result
   --device` with a device the run has no job for is now an error.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
-  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
-  (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
-  files, output and rows, and starts only the pinned osquery binary. `go run
+  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a closed
+  or risky table (97 tables, and more on one platform) or an unreviewed table is refused with the
+  reason. A run has limits on time, memory, temporary files, output and rows, and starts only the
+  pinned osquery binary. `go run
   ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
 - A Windows device reports its installed software as DNA, in a new fragment `host:software`
   (name, version and publisher of the programs installed for the whole machine; store apps and

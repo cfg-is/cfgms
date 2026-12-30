@@ -49,6 +49,10 @@ func show(word string) string {
 //     as a column, an alias or a string, and get no other name.
 //   - Columns that no query may read (NoRead) are not named either, and a query over
 //     their table has no *.
+//   - In a query over a table with the Paths mark, each LIKE and GLOB is
+//     followed by one text in single quotes that holds no ~ and no {, and the
+//     expression does not continue after it. This holds for every LIKE and GLOB
+//     of the query. = and IN are free.
 //   - SQLite compiles the query against empty tables with the real columns, and
 //     the program opens at most four of these tables and nothing else.
 //
@@ -160,6 +164,7 @@ type tableNames struct {
 	banned map[string]bool // columns that may not be named
 	noName bool            // a table has a NoName column
 	noRead string          // a table with a NoRead column, or empty
+	paths  string          // a table with the Paths mark, or empty
 }
 
 func namesOf(tables map[string]schemaTable, platform string) tableNames {
@@ -173,6 +178,9 @@ func namesOf(tables map[string]schemaTable, platform string) tableNames {
 		for _, column := range withAliases(table, slices.Concat(review.NoName, review.NoRead)) {
 			names.banned[column] = true
 			names.noName = true
+		}
+		if review.Paths {
+			names.paths = name
 		}
 		if len(review.NoRead) > 0 {
 			names.noRead = name
@@ -198,7 +206,7 @@ func checkRules(tokens []token, shape shape, names tableNames) error {
 	if names.noName && shape.compound && shape.star {
 		return refuse("SELECT * is not allowed together with UNION, EXCEPT or INTERSECT for these tables; name the columns")
 	}
-	if err := checkTextPlaces(tokens); err != nil {
+	if err := checkTexts(tokens, names.paths); err != nil {
 		return err
 	}
 	return checkCost(tokens, names.known)

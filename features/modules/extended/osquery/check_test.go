@@ -325,7 +325,7 @@ var acceptedSteering = []string{
 	"wifi_networks.disabled",
 	"windows_security_center.antispyware",
 	// Risky tables: the columns that are the point of the table.
-	"augeas.path", "authorized_keys.uid",
+	"augeas.path", "augeas.node", "authorized_keys.uid",
 	"chrome_extensions.key", "chrome_extensions.manifest_json", "chrome_extensions.optional_permissions_json",
 	"chrome_extensions.permissions_json",
 	"device_file.device", "device_file.partition", "device_file.path",
@@ -337,7 +337,7 @@ var acceptedSteering = []string{
 	"registry.key", "shell_history.uid", "signature.path", "signature.hash_resources", "signature.hash_executable",
 	"ssh_configs.uid", "system_controls.oid", "system_controls.subsystem", "system_profiler.data_type",
 	"windows_search.query", "windows_search.max_results",
-	"yara_file.path", "yara_file.sig_group", "yara_file.sigfile", "yara_file.sigrule",
+	"yara_file.path", "yara_file.sig_group", "yara_file.sigrule",
 	"yara_process.pid", "yara_process.sig_group", "yara_process.sigrule",
 }
 
@@ -347,6 +347,7 @@ var unmarkedSteering = []string{
 	"ai_agent_skills.directory", "apps.path", "deb_package_files.package",
 	"lxd_images.id", "lxd_instances.name", "ycloud_instance_metadata.metadata_endpoint",
 	"homebrew_packages.path", "launchd.path", "npm_packages.directory", "npm_packages.path", "python_packages.directory",
+	"preferences.domain",
 }
 
 func TestReviewedColumnsArePinned(t *testing.T) {
@@ -617,6 +618,7 @@ func TestCheckQuery_RiskyTablesKeepTheirColumnRules(t *testing.T) {
 		{"windows", "windows_search", "additional_properties"}, {"windows", "windows_search", "sort"},
 		{"linux", "lxd_instances", "name"}, {"linux", "lxd_images", "id"},
 		{"linux", "ycloud_instance_metadata", "metadata_endpoint"}, {"darwin", "preferences", "username"},
+		{"darwin", "preferences", "domain"}, {"linux", "yara_file", "sigfile"},
 		{"windows", "certificates", "path"},
 	} {
 		query := fmt.Sprintf("SELECT 1 FROM %s WHERE %s = 'x'", tt.table, tt.column)
