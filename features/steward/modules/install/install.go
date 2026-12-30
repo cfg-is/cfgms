@@ -53,11 +53,16 @@
 // existing directory, so an existing <name>/ is replaced as: write the new tree
 // into a staging directory under root (its name starts with ".cfgms-bundle-", so
 // DiscoverInstalled skips it and a half-written tree is never discoverable),
-// rename the old <name>/ aside, rename the new tree in, remove the old one. If
-// the second rename fails the old tree is renamed back. If the first rename fails
-// (on Windows a running module holds its binary open) the old tree is untouched
-// and ErrModuleInUse is returned; the next config apply retries. The same
-// publisher, name, version and content hash already installed is a no-op.
+// rename the old <name>/ aside, rename the new tree in, remove the old one. The
+// two renames run inside Installer.Replace, after the new tree is verified and
+// staged, so that the processes of the old version are stopped before the
+// folders move and the next use starts the new one. When Replace refuses (a
+// running call did not finish), or the first rename fails, the old tree is
+// untouched and ErrModuleInUse is returned; the next config apply retries. On
+// Windows a binary can stay locked for a short time after its process ended, so
+// the first rename is retried there for a few seconds. If the second rename
+// fails the old tree is renamed back. The same publisher, name, version and
+// content hash already installed is a no-op.
 package install
 
 import (
@@ -72,6 +77,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"time"
 
 	"google.golang.org/grpc"
 
@@ -142,6 +148,10 @@ type Installer struct {
 	Client Client
 	// Logger receives sanitized progress; nil discards.
 	Logger logging.Logger
+	// Replace, when set, runs swap while no process of the module name runs.
+	// It is called only to replace an installed tree. An error without a call
+	// of swap means that the module could not be stopped. Nil runs swap at once.
+	Replace func(ctx context.Context, name string, swap func() error) error
 
 	// renameHook, when set, replaces os.Rename (test seam for forced failures).
 	renameHook func(oldPath, newPath string) error
@@ -169,6 +179,10 @@ const (
 	// covered by the file-size cap.
 	maxManifestBytes = 1 << 20
 	maxSignatures    = 32
+	// lockedRenameLimit is how long the rename of an old tree is retried on
+	// Windows, and lockedRenamePause the wait between two tries.
+	lockedRenameLimit = 5 * time.Second
+	lockedRenamePause = 100 * time.Millisecond
 )
 
 // DefaultRoot returns the platform installed-bundle discovery root, the same
@@ -241,20 +255,9 @@ func (in *Installer) Install(ctx context.Context, publisher, name, version strin
 		return nil, in.refuse(ErrStdlibName, publisher, name, version, nil)
 	}
 
-	var additional []trust.PublisherIdentity
-	switch in.Mode {
-	case stewardtypes.ModuleTrustModeStrict:
-		resolved, err := in.Enforcer.ResolveAdditionalPublishers(in.AdditionalPublisherNames)
-		if err != nil {
-			return nil, in.refuse(trust.ErrAdditionalPublisherUnresolvable, publisher, name, version, err)
-		}
-		additional = resolved
-	case stewardtypes.ModuleTrustModeController:
-	case stewardtypes.ModuleTrustModeBypass:
-		in.log().Warn("installing module bundle with module_trust.mode=bypass: signature verification disabled",
-			"module", logging.SanitizeLogValue(name), "mode", string(in.Mode))
-	default:
-		return nil, in.refuse(ErrInstallerMisconfigured, publisher, name, version, nil)
+	additional, err := in.additionalPublishers(publisher, name, version)
+	if err != nil {
+		return nil, err
 	}
 
 	platform := ownPlatform()
@@ -273,7 +276,28 @@ func (in *Installer) Install(ctx context.Context, publisher, name, version strin
 		return nil, in.refuse(ErrTrustRefused, publisher, name, version, err)
 	}
 
-	return in.place(b, root, publisher, name, version, platform)
+	return in.place(ctx, b, root, publisher, name, version, platform)
+}
+
+// additionalPublishers applies the configured module_trust.mode before anything
+// is fetched: it resolves the additional publishers in strict mode, logs the
+// bypass warning, and refuses an unknown mode.
+func (in *Installer) additionalPublishers(publisher, name, version string) ([]trust.PublisherIdentity, error) {
+	switch in.Mode {
+	case stewardtypes.ModuleTrustModeStrict:
+		resolved, err := in.Enforcer.ResolveAdditionalPublishers(in.AdditionalPublisherNames)
+		if err != nil {
+			return nil, in.refuse(trust.ErrAdditionalPublisherUnresolvable, publisher, name, version, err)
+		}
+		return resolved, nil
+	case stewardtypes.ModuleTrustModeController:
+	case stewardtypes.ModuleTrustModeBypass:
+		in.log().Warn("installing module bundle with module_trust.mode=bypass: signature verification disabled",
+			"module", logging.SanitizeLogValue(name), "mode", string(in.Mode))
+	default:
+		return nil, in.refuse(ErrInstallerMisconfigured, publisher, name, version, nil)
+	}
+	return nil, nil
 }
 
 // received is the unverified content of a stream.
@@ -413,7 +437,7 @@ func (in *Installer) verify(rec *received, publisher, name, version, platform st
 }
 
 // place is step 7: it writes the verified bundle and swaps it into <root>/<name>.
-func (in *Installer) place(b *bundle.Bundle, root, publisher, name, version, platform string) (*Result, error) {
+func (in *Installer) place(ctx context.Context, b *bundle.Bundle, root, publisher, name, version, platform string) (*Result, error) {
 	fail := func(sentinel error, cause error) (*Result, error) {
 		return nil, in.refuse(sentinel, publisher, name, version, cause)
 	}
@@ -475,18 +499,10 @@ func (in *Installer) place(b *bundle.Bundle, root, publisher, name, version, pla
 			return fail(ErrInstallFailed, err)
 		}
 	} else {
-		aside := filepath.Join(stage, "old")
-		if err := in.rename(target, aside); err != nil {
-			return fail(ErrModuleInUse, err)
-		}
-		if err := in.rename(tree, target); err != nil {
-			if rbErr := in.restore(aside, target); rbErr != nil {
-				in.log().Error("Module bundle rollback failed",
-					"name", logging.SanitizeLogValue(name), "error", logging.SanitizeLogValue(rbErr.Error()))
-			}
-			return fail(ErrInstallFailed, err)
-		}
 		// The deferred RemoveAll(stage) removes the old tree.
+		if sentinel, err := in.replaceTree(ctx, name, tree, target, filepath.Join(stage, "old")); sentinel != nil {
+			return fail(sentinel, err)
+		}
 	}
 
 	in.log().Info("Module bundle installed",
@@ -495,6 +511,70 @@ func (in *Installer) place(b *bundle.Bundle, root, publisher, name, version, pla
 		"version", logging.SanitizeLogValue(version),
 		"platform", logging.SanitizeLogValue(platform))
 	return &Result{Changed: true, ContentHash: b.ContentHash}, nil
+}
+
+// replaceTree puts tree in the place of target, inside Replace when it is set.
+// On failure it returns the sentinel and the (log-only) cause.
+func (in *Installer) replaceTree(ctx context.Context, name, tree, target, aside string) (sentinel, cause error) {
+	swapped := false
+	swap := func() error {
+		swapped = true
+		sentinel, cause = in.swapTrees(ctx, name, tree, target, aside)
+		return cause
+	}
+	if in.Replace == nil {
+		_ = swap() // its result is in sentinel and cause
+		return sentinel, cause
+	}
+	err := in.Replace(ctx, name, swap)
+	if !swapped {
+		return ErrModuleInUse, err
+	}
+	return sentinel, cause
+}
+
+// swapTrees renames target to aside and tree to target, and renames aside back
+// when the second rename fails.
+func (in *Installer) swapTrees(ctx context.Context, name, tree, target, aside string) (sentinel, cause error) {
+	if err := in.moveAside(ctx, target, aside); err != nil {
+		return ErrModuleInUse, err
+	}
+	if err := in.rename(tree, target); err != nil {
+		if rbErr := in.restore(aside, target); rbErr != nil {
+			in.log().Error("Module bundle rollback failed",
+				"name", logging.SanitizeLogValue(name), "error", logging.SanitizeLogValue(rbErr.Error()))
+		}
+		return ErrInstallFailed, err
+	}
+	return nil, nil
+}
+
+// moveAside renames the old tree away. On Windows a failed rename is retried
+// for up to lockedRenameLimit, or until ctx ends.
+func (in *Installer) moveAside(ctx context.Context, target, aside string) error {
+	if runtime.GOOS != "windows" {
+		return in.rename(target, aside)
+	}
+	ctx, cancel := context.WithTimeout(ctx, lockedRenameLimit)
+	defer cancel()
+	return retryUntilDone(ctx, lockedRenamePause, func() error { return in.rename(target, aside) })
+}
+
+// retryUntilDone calls step until it succeeds, with a pause after each failure.
+// When ctx ends first it returns the last error of step, which it calls at
+// least once.
+func retryUntilDone(ctx context.Context, pause time.Duration, step func() error) error {
+	for {
+		err := step()
+		if err == nil {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(pause):
+		}
+	}
 }
 
 // manifestPublisher returns the publisher named by dir's module.yaml, if that
