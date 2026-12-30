@@ -2179,9 +2179,14 @@ and carries the `version` it was made from; a different stored version is
 `409 VERSION_CONFLICT`. An unknown body field is refused. A save is refused with
 `400 INVALID_QUERY_SET` for a shipped name or one that differs from it only in letter case,
 spaces, `_`, `.` or `-`, an unknown fact kind, a table that is not
-reviewed or is blocked, or a fact kind whose tables are not all in the set. A read shows
-what the set grants now: a table that a later version blocks, and each fact kind that
-needs it, are left out.
+reviewed or is safe on no platform (risky or closed), or a fact kind whose tables are not all in the set. A read
+shows what the set grants now: a table that is risky or closed on every platform, and each
+fact kind that needs it, are left out. The
+[osquery page](../architecture/modules/osquery.md#safe-table-review) describes closed, risky
+and safe tables.
+
+The catalogue of `/query-sets/kinds` also has `risky_tables`: `name` and `risks`
+(`platforms` and `reason`). A query over a risky table is refused on those platforms.
 
 **Tenant scope:** as for roles. A set outside the caller's subtree that the list does not show is
 `404 QUERY_SET_NOT_FOUND`, and a client tenant's set needs a tenant crossing from a root

@@ -234,10 +234,16 @@ func startLinuxService() error {
 }
 
 // linuxServiceActive reports whether the steward service is active
-// (`systemctl is-active` prints "active").
-func linuxServiceActive() bool {
+// (`systemctl is-active` prints "active"). For any other state systemctl exits
+// with an error and prints the state; when it prints none, for example because
+// systemd does not answer, the state is unknown and that is the error.
+func linuxServiceActive() (bool, error) {
 	out, err := exec.Command("systemctl", "is-active", linuxServiceName).Output()
-	return err == nil && strings.TrimSpace(string(out)) == "active"
+	state := strings.TrimSpace(string(out))
+	if err != nil && state == "" {
+		return false, fmt.Errorf("systemctl is-active %s: %w", linuxServiceName, err)
+	}
+	return state == "active", nil
 }
 
 // linuxServiceRunning reports whether the steward service runs or is being
@@ -349,22 +355,21 @@ func (m *linuxManager) RegistrationTokenConfigured() (bool, error) {
 	return tokenFileConfigured(platformTokenFilePath())
 }
 
-// Status returns the current state of the systemd service without requiring
-// elevated privileges.
+// Status returns the current state of the systemd service. The controller address
+// needs root: the unit file is mode 0600.
 func (m *linuxManager) Status() (*ServiceStatus, error) {
+	return linuxServiceStatus(linuxSystemdUnit), nil
+}
+
+// linuxServiceStatus is Status for the unit file at unitPath.
+func linuxServiceStatus(unitPath string) *ServiceStatus {
 	status := &ServiceStatus{
 		ServiceName: linuxServiceName,
 		InstallPath: linuxLauncherPath,
 	}
-
-	// Service is installed if the unit file exists.
-	if _, err := os.Stat(linuxSystemdUnit); err == nil {
-		status.Installed = true
-	}
-
-	status.Running = linuxServiceActive()
-
-	return status, nil
+	status.Running, status.RunningErr = linuxServiceActive()
+	status.readDefinitionFile(unitPath, systemdChildArgsSpan)
+	return status
 }
 
 // writeSystemdUnit writes a systemd unit file to path.

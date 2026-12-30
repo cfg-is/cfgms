@@ -78,31 +78,62 @@ operator can query a locked host this way.
 
 ## Safe-table review
 
-`tables.go` holds one entry for each table of the pinned release. An entry says that the
-table is safe, or that it is blocked and why. A table with no entry is refused.
+`tables.go` holds one entry for each table of the pinned release. An entry gives one of three
+verdicts, from the strictest to the most open. A table with no entry is refused.
 
-A table is blocked when it sends a request, needs a path or an address that the caller
-chooses, returns secrets or free file content, opens a path that a file of a local user names,
-reads raw disk or process memory, acts on the device, passes caller text into another query
-language, or is filled only by event collection. 97 of the 295 tables are blocked everywhere. A
-second list, `platformReviews`, is stricter on one platform:
+| Verdict | What happens |
+|---|---|
+| Closed | every query is refused, with the reason |
+| Risky | every query is refused; the reason names what the table returns or does, and the catalog of the query sets lists it |
+| Safe | a query of a caller whose set holds the table may use it |
 
-- **Windows:** `npm_packages`, `python_packages`, `startup_items`, `user_ssh_keys`, `certificates`,
-  `firefox_addons`, `vscode_extensions`, `jetbrains_plugins` and `ai_agent_skills`. They open a path from the
-  registry of a user, or files in the folder of a user. On Windows such a path or a link can name another
-  machine, and the device would sign in there. `ie_extensions`, `autoexec` and `recent_files`,
-  which exist only on Windows, are blocked for the same reason. `programs` is blocked as well: the
-  DNA of a Windows device holds its installed software, so no query is needed. `processes` stays open, but a query may not
-  read its columns `path` and `on_disk`, by name or with `SELECT *`: osquery looks for the program file
-  only when a query reads one of them.
-- **Linux:** `groups` and `user_groups`. Without a condition they can ask the directory server for every
-  account.
+A table is closed when it says nothing about the device here (event tables, which need event
+collection; tables about the query tool, except `osquery_info`; `chocolatey_packages` and
+`prometheus_metrics`, which lack their input here; `example`, which is no real table), when it sends a
+request to a place or with text that the asker chooses (`curl`, `curl_certificate`,
+`windows_eventlog`, `shadow`, `lxd_instance_config`, `lxd_instance_devices`, and `mdfind` and
+`windows_search`, which pass the text to the search service of the device), or when it makes the device
+write files or run code (`carves`; `windows_crashes`, which downloads debug symbols into a folder).
+On Windows a path that the asker chooses can be a network path, and
+the device would sign in to that machine, so `authenticode` and `ntfs_acl_permissions` are closed.
+`programs` is closed as well: the DNA of a Windows device holds its installed software, so no query
+is needed.
 
-No safe table contacts an address, or passes on a text, that the caller chooses. The operating
-system may ask the directory of a joined device for the name of an account; on Windows osquery
-does this at every start. A question with a user or group number, for example over `user_groups` or
-`user_ssh_keys`, can make the device ask its directory for that number too. `shadow` would pass on a
-user name and is blocked.
+A table is risky when it returns secrets or free file content, reads a path that the asker chooses
+on Linux or macOS, reads raw disk or process memory, acts on the device, asks the LXD service, the
+metadata address of a cloud provider or a directory for all accounts, can search the network for
+printers, or opens a path that a browser profile or, on Windows, any file or setting of a local user
+names.
+
+The entry of a table in `tables.go` applies to every platform that has it. A second list,
+`platformReviews`, is stricter on one platform:
+
+- **Windows, closed:** `file`, `hash`, `device_file`, `device_hash`, `device_partitions`,
+  `yara_file` and `yara_process`, because the asker chooses the path or the files to read.
+- **Windows, risky:** `npm_packages`, `python_packages`, `startup_items`, `user_ssh_keys`,
+  `certificates`, `firefox_addons`, `vscode_extensions`, `jetbrains_plugins` and `ai_agent_skills`.
+  They open a path from the registry of a user, or files in the folder of a user. On Windows such a
+  path or a link can name another machine, and the device would sign in there. `ie_extensions`,
+  `autoexec` and `recent_files`, which exist only on Windows, are risky in the general list.
+  `processes` stays safe, but a query may not read its columns `path` and `on_disk`, by name or with
+  `SELECT *`: osquery looks for the program file only when a query reads one of them.
+- **Linux, risky:** `groups` and `user_groups`. Without a condition they can ask the directory
+  server for every account.
+
+The general list has 295 tables: 198 safe, 53 risky and 44 closed. 64 tables are risky on at least
+one platform; 11 of them are safe on another one. Counted over the tables that each platform has:
+
+| Platform | Safe | Risky | Closed |
+|---|---|---|---|
+| Linux | 102 | 38 | 27 |
+| macOS | 132 | 39 | 22 |
+| Windows | 69 | 24 | 30 |
+
+No safe table lets text of the asker choose a place on the network that the device contacts. The
+operating system may ask the directory of a joined device for the name of an account; on Windows
+osquery does this at every start. A question with a user or group number, for example over
+`user_groups` or `user_ssh_keys`, can make the device ask its directory for that number too.
+`shadow` passes on a user name and is closed.
 
 An entry is `Private` when the table shows what a person did or keeps, or text in which people put
 secrets, such as command lines, script text and URLs. `processes`, `launchd` and `services` show
@@ -110,9 +141,13 @@ command lines too and are not private, because basic facts need them.
 
 Some columns steer what a table reads: a condition on `path`, for example, makes osquery read
 that path. The review lists such columns as `NoName` (a query may not name them) or
-`Accepted` (they only pick rows that the table lists anyway). A test compares the review with
+`Accepted` (in a safe table they only pick rows that the table lists anyway; in a risky table the
+reason of the table covers what they do). A test compares the review with
 the table definitions of the release and fails when a table, or a column that the release marks as steering, has no entry. A column
 that may not even be read is `NoRead`: a query may not name it, and may not use `*` over its table.
+
+A query set holds tables without a platform. It can hold a table that is safe on one platform and
+risky or closed on another; the query check of the platform refuses it there.
 
 ## Query check
 
@@ -124,7 +159,8 @@ accepts only a `CheckedQuery`. The rules are closed by default:
    functions. Keywords and functions come from fixed lists. At most 8 `SELECT`s in all
    (`maxSelects`) and 4 inside each other (`maxSelectDepth`), counted before SQLite sees the
    query: SQLite can compile a subquery twice for each level around it, and nothing can stop it.
-2. Every table is reviewed as safe, exists on the platform and is in the caller's set.
+2. Every table is reviewed as safe, exists on the platform and is in the caller's set. A risky
+   table and a closed one are refused in every case.
 3. No `NoName` column is named, not as an alias or as a text of the same spelling either.
 4. SQLite compiles the query, without running it, against empty tables that have the real
    columns. The compiled program may open at most four tables and nothing else.

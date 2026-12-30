@@ -29,9 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passkey tap: **Publish a script version**, or **Publish a new version of** a selected script.
   `cfg` is not needed.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
-  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
-  (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
-  files, output and rows, and starts only the pinned osquery binary. `go run
+  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a closed
+  or risky table (97 tables, and more on one platform) or an unreviewed table is refused with the
+  reason. A run has limits on time, memory, scratch files, output and rows, and starts only the
+  pinned osquery binary. `go run
   ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
 - A Windows device reports its installed software as DNA, in a new fragment `host:software`
   (name, version and publisher of the programs installed for the whole machine; store apps and
@@ -57,7 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
   and changing a role's set need a presence tap and are audited, changing a role's set needs
   a justification, and automation can do none of them. The set is stored and managed now; the
-  query workspace that follows enforces it.
+  query workspace that follows enforces it. `cfg query-set kinds` and
+  `GET /api/v1/rbac/query-sets/kinds` also list the risky tables with their reasons.
 - Query limits. A role has a limit on the questions one holder may ask in a minute
   (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
   `PUT /api/v1/rbac/roles/{id}/query-limit` or `cfg role set-query-limit`: a presence tap, a
@@ -566,13 +568,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Every controller node answers the configuration reads of a steward (Issue #7477). A node that knew
-  a steward only from its durable record, for example because it is attached to another node,
-  answered `GET /api/v1/stewards/{id}/config` with 400 and the `reboot-window` routes of the steward
-  with 404, and left the role configs out of `/config/effective`. `GET
-  /api/v1/tenants/{tenant_id}/reboot-window` answers a caller of a tenant above it (below root),
-  who got 500. A steward that pulls its configuration from a node that has its record and no
-  registry entry is served too.
+- `cfgms-steward status` shows the controller address of the installed service, and says whether it
+  comes from the service or is built into the binary (Issue #7421). It showed only the built-in one,
+  so a steward installed with `--controller-url` was reported with none. A new `Controller CA:` line
+  shows the path and SHA-256 fingerprint of the installed controller CA certificate. A value that
+  the user may not read is reported as such, and on Windows a shell without elevation no longer
+  shows an installed steward as not installed.
 - The controller no longer loses entries that a steward sent when its two file logs share a directory
   (Epic #7443). With one prefix for both, the controller's own log compressed or removed the open
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
@@ -581,6 +582,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
   failed at the step with "checkpoint could not be stored", because the controller's secret store
   does not take the name the checkpoint had.
+- Every controller node answers the configuration reads of a steward (Issue #7477). A node that knew
+  a steward only from its durable record, for example because it is attached to another node,
+  answered `GET /api/v1/stewards/{id}/config` with 400 and the `reboot-window` routes of the steward
+  with 404, and left the role configs out of `/config/effective`. `GET
+  /api/v1/tenants/{tenant_id}/reboot-window` answers a caller of a tenant above it (below root),
+  who got 500. A steward that pulls its configuration from a node that has its record and no
+  registry entry is served too.
 - A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
   an approval step continued when the approval was approved later. The cancel now closes the
   approval, which then takes no decision (`409`), and an approval that is still pending for a run
@@ -785,6 +793,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read of the node waited for that write. The DNA syncs of one steward still run one after the
   other, and a status change of a steward (`tampered`, for example) made through the node while its
   DNA is synced takes effect in the node's registry, and is stored with the DNA, after that write.
+  When a steward connects, sends a heartbeat or registers on a node that has no registry entry for
+  it, a DNA sync made at that moment is stored after the DNA that the node stores with the new
+  entry. Before, the older DNA could be stored last and count as the steward's current DNA until its
+  next sync.
 
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no

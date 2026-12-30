@@ -99,6 +99,38 @@ func TablesForPlatform(platform string) []string {
 	})
 }
 
+// ExistsOn returns the platforms (GOOS values) on which the schema has the table,
+// sorted.
+func ExistsOn(table string) []string {
+	tables, err := pinnedSchema()
+	if err != nil {
+		return nil
+	}
+	return slices.Sorted(slices.Values(tables[strings.ToLower(table)].Platforms))
+}
+
+// RiskyOn returns the platforms (GOOS values) on which the table exists and is
+// risky, sorted.
+func RiskyOn(table string) []string {
+	return slices.DeleteFunc(ExistsOn(table), func(platform string) bool {
+		review, _ := reviewFor(platform, strings.ToLower(table))
+		return review.Verdict != VerdictRisky
+	})
+}
+
+// RiskyTables returns the names of all tables that are risky on at least one
+// platform, sorted. A table can be in SafeTables too.
+func RiskyTables() []string {
+	var names []string
+	for name := range tableReviews {
+		if len(RiskyOn(name)) > 0 {
+			names = append(names, name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
 // schemaPlatforms returns every platform the schema knows.
 func schemaPlatforms(tables map[string]schemaTable) []string {
 	known := map[string]bool{}
