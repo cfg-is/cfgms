@@ -1279,7 +1279,7 @@ already be in this host's system trust store):
 
 // buildUninstallCommand builds the `cfgms-steward uninstall` subcommand.
 func buildUninstallCommand() *cobra.Command {
-	var purge bool
+	var purge, all bool
 
 	cmd := &cobra.Command{
 		Use:   "uninstall",
@@ -1289,13 +1289,21 @@ definition from the OS service manager. With --purge the installed binary and
 the registration token file are also deleted. A plain uninstall keeps the token
 file so a reinstall (for example after image preparation) can register again.
 
+With --purge --all the agent is removed completely: program and module folders, staging and temporary files,
+the certificates, device keys and secrets, the controller CA file, logs, the
+service account, the event log source and the installer registration. The device
+must enroll again to be managed. On a host that also runs a controller, only the
+steward's own files go. What modules configured on the device stays. The cfg CLI and its files are never touched. On Windows,
+run a copy of the binary from a folder outside the install folder.
+
 Requires elevated privileges (Administrator on Windows, root on Linux/macOS).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runUninstall(purge)
+			return runUninstall(purge, all)
 		},
 	}
 
 	cmd.Flags().BoolVar(&purge, "purge", false, "Also remove the installed binary and the registration token file")
+	cmd.Flags().BoolVar(&all, "all", false, "With --purge: remove everything, including the device identity (the device must enroll again)")
 
 	return cmd
 }
@@ -1355,7 +1363,10 @@ func installWithToken(regToken, controllerURL, caCertPath, fingerprint string) e
 }
 
 // runUninstall performs the uninstall operation for the current platform.
-func runUninstall(purge bool) error {
+func runUninstall(purge, all bool) error {
+	if all && !purge {
+		return fmt.Errorf("--all requires --purge")
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to determine executable path: %w", err)
@@ -1369,6 +1380,9 @@ func runUninstall(purge bool) error {
 			"  Linux/macOS: re-run with sudo")
 	}
 
+	if all {
+		return runFullRemoval(exe, mgr)
+	}
 	return mgr.Uninstall(purge)
 }
 

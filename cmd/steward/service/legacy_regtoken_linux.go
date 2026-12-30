@@ -83,7 +83,7 @@ var systemctlTimeout = 30 * time.Second
 func runSystemctl(args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), systemctlTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "systemctl", args...) //#nosec G204 -- fixed systemctl arguments
+	cmd := exec.CommandContext(ctx, systemctlPath, args...) //#nosec G204 -- fixed systemctl arguments
 	// A killed systemctl may leave a child holding its output open; stop
 	// waiting for it shortly after the kill.
 	cmd.WaitDelay = time.Second

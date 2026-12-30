@@ -32,6 +32,10 @@ const (
 	guardPlistPath = "/Library/LaunchDaemons/" + guardLaunchdLabel + ".plist"
 )
 
+// LaunchctlPath is the fixed path of launchctl, for callers that must not
+// look it up in PATH.
+func LaunchctlPath() string { return launchctlPath }
+
 // restartServiceArgv is the fixed argv that restarts the steward LaunchDaemon.
 func restartServiceArgv() []string { return kickstartArgv(stewardServiceLabel) }
 
