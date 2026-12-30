@@ -29,9 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passkey tap: **Publish a script version**, or **Publish a new version of** a selected script.
   `cfg` is not needed.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
-  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
-  (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
-  files, output and rows, and starts only the pinned osquery binary. `go run
+  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a closed
+  or risky table (97 tables, and more on one platform) or an unreviewed table is refused with the
+  reason. A run has limits on time, memory, scratch files, output and rows, and starts only the
+  pinned osquery binary. `go run
   ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
 - A Windows device reports its installed software as DNA, in a new fragment `host:software`
   (name, version and publisher of the programs installed for the whole machine; store apps and
@@ -57,7 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
   and changing a role's set need a presence tap and are audited, changing a role's set needs
   a justification, and automation can do none of them. The set is stored and managed now; the
-  query workspace that follows enforces it.
+  query workspace that follows enforces it. `cfg query-set kinds` and
+  `GET /api/v1/rbac/query-sets/kinds` also list the risky tables with their reasons.
 - Query limits. A role has a limit on the questions one holder may ask in a minute
   (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
   `PUT /api/v1/rbac/roles/{id}/query-limit` or `cfg role set-query-limit`: a presence tap, a
@@ -772,6 +774,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role selector needs cannot be read. The steward keeps its configuration in force and pulls again
   (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
   pull until that DNA can be read again or the steward syncs its DNA.
+
+- While the DNA of one steward is written to the durable store, a controller node goes on recording
+  heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry
+  read of the node waited for that write. The DNA syncs of one steward still run one after the
+  other, and a status change of a steward (`tampered`, for example) made through the node while its
+  DNA is synced takes effect in the node's registry, and is stored with the DNA, after that write.
 
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no

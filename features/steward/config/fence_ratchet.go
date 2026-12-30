@@ -53,6 +53,9 @@ type FenceRatchet struct {
 	// a freshly constructed FenceRatchet (e.g. after a Load error at startup).
 	savedSet  bool
 	savedTerm uint64
+	// unsynced records that the last write replaced the file and then failed to
+	// sync the directory, so that a Save of the same term writes again.
+	unsynced bool
 	// seeded records that savedSet/savedTerm reflect disk, so the seeding read
 	// happens at most once per process.
 	seeded bool
@@ -121,11 +124,13 @@ func (r *FenceRatchet) loadStateLocked() (fenceRatchetState, error) {
 // reader never observes a partial write.
 //
 // Monotonically: Save never lowers the persisted state. A call carrying a term
-// below the stored high-water mark, or ratchetSet=false once the ratchet is set,
-// is a no-op returning nil. This is what makes Save safe to call from the
-// per-command goroutines: two accepted commands for terms 10 and 11 may reach
-// Save in either order, and the file still ends at 11. Resetting the ratchet is
-// ClearRatchet's job, not a low Save's.
+// not above the stored high-water mark, or ratchetSet=false once the ratchet is
+// set, is a no-op returning nil, so the commands of one term write once. The
+// stored term is written again only when its last write did not sync the
+// directory. This is what makes Save safe to call from the per-command
+// goroutines: two accepted commands for terms 10 and 11 may reach Save in either
+// order, and the file still ends at 11. Resetting the ratchet is ClearRatchet's
+// job, not a low Save's.
 //
 // Save is a no-op when dir is empty.
 func (r *FenceRatchet) Save(ratchetSet bool, highestTermSeen uint64) error {
@@ -147,7 +152,8 @@ func (r *FenceRatchet) Save(ratchetSet bool, highestTermSeen uint64) error {
 		}
 	}
 
-	if r.savedSet && (!ratchetSet || highestTermSeen < r.savedTerm) {
+	if r.savedSet && (!ratchetSet || highestTermSeen < r.savedTerm ||
+		highestTermSeen == r.savedTerm && !r.unsynced) {
 		return nil
 	}
 
@@ -214,7 +220,9 @@ func (r *FenceRatchet) writeLocked(state fenceRatchetState) error {
 	// in place and durable in content, so a failure here is reported but the
 	// in-memory mirror still tracks what is on disk.
 	r.savedSet, r.savedTerm = state.RatchetSet, state.HighestTermSeen
-	if syncErr := syncFenceRatchetDir(r.dir); syncErr != nil {
+	syncErr := syncFenceRatchetDir(r.dir)
+	r.unsynced = syncErr != nil
+	if syncErr != nil {
 		return fmt.Errorf("sync fence ratchet dir: %w", syncErr)
 	}
 	return nil

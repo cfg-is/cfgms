@@ -6,6 +6,7 @@ package cmd
 import (
 	"encoding/base64"
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -139,4 +140,30 @@ func TestDecodeRegistrationCode(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid base64")
 	})
+}
+
+// TestGenerateRegistrationCode_PrintsCodeAndNoInstallCommand checks that the output holds
+// a code that decodes to the given values, and no install command: no steward installer
+// takes a registration code.
+func TestGenerateRegistrationCode_PrintsCodeAndNoInstallCommand(t *testing.T) {
+	origTenant, origURL, origGroup := tenantID, controllerURL, group
+	t.Cleanup(func() { tenantID, controllerURL, group = origTenant, origURL, origGroup })
+	tenantID, controllerURL, group = "acme-corp", "controller.example.com:4433", "production"
+
+	output := captureStdout(t, func() { require.NoError(t, generateRegistrationCode()) })
+
+	first, _, _ := strings.Cut(output, "\n")
+	encoded, found := strings.CutPrefix(first, "Registration Code: ")
+	require.True(t, found, "first line must hold the code: %q", first)
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	require.NoError(t, err)
+	var code RegistrationCode
+	require.NoError(t, json.Unmarshal(raw, &code))
+	assert.Equal(t, RegistrationCode{TenantID: "acme-corp", ControllerURL: "controller.example.com:4433", Group: "production", Version: 1}, code)
+
+	for _, text := range []string{output, regcodeCmd.Long} {
+		assert.NotContains(t, text, "msiexec")
+		assert.NotContains(t, text, "cfgms-steward-install")
+		assert.NotContains(t, text, "steward installer")
+	}
 }
