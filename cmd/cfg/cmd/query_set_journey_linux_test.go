@@ -96,6 +96,20 @@ func TestQuerySetJourney(t *testing.T) {
 	assert.Equal(t, created.ID, role.QuerySetId)
 	assert.Equal(t, []string{"workflow:list"}, role.PermissionIds)
 
+	_, err = run("role", "set-query-limit", roleID, "--justification", "journey test sets the limit")
+	require.ErrorContains(t, err, "--per-minute is required")
+	_, err = run("role", "set-query-limit", roleID, "--per-minute", "120")
+	require.ErrorContains(t, err, "--justification is required")
+	_, err = run("role", "set-query-limit", roleID, "--per-minute", "6001", "--justification", "journey test sets the limit")
+	require.ErrorContains(t, err, "INVALID_QUERY_LIMIT")
+	assert.Equal(t, "Role "+roleID+" now has a query limit of 120 per minute\n",
+		mustRun("role", "set-query-limit", roleID, "--per-minute", "120", "--justification", "journey test sets the limit"))
+	role, err = c.ctrl.GetRBACManager().GetRole(context.Background(), roleID)
+	require.NoError(t, err)
+	assert.EqualValues(t, 120, role.QueryLimit)
+	assert.Equal(t, created.ID, role.QuerySetId)
+	assert.NotEmpty(t, c.auditEntries(t, "role.query_limit_change", func(*business.AuditEntry) bool { return true }))
+
 	_, err = run("query-set", "delete", created.ID)
 	require.ErrorContains(t, err, "QUERY_SET_IN_USE")
 	mustRun("role", "set-query-set", roleID, "--query-set", "all", "--justification", "journey test frees the custom set")

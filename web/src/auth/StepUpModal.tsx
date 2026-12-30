@@ -25,12 +25,13 @@
  *    assurance level.
  *  - A replay that gets no answer may have been carried out: the modal says so,
  *    and closing it reports an unknown outcome (onOutcomeUnknown), not a cancel.
+ *    The answer to a later replay is marked for the caller (followsLostReplay).
  *
  * Design: docs/design/mockups/login.html `mfa` state, rendered as a modal.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { csrfCookieSession, unwrapEnvelope, type StepUpRequest } from '../api/client.ts'
+import { csrfCookieSession, markAnswerAfterLostReplay, unwrapEnvelope, type StepUpRequest } from '../api/client.ts'
 import './StepUpModal.css'
 
 // ── CSRF cookie helper (session token only; pre-session is for login) ────────
@@ -374,6 +375,7 @@ export default function StepUpModal({
         onOutcomeUnknown(lostReplay.cause)
         return
       }
+      if (lostReplay !== null) markAnswerAfterLostReplay(retryResp)
       onSuccess(retryResp)
     } catch (err) {
       const isCancelled =

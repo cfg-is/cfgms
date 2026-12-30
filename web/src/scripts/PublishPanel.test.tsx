@@ -16,6 +16,7 @@ import { TenantScopeProvider, useTenantScope } from '../shell/TenantScopeContext
 import ScriptsView from './ScriptsView.tsx'
 import {
   PUBLISH_CANCELLED_TEXT,
+  PUBLISH_EARLIER_ATTEMPT_TEXT,
   PUBLISH_OTHER_ACCOUNT_TEXT,
   PUBLISH_LIBRARY_TEXT,
   PUBLISH_NO_ANSWER_TEXT,
@@ -607,7 +608,9 @@ describe('publish form — outcomes', () => {
     await screen.findByTestId('step-up-verify-btn')
     fireEvent.click(screen.getByTestId('step-up-cancel-btn'))
     await waitFor(() => expect(screen.getByTestId('publish-failure')).toHaveTextContent(PUBLISH_CANCELLED_TEXT))
-    expect(screen.getByTestId('publish-failure')).toHaveTextContent('Nothing was published by this attempt.')
+    expect(screen.getByTestId('publish-failure')).toHaveTextContent(
+      `Nothing was published by this attempt. ${PUBLISH_EARLIER_ATTEMPT_TEXT}`,
+    )
     answer = (body) => Promise.resolve(published(body))
     click('Publish')
     await tap()
@@ -623,6 +626,53 @@ describe('publish form — outcomes', () => {
     click('Close — the outcome is unknown')
     expect(await failure()).toHaveTextContent(PUBLISH_NO_ANSWER_TEXT)
     expect(screen.queryByText(PUBLISH_CANCELLED_TEXT)).not.toBeInTheDocument()
+  })
+
+  it('keeps the outcome unknown when a further try in the dialog is refused', async () => {
+    answer = () => Promise.reject(new TypeError('Failed to fetch'))
+    await openForm()
+    await publishAndTap()
+    const again = await screen.findByTestId('step-up-retry-btn')
+    const reads = listReads
+    answer = refusal(503, 'CHANGES_PAUSED', 'Changes are paused')
+    fireEvent.click(again)
+    await tap()
+    expect(await failure()).toHaveTextContent(`Changes are paused. ${PUBLISH_EARLIER_ATTEMPT_TEXT}`)
+    await waitFor(() => expect(listReads).toBe(reads + 1))
+  })
+
+  it('keeps the outcome unknown until an attempt with the same body settles it', async () => {
+    answer = refusal(500, 'PUBLISH_OUTCOME_UNKNOWN', UNKNOWN_MESSAGE)
+    await openForm()
+    await publishAndTap()
+    await failure()
+    const attempt = async (next: typeof answer, text: string) => {
+      answer = next
+      click('Publish')
+      await tap()
+      await waitFor(() => expect(screen.getByTestId('publish-failure').textContent).toBe(text))
+    }
+    const paused = refusal(503, 'CHANGES_PAUSED', 'Changes are paused')
+    await attempt(paused, `Changes are paused. ${PUBLISH_EARLIER_ATTEMPT_TEXT}`)
+    await attempt(paused, `Changes are paused. ${PUBLISH_EARLIER_ATTEMPT_TEXT}`)
+    await attempt(refusal(409, 'VERSION_EXISTS', 'Version exists'), 'Version exists')
+    await attempt(paused, 'Changes are paused')
+  })
+
+  it('keeps an unknown outcome to its own input through a publish of other input', async () => {
+    answer = refusal(500, 'PUBLISH_OUTCOME_UNKNOWN', UNKNOWN_MESSAGE)
+    await openForm()
+    await publishAndTap()
+    await failure()
+    answer = refusal(503, 'CHANGES_PAUSED', 'Changes are paused')
+    const publishDescribed = async (description: string) => {
+      click('Back to edit')
+      type('Description', description)
+      await publishAndTap()
+      return (await failure()).textContent
+    }
+    expect(await publishDescribed('Other text')).toBe('Changes are paused')
+    expect(await publishDescribed('')).toBe(`Changes are paused. ${PUBLISH_EARLIER_ATTEMPT_TEXT}`)
   })
 })
 

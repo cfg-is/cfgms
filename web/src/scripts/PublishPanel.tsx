@@ -18,7 +18,6 @@ import PublishResult from './PublishResult.tsx'
 import PublishReview, { OwnTenant } from './PublishReview.tsx'
 import { useOwnTenant } from './runTenant.ts'
 import {
-  PUBLISH_CANCELLED_TEXT,
   PUBLISH_LIBRARY_TEXT,
   PUBLISH_OTHER_ACCOUNT_TEXT,
   emptyPublishForm,
@@ -60,6 +59,8 @@ export default function PublishPanel({ from, listedVersion, onClose, onPublished
   const [failure, setFailure] = useState<string | null>(null)
   // Set before the first await, so a double click sends one request.
   const inFlight = useRef(false)
+  // The bodies whose last attempt ended unsettled.
+  const unsettledBodies = useRef(new Set<string>())
   const tenant = useOwnTenant()
   const { principal } = useAuth()
 
@@ -97,15 +98,16 @@ export default function PublishPanel({ from, listedVersion, onClose, onPublished
         setFailure(PUBLISH_OTHER_ACCOUNT_TEXT)
         return
       }
-      const outcome = await sendPublish(publication)
+      const outcome = await sendPublish(publication, unsettledBodies.current.has(publication.body))
+      const unsettled = outcome.kind === 'failed' && outcome.unsettled
+      if (unsettled) unsettledBodies.current.add(publication.body)
+      else unsettledBodies.current.delete(publication.body)
       if (outcome.kind === 'published') {
         setStep({ name: 'result', publication, result: outcome.result })
         onPublished(outcome.result.script_id)
-      } else if (outcome.kind === 'cancelled') {
-        setFailure(PUBLISH_CANCELLED_TEXT)
       } else {
         setFailure(outcome.message)
-        if (outcome.unsettled) onPublished(publication.input.metadata.id)
+        if (unsettled) onPublished(publication.input.metadata.id)
       }
     } finally {
       inFlight.current = false

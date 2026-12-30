@@ -57,7 +57,11 @@ func returnsWithinBound(t *testing.T, name string, fn func()) {
 // server.go does: the heartbeat-received hook records health reasons on the
 // ControllerService (newHeartbeatReceivedHook), and the post-DNA-sync hook sets
 // the expected DNA hash on the heartbeat service (wirePostDNASyncExpectedHash).
-// The tests wrap each hook to force the interleaving.
+// Each hook here first read-locks the mutex of the service that calls it, so a hook
+// called with that mutex locked for writing blocks, also when the other service is right.
+// The tests wrap each hook to force the interleaving. The ControllerService has no DNA
+// store: the tests are about the order of the two mutexes, and a write to a slow disk
+// under ControllerService.mu would count against deadlockBound.
 type deadlockFixture struct {
 	cp  *hbTestControlPlane
 	hb  *heartbeat.Service
@@ -83,7 +87,7 @@ func newDeadlockFixture(t *testing.T, opts deadlockFixtureOpts) *deadlockFixture
 	ctx := context.Background()
 	logger := logging.NewNoopLogger()
 
-	svc := newDurableControllerService(t, logger)
+	svc := service.NewControllerService(logger)
 
 	if opts.offlineTimeout == 0 {
 		opts.offlineTimeout = time.Minute
@@ -92,12 +96,14 @@ func newDeadlockFixture(t *testing.T, opts deadlockFixtureOpts) *deadlockFixture
 		opts.checkInterval = time.Minute
 	}
 	cp := &hbTestControlPlane{}
+	var hb *heartbeat.Service
 	hb, err := heartbeat.New(&heartbeat.Config{
 		ControlPlane:          cp,
 		StewardOfflineTimeout: opts.offlineTimeout,
 		CheckInterval:         opts.checkInterval,
 		OnStatusChange:        opts.onStatusChange,
 		OnHeartbeatReceived: func(stewardID string, reasons []controlplaneTypes.HealthReason) {
+			_, _ = hb.GetStatus(stewardID)
 			if opts.beforeRecordHealthReasons != nil {
 				opts.beforeRecordHealthReasons()
 			}
@@ -108,6 +114,7 @@ func newDeadlockFixture(t *testing.T, opts deadlockFixtureOpts) *deadlockFixture
 	require.NoError(t, err)
 
 	svc.SetPostDNASyncHook(func(stewardID string, dna *commonpb.DNA) {
+		_ = svc.GetStewardCount()
 		if opts.beforeSetExpectedHash != nil {
 			opts.beforeSetExpectedHash()
 		}
@@ -256,7 +263,7 @@ func TestStaleMonitor_StatusChangeMayCallControllerService(t *testing.T) {
 
 	// One heartbeat registers the steward; with no further heartbeats the
 	// monitor marks it stale ~50 ms later and invokes onStatusChange(false).
-	f.heartbeat(t, stewardID)
+	returnsWithinBound(t, "the first heartbeat", func() { f.heartbeat(t, stewardID) })
 
 	select {
 	case <-staleInCallback:

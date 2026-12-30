@@ -365,6 +365,7 @@ var DefaultRoles = []*common.Role{
 		},
 		IsSystemRole: true,
 		QuerySetId:   business.DefaultQuerySetID,
+		QueryLimit:   business.DefaultQueryLimit,
 		TenantId:     "", // System-wide role
 	},
 	{
@@ -383,6 +384,7 @@ var DefaultRoles = []*common.Role{
 		},
 		IsSystemRole: true,
 		QuerySetId:   business.DefaultQuerySetID,
+		QueryLimit:   business.DefaultQueryLimit,
 		TenantId:     "", // System-wide role
 	},
 	{
@@ -398,6 +400,7 @@ var DefaultRoles = []*common.Role{
 		},
 		IsSystemRole: true,
 		QuerySetId:   business.DefaultQuerySetID,
+		QueryLimit:   business.DefaultQueryLimit,
 		TenantId:     "", // System-wide; assignment is scoped to a tenant via RoleAssignment.TenantId
 	},
 
@@ -427,6 +430,7 @@ var DefaultRoles = []*common.Role{
 		},
 		IsSystemRole: false, // Tenant-specific role template
 		QuerySetId:   business.DefaultQuerySetID,
+		QueryLimit:   business.DefaultQueryLimit,
 	},
 	{
 		Id:          "tenant.operator",
@@ -446,6 +450,7 @@ var DefaultRoles = []*common.Role{
 		},
 		IsSystemRole: false, // Tenant-specific role template
 		QuerySetId:   business.DefaultQuerySetID,
+		QueryLimit:   business.DefaultQueryLimit,
 	},
 	{
 		Id:          "tenant.viewer",
@@ -462,6 +467,21 @@ var DefaultRoles = []*common.Role{
 		},
 		IsSystemRole: false, // Tenant-specific role template
 		QuerySetId:   business.DefaultQuerySetID,
+		QueryLimit:   business.DefaultQueryLimit,
+	},
+	{
+		Id:          "tenant.agent",
+		Name:        "Tenant Agent",
+		Description: "Read-only access within tenant scope for an agent account, with a question limit for machine speed",
+		PermissionIds: []string{
+			"steward.read",
+			"config.read",
+			"module.read",
+			"tenant.read",
+		},
+		IsSystemRole: false, // Tenant-specific role template
+		QuerySetId:   business.AgentDefaultQuerySetID,
+		QueryLimit:   business.AgentQueryLimit,
 	},
 }
 
@@ -497,5 +517,6 @@ func CreateTenantRole(template *common.Role, tenantID string) *common.Role {
 		IsSystemRole:  false,
 		TenantId:      tenantID,
 		QuerySetId:    template.QuerySetId,
+		QueryLimit:    template.QueryLimit,
 	}
 }

@@ -34,10 +34,11 @@ func (s *SQLiteRBACStore) StoreQuerySet(ctx context.Context, set *business.Query
 		res, err = s.db.ExecContext(ctx, `
 			INSERT INTO rbac_query_sets
 				(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,1,?,?)
+			SELECT ?,?,?,?,?,?,?,1,?,?
+			WHERE (SELECT COUNT(*) FROM rbac_query_sets WHERE tenant_id = ?) < ?
 			ON CONFLICT(id) DO NOTHING`,
 			set.ID, set.TenantID, set.Name, set.Description, kinds, tables, boolToInt(set.AllowRaw),
-			set.CreatedAt.UnixNano(), set.UpdatedAt.UnixNano())
+			set.CreatedAt.UnixNano(), set.UpdatedAt.UnixNano(), set.TenantID, business.MaxQuerySetsPerTenant)
 	} else {
 		res, err = s.db.ExecContext(ctx, `
 			UPDATE rbac_query_sets
@@ -58,7 +59,7 @@ func (s *SQLiteRBACStore) StoreQuerySet(ctx context.Context, set *business.Query
 		return wrapErr(err, "store query set")
 	}
 	if n == 0 {
-		return business.ErrQuerySetVersionConflict
+		return business.QuerySetWriteRefusal(ctx, s, set)
 	}
 	return nil
 }

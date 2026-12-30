@@ -58,6 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and changing a role's set need a presence tap and are audited, changing a role's set needs
   a justification, and automation can do none of them. The set is stored and managed now; the
   query workspace that follows enforces it.
+- Query limits. A role has a limit on the questions one holder may ask in a minute
+  (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
+  `PUT /api/v1/rbac/roles/{id}/query-limit` or `cfg role set-query-limit`: a presence tap, a
+  justification and an audit record, people only. Each new tenant gets the read-only role
+  Tenant Agent (`agent-default` set, 600 per minute). `GET /api/v1/rbac/subjects/{id}/roles`
+  and `cfg role assigned` show each role's set and limit. A query set is no longer created for
+  a tenant that does not exist. The limit is stored and managed now; the question service
+  that counts questions is the part that enforces it.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such
@@ -621,8 +629,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   also when no resource uses it, and one install ends after 15 minutes at the latest.
 - A new module version takes effect without a steward restart (Epic #6542). The steward ends the
   old module process after its current call and the next use starts the new version. A module whose
-  call does not end within 2 minutes, or whose new version does not start, is reported as `ERROR`,
-  and the next apply tries again. A module process that ended by itself is started again at the next
+  call does not end within 2 minutes, or that is in use and whose new version does not start, is
+  reported as `ERROR`, and the next apply tries again. A module process that ended by itself is started again at the next
   use. The module processes of a steward stop when it disconnects.
 - A workflow step that runs another workflow and waits for it (`workflow`, `error_workflow` and every
   `composite` strategy) ends only after that run has ended, also when a timeout or a failed component
@@ -719,6 +727,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   steward does not need a restart. The deliveries are recorded before they are sent, so
   a controller shutdown in between no longer drops them. Deregistered, revoked, quarantined and tampered stewards are still
   left out.
+
+- A DNA store that is closed answers every call with one error, `ErrStoreClosed` (Issue #7493), and
+  closing it waits for the calls that are already running. Before, a DNA record written while a
+  controller stopped could panic, or fail with an error of the database driver.
 
 - A steward that connects or heartbeats again is no longer shown as `lost` (Epic #6896). A
   controller that restarted while a steward was lost kept that status after the steward was back,

@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -100,7 +101,8 @@ Examples:
 var roleAssignedCmd = &cobra.Command{
 	Use:   "assigned",
 	Short: "List the RBAC roles assigned to an account",
-	Long: `List the RBAC roles assigned to the account --account: ID, NAME, TENANT and DESCRIPTION
+	Long: `List the RBAC roles assigned to the account --account: ID, NAME, TENANT, QUERY SET,
+LIMIT/MIN (questions one holder may ask in a minute) and DESCRIPTION
 (GET /api/v1/rbac/subjects/{account-id}/roles, which needs rbac:list-subject-roles). cfg
 first looks the account up by username (GET /api/v1/accounts/{username}), which needs
 account:get. The ID is what 'cfg role revoke' takes. --output json prints the controller's
@@ -135,6 +137,8 @@ type apiSubjectRole struct {
 	Description string   `json:"description"`
 	Permissions []string `json:"permissions"`
 	TenantID    string   `json:"tenant_id"`
+	QuerySetID  string   `json:"query_set_id"`
+	QueryLimit  int32    `json:"query_limit"`
 }
 
 // roleSubjectJustificationValue is --justification as it is sent: trimmed, within the
@@ -437,9 +441,10 @@ func runRoleAssigned(cmd *cobra.Command, _ []string) error {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Account %s has no roles assigned.\n", triggerText(username))
 		return nil
 	}
-	rows := [][]string{{"ID", "NAME", "TENANT", "DESCRIPTION"}}
+	rows := [][]string{{"ID", "NAME", "TENANT", "QUERY SET", "LIMIT/MIN", "DESCRIPTION"}}
 	for _, r := range roles {
-		rows = append(rows, []string{triggerCell(r.ID), triggerCell(r.Name), triggerCell(r.TenantID), triggerCell(r.Description)})
+		rows = append(rows, []string{triggerCell(r.ID), triggerCell(r.Name), triggerCell(r.TenantID),
+			triggerCell(r.QuerySetID), strconv.FormatInt(int64(r.QueryLimit), 10), triggerCell(r.Description)})
 	}
 	return writeTriggerRows(cmd.OutOrStdout(), rows)
 }
