@@ -7,7 +7,6 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -1777,12 +1776,25 @@ func TestTransportConfig_ResolveAdvertisedAddress_WildcardBindRefused(t *testing
 				requireRefused(t, tc, "CFGMS_EXTERNAL_HOSTNAME")
 			})
 		}
-		for _, external := range []string{"0.0.0.0", "::", "[::]", "0.0.0.0:4433", "[::]:4433", ":4433"} {
+		for _, external := range []string{"0.0.0.0", "::", "[::]"} {
 			t.Run(listen+" wildcard external "+external, func(t *testing.T) {
 				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
 				requireRefused(t, &TransportConfig{ListenAddr: listen, ExternalAddress: external}, "is a wildcard")
 				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", external)
 				requireRefused(t, &TransportConfig{ListenAddr: listen}, "is a wildcard")
+			})
+		}
+		for _, external := range []string{
+			"ctrl.example:4433", "192.0.2.10:4433", "[2001:db8::10]:4433", "https://ctrl.example",
+			"0.0.0.0:4433", "[::]:4433", ":4433",
+		} {
+			t.Run(listen+" external with a port "+external, func(t *testing.T) {
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
+				tc := &TransportConfig{ListenAddr: listen, ExternalAddress: external}
+				requireRefused(t, tc, "without a port")
+				requireRefused(t, tc, strconv.Quote(external))
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", external)
+				requireRefused(t, &TransportConfig{ListenAddr: listen}, "without a port")
 			})
 		}
 	}
@@ -1794,19 +1806,17 @@ func TestTransportConfig_ResolveAdvertisedAddress_WildcardBindRefused(t *testing
 	}
 }
 
-// A steward refuses an advertised address with too many colons and keeps the one
-// it has. An external address that wrongly holds a port must stay such an address.
-func TestTransportConfig_ResolveAdvertisedAddress_ExternalWithPortIsNotDialable(t *testing.T) {
-	t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
-	addr, err := (&TransportConfig{ListenAddr: "[::]:4433", ExternalAddress: "ctrl.example:4433"}).ResolveAdvertisedAddress()
+// Only the external address in use counts.
+func TestTransportConfig_ResolveAdvertisedAddress_UnusedEnvValueIsNotChecked(t *testing.T) {
+	t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "env.example:4433")
+	addr, err := (&TransportConfig{ListenAddr: "[::]:4433", ExternalAddress: "cfg.example"}).ResolveAdvertisedAddress()
 	require.NoError(t, err)
-	_, _, splitErr := net.SplitHostPort(addr)
-	assert.Error(t, splitErr, "advertised %q", addr)
+	assert.Equal(t, "cfg.example:4433", addr)
 }
 
 func TestTransportConfig_ResolveAdvertisedAddress_SpecificBindUnchanged(t *testing.T) {
 	for _, listen := range []string{"192.168.1.10:4433", "[2001:db8::20]:4433", "[::1]:4433", "ctrl.example:4433"} {
-		for _, external := range []string{"", "cfg.example", "0.0.0.0"} {
+		for _, external := range []string{"", "cfg.example", "0.0.0.0", "cfg.example:4433"} {
 			t.Run(fmt.Sprintf("%s external %q", listen, external), func(t *testing.T) {
 				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", external)
 				addr, err := (&TransportConfig{ListenAddr: listen, ExternalAddress: external}).ResolveAdvertisedAddress()

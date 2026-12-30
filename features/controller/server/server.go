@@ -1515,9 +1515,9 @@ func validateNewConfig(cfg *config.Config) error {
 }
 
 // validateTransportExternalAddress refuses to start when the transport binds a
-// wildcard address and has no port, or the external address is missing or a
-// wildcard itself. ResolveAdvertisedAddress decides, so the check cannot differ
-// from what stewards are told.
+// wildcard address and has no port, or the external address is missing, a
+// wildcard itself, or written with a port. ResolveAdvertisedAddress decides, so
+// the check cannot differ from what stewards are told.
 func validateTransportExternalAddress(cfg *config.Config) error {
 	_, err := cfg.Transport.ResolveAdvertisedAddress()
 	return err

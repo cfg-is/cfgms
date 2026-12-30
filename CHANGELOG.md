@@ -569,13 +569,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The controller never advertises a wildcard transport address to stewards (Issue #7513).
   `transport.listen_addr` written as `[::]:4433` or `:4433` is treated like `0.0.0.0:4433`: the
   external address (`transport.external_address`, else `CFGMS_EXTERNAL_HOSTNAME`) replaces it, and
-  the controller refuses to start when there is none, when it is a wildcard itself, or when the
-  wildcard bind has no port. An external IPv6 literal, with or without brackets, is advertised as
-  `[2001:db8::10]:4433` and is an IP address in the transport certificate. **Action:** if
-  `listen_addr` is `[::]:<port>` or `:<port>`, set one of the two before the upgrade. For `cfg
-  controller upgrade restart`, give `cfg` the variables of the service: the candidate runs in its
-  environment. `cfgms-controller --listen-transport-addr :4434` changes only the port and keeps the
-  configured host, so the candidate of a controller on a specific address needs no external address.
+  the controller refuses to start when there is none, when it is a wildcard itself or holds a port
+  or a URL, or when the wildcard bind has no port. An external IPv6 literal, with or without
+  brackets, is advertised as `[2001:db8::10]:4433` and is an IP address in the transport
+  certificate. **Action:** if `listen_addr` is `[::]:<port>` or `:<port>`, set one of the two
+  before the upgrade; with any wildcard bind, write it without a port. For `cfg controller upgrade
+  restart`, give `cfg` the variables of the service: the candidate runs in its environment.
+  `cfgms-controller --listen-transport-addr :4434` changes only the port and keeps the configured
+  host, so the candidate of a controller on a specific address needs no external address.
+- `cfgms-steward status` shows the controller address of the installed service, and says whether it
+  comes from the service or is built into the binary (Issue #7421). It showed only the built-in one,
+  so a steward installed with `--controller-url` was reported with none. A new `Controller CA:` line
+  shows the path and SHA-256 fingerprint of the installed controller CA certificate. A value that
+  the user may not read is reported as such, and on Windows a shell without elevation no longer
+  shows an installed steward as not installed.
 - The controller no longer loses entries that a steward sent when its two file logs share a directory
   (Epic #7443). With one prefix for both, the controller's own log compressed or removed the open
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
@@ -788,6 +795,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read of the node waited for that write. The DNA syncs of one steward still run one after the
   other, and a status change of a steward (`tampered`, for example) made through the node while its
   DNA is synced takes effect in the node's registry, and is stored with the DNA, after that write.
+  When a steward connects, sends a heartbeat or registers on a node that has no registry entry for
+  it, a DNA sync made at that moment is stored after the DNA that the node stores with the new
+  entry. Before, the older DNA could be stored last and count as the steward's current DNA until its
+  next sync.
 
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no
