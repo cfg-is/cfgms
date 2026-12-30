@@ -28,7 +28,7 @@ import {
 /** The controller's limits on one question. */
 const maxFilters = 8
 const maxDevices = 10000
-/** Rows added to the table at a time. */
+/** Rows added to the table, and devices to a group, at a time. */
 const rowStep = 200
 
 const operatorLabels = new Map([
@@ -127,6 +127,49 @@ function detail(device: DeviceAnswer, askedAt: string): string {
   return device.reason
 }
 
+/** One group of devices under the table, with a bounded number in the page at a time. */
+function Group({ title, tone, devices, askedAt, showTenant }: {
+  title: string
+  tone: string
+  devices: DeviceAnswer[]
+  askedAt: string
+  showTenant: boolean
+}) {
+  const [limit, setLimit] = useState(rowStep)
+  return (
+    <section className="fq-group" aria-label={title}>
+      <h3>
+        <span className={`pill ${tone}`}>
+          {title} · {devices.length}
+        </span>
+      </h3>
+      <ul>
+        {devices.slice(0, limit).map((device, i) => (
+          <li key={i}>
+            <Device device={device} showTenant={showTenant} />
+            <span>{detail(device, askedAt)}</span>
+          </li>
+        ))}
+      </ul>
+      <ShowMore shown={limit} total={devices.length} what="devices" more={() => setLimit(limit + rowStep)} />
+    </section>
+  )
+}
+
+function ShowMore({ shown, total, what, more }: { shown: number; total: number; what: string; more: () => void }) {
+  if (total <= shown) return null
+  return (
+    <div className="fq-btn-row fq-pad">
+      <span className="fq-hint">
+        Showing {shown} of {total} {what}
+      </span>
+      <button type="button" className="wf-btn-sm" onClick={more}>
+        Show more
+      </button>
+    </div>
+  )
+}
+
 function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolean }) {
   const [limit, setLimit] = useState(rowStep)
   const rows = answer.devices.flatMap((device) => device.rows.map((row) => ({ device, row })))
@@ -164,37 +207,21 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
           </table>
         </div>
       )}
-      {rows.length > limit && (
-        <div className="fq-btn-row fq-pad">
-          <span className="fq-hint">
-            Showing {limit} of {rows.length} rows
-          </span>
-          <button type="button" className="wf-btn-sm" onClick={() => setLimit(limit + rowStep)}>
-            Show more
-          </button>
-        </div>
-      )}
+      <ShowMore shown={limit} total={rows.length} what="rows" more={() => setLimit(limit + rowStep)} />
       {groups.map(({ outcome, title, tone }) => {
         const devices = answer.devices.filter(
           (d) => d.outcome === outcome && (outcome !== 'answered' || d.rows.length === 0),
         )
         if (devices.length === 0) return null
         return (
-          <section className="fq-group" key={outcome} aria-label={title}>
-            <h3>
-              <span className={`pill ${tone}`}>
-                {title} · {devices.length}
-              </span>
-            </h3>
-            <ul>
-              {devices.map((device, i) => (
-                <li key={i}>
-                  <Device device={device} showTenant={showTenant} />
-                  <span>{detail(device, answer.askedAt)}</span>
-                </li>
-              ))}
-            </ul>
-          </section>
+          <Group
+            key={outcome}
+            title={title}
+            tone={tone}
+            devices={devices}
+            askedAt={answer.askedAt}
+            showTenant={showTenant}
+          />
         )
       })}
     </>

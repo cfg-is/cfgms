@@ -260,6 +260,18 @@ describe('QueryView answer', () => {
     expect(screen.queryByRole('button', { name: 'Show more' })).toBeNull()
   })
 
+  it('lists 200 devices of a group at a time and still counts all of them', async () => {
+    serve(() => answer(Array.from({ length: 250 }, (_, i) => device(`d-${i}`, 'not_reached'))))
+    renderView()
+    await ask()
+    const items = () => group('Not reached').querySelectorAll('li').length
+    await screen.findByRole('button', { name: 'Show more' })
+    expect(items()).toBe(200)
+    expect(group('Not reached')).toHaveTextContent('Not reached · 250')
+    click('Show more')
+    expect(items()).toBe(250)
+  })
+
   it('narrows to the devices with rows, then returns to the selector', async () => {
     serve(mixed)
     renderView()
