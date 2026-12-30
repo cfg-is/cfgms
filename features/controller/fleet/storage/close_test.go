@@ -165,9 +165,10 @@ func TestManager_EveryEntryPointRefusesAfterClose(t *testing.T) {
 		"SetDeviceTenant":   func(m *Manager) error { return m.SetDeviceTenant(ctx, id, "tenant-1") },
 		"GetDeviceTenant":   func(m *Manager) error { _, _, err := m.GetDeviceTenant(ctx, id); return err },
 		"ListDeviceTenants": func(m *Manager) error { _, err := m.ListDeviceTenants(ctx); return err },
+		"SweepHistory":      func(m *Manager) error { _, err := m.SweepHistory(ctx); return err },
 	}
 
-	listed := []string{"Close", "SetMaintenanceLease"}
+	listed := []string{"Close", "SetMaintenanceLease", "RetentionTotals"}
 	for name := range entryPoints {
 		listed = append(listed, name)
 	}

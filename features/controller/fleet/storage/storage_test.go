@@ -316,11 +316,9 @@ func TestDeduplication_UsesAggregateRoot(t *testing.T) {
 	}
 }
 
-// TestStore_RetentionPolicyGoroutine verifies that Store's fire-and-forget
-// enforceRetentionPolicy goroutine (storage.go line ~301) actually prunes records.
-// The goroutine is called directly in this test to avoid timing races, which is safe
-// because enforceRetentionPolicy is an exported-to-package method and the production
-// go call remains unchanged.
+// TestStore_RetentionPolicyGoroutine verifies that the removal Store starts keeps
+// MaxRecordsPerDevice historical records and the current one. The test also calls it
+// synchronously, so the outcome does not depend on the goroutine's timing.
 func TestStore_RetentionPolicyGoroutine(t *testing.T) {
 	logger := logging.NewLogger("error")
 	config := createTestConfig(t, BackendSQLite)
@@ -348,21 +346,21 @@ func TestStore_RetentionPolicyGoroutine(t *testing.T) {
 
 	// Invoke the same method Store dispatches as a goroutine, but synchronously so
 	// the test outcome is deterministic. This confirms the body does real pruning.
-	manager.enforceRetentionPolicy(deviceID)
+	manager.pruneAfterStore(ctx, deviceID)
 
 	history, err := manager.GetHistory(ctx, deviceID, &QueryOptions{IncludeData: true, Limit: 100})
 	if err != nil {
-		t.Fatalf("GetHistory after synchronous enforceRetentionPolicy failed: %v", err)
+		t.Fatalf("GetHistory after pruneAfterStore failed: %v", err)
 	}
-	if len(history.Records) > config.MaxRecordsPerDevice {
-		t.Errorf("expected <= %d records after enforceRetentionPolicy, got %d",
+	if len(history.Records) != config.MaxRecordsPerDevice+1 {
+		t.Errorf("expected %d historical records and the current one after pruneAfterStore, got %d records",
 			config.MaxRecordsPerDevice, len(history.Records))
 	}
 
 	// Most recent record must survive.
 	current, err := manager.GetCurrent(ctx, deviceID)
 	if err != nil {
-		t.Fatalf("GetCurrent after enforceRetentionPolicy failed: %v", err)
+		t.Fatalf("GetCurrent after pruneAfterStore failed: %v", err)
 	}
 	if got := dnaAttrs(current.DNA)["version"]; got != "v4" {
 		t.Errorf("expected most recent version v4 to survive pruning, got %q", got)

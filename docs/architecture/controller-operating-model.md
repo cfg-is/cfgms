@@ -832,6 +832,22 @@ Tenant resolution for a steward is backed by a dedicated `device_tenant` table (
 
 A device with no resolvable tenant from either source is skipped rather than warm-loaded with a fabricated tenant, per the Issue #2008 no-fabrication contract.
 
+### DNA History Retention
+
+The fleet DNA store (`features/controller/fleet/storage`) keeps the DNA records of each device in the table `dna_history`. SQLite and PostgreSQL follow the same rule.
+
+- **Current record.** The row of a device with the highest version, and the row with the newest stored time. Usually they are one row. They differ when the versions do not follow the stored times: in data written before versions followed the order of the stores, or when the clocks of two nodes differ. Neither is ever removed, however old it is.
+- **Historical records.** Every other row of the device. One is removed when it was stored more than 90 days ago, or when the device has more than 1000 of them; the oldest go first. The limits are the values of `storage.DefaultConfig`; the controller has no setting for them.
+- **References.** With deduplication, which the controller does not turn on, the rows in `dna_references` follow the same rule, and the historical records of both tables count together. A `dna_history` row stays while a `dna_references` row has its content hash.
+
+**The sweep.** The DNA storage maintenance cycle runs every 5 minutes and removes what is over the limits, at most 100 rows in one transaction. In a cluster only the node that holds the lease `controller-dna-storage-maintenance` sweeps, and it starts no further transaction when it loses the lease. There is no progress record: each sweep selects again what is over the limits, so the next one goes on after a stop. A row that gets a new record between the selection and the removal stays. A fault on one device is logged, the other devices are swept, and the next cycle tries again. On SQLite, which has one node, the controller also removes the old records of a device after it stores a new one. On PostgreSQL a store removes nothing.
+
+When the controller stops, it cancels a running cycle and waits for it before it closes the database.
+
+**Disk space.** PostgreSQL uses the space of removed rows again for new rows, but does not give it back to the operating system.
+
+`cfgms_dna_history_removed_records_total` and `cfgms_dna_history_sweep_failures_total` count the removed records and the failed sweeps (see [Service-Level Signals and Markers](../operations/service-level-signals.md)).
+
 ### Controller-Side Tag Store (Issue #2542)
 
 The tag store (`features/controller/tagstore`) provides a durable store of operator-assigned tags keyed by steward ID.
@@ -3307,7 +3323,7 @@ since no other node can acquire it before then regardless.
 | Manual-review pending expiry (`ManualReviewApprovalHook`) | `controller-manual-review-pending-expiry` | True singleton — a second, independent sweep of the same `PendingRegistrationStore.ExpireStale`, pre-existing and out of scope to merge with the above (this story does not redesign loop business logic) |
 | Credential-request / enrolment-token expiry sweep | `controller-credential-request-expiry` | True singleton — one tick covers both the enrolment-token and orphaned-collected-certificate sweeps |
 | CLI-login request expiry sweep | `controller-cli-login-request-expiry` | True singleton |
-| DNA storage maintenance (`dnaStorage.Manager.runMaintenance`: flush, optimize, retention) | `controller-dna-storage-maintenance` | True singleton — the longest-running cycle of the set (see the renewal-under-load test below) |
+| DNA storage maintenance (`dnaStorage.Manager.runMaintenance`: flush, [retention sweep](#dna-history-retention), optimize) | `controller-dna-storage-maintenance` | True singleton — the longest-running cycle of the set (see the renewal-under-load test below) |
 | Workflow trigger cron scheduler (`CronScheduler.checkAndExecuteDueTriggers`) | `controller-workflow-trigger-scheduler` | True singleton — a due trigger must fire once per cluster, not once per node. Every node arms every schedule, so the holder also claims each due time in the trigger store before it fires (`TriggerManagerImpl.ClaimDue`, `business.TriggerScheduleClaimer`; one atomic write to `cfgms_trigger_schedule_claims`, `trigger_schedule_claims` on SQLite): a node that takes the lease later skips a due time already claimed, and fires, late, one that no node claimed if it had armed the schedule before that time. A claimed due time is not fired again, also when its node stopped before the run started or the fire was refused; a trigger that is no longer stored gets no claim and does not fire, and its claim is deleted with it; a claim the store cannot make does not hold the fire back |
 | Git-sync per-scope polling (`pkg/gitsync.Syncer`) | `controller-gitsync-scope-<tenant_path>/<namespace>` | True singleton, **one lease per scope** — scopes are independent (many may legitimately poll concurrently across a cluster), so this is many small singletons rather than one global sweep or a claimable work queue. Webhook-triggered syncs (`pkg/gitsync/webhook.go`) are **not** gated: a webhook must run on whichever node received the HTTP request, never wherever a different scope's polling lease happens to be held. |
 
