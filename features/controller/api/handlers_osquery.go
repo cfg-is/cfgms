@@ -882,7 +882,7 @@ func questionDetails(q fleetQuestion, kind stewardosquery.FactKind, raw *osquery
 	details = map[string]any{"kind": kind.Name, "source": string(kind.Source)}
 	if raw != nil {
 		text := stewardosquery.AuditText(raw.SQL())
-		details["query"], details["query_cut"], details["query_redacted"] = text.Parts, text.Cut, text.Redacted
+		details["query"], details["query_redacted"] = text.Parts, text.Redacted
 		details["tables"] = raw.Tables()
 		return rawQueryResource, details
 	}

@@ -1521,9 +1521,10 @@ whole tenant. A question that is refused as a whole has no record.
 
 The record of a raw query has the resource type `raw_query` and no filters. `tables` lists the
 tables that the query reads. `query` is the text that the devices get, with one space between
-its parts, as a list of pieces that together have at most 2000 bytes. `query_cut` is `true`
-when the text was longer. Values that look like secrets are redacted, as in every audit record.
-`query_redacted` is `true` when this took something out of the text. `tables` is always whole.
+its parts. The record holds all of it, as a list of pieces: put together they are the text. In a
+string literal, what follows a word like `password` or `token` and an `=` or `:` is redacted. The
+text outside of string literals is always whole. `query_redacted` is `true` when something was
+taken out of the text.
 
 ##### Alarm
 

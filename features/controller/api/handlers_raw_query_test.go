@@ -151,7 +151,6 @@ func TestRawQuery_AnswersOverRealStreams(t *testing.T) {
 		assert.Equal(t, "raw", e.Details["kind"])
 		assert.Equal(t, "live", e.Details["source"])
 		assert.Equal(t, []any{"SELECT days , hours FROM uptime"}, e.Details["query"])
-		assert.Equal(t, false, e.Details["query_cut"])
 		assert.Equal(t, false, e.Details["query_redacted"])
 		assert.Equal(t, []any{"uptime"}, e.Details["tables"])
 		assert.Equal(t, "/api/v1/query/raw", e.Path)
@@ -364,19 +363,21 @@ func TestRawQuery_NothingIsAskedWithoutAPlaceOrTheAuditRecord(t *testing.T) {
 	assertNoPlaces(t, server)
 }
 
-func TestRawQuery_TheAuditRecordKeeps2000Bytes(t *testing.T) {
+func TestRawQuery_TheAuditRecordKeepsTheWholeQuery(t *testing.T) {
 	server, person := rawServer(t, "rq-long", []string{"uptime"})
 	// The white space at the start is not in the record.
-	list := " WHERE days IN ( " + strings.Repeat("'"+strings.Repeat("x", 50)+"' , ", 60) + "'1' )"
-	answered(t, postRawQuery(t, server, person, rawByIDs("SELECT"+strings.Repeat(" ", 3000)+"days FROM uptime"+list, "no-such")))
+	rest := "days AS token FROM uptime WHERE days IN ( " + strings.Repeat("'"+strings.Repeat("x", 50)+"' , ", 60) +
+		"'password=abc' ) GROUP BY days HAVING token = 1 AND hours > 2"
+	answered(t, postRawQuery(t, server, person, rawByIDs("SELECT"+strings.Repeat(" ", 3000)+rest, "no-such")))
 	entries := auditEntriesByAction(t, server, fleetQuestionAction)
 	require.Len(t, entries, 1)
 	var text strings.Builder
 	for _, part := range entries[0].Details["query"].([]any) {
 		text.WriteString(part.(string))
 	}
-	assert.Equal(t, ("SELECT days FROM uptime" + list)[:2000], text.String())
-	assert.Equal(t, true, entries[0].Details["query_cut"])
+	assert.Equal(t, strings.Replace("SELECT "+rest, "password=abc", "password=[REDACTED]", 1), text.String())
+	assert.Equal(t, true, entries[0].Details["query_redacted"])
+	assert.NotContains(t, entries[0].Details, "query_cut")
 	assert.Equal(t, []any{"uptime"}, entries[0].Details["tables"])
 }
 

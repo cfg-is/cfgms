@@ -22,10 +22,11 @@ import (
 const RawKind = "raw"
 
 const (
-	// maxAuditQueryBytes bounds the text of a raw query in an audit record.
-	maxAuditQueryBytes = 2000
-	// auditPartBytes bounds one part of it. The audit store cuts a longer value.
+	// auditPartBytes bounds one part of the text of a raw query in an audit record. The
+	// audit store cuts a longer value.
 	auditPartBytes = 1000
+	// redactedMark is what the audit store writes in place of a secret.
+	redactedMark = "[REDACTED]"
 )
 
 // RawTableList is the tables that an asker may read with a raw query in one tenant: the
@@ -180,35 +181,88 @@ func ColumnsOf(devices []DeviceAnswer) []string {
 
 // QueryText is the text of a raw query as an audit record keeps it.
 type QueryText struct {
+	// Parts together are the text, without what was redacted.
 	Parts []string
-	// Cut says that the text was longer than maxAuditQueryBytes.
-	Cut bool
 	// Redacted says that a value that looks like a secret was taken out of the text.
 	Redacted bool
 }
 
-// AuditText returns the text of a checked query for an audit record. The parts together are the text; a part is short enough that
-// the audit store keeps all of it. Values that look like secrets are redacted before the
-// text is parted, because the store cannot see one that lies in two parts.
+// AuditText returns the whole text of a checked query for an audit record, in parts. The
+// audit store looks for secrets in each part by itself: from a word like token and an =
+// or a : it takes out all up to the next comma. So a part ends where a string literal
+// starts or ends, and after each = and : outside of one. The store can then take out
+// something of one literal, and never the condition after it.
 func AuditText(sql string) QueryText {
-	text := audit.RedactString(sql)
-	record := QueryText{Parts: []string{}, Redacted: text != sql}
-	if len(text) > maxAuditQueryBytes {
-		text, record.Cut = headOf(text, maxAuditQueryBytes), true
+	text := QueryText{Parts: []string{}}
+	for sql != "" {
+		outside, rest, quoted := strings.Cut(sql, "'")
+		if quoted {
+			outside += "'"
+		}
+		for _, piece := range strings.SplitAfter(outside, "=") {
+			for _, part := range strings.SplitAfter(piece, ":") {
+				text.add(part)
+			}
+		}
+		size := literalSize(rest)
+		text.addLiteral(rest[:size])
+		sql = rest[size:]
+		if sql != "" { // the quote that ends the literal
+			text.add("'")
+			sql = sql[1:]
+		}
 	}
+	return text
+}
+
+// literalSize returns the size of the string literal that text starts in, without the
+// quote that ends it. Two quotes together are one of the literal.
+func literalSize(text string) int {
+	for i := 0; i < len(text); i++ {
+		if text[i] != '\'' {
+			continue
+		}
+		if i+1 == len(text) || text[i+1] != '\'' {
+			return i
+		}
+		i++
+	}
+	return len(text)
+}
+
+// addLiteral adds the inside of a string literal. It is redacted here, before it is
+// parted, because the store cannot see a secret that lies in two parts. It is redacted
+// until nothing changes, so that the store finds nothing more to take out of a part.
+func (t *QueryText) addLiteral(literal string) {
+	for {
+		redacted := audit.RedactString(literal)
+		if redacted == literal {
+			break
+		}
+		literal, t.Redacted = redacted, true
+	}
+	t.add(literal)
+}
+
+// add adds text in parts that the store keeps whole.
+func (t *QueryText) add(text string) {
 	for text != "" {
 		part := headOf(text, auditPartBytes)
 		text = text[len(part):]
-		record.Parts = append(record.Parts, logging.SanitizeLogValue(part))
+		t.Redacted = t.Redacted || audit.RedactString(part) != part
+		t.Parts = append(t.Parts, logging.SanitizeLogValue(part))
 	}
-	return record
 }
 
-// headOf returns the start of text with at most size bytes and only whole runes. The
-// text is valid UTF-8 and size is at least the length of a rune.
+// headOf returns the start of text with at most size bytes, only whole runes and no part
+// of a redactedMark. The text is valid UTF-8 and size is above the length of the mark.
 func headOf(text string, size int) string {
 	if len(text) <= size {
 		return text
+	}
+	near := size - len(redactedMark) + 1
+	if i := strings.Index(text[near:min(len(text), size+len(redactedMark)-1)], redactedMark); i >= 0 {
+		return text[:near+i]
 	}
 	for !utf8.RuneStart(text[size]) {
 		size--

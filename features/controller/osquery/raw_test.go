@@ -4,6 +4,7 @@
 package osquery_test
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -13,6 +14,9 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/osquery"
 	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
+	"github.com/cfgis/cfgms/pkg/audit"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 func rawTables(names ...string) osquery.RawTableList { return osquery.NewRawTableList(names) }
@@ -103,29 +107,66 @@ func TestColumnsOf_IsTheUnionInTheOrderOfTheEntries(t *testing.T) {
 	assert.NotNil(t, osquery.ColumnsOf(nil))
 }
 
-func TestAuditText(t *testing.T) {
-	assert.Equal(t, osquery.QueryText{Parts: []string{"SELECT days_FROM uptime"}}, osquery.AuditText("SELECT days\nFROM uptime"))
-
-	exact := osquery.AuditText(strings.Repeat("x", 2000))
-	assert.Len(t, strings.Join(exact.Parts, ""), 2000)
-	assert.False(t, exact.Cut)
-
-	// 3 bytes for each rune: neither 1000 nor 2000 is at a border.
-	long := osquery.AuditText(strings.Repeat("\u20ac", 700))
-	assert.True(t, long.Cut)
-	assert.False(t, long.Redacted)
-	assert.Equal(t, strings.Repeat("\u20ac", 666), strings.Join(long.Parts, ""))
-	for _, part := range long.Parts {
-		assert.True(t, utf8.ValidString(part))
-		assert.LessOrEqual(t, len(part), 1000)
+// storedText gives the parts to a real audit manager with a durable store, and returns
+// them as the record holds them.
+func storedText(t *testing.T, text osquery.QueryText) []string {
+	t.Helper()
+	ctx := context.Background()
+	manager, err := audit.NewManager(pkgtesting.SetupTestStorage(t).GetAuditStore(), "raw-query-test")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = manager.Stop(ctx) })
+	require.NoError(t, manager.RecordEventDurable(ctx, audit.NewEventBuilder().Tenant("msp").
+		Type(business.AuditEventSystemAccess).Action("fleet.question").User("u", business.AuditUserTypeHuman).
+		Resource("raw_query", "raw", "").Detail("query", text.Parts)))
+	entries, err := manager.QueryEntries(ctx, &business.AuditFilter{})
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	stored := []string{}
+	for _, part := range entries[0].Details["query"].([]any) {
+		stored = append(stored, part.(string))
 	}
+	return stored
+}
 
-	// A value that starts in one part and ends in the next is redacted as a whole.
-	secret := osquery.AuditText(strings.Repeat("x", 985) + " password=" + strings.Repeat("s3cret", 5) + ", y")
-	assert.True(t, secret.Redacted)
-	text := strings.Join(secret.Parts, "")
-	assert.NotContains(t, text, "s3cret")
-	assert.Contains(t, text, "password=[REDACTED], y")
-
-	assert.Equal(t, osquery.QueryText{Parts: []string{}}, osquery.AuditText(""))
+func TestAuditText_TheStoreTakesOutNoMoreThanALiteral(t *testing.T) {
+	const from = "SELECT 1 FROM t WHERE a = '"
+	x := strings.Repeat("x", 3000)
+	euro := strings.Repeat("\u20ac", 900) // 3 bytes each: 1000 is at no border
+	for name, c := range map[string]struct {
+		sql, stored string // stored is empty when it is the same
+		redacted    bool
+	}{
+		"plain":             {"SELECT days , hours FROM uptime", "", false},
+		"secret in literal": {from + "auth=abc' AND b = 'c' AND d > 2", from + "auth=[REDACTED]' AND b = 'c' AND d > 2", true},
+		"alias":             {"SELECT days AS token FROM uptime GROUP BY days HAVING token = 1 AND max ( hours ) > 2", "", false},
+		"alias twice":       {"SELECT days AS token FROM uptime WHERE token == 1 AND token >= 2 AND hours != 3", "", false},
+		"alias and literal": {"SELECT a AS token FROM t WHERE token = 'x' AND b = 2", "", false},
+		"long literal":      {from + x + "' AND b = 'y' AND c > 1", "", false},
+		"long with secret":  {from + x[:995] + " password=s3cret" + x + "' AND b = 2", from + x[:995] + " password=[REDACTED]' AND b = 2", true},
+		"many secrets":      {from + strings.Repeat("auth=a,", 1000) + "' AND b = 2", from + strings.Repeat("auth=[REDACTED],", 1000) + "' AND b = 2", true},
+		"multi-byte":        {from + euro + "' AND b = '\u00e9'", "", false},
+		"escapes": {from + "it''s token=a''b' AND b = '''' AND c = '' AND d = 1",
+			from + "it''s token=[REDACTED]' AND b = '''' AND c = '' AND d = 1", true},
+		"a key before an escape": {"SELECT a AS token FROM t WHERE a = 'x''' AND token = 1 AND b = 2", "", false},
+		"double quotes":          {from + `{"token":"a,b" , "c":"d"}' AND e = 1`, from + `{"token":[REDACTED], "c":"d"}' AND e = 1`, true},
+		"the mark itself":        {from + x[:995] + "[REDACTED]" + x[:20] + "' AND b = 2", "", false},
+		"long outside":           {"SELECT " + strings.Repeat("days , ", 400) + "hours FROM uptime", "", false},
+		"empty":                  {"", "", false},
+	} {
+		text := osquery.AuditText(c.sql)
+		stored := storedText(t, text)
+		want := c.stored
+		if want == "" {
+			want = c.sql
+		}
+		assert.Equal(t, want, strings.Join(stored, ""), name)
+		assert.Equal(t, c.redacted, text.Redacted, name)
+		assert.Equal(t, text.Parts, stored, "%s: the store changes no part", name)
+		for _, part := range stored {
+			assert.True(t, utf8.ValidString(part), name)
+			assert.NotEmpty(t, part, name)
+			assert.LessOrEqual(t, len(part), 1000, name)
+			assert.Equal(t, strings.Count(part, "[RED"), strings.Count(part, "[REDACTED]"), "%s: no border in the mark", name)
+		}
+	}
 }
