@@ -5,6 +5,7 @@ package main
 import (
 	"crypto/x509"
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -82,7 +83,7 @@ Blue/green operation:
 	root.Flags().StringVar(&configPath, "config", "", "Path to configuration file (default: search /etc/cfgms/controller.cfg, then ./controller.cfg)")
 	root.Flags().BoolVar(&initMode, "init", false, "Perform first-run initialization (creates CA, storage, RBAC defaults)")
 	root.Flags().StringVar(&listenAPIAddr, "listen-api-addr", "", "Override REST API listen address (e.g. ':9081'); takes precedence over config + env")
-	root.Flags().StringVar(&listenTransportAddr, "listen-transport-addr", "", "Override unified transport listen address (e.g. ':4434'); takes precedence over config + env")
+	root.Flags().StringVar(&listenTransportAddr, "listen-transport-addr", "", "Override unified transport listen address; takes precedence over config + env. ':4434' changes only the port and keeps the configured host")
 	root.Flags().StringVar(&listenMetricsAddr, "listen-metrics-addr", "", "Override private metrics listener address (e.g. '127.0.0.1:9101'); takes precedence over config + env")
 
 	root.AddCommand(
@@ -272,11 +273,28 @@ func applyListenOverrides(cfg *config.Config, listenAPIAddr, listenTransportAddr
 		if cfg.Transport == nil {
 			cfg.Transport = &config.TransportConfig{}
 		}
-		cfg.Transport.ListenAddr = listenTransportAddr
+		cfg.Transport.ListenAddr = overrideTransportListenAddr(cfg.Transport.ListenAddr, listenTransportAddr)
 	}
 	if listenMetricsAddr != "" {
 		cfg.MetricsListenAddr = listenMetricsAddr
 	}
+}
+
+// overrideTransportListenAddr returns the transport listen address for a
+// --listen-transport-addr override. An override without a host (":4434") changes
+// only the port, so an upgrade candidate on a side port keeps the configured host
+// and advertises an address stewards can dial. An override with a host, or one
+// over a configured address that is not host:port, is used as it is.
+func overrideTransportListenAddr(configured, override string) string {
+	overrideHost, port, err := net.SplitHostPort(override)
+	if err != nil || overrideHost != "" {
+		return override
+	}
+	configuredHost, _, err := net.SplitHostPort(configured)
+	if err != nil {
+		return override
+	}
+	return net.JoinHostPort(configuredHost, port)
 }
 
 // configureWebAuthn installs the WebAuthn relying party and the software-authenticator
