@@ -198,13 +198,15 @@ func TestLegacyUnitPathIsTheInstalledUnit(t *testing.T) {
 	assert.Equal(t, linuxSystemdUnit, legacyUnitPath)
 }
 
-// useFakeSystemctl puts an executable named systemctl running script first on
-// PATH, so runSystemctl runs it instead of the host's systemctl.
+// useFakeSystemctl makes an executable running script the systemctl that this
+// package runs, instead of the host's.
 func useFakeSystemctl(t *testing.T, script string) {
 	t.Helper()
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "systemctl"), []byte("#!/bin/sh\n"+script+"\n"), 0o700)) //#nosec G306 -- test executable in a temp dir
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	path := filepath.Join(t.TempDir(), "systemctl")
+	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\n"+script+"\n"), 0o700)) //#nosec G306 -- test executable in a temp dir
+	previous := systemctlPath
+	systemctlPath = path
+	t.Cleanup(func() { systemctlPath = previous })
 }
 
 // TestRunSystemctl_TimesOut: a systemctl that never returns is stopped at

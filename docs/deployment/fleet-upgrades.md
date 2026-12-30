@@ -884,7 +884,10 @@ again too, as for the steps before the write. An uninstall drops the change (rem
 `pending.json`) and goes on.
 
 `cfgms-steward uninstall --purge` removes the `launchers/` directory with the rest of the
-launcher root.
+launcher root. On a Linux or macOS host that also runs a controller it removes only the
+launcher's own files there (`versions/`, `launchers/`, `state.json` and the other state files)
+and then the root when nothing else is in it. On Windows it always removes only these files and
+keeps the root.
 
 ## Upgrade state machine
 

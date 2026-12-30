@@ -225,7 +225,7 @@ func TestRunUninstallRequiresElevation(t *testing.T) {
 	if isElevated() {
 		t.Skip("test requires non-elevated process — running as root")
 	}
-	err := runUninstall(false)
+	err := runUninstall(false, false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "elevated privileges")
 }
