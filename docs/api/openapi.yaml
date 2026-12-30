@@ -2945,7 +2945,7 @@ paths:
 
   /rbac/query-sets/kinds:
     get:
-      summary: List fact kinds and safe tables
+      summary: List fact kinds, safe tables and risky tables
       description: The catalogue from which a query set is built
       operationId: listQueryFactKinds
       tags:

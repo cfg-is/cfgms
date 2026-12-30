@@ -12,9 +12,9 @@ import "slices"
 // The verdicts, from the strictest to the most open:
 //   - Closed: every query over it is refused. It says nothing about the device
 //     here (event tables, which need event collection; tables about the query
-//     tool, except osquery_info; tables that lack their input here), or it sends a
-//     request to a place or with text that the asker chooses, or it makes the
-//     device write files or run code.
+//     tool, except osquery_info; tables that lack their input here; example, which
+//     is no real table), or it sends a request to a place or with text that the
+//     asker chooses, or it makes the device write files or run code.
 //     programs is closed too, because the DNA of the device holds the software.
 //     On Windows a path that the asker chooses can be a network path, so a table
 //     that takes one is closed there.
@@ -220,7 +220,7 @@ var tableReviews = map[string]TableReview{
 	"md_devices":                       {Verdict: VerdictSafe},
 	"md_drives":                        {Verdict: VerdictSafe},
 	"md_personalities":                 {Verdict: VerdictSafe},
-	"mdfind":                           {Verdict: VerdictRisky, Reason: "searches the files of all users, also by their content", Accepted: []string{"query"}},
+	"mdfind":                           {Verdict: VerdictClosed, Reason: reasonSearch},
 	"mdls":                             {Verdict: VerdictRisky, Reason: "shows the metadata of any file the query names" + reasonMounted, Accepted: []string{"path", "valuetype"}},
 	"memory_array_mapped_addresses":    {Verdict: VerdictSafe},
 	"memory_arrays":                    {Verdict: VerdictSafe},
@@ -348,7 +348,7 @@ var tableReviews = map[string]TableReview{
 	"windows_events":                   {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
 	"windows_firewall_rules":           {Verdict: VerdictSafe},
 	"windows_optional_features":        {Verdict: VerdictSafe},
-	"windows_search":                   {Verdict: VerdictRisky, Reason: "searches the indexed files of all users, also by their content", NoName: []string{"additional_properties", "sort"}, Accepted: []string{"query", "max_results"}},
+	"windows_search":                   {Verdict: VerdictClosed, Reason: reasonSearch},
 	"windows_security_center":          {Verdict: VerdictSafe, Minimal: true, Accepted: []string{"antispyware"}},
 	"windows_security_products":        {Verdict: VerdictSafe, Minimal: true},
 	"windows_update_history":           {Verdict: VerdictSafe, Minimal: true},
@@ -370,7 +370,7 @@ var tableReviews = map[string]TableReview{
 // Reasons that more than one entry has.
 const (
 	// reasonMounted ends the reason of the tables that open a file the asker chooses.
-	reasonMounted = ", with all rights, also in a folder that the device mounts from the network by itself"
+	reasonMounted = ", with all rights, network folders that the device mounts included"
 	// reasonDirectory is the risk of the tables that ask the operating system for
 	// the list of all accounts, and not for one number.
 	reasonDirectory = "without a condition it can ask the directory server of a joined device for every account"
@@ -384,6 +384,7 @@ const (
 	reasonHardware    = "acts on the device or sends a command to hardware"
 	reasonKeychain    = "returns names and details of stored keys and passwords"
 	reasonLXD         = "asks the LXD service, which runs with all rights"
+	reasonSearch      = "text of the query goes into a request to the search service of the device, which covers the files of all users"
 	reasonLXDRequest  = "a name of the query goes into a request to the LXD service, which runs with all rights"
 )
 
