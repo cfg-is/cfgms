@@ -225,3 +225,24 @@ func TestCommandLineTables_CoverTheSchema(t *testing.T) {
 		assert.False(t, tableReviews[name].Private, name)
 	}
 }
+
+// Every column that QueryColumns lists passes the check, and a safe table has one.
+func TestQueryColumns_PassTheCheck(t *testing.T) {
+	for _, platform := range []string{"darwin", "linux", "windows"} {
+		for _, table := range TablesForPlatform(platform) {
+			columns := QueryColumns(platform, table)
+			require.NotEmpty(t, columns, "%s on %s", table, platform)
+			for _, column := range columns {
+				_, err := CheckQuery(platform, []string{table}, "SELECT t."+column+" FROM "+table+" AS t")
+				assert.NoError(t, err, "%s.%s on %s", table, column, platform)
+			}
+		}
+	}
+	assert.NotContains(t, QueryColumns("windows", "processes"), "path")
+	assert.Contains(t, QueryColumns("linux", "processes"), "path")
+	assert.NotContains(t, QueryColumns("linux", "processes"), "pid_with_namespace")
+	assert.Empty(t, QueryColumns("linux", "file"), "risky")
+	assert.Empty(t, QueryColumns("linux", "curl"), "closed")
+	assert.Empty(t, QueryColumns("windows", "deb_packages"), "another platform")
+	assert.Empty(t, QueryColumns("linux", "no_such_table"))
+}

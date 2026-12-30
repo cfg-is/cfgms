@@ -1,0 +1,124 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+
+package osquery_test
+
+import (
+	"strings"
+	"testing"
+	"unicode/utf8"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/controller/osquery"
+	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
+)
+
+func TestCheckRaw_EachTargetHasItsOwnTables(t *testing.T) {
+	uptime, users := []string{"uptime"}, []string{"users"}
+	checks, passed, err := osquery.CheckRaw("SELECT username\n  FROM users", []osquery.RawTarget{
+		{Platform: "linux", Tables: uptime}, {Platform: "linux", Tables: users}, {Tables: users},
+		{Platform: "linux", Tables: users}, {Platform: "plan9", Tables: users}, {Platform: "linux"},
+	})
+	require.NoError(t, err)
+	require.Len(t, checks, 6)
+	assert.Equal(t, []string{"users"}, passed.Tables())
+	assert.Equal(t, "SELECT username FROM users", passed.SQL())
+	assert.ErrorIs(t, checks[0].Err, osquerymodule.ErrQueryRefused)
+	assert.Contains(t, checks[0].Err.Error(), "users is not in your set of tables")
+	assert.Nil(t, checks[0].Query)
+	require.NoError(t, checks[1].Err)
+	assert.Equal(t, "SELECT username FROM users", checks[1].Query.SQL())
+	assert.ErrorIs(t, checks[2].Err, osquery.ErrPlatformUnknown)
+	assert.Same(t, checks[1].Query, checks[3].Query, "one check for each distinct pair")
+	assert.ErrorIs(t, checks[4].Err, osquerymodule.ErrQueryRefused)
+	assert.ErrorIs(t, checks[5].Err, osquerymodule.ErrQueryRefused, "without a table nothing passes")
+}
+
+// The tables of two targets never add up: a join needs both in one list.
+func TestCheckRaw_NoUnionOverTheTargets(t *testing.T) {
+	const join = "SELECT u.username, t.days FROM users u CROSS JOIN uptime t"
+	_, _, err := osquery.CheckRaw(join, []osquery.RawTarget{
+		{Platform: "linux", Tables: []string{"uptime"}}, {Platform: "linux", Tables: []string{"users"}},
+	})
+	assert.ErrorIs(t, err, osquerymodule.ErrQueryRefused)
+	_, passed, err := osquery.CheckRaw(join, []osquery.RawTarget{{Platform: "linux", Tables: []string{"uptime", "users"}}})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"uptime", "users"}, passed.Tables())
+}
+
+func TestCheckRaw_RefusedForEveryTarget(t *testing.T) {
+	for name, targets := range map[string][]osquery.RawTarget{
+		"one platform":              {{Platform: "linux", Tables: []string{"uptime"}}},
+		"and one that is not known": {{Tables: []string{"uptime"}}, {Platform: "linux", Tables: []string{"uptime"}}},
+		"no platform is known":      {{Tables: []string{"uptime"}}},
+	} {
+		for _, sql := range []string{"", strings.Repeat(" ", 9000), "DROP TABLE uptime", "SELECT username FROM users", "SELECT 1"} {
+			checks, passed, err := osquery.CheckRaw(sql, targets)
+			assert.ErrorIs(t, err, osquerymodule.ErrQueryRefused, "%s: %.40q", name, sql)
+			assert.Nil(t, checks)
+			assert.Nil(t, passed)
+		}
+	}
+	// deb_packages exists on Linux only, so a device without a known platform may have it.
+	checks, passed, err := osquery.CheckRaw("SELECT name FROM deb_packages", []osquery.RawTarget{{Tables: []string{"deb_packages"}}})
+	require.NoError(t, err)
+	assert.ErrorIs(t, checks[0].Err, osquery.ErrPlatformUnknown)
+	assert.Equal(t, []string{"deb_packages"}, passed.Tables())
+}
+
+func TestRawTables_ListsWhatAQueryMayName(t *testing.T) {
+	tables := osquery.RawTables([]string{"uptime", "npm_packages", "file", "no_such_table"})
+	require.Len(t, tables, 2)
+	assert.Equal(t, "npm_packages", tables[0].Name)
+	assert.NotContains(t, tables[0].Platforms, "windows", "risky there")
+	assert.Contains(t, tables[0].Columns, "name")
+	assert.NotContains(t, tables[0].Columns, "directory", "a query may not name it")
+	assert.Equal(t, "uptime", tables[1].Name)
+	assert.Equal(t, []string{"darwin", "linux", "windows"}, tables[1].Platforms)
+	assert.Equal(t, []string{"days", "hours", "minutes", "seconds", "total_seconds"}, tables[1].Columns)
+
+	none := osquery.RawTables(nil)
+	assert.NotNil(t, none)
+	assert.Empty(t, none)
+}
+
+func TestColumnsOf_IsTheUnionInTheOrderOfTheEntries(t *testing.T) {
+	entry := func(rows int, columns ...string) osquery.DeviceAnswer {
+		return osquery.DeviceAnswer{Rows: osquery.Table{Columns: columns, Rows: make([][]string, rows)}}
+	}
+	assert.Equal(t, []string{"b", "a", "c"},
+		osquery.ColumnsOf([]osquery.DeviceAnswer{entry(1, "b", "a"), entry(0, "x"), entry(2, "a", "c")}))
+	assert.NotNil(t, osquery.ColumnsOf(nil))
+}
+
+func TestAuditText(t *testing.T) {
+	parts, cut := osquery.AuditText("SELECT days\nFROM uptime")
+	assert.Equal(t, []string{"SELECT days_FROM uptime"}, parts)
+	assert.False(t, cut)
+
+	exact, cut := osquery.AuditText(strings.Repeat("x", 2000))
+	assert.Len(t, strings.Join(exact, ""), 2000)
+	assert.False(t, cut)
+
+	// 3 bytes for each rune: neither 1000 nor 2000 is at a border.
+	parts, cut = osquery.AuditText(strings.Repeat("\u20ac", 700))
+	assert.True(t, cut)
+	assert.Equal(t, strings.Repeat("\u20ac", 666), strings.Join(parts, ""))
+	for _, part := range parts {
+		assert.True(t, utf8.ValidString(part))
+		assert.LessOrEqual(t, len(part), 1000)
+	}
+
+	// A value that starts in one part and ends in the next is redacted as a whole.
+	parts, _ = osquery.AuditText(strings.Repeat("x", 985) + " password=" + strings.Repeat("s3cret", 5) + ", y")
+	text := strings.Join(parts, "")
+	assert.NotContains(t, text, "s3cret")
+	assert.Contains(t, text, "password=[REDACTED], y")
+
+	parts, cut = osquery.AuditText("")
+	assert.NotNil(t, parts)
+	assert.Empty(t, parts)
+	assert.False(t, cut)
+}
