@@ -38,6 +38,8 @@ signal carries a tenant, steward, command or path identifier.
 | `cfgms_command_send_total` | counter | `command_type`, `outcome` | — | Commands handed to the control plane, by command type and send outcome. |
 | `cfgms_config_apply_failed_total` | counter | — | — | Config push deliveries the steward reported as failed to apply. |
 | `cfgms_config_convergence_seconds` | histogram | — | 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600 | Seconds from a config push delivery row being issued to the steward reporting its command completed. |
+| `cfgms_dna_history_removed_records_total` | counter | — | — | Historical DNA records this controller node removed because they were over the age or count limit. |
+| `cfgms_dna_history_sweep_failures_total` | counter | — | — | DNA history sweeps on this controller node with a fault, on one or more devices or while listing them. |
 | `cfgms_has_leadership` | gauge | — | — | 1 when this controller holds cluster leadership (lease-backed), 0 otherwise. |
 | `cfgms_leadership_changes_total` | counter | — | — | Leadership changes observed on this controller at the sampler interval; a change that reverts within one interval is not counted. |
 | `cfgms_osquery_queries_total` | counter | `outcome` | — | Live fleet osquery requests that reached dispatch, by outcome: ok (every steward answered), partial (some) or failed (none). |
@@ -114,12 +116,20 @@ signals are rendered.
   `cfgms_leadership_changes_total` see leadership only at those ticks, so a
   change that reverts inside one interval is not counted. The storage probe
   runs once per tick, with a 5 second deadline per probe; a probe still running
-  at the next tick is recorded as a failure. The heartbeat-fresh gauge and the
-  transport counters are also refreshed on these ticks.
+  at the next tick is recorded as a failure. The heartbeat-fresh gauge, the
+  transport counters and the DNA history counters are also refreshed on these
+  ticks.
 - **Absent is not zero.** A signal whose backing component is missing is not
   registered: no heartbeat service means no `cfgms_stewards_heartbeat_fresh`, no
   control plane means no `cfgms_transport_*_total`, no command publisher means
-  no `cfgms_command_*`, and no controller service means no `cfgms_storage_*`.
+  no `cfgms_command_*`, no controller service means no `cfgms_storage_*`, and
+  no DNA storage means no `cfgms_dna_history_*`.
+- **DNA history counters count on the node that removes.** In a cluster only
+  the node that holds the maintenance lease sweeps, so the counters of the other
+  nodes do not move. On SQLite the removed records include those that go after a
+  store. That a node loses the lease or stops during a sweep does not by itself
+  count as a failure. See
+  [DNA History Retention](../architecture/controller-operating-model.md#dna-history-retention).
 - **Command signals cover every command, on the node that delivers it.**
   `cfgms_command_send_total` and `cfgms_command_completion_seconds` count every
   command a controller node hands to a steward, whichever component sent it,

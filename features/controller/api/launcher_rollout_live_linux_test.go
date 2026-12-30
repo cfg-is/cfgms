@@ -107,3 +107,21 @@ func liveGuardSettled() (bool, string) {
 	}
 	return true, ""
 }
+
+// liveScanRoots are the folders a full removal is checked in. /run is systemd's
+// own state of a unit and empties at the next boot.
+func liveScanRoots([]string) []string {
+	return []string{"/etc", "/opt", "/usr/local", "/usr/lib/systemd", "/var", "/root", "/tmp"}
+}
+
+// liveLeftovers names what a full removal left that is not a path.
+func liveLeftovers() []string {
+	var left []string
+	if _, err := user.Lookup(liveServiceUser); err == nil {
+		left = append(left, "account "+liveServiceUser)
+	}
+	if _, err := user.LookupGroup(liveServiceUser); err == nil {
+		left = append(left, "group "+liveServiceUser)
+	}
+	return left
+}

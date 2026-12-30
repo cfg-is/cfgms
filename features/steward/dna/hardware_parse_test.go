@@ -36,7 +36,7 @@ func TestSplitCSVLine(t *testing.T) {
 func TestParseCIMComputerSystem(t *testing.T) {
 	csv := "\"Manufacturer\",\"Model\",\"TotalPhysicalMemory\"\r\n\"HP\",\"HP ProDesk 600 G5 SFF\",\"34123063296\"\r\n"
 	a := map[string]string{}
-	parseCIMComputerSystem(csv, a)
+	setComputerSystemAttributes(cimRecords(csv), a)
 	assert.Equal(t, "HP", a["system_manufacturer"])
 	assert.Equal(t, "HP ProDesk 600 G5 SFF", a["system_model"])
 	assert.Equal(t, "31.78 GB", a["system_total_memory"])
@@ -44,7 +44,7 @@ func TestParseCIMComputerSystem(t *testing.T) {
 	// Header-only / empty / malformed → no attributes, no panic.
 	for _, bad := range []string{"", "\"Manufacturer\",\"Model\",\"TotalPhysicalMemory\"\r\n", "\"x\",\"y\"\r\n\"a\",\"b\"\r\n"} {
 		m := map[string]string{}
-		require.NotPanics(t, func() { parseCIMComputerSystem(bad, m) })
+		require.NotPanics(t, func() { setComputerSystemAttributes(cimRecords(bad), m) })
 		assert.Empty(t, m)
 	}
 }
@@ -52,7 +52,7 @@ func TestParseCIMComputerSystem(t *testing.T) {
 func TestParseCIMBIOS(t *testing.T) {
 	csv := "\"Manufacturer\",\"ReleaseDate\",\"SMBIOSBIOSVersion\"\r\n\"HP\",\"1/11/2026 7:00:00 PM\",\"R07 Ver. 02.25.00\"\r\n"
 	a := map[string]string{}
-	parseCIMBIOS(csv, a)
+	setBIOSAttributes(cimRecords(csv), a)
 	assert.Equal(t, "HP", a["bios_manufacturer"])
 	assert.Equal(t, "1/11/2026 7:00:00 PM", a["bios_release_date"])
 	assert.Equal(t, "R07 Ver. 02.25.00", a["bios_version"])

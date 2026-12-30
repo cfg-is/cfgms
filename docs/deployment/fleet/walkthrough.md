@@ -561,11 +561,17 @@ $tokenFile = Join-Path $dir "registration-token.txt"
 Set-Content -Path $tokenFile -Value "<registration-token>" -NoNewline
 icacls $tokenFile /setowner "*S-1-5-32-544"
 
-.\cfgms-steward.exe install `
-  --regtoken-file $tokenFile `
-  --controller-url https://<CONTROLLER_IP>:9080 `
-  --controller-ca .\installer\ca.crt `
-  --fingerprint (Get-Content .\installer\ca.fingerprint)
+# An install with an empty fingerprint would not check the certificate
+$fingerprint = Get-Content .\installer\ca.fingerprint
+if ($fingerprint) {
+  .\cfgms-steward.exe install `
+    --regtoken-file $tokenFile `
+    --controller-url https://<CONTROLLER_IP>:9080 `
+    --controller-ca .\installer\ca.crt `
+    --fingerprint "$fingerprint"
+} else {
+  Write-Error "Nothing was installed: installer\ca.fingerprint is missing or empty."
+}
 Remove-Item -Force $tokenFile
 ```
 
@@ -1030,10 +1036,14 @@ with that token.
 On the endpoint being decommissioned:
 
 ```bash
-# Stop and remove the service; --purge also removes the binary.
+# Stop and remove the service; --purge also removes the binary, --all also the
+# other folders and files of the agent, with the device's identity.
 # Run it from the directory of the install bundle.
-sudo ./cfgms-steward uninstall --purge
+sudo ./cfgms-steward uninstall --purge --all
 ```
+
+[Remove the agent from a device by hand](../../administration/steward-management.md#remove-the-agent-from-a-device-by-hand)
+lists what each form removes and what stays.
 
 The steward's registration record remains in the controller until it is decommissioned
 with `cfg steward decommission <selector>`, which calls `DELETE /api/v1/stewards/{id}`

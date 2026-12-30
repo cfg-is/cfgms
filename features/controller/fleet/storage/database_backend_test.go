@@ -544,3 +544,48 @@ func TestNewDatabaseBackend_DatabaseURLFromFile(t *testing.T) {
 	require.NoError(t, err, "NewDatabaseBackend must resolve the DSN from CFGMS_DNA_DATABASE_URL_FILE")
 	defer backend.Close() //nolint:errcheck
 }
+
+// TestDatabaseBackend_PruneAfterStoreRemovesNothing calls what Store starts in the
+// background: on PostgreSQL it leaves a device that is over the limits alone, and a sweep
+// then removes the old record.
+func TestDatabaseBackend_PruneAfterStoreRemovesNothing(t *testing.T) {
+	skipIfDatabaseUnavailable(t)
+	dsn := buildDNATestDSN()
+	dropDNATables(t, dsn)
+
+	cfg := DefaultConfig()
+	cfg.Backend = BackendDatabase
+	cfg.DatabaseURL = dsn
+	mgr, err := NewManager(cfg, logging.NewNoopLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, mgr.Close()) })
+
+	ctx := context.Background()
+	const deviceID = "over-the-age-limit"
+	versions := func() []int64 {
+		records, err := mgr.storage.(*DatabaseBackend).retentionRecords(ctx, historyTable, deviceID)
+		require.NoError(t, err)
+		var found []int64
+		for _, r := range records {
+			found = append(found, r.version)
+		}
+		return found
+	}
+	for version, days := range []int{200, 0} {
+		require.NoError(t, mgr.storage.StoreRecord(ctx, &DNARecord{
+			DeviceID:    deviceID,
+			DNA:         &commonpb.DNA{Id: deviceID},
+			StoredAt:    daysAgo(days),
+			ContentHash: fmt.Sprintf("hash-%d", version+1),
+			Version:     int64(version + 1),
+			ShardID:     "default",
+		}, nil))
+	}
+
+	mgr.pruneAfterStore(ctx, deviceID)
+	assert.ElementsMatch(t, []int64{1, 2}, versions())
+
+	assert.Equal(t, SweepResult{Records: 1, Devices: 1}, sweep(t, mgr))
+	assert.Equal(t, []int64{2}, versions())
+	requireCurrent(t, mgr, deviceID, 2)
+}

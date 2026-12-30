@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
+  module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
+  account on Linux, and the installer registration on Windows and macOS. The device's identity goes
+  last, and only when the steps before it succeeded. What modules configured on the device stays.
+  Next to a controller only the steward's own files go. On a Linux or macOS host with a controller,
+  `uninstall --purge` now removes only the launcher's own files below `/opt/cfgms`.
 - `cfg steward run-result` shows each device's exit code, output and error text under the job
   table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
   device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB
@@ -313,6 +319,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The controller removes a historical DNA record of a device when it is older than 90 days, or when
+  the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
+  same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
+  device is never removed; before, SQLite removed it when the device was silent for 90 days. Two new
+  counters, `cfgms_dna_history_removed_records_total` and `cfgms_dna_history_sweep_failures_total`,
+  show the work. Upgrading: on PostgreSQL the first sweep, minutes after the start of the new
+  version, removes the older history for good. To keep that history, make a database backup before
+  the upgrade. PostgreSQL uses the freed space again but does not give it back to the operating system.
 - The controller's file log keeps the entries that stewards send in files with the prefix
   `steward-events`, beside its own log files with `file_prefix` (Epic #7443). `max_files` holds for
   each of the two sets, so the log directory can hold twice as many files. `GET
@@ -568,6 +582,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The controller never advertises a wildcard transport address to stewards (Issue #7513).
+  `transport.listen_addr` written as `[::]:4433` or `:4433` is treated like `0.0.0.0:4433`: the
+  external address (`transport.external_address`, else `CFGMS_EXTERNAL_HOSTNAME`) replaces it, and
+  the controller refuses to start when there is none, when it is a wildcard itself or holds a port
+  or a URL, or when the wildcard bind has no port. An external IPv6 literal, with or without
+  brackets, is advertised as `[2001:db8::10]:4433` and is an IP address in the transport
+  certificate. **Action:** if `listen_addr` is `[::]:<port>` or `:<port>`, set one of the two
+  before the upgrade; with any wildcard bind, write it without a port. For `cfg controller upgrade
+  restart`, give `cfg` the variables of the service: the candidate runs in its environment.
+  `cfgms-controller --listen-transport-addr :4434` changes only the port and keeps the configured
+  host, so the candidate of a controller on a specific address needs no external address.
 - `cfgms-steward status` shows the controller address of the installed service, and says whether it
   comes from the service or is built into the binary (Issue #7421). It showed only the built-in one,
   so a steward installed with `--controller-url` was reported with none. A new `Controller CA:` line
@@ -784,10 +809,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Windows device without `wmic` reports the processor name, manufacturer, clock speed and core
   counts and the total memory in its DNA (Epic #6542). On a Windows host with more than one
   processor socket the core counts are the sum over all sockets, and with `wmic` the processor
-  manufacturer and the clock speed are no longer exchanged. Windows and macOS devices report the
+  manufacturer and the clock speed are no longer exchanged. With `wmic`, a comma in the
+  processor or BIOS texts or in the manufacturer or model of the computer no longer moves values into
+  other attributes. Windows and macOS devices report the
   serial number of the machine (`system_serial_number`), and macOS devices the manufacturer
-  (`system_manufacturer`). A placeholder that the firmware gives in place of a serial number, such
-  as "To Be Filled By O.E.M.", is no longer reported as one.
+  (`system_manufacturer`). `system_serial_number` is left out when it holds only
+  zeros or one of eight known placeholder texts of firmware, such as "To Be Filled By O.E.M.".
 
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
   heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry

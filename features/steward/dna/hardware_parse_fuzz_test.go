@@ -75,7 +75,7 @@ func FuzzParseCIMComputerSystem(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, csv string) {
 		attrs := map[string]string{}
-		parseCIMComputerSystem(csv, attrs)
+		setComputerSystemAttributes(cimRecords(csv), attrs)
 	})
 }
 
@@ -99,7 +99,7 @@ func FuzzParseCIMMemoryModules(f *testing.F) {
 	})
 }
 
-// FuzzHardwareFactParsers fuzzes the header-keyed wmic/CIM parsers and the ioreg
+// FuzzHardwareFactParsers fuzzes the wmic and CIM records and the ioreg
 // parser; only crash-freedom matters.
 func FuzzHardwareFactParsers(f *testing.F) {
 	for _, s := range []string{wmicCPUTwoSockets, cimCPUTwoSockets, wmicBIOS, cimBIOS, ioregPlatform, ""} {
@@ -107,11 +107,13 @@ func FuzzHardwareFactParsers(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, in string) {
-		for _, parse := range []func(string, map[string]string){
-			parseWMICCPU, parseCIMCPU, parseWMICTotalMemory, parseCIMTotalMemory,
-			parseWMICBIOS, parseCIMBIOS, parseIORegPlatform,
-		} {
-			parse(in, map[string]string{})
+		parseIORegPlatform(in, map[string]string{})
+		for _, records := range [][]map[string]string{wmicRecords(in), cimRecords(in)} {
+			for _, set := range []func([]map[string]string, map[string]string){
+				setComputerSystemAttributes, setCPUAttributes, setTotalMemory, setBIOSAttributes,
+			} {
+				set(records, map[string]string{})
+			}
 		}
 	})
 }

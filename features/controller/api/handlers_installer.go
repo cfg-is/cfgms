@@ -913,9 +913,12 @@ func readmeSteps(platform, arch, binary, launcher string) string {
 			"   that grants access to those two only.\n" +
 			readmeFingerprintStep +
 			"5. In an elevated PowerShell, in " + platform + "-" + arch + "\\, run:\n" +
-			"   .\\" + binary + " install --regtoken-file <token-file> `\n" +
-			"     --controller-url https://<controller>:9080 `\n" +
-			"     --controller-ca ..\\ca.crt --fingerprint (Get-Content ..\\ca.fingerprint)\n" +
+			"   $fp = Get-Content ..\\ca.fingerprint\n" +
+			"   if ($fp) {\n" +
+			"     .\\" + binary + " install --regtoken-file <token-file> `\n" +
+			"       --controller-url https://<controller>:9080 `\n" +
+			"       --controller-ca ..\\ca.crt --fingerprint \"$fp\"\n" +
+			"   } else { Write-Error \"Nothing was installed: ca.fingerprint is missing or empty.\" }\n" +
 			"6. Delete the token file.\n" +
 			readmeModules(`C:\Program Files\CFGMS\modules`)
 	}

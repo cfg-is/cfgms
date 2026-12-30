@@ -18,10 +18,11 @@ import (
 //
 // CIM CSV differs from `wmic /format:csv`: fields are double-quoted, there is no
 // leading "Node" (hostname) column, and the column order is the Select-Object
-// order rather than alphabetical. The CPU, total-memory and BIOS parsers find
-// columns by header name and so serve both formats; the others expect a specific
-// Select-Object order (documented per function) and populate the same attribute
-// keys as their wmic primary parser.
+// order rather than alphabetical. The computer-system, CPU, total-memory and BIOS
+// facts are written from records keyed by property name, which cimRecords reads from
+// this output and wmicRecords from `wmic ... /value`. The other CIM parsers expect a
+// specific Select-Object order (documented per function) and populate the same
+// attribute keys as their wmic primary parser.
 
 // splitCSVLine splits one ConvertTo-Csv line into unquoted fields, honoring
 // double-quoted fields, embedded commas, and "" escaped quotes (RFC 4180).
@@ -70,26 +71,17 @@ func cimDataRows(csv string) [][]string {
 	return rows
 }
 
-// parseCIMComputerSystem parses Win32_ComputerSystem selected as
-// Manufacturer,Model,TotalPhysicalMemory. Mirrors parseWMIComputerSystemOutput.
-func parseCIMComputerSystem(csv string, attributes map[string]string) {
-	rows := cimDataRows(csv)
-	if len(rows) == 0 {
+// setComputerSystemAttributes writes manufacturer, model and total memory from
+// Win32_ComputerSystem.
+func setComputerSystemAttributes(records []map[string]string, attributes map[string]string) {
+	if len(records) == 0 {
 		return
 	}
-	f := rows[0]
-	if len(f) >= 3 {
-		if f[0] != "" {
-			attributes["system_manufacturer"] = f[0]
-		}
-		if f[1] != "" {
-			attributes["system_model"] = f[1]
-		}
-		if f[2] != "" {
-			if total, err := strconv.ParseInt(f[2], 10, 64); err == nil {
-				attributes["system_total_memory"] = fmt.Sprintf("%.2f GB", float64(total)/1024/1024/1024)
-			}
-		}
+	first := records[0]
+	setIfPresent(attributes, "system_manufacturer", first["Manufacturer"])
+	setIfPresent(attributes, "system_model", first["Model"])
+	if total, err := strconv.ParseInt(first["TotalPhysicalMemory"], 10, 64); err == nil {
+		attributes["system_total_memory"] = fmt.Sprintf("%.2f GB", float64(total)/1024/1024/1024)
 	}
 }
 
@@ -110,31 +102,22 @@ func cimRecords(csv string) []map[string]string {
 	return records
 }
 
-// wmicRecords returns each data row of `wmic /format:csv` output keyed by the
-// header names. wmic quotes nothing, so a comma inside a value adds fields;
-// those are joined back into freeTextColumn, the column that can hold a comma.
-func wmicRecords(output, freeTextColumn string) []map[string]string {
-	var header []string
+// wmicRecords returns the records of `wmic ... /value` output, one `Name=value` line for
+// each property. A comma in a value is part of the value. A name that comes again starts
+// the next record.
+func wmicRecords(output string) []map[string]string {
 	var records []map[string]string
-	for _, raw := range strings.Split(output, "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
+	var current map[string]string
+	for _, line := range strings.Split(output, "\n") {
+		name, value, found := strings.Cut(strings.TrimSpace(line), "=")
+		if !found {
 			continue
 		}
-		fields := strings.Split(line, ",")
-		if header == nil {
-			header = fields
-			continue
+		if _, again := current[name]; again || current == nil {
+			current = map[string]string{}
+			records = append(records, current)
 		}
-		extra := len(fields) - len(header)
-		for i, name := range header {
-			if extra > 0 && name == freeTextColumn {
-				joined := strings.Join(fields[i:i+extra+1], ",")
-				fields = append(append(fields[:i:i], joined), fields[i+extra+1:]...)
-				break
-			}
-		}
-		records = append(records, csvRecord(header, fields))
+		current[name] = strings.TrimSpace(value)
 	}
 	return records
 }
@@ -155,16 +138,6 @@ func setIfPresent(attributes map[string]string, key, value string) {
 	if value != "" {
 		attributes[key] = value
 	}
-}
-
-// parseWMICCPU parses `wmic cpu get ... /format:csv` output.
-func parseWMICCPU(output string, attributes map[string]string) {
-	setCPUAttributes(wmicRecords(output, "Name"), attributes)
-}
-
-// parseCIMCPU parses Win32_Processor output from ConvertTo-Csv.
-func parseCIMCPU(csv string, attributes map[string]string) {
-	setCPUAttributes(cimRecords(csv), attributes)
 }
 
 // setCPUAttributes writes the CPU facts. Win32_Processor has one row per socket:
@@ -199,17 +172,7 @@ func sumColumn(records []map[string]string, column string) string {
 	return strconv.FormatUint(total, 10)
 }
 
-// parseWMICTotalMemory parses TotalPhysicalMemory from wmic output.
-func parseWMICTotalMemory(output string, attributes map[string]string) {
-	setTotalMemory(wmicRecords(output, ""), attributes)
-}
-
-// parseCIMTotalMemory parses TotalPhysicalMemory from Win32_ComputerSystem
-// ConvertTo-Csv output.
-func parseCIMTotalMemory(csv string, attributes map[string]string) {
-	setTotalMemory(cimRecords(csv), attributes)
-}
-
+// setTotalMemory writes the total memory from Win32_ComputerSystem.
 func setTotalMemory(records []map[string]string, attributes map[string]string) {
 	if len(records) == 0 {
 		return
@@ -222,16 +185,7 @@ func setTotalMemory(records []map[string]string, attributes map[string]string) {
 	attributes["memory_total_gb"] = fmt.Sprintf("%.2f", float64(total)/1024/1024/1024)
 }
 
-// parseWMICBIOS parses `wmic bios get ... /format:csv` output.
-func parseWMICBIOS(output string, attributes map[string]string) {
-	setBIOSAttributes(wmicRecords(output, "Manufacturer"), attributes)
-}
-
-// parseCIMBIOS parses Win32_BIOS output from ConvertTo-Csv.
-func parseCIMBIOS(csv string, attributes map[string]string) {
-	setBIOSAttributes(cimRecords(csv), attributes)
-}
-
+// setBIOSAttributes writes the BIOS facts and the serial number from Win32_BIOS.
 func setBIOSAttributes(records []map[string]string, attributes map[string]string) {
 	if len(records) == 0 {
 		return
