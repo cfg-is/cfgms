@@ -621,6 +621,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Take names that the steward installer provides, such as `firewall`, off the list first: resources
   of such a module fail while it is listed. A module that cannot be installed is reported as `ERROR`
   also when no resource uses it, and one install ends after 15 minutes at the latest.
+- A new module version takes effect without a steward restart (Epic #6542). The steward ends the
+  old module process after its current call and the next use starts the new version. A module whose
+  call does not end within 2 minutes, or that is in use and whose new version does not start, is
+  reported as `ERROR`, and the next apply tries again. A module process that ended by itself is started again at the next
+  use. The module processes of a steward stop when it disconnects.
 - A workflow step that runs another workflow and waits for it (`workflow`, `error_workflow` and every
   `composite` strategy) ends only after that run has ended, also when a timeout or a failed component
   cancels it (Epic #6900). It returned at the cancel, so the cancelled run could still be going while
@@ -761,6 +766,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role selector needs cannot be read. The steward keeps its configuration in force and pulls again
   (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
   pull until that DNA can be read again or the steward syncs its DNA.
+
+- While the DNA of one steward is written to the durable store, a controller node goes on recording
+  heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry
+  read of the node waited for that write. The DNA syncs of one steward still run one after the
+  other, and a status change of a steward (`tampered`, for example) made through the node while its
+  DNA is synced takes effect in the node's registry, and is stored with the DNA, after that write.
 
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no

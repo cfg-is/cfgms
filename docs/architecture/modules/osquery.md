@@ -88,11 +88,13 @@ verdicts, from the strictest to the most open. A table with no entry is refused.
 | Safe | a query of a caller whose set holds the table may use it |
 
 A table is closed when it says nothing about the device here (event tables, which need event
-collection; tables about the query tool, except `osquery_info`; `example`, `chocolatey_packages` and `prometheus_metrics`, which lack
-their input here), when it sends a request to a place or with text that the asker chooses (`curl`,
-`curl_certificate`, `windows_eventlog`, `shadow`, `lxd_instance_config`, `lxd_instance_devices`),
-or when it makes the device write files or run code (`carves`; `windows_crashes`, which downloads
-debug symbols into a folder). On Windows a path that the asker chooses can be a network path, and
+collection; tables about the query tool, except `osquery_info`; `chocolatey_packages` and
+`prometheus_metrics`, which lack their input here; `example`, which is no real table), when it sends a
+request to a place or with text that the asker chooses (`curl`, `curl_certificate`,
+`windows_eventlog`, `shadow`, `lxd_instance_config`, `lxd_instance_devices`, and `mdfind` and
+`windows_search`, which pass the text to the search service of the device), or when it makes the device
+write files or run code (`carves`; `windows_crashes`, which downloads debug symbols into a folder).
+On Windows a path that the asker chooses can be a network path, and
 the device would sign in to that machine, so `authenticode` and `ntfs_acl_permissions` are closed.
 `programs` is closed as well: the DNA of a Windows device holds its installed software, so no query
 is needed.
@@ -118,14 +120,14 @@ The entry of a table in `tables.go` applies to every platform that has it. A sec
 - **Linux, risky:** `groups` and `user_groups`. Without a condition they can ask the directory
   server for every account.
 
-The general list has 295 tables: 198 safe, 55 risky and 42 closed. 66 tables are risky on at least
+The general list has 295 tables: 198 safe, 53 risky and 44 closed. 64 tables are risky on at least
 one platform; 11 of them are safe on another one. Counted over the tables that each platform has:
 
 | Platform | Safe | Risky | Closed |
 |---|---|---|---|
 | Linux | 102 | 38 | 27 |
-| macOS | 132 | 40 | 21 |
-| Windows | 69 | 25 | 29 |
+| macOS | 132 | 39 | 22 |
+| Windows | 69 | 24 | 30 |
 
 No safe table lets text of the asker choose a place on the network that the device contacts. The
 operating system may ask the directory of a joined device for the name of an account; on Windows

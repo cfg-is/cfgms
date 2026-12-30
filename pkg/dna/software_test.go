@@ -4,6 +4,7 @@
 package dna
 
 import (
+	"encoding/binary"
 	"strings"
 	"testing"
 
@@ -76,6 +77,29 @@ func TestDecodeSoftwareInventory_RefusesHostileFragment(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			_, err := DecodeSoftwareInventory(encodeSoftware(t, s))
 			assert.Error(t, err)
+		})
+	}
+
+	long := strings.Repeat("k", 4096)
+	// A canonical map whose only entry has a long key and an unknown value tag.
+	malformed := binary.BigEndian.AppendUint32(nil, 1)
+	malformed = binary.BigEndian.AppendUint32(malformed, uint32(len(long)))
+	malformed = append(append(malformed, long...), '?')
+	topLevel := state([]interface{}{}, 0, true)
+	topLevel[long] = long
+	unknownInEntry := entry("a")
+	unknownInEntry[long] = long
+
+	for name, b := range map[string][]byte{
+		"unknown top-level key":      encodeSoftware(t, topLevel),
+		"unknown key of an entry":    encodeSoftware(t, one(unknownInEntry)),
+		"malformed under a long key": malformed,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := DecodeSoftwareInventory(b)
+			require.Error(t, err)
+			assert.NotContains(t, err.Error(), long[:65])
+			assert.Less(t, len(err.Error()), 200)
 		})
 	}
 

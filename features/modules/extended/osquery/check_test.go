@@ -333,10 +333,9 @@ var acceptedSteering = []string{
 	"extended_attributes.path", "extended_attributes.directory", "file.path", "file.directory",
 	"hash.path", "hash.directory", "keychain_items.path",
 	"magic.path", "magic.magic_db_files",
-	"mdfind.query", "mdls.path", "mdls.valuetype", "nvram.name", "package_bom.path", "plist.path",
+	"mdls.path", "mdls.valuetype", "nvram.name", "package_bom.path", "plist.path",
 	"registry.key", "shell_history.uid", "signature.path", "signature.hash_resources", "signature.hash_executable",
 	"ssh_configs.uid", "system_controls.oid", "system_controls.subsystem", "system_profiler.data_type",
-	"windows_search.query", "windows_search.max_results",
 	"yara_file.path", "yara_file.sig_group", "yara_file.sigrule",
 	"yara_process.pid", "yara_process.sig_group", "yara_process.sigrule",
 }
@@ -559,10 +558,10 @@ func requireHiddenRefused(t *testing.T, platform string, allowed []string, table
 var closedTables = strings.Fields(`
 	apparmor_events authenticode bpf_process_events bpf_socket_events carves chocolatey_packages curl
 	curl_certificate disk_events dns_lookup_events es_process_events es_process_file_events example file_events
-	hardware_events lxd_instance_config lxd_instance_devices ntfs_acl_permissions ntfs_journal_events osquery_events osquery_extensions osquery_flags
+	hardware_events lxd_instance_config lxd_instance_devices mdfind ntfs_acl_permissions ntfs_journal_events osquery_events osquery_extensions osquery_flags
 	osquery_packs osquery_registry osquery_schedule powershell_events process_etw_events process_events
 	process_file_events programs prometheus_metrics seccomp_events selinux_events shadow socket_events
-	syslog_events user_events user_interaction_events windows_crashes windows_eventlog windows_events yara_events`)
+	syslog_events user_events user_interaction_events windows_crashes windows_eventlog windows_events windows_search yara_events`)
 
 // Every table that is not safe is refused to a caller who allows everything,
 // with its verdict and reason.

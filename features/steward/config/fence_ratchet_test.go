@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -196,13 +197,15 @@ func TestFenceRatchet_SaveOfTheStoredTermWritesNothing(t *testing.T) {
 	dir := t.TempDir()
 	r := NewFenceRatchet(dir)
 	require.NoError(t, r.Save(true, 9))
+	past := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(r.filePath(), past, past))
 	before, err := os.Stat(r.filePath())
 	require.NoError(t, err)
 
 	require.NoError(t, r.Save(true, 9))
 	after, err := os.Stat(r.filePath())
 	require.NoError(t, err)
-	assert.True(t, os.SameFile(before, after), "a write replaces the file")
+	assert.Equal(t, before.ModTime(), after.ModTime(), "a write replaces the file by a new one")
 
 	require.NoError(t, r.Save(true, 10))
 	_, term, err := NewFenceRatchet(dir).Load()
