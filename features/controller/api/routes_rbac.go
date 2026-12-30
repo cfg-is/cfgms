@@ -29,6 +29,7 @@ func registerRBACRoutes(s *Server, api *mux.Router) {
 	// The query set of a role, changed alone. It takes the permission, and so the
 	// presence tap, of a role update.
 	rbac.Handle("/roles/{id}/query-set", s.requirePermission("rbac", "update-role")(http.HandlerFunc(s.handleSetRoleQuerySet))).Methods("PUT")
+	rbac.Handle("/roles/{id}/query-limit", s.requirePermission("rbac", "update-role")(http.HandlerFunc(s.handleSetRoleQueryLimit))).Methods("PUT")
 
 	// Query sets
 	rbac.Handle("/query-sets", s.requirePermission("rbac", "list-query-sets")(http.HandlerFunc(s.handleListQuerySets))).Methods("GET")
