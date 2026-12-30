@@ -42,8 +42,9 @@ func show(word string) string {
 //     strings in single quotes and a fixed list of signs.
 //   - It is one SELECT, with at most 8 SELECTs in all and 4 inside each other.
 //     Keywords and functions come from fixed lists.
-//   - Each table is reviewed as safe, exists on the platform and is in
-//     allowedTables.
+//   - Each table is reviewed as safe or risky, exists on the platform and is in
+//     allowedTables. A risky one is also in opened, the tables that a person
+//     opened for the caller. A closed table is refused in every case.
 //   - Columns that steer what a table reads (NoName in the review) are not named,
 //     as a column, an alias or a string, and get no other name.
 //   - Columns that no query may read (NoRead) are not named either, and a query over
@@ -53,7 +54,7 @@ func show(word string) string {
 //
 // Every refusal wraps ErrQueryRefused and holds no text of the query except
 // single words.
-func CheckQuery(platform string, allowedTables []string, query string) (*CheckedQuery, error) {
+func CheckQuery(platform string, allowedTables []string, query string, opened ...string) (*CheckedQuery, error) {
 	tokens, err := readQuery(query)
 	if err != nil {
 		return nil, err
@@ -62,7 +63,7 @@ func CheckQuery(platform string, allowedTables []string, query string) (*Checked
 	if err != nil {
 		return nil, err
 	}
-	tables, err := resolveTables(platform, allowedTables, shape.tables)
+	tables, err := resolveTables(platform, allowedTables, opened, shape.tables)
 	if err != nil {
 		return nil, err
 	}
@@ -73,16 +74,28 @@ func CheckQuery(platform string, allowedTables []string, query string) (*Checked
 	if len(text) > maxQuerySize {
 		return nil, refuse("the query is longer than %d bytes with one space between its parts", maxQuerySize)
 	}
-	opened, err := compileQuery(context.Background(), platform, text, tables)
+	compiled, err := compileQuery(context.Background(), platform, text, tables)
 	if errors.Is(err, ErrQueryRefused) {
 		return nil, err
 	}
 	if err != nil {
 		return nil, compileRefusal(err, tokens)
 	}
-	names := slices.Concat(opened, slices.Collect(maps.Keys(tables)))
+	names := slices.Concat(compiled, slices.Collect(maps.Keys(tables)))
 	slices.Sort(names)
-	return &CheckedQuery{sql: text, tables: slices.Compact(names)}, nil
+	names = slices.Compact(names)
+	return &CheckedQuery{sql: text, tables: names, risky: riskyOf(platform, names)}, nil
+}
+
+// riskyOf returns the names of the tables that are risky on the platform.
+func riskyOf(platform string, names []string) []string {
+	var risky []string
+	for _, name := range names {
+		if review, _ := reviewFor(platform, name); review.Verdict == VerdictRisky {
+			risky = append(risky, name)
+		}
+	}
+	return risky
 }
 
 // readQuery checks the size and the encoding, splits the query into tokens and
@@ -103,7 +116,7 @@ func readQuery(query string) ([]token, error) {
 
 // resolveTables returns the schema of each table of the query, or refuses the
 // first one that may not be used.
-func resolveTables(platform string, allowed, names []string) (map[string]schemaTable, error) {
+func resolveTables(platform string, allowed, opened, names []string) (map[string]schemaTable, error) {
 	schema, err := pinnedSchema()
 	if err != nil {
 		return nil, refuse("the table schema of this build cannot be read")
@@ -114,7 +127,7 @@ func resolveTables(platform string, allowed, names []string) (map[string]schemaT
 	tables := map[string]schemaTable{}
 	for _, name := range names {
 		table, ok := schema[name]
-		if err := checkTable(name, ok && slices.Contains(table.Platforms, platform), platform, allowed); err != nil {
+		if err := checkTable(name, ok && slices.Contains(table.Platforms, platform), platform, allowed, opened); err != nil {
 			return nil, err
 		}
 		tables[name] = table
@@ -122,17 +135,20 @@ func resolveTables(platform string, allowed, names []string) (map[string]schemaT
 	return tables, nil
 }
 
-func checkTable(name string, exists bool, platform string, allowed []string) error {
+func checkTable(name string, exists bool, platform string, allowed, opened []string) error {
 	review, reviewed := reviewFor(platform, name)
+	named := func(a string) bool { return strings.EqualFold(a, name) }
 	switch {
 	case !reviewed:
 		return refuse("the table %s does not exist or was not reviewed", show(name))
-	case review.Verdict != VerdictSafe:
-		return refuse("the table %s is blocked: %s", show(name), review.Reason)
+	case review.Verdict != VerdictSafe && review.Verdict != VerdictRisky:
+		return refuse("the table %s is closed: %s", show(name), review.Reason)
 	case !exists:
 		return refuse("the table %s does not exist on %s", show(name), platform)
-	case !slices.ContainsFunc(allowed, func(a string) bool { return strings.EqualFold(a, name) }):
+	case !slices.ContainsFunc(allowed, named):
 		return refuse("the table %s is not in your set of tables", show(name))
+	case review.Verdict == VerdictRisky && !slices.ContainsFunc(opened, named):
+		return refuse("the table %s is risky and was not opened for your query set: %s", show(name), review.Reason)
 	}
 	return nil
 }

@@ -35,6 +35,7 @@ func querySetRecordContract(t *testing.T, ctx context.Context, store RBACStore, 
 		ID: "set-1-" + suffix, TenantID: tenant, Name: "Helpdesk", Description: "desk",
 		FactKinds: []string{"os", "processes"}, Tables: []string{"processes"}, AllowRaw: true,
 		Version: 1, CreatedAt: now, UpdatedAt: now,
+		Openings: []QuerySetOpening{contractOpening("shell_history", now), contractOpening("authorized_keys", now)},
 	}
 	require.NoError(t, store.StoreQuerySet(ctx, set))
 	assert.ErrorIs(t, store.StoreQuerySet(ctx, set), ErrQuerySetVersionConflict, "a second create of the ID")
@@ -46,25 +47,39 @@ func querySetRecordContract(t *testing.T, ctx context.Context, store RBACStore, 
 	got.CreatedAt, got.UpdatedAt = now, now
 	assert.Equal(t, set, got)
 
+	listed, err := store.ListQuerySets(ctx, tenant)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Equal(t, set.Openings, listed[0].Openings, "ListQuerySets")
+
+	changed := *set
+	changed.Version, changed.Openings = 2, []QuerySetOpening{contractOpening("process_envs", now.Add(time.Minute))}
+	require.NoError(t, store.StoreQuerySet(ctx, &changed))
+	got, err = store.GetQuerySet(ctx, set.ID)
+	require.NoError(t, err)
+	assert.Equal(t, changed.Openings, got.Openings, "an update replaces the openings")
+
 	next := *set
+	next.Openings = nil
 	next.Name, next.FactKinds, next.Tables, next.AllowRaw = "Desk", nil, nil, false
-	next.Version, next.UpdatedAt = 2, now.Add(time.Second)
+	next.Version, next.UpdatedAt = 3, now.Add(time.Second)
 	next.CreatedAt = now.Add(time.Hour)
 	require.NoError(t, store.StoreQuerySet(ctx, &next))
 	got, err = store.GetQuerySet(ctx, set.ID)
 	require.NoError(t, err)
 	assert.Equal(t, "Desk", got.Name)
-	assert.Equal(t, int64(2), got.Version)
+	assert.Equal(t, int64(3), got.Version)
 	assert.False(t, got.AllowRaw)
 	assert.Empty(t, got.FactKinds)
 	assert.Empty(t, got.Tables)
+	assert.Empty(t, got.Openings, "an update without openings removes them")
 	assert.True(t, got.CreatedAt.Equal(now), "an update keeps the creation time")
 
 	stale := *set
-	stale.Name, stale.Version = "Stale", 2
+	stale.Name, stale.Version = "Stale", 3
 	assert.ErrorIs(t, store.StoreQuerySet(ctx, &stale), ErrQuerySetVersionConflict, "a lost update")
 	moved := next
-	moved.TenantID, moved.Version = other, 3
+	moved.TenantID, moved.Version = other, 4
 	assert.ErrorIs(t, store.StoreQuerySet(ctx, &moved), ErrQuerySetVersionConflict, "a set does not change its tenant")
 
 	later := next
@@ -77,6 +92,7 @@ func querySetRecordContract(t *testing.T, ctx context.Context, store RBACStore, 
 	require.NoError(t, err)
 	require.Len(t, mine, 1)
 	assert.Equal(t, set.ID, mine[0].ID)
+	assert.Empty(t, mine[0].Openings)
 	all, err := store.ListQuerySets(ctx, "")
 	require.NoError(t, err)
 	var ids []string
@@ -90,6 +106,16 @@ func querySetRecordContract(t *testing.T, ctx context.Context, store RBACStore, 
 	_, err = store.GetQuerySet(ctx, set.ID)
 	assert.ErrorIs(t, err, ErrQuerySetNotFound)
 	assert.ErrorIs(t, store.DeleteQuerySet(ctx, set.ID), ErrQuerySetNotFound)
+}
+
+// contractOpening returns an opening of the table with every field set.
+func contractOpening(table string, at time.Time) QuerySetOpening {
+	return QuerySetOpening{
+		Table: table, OpenedBy: "account-1", OpenedAt: at, Nonce: "nonce-" + table,
+		ExpiresAt:    at.Add(5 * time.Minute),
+		CredentialID: []byte{0x00, 0x01, 0xff}, AuthenticatorData: []byte{0x02, 0x00},
+		ClientDataJSON: []byte(`{"type":"webauthn.get"}`), Signature: []byte{0xde, 0xad},
+	}
 }
 
 // querySetNameContract verifies that a name is unique in its tenant, ignoring case.

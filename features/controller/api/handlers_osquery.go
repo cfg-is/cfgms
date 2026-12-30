@@ -31,7 +31,7 @@ import (
 // checks the SQL again before it runs it. The queries of one request share one
 // budget for the rows of their answers.
 type stewardOsqueryDispatcher interface {
-	QuerySteward(ctx context.Context, stewardID string, query *osquerymodule.CheckedQuery, budget *stewardosquery.Budget) (*stewardosquery.Answer, error)
+	QuerySteward(ctx context.Context, stewardID string, query *osquerymodule.CheckedQuery, openings *stewardosquery.Openings, budget *stewardosquery.Budget) (*stewardosquery.Answer, error)
 }
 
 // maxLiveOsqueryQuestions bounds the requests that ask stewards at the same time on
@@ -301,7 +301,7 @@ func (s *Server) fanOutOsqueryQuery(ctx context.Context, stewards []fleet.Stewar
 			check := checks[platform]
 			err := check.err
 			if err == nil {
-				answer, err = s.osqueryDispatcher.QuerySteward(ctx, sr.ID, check.query, budget)
+				answer, err = s.osqueryDispatcher.QuerySteward(ctx, sr.ID, check.query, nil, budget)
 			}
 			results[idx] = newOsqueryStewardResult(sr, answer, err)
 		}(i, sr)

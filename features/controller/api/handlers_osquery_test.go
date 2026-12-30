@@ -71,7 +71,7 @@ func (t *osqueryTable) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func (d *stubOsqueryDispatcher) QuerySteward(_ context.Context, stewardID string, query *osquerymodule.CheckedQuery, budget *stewardosquery.Budget) (*stewardosquery.Answer, error) {
+func (d *stubOsqueryDispatcher) QuerySteward(_ context.Context, stewardID string, query *osquerymodule.CheckedQuery, openings *stewardosquery.Openings, budget *stewardosquery.Budget) (*stewardosquery.Answer, error) {
 	d.mu.Lock()
 	d.calls = append(d.calls, osqueryDispatchCall{stewardID: stewardID, query: query, budget: budget})
 	d.mu.Unlock()
@@ -88,7 +88,7 @@ type partialOsqueryDispatcher struct {
 	rows        []map[string]string
 }
 
-func (d *partialOsqueryDispatcher) QuerySteward(_ context.Context, stewardID string, _ *osquerymodule.CheckedQuery, _ *stewardosquery.Budget) (*stewardosquery.Answer, error) {
+func (d *partialOsqueryDispatcher) QuerySteward(_ context.Context, stewardID string, _ *osquerymodule.CheckedQuery, _ *stewardosquery.Openings, _ *stewardosquery.Budget) (*stewardosquery.Answer, error) {
 	if stewardID == d.failSteward {
 		return nil, d.failErr
 	}
@@ -616,7 +616,7 @@ type endRequestOsqueryDispatcher struct {
 	endRequest context.CancelFunc
 }
 
-func (d *endRequestOsqueryDispatcher) QuerySteward(context.Context, string, *osquerymodule.CheckedQuery, *stewardosquery.Budget) (*stewardosquery.Answer, error) {
+func (d *endRequestOsqueryDispatcher) QuerySteward(context.Context, string, *osquerymodule.CheckedQuery, *stewardosquery.Openings, *stewardosquery.Budget) (*stewardosquery.Answer, error) {
 	d.endRequest()
 	return answerWith([]map[string]string{{"hostname": "h"}}), nil
 }

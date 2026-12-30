@@ -10,9 +10,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/pkg/migrate"
-	migratestorage "github.com/cfgis/cfgms/pkg/storage/interfaces"
-
 	storagepkg "github.com/cfgis/cfgms/pkg/migrate/storage"
+	migratestorage "github.com/cfgis/cfgms/pkg/storage/interfaces"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // idsByKind groups exported record IDs per kind, preserving export order.
@@ -68,6 +68,7 @@ func TestCharacterization_ExportImportRoundTripEveryType(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(3), set.Version)
 	assert.Equal(t, []string{"processes"}, set.Tables)
+	assert.Equal(t, []business.QuerySetOpening{seedOpening()}, set.Openings)
 	role, err := dst.GetRBACStore().GetRole(ctx, "role-seed-1")
 	require.NoError(t, err)
 	assert.Equal(t, "query-set-seed-1", role.QuerySetId)

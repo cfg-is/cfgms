@@ -47,6 +47,11 @@ const authorizedWebAuthnCredentialKind = "webauthn-credential"
 // SYSTEM on this steward.
 const operatorPayloadSignGrant = "operator-payload:sign"
 
+// openRiskyTableGrant mirrors OpenRiskyTableGrant: what a roster entry must carry before
+// its credential may open a risky osquery table (VerifyTableOpening). It is a separate
+// grant: neither of the two stands in for the other.
+const openRiskyTableGrant = "rbac:open-risky-table"
+
 // webauthnManifestMaxAge bounds how old a signed manifest may be when it is used to
 // authorize execution. Without an upper bound the manifest is a bearer artifact that
 // never expires, and de-registering a compromised passkey (or disabling its account)
@@ -170,10 +175,17 @@ func (f *manifestFreshnessFloor) admit(issuedAt time.Time) bool {
 // steward does not know its tenant (standalone, or not yet registered); only a
 // root-scope entry is accepted then, because there is nothing to compare a
 // tenant-scoped entry against.
+//
+// grant is the permission the roster entry of the signer must carry. An empty grant
+// refuses every entry, so a caller that forgets it authorizes nothing.
+//
+// freshness is the high-water mark of accepted manifests. When it is nil, only the age
+// bound applies, and the manifest neither meets nor moves a mark.
 type webauthnOperatorCredentialVerifier struct {
 	caRoots       *x509.CertPool
 	intermediates *x509.CertPool
 	stewardTenant string
+	grant         string
 	freshness     *manifestFreshnessFloor
 }
 
@@ -182,8 +194,8 @@ type webauthnOperatorCredentialVerifier struct {
 //     over a domain-separated preimage, so an assertion collected during any other
 //     ceremony at this relying party cannot be replayed as an operator authorization.
 //  2. Resolve the credential's public key from the CA-signed manifest embedded in proof —
-//     never from a client-declared key — enforcing manifest freshness, the entry's
-//     operator-payload-signing grant, and its tenant against this steward's own.
+//     never from a client-declared key — enforcing manifest freshness, that the entry
+//     carries the verifier's grant, and its tenant against this steward's own.
 //  3. Verify clientDataJSON per W3C WebAuthn §7.2 steps 7-9: ceremony type is
 //     "webauthn.get", the challenge equals the recomputed hash (what binds the assertion
 //     to this exact envelope — content, shell, targets, nonce, expiry — rather than to
@@ -370,16 +382,8 @@ func (v *webauthnOperatorCredentialVerifier) resolveCredential(manifestJSON, cre
 		if entry.Kind != authorizedWebAuthnCredentialKind || !bytes.Equal(entry.CredentialID, credentialID) {
 			continue
 		}
-		if !entryGrantsOperatorPayloadSigning(entry) {
-			matchErr = fmt.Errorf("credential is not granted %s", operatorPayloadSignGrant)
-			continue
-		}
-		if !v.entryAuthorizedForTenant(entry) {
-			matchErr = fmt.Errorf("credential is scoped to a tenant that does not cover this steward")
-			continue
-		}
-		if len(entry.PublicKey) == 0 {
-			matchErr = fmt.Errorf("credential entry carries no public key")
+		if err := v.authorizeEntry(entry); err != nil {
+			matchErr = err
 			continue
 		}
 		if manifest.Manifest.WebAuthnRelyingParty == nil ||
@@ -393,6 +397,21 @@ func (v *webauthnOperatorCredentialVerifier) resolveCredential(manifestJSON, cre
 		return nil, nil, matchErr
 	}
 	return nil, nil, fmt.Errorf("credential id not found in authorized-webauthn-credentials manifest entries")
+}
+
+// authorizeEntry returns why entry does not authorize its credential on this steward: it
+// lacks the verifier's grant, its tenant does not cover the steward, or it has no key.
+func (v *webauthnOperatorCredentialVerifier) authorizeEntry(entry *authorizedWebAuthnCredential) error {
+	if !entryHoldsGrant(entry, v.grant) {
+		return fmt.Errorf("credential is not granted %q", v.grant)
+	}
+	if !v.entryAuthorizedForTenant(entry) {
+		return fmt.Errorf("credential is scoped to a tenant that does not cover this steward")
+	}
+	if len(entry.PublicKey) == 0 {
+		return fmt.Errorf("credential entry carries no public key")
+	}
+	return nil
 }
 
 // checkManifestFreshness bounds the manifest's age, refuses one issued implausibly far
@@ -414,15 +433,10 @@ func (v *webauthnOperatorCredentialVerifier) checkManifestFreshness(issuedAt tim
 	return nil
 }
 
-// entryGrantsOperatorPayloadSigning reports whether the roster entry states that its
-// owning account holds operator-payload signing authority.
-func entryGrantsOperatorPayloadSigning(entry *authorizedWebAuthnCredential) bool {
-	for _, grant := range entry.Grants {
-		if grant == operatorPayloadSignGrant {
-			return true
-		}
-	}
-	return false
+// entryHoldsGrant reports whether the roster entry states that its owning account holds
+// grant. No entry holds an empty grant, whatever it lists.
+func entryHoldsGrant(entry *authorizedWebAuthnCredential, grant string) bool {
+	return grant != "" && slices.Contains(entry.Grants, grant)
 }
 
 // entryAuthorizedForTenant reports whether entry's owning tenant covers this steward.

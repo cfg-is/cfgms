@@ -73,6 +73,7 @@ var permissionAssurance = map[string]Requirement{
 	"rbac:create-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/query-sets
 	"rbac:update-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /rbac/query-sets/{id}
 	"rbac:delete-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // DELETE /rbac/query-sets/{id}
+	"rbac:open-risky-table":               {Min: session.AssuranceStrong},                            // POST /rbac/query-sets/{id}/tables/{table}/open/begin|finish; no presence token, the ceremony assertion is the tap (as workflow:publish)
 	"rbac:assign-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/subjects/{id}/roles
 	"rbac:revoke-role":                    {Min: session.AssuranceStrong},                            // DELETE /rbac/subjects/{id}/roles/{role_id}
 	"api-key:create":                      {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /api-keys

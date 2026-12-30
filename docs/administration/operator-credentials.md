@@ -1609,6 +1609,7 @@ cfg query-set create --name helpdesk --fact-kind os,uptime --table uptime
 cfg query-set create --file set.yaml
 cfg query-set update <set-id> --fact-kind uptime,processes --table uptime,processes
 cfg query-set delete <set-id>
+cfg query-set open-table <set-id> <table> --authenticator <name> [--yes]
 cfg role set-query-set <role-id> --query-set <set-id> --justification "<text>"
 ```
 
@@ -1616,7 +1617,16 @@ cfg role set-query-set <role-id> --query-set <set-id> --justification "<text>"
 `description`, `tenant_id`, `fact_kinds`, `tables`, `allow_raw`). `allow_raw` allows raw queries,
 for people and agent accounts alike; API keys and scripts may not write one. Create, update, delete and
 `cfg role set-query-set` each ask for a passkey tap, and automation cannot do them.
-`cfg query-set kinds` marks the tables that show command lines or script text.
+`cfg query-set kinds` marks the tables that show command lines or script text, and lists the
+risky tables with the reasons and their platforms.
+
+`open-table` lets one custom set read one risky table. It needs a software authenticator
+whose account holds `rbac:open-risky-table` for the tenant of the set and
+`rbac:read-query-set`. It prints the table, the risks and the name of the set and asks before
+it signs; without a terminal it needs `--yes`. `cfg` builds the signed content from the set,
+its tenant and the table of the command, and signs nothing when the controller asks for other
+content. `cfg query-set show` lists the opened tables, who opened them, when, and whether
+stewards accept the opening. An update that leaves a risky table out removes its opening.
 `set-query-set` changes the query set
 alone, so a permission change made to the same role at the same time is kept.
 

@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 )
 
@@ -47,6 +49,9 @@ var (
 	// ErrStewardNotConnected means the steward has no open OsqueryQuery stream on
 	// this controller node. Nothing was sent.
 	ErrStewardNotConnected = errors.New("osquery: steward not connected to osquery stream")
+	// ErrTableNotOpened means the query reads a risky table and no opening for it
+	// was given. Nothing was sent.
+	ErrTableNotOpened = errors.New("osquery: risky table without an opening")
 	// ErrStewardDisconnected means the stream ended before the answer came.
 	ErrStewardDisconnected = errors.New("osquery: steward disconnected during query")
 	// ErrNoAnswerInTime means the steward did not answer within the time limit.
@@ -262,18 +267,59 @@ func (h *OsqueryHandler) receive(stewardID string, s *stewardStream) error {
 	}
 }
 
-// QuerySteward runs q on a connected steward and returns its answer. The answer
+// Openings is what shows a steward that a person opened the risky tables of a
+// query. A nil Openings shows none.
+type Openings struct {
+	Tables []*transportpb.OsqueryTableOpening
+	// SignerManifest is the signed roster of the credentials that may open a table.
+	SignerManifest string
+}
+
+// NewOpenings builds the wire form of the stored openings of the set for exactly
+// the given tables. A table without a stored opening gets none. It returns nil
+// when there is no opening.
+func NewOpenings(set *business.QuerySet, tables []string, signerManifest string) *Openings {
+	openings := &Openings{SignerManifest: signerManifest}
+	for _, table := range tables {
+		stored := set.Opening(table)
+		if stored == nil {
+			continue
+		}
+		openings.Tables = append(openings.Tables, &transportpb.OsqueryTableOpening{
+			Table: stored.Table, QuerySetId: set.ID, TenantId: set.TenantID, Nonce: stored.Nonce,
+			ExpiresAt: stored.ExpiresAt.UTC().Format(time.RFC3339), CredentialId: stored.CredentialID,
+			AuthenticatorData: stored.AuthenticatorData, ClientDataJson: stored.ClientDataJSON,
+			Signature: stored.Signature,
+		})
+	}
+	if len(openings.Tables) == 0 {
+		return nil
+	}
+	return openings
+}
+
+// unopened returns the first risky table of q that openings does not hold.
+func unopened(q *osquerymodule.CheckedQuery, openings *Openings) (string, bool) {
+	for _, table := range q.RiskyTables() {
+		if openings == nil || !slices.ContainsFunc(openings.Tables, func(o *transportpb.OsqueryTableOpening) bool {
+			return o.GetTable() == table
+		}) {
+			return table, true
+		}
+	}
+	return "", false
+}
+
+// QuerySteward runs q on a connected steward and returns its answer. openings
+// must hold one for each risky table of q; without it nothing is sent. The answer
 // must come within answerTimeout. A query that gave no rows because the steward
 // refused it, failed, was busy or has no osquery is an error.
 //
 // The queries of one question share its budget. Rows that no longer fit are left out,
 // and the answer is partial. A nil budget is one of its own for this query.
-func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID string, q *osquerymodule.CheckedQuery, budget *Budget) (*Answer, error) {
-	if err := controlplaneInterfaces.CheckControllerRequest(ctx, h.lockdown, stewardID); err != nil {
+func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID string, q *osquerymodule.CheckedQuery, openings *Openings, budget *Budget) (*Answer, error) {
+	if err := h.maySend(ctx, stewardID, q, openings); err != nil {
 		return nil, err
-	}
-	if q == nil || q.SQL() == "" {
-		return nil, errors.New("osquery: no checked query")
 	}
 	h.streamsMu.RLock()
 	s := h.streams[stewardID]
@@ -288,6 +334,7 @@ func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID string, q *
 	answer := s.expect(id)
 	defer s.take(id)
 	req := &transportpb.OsqueryQueryRequest{StewardId: stewardID, RequestId: id, Sql: q.SQL(), Tables: q.Tables()}
+	openings.addTo(req)
 	if err := s.send(ctx, req); err != nil {
 		return nil, err
 	}
@@ -298,6 +345,28 @@ func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID string, q *
 		return nil, context.Cause(ctx)
 	case <-s.done:
 		return nil, ErrStewardDisconnected
+	}
+}
+
+// maySend refuses a query that is not sent to the steward: under a lockdown, without a
+// checked query, or with a risky table that has no opening.
+func (h *OsqueryHandler) maySend(ctx context.Context, stewardID string, q *osquerymodule.CheckedQuery, openings *Openings) error {
+	if err := controlplaneInterfaces.CheckControllerRequest(ctx, h.lockdown, stewardID); err != nil {
+		return err
+	}
+	if q == nil || q.SQL() == "" {
+		return errors.New("osquery: no checked query")
+	}
+	if table, missing := unopened(q, openings); missing {
+		return fmt.Errorf("%w: %s", ErrTableNotOpened, table)
+	}
+	return nil
+}
+
+// addTo puts the openings and their roster into req.
+func (o *Openings) addTo(req *transportpb.OsqueryQueryRequest) {
+	if o != nil && len(o.Tables) > 0 {
+		req.Openings, req.SignerManifest = o.Tables, o.SignerManifest
 	}
 }
 

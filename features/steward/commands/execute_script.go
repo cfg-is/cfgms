@@ -607,6 +607,7 @@ func (h *Handler) verifyWebAuthnOperatorSignature(roots, intermediates *x509.Cer
 		caRoots:       roots,
 		intermediates: intermediates,
 		stewardTenant: h.tenantID,
+		grant:         operatorPayloadSignGrant,
 		freshness:     h.webauthnManifestFloor,
 	})
 	if err := credVerifier.Verify(envelope, proof); err != nil {

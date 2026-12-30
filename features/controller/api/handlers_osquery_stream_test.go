@@ -100,7 +100,7 @@ func (s *osqueryStreams) connect(t *testing.T, stewardID string, answer *transpo
 	q, err := osquerymodule.CheckQuery("linux", []string{"os_version"}, "SELECT name FROM os_version")
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		_, err := s.handler.QuerySteward(context.Background(), stewardID, q, nil)
+		_, err := s.handler.QuerySteward(context.Background(), stewardID, q, nil, nil)
 		return !errors.Is(err, stewardosquery.ErrStewardNotConnected)
 	}, 30*time.Second, 10*time.Millisecond, "the controller must have the stream of %s", stewardID)
 }
@@ -191,7 +191,7 @@ type waitingOsqueryDispatcher struct {
 	asked, release chan struct{}
 }
 
-func (d *waitingOsqueryDispatcher) QuerySteward(context.Context, string, *osquerymodule.CheckedQuery, *stewardosquery.Budget) (*stewardosquery.Answer, error) {
+func (d *waitingOsqueryDispatcher) QuerySteward(context.Context, string, *osquerymodule.CheckedQuery, *stewardosquery.Openings, *stewardosquery.Budget) (*stewardosquery.Answer, error) {
 	d.asked <- struct{}{}
 	<-d.release
 	return answerWith([]map[string]string{{"hostname": "h"}}), nil

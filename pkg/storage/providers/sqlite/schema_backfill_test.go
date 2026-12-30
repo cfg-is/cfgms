@@ -1651,3 +1651,58 @@ func TestInitializeSchema_AddsRoleQuerySet(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "all", role.QuerySetId)
 }
+
+// An existing database gains rbac_query_sets.openings: its sets keep their content
+// and have no opening, and the previous version still writes the table.
+func TestInitializeSchema_AddsQuerySetOpenings(t *testing.T) {
+	ctx := context.Background()
+	db := openMemDB(t)
+	_, err := db.ExecContext(ctx, `CREATE TABLE rbac_query_sets (
+		id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL, name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '', fact_kinds TEXT NOT NULL DEFAULT '[]',
+		table_names TEXT NOT NULL DEFAULT '[]', allow_raw INTEGER NOT NULL DEFAULT 0,
+		version INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)`)
+	require.NoError(t, err)
+	const oldInsert = `INSERT INTO rbac_query_sets
+		(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at)
+		VALUES (?, 'tenant-a', ?, 'desk', '["os"]', '["processes"]', 1, 4, 10, 20)`
+	_, err = db.ExecContext(ctx, oldInsert, "old-set", "Old")
+	require.NoError(t, err)
+
+	require.NoError(t, initializeSchema(ctx, db))
+	require.NoError(t, initializeSchema(ctx, db), "a second open")
+	_, err = db.ExecContext(ctx, oldInsert, "old-node-set", "Old node")
+	require.NoError(t, err)
+
+	store := &SQLiteRBACStore{db: db}
+	for _, id := range []string{"old-set", "old-node-set"} {
+		set, err := store.GetQuerySet(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, "desk", set.Description)
+		assert.Equal(t, []string{"os"}, set.FactKinds)
+		assert.Equal(t, []string{"processes"}, set.Tables)
+		assert.True(t, set.AllowRaw)
+		assert.Equal(t, int64(4), set.Version)
+		assert.Empty(t, set.Openings)
+	}
+}
+
+// Openings that cannot be read are an error, not a set without openings.
+func TestRBACStore_QuerySetUnreadableOpenings(t *testing.T) {
+	ctx := context.Background()
+	db := openMemDB(t)
+	require.NoError(t, initializeSchema(ctx, db))
+	store := &SQLiteRBACStore{db: db}
+	now := time.Now().UTC()
+	require.NoError(t, store.StoreQuerySet(ctx, &business.QuerySet{
+		ID: "bad", TenantID: "tenant-a", Name: "bad", Version: 1, CreatedAt: now, UpdatedAt: now,
+	}))
+	for _, stored := range []string{"", "not json", "{}"} {
+		_, err := db.ExecContext(ctx, `UPDATE rbac_query_sets SET openings = ?`, stored)
+		require.NoError(t, err)
+		_, err = store.GetQuerySet(ctx, "bad")
+		assert.Error(t, err, "get %q", stored)
+		_, err = store.ListQuerySets(ctx, "")
+		assert.Error(t, err, "list %q", stored)
+	}
+}

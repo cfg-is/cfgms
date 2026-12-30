@@ -57,6 +57,7 @@ var knownPermissions = map[string]bool{
 	"rbac:create-query-set":   true,
 	"rbac:update-query-set":   true,
 	"rbac:delete-query-set":   true,
+	"rbac:open-risky-table":   true,
 	"rbac:list-subject-roles": true,
 	"rbac:assign-role":        true,
 	"rbac:revoke-role":        true,

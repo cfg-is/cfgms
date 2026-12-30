@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -18,25 +17,6 @@ import (
 	"github.com/cfgis/cfgms/features/rbac"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
-
-// resetQuerySetFlags returns the flags of the query set commands, and the root
-// --output, to their defaults, so one cfg run's flags never carry into the next.
-func resetQuerySetFlags() {
-	reset := func(f *pflag.Flag) {
-		if list, ok := f.Value.(pflag.SliceValue); ok {
-			_ = list.Replace(nil)
-		} else {
-			_ = f.Value.Set(f.DefValue)
-		}
-		f.Changed = false
-	}
-	for _, c := range querySetCommands() {
-		c.Flags().VisitAll(func(f *pflag.Flag) { reset(f) })
-	}
-	if f := rootCmd.PersistentFlags().Lookup("output"); f != nil {
-		reset(f)
-	}
-}
 
 func TestQuerySetJourney(t *testing.T) {
 	c := startJourneyController(t)
@@ -95,6 +75,22 @@ func TestQuerySetJourney(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, created.ID, role.QuerySetId)
 	assert.Equal(t, []string{"workflow:list"}, role.PermissionIds)
+
+	// A person with a software authenticator opens a risky table over a real session.
+	const opener = "query-set-opener"
+	c.tenantAgent(t, opener, []string{"rbac:open-risky-table", "rbac:read-query-set"})
+	resetQuerySetFlags()
+	ran, err := runWithAuthenticator(t, opener, "query-set", "open-table", created.ID, "file", "--yes")
+	require.NoError(t, err, ran.all())
+	assert.Contains(t, ran.stdout, "file by "+opener)
+	assert.Contains(t, ran.all(), "Risk on ")
+	shownSet := mustRun("query-set", "show", created.ID)
+	assert.Regexp(t, `(?m)^Opened table: +file by `+opener+` \(.+\) at .+, usable$`, shownSet)
+	kept := setOf(mustRun("query-set", "update", created.ID, "--description", "kept", "--output", "json"))
+	require.Len(t, kept.Openings, 1, "an update that keeps the table keeps the opening")
+	assert.True(t, kept.Openings[0].Usable)
+	assert.Regexp(t, `(?m)^file +\S+ +windows +`, mustRun("query-set", "kinds"))
+	assert.NotEmpty(t, c.auditEntries(t, "query_set.open_table", func(*business.AuditEntry) bool { return true }))
 
 	_, err = run("query-set", "delete", created.ID)
 	require.ErrorContains(t, err, "QUERY_SET_IN_USE")

@@ -9,8 +9,12 @@ import "errors"
 type Verdict int
 
 const (
-	// VerdictBlocked is the zero value, so an incomplete entry is refused.
-	VerdictBlocked Verdict = iota
+	// VerdictClosed marks a table that no set may hold. It is the zero value, so
+	// an incomplete entry is refused.
+	VerdictClosed Verdict = iota
+	// VerdictRisky marks a table that a set may use only when a person opened it
+	// for the set.
+	VerdictRisky
 	// VerdictSafe marks a table that a set may hold.
 	VerdictSafe
 )
@@ -18,7 +22,7 @@ const (
 // TableReview is the recorded review of one osquery table. See tables.go.
 type TableReview struct {
 	Verdict Verdict
-	// Reason says why a blocked table is blocked.
+	// Reason says why a closed table is closed, or what is risky about a risky one.
 	Reason string
 	// Private marks a safe table that shows what a person did or keeps, or text
 	// in which people put secrets.
@@ -39,6 +43,7 @@ type TableReview struct {
 type CheckedQuery struct {
 	sql    string
 	tables []string
+	risky  []string // the tables that are risky on the checked platform
 }
 
 // SQL returns the checked query text: the tokens of the query on one line.
@@ -46,6 +51,10 @@ func (q *CheckedQuery) SQL() string { return q.sql }
 
 // Tables returns the names of the tables the query uses, sorted.
 func (q *CheckedQuery) Tables() []string { return append([]string(nil), q.tables...) }
+
+// RiskyTables returns the tables of the query that are risky on the platform it
+// was checked for, sorted, or nil.
+func (q *CheckedQuery) RiskyTables() []string { return append([]string(nil), q.risky...) }
 
 // ErrQueryRefused is wrapped by every refusal of CheckQuery. The text of a
 // refusal is safe to show to the caller.

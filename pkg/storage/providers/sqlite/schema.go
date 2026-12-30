@@ -242,6 +242,22 @@ func backfillRoleQuerySet(ctx context.Context, db *sql.DB) error {
 	})
 }
 
+// backfillQuerySetOpenings adds rbac_query_sets.openings to a database created
+// without it. Existing rows get no opening, and an earlier version, which does not
+// name the column, still opens and writes the table.
+func backfillQuerySetOpenings(ctx context.Context, db *sql.DB) error {
+	exists, err := tableExists(ctx, db, "rbac_query_sets")
+	if err != nil {
+		return fmt.Errorf("sqlite: query set back-fill probe failed: %w", err)
+	}
+	if !exists {
+		return nil
+	}
+	return addMissingColumns(ctx, db, "rbac_query_sets", []columnDDL{
+		{"openings", `ALTER TABLE rbac_query_sets ADD COLUMN openings TEXT NOT NULL DEFAULT '[]'`},
+	})
+}
+
 // columnDDL names a column and the ALTER TABLE statement that adds it.
 type columnDDL struct {
 	name string
@@ -707,6 +723,7 @@ func runSchemaBackfills(ctx context.Context, db *sql.DB) error {
 		backfillCommandDeliveryColumns,
 		backfillPendingRefreshCSR,
 		backfillRoleQuerySet,
+		backfillQuerySetOpenings,
 	}
 	for _, backfill := range backfills {
 		if err := backfill(ctx, db); err != nil {
@@ -868,7 +885,8 @@ func initializeSchema(ctx context.Context, db *sql.DB) error {
 			allow_raw   INTEGER NOT NULL DEFAULT 0,
 			version     INTEGER NOT NULL,
 			created_at  INTEGER NOT NULL,
-			updated_at  INTEGER NOT NULL
+			updated_at  INTEGER NOT NULL,
+			openings    TEXT NOT NULL DEFAULT '[]'
 		)`,
 		// A name is unique in its tenant, ignoring letter case; the index also serves
 		// the listing by tenant.

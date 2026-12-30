@@ -81,7 +81,9 @@ func TestValidateQuerySet(t *testing.T) {
 		"unknown kind":    {business.QuerySet{Name: "x", FactKinds: []string{"registry"}}, `unknown fact kind "registry"`},
 		"unreviewed":      {business.QuerySet{Name: "x", Tables: []string{"no_such_table"}}, `"no_such_table" was not reviewed`},
 		"upper case":      {business.QuerySet{Name: "x", Tables: []string{"Uptime"}}, `"Uptime" was not reviewed`},
-		"blocked":         {business.QuerySet{Name: "x", Tables: []string{"curl"}}, "table curl is blocked"},
+		"closed":          {business.QuerySet{Name: "x", Tables: []string{"curl"}}, "table curl is closed: sends a request"},
+		"closed, opened":  {business.QuerySet{Name: "x", Tables: []string{"curl"}, Openings: []business.QuerySetOpening{{Table: "curl"}}}, "table curl is closed"},
+		"risky":           {business.QuerySet{Name: "x", Tables: []string{"file"}}, "table file is risky: shows the facts of any file or folder the query names, with all rights; a person with the permission to open risky tables must open it for this set"},
 		"missing table":   {business.QuerySet{Name: "x", FactKinds: []string{"listening_ports"}, Tables: []string{"listening_ports"}}, "not in the set: processes"},
 		"too many tables": {business.QuerySet{Name: "x", Tables: long(1000)}, "at most"},
 		"too many kinds":  {business.QuerySet{Name: "x", FactKinds: long(100)}, "at most"},
@@ -126,4 +128,43 @@ func TestShippedQuerySets_NoCommandTextWithoutRaw(t *testing.T) {
 	for _, name := range []string{"process_command_lines", "startup_items", "scheduled_tasks"} {
 		assert.Contains(t, shippedSet(t, "all").FactKinds, name)
 	}
+}
+
+func TestShippedQuerySets_HoldNoRiskyTable(t *testing.T) {
+	riskyOnly := slices.DeleteFunc(osquerymodule.RiskyTables(), func(name string) bool {
+		return slices.Contains(osquerymodule.SafeTables(), name)
+	})
+	require.NotEmpty(t, riskyOnly)
+	for _, set := range ShippedQuerySets() {
+		assert.Empty(t, set.Openings, set.ID)
+		assert.Empty(t, OpenedTables(set), set.ID)
+		for _, table := range riskyOnly {
+			assert.NotContains(t, set.Tables, table, set.ID)
+		}
+	}
+}
+
+func TestEffective_RiskyTablesNeedAnOpening(t *testing.T) {
+	stored := &business.QuerySet{
+		ID:       "custom",
+		Tables:   []string{"curl", "file", "hash", "startup_items", "uptime"},
+		Openings: []business.QuerySetOpening{{Table: "curl"}, {Table: "file"}, {Table: "registry"}, {Table: "startup_items"}, {Table: "uptime"}},
+	}
+	effective := Effective(stored)
+	assert.Equal(t, []string{"file", "startup_items", "uptime"}, effective.Tables)
+	assert.Equal(t, []business.QuerySetOpening{{Table: "file"}, {Table: "startup_items"}}, effective.Openings)
+	assert.Equal(t, []string{"file", "startup_items"}, OpenedTables(stored))
+	assert.Len(t, stored.Openings, 5, "the stored set is not changed")
+}
+
+func TestValidateQuerySet_OpenedTables(t *testing.T) {
+	set := &business.QuerySet{Name: "x", Tables: []string{"file", "startup_items", "uptime"},
+		Openings: []business.QuerySetOpening{{Table: "file"}}}
+	require.NoError(t, ValidateQuerySet(set))
+
+	limit := len(osquerymodule.SafeTables())
+	tables := slices.Repeat([]string{"uptime"}, limit+1)
+	require.Error(t, ValidateQuerySet(&business.QuerySet{Name: "x", Tables: slices.Clone(tables)}))
+	require.NoError(t, ValidateQuerySet(&business.QuerySet{Name: "x", Tables: tables,
+		Openings: []business.QuerySetOpening{{Table: "file"}}}))
 }

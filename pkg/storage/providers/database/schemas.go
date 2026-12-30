@@ -399,6 +399,9 @@ func (s DatabaseSchemas) CreateRBACTables(ctx context.Context, db schemaExecutor
 	if err := s.CreateRBACQuerySetsTable(ctx, db); err != nil {
 		return err
 	}
+	if err := s.AddRBACQuerySetsOpeningsColumn(ctx, db); err != nil {
+		return err
+	}
 
 	// Create subjects table
 	if err := s.CreateRBACSubjectsTable(ctx, db); err != nil {
@@ -643,12 +646,25 @@ func (s DatabaseSchemas) CreateRBACQuerySetsTable(ctx context.Context, db schema
 			created_at  TIMESTAMP WITH TIME ZONE NOT NULL,
 			updated_at  TIMESTAMP WITH TIME ZONE NOT NULL,
 			name_key    TEXT GENERATED ALWAYS AS (lower(name)) STORED,
+			openings    JSONB NOT NULL DEFAULT '[]',
 			CONSTRAINT rbac_query_sets_tenant_key UNIQUE (tenant_id, id),
 			CONSTRAINT idx_rbac_query_sets_tenant_name UNIQUE (tenant_id, name_key)
 		);`); err != nil {
 		return fmt.Errorf("failed to create rbac_query_sets table: %w", err)
 	}
 	return applyTenantRLSVia(ctx, db, "rbac_query_sets", standardTenantPolicies())
+}
+
+// AddRBACQuerySetsOpeningsColumn adds openings to new and existing rbac_query_sets
+// tables. Its default gives existing rows no opening and serves a node of the
+// previous version, which does not name the column (migration 024).
+func (s DatabaseSchemas) AddRBACQuerySetsOpeningsColumn(ctx context.Context, db schemaExecutor) error {
+	if _, err := lockSafe(db).ExecContext(ctx,
+		`ALTER TABLE rbac_query_sets ADD COLUMN IF NOT EXISTS openings JSONB NOT NULL DEFAULT '[]'`,
+	); err != nil {
+		return fmt.Errorf("failed to add rbac_query_sets.openings: %w", err)
+	}
+	return nil
 }
 
 // CreateRBACSubjectsTable creates the rbac_subjects table

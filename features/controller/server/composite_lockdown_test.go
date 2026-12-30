@@ -292,7 +292,7 @@ func TestCompositeLockdown_PerRPCClassificationForTamperedSteward(t *testing.T) 
 		query := checkedOsqueryQuery(t)
 		done := make(chan error, 1)
 		go func() { done <- e.composite.OsqueryQuery(stream) }()
-		_, err := e.osquery.QuerySteward(context.Background(), "tampered-1", query, nil)
+		_, err := e.osquery.QuerySteward(context.Background(), "tampered-1", query, nil, nil)
 		assert.ErrorIs(t, err, controlplaneInterfaces.ErrStewardLockedDown)
 		close(stream.in)
 		require.NoError(t, <-done)
@@ -322,7 +322,7 @@ func TestCompositeLockdown_OsqueryQueryNeedsOperatorMarker(t *testing.T) {
 	qctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
-	_, err := e.osquery.QuerySteward(qctx, "tampered-1", query, nil)
+	_, err := e.osquery.QuerySteward(qctx, "tampered-1", query, nil, nil)
 	require.Error(t, err)
 	assert.True(t, err == controlplaneInterfaces.ErrStewardLockedDown, "unmarked query is refused (or not yet connected), got %v", err)
 	select {
@@ -341,7 +341,7 @@ func TestCompositeLockdown_OsqueryQueryNeedsOperatorMarker(t *testing.T) {
 		}
 	}()
 	require.Eventually(t, func() bool {
-		_, err := e.osquery.QuerySteward(opCtx, "tampered-1", query, nil)
+		_, err := e.osquery.QuerySteward(opCtx, "tampered-1", query, nil, nil)
 		return err == nil
 	}, 3*time.Second, 10*time.Millisecond, "the operator-marked query is allowed")
 }

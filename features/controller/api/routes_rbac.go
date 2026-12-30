@@ -38,6 +38,12 @@ func registerRBACRoutes(s *Server, api *mux.Router) {
 	rbac.Handle("/query-sets/{id}", s.requirePermission("rbac", "update-query-set")(http.HandlerFunc(s.handleUpdateQuerySet))).Methods("PUT")
 	rbac.Handle("/query-sets/{id}", s.requirePermission("rbac", "delete-query-set")(http.HandlerFunc(s.handleDeleteQuerySet))).Methods("DELETE")
 
+	// Opening a risky osquery table for a query set: a passkey ceremony, whose assertion
+	// is the presence tap.
+	opening := rbac.PathPrefix("/query-sets/{id}/tables/{table}/open").Subrouter()
+	opening.Handle("/begin", s.requirePermission("rbac", "open-risky-table")(http.HandlerFunc(s.handleOpenTableBegin))).Methods("POST")
+	opening.Handle("/finish", s.requirePermission("rbac", "open-risky-table")(http.HandlerFunc(s.handleOpenTableFinish))).Methods("POST")
+
 	// Subject role bindings
 	rbac.Handle("/subjects/{id}/roles", s.requirePermission("rbac", "list-subject-roles")(http.HandlerFunc(s.handleGetSubjectRoles))).Methods("GET")
 	rbac.Handle("/subjects/{id}/roles", s.requirePermission("rbac", "assign-role")(http.HandlerFunc(s.handleAssignSubjectRole))).Methods("POST")

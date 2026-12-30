@@ -55,6 +55,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and changing a role's set need a presence tap and are audited, changing a role's set needs
   a justification, and automation can do none of them. The set is stored and managed now; the
   query workspace that follows enforces it.
+- Opening a risky table for a query set. An MSP admin who holds `rbac:open-risky-table` for
+  the tenant of a custom set can let that set read one risky osquery table, such as `file`,
+  with a passkey tap: `cfg query-set open-table <set-id> <table>` with a software
+  authenticator, or the `open/begin` and `open/finish` endpoints of the table. The decision
+  is audited, `cfg query-set show` says who opened which table and whether stewards accept the
+  opening, and `cfg query-set kinds` lists the risky tables with their reasons.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such

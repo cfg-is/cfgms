@@ -3,10 +3,10 @@
 
 package cmd
 
-// Query sets: cfg query-set list, show, kinds, create, update and delete, and
-// cfg role set-query-set. A query set names the fact kinds and osquery tables a
-// caller may ask for. The controller stores and manages the sets and the set of
-// each role; the query workspace that follows enforces them.
+// Query sets: cfg query-set list, show, kinds, create, update, delete and
+// open-table, and cfg role set-query-set. A query set names the fact kinds and
+// osquery tables a caller may ask for. The controller stores and manages the sets
+// and the set of each role; the query workspace that follows enforces them.
 
 import (
 	"bytes"
@@ -18,13 +18,17 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"text/tabwriter"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"gopkg.in/yaml.v3"
+
+	"github.com/cfgis/cfgms/pkg/operatorpayload"
 )
 
 const querySetsPath = "/api/v1/rbac/query-sets"
@@ -40,6 +44,18 @@ type apiQuerySet struct {
 	AllowRaw    bool     `json:"allow_raw"`
 	Version     int64    `json:"version"`
 	ReadOnly    bool     `json:"read_only"`
+	// Openings are the risky tables a person opened for the set.
+	Openings []apiQuerySetOpening `json:"openings"`
+}
+
+// apiQuerySetOpening mirrors api.QuerySetOpeningInfo.
+type apiQuerySetOpening struct {
+	Table        string     `json:"table"`
+	OpenedBy     string     `json:"opened_by"`
+	OpenedByName string     `json:"opened_by_name"`
+	OpenedAt     *time.Time `json:"opened_at"`
+	Usable       bool       `json:"usable"`
+	Reason       string     `json:"reason"`
 }
 
 // apiQuerySetBody is the body of a create or update.
@@ -74,6 +90,8 @@ var (
 	// roleQuerySetID and roleQuerySetJustification are the flags of cfg role set-query-set.
 	roleQuerySetID            string
 	roleQuerySetJustification string
+	// querySetOpenYes is --yes of cfg query-set open-table.
+	querySetOpenYes bool
 )
 
 var querySetCmd = &cobra.Command{
@@ -108,10 +126,11 @@ var querySetShowCmd = &cobra.Command{
 
 var querySetKindsCmd = &cobra.Command{
 	Use:   "kinds",
-	Short: "List the fact kinds and safe tables a query set can hold",
-	Long: `List the fact kinds and safe tables a query set can hold. COMMAND LINES marks a table
-that is not private but shows command lines or script text, where people put passwords: a
-set with raw queries (--allow-raw) opens them with the table.`,
+	Short: "List the fact kinds, safe tables and risky tables of query sets",
+	Long: `List the fact kinds and safe tables a query set can hold, and the risky tables a person
+can open for a set ('cfg query-set open-table') with the reasons and their platforms.
+COMMAND LINES marks a table that is not private but shows command lines or script text,
+where people put passwords: a set with raw queries (--allow-raw) opens them with the table.`,
 	Args: cobra.NoArgs,
 	RunE: runQuerySetKinds,
 }
@@ -135,13 +154,36 @@ var querySetUpdateCmd = &cobra.Command{
 	Short: "Change a query set",
 	Long: `Change a query set. cfg reads the set, applies --file and then the flags that are
 given, and sends the whole set with the version it read, so a change made by someone else
-in between is refused. --fact-kind and --table replace their list.
+in between is refused. --fact-kind and --table replace their list. A risky table must be
+opened first ('cfg query-set open-table'); a risky table that is left out of --table loses
+its opening.
 
 Examples:
   cfg query-set update 6f1c2d9e --table uptime,processes --fact-kind uptime,processes
   cfg query-set update 6f1c2d9e --file helpdesk.yaml`,
 	Args: cobra.ExactArgs(1),
 	RunE: runQuerySetUpdate,
+}
+
+var querySetOpenTableCmd = &cobra.Command{
+	Use:   "open-table <set-id> <table>",
+	Short: "Open a risky osquery table for a query set with a software authenticator",
+	Long: `Open a risky osquery table for a query set. cfg reads the set, prints the table, why it
+is risky on which platforms and the name of the set, asks for confirmation and signs the
+opening with a software authenticator (POST
+/api/v1/rbac/query-sets/{id}/tables/{table}/open/begin and /finish). cfg builds the
+signed content itself from the set ID, the tenant of the set and the table of the command,
+and signs nothing when the controller asks for other content.
+
+The controller accepts an opening only over a passkey-authenticated web session, so
+--authenticator (or CFGMS_AUTHENTICATOR) is required. Its account needs
+rbac:open-risky-table for the tenant of the set and rbac:read-query-set. Without a terminal
+--yes is required.
+
+Example:
+  cfg query-set open-table 6f1c2d9e file --authenticator operator-1`,
+	Args: cobra.ExactArgs(2),
+	RunE: runQuerySetOpenTable,
 }
 
 var querySetDeleteCmd = &cobra.Command{
@@ -172,7 +214,7 @@ Example:
 // querySetCommands are the commands that reach the controller.
 func querySetCommands() []*cobra.Command {
 	return []*cobra.Command{querySetListCmd, querySetShowCmd, querySetKindsCmd, querySetCreateCmd,
-		querySetUpdateCmd, querySetDeleteCmd, roleSetQuerySetCmd}
+		querySetUpdateCmd, querySetDeleteCmd, querySetOpenTableCmd, roleSetQuerySetCmd}
 }
 
 func init() {
@@ -190,13 +232,14 @@ func init() {
 		flags.BoolVar(&querySetAllowRaw, "allow-raw", false, "Allow raw queries, for people and agent accounts alike (API keys and scripts may not write one)")
 		flags.StringVarP(&querySetFilePath, "file", "f", "", "YAML file with the set")
 	}
+	querySetOpenTableCmd.Flags().BoolVar(&querySetOpenYes, "yes", false, "Open the table without asking")
 	querySetCreateCmd.Flags().StringVar(&querySetTenant, "tenant", "", "Tenant that owns the set (default: your own)")
 	roleSetQuerySetCmd.Flags().StringVar(&roleQuerySetID, "query-set", "", "ID of the query set (required)")
 	roleSetQuerySetCmd.Flags().StringVar(&roleQuerySetJustification, "justification", "",
 		"Why the change is made, 10 to 1000 plain-text characters, sent as X-Justification (required)")
 
 	querySetCmd.AddCommand(querySetListCmd, querySetShowCmd, querySetKindsCmd, querySetCreateCmd,
-		querySetUpdateCmd, querySetDeleteCmd)
+		querySetUpdateCmd, querySetDeleteCmd, querySetOpenTableCmd)
 	rootCmd.AddCommand(querySetCmd)
 	roleCmd.AddCommand(roleSetQuerySetCmd)
 }
@@ -288,7 +331,7 @@ func printQuerySet(cmd *cobra.Command, raw []byte) error {
 		version = strconv.FormatInt(set.Version, 10)
 	}
 	w := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
-	for _, row := range [][2]string{
+	rows := [][2]string{
 		{"ID", triggerText(set.ID)},
 		{"Name", triggerText(set.Name)},
 		{"Tenant", triggerCell(set.TenantID)},
@@ -298,10 +341,34 @@ func printQuerySet(cmd *cobra.Command, raw []byte) error {
 		{"Version", triggerCell(version)},
 		{"Fact kinds", list(set.FactKinds)},
 		{"Tables", list(set.Tables)},
-	} {
+	}
+	for _, opening := range set.Openings {
+		rows = append(rows, [2]string{"Opened table", openingText(opening)})
+	}
+	for _, row := range rows {
 		_, _ = fmt.Fprintf(w, "%s:\t%s\n", row[0], row[1])
 	}
 	return w.Flush()
+}
+
+// openingText says who opened a table, when, and whether stewards accept the opening.
+// A set of a tenant above the caller's names no person.
+func openingText(opening apiQuerySetOpening) string {
+	text := triggerText(opening.Table)
+	if opening.OpenedBy != "" {
+		by := triggerText(opening.OpenedBy)
+		if opening.OpenedByName != "" {
+			by = triggerText(opening.OpenedByName) + " (" + by + ")"
+		}
+		text += " by " + by + " at " + triggerTime(opening.OpenedAt)
+	}
+	if opening.Usable {
+		return text + ", usable"
+	}
+	if opening.Reason == "" {
+		return text + ", not usable"
+	}
+	return text + ", not usable: " + triggerText(opening.Reason)
 }
 
 func runQuerySetShow(cmd *cobra.Command, args []string) error {
@@ -341,6 +408,7 @@ func runQuerySetKinds(cmd *cobra.Command, _ []string) error {
 			CommandLines     bool `json:"command_lines"`
 			Platforms        []string
 		} `json:"tables"`
+		RiskyTables []apiRiskyTable `json:"risky_tables"`
 	}
 	if err := decodeAccountData(bytes.NewReader(raw), &catalog); err != nil {
 		return err
@@ -358,7 +426,32 @@ func runQuerySetKinds(cmd *cobra.Command, _ []string) error {
 		_, _ = fmt.Fprintf(w, "%s\t%t\t%t\t%t\t%s\n", triggerText(table.Name), table.Minimal, table.Private, table.CommandLines,
 			triggerCell(strings.Join(table.Platforms, ",")))
 	}
+	writeRiskyTables(w, catalog.RiskyTables)
 	return w.Flush()
+}
+
+// apiTableRisk and apiRiskyTable mirror the risky tables of the catalogue.
+type apiTableRisk struct {
+	Platforms []string `json:"platforms"`
+	Reason    string   `json:"reason"`
+}
+
+type apiRiskyTable struct {
+	Name     string         `json:"name"`
+	Risks    []apiTableRisk `json:"risks"`
+	ClosedOn []string       `json:"closed_on"`
+}
+
+// writeRiskyTables writes one line for each risk of each risky table.
+func writeRiskyTables(w io.Writer, tables []apiRiskyTable) {
+	_, _ = fmt.Fprintln(w, "\t\t\t")
+	_, _ = fmt.Fprintln(w, "RISKY TABLE\tRISKY ON\tCLOSED ON\tREASON")
+	for _, table := range tables {
+		for _, risk := range table.Risks {
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", triggerText(table.Name), triggerCell(strings.Join(risk.Platforms, ",")),
+				triggerCell(strings.Join(table.ClosedOn, ",")), triggerText(risk.Reason))
+		}
+	}
 }
 
 // readQuerySetFile reads --file; without the flag every field is absent.
@@ -463,6 +556,134 @@ func runQuerySetUpdate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 	return printQuerySet(cmd, raw)
+}
+
+// errQuerySetOpenNeedsAuthenticator is returned, before any network call, when no
+// authenticator is selected.
+var errQuerySetOpenNeedsAuthenticator = errors.New(
+	"cfg query-set open-table requires --authenticator <name> (or " + authenticatorEnvVar + "): " +
+		"the controller accepts the opening of a table only over a passkey-authenticated web session, " +
+		"which an mTLS bundle or bearer session token cannot provide")
+
+// querySetOpenBegin is the data of the open/begin answer.
+type querySetOpenBegin struct {
+	passkeySignBeginResponse
+	Table    string         `json:"table"`
+	Risks    []apiTableRisk `json:"risks"`
+	ClosedOn []string       `json:"closed_on"`
+}
+
+// checkOpenTableInput refuses, before any network call, a run that cannot sign or cannot
+// ask.
+func checkOpenTableInput() error {
+	if selectedAuthenticator() == "" {
+		return errQuerySetOpenNeedsAuthenticator
+	}
+	if !querySetOpenYes && !isTerminalFn() {
+		return errors.New("there is no terminal to confirm on: use --yes; nothing was signed")
+	}
+	return nil
+}
+
+func runQuerySetOpenTable(cmd *cobra.Command, args []string) error {
+	if err := checkOpenTableInput(); err != nil {
+		return err
+	}
+	auth, err := loadSelectedSoftAuthenticator(cmd.Context())
+	if err != nil {
+		return err
+	}
+	client, err := querySetClient()
+	if err != nil {
+		return err
+	}
+	set, _, err := getQuerySet(cmd.Context(), client, args[0])
+	if err != nil {
+		return err
+	}
+	// The set ID and the table are those of the command, not those of an answer.
+	want := operatorpayload.TableOpening{TenantID: set.TenantID, QuerySetID: args[0], Table: args[1]}
+	path := querySetPath(want.QuerySetID) + "/tables/" + url.PathEscape(want.Table) + "/open/"
+	begin, err := beginTableOpening(cmd.Context(), client, path, set.Version, want)
+	if err != nil {
+		return err
+	}
+	if err := confirmTableOpening(cmd, begin, set.Name, want.Table); err != nil {
+		return err
+	}
+	assertion, err := auth.Assert(begin.Assertion)
+	if err != nil {
+		return fmt.Errorf("opening refused by the authenticator: %w", err)
+	}
+	raw, err := querySetCall(cmd.Context(), client, http.MethodPost, path+"finish", json.RawMessage(assertion),
+		http.StatusOK, "failed to open the table")
+	if err != nil {
+		return err
+	}
+	return printQuerySet(cmd, raw)
+}
+
+// beginTableOpening calls open/begin and refuses an answer that must not be signed.
+func beginTableOpening(ctx context.Context, client *APIClient, path string, version int64, want operatorpayload.TableOpening) (*querySetOpenBegin, error) {
+	raw, err := querySetCall(ctx, client, http.MethodPost, path+"begin", map[string]int64{"version": version},
+		http.StatusOK, "failed to begin the opening")
+	if err != nil {
+		return nil, err
+	}
+	var begin querySetOpenBegin
+	if err := decodeAccountData(bytes.NewReader(raw), &begin); err != nil {
+		return nil, err
+	}
+	return &begin, checkQuerySetOpenBegin(&begin, want)
+}
+
+// checkQuerySetOpenBegin refuses a begin answer that asks for a signature over anything
+// else than the opening this command asked for.
+func checkQuerySetOpenBegin(begin *querySetOpenBegin, want operatorpayload.TableOpening) error {
+	got := begin.Envelope
+	expected, err := operatorpayload.TableOpeningEnvelope(want, got.Nonce, got.ExpiresAt)
+	if err != nil {
+		return fmt.Errorf("refusing to sign: %w", err)
+	}
+	switch {
+	case !bytes.Equal(got.Content, expected.Content):
+		return errors.New("refusing to sign: the controller's envelope content differs from the requested opening")
+	case got.Shell != expected.Shell:
+		return errors.New("refusing to sign: the controller's envelope is not the opening of a table")
+	case !slices.Equal(got.Targets, expected.Targets):
+		return errors.New("refusing to sign: the controller's envelope targets differ from the tenant of the set")
+	case got.ExecutionContext != "":
+		return errors.New("refusing to sign: the controller's envelope sets an execution context")
+	}
+	return checkPasskeyBeginChallenge(&begin.passkeySignBeginResponse)
+}
+
+// confirmTableOpening shows what is opened and, without --yes, asks. It writes to
+// stderr, so stdout holds the set only.
+func confirmTableOpening(cmd *cobra.Command, begin *querySetOpenBegin, setName, table string) error {
+	var out strings.Builder
+	fmt.Fprintf(&out, "Table:     %s\nQuery set: %s\n", triggerText(table), triggerText(setName))
+	for _, risk := range begin.Risks {
+		fmt.Fprintf(&out, "Risk on %s: %s\n", triggerText(strings.Join(risk.Platforms, ", ")), triggerText(risk.Reason))
+	}
+	if len(begin.ClosedOn) > 0 {
+		fmt.Fprintf(&out, "Closed on: %s\n", triggerText(strings.Join(begin.ClosedOn, ", ")))
+	}
+	if !querySetOpenYes {
+		fmt.Fprintf(&out, "Open %s for %s? [y/N]: ", triggerText(table), triggerText(setName))
+	}
+	if _, err := io.WriteString(cmd.ErrOrStderr(), out.String()); err != nil {
+		return errors.New("what the opening allows could not be shown; nothing was signed")
+	}
+	if querySetOpenYes {
+		return nil
+	}
+	var answer string
+	_, _ = fmt.Fscanln(cmd.InOrStdin(), &answer)
+	if !strings.EqualFold(strings.TrimSpace(answer), "y") {
+		return errors.New("aborted; nothing was signed")
+	}
+	return nil
 }
 
 func runQuerySetDelete(cmd *cobra.Command, args []string) error {

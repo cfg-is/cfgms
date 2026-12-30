@@ -28,6 +28,8 @@ type operatorPayloadSignSession struct {
 	accountID string // principal.ID at begin time; finish re-derives this from context
 	envelope  operatorpayload.Envelope
 	hash      [sha256.Size]byte // operatorpayload.ChallengeHash(envelope); == data.Challenge
+	// version is the version of the query set at the begin of a table opening, else 0.
+	version int64
 }
 
 // signSessionThrottleKey and signIPThrottleKey are the throttle keys checkSignThrottle and

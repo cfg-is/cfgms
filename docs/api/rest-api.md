@@ -2122,6 +2122,7 @@ It does not change who may run `osquery:execute`.
 | `POST /api/v1/rbac/query-sets` | `rbac:create-query-set` | Strong and a presence tap |
 | `PUT /api/v1/rbac/query-sets/{id}` | `rbac:update-query-set` | Strong and a presence tap |
 | `DELETE /api/v1/rbac/query-sets/{id}` | `rbac:delete-query-set` | Strong and a presence tap |
+| `POST /api/v1/rbac/query-sets/{id}/tables/{table}/open/begin` and `/finish` | `rbac:open-risky-table` | Strong; the passkey assertion of the ceremony is the tap |
 
 **Shipped sets** are `minimal-technician`, `agent-default` and `all`. They are computed by
 the controller from the reviewed table list, are marked `read_only`, and a change is
@@ -2140,9 +2141,44 @@ and carries the `version` it was made from; a different stored version is
 `409 VERSION_CONFLICT`. An unknown body field is refused. A save is refused with
 `400 INVALID_QUERY_SET` for a shipped name or one that differs from it only in letter case,
 spaces, `_`, `.` or `-`, an unknown fact kind, a table that is not
-reviewed or is blocked, or a fact kind whose tables are not all in the set. A read shows
-what the set grants now: a table that a later version blocks, and each fact kind that
-needs it, are left out.
+reviewed or is closed, a risky table that has no opening in the set, or a fact kind whose
+tables are not all in the set. A read shows what the set grants now: a table that is closed,
+a risky table without an opening, and each fact kind that needs one of them, are left out.
+The [osquery page](../architecture/modules/osquery.md#safe-table-review) describes closed,
+risky and safe tables.
+
+An update keeps the opening of each table that stays in `tables`, and removes the opening of
+each table that is left out, also for a table that is safe on some platform. An update makes
+no opening, and a create holds no risky table. A body with `openings` is refused.
+
+**Opening a risky table** lets one custom set read one table of the risky group. A person
+with `rbac:open-risky-table` for the tenant of the set signs it with a passkey, over a web
+session.
+
+- `POST .../tables/{table}/open/begin` takes `{"version": N}`, the version of the set the
+  person looked at. It returns `assertion` (the WebAuthn options), `envelope` (what the
+  assertion signs), `table`, `risks` (`platforms` and `reason`), `closed_on` and `query_set`
+  (`id`, `tenant_id`, `name`, `version`). `table` is written in lower case. A table that was
+  not reviewed, is closed or is safe on every platform that has it is
+  `400 INVALID_QUERY_SET`; another version is `409 VERSION_CONFLICT`; a table with a usable
+  opening is `409 TABLE_ALREADY_OPEN`; an account without the permission is `403 FORBIDDEN`;
+  an account without a passkey is `409 NO_CREDENTIALS`.
+- `POST .../tables/{table}/open/finish` takes the assertion as its body and returns the set.
+  The ceremony can be finished once. The permission and the version are checked again
+  (`409 VERSION_CONFLICT` when the set was changed), and a set or table that differs from
+  begin is `409 TABLE_OPENING_CHANGED`. The table is then in `tables`, the opening replaces
+  an unusable one, and the version rises by one.
+
+A read shows `openings`, when the set has any: `table`, `opened_by` (account ID),
+`opened_by_name` (when the account exists), `opened_at`, `usable` and `reason`. `usable` is
+`false`, with a reason, when the account of the person is deleted or disabled or does not hold
+the permission for the tenant of the set, or the passkey is not registered or not permitted by
+the software authenticator policy. A steward refuses such an opening. The table stays in
+`tables`, so that it can be sent back in an update. A set of a tenant above the caller's shows
+`table` and `usable` only.
+
+The catalogue of `/query-sets/kinds` has `risky_tables`: `name`, `risks` (`platforms` and
+`reason`) and `closed_on`.
 
 **Tenant scope:** as for roles. A set outside the caller's subtree that the list does not show is
 `404 QUERY_SET_NOT_FOUND`, and a client tenant's set needs a tenant crossing from a root
@@ -2156,13 +2192,15 @@ as an ID that does not exist. A set that a role uses is not deleted
 (`409 QUERY_SET_IN_USE`). Deleting a tenant deletes its sets.
 
 **People only:** a script relay run and every other automation caller is refused with
-`403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set or changes the set
-of a role, whatever its permission list says.
+`403 INSUFFICIENT_PERMISSIONS` when it creates, changes or deletes a set, opens a table or
+changes the set of a role, whatever its permission list says.
 
 **Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
 `role.query_set_change` are stored before the change, and a failure record follows when the
 change is not made. A set's record lists its fact kinds and tables, and for an update also
-what was added and removed and the previous `allow_raw`. A role's record holds the previous
+what was added and removed, `openings_removed` and the previous `allow_raw`. The record of
+an opening, `query_set.open_table`, also holds the table, the reasons and platforms of its
+risk, the credential ID and whether it is a software authenticator. A role's record holds the previous
 set, the new set and the justification. When
 the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
 changes.
@@ -2176,7 +2214,7 @@ changed by someone else in between, the answer is `409 VERSION_CONFLICT` and not
 Use it to change the set, so that a permission change made at the same time is not
 overwritten.
 
-With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
+With `cfg`: `cfg query-set list|show|kinds|create|update|delete|open-table`, and
 `cfg role set-query-set <role-id> --query-set <set-id> --justification <text>`.
 
 ### API Key Management

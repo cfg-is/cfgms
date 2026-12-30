@@ -126,6 +126,7 @@ func TestCreateRBACQuerySetsTable_NameIsUnique(t *testing.T) {
 			schemas := NewDatabaseSchemas()
 			require.NoError(t, schemas.CreateRBACQuerySetsTable(ctx, store.db))
 			require.NoError(t, schemas.CreateRBACQuerySetsTable(ctx, store.db), "a second start")
+			require.NoError(t, schemas.AddRBACQuerySetsOpeningsColumn(ctx, store.db))
 
 			now := time.Now().UTC()
 			set := func(id, tenant, name string) *business.QuerySet {
@@ -136,6 +137,42 @@ func TestCreateRBACQuerySetsTable_NameIsUnique(t *testing.T) {
 			assert.NoError(t, store.StoreQuerySet(ctx, set("three", "tenant-b", "desk")))
 		})
 	}
+}
+
+// A table made without openings gains the column: its sets have no opening, and a
+// node of the previous version still writes it.
+func TestCreateRBACTables_UpgradesQuerySetsWithoutOpenings(t *testing.T) {
+	skipInKeepSchemaMode(t, "replaces the rbac_query_sets table of the applied schema")
+	ctx := ctxkeys.WithSystem(context.Background())
+	store := newDeleteRoleTestStore(t)
+	require.NoError(t, dropTableForTest(ctx, store.db, "rbac_query_sets"))
+	t.Cleanup(func() { _ = dropTableForTest(context.Background(), store.db, "rbac_query_sets") })
+	schemas := NewDatabaseSchemas()
+	require.NoError(t, schemas.CreateRBACQuerySetsTable(ctx, store.db))
+	_, err := store.db.ExecContext(ctx, `ALTER TABLE rbac_query_sets DROP COLUMN openings`)
+	require.NoError(t, err)
+	const oldInsert = `INSERT INTO rbac_query_sets (id, tenant_id, name, table_names, version, created_at, updated_at)
+		VALUES ($1, 'tenant-a', $1, '["processes"]', 1, now(), now())`
+	_, err = store.execAsTenant(ctx, "tenant-a", oldInsert, "old-set")
+	require.NoError(t, err)
+
+	require.NoError(t, schemas.CreateRBACTables(ctx, store.db))
+	require.NoError(t, schemas.CreateRBACTables(ctx, store.db), "a second start")
+	_, err = store.execAsTenant(ctx, "tenant-a", oldInsert, "old-node-set")
+	require.NoError(t, err)
+
+	for _, id := range []string{"old-set", "old-node-set"} {
+		set, err := store.GetQuerySet(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"processes"}, set.Tables)
+		assert.Empty(t, set.Openings)
+	}
+
+	// JSON that is not a list of openings is an error, not a set without openings.
+	_, err = store.execAsTenant(ctx, "tenant-a", `UPDATE rbac_query_sets SET openings = '{}' WHERE id = 'old-set'`)
+	require.NoError(t, err)
+	_, err = store.GetQuerySet(ctx, "old-set")
+	assert.Error(t, err)
 }
 
 func TestRLSQuerySets(t *testing.T) {

@@ -16,8 +16,8 @@ import (
 // whether it allows raw queries: a person and an agent account alike may write one
 // with such a set, API keys and scripts may not. The query workspace that follows
 // enforces the sets. The shipped sets are computed here from the safe-table review
-// and the fact-kind registry, so a table that a later version blocks leaves them at
-// once. They are never stored.
+// and the fact-kind registry, so a table that the review of a build does not mark
+// as safe is not in them. They are never stored and hold no opening.
 
 // IDs of the shipped sets. A shipped set's name is its ID.
 const (
@@ -82,26 +82,64 @@ func missingTables(kind FactKind, tables []string) []string {
 	return slices.DeleteFunc(kind.Tables(), func(t string) bool { return slices.Contains(tables, t) })
 }
 
-// Effective returns what a stored set grants now: its tables cut with the
-// current safe-table list, and only the fact kinds that still exist and have
-// all their tables. Whoever uses a set reads it through this.
+// Effective returns what a stored set grants now: its safe tables and the risky
+// ones it has an opening for, the openings of those tables that are risky on a
+// platform, and only the fact kinds that exist and have all their tables. Whoever
+// uses a set reads it through this.
 func Effective(set *business.QuerySet) *business.QuerySet {
 	effective := *set
-	effective.Tables = nil
+	effective.Tables = effectiveTables(set)
+	effective.Openings = effectiveOpenings(set, effective.Tables)
+	effective.FactKinds = effectiveKinds(set.FactKinds, effective.Tables)
+	return &effective
+}
+
+// effectiveTables returns the safe tables of the set and its opened risky ones.
+func effectiveTables(set *business.QuerySet) []string {
+	var tables []string
 	safe := safeTableNames()
 	for _, table := range set.Tables {
-		if slices.Contains(safe, table) {
-			effective.Tables = append(effective.Tables, table)
+		if slices.Contains(safe, table) || (len(osquerymodule.RiskyOn(table)) > 0 && set.Opening(table) != nil) {
+			tables = append(tables, table)
 		}
 	}
-	effective.FactKinds = nil
-	for _, name := range set.FactKinds {
+	return tables
+}
+
+// effectiveOpenings returns the openings of those tables that are risky on a platform.
+func effectiveOpenings(set *business.QuerySet, tables []string) []business.QuerySetOpening {
+	var openings []business.QuerySetOpening
+	for _, opening := range set.Openings {
+		if slices.Contains(tables, opening.Table) && len(osquerymodule.RiskyOn(opening.Table)) > 0 {
+			openings = append(openings, opening)
+		}
+	}
+	return openings
+}
+
+// effectiveKinds returns the fact kinds that exist and have all their tables.
+func effectiveKinds(names, tables []string) []string {
+	var kinds []string
+	for _, name := range names {
 		kind, err := LookupFactKind(name)
-		if err == nil && len(missingTables(kind, effective.Tables)) == 0 {
-			effective.FactKinds = append(effective.FactKinds, name)
+		if err == nil && len(missingTables(kind, tables)) == 0 {
+			kinds = append(kinds, name)
 		}
 	}
-	return &effective
+	return kinds
+}
+
+// OpenedTables returns the tables of Effective(set) that have an opening. They
+// are what CheckQuery takes as opened.
+func OpenedTables(set *business.QuerySet) []string {
+	effective := Effective(set)
+	var opened []string
+	for _, table := range effective.Tables {
+		if effective.Opening(table) != nil {
+			opened = append(opened, table)
+		}
+	}
+	return opened
 }
 
 // QuerySetContentError says why the fact kinds, tables or name of a set cannot
@@ -119,9 +157,10 @@ func shown(name string) string { return name[:min(len(name), maxShownName)] }
 // ValidateQuerySet checks a custom set before it is saved, and sorts its lists
 // and removes repeats. It refuses, with a *QuerySetContentError, a shipped ID, a
 // name that is or imitates a shipped one or has other characters than
-// business.QuerySetNameRule allows, an unknown fact kind, a table that was not reviewed or is blocked, a
-// fact kind whose tables are not all in the set, and lists longer than the
-// registry and the safe-table list.
+// business.QuerySetNameRule allows, an unknown fact kind, a table that was not
+// reviewed or is closed, a risky table without an opening in the set, a fact kind
+// whose tables are not all in the set, more fact kinds than the registry has and
+// more tables than the safe-table list and the openings together.
 func ValidateQuerySet(set *business.QuerySet) error {
 	if !business.ValidQuerySetName(set.Name) {
 		return contentError("%s", business.QuerySetNameRule)
@@ -134,13 +173,13 @@ func ValidateQuerySet(set *business.QuerySet) error {
 	if len(set.FactKinds) > len(factKinds) {
 		return contentError("a query set holds at most %d fact kinds", len(factKinds))
 	}
-	if limit := len(safeTableNames()); len(set.Tables) > limit {
+	if limit := len(safeTableNames()) + len(set.Openings); len(set.Tables) > limit {
 		return contentError("a query set holds at most %d tables", limit)
 	}
 	set.Tables = sortedSet(set.Tables)
 	set.FactKinds = sortedSet(set.FactKinds)
 	for _, table := range set.Tables {
-		if err := checkSetTable(table); err != nil {
+		if err := checkSetTable(set, table); err != nil {
 			return err
 		}
 	}
@@ -162,13 +201,46 @@ func checkSetKinds(set *business.QuerySet) error {
 	return nil
 }
 
-func checkSetTable(table string) error {
+// reviewedTable returns the joined review of a table named in lower case that is not
+// closed on every platform, and refuses every other name.
+func reviewedTable(table string) (osquerymodule.TableReview, error) {
 	review, reviewed := tableReview(table)
 	switch {
 	case !reviewed || table != strings.ToLower(table):
-		return contentError("table %q was not reviewed", shown(table))
-	case review.Verdict != osquerymodule.VerdictSafe:
-		return contentError("table %s is blocked: %s", table, review.Reason)
+		return review, contentError("table %q was not reviewed", shown(table))
+	case review.Verdict != osquerymodule.VerdictSafe && review.Verdict != osquerymodule.VerdictRisky:
+		return review, contentError("table %s is closed: %s", table, review.Reason)
+	}
+	return review, nil
+}
+
+// CheckOpenable refuses, with a *QuerySetContentError, a table that a person cannot
+// open for a query set: one that was not reviewed, is closed or is safe on every
+// platform that has it.
+func CheckOpenable(table string) error {
+	if _, err := reviewedTable(table); err != nil {
+		return err
+	}
+	if len(osquerymodule.RiskyOn(table)) == 0 {
+		return contentError("table %s is safe; add it with an update", table)
+	}
+	return nil
+}
+
+func checkSetTable(set *business.QuerySet, table string) error {
+	review, err := reviewedTable(table)
+	switch {
+	case err != nil:
+		return err
+	case review.Verdict == osquerymodule.VerdictSafe:
+		return nil
+	case set.Opening(table) == nil:
+		var reasons []string
+		for _, risk := range RisksOf(table) {
+			reasons = append(reasons, risk.Reason)
+		}
+		return contentError("table %s is risky: %s; a person with the permission to open risky tables must open it for this set",
+			table, strings.Join(reasons, "; "))
 	}
 	return nil
 }

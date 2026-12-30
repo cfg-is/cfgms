@@ -21,7 +21,7 @@ import (
 // row-level write policies require.
 
 const selectQuerySetSQL = `SELECT id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version,
-	created_at, updated_at FROM rbac_query_sets`
+	created_at, updated_at, openings FROM rbac_query_sets`
 
 // StoreQuerySet implements business.RBACStore.
 func (s *DatabaseRBACStore) StoreQuerySet(ctx context.Context, set *business.QuerySet) error {
@@ -36,21 +36,29 @@ func (s *DatabaseRBACStore) StoreQuerySet(ctx context.Context, set *business.Que
 	if err != nil {
 		return fmt.Errorf("failed to serialize tables: %w", err)
 	}
+	// An empty list is stored as [], not as the JSON null of a nil slice.
+	openings := []byte("[]")
+	if len(set.Openings) > 0 {
+		if openings, err = json.Marshal(set.Openings); err != nil {
+			return fmt.Errorf("failed to serialize openings: %w", err)
+		}
+	}
 	query := `
 		INSERT INTO rbac_query_sets
-			(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+			(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at,
+			 openings)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
 		ON CONFLICT (id) DO NOTHING`
 	args := []any{set.ID, set.TenantID, set.Name, set.Description, kinds, tables, set.AllowRaw, set.Version,
-		set.CreatedAt, set.UpdatedAt}
+		set.CreatedAt, set.UpdatedAt, openings}
 	if set.Version > 1 {
 		query = `
 			UPDATE rbac_query_sets
 			SET name = $3, description = $4, fact_kinds = $5, table_names = $6, allow_raw = $7, version = $8,
-				updated_at = $9
+				updated_at = $9, openings = $10
 			WHERE id = $1 AND tenant_id = $2 AND version < $8`
 		args = []any{set.ID, set.TenantID, set.Name, set.Description, kinds, tables, set.AllowRaw, set.Version,
-			set.UpdatedAt}
+			set.UpdatedAt, openings}
 	}
 	n, err := s.execAsTenant(ctx, set.TenantID, query, args...)
 	if err != nil {
@@ -144,9 +152,9 @@ func (s *DatabaseRBACStore) DeleteQuerySet(ctx context.Context, id string) error
 
 func scanQuerySet(row interface{ Scan(...any) error }) (*business.QuerySet, error) {
 	set := &business.QuerySet{}
-	var kinds, tables []byte
+	var kinds, tables, openings []byte
 	err := row.Scan(&set.ID, &set.TenantID, &set.Name, &set.Description, &kinds, &tables, &set.AllowRaw,
-		&set.Version, &set.CreatedAt, &set.UpdatedAt)
+		&set.Version, &set.CreatedAt, &set.UpdatedAt, &openings)
 	if err != nil {
 		return nil, err
 	}
@@ -155,6 +163,12 @@ func scanQuerySet(row interface{ Scan(...any) error }) (*business.QuerySet, erro
 	}
 	if err := json.Unmarshal(tables, &set.Tables); err != nil {
 		return nil, fmt.Errorf("failed to deserialize tables: %w", err)
+	}
+	if err := json.Unmarshal(openings, &set.Openings); err != nil {
+		return nil, fmt.Errorf("failed to deserialize openings: %w", err)
+	}
+	if len(set.Openings) == 0 {
+		set.Openings = nil
 	}
 	return set, nil
 }

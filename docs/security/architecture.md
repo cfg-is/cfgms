@@ -17,6 +17,18 @@ are wired or a release has passed security validation.
 - Publisher-signed modules, script-signing floors and operator proof are separate
   controls. A [behavioral envelope](../architecture/modules/behavioral-envelope.md)
   declares intent; it does not create OS confinement in the current runtime.
+- A live query may read a risky osquery table only with an opening: a passkey signature
+  by which a person lets one query set read one table. The controller sends the signature
+  with the query, and the steward verifies it itself, against the signed roster of
+  credentials. The signer's account must be enabled, hold `rbac:open-risky-table` and cover
+  the steward's tenant. That permission and `operator-payload:sign` are separate: neither
+  allows what the other does. The roster is signed with the controller's signing
+  certificate, and a steward cannot tell which query set a caller really has. So a
+  controller that was taken over can use an existing opening for any query, on every device
+  in the tenants of the person who signed it. It cannot sign an opening with that person's
+  passkey, but it can sign a false roster that lists a passkey of the attacker, and
+  stewards accept openings by that passkey. A closed table is refused with every opening. See
+  [Live Query Stream](../architecture/steward-operating-model.md#live-query-stream).
 - Audit evidence is tamper-evident within its documented adversary bound, not
   universally tamper-proof. [ADR-033](../architecture/decisions/033-audit-sink-architecture-and-adversary-bound.md)
   owns that boundary.
@@ -291,6 +303,7 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `rbac:revoke-role` | `DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}` |
 | `rbac:list-query-sets` | `GET /api/v1/rbac/query-sets`, `GET /api/v1/rbac/query-sets/kinds` |
 | `rbac:read-query-set` | `GET /api/v1/rbac/query-sets/{id}` |
+| `rbac:open-risky-table` | `POST /api/v1/rbac/query-sets/{id}/tables/{table}/open/begin`, `POST /api/v1/rbac/query-sets/{id}/tables/{table}/open/finish` (the passkey assertion of the ceremony is the presence tap) |
 | `api-key:delete` | `DELETE /api/v1/api-keys/{id}` |
 | `registration:create-token` | `POST /api/v1/registration/tokens` |
 | `registration:delete-token` | `DELETE /api/v1/registration/tokens/{token}` |

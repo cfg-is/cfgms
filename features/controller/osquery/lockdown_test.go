@@ -45,7 +45,7 @@ func TestQuerySteward_TamperedStewardIsOperatorOnly(t *testing.T) {
 	defer stopTampered()
 
 	// Without the marker: refused, nothing reaches the endpoint.
-	_, err := h.QuerySteward(ctx, "steward-tampered", q, nil)
+	_, err := h.QuerySteward(ctx, "steward-tampered", q, nil, nil)
 	require.ErrorIs(t, err, controlplaneInterfaces.ErrStewardLockedDown)
 	select {
 	case <-tampered.sent:
@@ -59,7 +59,7 @@ func TestQuerySteward_TamperedStewardIsOperatorOnly(t *testing.T) {
 		tampered.incoming <- complete(req, "a")
 	}()
 	opCtx := controlplaneInterfaces.WithOperatorOrigin(ctx, "operator-1")
-	_, err = h.QuerySteward(opCtx, "steward-tampered", q, nil)
+	_, err = h.QuerySteward(opCtx, "steward-tampered", q, nil, nil)
 	require.NoError(t, err)
 
 	// A normal steward needs no marker.
@@ -69,6 +69,6 @@ func TestQuerySteward_TamperedStewardIsOperatorOnly(t *testing.T) {
 		req := <-normal.sent
 		normal.incoming <- complete(req, "a")
 	}()
-	_, err = h.QuerySteward(ctx, "steward-normal", q, nil)
+	_, err = h.QuerySteward(ctx, "steward-normal", q, nil, nil)
 	assert.NoError(t, err)
 }
