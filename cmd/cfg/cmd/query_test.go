@@ -32,6 +32,7 @@ func resetQueryFlags() {
 		f.Changed = false
 	}
 	queryCmd.Flags().VisitAll(reset)
+	queryRawCmd.Flags().VisitAll(reset)
 	queryKindsCmd.Flags().VisitAll(reset)
 }
 
@@ -236,9 +237,156 @@ func TestQueryKindsCommand(t *testing.T) {
 	assert.Equal(t, "NAME    SOURCE  PLATFORMS      COLUMNS\n"+
 		"os      stored  -              os, version\n"+
 		"uptime  live    darwin, linux  days\n"+
-		"Operators: equals, contains\n", out)
+		"Operators: equals, contains\n"+
+		"Raw queries: not allowed\n", out)
 
 	out, err = runQueryCfg(t, srv.URL, "query", "kinds", "--json")
 	require.NoError(t, err)
 	assert.JSONEq(t, data, out)
+}
+
+const rawAnswerData = `{"kind":"raw","source":"live","columns":["name","version","arch"],
+"asked_at":"2026-12-30T12:00:00Z","summary":{"devices":3,"with_rows":2,"answered":3},
+"devices":[
+ {"device_id":"d-1","hostname":"web","outcome":"answered","observed_at":"2026-12-30T12:00:00Z","rows":[{"name":"linux","version":"12"}]},
+ {"device_id":"d-2","hostname":"app","outcome":"answered","observed_at":"2026-12-30T12:00:00Z","rows":[{"name":"win","arch":"x64"}]},
+ {"device_id":"d-3","hostname":"db","outcome":"answered","observed_at":"2026-12-30T12:00:00Z"}]}`
+
+// rawQueryServer answers the two question routes and keeps the path and body of each request.
+func rawQueryServer(t *testing.T, paths *[]string, bodies *[]map[string]any) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		var body map[string]any
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&body))
+		*paths = append(*paths, r.URL.Path)
+		*bodies = append(*bodies, body)
+		_, _ = io.WriteString(w, `{"data":`+rawAnswerData+`}`)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestQueryRawCommand(t *testing.T) {
+	var paths []string
+	var bodies []map[string]any
+	srv := rawQueryServer(t, &paths, &bodies)
+	const sql = "SELECT name, version FROM os_version WHERE name <> ''"
+
+	out, err := runQueryCfg(t, srv.URL, "query", "raw", sql, "--selector", "tenant:acme")
+	require.NoError(t, err)
+	assert.Equal(t, "/api/v1/query/raw", paths[0])
+	assert.Equal(t, map[string]any{"sql": sql, "selector": "tenant:acme"}, bodies[0])
+	assert.Equal(t, `3 devices: 3 answered (2 with rows). Source: live. Asked at 2026-12-30T12:00:00Z.
+
+DEVICE  ID   AGE     name   version  arch
+web     d-1  0s ago  linux  12       
+app     d-2  0s ago  win             x64
+
+ANSWERED, NO MATCHING ROWS (1)
+  db  d-3  0s ago
+`, out)
+
+	out, err = runQueryCfg(t, srv.URL, "query", "raw", sql, "--device", "d-1", "--json")
+	require.NoError(t, err)
+	assert.JSONEq(t, rawAnswerData, out)
+	assert.Equal(t, map[string]any{"sql": sql, "devices": []any{"d-1"}}, bodies[1])
+
+	// The saved raw answer narrows a question over a kind and another raw query.
+	file := filepath.Join(t.TempDir(), "a.json")
+	require.NoError(t, os.WriteFile(file, []byte(out), 0o600))
+	_, err = runQueryCfg(t, srv.URL, "query", "os", "--within", file)
+	require.NoError(t, err)
+	assert.Equal(t, "/api/v1/query", paths[2])
+	assert.Equal(t, map[string]any{"kind": "os", "devices": []any{"d-1", "d-2"}}, bodies[2])
+	_, err = runQueryCfg(t, srv.URL, "query", "raw", sql, "--within", file)
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{"sql": sql, "devices": []any{"d-1", "d-2"}}, bodies[3])
+}
+
+func TestQueryRawCommandReadsStandardInput(t *testing.T) {
+	var paths []string
+	var bodies []map[string]any
+	srv := rawQueryServer(t, &paths, &bodies)
+	const sql = "SELECT name\nFROM os_version\n"
+	utf16le, err := xunicode.UTF16(xunicode.LittleEndian, xunicode.UseBOM).NewEncoder().String(sql)
+	require.NoError(t, err)
+	t.Cleanup(func() { rootCmd.SetIn(nil) })
+	for _, input := range []string{sql, utf16le} {
+		rootCmd.SetIn(strings.NewReader(input))
+		_, err = runQueryCfg(t, srv.URL, "query", "raw", "-", "--selector", "all")
+		require.NoError(t, err)
+		assert.Equal(t, map[string]any{"sql": sql, "selector": "all"}, bodies[len(bodies)-1])
+	}
+	require.Len(t, bodies, 2)
+
+	rootCmd.SetIn(strings.NewReader(" \n"))
+	_, err = runQueryCfg(t, srv.URL, "query", "raw", "-", "--selector", "all")
+	require.ErrorContains(t, err, "the SQL must not be empty")
+	_, err = runQueryCfg(t, srv.URL, "query", "raw", "-", "--within", "-")
+	require.ErrorContains(t, err, "standard input is read once")
+	assert.Len(t, bodies, 2, "nothing more was asked")
+}
+
+func TestQueryRawCommandRefusals(t *testing.T) {
+	var paths []string
+	var bodies []map[string]any
+	srv := rawQueryServer(t, &paths, &bodies)
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"where":       {[]string{"SELECT 1", "--selector", "all", "--where", "name equals a"}, "--where does not apply to a raw query"},
+		"empty text":  {[]string{"", "--selector", "all"}, "the SQL must not be empty"},
+		"blank text":  {[]string{"  ", "--selector", "all"}, "the SQL must not be empty"},
+		"no text":     {[]string{"--selector", "all"}, "accepts 1 arg(s)"},
+		"no target":   {[]string{"SELECT 1"}, "exactly one of --selector, --device and --within"},
+		"two targets": {[]string{"SELECT 1", "--selector", "all", "--device", "d-1"}, "exactly one of"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := runQueryCfg(t, srv.URL, append([]string{"query", "raw"}, tc.args...)...)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+	assert.Empty(t, bodies, "nothing was asked")
+}
+
+func TestQueryRawCommandShowsTheMessageOfTheController(t *testing.T) {
+	for code, tc := range map[string]struct {
+		status  int
+		message string
+	}{
+		"QUERY_REFUSED":   {http.StatusBadRequest, "query refused: table shadow is not allowed"},
+		"RAW_NOT_ALLOWED": {http.StatusForbidden, "Your roles do not allow raw queries for these devices"},
+	} {
+		t.Run(code, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, `{"error":{"code":"`+code+`","message":"`+tc.message+`"}}`)
+			}))
+			t.Cleanup(srv.Close)
+			out, err := runQueryCfg(t, srv.URL, "query", "raw", "SELECT 1", "--selector", "all")
+			require.ErrorContains(t, err, tc.message+" ("+code+")")
+			assert.Empty(t, out)
+		})
+	}
+}
+
+func TestQueryKindsCommandListsRawTables(t *testing.T) {
+	const data = `{"kinds":[],"operators":["equals"],"raw":true,
+"raw_tables":[{"name":"os_version","platforms":["linux","windows"],"columns":["name","version"]},
+{"name":"uptime","platforms":["darwin"],"columns":["days"]}]}`
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":`+data+`}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	out, err := runQueryCfg(t, srv.URL, "query", "kinds")
+	require.NoError(t, err)
+	assert.Equal(t, "Your roles allow no kind of question.\n"+
+		"Operators: equals\n"+
+		"Raw queries: allowed\n"+
+		"TABLE       PLATFORMS       COLUMNS\n"+
+		"os_version  linux, windows  name, version\n"+
+		"uptime      darwin          days\n", out)
 }

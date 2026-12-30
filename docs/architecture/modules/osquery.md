@@ -8,7 +8,7 @@ code.
 **What works today.** A steward opens the live query stream and answers live questions,
 when the signed osquery bundle is installed in its module cache: those over the live fact kinds, which
 `cfg query` and the web page `/query` ask, the raw queries of
-`POST /api/v1/query/raw`, and the catalog queries of `POST /api/v1/osquery/query`. The path was run with
+`POST /api/v1/query/raw` (`cfg query raw` and the same page), and the catalog queries of `POST /api/v1/osquery/query`. The path was run with
 the real osquery binary on Linux only; the fleet suite in the merge queue
 (`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
 is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by

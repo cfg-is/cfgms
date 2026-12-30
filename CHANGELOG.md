@@ -75,7 +75,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query in place of the kind and the filters, over the tables of the query sets that allow raw
   queries, and checks it for each device with the tables of its tenant; the audit record holds
   its text. `GET /api/v1/query/kinds` lists what the caller may
-  ask, with the tables for raw queries. People and agent accounts only. `POST /api/v1/osquery/query` does not use the sets or the
+  ask, with the tables for raw queries. People and agent accounts only. `cfg query raw` and the
+  **Raw query** choice on `/query` send raw queries. `POST /api/v1/osquery/query` does not use the sets or the
   limit. `cfg query` and `cfg query kinds` take the place of `cfg osquery query` and
   `cfg osquery catalog`: one table of all rows, every other device with its outcome and reason,
   and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the

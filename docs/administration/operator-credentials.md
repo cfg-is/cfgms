@@ -1597,7 +1597,8 @@ and [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up
 
 ## cfg query — Questions about the fleet
 
-A question names a kind of fact and filters. The controller picks the source by the kind:
+A question names a kind of fact and filters, or it is a raw query in SQL. The controller picks
+the source of a kind of fact:
 *stored* facts come from the DNA and tags it holds, and no device is contacted; *live* facts
 are asked of the connected devices. A question needs a role whose
 [query set](#cfg-query-set--query-sets) holds the kind. See
@@ -1608,10 +1609,21 @@ cfg query kinds
 cfg query os --selector all
 cfg query services --selector tenant:acme --where "status equals failed"
 cfg query os --device <device-id> --device <device-id>
+cfg query raw "SELECT name, version FROM os_version" --selector all
+cfg query raw - --selector tenant:acme < query.sql
 ```
 
 `cfg query kinds` lists the kinds your roles allow, with their source, the platforms of each live
-kind, their columns and the operators.
+kind, their columns and the operators. Then it says whether raw queries are allowed. When they
+are, it lists the raw tables with their platforms and columns.
+
+`cfg query raw "<sql>"` sends one `SELECT` to the connected devices. It needs a query set with
+`allow_raw`, and it may read only the tables of such sets. It takes the same `--selector`,
+`--device`, `--within` and `--json` as `cfg query <kind>`, and prints and exits in the same way.
+It does not take `--where`: write the condition in the SQL. `-` in place of the SQL reads it from
+standard input; `--within -` cannot be used with it. When the controller refuses the query, `cfg`
+prints the reason. The page `/query` offers the same choice, **By kind** or **Raw query**, to an
+account that may send raw queries.
 
 `cfg query <kind>` takes exactly one of `--selector`, `--device` (repeatable) and `--within`.
 `--where "<column> <operator> <value>"` is repeatable; the value may hold spaces and may be empty.
@@ -1624,7 +1636,8 @@ cfg query services --selector tenant:acme --where "name equals sshd.service" --j
 cfg query processes --within a.json --where "name equals sshd"
 ```
 
-`--within -` reads the answer from standard input.
+`--within -` reads the answer from standard input. A saved answer of `cfg query raw --json` works
+with `--within` in the same way.
 
 The first line of the text output counts the devices by outcome and names the source and the time
 of the question. One table holds the rows of all devices; `AGE` is the age of the facts of the

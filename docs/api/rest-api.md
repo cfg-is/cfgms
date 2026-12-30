@@ -1347,8 +1347,8 @@ A question names one fact kind and filters on its columns. A `stored`
 kind is answered from what the controller holds, so no steward is contacted and offline
 devices answer too. A `live` kind is asked of the connected devices. The web page `/query`
 and `cfg query` ask fact kinds. A [raw query](#post-apiv1queryraw) is one SQL `SELECT` over
-the tables that the query sets of the caller allow. It is always live, and only the REST API
-takes it.
+the tables that the query sets of the caller allow. It is always live. The web page and
+`cfg query raw` send it too.
 
 A person or an agent account asks, with the [query sets](#query-sets) and the
 [query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
