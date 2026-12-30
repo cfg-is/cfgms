@@ -566,6 +566,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The controller never advertises a wildcard transport address to stewards (Issue #7513).
+  `transport.listen_addr` written as `[::]:4433` or `:4433` is treated like `0.0.0.0:4433`: the
+  external address (`transport.external_address`, else `CFGMS_EXTERNAL_HOSTNAME`) replaces it, and
+  the controller refuses to start when there is none, when it is a wildcard itself, or when the
+  wildcard bind has no port. An external IPv6 literal, with or without brackets, is advertised as
+  `[2001:db8::10]:4433` and is an IP address in the transport certificate. **Action:** if
+  `listen_addr` is `[::]:<port>` or `:<port>`, set one of the two before the upgrade. For `cfg
+  controller upgrade restart`, give `cfg` the variables of the service: the candidate runs in its
+  environment. `cfgms-controller --listen-transport-addr :4434` changes only the port and keeps the
+  configured host, so the candidate of a controller on a specific address needs no external address.
 - The controller no longer loses entries that a steward sent when its two file logs share a directory
   (Epic #7443). With one prefix for both, the controller's own log compressed or removed the open
   file of the steward log after an hour without an entry, or when `max_files` was reached, and

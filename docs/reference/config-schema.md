@@ -348,7 +348,7 @@ changed for an hour, and removes the oldest over `max_files`, except the one it 
 | YAML field | Type | Default | Req | Description |
 |---|---|---|---|---|
 | `listen_addr` | string | `"0.0.0.0:4433"` | **required** | gRPC-over-QUIC listen address (UDP); must not be empty |
-| `external_address` | string | `""` | cond | Hostname or IP advertised to stewards when `listen_addr` binds `0.0.0.0`. Required in that case unless `CFGMS_EXTERNAL_HOSTNAME` is set. Also merged into the transport certificate SANs (`features/controller/initialization/transport_sans.go`). Changing it reissues the transport certificate on the next controller start when the current certificate does not cover the new name; the superseded certificate stays in the certificate store. |
+| `external_address` | string | `""` | cond | Hostname or IP address, without a port, advertised to stewards when `listen_addr` is a wildcard bind: `0.0.0.0:4433`, `[::]:4433` or `:4433`. Required in that case unless `CFGMS_EXTERNAL_HOSTNAME` is set, and must not be a wildcard address itself; otherwise the controller refuses to start. An IPv6 literal may be written with or without brackets and is advertised with them (`[2001:db8::10]:4433`). When `listen_addr` names a specific host or address, that address is advertised unchanged. Also merged into the transport certificate SANs (`features/controller/initialization/transport_sans.go`). Changing it reissues the transport certificate on the next controller start when the current certificate does not cover the new name; the superseded certificate stays in the certificate store. |
 | `use_cert_manager` | boolean | `true` | optional (required `true` in `public-beta`) | Use the controller's certificate manager for TLS |
 | `max_connections` | integer | `50000` | optional | Maximum number of concurrent steward connections; must be at least 1 |
 | `keepalive_period` | duration | `"30s"` | optional | Interval for keepalive probes to detect dead connections; must be at least `1s` |
@@ -363,7 +363,7 @@ changed for an hour, and removes the oldest over `max_files`, except the one it 
 | `CFGMS_TRANSPORT_MAX_CONNECTIONS` | `transport.max_connections` |
 | `CFGMS_TRANSPORT_KEEPALIVE_PERIOD` | `transport.keepalive_period` |
 | `CFGMS_TRANSPORT_IDLE_TIMEOUT` | `transport.idle_timeout` |
-| `CFGMS_EXTERNAL_HOSTNAME` | Read alongside `transport.external_address` (not an override; both are consulted, the env var first) |
+| `CFGMS_EXTERNAL_HOSTNAME` | Read alongside `transport.external_address` (not an override). The advertised address uses `transport.external_address` when it is set, else this variable; the transport certificate SANs include both |
 
 ---
 
@@ -811,6 +811,7 @@ Run later, at server start:
 
 | Validator | Constraint |
 |---|---|
+| `TransportConfig.ResolveAdvertisedAddress` | when `transport.listen_addr` is a wildcard bind (`0.0.0.0:4433`, `[::]:4433`, `:4433`): it has a port, and `transport.external_address` or `CFGMS_EXTERNAL_HOSTNAME` gives an address that is not a wildcard |
 | `TransportConfig.Validate` | `transport.listen_addr` not empty; `max_connections` at least 1; `keepalive_period` at least 1 second; a nil transport block fails |
 | `ValidatePrivateListenerAddress` (`features/controller/api/server.go` `Server.Start`) | `metrics_listen_addr` and, in cluster mode, `internal_listen_addr` are `host:port` with an IP literal that is loopback or private and a numeric port 1 to 65535 |
 | `CertificateConfig.ValidateCertificateArchitecture` | `certificate.architecture` is not `unified` |
