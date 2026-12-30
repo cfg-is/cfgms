@@ -30,10 +30,6 @@ type RBACStore interface {
 	// time. next must not be empty. When the stored set is not previous it writes
 	// nothing and returns ErrRoleQuerySetChanged.
 	SetRoleQuerySet(ctx context.Context, roleID, previous, next string) error
-	// SetRoleQueryLimit changes the query limit of a role from previous to next and
-	// nothing else. next must pass ValidQueryLimit. When the stored limit is not
-	// previous it writes nothing and returns ErrRoleQueryLimitChanged.
-	SetRoleQueryLimit(ctx context.Context, roleID string, previous, next int32) error
 	// UpdateRoleAndQuerySet is UpdateRole for a role that names a new query set.
 	// It writes the whole role in one step, and only when the stored set is
 	// previous; otherwise it returns ErrRoleQuerySetChanged.
@@ -50,16 +46,6 @@ type RBACStore interface {
 	// A role stores the ID of its set (Role.query_set_id). StoreRole and
 	// UpdateRole keep the stored ID when the role given names none, and
 	// StoreBulkRoles, which only writes default roles, never changes it.
-	//
-	// The limit of a role (Role.query_limit) follows the same rules: a new role
-	// that names none (0) is stored with DefaultQueryLimit, StoreRole, UpdateRole
-	// and UpdateRoleAndQuerySet keep the stored limit for a role that names none,
-	// and StoreBulkRoles never changes the limit of a stored role. A write of a
-	// limit that CheckNamedQueryLimit refuses fails.
-	//
-	// A create in a tenant that holds MaxQuerySetsPerTenant sets is
-	// ErrQuerySetLimit; the count and the write are one step, so concurrent creates
-	// cannot pass it.
 	StoreQuerySet(ctx context.Context, set *QuerySet) error
 	GetQuerySet(ctx context.Context, id string) (*QuerySet, error)
 	ListQuerySets(ctx context.Context, tenantID string) ([]*QuerySet, error)

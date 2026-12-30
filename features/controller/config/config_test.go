@@ -6,8 +6,11 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/base64"
+	"fmt"
+	"net"
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -1707,21 +1710,6 @@ func TestTransportConfig_ResolveAdvertisedAddress(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "env.example:4433", addr)
 	})
-	t.Run("wildcard bind with no external address errors", func(t *testing.T) {
-		t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
-		tc := &TransportConfig{ListenAddr: "0.0.0.0:4433"}
-		addr, err := tc.ResolveAdvertisedAddress()
-		require.Error(t, err)
-		assert.Empty(t, addr)
-		assert.Contains(t, err.Error(), "external address")
-	})
-	t.Run("specific bind returned unchanged", func(t *testing.T) {
-		t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "env.example")
-		tc := &TransportConfig{ListenAddr: "192.168.1.10:4433", ExternalAddress: "cfg.example"}
-		addr, err := tc.ResolveAdvertisedAddress()
-		require.NoError(t, err)
-		assert.Equal(t, "192.168.1.10:4433", addr)
-	})
 	t.Run("nil receiver and empty listen address default to localhost", func(t *testing.T) {
 		t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
 		var nilCfg *TransportConfig
@@ -1732,6 +1720,116 @@ func TestTransportConfig_ResolveAdvertisedAddress(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "localhost:4433", addr)
 	})
+}
+
+// wildcardListenAddrs are the ways to write a bind on every interface.
+var wildcardListenAddrs = []string{
+	"0.0.0.0:4433",
+	"[::]:4433",
+	":4433",
+	"[0:0:0:0:0:0:0:0]:4433",
+	"[::ffff:0.0.0.0]:4433",
+	"[::%eth0]:4433",
+}
+
+func TestTransportConfig_ResolveAdvertisedAddress_WildcardBindUsesExternalAddress(t *testing.T) {
+	externals := map[string]string{
+		"cfg.example":       "cfg.example:4433",
+		"192.0.2.10":        "192.0.2.10:4433",
+		"2001:db8::10":      "[2001:db8::10]:4433",
+		"[2001:db8::10]":    "[2001:db8::10]:4433",
+		"  2001:db8::10\t ": "[2001:db8::10]:4433",
+	}
+	for _, listen := range wildcardListenAddrs {
+		for external, want := range externals {
+			t.Run(listen+" config "+external, func(t *testing.T) {
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "env.example")
+				addr, err := (&TransportConfig{ListenAddr: listen, ExternalAddress: external}).ResolveAdvertisedAddress()
+				require.NoError(t, err)
+				assert.Equal(t, want, addr)
+			})
+			t.Run(listen+" env "+external, func(t *testing.T) {
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", external)
+				addr, err := (&TransportConfig{ListenAddr: listen}).ResolveAdvertisedAddress()
+				require.NoError(t, err)
+				assert.Equal(t, want, addr)
+			})
+		}
+	}
+}
+
+func TestTransportConfig_ResolveAdvertisedAddress_WildcardBindRefused(t *testing.T) {
+	requireRefused := func(t *testing.T, tc *TransportConfig, reason string) {
+		t.Helper()
+		addr, err := tc.ResolveAdvertisedAddress()
+		require.Error(t, err)
+		assert.Empty(t, addr)
+		assert.Contains(t, err.Error(), strconv.Quote(tc.ListenAddr), "the error names the configured listen address")
+		assert.Contains(t, err.Error(), reason)
+	}
+	for _, listen := range wildcardListenAddrs {
+		for _, external := range []string{"", "  "} {
+			t.Run(fmt.Sprintf("%s external %q", listen, external), func(t *testing.T) {
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", external)
+				tc := &TransportConfig{ListenAddr: listen, ExternalAddress: external}
+				requireRefused(t, tc, "no external address is configured")
+				requireRefused(t, tc, "transport.external_address")
+				requireRefused(t, tc, "CFGMS_EXTERNAL_HOSTNAME")
+			})
+		}
+		for _, external := range []string{"0.0.0.0", "::", "[::]", "0.0.0.0:4433", "[::]:4433", ":4433"} {
+			t.Run(listen+" wildcard external "+external, func(t *testing.T) {
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
+				requireRefused(t, &TransportConfig{ListenAddr: listen, ExternalAddress: external}, "is a wildcard")
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", external)
+				requireRefused(t, &TransportConfig{ListenAddr: listen}, "is a wildcard")
+			})
+		}
+	}
+	for _, listen := range []string{"0.0.0.0", "0.0.0.0:", "::", "[::]", "[::]:", ":"} {
+		t.Run("no port "+listen, func(t *testing.T) {
+			t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "env.example")
+			requireRefused(t, &TransportConfig{ListenAddr: listen}, "has no port")
+		})
+	}
+}
+
+// A steward refuses an advertised address with too many colons and keeps the one
+// it has. An external address that wrongly holds a port must stay such an address.
+func TestTransportConfig_ResolveAdvertisedAddress_ExternalWithPortIsNotDialable(t *testing.T) {
+	t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
+	addr, err := (&TransportConfig{ListenAddr: "[::]:4433", ExternalAddress: "ctrl.example:4433"}).ResolveAdvertisedAddress()
+	require.NoError(t, err)
+	_, _, splitErr := net.SplitHostPort(addr)
+	assert.Error(t, splitErr, "advertised %q", addr)
+}
+
+func TestTransportConfig_ResolveAdvertisedAddress_SpecificBindUnchanged(t *testing.T) {
+	for _, listen := range []string{"192.168.1.10:4433", "[2001:db8::20]:4433", "[::1]:4433", "ctrl.example:4433"} {
+		for _, external := range []string{"", "cfg.example", "0.0.0.0"} {
+			t.Run(fmt.Sprintf("%s external %q", listen, external), func(t *testing.T) {
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", external)
+				addr, err := (&TransportConfig{ListenAddr: listen, ExternalAddress: external}).ResolveAdvertisedAddress()
+				require.NoError(t, err)
+				assert.Equal(t, listen, addr)
+			})
+		}
+	}
+}
+
+func TestNormalizeExternalAddress(t *testing.T) {
+	for in, want := range map[string]string{
+		"":                    "",
+		" ctrl.example ":      "ctrl.example",
+		"192.0.2.10":          "192.0.2.10",
+		"2001:db8::10":        "2001:db8::10",
+		" [2001:db8::10] ":    "2001:db8::10",
+		"[ctrl.example]":      "[ctrl.example]",
+		"[2001:db8::10":       "[2001:db8::10",
+		"[2001:db8::10]:4433": "[2001:db8::10]:4433",
+	} {
+		assert.Equal(t, want, NormalizeExternalAddress(in), "input %q", in)
+	}
 }
 
 func TestStewardBinaryDownloadMaxConcurrent(t *testing.T) {

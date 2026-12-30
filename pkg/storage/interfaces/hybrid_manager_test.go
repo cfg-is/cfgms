@@ -591,9 +591,6 @@ func (s *mockRBACStore) DeleteRole(_ context.Context, _ string) error       { re
 func (s *mockRBACStore) SetRoleQuerySet(_ context.Context, _, _, _ string) error {
 	return nil
 }
-func (s *mockRBACStore) SetRoleQueryLimit(_ context.Context, _ string, _, _ int32) error {
-	return nil
-}
 func (s *mockRBACStore) UpdateRoleAndQuerySet(_ context.Context, _ *common.Role, _ string) error {
 	return nil
 }

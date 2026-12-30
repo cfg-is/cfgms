@@ -1167,11 +1167,30 @@ func (c *TransportClient) InitializeConfigExecutor(tenantID string) error {
 			"field_count", len(rec.Fields))
 	})
 
-	if err := c.adoptExecutor(executor, emitter); err != nil {
-		return err
+	outgoing := c.adoptExecutor(executor, emitter)
+
+	// Stop any monitor engine running on the executor this call just replaced
+	// (Issue #3876). Without this, a monitor engine started on outgoing (e.g. by
+	// a prior syncConfigNow) is never told to stop: its fan-in and event-loop
+	// goroutines keep running against outgoing's own retained monitorEntries —
+	// invisible to and unstoppable by any config pushed to the NEW executor —
+	// dispatching targeted reconciles from stale desired state forever, with no
+	// recovery short of a steward service restart. StopMonitors is a no-op when
+	// no engine is running, so this is safe to call unconditionally.
+	if outgoing != nil {
+		outgoing.StopMonitors()
 	}
-	c.logger.Info("Configuration executor initialized", "tenant_id", tenantID,
-		"steward_id", logging.RedactedID(stewardID), "event_emitter", emitter != nil)
+
+	if emitter != nil {
+		// Start is idempotent — a no-op if setupCommandHandler already started this emitter.
+		// Uses context.Background() so the reconnect loop outlives any single request context.
+		// Disconnect() calls Close() to drain and stop.
+		emitter.Start(context.Background())
+		c.logger.Info("Configuration executor initialized with event emitter",
+			"tenant_id", tenantID, "steward_id", logging.RedactedID(stewardID))
+	} else {
+		c.logger.Info("Configuration executor initialized", "tenant_id", tenantID)
+	}
 	return nil
 }
 

@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
-	"sync"
 	"testing"
 	"time"
 
@@ -132,71 +131,6 @@ func TestInitializeConfigExecutor_StopsModuleProcessesOfTheReplacedExecutor(t *t
 	require.Eventually(t, func() bool { return !moduleProcessRuns(replaced) }, 30*time.Second, 10*time.Millisecond)
 	assert.True(t, moduleProcessRuns(executorModuleAddr(t, c)), "the new executor starts its own")
 	assert.True(t, moduleProcessRuns(observed), "the observe loader is not replaced")
-}
-
-// initializeDuringReplacement starts a new config executor while a module
-// replacement of the client's executor runs, and returns when it waits for that
-// one. finish ends the replacement and returns the result of the initialization.
-func initializeDuringReplacement(t *testing.T, c *TransportClient) (finish func() error) {
-	t.Helper()
-	replaced := c.GetConfigExecutor()
-	inSwap, endSwap := make(chan struct{}), make(chan struct{})
-	replacement, initialized := make(chan error, 1), make(chan error, 1)
-	release := sync.OnceFunc(func() { close(endSwap) })
-	t.Cleanup(release)
-	go func() {
-		replacement <- replaced.ReplaceModule(context.Background(), "widget", func() error {
-			close(inSwap)
-			<-endSwap
-			return nil
-		})
-	}()
-	<-inSwap
-	go func() { initialized <- c.InitializeConfigExecutor("tenant") }()
-	require.Eventually(t, func() bool { return goroutineIn("(*ModuleFactory).TakeOverUse") }, 30*time.Second, 10*time.Millisecond)
-	return func() error {
-		release()
-		require.NoError(t, <-replacement)
-		return <-initialized
-	}
-}
-
-// A module replacement can last as long as the calls it waits for. A new executor
-// waits for it; everything else of the client does not.
-func TestInitializeConfigExecutor_LeavesTheClientUsableWhileItWaits(t *testing.T) {
-	c, _ := newModuleProcessClient(t)
-	replaced := c.GetConfigExecutor()
-	finish := initializeDuringReplacement(t, c)
-
-	require.Eventually(t, func() bool {
-		if !c.mu.TryLock() {
-			return false
-		}
-		c.mu.Unlock()
-		return true
-	}, 30*time.Second, 10*time.Millisecond, "the client lock is free")
-	assert.Same(t, replaced, c.GetConfigExecutor(), "the replaced executor serves until the new one is complete")
-
-	require.NoError(t, finish())
-	assert.NotSame(t, replaced, c.GetConfigExecutor())
-}
-
-func TestInitializeConfigExecutor_DisconnectedWhileItWaits(t *testing.T) {
-	c, _ := newModuleProcessClient(t)
-	replaced := c.GetConfigExecutor()
-	finish := initializeDuringReplacement(t, c)
-
-	disconnected := make(chan error, 1)
-	go func() { disconnected <- c.Disconnect(context.Background()) }()
-	require.Eventually(t, func() bool {
-		c.mu.RLock()
-		defer c.mu.RUnlock()
-		return c.disconnected
-	}, 30*time.Second, 10*time.Millisecond)
-
-	require.ErrorIs(t, finish(), errClientDisconnected)
-	require.NoError(t, <-disconnected)
-	assert.Same(t, replaced, c.GetConfigExecutor(), "a disconnected client takes no new executor")
 }
 
 func TestDisconnect_StopsModuleProcesses(t *testing.T) {

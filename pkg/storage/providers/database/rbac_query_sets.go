@@ -23,31 +23,6 @@ import (
 const selectQuerySetSQL = `SELECT id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version,
 	created_at, updated_at FROM rbac_query_sets`
 
-// createQuerySetSQL inserts a set unless its ID is used or its tenant ($2) holds
-// $11 sets. The count is that of the rows the tenant may read, which are its own.
-// The caller holds lockQuerySetCreate, so no other create of the tenant can commit
-// between the count and the insert.
-const createQuerySetSQL = `
-	INSERT INTO rbac_query_sets
-		(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at)
-	SELECT $1::text, $2::text, $3::text, $4::text, $5::jsonb, $6::jsonb, $7::boolean, $8::bigint,
-		$9::timestamptz, $10::timestamptz
-	WHERE (SELECT COUNT(*) FROM rbac_query_sets WHERE tenant_id = $2::text) < $11::bigint
-	ON CONFLICT (id) DO NOTHING`
-
-// lockQuerySetCreate holds the lock of the query set creates of a tenant until tx
-// ends.
-func lockQuerySetCreate(ctx context.Context, tx *sql.Tx, tenantID string) error {
-	if _, err := tx.ExecContext(ctx, `SET LOCAL lock_timeout = '10s'`); err != nil {
-		return fmt.Errorf("failed to set query set lock timeout: %w", err)
-	}
-	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`,
-		"cfgms_query_sets/"+tenantID); err != nil {
-		return fmt.Errorf("failed to lock the query sets of the tenant: %w", err)
-	}
-	return nil
-}
-
 // StoreQuerySet implements business.RBACStore.
 func (s *DatabaseRBACStore) StoreQuerySet(ctx context.Context, set *business.QuerySet) error {
 	if set == nil || set.Version < 1 {
@@ -61,31 +36,30 @@ func (s *DatabaseRBACStore) StoreQuerySet(ctx context.Context, set *business.Que
 	if err != nil {
 		return fmt.Errorf("failed to serialize tables: %w", err)
 	}
-	n, err := s.writeQuerySet(ctx, set, kinds, tables)
+	query := `
+		INSERT INTO rbac_query_sets
+			(id, tenant_id, name, description, fact_kinds, table_names, allow_raw, version, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		ON CONFLICT (id) DO NOTHING`
+	args := []any{set.ID, set.TenantID, set.Name, set.Description, kinds, tables, set.AllowRaw, set.Version,
+		set.CreatedAt, set.UpdatedAt}
+	if set.Version > 1 {
+		query = `
+			UPDATE rbac_query_sets
+			SET name = $3, description = $4, fact_kinds = $5, table_names = $6, allow_raw = $7, version = $8,
+				updated_at = $9
+			WHERE id = $1 AND tenant_id = $2 AND version < $8`
+		args = []any{set.ID, set.TenantID, set.Name, set.Description, kinds, tables, set.AllowRaw, set.Version,
+			set.UpdatedAt}
+	}
+	n, err := s.execAsTenant(ctx, set.TenantID, query, args...)
 	if err != nil {
 		return querySetStoreError(err)
 	}
 	if n == 0 {
-		return business.QuerySetWriteRefusal(ctx, s, set)
+		return business.ErrQuerySetVersionConflict
 	}
 	return nil
-}
-
-// writeQuerySet runs the create or the update of set, whose lists are given as
-// JSON, and returns the number of rows written.
-func (s *DatabaseRBACStore) writeQuerySet(ctx context.Context, set *business.QuerySet, kinds, tables []byte) (int64, error) {
-	if set.Version == 1 {
-		lockTenant := func(tx *sql.Tx) error { return lockQuerySetCreate(ctx, tx, set.TenantID) }
-		return s.execAsTenantAfter(ctx, set.TenantID, lockTenant, createQuerySetSQL,
-			set.ID, set.TenantID, set.Name, set.Description, string(kinds), string(tables), set.AllowRaw,
-			set.Version, set.CreatedAt, set.UpdatedAt, business.MaxQuerySetsPerTenant)
-	}
-	return s.execAsTenant(ctx, set.TenantID, `
-		UPDATE rbac_query_sets
-		SET name = $3, description = $4, fact_kinds = $5, table_names = $6, allow_raw = $7, version = $8,
-			updated_at = $9
-		WHERE id = $1 AND tenant_id = $2 AND version < $8`,
-		set.ID, set.TenantID, set.Name, set.Description, kinds, tables, set.AllowRaw, set.Version, set.UpdatedAt)
 }
 
 // querySetStoreError tells a taken name from every other failure of a write.
@@ -100,13 +74,6 @@ func querySetStoreError(err error) error {
 // execAsTenant runs one write in a transaction with app.current_tenant set and
 // returns the number of rows it changed.
 func (s *DatabaseRBACStore) execAsTenant(ctx context.Context, tenantID, query string, args ...any) (int64, error) {
-	return s.execAsTenantAfter(ctx, tenantID, nil, query, args...)
-}
-
-// execAsTenantAfter is execAsTenant that first runs before, when it is not nil, in
-// the same transaction.
-func (s *DatabaseRBACStore) execAsTenantAfter(ctx context.Context, tenantID string, before func(*sql.Tx) error,
-	query string, args ...any) (int64, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, fmt.Errorf("failed to begin transaction: %w", err)
@@ -114,11 +81,6 @@ func (s *DatabaseRBACStore) execAsTenantAfter(ctx context.Context, tenantID stri
 	defer func() { _ = tx.Rollback() }()
 	if err := setTenantLocal(ctx, tx, tenantID); err != nil {
 		return 0, fmt.Errorf("failed to set tenant context: %w", err)
-	}
-	if before != nil {
-		if err := before(tx); err != nil {
-			return 0, err
-		}
 	}
 	res, err := tx.ExecContext(ctx, query, args...)
 	if err != nil {

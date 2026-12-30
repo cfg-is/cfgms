@@ -187,10 +187,7 @@ type RoleInfo struct {
 	TenantID    string   `json:"tenant_id"`
 	// QuerySetID is the query set of the role. Omitted in a create it is the
 	// minimal technician set; omitted in an update the set is kept.
-	QuerySetID string `json:"query_set_id,omitempty"`
-	// QueryLimit is the number of questions one holder of the role may ask in a
-	// minute. Omitted in a create it is the default; an update does not change it.
-	QueryLimit int32     `json:"query_limit,omitempty"`
+	QuerySetID string    `json:"query_set_id,omitempty"`
 	CreatedAt  time.Time `json:"created_at"`
 	UpdatedAt  time.Time `json:"updated_at"`
 }

@@ -4,7 +4,6 @@
 package business
 
 import (
-	"context"
 	"errors"
 	"regexp"
 	"strings"
@@ -21,9 +20,6 @@ const (
 	AgentDefaultQuerySetID = "agent-default"
 	AllQuerySetID          = "all"
 )
-
-// MaxQuerySetsPerTenant bounds the custom query sets of one tenant.
-const MaxQuerySetsPerTenant = 200
 
 // QuerySetNameRule says in words what ValidQuerySetName checks.
 const QuerySetNameRule = "a query set name holds only ASCII letters, digits, space, '-', '_' and '.', and starts with a letter or a digit"
@@ -57,9 +53,6 @@ var (
 	// ErrQuerySetNameTaken says that another set of the tenant has the name,
 	// ignoring letter case.
 	ErrQuerySetNameTaken = errors.New("query set name is taken in the tenant")
-	// ErrQuerySetLimit says that the tenant holds MaxQuerySetsPerTenant sets, so
-	// none can be created.
-	ErrQuerySetLimit = errors.New("tenant holds the most query sets it may")
 	// ErrRoleQuerySetChanged says that the role does not hold the query set the
 	// change was made from; nothing was written.
 	ErrRoleQuerySetChanged = errors.New("query set of the role was changed by someone else")
@@ -80,21 +73,4 @@ type QuerySet struct {
 	Version   int64
 	CreatedAt time.Time
 	UpdatedAt time.Time
-}
-
-// QuerySetWriteRefusal is why a store wrote nothing for set: for a create
-// (Version 1) with an unused ID it is ErrQuerySetLimit, and otherwise
-// ErrQuerySetVersionConflict.
-func QuerySetWriteRefusal(ctx context.Context, store RBACStore, set *QuerySet) error {
-	if set.Version > 1 {
-		return ErrQuerySetVersionConflict
-	}
-	switch _, err := store.GetQuerySet(ctx, set.ID); {
-	case err == nil:
-		return ErrQuerySetVersionConflict
-	case errors.Is(err, ErrQuerySetNotFound):
-		return ErrQuerySetLimit
-	default:
-		return err
-	}
 }

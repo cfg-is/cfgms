@@ -438,7 +438,6 @@ var goldenRouteTable = []string{
 	"PUT /api/v1/notifications/email/credential",
 	"PUT /api/v1/rbac/query-sets/{id}",
 	"PUT /api/v1/rbac/roles/{id}",
-	"PUT /api/v1/rbac/roles/{id}/query-limit",
 	"PUT /api/v1/rbac/roles/{id}/query-set",
 	"PUT /api/v1/rollout-settings/unattended",
 	"PUT /api/v1/scripts/{id}/privilege",

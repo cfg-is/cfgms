@@ -177,14 +177,10 @@ func roleWriteContext(r *http.Request, tenantID string) context.Context {
 }
 
 // writeRoleWriteError answers a role create, update or delete the RBAC service refused
-// or failed: 409 when the role's query set or query limit was changed in between.
+// or failed: 409 when the role's query set was changed in between.
 func (s *Server) writeRoleWriteError(w http.ResponseWriter, message, roleID string, err error) {
 	if errors.Is(err, business.ErrRoleQuerySetChanged) {
 		s.writeErrorResponse(w, http.StatusConflict, "The query set of the role was changed; read the role again", "VERSION_CONFLICT")
-		return
-	}
-	if errors.Is(err, business.ErrRoleQueryLimitChanged) {
-		s.writeErrorResponse(w, http.StatusConflict, "The query limit of the role was changed; read the role again", "QUERY_LIMIT_CONFLICT")
 		return
 	}
 	s.logger.Error(message, "role_id", logging.SanitizeLogValue(roleID), "error", logging.SanitizeLogValue(err.Error()))
@@ -354,8 +350,7 @@ func (s *Server) listRolesOfTenants(ctx context.Context, tenants []string) ([]*c
 	return listed, nil
 }
 
-// roleInfoOf is a role as the API shows it, with the query set it holds now and the
-// query limit of role.
+// roleInfoOf is a role as the API shows it, with the query set it holds now.
 func roleInfoOf(role *common.Role, querySetID string) RoleInfo {
 	return RoleInfo{
 		ID:          role.Id,
@@ -364,7 +359,6 @@ func roleInfoOf(role *common.Role, querySetID string) RoleInfo {
 		Permissions: role.PermissionIds, // Use permission_ids
 		TenantID:    role.TenantId,
 		QuerySetID:  querySetID,
-		QueryLimit:  role.QueryLimit,
 		CreatedAt:   time.Unix(role.CreatedAt, 0),
 		UpdatedAt:   time.Unix(role.UpdatedAt, 0),
 	}
@@ -393,19 +387,6 @@ func newRoleTenant(scope ctxkeys.TenantScope, requested string) string {
 		return scope.Path()
 	}
 	return requested
-}
-
-// newRoleQueryLimit checks the limit a new role names and returns the one the audit
-// trail records: 0 for none and for the default, which a role gets without naming it.
-func (s *Server) newRoleQueryLimit(w http.ResponseWriter, limit int32) (int32, bool) {
-	if business.CheckNamedQueryLimit(limit) != nil {
-		s.writeInvalidQueryLimit(w, queryLimitRangeText)
-		return 0, false
-	}
-	if limit == business.DefaultQueryLimit {
-		return 0, true
-	}
-	return limit, true
 }
 
 // handleCreateRole handles POST /api/v1/rbac/roles
@@ -454,11 +435,6 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	namedLimit, ok := s.newRoleQueryLimit(w, roleInfo.QueryLimit)
-	if !ok {
-		return
-	}
-
 	// Create gRPC request
 	req := &controller.CreateRoleRequest{
 		Role: &common.Role{
@@ -468,13 +444,12 @@ func (s *Server) handleCreateRole(w http.ResponseWriter, r *http.Request) {
 			PermissionIds: roleInfo.Permissions, // Use permission_ids
 			TenantId:      roleInfo.TenantID,
 			QuerySetId:    roleInfo.QuerySetID,
-			QueryLimit:    roleInfo.QueryLimit,
 		},
 	}
 
 	// Call gRPC service
 	var resp *controller.CreateRoleResponse
-	made, err := s.writeRoleWithQuerySet(w, r, roleInfo.TenantID, roleID, "", roleInfo.QuerySetID, namedLimit, func(ctx context.Context) error {
+	made, err := s.writeRoleWithQuerySet(w, r, roleInfo.TenantID, roleID, "", roleInfo.QuerySetID, func(ctx context.Context) error {
 		var createErr error
 		resp, createErr = s.rbacService.CreateRole(ctx, req)
 		return createErr
@@ -563,15 +538,11 @@ func (s *Server) authorizeRoleSetChange(w http.ResponseWriter, r *http.Request, 
 	return previous, next == previous || s.authorizeRoleQuerySet(w, r, next, role.TenantId)
 }
 
-// authorizeRoleUpdate checks the permissions, the query set and the query limit an update
-// gives role; an update does not change the limit. It returns the set role has and the one
-// to write: empty when that is the same, because the store keeps the one it holds.
+// authorizeRoleUpdate checks the permissions and the query set an update gives role. It
+// returns the set role has and the one to write: empty when that is the same, because the
+// store keeps the one it holds.
 func (s *Server) authorizeRoleUpdate(w http.ResponseWriter, r *http.Request, role *common.Role, update RoleInfo) (previous, next string, ok bool) {
 	if !s.permissionsListed(w, r, update.Permissions) {
-		return "", "", false
-	}
-	if update.QueryLimit != 0 && update.QueryLimit != role.QueryLimit {
-		s.writeInvalidQueryLimit(w, "A role update does not change the query limit; use PUT /api/v1/rbac/roles/{id}/query-limit")
 		return "", "", false
 	}
 	previous, ok = s.authorizeRoleSetChange(w, r, role, update.QuerySetID)
@@ -654,9 +625,7 @@ func (s *Server) handleUpdateRole(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	updated := roleInfoOf(req.Role, cmp.Or(newSet, previousSet))
-	updated.QueryLimit = existing.QueryLimit // the write names none, so the stored one is kept
-	s.writeSuccessResponse(w, updated)
+	s.writeSuccessResponse(w, roleInfoOf(req.Role, cmp.Or(newSet, previousSet)))
 }
 
 // handleDeleteRole handles DELETE /api/v1/rbac/roles/{id}

@@ -125,8 +125,6 @@ func TestRoleSubjectJourney_AssignListRevokeKeepsSetUp(t *testing.T) {
 	assert.Contains(t, stdout, roleJourneyRole)
 	assert.Contains(t, stdout, "Journey readers")
 	assert.Contains(t, stdout, journeyTenant)
-	assert.Regexp(t, `(?m)^ID +NAME +TENANT +QUERY SET +LIMIT/MIN +DESCRIPTION$`, stdout)
-	assert.Regexp(t, roleJourneyRole+`.*minimal-technician +60 +reads workflows`, stdout)
 
 	t.Run("a role the account already holds is refused with nothing assigned", func(t *testing.T) {
 		tapsBefore := len(c.tapped())

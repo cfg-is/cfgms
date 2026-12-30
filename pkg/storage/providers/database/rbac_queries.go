@@ -19,7 +19,7 @@ func (s *DatabaseRBACStore) GetSubjectRoles(ctx context.Context, subjectID, tena
 	defer s.mutex.RUnlock()
 
 	query := `
-		SELECT r.id, r.name, r.description, r.permission_ids, r.is_system_role, r.tenant_id, r.parent_role_id, r.inheritance_type, r.query_set_id, r.query_limit,
+		SELECT r.id, r.name, r.description, r.permission_ids, r.is_system_role, r.tenant_id, r.parent_role_id, r.inheritance_type, r.query_set_id,
 			EXTRACT(EPOCH FROM r.created_at)::bigint, EXTRACT(EPOCH FROM r.updated_at)::bigint
 		FROM rbac_roles r
 		INNER JOIN rbac_role_assignments ra ON r.id = ra.role_id

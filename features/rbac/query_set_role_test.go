@@ -45,18 +45,12 @@ func TestDefaultRolesNameAQuerySet(t *testing.T) {
 	ctx := context.Background()
 	require.NoError(t, manager.CreateTenantDefaultRoles(ctx, "tenant-a"))
 	for _, role := range DefaultRoles {
-		set, limit := business.DefaultQuerySetID, business.DefaultQueryLimit
-		if role.Id == "tenant.agent" {
-			set, limit = business.AgentDefaultQuerySetID, business.AgentQueryLimit
-		}
-		assert.Equal(t, set, role.QuerySetId, role.Id)
-		assert.Equal(t, limit, role.QueryLimit, role.Id)
+		assert.Equal(t, business.DefaultQuerySetID, role.QuerySetId, role.Id)
 		id := role.Id
 		if !role.IsSystemRole {
 			id = "tenant-a." + id
 		}
-		assert.Equal(t, set, querySetOf(t, manager, id), id)
-		assert.Equal(t, limit, queryLimitOf(t, manager, id), id)
+		assert.Equal(t, business.DefaultQuerySetID, querySetOf(t, manager, id), id)
 	}
 }
 

@@ -2885,73 +2885,6 @@ paths:
         '409':
           description: The query set of the role was changed in between (VERSION_CONFLICT)
 
-  /rbac/roles/{id}/query-limit:
-    put:
-      summary: Set the query limit of a role
-      description: >-
-        Changes the query limit of a role and nothing else. Takes rbac:update-role with a
-        presence tap. Refused for automation callers.
-      operationId: setRoleQueryLimit
-      tags:
-        - RBAC
-      parameters:
-        - name: id
-          in: path
-          required: true
-          description: Role ID
-          schema:
-            type: string
-        - name: X-Justification
-          in: header
-          required: true
-          description: Why the change is made
-          schema:
-            type: string
-            minLength: 10
-            maxLength: 1000
-      requestBody:
-        required: true
-        content:
-          application/json:
-            schema:
-              type: object
-              required:
-                - query_limit
-              additionalProperties: false
-              properties:
-                query_limit:
-                  type: integer
-                  minimum: 1
-                  maximum: 6000
-      responses:
-        '200':
-          description: The role has the limit
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  data:
-                    type: object
-                    properties:
-                      id:
-                        type: string
-                      query_limit:
-                        type: integer
-                  timestamp:
-                    type: string
-                    format: date-time
-        '400':
-          $ref: '#/components/responses/BadRequest'
-        '401':
-          $ref: '#/components/responses/Unauthorized'
-        '403':
-          $ref: '#/components/responses/Forbidden'
-        '404':
-          $ref: '#/components/responses/NotFound'
-        '409':
-          description: The query limit of the role was changed in between (QUERY_LIMIT_CONFLICT)
-
   /rbac/query-sets:
     get:
       summary: List query sets
@@ -8468,9 +8401,6 @@ components:
         query_set_id:
           type: string
           description: Query set of the role
-        query_limit:
-          type: integer
-          description: Questions one holder of the role may ask in a minute
 
     RoleRequest:
       type: object
@@ -8492,14 +8422,6 @@ components:
           description: >-
             Query set of the role. Omitted in a create it is minimal-technician;
             omitted in an update the set is kept.
-        query_limit:
-          type: integer
-          minimum: 0
-          maximum: 6000
-          description: >-
-            Questions one holder may ask in a minute. Omitted or 0 in a create it is 60.
-            An update does not change it: a value other than 0 or the stored one is refused
-            (INVALID_QUERY_LIMIT).
 
     QuerySet:
       type: object

@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1006,32 +1007,44 @@ func TestBuiltinWorkflowSeedingManualReview(t *testing.T) {
 	assert.Equal(t, "quarantine", decision, "manual-review workflow must set registration_decision=quarantine")
 }
 
-// TestServer_New_Fails_BindAll_NoExternalAddress verifies that server.New() returns
-// a non-nil error when transport.listen_addr binds 0.0.0.0 and neither
-// transport.external_address nor CFGMS_EXTERNAL_HOSTNAME is configured.
-func TestServer_New_Fails_BindAll_NoExternalAddress(t *testing.T) {
-	t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
+// TestServer_New_Fails_WildcardBind verifies that server.New() refuses every
+// wildcard form of transport.listen_addr when there is no external address a
+// steward can dial.
+func TestServer_New_Fails_WildcardBind(t *testing.T) {
+	for _, listen := range []string{"0.0.0.0:4433", "[::]:4433", ":4433"} {
+		for external, reason := range map[string]string{
+			"":     "no external address is configured",
+			"[::]": "is a wildcard",
+		} {
+			t.Run(fmt.Sprintf("%s external %q", listen, external), func(t *testing.T) {
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
 
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-		Transport: &config.TransportConfig{
-			ListenAddr: "0.0.0.0:4433",
-		},
+				tempDir := t.TempDir()
+				cfg := &config.Config{
+					ListenAddr: "127.0.0.1:0",
+					Certificate: &config.CertificateConfig{
+						EnableCertManagement: false,
+					},
+					Storage: &config.StorageConfig{
+						FlatfileRoot: tempDir + "/flatfile",
+						SQLitePath:   tempDir + "/cfgms.db",
+					},
+					Transport: &config.TransportConfig{
+						ListenAddr:      listen,
+						ExternalAddress: external,
+					},
+				}
+
+				srv, err := New(cfg, logging.NewNoopLogger())
+				require.Error(t, err)
+				assert.Nil(t, srv)
+				assert.Contains(t, err.Error(), listen)
+				assert.Contains(t, err.Error(), reason)
+				assert.Contains(t, err.Error(), "transport.external_address")
+				assert.Contains(t, err.Error(), "CFGMS_EXTERNAL_HOSTNAME")
+			})
+		}
 	}
-
-	_, err := New(cfg, logging.NewNoopLogger())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "transport.listen_addr binds 0.0.0.0 but no external address is configured")
-	assert.Contains(t, err.Error(), "transport.external_address")
-	assert.Contains(t, err.Error(), "CFGMS_EXTERNAL_HOSTNAME")
 }
 
 func TestServerNewPublicBetaRejectsUnsignedAdhocConfiguration(t *testing.T) {
@@ -1136,7 +1149,7 @@ func TestServerNewPublicBetaRejectsExpiredSigningRoots(t *testing.T) {
 }
 
 // TestServer_New_Succeeds_BindAll_WithExternalAddressConfig verifies that server.New()
-// succeeds when transport.listen_addr binds 0.0.0.0 and transport.external_address is set.
+// succeeds when transport.listen_addr is a wildcard bind and transport.external_address is set.
 func TestServer_New_Succeeds_BindAll_WithExternalAddressConfig(t *testing.T) {
 	t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
 

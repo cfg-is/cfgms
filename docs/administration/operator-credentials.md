@@ -1610,8 +1610,6 @@ cfg query-set create --file set.yaml
 cfg query-set update <set-id> --fact-kind uptime,processes --table uptime,processes
 cfg query-set delete <set-id>
 cfg role set-query-set <role-id> --query-set <set-id> --justification "<text>"
-cfg role set-query-limit <role-id> --per-minute <n> --justification "<text>"
-cfg role assigned --account <username>
 ```
 
 `cfg query-set create --help` lists the flags and the YAML file fields (`name`,
@@ -1621,12 +1619,6 @@ for people and agent accounts alike; API keys and scripts may not write one. Cre
 `cfg query-set kinds` marks the tables that show command lines or script text.
 `set-query-set` changes the query set
 alone, so a permission change made to the same role at the same time is kept.
-
-`cfg role set-query-limit` sets the questions one holder of the role may ask in a minute (1 to
-6000); it asks for a passkey tap too, and automation cannot do it. The limit is stored and
-managed now; the question service that counts questions is the part that enforces it.
-`cfg role assigned` shows the set and limit of each role. For the Tenant Agent role, and what
-to do for an existing tenant, see [Query limit](../api/rest-api.md#query-limit).
 
 ## Agent software authenticator
 

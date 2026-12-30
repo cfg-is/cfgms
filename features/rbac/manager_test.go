@@ -102,11 +102,6 @@ func TestManager_CreateTenantDefaultRoles(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "Tenant Viewer", tenantViewerRole.Name)
 	assert.Equal(t, tenantID, tenantViewerRole.TenantId)
-
-	tenantAgentRole, err := manager.GetRole(ctx, tenantID+".tenant.agent")
-	require.NoError(t, err)
-	assert.Equal(t, "Tenant Agent", tenantAgentRole.Name)
-	assert.Equal(t, tenantID, tenantAgentRole.TenantId)
 }
 
 func TestManager_SubjectManagement(t *testing.T) {

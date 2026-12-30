@@ -277,8 +277,7 @@ func (m *Manager) loadDefaultRoles(ctx context.Context) error {
 //
 // The tenant is new, so what the stores hold under its ID was left by a deleted tenant
 // and does not come back: its query sets are removed, and each default role is stored
-// whole, with the query set and the query limit of its template (StoreBulkRoles would keep
-// the stored ones).
+// whole, with the query set of its template (StoreBulkRoles would keep the stored one).
 func (m *Manager) CreateTenantDefaultRoles(ctx context.Context, tenantID string) error {
 	// Controller-wide work: the caller was authorized for the new tenant, which is not
 	// the caller's own.

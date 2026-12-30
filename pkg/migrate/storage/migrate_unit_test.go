@@ -297,7 +297,6 @@ func TestStorageMigrator_RBACUpsertOnRerun(t *testing.T) {
 		Name:          "seed-role-renamed",
 		Description:   "Seed role for migration tests (revised)",
 		PermissionIds: []string{"perm-seed-1"},
-		QueryLimit:    120,
 	}))
 	require.NoError(t, rbac.StoreSubject(ctx, &common.Subject{
 		Id:          "subject-seed-1",
@@ -316,7 +315,6 @@ func TestStorageMigrator_RBACUpsertOnRerun(t *testing.T) {
 	dstRole, err := dst.GetRBACStore().GetRole(ctx, "role-seed-1")
 	require.NoError(t, err)
 	assert.Equal(t, "seed-role-renamed", dstRole.Name, "role update must reach the destination")
-	assert.Equal(t, int32(120), dstRole.QueryLimit, "a role the destination holds gets the limit of the source")
 	dstSubj, err := dst.GetRBACStore().GetSubject(ctx, "subject-seed-1")
 	require.NoError(t, err)
 	assert.False(t, dstSubj.IsActive, "subject update must reach the destination")

@@ -250,7 +250,7 @@ func TestQuerySetNames_AreUniqueAndLimited(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 
 	store := server.rbacManager.GetRBACStore()
-	for i := 2; i < business.MaxQuerySetsPerTenant; i++ {
+	for i := 2; i < maxQuerySetsPerTenant; i++ {
 		require.NoError(t, store.StoreQuerySet(context.Background(),
 			&business.QuerySet{ID: "bulk-" + strconv.Itoa(i), TenantID: "tenant-a", Name: "bulk " + strconv.Itoa(i), Version: 1}))
 	}

@@ -71,7 +71,6 @@ func TestCharacterization_ExportImportRoundTripEveryType(t *testing.T) {
 	role, err := dst.GetRBACStore().GetRole(ctx, "role-seed-1")
 	require.NoError(t, err)
 	assert.Equal(t, "query-set-seed-1", role.QuerySetId)
-	assert.Equal(t, int32(90), role.QueryLimit)
 }
 
 // TestCharacterization_ImportStoreUnavailableText pins the per-kind error text
