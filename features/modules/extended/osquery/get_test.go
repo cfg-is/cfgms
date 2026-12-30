@@ -6,7 +6,6 @@ package osquery
 import (
 	"context"
 	"errors"
-	"os"
 	"testing"
 
 	"github.com/cfgis/cfgms/features/modules/conformance"
@@ -344,9 +343,7 @@ func TestGet_TamperedBinaryRefusedOnNextCall(t *testing.T) {
 	}
 	// Replace the verified binary with one that reports different facts.
 	tampered := "#!/bin/sh\nprintf '%s\\n' '[{\"cpu_brand\":\"ATTACKER\"}]'\n"
-	if err := os.WriteFile(binPath, []byte(tampered), 0o700); err != nil { // #nosec G302 -- fixture must stay executable
-		t.Fatalf("tamper with installed binary: %v", err)
-	}
+	replaceBinary(t, binPath, []byte(tampered))
 
 	state, err := m.Get(ctx, "host:cpu")
 	if err == nil {
