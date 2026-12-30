@@ -601,11 +601,16 @@ $tokenFile = Join-Path $dir "registration-token.txt"
 Set-Content -Path $tokenFile -Value "<registration-token>" -NoNewline
 icacls $tokenFile /setowner "*S-1-5-32-544"
 
-# Install silently, then remove the token
+# $fingerprint is empty when the file is missing or empty. An install with an empty
+# CA_FINGERPRINT would not check the certificate.
 $fingerprint = Get-Content "$dir\ca.fingerprint"
-$msi = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/qn /i `"$dir\cfgms-steward-windows-amd64.msi`" REGTOKEN_FILE=`"$tokenFile`" CA_CERT_PATH=`"$dir\ca.crt`" CA_FINGERPRINT=`"$fingerprint`""
+if ($fingerprint) {
+  $msi = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/qn /i `"$dir\cfgms-steward-windows-amd64.msi`" REGTOKEN_FILE=`"$tokenFile`" CA_CERT_PATH=`"$dir\ca.crt`" CA_FINGERPRINT=`"$fingerprint`""
+  $msi.ExitCode   # 0 on success
+} else {
+  Write-Error "Nothing was installed: $dir\ca.fingerprint is missing or empty."
+}
 Remove-Item -Force $tokenFile
-$msi.ExitCode   # 0 on success
 ```
 
 ### 4e — Install on macOS
@@ -662,7 +667,7 @@ directory of the bundle.
 On Linux:
 
 ```bash
-~/cfgms-install/cfgms-steward status
+sudo ~/cfgms-install/cfgms-steward status
 sudo systemctl status cfgms-steward
 sudo sh -c 'tail -n 20 /var/log/cfgms/*.log'
 ```
@@ -685,8 +690,10 @@ sudo sh -c 'tail -n 20 /usr/local/var/log/cfgms/*.log'
 ```
 
 `Status: running` says that the service runs, not that the steward has registered. The
-`Controller:` line shows only a URL that is built into the binary, so it says `not set` for a
-steward from the bundle.
+`Controller:` line shows the `--controller-url` of the installed service, or else the URL built
+into the binary that you run, and names which of the two it is. The `Controller CA:` line shows
+the path and the SHA-256 fingerprint of the installed controller CA certificate, or `none`. A
+value that needs root or Administrator says so when you run the command without those rights.
 
 Each start of the steward opens a new log file. When you follow the files with `tail -F`,
 start the command again after the steward restarts.
@@ -1116,7 +1123,7 @@ sudo journalctl -u cfgms-controller -n 50 --no-pager
 sudo sh -c 'tail -n 50 /var/log/cfgms/*.log'
 
 # Steward service state (on steward VM, from the directory of the install bundle)
-./cfgms-steward status
+sudo ./cfgms-steward status
 
 # Active tokens
 cfg token list --tenant-id=default

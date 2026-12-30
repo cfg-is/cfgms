@@ -1618,9 +1618,10 @@ func TestBackfillRegistrationTokenLabel_LegacyRowsGetEmptyLabel(t *testing.T) {
 	require.NoError(t, backfillRegistrationTokenID(ctx, db))
 }
 
-// An existing database gains rbac_roles.query_set_id: its roles get the default
-// set, and the previous version still writes the table without clearing a set.
-func TestInitializeSchema_AddsRoleQuerySet(t *testing.T) {
+// An existing database gains rbac_roles.query_set_id and query_limit: its roles get
+// the defaults, and the previous version still writes the table without clearing
+// them.
+func TestInitializeSchema_AddsRoleQueryColumns(t *testing.T) {
 	ctx := context.Background()
 	db := openMemDB(t)
 	_, err := db.ExecContext(ctx, `CREATE TABLE rbac_roles (
@@ -1643,11 +1644,20 @@ func TestInitializeSchema_AddsRoleQuerySet(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, business.DefaultQuerySetID, role.QuerySetId)
 
-	role.QuerySetId = "all"
+	assert.Equal(t, business.DefaultQueryLimit, role.QueryLimit)
+
+	role.QuerySetId, role.QueryLimit = "all", business.AgentQueryLimit
 	require.NoError(t, store.UpdateRole(ctx, role))
 	_, err = db.ExecContext(ctx, oldUpsert, "old-role", "Renamed")
 	require.NoError(t, err)
 	role, err = store.GetRole(ctx, "old-role")
 	require.NoError(t, err)
 	assert.Equal(t, "all", role.QuerySetId)
+	assert.Equal(t, business.AgentQueryLimit, role.QueryLimit)
+
+	_, err = db.ExecContext(ctx, oldUpsert, "new-old-role", "Made by the previous version")
+	require.NoError(t, err)
+	role, err = store.GetRole(ctx, "new-old-role")
+	require.NoError(t, err)
+	assert.Equal(t, business.DefaultQueryLimit, role.QueryLimit)
 }

@@ -427,6 +427,34 @@ func TestFirstEntryWriters_AtTheSameTime(t *testing.T) {
 	}
 }
 
+// TestPutEntry_WhenAnotherCallAddsTheFirstEntry: a registration that finds no entry, and
+// then loses to another call that adds one, replaces that entry and stores its DNA under
+// the steward's DNA write lock.
+func TestPutEntry_WhenAnotherCallAddsTheFirstEntry(t *testing.T) {
+	f := newSlowWriteFixture(t)
+	node := f.newNode()
+	builds, stores := 0, 0
+
+	node.putEntry("sync-a", func() *StewardInfo {
+		builds++
+		if builds == 1 {
+			node.EnsureSteward("sync-a", "", "active")
+			require.Equal(t, 1, node.GetStewardCount(), "the other call added the entry")
+		}
+		return newDurableEntry("sync-a", "tenant-a", "registered", revisionDNA("sync-a", strconv.Itoa(builds)), false, time.Now())
+	}, func() {
+		stores++
+		assert.False(t, node.dnaWriteLock("sync-a").TryLock(), "the lock is held while the DNA is stored")
+		entry := node.liveStewardsSnapshot()["sync-a"]
+		assert.Equal(t, "registered", entry.Status)
+		assert.Equal(t, "revision-2", entry.DNA.GetSyncFingerprint(), "the entry was built again after the other call")
+	})
+
+	assert.Equal(t, 2, builds)
+	assert.Equal(t, 1, stores)
+	assert.True(t, node.dnaWriteLock("sync-a").TryLock(), "the lock is free afterwards")
+}
+
 // registryLockProbe is a context that looks at ControllerService.mu each time the store
 // it is passed to asks for the context's Done channel. The calls under test run in the
 // goroutine of the test, so the lock is free unless they hold it.

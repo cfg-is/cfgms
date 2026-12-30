@@ -58,6 +58,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and changing a role's set need a presence tap and are audited, changing a role's set needs
   a justification, and automation can do none of them. The set is stored and managed now; the
   query workspace that follows enforces it.
+- Query limits. A role has a limit on the questions one holder may ask in a minute
+  (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
+  `PUT /api/v1/rbac/roles/{id}/query-limit` or `cfg role set-query-limit`: a presence tap, a
+  justification and an audit record, people only. Each new tenant gets the read-only role
+  Tenant Agent (`agent-default` set, 600 per minute). `GET /api/v1/rbac/subjects/{id}/roles`
+  and `cfg role assigned` show each role's set and limit. A query set is no longer created for
+  a tenant that does not exist. The limit is stored and managed now; the question service
+  that counts questions is the part that enforces it.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such
@@ -558,6 +566,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `cfgms-steward status` shows the controller address of the installed service, and says whether it
+  comes from the service or is built into the binary (Issue #7421). It showed only the built-in one,
+  so a steward installed with `--controller-url` was reported with none. A new `Controller CA:` line
+  shows the path and SHA-256 fingerprint of the installed controller CA certificate. A value that
+  the user may not read is reported as such, and on Windows a shell without elevation no longer
+  shows an installed steward as not installed.
 - The controller no longer loses entries that a steward sent when its two file logs share a directory
   (Epic #7443). With one prefix for both, the controller's own log compressed or removed the open
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
