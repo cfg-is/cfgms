@@ -591,7 +591,7 @@ user `cfgms` on Linux:
 | Platform | Assembled command |
 |---|---|
 | `linux` / `darwin` | `CFGMS_CA_FP=$(grep . ../ca.fingerprint) && CFGMS_TOKEN_FILE=$(sudo mktemp) && printf '%s' '{token}' \| sudo tee "$CFGMS_TOKEN_FILE" >/dev/null && sudo ./cfgms-steward-{arch} install --regtoken-file "$CFGMS_TOKEN_FILE" --controller-url {origin} --controller-ca ../ca.crt --fingerprint "$CFGMS_CA_FP"; sudo rm -f "$CFGMS_TOKEN_FILE"` |
-| `windows` (elevated PowerShell) | `$f = Join-Path $env:TEMP ([IO.Path]::GetRandomFileName()); New-Item -ItemType File -Path $f -Force \| Out-Null; icacls $f /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' \| Out-Null; icacls $f /setowner '*S-1-5-32-544' \| Out-Null; Set-Content -LiteralPath $f -Value '{token}' -NoNewline; .\cfgms-steward-{arch}.exe install --regtoken-file $f --controller-url {origin} --controller-ca ..\ca.crt --fingerprint (Get-Content ..\ca.fingerprint); Remove-Item -LiteralPath $f -Force` |
+| `windows` (elevated PowerShell) | `$p = Get-Content ..\ca.fingerprint; if ($p) { $f = Join-Path $env:TEMP ([IO.Path]::GetRandomFileName()); New-Item -ItemType File -Path $f -Force \| Out-Null; icacls $f /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' \| Out-Null; icacls $f /setowner '*S-1-5-32-544' \| Out-Null; Set-Content -LiteralPath $f -Value '{token}' -NoNewline; .\cfgms-steward-{arch}.exe install --regtoken-file $f --controller-url {origin} --controller-ca ..\ca.crt --fingerprint "$p"; Remove-Item -LiteralPath $f -Force } else { Write-Error 'Nothing was installed: ca.fingerprint is missing or empty.' }` |
 
 The `install` subcommand and the `--regtoken-file` / `--controller-url` flag
 names are those of the real steward CLI (`buildInstallCommand` in
