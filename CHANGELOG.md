@@ -784,6 +784,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read of the node waited for that write. The DNA syncs of one steward still run one after the
   other, and a status change of a steward (`tampered`, for example) made through the node while its
   DNA is synced takes effect in the node's registry, and is stored with the DNA, after that write.
+  When a steward connects, sends a heartbeat or registers on a node that has no registry entry for
+  it, a DNA sync made at that moment is stored after the DNA that the node stores with the new
+  entry. Before, the older DNA could be stored last and count as the steward's current DNA until its
+  next sync.
 
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no
