@@ -85,6 +85,35 @@ func TestStewardDecommissionSelector_MultiMatch_AllSuccess(t *testing.T) {
 	assert.Contains(t, output, "s1")
 	assert.Contains(t, output, "s2")
 	assert.Contains(t, output, "decommissioned")
+	assert.Equal(t, 1, strings.Count(output, decommissionKeepsSoftwareNote), "said once for all stewards")
+}
+
+// TestStewardDecommission_HelpSaysSoftwareStays: the help and the note after a decommission
+// say that the agent stays installed on a device that still runs.
+func TestStewardDecommission_HelpSaysSoftwareStays(t *testing.T) {
+	for _, text := range []string{stewardDecommissionCmd.Long, decommissionKeepsSoftwareNote} {
+		assert.Contains(t, text, "does not remove")
+		assert.Contains(t, text, "stays installed")
+		assert.Contains(t, text, "applying")
+		assert.Contains(t, text, "cfgms-steward uninstall --purge --all")
+	}
+}
+
+// TestStewardDecommission_NoNoteWithoutADecommission: a refused decommission changed
+// nothing, so the note about the installed agent is not printed.
+func TestStewardDecommission_NoNoteWithoutADecommission(t *testing.T) {
+	stewards := []StewardInfo{{ID: "s1", DNA: &StewardInfoDNA{Hostname: "host-a"}}}
+	srv := newDecommissionMultiServer(t, stewards, func(_ string) (int, interface{}) {
+		return http.StatusForbidden, map[string]string{"error": "forbidden"}
+	})
+	t.Cleanup(srv.Close)
+	setStewardDecommissionFlags(t, srv.URL, false, false)
+
+	output := captureStdout(t, func() {
+		require.Error(t, runStewardDecommission(stewardDecommissionCmd, []string{"host-a"}))
+	})
+
+	assert.NotContains(t, output, decommissionKeepsSoftwareNote)
 }
 
 func TestStewardDecommissionSelector_MultiMatch_AllSuccess_JSONOutput(t *testing.T) {
@@ -147,6 +176,7 @@ func TestStewardDecommissionSelector_MultiMatch_PartialFailure_HumanOutput(t *te
 	// Successful steward still appears in human output.
 	assert.Contains(t, output, "s1")
 	assert.Contains(t, output, "decommissioned")
+	assert.Contains(t, output, decommissionKeepsSoftwareNote)
 }
 
 func TestStewardDecommissionSelector_MultiMatch_PartialFailure_JSONOutput(t *testing.T) {

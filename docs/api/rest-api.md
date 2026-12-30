@@ -204,7 +204,7 @@ Collects the outcome of a queued request, with a fresh challenge's proof. The ap
 - `401` bad or expired proof, `403` rejected request, or revoked or deregistered steward.
 - `404` — unknown, expired, already claimed, belonging to another device, or signed for another steward (the device registered again since): the steward files a new request. A `200` lost in transit therefore costs one more approval under `require_approval`.
 
-Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`). An approval answers `403` when the steward is revoked or deregistered, and `409` when the request is no longer `pending`, or was made by an earlier steward of the device before it registered again; neither delivers a certificate. A decommission sets the `pending` and `approved` requests of the steward's device to `expired`.
+Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`). An approval answers `403` when the steward is revoked or deregistered, and `409` when the request is no longer `pending`, or was made by an earlier steward of the device before it registered again; neither delivers a certificate. A decommission sets the `pending` and `approved` requests of the steward's device to `expired`. A successful move to another tenant does the same in the tenant that the steward leaves. Both leave the requests as they are when another active steward of that tenant is on the same device.
 
 Each `403` for a revoked or deregistered steward writes an audit event (`refresh_challenge_rejected`, `refresh_rejected`, `refresh_claim_rejected` or `refresh_admin_approve_rejected`) whose `reason` is `revoked` or `deregistered`. The device of a deregistered steward can enroll again with a registration token (`POST /api/v1/register`); it is then a new steward. With an unchanged device key it needs a token that it has not used before: a token it used answers `409`.
 
@@ -341,6 +341,37 @@ Set the operator-controlled visibility flag on a steward. Hidden stewards are ex
 | `403` | API key (machine-assurance) caller — use a web session |
 | `404` | Steward not found, or steward belongs to a different tenant |
 | `503` | Durable store unavailable |
+
+#### DELETE /api/v1/stewards/{id}
+
+Decommission a steward. Its record becomes `deregistered` and is kept for audit, its control connection is closed (at once on the node that answers, at the next re-check, 30 seconds apart, on other nodes), and the `pending` and `approved` refresh requests of its device in the steward's tenant become `expired`, unless another active steward of that tenant is on the same device.
+
+This removes no software from the device. On a device that still runs, the agent stays installed and can go on applying its last configuration, and the controller refuses it. See [Steward Decommission](../administration/steward-management.md#steward-decommission).
+
+**Required permission:** `steward:decommission` at strong assurance
+
+**Response:**
+
+```json
+{
+  "data": {
+    "id": "steward-001",
+    "status": "deregistered"
+  },
+  "timestamp": "2026-01-12T10:30:05Z"
+}
+```
+
+**Error responses:**
+
+| Status | Condition |
+|--------|-----------|
+| `400` | Invalid steward ID format |
+| `401` | Not signed in, or a step-up or a [tenant crossing](#tenant-scope) is needed |
+| `403` | The caller may not decommission stewards |
+| `404` | Steward not found, or its tenant is outside the caller's subtree |
+| `500` | The record cannot be read or changed |
+| `503` | No durable store is configured, the caller's authorization cannot be checked, or, with the code `CHANGES_PAUSED`, the controller accepts no changes at the moment |
 
 #### GET /api/v1/stewards/{id}/connection
 
