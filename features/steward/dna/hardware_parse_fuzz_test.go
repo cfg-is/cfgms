@@ -98,3 +98,20 @@ func FuzzParseCIMMemoryModules(f *testing.F) {
 		parseCIMMemoryModules(csv, attrs)
 	})
 }
+
+// FuzzHardwareFactParsers fuzzes the header-keyed wmic/CIM parsers and the ioreg
+// parser; only crash-freedom matters.
+func FuzzHardwareFactParsers(f *testing.F) {
+	for _, s := range []string{wmicCPUTwoSockets, cimCPUTwoSockets, wmicBIOS, cimBIOS, ioregPlatform, ""} {
+		f.Add(s)
+	}
+
+	f.Fuzz(func(t *testing.T, in string) {
+		for _, parse := range []func(string, map[string]string){
+			parseWMICCPU, parseCIMCPU, parseWMICTotalMemory, parseCIMTotalMemory,
+			parseWMICBIOS, parseCIMBIOS, parseIORegPlatform,
+		} {
+			parse(in, map[string]string{})
+		}
+	})
+}

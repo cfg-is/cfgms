@@ -18,9 +18,10 @@ import (
 //
 // CIM CSV differs from `wmic /format:csv`: fields are double-quoted, there is no
 // leading "Node" (hostname) column, and the column order is the Select-Object
-// order rather than alphabetical. Each parser therefore expects a specific
-// Select-Object order (documented per function) and populates exactly the same
-// attribute keys as its wmic primary parser — no new host-identifying field.
+// order rather than alphabetical. The CPU, total-memory and BIOS parsers find
+// columns by header name and so serve both formats; the others expect a specific
+// Select-Object order (documented per function) and populate the same attribute
+// keys as their wmic primary parser.
 
 // splitCSVLine splits one ConvertTo-Csv line into unquoted fields, honoring
 // double-quoted fields, embedded commas, and "" escaped quotes (RFC 4180).
@@ -92,23 +93,205 @@ func parseCIMComputerSystem(csv string, attributes map[string]string) {
 	}
 }
 
-// parseCIMBIOS parses Win32_BIOS selected as
-// Manufacturer,ReleaseDate,SMBIOSBIOSVersion. Mirrors parseWMIBIOSOutput.
-func parseCIMBIOS(csv string, attributes map[string]string) {
-	rows := cimDataRows(csv)
-	if len(rows) == 0 {
+// cimRecords returns each data row of ConvertTo-Csv output keyed by the header
+// names.
+func cimRecords(csv string) []map[string]string {
+	var header []string
+	for _, raw := range strings.Split(csv, "\n") {
+		if line := strings.TrimSpace(raw); line != "" {
+			header = splitCSVLine(line)
+			break
+		}
+	}
+	var records []map[string]string
+	for _, row := range cimDataRows(csv) {
+		records = append(records, csvRecord(header, row))
+	}
+	return records
+}
+
+// wmicRecords returns each data row of `wmic /format:csv` output keyed by the
+// header names. wmic quotes nothing, so a comma inside a value adds fields;
+// those are joined back into freeTextColumn, the column that can hold a comma.
+func wmicRecords(output, freeTextColumn string) []map[string]string {
+	var header []string
+	var records []map[string]string
+	for _, raw := range strings.Split(output, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" {
+			continue
+		}
+		fields := strings.Split(line, ",")
+		if header == nil {
+			header = fields
+			continue
+		}
+		extra := len(fields) - len(header)
+		for i, name := range header {
+			if extra > 0 && name == freeTextColumn {
+				joined := strings.Join(fields[i:i+extra+1], ",")
+				fields = append(append(fields[:i:i], joined), fields[i+extra+1:]...)
+				break
+			}
+		}
+		records = append(records, csvRecord(header, fields))
+	}
+	return records
+}
+
+// csvRecord pairs header names with the trimmed fields of one row.
+func csvRecord(header, row []string) map[string]string {
+	record := make(map[string]string, len(header))
+	for i, name := range header {
+		if i < len(row) {
+			record[name] = strings.TrimSpace(row[i])
+		}
+	}
+	return record
+}
+
+// setIfPresent writes value under key unless value is empty.
+func setIfPresent(attributes map[string]string, key, value string) {
+	if value != "" {
+		attributes[key] = value
+	}
+}
+
+// parseWMICCPU parses `wmic cpu get ... /format:csv` output.
+func parseWMICCPU(output string, attributes map[string]string) {
+	setCPUAttributes(wmicRecords(output, "Name"), attributes)
+}
+
+// parseCIMCPU parses Win32_Processor output from ConvertTo-Csv.
+func parseCIMCPU(csv string, attributes map[string]string) {
+	setCPUAttributes(cimRecords(csv), attributes)
+}
+
+// setCPUAttributes writes the CPU facts. Win32_Processor has one row per socket:
+// the descriptive values come from the first row and the core counts are summed
+// over all rows.
+func setCPUAttributes(records []map[string]string, attributes map[string]string) {
+	if len(records) == 0 {
 		return
 	}
-	f := rows[0]
-	if len(f) >= 3 {
-		if f[0] != "" {
-			attributes["bios_manufacturer"] = f[0]
+	first := records[0]
+	setIfPresent(attributes, "cpu_architecture", first["Architecture"])
+	setIfPresent(attributes, "cpu_manufacturer", first["Manufacturer"])
+	setIfPresent(attributes, "cpu_name", first["Name"])
+	if speed := first["MaxClockSpeed"]; speed != "" {
+		attributes["cpu_max_clock_speed"] = speed + "MHz"
+	}
+	setIfPresent(attributes, "cpu_cores", sumColumn(records, "NumberOfCores"))
+	setIfPresent(attributes, "cpu_logical_processors", sumColumn(records, "NumberOfLogicalProcessors"))
+}
+
+// sumColumn adds up an integer column. It returns "" if any row has no readable
+// value, so that a partial total is never reported.
+func sumColumn(records []map[string]string, column string) string {
+	var total uint64
+	for _, record := range records {
+		n, err := strconv.ParseUint(record[column], 10, 32)
+		if err != nil {
+			return ""
 		}
-		if f[1] != "" {
-			attributes["bios_release_date"] = f[1]
+		total += n
+	}
+	return strconv.FormatUint(total, 10)
+}
+
+// parseWMICTotalMemory parses TotalPhysicalMemory from wmic output.
+func parseWMICTotalMemory(output string, attributes map[string]string) {
+	setTotalMemory(wmicRecords(output, ""), attributes)
+}
+
+// parseCIMTotalMemory parses TotalPhysicalMemory from Win32_ComputerSystem
+// ConvertTo-Csv output.
+func parseCIMTotalMemory(csv string, attributes map[string]string) {
+	setTotalMemory(cimRecords(csv), attributes)
+}
+
+func setTotalMemory(records []map[string]string, attributes map[string]string) {
+	if len(records) == 0 {
+		return
+	}
+	total, err := strconv.ParseInt(records[0]["TotalPhysicalMemory"], 10, 64)
+	if err != nil {
+		return
+	}
+	attributes["memory_total_bytes"] = strconv.FormatInt(total, 10)
+	attributes["memory_total_gb"] = fmt.Sprintf("%.2f", float64(total)/1024/1024/1024)
+}
+
+// parseWMICBIOS parses `wmic bios get ... /format:csv` output.
+func parseWMICBIOS(output string, attributes map[string]string) {
+	setBIOSAttributes(wmicRecords(output, "Manufacturer"), attributes)
+}
+
+// parseCIMBIOS parses Win32_BIOS output from ConvertTo-Csv.
+func parseCIMBIOS(csv string, attributes map[string]string) {
+	setBIOSAttributes(cimRecords(csv), attributes)
+}
+
+func setBIOSAttributes(records []map[string]string, attributes map[string]string) {
+	if len(records) == 0 {
+		return
+	}
+	first := records[0]
+	setIfPresent(attributes, "bios_manufacturer", first["Manufacturer"])
+	setIfPresent(attributes, "bios_release_date", first["ReleaseDate"])
+	setIfPresent(attributes, "bios_version", first["SMBIOSBIOSVersion"])
+	setSystemSerialNumber(first["SerialNumber"], attributes)
+}
+
+// placeholderSerials are texts that firmware reports when the vendor never
+// stored a serial number (compared in lower case).
+var placeholderSerials = map[string]bool{
+	"to be filled by o.e.m.": true,
+	"default string":         true,
+	"system serial number":   true,
+	"none":                   true,
+	"not specified":          true,
+	"not applicable":         true,
+	"n/a":                    true,
+	"0123456789":             true,
+}
+
+// setDMIValue writes one trimmed value of the firmware tables, and the serial number of the
+// machine only when setSystemSerialNumber takes it.
+func setDMIValue(name, value string, attributes map[string]string) {
+	if name == "system_serial_number" {
+		setSystemSerialNumber(value, attributes)
+		return
+	}
+	attributes[name] = strings.TrimSpace(value)
+}
+
+// setSystemSerialNumber writes system_serial_number unless serial is empty, all
+// zeros or a firmware placeholder.
+func setSystemSerialNumber(serial string, attributes map[string]string) {
+	serial = strings.TrimSpace(serial)
+	if strings.Trim(serial, "0") == "" || placeholderSerials[strings.ToLower(serial)] {
+		return
+	}
+	attributes["system_serial_number"] = serial
+}
+
+// parseIORegPlatform parses `ioreg -rd1 -c IOPlatformExpertDevice` output, whose
+// property lines read `"name" = "text"` or `"name" = <"text">`.
+func parseIORegPlatform(output string, attributes map[string]string) {
+	for _, line := range strings.Split(output, "\n") {
+		key, value, found := strings.Cut(line, "=")
+		if !found {
+			continue
 		}
-		if f[2] != "" {
-			attributes["bios_version"] = f[2]
+		value = strings.TrimSpace(value)
+		value = strings.TrimSuffix(strings.TrimPrefix(value, "<"), ">")
+		value = strings.Trim(value, `"`)
+		switch strings.Trim(strings.TrimSpace(key), `"`) {
+		case "IOPlatformSerialNumber":
+			setSystemSerialNumber(value, attributes)
+		case "manufacturer":
+			setIfPresent(attributes, "system_manufacturer", value)
 		}
 	}
 }
