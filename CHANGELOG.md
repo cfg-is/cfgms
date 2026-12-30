@@ -77,6 +77,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cfg osquery catalog`: one table of all rows, every other device with its outcome and reason,
   and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
   place of `/osquery` and narrows an answer in the same way.
+- An alarm for unusual use of the fleet questions (Epic #6542). When one account asks more than
+  5 times its query limit of questions within one hour, or its questions have more than 1000
+  times that limit of target devices, the controller stores a critical `fleet.question_alarm`
+  audit record, writes a warning to its log and mails the administrator contacts of the
+  account's tenant with the email settings of the controller. The questions are not stopped.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such

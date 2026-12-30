@@ -1051,11 +1051,9 @@ func (s *Server) countForQuestionAlarm(ctx context.Context, asker *queryAsker, m
 	}
 }
 
-// raiseQuestionAlarm logs the alarm, mails the administrator contacts of the tenant of
-// the account and writes the audit record with the outcome of the mail, as
-// announceStewardTamper does: in a tracked goroutine. Close() waits on
-// crossingNotifyWG. The notice is the controller's own, so its context carries neither
-// the end of the request nor anything else of it.
+// raiseQuestionAlarm logs the alarm and announces it in a tracked goroutine, as
+// announceStewardTamper does. Close() waits on crossingNotifyWG. The notice is the
+// controller's own, so its context carries nothing of the request.
 func (s *Server) raiseQuestionAlarm(alarm questionAlarm) {
 	s.logger.Warn("Unusual number of questions about the fleet",
 		"account_id", logging.SanitizeLogValue(alarm.accountID),
@@ -1068,17 +1066,23 @@ func (s *Server) raiseQuestionAlarm(alarm questionAlarm) {
 	go func() {
 		defer s.crossingNotifyWG.Done()
 		defer cancel()
-		at := time.Now().UTC()
-		outcome, source := s.notifyTenantAdmins(ctx, emailRulePlatformOnly, alarm.tenantID,
-			func() bool { return true },
-			func(contacts []string) notifif.Message {
-				return s.composeQuestionAlarmEmail(ctx, alarm, at, contacts)
-			})
-		// The mail may have used up the time of ctx.
-		auditCtx, cancelAudit := detachedAuditContext(ctx)
-		defer cancelAudit()
-		s.recordQuestionAlarmAudit(auditCtx, alarm, outcome, source)
+		s.announceQuestionAlarm(ctx, alarm)
 	}()
+}
+
+// announceQuestionAlarm mails the administrator contacts of the tenant of the account and
+// writes the audit record with the outcome of the mail. The record has its own time limit,
+// so a mail server that uses up the time of ctx does not cost the record.
+func (s *Server) announceQuestionAlarm(ctx context.Context, alarm questionAlarm) {
+	at := time.Now().UTC()
+	outcome, source := s.notifyTenantAdmins(ctx, emailRulePlatformOnly, alarm.tenantID,
+		func() bool { return true },
+		func(contacts []string) notifif.Message {
+			return s.composeQuestionAlarmEmail(ctx, alarm, at, contacts)
+		})
+	auditCtx, cancel := detachedAuditContext(ctx)
+	defer cancel()
+	s.recordQuestionAlarmAudit(auditCtx, alarm, outcome, source)
 }
 
 // composeQuestionAlarmEmail builds the notice. It holds no question text and no device

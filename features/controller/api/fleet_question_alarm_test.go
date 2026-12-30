@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
+	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -222,11 +224,12 @@ func TestQuestionAlarm_SendsOneMailAndAnswersTheQuestion(t *testing.T) {
 	assert.Equal(t, "platform", alarms[0].Details["sender"])
 	msgs := smtp.Messages()
 	require.Len(t, msgs, 1)
-	for _, want := range []string{"admin@acme-corp.example", "fq-person", person.ID, asMSPA, "questions", "1001", "1000", "200", "query limit"} {
-		assert.Contains(t, msgs[0], want)
+	text := strings.ReplaceAll(msgs[0], "=\r\n", "") // the line breaks of quoted-printable
+	for _, want := range []string{"admin@acme-corp.example", "fq-person", person.ID, asMSPA, "questions", "1001", "1000", "200", "limit of the role"} {
+		assert.Contains(t, text, want)
 	}
 	for _, not := range []string{"secret-device", "secret-filter"} {
-		assert.NotContains(t, msgs[0], not)
+		assert.NotContains(t, text, not)
 	}
 }
 
@@ -273,4 +276,60 @@ func TestQuestionAlarm_ACounterStoreThatFailsDoesNotStopTheQuestion(t *testing.T
 		assert.True(t, server.admitQuestion(rec, httptest.NewRequest(http.MethodPost, "/", nil), asker), name)
 		assert.Len(t, questionAlarms(t, server, asMSPA), 1, "%s: the node counts", name)
 	}
+}
+
+func TestQuestionAlarm_ACallerThatWentAwayStillCounts(t *testing.T) {
+	server := askerServer(t)
+	counters := pkgtesting.SetupTestRateCounterStore()
+	server.rateCounterStore = counters
+	asker := alarmAccount(t, server, "al-gone", 1)
+	prefill(t, counters, measureQuestions, asker, 5)
+
+	gone, cancel := context.WithCancel(context.Background())
+	cancel()
+	server.countForQuestionAlarm(gone, asker, measureQuestions, 1)
+	assert.Len(t, questionAlarms(t, server, asMSPA), 1)
+}
+
+func TestQuestionAlarm_ACountAboveTheLineWithoutAnAlarmRaisesIt(t *testing.T) {
+	server := askerServer(t)
+	counters := pkgtesting.SetupTestRateCounterStore()
+	asker := alarmAccount(t, server, "al-late", 1)
+	// Another node counted over the line and stopped before it raised the alarm.
+	prefill(t, counters, measureQuestions, asker, 6)
+
+	admitInMinute(t, server, counters, 0, asker)
+	alarms := questionAlarms(t, server, asMSPA)
+	require.Len(t, alarms, 1)
+	assert.EqualValues(t, 7, alarms[0].Details["count"])
+}
+
+func TestQuestionAlarm_AHigherLimitInTheWindowRaisesNoSecondOne(t *testing.T) {
+	server := askerServer(t)
+	counters := pkgtesting.SetupTestRateCounterStore()
+	server.rateCounterStore = counters
+	asker := alarmAccount(t, server, "al-raised", 1)
+	prefill(t, counters, measureQuestions, asker, 5)
+	admitted, _ := admit(server, asker)
+	require.True(t, admitted)
+	require.Len(t, questionAlarms(t, server, asMSPA), 1)
+
+	ctx := ctxkeys.WithSystem(context.Background())
+	require.NoError(t, server.rbacManager.SetRoleQueryLimit(ctx, "role-al-raised", 1, 2))
+	higher := *asker
+	principal := &Principal{ID: asker.accountID, TenantID: asMSPA, Channel: AuthChannelWebCookie, AccountBound: true}
+	higher.reach = askerOf(t, server, principal).reach
+	require.EqualValues(t, 2, higher.reach.QueryLimit())
+	server.countForQuestionAlarm(context.Background(), &higher, measureQuestions, 5) // 11, the line is 10
+	assert.Len(t, questionAlarms(t, server, asMSPA), 1)
+}
+
+func TestQuestionAlarm_AMailThatUsesUpTheTimeLeavesTheAuditRecord(t *testing.T) {
+	server := askerServer(t)
+	asker := alarmAccount(t, server, "al-slow", 1)
+	over, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	server.announceQuestionAlarm(over, questionAlarm{accountID: asker.accountID, tenantID: asMSPA,
+		measure: measureQuestions, count: 6, line: 5, limit: 1})
+	assert.Len(t, questionAlarms(t, server, asMSPA), 1)
 }
