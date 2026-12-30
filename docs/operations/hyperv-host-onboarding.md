@@ -72,11 +72,17 @@ icacls $tokenFile /setowner '*S-1-5-32-544'
 Install, then remove the token file:
 
 ```powershell
-.\installer\windows-amd64\cfgms-steward-amd64.exe install `
-    --regtoken-file $tokenFile `
-    --controller-url https://<controller-host>:9080 `
-    --controller-ca .\installer\ca.crt `
-    --fingerprint (Get-Content .\installer\ca.fingerprint)
+# An install with an empty fingerprint would not check the certificate
+$fingerprint = Get-Content .\installer\ca.fingerprint
+if ($fingerprint) {
+    .\installer\windows-amd64\cfgms-steward-amd64.exe install `
+        --regtoken-file $tokenFile `
+        --controller-url https://<controller-host>:9080 `
+        --controller-ca .\installer\ca.crt `
+        --fingerprint "$fingerprint"
+} else {
+    Write-Error 'Nothing was installed: installer\ca.fingerprint is missing or empty.'
+}
 Remove-Item -LiteralPath $tokenFile -Force
 ```
 

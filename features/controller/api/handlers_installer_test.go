@@ -751,10 +751,10 @@ func TestInstallPackageReadme_NamesWhatInstallNeeds(t *testing.T) {
 		return holds, lacks, steps
 	}
 
-	for platform, want := range map[string]struct{ launcher, binary, ca string }{
-		"linux":   {"cfgms-steward-launcher", "sudo ./cfgms-steward-amd64 install", "--controller-ca ../ca.crt"},
-		"darwin":  {"cfgms-steward-launcher", "sudo ./cfgms-steward-amd64 install", "--controller-ca ../ca.crt"},
-		"windows": {"cfgms-steward-launcher.exe", `.\cfgms-steward-amd64.exe install`, `--controller-ca ..\ca.crt`},
+	for platform, want := range map[string]struct{ launcher, binary, ca, guard, fingerprint string }{
+		"linux":   {"cfgms-steward-launcher", "sudo ./cfgms-steward-amd64 install", "--controller-ca ../ca.crt", "FP=$(grep . ../ca.fingerprint) && ", `--fingerprint "$FP"`},
+		"darwin":  {"cfgms-steward-launcher", "sudo ./cfgms-steward-amd64 install", "--controller-ca ../ca.crt", "FP=$(grep . ../ca.fingerprint) && ", `--fingerprint "$FP"`},
+		"windows": {"cfgms-steward-launcher.exe", `.\cfgms-steward-amd64.exe install`, `--controller-ca ..\ca.crt`, "$fp = Get-Content ..\\ca.fingerprint\n   if ($fp) {\n     ", `--fingerprint "$fp"`},
 	} {
 		t.Run(platform, func(t *testing.T) {
 			files := download(t, platform, true)
@@ -769,6 +769,8 @@ func TestInstallPackageReadme_NamesWhatInstallNeeds(t *testing.T) {
 			assert.Contains(t, steps, "beside")
 			assert.Contains(t, steps, want.binary)
 			assert.Contains(t, steps, want.ca)
+			assert.Contains(t, steps, want.guard+want.binary, "an empty ca.fingerprint must stop the install")
+			assert.Contains(t, steps, want.fingerprint)
 			for _, flag := range []string{"--regtoken-file", "--controller-url", "--controller-ca", "--fingerprint"} {
 				assert.Contains(t, steps, flag)
 			}
