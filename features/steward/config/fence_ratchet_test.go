@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -189,6 +190,27 @@ func TestFenceRatchet_SaveNeverLowersPersistedTerm(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ratchetSet, "ratchet-set flag must not be cleared by a Save")
 	assert.Equal(t, uint64(11), highestTermSeen)
+}
+
+// The commands of one term each call Save; only the first one writes the file.
+func TestFenceRatchet_SaveOfTheStoredTermWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	r := NewFenceRatchet(dir)
+	require.NoError(t, r.Save(true, 9))
+	past := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(r.filePath(), past, past))
+	before, err := os.Stat(r.filePath())
+	require.NoError(t, err)
+
+	require.NoError(t, r.Save(true, 9))
+	after, err := os.Stat(r.filePath())
+	require.NoError(t, err)
+	assert.Equal(t, before.ModTime(), after.ModTime(), "a write replaces the file by a new one")
+
+	require.NoError(t, r.Save(true, 10))
+	_, term, err := NewFenceRatchet(dir).Load()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(10), term)
 }
 
 // TestFenceRatchet_SaveGuardSeedsFromDisk verifies the monotonic guard holds for a

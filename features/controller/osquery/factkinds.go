@@ -136,8 +136,8 @@ func onAll(q LiveQuery) map[string]LiveQuery {
 	return map[string]LiveQuery{"linux": q, "darwin": q, "windows": q}
 }
 
-// onUnix is one query for linux and darwin, over a table that the review blocks on
-// windows.
+// onUnix is one query for linux and darwin, over a table that a query on
+// windows may not use.
 func onUnix(q LiveQuery) map[string]LiveQuery {
 	return map[string]LiveQuery{"linux": q, "darwin": q}
 }
