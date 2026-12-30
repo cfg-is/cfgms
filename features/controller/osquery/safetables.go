@@ -93,7 +93,7 @@ type TableRisk struct {
 }
 
 // RisksOf returns the platforms on which the table is risky, grouped by reason.
-// The platforms of a group and the groups, by their first platform, are sorted.
+// The platforms of a group are sorted.
 func RisksOf(table string) []TableRisk {
 	var risks []TableRisk
 	for _, platform := range osquerymodule.RiskyOn(table) {

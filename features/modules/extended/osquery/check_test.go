@@ -324,7 +324,7 @@ var acceptedSteering = []string{
 	"wifi_networks.last_connected", "wifi_networks.passpoint", "wifi_networks.roaming", "wifi_networks.auto_login",
 	"wifi_networks.disabled",
 	"windows_security_center.antispyware",
-	// Risky tables: the columns that are the point of the table.
+	// Risky tables: the reason of the table covers what these columns do.
 	"augeas.path", "augeas.node", "authorized_keys.uid",
 	"chrome_extensions.key", "chrome_extensions.manifest_json", "chrome_extensions.optional_permissions_json",
 	"chrome_extensions.permissions_json",
@@ -555,7 +555,7 @@ func requireHiddenRefused(t *testing.T, platform string, allowed []string, table
 	}
 }
 
-// closedTables and riskyTables pin the split of the review by name.
+// closedTables pins by name which tables the general list closes.
 var closedTables = strings.Fields(`
 	apparmor_events authenticode bpf_process_events bpf_socket_events carves chocolatey_packages curl
 	curl_certificate disk_events dns_lookup_events es_process_events es_process_file_events example file_events

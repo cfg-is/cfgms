@@ -9,8 +9,8 @@ import "errors"
 type Verdict int
 
 const (
-	// VerdictClosed marks a table that no set may hold. It is the zero value, so
-	// an incomplete entry is refused.
+	// VerdictClosed is the strictest verdict. It is the zero value, so an
+	// incomplete entry is refused.
 	VerdictClosed Verdict = iota
 	// VerdictRisky marks a table that returns or does something sensitive, which
 	// the reason names. CheckQuery refuses it.

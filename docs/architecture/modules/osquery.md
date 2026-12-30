@@ -87,8 +87,8 @@ verdicts, from the strictest to the most open. A table with no entry is refused.
 | Risky | every query is refused; the reason names what the table returns or does, and the catalog of the query sets lists it |
 | Safe | a query of a caller whose set holds the table may use it |
 
-A table is closed when it cannot return anything here (event tables, which need event collection;
-tables about the query tool; `example`, `chocolatey_packages` and `prometheus_metrics`, which lack
+A table is closed when it says nothing about the device here (event tables, which need event
+collection; tables about the query tool, except `osquery_info`; `example`, `chocolatey_packages` and `prometheus_metrics`, which lack
 their input here), when it sends a request to a place or with text that the asker chooses (`curl`,
 `curl_certificate`, `windows_eventlog`, `shadow`, `lxd_instance_config`, `lxd_instance_devices`),
 or when it makes the device write files or run code (`carves`; `windows_crashes`, which downloads
@@ -98,8 +98,10 @@ the device would sign in to that machine, so `authenticode` and `ntfs_acl_permis
 is needed.
 
 A table is risky when it returns secrets or free file content, reads a path that the asker chooses
-on Linux or macOS, reads raw disk or process memory, acts on the device, asks a local service or the
-metadata address of a cloud provider, or opens a path that a local user chooses.
+on Linux or macOS, reads raw disk or process memory, acts on the device, asks the LXD service, the
+metadata address of a cloud provider or a directory for all accounts, can search the network for
+printers, or opens a path that a browser profile or, on Windows, any file or setting of a local user
+names.
 
 The entry of a table in `tables.go` applies to every platform that has it. A second list,
 `platformReviews`, is stricter on one platform:
@@ -137,8 +139,8 @@ command lines too and are not private, because basic facts need them.
 
 Some columns steer what a table reads: a condition on `path`, for example, makes osquery read
 that path. The review lists such columns as `NoName` (a query may not name them) or
-`Accepted` (in a safe table they only pick rows that the table lists anyway; in a risky table they
-are what the table is for). A test compares the review with
+`Accepted` (in a safe table they only pick rows that the table lists anyway; in a risky table the
+reason of the table covers what they do). A test compares the review with
 the table definitions of the release and fails when a table, or a column that the release marks as steering, has no entry. A column
 that may not even be read is `NoRead`: a query may not name it, and may not use `*` over its table.
 

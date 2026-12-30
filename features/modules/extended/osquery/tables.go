@@ -10,18 +10,21 @@ import "slices"
 // Private and Minimal decide which tables the shipped query sets hold.
 //
 // The verdicts, from the strictest to the most open:
-//   - Closed: no query set may hold the table. It cannot return anything here
-//     (event tables, which need event collection; tables about the query tool;
-//     tables that lack their input here), or it sends a request to a place or with
-//     text that the asker chooses, or it makes the device write files or run code.
+//   - Closed: every query over it is refused. It says nothing about the device
+//     here (event tables, which need event collection; tables about the query
+//     tool, except osquery_info; tables that lack their input here), or it sends a
+//     request to a place or with text that the asker chooses, or it makes the
+//     device write files or run code.
 //     programs is closed too, because the DNA of the device holds the software.
 //     On Windows a path that the asker chooses can be a network path, so a table
 //     that takes one is closed there.
 //   - Risky: every query over it is refused, and the reason names the risk. It
 //     returns secrets or free file content, reads a path the asker chooses (on
 //     Linux and macOS), reads raw disk or process memory, acts on the device,
-//     asks a local service or the metadata address of a cloud provider, or opens
-//     a path that a local user chooses.
+//     asks the LXD service, the metadata address of a cloud provider or a
+//     directory for all accounts, can search the network for printers, or opens a
+//     path that a browser profile or, on Windows, any file or setting of a local
+//     user names.
 //   - Safe: a query set may hold the table.
 //
 // What a safe entry also says:
@@ -42,7 +45,7 @@ import "slices"
 //     use a *.
 //   - Accepted: steering columns a query may name. In a safe table each one only
 //     picks rows the table lists anyway, or is an id that the table itself checks.
-//     In a risky table it is what the table is for.
+//     In a risky table the reason of the table covers what they do.
 //
 // No safe table lets text of the asker choose a place on the network that the
 // device contacts. A path that the asker chooses in a risky table can lead to a
@@ -358,15 +361,15 @@ var tableReviews = map[string]TableReview{
 	"xprotect_meta":                    {Verdict: VerdictSafe},
 	"xprotect_reports":                 {Verdict: VerdictSafe, Private: true},
 	"yara_events":                      {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
-	"yara_file":                        {Verdict: VerdictRisky, Reason: "searches the content of any file the query names, and a rule can read any file of the device" + reasonMounted, NoName: []string{"sigfile", "sigurl"}, Accepted: []string{"path", "sig_group", "sigrule"}},
-	"yara_process":                     {Verdict: VerdictRisky, Reason: "reads the memory of processes, and a rule can read any file of the device" + reasonMounted, NoName: []string{"sigfile", "sigurl"}, Accepted: []string{"pid", "sig_group", "sigrule"}},
+	"yara_file":                        {Verdict: VerdictRisky, Reason: "searches the content of files on the device" + reasonMounted, NoName: []string{"sigfile", "sigurl"}, Accepted: []string{"path", "sig_group", "sigrule"}},
+	"yara_process":                     {Verdict: VerdictRisky, Reason: "searches the memory of processes and the content of files on the device" + reasonMounted, NoName: []string{"sigfile", "sigurl"}, Accepted: []string{"pid", "sig_group", "sigrule"}},
 	"ycloud_instance_metadata":         {Verdict: VerdictRisky, Reason: reasonMetadata, NoName: []string{"metadata_endpoint"}},
 	"yum_sources":                      {Verdict: VerdictSafe, Private: true},
 }
 
 // Reasons that more than one entry has.
 const (
-	// reasonMounted ends the reason of each table where the asker names a path.
+	// reasonMounted ends the reason of the tables that open a file the asker chooses.
 	reasonMounted = ", with all rights, also in a folder that the device mounts from the network by itself"
 	// reasonDirectory is the risk of the tables that ask the operating system for
 	// the list of all accounts, and not for one number.

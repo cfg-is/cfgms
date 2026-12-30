@@ -1616,7 +1616,8 @@ cfg role set-query-set <role-id> --query-set <set-id> --justification "<text>"
 `description`, `tenant_id`, `fact_kinds`, `tables`, `allow_raw`). `allow_raw` allows raw queries,
 for people and agent accounts alike; API keys and scripts may not write one. Create, update, delete and
 `cfg role set-query-set` each ask for a passkey tap, and automation cannot do them.
-`cfg query-set kinds` marks the tables that show command lines or script text.
+`cfg query-set kinds` marks the tables that show command lines or script text, and lists the
+risky tables, which a query cannot read, with the reason.
 `set-query-set` changes the query set
 alone, so a permission change made to the same role at the same time is kept.
 
