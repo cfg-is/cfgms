@@ -313,6 +313,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The controller removes a historical DNA record of a device when it is older than 90 days, or when
+  the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
+  same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
+  device is never removed; before, SQLite removed it when the device was silent for 90 days. Two new
+  counters, `cfgms_dna_history_removed_records_total` and `cfgms_dna_history_sweep_failures_total`,
+  show the work. Upgrading: on PostgreSQL the first sweep, minutes after the start of the new
+  version, removes the older history for good. To keep that history, make a database backup before
+  the upgrade. PostgreSQL uses the freed space again but does not give it back to the operating system.
 - The controller's file log keeps the entries that stewards send in files with the prefix
   `steward-events`, beside its own log files with `file_prefix` (Epic #7443). `max_files` holds for
   each of the two sets, so the log directory can hold twice as many files. `GET
