@@ -261,6 +261,43 @@ func TestReplaceModule_ModuleThatIsNotLoaded(t *testing.T) {
 	assert.Empty(t, f.GetLoadedModules())
 }
 
+func TestStartUsedModule(t *testing.T) {
+	installGateBundle(t)
+	f := newGateFactory(t)
+	require.NoError(t, f.StartUsedModule("widget"))
+	assert.Empty(t, f.GetLoadedModules(), "a module nobody asked for is not started")
+
+	held, err := f.LoadModule("widget")
+	require.NoError(t, err)
+	pid := pidOf(t, held)
+	require.NoError(t, f.StartUsedModule("widget"))
+	assert.Equal(t, pid, pidOf(t, held), "a process that runs stays")
+
+	next := newGateFactory(t)
+	next.TakeOverUse(f)
+	assert.Empty(t, next.GetLoadedModules())
+	require.NoError(t, next.StartUsedModule("widget"))
+	assert.Equal(t, []string{"widget"}, next.GetLoadedModules())
+
+	f.UnloadModule("widget")
+	require.NoError(t, f.StartUsedModule("widget"))
+	assert.Empty(t, f.GetLoadedModules(), "an unloaded module is not in use")
+
+	next.Close(context.Background())
+	assert.ErrorIs(t, next.StartUsedModule("widget"), ErrFactoryClosed)
+}
+
+// A module that has not started yet is in use from the first request on.
+func TestStartUsedModule_ModuleThatNeverStarted(t *testing.T) {
+	installGateBundle(t)
+	f := newGateFactory(t)
+	// The mode "strict" refuses the test publisher, so the process does not start.
+	f.moduleTrustMode = config.ModuleTrustModeStrict
+	_, err := f.LoadModule("widget")
+	require.Error(t, err)
+	assert.Error(t, f.StartUsedModule("widget"))
+}
+
 func TestReplaceModule_TwoFactories(t *testing.T) {
 	installGateBundle(t)
 	first, second := newGateFactory(t), newGateFactory(t)

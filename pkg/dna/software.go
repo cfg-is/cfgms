@@ -98,7 +98,7 @@ func DecodeSoftwareInventory(canonical []byte) (SoftwareInventory, error) {
 		return inv, fmt.Errorf("software inventory: unknown top-level key")
 	}
 	if total < int64(len(programs)) || (complete && total != int64(len(programs))) {
-		return inv, fmt.Errorf("software inventory: total %d does not match %d programs", total, len(programs))
+		return inv, fmt.Errorf("software inventory: total does not match %d programs", len(programs))
 	}
 	return SoftwareInventory{Programs: programs, Total: int(total), Complete: complete}, nil
 }

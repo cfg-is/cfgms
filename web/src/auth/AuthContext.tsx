@@ -18,7 +18,9 @@
  * the AuthProvider renders a StepUpModal over the current view. The operator's
  * AuthStatus stays 'signedIn' throughout — this is not a session expiry.
  * On successful assertion the original request is retried; on cancel/failure
- * the operator returns to the prior view still signed in.
+ * the operator returns to the prior view still signed in. Closing the
+ * modal after a replay that got no answer rejects the original request with the
+ * network error instead.
  *
  * Passkey login (Story #2993, ADR-021 Amendment 1): the login() function
  * performs the full WebAuthn discoverable-credential ceremony internally
@@ -180,6 +182,8 @@ const AuthContext = createContext<AuthValue | null>(null)
 interface StepUpState {
   request: StepUpRequest
   resolve: (response: Response | null) => void
+  /** Fails the request: its replay got no answer. */
+  reject: (cause: unknown) => void
 }
 
 interface CrossingState {
@@ -230,8 +234,8 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     })
     onStepUpRequired(
       (req) =>
-        new Promise<Response | null>((resolve) => {
-          setStepUpState({ request: req, resolve })
+        new Promise<Response | null>((resolve, reject) => {
+          setStepUpState({ request: req, resolve, reject })
         }),
     )
     onTenantCrossingRequired(
@@ -389,6 +393,12 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     state?.resolve(null)
   }
 
+  function handleStepUpUnknown(cause: unknown) {
+    const state = stepUpState
+    setStepUpState(null)
+    state?.reject(cause)
+  }
+
   function handleCrossingGranted() {
     const state = crossingState
     setCrossingState(null)
@@ -421,6 +431,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
           principalUsername={principal?.username ?? null}
           onSuccess={handleStepUpSuccess}
           onCancel={handleStepUpCancel}
+          onOutcomeUnknown={handleStepUpUnknown}
         />
       )}
     </AuthContext.Provider>

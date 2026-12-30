@@ -96,6 +96,9 @@ type DNACollector interface {
 // factory.ModuleFactory; tests inject a deterministic in-memory implementation.
 type ObserveModuleLoader interface {
 	LoadModule(name string) (modules.Module, error)
+	// StartUsedModule returns why the module name does not start, and nil when it
+	// runs or LoadModule was never called for it.
+	StartUsedModule(name string) error
 	// ReplaceModule runs swap, which replaces the installed files of the module
 	// name, while the loader runs no process of it.
 	ReplaceModule(ctx context.Context, name string, swap func() error) error
@@ -1090,6 +1093,7 @@ func (c *TransportClient) InitializeConfigExecutor(tenantID string) error {
 		c.moduleDNAStore = execution.NewModuleDNASnapshot()
 	}
 	moduleDNAStore := c.moduleDNAStore
+	observeLoader := c.observeModuleLoader
 	c.mu.Unlock()
 
 	execCfg := &execution.ExecutorConfig{
@@ -1131,6 +1135,9 @@ func (c *TransportClient) InitializeConfigExecutor(tenantID string) error {
 	// transport client yet.
 	if emitter != nil {
 		execCfg.EventEmitter = emitter
+	}
+	if observeLoader != nil {
+		execCfg.ObserveLoader = observeLoader
 	}
 	executor, err := execution.NewExecutor(execCfg)
 	if err != nil {

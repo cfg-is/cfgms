@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -628,6 +629,58 @@ func TestInstall_ModuleInUse_ForcedRename(t *testing.T) {
 	require.ErrorIs(t, err, ErrModuleInUse)
 	assertNoPath(t, err, f.root)
 	assertOldIntact(t, f.root)
+}
+
+// On Windows a program file can stay locked for a moment after its process ended.
+func TestInstall_RenameThatFailsAtFirst(t *testing.T) {
+	f := newFixture(t)
+	f.ingest(testutil.BundleOptions{Version: "1.0.0"})
+	f.ingest(testutil.BundleOptions{Version: "2.0.0"})
+	f.require(widget("1.0.0"))
+	in := f.installer(stewardtypes.ModuleTrustModeController, nil)
+	_, err := in.Install(context.Background(), "acme-corp", "widget", "1.0.0")
+	require.NoError(t, err)
+	f.require(widget("2.0.0"))
+
+	calls := 0
+	in.renameHook = func(oldPath, newPath string) error {
+		if calls++; calls <= 2 {
+			return os.ErrPermission
+		}
+		return os.Rename(oldPath, newPath)
+	}
+	res, err := in.Install(context.Background(), "acme-corp", "widget", "2.0.0")
+	if runtime.GOOS != "windows" {
+		require.ErrorIs(t, err, ErrModuleInUse)
+		assert.Equal(t, 1, calls, "only Windows tries again")
+		assertOldIntact(t, f.root)
+		return
+	}
+	require.NoError(t, err)
+	assert.True(t, res.Changed)
+	assert.Equal(t, 4, calls, "three tries to move the old tree away, then the new one in")
+	found, err := bundle.DiscoverInstalled(f.root)
+	require.NoError(t, err)
+	assert.Equal(t, "2.0.0", found["widget"].Bundle.Manifest.Version)
+}
+
+func TestRetryUntilDone(t *testing.T) {
+	locked := errors.New("locked")
+	calls := 0
+	step := func() error {
+		if calls++; calls < 3 {
+			return locked
+		}
+		return nil
+	}
+	require.NoError(t, retryUntilDone(context.Background(), time.Millisecond, step))
+	assert.Equal(t, 3, calls)
+
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	calls = 0
+	require.ErrorIs(t, retryUntilDone(ended, time.Hour, step), locked)
+	assert.Equal(t, 1, calls)
 }
 
 // staging names a transient entry that may exist beside the tree.

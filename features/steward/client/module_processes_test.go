@@ -21,16 +21,16 @@ import (
 	"github.com/cfgis/cfgms/features/steward/factory"
 	"github.com/cfgis/cfgms/features/steward/modules/install"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
+	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
 	"github.com/cfgis/cfgms/pkg/testutil"
 	"github.com/cfgis/cfgms/pkg/testutil/buildinputs"
 )
 
-// newModuleProcessClient installs the real yaml_module as bundle "widget" and
-// returns a client with a real observe loader. The module answers with a
-// loopback address that accepts connections as long as its process runs.
-func newModuleProcessClient(t *testing.T) (*TransportClient, *factory.ModuleFactory) {
+// installWidget installs the real yaml_module, built with ldflags, as version of
+// the bundle "widget" in the folder root.
+func installWidget(t *testing.T, root, version, ldflags string) {
 	t.Helper()
 	own := goruntime.GOOS + "-" + goruntime.GOARCH
 	const source = "../execution/testdata/yaml_module"
@@ -39,21 +39,31 @@ func newModuleProcessClient(t *testing.T) (*TransportClient, *factory.ModuleFact
 	if goruntime.GOOS == "windows" {
 		bin += ".exe"
 	}
-	// #nosec G204 -- fixed package path.
-	out, err := exec.Command("go", "build", "-o", bin, source).CombinedOutput()
+	// #nosec G204 -- fixed package path; ldflags come from the tests.
+	out, err := exec.Command("go", "build", "-ldflags", ldflags, "-o", bin, source).CombinedOutput()
 	require.NoError(t, err, "build yaml_module: %s", out)
 	binary, err := os.ReadFile(bin)
 	require.NoError(t, err)
+	sb := testutil.NewSignedBundle(t, testutil.BundleOptions{
+		Publisher: "acme-corp", Name: "widget", Version: version, BinaryContent: map[string][]byte{own: binary},
+	})
+	require.NoError(t, bundle.WriteInstalled(sb.Bundle, filepath.Join(root, "widget"), bundle.WriteOptions{Platform: own}))
+}
 
+// newModuleProcessClient installs the real yaml_module as bundle "widget" and
+// returns a client with a real observe loader. The module answers with a
+// loopback address that accepts connections as long as its process runs.
+func newModuleProcessClient(t *testing.T) (*TransportClient, *factory.ModuleFactory) {
+	t.Helper()
 	root := filepath.Join(t.TempDir(), "modules")
 	require.NoError(t, install.EnsureProtectedDir(root))
-	sb := testutil.NewSignedBundle(t, testutil.BundleOptions{Name: "widget", BinaryContent: map[string][]byte{own: binary}})
-	require.NoError(t, bundle.WriteInstalled(sb.Bundle, filepath.Join(root, "widget"), bundle.WriteOptions{Platform: own}))
+	installWidget(t, root, "1.0.0", "")
 	t.Setenv(install.BundleDirEnvVar, root)
 
 	runtimeDir := t.TempDir()
 	if goruntime.GOOS != "windows" {
 		// Unix socket paths have a short length limit.
+		var err error
 		runtimeDir, err = os.MkdirTemp("/tmp", "cfgms-client-rt-")
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = os.RemoveAll(runtimeDir) })
@@ -207,4 +217,52 @@ func TestModuleInstaller_ReplaceHoldsEveryOwner(t *testing.T) {
 	assert.Equal(t, 1, swaps)
 	assert.True(t, moduleProcessRuns(executorModuleAddr(t, c)))
 	assert.True(t, moduleProcessRuns(loaderModuleAddr(t, loader)))
+}
+
+// requireBrokenWidget installs a version of widget that does not start and
+// returns the status of an apply that requires it and has no resource.
+func requireBrokenWidget(t *testing.T, c *TransportClient, loader *factory.ModuleFactory) *cpTypes.ConfigStatusReport {
+	t.Helper()
+	root := os.Getenv(install.BundleDirEnvVar)
+	executor := c.GetConfigExecutor()
+	require.NoError(t, executor.ReplaceModule(context.Background(), "widget", func() error {
+		return loader.ReplaceModule(context.Background(), "widget", func() error {
+			if err := os.RemoveAll(filepath.Join(root, "widget")); err != nil {
+				return err
+			}
+			installWidget(t, root, "1.1.0", "-X main.failStart=yes")
+			return nil
+		})
+	}))
+	executor.SetModuleInstaller(&install.Installer{Root: root, Mode: stewardconfig.ModuleTrustModeController})
+	report, err := executor.ApplyConfiguration(context.Background(),
+		[]byte(`{"steward":{"id":"s"},"required_modules":[{"name":"acme-corp/widget","version":"1.1.0"}]}`), "v")
+	require.NoError(t, err)
+	return report
+}
+
+func TestInitializeConfigExecutor_ReportsAModuleOnlyTheObserveLoaderUses(t *testing.T) {
+	c, loader := newModuleProcessClient(t)
+	loaderModuleAddr(t, loader)
+
+	report := requireBrokenWidget(t, c, loader)
+	assert.Equal(t, "ERROR", report.Status)
+	assert.Contains(t, report.Modules["widget"].Message, "does not start")
+}
+
+func TestInitializeConfigExecutor_ReportsAModuleTheReplacedExecutorUsed(t *testing.T) {
+	c, loader := newModuleProcessClient(t)
+	replaced := executorModuleAddr(t, c)
+	require.NoError(t, c.InitializeConfigExecutor("tenant"))
+	require.Eventually(t, func() bool { return !moduleProcessRuns(replaced) }, 30*time.Second, 10*time.Millisecond)
+
+	report := requireBrokenWidget(t, c, loader)
+	assert.Equal(t, "ERROR", report.Status)
+	assert.Contains(t, report.Modules["widget"].Message, "does not start")
+}
+
+func TestInitializeConfigExecutor_DoesNotStartAModuleNothingUses(t *testing.T) {
+	c, loader := newModuleProcessClient(t)
+
+	assert.Equal(t, "OK", requireBrokenWidget(t, c, loader).Status)
 }

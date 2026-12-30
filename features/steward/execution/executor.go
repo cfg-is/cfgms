@@ -102,18 +102,31 @@ type ExecutorConfig struct {
 	ModuleRuntime        *moduleruntime.ModuleRuntime
 	ModuleTrustMode      config.ModuleTrustMode
 	AdditionalPublishers []string
+
+	// ObserveLoader is the loader of the observe sweep, which runs module
+	// processes of its own. When set, a required module that only the sweep uses
+	// and that does not start is reported too.
+	ObserveLoader ModuleStarter
+}
+
+// ModuleStarter starts the module name if its owner was asked for it before and
+// no process of the installed version runs, and returns why it does not start.
+// It is satisfied by *factory.ModuleFactory.
+type ModuleStarter interface {
+	StartUsedModule(name string) error
 }
 
 // Executor applies configurations using the unified Get→Compare→Set→Verify workflow.
 // It serves both standalone mode (direct ExecuteConfiguration calls) and controller
 // mode (ApplyConfiguration with raw config bytes in, ConfigStatusReport out).
 type Executor struct {
-	factory    *factory.ModuleFactory
-	comparator *stewardtesting.StateComparator
-	config     config.ErrorHandlingConfig
-	tenantID   string
-	stewardID  string
-	logger     logging.Logger
+	factory       *factory.ModuleFactory
+	observeLoader ModuleStarter
+	comparator    *stewardtesting.StateComparator
+	config        config.ErrorHandlingConfig
+	tenantID      string
+	stewardID     string
+	logger        logging.Logger
 
 	// mu protects driftHandler and driftMode. Both can be written after construction
 	// (controller delivers new cfg, tests replace the handler) while ExecuteResource
@@ -207,6 +220,7 @@ func NewExecutor(cfg *ExecutorConfig) (*Executor, error) {
 
 	return &Executor{
 		factory:           f,
+		observeLoader:     cfg.ObserveLoader,
 		comparator:        comp,
 		config:            errCfg,
 		tenantID:          cfg.TenantID,
@@ -286,6 +300,12 @@ func (e *Executor) ForgetConfiguration() {
 // factory.ModuleFactory.ReplaceModule.
 func (e *Executor) ReplaceModule(ctx context.Context, name string, swap func() error) error {
 	return e.factory.ReplaceModule(ctx, name, swap)
+}
+
+// TakeOverModuleUse makes the modules that the replaced executor used count as
+// used by e, so that one that does not start is reported before its next use.
+func (e *Executor) TakeOverModuleUse(replaced *Executor) {
+	e.factory.TakeOverUse(replaced.factory)
 }
 
 // Close stops the module monitors and every module process of the executor.
@@ -1060,19 +1080,21 @@ func (e *Executor) ensureRequiredModules(ctx context.Context, required []steward
 	return failed
 }
 
-// moduleStartFailure starts the installed version of a module that is in use and has no
-// process of that version, and returns the reason when it does not start. A module that
-// nothing has used is not started: some bundles hold no module process.
+// moduleStartFailure returns why the installed version of a module that is in use does not
+// start, or "". A module is in use when this executor, the one it replaced or the observe
+// loader was asked for it. A module that nothing has used is not started: some bundles
+// hold no module process.
 func (e *Executor) moduleStartFailure(name string) string {
-	if !slices.Contains(e.factory.GetLoadedModules(), name) {
+	err := e.factory.StartUsedModule(name)
+	if err == nil && e.observeLoader != nil {
+		err = e.observeLoader.StartUsedModule(name)
+	}
+	if err == nil {
 		return ""
 	}
-	if _, err := e.factory.LoadModule(name); err != nil {
-		label, reason := logging.SanitizeLogValue(name), logging.SanitizeLogValue(err.Error())
-		e.logger.Warn("Required module does not start", "module", label, "error", reason)
-		return fmt.Sprintf("required module %s is installed and does not start: %s", label, reason)
-	}
-	return ""
+	label, reason := logging.SanitizeLogValue(name), logging.SanitizeLogValue(err.Error())
+	e.logger.Warn("Required module does not start", "module", label, "error", reason)
+	return fmt.Sprintf("required module %s is installed and does not start: %s", label, reason)
 }
 
 // ensureRequiredModule pulls one module unless installed, the bundle present under its name

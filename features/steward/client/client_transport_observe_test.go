@@ -96,6 +96,9 @@ func newInMemoryLoader(mods map[string]modules.Module) *inMemoryObserveModuleLoa
 	}
 }
 
+// StartUsedModule returns nil: the loader starts no process.
+func (l *inMemoryObserveModuleLoader) StartUsedModule(string) error { return nil }
+
 // ReplaceModule runs swap: the loader starts no process.
 func (l *inMemoryObserveModuleLoader) ReplaceModule(_ context.Context, _ string, swap func() error) error {
 	return swap()

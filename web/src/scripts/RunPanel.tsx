@@ -56,7 +56,7 @@
  * unchanged to POST /api/v1/runs/command. Its Resolve targets counts every steward the
  * selector matches, of any tenant, from the total of one steward-list page.
  */
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import {
@@ -95,6 +95,8 @@ interface RunPanelProps {
   onClose: () => void
   /** Called when a run has started, with the tenant below the person's own it runs in; '' for their own. */
   onStarted?: (tenant: string) => void
+  /** Rises when a version of this script was published, or may have been, while the panel is open. */
+  publishSeq?: number
 }
 
 interface ConfirmState {
@@ -209,7 +211,7 @@ function leftOutText(count: number, runTenantLabel: string, canPick: boolean): s
 const RUN_WORKFLOW_TEXT: Record<RunWorkflowState, string> = {
   published: 'published — ready to run',
   unpublished:
-    'this script version has not been published or approved by a person with a tap — a person with script:publish publishes it before it can be run',
+    'this script version has not been published or approved by a person with a tap — a person with script:publish publishes it with "Publish a script version" on the Scripts page before it can be run',
 }
 
 /** The controller's refusals of a run signature; nothing runs on any of them. */
@@ -252,7 +254,7 @@ function utf8ToBase64(text: string): string {
   return btoa(binary)
 }
 
-export default function RunPanel({ script, onClose, onStarted }: RunPanelProps) {
+export default function RunPanel({ script, onClose, onStarted, publishSeq = 0 }: RunPanelProps) {
   const [mode, setMode] = useState<'script' | 'command'>('script')
   const [commandText, setCommandText] = useState('')
   const [commandShell, setCommandShell] = useState('bash')
@@ -261,9 +263,14 @@ export default function RunPanel({ script, onClose, onStarted }: RunPanelProps) 
   const [params, setParams] = useState<Record<string, string>>(() =>
     Object.fromEntries(script.parameters.map((p) => [p.name, '']))
   )
-  // The parameter values given, trimmed: a run's inputs and a trigger's stored inputs.
+  // The values given for the parameters the script version declares, trimmed: a run's
+  // inputs and a trigger's stored inputs.
   const activeParams = Object.fromEntries(
-    Object.entries(params).filter(([, v]) => v.trim()).map(([k, v]) => [k, v.trim()])
+    script.parameters.flatMap((p) => {
+      // hasOwn: a name such as "constructor" is a valid parameter name.
+      const value = Object.hasOwn(params, p.name) ? params[p.name]!.trim() : ''
+      return value ? [[p.name, value]] : []
+    })
   )
 
   const [resolving, setResolving] = useState(false)
@@ -318,6 +325,20 @@ export default function RunPanel({ script, onClose, onStarted }: RunPanelProps) 
   if (answeredHolders.length > 0 && answeredHolders.join('\n') !== holders.join('\n')) {
     setHolders(answeredHolders)
   }
+
+  // A publish can change the state of the version shown: each read that does not say
+  // published is made again. One that does stays, so an open trigger form stays open.
+  // A new listed version changes the reads' keys by itself.
+  const seenPublishSeq = useRef(publishSeq)
+  const { reload: reloadOwn, runWorkflow: ownState } = ownRead
+  const { reload: reloadPicked, runWorkflow: pickedState } = pickedRead
+  useEffect(() => {
+    const rose = publishSeq > seenPublishSeq.current
+    seenPublishSeq.current = publishSeq
+    if (!rose) return
+    if (ownState?.state !== 'published') reloadOwn()
+    if (pickedState?.state !== 'published') reloadPicked()
+  }, [publishSeq, ownState, pickedState, reloadOwn, reloadPicked])
 
   /** Drops a resolved count (and a resolve still in flight): the selector or run tenant changed. */
   function clearResolved() {
@@ -417,7 +438,7 @@ export default function RunPanel({ script, onClose, onStarted }: RunPanelProps) 
       return
     }
     if (runWorkflow === null || runWorkflow.state !== 'published') {
-      setRunError('This script version has not been published — a person with script:publish publishes it before it can be run')
+      setRunError('This script version has not been published — a person with script:publish publishes it with "Publish a script version" on the Scripts page before it can be run')
       return
     }
     void runScript({
@@ -743,7 +764,7 @@ export default function RunPanel({ script, onClose, onStarted }: RunPanelProps) 
                   type="text"
                   aria-label={p.name}
                   placeholder={p.description || p.name}
-                  value={params[p.name] ?? ''}
+                  value={Object.hasOwn(params, p.name) ? params[p.name] : ''}
                   onChange={(e) =>
                     setParams((prev) => ({ ...prev, [p.name]: e.target.value }))
                   }

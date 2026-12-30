@@ -15,9 +15,12 @@ import (
 
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/modules"
+	"github.com/cfgis/cfgms/features/steward/discovery"
 	"github.com/cfgis/cfgms/features/steward/execution"
 	"github.com/cfgis/cfgms/features/steward/factory"
+	moduleruntime "github.com/cfgis/cfgms/features/steward/modules/runtime"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
 )
 
@@ -135,6 +138,50 @@ func TestApplyConfiguration_NewVersionThatDoesNotStartIsReportedWithoutAResource
 		assert.Equal(t, "ERROR", report.Modules["widget"].Status)
 		assert.Contains(t, report.Modules["widget"].Message, "does not start")
 	}
+}
+
+// The observe sweep loads modules with a loader of its own.
+func TestApplyConfiguration_ModuleOfTheObserveLoaderThatDoesNotStartIsReported(t *testing.T) {
+	f := newRMFixture(t)
+	loader := factory.New(discovery.ModuleRegistry{}, stewardtypes.ErrorHandlingConfig{}, logging.NewNoopLogger())
+	loader.SetModuleRuntime(moduleruntime.NewModuleRuntime(shortRuntimeDir(t)), stewardtypes.ModuleTrustModeController, nil)
+	t.Cleanup(loader.UnloadAllModules)
+	installer := f.installer(stewardtypes.ModuleTrustModeController)
+	ex := newRMExecutorWithConfig(t, &execution.ExecutorConfig{
+		Logger: logging.NewNoopLogger(), ModuleTrustMode: stewardtypes.ModuleTrustModeController, ObserveLoader: loader,
+	}, installer)
+	installer.Replace = func(ctx context.Context, name string, swap func() error) error {
+		return ex.ReplaceModule(ctx, name, func() error { return loader.ReplaceModule(ctx, name, swap) })
+	}
+	apply := func(version string) *cpTypes.ConfigStatusReport {
+		t.Helper()
+		report, err := ex.ApplyConfiguration(context.Background(), requiringConfig(t, version), version)
+		require.NoError(t, err)
+		return report
+	}
+
+	f.publishBinary("acme-corp", "widget", "1.0.0", moduleBytes(t, "-X main.version=1.0.0"))
+	require.Equal(t, "OK", apply("1.0.0").Status)
+	observed, err := loader.LoadModule("widget")
+	require.NoError(t, err)
+	version, first := runningAnswer(t, observed)
+	require.Equal(t, "1.0.0", version)
+
+	f.publishBinary("acme-corp", "widget", "1.1.0", moduleBytes(t, "-X main.version=1.1.0 -X main.failStart=yes"))
+	for range 2 {
+		report := apply("1.1.0")
+		assert.Equal(t, "ERROR", report.Status)
+		require.Contains(t, report.Modules, "widget")
+		assert.Equal(t, "ERROR", report.Modules["widget"].Status)
+		assert.Contains(t, report.Modules["widget"].Message, "does not start")
+	}
+	assert.False(t, processRuns(first))
+
+	f.publishBinary("acme-corp", "widget", "1.2.0", moduleBytes(t, "-X main.version=1.2.0"))
+	assert.Equal(t, "OK", apply("1.2.0").Status)
+	version, _ = runningAnswer(t, observed)
+	assert.Equal(t, "1.2.0", version)
+	assert.Empty(t, execution.ExecutorFactory(ex).GetLoadedModules(), "the executor starts no process of a module it does not use")
 }
 
 func TestExecutorClose_StopsModuleProcessesAndStartsNone(t *testing.T) {

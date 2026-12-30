@@ -293,8 +293,11 @@ required_modules:
 - A new version takes effect without a steward restart: the steward ends the old module
   process after its current call, and the next use starts the new version. When the old
   process does not finish its call within 2 minutes, or the new version does not start,
-  the module is reported as `ERROR` and the next apply tries again. A module that no
-  resource has used yet is not started, so its first use shows whether it starts.
+  the module is reported as `ERROR` and the next apply tries again. This also holds for a
+  module that only the observe sweep uses. A module that nothing on the steward has used
+  yet is not started, so its first use shows whether it starts.
+- While the steward waits for the old process, its other modules can wait too: up to
+  2 minutes for each part of the steward that has a call of this module running.
 
 Installed trees live at `C:\Program Files\CFGMS\modules\<name>\` (Windows) and
 `/usr/local/lib/cfgms/modules/<name>/` (Linux and macOS).

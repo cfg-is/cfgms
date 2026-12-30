@@ -552,22 +552,29 @@ func (in *Installer) swapTrees(ctx context.Context, name, tree, target, aside st
 // moveAside renames the old tree away. On Windows a failed rename is retried
 // for up to lockedRenameLimit, or until ctx ends.
 func (in *Installer) moveAside(ctx context.Context, target, aside string) error {
-	err := in.rename(target, aside)
 	if runtime.GOOS != "windows" {
-		return err
+		return in.rename(target, aside)
 	}
-	limit := time.After(lockedRenameLimit)
-	for err != nil {
+	ctx, cancel := context.WithTimeout(ctx, lockedRenameLimit)
+	defer cancel()
+	return retryUntilDone(ctx, lockedRenamePause, func() error { return in.rename(target, aside) })
+}
+
+// retryUntilDone calls step until it succeeds, with a pause after each failure.
+// When ctx ends first it returns the last error of step, which it calls at
+// least once.
+func retryUntilDone(ctx context.Context, pause time.Duration, step func() error) error {
+	for {
+		err := step()
+		if err == nil {
+			return nil
+		}
 		select {
 		case <-ctx.Done():
 			return err
-		case <-limit:
-			return err
-		case <-time.After(lockedRenamePause):
+		case <-time.After(pause):
 		}
-		err = in.rename(target, aside)
 	}
-	return nil
 }
 
 // manifestPublisher returns the publisher named by dir's module.yaml, if that

@@ -57,13 +57,14 @@ func (c *TransportClient) moduleProcessOwners() ([]*execution.Executor, ObserveM
 
 // adoptExecutor makes executor the client's config executor, keeps emitter when
 // the client has none yet, and retires the executor it replaces, which it
-// returns.
+// returns. The modules in use by that one stay in use.
 func (c *TransportClient) adoptExecutor(executor *execution.Executor, emitter *EventEmitter) (outgoing *execution.Executor) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	outgoing = c.configExecutor
 	c.configExecutor = executor
 	if outgoing != nil {
+		executor.TakeOverModuleUse(outgoing)
 		c.retireExecutorLocked(outgoing)
 	}
 	if emitter != nil && c.eventEmitter == nil {

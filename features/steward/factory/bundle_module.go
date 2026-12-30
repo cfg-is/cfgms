@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"sync"
@@ -234,6 +235,33 @@ func (f *ModuleFactory) runningBundleLocked(m *bundleModule) (*runningBundle, er
 	return running, nil
 }
 
+// StartUsedModule returns why the installed bundle module name does not run,
+// and nil when it runs. It starts the module when no process of the installed
+// version runs. A module that this factory was never asked for is not started,
+// because some bundles hold no module process: the answer is nil then.
+func (f *ModuleFactory) StartUsedModule(name string) error {
+	f.mu.RLock()
+	_, used := f.usedBundles[name]
+	f.mu.RUnlock()
+	if !used {
+		return nil
+	}
+	_, err := f.LoadModule(name)
+	return err
+}
+
+// TakeOverUse makes the bundle modules that from was asked for count as asked
+// for here, for StartUsedModule. It starts none of them.
+func (f *ModuleFactory) TakeOverUse(from *ModuleFactory) {
+	from.mu.RLock()
+	used := maps.Clone(from.usedBundles)
+	from.mu.RUnlock()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	maps.Copy(f.usedBundles, used)
+}
+
 // ReplaceModule runs swap, which replaces the installed files of the bundle
 // module name, while no process of that module runs and none can start. It
 // waits for the running calls of the module, at most replaceDrainTimeout and
@@ -243,6 +271,10 @@ func (f *ModuleFactory) runningBundleLocked(m *bundleModule) (*runningBundle, er
 // When the calls do not finish in time, or the factory is closed during the
 // wait, the process keeps serving, swap is not called and ErrModuleBusy is
 // returned.
+//
+// The factory is locked for the whole time, so LoadModule and GetLoadedModules
+// wait for every module, built-in ones too, until the call ends or gives up.
+// A call to a bundle module whose process runs does not wait.
 func (f *ModuleFactory) ReplaceModule(ctx context.Context, name string, swap func() error) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()

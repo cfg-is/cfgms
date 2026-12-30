@@ -139,6 +139,10 @@ type ModuleFactory struct {
 	// Close can stop it. Guarded by mu.
 	bundleHandles map[string]*runningBundle
 
+	// usedBundles holds the names of the installed bundle modules a caller asked
+	// for, also when their process did not start. Guarded by mu.
+	usedBundles map[string]struct{}
+
 	// lifetime ends when Close is called: after that no module process starts.
 	lifetime    context.Context
 	endLifetime context.CancelFunc
@@ -165,6 +169,7 @@ func New(registry discovery.ModuleRegistry, errorConfig config.ErrorHandlingConf
 		logger:          logger,
 		injectionStatus: make(map[string]modules.LoggerInjectionStatus),
 		bundleHandles:   make(map[string]*runningBundle),
+		usedBundles:     make(map[string]struct{}),
 		lifetime:        lifetime,
 		endLifetime:     endLifetime,
 	}
@@ -186,6 +191,7 @@ func NewWithStewardID(registry discovery.ModuleRegistry, errorConfig config.Erro
 		logger:          logger,
 		injectionStatus: make(map[string]modules.LoggerInjectionStatus),
 		bundleHandles:   make(map[string]*runningBundle),
+		usedBundles:     make(map[string]struct{}),
 		lifetime:        lifetime,
 		endLifetime:     endLifetime,
 	}
@@ -390,7 +396,7 @@ func (f *ModuleFactory) SetModuleRuntime(rt *moduleruntime.ModuleRuntime, mode c
 // pass install.CheckProtectedTree.
 //
 // Callers must hold f.mu (it reads f.moduleRuntime / f.moduleTrustMode /
-// f.additionalPublishers).
+// f.additionalPublishers and writes f.usedBundles).
 func (f *ModuleFactory) startBundleLocked(moduleName string) (*runningBundle, error) {
 	if f.moduleRuntime == nil {
 		return nil, errBundleModuleNotAvailable
@@ -412,6 +418,7 @@ func (f *ModuleFactory) startBundleLocked(moduleName string) (*runningBundle, er
 		}
 		return nil, errBundleModuleNotAvailable
 	}
+	f.usedBundles[moduleName] = struct{}{}
 
 	// The installed tree must be writable by administrators only, or a binary
 	// could be swapped between the pre-exec re-hash and exec. The module's own
@@ -745,6 +752,7 @@ func (f *ModuleFactory) UnloadModule(moduleName string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	delete(f.instances, moduleName)
+	delete(f.usedBundles, moduleName)
 	f.stopBundleHandleLocked(moduleName)
 }
 
@@ -756,6 +764,7 @@ func (f *ModuleFactory) UnloadAllModules() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.instances = make(map[string]modules.Module)
+	clear(f.usedBundles)
 	for name := range f.bundleHandles {
 		f.stopBundleHandleLocked(name)
 	}

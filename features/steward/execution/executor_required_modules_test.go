@@ -240,11 +240,14 @@ func newRMExecutor(t *testing.T, mode stewardtypes.ModuleTrustMode, installer ex
 
 func newRMExecutorWithLogger(t *testing.T, mode stewardtypes.ModuleTrustMode, installer execution.ModuleInstaller, logger logging.Logger) *execution.Executor {
 	t.Helper()
-	ex, err := execution.NewExecutor(&execution.ExecutorConfig{
-		Logger:          logger,
-		ModuleRuntime:   moduleruntime.NewModuleRuntime(shortRuntimeDir(t)),
-		ModuleTrustMode: mode,
-	})
+	return newRMExecutorWithConfig(t, &execution.ExecutorConfig{Logger: logger, ModuleTrustMode: mode}, installer)
+}
+
+// newRMExecutorWithConfig is an executor of cfg with a module runtime of its own.
+func newRMExecutorWithConfig(t *testing.T, cfg *execution.ExecutorConfig, installer execution.ModuleInstaller) *execution.Executor {
+	t.Helper()
+	cfg.ModuleRuntime = moduleruntime.NewModuleRuntime(shortRuntimeDir(t))
+	ex, err := execution.NewExecutor(cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { execution.ExecutorFactory(ex).UnloadAllModules() })
 	if installer != nil {

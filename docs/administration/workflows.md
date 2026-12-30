@@ -488,9 +488,11 @@ or `publish refused at finish (status 409): VERSION_CHANGED: …`.
 
 ### Publishing a script version
 
-`cfg script publish` stores a file as one immutable version of a script in the script library
-of your own tenant (`POST /api/v1/scripts/{id}/versions`). It needs `script:publish` and one
-tap.
+`cfg script publish` and the web Scripts view store a file as one immutable version of a
+script in the script library of your own tenant (`POST /api/v1/scripts/{id}/versions`). Both
+need `script:publish` and one tap.
+
+#### Publishing from cfg
 
 ```bash
 cfg script publish cleanup.sh --id disk-cleanup --version 1.2.0 --shell bash --platform linux,darwin
@@ -532,7 +534,49 @@ file is signed, so keep the `.sig` file you published with. After `PUBLISH_INCOM
 publish. With `--output json` the controller's answer is JSON on stdout and the text goes to
 stderr.
 
-What a version needs before it runs:
+#### Publishing from the web
+
+On the Scripts page, **Publish a script version** opens the form. It is there also when the
+library is empty or you may not list it. With a script selected, **Publish a new version of**
+that script opens it filled from the listed version; with the run-only view of the list
+(`workflow:execute` without `script:admin`), the fields that view does not show start empty.
+The form takes the same metadata and parameters as the cfg flags (a default you type is sent
+as text), the script file and, for a signed version, the `.sig` file, the PEM public key or
+certificate and the algorithm. The tenant switcher has no effect: the
+version goes into your own tenant's library.
+
+**Review** sends nothing. It shows what you confirm, your tenant and the name and size of each
+chosen file included. It refuses a missing script file, id, version, shell or platform; a
+parameter without a name or type; an id that is not 1 to 64 letters, digits, `-` and `_`
+starting with a letter or digit; a script file that is empty, is not valid UTF-8 or is larger
+than 1 MiB (it is sent byte for byte); one of the signature and public key files without the
+other; and a public key file that is larger than 1 MiB or whose first PEM block is not a
+`PUBLIC KEY` or `CERTIFICATE`. Only that block is sent.
+
+A signature file is refused when it is empty, larger than 1 MiB, holds PEM text, or does not
+have the shape of a signature for the chosen algorithm: for `rsa-*`, 128 to 1024 bytes that
+are neither text nor one DER structure; for `ecdsa-*`, exactly one DER sequence of two
+integers. A private key in PEM or DER form, or a DER-encoded PKCS#12 file, picked in that field
+is therefore not sent. This is not a verification: the controller, not the web form, checks the
+signature against the script file.
+
+**Publish** takes one passkey tap. Just before sending, the form reads who is signed in; when
+the answer names another account or tenant (you signed in again in another tab, for example),
+it sends nothing and asks you to reload. The result shows the script id, version, content hash and
+approval hash, says when the version was already published and nothing changed, and opens the
+API permissions of that version on request. Other content, metadata or another signature under
+a stored version is refused (`VERSION_EXISTS`), as with cfg. After `PUBLISH_INCOMPLETE`,
+`PUBLISH_OUTCOME_UNKNOWN` or no answer, publish the same version again: the form keeps its
+input. A cancelled tap means that attempt published nothing.
+
+A field of a new version that you leave as it was filled in is sent as listed, so a tag that
+holds a comma or an empty allowed value stays as it was. An open run panel keeps the selector
+and the parameter values through a publish. When the script list cannot be read again, the
+page keeps the rows it has and offers **Try again**.
+
+#### What a version needs before it runs
+
+This holds for a version published from cfg and from the web:
 
 - **A signature.** A steward that is not locked runs a library script only with a detached
   signature from a key in its `trusted_keys`. The controller checks the signature against the
@@ -560,8 +604,8 @@ version declares) are given with each run; they are never part of the workflow.
 
 The one-step workflow is never saved or published: it adds nothing to the script version,
 so the controller builds it from the script version whenever it is run. It runs only while
-a person published the script version with a tap (`cfg script publish`, which calls
-`POST /api/v1/scripts/{id}/versions`; `script:publish`, a tap) or approved it with a tap (`content-approval:approve`, the script
+a person published the script version with a tap (`cfg script publish` or the web Scripts
+view, which call `POST /api/v1/scripts/{id}/versions`; `script:publish`, a tap) or approved it with a tap (`content-approval:approve`, the script
 approvals of the web console), and that person's account exists or, after it was deleted, the controller holds that person's deleted-account record. A person deleted with no such record (an account removed as an earlier release did) leaves nothing that stands. As for a workflow
 publication, that person being disabled or no longer holding the permission does not stop
 the version; a revocation of what the person set up does, for a publish or approval made
