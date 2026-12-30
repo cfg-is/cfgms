@@ -682,3 +682,80 @@ describe('StepUpModal — security constraints', () => {
     expect(screen.getByRole('dialog')).toHaveAttribute('aria-modal', 'true')
   })
 })
+
+// ── A replay with no answer ───────────────────────────────────────────────────
+
+describe('StepUpModal — the replayed request gets no answer', () => {
+  const lost = new TypeError('Failed to fetch')
+
+  /** The replay rejects the first `failures` times and answers `status` after that. */
+  function arrange(failures = Number.POSITIVE_INFINITY, status = 200) {
+    let replays = 0
+    const get = vi.fn().mockResolvedValue(makePublicKeyCredential())
+    vi.stubGlobal('navigator', { credentials: { get } })
+    fetchMock.mockImplementation((url) => {
+      const u = String(url)
+      if (u.includes('presence/begin')) return Promise.resolve(jsonResponse(200, envelope(MOCK_BEGIN_OPTIONS)))
+      if (u.includes('presence/finish')) return Promise.resolve(jsonResponse(200, envelope({ presence_token: 't' })))
+      return ++replays <= failures ? Promise.reject(lost) : Promise.resolve(jsonResponse(status))
+    })
+    const handlers = { onSuccess: vi.fn(), onCancel: vi.fn(), onOutcomeUnknown: vi.fn() }
+    render(<StepUpModal request={defaultRequest} principalUsername={null} {...handlers} />)
+    return { ...handlers, get }
+  }
+
+  async function verify() {
+    const button = await screen.findByTestId('step-up-verify-btn')
+    act(() => button.click())
+  }
+
+  it('says the action may have been carried out and closes with the network error', async () => {
+    const { onSuccess, onCancel, onOutcomeUnknown } = arrange()
+    await verify()
+    expect(await screen.findByTestId('step-up-error')).toHaveTextContent(
+      'No answer arrived, so the action may have been carried out.',
+    )
+    const close = screen.getByTestId('step-up-cancel-btn')
+    expect(close).toHaveTextContent('Close — the outcome is unknown')
+    act(() => close.click())
+    expect(onOutcomeUnknown).toHaveBeenCalledWith(lost)
+    expect(onCancel).not.toHaveBeenCalled()
+    expect(onSuccess).not.toHaveBeenCalled()
+  })
+
+  it('still says so after a new challenge and a cancelled gesture', async () => {
+    const { onCancel, onOutcomeUnknown, get } = arrange()
+    await verify()
+    const retry = await screen.findByTestId('step-up-retry-btn')
+    get.mockRejectedValue(new DOMException('no', 'NotAllowedError'))
+    act(() => retry.click())
+    await screen.findByTestId('step-up-verify-btn')
+    expect(screen.getByTestId('step-up-cancel-btn')).toHaveTextContent('the outcome is unknown')
+    await verify()
+    await screen.findByTestId('step-up-retry-btn')
+    expect(screen.getByTestId('step-up-error')).toHaveTextContent('may have been carried out')
+    expect(screen.getByTestId('step-up-error')).toHaveTextContent('Verification cancelled')
+    act(() => screen.getByTestId('step-up-cancel-btn').click())
+    expect(onOutcomeUnknown).toHaveBeenCalledWith(lost)
+    expect(onCancel).not.toHaveBeenCalled()
+  })
+
+  it('stays unknown when the second replay is refused with a 401', async () => {
+    const { onSuccess, onOutcomeUnknown } = arrange(1, 401)
+    await verify()
+    const retry = await screen.findByTestId('step-up-retry-btn')
+    act(() => retry.click())
+    await verify()
+    await waitFor(() => expect(onOutcomeUnknown).toHaveBeenCalledWith(lost))
+    expect(onSuccess).not.toHaveBeenCalled()
+  })
+
+  it('hands over the answer when trying again gets one', async () => {
+    const { onSuccess } = arrange(1)
+    await verify()
+    const retry = await screen.findByTestId('step-up-retry-btn')
+    act(() => retry.click())
+    await verify()
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+  })
+})

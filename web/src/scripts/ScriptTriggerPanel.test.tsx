@@ -52,6 +52,7 @@ function makeScript(): ScriptMetadata {
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
     idempotent: true,
+    timeout: 0,
     run_pick: false,
   } as ScriptMetadata
 }
