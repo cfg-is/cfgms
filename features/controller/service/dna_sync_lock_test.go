@@ -318,6 +318,115 @@ func TestDNAWriters_BeforeASync(t *testing.T) {
 	}
 }
 
+// firstEntryWriters are the calls that give a steward its first registry entry on a node
+// and store DNA for it.
+var firstEntryWriters = map[string]func(svc *ControllerService) error{
+	"EnsureSteward": func(svc *ControllerService) error {
+		svc.EnsureSteward("sync-a", "", "active")
+		return nil
+	},
+	"RecordHeartbeat": func(svc *ControllerService) error {
+		svc.RecordHeartbeat("sync-a", "v1", time.Now())
+		return nil
+	},
+	"RegisterSteward": func(svc *ControllerService) error {
+		return svc.RegisterSteward("sync-a", "tenant-a", "", "active")
+	},
+	// The steward gets a new ID.
+	"AcceptRegistration": func(svc *ControllerService) error {
+		_, err := svc.AcceptRegistration(context.WithValue(context.Background(), ctxkeys.TenantID, "tenant-a"), &controllerpb.RegisterRequest{
+			Version: "v1", InitialDna: revisionDNA("not-registered", "registration"),
+		})
+		return err
+	},
+}
+
+// newNode is a controller service on the stores of f with an empty registry, as after a
+// restart of the node without a warm load.
+func (f *slowWriteFixture) newNode() *ControllerService {
+	node := NewControllerServiceWithStorage(logging.NewNoopLogger(), f.dna)
+	node.SetStewardStore(f.stewards)
+	return node
+}
+
+// TestFirstEntryWriters_BeforeASync: a sync that starts while the DNA of the steward's
+// first entry on this node is stored changes the entry, and is stored, after that write.
+func TestFirstEntryWriters_BeforeASync(t *testing.T) {
+	for name, write := range firstEntryWriters {
+		t.Run(name, func(t *testing.T) {
+			f := newSlowWriteFixture(t)
+			_, err := f.svc.SyncDNA(context.Background(), revisionDNA("sync-a", "stored"))
+			require.NoError(t, err)
+			node := f.newNode()
+
+			release := f.holdWrites(t)
+			written := f.start(func() error { return write(node) })
+			var stewardID string
+			require.Eventually(t, func() bool {
+				for id := range node.liveStewardsSnapshot() {
+					stewardID = id
+				}
+				return stewardID != ""
+			}, lockWaitBound, time.Millisecond, "the steward gets its entry while the write is held")
+			if stewardID != "sync-a" {
+				// Without a record a sync reads the tenant from the DNA store, and would wait
+				// for the held connection of the store, not for the steward's lock.
+				require.NoError(t, f.stewards.RegisterSteward(context.Background(), &business.StewardRecord{
+					ID: stewardID, TenantID: "tenant-a", Status: business.StewardStatusRegistered, RegisteredAt: time.Now().UTC(),
+				}))
+			}
+
+			dna := revisionDNA(stewardID, "1")
+			synced := f.start(func() error {
+				_, err := node.SyncDNA(context.Background(), dna)
+				return err
+			})
+			require.Never(t, func() bool { return node.registryDNA(stewardID).GetSyncFingerprint() == dna.SyncFingerprint },
+				200*time.Millisecond, 10*time.Millisecond, "the entry changes only after the running write")
+			requireRunning(t, name, written)
+
+			release()
+			requireReturns(t, name, written)
+			requireReturns(t, "SyncDNA", synced)
+			requireSameDNA(t, dna, node.registryDNA(stewardID))
+			requireSameDNA(t, dna, f.latestRecord(t, stewardID).DNA)
+		})
+	}
+}
+
+// TestFirstEntryWriters_AtTheSameTime: calls that give a steward its first entry, and a
+// sync that is accepted as soon as there is one, leave the same snapshot in the registry
+// entry and in the latest stored record. Only the end of a round shows a wrong order, so
+// there are many short rounds.
+func TestFirstEntryWriters_AtTheSameTime(t *testing.T) {
+	f := newSlowWriteFixture(t)
+	const rounds = 100
+	for round := range rounds {
+		node := f.newNode()
+		begin := make(chan struct{})
+		var wg sync.WaitGroup
+		for name, write := range firstEntryWriters {
+			if name == "AcceptRegistration" {
+				continue // it writes for a steward of its own
+			}
+			wg.Go(func() {
+				<-begin
+				assert.NoError(t, write(node), name)
+			})
+		}
+		wg.Go(func() {
+			<-begin
+			assert.Eventually(t, func() bool {
+				status, err := node.SyncDNA(context.Background(), revisionDNA("sync-a", strconv.Itoa(round)))
+				return err == nil && status.GetCode() == commonpb.Status_OK
+			}, lockWaitBound, 50*time.Microsecond)
+		})
+		close(begin)
+		wg.Wait()
+		requireSameDNA(t, node.registryDNA("sync-a"), f.latestRecord(t, "sync-a").DNA)
+	}
+}
+
 // registryLockProbe is a context that looks at ControllerService.mu each time the store
 // it is passed to asks for the context's Done channel. The calls under test run in the
 // goroutine of the test, so the lock is free unless they hold it.
@@ -371,22 +480,29 @@ func TestDNAStoreCalls_RunWithoutTheRegistryLock(t *testing.T) {
 	}
 }
 
-// TestDNAWriteLock_OnlyForStewardsWithAnEntry: requests that name unknown stewards leave
-// no lock behind.
+// TestDNAWriteLock_OnlyForStewardsWithAnEntry: calls that name unknown stewards leave no
+// lock behind, and a steward from the warm load gets one with its first DNA write.
 func TestDNAWriteLock_OnlyForStewardsWithAnEntry(t *testing.T) {
 	f := newSlowWriteFixture(t)
 	ctx := context.Background()
+	node := f.newNode()
+	require.NoError(t, node.LoadFromStorage(ctx))
+	require.Equal(t, 2, node.GetStewardCount())
 
-	status, err := f.svc.SyncDNA(ctx, revisionDNA("unknown", "1"))
+	status, err := node.SyncDNA(ctx, revisionDNA("unknown", "1"))
 	require.NoError(t, err)
 	assert.Equal(t, commonpb.Status_NOT_FOUND, status.Code)
-	status, err = f.svc.ProcessHeartbeat(ctx, &controllerpb.HeartbeatRequest{StewardId: "unknown", Status: "active"})
+	status, err = node.ProcessHeartbeat(ctx, &controllerpb.HeartbeatRequest{StewardId: "unknown", Status: "active"})
 	require.NoError(t, err)
 	assert.Equal(t, commonpb.Status_NOT_FOUND, status.Code)
-	require.Error(t, f.svc.UpdateStewardStatusDurable("unknown", "tenant-a", "active"))
-	assert.Empty(t, f.svc.dnaWriteLocks)
+	require.Error(t, node.UpdateStewardStatusDurable("unknown", "tenant-a", "active"))
+	assert.False(t, node.RecordHeartbeat("unknown", "v1", time.Now()))
+	node.EnsureSteward("unknown", "", "active")
+	require.Equal(t, 2, node.GetStewardCount())
+	assert.Empty(t, node.dnaWriteLocks)
 
-	_, err = f.svc.SyncDNA(ctx, revisionDNA("sync-a", "1"))
+	_, err = node.SyncDNA(ctx, revisionDNA("sync-a", "1"))
 	require.NoError(t, err)
-	assert.Len(t, f.svc.dnaWriteLocks, 1)
+	assert.Len(t, node.dnaWriteLocks, 1)
+	assert.Contains(t, node.dnaWriteLocks, "sync-a")
 }
