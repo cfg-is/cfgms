@@ -1663,8 +1663,8 @@ risky tables, with the platforms on which a query over them is refused, and the 
 alone, so a permission change made to the same role at the same time is kept.
 
 `cfg role set-query-limit` sets the questions one holder of the role may ask in a minute (1 to
-6000); it asks for a passkey tap too, and automation cannot do it. `POST /api/v1/query` counts
-the questions and enforces the limit; `POST /api/v1/osquery/query` does not count them.
+6000); it asks for a passkey tap too, and automation cannot do it. `POST /api/v1/query`
+and `POST /api/v1/query/raw` count the questions and enforce the limit; `POST /api/v1/osquery/query` does not count them.
 `cfg role assigned` shows the set and limit of each role. For the Tenant Agent role, and what
 to do for an existing tenant, see [Query limit](../api/rest-api.md#query-limit).
 

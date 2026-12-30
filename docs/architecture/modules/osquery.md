@@ -7,14 +7,15 @@ code.
 
 **What works today.** A steward opens the live query stream and answers live questions,
 when the signed osquery bundle is installed in its module cache: those over the live fact kinds, which
-`cfg query` and the web page `/query` ask, and the catalog queries of
-`POST /api/v1/osquery/query`. The path was run with
+`cfg query` and the web page `/query` ask, the raw queries of
+`POST /api/v1/query/raw`, and the catalog queries of `POST /api/v1/osquery/query`. The path was run with
 the real osquery binary on Linux only; the fleet suite in the merge queue
 (`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
 is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
 itself for a query. `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
-asks fact kinds and enforces the fact kinds of the query sets; `POST /api/v1/osquery/query` does not
-use the sets. Free queries and the use of osquery for DNA are not implemented.
+asks fact kinds and enforces the fact kinds of the query sets. `POST /api/v1/query/raw` takes a raw
+query over the tables of the sets that allow one. `POST /api/v1/osquery/query` does not
+use the sets. The use of osquery for DNA is not implemented.
 
 ## The rules do not trust the controller
 
@@ -25,7 +26,10 @@ can then read what the safe tables show, and nothing else, through this path.
 
 ## The way of a query
 
-1. The controller takes a catalog id and parameters (`catalog.go`), never SQL. Before it asks a
+1. `POST /api/v1/osquery/query` takes a catalog id and parameters (`catalog.go`), never SQL, and
+   `POST /api/v1/query` a fact kind and filters. Only `POST /api/v1/query/raw` takes SQL, and checks
+   it once for each distinct pair of operating system and allowed tables among the targets
+   (`CheckRaw` in `features/controller/osquery`). For a catalog query, before the controller asks a
    steward it fills the entry with the parameters and runs `Check` once for each operating system
    in the fleet records of the targets. A steward without a known operating system gets no query and
    is `failed`. An entry can exist for some platforms only: `installed_packages` exists only for

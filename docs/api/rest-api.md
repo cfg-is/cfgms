@@ -1343,10 +1343,12 @@ Result fields (one entry per matched steward):
 
 ### Questions about the fleet
 
-A question names one fact kind and filters on its columns. It never carries SQL. A `stored`
+A question names one fact kind and filters on its columns. A `stored`
 kind is answered from what the controller holds, so no steward is contacted and offline
 devices answer too. A `live` kind is asked of the connected devices. The web page `/query`
-and `cfg query` use these routes.
+and `cfg query` ask fact kinds. A [raw query](#post-apiv1queryraw) is one SQL `SELECT` over
+the tables that the query sets of the caller allow. It is always live, and only the REST API
+takes it.
 
 A person or an agent account asks, with the [query sets](#query-sets) and the
 [query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
@@ -1354,7 +1356,8 @@ are refused. An assignment with conditions does not count.
 
 #### GET /api/v1/query/kinds
 
-The fact kinds the caller may ask of its own tenant now, and the operators.
+The fact kinds the caller may ask of its own tenant now, the operators, and the tables it may
+name there in a raw query.
 
 **Required permission:** `osquery:list-catalog`
 
@@ -1362,11 +1365,19 @@ The fact kinds the caller may ask of its own tenant now, and the operators.
 {"data": {"kinds": [{"name": "uptime", "description": "Time since the device started.", "source": "live",
                      "columns": [{"name": "days", "description": "whole days"}],
                      "platforms": ["darwin", "linux", "windows"]}],
-          "operators": ["equals", "not_equals", "contains", "starts_with", "greater", "less"]},
+          "operators": ["equals", "not_equals", "contains", "starts_with", "greater", "less"],
+          "raw": true,
+          "raw_tables": [{"name": "uptime", "platforms": ["darwin", "linux", "windows"],
+                          "columns": ["days", "hours", "minutes", "seconds", "total_seconds"]}]},
  "timestamp": "2026-12-30T14:03:05Z"}
 ```
 
-`platforms` is present for a live kind only.
+`platforms` of a kind is present for a live kind only.
+
+`raw` is `true` when a query set of the caller allows raw queries in its own tenant.
+`raw_tables` are the tables of those sets, and `[]` when `raw` is `false`. `platforms` are
+those on which the table is safe; the query check refuses it on the others. `columns` are
+those that a query may name on at least one of these platforms.
 
 #### POST /api/v1/query
 
@@ -1412,8 +1423,8 @@ Each step refuses before the next one runs.
    device is refused, or when no device matched and the kind is not allowed in the tenant of
    the account. Otherwise the devices of a refused tenant have the outcome `refused`.
 6. Live kinds: a filter value that the query check refuses is 400 `INVALID_QUESTION`.
-7. 503 `QUERY_BUSY`: for a live kind when this node already runs 8 live requests, this route
-   and `POST /api/v1/osquery/query` together; for a stored kind when it already answers 8
+7. 503 `QUERY_BUSY`: for a live kind when this node already runs 8 live requests, this route,
+   `POST /api/v1/query/raw` and `POST /api/v1/osquery/query` together; for a stored kind when it already answers 8
    questions over stored kinds.
 8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
 
@@ -1453,7 +1464,42 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 | `not_available` | Live kind: the platform has no query for the kind, or is not known |
 | `no_data` | Stored kind: the controller holds no such fact. A device without custom properties is `answered` with no rows |
 | `failed` | Any other end; `reason` says which. The work on the devices ends 12 seconds after the request started |
-| `refused` | The query sets do not allow the kind in the tenant of the device |
+| `refused` | The query sets do not allow the kind, or a raw query, in the tenant of the device, or the query check refuses the raw query for the device |
+
+#### POST /api/v1/query/raw
+
+**Required permission:** `osquery:execute` (strong assurance with a presence tap)
+
+```json
+{"sql": "SELECT name, version FROM os_version", "selector": "all"}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `sql` | One `SELECT` of 1 to 8192 bytes that passes the [query check](../architecture/modules/osquery.md#query-check) |
+| `selector`, `devices` | As for `POST /api/v1/query`: give either one |
+
+A person or an agent account may send a raw query when a query set of its roles has
+`allow_raw`. The query may read the tables of the sets with `allow_raw` only; a table of
+another set is refused. This is decided for each tenant of the devices, and each device is
+checked with the tables that are allowed in its own tenant. The steward checks the query again
+before it runs it.
+
+The body rules, the order of the refusals, the query limit, the alarm, the 8 live places and
+the time limit are those of `POST /api/v1/query`. These steps differ:
+
+- Step 5: 403 `RAW_NOT_ALLOWED` when no device is in a tenant where the sets allow raw queries,
+  or when no device matched and they allow none in the tenant of the account. Otherwise the
+  devices of such a tenant have the outcome `refused`.
+- Step 6: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
+  asked and no audit record is stored. When it passes for some devices, the others have the
+  outcome `refused` with the reason. When no device matched, or the platform of none is known,
+  the check must pass on one of Linux, macOS and Windows.
+
+The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
+`columns` holds the columns of all devices that have rows, each once, in the order of the
+devices. The rows of a device have the columns that this device returned, so a row can lack
+some of `columns`. A device whose platform is not known is `not_available`.
 
 ##### Audit
 
@@ -1462,6 +1508,11 @@ tenant of the account and one in each other tenant that has a device in the ques
 record holds the account, the kind, its source, the filters, the number of devices of that
 tenant, at most 10 of their ids, and the address and user agent of the client. It does not
 hold the answer.
+
+The record of a raw query has the resource type `raw_query` and no filters. `tables` lists the
+tables that the query reads. `query` is the text that the devices get, with one space between
+its parts, as a list of pieces that together have at most 2000 bytes. `query_cut` is `true`
+when the text was longer. Values that look like secrets are redacted, as in every audit record.
 
 ##### Alarm
 
@@ -2265,8 +2316,9 @@ A query set names the fact kinds and osquery tables a caller may ask for, and wh
 allows raw queries (`allow_raw`). With a set that allows them, a person and an agent account
 alike may write a raw query; API keys and scripts may not. Every role has one set
 (`query_set_id` in the role create, read, list and update bodies).
-[`POST /api/v1/query`](#questions-about-the-fleet) enforces the fact kinds of the sets. No
-route takes a raw query, and the older `POST /api/v1/osquery/query` does not use the sets.
+[`POST /api/v1/query`](#questions-about-the-fleet) enforces the fact kinds of the sets, and
+[`POST /api/v1/query/raw`](#post-apiv1queryraw) the tables of the sets that allow raw queries.
+The older `POST /api/v1/osquery/query` does not use the sets.
 A set does not change who holds `osquery:execute`.
 
 | Route | Permission | Assurance |
@@ -2347,7 +2399,8 @@ With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
 Every role has a query limit (`query_limit` in the role create, read, list and update bodies
 and in `GET /api/v1/rbac/subjects/{id}/roles`): the number of questions one holder of the
 role may ask in a minute, 1 to 6000, 60 unless another is chosen.
-[`POST /api/v1/query`](#questions-about-the-fleet) counts the questions and enforces the
+[`POST /api/v1/query`](#questions-about-the-fleet) and
+[`POST /api/v1/query/raw`](#post-apiv1queryraw) count the questions together and enforce the
 limit. The older `POST /api/v1/osquery/query` does not count them. The lines of the
 [alarm](#alarm) on unusual use are multiples of the limit, so they follow a change of it.
 
