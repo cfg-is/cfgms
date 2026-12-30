@@ -281,8 +281,8 @@ func TestLiveQuery_StewardChecksEverything(t *testing.T) {
 		reason string
 	}{
 		{"unreviewed table", &transportpb.OsqueryQueryRequest{Sql: "SELECT * FROM no_such_table", Tables: []string{"no_such_table"}}, "was not reviewed"},
-		{"blocked table", &transportpb.OsqueryQueryRequest{Sql: "SELECT * FROM curl", Tables: []string{"curl"}}, "is blocked"},
-		{"blocked file table", &transportpb.OsqueryQueryRequest{Sql: "SELECT path FROM file WHERE path = '/etc/shadow'", Tables: []string{"file"}}, "is blocked"},
+		{"closed table", &transportpb.OsqueryQueryRequest{Sql: "SELECT * FROM curl", Tables: []string{"curl"}}, "is closed"},
+		{"risky table", &transportpb.OsqueryQueryRequest{Sql: "SELECT path FROM file WHERE path = '/etc/shadow'", Tables: []string{"file"}}, "is risky"},
 		{"table missing in tables", &transportpb.OsqueryQueryRequest{Sql: "SELECT name FROM users", Tables: []string{"os_version"}}, "users is not in your set"},
 		{"no tables", &transportpb.OsqueryQueryRequest{Sql: versionQuery}, "not in your set"},
 		{"not a SELECT", &transportpb.OsqueryQueryRequest{Sql: "DELETE FROM os_version", Tables: []string{"os_version"}}, "query refused"},
