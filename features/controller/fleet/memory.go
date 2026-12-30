@@ -25,10 +25,10 @@ func NewMemoryQuery(provider StewardProvider) *MemoryQuery {
 // An empty filter returns all stewards.
 func (q *MemoryQuery) Search(_ context.Context, filter Filter) ([]StewardResult, error) {
 	all := q.provider.GetAllStewards()
+	named := namedBy(filter)
 	results := make([]StewardResult, 0, len(all))
-	ids := idSet(filter)
 	for _, s := range all {
-		if matchesFilter(s, filter, ids) {
+		if named(s.ID) && matchesFilter(s, filter) {
 			results = append(results, toStewardResult(s))
 		}
 	}
@@ -38,38 +38,42 @@ func (q *MemoryQuery) Search(_ context.Context, filter Filter) ([]StewardResult,
 // Count returns the number of stewards matching the filter.
 func (q *MemoryQuery) Count(_ context.Context, filter Filter) (int, error) {
 	all := q.provider.GetAllStewards()
+	named := namedBy(filter)
 	count := 0
-	ids := idSet(filter)
 	for _, s := range all {
-		if matchesFilter(s, filter, ids) {
+		if named(s.ID) && matchesFilter(s, filter) {
 			count++
 		}
 	}
 	return count, nil
 }
 
-// idSet returns the IDs of the filter as a set: a filter can name thousands of stewards,
-// and each steward of the fleet is looked up in it.
-func idSet(f Filter) map[string]struct{} {
+// namedBy returns the check of a steward ID against the IDs of the filter, which holds for
+// every steward when the filter has none. The IDs are kept as a set: a filter can name
+// thousands, and each steward of the fleet is looked up.
+func namedBy(f Filter) func(id string) bool {
+	if len(f.IDs) == 0 {
+		return func(string) bool { return true }
+	}
 	ids := make(map[string]struct{}, len(f.IDs))
 	for _, id := range f.IDs {
 		ids[id] = struct{}{}
 	}
-	return ids
+	return func(id string) bool {
+		_, named := ids[id]
+		return named
+	}
 }
 
-// matchesFilter returns true if s satisfies all non-empty filter fields. ids is the idSet
-// of f.
-func matchesFilter(s StewardData, f Filter, ids map[string]struct{}) bool {
+// matchesFilter returns true if s satisfies all non-empty filter fields other than IDs, which
+// namedBy checks.
+func matchesFilter(s StewardData, f Filter) bool {
 	attrs := s.DNAAttributes
 	if attrs == nil {
 		attrs = map[string]string{}
 	}
 
 	if f.DeviceID != "" && s.ID != f.DeviceID {
-		return false
-	}
-	if _, named := ids[s.ID]; len(f.IDs) > 0 && !named {
 		return false
 	}
 	if f.TenantID != "" && s.TenantID != f.TenantID {
