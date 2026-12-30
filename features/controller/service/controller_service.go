@@ -1204,23 +1204,11 @@ func (s *ControllerService) applyDNASync(dna *common.DNA, check dnaIntegrityResu
 func (s *ControllerService) GetStewardDNA(ctx context.Context, req *controller.StewardRequest) (*common.DNA, error) {
 	s.logger.Debug("DNA retrieval request", "steward_id", logging.SanitizeLogValue(req.StewardId))
 
-	record, readOK := s.readLatestDNA(ctx, req.StewardId)
-	if !readOK {
+	stored := s.storedDNAOfOne(ctx, req.StewardId)
+	if stored.Unreadable {
 		return nil, fmt.Errorf("stored DNA of steward %s cannot be read", logging.SanitizeLogValue(req.StewardId))
 	}
-	var dna *common.DNA
-	if record != nil {
-		dna = record.DNA
-	} else {
-		dna = s.registryDNA(req.StewardId)
-	}
-	if len(dna.GetFragments()) == 0 {
-		// The DNA of a steward that has not sent any: an empty one that carries the
-		// steward ID stands for it in the registry and, after registration or a
-		// connect, in the store.
-		return nil, nil
-	}
-	return dna, nil
+	return stored.DNA, nil
 }
 
 // registryDNA returns a copy of the DNA in this node's registry entry of

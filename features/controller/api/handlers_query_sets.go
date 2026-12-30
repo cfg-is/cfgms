@@ -29,7 +29,9 @@ import (
 
 // Query sets: the shipped sets of features/controller/osquery and the custom
 // sets of a tenant. The set and the question limit of a role are stored here and in
-// handlers_rbac.go; no handler or service enforces them yet.
+// handlers_rbac.go. queryAskerFor, queryGrant and admitQuestion decide what a caller may
+// ask with them, for POST /api/v1/query and GET /api/v1/query/kinds (handlers_osquery.go).
+// POST /api/v1/osquery/query does not use them.
 
 const (
 	querySetMaxBody = 64 << 10
@@ -42,6 +44,12 @@ const (
 	roleQuerySetAudit    = "role.query_set_change"
 	roleQueryLimitAudit  = "role.query_limit_change"
 	querySetResourceType = "query_set"
+
+	// questionKeyPrefix namespaces the question counter of an account within the shared
+	// s.rateCounterStore table.
+	questionKeyPrefix = "fleet-question:"
+	// questionWindow is the fixed window that the query limit of a role counts in.
+	questionWindow = time.Minute
 )
 
 // QuerySetInfo is a query set in the REST API.
@@ -826,4 +834,157 @@ func (s *Server) writeRoleWithQuerySet(w http.ResponseWriter, r *http.Request, t
 		details["previous_query_set"], details["new_query_set"] = previous, next
 	}
 	return s.auditedChange(w, r, querySetAuditEvent{action, tenantID, "role", roleID, details}, write)
+}
+
+// queryAsker is an account that asks about the fleet, with what its roles let it ask.
+type queryAsker struct {
+	accountID string
+	// tenantID is the tenant of the account, the root tenant for a root-scope account.
+	tenantID string
+	reach    osquery.Reach
+}
+
+// queryAskerFor returns the asker behind the request, or writes the refusal. Roles and
+// sets are read from the store at each call. Only the roles of the account count: the
+// permissions, GlobalScope, ImplicitAdmin and RootScoped of its principal grant nothing.
+func (s *Server) queryAskerFor(w http.ResponseWriter, r *http.Request) (*queryAsker, bool) {
+	principal, ok := s.askingPrincipal(w, r)
+	if !ok {
+		return nil, false
+	}
+	store, ok := s.querySetStore(w)
+	if !ok {
+		return nil, false
+	}
+	asker, err := s.loadQueryAsker(r.Context(), store, principal)
+	if err != nil {
+		s.logger.Error("Failed to read what the account may ask",
+			"account_id", logging.SanitizeLogValue(principal.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read the roles of the account", "STORE_ERROR")
+		return nil, false
+	}
+	if asker == nil {
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"A question about the fleet needs a role; ask an administrator to give your account one", "NO_QUERY_ROLE")
+		return nil, false
+	}
+	return asker, true
+}
+
+// askingPrincipal returns the principal of a person or an agent account, or writes the
+// refusal. Every channel that is not one of a person is refused.
+func (s *Server) askingPrincipal(w http.ResponseWriter, r *http.Request) (*Principal, bool) {
+	if isRelayRequest(r) {
+		s.writeErrorResponse(w, http.StatusForbidden, "A script on a device cannot ask about the fleet", "SCRIPT_CANNOT_ASK")
+		return nil, false
+	}
+	principal, ok := s.requireActingPrincipal(w, r)
+	if !ok {
+		return nil, false
+	}
+	if !isHumanChannel(principal.Channel) {
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"Only a signed-in person or agent account can ask about the fleet", "CALLER_CANNOT_ASK")
+		return nil, false
+	}
+	return principal, true
+}
+
+// loadQueryAsker reads the account of principal and its roles. It returns nil when there
+// is no account, the account is disabled or it has no role that is valid now.
+func (s *Server) loadQueryAsker(ctx context.Context, store business.RBACStore, principal *Principal) (*queryAsker, error) {
+	if !principal.AccountBound {
+		return nil, nil
+	}
+	acct, err := s.loadAccountByIDFresh(ctx, principal.ID)
+	if err != nil || acct == nil {
+		return nil, err
+	}
+	acct, err = s.refreshSubject(ctx, acct.ID, acct)
+	if errors.Is(err, errAccountSubjectGone) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if acct.Disabled {
+		return nil, nil
+	}
+	tenantID := s.accountPrincipalTenant(ctx, acct)
+	roles, err := s.queryRoles(ctx, store, acct.ID, tenantID)
+	if err != nil || len(roles) == 0 {
+		return nil, err
+	}
+	return &queryAsker{acct.ID, tenantID, osquery.NewReach(tenantID, roles)}, nil
+}
+
+// queryRoles returns the reach of each role the account holds now. An expired assignment
+// and a role that is gone are left out, and so is an assignment with conditions, which
+// nothing here evaluates.
+func (s *Server) queryRoles(ctx context.Context, store business.RBACStore, accountID, tenantID string) ([]osquery.RoleReach, error) {
+	assignments, err := s.rbacManager.GetSubjectAssignments(ctx, accountID, tenantID)
+	if err != nil {
+		return nil, err
+	}
+	var roles []osquery.RoleReach
+	for _, assignment := range assignments {
+		if len(assignment.Conditions) > 0 {
+			continue
+		}
+		stored, err, storeErr := s.getStoredRole(ctx, assignment.RoleId)
+		if storeErr != nil {
+			return nil, storeErr
+		}
+		if err != nil || stored.Role == nil {
+			continue
+		}
+		reach := osquery.RoleReach{TenantID: stored.Role.TenantId, System: stored.Role.IsSystemRole, QueryLimit: stored.Role.QueryLimit}
+		if reach.Set, err = s.roleQuerySet(ctx, store, stored.Role); err != nil {
+			return nil, err
+		}
+		roles = append(roles, reach)
+	}
+	return roles, nil
+}
+
+// roleQuerySet returns the set of the role as it is stored, or nil when there is none
+// that the role may name: authorizeRoleQuerySet has the same rule for the tenant of the
+// set when a role is given one.
+func (s *Server) roleQuerySet(ctx context.Context, store business.RBACStore, role *common.Role) (*business.QuerySet, error) {
+	if set, shipped := osquery.ShippedQuerySet(role.QuerySetId); shipped {
+		return set, nil
+	}
+	set, err := store.GetQuerySet(ctx, role.QuerySetId)
+	if errors.Is(err, business.ErrQuerySetNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if within, err := s.tenantSubtreeContainsErr(ctx, set.TenantID, role.TenantId); err != nil || !within {
+		return nil, err
+	}
+	return set, nil
+}
+
+// queryGrant returns what asker may ask of the devices of deviceTenant. On an error it
+// grants nothing.
+func (s *Server) queryGrant(ctx context.Context, asker *queryAsker, deviceTenant string) (osquery.Grant, error) {
+	return asker.reach.For(deviceTenant, func(owner, tenantID string) (bool, error) {
+		return s.tenantSubtreeContainsErr(ctx, owner, tenantID)
+	})
+}
+
+// admitQuestion counts one question of the account, with the highest query limit of its
+// roles, or writes 429.
+func (s *Server) admitQuestion(w http.ResponseWriter, r *http.Request, asker *queryAsker) bool {
+	admitted, wait := s.admitInWindow(r.Context(), questionKeyPrefix+asker.accountID, questionWindow, int(asker.reach.QueryLimit()))
+	if admitted {
+		return true
+	}
+	seconds := max(1, int((wait+time.Second-1)/time.Second))
+	w.Header().Set("Retry-After", strconv.Itoa(seconds))
+	s.writeErrorResponse(w, http.StatusTooManyRequests, "Too many questions in a minute; try again later", "QUERY_LIMIT_REACHED")
+	return false
 }

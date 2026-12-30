@@ -4,13 +4,17 @@
 package api
 
 import (
-	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"net/http"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
@@ -72,9 +76,7 @@ type osqueryStewardResult struct {
 	LastSeen  *time.Time   `json:"last_seen,omitempty"`
 }
 
-// osqueryTable holds the rows of one steward. In JSON it is a list with one object
-// for each row, and every object has every column. The names are kept once and written
-// for each row: a map for each row would need many times the memory.
+// osqueryTable holds the rows of one steward, written as stewardosquery.Table writes them.
 type osqueryTable struct {
 	columns []string
 	rows    [][]string
@@ -84,37 +86,7 @@ type osqueryTable struct {
 func (t osqueryTable) IsZero() bool { return len(t.rows) == 0 }
 
 func (t osqueryTable) MarshalJSON() ([]byte, error) {
-	names := make([]json.RawMessage, len(t.columns))
-	for i, name := range t.columns {
-		encoded, err := json.Marshal(name)
-		if err != nil {
-			return nil, err
-		}
-		names[i] = encoded
-	}
-	var buf bytes.Buffer
-	values := json.NewEncoder(&buf)
-	comma := func(i int) {
-		if i > 0 {
-			buf.WriteByte(',')
-		}
-	}
-	buf.WriteByte('[')
-	for i, row := range t.rows {
-		comma(i)
-		buf.WriteByte('{')
-		for j, value := range row {
-			comma(j)
-			buf.Write(names[j])
-			buf.WriteByte(':')
-			if err := values.Encode(value); err != nil {
-				return nil, err
-			}
-		}
-		buf.WriteByte('}')
-	}
-	buf.WriteByte(']')
-	return buf.Bytes(), nil
+	return stewardosquery.Table{Columns: t.columns, Rows: t.rows}.MarshalJSON()
 }
 
 // osqueryQuerySummary states how complete the answer is: how many stewards the
@@ -160,7 +132,7 @@ func (s *Server) handleOsqueryQuery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	filter, ok := s.osqueryTargetFilter(w, r, req.Selector)
+	filter, ok := s.osqueryTargetFilter(w, r, req.Selector, "POST /api/v1/osquery/query")
 	if !ok {
 		return
 	}
@@ -213,11 +185,20 @@ func (s *Server) handleOsqueryQuery(w http.ResponseWriter, r *http.Request) {
 // reserveOsqueryQuestion takes one of the maxLiveOsqueryQuestions places. The caller
 // gives it back with release. On false the response has been written.
 func (s *Server) reserveOsqueryQuestion(w http.ResponseWriter) (release func(), ok bool) {
-	release = func() { s.osqueryQuestions.Add(-1) }
-	if s.osqueryQuestions.Add(1) > maxLiveOsqueryQuestions {
-		release()
+	release, ok = takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions)
+	if !ok {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable,
 			"Too many live queries are running on this controller, try again in a few seconds", "LIVE_QUERY_BUSY")
+	}
+	return release, ok
+}
+
+// takeQuestionPlace takes one of the places that counter counts. The caller gives it
+// back with release.
+func takeQuestionPlace(counter *atomic.Int32, places int32) (release func(), ok bool) {
+	release = func() { counter.Add(-1) }
+	if counter.Add(1) > places {
+		release()
 		return nil, false
 	}
 	return release, true
@@ -258,7 +239,7 @@ func (s *Server) decodeOsqueryQueryRequest(w http.ResponseWriter, r *http.Reques
 
 // osqueryTargetFilter parses the fleet selector of an osquery dispatch and enforces the
 // caller's tenant authorization boundary on it. On false the response has been written.
-func (s *Server) osqueryTargetFilter(w http.ResponseWriter, r *http.Request, selectorExpr string) (fleet.Filter, bool) {
+func (s *Server) osqueryTargetFilter(w http.ResponseWriter, r *http.Request, selectorExpr, route string) (fleet.Filter, bool) {
 	if selectorExpr == "" {
 		s.writeErrorResponse(w, http.StatusBadRequest, "selector is required", "MISSING_SELECTOR")
 		return fleet.Filter{}, false
@@ -277,7 +258,7 @@ func (s *Server) osqueryTargetFilter(w http.ResponseWriter, r *http.Request, sel
 	// this — it returns the parsed tenant path and leaves the decision to the
 	// caller. fleet.Filter{TenantSubtree: ""} is unrestricted, so an unset
 	// TenantSubtree would fan a catalog query out across every tenant's stewards.
-	sc := selectorScope{bound: callerTenantFilter(r.Context()), actionRoute: "POST /api/v1/osquery/query"}
+	sc := selectorScope{bound: callerTenantFilter(r.Context()), actionRoute: route}
 	if rerr := s.scopeSelector(r, &filter, parsedTenantPath, sc); rerr != nil {
 		s.writeSelectorResolveError(w, rerr)
 		return fleet.Filter{}, false
@@ -288,9 +269,21 @@ func (s *Server) osqueryTargetFilter(w http.ResponseWriter, r *http.Request, sel
 // fanOutOsqueryQuery queries every steward concurrently and returns one result per
 // steward, in stewards order. A steward's failure is recorded in its own result.
 func (s *Server) fanOutOsqueryQuery(ctx context.Context, stewards []fleet.StewardResult, entry *osquerymodule.CatalogEntry, params map[string]string) []osqueryStewardResult {
-	checks := checkOsqueryPlatforms(stewards, entry, params)
-	budget := stewardosquery.NewBudget()
+	checks := checkOsqueryPlatforms(stewards, func(platform string) (*osquerymodule.CheckedQuery, error) {
+		return entry.Check(platform, params)
+	})
 	results := make([]osqueryStewardResult, len(stewards))
+	s.askStewards(ctx, stewards, checks, stewardosquery.NewBudget(), func(i int, answer *stewardosquery.Answer, err error) {
+		results[i] = newOsqueryStewardResult(stewards[i], answer, err)
+	})
+	return results
+}
+
+// askStewards sends each steward the checked query of its platform, all at the same
+// time, and returns when all have ended. done gets each end with the index of the
+// steward, from the goroutine of that steward.
+func (s *Server) askStewards(ctx context.Context, stewards []fleet.StewardResult, checks map[string]osqueryPlatformCheck,
+	budget *stewardosquery.Budget, done func(int, *stewardosquery.Answer, error)) {
 	var wg sync.WaitGroup
 	for i, sr := range stewards {
 		wg.Add(1)
@@ -303,17 +296,11 @@ func (s *Server) fanOutOsqueryQuery(ctx context.Context, stewards []fleet.Stewar
 			if err == nil {
 				answer, err = s.osqueryDispatcher.QuerySteward(ctx, sr.ID, check.query, budget)
 			}
-			results[idx] = newOsqueryStewardResult(sr, answer, err)
+			done(idx, answer, err)
 		}(i, sr)
 	}
 	wg.Wait()
-	return results
 }
-
-// errOsqueryPlatformUnknown is the error of a steward whose fleet record names no
-// operating system. The tables of osquery differ per platform, so without it no
-// query can be checked and none is sent.
-var errOsqueryPlatformUnknown = errors.New("the operating system of the steward is not known yet")
 
 // osqueryPlatformCheck is what the check of a query gave for one platform.
 type osqueryPlatformCheck struct {
@@ -321,14 +308,15 @@ type osqueryPlatformCheck struct {
 	err   error
 }
 
-// checkOsqueryPlatforms checks the catalog entry once for each platform of stewards:
-// a check compiles the query, which is too much work for each steward of a big fleet.
-func checkOsqueryPlatforms(stewards []fleet.StewardResult, entry *osquerymodule.CatalogEntry, params map[string]string) map[string]osqueryPlatformCheck {
-	checks := map[string]osqueryPlatformCheck{"": {err: errOsqueryPlatformUnknown}}
+// checkOsqueryPlatforms checks a query once for each platform of stewards: a check
+// compiles the query, which is too much work for each steward of a big fleet. A
+// steward whose fleet record names no operating system gets no query.
+func checkOsqueryPlatforms(stewards []fleet.StewardResult, check func(platform string) (*osquerymodule.CheckedQuery, error)) map[string]osqueryPlatformCheck {
+	checks := map[string]osqueryPlatformCheck{"": {err: stewardosquery.ErrPlatformUnknown}}
 	for _, sr := range stewards {
 		platform, _ := stewardBinaryPlatform(sr)
 		if _, done := checks[platform]; !done {
-			query, err := entry.Check(platform, params)
+			query, err := check(platform)
 			checks[platform] = osqueryPlatformCheck{query: query, err: err}
 		}
 	}
@@ -486,10 +474,6 @@ func osqueryOutcome(ok, failed int) string {
 // counts of a fan-out that reached dispatch. No-op when s.healthCollector is nil.
 // A failed record is logged and dropped: a missing signal never fails the request.
 func (s *Server) recordOsqueryQuerySignals(elapsed time.Duration, results []osqueryStewardResult) {
-	sig := s.osqueryQuerySignalsFor()
-	if sig == nil {
-		return
-	}
 	var ok, failed int
 	for _, res := range results {
 		if res.Error != "" {
@@ -497,6 +481,15 @@ func (s *Server) recordOsqueryQuerySignals(elapsed time.Duration, results []osqu
 		} else {
 			ok++
 		}
+	}
+	s.recordOsqueryCounts(elapsed, ok, failed)
+}
+
+// recordOsqueryCounts is recordOsqueryQuerySignals for a fan-out that is already counted.
+func (s *Server) recordOsqueryCounts(elapsed time.Duration, ok, failed int) {
+	sig := s.osqueryQuerySignalsFor()
+	if sig == nil {
+		return
 	}
 	record := func(err error) {
 		if err != nil {
@@ -560,4 +553,528 @@ func (s *Server) emitOsqueryAudit(r *http.Request, actorID, catalogID string, st
 // and parameter schemas, never the SQL text (Issue #5449).
 func (s *Server) handleOsqueryCatalog(w http.ResponseWriter, _ *http.Request) {
 	s.writeSuccessResponse(w, osquerymodule.ListCatalog())
+}
+
+// Questions about the fleet (Issue #6542): POST /api/v1/query and
+// GET /api/v1/query/kinds. A question names a fact kind and filters, never SQL.
+
+const (
+	fleetQueryRoute   = "POST /api/v1/query"
+	fleetQueryMaxBody = 1 << 20
+	// maxQuestionDevices bounds the device ids that one request names.
+	maxQuestionDevices = 10000
+	// maxStoredQuestions bounds the questions that read stored facts at the same time on
+	// this controller node, and storedReadBatch the devices whose facts one of them holds
+	// at once: the whole DNA of a device is read for the few values of one kind.
+	maxStoredQuestions = 8
+	storedReadBatch    = 250
+	// questionTime bounds the work of one question on devices or stored facts, from the
+	// start of the request. It is below the write timeout of the server.
+	questionTime        = 12 * time.Second
+	fleetQuestionAction = "fleet.question"
+	// maxAuditDeviceIDs bounds the device ids in one audit record.
+	maxAuditDeviceIDs = 10
+)
+
+type fleetQueryRequest struct {
+	Kind     string             `json:"kind"`
+	Filters  []fleetQueryFilter `json:"filters"`
+	Selector string             `json:"selector"`
+	Devices  []string           `json:"devices"`
+}
+
+type fleetQueryFilter struct {
+	Column string `json:"column"`
+	Op     string `json:"op"`
+	Value  string `json:"value"`
+}
+
+// Refusals of answerFleetQuestion, for errors.Is.
+var (
+	errQuestionKindNotAllowed = errors.New("your roles do not allow this kind of question for these devices")
+	errQuestionUnavailable    = errors.New("the source of this kind of fact is not available on this controller")
+	errQuestionBusy           = errors.New("too many questions are running")
+	errQuestionNotAudited     = errors.New("the audit record of the question could not be stored")
+)
+
+// fleetQuestion is a question of an asker about devices.
+type fleetQuestion struct {
+	asker     *queryAsker
+	actorType business.AuditUserType
+	question  stewardosquery.Question
+	// devices are those that the caller of answerFleetQuestion has authorized the
+	// asker to act on, the ADR-025 decision included.
+	devices    []fleet.StewardResult
+	unknownIDs int
+	started    time.Time
+	// origin adds to an audit record where the question came from. It may be nil.
+	origin func(*audit.AuditEventBuilder)
+}
+
+// answerFleetQuestion answers a question. It refuses the devices of a tenant where
+// the roles of the asker do not allow the kind, stores the audit records, and only
+// then reads stored facts or asks devices. release is never nil on success: the
+// caller calls it when it no longer holds the answer. The errors are those above,
+// an *osquery.UnaskableValueError, or an internal one.
+func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (answered *stewardosquery.FleetAnswer, release func(), _ error) {
+	kind, err := stewardosquery.LookupFactKind(q.question.Kind)
+	if err != nil {
+		return nil, nil, err
+	}
+	answer := &stewardosquery.FleetAnswer{
+		Kind: kind.Name, Source: kind.Source, AskedAt: q.started.UTC(),
+		Devices: make([]stewardosquery.DeviceAnswer, 0, len(q.devices)),
+	}
+	for _, column := range kind.Columns {
+		answer.Columns = append(answer.Columns, column.Name)
+	}
+
+	allowed, refused, err := s.allowedDevices(ctx, q, kind)
+	if err != nil {
+		return nil, nil, err
+	}
+	answer.Devices = append(answer.Devices, refused...)
+	checks, release, err := s.prepareQuestion(q.question, kind, allowed)
+	if err != nil {
+		return nil, nil, err
+	}
+	giveBack := release
+	defer func() {
+		if answered == nil { // an error or a panic: the caller has no place to give back
+			giveBack()
+		}
+	}()
+
+	if err := s.auditFleetQuestion(ctx, q, kind); err != nil {
+		s.logger.Error("Question refused: the audit record could not be stored",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, nil, errQuestionNotAudited
+	}
+
+	// In the order of the answer: a stored question that reaches its budget always cuts
+	// the same devices.
+	slices.SortFunc(allowed, func(a, b fleet.StewardResult) int {
+		return cmp.Or(cmp.Compare(a.Hostname, b.Hostname), cmp.Compare(a.ID, b.ID))
+	})
+	work, cancel := context.WithDeadlineCause(ctx, q.started.Add(questionTime), stewardosquery.ErrQuestionTimeLimit)
+	defer cancel()
+	if kind.Source == stewardosquery.FactLive {
+		answer.Devices = append(answer.Devices, s.askLiveQuestion(work, allowed, checks)...)
+	} else {
+		answer.Devices = append(answer.Devices, s.readStoredQuestion(work, allowed, q.question, kind)...)
+	}
+	stewardosquery.SortDevices(answer.Devices)
+	answer.Summary = stewardosquery.Summarize(answer.Devices, q.unknownIDs)
+	return answer, release, nil
+}
+
+// allowedDevices parts the devices of a question into those the asker may ask the
+// kind of and the entries of the others. It returns errQuestionKindNotAllowed when
+// it refuses every device, or there is none and the asker may not ask the kind in
+// its own tenant.
+func (s *Server) allowedDevices(ctx context.Context, q fleetQuestion, kind stewardosquery.FactKind) (
+	allowed []fleet.StewardResult, refused []stewardosquery.DeviceAnswer, _ error) {
+	granted := s.grantedTenants(ctx, q.asker, kind.Name, q.devices)
+	for _, device := range q.devices {
+		if granted[device.TenantID] {
+			allowed = append(allowed, device)
+			continue
+		}
+		entry := newDeviceAnswer(device, kind.Source)
+		entry.Outcome, entry.Reason = stewardosquery.DeviceRefused, errQuestionKindNotAllowed.Error()
+		refused = append(refused, entry)
+	}
+	if len(allowed) > 0 {
+		return allowed, refused, nil
+	}
+	own := []fleet.StewardResult{{TenantID: q.asker.tenantID}}
+	if len(q.devices) > 0 || !s.grantedTenants(ctx, q.asker, kind.Name, own)[q.asker.tenantID] {
+		return nil, nil, errQuestionKindNotAllowed
+	}
+	return nil, nil, nil
+}
+
+// prepareQuestion does what must be done for a question before its audit record: the
+// source of the kind is there, for a live kind the query of each platform is checked,
+// and one of the places for live or for stored questions is taken. release is never nil
+// on success.
+func (s *Server) prepareQuestion(question stewardosquery.Question, kind stewardosquery.FactKind,
+	devices []fleet.StewardResult) (checks map[string]osqueryPlatformCheck, release func(), _ error) {
+	if kind.Source != stewardosquery.FactLive {
+		if s.controllerService == nil {
+			return nil, nil, errQuestionUnavailable
+		}
+		release, ok := takeQuestionPlace(&s.storedQuestions, maxStoredQuestions)
+		if !ok {
+			return nil, nil, errQuestionBusy
+		}
+		return nil, release, nil
+	}
+	if s.osqueryDispatcher == nil {
+		return nil, nil, errQuestionUnavailable
+	}
+	checks = checkOsqueryPlatforms(devices, question.LiveQuery)
+	for _, check := range checks {
+		var unaskable *stewardosquery.UnaskableValueError
+		if errors.As(check.err, &unaskable) {
+			return nil, nil, unaskable
+		}
+	}
+	release, ok := takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions)
+	if !ok {
+		return nil, nil, errQuestionBusy
+	}
+	return checks, release, nil
+}
+
+// grantedTenants decides once for each tenant of the devices whether the asker may
+// ask the kind there. A tenant that cannot be decided is refused.
+func (s *Server) grantedTenants(ctx context.Context, asker *queryAsker, kind string, devices []fleet.StewardResult) map[string]bool {
+	granted := make(map[string]bool)
+	for _, device := range devices {
+		if _, done := granted[device.TenantID]; done {
+			continue
+		}
+		grant, err := s.queryGrant(ctx, asker, device.TenantID)
+		if err != nil {
+			s.logger.Warn("Failed to decide what the account may ask of a tenant",
+				"account_id", logging.SanitizeLogValue(asker.accountID),
+				"tenant_id", logging.SanitizeLogValue(device.TenantID),
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		granted[device.TenantID] = err == nil && slices.Contains(grant.FactKinds, kind)
+	}
+	return granted
+}
+
+// auditFleetQuestion stores one record in the tenant of the asker and one in each
+// other tenant that has a device in the question. It stops at the first record that
+// is not stored.
+func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, kind stewardosquery.FactKind) error {
+	if s.auditManager == nil {
+		return errors.New("no audit manager")
+	}
+	devices := map[string][]string{q.asker.tenantID: nil}
+	for _, device := range q.devices {
+		devices[device.TenantID] = append(devices[device.TenantID], device.ID)
+	}
+	filters := make([]map[string]string, 0, len(q.question.Filters))
+	for _, filter := range q.question.Filters {
+		filters = append(filters, map[string]string{
+			"column": logging.SanitizeLogValue(filter.Column),
+			"op":     logging.SanitizeLogValue(string(filter.Op)),
+			"value":  logging.SanitizeLogValue(filter.Value),
+		})
+	}
+	// The record of the asker's tenant is first.
+	tenants := slices.Sorted(maps.Keys(devices))
+	slices.SortStableFunc(tenants, func(a, b string) int {
+		switch q.asker.tenantID {
+		case a:
+			return -1
+		case b:
+			return 1
+		}
+		return 0
+	})
+	auditCtx, cancel := detachedAuditContext(ctx) // one time limit for all records
+	defer cancel()
+	for _, tenantID := range tenants {
+		ids := make([]string, 0, maxAuditDeviceIDs)
+		for _, id := range devices[tenantID][:min(len(devices[tenantID]), maxAuditDeviceIDs)] {
+			ids = append(ids, logging.SanitizeLogValue(id))
+		}
+		event := audit.NewEventBuilder().
+			Tenant(tenantID).
+			Type(business.AuditEventSystemAccess).
+			Action(fleetQuestionAction).
+			User(q.asker.accountID, q.actorType).
+			Resource("fact_kind", kind.Name, "").
+			Result(business.AuditResultSuccess).
+			Severity(business.AuditSeverityHigh).
+			Detail("kind", kind.Name).
+			Detail("source", string(kind.Source)).
+			Detail("filters", filters).
+			Detail("device_count", len(devices[tenantID])).
+			Detail("device_ids", ids)
+		if q.origin != nil {
+			q.origin(event)
+		}
+		if err := s.auditManager.RecordEventDurable(auditCtx, event); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newDeviceAnswer(device fleet.StewardResult, source stewardosquery.FactSource) stewardosquery.DeviceAnswer {
+	return stewardosquery.DeviceAnswer{
+		DeviceID: device.ID, Hostname: device.Hostname, TenantID: device.TenantID,
+		Source: source, LastSeen: osqueryLastSeen(device.LastHeartbeat),
+	}
+}
+
+// askLiveQuestion asks the devices and records the live-query metrics.
+func (s *Server) askLiveQuestion(ctx context.Context, devices []fleet.StewardResult,
+	checks map[string]osqueryPlatformCheck) []stewardosquery.DeviceAnswer {
+	entries := make([]stewardosquery.DeviceAnswer, len(devices))
+	dispatchStart := time.Now()
+	s.askStewards(ctx, devices, checks, stewardosquery.NewBudget(), func(i int, answer *stewardosquery.Answer, err error) {
+		entries[i] = newDeviceAnswer(devices[i], stewardosquery.FactLive)
+		entries[i].SetLive(answer, err, time.Now())
+	})
+	var ok int
+	for _, entry := range entries {
+		if entry.Outcome == stewardosquery.DeviceAnswered || entry.Outcome == stewardosquery.DevicePartial {
+			ok++
+		}
+	}
+	s.recordOsqueryCounts(time.Since(dispatchStart), ok, len(entries)-ok)
+	return entries
+}
+
+// readStoredQuestion reads what the controller has stored about the devices, one batch
+// after the other. It contacts no steward. The devices of a batch that is not read when
+// ctx ends have failed.
+func (s *Server) readStoredQuestion(ctx context.Context, devices []fleet.StewardResult,
+	question stewardosquery.Question, kind stewardosquery.FactKind) []stewardosquery.DeviceAnswer {
+	budget := stewardosquery.NewBudget()
+	entries := make([]stewardosquery.DeviceAnswer, 0, len(devices))
+	for batch := range slices.Chunk(devices, storedReadBatch) {
+		sources, unreadable, err := s.storedSources(ctx, batch, kind)
+		if err != nil && ctx.Err() == nil {
+			s.logger.Error("Stored facts of a question could not be read",
+				"kind", kind.Name, "devices", len(batch), "error", logging.SanitizeLogValue(err.Error()))
+			err = stewardosquery.ErrStoredUnreadable
+		} else if err != nil {
+			err = context.Cause(ctx)
+		}
+		for _, device := range batch {
+			entry := newDeviceAnswer(device, kind.Source)
+			switch {
+			case err != nil:
+				entry.SetFailed(err)
+			case unreadable[device.ID]:
+				entry.SetFailed(stewardosquery.ErrStoredUnreadable)
+			default:
+				entry.SetStored(question, sources[device.ID], budget)
+			}
+			entries = append(entries, entry)
+		}
+	}
+	return entries
+}
+
+// storedSources returns what the controller has stored of the devices for a kind, and
+// those whose record cannot be read.
+func (s *Server) storedSources(ctx context.Context, devices []fleet.StewardResult, kind stewardosquery.FactKind) (
+	map[string]*stewardosquery.StoredSource, map[string]bool, error) {
+	ids := make([]string, len(devices))
+	for i, device := range devices {
+		ids[i] = device.ID
+	}
+	sources := make(map[string]*stewardosquery.StoredSource, len(ids))
+	unreadable := make(map[string]bool)
+	if kind.Name == "custom_properties" {
+		tagged, err := s.controllerService.StoredTagsOf(ctx, ids)
+		if err != nil {
+			return nil, nil, err
+		}
+		if s.controllerService.TagStore() != nil {
+			// A device without an entry has no custom property.
+			for _, id := range ids {
+				sources[id] = &stewardosquery.StoredSource{Tags: []string{}}
+			}
+		}
+		for id, entry := range tagged {
+			unreadable[id] = entry.Unreadable
+			sources[id] = &stewardosquery.StoredSource{Tags: entry.Tags, TagsChangedAt: entry.ChangedAt}
+		}
+		return sources, unreadable, nil
+	}
+	stored, err := s.controllerService.StoredDNAOf(ctx, ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	for id, record := range stored {
+		unreadable[id] = record.Unreadable
+		sources[id] = &stewardosquery.StoredSource{DNA: record.DNA, StoredAt: record.StoredAt}
+	}
+	return sources, unreadable, nil
+}
+
+// handleFleetQuery handles POST /api/v1/query. Each step refuses before the next
+// runs: the request, the asker, its limit, the devices, what its roles allow, the
+// audit record.
+func (s *Server) handleFleetQuery(w http.ResponseWriter, r *http.Request) {
+	started := time.Now()
+	req, question, ok := s.decodeFleetQuery(w, r)
+	if !ok {
+		return
+	}
+	principal, ok := s.askingPrincipal(w, r)
+	if !ok {
+		return
+	}
+	asker, ok := s.queryAskerFor(w, r)
+	if !ok || !s.admitQuestion(w, r, asker) {
+		return
+	}
+	devices, unknownIDs, ok := s.fleetQueryDevices(w, r, req)
+	if !ok {
+		return
+	}
+	answer, release, err := s.answerFleetQuestion(r.Context(), fleetQuestion{
+		asker: asker, actorType: principalAuditUserType(principal), question: question,
+		devices: devices, unknownIDs: unknownIDs, started: started,
+		origin: func(event *audit.AuditEventBuilder) {
+			event.Request(s.getRequestID(r), r.Method, r.URL.Path, extractSourceIP(r, s.trustedProxies), r.Header.Get("User-Agent"))
+		},
+	})
+	if err != nil {
+		s.writeFleetQueryError(w, err)
+		return
+	}
+	defer release() // after the response is written: until then its rows are in memory
+	s.writeSuccessResponse(w, answer)
+}
+
+func (s *Server) writeFleetQueryError(w http.ResponseWriter, err error) {
+	var unaskable *stewardosquery.UnaskableValueError
+	switch {
+	case errors.As(err, &unaskable):
+		s.writeErrorResponse(w, http.StatusBadRequest, unaskable.Error(), "INVALID_QUESTION")
+	case errors.Is(err, errQuestionKindNotAllowed):
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"Your roles do not allow this kind of question for these devices", "KIND_NOT_ALLOWED")
+	case errors.Is(err, errQuestionBusy):
+		s.writeErrorResponse(w, http.StatusServiceUnavailable,
+			"Too many questions are running on this controller, try again in a few seconds", "QUERY_BUSY")
+	case errors.Is(err, errQuestionNotAudited):
+		s.writeErrorResponse(w, http.StatusServiceUnavailable,
+			"The question could not be recorded, so nothing was asked", "AUDIT_UNAVAILABLE")
+	case errors.Is(err, errQuestionUnavailable):
+		s.writeErrorResponse(w, http.StatusServiceUnavailable,
+			"This kind of question is not available on this controller", "SERVICE_UNAVAILABLE")
+	default:
+		s.logger.Error("Question about the fleet failed", "error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to answer the question", "INTERNAL_ERROR")
+	}
+}
+
+// decodeFleetQuery reads the body and checks the question. On false the response has
+// been written.
+func (s *Server) decodeFleetQuery(w http.ResponseWriter, r *http.Request) (fleetQueryRequest, stewardosquery.Question, bool) {
+	var req fleetQueryRequest
+	decoder := json.NewDecoder(http.MaxBytesReader(w, r.Body, fleetQueryMaxBody))
+	decoder.DisallowUnknownFields()
+	err := decoder.Decode(&req)
+	if err == nil {
+		if _, more := decoder.Token(); !errors.Is(more, io.EOF) {
+			err = errors.New("data after the request")
+		}
+	}
+	refuse := func(message, code string) (fleetQueryRequest, stewardosquery.Question, bool) {
+		s.writeErrorResponse(w, http.StatusBadRequest, message, code)
+		return fleetQueryRequest{}, stewardosquery.Question{}, false
+	}
+	switch {
+	case err != nil:
+		return refuse("Invalid request body: it must be one JSON object of at most 1 MiB with known fields", "INVALID_JSON")
+	case (req.Selector == "") == (len(req.Devices) == 0):
+		return refuse("Give either selector or devices", "INVALID_TARGET")
+	case len(req.Devices) > maxQuestionDevices:
+		return refuse(fmt.Sprintf("devices names at most %d devices", maxQuestionDevices), "INVALID_TARGET")
+	}
+	filters := make([]stewardosquery.Filter, len(req.Filters))
+	for i, filter := range req.Filters {
+		filters[i] = stewardosquery.Filter{Column: filter.Column, Op: stewardosquery.Operator(filter.Op), Value: filter.Value}
+	}
+	question, err := stewardosquery.NewQuestion(req.Kind, filters)
+	if err != nil {
+		return refuse(err.Error(), "INVALID_QUESTION")
+	}
+	return req, question, true
+}
+
+// fleetQueryDevices returns the devices that the request names and the caller may act
+// on, and the number of its ids that named none. On false the response has been written.
+func (s *Server) fleetQueryDevices(w http.ResponseWriter, r *http.Request, req fleetQueryRequest) ([]fleet.StewardResult, int, bool) {
+	ids := slices.Compact(slices.Sorted(slices.Values(req.Devices)))
+	var filter fleet.Filter
+	if len(ids) == 0 {
+		var ok bool
+		if filter, ok = s.osqueryTargetFilter(w, r, req.Selector, fleetQueryRoute); !ok {
+			return nil, 0, false
+		}
+	} else {
+		filter.IDs = ids
+		sc := selectorScope{bound: callerTenantFilter(r.Context()), actionRoute: fleetQueryRoute}
+		if rerr := s.scopeSelector(r, &filter, "", sc); rerr != nil {
+			s.writeSelectorResolveError(w, rerr)
+			return nil, 0, false
+		}
+	}
+	if s.fleetQuery == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
+		return nil, 0, false
+	}
+	devices, err := s.fleetQuery.Search(r.Context(), filter)
+	if err != nil {
+		s.logger.Error("Fleet query failed for a question",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve the devices", "INTERNAL_ERROR")
+		return nil, 0, false
+	}
+	devices = fleet.OnlyReachable(devices)
+	if !s.authorizeFleetTargets(w, r, devices, fleetQueryRoute) {
+		return nil, 0, false
+	}
+	unknown := 0
+	if len(ids) > 0 {
+		unknown = max(0, len(ids)-len(devices))
+	}
+	return devices, unknown, true
+}
+
+type fleetQueryKinds struct {
+	Kinds     []fleetQueryKind          `json:"kinds"`
+	Operators []stewardosquery.Operator `json:"operators"`
+}
+
+type fleetQueryKind struct {
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	Source      string            `json:"source"`
+	Columns     []queryColumnInfo `json:"columns"`
+	Platforms   []string          `json:"platforms,omitempty"`
+}
+
+// handleFleetQueryKinds handles GET /api/v1/query/kinds: the fact kinds that the
+// caller may ask of the devices of its own tenant now.
+func (s *Server) handleFleetQueryKinds(w http.ResponseWriter, r *http.Request) {
+	asker, ok := s.queryAskerFor(w, r)
+	if !ok {
+		return
+	}
+	grant, err := s.queryGrant(r.Context(), asker, asker.tenantID)
+	if err != nil {
+		s.logger.Error("Failed to decide what the account may ask",
+			"account_id", logging.SanitizeLogValue(asker.accountID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read the roles of the account", "STORE_ERROR")
+		return
+	}
+	result := fleetQueryKinds{Kinds: []fleetQueryKind{}, Operators: stewardosquery.Operators()}
+	for _, info := range queryFactKindInfos() {
+		if !slices.Contains(grant.FactKinds, info.Name) {
+			continue
+		}
+		kind := fleetQueryKind{Name: info.Name, Description: info.Description, Source: info.Source, Columns: info.Columns}
+		if info.Source == string(stewardosquery.FactLive) {
+			kind.Platforms = info.Platforms
+		}
+		result.Kinds = append(result.Kinds, kind)
+	}
+	s.writeSuccessResponse(w, result)
 }
