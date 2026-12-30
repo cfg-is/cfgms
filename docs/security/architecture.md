@@ -23,11 +23,10 @@ are wired or a release has passed security validation.
   credentials. The signer's account must be enabled, hold `rbac:open-risky-table` and cover
   the steward's tenant. That permission and `operator-payload:sign` are separate: neither
   allows what the other does. The roster is signed with the controller's signing
-  certificate, and a steward cannot tell which query set a caller really has. So a
-  controller that was taken over can use an existing opening for any query, on every device
-  in the tenants of the person who signed it. It cannot sign an opening with that person's
-  passkey, but it can sign a false roster that lists a passkey of the attacker, and
-  stewards accept openings by that passkey. A closed table is refused with every opening. See
+  certificate, as for a passkey-signed script, so the check is as strong as that
+  certificate and the controller CA. A steward cannot tell which query set a caller really
+  has: an existing opening counts for every query on the devices in the tenants of the
+  person who signed it. A closed table is refused with every opening. See
   [Live Query Stream](../architecture/steward-operating-model.md#live-query-stream).
 - Audit evidence is tamper-evident within its documented adversary bound, not
   universally tamper-proof. [ADR-033](../architecture/decisions/033-audit-sink-architecture-and-adversary-bound.md)

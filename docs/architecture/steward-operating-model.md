@@ -1531,7 +1531,7 @@ and so does a query after 30 in one minute. A request has 9 seconds from its rec
   The steward does not check that the caller has the query set, and it takes the roster from
   the controller's signing certificate:
   [Product Security Architecture](../security/architecture.md#communication-and-execution-boundaries)
-  states what a controller that was taken over can do with that.
+  states what follows from that.
 - **Start:** before the first stream the steward removes the work folders that a crashed run left.
 
 - **Reconnect:** a stream that ends is opened again with the back-off of the other client loops
