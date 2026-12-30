@@ -121,8 +121,8 @@ func (r *FenceRatchet) loadStateLocked() (fenceRatchetState, error) {
 // reader never observes a partial write.
 //
 // Monotonically: Save never lowers the persisted state. A call carrying a term
-// below the stored high-water mark, or ratchetSet=false once the ratchet is set,
-// is a no-op returning nil. This is what makes Save safe to call from the
+// not above the stored high-water mark, or ratchetSet=false once the ratchet is
+// set, is a no-op returning nil, so the commands of one term write once. This is what makes Save safe to call from the
 // per-command goroutines: two accepted commands for terms 10 and 11 may reach
 // Save in either order, and the file still ends at 11. Resetting the ratchet is
 // ClearRatchet's job, not a low Save's.
@@ -147,7 +147,7 @@ func (r *FenceRatchet) Save(ratchetSet bool, highestTermSeen uint64) error {
 		}
 	}
 
-	if r.savedSet && (!ratchetSet || highestTermSeen < r.savedTerm) {
+	if r.savedSet && (!ratchetSet || highestTermSeen <= r.savedTerm) {
 		return nil
 	}
 
