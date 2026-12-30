@@ -585,6 +585,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The controller never advertises a wildcard transport address to stewards (Issue #7513).
+  `transport.listen_addr` written as `[::]:4433` or `:4433` is treated like `0.0.0.0:4433`: the
+  external address (`transport.external_address`, else `CFGMS_EXTERNAL_HOSTNAME`) replaces it, and
+  the controller refuses to start when there is none, when it is a wildcard itself or holds a port
+  or a URL, or when the wildcard bind has no port. An external IPv6 literal, with or without
+  brackets, is advertised as `[2001:db8::10]:4433` and is an IP address in the transport
+  certificate. **Action:** if `listen_addr` is `[::]:<port>` or `:<port>`, set one of the two
+  before the upgrade; with any wildcard bind, write it without a port. For `cfg controller upgrade
+  restart`, give `cfg` the variables of the service: the candidate runs in its environment.
+  `cfgms-controller --listen-transport-addr :4434` changes only the port and keeps the configured
+  host, so the candidate of a controller on a specific address needs no external address.
 - `cfgms-steward status` shows the controller address of the installed service, and says whether it
   comes from the service or is built into the binary (Issue #7421). It showed only the built-in one,
   so a steward installed with `--controller-url` was reported with none. A new `Controller CA:` line
