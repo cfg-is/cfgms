@@ -1510,11 +1510,14 @@ Before anything is read or asked, the controller stores a `fleet.question` recor
 tenant of the account and one in each other tenant that has a device in the question. A
 record holds the account, the kind, its source, the filters, and the address and user agent
 of the client. The record in the tenant of the account also holds the `selector` when the
-request had one. A record does not hold the answer.
+request had one. A record does not hold the answer. The filters, and the text of a raw query,
+are in the record of every tenant that has a device in the question, so its auditors can read
+them.
 
 `device_count` and `device_ids` are the devices of that tenant that the controller asks or
 whose stored facts it reads. `refused_count` and `refused_device_ids` are those that the roles
-of the account do not cover. The result is `denied` when all devices of the tenant are
+of the account do not cover; for a raw query also those for which the query check refuses it.
+The result is `denied` when all devices of the tenant are
 refused, else `success`. One record holds at most 1000 ids: a tenant with more devices has
 more records, numbered with `record` and `records`, and the counts in each are those of the
 whole tenant. A question that is refused as a whole has no record.
