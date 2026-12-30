@@ -712,6 +712,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a controller shutdown in between no longer drops them. Deregistered, revoked, quarantined and tampered stewards are still
   left out.
 
+- A DNA store that is closed answers every call with one error, `ErrStoreClosed` (Issue #7493), and
+  closing it waits for the calls that are already running. Before, a DNA record written while a
+  controller stopped could panic, or fail with an error of the database driver.
+
 - A steward that connects or heartbeats again is no longer shown as `lost` (Epic #6896). A
   controller that restarted while a steward was lost kept that status after the steward was back,
   and in a cluster a node the steward had left could record it lost after it connected to another
