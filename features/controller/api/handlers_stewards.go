@@ -2195,6 +2195,9 @@ func (s *Server) handleMoveSteward(w http.ResponseWriter, r *http.Request) {
 	if !s.applyStewardMove(w, r, mv) {
 		return
 	}
+	// record still names the old tenant. A request filed there can no longer be approved or
+	// collected, and a later decommission looks only in the steward's tenant.
+	s.expireDeviceRefreshes(r.Context(), record)
 
 	s.logger.Info("steward moved to new tenant",
 		"steward_id", logging.SanitizeLogValue(mv.stewardID),

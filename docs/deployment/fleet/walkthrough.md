@@ -793,9 +793,13 @@ with that token.
 On the endpoint being decommissioned:
 
 ```bash
-# Stop and remove the service; --purge also removes the binary
-sudo cfgms-steward uninstall --purge
+# Stop and remove the service; --purge also removes the binary, --all also the
+# other folders and files of the agent, with the device's identity
+sudo cfgms-steward uninstall --purge --all
 ```
+
+[Remove the agent from a device by hand](../../administration/steward-management.md#remove-the-agent-from-a-device-by-hand)
+lists what each form removes and what stays.
 
 The steward's registration record remains in the controller until it is decommissioned
 with `cfg steward decommission <selector>`, which calls `DELETE /api/v1/stewards/{id}`

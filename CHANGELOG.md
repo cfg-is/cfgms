@@ -9,6 +9,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfg steward decommission` and the web console say that a decommission does not remove software:
+  on a device that still runs, the agent stays installed (Epic #7516).
+- `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
+  module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
+  account on Linux, and the installer registration on Windows and macOS. The device's identity goes
+  last, and only when the steps before it succeeded. What modules configured on the device stays.
+  On a Linux or macOS host with a controller,
+  `uninstall --purge` now removes only the launcher's own files below `/opt/cfgms`.
 - `cfg steward run-result` shows each device's exit code, output and error text under the job
   table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
   device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB

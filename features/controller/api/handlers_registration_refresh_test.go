@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -2657,6 +2658,68 @@ func TestRefreshApprove_StatusCheck(t *testing.T) {
 			f.requireStatuses(t, statusStewardID, business.StewardStatusDeregistered)
 		})
 	}
+}
+
+// TestDecommission_LeavesNoOpenRefreshRequest: after a decommission the list that an
+// operator approves from holds no pending and no approved request of the device, and a
+// new request of the agent that is still installed adds none.
+func TestDecommission_LeavesNoOpenRefreshRequest(t *testing.T) {
+	for _, approved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("approved=%t", approved), func(t *testing.T) {
+			f, priv := refreshableFixture(t, business.StewardStatusActive, "require_approval")
+			pendingID := queueRefresh(t, f, priv)
+			if approved {
+				require.Equal(t, http.StatusOK, approveRefresh(t, f, pendingID).Code)
+			}
+			require.Len(t, openRefreshes(t, f), 1, "the request is open before the decommission")
+
+			deleteSteward(t, f.server, statusStewardID)
+			assert.Empty(t, openRefreshes(t, f), "after the decommission")
+
+			again := postRefresh(t, f.server, "complete",
+				buildValidCompleteRequest(t, testDeviceID, testTenantID, f.plantNonce(t, testDeviceID), priv, nil))
+			assert.Equal(t, http.StatusForbidden, again.Code, again.Body.String())
+			assert.Empty(t, openRefreshes(t, f), "after a new request of the agent")
+		})
+	}
+}
+
+// TestMoveSteward_EndsRefreshRequestsInTheOldTenant: a move ends the pending and the
+// approved request that the steward filed in the tenant it leaves, so a decommission after
+// the move leaves none there.
+func TestMoveSteward_EndsRefreshRequestsInTheOldTenant(t *testing.T) {
+	const destination = "tenant-after-the-move"
+	for _, approved := range []bool{false, true} {
+		t.Run(fmt.Sprintf("approved=%t", approved), func(t *testing.T) {
+			f, priv := refreshableFixture(t, business.StewardStatusActive, "require_approval")
+			_, err := f.server.tenantManager.CreateTenant(context.Background(),
+				&tenant.TenantRequest{ID: destination, Name: destination, ParentID: testRootTenantID})
+			require.NoError(t, err)
+			pendingID := queueRefresh(t, f, priv)
+			if approved {
+				require.Equal(t, http.StatusOK, approveRefresh(t, f, pendingID).Code)
+			}
+
+			rec := postMoveSteward(f.server, statusStewardID, destination)
+			require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+
+			assert.Equal(t, business.PendingRefreshStatusExpired, f.pendingEntry(t, pendingID).Status)
+			assert.Empty(t, openRefreshes(t, f))
+		})
+	}
+}
+
+// openRefreshes returns the requests of the operator's list that are pending or approved.
+func openRefreshes(t *testing.T, f *refreshFixture) []APIPendingRefreshEntry {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	f.server.router.ServeHTTP(rec, makeAdminRequest(t, http.MethodGet, "/api/v1/stewards/refresh/pending", nil))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var entries []APIPendingRefreshEntry
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &entries))
+	return slices.DeleteFunc(entries, func(e APIPendingRefreshEntry) bool {
+		return e.Status != business.PendingRefreshStatusPending && e.Status != business.PendingRefreshStatusApproved
+	})
 }
 
 // TestRefreshClaim_StatusCheck runs the status check of the claim of an approved request.

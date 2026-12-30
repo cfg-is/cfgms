@@ -64,6 +64,8 @@ tenant:
 
 - The steward is subject to the **destination** tenant's refresh policy. The source
   tenant's refresh schedule is no longer applied.
+- Refresh requests that the steward filed in the source tenant, waiting or approved, are set
+  to `expired`.
 - Module trust and publisher trust are resolved from the **destination** tenant's
   configuration. No trust decision from the source tenant is carried over.
 - Nothing keys trust on an `(old-tenant, device-key)` tuple. The old-tenant context
@@ -113,6 +115,12 @@ Its waiting and approved refresh requests are set to `expired`. To enroll the
 device again, see
 [Decommissioned stewards](../deployment/steward-refresh-management.md#decommissioned-stewards).
 
+**Decommission does not remove software from the device.** It is meant for a device that is gone.
+On a device that still runs, the agent stays installed with its private key and identity and can go
+on applying the configuration it received last. It keeps trying to connect and is refused, so no
+command from the controller reaches it. When you want the agent off the device,
+[remove it there](#remove-the-agent-from-a-device-by-hand) first, then decommission the steward.
+
 **Authentication and authorization**
 
 Decommission requires AssuranceStrong (ADR-021). The caller must have `steward:decommission`
@@ -134,6 +142,70 @@ Bulk decommission fans out one `DELETE /api/v1/stewards/:id` call per selected s
 call is individually authorized and audited server-side; no batch endpoint is used. Per-item
 success and failure are reported inline.
 
+---
+
+## Remove the agent from a device by hand
+
+Run on the device, elevated (root on Linux and macOS, Administrator on Windows):
+
+| Command | What it removes |
+|---|---|
+| `cfgms-steward uninstall` | The service. A later install can register again with the registration token file, which stays. |
+| `cfgms-steward uninstall --purge` | The service, the installed launcher and steward, and the registration token file. |
+| `cfgms-steward uninstall --purge --all` | All of that, and the rest of the agent: module and staging folders, the certificates, device key and secrets, the controller CA file, the local logs, the `cfgms` service account (Linux), the event log source and the installer product (Windows), and the installer receipt (macOS). |
+
+On Windows, run `--all` from a copy of `cfgms-steward.exe` outside `C:\Program Files\CFGMS`: the
+command refuses to run from the folder it deletes.
+
+`--all` deletes the device's identity last, and only when every step before it succeeded. When a
+step fails, the command names the step or what is left, and exits with an error. Remove the cause and run it
+again; when the installed binaries are gone by then, run it from another copy of the binary. The
+device must enroll again before CFGMS can manage it. The controller keeps the steward's record until
+you [decommission](#steward-decommission) it.
+
+Besides a step that fails, the command stops for these reasons:
+
+- **A CFGMS folder is a link** to another place, for example `/var/lib/cfgms`. The command removes
+  nothing behind a link. It checks this before it stops the service, so nothing has changed. Remove
+  the steward's files there by hand, then the link, then run the command again.
+- **The `acme` module issued certificates on this device** (Linux and macOS). Services of the device
+  may read them from the steward's state folder, by default
+  `/var/lib/cfgms/certs/acme/certificates`. The command checks this before it stops the service, so
+  nothing has changed. Move the certificates that are in use to another folder, delete that folder,
+  then run the command again. After the removal nothing renews them.
+- **Another steward process still runs with administrator rights** 30 seconds after the service was
+  removed, for example one that was started by hand. The command names its process ID.
+
+It goes on, and prints a line that starts with `Left on the device:`, when:
+
+- something cannot be removed from a folder where local users can put or hold files (`/tmp`,
+  `C:\Windows\Temp`, the staging folders of scripts that run as the logged-in user);
+- a program file on Windows is in use. Windows deletes it at the next restart of the device.
+  Restart the device before you install CFGMS on it again.
+
+These stay on the device after `--all`:
+
+- What modules configured on the device: files, packages, users, firewall rules, installed scripts
+  and trusted certificates are the managed state of the device, not a part of the agent.
+- Records in the operating system's own logs (the systemd journal, the Windows Event Log, the
+  macOS unified log).
+- On Linux and macOS, files in `/etc/cfgms` that the installer did not create, such as a
+  `steward.cfg` that an administrator wrote. `%ProgramData%\cfgms` (Windows) and
+  `/Library/Application Support/cfgms` (macOS) go with everything in them, except
+  `%ProgramData%\cfgms\admin.bundle.yaml`, which belongs to the `cfg` command line tool.
+- On macOS, the state of a steward that was started by hand under the home of a user other than the
+  one who runs the command.
+- The seed disk or image of a Hyper-V machine that is being set up at that moment, next to the
+  machine's disk. It holds a registration token until the setup ends.
+- A device key in a TPM or Secure Enclave that the operating system cannot open at that moment. The
+  key cannot be read out of that hardware.
+- A `cfgms` account whose user ID is not in the system range (1 to 999). The command prints that it
+  leaves it.
+- The `cfg` command line tool and its files.
+
+**On a device that also runs a controller,** `--all` removes only the steward's own files. The
+folders both use go only when nothing else is in them. The `cfgms` account and the logs in
+`/var/log/cfgms` or `%ProgramData%\cfgms\logs` stay.
 
 ---
 

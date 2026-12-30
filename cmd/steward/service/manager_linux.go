@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
+	"github.com/cfgis/cfgms/features/steward/removal"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -97,6 +98,9 @@ func createLogDir(dir string, uid, gid int) error {
 	return nil
 }
 
+// systemctlPath is a variable so tests can put their own program in its place.
+var systemctlPath = launcherupdate.SystemctlPath()
+
 func newManager(binaryPath string) Manager {
 	return &linuxManager{binaryPath: binaryPath}
 }
@@ -171,12 +175,12 @@ func (m *linuxManager) Install(token, controllerURL, caCertPEM, expectedFingerpr
 		return fmt.Errorf("failed to write systemd unit %s: %w", linuxSystemdUnit, err)
 	}
 
-	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+	if out, err := exec.Command(systemctlPath, "daemon-reload").CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl daemon-reload failed: %w\n%s", err, out)
 	}
 
 	fmt.Println("Enabling and starting service...")
-	if out, err := exec.Command("systemctl", "enable", "--now", linuxServiceName).CombinedOutput(); err != nil {
+	if out, err := exec.Command(systemctlPath, "enable", "--now", linuxServiceName).CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl enable --now %s failed: %w\n%s", linuxServiceName, err, out)
 	}
 
@@ -222,12 +226,12 @@ func (m *linuxManager) prepareInstall() (string, *launcherInstall, error) {
 // stopLinuxService stops the steward service; a failure (a service that is not
 // running or not installed) is ignored.
 func stopLinuxService() {
-	_ = exec.Command("systemctl", "stop", linuxServiceName).Run()
+	_ = exec.Command(systemctlPath, "stop", linuxServiceName).Run()
 }
 
 // startLinuxService starts the steward service.
 func startLinuxService() error {
-	if out, err := exec.Command("systemctl", "start", linuxServiceName).CombinedOutput(); err != nil {
+	if out, err := exec.Command(systemctlPath, "start", linuxServiceName).CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl start %s failed: %w\n%s", linuxServiceName, err, out)
 	}
 	return nil
@@ -236,14 +240,14 @@ func startLinuxService() error {
 // linuxServiceActive reports whether the steward service is active
 // (`systemctl is-active` prints "active").
 func linuxServiceActive() bool {
-	out, err := exec.Command("systemctl", "is-active", linuxServiceName).Output()
+	out, err := exec.Command(systemctlPath, "is-active", linuxServiceName).Output()
 	return err == nil && strings.TrimSpace(string(out)) == "active"
 }
 
 // linuxServiceRunning reports whether the steward service runs or is being
 // (re)started (`systemctl is-active`, linuxServiceStateRunning).
 func linuxServiceRunning() bool {
-	out, _ := exec.Command("systemctl", "is-active", linuxServiceName).Output()
+	out, _ := exec.Command(systemctlPath, "is-active", linuxServiceName).Output()
 	return linuxServiceStateRunning(string(out))
 }
 
@@ -280,13 +284,13 @@ func (m *linuxManager) Uninstall(purge bool) error {
 
 	fmt.Println("Disabling service...")
 	// Ignore disable error — service may not be enabled.
-	_ = exec.Command("systemctl", "disable", linuxServiceName).Run()
+	_ = exec.Command(systemctlPath, "disable", linuxServiceName).Run()
 
 	if err := removeSystemdUnitFile(linuxSystemdUnit); err != nil {
 		return err
 	}
 
-	if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+	if out, err := exec.Command(systemctlPath, "daemon-reload").CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl daemon-reload failed: %w\n%s", err, out)
 	}
 
@@ -318,7 +322,8 @@ func removeSystemdUnitFile(path string) error {
 // purgeInstalledBinaries removes the launcher binary, its versioned staging
 // layout and the legacy bare-steward binary. Uninstall calls it on purge.
 func (m *linuxManager) purgeInstalledBinaries() error {
-	return purgeLauncherInstall(linuxLauncherPath, linuxLauncherRoot, linuxInstallPath)
+	return purgeLauncherInstall(linuxLauncherPath, linuxLauncherRoot, linuxInstallPath,
+		removal.ControllerInstalled(removal.DefaultInput()))
 }
 
 // Stop stops the systemd service without disabling it. systemctl stop is
@@ -331,6 +336,14 @@ func (m *linuxManager) Stop() error {
 	return stopSystemdUnit(linuxSystemdUnit)
 }
 
+// Start starts the systemd service.
+func (m *linuxManager) Start() error {
+	if !m.IsElevated() {
+		return fmt.Errorf("start requires root privileges: re-run with sudo")
+	}
+	return startLinuxService()
+}
+
 // stopSystemdUnit stops the linuxServiceName unit when the unit file at
 // unitPath exists. unitPath is a parameter so tests can point it at a temp
 // file; the unit name passed to systemctl is always the constant.
@@ -338,7 +351,7 @@ func stopSystemdUnit(unitPath string) error {
 	if _, err := os.Stat(unitPath); err != nil {
 		return fmt.Errorf("service %s is not installed: %w", linuxServiceName, err)
 	}
-	if out, err := exec.Command("systemctl", "stop", linuxServiceName).CombinedOutput(); err != nil {
+	if out, err := exec.Command(systemctlPath, "stop", linuxServiceName).CombinedOutput(); err != nil {
 		return fmt.Errorf("systemctl stop %s failed: %w\n%s", linuxServiceName, err, out)
 	}
 	return nil
