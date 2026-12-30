@@ -1013,8 +1013,9 @@ func TestBuiltinWorkflowSeedingManualReview(t *testing.T) {
 func TestServer_New_Fails_WildcardBind(t *testing.T) {
 	for _, listen := range []string{"0.0.0.0:4433", "[::]:4433", ":4433"} {
 		for external, reason := range map[string]string{
-			"":     "no external address is configured",
-			"[::]": "is a wildcard",
+			"":                  "no external address is configured",
+			"[::]":              "is a wildcard",
+			"ctrl.example:4433": "without a port",
 		} {
 			t.Run(fmt.Sprintf("%s external %q", listen, external), func(t *testing.T) {
 				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")

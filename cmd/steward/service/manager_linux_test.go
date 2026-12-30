@@ -284,3 +284,31 @@ func TestServiceUserIDsNotFound(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "not found")
 }
+
+// TestLinuxServiceStatus_ControllerURL reads the address back from the unit that
+// install generates.
+func TestLinuxServiceStatus_ControllerURL(t *testing.T) {
+	direct := "[Service]\nExecStart=" + linuxInstallPath + " --controller-url " + statusTestURL + "\n"
+	checkDefinitionStatus(t, linuxServiceStatus, generateSystemdUnit, direct)
+}
+
+// TestLinuxServiceStatus_RunningState runs Status with a systemctl on PATH that
+// answers as systemd does: a state on stdout, or only an error.
+func TestLinuxServiceStatus_RunningState(t *testing.T) {
+	for name, tc := range map[string]struct {
+		script      string
+		wantRunning bool
+		wantErr     bool
+	}{
+		"active":                  {script: "echo active", wantRunning: true},
+		"inactive":                {script: "echo inactive; exit 3"},
+		"systemd does not answer": {script: "echo 'Failed to connect to bus' >&2; exit 1", wantErr: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			useFakeSystemctl(t, tc.script)
+			status := linuxServiceStatus(filepath.Join(t.TempDir(), "unit"))
+			assert.Equal(t, tc.wantRunning, status.Running)
+			assert.Equal(t, tc.wantErr, status.RunningErr != nil)
+		})
+	}
+}

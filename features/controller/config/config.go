@@ -1235,8 +1235,8 @@ type TransportConfig struct {
 	// ExternalAddress is the hostname or IP address, without a port, advertised to
 	// stewards when ListenAddr is a wildcard bind ("0.0.0.0:4433", "[::]:4433" or
 	// ":4433"). Required in that case when the CFGMS_EXTERNAL_HOSTNAME env var is
-	// not set, and must not be a wildcard address itself. An IPv6 literal may be
-	// written with or without brackets. Example: "controller.example.com"
+	// not set. A wildcard address, or one with a port, is refused in that case. An
+	// IPv6 literal may be written with or without brackets. Example: "controller.example.com"
 	ExternalAddress string `yaml:"external_address,omitempty"`
 
 	// UseCertManager enables the controller's certificate manager for TLS.
@@ -1262,7 +1262,8 @@ type TransportConfig struct {
 // (ExternalAddress, else the CFGMS_EXTERNAL_HOSTNAME env var) replaces the host of
 // a wildcard bind ("0.0.0.0:4433", "[::]:4433" or ":4433"); any other ListenAddr
 // is returned unchanged. It returns an error when ListenAddr is a wildcard bind
-// and has no port, or the external address is missing or a wildcard itself.
+// and has no port, or the external address is missing, a wildcard itself, or
+// written with a port or as a URL.
 func (t *TransportConfig) ResolveAdvertisedAddress() (string, error) {
 	addr := "localhost:4433"
 	externalAddress := ""
@@ -1294,15 +1295,6 @@ func NormalizeExternalAddress(addr string) string {
 	return addr
 }
 
-// isWildcardAddress reports whether an external address is a wildcard, also when
-// it is written with a port, as a listen address is.
-func isWildcardAddress(external string) bool {
-	if host, _, err := net.SplitHostPort(external); err == nil {
-		return isWildcardHost(host)
-	}
-	return isWildcardHost(external)
-}
-
 // isWildcardHost reports whether host, written without brackets, binds every
 // interface: it is empty or an unspecified IP literal ("0.0.0.0", "::", or a
 // longer spelling of either).
@@ -1317,7 +1309,8 @@ func isWildcardHost(host string) bool {
 // replaceBindAddress returns addr with a wildcard host replaced by
 // externalAddress, a host as NormalizeExternalAddress returns it. An addr with a
 // specific host is returned unchanged. It returns an error when addr is a
-// wildcard and has no port, or externalAddress is empty or a wildcard.
+// wildcard and has no port, or externalAddress is empty, a wildcard, or holds a
+// port or a URL.
 func replaceBindAddress(addr, externalAddress string) (string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -1332,13 +1325,11 @@ func replaceBindAddress(addr, externalAddress string) (string, error) {
 	if externalAddress == "" {
 		return "", fmt.Errorf("transport.listen_addr %q binds every interface but no external address is configured; set transport.external_address in controller.cfg or CFGMS_EXTERNAL_HOSTNAME env var", addr)
 	}
-	if isWildcardAddress(externalAddress) {
+	if isWildcardHost(externalAddress) {
 		return "", fmt.Errorf("transport.listen_addr %q binds every interface but the external address %q is a wildcard that a steward cannot dial; set transport.external_address in controller.cfg or CFGMS_EXTERNAL_HOSTNAME env var to a host name or a specific IP address", addr, externalAddress)
 	}
-	if _, err := netip.ParseAddr(externalAddress); err != nil {
-		// A name is not given brackets. They would turn a name that wrongly holds
-		// a port into an address that a steward accepts and stores.
-		return externalAddress + ":" + port, nil
+	if _, err := netip.ParseAddr(externalAddress); err != nil && strings.Contains(externalAddress, ":") {
+		return "", fmt.Errorf("transport.listen_addr %q binds every interface but the external address %q is not a host name or an IP address without a port; correct transport.external_address in controller.cfg or CFGMS_EXTERNAL_HOSTNAME env var", addr, externalAddress)
 	}
 	return net.JoinHostPort(externalAddress, port), nil
 }
