@@ -195,41 +195,18 @@ func (e *Executor) SetMonitorFanInCap(cap int) {
 // Modules that do not implement Monitor are silently skipped — they fall back
 // to the scheduled convergence interval.
 func (e *Executor) StartMonitors(ctx context.Context, resources []config.ResourceConfig) error {
+	if e.closed.Load() {
+		return nil
+	}
 	// Stop any previously-running engine first. Full stop+restart — no diff.
 	e.stopMonitorEngine()
 
 	var entries []monitorEntry
 
 	for _, resource := range resources {
-		bundle := bundleNameFromModuleRef(resource.Module)
-
-		mod, err := e.factory.LoadModule(bundle)
-		if err != nil || mod == nil {
-			continue
+		if entry, ok := e.startMonitor(ctx, resource); ok {
+			entries = append(entries, entry)
 		}
-
-		mon, ok := mod.(modules.Monitor)
-		if !ok {
-			continue
-		}
-
-		resourceID := e.GetResourceID(resource)
-		desired := NewConfigState(resource.Config)
-
-		if err := mon.Monitor(ctx, resourceID, desired); err != nil {
-			// err is module-supplied text — sanitize it, not just the ID.
-			e.logger.Warn("Failed to start module monitor",
-				"resource", logging.SanitizeLogValue(resource.Name),
-				"resource_id", logging.SanitizeLogValue(resourceID),
-				"error", logging.SanitizeLogValue(err.Error()))
-			continue
-		}
-
-		entries = append(entries, monitorEntry{
-			resourceID: resourceID,
-			resource:   resource,
-			monitor:    mon,
-		})
 	}
 
 	if len(entries) == 0 {
@@ -300,7 +277,43 @@ func (e *Executor) StartMonitors(ctx context.Context, resources []config.Resourc
 		e.monitorEventLoop(ctx, fanIn, stopCh, debounce)
 	}()
 
+	// Close can fall between the check above and the start.
+	if e.closed.Load() {
+		e.stopMonitorEngine()
+	}
 	return nil
+}
+
+// startMonitor starts the monitor of resource's module. It returns false when
+// the module does not load, is no Monitor or does not start monitoring.
+func (e *Executor) startMonitor(ctx context.Context, resource config.ResourceConfig) (monitorEntry, bool) {
+	mod, err := e.factory.LoadModule(bundleNameFromModuleRef(resource.Module))
+	if err != nil || mod == nil {
+		return monitorEntry{}, false
+	}
+
+	mon, ok := mod.(modules.Monitor)
+	if !ok {
+		return monitorEntry{}, false
+	}
+
+	resourceID := e.GetResourceID(resource)
+	desired := NewConfigState(resource.Config)
+
+	if err := mon.Monitor(ctx, resourceID, desired); err != nil {
+		// err is module-supplied text — sanitize it, not just the ID.
+		e.logger.Warn("Failed to start module monitor",
+			"resource", logging.SanitizeLogValue(resource.Name),
+			"resource_id", logging.SanitizeLogValue(resourceID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return monitorEntry{}, false
+	}
+
+	return monitorEntry{
+		resourceID: resourceID,
+		resource:   resource,
+		monitor:    mon,
+	}, true
 }
 
 // StopMonitors stops the running monitor engine: closes all goroutines, waits
