@@ -139,8 +139,10 @@ You need the CA certificate of the new controller and a registration token of it
 1. On the device, run `cfgms-steward prepare-image`. It stops the service and removes the
    stored identity with its pinned root. It needs the registration token file to be present
    (see [Preparing a Steward Image](steward-image-preparation.md)).
-2. Install with the new root:
-   `cfgms-steward install --regtoken-file <path> --controller-url <url> --controller-ca <ca.crt>`.
+2. Install again with the URL, the CA certificate and the fingerprint of the new controller,
+   with the procedure for the platform in the
+   [fleet walkthrough](fleet/walkthrough.md#phase-4--upload-installer-artifacts-and-register-remote-stewards)
+   (4c to 4e).
    `prepare-image` keeps the installed CA file of the old controller, so name the new CA in
    every trust mode. A build with a baked root list must also be a binary whose list holds
    the new root.
