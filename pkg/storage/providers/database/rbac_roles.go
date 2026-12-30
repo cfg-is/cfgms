@@ -43,8 +43,12 @@ func (s *DatabaseRBACStore) StoreRole(ctx context.Context, role *common.Role) er
 	return nil
 }
 
-// upsertRole writes the whole role; one that names no query set keeps the stored one.
+// upsertRole writes the whole role; one that names no query set or query limit
+// keeps the stored one.
 func upsertRole(ctx context.Context, tx *sql.Tx, role *common.Role) error {
+	if err := business.CheckNamedQueryLimit(role.QueryLimit); err != nil {
+		return err
+	}
 	// Serialize permission IDs array to JSON
 	permissionIDsJSON, err := json.Marshal(role.PermissionIds)
 	if err != nil {
@@ -52,8 +56,9 @@ func upsertRole(ctx context.Context, tx *sql.Tx, role *common.Role) error {
 	}
 
 	query := `
-		INSERT INTO rbac_roles (id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE(NULLIF($9::text, ''), $10::text))
+		INSERT INTO rbac_roles (id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id, query_limit)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE(NULLIF($9::text, ''), $10::text),
+			COALESCE(NULLIF($11::integer, 0), $12::integer))
 		ON CONFLICT (id) DO UPDATE SET
 			name = EXCLUDED.name,
 			description = EXCLUDED.description,
@@ -63,6 +68,7 @@ func upsertRole(ctx context.Context, tx *sql.Tx, role *common.Role) error {
 			parent_role_id = EXCLUDED.parent_role_id,
 			inheritance_type = EXCLUDED.inheritance_type,
 			query_set_id = COALESCE(NULLIF($9::text, ''), rbac_roles.query_set_id),
+			query_limit = COALESCE(NULLIF($11::integer, 0), rbac_roles.query_limit),
 			updated_at = NOW()
 	`
 
@@ -88,6 +94,8 @@ func roleUpsertArgs(role *common.Role, permissionIDsJSON []byte) []any {
 		int32(role.InheritanceType),
 		role.QuerySetId,
 		business.DefaultQuerySetID,
+		role.QueryLimit,
+		business.DefaultQueryLimit,
 	}
 }
 
@@ -105,7 +113,7 @@ func (s *DatabaseRBACStore) GetRole(ctx context.Context, id string) (*common.Rol
 // GetRole, which re-acquires a read lock on the same non-reentrant sync.RWMutex).
 func (s *DatabaseRBACStore) getRoleLocked(ctx context.Context, id string) (*common.Role, error) {
 	query := `
-		SELECT id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id,
+		SELECT id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id, query_limit,
 				EXTRACT(EPOCH FROM created_at)::bigint, EXTRACT(EPOCH FROM updated_at)::bigint
 		FROM rbac_roles
 		WHERE id = $1
@@ -128,6 +136,7 @@ func (s *DatabaseRBACStore) getRoleLocked(ctx context.Context, id string) (*comm
 		&parentRoleID,
 		&inheritanceType,
 		&role.QuerySetId,
+		&role.QueryLimit,
 		&role.CreatedAt,
 		&role.UpdatedAt,
 	)
@@ -170,14 +179,14 @@ func (s *DatabaseRBACStore) ListRoles(ctx context.Context, tenantID string) ([]*
 
 	if tenantID == "" {
 		query = `
-			SELECT id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id,
+			SELECT id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id, query_limit,
 				EXTRACT(EPOCH FROM created_at)::bigint, EXTRACT(EPOCH FROM updated_at)::bigint
 			FROM rbac_roles
 			ORDER BY is_system_role DESC, tenant_id, name
 		`
 	} else {
 		query = `
-			SELECT id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id,
+			SELECT id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id, query_limit,
 				EXTRACT(EPOCH FROM created_at)::bigint, EXTRACT(EPOCH FROM updated_at)::bigint
 			FROM rbac_roles
 			WHERE tenant_id = $1 OR is_system_role = true
@@ -197,7 +206,8 @@ func (s *DatabaseRBACStore) ListRoles(ctx context.Context, tenantID string) ([]*
 
 // scanRoleRows reads the rows of a role query that selects id, name,
 // description, permission_ids, is_system_role, tenant_id, parent_role_id,
-// inheritance_type, query_set_id, and created_at and updated_at in Unix seconds.
+// inheritance_type, query_set_id, query_limit, and created_at and updated_at in Unix
+// seconds.
 func scanRoleRows(rows *sql.Rows) ([]*common.Role, error) {
 	var roles []*common.Role
 
@@ -217,6 +227,7 @@ func scanRoleRows(rows *sql.Rows) ([]*common.Role, error) {
 			&parentRoleID,
 			&inheritanceType,
 			&role.QuerySetId,
+			&role.QueryLimit,
 			&role.CreatedAt,
 			&role.UpdatedAt,
 		)
@@ -277,6 +288,25 @@ func (s *DatabaseRBACStore) setRoleQuerySet(ctx context.Context, roleID, previou
 	if next == "" {
 		return fmt.Errorf("query set ID cannot be empty")
 	}
+	return s.compareAndSetRole(ctx,
+		`UPDATE rbac_roles SET query_set_id = $2, updated_at = NOW() WHERE id = $1 AND query_set_id = $3`,
+		roleID, previous, next, business.ErrRoleQuerySetChanged, role)
+}
+
+// SetRoleQueryLimit implements business.RBACStore.
+func (s *DatabaseRBACStore) SetRoleQueryLimit(ctx context.Context, roleID string, previous, next int32) error {
+	if !business.ValidQueryLimit(next) {
+		return fmt.Errorf("query limit %d is not between 1 and %d", next, business.MaxQueryLimit)
+	}
+	return s.compareAndSetRole(ctx,
+		`UPDATE rbac_roles SET query_limit = $2, updated_at = NOW() WHERE id = $1 AND query_limit = $3`,
+		roleID, previous, next, business.ErrRoleQueryLimitChanged, nil)
+}
+
+// compareAndSetRole runs update, which sets one column of a role that holds
+// previous, and, when role is not nil, writes the rest of the role in the same
+// transaction. changed is the error for a role that does not hold previous.
+func (s *DatabaseRBACStore) compareAndSetRole(ctx context.Context, update, roleID string, previous, next any, changed error, role *common.Role) error {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
@@ -289,18 +319,16 @@ func (s *DatabaseRBACStore) setRoleQuerySet(ctx context.Context, roleID, previou
 		return fmt.Errorf("failed to begin transaction: %w", err)
 	}
 	defer func() { _ = tx.Rollback() }()
-	res, err := tx.ExecContext(ctx,
-		`UPDATE rbac_roles SET query_set_id = $2, updated_at = NOW() WHERE id = $1 AND query_set_id = $3`,
-		roleID, next, previous)
+	res, err := tx.ExecContext(ctx, update, roleID, next, previous)
 	if err != nil {
-		return fmt.Errorf("failed to set role query set: %w", err)
+		return fmt.Errorf("failed to change role: %w", err)
 	}
 	rows, err := res.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("failed to get rows affected: %w", err)
 	}
 	if rows == 0 {
-		return business.ErrRoleQuerySetChanged
+		return changed
 	}
 	if role != nil {
 		if err := upsertRole(ctx, tx, role); err != nil {
