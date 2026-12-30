@@ -170,7 +170,7 @@ type ControllerService struct {
 	dnaStorage *fleetStorage.Manager
 
 	// dnaWriteLocks holds the locks of lockDNAWrites, one for a steward, which order the
-	// DNA writes of that steward on this node. Only a steward with a registry entry gets
+	// DNA writes of that steward on this node. Only a steward with a registry entry has
 	// one, so unknown IDs do not grow the map.
 	dnaWriteLocks map[string]*sync.Mutex
 
@@ -812,20 +812,16 @@ func (s *ControllerService) AcceptRegistration(ctx context.Context, req *control
 		registrationDNA = req.InitialDna
 	}
 
-	// A reconnection replaces the entry of a steward that may be in a DNA sync.
-	unlock, _ := s.lockDNAWrites(stewardID)
-	defer unlock()
-	s.putRegisteredEntry(stewardID, tenantID, req.Version, token, registrationDNA)
+	s.putRegisteredEntry(stewardID, tenantID, req.Version, token, registrationDNA, func() {
+		// Persist the authoritative tenant mapping at registration time (Issue #3324).
+		// Written unconditionally — the tenant mapping must exist even when DNA is
+		// invalid, so that a later lookupDurableTenant can resolve the tenant.
+		s.setDeviceTenant(ctx, stewardID, tenantID)
 
-	// Persist the authoritative tenant mapping at registration time (Issue #3324).
-	// Written unconditionally — the tenant mapping must exist even when DNA is
-	// invalid, so that a later lookupDurableTenant can resolve the tenant.
-	s.setDeviceTenant(ctx, stewardID, tenantID)
-
-	// Persist initial DNA to durable storage only when the snapshot is valid.
-	if dnaCheck.valid {
-		s.storeDNA(ctx, stewardID, tenantID, req.InitialDna, "registered")
-	}
+		// Persist initial DNA to durable storage only when the snapshot is valid:
+		// registrationDNA is nil when it is not, and storeDNA stores no nil DNA.
+		s.storeDNA(ctx, stewardID, tenantID, registrationDNA, "registered")
+	})
 
 	s.logger.Info("Steward registration completed",
 		"steward_id", stewardID,
@@ -863,26 +859,22 @@ func (s *ControllerService) AcceptRegistration(ctx context.Context, req *control
 // tenant, and the next heartbeat's storeDNA would persist them under that tenant.
 // Only the durable branch of AcceptRegistration carries its own tenant gate. A
 // genuinely new registration has no prior entry, so its DNA stays nil when the
-// snapshot is degenerate.
-func (s *ControllerService) putRegisteredEntry(stewardID, tenantID, version, token string, dna *common.DNA) {
-	now := time.Now()
-	entry := &StewardInfo{
-		ID:            stewardID,
-		TenantID:      tenantID,
-		Version:       version,
-		DNA:           dna,
-		LastHeartbeat: now,
-		LastContact:   now,
-		Status:        "registered",
-		Metrics:       make(map[string]string),
-		Token:         token,
-	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if dna == nil {
-		s.carryForwardDNALocked(entry)
-	}
-	s.stewards[stewardID] = entry
+// snapshot is degenerate. store writes the registration to durable storage, see putEntry.
+func (s *ControllerService) putRegisteredEntry(stewardID, tenantID, version, token string, dna *common.DNA, store func()) {
+	s.putEntry(stewardID, func() *StewardInfo {
+		now := time.Now()
+		return &StewardInfo{
+			ID:            stewardID,
+			TenantID:      tenantID,
+			Version:       version,
+			DNA:           dna,
+			LastHeartbeat: now,
+			LastContact:   now,
+			Status:        "registered",
+			Metrics:       make(map[string]string),
+			Token:         token,
+		}
+	}, store)
 }
 
 // ProcessHeartbeat records the status and metrics of a heartbeat request in the
@@ -951,11 +943,10 @@ func stewardNotFoundStatus() *common.Status {
 // The highest version is a steward's current DNA, so a writer takes the lock before it
 // changes the registry entry and keeps it until its write has ended: what is stored last
 // is then what the entry got last. SyncDNA, ProcessHeartbeat, UpdateStewardStatusDurable
-// and a registration that replaces an entry use it. The first entry of a steward on this
-// node is added and its DNA stored without it: a sync that runs between the two is
-// followed by a record with the older DNA, until the steward's next sync. known is
-// false, with nothing locked, when the steward has no registry entry; unlock may be
-// called in both cases.
+// and a registration that replaces an entry use it. A call that adds the steward's first
+// entry on this node and stores DNA for it holds the lock from the moment the entry is
+// there (addFirstEntryLocked). known is false, with nothing locked, when the steward has no
+// registry entry; unlock may be called in both cases.
 //
 // Lock order: this lock first, then s.mu. The caller must not hold s.mu.
 func (s *ControllerService) lockDNAWrites(stewardID string) (unlock func(), known bool) {
@@ -984,6 +975,75 @@ func (s *ControllerService) dnaWriteLock(stewardID string) *sync.Mutex {
 		s.dnaWriteLocks[stewardID] = lock
 	}
 	return lock
+}
+
+// heldDNAWriteLock returns a new DNA write lock, already taken, for addFirstEntryLocked.
+func heldDNAWriteLock() *sync.Mutex {
+	lock := &sync.Mutex{}
+	lock.Lock()
+	return lock
+}
+
+// addFirstEntryLocked adds the first registry entry of a steward, together with its DNA
+// write lock. The caller took that lock with heldDNAWriteLock before s.mu and keeps it at
+// least until it has stored DNA for the entry, so no other DNA write of the steward
+// comes in between. An entry is never removed, so a steward without one has no lock yet.
+// The caller holds s.mu and has checked that the steward has no entry.
+func (s *ControllerService) addFirstEntryLocked(entry *StewardInfo, held *sync.Mutex) {
+	s.stewards[entry.ID] = entry
+	if s.dnaWriteLocks == nil {
+		s.dnaWriteLocks = make(map[string]*sync.Mutex)
+	}
+	s.dnaWriteLocks[entry.ID] = held
+}
+
+// putEntry gives a steward that registers the entry that build returns, in place of the
+// one it may have, and calls store, which writes its DNA to durable storage. Both happen
+// under the steward's DNA write lock: the steward may be in a DNA sync, and may start one
+// as soon as it has an entry. build and store run without s.mu. build runs a second time
+// when another call adds the steward's first entry meanwhile.
+func (s *ControllerService) putEntry(stewardID string, build func() *StewardInfo, store func()) {
+	unlock, known := s.lockDNAWrites(stewardID)
+	if !known {
+		if s.putFirstEntry(build(), store) {
+			return
+		}
+		unlock, _ = s.lockDNAWrites(stewardID)
+	}
+	defer unlock()
+	s.replaceEntry(build())
+	store()
+}
+
+// putFirstEntry is putEntry for a steward without a registry entry. It returns false, with
+// nothing changed, when the steward has one.
+func (s *ControllerService) putFirstEntry(entry *StewardInfo, store func()) bool {
+	held := heldDNAWriteLock()
+	defer held.Unlock()
+
+	s.mu.Lock()
+	_, exists := s.stewards[entry.ID]
+	if !exists {
+		s.addFirstEntryLocked(entry, held)
+	}
+	s.mu.Unlock()
+	if exists {
+		return false
+	}
+	store()
+	return true
+}
+
+// replaceEntry puts entry in the place of the steward's registry entry. An entry without
+// DNA gets the DNA of the one it replaces when both name the same tenant
+// (carryForwardDNALocked).
+func (s *ControllerService) replaceEntry(entry *StewardInfo) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if entry.DNA == nil {
+		s.carryForwardDNALocked(entry)
+	}
+	s.stewards[entry.ID] = entry
 }
 
 // SyncDNA handles DNA synchronization requests.
@@ -1144,23 +1204,11 @@ func (s *ControllerService) applyDNASync(dna *common.DNA, check dnaIntegrityResu
 func (s *ControllerService) GetStewardDNA(ctx context.Context, req *controller.StewardRequest) (*common.DNA, error) {
 	s.logger.Debug("DNA retrieval request", "steward_id", logging.SanitizeLogValue(req.StewardId))
 
-	record, readOK := s.readLatestDNA(ctx, req.StewardId)
-	if !readOK {
+	stored := s.storedDNAOfOne(ctx, req.StewardId)
+	if stored.Unreadable {
 		return nil, fmt.Errorf("stored DNA of steward %s cannot be read", logging.SanitizeLogValue(req.StewardId))
 	}
-	var dna *common.DNA
-	if record != nil {
-		dna = record.DNA
-	} else {
-		dna = s.registryDNA(req.StewardId)
-	}
-	if len(dna.GetFragments()) == 0 {
-		// The DNA of a steward that has not sent any: an empty one that carries the
-		// steward ID stands for it in the registry and, after registration or a
-		// connect, in the store.
-		return nil, nil
-	}
-	return dna, nil
+	return stored.DNA, nil
 }
 
 // registryDNA returns a copy of the DNA in this node's registry entry of
@@ -1478,7 +1526,10 @@ func (s *ControllerService) RecordHeartbeat(stewardID, version string, ts time.T
 
 	// Re-acquire and double-check: a concurrent connect-hook upsert or another
 	// heartbeat may have inserted the steward while the lock was released. Refresh
-	// the existing entry rather than overwriting it.
+	// the existing entry rather than overwriting it. A new entry comes with the steward's
+	// DNA write lock, held until this call returns: DNA it stores is stored by then.
+	held := heldDNAWriteLock()
+	defer held.Unlock()
 	s.mu.Lock()
 	if steward, exists := s.stewards[stewardID]; exists {
 		warn := s.refreshHeartbeatLocked(steward, version, ts, offset, offsetKnown, receivedAt)
@@ -1500,7 +1551,7 @@ func (s *ControllerService) RecordHeartbeat(stewardID, version string, ts time.T
 		Metrics:       make(map[string]string),
 		dnaUnread:     dnaUnread,
 	}
-	s.stewards[stewardID] = created
+	s.addFirstEntryLocked(created, held)
 	warn := s.recordClockOffset(created, offset, offsetKnown, receivedAt)
 	s.mu.Unlock()
 	if warn {
@@ -2038,6 +2089,10 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 	durable := s.durableStatus(stewardID)
 	status, tampered := connectStatus(status, durable, haveDurable)
 
+	// A new entry comes with the steward's DNA write lock, held until this call returns: DNA
+	// it stores is stored by then.
+	held := heldDNAWriteLock()
+	defer held.Unlock()
 	s.mu.Lock()
 	if existing, ok := s.stewards[stewardID]; ok {
 		persist := refreshEnsuredLocked(existing, now, tampered, seen, durable)
@@ -2064,7 +2119,7 @@ func (s *ControllerService) EnsureSteward(stewardID, tenantID, status string) {
 	}
 
 	entry := newDurableEntry(stewardID, tenantID, status, durableDNA, dnaUnread, now)
-	s.stewards[stewardID] = entry
+	s.addFirstEntryLocked(entry, held)
 	s.mu.Unlock()
 
 	// Persist the tenant mapping so lookupDurableTenant resolves correctly
@@ -2381,33 +2436,28 @@ func (s *ControllerService) RegisterStewardWithAttributes(stewardID, tenantID, t
 		}
 	}
 
-	// A steward registering again may be in a DNA sync: its entry is replaced, and the
-	// registration DNA stored, after that sync's write.
-	unlock, _ := s.lockDNAWrites(stewardID)
-	defer unlock()
-
-	// A steward registering again may have a stored DNA record. When it cannot
-	// be read, the entry is marked dnaUnread and the registration DNA is not
-	// stored over the record (storage I/O runs outside s.mu).
-	_, dnaUnread := s.lookupDurableDNA(stewardID)
-
-	now := time.Now()
-	s.mu.Lock()
-	s.stewards[stewardID] = &StewardInfo{
-		ID:            stewardID,
-		TenantID:      tenantID,
-		DNA:           dna,
-		LastHeartbeat: now,
-		LastContact:   now,
-		Status:        status,
-		Metrics:       make(map[string]string),
-		dnaUnread:     dnaUnread,
-	}
-	s.mu.Unlock()
-
-	if !dnaUnread {
-		s.storeDNA(context.Background(), stewardID, tenantID, dna, status)
-	}
+	var dnaUnread bool
+	s.putEntry(stewardID, func() *StewardInfo {
+		// A steward registering again may have a stored DNA record. When it cannot
+		// be read, the entry is marked dnaUnread and the registration DNA is not
+		// stored over the record (storage I/O runs outside s.mu).
+		_, dnaUnread = s.lookupDurableDNA(stewardID)
+		now := time.Now()
+		return &StewardInfo{
+			ID:            stewardID,
+			TenantID:      tenantID,
+			DNA:           dna,
+			LastHeartbeat: now,
+			LastContact:   now,
+			Status:        status,
+			Metrics:       make(map[string]string),
+			dnaUnread:     dnaUnread,
+		}
+	}, func() {
+		if !dnaUnread {
+			s.storeDNA(context.Background(), stewardID, tenantID, dna, status)
+		}
+	})
 	s.setDeviceTenant(context.Background(), stewardID, tenantID)
 	return nil
 }

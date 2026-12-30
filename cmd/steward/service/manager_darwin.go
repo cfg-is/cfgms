@@ -7,6 +7,7 @@ package service
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -279,26 +280,28 @@ func (m *darwinManager) RegistrationTokenConfigured() (bool, error) {
 	return tokenFileConfigured(platformTokenFilePath())
 }
 
-// Status returns the current state of the launchd daemon without requiring
-// elevated privileges.
+// Status returns the current state of the launchd daemon. Without root only
+// Installed is known: the plist is mode 0600, and launchctl list shows the jobs of
+// the calling user, not the system daemons.
 func (m *darwinManager) Status() (*ServiceStatus, error) {
+	return darwinServiceStatus(darwinPlistPath, m.IsElevated()), nil
+}
+
+// darwinServiceStatus is Status for the plist at plistPath.
+func darwinServiceStatus(plistPath string, elevated bool) *ServiceStatus {
 	status := &ServiceStatus{
 		ServiceName: darwinServiceName,
 		InstallPath: darwinLauncherPath,
 	}
 
-	// Installed if the plist exists.
-	if _, err := os.Stat(darwinPlistPath); err == nil {
-		status.Installed = true
-	}
-
-	// Check if running via launchctl list.
 	out, err := exec.Command("launchctl", "list", darwinServiceName).Output()
 	if err == nil && !strings.Contains(string(out), "Could not find service") {
 		status.Running = true
+	} else if !elevated {
+		status.RunningErr = fmt.Errorf("query the system daemon %s: %w", darwinServiceName, fs.ErrPermission)
 	}
-
-	return status, nil
+	status.readDefinitionFile(plistPath, plistChildArgsSpan)
+	return status
 }
 
 // generateLaunchdPlist returns a macOS launchd plist for the steward daemon.

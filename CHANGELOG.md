@@ -57,8 +57,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cfg query-set`. Every role names a set (`query_set_id`, `minimal-technician` unless an
   operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
   and changing a role's set need a presence tap and are audited, changing a role's set needs
-  a justification, and automation can do none of them. The set is stored and managed now; the
-  query workspace that follows enforces it. `cfg query-set kinds` and
+  a justification, and automation can do none of them. The question route below enforces the fact
+  kinds of a set. `cfg query-set kinds` and
   `GET /api/v1/rbac/query-sets/kinds` also list the risky tables with their reasons.
 - Query limits. A role has a limit on the questions one holder may ask in a minute
   (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
@@ -66,8 +66,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   justification and an audit record, people only. Each new tenant gets the read-only role
   Tenant Agent (`agent-default` set, 600 per minute). `GET /api/v1/rbac/subjects/{id}/roles`
   and `cfg role assigned` show each role's set and limit. A query set is no longer created for
-  a tenant that does not exist. The limit is stored and managed now; the question service
-  that counts questions is the part that enforces it.
+  a tenant that does not exist. The question route below counts the questions and enforces the limit.
+- Questions about the fleet. `POST /api/v1/query` takes a fact kind, filters and a selector or
+  device ids, and answers with one entry and outcome for each device: stored facts without
+  contacting a steward, live facts from the connected ones. It enforces the fact kinds of the
+  query sets and the query limit of the caller's roles, and stores a `fleet.question` audit
+  record before anything is read or asked. `GET /api/v1/query/kinds` lists what the caller may
+  ask. People and agent accounts only. `POST /api/v1/osquery/query` does not use the sets or the
+  limit. The web page and `cfg` do not use the new routes yet.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such
@@ -568,6 +574,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `cfgms-steward status` shows the controller address of the installed service, and says whether it
+  comes from the service or is built into the binary (Issue #7421). It showed only the built-in one,
+  so a steward installed with `--controller-url` was reported with none. A new `Controller CA:` line
+  shows the path and SHA-256 fingerprint of the installed controller CA certificate. A value that
+  the user may not read is reported as such, and on Windows a shell without elevation no longer
+  shows an installed steward as not installed.
 - The controller no longer loses entries that a steward sent when its two file logs share a directory
   (Epic #7443). With one prefix for both, the controller's own log compressed or removed the open
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
@@ -780,6 +792,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   read of the node waited for that write. The DNA syncs of one steward still run one after the
   other, and a status change of a steward (`tampered`, for example) made through the node while its
   DNA is synced takes effect in the node's registry, and is stored with the DNA, after that write.
+  When a steward connects, sends a heartbeat or registers on a node that has no registry entry for
+  it, a DNA sync made at that moment is stored after the DNA that the node stores with the new
+  entry. Before, the older DNA could be stored last and count as the steward's current DNA until its
+  next sync.
 
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no

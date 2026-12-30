@@ -706,3 +706,66 @@ func TestWindowsLauncherChangePaths(t *testing.T) {
 		"a cancel restores the previous launcher file, not the launchers\\previous directory")
 	assert.Equal(t, launcherupdate.DefaultPaths(), p, "install uses the paths the steward places launchers with")
 }
+
+// TestControllerURLFromCommandLine reads the address back from the service command
+// line that install registers.
+func TestControllerURLFromCommandLine(t *testing.T) {
+	const url = "https://ctrl.example.com:8443"
+	commandLine := func(controllerURL string) string {
+		return windows.ComposeCommandLine(append([]string{windowsLauncherPath},
+			buildLauncherServiceArgs(windowsInstallDir, `C:\ProgramData\cfgms\registration-token`, controllerURL)...))
+	}
+
+	got, err := controllerURLFromCommandLine(commandLine(url))
+	require.NoError(t, err)
+	assert.Equal(t, url, got)
+
+	got, err = controllerURLFromCommandLine(commandLine(""))
+	require.NoError(t, err)
+	assert.Empty(t, got)
+
+	_, err = controllerURLFromCommandLine(`"` + windowsInstallPath + `" --controller-url ` + url)
+	assert.ErrorIs(t, err, errDefinitionForm, "another form is unreadable, not without an address")
+}
+
+// TestWindowsServiceStatus_QueryRightsOnly reads the status of a throwaway service
+// from the real service control manager, through a handle that can only query.
+func TestWindowsServiceStatus_QueryRightsOnly(t *testing.T) {
+	requireElevatedToken(t, "creating a service needs Administrator")
+	scm, err := mgr.Connect()
+	require.NoError(t, err)
+	defer func() { _ = scm.Disconnect() }()
+
+	const url = "https://ctrl.example.com:8443"
+	name := fmt.Sprintf("CFGMSStatusTest_%d", os.Getpid())
+	created, err := scm.CreateService(name, windowsLauncherPath, mgr.Config{StartType: mgr.StartManual},
+		buildLauncherServiceArgs(windowsInstallDir, `C:\ProgramData\cfgms\registration-token`, url)...)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = created.Delete()
+		_ = created.Close()
+	})
+
+	status := windowsServiceStatus(name)
+	assert.True(t, status.Installed)
+	assert.False(t, status.Running)
+	assert.NoError(t, status.InstalledErr)
+	assert.NoError(t, status.RunningErr)
+	require.NoError(t, status.ControllerURLErr)
+	assert.Equal(t, url, status.ControllerURL)
+
+	s, err := openServiceForQuery(name)
+	require.NoError(t, err)
+	defer func() { _ = s.Close() }()
+	assert.ErrorIs(t, s.Start(), windows.ERROR_ACCESS_DENIED, "the handle must not carry the start right")
+	assert.ErrorIs(t, s.Delete(), windows.ERROR_ACCESS_DENIED, "the handle must not carry the delete right")
+}
+
+// TestWindowsServiceStatus_NotRegistered needs no Administrator: a service that is
+// not registered is known to be absent.
+func TestWindowsServiceStatus_NotRegistered(t *testing.T) {
+	status := windowsServiceStatus(fmt.Sprintf("CFGMSStatusMissing_%d", os.Getpid()))
+	assert.False(t, status.Installed)
+	assert.NoError(t, status.InstalledErr)
+	assert.NoError(t, status.ControllerURLErr)
+}

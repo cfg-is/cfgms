@@ -1,0 +1,257 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 CFGMS Contributors
+
+package osquery
+
+import (
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"google.golang.org/protobuf/types/known/timestamppb"
+
+	"github.com/cfgis/cfgms/api/proto/common"
+	pkgdna "github.com/cfgis/cfgms/pkg/dna"
+)
+
+// ErrNoStoredFact says that the DNA holds no fragment for a stored kind.
+var ErrNoStoredFact = errors.New("osquery: no stored fact")
+
+const (
+	customPropertiesKind = "custom_properties"
+	osqueryAuthority     = "osquery"
+)
+
+// attributes are the string values of one DNA fragment.
+type attributes map[string]string
+
+// first returns the first value that is not empty among the names.
+func (a attributes) first(names ...string) string {
+	for _, name := range names {
+		if a[name] != "" {
+			return a[name]
+		}
+	}
+	return ""
+}
+
+// storedKind says which fragment holds a stored kind and how its attributes
+// fill the columns.
+type storedKind struct {
+	fragment string
+	row      func(a attributes, authority string) map[string]string
+}
+
+var storedRows = map[string]storedKind{
+	"os":       {fragment: "host:os", row: osRow},
+	"hardware": {fragment: "host:bios", row: hardwareRow},
+	"cpu":      {fragment: "host:cpu", row: cpuRow},
+	"memory":   {fragment: "host:memory", row: memoryRow},
+}
+
+// StoredSource is what the controller has stored about one device.
+type StoredSource struct {
+	// DNA is the DNA stored last.
+	DNA *common.DNA
+	// StoredAt is the time the DNA was stored.
+	StoredAt time.Time
+	// Tags are the operator tags.
+	Tags []string
+	// TagsChangedAt is the time the tags were last changed.
+	TagsChangedAt time.Time
+}
+
+// StoredFacts returns the rows of a stored fact kind of one device, keyed by the
+// column names of the kind, and the time of the DNA collection they are from. Every column
+// is present and is empty when the device reported no value.
+//
+// The kind custom_properties comes from the operator tags: one row per tag, in
+// the order of the sorted tags, with the time of the last tag change, which is
+// zero when there is none. Every other kind comes from one fragment of the DNA
+// and has one row. The time is that of the fragment's envelope, else that of the
+// last DNA update, else the time the DNA was stored.
+//
+// It returns ErrNoStoredFact when the DNA is nil or lacks the fragment, an
+// *UnknownFactKindError for a name outside the registry, and another error for a
+// live kind or a fragment that cannot be decoded.
+func StoredFacts(kind FactKind, stored StoredSource) ([]map[string]string, time.Time, error) {
+	known, err := LookupFactKind(kind.Name)
+	if err != nil {
+		return nil, time.Time{}, &UnknownFactKindError{Name: shown(kind.Name)}
+	}
+	if known.Name == customPropertiesKind {
+		return tagRows(stored.Tags), stored.TagsChangedAt, nil
+	}
+	source, ok := storedRows[known.Name]
+	if !ok {
+		return nil, time.Time{}, fmt.Errorf("osquery: fact kind %s is not a stored kind", known.Name)
+	}
+	fragment := findFragment(stored.DNA, source.fragment)
+	if fragment == nil {
+		return nil, time.Time{}, ErrNoStoredFact
+	}
+	values, err := fragmentAttributes(fragment)
+	if err != nil {
+		return nil, time.Time{}, fmt.Errorf("osquery: fragment %s: %w", source.fragment, err)
+	}
+	row := source.row(values, fragment.GetAuthority())
+	return []map[string]string{row}, observedTime(stored, source.fragment), nil
+}
+
+func findFragment(dna *common.DNA, id string) *common.Fragment {
+	for _, fragment := range dna.GetFragments() {
+		if fragment.GetFragmentId() == id {
+			return fragment
+		}
+	}
+	return nil
+}
+
+// fragmentAttributes decodes a fragment whose values are all text.
+func fragmentAttributes(fragment *common.Fragment) (attributes, error) {
+	decoded, err := pkgdna.DecodeCanonicalFragment(fragment.GetCanonicalBytes())
+	if err != nil {
+		return nil, err
+	}
+	values := make(attributes, len(decoded))
+	for name, value := range decoded {
+		text, ok := value.(string)
+		if !ok {
+			return nil, errors.New("a value is not text")
+		}
+		values[name] = text
+	}
+	return values, nil
+}
+
+func observedTime(stored StoredSource, fragmentID string) time.Time {
+	dna := stored.DNA
+	for _, stamp := range []*timestamppb.Timestamp{dna.GetEnvelopes()[fragmentID].GetObservedAt(), dna.GetLastUpdated()} {
+		// A missing time and the Unix epoch both mean that none was recorded.
+		if stamp.GetSeconds() != 0 || stamp.GetNanos() != 0 {
+			return stamp.AsTime()
+		}
+	}
+	return stored.StoredAt
+}
+
+// The attribute names below are those of the steward's gatherers (Linux, macOS
+// and Windows) and of its osquery source.
+
+func osRow(a attributes, authority string) map[string]string {
+	// The gatherers report the family as "os" and the name apart from it.
+	// osquery reports the name as "os" and the distribution or family as
+	// "platform".
+	family, name := a["os"], a.first("os_name", "windows_caption")
+	if authority == osqueryAuthority {
+		family, name = osqueryFamily(a["platform"]), a["os"]
+	}
+	return map[string]string{
+		"os":             family,
+		"name":           name,
+		"version":        a.first("os_version", "os_version_id", "windows_version", "version"),
+		"kernel_version": a["kernel_version"],
+		"build":          a.first("os_build", "windows_build_number", "build"),
+		"hostname":       a["hostname"],
+		"domain_name":    a["domain_name"],
+	}
+}
+
+// osqueryFamily returns the operating system family of an osquery platform,
+// which names the distribution on Linux.
+func osqueryFamily(platform string) string {
+	switch platform {
+	case "", "windows", "darwin":
+		return platform
+	}
+	return "linux"
+}
+
+func hardwareRow(a attributes, _ string) map[string]string {
+	return map[string]string{
+		"manufacturer":        a.first("system_manufacturer", "hardware_vendor"),
+		"model":               a.first("system_product_name", "system_model", "hardware_model"),
+		"serial_number":       a.first("system_serial_number", "hardware_serial"),
+		"bios_vendor":         a.first("bios_vendor", "bios_manufacturer"),
+		"bios_version":        a["bios_version"],
+		"virtualization_type": virtualizationType(a["virtualization_type"]),
+	}
+}
+
+// virtualizationType gives a platform one name: the Linux gatherer passes on the names
+// of systemd, which differ from those of the Windows gatherer for two platforms.
+func virtualizationType(reported string) string {
+	switch reported {
+	case "microsoft":
+		return "hyperv"
+	case "oracle":
+		return "virtualbox"
+	}
+	return reported
+}
+
+func cpuRow(a attributes, _ string) map[string]string {
+	physical := decimal(a.first("cpu_physical_cores", "cpu_cores"))
+	if physical == "" {
+		// Linux reports the cores of one socket and the number of sockets.
+		physical = product(a["cpu_cores_per_socket"], a["cpu_sockets"])
+	}
+	return map[string]string{
+		"model":          a.first("cpu_model", "cpu_name", "cpu_brand", "model"),
+		"vendor":         a.first("cpu_vendor", "cpu_manufacturer", "manufacturer"),
+		"arch":           a["cpu_arch"],
+		"physical_cores": physical,
+		"logical_cores": decimal(a.first("cpu_logical_cores", "cpu_logical_processors",
+			"cpu_logical_count", "proc_cpu_count", "cpu_count")),
+	}
+}
+
+func memoryRow(a attributes, _ string) map[string]string {
+	// Windows without wmic reports only the sum of its modules.
+	total := decimal(a.first("memory_total_bytes", "physical_memory"))
+	if total == "" {
+		total = product(a["memory_total_kb"], "1024")
+	}
+	if total == "" {
+		total = decimal(a["memory_modules_total_capacity"])
+	}
+	return map[string]string{
+		"total_bytes":  total,
+		"module_count": decimal(a["memory_module_count"]),
+	}
+}
+
+// decimal returns the text as a plain decimal number, or empty when it is not a
+// whole number of zero or more.
+func decimal(text string) string {
+	n, err := strconv.ParseUint(strings.TrimSpace(text), 10, 64)
+	if err != nil {
+		return ""
+	}
+	return strconv.FormatUint(n, 10)
+}
+
+// product multiplies two whole numbers. It returns empty when either is not one
+// or the result does not fit.
+func product(left, right string) string {
+	a, errA := strconv.ParseUint(left, 10, 64)
+	b, errB := strconv.ParseUint(right, 10, 64)
+	if errA != nil || errB != nil || (b != 0 && a > math.MaxUint64/b) {
+		return ""
+	}
+	return strconv.FormatUint(a*b, 10)
+}
+
+// tagRows returns one row per tag, sorted.
+func tagRows(tags []string) []map[string]string {
+	sorted := slices.Sorted(slices.Values(tags))
+	rows := make([]map[string]string, len(sorted))
+	for i, tag := range sorted {
+		rows[i] = map[string]string{"name": tag}
+	}
+	return rows
+}
