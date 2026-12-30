@@ -69,8 +69,39 @@ type QuerySet struct {
 	FactKinds   []string
 	Tables      []string
 	AllowRaw    bool
+	// Openings lets the set read risky tables. A table of the review's risky group is
+	// usable only when it is in Tables and has an opening here.
+	Openings []QuerySetOpening
 	// Version is 1 for a new set and rises by one with each change.
 	Version   int64
 	CreatedAt time.Time
 	UpdatedAt time.Time
+}
+
+// QuerySetOpening is the signed decision of a person to let a set read one risky osquery
+// table. The person signs operatorpayload.TableOpeningEnvelope with a passkey; the other
+// fields are the parts of that signature. The steward verifies it before a query reads
+// the table.
+type QuerySetOpening struct {
+	Table string `json:"table"`
+	// OpenedBy is the account ID of the person.
+	OpenedBy string    `json:"opened_by"`
+	OpenedAt time.Time `json:"opened_at"`
+	Nonce    string    `json:"nonce"`
+	// ExpiresAt is the end of the signing ceremony, not of the opening.
+	ExpiresAt         time.Time `json:"expires_at"`
+	CredentialID      []byte    `json:"credential_id"`
+	AuthenticatorData []byte    `json:"authenticator_data"`
+	ClientDataJSON    []byte    `json:"client_data_json"`
+	Signature         []byte    `json:"signature"`
+}
+
+// Opening returns the opening of the table, or nil.
+func (s *QuerySet) Opening(table string) *QuerySetOpening {
+	for i := range s.Openings {
+		if s.Openings[i].Table == table {
+			return &s.Openings[i]
+		}
+	}
+	return nil
 }
