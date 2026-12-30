@@ -3,7 +3,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { act, render, screen, waitFor } from '@testing-library/react'
 import StepUpModal from './StepUpModal.tsx'
-import type { StepUpRequest } from '../api/client.ts'
+import { followsLostReplay, type StepUpRequest } from '../api/client.ts'
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -757,5 +757,26 @@ describe('StepUpModal — the replayed request gets no answer', () => {
     act(() => retry.click())
     await verify()
     await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+    expect(followsLostReplay(onSuccess.mock.calls[0]![0] as Response)).toBe(true)
+  })
+
+  it('hands over a refusal of a later replay, marked as following a lost one', async () => {
+    const { onSuccess, onOutcomeUnknown } = arrange(1, 503)
+    await verify()
+    const retry = await screen.findByTestId('step-up-retry-btn')
+    act(() => retry.click())
+    await verify()
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+    const handedOver = onSuccess.mock.calls[0]![0] as Response
+    expect(handedOver.status).toBe(503)
+    expect(followsLostReplay(handedOver)).toBe(true)
+    expect(onOutcomeUnknown).not.toHaveBeenCalled()
+  })
+
+  it('does not mark an answer when no replay was lost', async () => {
+    const { onSuccess } = arrange(0, 503)
+    await verify()
+    await waitFor(() => expect(onSuccess).toHaveBeenCalledTimes(1))
+    expect(followsLostReplay(onSuccess.mock.calls[0]![0] as Response)).toBe(false)
   })
 })

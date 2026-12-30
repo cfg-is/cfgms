@@ -567,7 +567,10 @@ approval hash, says when the version was already published and nothing changed, 
 API permissions of that version on request. Other content, metadata or another signature under
 a stored version is refused (`VERSION_EXISTS`), as with cfg. After `PUBLISH_INCOMPLETE`,
 `PUBLISH_OUTCOME_UNKNOWN` or no answer, publish the same version again: the form keeps its
-input. A cancelled tap means that attempt published nothing.
+input. A cancelled tap means that attempt published nothing. While
+the form stays open and the controller refuses the same input on a further attempt, or you cancel
+that tap, the form also says that the earlier attempt may have stored the version. It leaves that
+out for `VERSION_EXISTS`: the stored version is another one than yours.
 
 A field of a new version that you leave as it was filled in is sent as listed, so a tag that
 holds a comma or an empty allowed value stays as it was. An open run panel keeps the selector

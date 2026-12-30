@@ -103,6 +103,22 @@ export function onStepUpRequired(listener: StepUpRequiredListener | null): void 
   }
 }
 
+// Answers to a replay that followed a replay of the same request with no answer.
+const answersAfterLostReplay = new WeakSet<Response>()
+
+/** The step-up modal marks the answer it hands over after a replay that got none. */
+export function markAnswerAfterLostReplay(response: Response): void {
+  answersAfterLostReplay.add(response)
+}
+
+/**
+ * True when the same request was sent before this answer and got no answer, so a
+ * refusal here does not say that the request was never carried out.
+ */
+export function followsLostReplay(response: Response): boolean {
+  return answersAfterLostReplay.has(response)
+}
+
 /** Required token of the CFGMS-StepUp challenge that asks for a tenant crossing. */
 const tenantCrossingToken = 'tenant-crossing'
 
