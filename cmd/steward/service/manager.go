@@ -11,6 +11,11 @@
 //   - manager_stub.go (//go:build !linux && !windows && !darwin)
 package service
 
+import (
+	"errors"
+	"strings"
+)
+
 // ServiceStatus describes the current observed state of the steward OS service.
 type ServiceStatus struct {
 	// Installed is true if the service has been registered with the OS.
@@ -21,6 +26,47 @@ type ServiceStatus struct {
 	ServiceName string
 	// InstallPath is the path where the binary is installed.
 	InstallPath string
+	// ControllerURL is the --controller-url in the definition of the installed
+	// service. It is empty when the definition has none, when no service is
+	// installed, and when ControllerURLErr is set.
+	ControllerURL string
+
+	// The errors below say that a value could not be read, so the field they
+	// belong to is unknown and not false or empty. A refusal for missing rights
+	// matches fs.ErrPermission. None of them carries the text of the definition.
+
+	// InstalledErr: it is not known whether the service is installed.
+	// ControllerURLErr is then set too.
+	InstalledErr error
+	// RunningErr: it is not known whether the service runs.
+	RunningErr error
+	// ControllerURLErr: the definition of the service could not be read, or not
+	// in full.
+	ControllerURLErr error
+}
+
+// errDefinitionForm means that the service definition does not pass the steward
+// its arguments the way Install writes them, so they cannot be read from it.
+var errDefinitionForm = errors.New("the service definition is not in the form that install writes")
+
+// controllerURLFlag is the steward flag that Install puts in the service
+// definition for an address given at install.
+const controllerURLFlag = "--controller-url"
+
+// controllerURLFromChildArgs returns the --controller-url in a --child-args
+// value, or "" when it has none. The launcher splits the value on whitespace, and
+// the last of several flags wins in the steward.
+func controllerURLFromChildArgs(childArgs string) string {
+	url := ""
+	fields := strings.Fields(childArgs)
+	for i, field := range fields {
+		if value, ok := strings.CutPrefix(field, controllerURLFlag+"="); ok {
+			url = value
+		} else if field == controllerURLFlag && i+1 < len(fields) {
+			url = fields[i+1]
+		}
+	}
+	return url
 }
 
 // Manager manages the steward OS service lifecycle.
@@ -66,8 +112,9 @@ type Manager interface {
 	// the service definition, which carries only the file path.
 	RegistrationTokenConfigured() (bool, error)
 
-	// Status returns the current state of the OS service.
-	// Does not require elevated privileges.
+	// Status returns the current state of the OS service and the controller
+	// address in its definition. It runs without elevated privileges; a value that
+	// needs them is reported as an error field of ServiceStatus.
 	Status() (*ServiceStatus, error)
 
 	// IsElevated returns true if the current process has the privileges

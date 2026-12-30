@@ -1386,37 +1386,92 @@ func runUninstall(purge, all bool) error {
 	return mgr.Uninstall(purge)
 }
 
-// runStatus prints the current service state without requiring elevated privileges.
+// runStatus prints the current service state. It runs without elevated privileges
+// and names each value that needs them.
 func runStatus() error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to determine executable path: %w", err)
 	}
 
-	mgr := service.New(exe)
-	status, err := mgr.Status()
+	status, err := service.New(exe).Status()
 	if err != nil {
 		return fmt.Errorf("failed to query service status: %w", err)
 	}
-
-	fmt.Printf("CFGMS Steward %s\n\n", version.Short())
-	fmt.Printf("  Service name:  %s\n", status.ServiceName)
-	fmt.Printf("  Install path:  %s\n", status.InstallPath)
-	fmt.Printf("  Controller:    %s\n", controllerURLOrUnknown())
-	fmt.Printf("  Root CA:       %s\n", bakedRootStatusLine())
-
-	if !status.Installed {
-		fmt.Printf("  Status:        not installed\n")
-		fmt.Printf("\n  To install: cfgms-steward install --regtoken-file PATH\n")
-		return nil
-	}
-
-	state := "stopped"
-	if status.Running {
-		state = "running"
-	}
-	fmt.Printf("  Status:        %s\n", state)
+	printStatus(os.Stdout, status, platformCACertPath())
 	return nil
+}
+
+// printStatus writes the status output for status and the controller CA file at
+// caPath to out.
+func printStatus(out io.Writer, status *service.ServiceStatus, caPath string) {
+	text := fmt.Sprintf("CFGMS Steward %s\n\n", version.Short()) +
+		fmt.Sprintf("  Service name:  %s\n", status.ServiceName) +
+		fmt.Sprintf("  Install path:  %s\n", status.InstallPath) +
+		fmt.Sprintf("  Controller:    %s\n", controllerStatusLine(status)) +
+		fmt.Sprintf("  Controller CA: %s\n", controllerCAStatusLine(caPath)) +
+		fmt.Sprintf("  Root CA:       %s\n", bakedRootStatusLine()) +
+		fmt.Sprintf("  Status:        %s\n", serviceStateLine(status))
+	if !status.Installed && status.InstalledErr == nil {
+		text += "\n  To install: cfgms-steward install --regtoken-file PATH\n"
+	}
+	_, _ = io.WriteString(out, text)
+}
+
+// controllerStatusLine renders the controller address with its source. The address
+// in the service definition wins over the built-in one, as in resolveTrustSource.
+func controllerStatusLine(status *service.ServiceStatus) string {
+	switch {
+	case status.ControllerURLErr != nil:
+		return cannotBeRead(status.ControllerURLErr)
+	case status.ControllerURL != "":
+		return status.ControllerURL + " (installed service)"
+	case ControllerURL != "":
+		return ControllerURL + " (built into the binary)"
+	default:
+		return "(not set: no --controller-url in an installed service, and no address built into the binary)"
+	}
+}
+
+// controllerCAStatusLine renders the path and SHA-256 fingerprint of the
+// controller CA certificate at path, or "none" when there is no file.
+func controllerCAStatusLine(path string) string {
+	data, err := os.ReadFile(path) //#nosec G304 -- the fixed controller CA path of this platform
+	if errors.Is(err, os.ErrNotExist) {
+		return "none"
+	}
+	if err != nil {
+		return cannotBeRead(err)
+	}
+	fingerprint, err := computeCAPEMFingerprint(string(data))
+	if err != nil {
+		return fmt.Sprintf("%s (not a usable CA certificate file: %v)", path, err)
+	}
+	return fmt.Sprintf("%s (SHA-256 %s)", path, fingerprint)
+}
+
+// serviceStateLine renders whether the service is installed and runs.
+func serviceStateLine(status *service.ServiceStatus) string {
+	switch {
+	case status.InstalledErr != nil:
+		return cannotBeRead(status.InstalledErr)
+	case !status.Installed:
+		return "not installed"
+	case status.RunningErr != nil:
+		return "installed; whether it runs " + cannotBeRead(status.RunningErr)
+	case status.Running:
+		return "running"
+	default:
+		return "stopped"
+	}
+}
+
+// cannotBeRead renders a value that exists or may exist but could not be read.
+func cannotBeRead(err error) string {
+	if errors.Is(err, os.ErrPermission) {
+		return fmt.Sprintf("cannot be read, root or Administrator is needed (%v)", err)
+	}
+	return fmt.Sprintf("cannot be read (%v)", err)
 }
 
 // controllerURLOrUnknown returns the compile-time controller URL or a

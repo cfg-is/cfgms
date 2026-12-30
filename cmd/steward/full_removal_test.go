@@ -160,6 +160,23 @@ func TestFullRemovalLeavesAStoppedServiceStopped(t *testing.T) {
 	assert.Equal(t, []string{"status", "stop", "guard", "stop", "data"}, r.calls)
 }
 
+func TestFullRemovalStartsAServiceInAnUnknownStateAgain(t *testing.T) {
+	r := newRemovalRun(t)
+	r.state = service.ServiceStatus{Installed: true, RunningErr: errors.New("no answer")}
+	r.fail["data"] = errors.New("boom")
+	require.Error(t, r.f.run(nil))
+	assert.Equal(t, []string{"status", "stop", "guard", "stop", "data", "start"}, r.calls)
+}
+
+func TestFullRemovalNeedsToKnowWhetherTheServiceIsInstalled(t *testing.T) {
+	r := newRemovalRun(t)
+	unknown := errors.New("no answer")
+	r.state = service.ServiceStatus{InstalledErr: unknown, RunningErr: unknown}
+	require.ErrorIs(t, r.f.run(nil), unknown)
+	assert.Equal(t, []string{"status"}, r.calls)
+	assert.Equal(t, []string{"data", "program", "identity"}, r.left())
+}
+
 func TestFullRemovalReportsAFailedRestart(t *testing.T) {
 	r := newRemovalRun(t)
 	data, start := errors.New("data"), errors.New("start")
