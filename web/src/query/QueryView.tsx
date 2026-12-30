@@ -1,0 +1,512 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+
+/*
+ * Fleet query page (Issue #6542) — the /query route, built to
+ * docs/design/mockups/fleet-query.html. The person picks a fact kind, adds
+ * filters, names the devices and asks. The controller answers from stored facts
+ * or from the connected devices, by the kind. An answer can be narrowed: the next
+ * question goes to the ids of its devices that have rows.
+ *
+ * Security A9.1: host names, cells and reasons render as JSX text, never as HTML.
+ */
+import { useState } from 'react'
+import { Link } from 'react-router'
+import SelectorInput from '../shell/SelectorInput.tsx'
+import { formatLastSeen, parseLastSeen } from '../fleet/health.ts'
+import {
+  useFleetQuestion,
+  useQueryKinds,
+  type Answer,
+  type DeviceAnswer,
+  type Failure,
+  type Outcome,
+  type Question,
+  type QueryFilter,
+} from './useFleetQuery.ts'
+
+/** The controller's limits on one question. */
+const maxFilters = 8
+const maxDevices = 10000
+/** Rows added to the table, and devices to a group, at a time. */
+const rowStep = 200
+
+const operatorLabels = new Map([
+  ['equals', 'equals'],
+  ['not_equals', 'does not equal'],
+  ['contains', 'contains'],
+  ['starts_with', 'starts with'],
+  ['greater', 'greater than'],
+  ['less', 'less than'],
+])
+
+const sourceLabels = new Map([
+  ['stored', 'Stored facts'],
+  ['live', 'Live'],
+])
+
+/** The devices listed under the table. An 'answered' one is listed when it has no rows. */
+const groups: { outcome: Outcome; title: string; tone: string }[] = [
+  { outcome: 'partial', title: 'Partial', tone: 'warn' },
+  { outcome: 'answered', title: 'Answered, no matching rows', tone: 'neutral' },
+  { outcome: 'not_reached', title: 'Not reached', tone: 'warn' },
+  { outcome: 'failed', title: 'Failed', tone: 'crit' },
+  { outcome: 'no_data', title: 'No data', tone: 'neutral' },
+  { outcome: 'not_available', title: 'Not available', tone: 'neutral' },
+  { outcome: 'refused', title: 'Refused', tone: 'crit' },
+]
+
+// Page-specific styles on the design tokens (docs/design/web-ui-design-tokens.css),
+// mirrored from the mockup. Emitted as a <style> element, which the SPA CSP allows
+// (style-src-elem), so the route carries its own layout.
+const queryStyles = `
+.fq-form{display:flex;flex-direction:column;gap:14px;padding:var(--space-4);}
+.fq-field{display:flex;flex-direction:column;gap:5px;min-width:0;}
+.fq-lbl{font-size:10.5px;font-weight:600;letter-spacing:.05em;text-transform:uppercase;color:var(--text-faint);}
+.fq-form select,.fq-form input{font:inherit;font-family:var(--font-mono);font-size:13px;color:var(--text-primary);background:var(--bg-surface);border:1px solid var(--border);border-radius:var(--radius);padding:8px 11px;min-width:0;}
+.fq-form select:focus-visible,.fq-form input:focus-visible{outline:2px solid var(--accent);outline-offset:2px;}
+.fq-form .fq-kind{max-width:320px;}
+.fq-hint{font-size:var(--text-sm);color:var(--text-faint);}
+.fq-filter{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,160px) minmax(0,2fr) auto;gap:8px;align-items:center;}
+.fq-btn-row{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;}
+.fq-msg{font-size:var(--text-sm);color:var(--state-crit);padding:9px 12px;border:1px solid var(--state-crit);background:var(--state-crit-bg);border-radius:var(--radius-sm);overflow-wrap:anywhere;}
+.fq-runbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px var(--space-4);border-top:1px solid var(--border);}
+.fq-runbar .fq-hint{flex:1;min-width:220px;}
+.fq-head{display:flex;flex-wrap:wrap;gap:6px 10px;align-items:center;padding:12px 16px;font-size:var(--text-sm);color:var(--text-secondary);}
+.fq-head h2{margin:0;font-size:var(--text-lg);color:var(--text-primary);}
+.fq-twrap{overflow-x:auto;border-top:1px solid var(--border);}
+.fq-tbl{width:100%;border-collapse:collapse;font-size:12px;}
+.fq-tbl th,.fq-tbl td{padding:7px 12px;text-align:left;vertical-align:top;}
+.fq-tbl th{font-family:var(--font-mono);font-size:11px;color:var(--text-secondary);border-bottom:1px solid var(--border);}
+.fq-tbl td{font-family:var(--font-mono);color:var(--text-primary);max-width:320px;overflow-wrap:anywhere;}
+.fq-tbl tbody tr:nth-child(even){background:var(--bg-primary);}
+.fq-dev{display:block;min-width:140px;}
+.fq-id{display:block;font-family:var(--font-mono);font-size:10.5px;color:var(--text-faint);overflow-wrap:anywhere;}
+.fq-group{border-top:1px solid var(--border);padding:10px 16px;}
+.fq-group h3{display:flex;margin:0 0 6px;font-size:var(--text-sm);}
+.fq-group ul{list-style:none;margin:0;padding:0;}
+.fq-group li{display:flex;flex-wrap:wrap;gap:4px 14px;padding:6px 0;font-size:12.5px;color:var(--text-secondary);overflow-wrap:anywhere;}
+.fq-group li + li{border-top:1px solid var(--border);}
+.fq-pad{padding:10px 16px;}
+@media (max-width:780px){
+  .fq-filter{grid-template-columns:1fr;}
+  .fq-form .fq-kind{max-width:none;}
+  .fq-runbar .wf-btn-primary{width:100%;}
+}
+`
+
+/** "3h ago" at the time of the question, or "time unknown". */
+function age(time: string, askedAt: string): string {
+  const askedMs = parseLastSeen(askedAt)
+  return askedMs === null || parseLastSeen(time) === null ? 'time unknown' : formatLastSeen(time, askedMs)
+}
+
+/** The host name, linking to the asset page, over the device id that tells two apart. */
+function Device({ device, showTenant }: { device: DeviceAnswer; showTenant: boolean }) {
+  return (
+    <span className="fq-dev">
+      {device.deviceId === '' ? (
+        'unreadable entry'
+      ) : (
+        <Link to={`/stewards/${encodeURIComponent(device.deviceId)}`}>{device.hostname || device.deviceId}</Link>
+      )}
+      <span className="fq-id">{device.deviceId}</span>
+      {showTenant && <span className="fq-id">{device.tenantId}</span>}
+    </span>
+  )
+}
+
+function detail(device: DeviceAnswer, askedAt: string): string {
+  if (device.outcome === 'not_reached') {
+    return parseLastSeen(device.lastSeen) === null
+      ? 'no check-in recorded'
+      : `last seen ${age(device.lastSeen, askedAt)}`
+  }
+  if (device.outcome === 'answered') return `facts: ${age(device.observedAt, askedAt)}`
+  if (device.outcome === 'partial') return `${device.rows.length} rows · ${device.reason}`
+  return device.reason
+}
+
+/** One group of devices under the table, with a bounded number in the page at a time. */
+function Group({ title, tone, devices, askedAt, showTenant }: {
+  title: string
+  tone: string
+  devices: DeviceAnswer[]
+  askedAt: string
+  showTenant: boolean
+}) {
+  const [limit, setLimit] = useState(rowStep)
+  return (
+    <section className="fq-group" aria-label={title}>
+      <h3>
+        <span className={`pill ${tone}`}>
+          {title} · {devices.length}
+        </span>
+      </h3>
+      <ul>
+        {devices.slice(0, limit).map((device, i) => (
+          <li key={i}>
+            <Device device={device} showTenant={showTenant} />
+            <span>{detail(device, askedAt)}</span>
+          </li>
+        ))}
+      </ul>
+      <ShowMore shown={limit} total={devices.length} what="devices" more={() => setLimit(limit + rowStep)} />
+    </section>
+  )
+}
+
+function ShowMore({ shown, total, what, more }: { shown: number; total: number; what: string; more: () => void }) {
+  if (total <= shown) return null
+  return (
+    <div className="fq-btn-row fq-pad">
+      <span className="fq-hint">
+        Showing {shown} of {total} {what}
+      </span>
+      <button type="button" className="wf-btn-sm" onClick={more}>
+        Show more
+      </button>
+    </div>
+  )
+}
+
+function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolean }) {
+  const [limit, setLimit] = useState(rowStep)
+  const rows = answer.devices.flatMap((device) => device.rows.map((row) => ({ device, row })))
+
+  return (
+    <>
+      {rows.length > 0 && (
+        <div className="fq-twrap">
+          <table className="fq-tbl" aria-label="Rows">
+            <thead>
+              <tr>
+                <th scope="col">Device</th>
+                <th scope="col">Age</th>
+                {answer.columns.map((c) => (
+                  <th scope="col" key={c}>
+                    {c}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {rows.slice(0, limit).map(({ device, row }, i) => (
+                <tr key={i}>
+                  <td>
+                    <Device device={device} showTenant={showTenant} />
+                    {device.outcome === 'partial' && <span className="pill warn">partial</span>}
+                  </td>
+                  <td>{age(device.observedAt, answer.askedAt)}</td>
+                  {answer.columns.map((c) => (
+                    <td key={c}>{row.get(c) || '—'}</td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+      <ShowMore shown={limit} total={rows.length} what="rows" more={() => setLimit(limit + rowStep)} />
+      {groups.map(({ outcome, title, tone }) => {
+        const devices = answer.devices.filter(
+          (d) => d.outcome === outcome && (outcome !== 'answered' || d.rows.length === 0),
+        )
+        if (devices.length === 0) return null
+        return (
+          <Group
+            key={outcome}
+            title={title}
+            tone={tone}
+            devices={devices}
+            askedAt={answer.askedAt}
+            showTenant={showTenant}
+          />
+        )
+      })}
+    </>
+  )
+}
+
+/** The counts over the entries of the answer, the same as the controller's summary. */
+function counts(answer: Answer): string {
+  const total = answer.devices.length
+  const parts = [`${total} ${total === 1 ? 'device' : 'devices'}`]
+  parts.push(`${answer.devices.filter((d) => d.rows.length > 0).length} with rows`)
+  for (const { outcome, title } of groups) {
+    const n = answer.devices.filter((d) => d.outcome === outcome).length
+    if (n > 0) parts.push(`${n} ${outcome === 'answered' ? 'answered' : title.toLowerCase()}`)
+  }
+  if (answer.unknownIds > 0) parts.push(`${answer.unknownIds} ids named no device you can see`)
+  return parts.join(' · ')
+}
+
+function failureTitle(status: number): string {
+  if (status === 401) return 'Not asked. The passkey check or tenant crossing was cancelled.'
+  if (status === 429) return 'Question limit reached.'
+  if (status === 503) return 'The controller could not take the question.'
+  if (status === 400 || status === 403) return 'Not asked.'
+  return 'Could not ask the question.'
+}
+
+function FailureMessage({ failure }: { failure: Failure }) {
+  return (
+    <div className="fq-msg" role="alert">
+      <b>{failureTitle(failure.status)}</b> {failure.status !== 401 && failure.message}
+      {failure.retryAfter > 0 && ` Try again in ${failure.retryAfter} seconds.`}
+    </div>
+  )
+}
+
+export default function QueryView() {
+  const { state: kindsState, retry } = useQueryKinds()
+  const { state, ask } = useFleetQuestion()
+  const [chosen, setChosen] = useState('')
+  const [filters, setFilters] = useState<QueryFilter[]>([])
+  const [selector, setSelector] = useState('')
+  const [narrowed, setNarrowed] = useState<string[] | null>(null)
+  const [selectorMissing, setSelectorMissing] = useState(false)
+
+  const ready = kindsState.phase === 'ready' ? kindsState : null
+  const kind = ready?.kinds.find((k) => k.name === chosen) ?? ready?.kinds[0]
+  const asking = state.phase === 'asking'
+  const answer = state.phase === 'done' ? state.answer : null
+  const withRows = [...new Set(answer?.devices.filter((d) => d.rows.length > 0 && d.deviceId).map((d) => d.deviceId))]
+  const showTenant = new Set(answer?.devices.map((d) => d.tenantId)).size > 1
+
+  function chooseKind(name: string) {
+    const columns = ready?.kinds.find((k) => k.name === name)?.columns ?? []
+    setChosen(name)
+    setFilters((all) => all.filter((f) => columns.includes(f.column)))
+  }
+
+  function change(index: number, part: Partial<QueryFilter>) {
+    setFilters((all) => all.map((f, i) => (i === index ? { ...f, ...part } : f)))
+  }
+
+  function submit() {
+    if (kind === undefined) return
+    const question = { kind: kind.name, filters }
+    if (narrowed !== null) {
+      void ask({ ...question, devices: narrowed })
+    } else if (selector.trim() === '') {
+      setSelectorMissing(true)
+    } else {
+      void ask({ ...question, selector: selector.trim() })
+    }
+  }
+
+  function target(question: Question): string {
+    return 'selector' in question ? question.selector : `${question.devices.length} devices of an earlier answer`
+  }
+
+  return (
+    <>
+      <style>{queryStyles}</style>
+      <div className="htitle">
+        <h1>Fleet query</h1>
+        <p>
+          Ask a question about the fleet. The controller answers from the facts it holds or asks the connected
+          devices, by the kind of fact. Each question needs your passkey and is audited.
+        </p>
+      </div>
+
+      <section className="panel">
+        {kindsState.phase === 'loading' && (
+          <div className="fq-pad" role="status" aria-label="Loading the kinds of question">
+            <div className="skel" style={{ height: 36 }} />
+          </div>
+        )}
+        {kindsState.phase === 'error' && (
+          <div className="fq-btn-row fq-pad" role="alert">
+            <span>
+              <b>Could not load the kinds of question.</b> {kindsState.message}
+            </span>
+            <button type="button" className="wf-btn-sm" onClick={retry}>
+              Try again
+            </button>
+          </div>
+        )}
+        {kindsState.phase === 'no-role' && (
+          <div className="notice">
+            <h3>A role is needed</h3>
+            <p>This account may not ask any kind of question. Ask an administrator for a role that allows queries.</p>
+            {kindsState.message !== '' && <p>{kindsState.message}</p>}
+          </div>
+        )}
+        {ready !== null && kind !== undefined && (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault()
+              submit()
+            }}
+          >
+            <div className="fq-form">
+              <div className="fq-field">
+                <label className="fq-lbl" htmlFor="fq-kind">
+                  Fact kind
+                </label>
+                <select id="fq-kind" className="fq-kind" value={kind.name} onChange={(e) => chooseKind(e.target.value)}>
+                  {ready.kinds.map((k) => (
+                    <option key={k.name} value={k.name}>
+                      {k.name}
+                    </option>
+                  ))}
+                </select>
+                <span className="fq-hint">
+                  {kind.description}{' '}
+                  {kind.source === 'live'
+                    ? 'Answered live by the connected devices.'
+                    : 'Answered from stored facts.'}
+                </span>
+              </div>
+
+              <div className="fq-field" role="group" aria-label="Filters">
+                <span className="fq-lbl">Filters</span>
+                {filters.map((filter, i) => (
+                  <div className="fq-filter" key={i}>
+                    <select
+                      aria-label={`Filter ${i + 1} column`}
+                      value={filter.column}
+                      onChange={(e) => change(i, { column: e.target.value })}
+                    >
+                      {kind.columns.map((c) => (
+                        <option key={c}>{c}</option>
+                      ))}
+                    </select>
+                    <select
+                      aria-label={`Filter ${i + 1} operator`}
+                      value={filter.op}
+                      onChange={(e) => change(i, { op: e.target.value })}
+                    >
+                      {ready.operators.map((op) => (
+                        <option key={op} value={op}>
+                          {operatorLabels.get(op) ?? op}
+                        </option>
+                      ))}
+                    </select>
+                    <input
+                      type="text"
+                      aria-label={`Filter ${i + 1} value`}
+                      maxLength={256}
+                      value={filter.value}
+                      onChange={(e) => change(i, { value: e.target.value })}
+                    />
+                    <button
+                      type="button"
+                      className="wf-btn-sm"
+                      aria-label={`Remove filter ${i + 1}`}
+                      onClick={() => setFilters((all) => all.filter((_, j) => j !== i))}
+                    >
+                      Remove
+                    </button>
+                  </div>
+                ))}
+                <div className="fq-btn-row">
+                  <button
+                    type="button"
+                    className="wf-btn-sm"
+                    disabled={filters.length >= maxFilters || kind.columns.length === 0 || ready.operators.length === 0}
+                    onClick={() =>
+                      setFilters((all) => [
+                        ...all,
+                        { column: kind.columns[0] ?? '', op: ready.operators[0] ?? '', value: '' },
+                      ])
+                    }
+                  >
+                    Add filter
+                  </button>
+                </div>
+              </div>
+
+              <div className="fq-field">
+                <span className="fq-lbl">Devices</span>
+                {narrowed === null ? (
+                  <SelectorInput
+                    value={selector}
+                    onChange={(v) => {
+                      setSelector(v)
+                      setSelectorMissing(false)
+                    }}
+                    hintId="fq-selector-hint"
+                    placeholder="Selector, e.g. tag:edge os:linux"
+                    ariaLabel="Devices"
+                  />
+                ) : (
+                  <div className="fq-btn-row">
+                    <b>{narrowed.length} devices of the last answer</b>
+                    <button type="button" className="wf-btn-sm" onClick={() => setNarrowed(null)}>
+                      Use a selector instead
+                    </button>
+                  </div>
+                )}
+                {selectorMissing && narrowed === null && (
+                  <span className="fq-msg" role="alert">
+                    A selector is required
+                  </span>
+                )}
+              </div>
+
+              {state.phase === 'failed' && <FailureMessage failure={state} />}
+            </div>
+            <div className="fq-runbar">
+              <span className="fq-hint">Questions only read. You confirm with your passkey.</span>
+              <button type="submit" className="wf-btn-primary" disabled={asking}>
+                {asking ? 'Asking…' : 'Ask'}
+              </button>
+            </div>
+          </form>
+        )}
+      </section>
+
+      {ready !== null && (
+        <section className="panel" aria-label="Answer">
+          <div className="fq-head" role="status">
+            <h2>Answer</h2>
+            {state.phase === 'idle' && <span>No question asked yet.</span>}
+            {state.phase === 'failed' && <span>No answer.</span>}
+            {asking && <span>Asking. The answer shows when every device is accounted for.</span>}
+            {state.phase === 'done' && (
+              <>
+                <b>{counts(state.answer)}</b>
+                <span>
+                  {sourceLabels.get(state.answer.source) ?? state.answer.source} · asked{' '}
+                  {parseLastSeen(state.answer.askedAt) === null
+                    ? 'at an unknown time'
+                    : new Date(state.answer.askedAt).toLocaleTimeString()}{' '}
+                  · {state.question.kind} · {target(state.question)}
+                </span>
+              </>
+            )}
+          </div>
+          {state.phase === 'done' && (
+            <>
+              {state.answer.devices.length === 0 && (
+                <div className="notice">
+                  <h3>No devices matched</h3>
+                  <p>No device you can see matched, so nothing was asked.</p>
+                </div>
+              )}
+              {withRows.length > 0 && (
+                <div className="fq-btn-row fq-pad">
+                  <button
+                    type="button"
+                    className="wf-btn-sm"
+                    disabled={withRows.length > maxDevices}
+                    onClick={() => setNarrowed(withRows)}
+                  >
+                    Ask only these {withRows.length} devices
+                  </button>
+                  {withRows.length > maxDevices && (
+                    <span className="fq-hint">One question names at most {maxDevices} devices.</span>
+                  )}
+                </div>
+              )}
+              <AnswerBody key={state.seq} answer={state.answer} showTenant={showTenant} />
+            </>
+          )}
+        </section>
+      )}
+    </>
+  )
+}

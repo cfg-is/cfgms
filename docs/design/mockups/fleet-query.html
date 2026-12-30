@@ -1,0 +1,420 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CFGMS Fleet Query — mockup</title>
+<!--
+  Questions about the fleet (Issue #6542), route /query, nav entry "Fleet
+  query". The kinds come from GET /api/v1/query/kinds; a question is
+  POST /api/v1/query {kind, filters, selector | devices} behind a passkey
+  presence tap (the shared StepUpModal, not drawn here). Every device of the
+  answer is listed with its outcome. Text from devices renders as literal text.
+  Design tokens are inlined from docs/design/web-ui-design-tokens.css (source of
+  truth); shell chrome mirrors web/src/shell/AppShell.css. The dashed top strip
+  is a review harness (state + theme), not product UI. URL params
+  ?state=<name>&theme=light|dark preselect a state.
+-->
+<style>
+/*
+ * CFGMS Web UI — Design Tokens
+ * ----------------------------------------------------------------------------
+ * Machine-readable token layer for the controller-served web app (Epic #2344).
+ * Values are lifted verbatim from the public brand style guide
+ * (https://cfg.is/style-guide) so the app and the marketing site share one
+ * source of truth for colour. See docs/design/web-ui-design-system.md for the
+ * rationale, usage rules, and open items.
+ *
+ * Identity in one line: a WARM TERMINAL — near-black / near-white grounds that
+ * hold a trace of warmth, STONE-NEUTRAL text, muted slate-blue accent,
+ * desaturated earth-tone semantics, and a palette of muted card tints. Ground
+ * and ink sit in different hue bands on purpose: when both were warm the whole
+ * surface read rust. State owns the colour budget; the accent is reserved for
+ * interaction; mono carries all machine data.
+ *
+ * Theme model: default tokens are light. `@media (prefers-color-scheme: dark)`
+ * supplies dark. `:root[data-theme="light"|"dark"]` overrides the media query
+ * in both directions (the app's own theme control stamps data-theme on :root).
+ * ==========================================================================*/
+
+:root {
+  /* --- Background & structure --- */
+  --bg-primary:   #f5f4f3;  /* app ground */
+  --bg-surface:   #ffffff;  /* panels, cards */
+  --bg-elevated:  #ececea;  /* raised / inset chrome */
+  --bg-sunk:      #ececea;  /* wells, code blocks */
+  --border:       #d0cfcd;
+
+  /* --- Text & accent --- */
+  --text-primary:   #5f5e58; /* stone (was warm taupe; see design-system §1) */
+  --text-secondary: #6e6d68;
+  --text-faint:     #82807a; /* micro-labels (contrast-tuned vs guide) */
+  --accent:         #4a6b7c; /* muted slate blue — INTERACTION ONLY */
+  --accent-ink:     #ffffff; /* text/icon on accent fill */
+
+  /* --- Semantic state (desaturated earth tones) --- */
+  --state-ok:        #507055;  --state-ok-bg:    #e8f0e9; /* converged / success */
+  --state-warn:      #7b5d1e;  --state-warn-bg:  #f2eadb; /* drift / warning (ochre) */
+  --state-crit:      #965044;  --state-crit-bg:  #f0e6e4; /* error (terracotta) */
+  --state-mauve:     #7a5f6e;                              /* alt error (guide) */
+  --state-neutral:   #605f5a;  --state-neutral-bg:#e2e1df; /* queued / inert */
+
+  /* --- Card tints (background only; meaning-encoding, not decoration) --- */
+  --tint-red:    #f0e6e4;  /* a problem / failing surface */
+  --tint-green:  #e8f0e9;  /* a fix / resolved surface */
+  --tint-orange: #f2eadb;  /* attention / dependency */
+  --tint-blue:   #e6eef2;  /* neutral context / timeline */
+  --tint-brown:  #e2e1df;  /* metadata / reference */
+  --tint-cream:  #f8f8f7;  /* summary / verdict */
+
+  /* --- Type --- */
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, "SF Mono", "SFMono-Regular", Menlo, monospace;
+  --font-display: 'Ubuntu Mono', var(--font-mono); /* logo / terminal accent */
+
+  /* Type scale (1.20 minor-third, 13.5px base) */
+  --text-xs:   10px;   /* uppercase micro-labels */
+  --text-sm:   11.5px;
+  --text-base: 13.5px;
+  --text-md:   14px;
+  --text-lg:   16px;
+  --text-xl:   19px;
+  --text-2xl:  26px;   /* stat numerals */
+  --tracking-label: 0.09em; /* uppercase labels */
+
+  /* --- Spacing (4px base) --- */
+  --space-1: 4px;  --space-2: 8px;  --space-3: 12px;
+  --space-4: 16px; --space-5: 20px; --space-6: 24px;
+
+  /* --- Radii --- */
+  --radius-sm: 7px;   /* pills-in-buttons, chips */
+  --radius:    9px;   /* buttons, inputs */
+  --radius-lg: 13px;  /* cards */
+  --radius-pill: 20px;
+
+  /* --- Elevation --- */
+  --shadow: 0 18px 50px -22px rgba(42, 42, 40, 0.40);
+
+  /* --- Data-viz: sequential ramp (ordinal, magnitude, H≈234 slate) --- */
+  /* Validated: lightness monotone, adjacent ΔL≥0.06, contrast ≥2.0:1, spread 1° */
+  --ordinal-1: #96bad0;  /* lowest */
+  --ordinal-2: #659dbd;
+  --ordinal-3: #2e80a9;
+  --ordinal-4: #0a6388;
+  --ordinal-5: #054561;  /* highest */
+
+  /* --- Data-viz: categorical theme (identity, brand-anchored, 4 slots max) --- */
+  /* Validated: adjacent CVD ΔE 18.5, normal 19.7; all-pairs slots 1-3 CVD 18.5 */
+  --cat-1: #0171a3;  /* slate */
+  --cat-2: #4f9d60;  /* green */
+  --cat-3: #7e3e1b;  /* amber */
+  --cat-4: #c27fb0;  /* mauve — adjacent forms only, not all-pairs (3-slot validated set) */
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-primary:  #1a1a1a;
+    --bg-surface:  #242426;
+    --bg-elevated: #323231;
+    --bg-sunk:     #101010;
+    --border:      #535352;
+
+    --text-primary:   #bcbbb5;
+    --text-secondary: #9c9b96;
+    --text-faint:     #8d8c86;
+    --accent:         #7b9fb0;
+    --accent-ink:     #16202a;
+
+    --state-ok:      #7fa985;  --state-ok-bg:     #1a2e1d;
+    --state-warn:    #bd9547;  --state-warn-bg:   #2f2718;
+    --state-crit:    #d0846f;  --state-crit-bg:   #2b201e;
+    --state-mauve:   #a58198;
+    --state-neutral: #9c9b96;  --state-neutral-bg:#262624;
+
+    --tint-red:    #2b201e;
+    --tint-green:  #1a2e1d;
+    --tint-orange: #2f2718;
+    --tint-blue:   #1e2528;
+    --tint-brown:  #262624;
+    --tint-cream:  #232323;
+
+    --shadow: 0 22px 60px -26px rgba(0, 0, 0, 0.80);
+
+    /* --- Data-viz: sequential ramp (dark mode) --- */
+    --ordinal-1: #095b7e;
+    --ordinal-2: #0475a1;
+    --ordinal-3: #378eba;
+    --ordinal-4: #62a8ce;
+    --ordinal-5: #93c0da;
+
+    /* --- Data-viz: categorical theme (dark mode) --- */
+    /* Validated: adjacent CVD ΔE 8.2, normal 18.4; all-pairs slots 1-3 CVD 8.2 */
+    --cat-1: #3674a5;  /* slate */
+    --cat-2: #5ba269;  /* green */
+    --cat-3: #d57018;  /* amber */
+    --cat-4: #a55e93;  /* mauve */
+  }
+}
+
+/* Explicit overrides — the app's theme control stamps data-theme on :root and
+   must win over the OS media query in BOTH directions. */
+:root[data-theme="light"] {
+  --bg-primary: #f5f4f3; --bg-surface: #ffffff; --bg-elevated: #ececea; --bg-sunk: #ececea; --border: #d0cfcd;
+  --text-primary: #5f5e58; --text-secondary: #6e6d68; --text-faint: #82807a; --accent: #4a6b7c; --accent-ink: #ffffff;
+  --state-ok: #507055; --state-ok-bg: #e8f0e9; --state-warn: #7b5d1e; --state-warn-bg: #f2eadb;
+  --state-crit: #965044; --state-crit-bg: #f0e6e4; --state-mauve: #7a5f6e; --state-neutral: #605f5a; --state-neutral-bg: #e2e1df;
+  --tint-red: #f0e6e4; --tint-green: #e8f0e9; --tint-orange: #f2eadb; --tint-blue: #e6eef2; --tint-brown: #e2e1df; --tint-cream: #f8f8f7;
+  --shadow: 0 18px 50px -22px rgba(42, 42, 40, 0.40);
+  --ordinal-1: #96bad0; --ordinal-2: #659dbd; --ordinal-3: #2e80a9; --ordinal-4: #0a6388; --ordinal-5: #054561;
+  --cat-1: #0171a3; --cat-2: #4f9d60; --cat-3: #7e3e1b; --cat-4: #c27fb0;
+}
+
+:root[data-theme="dark"] {
+  --bg-primary: #1a1a1a; --bg-surface: #242426; --bg-elevated: #323231; --bg-sunk: #101010; --border: #535352;
+  --text-primary: #bcbbb5; --text-secondary: #9c9b96; --text-faint: #8d8c86; --accent: #7b9fb0; --accent-ink: #16202a;
+  --state-ok: #7fa985; --state-ok-bg: #1a2e1d; --state-warn: #bd9547; --state-warn-bg: #2f2718;
+  --state-crit: #d0846f; --state-crit-bg: #2b201e; --state-mauve: #a58198; --state-neutral: #9c9b96; --state-neutral-bg: #262624;
+  --tint-red: #2b201e; --tint-green: #1a2e1d; --tint-orange: #2f2718; --tint-blue: #1e2528; --tint-brown: #262624; --tint-cream: #232323;
+  --shadow: 0 22px 60px -26px rgba(0, 0, 0, 0.80);
+  --ordinal-1: #095b7e; --ordinal-2: #0475a1; --ordinal-3: #378eba; --ordinal-4: #62a8ce; --ordinal-5: #93c0da;
+  --cat-1: #3674a5; --cat-2: #5ba269; --cat-3: #d57018; --cat-4: #a55e93;
+}
+/* ---- mockup base + app shell (mirrors web/src/shell/AppShell.css) ---- */
+*{box-sizing:border-box;}
+html,body{margin:0;}
+body{background:var(--bg-primary); color:var(--text-primary); font-family:var(--font-sans); font-size:var(--text-base);
+  line-height:1.45; -webkit-font-smoothing:antialiased; position:relative; min-height:100dvh;}
+.mono{font-family:var(--font-mono);}
+button{font:inherit;}
+[hidden]{display:none !important;}
+
+/* harness strip — review affordance, not product UI */
+.harness{display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:8px 16px; background:var(--bg-sunk);
+  border-bottom:1px dashed var(--border); font-size:var(--text-sm); color:var(--text-faint);}
+.harness .hl{font-family:var(--font-mono); letter-spacing:.04em; text-transform:uppercase; font-size:var(--text-xs);}
+.harness .grp{display:inline-flex; background:var(--bg-surface); border:1px solid var(--border); border-radius:var(--radius); padding:2px; flex-wrap:wrap;}
+.harness .grp button{appearance:none; border:0; background:transparent; color:var(--text-secondary); font-size:var(--text-sm);
+  font-weight:600; padding:5px 10px; border-radius:var(--radius-sm); cursor:pointer; white-space:nowrap;}
+.harness .grp button[aria-pressed="true"]{background:var(--accent); color:var(--accent-ink);}
+.harness .sp{flex:1;}
+
+.shell{display:grid; grid-template-columns:1fr; min-height:calc(100dvh - 44px); position:relative;}
+.side{display:none; flex-direction:column; background:var(--bg-surface); border-right:1px solid var(--border);}
+.side .logo{display:flex; align-items:baseline; gap:7px; padding:var(--space-4) var(--space-4) var(--space-3);}
+.side .logo b{font-size:var(--text-md); letter-spacing:.13em; text-transform:uppercase;}
+.side .logo i{font-style:normal; font-size:var(--text-xs); color:var(--text-faint); letter-spacing:.05em;}
+.side nav{display:flex; flex-direction:column; gap:2px; padding:6px var(--space-3);}
+.side nav a{display:flex; align-items:center; gap:11px; padding:9px 11px; border-radius:var(--radius-sm); color:var(--text-secondary);
+  text-decoration:none; font-weight:500; font-size:var(--text-base);}
+.side nav a.active{background:var(--tint-blue); color:var(--accent); font-weight:600;}
+.side nav a .new{margin-left:auto; font-size:9px; letter-spacing:.06em; text-transform:uppercase; color:var(--accent);
+  border:1px solid var(--accent); border-radius:var(--radius-pill); padding:0 6px;}
+.main{min-width:0; display:flex; flex-direction:column;}
+.appbar{display:flex; align-items:center; gap:var(--space-2); padding:var(--space-2) var(--space-3); background:var(--bg-primary);
+  border-bottom:1px solid var(--border);}
+.chipbtn{display:inline-flex; align-items:center; gap:7px; border:1px solid var(--border); background:var(--bg-surface); color:var(--text-secondary);
+  border-radius:var(--radius); padding:7px 11px; font-size:var(--text-sm); white-space:nowrap;}
+.chipbtn b{color:var(--text-primary); font-family:var(--font-mono); font-weight:600;}
+.searchbox{flex:1; max-width:420px; border:1px solid var(--border); background:var(--bg-surface); color:var(--text-faint);
+  border-radius:var(--radius); padding:7px 11px; font-size:var(--text-sm);}
+.abspacer{flex:1;}
+.avatar{width:32px; height:32px; border-radius:50%; background:var(--bg-elevated); border:1px solid var(--border); display:grid;
+  place-items:center; font-size:var(--text-sm); font-weight:700; color:var(--text-secondary); flex:none;}
+.content{padding:var(--space-4); display:flex; flex-direction:column; gap:var(--space-4); max-width:1180px; width:100%;}
+.htitle{display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap;}
+.htitle h1{margin:0; font-size:var(--text-xl); font-weight:700; letter-spacing:-.01em;}
+.htitle p{margin:3px 0 0; color:var(--text-secondary); max-width:640px;}
+
+.panel{background:var(--bg-surface); border:1px solid var(--border); border-radius:var(--radius-lg); overflow:hidden;}
+.phead{display:flex; align-items:center; gap:9px; padding:12px 16px; border-bottom:1px solid var(--border); flex-wrap:wrap;}
+.phead h2{margin:0; font-size:var(--text-md); font-weight:700;}
+.phead .sub{color:var(--text-faint); font-size:var(--text-sm);}
+.phead .cnt{margin-left:auto; font-size:var(--text-sm); color:var(--text-faint); font-variant-numeric:tabular-nums;}
+.pbody{padding:14px 16px;}
+
+table.tbl{width:100%; border-collapse:collapse; font-size:13px;}
+.tbl th{text-align:left; font-size:10.5px; letter-spacing:.05em; text-transform:uppercase; color:var(--text-faint); font-weight:600;
+  padding:9px 14px; border-bottom:1px solid var(--border); white-space:nowrap;}
+.tbl td{padding:10px 14px; border-bottom:1px solid var(--border); vertical-align:top;}
+.tbl tbody tr:last-child > td{border-bottom:0;}
+
+.pill{display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:var(--radius-pill); font-size:11px; font-weight:700; white-space:nowrap;}
+.pill svg{flex:none;}
+.pill-ok{background:var(--state-ok-bg); color:var(--state-ok);}
+.pill-warn{background:var(--state-warn-bg); color:var(--state-warn);}
+.pill-crit{background:var(--state-crit-bg); color:var(--state-crit);}
+.pill-neutral{background:var(--state-neutral-bg); color:var(--state-neutral);}
+.pill-acc{background:var(--tint-blue); color:var(--accent);}
+
+.btn{appearance:none; border:1px solid var(--accent); background:var(--accent); color:var(--accent-ink); font-size:var(--text-sm);
+  font-weight:600; padding:7px 14px; border-radius:var(--radius); cursor:pointer; white-space:nowrap; display:inline-flex; align-items:center; gap:7px;}
+.btn:disabled{opacity:.45; cursor:not-allowed;}
+.btn-sec{appearance:none; border:1px solid var(--border); background:var(--bg-surface); color:var(--text-secondary); font-size:var(--text-sm);
+  font-weight:600; padding:7px 13px; border-radius:var(--radius); cursor:pointer; white-space:nowrap;}
+.btn-danger{appearance:none; border:1px solid var(--state-crit); background:var(--state-crit); color:var(--bg-surface); font-size:var(--text-sm);
+  font-weight:700; padding:7px 14px; border-radius:var(--radius); cursor:pointer; white-space:nowrap; display:inline-flex; align-items:center; gap:7px;}
+.btn-danger:disabled{opacity:.45; cursor:not-allowed;}
+.btn-danger-soft{appearance:none; border:1px solid var(--state-crit); background:var(--state-crit-bg); color:var(--state-crit); font-size:11px;
+  font-weight:600; padding:5px 11px; border-radius:var(--radius-sm); cursor:pointer; white-space:nowrap;}
+.btn-sm{font-size:11px; padding:5px 11px; border-radius:var(--radius-sm);}
+button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible{outline:2px solid var(--accent); outline-offset:2px;}
+
+.field{display:flex; flex-direction:column; gap:5px; min-width:0;}
+.field label, .lbl{font-size:var(--text-xs); letter-spacing:var(--tracking-label); text-transform:uppercase; color:var(--text-faint); font-weight:600;}
+.field .req{color:var(--state-crit);}
+select, textarea, input[type=text], input[type=email]{appearance:none; width:100%; background:var(--bg-surface); color:var(--text-primary);
+  border:1px solid var(--border); border-radius:var(--radius); padding:8px 11px; font:inherit; font-size:var(--text-base);}
+select{background-image:linear-gradient(45deg,transparent 50%,var(--text-faint) 50%),linear-gradient(135deg,var(--text-faint) 50%,transparent 50%);
+  background-position:calc(100% - 15px) 52%, calc(100% - 10px) 52%; background-size:5px 5px; background-repeat:no-repeat; padding-right:30px;}
+textarea{resize:vertical; min-height:92px; line-height:1.5;}
+.field.bad select, .field.bad textarea, .field.bad input{border-color:var(--state-crit);}
+.hint{font-size:var(--text-sm); color:var(--text-faint);}
+.hint b{color:var(--text-secondary); font-weight:600;}
+
+.msg{display:flex; align-items:flex-start; gap:8px; padding:9px 12px; border-radius:var(--radius); font-size:12.5px; line-height:1.45;}
+.msg svg{flex:none; margin-top:2px;}
+.msg-crit{background:var(--state-crit-bg); color:var(--state-crit); border:1px solid var(--state-crit);}
+.msg-warn{background:var(--state-warn-bg); color:var(--state-warn); border:1px solid var(--state-warn);}
+.msg-info{background:var(--tint-blue); color:var(--text-primary); border:1px solid var(--border);}
+.msg b{font-weight:700;}
+
+.spin{width:14px; height:14px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:sp .7s linear infinite; flex:none; display:inline-block;}
+@keyframes sp{to{transform:rotate(360deg);}}
+@media (prefers-reduced-motion: reduce){.spin{animation:none;}}
+.skel{background:var(--bg-elevated); border-radius:6px; height:12px;}
+
+.toast{position:absolute; left:50%; top:80px; transform:translateX(-50%); background:var(--bg-elevated); border:1px solid var(--border);
+  color:var(--text-primary); padding:9px 16px; border-radius:var(--radius); font-size:12.5px; font-weight:600; box-shadow:var(--shadow);
+  z-index:300; max-width:88%; display:none;}
+.toast.show{display:block;}
+
+@media (min-width:1024px){
+  .shell{grid-template-columns:230px 1fr;}
+  .side{display:flex;}
+  .content{padding:var(--space-5) var(--space-6) 40px;}
+}
+@media (max-width:640px){
+  .searchbox{display:none;}
+  .harness{padding:8px 12px;}
+}
+
+/* ---- fleet query page ---- */
+.form{display:flex; flex-direction:column; gap:14px;}
+.form select, .form input{font-family:var(--font-mono); font-size:13px;}
+.form .kind{max-width:320px;}
+.filter{display:grid; grid-template-columns:minmax(0,1fr) minmax(0,160px) minmax(0,2fr) auto; gap:8px; align-items:center;}
+.row{display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center;}
+.pad{padding:10px 16px;}
+.runbar{display:flex; align-items:center; gap:12px; flex-wrap:wrap; padding-top:12px; border-top:1px solid var(--border);}
+.runbar .hint{flex:1; min-width:220px;}
+.search-hint{font-family:var(--font-mono); font-size:11px; color:var(--text-faint);}
+.head{display:flex; flex-wrap:wrap; gap:6px 10px; align-items:center; padding:12px 16px; font-size:var(--text-sm); color:var(--text-secondary);}
+.head h2{margin:0; font-size:var(--text-lg); color:var(--text-primary);}
+.twrap{overflow-x:auto; border-top:1px solid var(--border);}
+.tbl td{font-family:var(--font-mono); font-size:12px;}
+.dev{display:block; min-width:140px;}
+.dev a{color:var(--accent);}
+.dev .id{display:block; font-family:var(--font-mono); font-size:10.5px; color:var(--text-faint);}
+.group{border-top:1px solid var(--border); padding:10px 16px;}
+.group h3{display:flex; margin:0 0 6px; font-size:var(--text-sm);}
+.group ul{list-style:none; margin:0; padding:0;}
+.group li{display:flex; flex-wrap:wrap; gap:4px 14px; padding:6px 0; font-size:12.5px; color:var(--text-secondary);}
+.group li + li{border-top:1px solid var(--border);}
+.notice{padding:30px 16px; text-align:center;}
+[data-s]{display:none;}
+body.s-ready [data-s~="ready"],body.s-narrowed [data-s~="narrowed"],body.s-idle [data-s~="idle"],body.s-loading [data-s~="loading"],body.s-kinderr [data-s~="kinderr"],body.s-norole [data-s~="norole"],body.s-asking [data-s~="asking"],body.s-nomatch [data-s~="nomatch"],body.s-refused [data-s~="refused"],body.s-limit [data-s~="limit"],body.s-busy [data-s~="busy"],body.s-cancelled [data-s~="cancelled"]{display:revert;}
+body.s-ready .flexs[data-s~="ready"],body.s-narrowed .flexs[data-s~="narrowed"],body.s-idle .flexs[data-s~="idle"],body.s-loading .flexs[data-s~="loading"],body.s-kinderr .flexs[data-s~="kinderr"],body.s-norole .flexs[data-s~="norole"],body.s-asking .flexs[data-s~="asking"],body.s-nomatch .flexs[data-s~="nomatch"],body.s-refused .flexs[data-s~="refused"],body.s-limit .flexs[data-s~="limit"],body.s-busy .flexs[data-s~="busy"],body.s-cancelled .flexs[data-s~="cancelled"]{display:flex;}
+@media (max-width:780px){
+  .filter{grid-template-columns:1fr;}
+  .form .kind{max-width:none;}
+  .runbar .btn{width:100%; justify-content:center;}
+}
+</style>
+</head>
+<body class="s-ready">
+
+<div class="harness" role="group" aria-label="Mockup controls">
+  <span class="hl">Mockup · #6542 fleet query</span>
+  <div class="grp" id="stateGrp"><button data-state="ready" aria-pressed="true">Answer</button><button data-state="narrowed" aria-pressed="false">Narrowed</button><button data-state="idle" aria-pressed="false">First visit</button><button data-state="loading" aria-pressed="false">Loading kinds</button><button data-state="kinderr" aria-pressed="false">Kinds error</button><button data-state="norole" aria-pressed="false">No role</button><button data-state="asking" aria-pressed="false">Asking</button><button data-state="nomatch" aria-pressed="false">Nothing matched</button><button data-state="refused" aria-pressed="false">Refused 403</button><button data-state="limit" aria-pressed="false">Limit 429</button><button data-state="busy" aria-pressed="false">Busy 503</button><button data-state="cancelled" aria-pressed="false">Passkey cancelled</button></div>
+  <span class="sp"></span>
+  <div class="grp" id="themeGrp">
+    <button data-theme-mode="auto" aria-pressed="true">Auto</button>
+    <button data-theme-mode="light" aria-pressed="false">Light</button>
+    <button data-theme-mode="dark" aria-pressed="false">Dark</button>
+  </div>
+</div>
+
+<div class="shell">
+  <aside class="side">
+    <div class="logo"><b>CFGMS</b><i>controller</i></div>
+    <nav><a>Fleet</a><a class="active">Fleet query</a><a>Cases</a><a>Modules</a><a>Config</a></nav>
+  </aside>
+  <div class="main">
+    <div class="appbar"><span class="chipbtn">Tenant <b>acme-corp</b></span><span class="searchbox">Search…</span><span class="abspacer"></span><span class="avatar">JR</span></div>
+    <div class="content">
+      <div class="htitle"><div><h1>Fleet query</h1>
+        <p>Ask a question about the fleet. The controller answers from the facts it holds or asks the connected devices, by the kind of fact. Each question needs your passkey and is audited.</p></div></div>
+
+      <section class="panel">
+        <div class="pbody" data-s="loading"><div class="skel" style="height:36px"></div></div>
+        <div class="pbody row flexs" data-s="kinderr"><span><b>Could not load the kinds of question.</b> Failed to read the roles of the account</span><button class="btn-sec">Try again</button></div>
+        <div class="notice" data-s="norole"><h3>A role is needed</h3><p>This account may not ask any kind of question. Ask an administrator for a role that allows queries.</p></div>
+        <div class="pbody form flexs" data-s="ready narrowed idle asking nomatch refused limit busy cancelled">
+          <div class="field kind"><label for="kind">Fact kind</label><select id="kind"><option>os</option><option>uptime</option></select></div>
+          <span class="hint">Operating system name and version. Answered from stored facts.</span>
+          <div class="field"><span class="lbl">Filters</span>
+            <div class="filter"><select aria-label="Filter 1 column"><option>name</option></select><select aria-label="Filter 1 operator"><option>contains</option></select><input type="text" aria-label="Filter 1 value" value="server"><button class="btn-sec">Remove</button></div>
+            <div class="row"><button class="btn-sec">Add filter</button></div>
+          </div>
+          <div class="field"><span class="lbl">Devices</span>
+            <div data-s="ready idle asking nomatch refused limit busy cancelled"><input type="text" aria-label="Devices" value="tag:edge"><span class="search-hint">id: name: os: tag: dna.&lt;key&gt;:</span></div>
+            <div class="row flexs" data-s="narrowed"><b>3 devices of the last answer</b><button class="btn-sec">Use a selector instead</button></div>
+          </div>
+          <div class="msg msg-crit" data-s="refused"><span><b>Not asked.</b> Your roles do not allow this kind of question for these devices</span></div>
+          <div class="msg msg-crit" data-s="limit"><span><b>Question limit reached.</b> The query limit of your role is reached. Try again in 42 seconds.</span></div>
+          <div class="msg msg-crit" data-s="busy"><span><b>The controller could not take the question.</b> Too many questions are running on this controller, try again in a few seconds</span></div>
+          <div class="msg msg-crit" data-s="cancelled"><span><b>Not asked. The passkey check or tenant crossing was cancelled.</b></span></div>
+          <div class="runbar"><span class="hint">Questions only read. You confirm with your passkey.</span>
+            <span data-s="ready narrowed idle nomatch refused limit busy cancelled"><button class="btn">Ask</button></span>
+            <span data-s="asking"><button class="btn" disabled>Asking…</button></span></div>
+        </div>
+      </section>
+
+      <section class="panel" data-s="ready narrowed idle asking nomatch refused limit busy cancelled" aria-label="Answer">
+        <div class="head"><h2>Answer</h2>
+          <span data-s="idle">No question asked yet.</span>
+          <span data-s="refused limit busy cancelled">No answer.</span>
+          <span data-s="asking">Asking. The answer shows when every device is accounted for.</span>
+          <span data-s="ready narrowed"><b>10 devices · 3 with rows · 1 partial · 3 answered · 2 not reached · 1 failed · 1 no data · 1 not available · 1 refused</b> · Stored facts · asked 10:42 · os · tag:edge</span>
+          <span data-s="nomatch"><b>0 devices · 0 with rows</b> · Stored facts · asked 10:42 · os · tag:none</span>
+        </div>
+        <div class="notice" data-s="nomatch"><h3>No devices matched</h3><p>No device you can see matched, so nothing was asked.</p></div>
+        <div data-s="ready narrowed">
+          <div class="pad"><button class="btn-sec">Ask only these 3 devices</button></div>
+          <div class="twrap"><table class="tbl" aria-label="Rows"><thead><tr><th scope="col">Device</th><th scope="col">Age</th><th scope="col">version</th><th scope="col">name</th></tr></thead><tbody><tr><td><span class="dev"><a href="#">edge-a</a><span class="id">steward-0a1b2c3d</span></span></td><td>3h ago</td><td>12</td><td>Debian GNU/Linux</td></tr><tr><td><span class="dev"><a href="#">edge-a</a><span class="id">steward-5e6f7a8b</span></span></td><td>1h ago</td><td>11</td><td>Debian GNU/Linux</td></tr><tr><td><span class="dev"><a href="#">file-server</a><span class="id">steward-9c8b7a6f</span><span class="pill pill-warn">partial</span></span></td><td>time unknown</td><td>2025</td><td>Windows Server &lt;b&gt;</td></tr></tbody></table></div>
+          <section class="group"><h3><span class="pill pill-warn">Partial · 1</span></h3><ul><li><span class="dev"><a href="#">file-server</a><span class="id">steward-9c8b7a6f</span></span><span>1 rows · the controller cut the answer</span></li></ul></section><section class="group"><h3><span class="pill pill-neutral">Answered, no matching rows · 1</span></h3><ul><li><span class="dev"><a href="#">kiosk-1</a><span class="id">steward-11aa22bb</span></span><span>facts: 2h ago</span></li></ul></section><section class="group"><h3><span class="pill pill-warn">Not reached · 2</span></h3><ul><li><span class="dev"><a href="#">laptop-7</a><span class="id">steward-33cc44dd</span></span><span>last seen 1d ago</span></li><li><span class="dev"><a href="#">laptop-9</a><span class="id">steward-55ee66ff</span></span><span>no check-in recorded</span></li></ul></section><section class="group"><h3><span class="pill pill-crit">Failed · 1</span></h3><ul><li><span class="dev"><a href="#">db-1</a><span class="id">steward-77aa88bb</span></span><span>the stored data of this device cannot be read</span></li></ul></section><section class="group"><h3><span class="pill pill-neutral">No data · 1</span></h3><ul><li><span class="dev"><a href="#">new-host</a><span class="id">steward-99cc00dd</span></span><span></span></li></ul></section><section class="group"><h3><span class="pill pill-neutral">Not available · 1</span></h3><ul><li><span class="dev"><a href="#">mac-1</a><span class="id">steward-ab12cd34</span></span><span>the platform has no query for this kind</span></li></ul></section><section class="group"><h3><span class="pill pill-crit">Refused · 1</span></h3><ul><li><span class="dev"><a href="#">pay-1</a><span class="id">steward-ef56ab78</span></span><span>your roles do not allow this kind of question for these devices</span></li></ul></section>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<script>
+(function(){
+  var root = document.documentElement;
+  function press(grp, btn){ grp.querySelectorAll('button').forEach(function(b){ b.setAttribute('aria-pressed', b===btn ? 'true':'false'); }); }
+  var stateGrp = document.getElementById('stateGrp'), themeGrp = document.getElementById('themeGrp');
+  function setState(s){
+    document.body.className = 's-' + s;
+    var b = stateGrp.querySelector('[data-state="'+s+'"]'); if (b) press(stateGrp, b);
+  }
+  stateGrp.addEventListener('click', function(e){ var b = e.target.closest('button'); if (b) setState(b.dataset.state); });
+  themeGrp.addEventListener('click', function(e){ var b = e.target.closest('button'); if (!b) return; press(themeGrp, b);
+    if (b.dataset.themeMode === 'auto') root.removeAttribute('data-theme'); else root.setAttribute('data-theme', b.dataset.themeMode); });
+  var q = new URLSearchParams(location.search);
+  if (q.get('theme')) root.setAttribute('data-theme', q.get('theme'));
+  setState(q.get('state') || 'ready');
+})();
+</script>
+</body>
+</html>

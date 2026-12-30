@@ -1595,6 +1595,45 @@ needs `account:update`). Until it is used, a deleted person's triggers keep runn
 See [Workflow Triggers: when the owner's access changes](workflows.md#when-the-owners-access-changes)
 and [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up).
 
+## cfg query — Questions about the fleet
+
+A question names a kind of fact and filters. The controller picks the source by the kind:
+*stored* facts come from the DNA and tags it holds, and no device is contacted; *live* facts
+are asked of the connected devices. A question needs a role whose
+[query set](#cfg-query-set--query-sets) holds the kind. See
+[Questions about the fleet](../api/rest-api.md#questions-about-the-fleet) for the rules.
+
+```bash
+cfg query kinds
+cfg query os --selector all
+cfg query services --selector tenant:acme --where "status equals failed"
+cfg query os --device <device-id> --device <device-id>
+```
+
+`cfg query kinds` lists the kinds your roles allow, with their source, the platforms of each live
+kind, their columns and the operators.
+
+`cfg query <kind>` takes exactly one of `--selector`, `--device` (repeatable) and `--within`.
+`--where "<column> <operator> <value>"` is repeatable; the value may hold spaces and may be empty.
+The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` and `less`.
+
+To narrow in steps, save an answer with `--json` and ask only the devices that had rows:
+
+```bash
+cfg query services --selector tenant:acme --where "name equals sshd.service" --json > a.json
+cfg query processes --within a.json --where "name equals sshd"
+```
+
+`--within -` reads the answer from standard input.
+
+The first line of the text output counts the devices by outcome and names the source and the time
+of the question. One table holds the rows of all devices; `AGE` is the age of the facts of the
+device when the question was asked, or `time unknown`. Blocks after it list the devices that
+answered in part, answered with no matching rows, were not reached (with the time last seen),
+failed, have no data, cannot be asked on their platform, or that your roles do not allow you to
+ask. Every device of the answer is shown. When a role's question limit is reached, `cfg` says
+after how many seconds to try again.
+
 ## cfg query-set — Query Sets
 
 A query set names what a role may ask devices for. The controller uses the set of a role for

@@ -6,8 +6,8 @@ rules that every query passes, how a query reaches a device and where each part 
 code.
 
 **What works today.** A steward opens the live query stream and answers the queries of the
-catalog, when the signed osquery bundle is installed in its module cache. `POST
-/api/v1/osquery/query`, `cfg osquery query` and the web page give the rows. The path was run with
+catalog, when the signed osquery bundle is installed in its module cache. `cfg query`, the web page and
+`POST /api/v1/osquery/query` give the rows. The path was run with
 the real osquery binary on Linux only; the fleet suite in the merge queue
 (`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
 is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
