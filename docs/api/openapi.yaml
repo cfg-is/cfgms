@@ -2969,6 +2969,11 @@ paths:
                         type: array
                         items:
                           $ref: '#/components/schemas/QueryTable'
+                      risky_tables:
+                        type: array
+                        description: Risky tables. A query over one is refused on the platforms listed for it.
+                        items:
+                          $ref: '#/components/schemas/QueryRiskyTable'
                   timestamp:
                     type: string
                     format: date-time
@@ -8544,6 +8549,23 @@ components:
           type: array
           items:
             type: string
+
+    QueryRiskyTable:
+      type: object
+      properties:
+        name:
+          type: string
+        risks:
+          type: array
+          items:
+            type: object
+            properties:
+              platforms:
+                type: array
+                items:
+                  type: string
+              reason:
+                type: string
 
     PermissionCheckRequest:
       type: object

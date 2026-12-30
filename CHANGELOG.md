@@ -29,9 +29,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   passkey tap: **Publish a script version**, or **Publish a new version of** a selected script.
   `cfg` is not needed.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
-  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
-  (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
-  files, output and rows, and starts only the pinned osquery binary. `go run
+  inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a closed
+  or risky table (97 tables, and more on one platform) or an unreviewed table is refused with the
+  reason. A run has limits on time, memory, scratch files, output and rows, and starts only the
+  pinned osquery binary. `go run
   ./scripts/osquery-release bundle` builds the signed bundle from the official release files.
 - A Windows device reports its installed software as DNA, in a new fragment `host:software`
   (name, version and publisher of the programs installed for the whole machine; store apps and
@@ -57,7 +58,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
   and changing a role's set need a presence tap and are audited, changing a role's set needs
   a justification, and automation can do none of them. The set is stored and managed now; the
-  query workspace that follows enforces it.
+  query workspace that follows enforces it. `cfg query-set kinds` and
+  `GET /api/v1/rbac/query-sets/kinds` also list the risky tables with their reasons.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such

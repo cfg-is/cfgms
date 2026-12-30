@@ -108,10 +108,13 @@ var querySetShowCmd = &cobra.Command{
 
 var querySetKindsCmd = &cobra.Command{
 	Use:   "kinds",
-	Short: "List the fact kinds and safe tables a query set can hold",
+	Short: "List the fact kinds and safe tables a query set can hold, and the risky tables",
 	Long: `List the fact kinds and safe tables a query set can hold. COMMAND LINES marks a table
 that is not private but shows command lines or script text, where people put passwords: a
-set with raw queries (--allow-raw) opens them with the table.`,
+set with raw queries (--allow-raw) opens them with the table.
+
+The risky tables are listed with their reasons. A query over a risky table is refused on the
+platforms shown for it, and a set cannot hold a table that is safe on no platform.`,
 	Args: cobra.NoArgs,
 	RunE: runQuerySetKinds,
 }
@@ -341,6 +344,13 @@ func runQuerySetKinds(cmd *cobra.Command, _ []string) error {
 			CommandLines     bool `json:"command_lines"`
 			Platforms        []string
 		} `json:"tables"`
+		RiskyTables []struct {
+			Name  string
+			Risks []struct {
+				Platforms []string
+				Reason    string
+			}
+		} `json:"risky_tables"`
 	}
 	if err := decodeAccountData(bytes.NewReader(raw), &catalog); err != nil {
 		return err
@@ -358,6 +368,15 @@ func runQuerySetKinds(cmd *cobra.Command, _ []string) error {
 		_, _ = fmt.Fprintf(w, "%s\t%t\t%t\t%t\t%s\n", triggerText(table.Name), table.Minimal, table.Private, table.CommandLines,
 			triggerCell(strings.Join(table.Platforms, ",")))
 	}
+	_, _ = fmt.Fprintln(w, "\t\t")
+	_, _ = fmt.Fprintln(w, "RISKY TABLE\tRISKY ON\tREASON")
+	for _, table := range catalog.RiskyTables {
+		for _, risk := range table.Risks {
+			_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", triggerText(table.Name), triggerCell(strings.Join(risk.Platforms, ",")),
+				triggerText(risk.Reason))
+		}
+	}
+	_, _ = fmt.Fprintln(w, "A query over a risky table is refused on these platforms; a set cannot hold one that is safe nowhere.")
 	return w.Flush()
 }
 

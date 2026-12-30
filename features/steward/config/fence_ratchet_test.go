@@ -191,6 +191,25 @@ func TestFenceRatchet_SaveNeverLowersPersistedTerm(t *testing.T) {
 	assert.Equal(t, uint64(11), highestTermSeen)
 }
 
+// The commands of one term each call Save; only the first one writes the file.
+func TestFenceRatchet_SaveOfTheStoredTermWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	r := NewFenceRatchet(dir)
+	require.NoError(t, r.Save(true, 9))
+	before, err := os.Stat(r.filePath())
+	require.NoError(t, err)
+
+	require.NoError(t, r.Save(true, 9))
+	after, err := os.Stat(r.filePath())
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(before, after), "a write replaces the file")
+
+	require.NoError(t, r.Save(true, 10))
+	_, term, err := NewFenceRatchet(dir).Load()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(10), term)
+}
+
 // TestFenceRatchet_SaveGuardSeedsFromDisk verifies the monotonic guard holds for a
 // FenceRatchet whose first call is Save rather than Load — the state after a
 // startup Load that failed. The guard must consult disk before overwriting it.
