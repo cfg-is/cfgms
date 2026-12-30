@@ -26,8 +26,9 @@ func NewMemoryQuery(provider StewardProvider) *MemoryQuery {
 func (q *MemoryQuery) Search(_ context.Context, filter Filter) ([]StewardResult, error) {
 	all := q.provider.GetAllStewards()
 	results := make([]StewardResult, 0, len(all))
+	ids := idSet(filter)
 	for _, s := range all {
-		if matchesFilter(s, filter) {
+		if matchesFilter(s, filter, ids) {
 			results = append(results, toStewardResult(s))
 		}
 	}
@@ -38,16 +39,28 @@ func (q *MemoryQuery) Search(_ context.Context, filter Filter) ([]StewardResult,
 func (q *MemoryQuery) Count(_ context.Context, filter Filter) (int, error) {
 	all := q.provider.GetAllStewards()
 	count := 0
+	ids := idSet(filter)
 	for _, s := range all {
-		if matchesFilter(s, filter) {
+		if matchesFilter(s, filter, ids) {
 			count++
 		}
 	}
 	return count, nil
 }
 
-// matchesFilter returns true if s satisfies all non-empty filter fields.
-func matchesFilter(s StewardData, f Filter) bool {
+// idSet returns the IDs of the filter as a set: a filter can name thousands of stewards,
+// and each steward of the fleet is looked up in it.
+func idSet(f Filter) map[string]struct{} {
+	ids := make(map[string]struct{}, len(f.IDs))
+	for _, id := range f.IDs {
+		ids[id] = struct{}{}
+	}
+	return ids
+}
+
+// matchesFilter returns true if s satisfies all non-empty filter fields. ids is the idSet
+// of f.
+func matchesFilter(s StewardData, f Filter, ids map[string]struct{}) bool {
 	attrs := s.DNAAttributes
 	if attrs == nil {
 		attrs = map[string]string{}
@@ -56,7 +69,7 @@ func matchesFilter(s StewardData, f Filter) bool {
 	if f.DeviceID != "" && s.ID != f.DeviceID {
 		return false
 	}
-	if len(f.IDs) > 0 && !slices.Contains(f.IDs, s.ID) {
+	if _, named := ids[s.ID]; len(f.IDs) > 0 && !named {
 		return false
 	}
 	if f.TenantID != "" && s.TenantID != f.TenantID {

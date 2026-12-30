@@ -60,6 +60,16 @@ func oneRow(t *testing.T, name string, dna *common.DNA) map[string]string {
 	return rows[0]
 }
 
+func TestStoredFacts_OneNameForAVirtualizationPlatform(t *testing.T) {
+	for reported, want := range map[string]string{
+		"microsoft": "hyperv", "hyperv": "hyperv", "oracle": "virtualbox", "virtualbox": "virtualbox",
+		"kvm": "kvm", "none": "none", "": "",
+	} {
+		row := oneRow(t, "hardware", gathered(t, map[string]string{"system_manufacturer": "acme-corp", "virtualization_type": reported}))
+		assert.Equal(t, want, row["virtualization_type"], reported)
+	}
+}
+
 func TestStoredFactsGathered(t *testing.T) {
 	linux := gathered(t, map[string]string{
 		"os": "linux", "hostname": "host-1", "os_name": "Distro", "os_version": "22.04 LTS",

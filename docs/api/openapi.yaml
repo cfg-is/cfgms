@@ -8682,8 +8682,8 @@ components:
           type: boolean
           description: >-
             The set allows raw queries: a caller with the set may write one, a person or an
-            agent account alike. API keys and scripts may not. Stored now; the query
-            workspace that follows enforces it.
+            agent account alike. API keys and scripts may not. The value is stored; no
+            route uses it.
         version:
           type: integer
           format: int64

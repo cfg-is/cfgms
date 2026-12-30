@@ -1393,7 +1393,8 @@ The body has at most 1 MiB and no other field. Deregistered and revoked stewards
 
 Text operators ignore the case of ASCII letters only, and `%` and `_` stand for themselves. A
 number is an optional minus sign and digits with an optional decimal point between digits. A
-missing value is the empty text.
+value that the device did not report is the empty text, which passes `not_equals`. A platform
+does not report every column of the stored kinds.
 
 To narrow an answer, send the `device_id` values of the devices that have rows as `devices`,
 with one more filter or another kind. The controller keeps nothing between the requests.
@@ -1440,8 +1441,9 @@ configured on this node.
 Every device that matched has one entry, ordered by hostname and then id, and
 `answered + partial + not_reached + not_available + no_data + failed + refused` equals
 `devices`. `with_rows` counts the entries with at least one row. `unknown_ids` counts the ids
-in `devices` that named no device for this caller. `observed_at` is the time of a stored fact,
-or the time a live answer came. `last_seen` is present when a heartbeat is on record.
+in `devices` that named no device for this caller. `observed_at` is the time a live answer
+came. For a stored kind it is the time of the DNA collection that gave the facts, and for
+`custom_properties` the time the tags were last changed. `last_seen` is present when a heartbeat is on record.
 
 | Outcome | Meaning |
 |---------|---------|
@@ -1449,7 +1451,7 @@ or the time a live answer came. `last_seen` is present when a heartbeat is on re
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device |
 | `not_reached` | Live kind: the device has no open query stream on this node |
 | `not_available` | Live kind: the platform has no query for the kind, or is not known |
-| `no_data` | Stored kind: the controller holds no such fact |
+| `no_data` | Stored kind: the controller holds no such fact. A device without custom properties is `answered` with no rows |
 | `failed` | Any other end; `reason` says which. The work on the devices ends 12 seconds after the request started |
 | `refused` | The query sets do not allow the kind in the tenant of the device |
 

@@ -31,6 +31,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/tagstore"
 	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	stewarddna "github.com/cfgis/cfgms/features/steward/dna"
+	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	entitygraphtypes "github.com/cfgis/cfgms/pkg/entitygraph/types"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -234,7 +235,7 @@ func TestFleetQuery_StoredFactsWithoutAskingAnyDevice(t *testing.T) {
 	assert.Zero(t, got.Summary.UnknownIDs)
 
 	got = answered(t, postFleetQuery(t, server, person, byIDs("custom_properties", []string{"d-a", "d-off", "d-none"})))
-	assert.Equal(t, map[string]string{"d-a": "answered", "d-off": "answered", "d-none": "no_data"}, got.outcomes())
+	assert.Equal(t, map[string]string{"d-a": "answered", "d-off": "answered", "d-none": "answered"}, got.outcomes())
 	assert.Equal(t, []map[string]string{{"name": "db"}, {"name": "prod"}}, got.Devices[0].Rows)
 }
 
@@ -258,6 +259,31 @@ func TestFleetQuery_AStoredRecordThatCannotBeReadHasFailed(t *testing.T) {
 	got := answered(t, postFleetQuery(t, server, person, byIDs("os", []string{"d-a"})))
 	assert.Equal(t, map[string]string{"d-a": "failed"}, got.outcomes())
 	assert.Equal(t, "the stored data of this device cannot be read", got.Devices[0].Reason)
+}
+
+func TestFleetQuery_AStoreThatFailsGivesNoErrorTextToTheCaller(t *testing.T) {
+	server, person := fqServer(t, fqDevice("d-a", asMSPA, "linux"))
+	fqStored(t, server, nil, map[string][]string{"d-a": {"prod"}})
+	require.NoError(t, server.controllerService.TagStore().Close())
+
+	got := answered(t, postFleetQuery(t, server, person, byIDs("custom_properties", []string{"d-a"})))
+	assert.Equal(t, map[string]string{"d-a": "failed"}, got.outcomes())
+	assert.Equal(t, "the stored data of this device cannot be read", got.Devices[0].Reason)
+}
+
+func TestFleetQuery_APanicGivesThePlaceBack(t *testing.T) {
+	server, person := fqServer(t)
+	fqStored(t, server, nil, nil)
+	question, err := stewardosquery.NewQuestion("os", nil)
+	require.NoError(t, err)
+	assert.Panics(t, func() {
+		_, _, _ = server.answerFleetQuestion(context.Background(), fleetQuestion{
+			asker: askerOf(t, server, person), actorType: business.AuditUserTypeHuman, question: question,
+			devices: []fleet.StewardResult{{ID: "d-a", TenantID: asMSPA, OS: "linux"}}, started: time.Now(),
+			origin: func(*audit.AuditEventBuilder) { panic("simulated") },
+		})
+	})
+	assert.Zero(t, server.storedQuestions.Load())
 }
 
 func uptimeAnswer(req *transportpb.OsqueryQueryRequest) *transportpb.OsqueryQueryResponse {

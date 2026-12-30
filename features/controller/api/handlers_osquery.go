@@ -567,7 +567,7 @@ const (
 	// this controller node, and storedReadBatch the devices whose facts one of them holds
 	// at once: the whole DNA of a device is read for the few values of one kind.
 	maxStoredQuestions = 8
-	storedReadBatch    = 1000
+	storedReadBatch    = 250
 	// questionTime bounds the work of one question on devices or stored facts, from the
 	// start of the request. It is below the write timeout of the server.
 	questionTime        = 12 * time.Second
@@ -616,7 +616,7 @@ type fleetQuestion struct {
 // then reads stored facts or asks devices. release is never nil on success: the
 // caller calls it when it no longer holds the answer. The errors are those above,
 // an *osquery.UnaskableValueError, or an internal one.
-func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (_ *stewardosquery.FleetAnswer, release func(), _ error) {
+func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (answered *stewardosquery.FleetAnswer, release func(), _ error) {
 	kind, err := stewardosquery.LookupFactKind(q.question.Kind)
 	if err != nil {
 		return nil, nil, err
@@ -638,14 +638,21 @@ func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (_ *s
 	if err != nil {
 		return nil, nil, err
 	}
+	giveBack := release
+	defer func() {
+		if answered == nil { // an error or a panic: the caller has no place to give back
+			giveBack()
+		}
+	}()
+
 	if err := s.auditFleetQuestion(ctx, q, kind); err != nil {
 		s.logger.Error("Question refused: the audit record could not be stored",
 			"error", logging.SanitizeLogValue(err.Error()))
-		release()
 		return nil, nil, errQuestionNotAudited
 	}
 
-	// In the order of the answer, so that the same devices are cut by the budget.
+	// In the order of the answer: a stored question that reaches its budget always cuts
+	// the same devices.
 	slices.SortFunc(allowed, func(a, b fleet.StewardResult) int {
 		return cmp.Or(cmp.Compare(a.Hostname, b.Hostname), cmp.Compare(a.ID, b.ID))
 	})
@@ -770,6 +777,8 @@ func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, kind s
 		}
 		return 0
 	})
+	auditCtx, cancel := detachedAuditContext(ctx) // one time limit for all records
+	defer cancel()
 	for _, tenantID := range tenants {
 		ids := make([]string, 0, maxAuditDeviceIDs)
 		for _, id := range devices[tenantID][:min(len(devices[tenantID]), maxAuditDeviceIDs)] {
@@ -791,10 +800,7 @@ func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, kind s
 		if q.origin != nil {
 			q.origin(event)
 		}
-		auditCtx, cancel := detachedAuditContext(ctx)
-		err := s.auditManager.RecordEventDurable(auditCtx, event)
-		cancel()
-		if err != nil {
+		if err := s.auditManager.RecordEventDurable(auditCtx, event); err != nil {
 			return err
 		}
 	}
@@ -836,13 +842,20 @@ func (s *Server) readStoredQuestion(ctx context.Context, devices []fleet.Steward
 	entries := make([]stewardosquery.DeviceAnswer, 0, len(devices))
 	for batch := range slices.Chunk(devices, storedReadBatch) {
 		sources, unreadable, err := s.storedSources(ctx, batch, kind)
+		if err != nil && ctx.Err() == nil {
+			s.logger.Error("Stored facts of a question could not be read",
+				"kind", kind.Name, "devices", len(batch), "error", logging.SanitizeLogValue(err.Error()))
+			err = stewardosquery.ErrStoredUnreadable
+		} else if err != nil {
+			err = context.Cause(ctx)
+		}
 		for _, device := range batch {
 			entry := newDeviceAnswer(device, kind.Source)
 			switch {
 			case err != nil:
 				entry.SetFailed(err)
 			case unreadable[device.ID]:
-				entry.SetUnreadable()
+				entry.SetFailed(stewardosquery.ErrStoredUnreadable)
 			default:
 				entry.SetStored(question, sources[device.ID], budget)
 			}
@@ -853,7 +866,7 @@ func (s *Server) readStoredQuestion(ctx context.Context, devices []fleet.Steward
 }
 
 // storedSources returns what the controller has stored of the devices for a kind, and
-// those whose record cannot be read. The only error is the cause of a ctx that ended.
+// those whose record cannot be read.
 func (s *Server) storedSources(ctx context.Context, devices []fleet.StewardResult, kind stewardosquery.FactKind) (
 	map[string]*stewardosquery.StoredSource, map[string]bool, error) {
 	ids := make([]string, len(devices))
@@ -865,7 +878,13 @@ func (s *Server) storedSources(ctx context.Context, devices []fleet.StewardResul
 	if kind.Name == "custom_properties" {
 		tagged, err := s.controllerService.StoredTagsOf(ctx, ids)
 		if err != nil {
-			return nil, nil, cmp.Or(context.Cause(ctx), err)
+			return nil, nil, err
+		}
+		if s.controllerService.TagStore() != nil {
+			// A device without an entry has no custom property.
+			for _, id := range ids {
+				sources[id] = &stewardosquery.StoredSource{Tags: []string{}}
+			}
 		}
 		for id, entry := range tagged {
 			unreadable[id] = entry.Unreadable
@@ -875,7 +894,7 @@ func (s *Server) storedSources(ctx context.Context, devices []fleet.StewardResul
 	}
 	stored, err := s.controllerService.StoredDNAOf(ctx, ids)
 	if err != nil {
-		return nil, nil, cmp.Or(context.Cause(ctx), err)
+		return nil, nil, err
 	}
 	for id, record := range stored {
 		unreadable[id] = record.Unreadable

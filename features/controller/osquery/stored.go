@@ -66,7 +66,7 @@ type StoredSource struct {
 }
 
 // StoredFacts returns the rows of a stored fact kind of one device, keyed by the
-// column names of the kind, and the time the facts were observed. Every column
+// column names of the kind, and the time of the DNA collection they are from. Every column
 // is present and is empty when the device reported no value.
 //
 // The kind custom_properties comes from the operator tags: one row per tag, in
@@ -178,8 +178,20 @@ func hardwareRow(a attributes, _ string) map[string]string {
 		"serial_number":       a.first("system_serial_number", "hardware_serial"),
 		"bios_vendor":         a.first("bios_vendor", "bios_manufacturer"),
 		"bios_version":        a["bios_version"],
-		"virtualization_type": a["virtualization_type"],
+		"virtualization_type": virtualizationType(a["virtualization_type"]),
 	}
+}
+
+// virtualizationType gives a platform one name: the Linux gatherer passes on the names
+// of systemd, which differ from those of the Windows gatherer for two platforms.
+func virtualizationType(reported string) string {
+	switch reported {
+	case "microsoft":
+		return "hyperv"
+	case "oracle":
+		return "virtualbox"
+	}
+	return reported
 }
 
 func cpuRow(a attributes, _ string) map[string]string {

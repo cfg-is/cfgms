@@ -43,7 +43,7 @@ func (e *NoPlatformQueryError) Error() string {
 }
 
 // UnaskableValueError says that the query check refuses the value of a filter
-// because of its spelling. Its text does not repeat the value.
+// because of its spelling.
 type UnaskableValueError struct {
 	Column string
 	reason error

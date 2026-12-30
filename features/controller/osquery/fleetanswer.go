@@ -32,6 +32,9 @@ var (
 	// ErrPlatformUnknown is the error of a device whose operating system is not
 	// known. The tables differ per platform, so no query can be checked for it.
 	ErrPlatformUnknown = errors.New("the operating system of the steward is not known yet")
+	// ErrStoredUnreadable says that what the controller has stored for a device could
+	// not be read.
+	ErrStoredUnreadable = errors.New("the stored data of this device cannot be read")
 	// ErrQuestionTimeLimit is the cause of a context that ended because the
 	// work of a question reached its time limit.
 	ErrQuestionTimeLimit = errors.New("the time limit of the question was reached before there was an answer for the device")
@@ -168,7 +171,7 @@ func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budge
 		d.Outcome = DeviceNoData
 		return
 	case err != nil:
-		d.SetUnreadable()
+		d.SetFailed(ErrStoredUnreadable)
 		return
 	}
 	d.Outcome = DeviceAnswered
@@ -204,13 +207,7 @@ func matching(q Question, kind FactKind, rows []map[string]string) Table {
 	return table
 }
 
-// SetUnreadable marks an entry whose stored data cannot be read.
-func (d *DeviceAnswer) SetUnreadable() {
-	d.Outcome, d.Reason = DeviceFailed, "the stored data of this device cannot be read"
-}
-
-// SetFailed marks an entry of a question whose work ended with err before there was an
-// answer for the device.
+// SetFailed marks an entry without an answer because of err. Its text goes to the caller.
 func (d *DeviceAnswer) SetFailed(err error) {
 	d.Outcome, d.Reason = DeviceFailed, logging.SanitizeLogValue(err.Error())
 }
