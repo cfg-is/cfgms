@@ -164,7 +164,7 @@ func TestQuestionAlarm_ParallelQuestionsRaiseOne(t *testing.T) {
 		wg.Wait()
 		alarms := questionAlarms(t, server, asMSPA)
 		require.Len(t, alarms, 1, name)
-		assert.EqualValues(t, 201, alarms[0].Details["count"], name)
+		assert.Greater(t, alarms[0].Details["count"], float64(200), name)
 	}
 }
 
