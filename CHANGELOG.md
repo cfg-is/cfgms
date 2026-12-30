@@ -812,6 +812,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
   pull until that DNA can be read again or the steward syncs its DNA.
 
+- A Windows device without `wmic` reports the processor name, manufacturer, clock speed and core
+  counts and the total memory in its DNA (Epic #6542). On a Windows host with more than one
+  processor socket the core counts are the sum over all sockets, and with `wmic` the processor
+  manufacturer and the clock speed are no longer exchanged. With `wmic`, a comma in the
+  processor or BIOS texts or in the manufacturer or model of the computer no longer moves values into
+  other attributes. Windows and macOS devices report the
+  serial number of the machine (`system_serial_number`), and macOS devices the manufacturer
+  (`system_manufacturer`). `system_serial_number` is left out when it holds only
+  zeros or one of eight known placeholder texts of firmware, such as "To Be Filled By O.E.M.".
+
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
   heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry
   read of the node waited for that write. The DNA syncs of one steward still run one after the
