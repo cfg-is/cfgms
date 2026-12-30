@@ -51,6 +51,11 @@ var textConditions = map[Operator]string{
 
 var numberSigns = map[Operator]string{OpGreater: ">", OpLess: "<"}
 
+// Operators returns every operator.
+func Operators() []Operator {
+	return []Operator{OpEquals, OpNotEquals, OpContains, OpStartsWith, OpGreater, OpLess}
+}
+
 func (op Operator) numeric() bool { return numberSigns[op] != "" }
 
 func (op Operator) known() bool { return op.numeric() || textConditions[op] != "" }
