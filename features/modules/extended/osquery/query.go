@@ -9,8 +9,12 @@ import "errors"
 type Verdict int
 
 const (
-	// VerdictBlocked is the zero value, so an incomplete entry is refused.
-	VerdictBlocked Verdict = iota
+	// VerdictClosed is the strictest verdict. It is the zero value, so an
+	// incomplete entry is refused.
+	VerdictClosed Verdict = iota
+	// VerdictRisky marks a table that returns or does something sensitive, which
+	// the reason names. CheckQuery refuses it.
+	VerdictRisky
 	// VerdictSafe marks a table that a set may hold.
 	VerdictSafe
 )
@@ -18,7 +22,7 @@ const (
 // TableReview is the recorded review of one osquery table. See tables.go.
 type TableReview struct {
 	Verdict Verdict
-	// Reason says why a blocked table is blocked.
+	// Reason says why a closed table is closed, or what is risky about a risky one.
 	Reason string
 	// Private marks a safe table that shows what a person did or keeps, or text
 	// in which people put secrets.

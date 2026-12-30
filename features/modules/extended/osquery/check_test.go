@@ -324,13 +324,29 @@ var acceptedSteering = []string{
 	"wifi_networks.last_connected", "wifi_networks.passpoint", "wifi_networks.roaming", "wifi_networks.auto_login",
 	"wifi_networks.disabled",
 	"windows_security_center.antispyware",
+	// Risky tables: the reason of the table covers what these columns do.
+	"augeas.path", "augeas.node", "authorized_keys.uid",
+	"chrome_extensions.key", "chrome_extensions.manifest_json", "chrome_extensions.optional_permissions_json",
+	"chrome_extensions.permissions_json",
+	"device_file.device", "device_file.partition", "device_file.path",
+	"device_hash.device", "device_hash.partition", "device_hash.inode", "device_partitions.device",
+	"extended_attributes.path", "extended_attributes.directory", "file.path", "file.directory",
+	"hash.path", "hash.directory", "keychain_items.path",
+	"magic.path", "magic.magic_db_files",
+	"mdls.path", "mdls.valuetype", "nvram.name", "package_bom.path", "plist.path",
+	"registry.key", "shell_history.uid", "signature.path", "signature.hash_resources", "signature.hash_executable",
+	"ssh_configs.uid", "system_controls.oid", "system_controls.subsystem", "system_profiler.data_type",
+	"yara_file.path", "yara_file.sig_group", "yara_file.sigrule",
+	"yara_process.pid", "yara_process.sig_group", "yara_process.sigrule",
 }
 
 // unmarkedSteering pins the NoName columns that the schema does not mark as
 // steering, so that none of them gets lost.
 var unmarkedSteering = []string{
 	"ai_agent_skills.directory", "apps.path", "deb_package_files.package",
+	"lxd_images.id", "lxd_instances.name", "ycloud_instance_metadata.metadata_endpoint",
 	"homebrew_packages.path", "launchd.path", "npm_packages.directory", "npm_packages.path", "python_packages.directory",
+	"preferences.domain",
 }
 
 func TestReviewedColumnsArePinned(t *testing.T) {
@@ -351,8 +367,8 @@ func TestReviewedColumnsArePinned(t *testing.T) {
 	var stricter []string
 	for platform, reviews := range platformReviews {
 		for table, review := range reviews {
-			if review.Verdict == VerdictBlocked {
-				stricter = append(stricter, platform+"."+table)
+			if review.Verdict != VerdictSafe {
+				stricter = append(stricter, platform+"."+table+" "+verdictNames[review.Verdict])
 				continue
 			}
 			for _, c := range review.NoRead {
@@ -361,14 +377,17 @@ func TestReviewedColumnsArePinned(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, []string{
-		"linux.groups", "linux.user_groups",
-		"windows.ai_agent_skills", "windows.certificates", "windows.firefox_addons", "windows.jetbrains_plugins", "windows.npm_packages",
+		"linux.groups risky", "linux.user_groups risky",
+		"windows.ai_agent_skills risky", "windows.certificates risky", "windows.firefox_addons risky",
+		"windows.jetbrains_plugins risky", "windows.npm_packages risky",
 		"windows.processes.path", "windows.processes.on_disk",
-		"windows.python_packages", "windows.startup_items", "windows.user_ssh_keys", "windows.vscode_extensions",
+		"windows.python_packages risky", "windows.startup_items risky", "windows.user_ssh_keys risky", "windows.vscode_extensions risky",
+		"windows.device_file closed", "windows.device_hash closed", "windows.device_partitions closed", "windows.file closed",
+		"windows.hash closed", "windows.yara_file closed", "windows.yara_process closed",
 	}, stricter)
 	// A user name of the query reaches the directory server only through these two.
 	assert.Contains(t, tableReviews["users"].NoName, "include_remote")
-	assert.Equal(t, VerdictBlocked, tableReviews["shadow"].Verdict)
+	assert.Equal(t, VerdictClosed, tableReviews["shadow"].Verdict)
 }
 
 // refusedColumns returns the columns of a table that no query may name, from
@@ -535,30 +554,55 @@ func requireHiddenRefused(t *testing.T, platform string, allowed []string, table
 	}
 }
 
-func TestCheckQuery_BlockedTables(t *testing.T) {
+// closedTables pins by name which tables the general list closes.
+var closedTables = strings.Fields(`
+	apparmor_events authenticode bpf_process_events bpf_socket_events carves chocolatey_packages curl
+	curl_certificate disk_events dns_lookup_events es_process_events es_process_file_events example file_events
+	hardware_events lxd_instance_config lxd_instance_devices mdfind ntfs_acl_permissions ntfs_journal_events osquery_events osquery_extensions osquery_flags
+	osquery_packs osquery_registry osquery_schedule powershell_events process_etw_events process_events
+	process_file_events programs prometheus_metrics seccomp_events selinux_events shadow socket_events
+	syslog_events user_events user_interaction_events windows_crashes windows_eventlog windows_events windows_search yara_events`)
+
+// Every table that is not safe is refused to a caller who allows everything,
+// with its verdict and reason.
+func TestCheckQuery_ClosedAndRiskyTables(t *testing.T) {
 	schema := testSchema(t)
-	allowed := slices.Sorted(maps.Keys(schema)) // the caller cannot unblock a table
-	everywhere, onOne := 0, 0
+	allowed := slices.Sorted(maps.Keys(schema))
+	var closed []string
 	for table, general := range tableReviews {
-		if general.Verdict == VerdictBlocked {
-			everywhere++
+		if general.Verdict == VerdictClosed {
+			closed = append(closed, table)
 		}
 		for _, platform := range schema[table].Platforms {
 			review, ok := ReviewOf(platform, table)
 			require.True(t, ok)
 			if review.Verdict == VerdictSafe {
-				require.Equal(t, VerdictSafe, general.Verdict, "%s: a platform entry may only be stricter", table)
 				continue
 			}
-			if general.Verdict == VerdictSafe {
-				onOne++
-			}
 			assert.NotContains(t, TablesForPlatform(platform), table)
-			requireHiddenRefused(t, platform, allowed, table, "the table "+table+" is blocked: "+review.Reason)
+			requireHiddenRefused(t, platform, allowed, table,
+				"the table "+table+" is "+verdictNames[review.Verdict]+": "+review.Reason)
 		}
 	}
-	assert.Equal(t, 97, everywhere)
-	assert.Equal(t, 11, onOne) // 2 on Linux, 9 on Windows
+	assert.ElementsMatch(t, closedTables, closed)
+}
+
+func TestCheckQuery_RiskyOnOnePlatformOnly(t *testing.T) {
+	allowed := []string{"startup_items"}
+	_, err := CheckQuery("linux", allowed, "SELECT 1 FROM startup_items")
+	require.NoError(t, err)
+	_, err = CheckQuery("windows", allowed, "SELECT 1 FROM startup_items")
+	require.ErrorIs(t, err, ErrQueryRefused)
+	assert.Contains(t, err.Error(), "the table startup_items is risky: "+reasonUserPath)
+}
+
+func TestCheckQuery_RemovedEntryIsRefused(t *testing.T) {
+	review := tableReviews["uptime"]
+	delete(tableReviews, "uptime")
+	defer func() { tableReviews["uptime"] = review }()
+	_, err := CheckQuery("linux", []string{"uptime"}, "SELECT days FROM uptime")
+	require.ErrorIs(t, err, ErrQueryRefused)
+	assert.Contains(t, err.Error(), "does not exist or was not reviewed")
 }
 
 // A subquery can be compiled twice for each level around it, so this shape once

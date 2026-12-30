@@ -2884,6 +2884,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: The query set of the role was changed in between (VERSION_CONFLICT)
+        '503':
+          description: 'AUDIT_UNAVAILABLE: nothing was changed'
 
   /rbac/roles/{id}/query-limit:
     put:
@@ -2951,6 +2953,8 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: The query limit of the role was changed in between (QUERY_LIMIT_CONFLICT)
+        '503':
+          description: 'AUDIT_UNAVAILABLE: nothing was changed'
 
   /rbac/query-sets:
     get:
@@ -3012,7 +3016,7 @@ paths:
 
   /rbac/query-sets/kinds:
     get:
-      summary: List fact kinds and safe tables
+      summary: List fact kinds, safe tables and risky tables
       description: The catalogue from which a query set is built
       operationId: listQueryFactKinds
       tags:
@@ -3036,6 +3040,11 @@ paths:
                         type: array
                         items:
                           $ref: '#/components/schemas/QueryTable'
+                      risky_tables:
+                        type: array
+                        description: Risky tables. A query over one is refused on the platforms listed for it.
+                        items:
+                          $ref: '#/components/schemas/QueryRiskyTable'
                   timestamp:
                     type: string
                     format: date-time
@@ -8622,6 +8631,23 @@ components:
           type: array
           items:
             type: string
+
+    QueryRiskyTable:
+      type: object
+      properties:
+        name:
+          type: string
+        risks:
+          type: array
+          items:
+            type: object
+            properties:
+              platforms:
+                type: array
+                items:
+                  type: string
+              reason:
+                type: string
 
     PermissionCheckRequest:
       type: object

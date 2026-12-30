@@ -18,6 +18,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/steward/commands"
+	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/pkg/cert"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
@@ -187,6 +188,11 @@ func TestSignedCommand_BeforeTheFirstManifest_RunsOnceItIsFetched(t *testing.T) 
 	h.manifests.release()
 	assert.True(t, h.ran(20*time.Second, "early-1", "early-2"))
 	assert.Equal(t, int64(1), h.manifests.arrived.Load(), "both commands waited for the fetch that was running")
+	// The client saves the term after the script was started, which can be after its last event.
+	require.Eventually(t, func() bool {
+		saved, term, err := stewardconfig.NewFenceRatchet(h.client.certStoreDir).Load()
+		return err == nil && saved && term == 9
+	}, 30*time.Second, 5*time.Millisecond, "the term of the commands is saved")
 }
 
 // The control plane holds the commands that arrive before the client subscribes and then

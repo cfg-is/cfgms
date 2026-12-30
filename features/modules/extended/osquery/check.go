@@ -43,7 +43,7 @@ func show(word string) string {
 //   - It is one SELECT, with at most 8 SELECTs in all and 4 inside each other.
 //     Keywords and functions come from fixed lists.
 //   - Each table is reviewed as safe, exists on the platform and is in
-//     allowedTables.
+//     allowedTables. A risky table and a closed one are refused in every case.
 //   - Columns that steer what a table reads (NoName in the review) are not named,
 //     as a column, an alias or a string, and get no other name.
 //   - Columns that no query may read (NoRead) are not named either, and a query over
@@ -127,8 +127,10 @@ func checkTable(name string, exists bool, platform string, allowed []string) err
 	switch {
 	case !reviewed:
 		return refuse("the table %s does not exist or was not reviewed", show(name))
+	case review.Verdict == VerdictRisky:
+		return refuse("the table %s is risky: %s", show(name), review.Reason)
 	case review.Verdict != VerdictSafe:
-		return refuse("the table %s is blocked: %s", show(name), review.Reason)
+		return refuse("the table %s is closed: %s", show(name), review.Reason)
 	case !exists:
 		return refuse("the table %s does not exist on %s", show(name), platform)
 	case !slices.ContainsFunc(allowed, func(a string) bool { return strings.EqualFold(a, name) }):
