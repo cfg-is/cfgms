@@ -601,11 +601,16 @@ $tokenFile = Join-Path $dir "registration-token.txt"
 Set-Content -Path $tokenFile -Value "<registration-token>" -NoNewline
 icacls $tokenFile /setowner "*S-1-5-32-544"
 
-# Install silently, then remove the token
+# $fingerprint is empty when the file is missing or empty. An install with an empty
+# CA_FINGERPRINT would not check the certificate.
 $fingerprint = Get-Content "$dir\ca.fingerprint"
-$msi = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/qn /i `"$dir\cfgms-steward-windows-amd64.msi`" REGTOKEN_FILE=`"$tokenFile`" CA_CERT_PATH=`"$dir\ca.crt`" CA_FINGERPRINT=`"$fingerprint`""
+if ($fingerprint) {
+  $msi = Start-Process msiexec.exe -Wait -PassThru -ArgumentList "/qn /i `"$dir\cfgms-steward-windows-amd64.msi`" REGTOKEN_FILE=`"$tokenFile`" CA_CERT_PATH=`"$dir\ca.crt`" CA_FINGERPRINT=`"$fingerprint`""
+  $msi.ExitCode   # 0 on success
+} else {
+  Write-Error "Nothing was installed: $dir\ca.fingerprint is missing or empty."
+}
 Remove-Item -Force $tokenFile
-$msi.ExitCode   # 0 on success
 ```
 
 ### 4e — Install on macOS
