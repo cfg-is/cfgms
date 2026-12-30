@@ -2145,9 +2145,10 @@ reaches already-connected stewards on their next connect.
   hook returns `ErrStewardStatusUnavailable`, which the connect path logs.
 - **Signed only.** The hook is registered only where a command signer is configured
   (a certificate manager exists).
-- **Unresolvable address sends nothing.** When `listen_addr` binds `0.0.0.0` and
-  neither `transport.external_address` nor `CFGMS_EXTERNAL_HOSTNAME` is set, the hook
-  logs a warning and sends no command.
+- **Unresolvable address sends nothing.** When `listen_addr` is a wildcard bind
+  (`0.0.0.0:4433`, `[::]:4433` or `:4433`) and neither `transport.external_address` nor
+  `CFGMS_EXTERNAL_HOSTNAME` gives an address to dial, the hook logs a warning and sends
+  no command. The controller start check refuses the same config.
 - **Older stewards ignore it.** An unknown proto enum value maps to the zero command
   type, which no handler acts on.
 - **Connect only.** A config change does not push the address to connected stewards.

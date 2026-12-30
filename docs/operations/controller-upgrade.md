@@ -78,13 +78,23 @@ manual intervention; inspect the error and service logs.
 The canonical probe defaults to `:8080`; set `--canonical-api-addr` for the
 actual service port. `--url` does not change this local probe address. Candidate
 ports default to `:8081` and `:4434`; choose unused addresses with
-`--candidate-api-addr` and `--candidate-transport-addr`. The candidate also needs
-its own private metrics address, given with `--candidate-metrics-addr`: an explicit
-loopback or private IP and port that is not the `metrics_listen_addr` of the running
-service, because the service still holds that port while the candidate starts. The
-command refuses to start without it, and the candidate rejects an address that is
-not a private listener. The default smoketest timeout is 30 seconds, configurable
-with `--smoketest-timeout`.
+`--candidate-api-addr` and `--candidate-transport-addr`. A transport address without a
+host, such as `:4434`, changes only the port: the candidate keeps the host of
+`transport.listen_addr`.
+
+The candidate reads the same `controller.cfg` as the service but runs in the environment
+of the `cfg` command, so give `cfg` the variables that the service has. This includes
+`CFGMS_EXTERNAL_HOSTNAME`, because a candidate whose `transport.listen_addr` is a wildcard
+bind (`0.0.0.0:4433`, `[::]:4433` or `:4433`) does not start without an external address.
+When you set `transport.external_address` in `controller.cfg` instead, use the host name
+the service has: it takes precedence, and stewards get it after the restart.
+
+The candidate also needs its own private metrics address, given with
+`--candidate-metrics-addr`: an explicit loopback or private IP and port that is not the
+`metrics_listen_addr` of the running service, because the service still holds that port
+while the candidate starts. The command refuses to start without it, and the candidate
+rejects an address that is not a private listener. The default smoketest timeout is 30
+seconds, configurable with `--smoketest-timeout`.
 
 This path removes its temporary `.prev` backup after success. It does not
 populate the experimental cutover quarantine or history file. Keep your own

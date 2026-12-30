@@ -1514,20 +1514,13 @@ func validateNewConfig(cfg *config.Config) error {
 	return validateTransportExternalAddress(cfg)
 }
 
-// validateTransportExternalAddress refuses to start when the transport binds
-// 0.0.0.0 without an external address to advertise.
+// validateTransportExternalAddress refuses to start when the transport binds a
+// wildcard address and has no port, or the external address is missing, a
+// wildcard itself, or written with a port. ResolveAdvertisedAddress decides, so
+// the check cannot differ from what stewards are told.
 func validateTransportExternalAddress(cfg *config.Config) error {
-	if cfg.Transport == nil || !strings.HasPrefix(cfg.Transport.ListenAddr, "0.0.0.0") {
-		return nil
-	}
-	externalAddr := cfg.Transport.ExternalAddress
-	if externalAddr == "" {
-		externalAddr = os.Getenv("CFGMS_EXTERNAL_HOSTNAME")
-	}
-	if externalAddr == "" {
-		return fmt.Errorf("transport.listen_addr binds 0.0.0.0 but no external address is configured; set transport.external_address in controller.cfg or CFGMS_EXTERNAL_HOSTNAME env var")
-	}
-	return nil
+	_, err := cfg.Transport.ResolveAdvertisedAddress()
+	return err
 }
 
 // New creates a new server instance
