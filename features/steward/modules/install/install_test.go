@@ -7,6 +7,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/pem"
+	"errors"
 	"net"
 	"os"
 	"path/filepath"
@@ -629,7 +630,8 @@ func TestInstall_ModuleInUse_ForcedRename(t *testing.T) {
 	assertOldIntact(t, f.root)
 }
 
-func assertOldIntact(t *testing.T, root string) {
+// staging names a transient entry that may exist beside the tree.
+func assertOldIntact(t *testing.T, root string, staging ...string) {
 	t.Helper()
 	found, err := bundle.DiscoverInstalled(root)
 	require.NoError(t, err)
@@ -639,7 +641,7 @@ func assertOldIntact(t *testing.T, root string) {
 	require.NoError(t, err, "old tree still loadable")
 	entries, err := os.ReadDir(root)
 	require.NoError(t, err)
-	assert.Len(t, entries, 1, "no staging leftovers")
+	assert.Len(t, entries, 1+len(staging), "no staging leftovers")
 }
 
 // [REQUIRED TEST] with an open handle held in the old tree, replacement fails
@@ -665,6 +667,49 @@ func TestInstall_ModuleInUse_OpenHandle(t *testing.T) {
 	_, err = in.Install(context.Background(), "acme-corp", "widget", "2.0.0")
 	require.ErrorIs(t, err, ErrModuleInUse)
 	assertOldIntact(t, f.root)
+}
+
+// Replace runs only when an installed tree is replaced, and holds the swap.
+func TestInstall_ReplaceHook(t *testing.T) {
+	f := newFixture(t)
+	f.ingest(testutil.BundleOptions{Version: "1.0.0"})
+	f.ingest(testutil.BundleOptions{Version: "2.0.0"})
+	f.require(widget("1.0.0"))
+	in := f.installer(stewardtypes.ModuleTrustModeController, nil)
+	var replaced []string
+	refusal := errors.New("still serving a call")
+	refuse := true
+	in.Replace = func(_ context.Context, name string, swap func() error) error {
+		replaced = append(replaced, name)
+		assertOldIntact(t, f.root, "stage")
+		if refuse {
+			return refusal
+		}
+		return swap()
+	}
+
+	_, err := in.Install(context.Background(), "acme-corp", "widget", "1.0.0")
+	require.NoError(t, err)
+	res, err := in.Install(context.Background(), "acme-corp", "widget", "1.0.0")
+	require.NoError(t, err)
+	assert.False(t, res.Changed)
+	assert.Empty(t, replaced, "a first install and a no-op replace nothing")
+
+	f.require(widget("2.0.0"))
+	_, err = in.Install(context.Background(), "acme-corp", "widget", "2.0.0")
+	require.ErrorIs(t, err, ErrModuleInUse)
+	assertNoPath(t, err, f.root)
+	assertOldIntact(t, f.root)
+	assert.Equal(t, []string{"widget"}, replaced)
+
+	refuse = false
+	res, err = in.Install(context.Background(), "acme-corp", "widget", "2.0.0")
+	require.NoError(t, err)
+	assert.True(t, res.Changed)
+	assert.Equal(t, []string{"widget", "widget"}, replaced)
+	found, err := bundle.DiscoverInstalled(f.root)
+	require.NoError(t, err)
+	assert.Equal(t, "2.0.0", found["widget"].Bundle.Manifest.Version)
 }
 
 // [REQUIRED TEST] a name installed by another publisher is refused; every stdlib

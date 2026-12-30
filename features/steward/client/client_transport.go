@@ -96,6 +96,11 @@ type DNACollector interface {
 // factory.ModuleFactory; tests inject a deterministic in-memory implementation.
 type ObserveModuleLoader interface {
 	LoadModule(name string) (modules.Module, error)
+	// ReplaceModule runs swap, which replaces the installed files of the module
+	// name, while the loader runs no process of it.
+	ReplaceModule(ctx context.Context, name string, swap func() error) error
+	// Close stops every module process of the loader and starts none after it.
+	Close(ctx context.Context)
 }
 
 // FragmentCollector is an optional extension of DNACollector. When the wired
@@ -274,6 +279,9 @@ type TransportClient struct {
 
 	// Configuration executor (unified engine — same as standalone mode)
 	configExecutor *execution.Executor
+	// retiredExecutors are replaced executors whose module processes are not
+	// stopped yet (retireExecutorLocked). Guarded by mu.
+	retiredExecutors map[*execution.Executor]struct{}
 
 	// moduleDNAStore is the process-stable module-DNA snapshot shared across every
 	// executor this client builds. InitializeConfigExecutor replaces configExecutor
@@ -1152,13 +1160,7 @@ func (c *TransportClient) InitializeConfigExecutor(tenantID string) error {
 			"field_count", len(rec.Fields))
 	})
 
-	c.mu.Lock()
-	outgoing := c.configExecutor
-	c.configExecutor = executor
-	if emitter != nil && c.eventEmitter == nil {
-		c.eventEmitter = emitter
-	}
-	c.mu.Unlock()
+	outgoing := c.adoptExecutor(executor, emitter)
 
 	// Stop any monitor engine running on the executor this call just replaced
 	// (Issue #3876). Without this, a monitor engine started on outgoing (e.g. by
@@ -2706,7 +2708,7 @@ func (c *TransportClient) applyConfigSettings(executor *execution.Executor, goCo
 	// Built per sync from the current transport client, the configured
 	// module_trust.mode and additional_publishers. Without a transport client
 	// (not a gRPC control plane) the installer is cleared and nothing is pulled.
-	executor.SetModuleInstaller(c.newModuleInstaller())
+	executor.SetModuleInstaller(c.newModuleInstaller(executor))
 
 	// Thread allow_downgrade from the controller-delivered cfg so both
 	// handlePushStewardBinary and triggerVersionConvergence use the current value.
@@ -3730,7 +3732,10 @@ func (c *TransportClient) SetShutdownFunc(runCtx context.Context, fn func()) {
 // Disconnect closes all gRPC connections to the controller. The first call
 // then runs the SetOnDisconnect hook, if one is set, without holding c.mu.
 func (c *TransportClient) Disconnect(ctx context.Context) error {
-	if hook := c.disconnectLocked(ctx); hook != nil {
+	hook := c.disconnectLocked(ctx)
+	// After c.mu is released: it waits for running module calls.
+	c.closeModuleProcesses(ctx)
+	if hook != nil {
 		hook()
 	}
 	return nil
@@ -5501,10 +5506,10 @@ func (c *TransportClient) encodeDriftDiffs() [][]byte {
 	return out
 }
 
-// newModuleInstaller builds the required-module installer from the control-plane
-// transport client and the configured module_trust settings. It returns nil
-// when no transport client is available.
-func (c *TransportClient) newModuleInstaller() execution.ModuleInstaller {
+// newModuleInstaller builds the required-module installer of executor from the
+// control-plane transport client and the configured module_trust settings. It
+// returns nil when no transport client is available.
+func (c *TransportClient) newModuleInstaller(executor *execution.Executor) execution.ModuleInstaller {
 	c.mu.RLock()
 	cp := c.controlPlane
 	c.mu.RUnlock()
@@ -5522,6 +5527,7 @@ func (c *TransportClient) newModuleInstaller() execution.ModuleInstaller {
 		Enforcer:                 trust.NewStewardTrustEnforcer(),
 		Client:                   lockdownWatchingClient{inner: tc, onErr: c.HandleLockedDown},
 		Logger:                   c.logger,
+		Replace:                  c.moduleReplacer(executor),
 	}
 }
 

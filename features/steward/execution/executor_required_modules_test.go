@@ -53,37 +53,38 @@ import (
 const rmStewardID = "steward-required-modules"
 
 var (
-	moduleBuildOnce sync.Once
-	moduleBinPath   string
-	moduleBuildErr  error
+	moduleBuildMu sync.Mutex
+	// moduleBuilds holds the built yaml_module binaries by their linker flags.
+	moduleBuilds = map[string][]byte{}
 )
 
-// requiredModuleBytes builds (once) the real yaml_module test binary and
-// returns its bytes, so the published bundle carries a runnable module.
+// requiredModuleBytes returns the real yaml_module test binary, so the
+// published bundle carries a runnable module.
 func requiredModuleBytes(t *testing.T) []byte {
 	t.Helper()
-	moduleBuildOnce.Do(func() {
-		dir, err := os.MkdirTemp("", "exec-required-modules-*")
-		if err != nil {
-			moduleBuildErr = err
-			return
-		}
-		moduleBinPath = filepath.Join(dir, "yaml_module")
-		if goruntime.GOOS == "windows" {
-			moduleBinPath += ".exe"
-		}
-		// Built in a subprocess; Track makes the test cache key on its sources.
-		if err := buildinputs.Track("./testdata/yaml_module"); err != nil {
-			moduleBuildErr = err
-			return
-		}
-		if out, err := exec.Command("go", "build", "-o", moduleBinPath, "./testdata/yaml_module").CombinedOutput(); err != nil {
-			moduleBuildErr = fmt.Errorf("build yaml_module: %s: %w", out, err)
-		}
-	})
-	require.NoError(t, moduleBuildErr)
-	data, err := os.ReadFile(moduleBinPath)
+	return moduleBytes(t, "")
+}
+
+// moduleBytes builds (once per ldflags) the yaml_module binary and returns it.
+func moduleBytes(t *testing.T, ldflags string) []byte {
+	t.Helper()
+	// Built in a subprocess; Track makes the test cache key on its sources.
+	require.NoError(t, buildinputs.Track("./testdata/yaml_module"))
+	moduleBuildMu.Lock()
+	defer moduleBuildMu.Unlock()
+	if data, ok := moduleBuilds[ldflags]; ok {
+		return data
+	}
+	bin := filepath.Join(t.TempDir(), "yaml_module")
+	if goruntime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	// #nosec G204 -- fixed package path; ldflags come from the tests.
+	out, err := exec.Command("go", "build", "-ldflags", ldflags, "-o", bin, "./testdata/yaml_module").CombinedOutput()
+	require.NoError(t, err, "build yaml_module: %s", out)
+	data, err := os.ReadFile(bin)
 	require.NoError(t, err)
+	moduleBuilds[ldflags] = data
 	return data
 }
 
@@ -189,10 +190,16 @@ func newRMFixture(t *testing.T) *rmFixture {
 // records it as required by the steward's configuration.
 func (f *rmFixture) publish(publisher, name, version string) {
 	f.t.Helper()
+	f.publishBinary(publisher, name, version, requiredModuleBytes(f.t))
+}
+
+// publishBinary is publish with the given module binary.
+func (f *rmFixture) publishBinary(publisher, name, version string, binary []byte) {
+	f.t.Helper()
 	own := goruntime.GOOS + "-" + goruntime.GOARCH
 	sb := testutil.NewSignedBundle(f.t, testutil.BundleOptions{
 		Publisher: publisher, Name: name, Version: version,
-		BinaryContent: map[string][]byte{own: requiredModuleBytes(f.t)},
+		BinaryContent: map[string][]byte{own: binary},
 	})
 	_, err := f.workflow.EvaluateAndStore(sb.Bundle, pkgtrust.NewInMemoryTrustStore())
 	require.NoError(f.t, err)

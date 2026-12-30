@@ -290,6 +290,11 @@ required_modules:
   loads the module in the same apply. One fetch and install ends after 15 minutes. A
   failed pull fails only the resources of that module; other resources still converge.
   The status report names the failed module as `ERROR`, also when no resource uses it.
+- A new version takes effect without a steward restart: the steward ends the old module
+  process after its current call, and the next use starts the new version. When the old
+  process does not finish its call within 2 minutes, or the new version does not start,
+  the module is reported as `ERROR` and the next apply tries again. A module that no
+  resource has used yet is not started, so its first use shows whether it starts.
 
 Installed trees live at `C:\Program Files\CFGMS\modules\<name>\` (Windows) and
 `/usr/local/lib/cfgms/modules/<name>/` (Linux and macOS).
