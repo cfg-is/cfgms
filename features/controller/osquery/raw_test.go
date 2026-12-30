@@ -94,31 +94,28 @@ func TestColumnsOf_IsTheUnionInTheOrderOfTheEntries(t *testing.T) {
 }
 
 func TestAuditText(t *testing.T) {
-	parts, cut := osquery.AuditText("SELECT days\nFROM uptime")
-	assert.Equal(t, []string{"SELECT days_FROM uptime"}, parts)
-	assert.False(t, cut)
+	assert.Equal(t, osquery.QueryText{Parts: []string{"SELECT days_FROM uptime"}}, osquery.AuditText("SELECT days\nFROM uptime"))
 
-	exact, cut := osquery.AuditText(strings.Repeat("x", 2000))
-	assert.Len(t, strings.Join(exact, ""), 2000)
-	assert.False(t, cut)
+	exact := osquery.AuditText(strings.Repeat("x", 2000))
+	assert.Len(t, strings.Join(exact.Parts, ""), 2000)
+	assert.False(t, exact.Cut)
 
 	// 3 bytes for each rune: neither 1000 nor 2000 is at a border.
-	parts, cut = osquery.AuditText(strings.Repeat("\u20ac", 700))
-	assert.True(t, cut)
-	assert.Equal(t, strings.Repeat("\u20ac", 666), strings.Join(parts, ""))
-	for _, part := range parts {
+	long := osquery.AuditText(strings.Repeat("\u20ac", 700))
+	assert.True(t, long.Cut)
+	assert.False(t, long.Redacted)
+	assert.Equal(t, strings.Repeat("\u20ac", 666), strings.Join(long.Parts, ""))
+	for _, part := range long.Parts {
 		assert.True(t, utf8.ValidString(part))
 		assert.LessOrEqual(t, len(part), 1000)
 	}
 
 	// A value that starts in one part and ends in the next is redacted as a whole.
-	parts, _ = osquery.AuditText(strings.Repeat("x", 985) + " password=" + strings.Repeat("s3cret", 5) + ", y")
-	text := strings.Join(parts, "")
+	secret := osquery.AuditText(strings.Repeat("x", 985) + " password=" + strings.Repeat("s3cret", 5) + ", y")
+	assert.True(t, secret.Redacted)
+	text := strings.Join(secret.Parts, "")
 	assert.NotContains(t, text, "s3cret")
 	assert.Contains(t, text, "password=[REDACTED], y")
 
-	parts, cut = osquery.AuditText("")
-	assert.NotNil(t, parts)
-	assert.Empty(t, parts)
-	assert.False(t, cut)
+	assert.Equal(t, osquery.QueryText{Parts: []string{}}, osquery.AuditText(""))
 }

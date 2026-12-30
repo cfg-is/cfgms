@@ -1513,6 +1513,7 @@ The record of a raw query has the resource type `raw_query` and no filters. `tab
 tables that the query reads. `query` is the text that the devices get, with one space between
 its parts, as a list of pieces that together have at most 2000 bytes. `query_cut` is `true`
 when the text was longer. Values that look like secrets are redacted, as in every audit record.
+`query_redacted` is `true` when this took something out of the text. `tables` is always whole.
 
 ##### Alarm
 

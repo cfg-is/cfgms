@@ -144,6 +144,7 @@ func TestRawQuery_AnswersOverRealStreams(t *testing.T) {
 		assert.Equal(t, "live", e.Details["source"])
 		assert.Equal(t, []any{"SELECT days , hours FROM uptime"}, e.Details["query"])
 		assert.Equal(t, false, e.Details["query_cut"])
+		assert.Equal(t, false, e.Details["query_redacted"])
 		assert.Equal(t, []any{"uptime"}, e.Details["tables"])
 		assert.Equal(t, "/api/v1/query/raw", e.Path)
 	}

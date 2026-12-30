@@ -851,7 +851,8 @@ func (s *Server) tenantGrants(ctx context.Context, asker *queryAsker, devices []
 func questionDetails(q fleetQuestion, kind stewardosquery.FactKind, raw *osquerymodule.CheckedQuery) (resource string, details map[string]any) {
 	details = map[string]any{"kind": kind.Name, "source": string(kind.Source)}
 	if raw != nil {
-		details["query"], details["query_cut"] = stewardosquery.AuditText(raw.SQL())
+		text := stewardosquery.AuditText(raw.SQL())
+		details["query"], details["query_cut"], details["query_redacted"] = text.Parts, text.Cut, text.Redacted
 		details["tables"] = raw.Tables()
 		return rawQueryResource, details
 	}

@@ -147,22 +147,30 @@ func ColumnsOf(devices []DeviceAnswer) []string {
 	return columns
 }
 
-// AuditText returns the text of a checked query for an audit record, and whether it was cut
-// to maxAuditQueryBytes. The parts together are the text; a part is short enough that
+// QueryText is the text of a raw query as an audit record keeps it.
+type QueryText struct {
+	Parts []string
+	// Cut says that the text was longer than maxAuditQueryBytes.
+	Cut bool
+	// Redacted says that a value that looks like a secret was taken out of the text.
+	Redacted bool
+}
+
+// AuditText returns the text of a checked query for an audit record. The parts together are the text; a part is short enough that
 // the audit store keeps all of it. Values that look like secrets are redacted before the
 // text is parted, because the store cannot see one that lies in two parts.
-func AuditText(sql string) (parts []string, cut bool) {
+func AuditText(sql string) QueryText {
 	text := audit.RedactString(sql)
+	record := QueryText{Parts: []string{}, Redacted: text != sql}
 	if len(text) > maxAuditQueryBytes {
-		text, cut = headOf(text, maxAuditQueryBytes), true
+		text, record.Cut = headOf(text, maxAuditQueryBytes), true
 	}
-	parts = []string{}
 	for text != "" {
 		part := headOf(text, auditPartBytes)
 		text = text[len(part):]
-		parts = append(parts, logging.SanitizeLogValue(part))
+		record.Parts = append(record.Parts, logging.SanitizeLogValue(part))
 	}
-	return parts, cut
+	return record
 }
 
 // headOf returns the start of text with at most size bytes and only whole runes. The
