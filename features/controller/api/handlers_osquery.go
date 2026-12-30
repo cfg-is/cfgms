@@ -624,43 +624,14 @@ func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (_ *s
 		answer.Columns = append(answer.Columns, column.Name)
 	}
 
-	granted := s.grantedTenants(ctx, q.asker, kind.Name, q.devices)
-	allowed := make([]fleet.StewardResult, 0, len(q.devices))
-	for _, device := range q.devices {
-		if granted[device.TenantID] {
-			allowed = append(allowed, device)
-			continue
-		}
-		entry := newDeviceAnswer(device, kind.Source)
-		entry.Outcome, entry.Reason = stewardosquery.DeviceRefused, errQuestionKindNotAllowed.Error()
-		answer.Devices = append(answer.Devices, entry)
+	allowed, refused, err := s.allowedDevices(ctx, q, kind)
+	if err != nil {
+		return nil, nil, err
 	}
-	if len(allowed) == 0 {
-		own := []fleet.StewardResult{{TenantID: q.asker.tenantID}}
-		if len(q.devices) > 0 || !s.grantedTenants(ctx, q.asker, kind.Name, own)[q.asker.tenantID] {
-			return nil, nil, errQuestionKindNotAllowed
-		}
-	}
-
-	release = func() {}
-	var checks map[string]osqueryPlatformCheck
-	if kind.Source == stewardosquery.FactLive {
-		if s.osqueryDispatcher == nil {
-			return nil, nil, errQuestionUnavailable
-		}
-		checks = checkOsqueryPlatforms(allowed, q.question.LiveQuery)
-		for _, check := range checks {
-			var unaskable *stewardosquery.UnaskableValueError
-			if errors.As(check.err, &unaskable) {
-				return nil, nil, unaskable
-			}
-		}
-		var ok bool
-		if release, ok = s.takeOsqueryPlace(); !ok {
-			return nil, nil, errQuestionBusy
-		}
-	} else if s.controllerService == nil {
-		return nil, nil, errQuestionUnavailable
+	answer.Devices = append(answer.Devices, refused...)
+	checks, release, err := s.prepareQuestion(q.question, kind, allowed)
+	if err != nil {
+		return nil, nil, err
 	}
 	fail := func(err error) (*stewardosquery.FleetAnswer, func(), error) {
 		release()
@@ -689,6 +660,61 @@ func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (_ *s
 	stewardosquery.SortDevices(answer.Devices)
 	answer.Summary = stewardosquery.Summarize(answer.Devices, q.unknownIDs)
 	return answer, release, nil
+}
+
+// allowedDevices parts the devices of a question into those the asker may ask the
+// kind of and the entries of the others. It returns errQuestionKindNotAllowed when
+// it refuses every device, or there is none and the asker may not ask the kind in
+// its own tenant.
+func (s *Server) allowedDevices(ctx context.Context, q fleetQuestion, kind stewardosquery.FactKind) (
+	allowed []fleet.StewardResult, refused []stewardosquery.DeviceAnswer, _ error) {
+	granted := s.grantedTenants(ctx, q.asker, kind.Name, q.devices)
+	for _, device := range q.devices {
+		if granted[device.TenantID] {
+			allowed = append(allowed, device)
+			continue
+		}
+		entry := newDeviceAnswer(device, kind.Source)
+		entry.Outcome, entry.Reason = stewardosquery.DeviceRefused, errQuestionKindNotAllowed.Error()
+		refused = append(refused, entry)
+	}
+	if len(allowed) > 0 {
+		return allowed, refused, nil
+	}
+	own := []fleet.StewardResult{{TenantID: q.asker.tenantID}}
+	if len(q.devices) > 0 || !s.grantedTenants(ctx, q.asker, kind.Name, own)[q.asker.tenantID] {
+		return nil, nil, errQuestionKindNotAllowed
+	}
+	return nil, nil, nil
+}
+
+// prepareQuestion does what must be done for a question before its audit record: the
+// source of the kind is there and, for a live kind, the query of each platform is
+// checked and one of the places for live requests is taken. release is never nil on
+// success.
+func (s *Server) prepareQuestion(question stewardosquery.Question, kind stewardosquery.FactKind,
+	devices []fleet.StewardResult) (checks map[string]osqueryPlatformCheck, release func(), _ error) {
+	if kind.Source != stewardosquery.FactLive {
+		if s.controllerService == nil {
+			return nil, nil, errQuestionUnavailable
+		}
+		return nil, func() {}, nil
+	}
+	if s.osqueryDispatcher == nil {
+		return nil, nil, errQuestionUnavailable
+	}
+	checks = checkOsqueryPlatforms(devices, question.LiveQuery)
+	for _, check := range checks {
+		var unaskable *stewardosquery.UnaskableValueError
+		if errors.As(check.err, &unaskable) {
+			return nil, nil, unaskable
+		}
+	}
+	release, ok := s.takeOsqueryPlace()
+	if !ok {
+		return nil, nil, errQuestionBusy
+	}
+	return checks, release, nil
 }
 
 // grantedTenants decides once for each tenant of the devices whether the asker may

@@ -176,6 +176,17 @@ func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budge
 		observed = observed.UTC()
 		d.ObservedAt = &observed
 	}
+	table := matching(q, kind, rows)
+	var full string
+	table.Rows, full = budget.Fit(table.Columns, table.Rows)
+	if full != "" {
+		d.Outcome, d.Reason = DevicePartial, "the controller cut the answer: "+full
+	}
+	d.Rows = table
+}
+
+// matching returns the rows that pass the filters of q, in the columns of the kind.
+func matching(q Question, kind FactKind, rows []map[string]string) Table {
 	table := Table{Columns: make([]string, len(kind.Columns))}
 	for i, column := range kind.Columns {
 		table.Columns[i] = column.Name
@@ -190,12 +201,7 @@ func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budge
 		}
 		table.Rows = append(table.Rows, values)
 	}
-	var full string
-	table.Rows, full = budget.Fit(table.Columns, table.Rows)
-	if full != "" {
-		d.Outcome, d.Reason = DevicePartial, "the controller cut the answer: "+full
-	}
-	d.Rows = table
+	return table
 }
 
 // SetUnreadable marks an entry whose stored data cannot be read.

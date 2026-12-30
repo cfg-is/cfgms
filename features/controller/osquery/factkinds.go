@@ -10,9 +10,9 @@ import (
 )
 
 // This file is the fact-kind registry: the fixed list of facts that a query set
-// can name. Query sets are checked and shown with it, and the catalog of the API
-// lists it. No question is answered from it yet: the question service, a later
-// part, will use it. It is not a query language. A stored kind
+// can name. Query sets are checked and shown with it, the catalog of the API
+// lists it, and POST /api/v1/query answers a question over one of its kinds. It is
+// not a query language. A stored kind
 // is read from what the controller already holds; a live kind is asked of the
 // device with one SELECT per platform over tables of the safe-table review.
 // The column names of a kind are the same on every platform.
