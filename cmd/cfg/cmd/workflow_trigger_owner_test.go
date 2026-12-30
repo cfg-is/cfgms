@@ -800,6 +800,25 @@ func TestWorkflowTrigger_FailedStartSaysWhy(t *testing.T) {
 	assert.Regexp(t, `failed\s.*exec_1\s+step_not_permitted`, out)
 }
 
+// An active trigger whose schedule error_handling stopped is marked in the list with no next
+// run, and show says why.
+func TestWorkflowTrigger_ScheduleStoppedByErrorHandling(t *testing.T) {
+	ciReportOnFailure(t)
+	const why = "error_handling stopped the schedule at 2030-01-02T02:00:00Z after 1 failed start"
+	stopped := scheduleTrigger("trg-1", "nightly", nil)
+	stopped["status"], stopped["attention"], stopped["status_reason"] = "active", []string{"stopped"}, why
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, stopped))
+	out, err := runTriggerCmd(t, "workflow", "trigger", "show", "trg-1", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `(?m)^attention:\s+stopped$`, out)
+	assert.Regexp(t, `(?m)^status_reason:\s+`+why+`$`, out)
+
+	ts = newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{stopped}}))
+	out, err = runTriggerCmd(t, "workflow", "trigger", "list", "--url", ts.URL)
+	require.NoError(t, err)
+	assert.Regexp(t, `trg-1\s+nightly\s+schedule\s+active\s+\S+\s+-\s.*stopped`, out)
+}
+
 // A trigger whose schedule cannot run is marked in the list, and show says why; enabling one
 // is refused with the controller's sentence.
 func TestWorkflowTrigger_ScheduleThatCannotRun(t *testing.T) {

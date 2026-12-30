@@ -25,6 +25,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   web UI has a Runs of select, opens on the tenant of the last run and has pages; `GET /api/v1/runs`
   takes `?tenant=`. Without a tenant the list is the same as before. `cfg steward run-result
   --device` with a device the run has no job for is now an error.
+- The web Scripts view publishes a script version into your own tenant's library with one
+  passkey tap: **Publish a script version**, or **Publish a new version of** a selected script.
+  `cfg` is not needed.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a blocked
   (97 tables, and more on one platform) or unreviewed table is refused with the reason. A run has limits on time, memory, temporary
@@ -62,7 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   failed. `GET
   /api/v1/stewards/{id}` has a new part `compliance` with the verdict and these resources, or an
   `error` for a caller without `steward:read-compliance`, so `cfg steward status` sends one
-  request for each steward.
+  request for each steward. The compliance summary and the tenant device list do not count
+  decommissioned stewards.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -299,6 +303,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The controller's file log keeps the entries that stewards send in files with the prefix
+  `steward-events`, beside its own log files with `file_prefix` (Epic #7443). `max_files` holds for
+  each of the two sets, so the log directory can hold twice as many files. `GET
+  /api/v1/stewards/{id}/logs` still finds steward entries in the files written before. After a
+  return to an older version it does not find those written since; the files stay.
+- `logging.config.max_file_size` of the controller counts (Epic #7443). As a number in YAML it was
+  ignored and a log file grew to 100 MB. **Action:** check that the value is the number of bytes you
+  want: `max_files` files of that size are kept. The example configurations have 10 MB.
+- A trigger with an invalid definition is refused with `400`, code `trigger_invalid` and a message
+  that names the field and the reason (Epic #6490, #7266): on a create and on an update, also for a
+  trigger that is not active. Before, the answer was `500` with no reason, and an inactive `siem`
+  trigger with an invalid condition or threshold was stored. The `id` of a trigger with a webhook
+  credential that no secret can be named after is refused in the same way.
+- A trigger that asks for a notification on an error (`error_handling.on_error` `notify`, or
+  `error_handling.notification_channels`) is refused with `400` `notify_unsupported` on a create and
+  an update (Epic #6490). Before, it was stored and no notification was sent. A stored one still
+  loads and runs, and is answered with no channels and with `on_error` `continue` in place of
+  `notify`.
 - `cfg steward run-script --wait` ends with the results `cfg steward run-result` shows, and
   `run-script --wait --json` now waits for the run and prints its results (Epic #6900).
   **Action for scripts:** with both flags cfg returned at once with the run ID; leave out `--wait`
@@ -531,9 +553,64 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workflows without the hash of that version's bindings (`called_bindings_hash_missing`), stays
   refused until it is published again; publish the called workflows first, from the bottom up, then
   each caller.
+- An enrolled steward stays with the controller root CA it is pinned to; to move it, enroll it again on the
+  device (`docs/deployment/steward-refresh-management.md`).
 
 ### Fixed
 
+- The controller no longer loses entries that a steward sent when its two file logs share a directory
+  (Epic #7443). With one prefix for both, the controller's own log compressed or removed the open
+  file of the steward log after an hour without an entry, or when `max_files` was reached, and
+  later entries were not on disk. A start now uses one file of each log, where it could
+  use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
+- A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
+  failed at the step with "checkpoint could not be stored", because the controller's secret store
+  does not take the name the checkpoint had.
+- A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
+  an approval step continued when the approval was approved later. The cancel now closes the
+  approval, which then takes no decision (`409`), and an approval that is still pending for a run
+  cancelled before the upgrade starts nothing: a decision on it is answered `409`. A cancel of a
+  waiting run is refused with `409` `EXECUTION_NOT_WAITING` when its approval was decided or has
+  expired. A run cancelled right
+  after its start no longer shows `running` for a moment.
+- A workflow run that ended, or that waits at a later approval step, is not continued from an
+  earlier approval after a controller restart (Epic #6490). It could run its steps a second time
+  when the approval store had failed at the end of those steps.
+- An approval decision that was stored although the store answered an error is now audited and
+  answered as made (Epic #6490).
+- A run whose second approval expires keeps the results of the steps before it (Epic #6490).
+- The state of a run that waited at an approval step is the same on every controller node after the
+  approval (Epic #6490). The node that started it kept showing `awaiting_approval`.
+- Running a trigger now with no input no longer logs a warning about the request body (Epic #6490).
+- The `error_handling`, `tags`, `monitoring` and `workflow_path` of a trigger are kept after a
+  controller restart and on every node (Epic #6490). They were lost when a trigger was loaded from
+  the store, and the first fire after that removed them from the store too. **Action:** read the
+  triggers that should have them and set them again where they are missing. A trigger that still has
+  them stored acts on them after the upgrade: with `on_error` `pause` or `disable`, or a
+  `max_consecutive_failures`, its schedule can stop at a failed start.
+- `max_consecutive_failures` of a trigger counts the failed starts of its schedule in a row: a
+  scheduled run that starts begins the count again (Epic #6490). Before, every failure since the trigger was last changed counted. The
+  count is no longer taken from a request body.
+- A trigger edited in the web console keeps the settings that the form does not show, such as
+  `tags`, `error_handling`, `timeout`, `concurrency` and the `siem` block (Epic #6490).
+- A schedule that `error_handling` stopped is stopped on every controller node, and stays so after
+  a restart and a scheduler takeover (Epic #6490). Before, only the node that ran it knew. A read
+  answers it with `attention` `stopped` and a `status_reason`, in the API, `cfg` and the web console;
+  an update, a claim or an enable starts it again. A schedule stopped before the upgrade runs again
+  after it. While nodes of the previous release run, one of them can start a stopped schedule.
+- A create or an update of a trigger with a value the controller does not know is refused with
+  `400` `trigger_invalid` and the field (Epic #6490): `status`, `error_handling.on_error`,
+  `webhook.authentication.type`, a SIEM `operator`, a `regex` that is not a regular expression, a
+  `threshold` or a `max_consecutive_failures` below 0, an empty `event_types` entry and a `name` of
+  only spaces. Before, such a value was stored and did nothing. A stored trigger keeps the value it
+  has.
+- A refused create or update of a trigger is one warning in the controller log, not two errors
+  (Epic #6490).
+- Deleting a trigger answers `204` with no body, and the controller logs no error for it (#7312).
+- The help of `cfg workflow execute` and `cfg workflow fanout`, the trigger form of the web
+  console, and the API and architecture documents say what a run may do: your permissions, or the
+  grant, authorize the start, and the run acts with the permission list of its version (Epic #6490).
+  `docs/api/openapi.yaml` describes the `/triggers` routes and fields.
 - A connected steward installs the modules that `required_modules` names (Epic #6542). The
   controller checked and approved them, but the list was missing in the message that carries the
   configuration, so the steward never saw it and installed nothing. Both sides need this version;
@@ -542,6 +619,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Take names that the steward installer provides, such as `firewall`, off the list first: resources
   of such a module fail while it is listed. A module that cannot be installed is reported as `ERROR`
   also when no resource uses it, and one install ends after 15 minutes at the latest.
+- A new module version takes effect without a steward restart (Epic #6542). The steward ends the
+  old module process after its current call and the next use starts the new version. A module whose
+  call does not end within 2 minutes, or whose new version does not start, is reported as `ERROR`,
+  and the next apply tries again. A module process that ended by itself is started again at the next
+  use. The module processes of a steward stop when it disconnects.
 - A workflow step that runs another workflow and waits for it (`workflow`, `error_workflow` and every
   `composite` strategy) ends only after that run has ended, also when a timeout or a failed component
   cancels it (Epic #6900). It returned at the cancel, so the cancelled run could still be going while
@@ -563,6 +645,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the connection of every connected steward. Before, a steward noticed the stop only when its idle
   timeout ended, 30 to 40 seconds later in measured runs, and a `sync_config` or `sync_dna` that
   arrived in that time failed.
+
+- The controller serves a steward's calls only while the steward's record is in a state in which it may
+  connect, on every controller node.
 
 - A selector that gives a single-value term more than once is refused (Issue #7334). `name:` (a bare
   hostname included), `os:`, `platform:`, `arch:` and each `dna.<key>:` take one value. Before, the

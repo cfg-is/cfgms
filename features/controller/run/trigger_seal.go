@@ -140,17 +140,44 @@ func (s *sealedTriggerStore) StoreTrigger(ctx context.Context, record *business.
 	return err
 }
 
-// UpdateTriggerState implements business.TriggerStateUpdater.
-func (s *sealedTriggerStore) UpdateTriggerState(ctx context.Context, id string, expectedUpdatedAt time.Time, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
+// UpdateTriggerState implements business.TriggerStateUpdater. The wrapped store compares
+// stored forms, and every encryption of a configuration differs, so an expected
+// configuration is compared here with the stored one opened, and there by the form it has.
+func (s *sealedTriggerStore) UpdateTriggerState(ctx context.Context, id string, expected business.TriggerVersion, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
 	updater, ok := s.TriggerStore.(business.TriggerStateUpdater)
 	if !ok {
 		return false, errTriggerStoreLacks
+	}
+	if expected.ConfigPayload != nil {
+		form, err := s.formOf(ctx, id, expected.ConfigPayload)
+		if form == nil || err != nil {
+			return false, err
+		}
+		expected.ConfigPayload = form
 	}
 	stored, err := s.storedForm(ctx, id, payload)
 	if err != nil {
 		return false, fmt.Errorf("trigger %s was not stored: %w", id, err)
 	}
-	return updater.UpdateTriggerState(ctx, id, expectedUpdatedAt, status, stored, newUpdatedAt)
+	return updater.UpdateTriggerState(ctx, id, expected, status, stored, newUpdatedAt)
+}
+
+// formOf is the stored form of the trigger's configuration, nil when that is not config or
+// the trigger is gone.
+func (s *sealedTriggerStore) formOf(ctx context.Context, id string, config []byte) ([]byte, error) {
+	record, err := s.TriggerStore.GetTrigger(ctx, id)
+	if errors.Is(err, business.ErrTriggerNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	form := record.ConfigPayload
+	s.openConfigs(ctx, record)
+	if !bytes.Equal(record.ConfigPayload, config) {
+		return nil, nil
+	}
+	return form, nil
 }
 
 // ClaimScheduleDue implements business.TriggerScheduleClaimer. A claim holds no

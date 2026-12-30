@@ -613,23 +613,12 @@ func (s *ControllerService) StorageReady(ctx context.Context) error {
 	return nil
 }
 
-// reconnectionAdmissibleStatus reports whether a durable steward record in the
-// given lifecycle state may be adopted by a caller-asserted reconnection.
-// Terminal and out-of-band states are excluded: revoked is permanently denied
-// re-entry, deregistered records are retained for audit only, and
-// archived/dormant stewards must come back through the registration-refresh
-// flow (ADR-010 §3/§4) rather than through Register. Same admissible set as the
-// approval gate in pkg/controlplane/providers/grpc/approval.go.
+// reconnectionAdmissibleStatus reports whether a durable steward record in the given
+// lifecycle state may be adopted by a caller-asserted reconnection: in the states in
+// which the approval gate admits a steward. The locked state stays across
+// the reconnection (EnsureSteward never promotes it); only an operator restore ends it.
 func reconnectionAdmissibleStatus(status business.StewardStatus) bool {
-	switch status {
-	case business.StewardStatusRegistered, business.StewardStatusActive, business.StewardStatusLost,
-		// tampered: the steward keeps its tampered status across the reconnection
-		// (EnsureSteward never promotes it); only an operator restore ends it.
-		business.StewardStatusTampered:
-		return true
-	default:
-		return false
-	}
+	return status.MayConnect()
 }
 
 // AcceptRegistration handles steward registration requests

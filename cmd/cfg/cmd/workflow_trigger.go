@@ -118,7 +118,7 @@ does not report.
 
 --attention owner_unknown|not_pinned|stopped|cannot_run|any lists only the triggers that need that
 attention; a trigger with no owner or no pinned version does not fire until someone claims it, and
-'cfg workflow trigger show <id>' says why one marked cannot_run does not.
+'cfg workflow trigger show <id>' says why one marked cannot_run or stopped does not.
 
 Examples:
   cfg workflow trigger list --url=https://controller.example.com
@@ -137,9 +137,9 @@ times the controller reports ("-" when it reports none). Then its owner, pinned 
 (with the tenant list), authority (with the grant's tenant), who authorized it and when, what needs
 attention (with, for an active trigger whose pinned version's publication does not verify,
 what to publish and why), why the controller could not set it up to fire (a schedule whose date
-never comes, for example), why the controller stopped it (for a trigger revoked with its
-owner's access, who revoked it and when), and the last time it fired: the outcome and
-reason, the run in each tenant (for a run that did not start, why, and its execution id
+never comes, for example) or stopped its schedule after failed starts, why the controller
+stopped the trigger (for one revoked with its owner's access, who revoked it and when), and
+the last time it fired: the outcome and reason, the run in each tenant (for a run that did not start, why, and its execution id
 when one was recorded), the tenants dropped and the fan-out id.
 
 Examples:

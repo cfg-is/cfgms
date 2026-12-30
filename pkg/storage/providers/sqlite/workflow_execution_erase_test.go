@@ -45,6 +45,10 @@ func TestWorkflowExecutions_ReplacedErrorTextsMarkTheFileForCompaction(t *testin
 			}, []string{
 				`{"error":"unable to parse expression as written: x"}`,
 				`{"error":"template render error in step text: x"}`,
+				`{"error":"API operation failed, reason: x; invalid HTTP method (want x)"}`,
+				`{"error":"set_ha_role in step x; move_resource_to_cluster in step x"}`,
+				`{"error":"tenant_id is not the execution's authenticated tenant x"}`,
+				`{"error":"the targets name a device x; the targets input is not a device selector (x)"}`,
 				`{"error":null,"step_results":null}`,
 				`{"step_results":{"a":{"output":{"error":"` + marker + `x"}}}}`,
 				`{"step_results":{"a":"` + marker + `x"}}`,

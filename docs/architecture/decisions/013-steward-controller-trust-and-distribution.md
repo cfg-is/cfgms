@@ -58,7 +58,9 @@ In every mode the pinned CA is stored **immutably and protected** (OS keychain, 
 
 ### 4. Day-2 trust maintenance is uniform — a signed, root-constrained update channel
 
-Regardless of enrollment mode, once trust is established, controller/cluster changes (new nodes, regions, failover endpoints, CA rotation) flow through one channel: the controller pushes a **signed** directive that the steward accepts only if it (a) is signed by a key chaining to the **currently-pinned CA** and (b) targets an endpoint **within the pinned root domain**. The root-domain constraint bounds even a *compromised* controller — it can re-balance stewards across its own cluster but cannot exfiltrate them to an attacker domain. Migration to an unrelated controller (different CA) is a re-enroll, not an update.
+Regardless of enrollment mode, once trust is established, controller/cluster changes (new nodes, regions, failover endpoints, CA rotation) flow through one channel: the controller pushes a **signed** directive that the steward accepts only if it (a) is signed by a key chaining to the **currently-pinned CA** and (b) targets an endpoint **within the pinned root domain**. The root-domain constraint bounds even a *compromised* controller — it can re-balance stewards across its own cluster but cannot exfiltrate them to an attacker domain. Migration to an unrelated controller (different CA) is a re-enroll, not an update. Neither a re-admission nor an automatic registration is a path to a new root, in any enrollment mode: a re-admission or a certificate renewal accepts only the CA stored in the steward's identity, and a registration by an enrolled steward accepts only a root it is pinned to (that CA, or a root in the build's baked root list).
+
+**Implementation status:** the signed directive is not built. Today a steward reaches a new root only through a new enrollment on the device, which a person starts.
 
 **Regional-intermediate issuance (Issue #3778) is a first-class event on this same channel, not a special case.** Because the pinned anchor is always the shared root (§2), a region rotating its active intermediate — or a cell newly issuing under a fresh regional intermediate — is just another certificate the steward's existing leaf-verification already handles: the new leaf's `issuer_chain` bridges to the same never-changing pinned root. No signed directive, no re-enrollment, and no pin update are needed for intermediate rotation specifically; that is the property this story's test suite (`pkg/cert` intermediate-rotation-survival coverage) proves directly.
 
@@ -96,9 +98,7 @@ The controller *distributes* steward upgrades (pulling signed artifacts from the
 
 ## Amendment 1 (2026-12-11): The launcher is its own signed artifact
 
-**Implementation status:** not yet built. Delivered by epic [#6896](https://github.com/cfg-is/cfgms/issues/6896).
-
-Note (2026-12-17): built. Launchers are published, approved and rolled out through the API, the `cfg` CLI and the web UI, and stewards place them as described in [Fleet Upgrades](../../deployment/fleet-upgrades.md#launchers) (Epic #6896).
+**Implementation status:** built. Launchers are published, approved and rolled out through the API, the `cfg` CLI and the web UI, and stewards place them as described in [Fleet Upgrades](../../deployment/fleet-upgrades.md#launchers) (Epic #6896).
 
 ### Context
 

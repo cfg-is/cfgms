@@ -220,8 +220,9 @@ func (e *EventEmitter) DropCount() int64 {
 
 // Lost returns the number of entries that did not reach the controller, counting
 // entries dropped on a full buffer, entries whose delivery a failed stream left
-// unconfirmed and entries still queued when the emitter closed or queued after it. A caller that must know its entries arrived reads it before
-// it enqueues and again after Flush: an increase means some may be missing.
+// unconfirmed and entries still queued when the emitter closed or queued after it. A
+// caller that must know its entries arrived reads it before it enqueues and again after
+// Flush: an increase means some may be missing.
 func (e *EventEmitter) Lost() int64 {
 	return e.dropCount.Load() + e.lostCount.Load()
 }

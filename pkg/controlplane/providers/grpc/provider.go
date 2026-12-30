@@ -188,7 +188,7 @@ type Provider struct {
 	// always injects cert.Manager via WithRevocationChecker.
 	revocationChecker CertRevocationChecker
 	// revocationRecheckInterval is how often an open ControlChannel re-checks
-	// its peer serial. Zero means defaultRevocationRecheckInterval.
+	// its peer serial and the approval of its steward. Zero means defaultRevocationRecheckInterval.
 	revocationRecheckInterval time.Duration
 
 	// onConnectHook is called after a steward successfully registers, before the
@@ -2448,9 +2448,9 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 		go s.runOnConnectHook(stream.Context(), stewardID)
 	}
 
-	// Close the stream if the peer serial is revoked while it is open. Returning
-	// from the handler cancels the stream context, which unblocks Recv.
-	tick, stopTick := s.revocationTick(peerSerial)
+	// Close the stream once its steward is no longer admitted. Returning from the
+	// handler cancels the stream context, which unblocks Recv.
+	tick, stopTick := s.provider.admissionTick(peerSerial)
 	defer stopTick()
 	for {
 		select {
@@ -2459,34 +2459,11 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 		case evictErr := <-evictCh:
 			return evictErr
 		case <-tick:
-			revoked, rErr := s.provider.revocationChecker.IsRevoked(peerSerial)
-			if rErr != nil {
-				// A transient store error must not tear down the whole fleet;
-				// the next tick retries and new admissions still fail closed.
-				s.provider.logger.Error("revocation re-check failed, keeping stream open",
-					"steward_id", logging.SanitizeLogValue(stewardID),
-					"error", logging.SanitizeLogValue(rErr.Error()))
-				continue
-			}
-			if revoked {
-				s.provider.logger.Warn("closing steward ControlChannel: certificate revoked",
-					"steward_id", logging.SanitizeLogValue(stewardID),
-					"serial", logging.SanitizeLogValue(peerSerial))
-				return status.Error(codes.PermissionDenied, "client certificate revoked")
+			if err := s.provider.recheckAdmission(stream.Context(), stewardID, peerSerial); err != nil {
+				return err
 			}
 		}
 	}
-}
-
-// revocationTick returns the channel on which an open stream re-checks its peer
-// serial, and a function that stops it. The channel is nil, and never fires, when
-// there is no serial or no revocation checker.
-func (s *transportServer) revocationTick(peerSerial string) (<-chan time.Time, func()) {
-	if peerSerial == "" || s.provider.revocationChecker == nil {
-		return nil, func() {}
-	}
-	ticker := time.NewTicker(s.provider.recheckInterval())
-	return ticker.C, ticker.Stop
 }
 
 // runOnConnectHook runs the on-connect hook for an admitted ControlChannel. A

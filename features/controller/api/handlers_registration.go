@@ -372,6 +372,10 @@ func (s *Server) handleApproveRegistration(w http.ResponseWriter, r *http.Reques
 		http.Error(w, "registration was admitted locked; link it to its previous identity or ban it", http.StatusConflict)
 		return
 	}
+	if s.refusedByStatus(r.Context(), entry) {
+		http.Error(w, "the steward of this registration is revoked or deregistered", http.StatusConflict)
+		return
+	}
 	if err := s.pendingStore.UpdateStatus(r.Context(), pendingID, business.PendingRegistrationStatusApproved); err != nil {
 		// Issue #3895: GetPendingByID above already confirmed the entry exists, so
 		// a guard-loss error here means a concurrent request (claim, or another
@@ -529,16 +533,7 @@ func (s *Server) handleRegistrationStatus(w http.ResponseWriter, r *http.Request
 		}
 		resp, err := s.buildClaimResponse(r.Context(), entry, tokenStr)
 		if err != nil {
-			if errors.Is(err, errClaimDeviceIDConflict) || errors.Is(err, errClaimStewardIDConflict) {
-				// The entry stays "claimed": the colliding enrollment is burned
-				// rather than left retryable, and no certificate was minted.
-				http.Error(w, "device_id already registered in this tenant", http.StatusConflict)
-				return
-			}
-			s.logger.Error("Failed to generate cert for claimed registration",
-				"pending_id", logging.SanitizeLogValue(pendingID), "steward_id", logging.SanitizeLogValue(entry.StewardID), "error", logging.SanitizeLogValue(err.Error()))
-			// Entry is already "claimed" — steward must re-register if cert was not received.
-			http.Error(w, "Failed to generate client certificate", http.StatusInternalServerError)
+			s.answerFailedClaimOfRegistration(w, entry, err)
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -596,110 +591,9 @@ func (s *Server) buildClaimResponse(ctx context.Context, entry *business.Pending
 		return nil, fmt.Errorf("certificate manager not initialized")
 	}
 
-	// Tenant-scoped duplicate-device_id guard for the quarantine→approve→claim
-	// route (ADR-010 §1). handleRegister gates its direct-approval write with the
-	// same lookup, but that check cannot cover this route: no StewardRecord exists
-	// at register time, so two enrollments asserting one device_id both pass it and
-	// both reach a write here. Their pending IDs differ — pendingRegistrationID
-	// hashes the token together with the device identity — and neither the
-	// non-unique device_id index nor RegisterSteward (which reports only a primary
-	// key collision) rejects the second record. Two records sharing a device_id
-	// within one tenant break the revocation gate in handlers_registration_refresh.go:
-	// a record still in "registered" state alongside a revoked sibling lets the
-	// revoked holder pass that gate. entry.TenantID is authenticated here (derived
-	// from the registration token), so the lookup is tenant-scoped — it can never
-	// match a different tenant's collision, only this one's. Run the check before
-	// the certificate is minted so a colliding claim gets no credential either.
-	if s.stewardStore != nil && entry.DeviceID != "" {
-		existing, lookupErr := s.stewardStore.GetStewardByDeviceIDForTenant(ctx, entry.DeviceID, entry.TenantID)
-		// A deregistered match no longer holds the device (Issue #4534): device
-		// lookups return a live record ahead of deregistered ones, so a
-		// deregistered result means no live steward holds this device_id.
-		if lookupErr == nil && existing != nil && existing.ID != entry.StewardID &&
-			existing.Status != business.StewardStatusDeregistered {
-			s.logger.Warn("Duplicate DeviceID at registration claim within tenant",
-				"pending_id", logging.SanitizeLogValue(entry.PendingID),
-				"steward_id", logging.SanitizeLogValue(entry.StewardID),
-				"device_id", logging.SanitizeLogValue(entry.DeviceID),
-				"tenant_id", logging.SanitizeLogValue(entry.TenantID))
-			// emitRegistrationAudit calls logging.RedactedID internally; raw token is not stored
-			s.emitRegistrationAudit(ctx, tokenStr, entry.TenantID, entry.StewardID,
-				business.AuditEventSecurityEvent, "registration_rejected",
-				business.AuditResultDenied, business.AuditSeverityCritical,
-				map[string]interface{}{"rejection_reason": "duplicate device_id in tenant"})
-			return nil, errClaimDeviceIDConflict
-		}
-	}
-
-	// Durably record the steward in the fleet store at enrollment — before any
-	// gRPC check-in (Issue #3403). A steward in this state is fully described
-	// (identity, tenant, enrollment timestamp) and distinguishable from a steward
-	// that has connected (status: "active") or gone silent (status: "lost").
-	//
-	// This write is deliberately ordered BEFORE the certificate is minted. The
-	// lookup above is check-then-act and two concurrent claims asserting one
-	// device_id can both pass it; only the unique index on (tenant_id, device_id)
-	// decides a winner. Writing first means the loser is rejected while it still
-	// has no credential — minting first would hand out a certificate and then
-	// discard it, leaving an issued cert with no steward record behind it.
-	//
-	// ErrStewardAlreadyExists is benign: the same steward was written twice by a
-	// concurrent poll of one pending entry. ErrStewardDeviceIDConflict is not — it
-	// is a different steward holding this device_id, and it fails the claim.
-	if s.stewardStore != nil {
-		now := time.Now().UTC()
-		storeErr := s.stewardStore.RegisterSteward(ctx, &business.StewardRecord{
-			ID:                 entry.StewardID,
-			TenantID:           entry.TenantID,
-			Hostname:           entry.Hostname,
-			Platform:           entry.Platform,
-			Status:             business.StewardStatusRegistered,
-			RegisteredAt:       entry.RegisteredAt,
-			LastSeen:           now,
-			DeviceID:           entry.DeviceID,
-			IdentityKeyPub:     entry.IdentityKeyPub,
-			KeyProtectionLevel: entry.KeyProtectionLevel,
-			KeyAlgorithm:       entry.KeyAlgorithm,
-		})
-		switch {
-		case errors.Is(storeErr, business.ErrStewardDeviceIDConflict):
-			s.logger.Warn("Duplicate DeviceID rejected by unique index at registration claim",
-				"pending_id", logging.SanitizeLogValue(entry.PendingID),
-				"steward_id", logging.SanitizeLogValue(entry.StewardID),
-				"device_id", logging.SanitizeLogValue(entry.DeviceID),
-				"tenant_id", logging.SanitizeLogValue(entry.TenantID))
-			// emitRegistrationAudit calls logging.RedactedID internally; raw token is not stored
-			s.emitRegistrationAudit(ctx, tokenStr, entry.TenantID, entry.StewardID,
-				business.AuditEventSecurityEvent, "registration_rejected",
-				business.AuditResultDenied, business.AuditSeverityCritical,
-				map[string]interface{}{"rejection_reason": "duplicate device_id in tenant"})
-			return nil, errClaimDeviceIDConflict
-		case errors.Is(storeErr, business.ErrStewardAlreadyExists):
-			// A concurrent claim poll or retry wrote this record first. This is benign
-			// when the same device re-claims its own approved entry. However, if two
-			// registrations were assigned the same StewardID (steward ID collision) the
-			// existing record belongs to a different device — refuse the claim so no
-			// second certificate is issued. Key on DeviceID: the same steward re-claiming
-			// has the same DeviceID; a colliding registration has a different one.
-			if entry.DeviceID != "" {
-				if existing, getErr := s.stewardStore.GetSteward(ctx, entry.StewardID); getErr == nil &&
-					existing != nil && existing.DeviceID != entry.DeviceID {
-					s.logger.Warn("Steward ID collision: existing record holds a different device",
-						"steward_id", logging.SanitizeLogValue(entry.StewardID),
-						"pending_device_id", logging.SanitizeLogValue(entry.DeviceID))
-					// emitRegistrationAudit calls logging.RedactedID internally; raw token is not stored
-					s.emitRegistrationAudit(ctx, tokenStr, entry.TenantID, entry.StewardID,
-						business.AuditEventSecurityEvent, "registration_rejected",
-						business.AuditResultDenied, business.AuditSeverityCritical,
-						map[string]interface{}{"rejection_reason": "steward ID collision"})
-					return nil, errClaimStewardIDConflict
-				}
-			}
-		case storeErr != nil:
-			s.logger.Error("Failed to persist steward record to fleet store at enrollment",
-				"steward_id", logging.SanitizeLogValue(entry.StewardID),
-				"error", logging.SanitizeLogValue(storeErr.Error()))
-		}
+	existed, err := s.recordClaimedSteward(ctx, entry, tokenStr)
+	if err != nil {
+		return nil, err
 	}
 
 	// Re-fetch the token to obtain Group and ControllerURL.
@@ -719,6 +613,10 @@ func (s *Server) buildClaimResponse(ctx context.Context, entry *business.Pending
 	csr, err := parseAndVerifyCSR(entry.CSRPEM)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse claimed certificate signing request: %w", err)
+	}
+
+	if err := s.checkClaimAllowed(ctx, entry, tokenStr, existed); err != nil {
+		return nil, err
 	}
 
 	clientCert, err := s.certManager.SignClientCertificateRequest(csr.PublicKey, &cert.ClientCertConfig{
@@ -782,6 +680,10 @@ func (s *Server) buildClaimResponse(ctx context.Context, entry *business.Pending
 		}
 	}
 
+	if err := s.checkSignedClaim(ctx, entry, tokenStr, clientCert.SerialNumber); err != nil {
+		return nil, err
+	}
+
 	// Promote steward to registered in the fleet registry and persist the status
 	// to durable DNA storage so LoadFromStorage warm-loads it after a restart
 	// (Issue #3403).
@@ -796,6 +698,198 @@ func (s *Server) buildClaimResponse(ctx context.Context, entry *business.Pending
 		"validity_days", validityDays)
 
 	return resp, nil
+}
+
+// recordClaimedSteward checks that no other steward of the tenant holds the claimed
+// device and writes the steward's durable record. It reports whether the record already
+// existed before this claim.
+func (s *Server) recordClaimedSteward(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr string) (existed bool, err error) {
+	if s.stewardStore == nil {
+		return false, nil
+	}
+	// Tenant-scoped duplicate-device_id guard for the quarantine→approve→claim
+	// route (ADR-010 §1). handleRegister gates its direct-approval write with the
+	// same lookup, but that check cannot cover this route: no StewardRecord exists
+	// at register time, so two enrollments asserting one device_id both pass it and
+	// both reach a write here. Their pending IDs differ — pendingRegistrationID
+	// hashes the token together with the device identity — and neither the
+	// non-unique device_id index nor RegisterSteward (which reports only a primary
+	// key collision) rejects the second record. Two records sharing a device_id
+	// within one tenant break the revocation gate in handlers_registration_refresh.go:
+	// a record still in "registered" state alongside a revoked sibling lets the
+	// revoked holder pass that gate. entry.TenantID is authenticated here (derived
+	// from the registration token), so the lookup is tenant-scoped — it can never
+	// match a different tenant's collision, only this one's. Run the check before
+	// the certificate is minted so a colliding claim gets no credential either.
+	if s.deviceHeldByAnotherSteward(ctx, entry) {
+		return false, s.refuseClaimedDevice(ctx, entry, tokenStr, "Duplicate DeviceID at registration claim within tenant")
+	}
+
+	// Durably record the steward in the fleet store at enrollment — before any
+	// gRPC check-in (Issue #3403). A steward in this state is fully described
+	// (identity, tenant, enrollment timestamp) and distinguishable from a steward
+	// that has connected (status: "active") or gone silent (status: "lost").
+	//
+	// This write is deliberately ordered BEFORE the certificate is minted. The
+	// lookup above is check-then-act and two concurrent claims asserting one
+	// device_id can both pass it; only the unique index on (tenant_id, device_id)
+	// decides a winner. Writing first means the loser is rejected while it still
+	// has no credential — minting first would hand out a certificate and then
+	// discard it, leaving an issued cert with no steward record behind it.
+	//
+	// ErrStewardAlreadyExists is benign: the same steward was written twice by a
+	// concurrent poll of one pending entry. ErrStewardDeviceIDConflict is not — it
+	// is a different steward holding this device_id, and it fails the claim.
+	storeErr := s.stewardStore.RegisterSteward(ctx, &business.StewardRecord{
+		ID:                 entry.StewardID,
+		TenantID:           entry.TenantID,
+		Hostname:           entry.Hostname,
+		Platform:           entry.Platform,
+		Status:             business.StewardStatusRegistered,
+		RegisteredAt:       entry.RegisteredAt,
+		LastSeen:           time.Now().UTC(),
+		DeviceID:           entry.DeviceID,
+		IdentityKeyPub:     entry.IdentityKeyPub,
+		KeyProtectionLevel: entry.KeyProtectionLevel,
+		KeyAlgorithm:       entry.KeyAlgorithm,
+	})
+	switch {
+	case errors.Is(storeErr, business.ErrStewardDeviceIDConflict):
+		return false, s.refuseClaimedDevice(ctx, entry, tokenStr, "Duplicate DeviceID rejected by unique index at registration claim")
+	case errors.Is(storeErr, business.ErrStewardAlreadyExists):
+		return true, s.checkClaimedStewardID(ctx, entry, tokenStr)
+	case storeErr != nil:
+		s.logger.Error("Failed to persist steward record to fleet store at enrollment",
+			"steward_id", logging.SanitizeLogValue(entry.StewardID),
+			"error", logging.SanitizeLogValue(storeErr.Error()))
+	}
+	return false, nil
+}
+
+// deviceHeldByAnotherSteward reports whether a live steward of the entry's tenant other
+// than the entry's own holds the claimed device.
+func (s *Server) deviceHeldByAnotherSteward(ctx context.Context, entry *business.PendingRegistrationEntry) bool {
+	if entry.DeviceID == "" {
+		return false
+	}
+	existing, err := s.stewardStore.GetStewardByDeviceIDForTenant(ctx, entry.DeviceID, entry.TenantID)
+	// A deregistered match no longer holds the device (Issue #4534): device
+	// lookups return a live record ahead of deregistered ones, so a
+	// deregistered result means no live steward holds this device_id.
+	return err == nil && existing != nil && existing.ID != entry.StewardID &&
+		existing.Status != business.StewardStatusDeregistered
+}
+
+// refuseClaimedDevice logs message and audits a claim whose device another steward of the
+// tenant holds, and returns errClaimDeviceIDConflict.
+func (s *Server) refuseClaimedDevice(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr, message string) error {
+	s.logger.Warn(message,
+		"pending_id", logging.SanitizeLogValue(entry.PendingID),
+		"steward_id", logging.SanitizeLogValue(entry.StewardID),
+		"device_id", logging.SanitizeLogValue(entry.DeviceID),
+		"tenant_id", logging.SanitizeLogValue(entry.TenantID))
+	s.auditRefusedClaim(ctx, entry, tokenStr, "duplicate device_id in tenant", "")
+	return errClaimDeviceIDConflict
+}
+
+// checkClaimedStewardID decides on a claim whose steward ID already has a record.
+//
+// A concurrent claim poll or retry wrote this record first. This is benign
+// when the same device re-claims its own approved entry. However, if two
+// registrations were assigned the same StewardID (steward ID collision) the
+// existing record belongs to a different device — refuse the claim so no
+// second certificate is issued. Key on DeviceID: the same steward re-claiming
+// has the same DeviceID; a colliding registration has a different one.
+func (s *Server) checkClaimedStewardID(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr string) error {
+	if entry.DeviceID == "" {
+		return nil
+	}
+	existing, err := s.stewardStore.GetSteward(ctx, entry.StewardID)
+	if err != nil || existing == nil || existing.DeviceID == entry.DeviceID {
+		return nil
+	}
+	s.logger.Warn("Steward ID collision: existing record holds a different device",
+		"steward_id", logging.SanitizeLogValue(entry.StewardID),
+		"pending_device_id", logging.SanitizeLogValue(entry.DeviceID))
+	s.auditRefusedClaim(ctx, entry, tokenStr, "steward ID collision", "")
+	return errClaimStewardIDConflict
+}
+
+// checkClaimAllowed reads the record of the claimed steward directly before its
+// certificate is signed. When the status check refuses, the refusal is audited and the
+// error is a *stewardStatusError. A record that cannot be read is an error too, whether or
+// not one is known to exist. A steward that has no record passes, for example when the
+// write at this claim failed.
+func (s *Server) checkClaimAllowed(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr string, existed bool) error {
+	if s.stewardStore == nil {
+		return nil
+	}
+	err := s.checkStoredStatus(ctx, entry.StewardID)
+	s.recordClaimStatusRefusal(ctx, entry, tokenStr, err)
+	if !existed && errors.Is(err, business.ErrStewardNotFound) {
+		return nil
+	}
+	return err
+}
+
+// checkSignedClaim repeats the status check after the certificate with the given serial
+// was signed. Its error is a *stewardStatusError. A failed lookup is let through here,
+// because checkClaimAllowed has just read the record.
+func (s *Server) checkSignedClaim(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr, serial string) error {
+	if s.stewardStore == nil {
+		return nil
+	}
+	err := withSignedSerial(s.checkStoredStatus(ctx, entry.StewardID), serial)
+	if s.recordClaimStatusRefusal(ctx, entry, tokenStr, err) {
+		return err
+	}
+	return nil
+}
+
+// recordClaimStatusRefusal logs and audits err when it is a *stewardStatusError, and
+// reports whether it is one.
+func (s *Server) recordClaimStatusRefusal(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr string, err error) bool {
+	var statusErr *stewardStatusError
+	if !errors.As(err, &statusErr) {
+		return false
+	}
+	s.logger.Warn("Registration claim refused by the steward status",
+		"pending_id", logging.SanitizeLogValue(entry.PendingID),
+		"steward_id", logging.SanitizeLogValue(entry.StewardID),
+		"status", logging.SanitizeLogValue(string(statusErr.record.Status)))
+	s.auditRefusedClaim(ctx, entry, tokenStr, string(statusErr.record.Status), statusErr.signedSerial)
+	return true
+}
+
+// auditRefusedClaim records a refused claim of a registration entry with its reason and
+// the serial of the certificate, when one was signed.
+func (s *Server) auditRefusedClaim(ctx context.Context, entry *business.PendingRegistrationEntry, tokenStr, reason, signedSerial string) {
+	details := map[string]interface{}{"rejection_reason": reason}
+	if signedSerial != "" {
+		details["withheld_cert_serial"] = signedSerial
+	}
+	// emitRegistrationAudit calls logging.RedactedID internally; raw token is not stored
+	s.emitRegistrationAudit(ctx, tokenStr, entry.TenantID, entry.StewardID,
+		business.AuditEventSecurityEvent, "registration_rejected",
+		business.AuditResultDenied, business.AuditSeverityCritical, details)
+}
+
+// answerFailedClaimOfRegistration writes the response for an approved entry that gave no
+// certificate. The entry stays "claimed": the enrollment is burned rather than left
+// retryable.
+func (s *Server) answerFailedClaimOfRegistration(w http.ResponseWriter, entry *business.PendingRegistrationEntry, err error) {
+	var statusErr *stewardStatusError
+	switch {
+	case errors.Is(err, errClaimDeviceIDConflict) || errors.Is(err, errClaimStewardIDConflict):
+		http.Error(w, "device_id already registered in this tenant", http.StatusConflict)
+	case errors.As(err, &statusErr):
+		http.Error(w, "the steward of this registration is "+string(statusErr.record.Status), http.StatusConflict)
+	default:
+		s.logger.Error("Failed to generate cert for claimed registration",
+			"pending_id", logging.SanitizeLogValue(entry.PendingID), "steward_id", logging.SanitizeLogValue(entry.StewardID), "error", logging.SanitizeLogValue(err.Error()))
+		// The steward must re-register if the certificate was not received.
+		http.Error(w, "Failed to generate client certificate", http.StatusInternalServerError)
+	}
 }
 
 // tenantListFilterForScope resolves the tenant filter to pass to a per-tenant
@@ -936,10 +1030,11 @@ func (s *Server) approveBulk(ctx context.Context, entries []*business.PendingReg
 }
 
 // bulkApprovable reports whether a bulk approval may approve e: it is pending,
-// in a tenant the caller may act on, and not a locked admission (which only link
-// or ban resolves).
+// in a tenant the caller may act on, not a locked admission (which only link or ban
+// resolves), and passes the status check.
 func (s *Server) bulkApprovable(ctx context.Context, e *business.PendingRegistrationEntry, mayApprove func(string) bool) bool {
-	return e.Status == business.PendingRegistrationStatusPending && mayApprove(e.TenantID) && !s.isLockedAdmission(ctx, e)
+	return e.Status == business.PendingRegistrationStatusPending && mayApprove(e.TenantID) &&
+		!s.isLockedAdmission(ctx, e) && !s.refusedByStatus(ctx, e)
 }
 
 // entryInCIDR reports whether e's source IP parses and falls inside ipNet.
@@ -2144,4 +2239,11 @@ func (s *Server) isLockedAdmission(ctx context.Context, entry *business.PendingR
 	}
 	rec, err := s.stewardStore.GetSteward(ctx, entry.StewardID)
 	return err == nil && rec != nil && rec.Status == business.StewardStatusTampered
+}
+
+// refusedByStatus reports whether the status check refuses the steward that the pending
+// entry names. An unreadable record reports false: the claim checks the status itself.
+func (s *Server) refusedByStatus(ctx context.Context, entry *business.PendingRegistrationEntry) bool {
+	var statusErr *stewardStatusError
+	return errors.As(s.checkStoredStatus(ctx, entry.StewardID), &statusErr)
 }

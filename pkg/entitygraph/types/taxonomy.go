@@ -102,13 +102,15 @@ func (tx *Taxonomy) EffectivePrecedenceOrder(desc *EntityTypeDescriptor) []Sourc
 	return DefaultPrecedenceOrder
 }
 
-// DefaultTaxonomy returns the canonical seed taxonomy (version 2).
+// DefaultTaxonomy returns the canonical seed taxonomy (version 3).
 // Seed entity kinds and edge kinds are per ADR-022 §1/§2.
 // Version 2 adds DNA fragment kinds per ADR-017/A1.2.
+// Version 3 adds the host:software kind.
 func DefaultTaxonomy() *Taxonomy {
 	tx := &Taxonomy{
 		// Version 2: added DNA fragment kinds (ADR-017/A1.2) and host:* observe-only kinds.
-		Version:     2,
+		// Version 3: added the host:software kind.
+		Version:     3,
 		entityTypes: make(map[string]*EntityTypeDescriptor),
 		edgeTypes:   make(map[string]*EdgeTypeDescriptor),
 	}

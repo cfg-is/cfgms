@@ -90,7 +90,7 @@ func TestFireRecord_UnreadablePayloadKeepsTheCopy(t *testing.T) {
 	record := storedRecordOf(t, store, "n-3")
 	updater, ok := store.(business.TriggerStateUpdater)
 	require.True(t, ok)
-	written, err := updater.UpdateTriggerState(context.Background(), record.ID, record.UpdatedAt, record.Status, []byte(`{`), time.Time{})
+	written, err := updater.UpdateTriggerState(context.Background(), record.ID, business.TriggerVersion{UpdatedAt: record.UpdatedAt}, record.Status, []byte(`{`), time.Time{})
 	require.NoError(t, err)
 	require.True(t, written)
 

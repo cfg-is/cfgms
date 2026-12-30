@@ -162,7 +162,7 @@ func nodeAfterScheduledAt(t *testing.T, store business.TriggerStore, id string, 
 	stored.ScheduledAt = at
 	payload, err := marshalTriggerConfig(stored)
 	require.NoError(t, err)
-	written, err := store.(business.TriggerStateUpdater).UpdateTriggerState(context.Background(), id, stored.UpdatedAt, string(stored.Status), payload, time.Time{})
+	written, err := store.(business.TriggerStateUpdater).UpdateTriggerState(context.Background(), id, business.TriggerVersion{UpdatedAt: stored.UpdatedAt}, string(stored.Status), payload, time.Time{})
 	require.NoError(t, err)
 	require.True(t, written)
 	m := restartedManager(t, store)

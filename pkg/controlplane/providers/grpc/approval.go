@@ -76,19 +76,12 @@ func (c *stewardStoreApprovalChecker) IsApproved(ctx context.Context, stewardID 
 		}
 		return false, fmt.Errorf("load steward approval state: %w", err)
 	}
-	switch record.Status {
-	case business.StewardStatusRegistered, business.StewardStatusActive, business.StewardStatusLost,
-		// A tampered steward stays admitted: it must keep reporting, and refusing
-		// controller-to-endpoint traffic for it is a separate decision.
-		business.StewardStatusTampered:
-		return true, nil
-	default:
-		return false, nil
-	}
+	return record.Status.MayConnect(), nil
 }
 
 // defaultRevocationRecheckInterval bounds how long an already-open
-// ControlChannel survives the revocation of its client-certificate serial.
+// ControlChannel survives the revocation of its client-certificate serial or a
+// steward status that is not admitted.
 const defaultRevocationRecheckInterval = 30 * time.Second
 
 // CertRevocationChecker reports whether a client-certificate serial is
@@ -108,7 +101,8 @@ func WithRevocationChecker(checker CertRevocationChecker) option {
 }
 
 // WithRevocationRecheckInterval overrides how often an open ControlChannel
-// re-checks its peer serial. Non-positive values keep the default (30s).
+// re-checks its peer serial and the approval of its steward. Non-positive values
+// keep the default (30s).
 func WithRevocationRecheckInterval(d time.Duration) option {
 	return func(p *Provider) {
 		p.revocationRecheckInterval = d
@@ -167,26 +161,83 @@ func (p *Provider) checkPeerRevocation(ctx context.Context, stewardID string) (s
 	return serial, nil
 }
 
-// checkApproval is the approval gate (Issue #1719), checked before admitting a
-// stream. Store and service failures deny admission; an unavailable authorization
-// dependency must not turn into fleet-wide implicit approval.
+// checkApproval is the approval gate (Issue #1719), checked before admitting a stream
+// and again while it is open (recheckAdmission). At admission, store and service
+// failures deny admission; an unavailable authorization dependency must not turn into
+// fleet-wide implicit approval.
 func (p *Provider) checkApproval(ctx context.Context, stewardID string) error {
 	if p.approvalChecker == nil {
 		return nil
 	}
 	admitted, err := p.approvalChecker.IsApproved(ctx, stewardID)
 	if err != nil {
-		p.logger.Error("steward approval check error, rejecting (fail-closed)",
+		p.logger.Error("steward approval check error",
 			"steward_id", logging.SanitizeLogValue(stewardID),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return status.Error(codes.Unavailable, "steward approval service unavailable")
 	}
 	if !admitted {
-		p.logger.Warn("steward ControlChannel rejected by approval checker",
+		p.logger.Warn("steward ControlChannel not approved",
 			"steward_id", logging.SanitizeLogValue(stewardID))
 		return status.Error(codes.PermissionDenied, "steward reconnect not approved")
 	}
 	return nil
+}
+
+// approvalRecheckTimeout ends the approval lookup of an open stream in a store that does
+// not answer in time. An eviction of the stream waits for the lookup.
+const approvalRecheckTimeout = 10 * time.Second
+
+// admissionTick returns the channel on which an open stream repeats its admission
+// checks, and a function that stops it. The channel is nil, and never fires, when
+// there is nothing to repeat: no approval checker, and no serial or no revocation
+// checker.
+func (p *Provider) admissionTick(peerSerial string) (<-chan time.Time, func()) {
+	if p.approvalChecker == nil && (peerSerial == "" || p.revocationChecker == nil) {
+		return nil, func() {}
+	}
+	ticker := time.NewTicker(p.recheckInterval())
+	return ticker.C, ticker.Stop
+}
+
+// recheckAdmission repeats the revocation and the approval check for an open stream.
+// It returns PermissionDenied when the stream must close. A lookup error keeps the
+// stream open: a transient store error must not tear down the whole fleet, the next
+// tick retries, and new admissions still fail closed.
+func (p *Provider) recheckAdmission(ctx context.Context, stewardID, peerSerial string) error {
+	if p.serialRevokedSince(stewardID, peerSerial) {
+		return status.Error(codes.PermissionDenied, "client certificate revoked")
+	}
+	if p.approvalChecker == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, approvalRecheckTimeout)
+	defer cancel()
+	if err := p.checkApproval(ctx, stewardID); status.Code(err) == codes.PermissionDenied {
+		return err
+	}
+	return nil
+}
+
+// serialRevokedSince reports whether the peer serial of an open stream is revoked now.
+// A lookup error is logged and reports false.
+func (p *Provider) serialRevokedSince(stewardID, peerSerial string) bool {
+	if peerSerial == "" || p.revocationChecker == nil {
+		return false
+	}
+	revoked, err := p.revocationChecker.IsRevoked(peerSerial)
+	if err != nil {
+		p.logger.Error("revocation re-check failed, keeping stream open",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return false
+	}
+	if revoked {
+		p.logger.Warn("closing steward ControlChannel: certificate revoked",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"serial", logging.SanitizeLogValue(peerSerial))
+	}
+	return revoked
 }
 
 // observeAdmittedPeer tells the peer credential observer which certificate serial

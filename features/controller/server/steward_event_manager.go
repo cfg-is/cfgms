@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,7 +18,7 @@ import (
 
 	// New builds the steward-event manager itself, so the logging providers it
 	// can select must be registered by this package, not only by cmd/controller.
-	_ "github.com/cfgis/cfgms/pkg/logging/providers/file"
+	"github.com/cfgis/cfgms/pkg/logging/providers/file"
 	_ "github.com/cfgis/cfgms/pkg/logging/providers/timescale"
 )
 
@@ -80,11 +81,31 @@ func LogProviderConfig(cfg *config.Config, store secretsif.SecretStore) (map[str
 	}
 }
 
+// useStewardEventFiles changes the file settings of the controller's own log
+// into those of the steward entries. Two providers of one directory need two
+// prefixes: each compresses, counts and removes the files of its prefix and
+// knows only its own open file. Steward entries may also be in files with the
+// prefix of the controller's own log, so queries read those too.
+func useStewardEventFiles(providerCfg map[string]interface{}) {
+	own, ok := providerCfg["file_prefix"].(string)
+	if !ok {
+		own = file.DefaultFileConfig().FilePrefix
+	}
+	providerCfg["read_prefixes"] = []string{own}
+	providerCfg["file_prefix"] = stewardEventFilePrefix
+	// The names of the files count: a prefix can have a path in it, and Windows
+	// file names do not differ by case.
+	if strings.EqualFold(filepath.Clean(own), stewardEventFilePrefix) {
+		providerCfg["file_prefix"] = stewardEventFilePrefix + "-stewards"
+	}
+}
+
 // newStewardEventManager builds the dedicated LoggingManager that ingests
 // steward log entries (Issue #4857). It follows the controller's logging
 // configuration (provider and provider settings). With the file provider and no
 // explicit provider settings, entries are written under the controller data
-// root rather than the system log directory, with a distinct file prefix.
+// root rather than the system log directory. The file prefix is never that of
+// the controller's own log.
 // Construction failure is returned: the controller must never start with a nil
 // steward-event manager, which silently discards every steward log entry.
 func newStewardEventManager(cfg *config.Config, store secretsif.SecretStore) (*logging.LoggingManager, error) {
@@ -109,14 +130,9 @@ func newStewardEventManager(cfg *config.Config, store secretsif.SecretStore) (*l
 		if err != nil {
 			return nil, fmt.Errorf("failed to build steward event log provider config: %w", err)
 		}
-		providerCfg = make(map[string]interface{}, len(base)+1)
-		for k, v := range base {
-			providerCfg[k] = v
-		}
+		providerCfg = maps.Clone(base)
 		if provider == "file" {
-			if _, ok := providerCfg["file_prefix"]; !ok {
-				providerCfg["file_prefix"] = stewardEventFilePrefix
-			}
+			useStewardEventFiles(providerCfg)
 		}
 	}
 

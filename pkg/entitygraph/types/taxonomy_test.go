@@ -190,10 +190,11 @@ func TestTaxonomy_UnregisteredKindReturnsFalse(t *testing.T) {
 	}
 }
 
-// TestTaxonomy_VersionTwo verifies the taxonomy version is bumped to 2 per ADR-017/A1.2.
-func TestTaxonomy_VersionTwo(t *testing.T) {
+// TestTaxonomy_VersionThree verifies the taxonomy version of the registry that
+// holds the host:software kind.
+func TestTaxonomy_VersionThree(t *testing.T) {
 	tx := types.DefaultTaxonomy()
-	assert.Equal(t, 2, tx.Version, "taxonomy must be at version 2 after ADR-017/A1.2 additions")
+	assert.Equal(t, 3, tx.Version, "taxonomy with host:software is version 3")
 }
 
 // TestTaxonomy_ClusterUntouched verifies that the cluster kind retains its

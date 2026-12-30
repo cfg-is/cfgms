@@ -38,7 +38,7 @@ type triggerScopeView struct {
 	Tenants []string `json:"tenants,omitempty"`
 }
 
-// triggerAuthorityView is whose authority a trigger runs with.
+// triggerAuthorityView is whose authority a trigger's runs start under.
 type triggerAuthorityView struct {
 	Kind        string `json:"kind"`
 	GrantID     string `json:"grant_id,omitempty"`
@@ -543,8 +543,8 @@ func writeTriggerOwnership(cmd *cobra.Command, body []byte, title string) error 
 	return writeTriggerRows(cmd.OutOrStdout(), append(rows, triggerStatusReasonRows(t)...))
 }
 
-// triggerStatusReasonRows is the row that says why a trigger could not be set up to fire;
-// none when the controller gave no reason.
+// triggerStatusReasonRows is the row that says why a trigger could not be set up to fire, or why
+// its schedule is stopped; none when the controller gave no reason.
 func triggerStatusReasonRows(t triggerRecord) [][]string {
 	if t.StatusReason == "" {
 		return nil

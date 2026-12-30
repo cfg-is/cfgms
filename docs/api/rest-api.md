@@ -179,7 +179,7 @@ A steward whose stored identity cannot reconnect re-admits with its device ident
 
 Issues a single-use nonce (60 s) for the device.
 
-**Response:** `200 {"nonce": "<base64url>", "server_ts": <unix nanoseconds>, "expires_in": 60}`. `403` revoked device, `404` unknown device.
+**Response:** `200 {"nonce": "<base64url>", "server_ts": <unix nanoseconds>, "expires_in": 60}`. `403` revoked or deregistered steward (no nonce is issued), `404` unknown device.
 
 #### POST /api/v1/stewards/{device_id}/refresh/complete
 
@@ -190,7 +190,7 @@ Submits the proof and a CSR over a fresh keypair generated on the steward.
 **Response:**
 - `200` — issued now (tenant policy `auto_accept`): `client_cert`, `ca_cert`, `issuer_chain`, `signing_cert` (the current signing certificate followed by its own issuer chain), `server_cert` (the same certificate alone), `steward_id`, `tenant_id`, `transport_address`. No private key is ever returned.
 - `202` — queued for approval: `{"status": "queued", "pending_id": "..."}`. A new request from the same device supersedes its open one.
-- `401` bad or expired proof, `403` revoked or refused by policy, `404` unknown device.
+- `401` bad or expired proof, `403` revoked or deregistered steward (whatever the tenant policy says) or refused by policy, `404` unknown device.
 
 #### POST /api/v1/stewards/{device_id}/refresh/claim
 
@@ -201,10 +201,12 @@ Collects the outcome of a queued request, with a fresh challenge's proof. The ap
 **Response:**
 - `200` — approved: the same certificate bundle as `/refresh/complete`'s `200`. Delivered exactly once; the entry is then `claimed`.
 - `202` — still pending.
-- `401` bad or expired proof, `403` rejected or revoked.
-- `404` — unknown, expired, already claimed, or belonging to another device: the steward files a new request. A `200` lost in transit therefore costs one more approval under `require_approval`.
+- `401` bad or expired proof, `403` rejected request, or revoked or deregistered steward.
+- `404` — unknown, expired, already claimed, belonging to another device, or signed for another steward (the device registered again since): the steward files a new request. A `200` lost in transit therefore costs one more approval under `require_approval`.
 
-Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`).
+Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`). An approval answers `403` when the steward is revoked or deregistered, and `409` when the request is no longer `pending`, or was made by an earlier steward of the device before it registered again; neither delivers a certificate. A decommission sets the `pending` and `approved` requests of the steward's device to `expired`.
+
+Each `403` for a revoked or deregistered steward writes an audit event (`refresh_challenge_rejected`, `refresh_rejected`, `refresh_claim_rejected` or `refresh_admin_approve_rejected`) whose `reason` is `revoked` or `deregistered`. The device of a deregistered steward can enroll again with a registration token (`POST /api/v1/register`); it is then a new steward. With an unchanged device key it needs a token that it has not used before: a token it used answers `409`.
 
 Each item in the `GET /api/v1/stewards/refresh/pending` array carries `hostname`, the steward-reported hostname for `device_id` resolved within the entry's own tenant. It is an empty string when the device is unknown, and is untrusted text.
 
@@ -264,7 +266,7 @@ Get information about a specific steward, including connection state and active 
 **`compliance`** is always present in this answer and never in the steward list. It holds `status`, `resources_not_applied` and `resources_not_applied_omitted` with the values of the [compliance report](#compliance), or only `error`:
 
 - `not_permitted`: the caller does not hold `steward:read-compliance`.
-- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report asks for the step-up.
+- `assurance_required`: the caller holds it, but does not meet its assurance requirement, for example one that the tenant raised. The compliance report refuses such a caller. When the required sign-in level is above the caller's, the answer is a step-up challenge (`401`), or a plain `403` for an API key, which cannot step up. When only user presence is missing, the answer is the `401` challenge with `presence="required"`, for an API key too, although it cannot answer that challenge.
 - `unavailable`: the verdict cannot be determined, for example because a store cannot be read or does not answer within 5 seconds.
 
 
@@ -1626,6 +1628,10 @@ registration to a tenant. Root callers may provision for any steward, subject to
 tenant-crossing boundary (see [Tenant Scope](#tenant-scope)) for every existing steward
 the certificate would name.
 
+**Steward status:** a request whose `steward_id` or `common_name` names a revoked or
+deregistered steward is refused with `409 STEWARD_NOT_ACTIVE`. The certificates that such a
+steward already has can still be revoked.
+
 **Certificate subject:** for a tenant-scoped caller, `common_name` is always the
 resolved steward's own ID and `organization` is always the steward certificate
 organization; an explicit value for either is accepted only when it already matches,
@@ -2493,6 +2499,8 @@ List devices quarantined at registration and awaiting approval. Approved, denied
 
 **Tenant scope:** a tenant-scoped caller sees the entries of its own tenant and of every descendant tenant (an MSP sees its clients' pending stewards), ordered by registration time, oldest first. A tenant outside the caller's subtree is never listed, including one whose ID merely starts with the caller's ID. An unscoped caller sees all tenants. `POST /api/v1/registration/approve-all`, `POST /api/v1/registration/approve-by-cidr` and `GET /api/v1/registration/approve-by-cidr/preview` act on the same set: the caller's tenant plus its descendants.
 
+An entry can name a steward that has a record already (a steward admitted locked, or the target of an identity move). When that steward is revoked or deregistered, `POST /api/v1/registration/{id}/approve` answers `409`, the bulk approvals and the preview leave the entry out. It can be denied, or, when it belongs to an [identity move](#post-apiv1stewardsididentitymove) that stopped part-way, completed by repeating that move. An entry approved before that gives no certificate: `GET /api/v1/registration/status/{pending_id}` answers `409` and an audit event `registration_rejected` has the reason.
+
 Each item:
 
 - `hostname` — reported by the device itself and not authenticated. It is sanitised on write (control characters and `<>&"'` and backtick removed, capped at 253 characters). Treat it as a hint and render it as text.
@@ -2697,7 +2705,7 @@ Compliance status for a specific steward.
 - `status`: compliance status from the drift signal and the last configuration run — `"compliant"`, `"warning"`, or `"critical"`.
 - `connection_status`: liveness/connectivity state. The steward's fleet status, for example `"active"` or `"lost"`, decided by the same rule as in the steward list (see [`status` and `lost`](#steward-status)). Never used to compute `status`.
 - `alert_level`: mirrors severity of `status` — `"info"`, `"warning"`, or `"critical"`.
-- `last_checked`: ISO 8601 timestamp of the most recent DNA snapshot, or the last heartbeat if no snapshot exists.
+- `last_checked`: ISO 8601 timestamp, the same time as the steward's `last_seen` (see [Steward Management](#steward-management)).
 - `days_until_breach`: reserved for future patch-deadline integration; currently always `0`.
 
 **Error responses:**
@@ -2731,7 +2739,7 @@ Full compliance report for a specific steward.
 
 #### GET /api/v1/compliance/summary
 
-Fleet-wide compliance summary across all stewards.
+Fleet-wide compliance summary across all stewards except deregistered ones. A decommissioned steward leaves the counts at once. Stewards of every other status are counted, and hidden ones too. The [default steward list](#steward-list-defaults) leaves out hidden and quarantined stewards, so it can be shorter.
 
 **Authentication:** Required  
 **Required permission:** `compliance:read-summary`
@@ -2763,7 +2771,7 @@ Per-device compliance list for one tenant — the drill-down behind a By-tenant 
 **Response fields:**
 
 - `devices`: array of `{steward_id, hostname, status}` sorted by steward ID. `status` is `compliant`, `warning` or `critical`, from the drift signal and the last configuration run exactly as in the summary.
-- `total`, `limit`, `offset`: pagination envelope; `total` is the tenant's full device count.
+- `total`, `limit`, `offset`: pagination envelope; `total` is the number of the tenant's devices on all pages. The list holds the same devices as the summary counts, so no deregistered ones.
 
 Per-device policy deadlines and outstanding patches are on the steward's Compliance tab, not here.
 
@@ -4005,6 +4013,8 @@ A run another tenant started is `404`, as it is not in the request tenant; a run
 - `404 Not Found` — execution ID does not exist in the request tenant or does not belong to the named workflow
 - `403 Forbidden` — the run's definition owner is not a holder of the name for the request
 - `409 Conflict` — execution is already in a terminal state (`completed`, `failed`, or `cancelled`)
+- `409 Conflict` `EXECUTION_NOT_WAITING` — the approval of the execution was decided or has expired, or another controller node has claimed the steps after it. This cancel does not end the execution: read it again. When it is then at work on the node that answers, a new cancel can end it
+- `500 Internal Server Error` — the approval of the execution could not be closed. Read the execution again. `awaiting_approval`: it still waits, and the cancel can be repeated. `cancelled`: it was at work and is stopped, a repeated cancel answers `409`, and no controller of this release continues it while it is in the run history, also after a restart; the controller closes the approval that the execution was resumed from itself when the store works again. An approval that the execution was just creating can stay in the pending list until it is decided (`409`) or expires. Only when the execution could not be stored either (the whole store was down) can a controller run its remaining steps: after a restart, or once the claim has lapsed, 10 minutes after the execution was resumed
 
 ### Workflow Version Permissions
 
@@ -4125,7 +4135,7 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 #### POST /api/v1/workflows/approvals/{approval_id}/decision
 
-Approve or reject a pending approval. Approving resumes the suspended run; rejecting fails it.
+Approve or reject a pending approval. Approving resumes the suspended run; rejecting fails it. Cancelling the run closes its approval: it leaves the list and takes no decision any more.
 
 **Authentication:** Required. The `workflow:approve` permission requires strong assurance: a caller below it receives `401` with a `WWW-Authenticate: CFGMS-StepUp` challenge. If the approval step names an `approver_permission`, the caller must also hold that permission.
 
@@ -4134,7 +4144,7 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 
 **Response:** `200 OK`
 
-`resumed` is `false` when the decision was recorded but the resume could not start immediately; engine recovery resumes it.
+`resumed` is `false` when the decision was recorded but this request did not resume the run. Engine recovery tries again while the run can be resumed. A run whose saved state cannot be restored is not resumed and is recorded as `failed`. Read the execution for its state.
 
 **Error responses:**
 
@@ -4142,7 +4152,8 @@ Approve or reject a pending approval. Approving resumes the suspended run; rejec
 - `401 Unauthorized` — step-up required
 - `403 Forbidden` — the caller lacks the step's `approver_permission`, or started the run (`code: SELF_APPROVAL`)
 - `404 Not Found` — no such approval in the caller's tenant (or the tenant named with `?tenant=`), or a `?tenant=` the caller may not act in (`TENANT_NOT_FOUND`)
-- `409 Conflict` — the approval was already decided or has expired
+- `500 Internal Server Error` — the approval could not be read, or the decision could not be recorded. When the store fails for longer, the decision can be recorded all the same, without an audit event: read the execution again
+- `409 Conflict` — the approval was already decided or has expired, or its run was cancelled or has ended. Such a run is not resumed, now or later. The approval of a cancelled run can still be pending when a controller of an earlier release cancelled it, or when the cancel answered `500`: the decision is then recorded and audited, and the answer is this `409`. When this request cannot find that out (for example, a read fails or recovery handles the approval at that moment), the answer is `200` with `resumed` `false`, and recovery closes the approval without resuming the run
 
 Every decision writes a `workflow.approval_decided` audit event recording the principal, approval, decision and justification.
 
@@ -4217,10 +4228,13 @@ check every run passes.
 - `authorized_by`, `authorized_at` — who last set the owner, workflow, scope, authority,
   version or pinned content, and when.
 - `attention` — computed on every read: `owner_unknown` (no owner), `not_pinned` (no
-  pinned version), `stopped` (the trigger was stopped), `cannot_run` (the trigger could
-  not be set up to fire; `status_reason` says why).
-- `status_reason` — why a trigger with `status` `error` does not fire, found when the
-  controller loads it and never stored: for a schedule that cannot run, the sentence a
+  pinned version), `stopped` (the trigger was stopped and `stopped` says why, or its
+  `error_handling` stopped its schedule and `status_reason` says so), `cannot_run` (the
+  trigger could not be set up to fire; `status_reason` says why).
+- `status_reason` — for an `active` trigger whose `error_handling` stopped its schedule: when,
+  and after how many failed starts (see `schedule.next_execution`). For any other trigger,
+  why a trigger with `status` `error` does not fire, found when the
+  controller loads it: for a schedule that cannot run, the sentence a
   create with it is refused with (`schedule_invalid`), for example `the schedule cannot run: it names a
   date that never comes`; for anything else a general sentence, and the controller log has
   the detail. A set-up refuses such a schedule, so it is met on a trigger stored by an
@@ -4279,14 +4293,22 @@ check every run passes.
   `max_consecutive_failures` reached). It does not include `jitter`, which can start a run
   up to that many seconds later.
 
-  The run count and an `error_handling` stop do not hold for good: only the memory of the
-  node that ran the schedule keeps them. The schedule runs again after that node restarts,
-  also when it is the only node (a scheduled run does not store `current_runs`, so the
-  restart forgets the runs since the trigger was last changed), and when another node takes
-  over the scheduler, which can already answer a `next_execution` for it. A change to the
-  trigger (an update, a claim, or a disable followed by an enable) lifts an
-  `error_handling` stop and can start the count again. To stop a schedule for good, disable
-  the trigger or set the schedule's `end_time`.
+  An `error_handling` stop is stored with the trigger, so every node answers it, and the
+  schedule stays stopped after a restart and when another node takes over the scheduler. The
+  trigger stays `active`: a run now still starts, and the runs it already started go on. The
+  `attention` marker `stopped` and `status_reason` say that the schedule is stopped. An update,
+  a claim or an enable lifts the stop (the web console offers a disable, then an enable).
+  Failed starts in a row are counted on every node together, in
+  `error_handling.current_consecutive_failures`: a start that was refused counts, a start of any
+  one of several runs is no failure, and a run now is not counted. A scheduled run that starts, an
+  update, a claim, an enable and a disable begin the count again.
+
+  The run count for `max_runs` does not hold for good: only the memory of the node that ran the
+  schedule keeps it. The schedule runs again after that node restarts, also when it is the only
+  node (a scheduled run does not store `current_runs`, so the restart forgets the runs since the
+  trigger was last changed), and when another node takes over the scheduler, which can already
+  answer a `next_execution` for it. A change to the trigger can start the count of runs again.
+  To stop a schedule for good, disable the trigger or set the schedule's `end_time`.
 
   A schedule names times on the clock of its `timezone`. A time that a clock change skips
   (02:30 on the day the clocks go forward from 02:00 to 03:00) is skipped, not run late:
@@ -4312,8 +4334,9 @@ check every run passes.
   - A trigger that is disabled and enabled again starts from the moment it is enabled: a time
     that was due before that is not run.
 
-  Three cases are outside this. In each of them a run that seems to be missing can still start
-  late, so do not start it by hand at once. First let the nodes list the stored triggers again,
+  Three cases are outside this. A run that seems to be missing can still start late in each of
+  them, except for a time that only the first of two changes named (the first case), so do not
+  start it by hand at once. First let the nodes list the stored triggers again,
   or finish the upgrade; a few minutes after that (longer with a `jitter`), look at the runs of
   the trigger (`GET /api/v1/triggers/{id}/executions`).
   - Every 15 seconds a node takes over the changes that other nodes made. When it takes over
@@ -4489,7 +4512,8 @@ list or read of the trigger.
 **Set-up refusals:** create, update and claim answer a refusal with
 `{"error": "<message>", "code": "<reason>", "timestamp": "..."}`. Codes include
 `not_pinned` and `version_invalid` (`400`), `schedule_invalid` (`400`: the schedule cannot
-run; the message says why), `version_not_found` (`400`),
+run; the message says why), `trigger_invalid` (`400`: the definition is not valid; the message
+names the field and the reason), `notify_unsupported` (`400`), `version_not_found` (`400`),
 `version_not_published` (`403`), `permission_missing` (the caller lacks the permission,
 or the owner would be refused at fire time) and `not_a_person` (`403`),
 `not_owner` (`409`), `no_authorizer` and `no_principal` (`403`), `authority_kind_invalid`,
@@ -4581,8 +4605,8 @@ Health status of the trigger subsystem.
 
 Create a new trigger. The controller generates the `id` unless the body names one. The
 store write is insert-only, so a create never replaces a stored trigger: a body `id`
-that is already taken, in any tenant, is refused with the same `500` and message as any
-other failed create, saying nothing about the trigger that holds it.
+that is already taken, in any tenant, is refused with the same `500` and message as a create
+the controller could not store, saying nothing about the trigger that holds it.
 
 **Authentication:** Required  
 **Required permission:** `trigger:create` and `workflow:execute`  
@@ -4603,6 +4627,38 @@ trigger's `status`, and `error` says why: `cron_expression` is missing, does not
 fields or has a value a field does not take, `timezone` is not known, or the expression
 names a date that never comes (`0 0 31 2 *`). `PUT /api/v1/triggers/{id}` and
 `POST /api/v1/triggers/{id}/enable` refuse it in the same way.
+
+A create and an update refuse any other invalid definition, whatever the trigger's `status`,
+with `400` and code `trigger_invalid`; `error` names the field and the reason. The rules: `name`,
+`workflow_name` and `type` are required, and `type` is one of the four above; a `webhook`
+trigger has a `webhook` block with a `path`; a `siem` trigger has a `siem` block with at least one
+entry in `event_types`, a `window_size` above 0 and at most 24 hours, a `field` and an `operator`
+in each condition, and a value above 0 and none below 0 in a `threshold`; an `id` has no `/`, `\` or `..`. The `id` of a
+trigger with a webhook credential has at most 190 bytes, no null byte and none of `: * ? < > | "`,
+because the credential is stored under a name that holds it.
+
+A value that is not known is refused in the same way: a `status` other than `active`, `inactive`
+or `paused` (an update may send back the `error` a read answered), an `error_handling.on_error`,
+a `webhook.authentication.type` or an `operator` in `siem.conditions` that is not one of the
+values in the [OpenAPI description](openapi.yaml), a `regex` condition whose `value` is not a
+regular expression, an empty entry in `event_types`, an `error_handling.max_consecutive_failures`
+below 0, and a `name` of only spaces. A trigger that an earlier release stored with such a value
+stays as it is and is answered with it; an update may send that value back and change something
+else.
+
+`error_handling.on_error` is `continue`, `pause` or `disable`; `pause` and `disable` both stop the
+schedule after a failed start, and with `continue` it stops after `max_consecutive_failures` failed
+starts in a row (0 sets no limit). Both act only on the starts of a schedule, and have no effect
+on webhook, SIEM and manual starts. A trigger sends no notification:
+`on_error` `notify` and a non-empty `error_handling.notification_channels` are refused on a create
+and an update with `400` and code `notify_unsupported`. A trigger that an earlier release stored
+with them stays readable: it is answered with no channels and with `on_error` `continue` in place
+of `notify`, which is what it does, and an update can send that back.
+
+These fields are only stored with the trigger and answered as sent: `workflow_path`,
+`concurrency`, `conditions` (the field of the trigger, not `siem.conditions`), `monitoring`,
+`error_handling.retry_policy`, `siem.priority`, `siem.aggregation.count_by`, and of the `webhook`
+block `method`, `headers`, `content_type`, `rate_limit` and `allowed_ips`.
 
 `timezone` is an IANA time zone name (`Europe/Berlin`, `UTC`). A create, and an update that
 changes the time zone, refuse `Local` (also `localtime` and `posixrules`) with
@@ -4659,14 +4715,14 @@ List triggers with optional filtering.
 
 - `type` — `schedule` | `webhook` | `siem` | `manual`
 - `status` — `active` | `inactive` | `paused` | `error` | `deleted`
-- `tenant_id` — tenant path prefix filter
+- `tenant_id` — exact tenant filter
 - `tags` — comma-separated list
 - `created_after` / `created_before` — RFC 3339 timestamps
 - `attention` — `owner_unknown` | `not_pinned` | `stopped` | `cannot_run` | `any` (a trigger with at
   least one marker); any other value is `400`. `?attention=owner_unknown` lists the
   triggers an admin must claim or delete (`cfg workflow trigger claim` or
   `cfg workflow trigger delete`).
-- `limit` / `offset` — pagination (default limit: server-defined)
+- `limit` / `offset` — pagination (without `limit` every matching trigger is returned)
 
 **Response:**
 
@@ -4702,6 +4758,9 @@ fire's `stopped`. The status is the one in the body; a body with no `status`, or
 `error` a read answered, keeps the stored one. A trigger revoked with its owner's
 access (`stopped.reason` `owner_access_revoked`) stays revoked and `inactive` whatever the
 body says.
+
+An update replaces the whole definition: a field the body leaves out (`tags`, `monitoring` or
+`error_handling`, for example) is cleared, so send back what a read answered.
 
 **Authentication:** Required  
 **Required permission:** `trigger:update` and `workflow:execute`  

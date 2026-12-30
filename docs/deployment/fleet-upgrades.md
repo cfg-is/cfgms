@@ -212,7 +212,8 @@ answers 403 unless all four conditions hold:
 Every node of a controller cluster applies the same four conditions, so the download
 succeeds whichever node answers it. A node that does not hold the steward in its live
 registry (the steward registered or is connected through a peer node) reads the
-steward's record from the shared steward store, and checks its status there.
+steward's record from the shared steward store, and checks its status there. A node that
+cannot read the steward's record answers 403, whether or not it holds the steward.
 
 `?tenant=` selects the namespace the same way it does on the anonymous
 `/api/v1/public/steward-binaries/...` route. Only published and approved binaries are

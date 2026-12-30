@@ -47,8 +47,8 @@ different keys can repeat.
 
 Every route and command that takes a selector refuses one that does not parse. The
 message names the repeated term, except where the route answers with a fixed text: the
-steward list with `?q=` (the web search box), an osquery query, and the set-up of a
-workflow trigger.
+steward list with `?q=` (the web search box), an osquery query, the set-up of a
+workflow trigger, and the step of a script run that reads its targets.
 
 ---
 
@@ -494,8 +494,8 @@ that tenant. `--skip-offline` is not available for a library script. With `--jso
 each entry's payload carries the `run_id` and the workflow `execution_id`.
 
 Publish the version first with `cfg script publish <file> --id <id> --version <version>
---shell <shell> --platform <platform>`; `run-script` names that command when the version is
-not published. A steward that is not locked runs the version only with a detached signature
+--shell <shell> --platform <platform>`, or with **Publish a script version** on the web
+Scripts page; `run-script` names the command when the version is not published. A steward that is not locked runs the version only with a detached signature
 from a key it trusts, made with `rsa-sha256`, `rsa-sha512`, `ecdsa-sha256` or
 `ecdsa-sha384`. A PowerShell file signed only with Authenticode counts as unsigned. See
 [Publishing a script version](workflows.md#publishing-a-script-version).

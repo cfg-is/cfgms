@@ -94,9 +94,13 @@ func NewSession(req *SessionRequest, logger logging.Logger) (*Session, error) {
 // whose bytes cannot be captured must not keep serving: the session is closed and
 // the error is returned to the caller, which tears the relay (and therefore the
 // steward-side PTY) down. Transient per-frame pressure never reaches here — the
-// recorder absorbs bursts and drops with a warning — so an error means the
-// recording could not be written at all (e.g. the auto-start file create failed),
-// which is a hard audit-integrity failure rather than a resilience concern.
+// recorder absorbs bursts and drops with a warning. A failed disk write does reach
+// here: the recorder refuses every frame after it.
+//
+// ErrNoActiveRecording on a session that is already closed is a late frame, not a
+// failure: the frame passed the closed check before Close ran. It is refused and
+// logged at most once per session. On a session that is still open it means the
+// recording ended underneath a live shell, so the session is terminated.
 func (s *Session) recordOrTerminate(ctx context.Context, recorder Recorder, data []byte, direction DataDirection) error {
 	if recorder == nil {
 		return nil
@@ -107,15 +111,52 @@ func (s *Session) recordOrTerminate(ctx context.Context, recorder Recorder, data
 		return nil
 	}
 
-	if s.logger != nil {
-		s.logger.Error("Terminal session recording failed; terminating session rather than serving unrecorded I/O",
-			"session_id", logging.RedactedID(s.ID), "error", err)
+	if errors.Is(err, ErrNoActiveRecording) && s.IsClosed() {
+		s.logRefusedFrame()
+		return fmt.Errorf("session is closed: %w", err)
 	}
+
+	s.unrecordedLog.Do(func() {
+		if s.logger != nil {
+			s.logger.Error("Terminal session recording failed; terminating session rather than serving unrecorded I/O",
+				"session_id", logging.RedactedID(s.ID), "error", logging.SanitizeLogValue(err.Error()))
+		}
+	})
 	if closeErr := s.Close(ctx); closeErr != nil && s.logger != nil {
 		s.logger.Warn("Failed to close session after recording failure",
-			"session_id", logging.RedactedID(s.ID), "error", closeErr)
+			"session_id", logging.RedactedID(s.ID), "error", logging.SanitizeLogValue(closeErr.Error()))
 	}
 	return fmt.Errorf("session recording failed: %w", err)
+}
+
+// logRefusedFrame logs a frame that arrives after the session has closed, unless the
+// session has already logged an unrecorded frame. A shell that is still producing
+// output when its session ends would otherwise write one line per frame.
+func (s *Session) logRefusedFrame() {
+	s.unrecordedLog.Do(func() {
+		if s.logger != nil {
+			s.logger.Warn("Terminal frame refused; the session has ended",
+				"session_id", logging.RedactedID(s.ID))
+		}
+	})
+}
+
+// recordFrame records one frame of an open session, or refuses it when the session
+// is closed.
+func (s *Session) recordFrame(ctx context.Context, data []byte, direction DataDirection) error {
+	s.mu.RLock()
+	closed := s.closed
+	recorder := s.recorder
+	s.mu.RUnlock()
+
+	if closed {
+		s.logRefusedFrame()
+		return fmt.Errorf("session is closed")
+	}
+
+	s.UpdateActivity()
+
+	return s.recordOrTerminate(ctx, recorder, data, direction)
 }
 
 // RecordInput records one operator-originated input frame, failing closed
@@ -132,17 +173,7 @@ func (s *Session) recordOrTerminate(ctx context.Context, recorder Recorder, data
 // Callers MUST treat an error as fatal to the session and tear their relay down,
 // so unrecorded keystrokes never reach the shell.
 func (s *Session) RecordInput(ctx context.Context, data []byte) error {
-	s.mu.RLock()
-	if s.closed {
-		s.mu.RUnlock()
-		return fmt.Errorf("session is closed")
-	}
-	recorder := s.recorder
-	s.mu.RUnlock()
-
-	s.UpdateActivity()
-
-	return s.recordOrTerminate(ctx, recorder, data, DataDirectionInput)
+	return s.recordFrame(ctx, data, DataDirectionInput)
 }
 
 // resizeControlSequence renders a geometry change as the xterm CSI 8 ; rows ; cols t
@@ -188,19 +219,9 @@ func (s *Session) WriteData(ctx context.Context, data []byte) error {
 
 // HandleOutput handles output data from the shell
 func (s *Session) HandleOutput(ctx context.Context, data []byte) error {
-	s.mu.RLock()
-	if s.closed {
-		s.mu.RUnlock()
-		return fmt.Errorf("session is closed")
-	}
-	recorder := s.recorder
-	s.mu.RUnlock()
-
-	s.UpdateActivity()
-
 	// Record output before it is relayed to the browser: unrecorded shell output
 	// must never be served.
-	if err := s.recordOrTerminate(ctx, recorder, data, DataDirectionOutput); err != nil {
+	if err := s.recordFrame(ctx, data, DataDirectionOutput); err != nil {
 		return err
 	}
 
@@ -271,9 +292,8 @@ func (s *Session) Close(ctx context.Context) error {
 	// (CreateSession wires m.recorder into each Session), and Close finalizes every
 	// active recording at once. On the browser relay — one SessionManager serving
 	// all tenants — closing one terminal would therefore truncate the audit trail of
-	// every other live privileged shell, and their subsequent output would try to
-	// auto-restart a recording whose O_EXCL file already exists, leaving those
-	// shells serving completely unrecorded.
+	// every other live privileged shell, and the next frame of each would be refused
+	// and terminate its session.
 	if recorder != nil {
 		if err := recorder.EndRecording(s.ID); err != nil && !errors.Is(err, ErrNoActiveRecording) {
 			s.logger.Warn("Failed to finalize session recording on close",

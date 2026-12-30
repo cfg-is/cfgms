@@ -112,13 +112,12 @@ function attentionMarkers(t: TriggerItem): { key: string; text: string; tone: st
       case 'not_pinned':
         markers.push({ key: a, text: 'No pinned version: does not run', tone: 'warn' })
         break
-      case 'stopped':
-        markers.push({
-          key: a,
-          text: t.stopped?.reason ? `Stopped: ${stoppedSentence(t.stopped)}` : 'Stopped',
-          tone: 'crit',
-        })
+      case 'stopped': {
+        // No stopped record: error_handling stopped the schedule, and status_reason says so.
+        const why = t.stopped?.reason ? stoppedSentence(t.stopped) : t.status_reason
+        markers.push({ key: a, text: why ? `Stopped: ${why}` : 'Stopped', tone: 'crit' })
         break
+      }
       case 'cannot_run':
         markers.push({ key: a, text: `Does not run: ${t.status_reason ?? 'the controller could not set it up'}`, tone: 'crit' })
         break
@@ -196,6 +195,23 @@ interface StoredParts {
   variables?: Record<string, unknown>
   schedule?: Record<string, unknown>
   webhook?: Record<string, unknown>
+  hidden?: Record<string, unknown>
+}
+
+/** Trigger settings the form does not show: an edit sends them back as they were read. */
+const HIDDEN_FIELDS = [
+  'workflow_path',
+  'timeout',
+  'concurrency',
+  'conditions',
+  'error_handling',
+  'monitoring',
+  'tags',
+  'siem',
+]
+
+function hiddenFieldsOf(trigger: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(trigger).filter(([name]) => HIDDEN_FIELDS.includes(name)))
 }
 
 function objectOrUndefined(v: unknown): Record<string, unknown> | undefined {
@@ -256,7 +272,8 @@ export default function TriggerPanel({
       : allTriggers.filter((t) => t.workflow_name === workflowName)
 
   const [formMode, setFormMode] = useState<'create' | 'edit' | null>(null)
-  // What an edit sends back as it was read: the stored inputs, schedule and webhook, but for the fields of the form.
+  // What an edit sends back as it was read: the stored inputs, schedule, webhook and hidden settings, but for the
+  // fields of the form.
   const editingStored = useRef<StoredParts>({})
   const [editingTriggerId, setEditingTriggerId] = useState<string | null>(null)
   const [form, setForm] = useState<TriggerForm>(() => defaultForm(workflowName))
@@ -384,12 +401,15 @@ export default function TriggerPanel({
     setFormError(null)
 
     try {
+      const stored = isEdit ? editingStored.current : {}
       const body: Record<string, unknown> = {
+        ...stored.hidden,
         name: form.name.trim(),
         type: form.type,
         workflow_name: form.workflowName.trim(),
         description: form.description.trim() || undefined,
       }
+      if (form.type !== 'siem') delete body.siem
       if (version !== '') body.workflow_version = version
       addScopeAndAuthority(body, sa.scope, sa.authority)
 
@@ -397,7 +417,6 @@ export default function TriggerPanel({
       // (authentication, allowed IPs, methods, validation, rate limit and enabled as stored),
       // with only the expression, time zone or path the form edits; the stored inputs go back
       // unchanged. Only a new schedule or webhook is enabled by default.
-      const stored = isEdit ? editingStored.current : {}
       if (form.type === 'schedule' && form.scheduleExpression.trim()) {
         const cron = form.scheduleExpression.trim()
         // An empty time zone is left out: the controller then reads the schedule in UTC.
@@ -513,6 +532,7 @@ export default function TriggerPanel({
         variables: objectOrUndefined(trigger.variables),
         schedule: objectOrUndefined(sched),
         webhook: objectOrUndefined(wh),
+        hidden: hiddenFieldsOf(trigger),
       }
       setForm({
         name: String(trigger.name ?? ''),

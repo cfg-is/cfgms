@@ -36,17 +36,31 @@ import (
 
 // readmitTestController is the controller's HTTPS side of re-admission backed by
 // a real pkg/cert CA: /refresh/challenge, /refresh/complete (issue now, queue, or
-// reject), /refresh/claim, and /register (counted; answers 409 or 503).
+// reject), /refresh/claim, /register (counted; issues, queues, or answers
+// registerCode) and the status of a queued registration.
 type readmitTestController struct {
 	server     *httptest.Server
 	certMgr    *cert.Manager
 	serverCert *cert.Certificate
 	caPEM      string
+	chain      string // see testIssuer.chain
 
 	completeMode string // "issue" | "queue" | "reject"
 	unknown      bool   // challenge answers 404
 	revoked      bool   // challenge answers 403: the identity is banned
-	registerCode int    // status /register answers with
+	registerCode int    // status /register answers with; 200 issues, 202 queues
+	// registerBody, when set, is the body of a registration answered with
+	// registerCode. beforeRegister, when set, runs before a registration answer.
+	registerBody   string
+	beforeRegister func()
+	// unknownOnce makes the next challenge alone answer 404.
+	unknownOnce atomic.Bool
+	// omitClientCert leaves client_cert out of an approved answer.
+	omitClientCert bool
+	// registrations holds the CSR of each queued registration by pending ID, and
+	// issuers the root its status answers under when that is not the current one.
+	registrations map[string]*x509.CertificateRequest
+	issuers       map[string]testIssuer
 
 	mu         sync.Mutex
 	pendingCSR *x509.CertificateRequest
@@ -79,40 +93,132 @@ type readmitTestController struct {
 func newReadmitTestController(t *testing.T, completeMode string) *readmitTestController {
 	t.Helper()
 	certMgr, serverCert := newPooledCA(t)
-	caPEM, err := certMgr.GetCACertificate()
-	require.NoError(t, err)
+	return newReadmitTestControllerOn(t, certMgr, serverCert, completeMode)
+}
 
-	c := &readmitTestController{certMgr: certMgr, serverCert: serverCert, caPEM: string(caPEM), completeMode: completeMode, registerCode: http.StatusServiceUnavailable,
-		transportAddress: "127.0.0.1:1", stewardID: "steward-readmitted"}
-	c.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case strings.HasSuffix(r.URL.Path, "/refresh/challenge"):
-			if c.unknown {
-				http.Error(w, "device not found", http.StatusNotFound)
-				return
-			}
-			if c.revoked {
-				http.Error(w, "device is revoked", http.StatusForbidden)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"nonce":"dGVzdA","server_ts":1,"expires_in":60}`))
-		case strings.HasSuffix(r.URL.Path, "/refresh/complete"):
-			c.handleComplete(t, w, r)
-		case strings.HasSuffix(r.URL.Path, "/refresh/claim"):
-			c.handleClaim(t, w, r)
-		case strings.HasSuffix(r.URL.Path, "/api/v1/register"):
-			c.registers.Add(1)
-			http.Error(w, "registration answered by test", c.registerCode)
-		default:
-			http.Error(w, "unexpected path", http.StatusNotFound)
-		}
-	}))
+// newReadmitTestControllerOn is newReadmitTestController on the CA of certMgr,
+// which issued serverCert.
+func newReadmitTestControllerOn(t *testing.T, certMgr *cert.Manager, serverCert *cert.Certificate, completeMode string) *readmitTestController {
+	t.Helper()
+	c := &readmitTestController{certMgr: certMgr, serverCert: serverCert, caPEM: caCertOf(t, certMgr), completeMode: completeMode, registerCode: http.StatusServiceUnavailable,
+		transportAddress: "127.0.0.1:1", stewardID: "steward-readmitted",
+		registrations: map[string]*x509.CertificateRequest{}, issuers: map[string]testIssuer{}}
+	c.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { c.serve(t, w, r) }))
 	t.Cleanup(c.server.Close)
 	return c
 }
 
-func (c *readmitTestController) handleComplete(t *testing.T, w http.ResponseWriter, r *http.Request) {
+// serveTLS replaces the plain server with an HTTPS one under serverCert.
+func (c *readmitTestController) serveTLS(t *testing.T) {
+	t.Helper()
+	pair, err := tls.X509KeyPair(c.serverCert.CertificatePEM, c.serverCert.PrivateKeyPEM)
+	require.NoError(t, err)
+	handler := c.server.Config.Handler
+	c.server.Close()
+	c.server = httptest.NewUnstartedServer(handler)
+	c.server.TLS = &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
+	c.server.StartTLS()
+	t.Cleanup(c.server.Close)
+}
+
+// testIssuer is the CA a response is issued by and the CA it names.
+type testIssuer struct {
+	mgr   *cert.Manager
+	caPEM string
+	chain string // issuer_chain of the response instead of the one of mgr
+}
+
+// setIssuer changes the issuing CA and the named CA from now on.
+func (c *readmitTestController) setIssuer(mgr *cert.Manager, caPEM string) {
+	c.mu.Lock()
+	c.certMgr, c.caPEM, c.chain = mgr, caPEM, ""
+	c.mu.Unlock()
+}
+
+// setIssuerChain changes the issuer_chain of a response from now on.
+func (c *readmitTestController) setIssuerChain(chain string) {
+	c.mu.Lock()
+	c.chain = chain
+	c.mu.Unlock()
+}
+
+func (c *readmitTestController) issuer() testIssuer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return testIssuer{mgr: c.certMgr, caPEM: c.caPEM, chain: c.chain}
+}
+
+func (c *readmitTestController) serve(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	switch {
+	case strings.HasSuffix(r.URL.Path, "/refresh/challenge"):
+		c.handleChallenge(w)
+	case strings.HasSuffix(r.URL.Path, "/refresh/complete"):
+		c.handleComplete(t, w, r)
+	case strings.HasSuffix(r.URL.Path, "/refresh/claim"):
+		c.handleClaim(t, w, r)
+	case strings.HasSuffix(r.URL.Path, "/api/v1/register"):
+		c.handleRegister(t, w, r)
+	case strings.Contains(r.URL.Path, "/api/v1/registration/status/"):
+		c.handleStatus(t, w, r)
+	default:
+		http.Error(w, "unexpected path", http.StatusNotFound)
+	}
+}
+
+func (c *readmitTestController) handleChallenge(w http.ResponseWriter) {
+	if c.unknownOnce.Swap(false) || c.unknown {
+		http.Error(w, "device not found", http.StatusNotFound)
+		return
+	}
+	if c.revoked {
+		http.Error(w, "device is revoked", http.StatusForbidden)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_, _ = w.Write([]byte(`{"nonce":"dGVzdA","server_ts":1,"expires_in":60}`))
+}
+
+func (c *readmitTestController) handleRegister(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	n := c.registers.Add(1)
+	if c.beforeRegister != nil {
+		c.beforeRegister()
+	}
+	if c.registerCode != http.StatusOK && c.registerCode != http.StatusAccepted {
+		http.Error(w, firstNonEmpty(c.registerBody, "registration answered by test"), c.registerCode)
+		return
+	}
+	csr := decodeCSR(t, r)
+	if c.registerCode == http.StatusOK {
+		c.writeBundle(t, w, csr, "approved", c.issuer())
+		return
+	}
+	id := fmt.Sprintf("registration-%d", n)
+	c.mu.Lock()
+	c.registrations[id] = csr
+	c.mu.Unlock()
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_, _ = fmt.Fprintf(w, `{"pending_id":%q,"status":"pending"}`, id)
+}
+
+func (c *readmitTestController) handleStatus(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	id := filepath.Base(r.URL.Path)
+	from := c.issuer()
+	c.mu.Lock()
+	csr := c.registrations[id]
+	if other, ok := c.issuers[id]; ok {
+		from = other
+	}
+	c.mu.Unlock()
+	if csr == nil {
+		http.Error(w, "pending registration not found", http.StatusNotFound)
+		return
+	}
+	c.writeBundle(t, w, csr, "claimed", from)
+}
+
+// decodeCSR reads the csr_pem of a request body.
+func decodeCSR(t *testing.T, r *http.Request) *x509.CertificateRequest {
 	var body struct {
 		CSRPEM string `json:"csr_pem"`
 	}
@@ -121,6 +227,11 @@ func (c *readmitTestController) handleComplete(t *testing.T, w http.ResponseWrit
 	require.NotNil(t, block)
 	csr, err := x509.ParseCertificateRequest(block.Bytes)
 	require.NoError(t, err)
+	return csr
+}
+
+func (c *readmitTestController) handleComplete(t *testing.T, w http.ResponseWriter, r *http.Request) {
+	csr := decodeCSR(t, r)
 
 	pub, err := x509.MarshalPKIXPublicKey(csr.PublicKey)
 	require.NoError(t, err)
@@ -146,7 +257,7 @@ func (c *readmitTestController) handleComplete(t *testing.T, w http.ResponseWrit
 		w.WriteHeader(http.StatusAccepted)
 		_, _ = w.Write([]byte(`{"status":"queued","pending_id":"refresh-pending-1"}`))
 	default:
-		c.writeBundle(t, w, csr)
+		c.writeBundle(t, w, csr, "approved", c.issuer())
 	}
 }
 
@@ -172,11 +283,11 @@ func (c *readmitTestController) handleClaim(t *testing.T, w http.ResponseWriter,
 		c.mu.Lock()
 		c.approved, c.pendingCSR = false, nil
 		c.mu.Unlock()
-		c.writeBundle(t, w, csr)
+		c.writeBundle(t, w, csr, "approved", c.issuer())
 	}
 }
 
-func (c *readmitTestController) writeBundle(t *testing.T, w http.ResponseWriter, csr *x509.CertificateRequest) {
+func (c *readmitTestController) writeBundle(t *testing.T, w http.ResponseWriter, csr *x509.CertificateRequest, status string, from testIssuer) {
 	cfg := &cert.ClientCertConfig{CommonName: csr.Subject.CommonName, ClientID: csr.Subject.CommonName, ValidityDays: 30}
 	if c.lifetime > 0 {
 		lifetime := c.lifetime
@@ -185,7 +296,7 @@ func (c *readmitTestController) writeBundle(t *testing.T, w http.ResponseWriter,
 			tpl.NotAfter = time.Now().Add(lifetime)
 		}
 	}
-	issued, err := c.certMgr.SignClientCertificateRequest(csr.PublicKey, cfg)
+	issued, err := from.mgr.SignClientCertificateRequest(csr.PublicKey, cfg)
 	require.NoError(t, err)
 	c.mu.Lock()
 	c.issuedCert = string(issued.CertificatePEM)
@@ -193,13 +304,13 @@ func (c *readmitTestController) writeBundle(t *testing.T, w http.ResponseWriter,
 	c.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	if c.certOnly {
-		_ = json.NewEncoder(w).Encode(map[string]string{"status": "approved", "client_cert": string(issued.CertificatePEM)})
+		_ = json.NewEncoder(w).Encode(map[string]string{"status": status, "client_cert": string(issued.CertificatePEM)})
 		return
 	}
 	resp := map[string]string{
-		"status":            "approved",
+		"status":            status,
 		"client_cert":       string(issued.CertificatePEM),
-		"ca_cert":           c.caPEM,
+		"ca_cert":           from.caPEM,
 		"steward_id":        c.stewardID,
 		"tenant_id":         "tenant-readmit",
 		"transport_address": c.transportAddress,
@@ -210,8 +321,11 @@ func (c *readmitTestController) writeBundle(t *testing.T, w http.ResponseWriter,
 		require.NotNil(t, leaf)
 		resp["server_cert"] = string(pem.EncodeToMemory(leaf))
 	}
-	if len(issued.IssuerChainPEM) > 0 {
-		resp["issuer_chain"] = string(issued.IssuerChainPEM)
+	if c.omitClientCert {
+		delete(resp, "client_cert")
+	}
+	if chain := firstNonEmpty(from.chain, string(issued.IssuerChainPEM)); chain != "" {
+		resp["issuer_chain"] = chain
 	}
 	_ = json.NewEncoder(w).Encode(resp)
 }

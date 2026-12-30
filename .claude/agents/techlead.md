@@ -457,7 +457,12 @@ create a public issue from it.
 One case is not a REJECT: a NEW body (no `--item`) whose first line is
 exactly `<!-- private-security-draft -->`. Run checks 1 to 6 and 8 on it.
 Check 7 relaxes: the body may hold the detail, because it is filed as a
-private project draft, never as an issue (still no secrets). File it with
+private project draft, never as an issue (still no secrets). But the names in
+it become public with the code: every new file, folder, test, function and
+branch that the body names, and every doc, changelog or log text that it asks
+for. Each one says the component and its normal behaviour only, and tells
+nothing about the weakness. Change a name that tells it, for example to
+`<component>_lifecycle_test.go`. File it with
 `file-private-fix` (see "Private fix"). This is not the `--item` case below:
 an existing private item that is handed to you is held for the founder. You
 never pass `--defer`, and you never add `<!-- owner-flow -->` or

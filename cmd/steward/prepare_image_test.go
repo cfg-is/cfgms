@@ -74,6 +74,7 @@ func newEnrolledImage(t *testing.T) *enrolledImage {
 	require.NoError(t, savePendingState(dir, PendingState{PendingID: "pending-1", ClientKeyPEM: "k"}))
 	require.NoError(t, writePendingStateFile(dir, refreshPendingStateFileName, PendingState{PendingID: "refresh-1"}))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, readmitPaceFileName), []byte("{}"), 0600))
+	require.NoError(t, saveCloneMarker(dir, "steward-earlier"))
 
 	machine := t.TempDir()
 	img := &enrolledImage{
@@ -126,7 +127,7 @@ func TestPrepareImage_RemovesIdentityKeepsTrustAnchorAndToken(t *testing.T) {
 	before := listFiles(t, img.certStoreDir)
 	for _, want := range []string{
 		"device_identity.enc", identityFileName, pendingStateFileName,
-		refreshPendingStateFileName, readmitPaceFileName,
+		refreshPendingStateFileName, readmitPaceFileName, cloneMarkerFileName,
 	} {
 		require.Contains(t, before, want)
 	}

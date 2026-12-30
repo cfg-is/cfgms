@@ -280,6 +280,15 @@ func TestCredentialKeys_ErrorAfterAppliedWriteKeepsReferencedKeys(t *testing.T) 
 	})
 }
 
+// refusingSIEM is a real SIEM integration that takes no registration.
+type refusingSIEM struct {
+	SIEMIntegration
+}
+
+func (*refusingSIEM) RegisterSIEMTrigger(context.Context, *Trigger) error {
+	return errors.New("registration refused")
+}
+
 // TestRegisterUndoLost_WriteStaysAndIsReported: an update whose registration fails and
 // whose undo loses its compare stays written, is reported as a failure that was not
 // undone, and the answer does not claim the change was not made.
@@ -293,9 +302,9 @@ func TestRegisterUndoLost_WriteStaysAndIsReported(t *testing.T) {
 		}
 	}
 
-	// A window of two days passes validation and fails registration.
+	a.siemIntegration = &refusingSIEM{SIEMIntegration: a.siemIntegration}
 	u := &Trigger{ID: "w-1", Name: "w-1", Type: TriggerTypeSIEM, Status: TriggerStatusActive, WorkflowName: "wf",
-		SIEM: &SIEMConfig{EventTypes: []string{"login"}, WindowSize: 48 * time.Hour, Enabled: true}}
+		SIEM: &SIEMConfig{EventTypes: []string{"login"}, WindowSize: time.Hour, Enabled: true}}
 	err := a.UpdateTrigger(contextWithTenantAndPrincipal("tenant-a", "alice"), u)
 	require.ErrorIs(t, err, ErrSetupAuditUnavailable)
 	var se *SetupError

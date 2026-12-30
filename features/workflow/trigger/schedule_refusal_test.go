@@ -114,13 +114,19 @@ func storedScheduleIn(t *testing.T, ts business.TriggerStore, id, cron, zone str
 	trig.Schedule.Timezone = zone
 	trig.TenantID, trig.Status, trig.Owner, trig.WorkflowVersion = testTenantID, status, "alice", "1.0.0"
 	trig.Schedule.CronExpression = cron
+	storeAsIs(t, ts, trig)
+}
+
+// storeAsIs writes trig to the store with no check, as an earlier release could have.
+func storeAsIs(t *testing.T, ts business.TriggerStore, trig *Trigger) {
+	t.Helper()
 	trig.CreatedAt = time.Now()
 	trig.UpdatedAt = trig.CreatedAt
 	payload, err := marshalTriggerConfig(trig)
 	require.NoError(t, err)
 	require.NoError(t, ts.StoreTrigger(context.Background(), &business.TriggerRecord{
-		ID: id, TenantID: trig.TenantID, Name: trig.Name, Type: string(trig.Type),
-		Status: string(status), WorkflowName: trig.WorkflowName,
+		ID: trig.ID, TenantID: trig.TenantID, Name: trig.Name, Type: string(trig.Type),
+		Status: string(trig.Status), WorkflowName: trig.WorkflowName,
 		ConfigPayload: payload, CreatedAt: trig.CreatedAt, UpdatedAt: trig.UpdatedAt,
 	}))
 }

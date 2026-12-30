@@ -432,6 +432,16 @@ func (f *manualRunFixture) executeOK(t *testing.T, path string, p *Principal) st
 	return id
 }
 
+// waitRunning waits until a run has started: the engine creates a run as pending and marks
+// it running from the goroutine it starts.
+func (f *manualRunFixture) waitRunning(t *testing.T, tenantID, id string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		ex, err := f.engine.GetExecution(context.Background(), tenantID, id)
+		return err == nil && ex.GetStatus() == workflow.StatusRunning
+	}, 10*time.Second, 10*time.Millisecond, "run %s reaches running", id)
+}
+
 func (f *manualRunFixture) waitTerminal(t *testing.T, engine *workflow.Engine, tenantID, id string) *workflow.WorkflowExecution {
 	t.Helper()
 	var got *workflow.WorkflowExecution
@@ -1012,6 +1022,7 @@ func TestManualRun_SameNameDoesNotRevealAnotherTenantsRun(t *testing.T) {
 
 	mspRun := f.executeOK(t, "/workflows/patch/execute?tenant="+mrClient1, msp)
 	t.Cleanup(func() { _ = f.engine.CancelExecution(mspRun) })
+	f.waitRunning(t, mrClient1, mspRun)
 
 	clientCannotReach := func(when string) {
 		rec := f.do(t, http.MethodGet, "/workflows/patch/executions/"+mspRun, client, nil)

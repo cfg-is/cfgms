@@ -21,9 +21,15 @@ import (
 
 const closedUnacknowledged = "EventEmitter: closed with entries the controller did not acknowledge"
 
-// closeStarted starts an emitter on transport, lets use work with it and closes it with a
-// context that has ended. It returns the emitter, its log and the time Close took.
-func closeStarted(t *testing.T, transport transportpb.StewardTransportClient, use func(*client.EventEmitter)) (*client.EventEmitter, *logging.CapturingLogger, time.Duration) {
+func endedContext() context.Context {
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	return ctx
+}
+
+// closeStarted starts an emitter on transport, lets use work with it and closes it with
+// ctx. It returns the emitter, its log and the time Close took.
+func closeStarted(t *testing.T, ctx context.Context, transport transportpb.StewardTransportClient, use func(*client.EventEmitter)) (*client.EventEmitter, *logging.CapturingLogger, time.Duration) {
 	t.Helper()
 	log := logging.NewCapturingLogger()
 	emitter := client.NewEventEmitter(client.EventEmitterConfig{
@@ -34,10 +40,8 @@ func closeStarted(t *testing.T, transport transportpb.StewardTransportClient, us
 	emitter.Start(context.Background())
 	use(emitter)
 
-	ended, cancel := context.WithCancel(context.Background())
-	cancel()
 	start := time.Now()
-	emitter.Close(ended)
+	emitter.Close(ctx)
 	return emitter, log, time.Since(start)
 }
 
@@ -77,7 +81,7 @@ func TestEventEmitter_Close_ControllerDoesNotAnswer_GivesUpAndCountsTheEntries(t
 		t.Run(name, func(t *testing.T) {
 			env := newEmitterTestEnv(t)
 			env.srv.silent.Store(true)
-			emitter, log, took := closeStarted(t, env.client, func(e *client.EventEmitter) {
+			emitter, log, took := closeStarted(t, endedContext(), env.client, func(e *client.EventEmitter) {
 				waitStreamOpen(t, env.srv)
 				enqueueN(e, 40, message)
 			})
@@ -90,7 +94,7 @@ func TestEventEmitter_Close_DuringAFlush_TheFlushFails(t *testing.T) {
 	env := newEmitterTestEnv(t)
 	env.srv.silent.Store(true)
 	flushed := make(chan error, 1)
-	emitter, log, took := closeStarted(t, env.client, func(e *client.EventEmitter) {
+	emitter, log, took := closeStarted(t, endedContext(), env.client, func(e *client.EventEmitter) {
 		waitStreamOpen(t, env.srv)
 		enqueueN(e, 1, "flushed")
 		go func() { flushed <- e.Flush(context.Background()) }()
@@ -108,6 +112,27 @@ func TestEventEmitter_Close_DuringAFlush_TheFlushFails(t *testing.T) {
 	}
 }
 
+// The controller takes a part of what is queued and then breaks the stream. The entries it
+// took, the one whose send failed and those still queued are each lost once.
+func TestEventEmitter_Close_TheStreamBreaksWhileItDrains_CountsEachEntryOnce(t *testing.T) {
+	env := newEmitterTestEnv(t)
+	env.srv.hold = make(chan struct{})
+	env.srv.refuseAfter = 30
+	env.srv.refuse.Store(true)
+	// More than the stream takes unread, so each send waits for the controller to read.
+	message := strings.Repeat("x", 128*1024)
+	emitter, log, took := closeStarted(t, context.Background(), env.client, func(e *client.EventEmitter) {
+		waitStreamOpen(t, env.srv)
+		enqueueN(e, 60, message)
+		// The controller starts to read when the close is under way. The send goroutine
+		// chooses between the close and an entry after each send, so it drains long
+		// before the 30th.
+		time.AfterFunc(200*time.Millisecond, func() { close(env.srv.hold) })
+	})
+	requireGivenUp(t, emitter, log, took, 60)
+	assert.Len(t, env.srv.Collected(), 30)
+}
+
 func TestEventEmitter_Close_WhileTheStreamIsBeingOpened(t *testing.T) {
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
@@ -117,7 +142,7 @@ func TestEventEmitter_Close_WhileTheStreamIsBeingOpened(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	emitter, log, took := closeStarted(t, transportpb.NewStewardTransportClient(conn), func(e *client.EventEmitter) {
+	emitter, log, took := closeStarted(t, endedContext(), transportpb.NewStewardTransportClient(conn), func(e *client.EventEmitter) {
 		enqueueN(e, 1, "never sent")
 		time.Sleep(200 * time.Millisecond) // the open is under way
 	})
@@ -129,7 +154,7 @@ func TestEventEmitter_Close_WhileTheStreamIsBeingOpened(t *testing.T) {
 func TestEventEmitter_Close_ContextAlreadyEnded_DeliversToAControllerThatAnswers(t *testing.T) {
 	env := newEmitterTestEnv(t)
 	env.srv.answerAfter = 300 * time.Millisecond
-	emitter, log, _ := closeStarted(t, env.client, func(e *client.EventEmitter) {
+	emitter, log, _ := closeStarted(t, endedContext(), env.client, func(e *client.EventEmitter) {
 		waitStreamOpen(t, env.srv)
 		enqueueN(e, 100, "delivered")
 	})

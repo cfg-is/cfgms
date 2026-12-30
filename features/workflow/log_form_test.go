@@ -112,6 +112,14 @@ func TestPresentLogForm_ErrorTexts(t *testing.T) {
 		"for loop":       {full("for loop iteration 7781 failed: disk full"), logging.SanitizeLogValue(full("for loop failed: disk full"))},
 		"short":          {"run failed: unable to parse expression: value-7781", "run failed: unable to parse expression"},
 		"short for loop": {"for loop iteration -7781 failed: disk full", "for loop failed: disk full"},
+		"API step":       {full("API operation failed: operation failed: value-7781"), "WorkflowError: " + from + "API operation failed" + timestamp},
+		"config step": {full(`set_ha_role step "s": device config for steward "value-7781" not found`),
+			"WorkflowError: " + from + `set_ha_role step "s": device config for steward` + timestamp},
+		"config step, cut off": {full(`set_ha_role step "s": hyperv.vm resource "` + strings.Repeat("value-7781 ", 200)),
+			"WorkflowError: " + from + `set_ha_role step "s": hyperv.vm resource`},
+		"tenant, cut off": {`run failed: configured tenant_id "` + strings.Repeat("value-7781 ", 200), "run failed: configured tenant_id"},
+		"decoder number":  {"json: cannot unmarshal number 7.781e999 into Go value of type float64", "json: cannot unmarshal number into Go value of type float64"},
+		"tenant with the words of another error, cut off": {`configured tenant_id "x\" does not match the M365 tenant value-7781`, "configured tenant_id"},
 		"payload number": {"field 'n': expected integer value, got 7781.5", "field 'n': expected integer value"},
 		"large number":   {"field 'n': expected integer value, got 7.781e+30; ignored", "field 'n': expected integer value; ignored"},
 	} {
@@ -168,7 +176,9 @@ func TestPresentLogForm_Fields(t *testing.T) {
 		"Starting for loop": {map[string]interface{}{"variable": "i", "start": 7781, "end": 7782, "step": 7781},
 			map[string]interface{}{"variable": "i", "start": gone, "end": gone, "step": gone}},
 		"Breaking out of for loop": {map[string]interface{}{"step": "s", "iteration": 7781}, map[string]interface{}{"step": "s", "iteration": gone}},
-		"Continuing for loop":      {map[string]interface{}{"step": "s", "iteration": 7781}, map[string]interface{}{"step": "s", "iteration": gone}},
+		"API step completed": {map[string]interface{}{"step": "s", "provider": "7781", "service": "7781", "operation": "7781", "success": true},
+			map[string]interface{}{"step": "s", "provider": gone, "service": gone, "operation": gone, "success": true}},
+		"Continuing for loop": {map[string]interface{}{"step": "s", "iteration": 7781}, map[string]interface{}{"step": "s", "iteration": gone}},
 	} {
 		t.Run(message, func(t *testing.T) {
 			tc.fields["module"], tc.want["module"] = "workflow", "workflow"
@@ -199,15 +209,48 @@ func TestPresentLogForm_Fields(t *testing.T) {
 	}
 }
 
+// The entries that the API providers wrote have the module of the logger they were given.
+func TestPresentLogForm_FieldsOfAPIProviders(t *testing.T) {
+	for message, fields := range map[string]map[string]interface{}{
+		"API operation completed":                 {"provider": "7781", "service": "7781", "operation": "7781", "success": true},
+		"github runner registration token minted": {"owner": "7781", "repo": "7781"},
+	} {
+		for _, module := range []string{"controller", "workflow"} {
+			t.Run(message+" of "+module, func(t *testing.T) {
+				fields["module"] = module
+				entry := storedEntry(t, message, fields)
+				line, err := json.Marshal(entry)
+				require.NoError(t, err)
+				require.True(t, PresentLogForm().Entry(&entry))
+				assert.NotContains(t, fmt.Sprint(entry.Fields), "7781")
+				assert.Equal(t, module, entry.Fields["module"])
+				assert.False(t, PresentLogForm().Entry(&entry), "a second edit changes nothing")
+				for end := range line {
+					edited, _ := PresentLogForm().Damaged(string(line[:end]))
+					require.NotContains(t, edited, "7781")
+					_, changed := PresentLogForm().Damaged(edited)
+					require.False(t, changed)
+				}
+
+				other := storedEntry(t, "API operation started", fields)
+				assert.Equal(t, 0, strings.Count(fmt.Sprint(other.Fields), removedMark))
+				assert.False(t, PresentLogForm().Entry(&other), "another message")
+			})
+		}
+	}
+}
+
 // What the engine and others write now stays as it is.
 func TestPresentLogForm_OtherEntriesStay(t *testing.T) {
 	now := NewWorkflowError(ErrorCodeStepExecution, errUnparsableExpression.Error()+": ${zone}", "a", StepTypeTask, nil).
 		WithVariableState(map[string]interface{}{"zone": "x"}).WithDetails("module", "file")
 	for name, text := range map[string]string{
-		"full error": logging.SanitizeLogValue(now.FullError()),
-		"for loop":   "for loop failed at iteration 2: foreach loop iteration 1 failed",
-		"go panic":   "runtime error: index out of range [7] with length 3",
-		"payload":    "expected type integer, got a number that is none",
+		"full error":    logging.SanitizeLogValue(now.FullError()),
+		"for loop":      "for loop failed at iteration 2: foreach loop iteration 1 failed",
+		"go panic":      "runtime error: index out of range [7] with length 3",
+		"module tenant": `configured tenant_id "a.example" does not match the M365 tenant configured for this workflow execution`,
+		"API step":      "API operation failed, reason: invalid configuration: unsupported service (want runners)",
+		"payload":       "expected type integer, got a number that is none",
 	} {
 		t.Run(name, func(t *testing.T) {
 			entry := storedEntry(t, "Workflow execution failed", map[string]interface{}{"module": "workflow", "error": text, "value": "v", "nested": []string{text}})
@@ -262,6 +305,10 @@ func TestPresentLogForm_DamagedLine(t *testing.T) {
 		logging.SanitizeLogValue(olderErrorHead + "  Variable State:\n    zone: 7781"): logging.SanitizeLogValue(olderErrorHead) + "  Variable State:",
 		"a: unable to parse expression: 7781":                                          "a: unable to parse expression",
 		"for loop iteration 7781 failed: dis":                                          "for loop failed: dis",
+		`API operation failed: invalid configuration: unsupported service: 7781`:       "API operation failed",
+		`set_ha_role step \"s\": device config for steward \"7781`:                     `set_ha_role step \"s\": device config for steward`,
+		`configured tenant_id \"x\\\" does not match the M365 tenant 7781`:             `configured tenant_id`,
+		`configured tenant_id \"7781`:                                                  `configured tenant_id`,
 		`x: executing \"step\" at \u003c.zone\u003e: range can't iterate over 7781`:    `x: executing \"step\" at \u003c.zone\u003e: range can't iterate over`,
 		"expected integer value, got 7781":                                             "expected integer value",
 	} {

@@ -52,6 +52,7 @@ From the certificate store directory (`/var/lib/cfgms/steward/certs` on Linux,
 | `steward-identity.json` | Steward ID, tenant, device ID, and for trust-on-first-use installs the CA pin. |
 | `steward-pending.json` | Pending registration state. |
 | `steward-refresh-pending.json` | A queued re-admission request. |
+| `steward-clone-of.json` | Steward ID and controller root of an identity this machine discarded when it re-keyed. |
 | `steward-readmit-pace.json` | Re-admission pacing. |
 | `revocation.json`, `signing-cursor.json` | Node-local records of the issued credential. |
 | `ca/` | The local certificate-store CA and its key. |
