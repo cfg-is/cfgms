@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -143,7 +144,7 @@ func TestQueryAsker_OnlyAValidAssignmentCounts(t *testing.T) {
 		"conditional": {func(a *common.RoleAssignment) { a.Conditions = []string{"office-hours"} }, false},
 		"not expired": {func(a *common.RoleAssignment) { a.ExpiresAt = time.Now().Add(time.Hour).Unix() }, true},
 	} {
-		person := askingAccount(t, server, "qa-"+strconv.Itoa(len(name)), asMSPA)
+		person := askingAccount(t, server, "qa-"+strings.ReplaceAll(name, " ", "-"), asMSPA)
 		assignment := &common.RoleAssignment{SubjectId: person.ID, RoleId: "qa-timed", TenantId: asMSPA}
 		c.change(assignment)
 		ctx := rbac.WithSensitiveOperationJustification(ctxkeys.WithSystem(context.Background()), "test: timed role assignment")
