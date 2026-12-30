@@ -380,20 +380,33 @@ func TestFleetQuery_DevicesOutsideTheReachAreNeverInAnAnswer(t *testing.T) {
 
 func TestFleetQuery_ARootCallerNeedsACrossing(t *testing.T) {
 	server, _ := fqServer(t, fqDevice("d-own", asMSPA, "linux"))
+	wireCrossingStore(t, server)
 	askingKinds(t, server, testRootTenantID, "fq-root", 60, "os")
 	root := fqPerson(t, server, "fq-root-person", testRootTenantID, "fq-root")
 	root.RootScoped, root.GlobalScope = true, true
 	req := byIDs("os", []string{"d-own"})
 
-	raw, err := json.Marshal(req)
-	require.NoError(t, err)
-	r := httptest.NewRequest(http.MethodPost, "/api/v1/query", bytes.NewReader(raw))
-	r = r.WithContext(context.WithValue(context.WithValue(r.Context(), ctxkeys.TenantScopeKey, ctxkeys.NewRootScope()),
-		principalContextKey, root))
-	rec := httptest.NewRecorder()
-	server.handleFleetQuery(rec, r)
+	ask := func() *httptest.ResponseRecorder {
+		raw, err := json.Marshal(req)
+		require.NoError(t, err)
+		r := httptest.NewRequest(http.MethodPost, "/api/v1/query", bytes.NewReader(raw))
+		r = r.WithContext(context.WithValue(context.WithValue(r.Context(), ctxkeys.TenantScopeKey, ctxkeys.NewRootScope()),
+			principalContextKey, root))
+		rec := httptest.NewRecorder()
+		server.handleFleetQuery(rec, r)
+		return rec
+	}
+	rec := ask()
 	assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
 	assert.Empty(t, auditEntriesByAction(t, server, fleetQuestionAction))
+
+	fqStored(t, server, nil, nil)
+	grantCrossing(t, server, root.ID, asMSPA)
+	got := answered(t, ask())
+	assert.Equal(t, []string{"d-own"}, got.ids())
+	entries := auditEntriesByAction(t, server, fleetQuestionAction)
+	require.Len(t, entries, 2)
+	assert.ElementsMatch(t, []string{testRootTenantID, asMSPA}, []string{entries[0].TenantID, entries[1].TenantID})
 }
 
 func TestFleetQuery_KindsOfATenant(t *testing.T) {
