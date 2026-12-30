@@ -66,6 +66,10 @@ type FleetQueryResult struct {
 //
 // Only the latest DNA record per device is returned.
 func (m *Manager) QueryFleet(ctx context.Context, filter *FleetFilter) (*FleetQueryResult, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
 	if filter == nil {
 		filter = &FleetFilter{}
 	}
@@ -204,6 +208,10 @@ func (b *SQLiteBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (*F
 // ListAllDeviceIDs returns the device IDs of all stewards in storage.
 // Used during controller startup to warm the in-memory registry.
 func (m *Manager) ListAllDeviceIDs(ctx context.Context) ([]string, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.listAllDeviceIDs(ctx)
@@ -220,6 +228,10 @@ func (m *Manager) ListAllDeviceIDs(ctx context.Context) ([]string, error) {
 // real-state signal a readiness probe needs (Issue #2012). Used by
 // ControllerService.StorageReady and the blue/green cutover smoketest.
 func (m *Manager) Ping(ctx context.Context) error {
+	if err := m.calls.enter(); err != nil {
+		return err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.ping(ctx)
@@ -249,6 +261,10 @@ func (b *SQLiteBackend) ping(ctx context.Context) error {
 // in-memory index, which starts empty after a controller restart — so this is
 // the path LoadFromStorage must use to warm the steward registry on startup.
 func (m *Manager) GetLatestByDeviceID(ctx context.Context, deviceID string) (*DNARecord, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.GetLatestByDeviceID(ctx, deviceID)
@@ -267,6 +283,10 @@ func (m *Manager) GetLatestByDeviceID(ctx context.Context, deviceID string) (*DN
 // options may be nil; Limit, Offset, and TimeRange are applied when set.
 // The second return value is the total count of matching records before pagination.
 func (m *Manager) GetHistoryByDeviceID(ctx context.Context, deviceID string, options *QueryOptions) ([]*DNARecord, int64, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, 0, err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.GetHistoryByDeviceID(ctx, deviceID, options)
@@ -451,6 +471,10 @@ func scanLatestDNARecord(row *sql.Row, deviceID, errPrefix string) (*DNARecord, 
 // at registration time so tenant resolution is independent of dna_history
 // (Issue #3324).
 func (m *Manager) SetDeviceTenant(ctx context.Context, deviceID, tenantID string) error {
+	if err := m.calls.enter(); err != nil {
+		return err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.setDeviceTenant(ctx, deviceID, tenantID)
@@ -464,6 +488,10 @@ func (m *Manager) SetDeviceTenant(ctx context.Context, deviceID, tenantID string
 // GetDeviceTenant retrieves the authoritative tenant for a device from the
 // durable mapping. Returns found=false when no mapping exists for the device.
 func (m *Manager) GetDeviceTenant(ctx context.Context, deviceID string) (tenantID string, found bool, err error) {
+	if err := m.calls.enter(); err != nil {
+		return "", false, err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.getDeviceTenant(ctx, deviceID)
@@ -477,6 +505,10 @@ func (m *Manager) GetDeviceTenant(ctx context.Context, deviceID string) (tenantI
 // ListDeviceTenants returns all (deviceID → tenantID) pairs from the durable
 // mapping. Used by LoadFromStorage to warm the steward registry at startup.
 func (m *Manager) ListDeviceTenants(ctx context.Context) (map[string]string, error) {
+	if err := m.calls.enter(); err != nil {
+		return nil, err
+	}
+	defer m.calls.leave()
 	switch backend := m.storage.(type) {
 	case *SQLiteBackend:
 		return backend.listDeviceTenants(ctx)

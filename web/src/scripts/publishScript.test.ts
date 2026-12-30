@@ -8,9 +8,11 @@
  */
 import { generateKeyPairSync, sign } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { markAnswerAfterLostReplay } from '../api/client.ts'
 import {
   emptyParameter,
   emptyPublishForm,
+  PUBLISH_EARLIER_ATTEMPT_TEXT,
   PUBLISH_LIBRARY_TEXT,
   PUBLISH_PERMISSIONS_TEXT,
   PUBLISH_SIGNED_TEXT,
@@ -404,5 +406,18 @@ describe('sendPublish', () => {
       await outcomeOf(answer(503, { error: { code: 'AUDIT_UNAVAILABLE', message: 'Audit unavailable' } })),
     ).toHaveProperty('message', 'Audit unavailable')
     expect(await outcomeOf(answer(413, null))).toHaveProperty('message', 'Publish failed — 413')
+  })
+
+  it('takes a refusal after a replay with no answer as unsettled, unless it says the stored version differs', async () => {
+    const paused = answer(503, { error: { code: 'CHANGES_PAUSED', message: 'Changes are paused' } })
+    markAnswerAfterLostReplay(paused)
+    expect(await outcomeOf(paused)).toEqual({
+      kind: 'failed',
+      message: `Changes are paused. ${PUBLISH_EARLIER_ATTEMPT_TEXT}`,
+      unsettled: true,
+    })
+    const differs = answer(409, { error: { code: 'VERSION_EXISTS', message: 'Version exists' } })
+    markAnswerAfterLostReplay(differs)
+    expect(await outcomeOf(differs)).toEqual({ kind: 'failed', message: 'Version exists', unsettled: false })
   })
 })
