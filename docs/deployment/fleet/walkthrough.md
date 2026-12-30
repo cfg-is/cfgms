@@ -561,11 +561,17 @@ $tokenFile = Join-Path $dir "registration-token.txt"
 Set-Content -Path $tokenFile -Value "<registration-token>" -NoNewline
 icacls $tokenFile /setowner "*S-1-5-32-544"
 
-.\cfgms-steward.exe install `
-  --regtoken-file $tokenFile `
-  --controller-url https://<CONTROLLER_IP>:9080 `
-  --controller-ca .\installer\ca.crt `
-  --fingerprint (Get-Content .\installer\ca.fingerprint)
+# An install with an empty fingerprint would not check the certificate
+$fingerprint = Get-Content .\installer\ca.fingerprint
+if ($fingerprint) {
+  .\cfgms-steward.exe install `
+    --regtoken-file $tokenFile `
+    --controller-url https://<CONTROLLER_IP>:9080 `
+    --controller-ca .\installer\ca.crt `
+    --fingerprint "$fingerprint"
+} else {
+  Write-Error "Nothing was installed: installer\ca.fingerprint is missing or empty."
+}
 Remove-Item -Force $tokenFile
 ```
 
