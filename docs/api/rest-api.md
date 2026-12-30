@@ -1425,7 +1425,7 @@ Each step refuses before the next one runs.
 6. Live kinds: a filter value that the query check refuses is 400 `INVALID_QUESTION`.
 7. 503 `QUERY_BUSY`: for a live kind when this node already runs 8 live requests, this route,
    `POST /api/v1/query/raw` and `POST /api/v1/osquery/query` together; for a stored kind when it already answers 8
-   questions over stored kinds.
+   questions over stored kinds. Raw queries hold only [some of the 8](#post-apiv1queryraw).
 8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
 
 503 `SERVICE_UNAVAILABLE` means that the source of the kind or the fleet query is not
@@ -1495,6 +1495,9 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
   asked and no audit record is stored. When it passes for some devices, the others have the
   outcome `refused` with the reason. When no device matched, or the platform of none is known,
   the check must pass on one of Linux, macOS and Windows.
+- Step 7: raw queries hold at most 4 of the 8 live places of a node, and those of one account
+  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. It keeps its place until
+  its answer is written.
 
 The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
 `columns` holds the columns of all devices that have rows, each once, in the order of the

@@ -758,7 +758,8 @@ func (s *Server) allowedDevices(ctx context.Context, q fleetQuestion, kind stewa
 
 // prepareQuestion does what must be done for a question before its audit record: the
 // source of the kind is there, for a live question the query of each device is checked,
-// and one of the places for live or for stored questions is taken.
+// and one of the places for live or for stored questions is taken, for a raw query also one
+// of those for raw queries.
 func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 	devices []fleet.StewardResult, grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
 	prepared := &preparedQuestion{devices: devices}
@@ -779,12 +780,34 @@ func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 	if err != nil {
 		return nil, err
 	}
+	if q.raw != nil {
+		prepared.release, err = s.takeRawPlaces(q.asker.accountID)
+		return prepared, err
+	}
 	release, ok := takeQuestionPlace(counter, places)
 	if !ok {
 		return nil, errQuestionBusy
 	}
 	prepared.release = release
 	return prepared, nil
+}
+
+// takeRawPlaces takes one of the few places for raw queries and one of the live places,
+// both or none. release gives both back.
+func (s *Server) takeRawPlaces(accountID string) (release func(), _ error) {
+	releaseRaw, ok := s.rawQuestions.Take(accountID)
+	if !ok {
+		return nil, errQuestionBusy
+	}
+	releaseLive, ok := takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions)
+	if !ok {
+		releaseRaw()
+		return nil, errQuestionBusy
+	}
+	return func() {
+		releaseLive()
+		releaseRaw()
+	}, nil
 }
 
 // checkKindQuestion checks the live query of a question over a fact kind for each device.

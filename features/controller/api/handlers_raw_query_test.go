@@ -24,6 +24,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
+	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -64,7 +65,13 @@ func rawByIDs(sql string, ids ...string) fleetRawQueryRequest {
 func assertNothingAsked(t *testing.T, server *Server) {
 	t.Helper()
 	assert.Empty(t, auditEntriesByAction(t, server, fleetQuestionAction))
+	assertNoPlaces(t, server)
+}
+
+func assertNoPlaces(t *testing.T, server *Server) {
+	t.Helper()
 	assert.Zero(t, server.osqueryQuestions.Load())
+	assert.Zero(t, server.rawQuestions.Taken())
 }
 
 // rawDevices are connected devices that keep what they were asked.
@@ -118,6 +125,7 @@ func TestRawQuery_AnswersOverRealStreams(t *testing.T) {
 		assert.NoError(t, err)
 		stored = slices.DeleteFunc(entries, func(e *business.AuditEntry) bool { return e.Action != fleetQuestionAction })
 		assert.EqualValues(t, 1, server.osqueryQuestions.Load(), "a raw query takes a live place")
+		assert.Equal(t, 1, server.rawQuestions.Taken(), "and a raw one")
 	})
 	devices.connect(t, "r-b", `{"columns":["hours","extra"],"rows":[["7","x"]]}`, nil)
 	devices.connect(t, "r-sibling", rawRow, nil)
@@ -132,7 +140,7 @@ func TestRawQuery_AnswersOverRealStreams(t *testing.T) {
 	assert.Equal(t, []map[string]string{{"hours": "7", "extra": "x"}}, got.Devices[1].Rows, "a device has its own columns")
 	assert.NotContains(t, rec.Body.String(), "r-sibling")
 	assert.Equal(t, map[string][]string{"r-a": {rawUptimeSent}, "r-b": {rawUptimeSent}}, devices.all())
-	assert.Zero(t, server.osqueryQuestions.Load())
+	assertNoPlaces(t, server)
 
 	require.Len(t, stored, 2, "both records are stored before a device is asked")
 	counts := map[string]any{}
@@ -295,7 +303,7 @@ func TestRawQuery_EachDeviceIsCheckedWithTheTablesOfItsTenant(t *testing.T) {
 
 	_, err = ask("SELECT name FROM processes")
 	assert.ErrorIs(t, err, osquerymodule.ErrQueryRefused)
-	assert.Zero(t, server.osqueryQuestions.Load())
+	assertNoPlaces(t, server)
 }
 
 func TestRawQuery_ATableOfOnePlatform(t *testing.T) {
@@ -343,6 +351,7 @@ func TestRawQuery_NothingIsAskedWithoutAPlaceOrTheAuditRecord(t *testing.T) {
 	server.osqueryQuestions.Store(maxLiveOsqueryQuestions)
 	refusedWith(t, postRawQuery(t, server, person, rawBySelector(rawUptime)), http.StatusServiceUnavailable, "QUERY_BUSY")
 	assert.EqualValues(t, maxLiveOsqueryQuestions, server.osqueryQuestions.Load())
+	assert.Zero(t, server.rawQuestions.Taken(), "without a live place it holds no raw one")
 	server.osqueryQuestions.Store(0)
 	assertNothingAsked(t, server)
 
@@ -352,7 +361,7 @@ func TestRawQuery_NothingIsAskedWithoutAPlaceOrTheAuditRecord(t *testing.T) {
 	rec := httptest.NewRecorder()
 	server.handleFleetRawQuery(rec, withPrincipal(httptest.NewRequest(http.MethodPost, "/api/v1/query/raw", bytes.NewReader(raw)), person))
 	refusedWith(t, rec, http.StatusServiceUnavailable, "AUDIT_UNAVAILABLE")
-	assert.Zero(t, server.osqueryQuestions.Load())
+	assertNoPlaces(t, server)
 }
 
 func TestRawQuery_TheAuditRecordKeeps2000Bytes(t *testing.T) {
@@ -369,6 +378,70 @@ func TestRawQuery_TheAuditRecordKeeps2000Bytes(t *testing.T) {
 	assert.Equal(t, ("SELECT days FROM uptime" + list)[:2000], text.String())
 	assert.Equal(t, true, entries[0].Details["query_cut"])
 	assert.Equal(t, []any{"uptime"}, entries[0].Details["tables"])
+}
+
+// Slow raw queries leave places for other accounts and for the fact kinds.
+func TestRawQuery_HoldsOnlyAFewLivePlaces(t *testing.T) {
+	server, person := rawServer(t, "rq-slow", []string{"uptime"}, fqDevice("r-slow", asMSPA, "linux"), fqDevice("r-off", asMSPA, "linux"))
+	askingKinds(t, server, asMSPA, "rq-slow-kinds", 200, "uptime")
+	others := []*Principal{fqPerson(t, server, "rq-slow-2", asMSPA, "role-rq-slow"), fqPerson(t, server, "rq-slow-3", asMSPA, "role-rq-slow")}
+	kinds := fqPerson(t, server, "rq-slow-kind", asMSPA, "rq-slow-kinds")
+	arrived, answer := make(chan struct{}, maxLiveOsqueryQuestions), make(chan struct{})
+	newRawDevices(t, server).connect(t, "r-slow", rawRow, func() {
+		arrived <- struct{}{}
+		<-answer
+	})
+	slow := make(chan *stewardosquery.FleetAnswer, maxLiveOsqueryQuestions)
+	hold := func(p *Principal) {
+		asker, sql := askerOf(t, server, p), rawUptime
+		go func() {
+			got, release, err := server.answerFleetQuestion(context.Background(), fleetQuestion{
+				asker: asker, actorType: business.AuditUserTypeHuman, raw: &sql, started: time.Now(),
+				devices: []fleet.StewardResult{{ID: "r-slow", TenantID: asMSPA, OS: "linux"}},
+			})
+			if assert.NoError(t, err) {
+				release()
+			}
+			slow <- got
+		}()
+	}
+	busy := func(p *Principal) {
+		t.Helper()
+		refusedWith(t, postRawQuery(t, server, p, rawByIDs(rawUptime, "r-off")), http.StatusServiceUnavailable, "QUERY_BUSY")
+	}
+
+	hold(person)
+	hold(person)
+	require.Eventually(t, func() bool { return server.rawQuestions.Taken() == 2 }, 5*time.Second, time.Millisecond)
+	busy(person)
+	answered(t, postRawQuery(t, server, others[0], rawByIDs(rawUptime, "r-off")))
+	hold(others[0])
+	hold(others[1])
+	require.Eventually(t, func() bool { return server.rawQuestions.Taken() == 4 }, 5*time.Second, time.Millisecond)
+	busy(others[1])
+	answered(t, postFleetQuery(t, server, kinds, byIDs("uptime", []string{"r-off"})))
+	assert.EqualValues(t, 4, server.osqueryQuestions.Load())
+
+	<-arrived
+	close(answer)
+	for range 4 {
+		<-slow
+	}
+	assertNoPlaces(t, server)
+	answered(t, postRawQuery(t, server, person, rawByIDs(rawUptime, "r-off")))
+}
+
+func TestRawQuery_APanicGivesThePlacesBack(t *testing.T) {
+	server, person := rawServer(t, "rq-panic", []string{"uptime"})
+	sql := rawUptime
+	assert.Panics(t, func() {
+		_, _, _ = server.answerFleetQuestion(context.Background(), fleetQuestion{
+			asker: askerOf(t, server, person), actorType: business.AuditUserTypeHuman, raw: &sql,
+			devices: []fleet.StewardResult{{ID: "r-a", TenantID: asMSPA, OS: "linux"}}, started: time.Now(),
+			origin: func(*audit.AuditEventBuilder) { panic("of the test") },
+		})
+	})
+	assertNoPlaces(t, server)
 }
 
 func TestRawQuery_BadBodies(t *testing.T) {
