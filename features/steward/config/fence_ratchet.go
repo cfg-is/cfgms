@@ -127,7 +127,7 @@ func (r *FenceRatchet) loadStateLocked() (fenceRatchetState, error) {
 // not above the stored high-water mark, or ratchetSet=false once the ratchet is
 // set, is a no-op returning nil, so the commands of one term write once. The
 // stored term is written again only when its last write did not sync the
-// directory. This is what makes Save safe to call from the per-command
+// directory, or when the file no longer holds it. This is what makes Save safe to call from the per-command
 // goroutines: two accepted commands for terms 10 and 11 may reach Save in either
 // order, and the file still ends at 11. Resetting the ratchet is ClearRatchet's
 // job, not a low Save's.
@@ -152,15 +152,24 @@ func (r *FenceRatchet) Save(ratchetSet bool, highestTermSeen uint64) error {
 		}
 	}
 
+	state := fenceRatchetState{RatchetSet: ratchetSet, HighestTermSeen: highestTermSeen}
 	if r.savedSet && (!ratchetSet || highestTermSeen < r.savedTerm ||
-		highestTermSeen == r.savedTerm && !r.unsynced) {
+		highestTermSeen == r.savedTerm && !r.unsynced && r.fileHolds(state)) {
 		return nil
 	}
 
-	return r.writeLocked(fenceRatchetState{
-		RatchetSet:      ratchetSet,
-		HighestTermSeen: highestTermSeen,
-	})
+	return r.writeLocked(state)
+}
+
+// fileHolds reports whether the file has the state now. It does not touch the guard: a
+// file that was removed must not let a lower term in.
+func (r *FenceRatchet) fileHolds(want fenceRatchetState) bool {
+	data, err := readFenceRatchetFile(r.filePath())
+	if err != nil {
+		return false
+	}
+	var state fenceRatchetState
+	return json.Unmarshal(data, &state) == nil && state == want
 }
 
 // writeLocked persists state atomically and updates the in-memory mirror.

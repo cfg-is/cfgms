@@ -114,7 +114,8 @@ The entry of a table in `tables.go` applies to every platform that has it. A sec
 - **Windows, risky:** `npm_packages`, `python_packages`, `startup_items`, `user_ssh_keys`,
   `certificates`, `firefox_addons`, `vscode_extensions`, `jetbrains_plugins` and `ai_agent_skills`.
   They open a path from the registry of a user, or files in the folder of a user. On Windows such a
-  path or a link can name another machine, and the device would sign in there. `ie_extensions`,
+  path or a link can name another machine, and the device would sign in there. `ssh_configs` is
+  risky on every platform and has this reason on Windows too. `ie_extensions`,
   `autoexec` and `recent_files`, which exist only on Windows, are risky in the general list.
   `processes` stays safe, but a query may not read its columns `path` and `on_disk`, by name or with
   `SELECT *`: osquery looks for the program file only when a query reads one of them.
