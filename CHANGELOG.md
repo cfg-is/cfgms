@@ -566,6 +566,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `cfgms-steward status` shows the controller address of the installed service, and says whether it
+  comes from the service or is built into the binary (Issue #7421). It showed only the built-in one,
+  so a steward installed with `--controller-url` was reported with none. A new `Controller CA:` line
+  shows the path and SHA-256 fingerprint of the installed controller CA certificate. A value that
+  the user may not read is reported as such, and on Windows a shell without elevation no longer
+  shows an installed steward as not installed.
 - The controller no longer loses entries that a steward sent when its two file logs share a directory
   (Epic #7443). With one prefix for both, the controller's own log compressed or removed the open
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
