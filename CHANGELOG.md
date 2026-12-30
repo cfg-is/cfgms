@@ -9,13 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `cfg steward decommission` and the web console say that a decommission does not remove software:
-  on a device that still runs, the agent stays installed (Epic #7516).
 - `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
   module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
   account on Linux, and the installer registration on Windows and macOS. The device's identity goes
   last, and only when the steps before it succeeded. What modules configured on the device stays.
-  On a Linux or macOS host with a controller,
+  Next to a controller only the steward's own files go. On a Linux or macOS host with a controller,
   `uninstall --purge` now removes only the launcher's own files below `/opt/cfgms`.
 - `cfg steward run-result` shows each device's exit code, output and error text under the job
   table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
@@ -66,6 +64,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and changing a role's set need a presence tap and are audited, changing a role's set needs
   a justification, and automation can do none of them. The set is stored and managed now; the
   query workspace that follows enforces it.
+- Query limits. A role has a limit on the questions one holder may ask in a minute
+  (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
+  `PUT /api/v1/rbac/roles/{id}/query-limit` or `cfg role set-query-limit`: a presence tap, a
+  justification and an audit record, people only. Each new tenant gets the read-only role
+  Tenant Agent (`agent-default` set, 600 per minute). `GET /api/v1/rbac/subjects/{id}/roles`
+  and `cfg role assigned` show each role's set and limit. A query set is no longer created for
+  a tenant that does not exist. The limit is stored and managed now; the question service
+  that counts questions is the part that enforces it.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such
@@ -772,6 +778,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role selector needs cannot be read. The steward keeps its configuration in force and pulls again
   (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
   pull until that DNA can be read again or the steward syncs its DNA.
+
+- While the DNA of one steward is written to the durable store, a controller node goes on recording
+  heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry
+  read of the node waited for that write. The DNA syncs of one steward still run one after the
+  other, and a status change of a steward (`tampered`, for example) made through the node while its
+  DNA is synced takes effect in the node's registry, and is stored with the DNA, after that write.
 
 - A second, different inline command run (`POST /api/v1/runs/command`, `cfg steward exec` and
   `cfg steward run-command`) for a device whose queue still holds an earlier inline command is no

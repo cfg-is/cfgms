@@ -42,6 +42,11 @@ type Handler struct {
 	// remoteTerminalDisabled is steward-local policy (Issue #5146).
 	remoteTerminalDisabled atomic.Bool
 
+	// remover runs steward.remove; nil means unsupported. Protected by mu.
+	remover Remover
+	// removalMu lets one command at a time call remover.Start.
+	removalMu sync.Mutex
+
 	// Command handlers
 	handlers map[cpTypes.CommandType]CommandFunc
 
@@ -582,6 +587,7 @@ func (h *Handler) HandleCommand(ctx context.Context, signed *cpTypes.SignedComma
 	}
 	restoreOperatorProofParams(signed)
 	restorePersonRunScriptID(signed)
+	restoreRemovalExecutionID(signed)
 
 	if err := h.admitCommand(cmd); err != nil {
 		return err

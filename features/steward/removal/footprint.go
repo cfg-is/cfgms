@@ -127,7 +127,8 @@ type Footprint struct {
 	Things  []ThingRef
 	// IssuedCerts are the state folders in which the acme module may keep
 	// certificates and keys that it issued for services of the device. While one
-	// holds such a key, the removal does not start (Engine.Check).
+	// holds such a key, the removal does not start (Engine.Check). Keep names the
+	// children that hold only the module's own copies; they are not looked at.
 	IssuedCerts []Entry
 	// IdentityDirs are the folders whose device keys ThingDeviceKeys removes.
 	IdentityDirs []Entry
@@ -231,9 +232,10 @@ func (b *builder) acmeFolder(base, state string) {
 	b.add(KindEmptyDir, StageIdentity, base, state+"/certs")
 }
 
-// issuedCerts makes the removal look for certificates in use in a state folder.
-func (b *builder) issuedCerts(base, state string) {
-	b.f.IssuedCerts = append(b.f.IssuedCerts, b.rooted(Entry{Base: base, Rel: state, Kind: KindEmptyDir}))
+// issuedCerts makes the removal look for certificates in use in a state folder,
+// except in its children copies.
+func (b *builder) issuedCerts(base, state string, copies ...string) {
+	b.f.IssuedCerts = append(b.f.IssuedCerts, b.rooted(Entry{Base: base, Rel: state, Kind: KindEmptyDir, Keep: copies}))
 }
 
 func (b *builder) matching(stage Stage, base, rel, pattern string) {

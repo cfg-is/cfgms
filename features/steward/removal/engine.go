@@ -340,16 +340,20 @@ var issuedKey = regexp.MustCompile(`(^|/)acme/certificates/[^/]+/key\.pem$`)
 
 // checkIssuedCerts refuses the removal while dir holds the key of a certificate
 // that the acme module issued: a service of the device may use it. The store can
-// be any folder of dir, so it looks in all of them. It follows no link.
+// be any folder of dir, so it looks in all of them but dir.Keep. It follows no link.
 func checkIssuedCerts(dir Entry) error {
 	root, _, err := look(dir)
 	if root == nil {
 		return err
 	}
 	defer func() { _ = root.Close() }()
-	return fs.WalkDir(root.FS(), filepath.ToSlash(dir.Rel), func(path string, _ fs.DirEntry, err error) error {
+	rel := filepath.ToSlash(dir.Rel)
+	return fs.WalkDir(root.FS(), rel, func(path string, d fs.DirEntry, err error) error {
 		if absent(err) {
 			return nil // it went while the steward still runs
+		}
+		if child, ok := strings.CutPrefix(path, rel+"/"); ok && d.IsDir() && slices.Contains(dir.Keep, child) {
+			return fs.SkipDir
 		}
 		if err != nil || !issuedKey.MatchString(path) {
 			return err

@@ -333,7 +333,8 @@ func TestOnlyFoldersAUserCanReachAreShared(t *testing.T) {
 }
 
 // The acme module keeps issued certificates in the clear on Linux and macOS, where
-// services of the device read them. Windows services use the certificate store.
+// services of the device read them. On Windows certs holds the module's own copies, and
+// only a folder that an administrator chose can hold keys in use.
 func TestIssuedCertificatesAreLookedForWhereServicesReadThem(t *testing.T) {
 	paths := func(goos string) []string {
 		var got []string
@@ -347,7 +348,10 @@ func TestIssuedCertificatesAreLookedForWhereServicesReadThem(t *testing.T) {
 		"/Library/Application Support/cfgms", "/var/lib/cfgms",
 		"/var/root/Library/Application Support/cfgms",
 	}, paths("darwin"))
-	assert.Empty(t, paths("windows"))
+	windows := Compute(testInput("windows", "", true)).IssuedCerts
+	require.Len(t, windows, 1)
+	assert.Equal(t, "cfgms", windows[0].Rel)
+	assert.Equal(t, []string{"certs"}, windows[0].Keep)
 }
 
 func TestMacHomesIncludeTheProcessHome(t *testing.T) {

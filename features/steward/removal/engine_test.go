@@ -100,6 +100,19 @@ func TestIssuedCertificatesStopTheRemovalBeforeItStarts(t *testing.T) {
 	assert.FileExists(t, filepath.Join(base, "state", "own", "acme", "certificates", "www.example.com", "key.pem"))
 }
 
+func TestCopiesOfIssuedCertificatesDoNotStopTheRemoval(t *testing.T) {
+	base := t.TempDir()
+	seed(t, base, []string{"/state/certs/acme/certificates/www.example.com/key.pem"})
+	e := once(entry(base, "state", KindTree))
+	state := entry(base, "state", KindEmptyDir)
+	state.Keep = []string{"certs"}
+	e.Footprint.IssuedCerts = []Entry{state}
+	require.NoError(t, e.Check())
+
+	seed(t, base, []string{"/state/own/certs/acme/certificates/www.example.com/key.pem"})
+	assert.ErrorContains(t, e.Check(), "certificates that the acme module issued")
+}
+
 func TestALinkToAFileEntryIsDeletedNotFollowed(t *testing.T) {
 	base, outside := t.TempDir(), t.TempDir()
 	seed(t, outside, []string{"/keep"})

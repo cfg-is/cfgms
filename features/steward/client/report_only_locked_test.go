@@ -35,6 +35,7 @@ import (
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	"github.com/cfgis/cfgms/features/config/signature"
+	"github.com/cfgis/cfgms/features/steward/commands"
 	"github.com/cfgis/cfgms/features/steward/operatorroster"
 	"github.com/cfgis/cfgms/pkg/cert"
 	controlplaneInterfaces "github.com/cfgis/cfgms/pkg/controlplane/interfaces"
@@ -274,6 +275,7 @@ type lockedClientOpts struct {
 	certStore  string
 	interval   time.Duration
 	skipEnable bool
+	remover    commands.Remover
 }
 
 func newLockedClient(t *testing.T, ctl *lockedCtl, o lockedClientOpts) *TransportClient {
@@ -294,6 +296,7 @@ func newLockedClient(t *testing.T, ctl *lockedCtl, o lockedClientOpts) *Transpor
 		CertStoreDir: o.certStore, HeartbeatInterval: 50 * time.Millisecond,
 		DNACollector: &staticDNACollector{attrs: map[string]string{"host.os": "test-os"}},
 		Logger:       newTestLogger(t),
+		Remover:      o.remover,
 	}
 	if o.manifest != nil {
 		cfg.ControllerHTTPSBaseURL = o.manifest.srv.URL

@@ -478,13 +478,6 @@ describe('decommission', () => {
     expect(screen.getByRole('button', { name: 'Confirm decommission' })).toBeInTheDocument()
   })
 
-  it('the confirmation says that the agent stays installed on a device that still runs', () => {
-    render(<RowActionMenu stewardId="stw-1" />)
-    fireEvent.click(screen.getByRole('button', { name: 'Actions' }))
-    fireEvent.click(screen.getByRole('menuitem', { name: 'Decommission' }))
-    expect(screen.getByText(/does not remove software.*agent stays installed/)).toBeInTheDocument()
-  })
-
   it('confirming decommission calls DELETE /stewards/:id', async () => {
     fetchMock.mockResolvedValue(
       new Response(

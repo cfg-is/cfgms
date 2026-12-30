@@ -121,6 +121,7 @@ func (c *TransportClient) EnableLockedTools(cfg LockedToolsConfig) error {
 	handler.RegisterExecuteScriptHandler()
 	handler.RegisterOpenTerminalHandler(&terminalDialer{c: c})
 	handler.RegisterStewardActionHandler()
+	handler.SetRemover(c.remover)
 	if cfg.DisableRemoteTerminal || c.remoteTerminalDisabled {
 		handler.DisableRemoteTerminal()
 	}

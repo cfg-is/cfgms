@@ -16,8 +16,9 @@ import (
 
 // The full removal part of TestLiveStewardLauncherRollout.
 
-// liveScanDepth is how far below a scan root liveNamedPaths looks. The deepest
-// CFGMS-named path an install creates, the systemd wants link, lies four below /etc.
+// liveScanDepth is how far below a scan root liveNamedPaths looks. A folder
+// named after CFGMS is found itself, so what lies in it needs no depth. The deepest
+// CFGMS-named path outside such a folder, the systemd wants link, lies four below /etc.
 const liveScanDepth = 4
 
 // liveNamedPaths returns every path at most liveScanDepth below the system folders an install and a

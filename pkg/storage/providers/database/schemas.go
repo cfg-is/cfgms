@@ -395,6 +395,9 @@ func (s DatabaseSchemas) CreateRBACTables(ctx context.Context, db schemaExecutor
 	if err := s.AddRBACRolesQuerySetColumn(ctx, db); err != nil {
 		return err
 	}
+	if err := s.AddRBACRolesQueryLimitColumn(ctx, db); err != nil {
+		return err
+	}
 
 	if err := s.CreateRBACQuerySetsTable(ctx, db); err != nil {
 		return err
@@ -619,6 +622,18 @@ func (s DatabaseSchemas) AddRBACRolesQuerySetColumn(ctx context.Context, db sche
 		`ALTER TABLE rbac_roles ADD COLUMN IF NOT EXISTS query_set_id VARCHAR(255) NOT NULL DEFAULT 'minimal-technician'`,
 	); err != nil {
 		return fmt.Errorf("failed to add rbac_roles.query_set_id: %w", err)
+	}
+	return nil
+}
+
+// AddRBACRolesQueryLimitColumn adds query_limit to new and existing rbac_roles
+// tables. Its default gives existing rows their limit and serves a node of the
+// previous version, which does not name the column (migration 024).
+func (s DatabaseSchemas) AddRBACRolesQueryLimitColumn(ctx context.Context, db schemaExecutor) error {
+	if _, err := lockSafe(db).ExecContext(ctx,
+		`ALTER TABLE rbac_roles ADD COLUMN IF NOT EXISTS query_limit INTEGER NOT NULL DEFAULT 60`,
+	); err != nil {
+		return fmt.Errorf("failed to add rbac_roles.query_limit: %w", err)
 	}
 	return nil
 }

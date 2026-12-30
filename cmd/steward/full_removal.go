@@ -137,7 +137,7 @@ func runFullRemoval(exe string, svc service.Manager) error {
 	in.ControllerInstalled = removal.ControllerInstalled(in)
 	footprint := removal.Compute(in)
 
-	// Short (8.3) names and links must not get an installed exe past the check.
+	// Resolves short (8.3) names and symbolic links, so that the check sees the real path.
 	resolved, err := filepath.EvalSymlinks(exe)
 	if err != nil {
 		resolved = exe

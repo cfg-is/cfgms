@@ -64,8 +64,6 @@ tenant:
 
 - The steward is subject to the **destination** tenant's refresh policy. The source
   tenant's refresh schedule is no longer applied.
-- Refresh requests that the steward filed in the source tenant, waiting or approved, are set
-  to `expired`.
 - Module trust and publisher trust are resolved from the **destination** tenant's
   configuration. No trust decision from the source tenant is carried over.
 - Nothing keys trust on an `(old-tenant, device-key)` tuple. The old-tenant context
@@ -115,12 +113,6 @@ Its waiting and approved refresh requests are set to `expired`. To enroll the
 device again, see
 [Decommissioned stewards](../deployment/steward-refresh-management.md#decommissioned-stewards).
 
-**Decommission does not remove software from the device.** It is meant for a device that is gone.
-On a device that still runs, the agent stays installed with its private key and identity and can go
-on applying the configuration it received last. It keeps trying to connect and is refused, so no
-command from the controller reaches it. When you want the agent off the device,
-[remove it there](#remove-the-agent-from-a-device-by-hand) first, then decommission the steward.
-
 **Authentication and authorization**
 
 Decommission requires AssuranceStrong (ADR-021). The caller must have `steward:decommission`
@@ -168,9 +160,11 @@ Besides a step that fails, the command stops for these reasons:
 - **A CFGMS folder is a link** to another place, for example `/var/lib/cfgms`. The command removes
   nothing behind a link. It checks this before it stops the service, so nothing has changed. Remove
   the steward's files there by hand, then the link, then run the command again.
-- **The `acme` module issued certificates on this device** (Linux and macOS). Services of the device
-  may read them from the steward's state folder, by default
-  `/var/lib/cfgms/certs/acme/certificates`. The command checks this before it stops the service, so
+- **The `acme` module issued certificates into the steward's state folder.** Services of the device
+  may read them there. The default folder is `/var/lib/cfgms/certs/acme/certificates` (Linux) and
+  `Library/Application Support/cfgms/certs/acme/certificates` below the steward's home (macOS). On
+  Windows this concerns only a folder that `cert_store_path` names: by default the certificates are
+  in the Windows certificate store, where they stay, and the module's own copies go. The command checks this before it stops the service, so
   nothing has changed. Move the certificates that are in use to another folder, delete that folder,
   then run the command again. After the removal nothing renews them.
 - **Another steward process still runs with administrator rights** 30 seconds after the service was

@@ -19,7 +19,6 @@
  */
 import { useState } from 'react'
 import { apiFetch } from '../api/client.ts'
-import { DECOMMISSION_KEEPS_SOFTWARE } from './decommission.ts'
 
 export interface TagOpResult {
   id: string
@@ -238,8 +237,7 @@ export default function BulkActionBar({
           <span className="bulk-n">{count}</span> selected
         </span>
         <span className="bulk-warn">
-          Decommission {count} steward{count === 1 ? '' : 's'}? {DECOMMISSION_KEEPS_SOFTWARE} This
-          cannot be undone.
+          Decommission {count} steward{count === 1 ? '' : 's'}? This cannot be undone.
         </span>
         <button
           type="button"

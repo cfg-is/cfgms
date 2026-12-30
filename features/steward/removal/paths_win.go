@@ -37,8 +37,11 @@ func (b *builder) windows() {
 	b.add(KindFile, StageIdentity, data, "cfgms/controller-ca.crt", "cfgms/registration-token")
 	b.add(KindTree, StageIdentity, data, "cfgms/steward")
 	b.whole(StageIdentity, data, "cfgms/logs")
-	// Copies for the module's own renewals: the device uses the certificate store.
+	// By default the acme module puts certificates in the Windows certificate store and
+	// keeps copies for its renewals in certs. An administrator can name another folder
+	// (cert_store_path); keys in it may be in use.
 	b.acmeFolder(data, "cfgms")
+	b.issuedCerts(data, "cfgms", "certs")
 	b.stewardSecrets(data, "cfgms/secrets")
 	if !b.in.ControllerInstalled {
 		// The admin bundle is the cfg CLI's. A user can hold a file in their staging

@@ -62,6 +62,8 @@ var stewardActionVerbs = map[string]actionVerb{
 	"process.end":     {targetKind: actionTargetKindProcess, processOp: ProcessOpEnd},
 	"process.suspend": {targetKind: actionTargetKindProcess, processOp: ProcessOpSuspend},
 	"process.resume":  {targetKind: actionTargetKindProcess, processOp: ProcessOpResume},
+
+	verbStewardRemove: {targetKind: actionTargetKindSteward},
 }
 
 // stewardActionParamKeys are the only keys a steward_action command may carry: the
@@ -90,7 +92,7 @@ func (h *Handler) registerStewardAction(ctrl ServiceController, procs ProcessCon
 //
 // Order is fixed: the operator envelope is rebuilt from the command's own verb, target
 // and parameters and verified with exactly operatorpayload.ActionShell before anything
-// else; then the params are decoded strictly and checked against the allowlist; then
+// else (the one exception is removalNeedsNoProof); then the params are decoded strictly and checked against the allowlist; then
 // the self-protect guard runs; only then is an OS call made. Rejections before the OS
 // call return an error and perform nothing. Outcomes (ok, self_protect, unsupported,
 // not_found, failed) are reported through EventScriptCompleted.
@@ -107,16 +109,7 @@ func (h *Handler) handleStewardAction(ctx context.Context, cmd *cpTypes.Command,
 	if err != nil {
 		return fmt.Errorf("%w: malformed steward_action: %v", ErrUnauthenticatedCommand, err)
 	}
-	// The shared verifier checks expiry but not a ceiling; an action envelope may not be
-	// valid for longer than ActionEnvelopeMaxTTL. Checked first so a refused envelope
-	// does not consume its nonce.
-	if envelopeExceedsMaxTTL(cmd, operatorpayload.ActionEnvelopeMaxTTL) {
-		return fmt.Errorf("%w: action envelope validity exceeds the maximum", ErrUnauthenticatedCommand)
-	}
-	if err := h.verifyOperatorEnvelope(cmd, content, operatorpayload.ActionShell); err != nil {
-		h.logger.Warn("steward_action: operator envelope rejected",
-			"command_id", logging.SanitizeLogValue(cmd.ID),
-			"error", logging.SanitizeLogValue(err.Error()))
+	if err := h.authorizeStewardAction(cmd, verb, content); err != nil {
 		return err
 	}
 
@@ -144,6 +137,9 @@ func (h *Handler) handleStewardAction(ctx context.Context, cmd *cpTypes.Command,
 
 	executionID, _ := cmd.Params["execution_id"].(string)
 
+	if spec.targetKind == actionTargetKindSteward {
+		return h.handleRemoval(ctx, cmd, name, parameters, executionID)
+	}
 	if spec.targetKind == actionTargetKindProcess {
 		return h.handleProcessAction(ctx, cmd, procs, spec, verb, name, parameters, executionID)
 	}
@@ -189,6 +185,27 @@ func (h *Handler) handleStewardAction(ctx context.Context, cmd *cpTypes.Command,
 			"target", logging.SanitizeLogValue(name))
 	}
 	h.sendActionResult(ctx, cmd, executionID, code)
+	return nil
+}
+
+// authorizeStewardAction verifies the operator envelope of a steward action over
+// content, unless removalNeedsNoProof holds for cmd and verb.
+func (h *Handler) authorizeStewardAction(cmd *cpTypes.Command, verb string, content []byte) error {
+	if h.removalNeedsNoProof(cmd, verb) {
+		return nil
+	}
+	// The shared verifier checks expiry but not a ceiling; an action envelope may not be
+	// valid for longer than ActionEnvelopeMaxTTL. Checked first so a refused envelope
+	// does not consume its nonce.
+	if envelopeExceedsMaxTTL(cmd, operatorpayload.ActionEnvelopeMaxTTL) {
+		return fmt.Errorf("%w: action envelope validity exceeds the maximum", ErrUnauthenticatedCommand)
+	}
+	if err := h.verifyOperatorEnvelope(cmd, content, operatorpayload.ActionShell); err != nil {
+		h.logger.Warn("steward_action: operator envelope rejected",
+			"command_id", logging.SanitizeLogValue(cmd.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return err
+	}
 	return nil
 }
 
@@ -283,11 +300,16 @@ func rejectAction(h *Handler, cmd *cpTypes.Command, reason string, err error) er
 // sendActionResult reports the outcome through the existing EventScriptCompleted
 // event, as execute_script does: exit_code is 0 for ok and 1 otherwise.
 func (h *Handler) sendActionResult(ctx context.Context, cmd *cpTypes.Command, executionID, resultCode string) {
+	h.sendStatus(ctx, h.actionResultEvent(cmd, executionID, resultCode))
+}
+
+// actionResultEvent builds the event sendActionResult sends.
+func (h *Handler) actionResultEvent(cmd *cpTypes.Command, executionID, resultCode string) *cpTypes.Event {
 	exitCode := 1
 	if resultCode == ActionResultOK {
 		exitCode = 0
 	}
-	h.sendStatus(ctx, &cpTypes.Event{
+	return &cpTypes.Event{
 		ID:        newEventID(),
 		Type:      cpTypes.EventScriptCompleted,
 		StewardID: h.stewardID,
@@ -298,7 +320,7 @@ func (h *Handler) sendActionResult(ctx context.Context, cmd *cpTypes.Command, ex
 			"exit_code":    exitCode,
 			"result_code":  resultCode,
 		},
-	})
+	}
 }
 
 // decodeActionTarget strictly decodes the target param: an object (or its JSON text)

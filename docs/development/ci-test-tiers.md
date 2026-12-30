@@ -421,7 +421,7 @@ production service (`cfgms-steward.service` on Linux, the `com.cfgms.steward` La
 new launcher (committed) and one that cannot start (rolled back to the previous launcher), then calls the launcher rollback route
 to make the steward run the older installed launcher again (committed), and asserts the fixed path bytes,
 the guard's result and the reports the controller receives. Last it runs `cfgms-steward uninstall --purge --all` twice from the
-install bundle and asserts that no service, guard, `cfgms` account (Linux) or CFGMS-named path is left in the system folders that was
+install bundle and asserts that no service, guard, `cfgms` account (Linux) or CFGMS-named path, to a depth of four below the system folders it looks in, is left that was
 not there before the install. Without `CFGMS_LIVE_STEWARD_INSTALL=1` it skips, so it never
 installs the production service in a unit leg; with it, it fails without root or when a steward install exists. Its cleanup
 uninstalls with `--purge` and removes what is left at the production paths.

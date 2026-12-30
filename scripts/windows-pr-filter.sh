@@ -112,7 +112,8 @@ ALWAYS_TRIGGER=(
 #             factory reads the activedirectory module.yaml and builds
 #             features/steward/modules/runtime/testdata/echo_module;
 #             features/steward/launcherupdate builds cmd/cfgms-steward-launcher
-#             (its only in-module package outside the leg's closure)
+#             (its only in-module package outside the leg's closure);
+#             features/steward/removal reads build/windows/cfgms-steward.wxs
 #   win_cmd:  cmd/cfg/cmd reads docs/administration/agent-onboarding.md,
 #             features/workflow/examples/*.yaml, pkg/credential/ and
 #             features/controller/api/handlers_webauthn.go
@@ -141,7 +142,7 @@ leg_extra() {
             printf '%s\n' docs/deployment/ features/modules/stdlib/ \
                 features/modules/extended/activedirectory/module.yaml \
                 features/steward/modules/runtime/testdata/ \
-                cmd/cfgms-steward-launcher/ ;;
+                cmd/cfgms-steward-launcher/ build/windows/cfgms-steward.wxs ;;
         win_cmd)
             printf '%s\n' docs/administration/agent-onboarding.md \
                 features/workflow/examples/ pkg/credential/ \
@@ -219,6 +220,7 @@ SMOKE_REVIEWED=(
     pkg/testing/dnasnapshot               # features/steward/dna/testdata/ (rule 3)
     features/steward/client               # features/modules/extended/osquery/module.yaml, in its closure (rule 2)
     features/steward/launcherupdate       # builds cmd/cfgms-steward-launcher (rule 3); its other imports are in the closure (rule 2)
+    features/steward/removal              # build/windows/cfgms-steward.wxs (rule 3)
 )
 
 files_arg=""

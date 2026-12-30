@@ -11,14 +11,16 @@ import (
 )
 
 // controllerSigns are the files that show a controller on the host
-// (cmd/controller/service), its data included.
+// (cmd/controller/service), its data and the files of its upgrades
+// (cfg controller upgrade) included.
 func controllerSigns(in Input) []string {
 	b := &builder{in: in}
 	data := "/var/lib/cfgms"
 	if in.GOOS == "windows" {
 		data = filepath.Join(in.ProgramData, "cfgms")
 	}
-	return append(serviceSigns(in), b.path(data, "certs", "ca"), b.path(data, "storage"))
+	return append(serviceSigns(in), b.path(data, "certs", "ca"), b.path(data, "storage"),
+		b.path(data, "cutover.state.json"), b.path(data, "cutover.history.jsonl"))
 }
 
 func serviceSigns(in Input) []string {
