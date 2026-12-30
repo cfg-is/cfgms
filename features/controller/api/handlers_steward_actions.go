@@ -375,45 +375,39 @@ func (s *Server) emitStewardActionAudit(ctx context.Context, tenantID, principal
 	}
 }
 
-// localRateRecord is one node-local fixed-window counter of s.localRateCounts.
-type localRateRecord struct {
+// stewardActionBudgetRecord is the node-local fixed-window counter used when no
+// cluster-visible RateCounterStore is wired.
+type stewardActionBudgetRecord struct {
 	mu    sync.Mutex
 	start time.Time
 	count int
 }
 
 // admitStewardAction counts one accepted action for principalID in the current fixed
-// window and reports whether it is within bound.
-func (s *Server) admitStewardAction(ctx context.Context, principalID string, bound int) bool {
-	admitted, _ := s.admitInWindow(ctx, stewardActionBudgetKeyPrefix+principalID, stewardActionBudgetWindow, bound)
-	return admitted
-}
-
-// admitInWindow counts one event for key in the current fixed window. It reports whether
-// the count is within bound, and the time until the window ends. With a cluster-visible
+// window and reports whether it is within bound. With a cluster-visible
 // s.rateCounterStore the count is shared across nodes; ErrRateCounterCapacityExhausted
 // denies (fail closed). Any other store error, or no store, falls back to a node-local
 // counter, as the sign throttle does, so the bound still holds on a single node.
-func (s *Server) admitInWindow(ctx context.Context, key string, window time.Duration, bound int) (bool, time.Duration) {
+func (s *Server) admitStewardAction(ctx context.Context, principalID string, bound int) bool {
 	if s.rateCounterStore != nil {
-		count, remaining, err := s.rateCounterStore.Increment(ctx, key, window)
+		count, _, err := s.rateCounterStore.Increment(ctx, stewardActionBudgetKeyPrefix+principalID, stewardActionBudgetWindow)
 		if err == nil {
-			return count <= bound, remaining
+			return count <= bound
 		}
 		if errors.Is(err, business.ErrRateCounterCapacityExhausted) {
-			return false, remaining
+			return false
 		}
-		s.logger.Warn("Request budget: shared counter unavailable; using node-local counter",
+		s.logger.Warn("Steward action budget: shared counter unavailable; using node-local counter",
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
-	raw, _ := s.localRateCounts.LoadOrStore(key, &localRateRecord{})
-	rec := raw.(*localRateRecord)
+	raw, _ := s.stewardActionBudget.LoadOrStore(principalID, &stewardActionBudgetRecord{})
+	rec := raw.(*stewardActionBudgetRecord)
 	rec.mu.Lock()
 	defer rec.mu.Unlock()
 	now := time.Now()
-	if rec.start.IsZero() || now.Sub(rec.start) >= window {
+	if rec.start.IsZero() || now.Sub(rec.start) >= stewardActionBudgetWindow {
 		rec.start, rec.count = now, 0
 	}
 	rec.count++
-	return rec.count <= bound, window - now.Sub(rec.start)
+	return rec.count <= bound
 }

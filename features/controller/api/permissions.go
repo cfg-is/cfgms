@@ -265,12 +265,11 @@ var knownPermissions = map[string]bool{
 	// cross-registry drift fixed for tenant:create (Issue #3195), cluster:drain-node
 	// et al. (Issue #3303) and entity:write (Issue #3374).
 	"case:intake-assist": true,
-	// OSquery ad-hoc fleet query dispatch (Issue #3569): gates POST /api/v1/osquery/query
-	// and POST /api/v1/query (Issue #6542),
+	// OSquery ad-hoc fleet query dispatch (Issue #3569): gates POST /api/v1/osquery/query,
 	// which dispatches catalog queries to targeted stewards. Carries AssuranceStrong +
 	// RequireUserPresence in permissionAssurance (catalog templates may reach sensitive host state).
 	"osquery:execute": true,
-	// Catalog listing (Issue #5449): gates GET /api/v1/osquery/catalog and GET /api/v1/query/kinds. A read of ids and
+	// Catalog listing (Issue #5449): gates GET /api/v1/osquery/catalog. A read of ids and
 	// parameter schemas only (never SQL); intentionally absent from permissionAssurance.
 	"osquery:list-catalog": true,
 	// CLI session management (Issue #3584, Epic #3178). These three permissions were

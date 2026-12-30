@@ -25,9 +25,6 @@ tags, err := store.Get(ctx, stewardID)
 store.Delete(ctx, stewardID)
 all, err := store.GetAll(ctx)
 
-// Tags of many stewards with the time each entry was last written.
-tagged, err := store.TaggedFor(ctx, stewardIDs)
-
 // Convenience accessor (no error return — logs and returns [] on failure).
 tags := store.TagsFor(stewardID)
 ```

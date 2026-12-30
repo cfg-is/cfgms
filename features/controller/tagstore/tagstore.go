@@ -196,58 +196,6 @@ func (s *Store) GetAll(ctx context.Context) (map[string][]string, error) {
 	return result, nil
 }
 
-// Tagged is the tag entry of a steward.
-type Tagged struct {
-	Tags []string
-	// ChangedAt is the time the tags were last written.
-	ChangedAt time.Time
-	// Unreadable says that the entry cannot be decoded; Tags and ChangedAt are
-	// then empty.
-	Unreadable bool
-}
-
-// TaggedFor returns the tag entry of each of the stewards that has one. An entry
-// that cannot be decoded is marked Unreadable and does not hide the others.
-func (s *Store) TaggedFor(ctx context.Context, stewardIDs []string) (map[string]Tagged, error) {
-	// The names go in one JSON parameter, so their number has no SQL limit.
-	names, err := json.Marshal(stewardIDs)
-	if err != nil {
-		return nil, fmt.Errorf("tagstore: marshal steward IDs: %w", err)
-	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT steward_id, tags, updated_at FROM steward_tags
-		 WHERE steward_id IN (SELECT value FROM json_each(?))`, string(names))
-	if err != nil {
-		return nil, fmt.Errorf("tagstore: get tagged: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	result := make(map[string]Tagged)
-	for rows.Next() {
-		var stewardID, encoded, updatedAt string
-		if err := rows.Scan(&stewardID, &encoded, &updatedAt); err != nil {
-			return nil, fmt.Errorf("tagstore: scan row: %w", err)
-		}
-		result[stewardID] = s.decodeTagged(stewardID, encoded, updatedAt)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("tagstore: iterate rows: %w", err)
-	}
-	return result, nil
-}
-
-func (s *Store) decodeTagged(stewardID, encoded, updatedAt string) Tagged {
-	tags, tagsErr := unmarshalTags(encoded)
-	changedAt, timeErr := time.Parse(time.RFC3339Nano, updatedAt)
-	if err := errors.Join(tagsErr, timeErr); err != nil {
-		s.logger.Warn("TaggedFor: failed to decode a tag entry",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return Tagged{Unreadable: true}
-	}
-	return Tagged{Tags: tags, ChangedAt: changedAt}
-}
-
 // TagsFor returns the tag list for stewardID. It is a convenience accessor that
 // never returns an error — failures are logged and an empty slice is returned.
 // Intended for use by the selector engine (S1b) and role adapter (S4) where a

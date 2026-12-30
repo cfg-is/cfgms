@@ -11,9 +11,8 @@ catalog, when the signed osquery bundle is installed in its module cache. `POST
 the real osquery binary on Linux only; the fleet suite in the merge queue
 (`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
 is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
-itself for a query. `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
-asks fact kinds and enforces the fact kinds of the query sets; `POST /api/v1/osquery/query` does not
-use the sets. Free queries and the use of osquery for DNA are not implemented.
+itself for a query. Every role has a query set, but nothing enforces it yet. Free queries and the
+use of osquery for DNA are not implemented.
 
 ## The rules do not trust the controller
 

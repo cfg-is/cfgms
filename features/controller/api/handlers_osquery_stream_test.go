@@ -72,14 +72,6 @@ func newOsqueryStreams(t *testing.T) *osqueryStreams {
 // returns when the controller has that stream.
 func (s *osqueryStreams) connect(t *testing.T, stewardID string, answer *transportpb.OsqueryQueryResponse) {
 	t.Helper()
-	s.connectFunc(t, stewardID, func(*transportpb.OsqueryQueryRequest) *transportpb.OsqueryQueryResponse { return answer })
-}
-
-// connectFunc is connect for a steward that answers with what answerTo returns. A nil
-// answer is not sent.
-func (s *osqueryStreams) connectFunc(t *testing.T, stewardID string,
-	answerTo func(*transportpb.OsqueryQueryRequest) *transportpb.OsqueryQueryResponse) {
-	t.Helper()
 	own, err := s.ca.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1, KeySize: 2048})
 	require.NoError(t, err)
 	tlsConfig, err := cert.CreateClientTLSConfig(own.CertificatePEM, own.PrivateKeyPEM, s.caPEM, "localhost", tls.VersionTLS13)
@@ -95,10 +87,6 @@ func (s *osqueryStreams) connectFunc(t *testing.T, stewardID string,
 			if err != nil {
 				return
 			}
-			answer := answerTo(req)
-			if answer == nil {
-				continue
-			}
 			resp := &transportpb.OsqueryQueryResponse{
 				StewardId: stewardID, RequestId: req.GetRequestId(),
 				Outcome: answer.GetOutcome(), Reason: answer.GetReason(), TableJson: answer.GetTableJson(),
@@ -112,9 +100,7 @@ func (s *osqueryStreams) connectFunc(t *testing.T, stewardID string,
 	q, err := osquerymodule.CheckQuery("linux", []string{"os_version"}, "SELECT name FROM os_version")
 	require.NoError(t, err)
 	require.Eventually(t, func() bool {
-		ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
-		defer cancel()
-		_, err := s.handler.QuerySteward(ctx, stewardID, q, nil)
+		_, err := s.handler.QuerySteward(context.Background(), stewardID, q, nil)
 		return !errors.Is(err, stewardosquery.ErrStewardNotConnected)
 	}, 30*time.Second, 10*time.Millisecond, "the controller must have the stream of %s", stewardID)
 }

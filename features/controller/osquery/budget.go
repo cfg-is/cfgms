@@ -45,19 +45,6 @@ func (b *Budget) giveBack(n int64) {
 	b.mu.Unlock()
 }
 
-// Fit reserves the rows of one device for rows that the controller holds itself.
-// It returns the rows that fit, the first ones, and which limit refused one, empty
-// when all fit.
-func (b *Budget) Fit(columns []string, rows [][]string) ([][]string, string) {
-	taken := &share{budget: b}
-	for i, row := range rows {
-		if !taken.keep(columns, row) {
-			return rows[:i], taken.full
-		}
-	}
-	return rows, ""
-}
-
 // share is what one answer takes from a Budget.
 type share struct {
 	budget *Budget

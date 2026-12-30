@@ -47,7 +47,7 @@ var apiRouteClassAllowlist = []string{
 	"compliance", "config", "configs", "credential-renewal", "credential-requests",
 	"deleted-accounts", "directory", "enrolment-tokens", "entities", "fleet", "ha", "health", "hyperv",
 	"installer", "jobs", "launcher-rollout", "modules", "monitoring", "notifications", "operator-payload",
-	"osquery", "public", "query", "rbac", "ready", "register", "registration", "reports",
+	"osquery", "public", "rbac", "ready", "register", "registration", "reports",
 	"rollback", "roles", "rollout", "rollout-credentials", "rollout-settings", "runs", "scripts", "sessions", "signing-credential",
 	"software-authenticator",
 	"stewards", "tenant-crossings", "tenants", "terminal", "triggers", "web",

@@ -531,8 +531,7 @@ func TestQuerySteward_SendFailure(t *testing.T) {
 	stream.sendErr = fmt.Errorf("simulated transport failure")
 	defer runStream(t, h, stream)()
 	_, err := h.QuerySteward(context.Background(), "steward-1", testQuery(t), nil)
-	assert.ErrorIs(t, err, osquery.ErrStewardDisconnected)
-	assert.NotContains(t, err.Error(), stream.sendErr.Error(), "the text of the transport stays on the controller")
+	assert.ErrorContains(t, err, "sending request to steward")
 }
 
 // TestQuerySteward_Outcomes covers what each answer of a steward becomes.

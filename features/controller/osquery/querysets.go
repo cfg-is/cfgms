@@ -14,9 +14,8 @@ import (
 
 // A query set names the fact kinds and osquery tables a caller may ask for, and
 // whether it allows raw queries: a person and an agent account alike may write one
-// with such a set, API keys and scripts may not. POST /api/v1/query enforces the
-// fact kinds of the sets. No route takes a raw query, and the older
-// POST /api/v1/osquery/query does not use the sets. The shipped sets are computed here from the safe-table review
+// with such a set, API keys and scripts may not. The query workspace that follows
+// enforces the sets. The shipped sets are computed here from the safe-table review
 // and the fact-kind registry, so a table that the review of a build does not mark
 // as safe is not in them. They are never stored.
 
