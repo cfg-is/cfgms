@@ -149,7 +149,8 @@ func TestQuerySetAPI_Refusals(t *testing.T) {
 	}{
 		"unknown kind":   {map[string]any{"name": "s", "fact_kinds": []string{"nope"}}, "nope"},
 		"unreviewed":     {map[string]any{"name": "s", "tables": []string{"not_a_table"}}, "not_a_table"},
-		"blocked":        {map[string]any{"name": "s", "tables": []string{"curl"}}, "curl"},
+		"closed":         {map[string]any{"name": "s", "tables": []string{"curl"}}, "table curl is closed"},
+		"risky":          {map[string]any{"name": "s", "tables": []string{"file"}}, "table file is risky"},
 		"missing tables": {map[string]any{"name": "s", "fact_kinds": []string{"uptime"}}, "uptime"},
 		"shipped name":   {map[string]any{"name": "all"}, "all"},
 		"no name":        {map[string]any{"name": ""}, "query set"},
@@ -370,6 +371,13 @@ func TestQuerySetAPI_CatalogListsKindsAndTables(t *testing.T) {
 	data := responseData(t, rec)
 	assert.NotEmpty(t, data["kinds"])
 	assert.NotEmpty(t, data["tables"])
+	assert.Contains(t, data["risky_tables"], map[string]any{
+		"name": "groups",
+		"risks": []any{map[string]any{
+			"platforms": []any{"linux"},
+			"reason":    "without a condition it can ask the directory server of a joined device for every account",
+		}},
+	})
 }
 
 func setRoleLimit(t *testing.T, server *Server, tenantID, roleID string, body map[string]any) *httptest.ResponseRecorder {

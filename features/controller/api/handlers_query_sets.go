@@ -300,6 +300,30 @@ type queryTableInfo struct {
 type queryCatalog struct {
 	Kinds  []queryFactKindInfo `json:"kinds"`
 	Tables []queryTableInfo    `json:"tables"`
+	// RiskyTables are listed with the reason; a query is refused them where they are risky.
+	RiskyTables []queryRiskyTableInfo `json:"risky_tables"`
+}
+
+type queryRiskInfo struct {
+	Platforms []string `json:"platforms"`
+	Reason    string   `json:"reason"`
+}
+
+type queryRiskyTableInfo struct {
+	Name  string          `json:"name"`
+	Risks []queryRiskInfo `json:"risks"`
+}
+
+func queryRiskyTableInfos() []queryRiskyTableInfo {
+	var infos []queryRiskyTableInfo
+	for _, table := range osquery.RiskyTables() {
+		info := queryRiskyTableInfo{Name: table.Name}
+		for _, risk := range table.Risks {
+			info.Risks = append(info.Risks, queryRiskInfo(risk))
+		}
+		infos = append(infos, info)
+	}
+	return infos
 }
 
 func queryFactKindInfos() []queryFactKindInfo {
@@ -336,7 +360,9 @@ func queryTableInfos() []queryTableInfo {
 //
 //architecture:allow-unscoped-tenant-read -- compiled-in catalog, no owning tenant
 func (s *Server) handleListQueryFactKinds(w http.ResponseWriter, _ *http.Request) {
-	s.writeSuccessResponse(w, queryCatalog{Kinds: queryFactKindInfos(), Tables: queryTableInfos()})
+	s.writeSuccessResponse(w, queryCatalog{
+		Kinds: queryFactKindInfos(), Tables: queryTableInfos(), RiskyTables: queryRiskyTableInfos(),
+	})
 }
 
 // decodeQuerySet reads and checks the body, and returns the set it describes,
