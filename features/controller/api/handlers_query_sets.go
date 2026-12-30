@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"slices"
 	"strconv"
@@ -24,6 +25,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
+	notifif "github.com/cfgis/cfgms/pkg/notification/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
@@ -50,6 +52,24 @@ const (
 	questionKeyPrefix = "fleet-question:"
 	// questionWindow is the fixed window that the query limit of a role counts in.
 	questionWindow = time.Minute
+
+	// The alarm on unusual use counts over an hour: long enough that a short burst
+	// inside the query limit does not raise it, short enough that a person hears of
+	// steady collection the same day.
+	questionAlarmWindow = time.Hour
+	// questionAlarmFactor times the query limit is the line for questions in the
+	// window: five minutes of asking at the full limit, more than work by hand needs.
+	questionAlarmFactor = 5
+	// deviceAlarmFactor times the query limit is the line for target devices in the
+	// window: 1000 devices for each question of one minute at the limit, so that
+	// questions about a large fleet do not raise it at once.
+	deviceAlarmFactor = 1000
+
+	measureQuestions = "questions"
+	measureDevices   = "devices"
+
+	// questionAlarmAuditAction is the audit record of a raised alarm.
+	questionAlarmAuditAction = "fleet.question_alarm"
 )
 
 // QuerySetInfo is a query set in the REST API.
@@ -977,14 +997,145 @@ func (s *Server) queryGrant(ctx context.Context, asker *queryAsker, deviceTenant
 }
 
 // admitQuestion counts one question of the account, with the highest query limit of its
-// roles, or writes 429.
+// roles, or writes 429. An admitted question also counts towards the alarm.
 func (s *Server) admitQuestion(w http.ResponseWriter, r *http.Request, asker *queryAsker) bool {
 	admitted, wait := s.admitInWindow(r.Context(), questionKeyPrefix+asker.accountID, questionWindow, int(asker.reach.QueryLimit()))
 	if admitted {
+		s.countForQuestionAlarm(r.Context(), asker, measureQuestions, 1)
 		return true
 	}
 	seconds := max(1, int((wait+time.Second-1)/time.Second))
 	w.Header().Set("Retry-After", strconv.Itoa(seconds))
 	s.writeErrorResponse(w, http.StatusTooManyRequests, "Too many questions in a minute; try again later", "QUERY_LIMIT_REACHED")
 	return false
+}
+
+// questionAlarmKey is the counter of one measure of one account.
+func questionAlarmKey(measure, accountID string) string {
+	return "fleet-alarm:" + measure + ":" + accountID
+}
+
+// questionAlarm is one raised alarm.
+type questionAlarm struct {
+	accountID, tenantID, measure string
+	count, line                  int
+	limit                        int32
+}
+
+// countForQuestionAlarm adds amount to a measure of the account and raises the alarm
+// when this addition takes the count of the window from at most the line to above it.
+// Only one addition does that, on whichever node, so nothing else is remembered. It
+// refuses nothing.
+func (s *Server) countForQuestionAlarm(ctx context.Context, asker *queryAsker, measure string, amount int) {
+	if amount < 1 {
+		return
+	}
+	limit := asker.reach.QueryLimit()
+	factor := questionAlarmFactor
+	if measure == measureDevices {
+		factor = deviceAlarmFactor
+	}
+	line := factor * int(limit)
+	count := s.addInWindow(ctx, questionAlarmKey(measure, asker.accountID), questionAlarmWindow, amount)
+	if count > line && count-amount <= line {
+		alarm := questionAlarm{accountID: asker.accountID, tenantID: asker.tenantID,
+			measure: measure, count: count, line: line, limit: limit}
+		s.raiseQuestionAlarm(alarm)
+	}
+}
+
+// raiseQuestionAlarm logs the alarm, mails the administrator contacts of the tenant of
+// the account and writes the audit record with the outcome of the mail, as
+// announceStewardTamper does: in a tracked goroutine. Close() waits on
+// crossingNotifyWG. The notice is the controller's own, so its context carries neither
+// the end of the request nor anything else of it.
+func (s *Server) raiseQuestionAlarm(alarm questionAlarm) {
+	s.logger.Warn("Unusual number of questions about the fleet",
+		"account_id", logging.SanitizeLogValue(alarm.accountID),
+		"tenant_id", logging.SanitizeLogValue(alarm.tenantID),
+		"measure", logging.SanitizeLogValue(alarm.measure),
+		"count", alarm.count,
+		"line", alarm.line)
+	ctx, cancel := context.WithTimeout(context.Background(), stewardTamperNotifyTimeout)
+	s.crossingNotifyWG.Add(1)
+	go func() {
+		defer s.crossingNotifyWG.Done()
+		defer cancel()
+		at := time.Now().UTC()
+		outcome, source := s.notifyTenantAdmins(ctx, emailRulePlatformOnly, alarm.tenantID,
+			func() bool { return true },
+			func(contacts []string) notifif.Message {
+				return s.composeQuestionAlarmEmail(ctx, alarm, at, contacts)
+			})
+		s.recordQuestionAlarmAudit(ctx, alarm, outcome, source)
+	}()
+}
+
+// composeQuestionAlarmEmail builds the notice. It holds no question text and no device
+// names.
+func (s *Server) composeQuestionAlarmEmail(ctx context.Context, alarm questionAlarm, at time.Time, contacts []string) notifif.Message {
+	account := alarm.accountID
+	if stored, err := s.loadAccountByIDFresh(ctx, alarm.accountID); err == nil && stored != nil && stored.Username != "" {
+		account = stored.Username + " (" + alarm.accountID + ")"
+	}
+	tenantName := alarm.tenantID
+	if s.tenantManager != nil {
+		if t, err := s.tenantManager.GetTenant(ctx, alarm.tenantID); err == nil && t != nil && t.Name != "" {
+			tenantName = t.Name
+		}
+	}
+	tenantName = headerSafe(tenantName)
+
+	counted := "Questions asked"
+	if alarm.measure == measureDevices {
+		counted = "Target devices of the questions"
+	}
+	body := fmt.Sprintf(`An account has made unusual use of the questions about the fleet. Its questions are not stopped.
+
+Account: %s
+Tenant: %s (%s)
+Measure: %s
+%s within one hour: %d
+Alarm line: %d
+Query limit of the account's roles: %d questions in a minute
+Time: %s
+
+The fleet.question audit records of the account show what was asked. If this use is expected, the query limit of the role can be changed; the alarm line follows it.
+`, headerSafe(account), tenantName, headerSafe(alarm.tenantID), alarm.measure, counted, alarm.count,
+		alarm.line, alarm.limit, at.Format(time.RFC3339))
+
+	return notifif.Message{
+		To:      contacts,
+		Subject: "Fleet question alarm in tenant " + tenantName,
+		Body:    body,
+	}
+}
+
+// recordQuestionAlarmAudit writes the record of the alarm in the tenant of the account.
+// A failure is logged and goes no further.
+func (s *Server) recordQuestionAlarmAudit(ctx context.Context, alarm questionAlarm, outcome string, source emailSenderSource) {
+	if s.auditManager == nil {
+		return
+	}
+	event := audit.NewEventBuilder().
+		Tenant(alarm.tenantID).
+		Type(business.AuditEventSecurityEvent).
+		Action(questionAlarmAuditAction).
+		User(alarm.accountID, business.AuditUserTypeHuman).
+		Resource("account", alarm.accountID, "").
+		Result(business.AuditResultSuccess).
+		Severity(business.AuditSeverityCritical).
+		Detail("account_id", alarm.accountID).
+		Detail("measure", alarm.measure).
+		Detail("count", alarm.count).
+		Detail("line", alarm.line).
+		Detail("query_limit", alarm.limit).
+		Detail("window", questionAlarmWindow.String()).
+		Detail("notification", outcome).
+		Detail("sender", string(source))
+	if err := s.auditManager.RecordEvent(ctx, event); err != nil {
+		s.logger.Warn("Failed to record the fleet question alarm",
+			"account_id", logging.SanitizeLogValue(alarm.accountID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 }

@@ -34,6 +34,7 @@ recorded as `not_configured`. A send that fails on the MSP sender is **not** ret
 | Pending script change notice | Owning MSP sender, else platform |
 | Steward repair-contested notice | Owning MSP sender, else platform |
 | Break-glass crossing notice | Platform, always |
+| [Fleet question alarm](production-runbooks.md#fleet-question-alarm) | Platform, always |
 | Controller test send (`POST /api/v1/notifications/email/test`) | Platform |
 | MSP test send (`POST /api/v1/tenants/{id}/email-sender/test`) | The MSP sender; never the platform sender |
 
@@ -153,7 +154,7 @@ username. A test request refused before a send is attempted (a `409` or an inval
 
 ## 6. Read `sender` on an audit entry
 
-Three audit entries record which sender carried the notice they describe. Read them with
+Four audit entries record which sender carried the notice they describe. Read them with
 `GET /api/v1/audit/entries`:
 
 | Action | Notice | `sender` values |
@@ -161,6 +162,7 @@ Three audit entries record which sender carried the notice they describe. Read t
 | `steward_tamper_alarm` | Steward tamper alert | `msp`, `platform`, `none` |
 | `steward_locked_admission_notified` | Steward locked-admission notice | `msp`, `platform`, `none` |
 | `tenant.crossing_break_glass_notified` | Break-glass crossing notice | `platform`, `none` |
+| `fleet.question_alarm` | Fleet question alarm | `platform`, `none` |
 
 | `sender` | Meaning |
 |----------|---------|
