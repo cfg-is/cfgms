@@ -427,9 +427,10 @@ func TestFirstEntryWriters_AtTheSameTime(t *testing.T) {
 	}
 }
 
-// TestPutEntry_WhenAnotherCallAddsTheFirstEntry: a registration that finds no entry, and
-// then loses to another call that adds one, replaces that entry and stores its DNA under
-// the steward's DNA write lock.
+// TestPutEntry_WhenAnotherCallAddsTheFirstEntry: when another call adds the steward's
+// first entry while putEntry builds its own, putEntry builds the entry again, replaces the
+// other one and runs its store step under the steward's DNA write lock. The test calls
+// putEntry directly, so that its build step can place the other call at that moment.
 func TestPutEntry_WhenAnotherCallAddsTheFirstEntry(t *testing.T) {
 	f := newSlowWriteFixture(t)
 	node := f.newNode()
