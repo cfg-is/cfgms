@@ -1,0 +1,4 @@
+file: fleet-query.html
+order: 18
+status: **Reference**
+what: **Fleet query** (Epic #6542) — own nav entry / `/query` route. Pick a fact kind from `GET /api/v1/query/kinds`, add up to 8 filters and name the devices with the shared selector input, then ask `POST /api/v1/query` behind a passkey presence tap. The answer has a counts line with the source (stored facts or live) and the time, one table of rows (device name with its id, age of the facts, the columns of the kind) and a group for each other outcome: partial, no matching rows, not reached, failed, no data, not available, refused. **Ask only these N devices** narrows the next question to the devices with rows. Also first visit, loading, kinds error, no role, asking, nothing matched, refusal, limit, busy and cancelled states. Renders directly with its own **State / Theme** strip; both themes.
