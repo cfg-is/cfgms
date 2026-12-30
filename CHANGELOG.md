@@ -566,6 +566,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Every controller node answers the configuration reads of a steward (Issue #7477). A node that knew
+  a steward only from its durable record, for example because it is attached to another node,
+  answered `GET /api/v1/stewards/{id}/config` with 400 and the `reboot-window` routes of the steward
+  with 404, and left the role configs out of `/config/effective`. `GET
+  /api/v1/tenants/{tenant_id}/reboot-window` answers a caller of a tenant above it (below root),
+  who got 500. A steward that pulls its configuration from a node that has its record and no
+  registry entry is served too.
 - The controller no longer loses entries that a steward sent when its two file logs share a directory
   (Epic #7443). With one prefix for both, the controller's own log compressed or removed the open
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
