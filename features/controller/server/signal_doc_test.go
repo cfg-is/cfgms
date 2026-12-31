@@ -221,7 +221,6 @@ var lazyLiveQuerySignals = []string{
 // registers.
 func newSignalDocServer(t *testing.T) *Server {
 	t.Helper()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
 	srv := servernewCharNewServer(t, servernewCharConfig(t), logging.NewNoopLogger())
 
 	cp := &statsControlPlane{}
@@ -244,6 +243,7 @@ func newSignalDocServer(t *testing.T) *Server {
 // directions: every registered metric is documented, every documented metric is
 // registered, and the type, labels, buckets and meaning agree.
 func TestSignalDocMatchesRegistry(t *testing.T) {
+	t.Parallel()
 	srv := newSignalDocServer(t)
 
 	srv.startHealthServices()

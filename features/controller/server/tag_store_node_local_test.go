@@ -29,6 +29,7 @@ import (
 // mode, and a role that selects by tag is then not decided for a steward the node knows only
 // from its durable record. The only node of a deployment decides it.
 func TestNewControllerService_TagsAreNodeLocalInAClusterOnly(t *testing.T) {
+	t.Parallel()
 	const stewardID = "steward-of-a-peer"
 	for mode, wantErr := range map[string]bool{"single": false, "cluster": true} {
 		t.Run(mode, func(t *testing.T) {

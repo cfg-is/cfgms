@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/api"
+	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
@@ -35,13 +36,11 @@ const batchJobCreateBody = `{"selector":"all","batch_size":1}`
 // seedJobsAPIKey stores a jobs:write API key for upgradeWiringTenant in the
 // controller secret store, the durable record every controller node loads API
 // keys from, and returns the plaintext. No env-seeded test key holds
-// jobs:write. It must run before the servers of the test are built: a server
-// indexes the store's API keys at startup. CFGMS_SECRETS_REPO_PATH is pointed at
-// a directory of this test, so every server the test builds reads this record.
-func seedJobsAPIKey(t *testing.T) string {
+// jobs:write. cfg is the configuration of the server that serves the key, and
+// that server must not be built yet: it indexes the store's API keys at startup.
+func seedJobsAPIKey(t *testing.T, cfg *config.Config) string {
 	t.Helper()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
-	store, err := api.NewSecretStore(servernewCharConfig(t))
+	store, err := api.NewSecretStore(cfg)
 	require.NoError(t, err)
 
 	keyBytes := make([]byte, 32)
@@ -124,8 +123,9 @@ func assertJobBody(t *testing.T, body string, job *business.BatchJob) {
 // the GET: the job is written to the provider's store, which the handlers would
 // not read, so GET /api/v1/jobs/{id} answers 404 NOT_FOUND instead of 200.
 func TestWireBatchJobStore_SQLiteProviderStoreIsWiredAndDurable(t *testing.T) {
-	key := seedJobsAPIKey(t)
+	t.Parallel()
 	cfg := servernewCharConfig(t)
+	key := seedJobsAPIKey(t, cfg)
 	srv := upgradeWiringServer(t, cfg)
 
 	store := srv.storageManager.GetBatchJobStore()
@@ -158,8 +158,9 @@ func TestWireBatchJobStore_SQLiteProviderStoreIsWiredAndDurable(t *testing.T) {
 // store before anything else, and any store would have accepted the job.
 func TestWireBatchJobStore_ProviderWithoutCreatorLeavesEndpointAt503(t *testing.T) {
 	installSQLiteWithoutOptionalStoreCreators(t)
-	key := seedJobsAPIKey(t)
-	srv := upgradeWiringServer(t, servernewCharConfig(t))
+	cfg := servernewCharConfig(t)
+	key := seedJobsAPIKey(t, cfg)
+	srv := upgradeWiringServer(t, cfg)
 
 	require.Nil(t, srv.storageManager.GetBatchJobStore(),
 		"a provider without BatchJobStoreCreator leaves the manager's store nil; nothing falls back to memory")
@@ -182,8 +183,10 @@ func TestWireBatchJobStore_ProviderWithoutCreatorLeavesEndpointAt503(t *testing.
 // The POST resolves to a registered steward, so a job that was accepted would be
 // dispatched through the absent publisher.
 func TestWireBatchJobStore_NoPublisherRefusesPostWith503(t *testing.T) {
-	key := seedJobsAPIKey(t)
-	srv := upgradeWiringServer(t, servernewCharConfig(t))
+	t.Parallel()
+	cfg := servernewCharConfig(t)
+	key := seedJobsAPIKey(t, cfg)
+	srv := upgradeWiringServer(t, cfg)
 
 	require.Nil(t, srv.commandPublisher, "a server built without transport configuration has no command publisher")
 	require.NotNil(t, srv.storageManager.GetBatchJobStore(), "the SQLite provider implements BatchJobStoreCreator")
@@ -215,11 +218,11 @@ func TestWireBatchJobStore_NilArgumentsAreNoops(t *testing.T) {
 	assert.NotPanics(t, func() { wireBatchJobStore(newBareAPIServer(t), nil, nil, nil, logging.NewNoopLogger()) })
 }
 
-// batchJobNode builds one controller Server of a two-node test with its batch
-// job store and executor rewired to the store in sm.
-func batchJobNode(t *testing.T, sm *interfaces.StorageManager) (*Server, business.BatchJobStore) {
+// batchJobNode builds one controller Server of a two-node test from cfg with its
+// batch job store and executor rewired to the store in sm.
+func batchJobNode(t *testing.T, cfg *config.Config, sm *interfaces.StorageManager) (*Server, business.BatchJobStore) {
 	t.Helper()
-	srv := upgradeWiringServer(t, servernewCharConfig(t))
+	srv := upgradeWiringServer(t, cfg)
 	wireBatchJobStore(srv.httpServer, sm, &serverBatchjobFleetQuery{svc: srv.controllerService}, srv.commandPublisher, logging.NewNoopLogger())
 	store := sm.GetBatchJobStore()
 	require.NotNil(t, store)
@@ -257,9 +260,10 @@ func TestWireBatchJobStore_TwoNodesShareBatchJobs(t *testing.T) {
 	require.NotNil(t, smA.GetBatchJobStore(), "the database provider implements BatchJobStoreCreator")
 	require.NotSame(t, smA.GetBatchJobStore(), smB.GetBatchJobStore(), "each node holds its own store handle")
 
-	key := seedJobsAPIKey(t)
-	_, storeA := batchJobNode(t, smA)
-	nodeB, _ := batchJobNode(t, smB)
+	_, storeA := batchJobNode(t, servernewCharConfig(t), smA)
+	cfgB := servernewCharConfig(t)
+	key := seedJobsAPIKey(t, cfgB)
+	nodeB, _ := batchJobNode(t, cfgB, smB)
 	requireCrossNodeBatchJobs(t, key, nodeB, storeA)
 }
 
@@ -267,6 +271,7 @@ func TestWireBatchJobStore_TwoNodesShareBatchJobs(t *testing.T) {
 // scenario over two SQLite store handles on one file, which needs no external
 // infrastructure.
 func TestWireBatchJobStore_TwoNodesShareBatchJobs_SQLite(t *testing.T) {
+	t.Parallel()
 	sharedDB := filepath.Join(t.TempDir(), "shared-batch-jobs.db")
 	smA, err := interfaces.CreateOSSStorageManager(t.TempDir(), sharedDB)
 	require.NoError(t, err)
@@ -276,9 +281,10 @@ func TestWireBatchJobStore_TwoNodesShareBatchJobs_SQLite(t *testing.T) {
 	t.Cleanup(func() { _ = smB.Close() })
 	require.NotSame(t, smA.GetBatchJobStore(), smB.GetBatchJobStore(), "each node holds its own store handle")
 
-	key := seedJobsAPIKey(t)
-	_, storeA := batchJobNode(t, smA)
-	nodeB, _ := batchJobNode(t, smB)
+	_, storeA := batchJobNode(t, servernewCharConfig(t), smA)
+	cfgB := servernewCharConfig(t)
+	key := seedJobsAPIKey(t, cfgB)
+	nodeB, _ := batchJobNode(t, cfgB, smB)
 	requireCrossNodeBatchJobs(t, key, nodeB, storeA)
 }
 
@@ -292,8 +298,10 @@ func TestWireBatchJobStore_TwoNodesShareBatchJobs_SQLite(t *testing.T) {
 // DSN the list answers 500: the step read lands on a connection whose database
 // has no batch_steps table.
 func TestWireBatchJobStore_InMemoryStorageServesJobs(t *testing.T) {
-	key := seedJobsAPIKey(t)
-	srv, store := batchJobNode(t, pkgtesting.SetupTestStorage(t))
+	t.Parallel()
+	cfg := servernewCharConfig(t)
+	key := seedJobsAPIKey(t, cfg)
+	srv, store := batchJobNode(t, cfg, pkgtesting.SetupTestStorage(t))
 
 	jobs := []*business.BatchJob{batchJobWiringJob("job-in-memory-1"), batchJobWiringJob("job-in-memory-2")}
 	for _, job := range jobs {

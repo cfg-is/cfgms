@@ -102,15 +102,19 @@ func serverstartCharBuild(t *testing.T, logger logging.Logger, withTransport boo
 	}
 	initializeControllerForTest(t, templateName, root, cfg)
 
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 	require.NoError(t, err)
 	require.NotNil(t, srv.httpServer, "New must build the API server")
 	srv.httpServer.SetMetricsListener(metricsListener)
+	if withTransport {
+		useOwnDataPlaneProvider(srv)
+	}
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
 	return srv
 }
 
 func TestServerstartChar_StepOrder(t *testing.T) {
+	t.Parallel()
 	srv, rec := serverstartCharNewServer(t)
 	require.NoError(t, srv.Start())
 
@@ -150,6 +154,7 @@ func TestServerstartChar_StepOrder(t *testing.T) {
 }
 
 func TestServerstartChar_StartedServerState(t *testing.T) {
+	t.Parallel()
 	srv, _ := serverstartCharNewServer(t)
 	require.NoError(t, srv.Start())
 
@@ -163,6 +168,7 @@ func TestServerstartChar_StartedServerState(t *testing.T) {
 }
 
 func TestServerstartChar_StartupAuditEvent(t *testing.T) {
+	t.Parallel()
 	srv, _ := serverstartCharNewServer(t)
 	require.NoError(t, srv.Start())
 
@@ -180,6 +186,7 @@ func TestServerstartChar_StartupAuditEvent(t *testing.T) {
 }
 
 func TestServerstartChar_HAManager(t *testing.T) {
+	t.Parallel()
 	t.Run("the HA manager outlives Start", func(t *testing.T) {
 		srv, rec := serverstartCharNewServer(t)
 		require.NoError(t, srv.Start())
@@ -212,6 +219,7 @@ func TestServerstartChar_HAManager(t *testing.T) {
 }
 
 func TestServerstartChar_FailingStepStopsTheStepsAfterIt(t *testing.T) {
+	t.Parallel()
 	t.Run("a QUIC listener that cannot bind aborts before the control plane starts", func(t *testing.T) {
 		srv, rec := serverstartCharNewServer(t)
 		srv.cfg.Transport.ListenAddr = "not-a-listen-address"
@@ -261,6 +269,7 @@ func TestServerstartChar_FailingStepStopsTheStepsAfterIt(t *testing.T) {
 }
 
 func TestServerstartChar_StepsThatOnlyWarn(t *testing.T) {
+	t.Parallel()
 	t.Run("a health collector that fails to start warns and Start continues", func(t *testing.T) {
 		srv, rec := serverstartCharNewServer(t)
 		require.NoError(t, srv.healthCollector.Start(context.Background(), time.Minute))
@@ -280,6 +289,7 @@ func TestServerstartChar_StepsThatOnlyWarn(t *testing.T) {
 }
 
 func TestServerstartChar_WorkflowTriggerManager(t *testing.T) {
+	t.Parallel()
 	t.Run("configured: the trigger manager is started", func(t *testing.T) {
 		srv, rec := serverstartCharNewServer(t)
 		require.NotNil(t, srv.triggerManager, "New wires the trigger manager on this fixture")
@@ -381,6 +391,7 @@ func TestServerstartChar_OptionalStepsAreSkippedWhenAbsent(t *testing.T) {
 }
 
 func TestServerstartChar_WithoutTransport(t *testing.T) {
+	t.Parallel()
 	rec := &recordingLogger{}
 	srv := serverstartCharBuild(t, rec, false)
 

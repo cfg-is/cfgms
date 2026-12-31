@@ -113,7 +113,7 @@ func TestServer_New_ConnectAdmissionGateIsNotTheWireKeyedQueue(t *testing.T) {
 		Storage: createTestStorageConfig(t, tempDir, "ingest-admission"),
 	}
 
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })

@@ -86,7 +86,7 @@ func stewardEventTestConfig(dir string) *config.Config {
 func TestNew_WiresSharedStewardEventManager(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	srv, err := New(stewardEventTestConfig(dir), logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, stewardEventTestConfig(dir), logging.NewNoopLogger())
 	require.NoError(t, err)
 	stopped := false
 	t.Cleanup(func() {
@@ -141,7 +141,7 @@ func TestNew_FailsWhenStewardEventManagerCannotBeBuilt(t *testing.T) {
 		Provider: "no-such-provider",
 		Config:   map[string]interface{}{"x": "y"},
 	}
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.Error(t, err)
 	assert.Nil(t, srv)
 	assert.Contains(t, err.Error(), "steward event")

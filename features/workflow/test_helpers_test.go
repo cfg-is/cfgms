@@ -6,7 +6,26 @@ import (
 	"runtime"
 	"testing"
 	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/pkg/storage/interfaces"
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+	_ "github.com/cfgis/cfgms/pkg/storage/providers/flatfile" // registers the provider of openTestConfigStore
 )
+
+// openTestConfigStore opens the registered flatfile provider's config store over a
+// directory of its own: the store that holds workflows and scripts on a controller. A test
+// that needs no other store uses it instead of a whole storage manager, which also creates
+// every business table.
+func openTestConfigStore(t *testing.T) cfgconfig.ConfigStore {
+	t.Helper()
+	provider, err := interfaces.GetStorageProvider("flatfile")
+	require.NoError(t, err)
+	store, err := provider.CreateConfigStore(map[string]interface{}{"root": t.TempDir()})
+	require.NoError(t, err)
+	return store
+}
 
 // Standard test workflows used across nested_workflow_test.go and error_workflow_test.go.
 // Tests that invoke loadWorkflowByName must register these on the engine before executing.

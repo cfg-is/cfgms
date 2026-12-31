@@ -3,6 +3,7 @@
 package server
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"testing"
@@ -10,21 +11,23 @@ import (
 	pkgtestutil "github.com/cfgis/cfgms/pkg/testutil"
 )
 
-// TestMain provisions the same external-key and durable secret-data contracts
-// required by production. Tests that exercise path isolation can still override
-// CFGMS_SECRETS_REPO_PATH with t.Setenv; such a test cannot run in parallel.
+// TestMain provisions the external key production requires. It leaves
+// CFGMS_SECRETS_REPO_PATH unset, so each controller keeps its secrets below its own
+// data_dir and tests with different data directories can run in parallel.
+// ProgramData, which holds the controller base directory on Windows, is one
+// directory for the whole binary (controllerDataRootForTest).
 func TestMain(m *testing.M) {
 	cleanup, err := pkgtestutil.ProvisionSecretsEnv("cfgms-server-secrets-test-")
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "provision server test secrets: %v\n", err)
 		os.Exit(1)
 	}
-	// The template users share this binary-wide secrets repository; installing
-	// the template's key here means no test writes it while others read it.
-	binaryWideSecretsRepo = os.Getenv("CFGMS_SECRETS_REPO_PATH")
-	err = buildPreinitTemplate()
+	err = errors.Join(os.Unsetenv("CFGMS_SECRETS_REPO_PATH"), provisionControllerBaseDir())
 	if err == nil {
-		err = preinitTemplate.installSecrets(os.Getenv("CFGMS_SECRETS_REPO_PATH"))
+		err = buildPreinitTemplate()
+	}
+	if err == nil {
+		err = buildDatabaseTemplate()
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "build controller test template: %v\n", err)
@@ -34,6 +37,10 @@ func TestMain(m *testing.M) {
 	}
 
 	exitCode := m.Run()
+	if err := stopSharedServers(); err != nil {
+		fmt.Fprintf(os.Stderr, "stop shared test controllers: %v\n", err)
+		exitCode = max(exitCode, 1)
+	}
 	removeControllerTemplates()
 	cleanup()
 	os.Exit(exitCode)

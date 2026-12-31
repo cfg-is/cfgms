@@ -39,7 +39,7 @@ func TestWorkflowEngineAdapter_NilAuthorizerRefusesEveryFire(t *testing.T) {
 // with owner_deleted outside the root tenant (a stop needs the owner missing for five
 // minutes). Both are recorded on the trigger and audited.
 func TestComposition_TriggerFireGoesThroughTheControllerCheck(t *testing.T) {
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
+	t.Parallel()
 	srv := servernewCharNewServer(t, approverWiringConfig(t), logging.NewNoopLogger())
 	require.NotNil(t, srv.triggerManager)
 	// The trigger lives in an MSP tenant below the root tenant: an owner with no account

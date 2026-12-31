@@ -81,7 +81,7 @@ func newRateCounterWiringTestConfig(t *testing.T) *config.Config {
 // own deployment-shape gate afterwards, which is asserted separately below.
 func TestWireClusterRateCounterStore_HandsStoreToAPIServer(t *testing.T) {
 	t.Parallel()
-	srv, err := New(newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
@@ -114,7 +114,7 @@ func TestWireClusterRateCounterStore_HandsStoreToAPIServer(t *testing.T) {
 // server's limiters and sign throttle on their in-memory counters.
 func TestWireClusterRateCounterStore_NoStoreAvailableIsNoop(t *testing.T) {
 	t.Parallel()
-	srv, err := New(newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
 	require.NotNil(t, srv.httpServer)
@@ -139,7 +139,7 @@ func TestWireClusterRateCounterStore_NoStoreAvailableIsNoop(t *testing.T) {
 // SetRateCounterStore declines outside ha.ClusterMode.
 func TestServer_New_SingleNodeKeepsInMemoryCounters(t *testing.T) {
 	t.Parallel()
-	srv, err := New(newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
 	require.NotNil(t, srv.httpServer)

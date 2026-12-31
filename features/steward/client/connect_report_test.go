@@ -258,7 +258,6 @@ func TestConnectReport_PauseByAnswer(t *testing.T) {
 		"no route":     {http.StatusNotFound, "", 10 * time.Minute},
 		"too soon":     {http.StatusTooManyRequests, "", time.Millisecond},
 		"server error": {http.StatusInternalServerError, "", time.Millisecond},
-		"unavailable":  {http.StatusServiceUnavailable, "", time.Millisecond},
 	} {
 		s.respond(tc.status, tc.answer)
 		pause, end := c.connectReports.deliver(connectReport{Code: cpTypes.ReasonCodeConnectionNoAnswer})

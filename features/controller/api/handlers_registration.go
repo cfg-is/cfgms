@@ -2272,13 +2272,9 @@ func (s *Server) handleStewardConnectionReport(w http.ResponseWriter, r *http.Re
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Controller service not available", "SERVICE_UNAVAILABLE")
 		return
 	}
-	if _, err := s.stewardTenantFromPeerCertificate(r); errors.Is(err, errNotRegisteredSteward) {
+	if _, ok := s.stewardTenantFromPeerCertificate(r); !ok {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"A registered steward mTLS certificate is required", "FORBIDDEN")
-		return
-	} else if err != nil {
-		// Not a 403: after one the steward sends no report for an hour.
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Steward certificate could not be checked", "SERVICE_UNAVAILABLE")
 		return
 	}
 	// Without a certificate manager the revocation of the certificate was not checked.

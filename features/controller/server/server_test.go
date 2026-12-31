@@ -347,7 +347,7 @@ func TestServer_ProductionStartup_NoHardcodedTokens(t *testing.T) {
 		},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -382,7 +382,7 @@ func TestServer_SeedTestTokens_WhenEnvVarEnabled(t *testing.T) {
 		},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -421,7 +421,7 @@ func TestServer_SeedTestTokens_DefaultOff(t *testing.T) {
 				},
 			}
 
-			srv, err := New(cfg, logging.NewNoopLogger())
+			srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 			require.NoError(t, err)
 			require.NotNil(t, srv)
 			t.Cleanup(func() { _ = srv.Stop() })
@@ -458,7 +458,7 @@ func TestServer_ProductionStartup_EnvVarNotSet(t *testing.T) {
 		},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -479,25 +479,7 @@ func TestServer_ProductionStartup_EnvVarNotSet(t *testing.T) {
 // This confirms no regression from removing LoadFromEnvironment from the call site.
 func TestInitializeHAManager_UsesDefaultConfig(t *testing.T) {
 	t.Parallel()
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-	}
-
-	// Build a real StorageManager via the server constructor so we have a
-	// production-quality storage backend (no nil storageManager in any build).
-	srv, err := New(cfg, logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	srv, _ := sharedServer(t, plainShape)
 
 	// initializeHAManager is exercised during New(); verify the constructed
 	// server exposes a healthy HA manager consistent with SingleServerMode defaults.
@@ -805,7 +787,7 @@ func TestNew_ClusterModeRequiresClusterCapableProviders(t *testing.T) {
 			},
 		}
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		require.NoError(t, err, "non-cluster mode with flatfile must not trigger the cluster-capable gate")
 		require.NotNil(t, srv)
 		t.Cleanup(func() { _ = srv.Stop() })
@@ -908,28 +890,11 @@ func TestLoadExistingCertificateManager_ClusterMode_UsesVaultNotLocalDisk(t *tes
 // rather than through the workflow engine (Issue #1695).
 func TestBuiltinWorkflowSeedingIPTrust(t *testing.T) {
 	t.Parallel()
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-		// No Registration block: defaults to ip-trust mode, which does not seed a workflow.
-	}
-
-	srv, err := New(cfg, logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	srv, _ := sharedServer(t, plainShape)
 
 	ctx := context.Background()
 	store := workflow.NewWorkflowStore(srv.GetConfigStore(), builtinWorkflowTenantID)
-	_, err = store.GetLatestWorkflow(ctx, "steward-registration-approval")
+	_, err := store.GetLatestWorkflow(ctx, "steward-registration-approval")
 	require.Error(t, err, "ip-trust mode must NOT seed a built-in workflow — approval is handled by IPTrustApprovalHook in code")
 }
 
@@ -937,26 +902,7 @@ func TestBuiltinWorkflowSeedingIPTrust(t *testing.T) {
 // with registration.workflow=auto-approve seeds the auto-approve built-in workflow (Issue #1527).
 func TestBuiltinWorkflowSeedingAutoApprove(t *testing.T) {
 	t.Parallel()
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-		Registration: &config.RegistrationConfig{
-			Workflow: "auto-approve",
-		},
-	}
-
-	srv, err := New(cfg, logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	srv, _ := sharedServer(t, autoApproveShape)
 
 	ctx := context.Background()
 	// Built-in workflows are seeded under the root tenant scope.
@@ -974,26 +920,7 @@ func TestBuiltinWorkflowSeedingAutoApprove(t *testing.T) {
 // registration.workflow: manual-review seeds the manual-review built-in workflow (Issue #1527).
 func TestBuiltinWorkflowSeedingManualReview(t *testing.T) {
 	t.Parallel()
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-		Registration: &config.RegistrationConfig{
-			Workflow: "manual-review",
-		},
-	}
-
-	srv, err := New(cfg, logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	srv, _ := sharedServer(t, manualReviewShape)
 
 	ctx := context.Background()
 	// Built-in workflows are seeded under the root tenant scope.
@@ -1036,7 +963,7 @@ func TestServer_New_Fails_WildcardBind(t *testing.T) {
 					},
 				}
 
-				srv, err := New(cfg, logging.NewNoopLogger())
+				srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 				require.Error(t, err)
 				assert.Nil(t, srv)
 				assert.Contains(t, err.Error(), listen)
@@ -1053,7 +980,7 @@ func TestServerNewPublicBetaRejectsUnsignedAdhocConfiguration(t *testing.T) {
 	cfg.SecurityProfile = config.SecurityProfilePublicBeta
 	cfg.Execution.RequireSignedAdhoc = false
 
-	server, err := New(cfg, logging.NewNoopLogger())
+	server, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 
 	require.Nil(t, server)
 	require.ErrorContains(t, err, "require_signed_adhoc")
@@ -1064,7 +991,6 @@ func TestServerNewPublicBetaRejectsMissingSigningRoots(t *testing.T) {
 	keyPath := filepath.Join(root, "secrets.key")
 	require.NoError(t, os.WriteFile(keyPath, make([]byte, 32), 0600))
 	t.Setenv("CFGMS_SECRETS_KEY_FILE", keyPath)
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(root, "secrets"))
 
 	cfg := config.DefaultConfig()
 	cfg.SecurityProfile = config.SecurityProfilePublicBeta
@@ -1076,7 +1002,7 @@ func TestServerNewPublicBetaRejectsMissingSigningRoots(t *testing.T) {
 	cfg.Certificate.CAPath = filepath.Join(root, "missing-ca")
 	cfg.Transport.ExternalAddress = "controller.test"
 
-	server, err := New(cfg, logging.NewNoopLogger())
+	server, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 
 	require.Nil(t, server)
 	require.ErrorIs(t, err, ErrNotInitialized)
@@ -1087,7 +1013,6 @@ func TestServerNewPublicBetaRejectsInvalidSigningRoots(t *testing.T) {
 	keyPath := filepath.Join(root, "secrets.key")
 	require.NoError(t, os.WriteFile(keyPath, make([]byte, 32), 0600))
 	t.Setenv("CFGMS_SECRETS_KEY_FILE", keyPath)
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(root, "secrets"))
 
 	certRoot := filepath.Join(root, "certs")
 	caRoot := filepath.Join(certRoot, "ca")
@@ -1105,7 +1030,7 @@ func TestServerNewPublicBetaRejectsInvalidSigningRoots(t *testing.T) {
 	cfg.Certificate.CAPath = caRoot
 	cfg.Transport.ExternalAddress = "controller.test"
 
-	server, err := New(cfg, logging.NewNoopLogger())
+	server, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 
 	require.Nil(t, server)
 	require.ErrorContains(t, err, "failed to load certificate manager")
@@ -1117,7 +1042,6 @@ func TestServerNewPublicBetaRejectsExpiredSigningRoots(t *testing.T) {
 	keyPath := filepath.Join(root, "secrets.key")
 	require.NoError(t, os.WriteFile(keyPath, make([]byte, 32), 0600))
 	t.Setenv("CFGMS_SECRETS_KEY_FILE", keyPath)
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(root, "secrets"))
 
 	certRoot := filepath.Join(root, "certs")
 	caRoot := filepath.Join(certRoot, "ca")
@@ -1142,7 +1066,7 @@ func TestServerNewPublicBetaRejectsExpiredSigningRoots(t *testing.T) {
 	cfg.Certificate.CAPath = caRoot
 	cfg.Transport.ExternalAddress = "controller.test"
 
-	server, err := New(cfg, logging.NewNoopLogger())
+	server, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 
 	require.Nil(t, server)
 	require.ErrorContains(t, err, "public-beta signing roots are invalid")
@@ -1171,7 +1095,7 @@ func TestServer_New_Succeeds_BindAll_WithExternalAddressConfig(t *testing.T) {
 		},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -1198,7 +1122,7 @@ func TestServer_New_Succeeds_BindAll_WithEnvVar(t *testing.T) {
 		},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -1226,7 +1150,7 @@ func TestSeedTestTokens_LogsNoRawTokenValues(t *testing.T) {
 	}
 
 	rec := &recordingLogger{}
-	srv, err := New(cfg, rec)
+	srv, err := newOnSeededDatabases(t, cfg, rec)
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -1257,7 +1181,7 @@ func TestSeedTestTokens_LogsUsefulNonSensitiveInfo(t *testing.T) {
 	}
 
 	rec := &recordingLogger{}
-	srv, err := New(cfg, rec)
+	srv, err := newOnSeededDatabases(t, cfg, rec)
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -1671,15 +1595,15 @@ func TestInstallerS3Config_YAMLWithEnvOverrides(t *testing.T) {
 	})
 }
 
-// controllerDataRootForTest points ProgramData at a temp directory and returns
-// initialization.ControllerBaseDir() below it, created. On Windows,
+// controllerDataRootForTest returns a new directory inside
+// initialization.ControllerBaseDir(), removed when the test ends. On Windows,
 // initialization.Run only locks CA and bundle directories inside that base, so
 // tests that call it keep their controller paths below the returned root.
 func controllerDataRootForTest(t *testing.T) string {
 	t.Helper()
-	t.Setenv("ProgramData", t.TempDir())
-	root := initialization.ControllerBaseDir()
-	require.NoError(t, os.MkdirAll(root, 0700))
+	root, err := os.MkdirTemp(initialization.ControllerBaseDir(), "test-")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, os.RemoveAll(root)) })
 	return root
 }
 
@@ -1688,7 +1612,6 @@ func TestLoadExistingCertificateManager_SingleNodeSigningKeyInSecretStore(t *tes
 	keyPath := filepath.Join(root, "secrets.key")
 	require.NoError(t, os.WriteFile(keyPath, make([]byte, 32), 0600))
 	t.Setenv("CFGMS_SECRETS_KEY_FILE", keyPath)
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", "")
 
 	caDir := filepath.Join(root, "ca")
 	cfg := &config.Config{
@@ -1761,7 +1684,6 @@ func preUpgradeSigningCfg(t *testing.T) (*config.Config, *cert.Certificate) {
 	keyPath := filepath.Join(root, "secrets.key")
 	require.NoError(t, os.WriteFile(keyPath, make([]byte, 32), 0600))
 	t.Setenv("CFGMS_SECRETS_KEY_FILE", keyPath)
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", "")
 
 	caDir := filepath.Join(root, "ca")
 	cfg := &config.Config{

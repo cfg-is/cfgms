@@ -40,6 +40,7 @@ func newBareAPIServer(t *testing.T) *api.Server {
 // config store into the API server's role-config, privilege, hyperv profile
 // (Issue #3785) and script approval (Issue #5839) consumers.
 func TestWireConfigStoreConsumers(t *testing.T) {
+	t.Parallel()
 	t.Run("nil store wires nothing", func(t *testing.T) {
 		srv := newBareAPIServer(t)
 

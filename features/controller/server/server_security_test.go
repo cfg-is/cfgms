@@ -26,16 +26,13 @@ import (
 // Security-focused tests for the controller server
 
 // createTestStorageConfig returns the flatfile + SQLite storage configuration
-// most tests use, with the SQLite file already holding the provider's schema
-// (seedSQLiteSchemaForTest).
+// most tests use.
 func createTestStorageConfig(t *testing.T, tempDir, suffix string) *config.StorageConfig {
 	t.Helper()
-	sqlitePath := tempDir + "/" + suffix + ".db"
-	seedSQLiteSchemaForTest(t, sqlitePath)
 	return &config.StorageConfig{
 		Provider:     "flatfile",
 		FlatfileRoot: tempDir + "/" + suffix + "-flatfile",
-		SQLitePath:   sqlitePath,
+		SQLitePath:   tempDir + "/" + suffix + ".db",
 	}
 }
 
@@ -177,7 +174,7 @@ func TestServer_New_SecurityValidation(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server, err := New(tt.config, logger)
+			server, err := newOnSeededDatabases(t, tt.config, logger)
 
 			if tt.wantErr {
 				assert.Error(t, err)
@@ -285,7 +282,7 @@ func TestServer_StorageProviderValidation(t *testing.T) {
 					config.DataDir = t.TempDir()
 				}
 
-				server, err := New(config, logger)
+				server, err := newOnSeededDatabases(t, config, logger)
 				if providerInfo.Name == "database" && !isDockerTestEnvironment() {
 					// Database provider should fail gracefully without proper config
 					assert.Error(t, err, "Database provider should fail without proper configuration")
@@ -335,7 +332,7 @@ func TestServer_StorageProviderValidation(t *testing.T) {
 			},
 		}
 
-		server, err := New(config, logger)
+		server, err := newOnSeededDatabases(t, config, logger)
 		assert.Error(t, err, "Invalid storage provider should cause server creation to fail")
 		assert.Nil(t, server, "Server should not be created with invalid provider")
 		assert.Contains(t, err.Error(), "flatfile_root is required", "Error should mention flatfile_root requirement for OSS composite storage")
@@ -458,7 +455,7 @@ func TestServer_SecurityConfiguration(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			server, err := New(tt.config, logger)
+			server, err := newOnSeededDatabases(t, tt.config, logger)
 			require.NoError(t, err)
 			t.Cleanup(func() {
 				if err := server.Stop(); err != nil {
@@ -613,7 +610,7 @@ func TestServer_SecurityEdgeCases_And_AttackVectors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			config := tt.configFunc()
 
-			server, err := New(config, logger)
+			server, err := newOnSeededDatabases(t, config, logger)
 
 			if tt.expectError {
 				assert.Error(t, err, tt.description)
@@ -669,6 +666,7 @@ func TestConcurrentStorageConfigs_GetDistinctEntityGraphDirectories(t *testing.T
 }
 
 func TestServer_ConcurrentSecurity_And_RaceConditions(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	// Create temporary directory for storage
@@ -704,12 +702,21 @@ func TestServer_ConcurrentSecurity_And_RaceConditions(t *testing.T) {
 	// The directories are created here, on the test goroutine, for two reasons: the
 	// SQLite providers do not create parent directories, and require/t.Fatalf must
 	// never be called from a spawned goroutine.
-	goroutineDirs := make([]string, numConcurrent)
-	for i := range goroutineDirs {
+	configs := make([]*config.Config, numConcurrent)
+	for i := range configs {
 		dir := filepath.Join(tempDir, fmt.Sprintf("concurrent-%d", i))
 		require.NoError(t, os.MkdirAll(dir, 0o750),
 			"per-goroutine storage directory must be created before the race starts")
-		goroutineDirs[i] = dir
+		configs[i] = &config.Config{
+			ListenAddr: "127.0.0.1:0",
+			Certificate: &config.CertificateConfig{
+				EnableCertManagement: false,
+			},
+			// Epic 6: Storage configuration required for all server creation
+			Storage: createTestStorageConfig(t, dir, "server"),
+		}
+		provideDataDirForTest(t, configs[i])
+		seedDatabasesForTest(t, configs[i])
 	}
 
 	// Test concurrent server creation (should be thread-safe)
@@ -718,18 +725,7 @@ func TestServer_ConcurrentSecurity_And_RaceConditions(t *testing.T) {
 
 	for i := 0; i < numConcurrent; i++ {
 		go func(index int) {
-			// Each goroutine gets its own unique storage configuration to avoid Git
-			// conflicts, and its own directory so the derived entity graph database
-			// is unique too.
-			uniqueConfig := &config.Config{
-				ListenAddr: "127.0.0.1:0",
-				Certificate: &config.CertificateConfig{
-					EnableCertManagement: false,
-				},
-				// Epic 6: Storage configuration required for all server creation
-				Storage: createTestStorageConfig(t, goroutineDirs[index], "server"),
-			}
-			server, err := New(uniqueConfig, logger)
+			server, err := New(configs[index], logger)
 			if err != nil {
 				errors <- err
 			} else {
@@ -773,32 +769,8 @@ func TestServer_ConcurrentSecurity_And_RaceConditions(t *testing.T) {
 
 func TestServer_RBAC_SecurityIntegration(t *testing.T) {
 	t.Parallel()
-	logger := logging.NewNoopLogger()
+	server, _ := sharedServer(t, plainShape)
 
-	// Create temporary directory for storage
-	tempDir, err := os.MkdirTemp("", "rbac_test")
-	require.NoError(t, err)
-	defer func() { _ = os.RemoveAll(tempDir) }()
-
-	config := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		// Epic 6: Storage configuration required for server creation
-		Storage: createTestStorageConfig(t, tempDir, "rbac"),
-	}
-
-	server, err := New(config, logger)
-	require.NoError(t, err)
-	require.NotNil(t, server)
-	t.Cleanup(func() {
-		if err := server.Stop(); err != nil {
-			t.Errorf("server.Stop: %v", err)
-		}
-	})
-
-	// Verify RBAC integration
 	assert.NotNil(t, server.rbacManager)
 	assert.NotNil(t, server.rbacService)
 
@@ -859,7 +831,7 @@ func TestServer_NetworkSecurity_And_Binding(t *testing.T) {
 				Storage: createTestStorageConfig(t, tempDir, "network"),
 			}
 
-			server, err := New(config, logger)
+			server, err := newOnSeededDatabases(t, config, logger)
 
 			if tt.expectError {
 				assert.Error(t, err, tt.description)
@@ -967,7 +939,7 @@ func TestServer_CertificateSecurityValidation(t *testing.T) {
 			cfg := tt.configFunc()
 			cfg.Storage = createTestStorageConfig(t, storageDir, "cert")
 
-			server, err := New(cfg, logger)
+			server, err := newOnSeededDatabases(t, cfg, logger)
 			require.NoError(t, err)
 			require.NotNil(t, server)
 			t.Cleanup(func() {
@@ -1030,7 +1002,7 @@ func TestServer_EnvironmentSecurityIsolation(t *testing.T) {
 		Storage: createTestStorageConfig(t, tempDir2, "env2"),
 	}
 
-	server1, err := New(config1, logger)
+	server1, err := newOnSeededDatabases(t, config1, logger)
 	require.NoError(t, err)
 	require.NotNil(t, server1)
 	t.Cleanup(func() {
@@ -1039,7 +1011,7 @@ func TestServer_EnvironmentSecurityIsolation(t *testing.T) {
 		}
 	})
 
-	server2, err := New(config2, logger)
+	server2, err := newOnSeededDatabases(t, config2, logger)
 	require.NoError(t, err)
 	require.NotNil(t, server2)
 	t.Cleanup(func() {
@@ -1080,7 +1052,7 @@ func TestServer_DataDirectorySecurity(t *testing.T) {
 		Storage: createTestStorageConfig(t, tempDir, "data"),
 	}
 
-	server, err := New(config, logger)
+	server, err := newOnSeededDatabases(t, config, logger)
 	require.NoError(t, err)
 	require.NotNil(t, server)
 	t.Cleanup(func() {
@@ -1114,6 +1086,7 @@ func TestServer_New_RefusesWithoutInit(t *testing.T) {
 				Organization: "Test Org",
 			},
 		},
+		DataDir: tempDir,
 		Storage: createTestStorageConfig(t, tempDir, "init-guard"),
 	}
 
@@ -1126,6 +1099,7 @@ func TestServer_New_RefusesWithoutInit(t *testing.T) {
 // TestServer_New_LegacyCompatibility verifies that an existing CA without an init
 // marker gets a marker auto-created (backward compatibility for pre-init deployments).
 func TestServer_New_LegacyCompatibility(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewNoopLogger()
 
 	tempDir, err := os.MkdirTemp("", "server_legacy_compat_test")
@@ -1164,7 +1138,7 @@ func TestServer_New_LegacyCompatibility(t *testing.T) {
 		Storage: createTestStorageConfig(t, tempDir, "legacy"),
 	}
 
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 	assert.NoError(t, err, "Server should start with legacy CA (auto-creates marker)")
 	assert.NotNil(t, srv)
 	if srv != nil {
@@ -1207,6 +1181,7 @@ func TestServer_New_MarkerButNoCA(t *testing.T) {
 				Organization: "Test Org",
 			},
 		},
+		DataDir: tempDir,
 		Storage: createTestStorageConfig(t, tempDir, "orphan"),
 	}
 

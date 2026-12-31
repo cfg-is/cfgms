@@ -175,7 +175,7 @@ func TestWireRolloutStore_FailedSweepDoesNotBlockWiring(t *testing.T) {
 // binary approval store over the config store and sets it on the API server, so the
 // approval checks on dispatch, rollout start and self-fetch have a store to read.
 func TestStewardBinaryApprovalStoreWiredAtStartup(t *testing.T) {
-	srv, _ := rolloutWiringServer(t)
+	srv, _ := sharedServer(t, plainShape)
 	assert.NotNil(t, srv.httpServer.StewardBinaryApprovalStore())
 
 	// Without a config store nothing is wired: the approval checks stay closed.

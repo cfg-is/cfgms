@@ -167,6 +167,7 @@ func TestLeaderResumePendingPushes_JudgesTheStewardsCurrentTenant(t *testing.T) 
 // built for the control plane. Without the gate the push row would stay pending
 // instead of ending with the gate's code.
 func TestServer_New_WiresPushDeliveryGateIntoDrainHook(t *testing.T) {
+	t.Parallel()
 	srv := servernewCharNewServer(t, servernewhatransportCharTransportConfig(t), logging.NewNoopLogger())
 	require.NotNil(t, srv.drainHook)
 	seedPushCrossingTenants(t, srv)
