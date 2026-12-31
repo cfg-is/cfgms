@@ -15,6 +15,7 @@ import { useState } from 'react'
 import { Link } from 'react-router'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import { formatLastSeen, parseLastSeen } from '../fleet/health.ts'
+import '../workflow/Workflow.css'
 import RawFields from './RawFields.tsx'
 import {
   useFleetQuestion,
@@ -76,7 +77,7 @@ const queryStyles = `
 .fq-tables{list-style:none;margin:0;padding:0;max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:var(--radius);}
 .fq-tables li{display:flex;flex-direction:column;gap:2px;padding:6px 11px;font-family:var(--font-mono);font-size:12px;overflow-wrap:anywhere;}
 .fq-tables li + li{border-top:1px solid var(--border);}
-.fq-hint{font-size:var(--text-sm);color:var(--text-faint);}
+.fq-hint,.fq-form .search-hint{font-size:var(--text-sm);color:var(--text-faint);}
 .fq-filter{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,160px) minmax(0,2fr) auto;gap:8px;align-items:center;}
 .fq-btn-row{display:flex;flex-wrap:wrap;gap:8px 12px;align-items:center;}
 .fq-msg{font-size:var(--text-sm);color:var(--state-crit);padding:9px 12px;border:1px solid var(--state-crit);background:var(--state-crit-bg);border-radius:var(--radius-sm);overflow-wrap:anywhere;}
@@ -91,6 +92,8 @@ const queryStyles = `
 .fq-tbl td{font-family:var(--font-mono);color:var(--text-primary);max-width:320px;overflow-wrap:anywhere;}
 .fq-tbl tbody tr:nth-child(even){background:var(--bg-primary);}
 .fq-dev{display:block;min-width:140px;}
+.fq-dev a{color:var(--accent);}
+.fq-tbl .fq-age{white-space:nowrap;}
 .fq-id{display:block;font-family:var(--font-mono);font-size:10.5px;color:var(--text-faint);overflow-wrap:anywhere;}
 .fq-group{border-top:1px solid var(--border);padding:10px 16px;}
 .fq-group h3{display:flex;margin:0 0 6px;font-size:var(--text-sm);}
@@ -101,7 +104,7 @@ const queryStyles = `
 @media (max-width:780px){
   .fq-filter{grid-template-columns:1fr;}
   .fq-form .fq-kind{max-width:none;}
-  .fq-runbar .wf-btn-primary{width:100%;}
+  .fq-runbar .wf-btn{width:100%;}
 }
 `
 
@@ -215,7 +218,7 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
                     <Device device={device} showTenant={showTenant} />
                     {device.outcome === 'partial' && <span className="pill warn">partial</span>}
                   </td>
-                  <td>{age(device.observedAt, answer.askedAt)}</td>
+                  <td className="fq-age">{age(device.observedAt, answer.askedAt)}</td>
                   {answer.columns.map((c) => (
                     <td key={c}>{row.get(c) || '—'}</td>
                   ))}
@@ -534,7 +537,7 @@ export default function QueryView() {
             </div>
             <div className="fq-runbar">
               <span className="fq-hint">Questions only read. You confirm with your passkey.</span>
-              <button type="submit" className="wf-btn-primary" disabled={asking}>
+              <button type="submit" className="wf-btn" disabled={asking}>
                 {asking ? 'Asking…' : 'Ask'}
               </button>
             </div>
