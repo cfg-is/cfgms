@@ -20,36 +20,82 @@ const (
 	// defaultBackgroundReadWait is how long the send of a run waits for the
 	// background read. It is the time the collector gives such a read.
 	defaultBackgroundReadWait = 5 * time.Minute
+
+	// defaultModuleChangeWait is the time from the first signal of a module change
+	// to its send. The targeted reconcile starts 1.5 seconds after a monitor event,
+	// so one change gives one send with its final state.
+	defaultModuleChangeWait = 5 * time.Second
 )
 
 // factTiming holds the intervals of the fact sender. Zero means the default.
 type factTiming struct {
 	reportOnlyInterval time.Duration
 	backgroundReadWait time.Duration
+	moduleChangeWait   time.Duration
+	sendMinGap         time.Duration
+	sendsWindow        time.Duration
+	runSendMaxAge      time.Duration
 }
 
 // factSender reads the facts of the host and sends what changed. One goroutine
 // does this for a connection (run), so two of its sends never overlap. It reads after
 // each convergence run, or on its own interval on a report-only link, and when a
-// background read of the collector ends. A message has all host fragments. What starts a read never carries a
-// value: the sender reads the current facts, and PublishDNAUpdate decides
-// whether they differ from the last ones sent.
+// background read of the collector ends. A message has all host fragments. After a change of module state between
+// two runs it reads the module state only. What starts a read never carries a
+// value: the sender reads the current facts, and publishDNAUpdate decides whether
+// they differ from the last ones sent.
+//
+// factSendLimit bounds the sends. What it holds back stays pending, and its facts
+// are read when it may go out: so the stored set, and with it the root in the
+// heartbeat, only changes with a send.
 type factSender struct {
 	c      *TransportClient
 	timing factTiming
+	limit  factSendLimit
 
 	// every is the sender's own interval. Zero when convergence runs start the reads.
 	every time.Duration
 
 	// covered is the number of ended background reads that led to a comparison.
 	covered uint64
+
+	// runTicked is the tick of the last run that ended and whose facts were not read
+	// yet. Zero when there is none.
+	runTicked time.Time
+	// runUntil is how long that run waits for the background read. Zero until the
+	// limit has allowed the run once.
+	runUntil time.Time
+	// readGivenUp is set when a run went out without the background read in progress.
+	readGivenUp bool
+	// moduleDue is the time from which a signalled module change may be read. Zero
+	// when none is pending.
+	moduleDue time.Time
 }
 
 func (c *TransportClient) newFactSender() *factSender {
-	return &factSender{c: c, timing: factTiming{
-		reportOnlyInterval: cmp.Or(c.factTiming.reportOnlyInterval, defaultReportOnlyFactInterval),
-		backgroundReadWait: cmp.Or(c.factTiming.backgroundReadWait, defaultBackgroundReadWait),
-	}}
+	t := c.factTiming
+	return &factSender{
+		c: c,
+		timing: factTiming{
+			reportOnlyInterval: cmp.Or(t.reportOnlyInterval, defaultReportOnlyFactInterval),
+			backgroundReadWait: cmp.Or(t.backgroundReadWait, defaultBackgroundReadWait),
+			moduleChangeWait:   cmp.Or(t.moduleChangeWait, defaultModuleChangeWait),
+		},
+		limit: factSendLimit{
+			minGap:    cmp.Or(t.sendMinGap, defaultFactSendMinGap),
+			window:    cmp.Or(t.sendsWindow, defaultFactSendsWindow),
+			runMaxAge: cmp.Or(t.runSendMaxAge, defaultRunSendMaxAge),
+		},
+	}
+}
+
+// signalModuleChanged tells the fact sender that module state may have changed
+// between two runs. It never blocks: a signal that is still pending covers this one.
+func (c *TransportClient) signalModuleChanged() {
+	select {
+	case c.moduleChanged <- struct{}{}:
+	default:
+	}
 }
 
 // signalRunEnded tells the fact sender that the convergence run of the tick at
@@ -80,6 +126,8 @@ func (c *TransportClient) startFactSender(ctx context.Context) <-chan struct{} {
 }
 
 func (s *factSender) run(ctx context.Context) {
+	// The limit has no send of a run to count from yet.
+	s.limit.lastRun = time.Now()
 	var tick <-chan time.Time
 	if s.every > 0 {
 		ticker := time.NewTicker(s.every)
@@ -89,20 +137,106 @@ func (s *factSender) run(ctx context.Context) {
 	for !s.c.dnaPublishEnded(ctx) {
 		// A background read that ended before this look counts, also one from
 		// before the sender started.
-		ended, _, next := s.backgroundRuns()
+		ended, running, next := s.backgroundRuns()
 		if ended != s.covered {
 			s.covered = ended
-			s.guarded(ctx, s.compare)
+			s.backgroundReadEnded(ctx)
 			continue
 		}
-		select {
-		case <-ctx.Done():
-		case <-s.c.factSenderStop:
-		case <-next:
-		case ticked := <-s.c.runEnded:
-			s.guarded(ctx, func(ctx context.Context) { s.afterRun(ctx, ticked) })
-		case ticked := <-tick:
-			s.guarded(ctx, func(ctx context.Context) { s.afterRun(ctx, ticked) })
+		send, at := s.nextPending(running)
+		if send != nil && !time.Now().Before(at) {
+			s.guarded(ctx, send)
+			continue
+		}
+		s.wait(ctx, next, tick, send != nil, at)
+	}
+}
+
+// backgroundReadEnded has the facts of an ended background read sent. The send
+// limit holds when a run asked for the read: for the run that waits for it, or for
+// one more run when that one went out without it.
+func (s *factSender) backgroundReadEnded(ctx context.Context) {
+	givenUp := s.readGivenUp
+	s.readGivenUp = false
+	switch {
+	case !s.runUntil.IsZero():
+	case givenUp:
+		s.runTicked = time.Now()
+	default:
+		s.guarded(ctx, s.compare)
+	}
+}
+
+// nextPending returns the pending send that may go out first, and that time. The
+// send is nil when none is pending. reading reports a background read in progress.
+func (s *factSender) nextPending(reading bool) (send func(context.Context), at time.Time) {
+	if !s.runTicked.IsZero() {
+		send, at = s.afterRun, s.runDueAt(reading)
+	}
+	if s.moduleDue.IsZero() {
+		return send, at
+	}
+	if moduleAt := s.moduleDueAt(); send == nil || moduleAt.Before(at) {
+		return s.afterModuleChange, moduleAt
+	}
+	return send, at
+}
+
+// runDueAt returns when the pending run may go out. Once the limit allows it, this
+// starts the background read when that one is due, and the run waits for the end of
+// the read in progress, at most backgroundReadWait.
+func (s *factSender) runDueAt(reading bool) time.Time {
+	at := s.limit.runAllowedAt()
+	if s.runUntil.IsZero() {
+		now := time.Now()
+		if now.Before(at) {
+			return at
+		}
+		if background, ok := s.background(); ok {
+			background.StartBackgroundRun(s.runTicked)
+			_, reading, _ = background.BackgroundRuns()
+		}
+		s.runUntil = now.Add(s.timing.backgroundReadWait)
+	}
+	if reading {
+		return later(at, s.runUntil)
+	}
+	return at
+}
+
+// moduleDueAt returns when the pending module change may go out. While the offline
+// queue holds events it stays pending: each event in the queue holds all fragments,
+// and only the last state counts.
+func (s *factSender) moduleDueAt() time.Time {
+	at := later(s.moduleDue, s.limit.eventAllowedAt())
+	if now := time.Now(); !now.Before(at) && s.c.hasQueuedEvents() {
+		s.moduleDue = now.Add(s.limit.minGap)
+		return s.moduleDue
+	}
+	return at
+}
+
+// wait blocks until something may have to be read: a background read or a run
+// ended, module state changed, the own interval is over, or a pending send may go
+// out at the time at.
+func (s *factSender) wait(ctx context.Context, background <-chan struct{}, tick <-chan time.Time, pending bool, at time.Time) {
+	var allowed <-chan time.Time
+	if pending {
+		timer := time.NewTimer(time.Until(at))
+		defer timer.Stop()
+		allowed = timer.C
+	}
+	select {
+	case <-ctx.Done():
+	case <-s.c.factSenderStop:
+	case <-background:
+	case <-allowed:
+	case s.runTicked = <-s.c.runEnded:
+	case s.runTicked = <-tick:
+	case <-s.c.moduleChanged:
+		// Later signals do not extend the wait.
+		if s.moduleDue.IsZero() {
+			s.moduleDue = time.Now().Add(s.timing.moduleChangeWait)
 		}
 	}
 }
@@ -111,12 +245,12 @@ func (s *factSender) guarded(ctx context.Context, fn func(context.Context)) {
 	s.c.guard(componentDNARefresh, func() { fn(ctx) })
 }
 
-// afterRun sends the changes since the last send in one message, with the facts of
-// a background read that is due. The observe sweep of the run is requested after
+// afterRun sends the changes since the last send in one message. The observe sweep of the run is requested after
 // that: this send would remove the host fragments of a sweep that had answered already.
-func (s *factSender) afterRun(ctx context.Context, ticked time.Time) {
-	s.awaitBackgroundRead(ctx, ticked)
-	// A run that ended during the wait is covered by the read below.
+func (s *factSender) afterRun(ctx context.Context) {
+	s.runTicked, s.runUntil = time.Time{}, time.Time{}
+	s.covered, s.readGivenUp, _ = s.backgroundRuns()
+	// A run that ended meanwhile is covered by the read below.
 	select {
 	case <-s.c.runEnded:
 	default:
@@ -126,7 +260,13 @@ func (s *factSender) afterRun(ctx context.Context, ticked time.Time) {
 	if s.c.observeSweepDue.Swap(false) {
 		defer s.requestSweep(ctx)
 	}
-	s.compare(ctx)
+	if s.sendFacts(ctx) {
+		s.limit.record(time.Now(), true)
+	}
+	// The read above starts a background read that became due just now.
+	if ended, running, _ := s.backgroundRuns(); running || ended != s.covered {
+		s.readGivenUp = true
+	}
 }
 
 func (s *factSender) requestSweep(ctx context.Context) {
@@ -135,31 +275,39 @@ func (s *factSender) requestSweep(ctx context.Context) {
 	}
 }
 
-// awaitBackgroundRead starts the background read when it is due and waits for the
-// end of the one in progress, at most backgroundReadWait. One that takes longer is
-// compared when it ends.
-func (s *factSender) awaitBackgroundRead(ctx context.Context, ticked time.Time) {
-	if background, ok := s.background(); ok {
-		background.StartBackgroundRun(ticked)
+// afterModuleChange sends the module state when it differs from the last send. It
+// reads nothing else and starts no process.
+func (s *factSender) afterModuleChange(ctx context.Context) {
+	s.moduleDue = time.Time{}
+	sent, err := s.c.publishModuleChange(ctx)
+	if sent {
+		s.limit.record(time.Now(), false)
 	}
-	ended, running, next := s.backgroundRuns()
-	if running {
-		limit := time.NewTimer(s.timing.backgroundReadWait)
-		defer limit.Stop()
-		select {
-		case <-next:
-		case <-limit.C:
-		case <-ctx.Done():
-		case <-s.c.factSenderStop:
-		}
-		ended, _, _ = s.backgroundRuns()
-	}
-	s.covered = ended
+	s.logFailure(err)
 }
 
-// compare reads the facts and sends them when a fragment differs from the last send.
-func (s *factSender) compare(ctx context.Context) {
-	err := s.c.PublishCurrentDNA(ctx)
+// compare is sendFacts outside the send limit.
+func (s *factSender) compare(ctx context.Context) { s.sendFacts(ctx) }
+
+// sendFacts reads all facts and sends them when a fragment differs from the last
+// send. It reports whether there was something to send. A module change signalled
+// before the read is covered by it.
+func (s *factSender) sendFacts(ctx context.Context) (sent bool) {
+	s.c.mu.RLock()
+	collector := s.c.dnaCollector
+	s.c.mu.RUnlock()
+	if collector == nil {
+		return false
+	}
+	sent, err := s.c.collectAndPublishDNA(ctx, collector)
+	if err == nil {
+		s.moduleDue = time.Time{}
+	}
+	s.logFailure(err)
+	return sent
+}
+
+func (s *factSender) logFailure(err error) {
 	if err != nil && !errors.Is(err, errDNAPublishEnded) {
 		s.c.logger.Warn("Device facts not sent; the next read sends them",
 			"error", logging.SanitizeLogValue(err.Error()))

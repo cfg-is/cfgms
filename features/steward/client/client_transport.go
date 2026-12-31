@@ -454,12 +454,13 @@ type TransportClient struct {
 	lastPublishedDNA        map[string]string    // full DNA from the last PublishDNAUpdate call (used as config-apply fallback)
 	currentDNAFragments     []*commonpb.Fragment // fragments from last fragment-collection (Issue #2906)
 	currentDNAAggregateRoot string               // AggregateRoot of currentDNAFragments (Issue #2906)
+	moduleFragmentIDs       map[string]bool      // ids in currentDNAFragments that the last read of the executor gave
 	currentDNAHostOnly      bool                 // currentDNAFragments was collected as a report-only client
 
 	// dnaCollectMu makes each read of the collector and the store of its fragments
 	// one step. Without it, a collection that read the host before the slow facts
-	// arrived could be stored after one that has them. The observe sweep merges
-	// into the stored set without it. Taken before dnaMu; no network send runs
+	// arrived could be stored after one that has them. The observe sweep takes it
+	// only to store (storeSweptDNA). Taken before dnaMu; no network send runs
 	// under it.
 	dnaCollectMu sync.Mutex
 
@@ -483,8 +484,10 @@ type TransportClient struct {
 	driftDiffs driftdiff.Accumulator
 
 	// The fact sender (fact_sender.go). runEnded holds one pending signal that a
-	// convergence run has ended, with the time of its tick.
+	// convergence run has ended, with the time of its tick. moduleChanged holds one
+	// that module state may have changed between two runs.
 	runEnded       chan time.Time
+	moduleChanged  chan struct{}
 	factSenderStop chan struct{}
 	factTiming     factTiming
 	// dnaCollector is the DNA collection implementation used by the fact sender.
@@ -1022,6 +1025,7 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		scheduledPullBound:              defaultScheduledPullBound,
 		convergeIntervalCh:              make(chan struct{}, 1),
 		runEnded:                        make(chan time.Time, 1),
+		moduleChanged:                   make(chan struct{}, 1),
 		dnaCollector:                    cfg.DNACollector,
 		transportAddress:                cfg.ControllerURL,
 		controllerHTTPSBaseURL:          cfg.ControllerHTTPSBaseURL,
@@ -2996,7 +3000,14 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 // After an error nothing counts as published, so the next call sends again. A
 // report-only client sends only what it collected as one; for an older set the error
 // is errBecameReportOnly.
-func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[string]string, configHash, syncFingerprint string) (err error) {
+func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[string]string, configHash, syncFingerprint string) error {
+	_, err := c.publishDNAUpdate(ctx, dnaAttrs, configHash, syncFingerprint)
+	return err
+}
+
+// publishDNAUpdate is PublishDNAUpdate that also reports whether there was
+// something to send. That is true for a send that failed too.
+func (c *TransportClient) publishDNAUpdate(ctx context.Context, dnaAttrs map[string]string, configHash, syncFingerprint string) (sent bool, err error) {
 	// Always inject the running binary version so the controller fleet view is
 	// always current. Copy to avoid mutating the caller's map. (Issue #2260)
 	enriched := c.enrichDNAAttrs(dnaAttrs)
@@ -3033,7 +3044,7 @@ func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[str
 	// records the applied config hash even when DNA fragments are stable.
 	if len(fragDelta) == 0 && configHash == "" {
 		c.logger.Debug("No DNA fragment changes detected, skipping control plane publish")
-		return nil
+		return false, nil
 	}
 
 	c.mu.RLock()
@@ -3042,7 +3053,7 @@ func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[str
 	c.mu.RUnlock()
 
 	if stewardID == "" {
-		return fmt.Errorf("not registered")
+		return true, fmt.Errorf("not registered")
 	}
 
 	details := map[string]interface{}{
@@ -3059,7 +3070,7 @@ func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[str
 	if len(currentFrags) > 0 {
 		dnaPayload, err := marshalFragmentsToJSONString(currentFrags)
 		if err != nil {
-			return fmt.Errorf("failed to marshal fragment payload: %w", err)
+			return true, fmt.Errorf("failed to marshal fragment payload: %w", err)
 		}
 		details["dna"] = dnaPayload
 	}
@@ -3074,14 +3085,14 @@ func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[str
 	}
 
 	if err := c.publishDNAEvent(ctx, event, hostOnly || len(currentFrags) == 0); err != nil {
-		return fmt.Errorf("failed to publish DNA fragment update: %w", err)
+		return true, fmt.Errorf("failed to publish DNA fragment update: %w", err)
 	}
 
 	c.logger.Info("Published DNA fragment update",
 		"changed_count", len(fragDelta),
 		"total_count", len(currentFrags),
 		"dna_hash", newHash)
-	return nil
+	return true, nil
 }
 
 // publishDNAEvent sends event, or queues it. From a report-only client only an event
@@ -3595,6 +3606,7 @@ func (c *TransportClient) storeDNAFragments(fragments []*commonpb.Fragment, keep
 	c.currentDNAHostOnly = false
 	c.currentDNAAggregateRoot = root
 	if keepBulk {
+		c.moduleFragmentIDs = moduleFragmentIDsOf(host)
 		return
 	}
 	byID := make(map[string]*commonpb.Fragment, len(bulk))
@@ -3604,6 +3616,88 @@ func (c *TransportClient) storeDNAFragments(fragments []*commonpb.Fragment, keep
 	c.currentBulkFragments = bulk
 	c.currentBulkByID = byID
 	c.currentBulkRoot = pkgdna.BulkRoot(manifestOf(bulk))
+}
+
+// moduleFragmentIDsOf returns the ids of the fragments of a collector read that came
+// from the executor: all except the host facts.
+func moduleFragmentIDsOf(fragments []*commonpb.Fragment) map[string]bool {
+	ids := make(map[string]bool)
+	for _, f := range fragments {
+		if id := f.GetFragmentId(); !strings.HasPrefix(id, hostFactFragmentPrefix) {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
+// hostFactFragmentPrefix starts the id of every fragment of the host-fact collector.
+const hostFactFragmentPrefix = "host:"
+
+// publishModuleChange reads the module fragments of the executor from memory, puts
+// them in the stored set and publishes the set when it differs from the last
+// publish. It reads no host fact and starts no process. Before the first full read
+// there is no set to change, and that read has the module fragments itself. sent is
+// as in publishDNAUpdate.
+func (c *TransportClient) publishModuleChange(ctx context.Context) (sent bool, err error) {
+	if !c.refreshModuleFragments(ctx) {
+		return false, nil
+	}
+	c.dnaMu.RLock()
+	attrs := copyStringMap(c.currentDNAAttrs)
+	c.dnaMu.RUnlock()
+	return c.publishDNAUpdate(ctx, attrs, "", "")
+}
+
+// refreshModuleFragments replaces the fragments of the last executor read by those
+// of a read now, and drops the ones that are gone. Host facts, fragments of an
+// observe sweep and the bulk lane stay. It reports false when it stored nothing.
+func (c *TransportClient) refreshModuleFragments(ctx context.Context) bool {
+	c.dnaCollectMu.Lock()
+	defer c.dnaCollectMu.Unlock()
+	executor := c.GetConfigExecutor()
+	if executor == nil || c.reportOnly.Load() {
+		return false
+	}
+	fresh := executor.CollectModuleFragments(ctx)
+	if c.dnaPublishEnded(ctx) || c.GetConfigExecutor() != executor {
+		return false
+	}
+
+	c.dnaMu.Lock()
+	defer c.dnaMu.Unlock()
+	if len(c.currentDNAFragments) == 0 {
+		return false
+	}
+	next, ids := c.withModuleFragments(fresh)
+	root, err := pkgdna.AggregateRoot(manifestOf(next))
+	if err != nil {
+		c.logger.Warn("Module fragments not stored; the next convergence run reads them again",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return false
+	}
+	c.currentDNAFragments = next
+	c.currentDNAAggregateRoot = root
+	c.moduleFragmentIDs = ids
+	return true
+}
+
+// withModuleFragments returns the stored set with fresh in the place of the
+// fragments of the last executor read, and the ids of fresh. Caller holds dnaMu.
+func (c *TransportClient) withModuleFragments(fresh []*commonpb.Fragment) ([]*commonpb.Fragment, map[string]bool) {
+	next := make([]*commonpb.Fragment, 0, len(c.currentDNAFragments)+len(fresh))
+	ids := make(map[string]bool, len(fresh))
+	for _, f := range fresh {
+		if id := f.GetFragmentId(); !c.isBulkFragmentID(id) && !strings.HasPrefix(id, hostFactFragmentPrefix) {
+			ids[id] = true
+			next = append(next, f)
+		}
+	}
+	for _, f := range c.currentDNAFragments {
+		if id := f.GetFragmentId(); !ids[id] && !c.moduleFragmentIDs[id] {
+			next = append(next, f)
+		}
+	}
+	return next, ids
 }
 
 // PublishCurrentDNA collects the FULL composite DNA (hardware facts + module
@@ -3622,7 +3716,8 @@ func (c *TransportClient) PublishCurrentDNA(ctx context.Context) error {
 	if collector == nil {
 		return nil
 	}
-	return c.collectAndPublishDNA(ctx, collector)
+	_, err := c.collectAndPublishDNA(ctx, collector)
+	return err
 }
 
 // errDNAPublishEnded reports a DNA publish given up because its context or its
@@ -3634,17 +3729,17 @@ var errDNAPublishEnded = errors.New("DNA publish ended with its connection")
 var errBecameReportOnly = errors.New("client became report-only before this DNA was sent")
 
 // collectAndPublishDNA collects from collector, makes the result the current
-// snapshot and publishes it.
-func (c *TransportClient) collectAndPublishDNA(ctx context.Context, collector DNACollector) error {
+// snapshot and publishes it. sent is as in publishDNAUpdate.
+func (c *TransportClient) collectAndPublishDNA(ctx context.Context, collector DNACollector) (sent bool, err error) {
 	attrs, err := c.collectCurrentDNA(ctx, collector)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(attrs) == 0 {
 		// Nothing attribute-based to publish; the fragment state is updated.
-		return nil
+		return false, nil
 	}
-	return c.PublishDNAUpdate(ctx, attrs, "", "")
+	return c.publishDNAUpdate(ctx, attrs, "", "")
 }
 
 // collectCurrentDNA collects attributes and fragments from collector and stores
@@ -5027,9 +5122,19 @@ func (c *TransportClient) publishEventWithQueue(ctx context.Context, event *cpTy
 	return fmt.Errorf("control plane unavailable and no offline queue configured")
 }
 
+// hasQueuedEvents reports whether the offline queue holds events.
+func (c *TransportClient) hasQueuedEvents() bool {
+	c.mu.RLock()
+	q := c.offlineQueue
+	c.mu.RUnlock()
+	return q != nil && q.Len() > 0
+}
+
 // drainOfflineQueue delivers all queued events to the controller in order.
 // Called immediately after a successful Connect() to resync reports that
 // accumulated during any offline period (Issue #419).
+//
+// It stops when the client becomes report-only: the queue can hold module state.
 func (c *TransportClient) drainOfflineQueue(ctx context.Context) {
 	c.mu.RLock()
 	q := c.offlineQueue
@@ -5043,7 +5148,11 @@ func (c *TransportClient) drainOfflineQueue(ctx context.Context) {
 	depth := q.Len()
 	c.logger.Info("Draining offline event queue after reconnect", "depth", depth)
 
+	reportOnly := c.reportOnly.Load()
 	delivered := q.Drain(func(event *cpTypes.Event) error {
+		if c.reportOnly.Load() != reportOnly {
+			return errBecameReportOnly
+		}
 		return cp.PublishEvent(ctx, event)
 	})
 
@@ -5307,15 +5416,7 @@ func (c *TransportClient) handleObserveModules(ctx context.Context, cmd *cpTypes
 			sweepBulkKinds[spec.Kind] = true
 		}
 	}
-	c.dnaMu.RLock()
-	retiring := false
-	for kind := range c.bulkKinds {
-		if !sweepBulkKinds[kind] {
-			retiring = true
-			break
-		}
-	}
-	c.dnaMu.RUnlock()
+	retiring := c.holdsOtherBulkKind(sweepBulkKinds)
 
 	if len(specs) == 0 && !retiring {
 		return nil
@@ -5356,6 +5457,7 @@ func (c *TransportClient) handleObserveModules(ctx context.Context, cmd *cpTypes
 	c.dnaMu.RLock()
 	hostFactFragments := make([]*commonpb.Fragment, 0, len(c.currentDNAFragments)+len(c.currentBulkFragments))
 	hostFactFragments = append(hostFactFragments, c.currentDNAFragments...)
+	taken := c.moduleFragmentHashes()
 	retiredFragments := 0
 	for _, f := range c.currentBulkFragments {
 		kind, _, _ := strings.Cut(f.GetFragmentId(), ":")
@@ -5380,10 +5482,7 @@ func (c *TransportClient) handleObserveModules(ctx context.Context, cmd *cpTypes
 	// which the heartbeat loop carries to the controller; the controller detects
 	// the change and issues CommandSyncDNA to pull the merged fragment set. The
 	// bulk kinds are installed first so the split sees this sweep's kinds.
-	c.dnaMu.Lock()
-	c.bulkKinds = sweepBulkKinds
-	c.dnaMu.Unlock()
-	c.setCurrentDNAFragments(merged)
+	c.storeSweptDNA(merged, taken, sweepBulkKinds)
 
 	if retiredFragments > 0 {
 		c.logger.Info("Tier-2 observe sweep retired per-object fragments",
@@ -5394,6 +5493,62 @@ func (c *TransportClient) handleObserveModules(ctx context.Context, cmd *cpTypes
 		"total_fragments", len(merged))
 
 	return nil
+}
+
+// holdsOtherBulkKind reports whether a per-object kind is held that kinds lacks.
+func (c *TransportClient) holdsOtherBulkKind(kinds map[string]bool) bool {
+	c.dnaMu.RLock()
+	defer c.dnaMu.RUnlock()
+	for kind := range c.bulkKinds {
+		if !kinds[kind] {
+			return true
+		}
+	}
+	return false
+}
+
+// storeSweptDNA stores the fragments of an observe sweep and its bulk kinds. The
+// sweep took its copy of the stored set before it called the modules. taken holds the
+// executor fragments of that copy (moduleFragmentHashes): those that the sweep left as
+// they were are replaced by the ones stored since, and those it left out stay out.
+func (c *TransportClient) storeSweptDNA(merged []*commonpb.Fragment, taken map[string]string, bulkKinds map[string]bool) {
+	c.dnaCollectMu.Lock()
+	defer c.dnaCollectMu.Unlock()
+	c.dnaMu.Lock()
+	c.bulkKinds = bulkKinds
+	settled := make(map[string]bool, len(merged)+len(taken)) // ids the sweep decided on
+	for id := range taken {
+		settled[id] = true
+	}
+	next := make([]*commonpb.Fragment, 0, len(merged))
+	for _, f := range merged {
+		id := f.GetFragmentId()
+		if taken[id] == f.GetFragmentHash() {
+			delete(settled, id)
+			continue
+		}
+		settled[id] = true
+		next = append(next, f)
+	}
+	for _, f := range c.currentDNAFragments {
+		if id := f.GetFragmentId(); c.moduleFragmentIDs[id] && !settled[id] {
+			next = append(next, f)
+		}
+	}
+	c.dnaMu.Unlock()
+	c.setCurrentDNAFragments(next)
+}
+
+// moduleFragmentHashes returns the ids and hashes of the stored executor fragments.
+// Caller holds dnaMu.
+func (c *TransportClient) moduleFragmentHashes() map[string]string {
+	hashes := make(map[string]string, len(c.moduleFragmentIDs))
+	for _, f := range c.currentDNAFragments {
+		if id := f.GetFragmentId(); c.moduleFragmentIDs[id] {
+			hashes[id] = f.GetFragmentHash()
+		}
+	}
+	return hashes
 }
 
 // parseObserveModuleSpecs converts the "modules" param from a CommandObserveModules

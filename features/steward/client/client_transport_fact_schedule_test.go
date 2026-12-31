@@ -10,9 +10,11 @@ import (
 	"cmp"
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -24,6 +26,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
+	"github.com/cfgis/cfgms/features/modules"
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	dna "github.com/cfgis/cfgms/features/steward/dna"
 	"github.com/cfgis/cfgms/features/steward/execution"
@@ -42,9 +45,10 @@ type changeableHost struct {
 	boot  time.Time
 	gate  chan struct{} // when set, holds the background read
 
-	memoryReads  atomic.Int32
-	factReads    atomic.Int32 // reads of all facts by the client
-	packageReads atomic.Int32 // background reads that started
+	memoryReads    atomic.Int32
+	factReads      atomic.Int32 // reads of all facts by the client
+	attributeReads atomic.Int32
+	packageReads   atomic.Int32 // background reads that started
 }
 
 func (h *changeableHost) set(key, value string) {
@@ -169,6 +173,7 @@ type hostDNA struct {
 }
 
 func (h *hostDNA) CollectAttributes(ctx context.Context) (map[string]string, error) {
+	h.host.attributeReads.Add(1)
 	attrs := h.RawAttributes(ctx)
 	if h.executor != nil {
 		maps.Copy(attrs, h.executor.CollectModuleDNAAttributes(ctx))
@@ -600,6 +605,8 @@ func TestFactSchedule_HungBackgroundReadDoesNotHoldTheRuns(t *testing.T) {
 				if tc.readEnds {
 					release()
 					synctest.Wait()
+					require.Empty(t, sentDNA(hc), "within the least time between two sends")
+					pass(time.Minute)
 					assert.Equal(t, "enabled", factsOf(t, oneDNA(t, hc))["windows_feature.Telnet-Client"],
 						"sent once more when the read ends")
 				}
@@ -778,8 +785,9 @@ func TestFactSchedule_SweepOfARunThatEndsDuringAReadFollowsItsOwnRead(t *testing
 		release()
 		synctest.Wait()
 
-		want := append(append([]cpTypes.EventType{}, dnaThenSweep...), dnaThenSweep...)
-		assert.Equal(t, want, eventTypes(drainEvents(hc.events)))
+		assert.Equal(t, dnaThenSweep, eventTypes(drainEvents(hc.events)))
+		pass(time.Minute) // the least time between two sends
+		assert.Equal(t, dnaThenSweep, eventTypes(drainEvents(hc.events)))
 	})
 }
 
@@ -953,8 +961,9 @@ func TestFactSchedule_ReportOnlyNarrowsACollectorTakenBefore(t *testing.T) {
 		c, hc := readManagedFile(t, host)
 		c.reportOnly.Store(true)
 
-		require.NoError(t, c.collectAndPublishDNA(t.Context(), host))
+		_, err := c.collectAndPublishDNA(t.Context(), host)
 
+		require.NoError(t, err)
 		requireHostFactsOnly(t, host, oneDNA(t, hc), "1.0")
 		synctest.Wait()
 	})
@@ -1023,4 +1032,446 @@ func TestFactSchedule_FailedPublishIsSentByTheNextRun(t *testing.T) {
 		tick() // no fact changed since
 		assert.Equal(t, "2.0", factsOf(t, oneDNA(t, hc))["os_version"])
 	})
+}
+
+// monitored is a connected client with a running fact sender, whose executor
+// watches the resources res1 and res2 with real monitor modules. Each step of it
+// lets the time of the bubble pass.
+type monitored struct {
+	c         *TransportClient
+	hc        *heartbeatCapture
+	host      *hostDNA
+	executor  *execution.Executor
+	mod       *clientMonitorTestModule
+	resources []stewardconfig.ResourceConfig
+}
+
+// startMonitored must be called inside a synctest bubble. When it returns, the
+// first facts are sent and no send counts towards the limit.
+func startMonitored(t *testing.T) *monitored {
+	t.Helper()
+	m := &monitored{mod: newClientMonitorTestModule()}
+	m.executor = m.newExecutor(t)
+	for name, module := range map[string]string{"res1": "testmon", "res2": "testmon2"} {
+		m.resources = append(m.resources, stewardconfig.ResourceConfig{
+			Name: name, Module: module, Config: map[string]interface{}{"state": "present"},
+		})
+	}
+	m.converge(t, m.resources)
+
+	m.host = newHostDNA(t)
+	m.host.executor = m.executor
+	m.c, m.hc = newFactClient(t, m.host)
+	m.c.moduleChanged = make(chan struct{}, 1)
+	require.NoError(t, m.c.adoptExecutor(m.executor, nil))
+
+	ctx, cancel := context.WithCancel(t.Context())
+	require.NoError(t, m.executor.StartMonitors(ctx, m.resources))
+	require.NoError(t, m.c.PublishCurrentDNA(ctx))
+	synctest.Wait()
+	done := m.c.startFactSender(ctx)
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		m.executor.StopMonitors()
+	})
+	synctest.Wait()
+	require.NotEmpty(t, sentDNA(m.hc))
+	return m
+}
+
+func (m *monitored) newExecutor(t *testing.T) *execution.Executor {
+	t.Helper()
+	return newExecutorWithModules(t, map[string]modules.Module{
+		"testmon": m.mod, "testmon2": newClientMonitorTestModule(),
+	})
+}
+
+func (m *monitored) converge(t *testing.T, resources []stewardconfig.ResourceConfig) {
+	t.Helper()
+	report := m.executor.ExecuteConfiguration(t.Context(), stewardconfig.StewardConfig{Resources: resources})
+	require.Equal(t, len(resources), report.SuccessfulCount)
+}
+
+// change gives res1 another owner and lets its monitor report that.
+func (m *monitored) change(owner string) {
+	m.mod.setOwner(owner)
+	m.mod.changesCh <- modules.ChangeEvent{
+		ResourceID: "res1",
+		ChangeType: modules.ChangeTypeModified,
+		Details:    execution.NewConfigState(m.mod.state()),
+	}
+}
+
+// run changes the operating system version of the host and ends a convergence
+// run.
+func (m *monitored) run(t *testing.T, version string) {
+	t.Helper()
+	m.host.host.set("os_version", version)
+	m.executor.ExecuteConfiguration(t.Context(), stewardconfig.StewardConfig{Resources: m.resources})
+	m.c.signalRunEnded(time.Now())
+	synctest.Wait()
+}
+
+func pass(d time.Duration) {
+	time.Sleep(d)
+	synctest.Wait()
+}
+
+// sentAt lets the time pass until at and requires that exactly one DNA event
+// went out in the last instant before it. It returns the fragments of that one.
+func (m *monitored) sentAt(t *testing.T, at time.Time) []*commonpb.Fragment {
+	t.Helper()
+	pass(time.Until(at) - time.Millisecond)
+	require.Empty(t, sentDNA(m.hc), "sent too early")
+	pass(time.Millisecond)
+	events := sentDNA(m.hc)
+	require.Len(t, events, 1)
+	return eventDNAFragments(t, events[0])
+}
+
+// assertOwner checks that fragments carry res1 with the given owner.
+func assertOwner(t *testing.T, owner string, fragments []*commonpb.Fragment) {
+	t.Helper()
+	want, err := pkgdna.NewFragment("res1", "testmon", pkgdna.MapState{"state": "present", "owner": owner})
+	require.NoError(t, err)
+	assert.Equal(t, want.GetFragmentHash(), fragmentHashes(fragments)["res1"], "res1 with owner %s", owner)
+}
+
+func TestFactSchedule_MonitorEventGivesOneSendAfterTheReconcile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		start := time.Now()
+
+		m.change("a")
+		pass(2 * time.Second) // the targeted reconcile ran at 1.5s
+		require.Empty(t, sentDNA(m.hc))
+
+		assertOwner(t, "a", m.sentAt(t, start.Add(5*time.Second)))
+		pass(time.Hour)
+		assert.Empty(t, sentDNA(m.hc))
+	})
+}
+
+func TestFactSchedule_MonitorEventAfterTheExecutorWasReplaced(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		m.mod = newClientMonitorTestModule()
+		m.executor = m.newExecutor(t)
+		m.host.executor = m.executor
+		require.NoError(t, m.c.adoptExecutor(m.executor, nil))
+		m.converge(t, m.resources)
+		require.NoError(t, m.executor.StartMonitors(t.Context(), m.resources))
+		defer m.executor.StopMonitors()
+
+		m.change("b")
+
+		assertOwner(t, "b", m.sentAt(t, time.Now().Add(5*time.Second)))
+	})
+}
+
+func TestFactSchedule_MonitorEventWhileARunWaitsForItsRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		pass(30 * time.Minute)
+		release := m.host.host.hold()
+		defer release()
+		m.run(t, "2.0") // waits for the background read
+		require.Empty(t, sentDNA(m.hc))
+
+		m.change("a")
+		event := m.sentAt(t, time.Now().Add(5*time.Second))
+		assertOwner(t, "a", event)
+		assert.NotEqual(t, "2.0", pkgdna.FlattenFragments(event)["os_version"], "the run still waits")
+
+		release()
+		synctest.Wait()
+		assert.Equal(t, "2.0", factsOf(t, oneDNA(t, m.hc))["os_version"])
+	})
+}
+
+// The queue holds one event for each send, so an outage leaves only the first
+// monitor event there.
+func TestFactSchedule_MonitorEventsWaitWhileEventsAreQueued(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		use := func(cp controlplaneInterfaces.ControlPlaneProvider) {
+			m.c.mu.Lock()
+			defer m.c.mu.Unlock()
+			m.c.controlPlane = cp
+		}
+		use(&failingControlPlane{publishErr: errors.New("unreachable")})
+		for i := range 10 {
+			m.change(fmt.Sprintf("owner-%d", i))
+			pass(3 * time.Minute)
+		}
+		require.Equal(t, 1, m.c.offlineQueue.Len())
+
+		use(m.hc)
+		m.c.drainOfflineQueue(t.Context())
+		assertOwner(t, "owner-0", eventDNAFragments(t, oneDNA(t, m.hc)))
+		pass(time.Minute)
+		assertOwner(t, "owner-9", eventDNAFragments(t, oneDNA(t, m.hc)))
+	})
+}
+
+func TestFactSchedule_SweepKeepsTheModuleStateStoredMeanwhile(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		release := make(chan struct{})
+		m.c.observeModuleLoader = newInMemoryLoader(map[string]modules.Module{"printer": &sweepProbeModule{release: release}})
+		swept := make(chan error, 1)
+		go func() {
+			swept <- m.c.handleObserveModules(t.Context(), &cpTypes.Command{ID: "sweep", Params: map[string]interface{}{
+				"modules": []cpTypes.ObserveModuleSpec{{Name: "printer", Kind: "printer"}},
+			}})
+		}()
+		synctest.Wait()
+
+		m.converge(t, slices.DeleteFunc(slices.Clone(m.resources),
+			func(r stewardconfig.ResourceConfig) bool { return r.Name != "res1" }))
+		m.change("a")
+		sent := m.sentAt(t, time.Now().Add(5*time.Second))
+		close(release)
+		require.NoError(t, <-swept)
+
+		after := fragmentHashes(m.c.currentDNAFragments)
+		assert.Contains(t, after, "printer")
+		delete(after, "printer")
+		assert.Equal(t, fragmentHashes(sent), after)
+	})
+}
+
+func TestFactSchedule_ManyMonitorEventsKeepTheMinimumGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		burst := func(name string) {
+			for i := range 500 {
+				m.change(fmt.Sprintf("%s-%d", name, i))
+				time.Sleep(8 * time.Millisecond)
+			}
+		}
+		start := time.Now()
+
+		burst("first")
+		first := start.Add(5 * time.Second)
+		assertOwner(t, "first-499", m.sentAt(t, first))
+
+		burst("second")
+		burst("third")
+		assertOwner(t, "third-499", m.sentAt(t, first.Add(time.Minute)))
+		pass(time.Hour)
+		assert.Empty(t, sentDNA(m.hc))
+	})
+}
+
+func TestFactSchedule_HeldChangeLeavesTheHeartbeatRoot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		m.change("a")
+		first := time.Now().Add(5 * time.Second)
+		sent := m.sentAt(t, first)
+		require.Equal(t, rootOf(t, sent), lastHeartbeatRoot(t, m.c, m.hc))
+
+		m.change("b")
+		pass(30 * time.Second)
+		require.Empty(t, sentDNA(m.hc))
+		assert.Equal(t, rootOf(t, sent), lastHeartbeatRoot(t, m.c, m.hc), "held back")
+
+		next := m.sentAt(t, first.Add(time.Minute))
+		assertOwner(t, "b", next)
+		assert.NotEqual(t, rootOf(t, sent), rootOf(t, next))
+		assert.Equal(t, rootOf(t, next), lastHeartbeatRoot(t, m.c, m.hc))
+	})
+}
+
+func TestFactSchedule_UsedUpHourDoesNotHoldBackTheRuns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		start := time.Now()
+		m.run(t, "first run")
+		require.Len(t, sentDNA(m.hc), 1)
+
+		pass(time.Minute)
+
+		var firstEventSend time.Time
+		for i := range maxFactSendsPerWindow - 1 {
+			m.change(fmt.Sprintf("owner-%d", i))
+			at := time.Now().Add(5 * time.Second)
+			if i == 0 {
+				firstEventSend = at
+			}
+			m.sentAt(t, at)
+			pass(time.Minute)
+		}
+		m.change("held")
+		pass(time.Until(start.Add(25 * time.Minute)))
+		require.Empty(t, sentDNA(m.hc), "the hour is used up")
+
+		m.run(t, "second run")
+		require.Empty(t, sentDNA(m.hc), "the last run send is 25 minutes old")
+		assertOwner(t, "held", m.sentAt(t, start.Add(30*time.Minute)))
+
+		m.change("after the run")
+		assertOwner(t, "after the run", m.sentAt(t, firstEventSend.Add(time.Hour)))
+	})
+}
+
+func TestFactSchedule_RunWithinTheGapIsSentWhenTheGapIsOver(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		start := time.Now()
+		m.run(t, "first run")
+		require.Len(t, sentDNA(m.hc), 1)
+
+		pass(10 * time.Second)
+		m.run(t, "second run")
+		pass(10 * time.Second)
+		m.run(t, "third run")
+		m.host.host.set("domain_name", "b.example") // after the last run, before the send
+
+		facts := pkgdna.FlattenFragments(m.sentAt(t, start.Add(time.Minute)))
+		assert.Equal(t, "third run", facts["os_version"])
+		assert.Equal(t, "b.example", facts["domain_name"])
+		pass(time.Hour)
+		assert.Empty(t, sentDNA(m.hc))
+	})
+}
+
+func TestFactSchedule_MonitorEventReadsOnlyTheModuleState(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		// What an observe sweep leaves: one fragment in the host set and one in
+		// the bulk lane.
+		sweep := mustTestFragment(t, "printer:one", map[string]interface{}{"name": "one"})
+		bulk := mustTestFragment(t, "account:alice", map[string]interface{}{"name": "alice"})
+		m.c.bulkKinds = map[string]bool{"account": true}
+		m.c.setCurrentDNAFragments(append(slices.Clone(m.c.currentDNAFragments), sweep, bulk))
+		before := fragmentHashes(m.c.currentDNAFragments)
+		require.Contains(t, before, "res2")
+		bulkRoot := m.c.currentBulkRoot
+		m.converge(t, slices.DeleteFunc(slices.Clone(m.resources),
+			func(r stewardconfig.ResourceConfig) bool { return r.Name != "res1" }))
+		m.host.host.set("os_version", "not read") // a change for the next run
+		attributeReads, factReads := m.host.host.attributeReads.Load(), m.host.host.factReads.Load()
+		hardwareReads := m.host.host.memoryReads.Load()
+
+		m.change("a")
+		fragments := m.sentAt(t, time.Now().Add(5*time.Second))
+
+		assert.Equal(t, attributeReads, m.host.host.attributeReads.Load(), "no attribute read")
+		assert.Equal(t, factReads, m.host.host.factReads.Load(), "no fragment read")
+		assert.Equal(t, hardwareReads, m.host.host.memoryReads.Load(), "no host fact read")
+		assertOwner(t, "a", fragments)
+		after := fragmentHashes(fragments)
+		delete(before, "res2")
+		before["res1"] = after["res1"]
+		assert.Equal(t, before, after, "only res1 changed and res2 is gone")
+		assert.Equal(t, rootOf(t, fragments), lastHeartbeatRoot(t, m.c, m.hc))
+		assert.Equal(t, bulkRoot, m.c.currentBulkRoot)
+		assert.Equal(t, fragmentHashes([]*commonpb.Fragment{bulk}), fragmentHashes(m.c.currentBulkFragments))
+	})
+}
+
+func TestFactSchedule_ReadWithoutChangeUsesNothingOfTheLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		m.change("a")
+		m.sentAt(t, time.Now().Add(5*time.Second))
+		pass(2 * time.Minute)
+
+		m.change("a")
+		pass(6 * time.Second)
+		require.Empty(t, sentDNA(m.hc))
+
+		m.change("b")
+		assertOwner(t, "b", m.sentAt(t, time.Now().Add(5*time.Second)))
+	})
+}
+
+func TestFactSchedule_ReportOnlySendsNoModuleFragmentAfterAMonitorEvent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		held := fragmentHashes(m.c.currentDNAFragments)
+		m.change("a")
+		synctest.Wait()
+		m.converge(t, m.resources) // the executor holds the new state
+		m.c.EnterReportOnly(ReasonControllerLockedDown, "locked")
+
+		pass(time.Minute)
+
+		assert.Empty(t, sentDNA(m.hc))
+		assert.Equal(t, held, fragmentHashes(m.c.currentDNAFragments))
+	})
+}
+
+// slowStartDNA takes ten seconds before each read of the facts.
+type slowStartDNA struct{ *hostDNA }
+
+func (d slowStartDNA) CollectFragments(ctx context.Context) []*commonpb.Fragment {
+	time.Sleep(10 * time.Second)
+	return d.hostDNA.CollectFragments(ctx)
+}
+
+// The read of a run starts a background read that was not due when the run asked for
+// one. The facts of that one are a second message, which waits for the gap.
+func TestFactSchedule_BackgroundReadStartedByTheReadOfARunKeepsTheGap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m := startMonitored(t)
+		pass(28*time.Minute + 55*time.Second)
+		require.Empty(t, sentDNA(m.hc))
+		m.c.mu.Lock()
+		m.c.dnaCollector = slowStartDNA{m.host}
+		m.c.mu.Unlock()
+		m.host.host.set("windows_feature.Telnet-Client", "enabled")
+		m.run(t, "2.0")
+
+		first := time.Now().Add(10 * time.Second)
+		assert.Equal(t, "2.0", pkgdna.FlattenFragments(m.sentAt(t, first))["os_version"])
+		second := pkgdna.FlattenFragments(m.sentAt(t, first.Add(time.Minute+10*time.Second)))
+		assert.Equal(t, "enabled", second["windows_feature.Telnet-Client"])
+	})
+}
+
+// lockingControlPlane makes the client report-only when it takes an event.
+type lockingControlPlane struct {
+	recordingControlPlane
+	c *TransportClient
+}
+
+func (l *lockingControlPlane) PublishEvent(ctx context.Context, event *cpTypes.Event) error {
+	l.c.EnterReportOnly(ReasonControllerLockedDown, "locked")
+	return l.recordingControlPlane.PublishEvent(ctx, event)
+}
+
+func TestDrainOfflineQueue_StopsWhenTheClientBecomesReportOnly(t *testing.T) {
+	c, queue := newClientWithOfflineQueue(t)
+	queue.Enqueue(makeTestEvent("first", cpTypes.EventDNAChanged))
+	queue.Enqueue(makeTestEvent("second", cpTypes.EventDNAChanged))
+	cp := &lockingControlPlane{c: c}
+	c.controlPlane = cp
+
+	c.drainOfflineQueue(t.Context())
+
+	require.Len(t, cp.published, 1)
+	assert.Equal(t, "first", cp.published[0].ID)
+	assert.Equal(t, 1, queue.Len(), "the second event was not sent")
+}
+
+func TestWithModuleFragments_LeavesTheHostFacts(t *testing.T) {
+	fragment := func(id, value string) *commonpb.Fragment {
+		f, err := pkgdna.NewFragment(id, "test", pkgdna.MapState{"value": value})
+		require.NoError(t, err)
+		return f
+	}
+	c, _ := newFactClient(t, nil)
+	host, module := fragment("host:os", "host"), fragment("res1", "old")
+	c.currentDNAFragments = []*commonpb.Fragment{host, module}
+	c.moduleFragmentIDs = map[string]bool{"res1": true}
+	fresh := fragment("res1", "new")
+
+	next, ids := c.withModuleFragments([]*commonpb.Fragment{fragment("host:os", "module"), fresh})
+
+	assert.Equal(t, fragmentHashes([]*commonpb.Fragment{host, fresh}), fragmentHashes(next))
+	assert.Equal(t, map[string]bool{"res1": true}, ids)
 }

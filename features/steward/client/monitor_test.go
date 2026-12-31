@@ -28,6 +28,7 @@ type clientMonitorTestModule struct {
 	closeCalled   int
 	changesCh     chan modules.ChangeEvent
 	closed        bool
+	owner         string // when set, part of the state Get gives
 }
 
 func newClientMonitorTestModule() *clientMonitorTestModule {
@@ -35,7 +36,23 @@ func newClientMonitorTestModule() *clientMonitorTestModule {
 }
 
 func (m *clientMonitorTestModule) Get(_ context.Context, _ string) (modules.ConfigState, error) {
-	return execution.NewConfigState(map[string]interface{}{"state": "present"}), nil
+	return execution.NewConfigState(m.state()), nil
+}
+
+func (m *clientMonitorTestModule) state() map[string]interface{} {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	state := map[string]interface{}{"state": "present"}
+	if m.owner != "" {
+		state["owner"] = m.owner
+	}
+	return state
+}
+
+func (m *clientMonitorTestModule) setOwner(owner string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.owner = owner
 }
 
 func (m *clientMonitorTestModule) Set(_ context.Context, _ string, _ modules.ConfigState) error {
