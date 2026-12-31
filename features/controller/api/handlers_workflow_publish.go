@@ -201,6 +201,9 @@ func (s *Server) rootScopeReach(ctx context.Context, acct *account, tenantID str
 type publicationSigner struct {
 	s    *Server
 	acct *account
+	// unread is why credentials of the account were left out of acct although the policy may
+	// permit them (permittedAccountView: the root tenant could not be resolved); nil else.
+	unread error
 }
 
 func (p publicationSigner) VerifyAssertion(envelope operatorpayload.Envelope, pub *workflow.Publication) error {
@@ -208,7 +211,9 @@ func (p publicationSigner) VerifyAssertion(envelope operatorpayload.Envelope, pu
 	if err != nil {
 		return err
 	}
-	_, err = p.s.VerifyAssertion(p.acct, envelope, proof)
+	if _, err = p.s.VerifyAssertion(p.acct, envelope, proof); err != nil && p.unread != nil {
+		return fmt.Errorf("%w: %w: %w", workflow.ErrPublicationCheckUnavailable, p.unread, err)
+	}
 	return err
 }
 
@@ -258,8 +263,8 @@ func (s *Server) publicationSignerByID(ctx context.Context, accountID string) (w
 	if err != nil || acct == nil {
 		return nil, err
 	}
-	permitted, _ := s.permittedAccountView(ctx, acct)
-	return publicationSigner{s: s, acct: permitted}, nil
+	permitted, err := s.permittedAccountView(ctx, acct)
+	return publicationSigner{s: s, acct: permitted, unread: err}, nil
 }
 
 // ceremonyAccount loads the calling account for a publish ceremony call. It writes the

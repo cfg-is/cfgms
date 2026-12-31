@@ -48,7 +48,8 @@ type PublicationSigner interface {
 	// VerifyAssertion checks the stored assertion against envelope under the account's
 	// registered credential key, including origin, rpIdHash, user presence and user
 	// verification. It fails when the credential is no longer registered to the account
-	// or its type is no longer permitted.
+	// or its type is no longer permitted. The error wraps ErrPublicationCheckUnavailable
+	// when a credential could not be looked at.
 	VerifyAssertion(envelope operatorpayload.Envelope, p *Publication) error
 }
 
@@ -181,7 +182,7 @@ func verifyPublicationSigner(ctx context.Context, env operatorpayload.Envelope, 
 		return fmt.Errorf("%w: signer account is unavailable", ErrPublicationInvalid)
 	}
 	if err := signer.VerifyAssertion(env, p); err != nil {
-		return fmt.Errorf("%w: %v", ErrPublicationInvalid, err)
+		return fmt.Errorf("%w: %w", ErrPublicationInvalid, err)
 	}
 	return nil
 }

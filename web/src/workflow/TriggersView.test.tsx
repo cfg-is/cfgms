@@ -205,6 +205,14 @@ describe('Triggers page', () => {
     expect(sent.map((s) => `${s.method} ${s.url}`)).toEqual(['DELETE /api/v1/triggers/t-script'])
   })
 
+  it('shows why a trigger of a deleted workflow does not run', async () => {
+    const why = 'version 1.0.0 of workflow wf-gone was not found, so no run starts'
+    triggers = [scriptTrigger({ workflow_name: 'wf-gone', attention: ['cannot_run'], status_reason: why })]
+    const row = await theRow()
+    expect(within(row).getByTestId('trigger-attention')).toHaveTextContent(`Does not run: ${why}`)
+    expect(row.closest('.wf-table-scroll')).not.toBeNull()
+  })
+
   it('says so when the tenants cannot be listed, and an edit keeps where the trigger runs', async () => {
     tenantsStatus = 500
     const row = await theRow()

@@ -26,7 +26,6 @@ import (
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // A manual run by a person in a client tenant of a version the MSP tenant owns.
@@ -263,7 +262,7 @@ func storeChild(t *testing.T, store *WorkflowStore, marker string) {
 // the owner tenant's store, never in the run tenant's, and the nested run inherits the
 // record without the version.
 func TestRunRecord_NestedReferenceResolvesInOwnerTenant(t *testing.T) {
-	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	cs := openTestConfigStore(t)
 	storeChild(t, NewWorkflowStore(cs, "msp-a"), "msp-copy")
 	storeChild(t, NewWorkflowStore(cs, "client-1"), "client-copy")
 
@@ -503,7 +502,7 @@ func TestDerivedExecutions_FanOutWorkerResolvesNestedInOwnerTenant(t *testing.T)
 	}
 	for kind, step := range kinds {
 		t.Run(kind, func(t *testing.T) {
-			cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
+			cs := openTestConfigStore(t)
 			storeChild(t, NewWorkflowStore(cs, "msp-a"), "msp-copy")
 			storeChild(t, NewWorkflowStore(cs, "client-1"), "client-copy")
 			e := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db")))

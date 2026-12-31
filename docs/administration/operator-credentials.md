@@ -1598,7 +1598,8 @@ and [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up
 
 ## cfg query — Questions about the fleet
 
-A question names a kind of fact and filters. The controller picks the source by the kind:
+A question names a kind of fact and filters, or it is a raw query in SQL. The controller picks
+the source of a kind of fact:
 *stored* facts come from the DNA and tags it holds, and no device is contacted; *live* facts
 are asked of the connected devices. A question needs a role whose
 [query set](#cfg-query-set--query-sets) holds the kind. See
@@ -1607,12 +1608,23 @@ are asked of the connected devices. A question needs a role whose
 ```bash
 cfg query kinds
 cfg query os --selector all
-cfg query services --selector tenant:acme --where "status equals failed"
+cfg query services --selector acme/all --where "status equals failed"
 cfg query os --device <device-id> --device <device-id>
+cfg query raw "SELECT name, version FROM os_version" --selector all
+cfg query raw - --selector acme/all < query.sql
 ```
 
-`cfg query kinds` lists the kinds your roles allow in your own tenant, with their source, the platforms of each live
-kind, their columns and the operators.
+`cfg query kinds` lists the kinds your roles allow in your own tenant, with their source, the
+platforms of each live kind, their columns and the operators. Then it says whether raw queries
+are allowed there. When they are, it lists the raw tables with their platforms and columns.
+
+`cfg query raw "<sql>"` sends one `SELECT` to the connected devices. It needs a query set with
+`allow_raw`, and it may read only the tables of such sets. It takes the same `--selector`,
+`--device`, `--within` and `--json` as `cfg query <kind>`, and prints and exits in the same way.
+It does not take `--where`: write the condition in the SQL. `-` in place of the SQL reads it from
+standard input; `--within -` cannot be used with it. When the controller refuses the query, `cfg`
+prints the reason. The page `/query` offers the same choice, **By kind** or **Raw query**, to an
+account whose sets allow both, and only the SQL field when they allow raw queries and no kind.
 
 `cfg query <kind>` takes exactly one of `--selector`, `--device` (repeatable) and `--within`.
 `--where "<column> <operator> <value>"` is repeatable; the value may be empty and may hold spaces, but not at its start.
@@ -1621,11 +1633,12 @@ The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` a
 To narrow in steps, save an answer with `--json` and ask only the devices that had rows:
 
 ```bash
-cfg query services --selector tenant:acme --where "name equals sshd.service" --json > a.json
+cfg query services --selector acme/all --where "name equals sshd.service" --json > a.json
 cfg query processes --within a.json --where "name equals sshd"
 ```
 
-`--within -` reads the answer from standard input.
+`--within -` reads the answer from standard input. A saved answer of `cfg query raw --json` works
+with `--within` in the same way.
 
 The first line of the text output counts the devices by outcome and names the source and the time
 of the question. One table holds the rows of all devices; `AGE` is the age of the facts of the
@@ -1634,6 +1647,39 @@ answered in part, answered with no matching rows, were not reached (with the tim
 failed, have no data, cannot be asked on their platform, or that your roles do not allow you to
 ask. Every device of the answer is shown. When a role's question limit is reached, `cfg` says
 after how many seconds to try again.
+
+### Devices need the osquery module for live questions
+
+A device answers a live question, or a raw query, only when the `osquery` module of the publisher
+`cfgms` is installed on it. The steward installer does not carry this module. Without it the
+device is `failed` with "osquery is not installed on this device". Stored facts do not need it.
+The steps are those of every module that is not in the installer:
+
+1. A signed bundle is in the git repository `osquery` below the `cfgms` entry of
+   `module_sources`, with its version as the tag
+   ([publishing](../operations/module-publishing.md#2-publishing-a-module)).
+   `scripts/osquery-release` builds this bundle.
+2. The configuration of the device names the module and the version of that bundle:
+
+   ```yaml
+   required_modules:
+     - name: "cfgms/osquery"
+       version: "0.2.0"
+   ```
+
+3. The first upload of such a configuration fetches the bundle and is refused with
+   `REQUIRED_MODULE_NOT_APPROVED`. [Approve it](../operations/module-publishing.md#4-approving-a-module)
+   with `cfg module approve cfgms/osquery@0.2.0`, then upload the configuration again.
+
+The device installs the module when it applies the configuration, and answers live questions from
+then on, without a restart.
+
+"no connection of the device for live questions was found" has another cause than the module: the
+device is `not_reached`. It is off or cannot reach the controller, its steward is a version that
+cannot answer live questions, or its steward only reports a security refusal and takes no requests.
+In a cluster where [`internal_delivery_listen_addr`](../reference/config-schema.md) is not set on every
+node, it can also be connected to another node.
+Look at the last contact and the steward version of the device (`cfg steward status`).
 
 ## cfg query-set — Query Sets
 
@@ -1664,8 +1710,8 @@ risky tables, with the platforms on which a query over them is refused, and the 
 alone, so a permission change made to the same role at the same time is kept.
 
 `cfg role set-query-limit` sets the questions one holder of the role may ask in a minute (1 to
-6000); it asks for a passkey tap too, and automation cannot do it. `POST /api/v1/query` counts
-the questions and enforces the limit; `POST /api/v1/osquery/query` does not count them.
+6000); it asks for a passkey tap too, and automation cannot do it. `POST /api/v1/query`
+and `POST /api/v1/query/raw` count the questions and enforce the limit; `POST /api/v1/osquery/query` does not count them.
 `cfg role assigned` shows the set and limit of each role. For the Tenant Agent role, and what
 to do for an existing tenant, see [Query limit](../api/rest-api.md#query-limit).
 

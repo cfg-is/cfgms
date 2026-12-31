@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Triggers page of the web console (Epic #6490), `/workflows/triggers`, lists every trigger of
+  your tenant, also those of library scripts, with the actions of a workflow's Schedule tab: claim,
+  edit, enable, disable, run and delete.
+- An active trigger whose pinned workflow or script version was deleted is marked `cannot_run`
+  before it fires (Epic #6490), in `cfg workflow trigger list`, the web console and the API;
+  `cfg workflow trigger show`, the web console and the API say why. `?attention=cannot_run` and `any`
+  list it. A pinned version that cannot be read is not marked, and a fire then says
+  `authorization_unavailable`, not `version_not_found`.
+- An active trigger whose schedule is off (`schedule.enabled` false) is marked `schedule_off` in the
+  API, `cfg workflow trigger list` and `show`, and the web console (Epic #6490). The web console's
+  trigger form ("Schedule is on") and `cfg workflow trigger set --schedule-enabled` turn it on.
+- A scheduled start that is refused with `authorization_unavailable`, because a check could not be
+  made, no longer counts as a failed start for a trigger's `error_handling` (Epic #6490), so a store
+  that cannot be read when the trigger's owner or pinned version is read does not stop a schedule.
 - A steward that registered but never opened its control connection says so (Epic #7531):
   `cfg steward list`, `cfg steward status`, the web console and the API show it as never connected,
   with the time it registered and how long it has waited. While HTTPS reaches the controller, the
@@ -97,12 +111,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   device ids, and answers with one entry and outcome for each device: stored facts without
   contacting a steward, live facts from the connected ones. It enforces the fact kinds of the
   query sets and the query limit of the caller's roles, and stores a `fleet.question` audit
-  record before anything is read or asked. `GET /api/v1/query/kinds` lists what the caller may
-  ask. People and agent accounts only. `POST /api/v1/osquery/query` does not use the sets or the
-  limit. `cfg query` and `cfg query kinds` take the place of `cfg osquery query` and
-  `cfg osquery catalog`: one table of all rows, the devices without a whole answer listed by
-  outcome, and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
-  place of `/osquery` and narrows an answer in the same way.
+  record before anything is read or asked. `POST /api/v1/query/raw` takes one read-only SQL query
+  in place of the kind and the filters, over the tables of the query sets that allow raw queries,
+  and checks it for each device with the tables of its tenant; the audit record holds its text.
+  `GET /api/v1/query/kinds` lists what the caller may ask, with the tables for raw queries.
+  People and agent accounts only. `cfg query raw` and the **Raw query** choice on `/query` send
+  raw queries. `POST /api/v1/osquery/query` does not use the sets or the limit. `cfg query` and
+  `cfg query kinds` take the place of `cfg osquery query` and `cfg osquery catalog`: one table of
+  all rows, the devices without a whole answer listed by outcome, and `--within <answer>` to ask
+  only the devices that had rows. The web page `/query` takes the place of `/osquery` and narrows
+  an answer in the same way.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such
@@ -118,8 +136,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audit record, writes a warning to its log and mails the administrator contacts of the
   account's tenant with the email settings of the controller. The questions are not stopped.
 - A live question reaches a device that is connected to another controller node of a cluster
-  (Epic #6542). This holds for `POST /api/v1/query` with a live kind and for
-  `POST /api/v1/osquery/query`. It needs `internal_delivery_listen_addr` on every node.
+  (Epic #6542). This holds for `POST /api/v1/query` with a live kind, `POST /api/v1/query/raw`
+  and `POST /api/v1/osquery/query`. It needs `internal_delivery_listen_addr` on every node.
   When the other node cannot be asked, the device has the outcome `failed` with that reason.
   The reason text of `not_reached` is now "no connection of the device for live questions was
   found".
@@ -681,6 +699,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot read them. See the
   [rolling upgrade runbook](docs/operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
   A single-node controller keeps its tags in its SQLite file.
+- A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
+  A steward that the node of the edit knew only from its durable record, for example because it is
+  attached to another node, got the change only when it next fetched its configuration. A deregistered
+  or revoked steward no longer gets a config sync from a role edit. The request no longer waits for
+  the sends. A node now selects the role configs and cluster policies of a steward that is not
+  connected to it by the DNA stored last, not by the DNA it loaded at its start.
 - A controller node that could not store a steward's full DNA sync requests the DNA again at a later
   heartbeat that the steward sends to it (Issue #7477). Such a sync counted as stored, so the stored
   DNA could stay older than the device until a later sync was stored. A controller node that knows

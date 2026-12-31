@@ -19,7 +19,6 @@ import (
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // A run calls each workflow at the version its publication binds. These tests run the
@@ -50,7 +49,7 @@ func newBoundHarness(t *testing.T) *boundHarness {
 	t.Helper()
 	h := &boundHarness{
 		approvals: newApprovalHarness(t),
-		cs:        pkgtesting.SetupTestStorage(t).GetConfigStore(),
+		cs:        openTestConfigStore(t),
 		caller:    newEnginePublisher(t),
 		callee:    newEnginePublisher(t),
 		scripts:   &countingScriptExecutor{},

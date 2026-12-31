@@ -2746,13 +2746,14 @@ paths:
       summary: List the fact kinds the caller may ask about
       description: >-
         The fact kinds that the query sets of the caller's roles allow in its own tenant, and the
-        filter operators. People and agent accounts only. Requires osquery:list-catalog.
+        filter operators, and the tables it may name in a raw query there. People and agent
+        accounts only. Requires osquery:list-catalog.
       operationId: listFleetQuestionKinds
       tags:
         - Fleet
       responses:
         '200':
-          description: Fact kinds and operators
+          description: Fact kinds, operators and tables for raw queries
           content:
             application/json:
               schema:
@@ -2783,6 +2784,22 @@ paths:
                       operators:
                         type: array
                         items: {type: string, enum: [equals, not_equals, contains, starts_with, greater, less]}
+                      raw: {type: boolean, description: The query sets of the caller allow raw queries in its own tenant.}
+                      raw_tables:
+                        type: array
+                        description: Empty when raw is false.
+                        items:
+                          type: object
+                          properties:
+                            name: {type: string}
+                            platforms:
+                              type: array
+                              description: The platforms on which the table is safe.
+                              items: {type: string}
+                            columns:
+                              type: array
+                              description: The columns that a query may name on at least one of the platforms.
+                              items: {type: string}
                   timestamp: {type: string, format: date-time}
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -2888,6 +2905,50 @@ paths:
           description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
         '503':
           description: AUDIT_UNAVAILABLE, QUERY_BUSY or SERVICE_UNAVAILABLE
+
+  /query/raw:
+    post:
+      summary: Answer a raw query about the fleet
+      description: >-
+        Takes one read-only SQL query and either a fleet selector or device ids. The query may
+        read the tables of the query sets of the caller's roles that allow raw queries, decided
+        for the tenant of each device. It is always live. People and agent accounts only. The
+        query limit of the caller's roles applies, and an audit record with the text is stored
+        before a device is asked. Requires osquery:execute with a presence tap. See the REST API
+        guide, "Questions about the fleet".
+      operationId: askFleetRawQuery
+      tags:
+        - Fleet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sql]
+              properties:
+                sql: {type: string, minLength: 1, maxLength: 8192, description: At most 8192 bytes of UTF-8.}
+                selector: {type: string, description: Give either selector or devices.}
+                devices:
+                  type: array
+                  maxItems: 10000
+                  items: {type: string}
+      responses:
+        '200':
+          $ref: '#/paths/~1query/post/responses/200'
+        '400':
+          description: INVALID_JSON, INVALID_TARGET, INVALID_SELECTOR or QUERY_REFUSED
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: SCRIPT_CANNOT_ASK, CALLER_CANNOT_ASK, NO_QUERY_ROLE, CROSS_TENANT or RAW_NOT_ALLOWED
+        '404':
+          description: A device is in a tenant the caller may not act on (STEWARD_NOT_FOUND)
+        '429':
+          description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
+        '503':
+          description: AUDIT_UNAVAILABLE, QUERY_BUSY, QUERY_NOT_CHECKED or SERVICE_UNAVAILABLE
 
   /rbac/permissions:
     get:
@@ -6065,8 +6126,8 @@ paths:
         '503':
           description: >-
             audit_failed (the change could not be audited; error says whether to reload the
-            trigger) or authorization_unavailable (the workflows the pinned version calls could
-            not be read). Also when tenant resolution or the permission check is not available.
+            trigger) or authorization_unavailable (the pinned version, or a workflow it calls,
+            could not be read). Also when tenant resolution or the permission check is not available.
           content:
             application/json:
               schema:
@@ -6098,7 +6159,7 @@ paths:
         - name: attention
           in: query
           description: Only triggers with this marker; any matches a trigger with at least one
-          schema: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run, any]}
+          schema: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run, any]}
         - name: tags
           in: query
           description: Comma-separated list
@@ -6286,8 +6347,8 @@ paths:
         '503':
           description: >-
             audit_failed (the change could not be audited; error says whether to reload the
-            trigger) or authorization_unavailable (the workflows the pinned version calls could
-            not be read). Also when tenant resolution or the permission check is not available.
+            trigger) or authorization_unavailable (the pinned version, or a workflow it calls,
+            could not be read). Also when tenant resolution or the permission check is not available.
           content:
             application/json:
               schema:
@@ -6594,8 +6655,8 @@ paths:
         '503':
           description: >-
             audit_failed (the change could not be audited; error says whether to reload the
-            trigger) or authorization_unavailable (the workflows the pinned version calls could
-            not be read). Also when tenant resolution or the permission check is not available.
+            trigger) or authorization_unavailable (the pinned version, or a workflow it calls,
+            could not be read). Also when tenant resolution or the permission check is not available.
           content:
             application/json:
               schema:
@@ -7319,7 +7380,7 @@ components:
         attention:
           type: array
           readOnly: true
-          items: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run]}
+          items: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run]}
           description: What an administrator must look at; computed on read
         status_reason:
           type: string
@@ -7327,7 +7388,8 @@ components:
           description: >-
             Computed on read. Why the trigger does not fire when status is error; on an active
             trigger, when and after how many failed starts error_handling stopped its schedule
-            (attention then has stopped)
+            (attention then has stopped), and, on the list and the read by ID, why a fire
+            finds no version to run (attention then has cannot_run); both when both hold
         last_fire:
           allOf:
             - $ref: '#/components/schemas/TriggerFireRecord'
@@ -7365,7 +7427,7 @@ components:
               readOnly: true
               description: >-
                 Publication state of the pinned version of an active trigger; absent for a
-                script's one-step workflow and a version that cannot be read
+                script's one-step workflow and a version that is not found or cannot be read
     TriggerFilter:
       type: object
       description: The filter the list applied, from its query parameters; an empty object when none
@@ -7378,7 +7440,7 @@ components:
           items: {type: string}
         created_after: {type: string, format: date-time}
         created_before: {type: string, format: date-time}
-        attention: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run, any]}
+        attention: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run, any]}
         limit: {type: integer}
         offset: {type: integer}
     TriggerScheduleConfig:
@@ -7571,7 +7633,8 @@ components:
           description: >-
             What the schedule does after a start that failed: pause and disable stop it on
             every node until the trigger is updated, claimed or enabled. Acts only on starts of
-            the schedule, not on webhook, SIEM and manual ones.
+            the schedule, not on webhook, SIEM and manual ones. A start refused with
+            authorization_unavailable does not stop it.
             notify is refused with notify_unsupported on every create and update; a trigger
             an earlier release stored with it is answered with continue, which is what it does.
             Empty in an answer when none was sent, which is the same as continue.
@@ -7586,7 +7649,8 @@ components:
           minimum: 0
           description: >-
             Failed starts of the schedule in a row that stop it, whatever on_error is; 0 or absent
-            sets no limit. Webhook, SIEM and manual starts do not count
+            sets no limit. Webhook, SIEM and manual starts, and starts refused with
+            authorization_unavailable, do not count
         current_consecutive_failures:
           type: integer
           readOnly: true

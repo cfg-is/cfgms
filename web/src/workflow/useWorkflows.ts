@@ -245,7 +245,7 @@ export interface TriggerItem {
   scope?: TriggerScope
   authorized_by?: string
   authorized_at?: string
-  /** Any of owner_unknown, not_pinned, stopped, cannot_run. */
+  /** Any of owner_unknown, not_pinned, stopped, schedule_off, cannot_run. */
   attention?: string[]
   /** Why the controller could not set the trigger up to fire (status error), or stopped its schedule. */
   status_reason?: string
