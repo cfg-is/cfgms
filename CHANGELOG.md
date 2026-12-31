@@ -136,7 +136,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the DNA that the controller holds (Epic #6542): one row for each of the profiles domain, private
   and public with the state `on`, `off` or `unknown`. No Windows device is contacted. A device
   whose steward does not report `host:firewall` has the outcome `no_data`. macOS devices are asked
-  live.
+  live. The steward no longer collects the attributes `windows_firewall_domain_profile`,
+  `windows_firewall_private_profile` and `windows_firewall_public_profile`: they never reached the
+  controller, so no selector could use them.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.

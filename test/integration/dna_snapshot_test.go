@@ -168,6 +168,5 @@ func TestDNASnapshotWindows(t *testing.T) {
 	requireNonEmpty(t, attrs, "local_user_count")
 	requireNonEmpty(t, attrs, "domain_joined")
 	requireNonEmpty(t, attrs, "av_products_detected")
-	requireNonEmpty(t, attrs, "windows_firewall_domain_profile")
 	checkPrivileged(t, attrs, "bitlocker_enabled", elevated)
 }
