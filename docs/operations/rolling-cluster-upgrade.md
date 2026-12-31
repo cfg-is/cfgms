@@ -191,6 +191,34 @@ record that revokes a person's workflow publications: a run it starts still veri
 revoked person's publications, and a revoke made through it revokes their triggers only.
 It still refuses a publication whose signer is disabled or lacks `workflow:publish`. See [Workflows: when the owner's access changes](../administration/workflows.md#when-the-owners-access-changes).
 
+### Steward tags during the rollout
+
+The nodes of a cluster share the steward tags in PostgreSQL. A node of a revision before that
+keeps the tags in the SQLite file at its own `storage.sqlite_path`. Each upgraded node adds the
+tags of its file to the shared ones when it starts, so keep that file until the node has started
+on the new revision.
+
+- Until a node has started on the new revision, the other nodes do not have the tags that were set
+  through it, and it does not have theirs. When you drain it, its stewards connect to other nodes, and
+  a role config that selects by such a tag is not in the configuration those nodes deliver or show in
+  `GET /api/v1/stewards/{id}/config`. It is in the configuration again when the drained node has
+  started on the new revision and the steward gets its configuration the next time. So upgrade the
+  drained node at once, finish the rollout, and only then change tags or role configs that select by
+  tag.
+- After each start, look in the service log for `Steward tags of this node differ from the shared
+  ones`. The entry has the steward ID and both lists. The stored list is the union of them, so a tag
+  that was removed on another node can be back: remove it with
+  `DELETE /api/v1/stewards/{id}/tags`. Tags that were set before a steward was moved to another tenant
+  are carried over too. The log entry `Carrying over the steward tags of this node` has the tags of
+  each steward that had none in PostgreSQL or had the same ones.
+- A node whose file cannot be read does not start. The error contains `tag store: cannot` and the name
+  of the file, and the steward ID when one row is the cause. Correct or delete that row of the table
+  `steward_tags` while the node is stopped, then start the node: it carries
+  over every row that is not carried over yet. Only when the file is not a readable database, move it away together with
+  its `-wal` and `-shm` files, start the node, and set the tags again through the API.
+- After a rollback to that revision a node uses the tags in its file: those it had when it was
+  upgraded. Tags set since are in PostgreSQL and are used again after the next upgrade.
+
 ### Workflow publications that bind called workflows
 
 A publication made on an upgraded node signs the version and content hash of every

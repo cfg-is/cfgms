@@ -532,3 +532,28 @@ func TestTagChangeTriggersConfigSync(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Len(t, cp.ReceivedIDs(), 2, "removing an absent tag must not sync")
 }
+
+// The tags are shared by the nodes of a cluster, so a steward whose recorded tenant cannot
+// be read is refused although this node has an entry for it.
+func TestStewardTags_UnreadableRecordedTenantIsRefused(t *testing.T) {
+	const id = "s-unreadable-tenant"
+	server := setupTagServer(t)
+	records := newTestSQLiteStewardStore(t)
+	server.controllerService.SetStewardStore(records)
+	apiKey := NewEphemeralTestKey(t, server, []string{"steward:tag:write", "steward:tag:read"}, "test-tenant", 5*time.Minute)
+	addTagTestSteward(t, server, id, "test-tenant")
+	require.NoError(t, server.tagStore.Set(context.Background(), id, []string{"prod"}))
+
+	path := "/api/v1/stewards/" + id + "/tags"
+	require.Equal(t, http.StatusOK, doTagRequest(server, http.MethodGet, path, apiKey, nil).Code)
+	require.NoError(t, records.Close())
+
+	for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+		rec := doTagRequest(server, method, path, apiKey, map[string]interface{}{"tags": []string{"prod", "web"}})
+		assert.Equal(t, http.StatusInternalServerError, rec.Code, "%s: %s", method, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "INTERNAL_ERROR", method)
+		tags, err := server.tagStore.Get(context.Background(), id)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"prod"}, tags, method)
+	}
+}

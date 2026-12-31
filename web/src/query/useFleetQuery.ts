@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// Copyright 2026 Jordan Ritz
+
+/*
+ * Questions about the fleet (Issue #6542).
+ *
+ *   GET  /api/v1/query/kinds → useQueryKinds (the fact kinds this account may ask, and the operators)
+ *   POST /api/v1/query       → useFleetQuestion (Strong assurance with a presence tap)
+ *
+ * apiFetch and StepUpModal handle the presence tap and the tenant crossing. A
+ * cancelled one comes back as the original 401, which is the 'cancelled' failure.
+ *
+ * Security A9.1: host names, cells and reasons come from devices. Every wire value
+ * is coerced here and rendered as JSX text only. No entry of the answer is dropped:
+ * an unreadable entry or an unknown outcome is shown as failed.
+ */
+import { useCallback, useEffect, useState } from 'react'
+import { apiFetch, unwrapEnvelope } from '../api/client.ts'
+
+const kindsPath = '/api/v1/query/kinds'
+const queryPath = '/api/v1/query'
+
+export interface FactKind {
+  name: string
+  description: string
+  source: string
+  columns: string[]
+}
+
+export interface Kinds {
+  kinds: FactKind[]
+  operators: string[]
+}
+
+export interface QueryFilter {
+  column: string
+  op: string
+  value: string
+}
+
+/** A question names its devices by a selector or, to narrow an answer, by their ids. */
+export type Question = { kind: string; filters: QueryFilter[] } & ({ selector: string } | { devices: string[] })
+
+const outcomes = ['answered', 'partial', 'not_reached', 'not_available', 'no_data', 'failed', 'refused'] as const
+export type Outcome = (typeof outcomes)[number]
+
+export interface DeviceAnswer {
+  deviceId: string
+  hostname: string
+  tenantId: string
+  outcome: Outcome
+  observedAt: string
+  lastSeen: string
+  reason: string
+  rows: Map<string, string>[]
+}
+
+export interface Answer {
+  source: string
+  columns: string[]
+  askedAt: string
+  unknownIds: number
+  devices: DeviceAnswer[]
+}
+
+function str(value: unknown): string {
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
+  return typeof value === 'string' ? value : ''
+}
+
+function record(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+}
+
+function list(value: unknown): unknown[] {
+  return Array.isArray(value) ? value : []
+}
+
+function strings(value: unknown): string[] {
+  return list(value).filter((v): v is string => typeof v === 'string' && v !== '')
+}
+
+export function parseKinds(data: unknown): Kinds {
+  const payload = record(data)
+  if (!Array.isArray(payload.kinds)) throw new Error('unexpected response shape')
+  const kinds = payload.kinds.map((item): FactKind => {
+    const k = record(item)
+    return {
+      name: str(k.name),
+      description: str(k.description),
+      source: str(k.source),
+      columns: strings(list(k.columns).map((c) => record(c).name)),
+    }
+  })
+  return { kinds: kinds.filter((k) => k.name !== ''), operators: strings(payload.operators) }
+}
+
+function parseDevice(item: unknown): DeviceAnswer {
+  const d = record(item)
+  const outcome = outcomes.find((o) => o === d.outcome)
+  const reason = str(d.reason)
+  return {
+    deviceId: str(d.device_id),
+    hostname: str(d.hostname),
+    tenantId: str(d.tenant_id),
+    outcome: outcome ?? 'failed',
+    observedAt: str(d.observed_at),
+    lastSeen: str(d.last_seen),
+    reason: outcome === undefined ? reason || 'the controller sent no outcome this page knows' : reason,
+    rows: list(d.rows).map((row) => new Map(Object.entries(record(row)).map(([k, v]) => [k, str(v)]))),
+  }
+}
+
+export function parseAnswer(data: unknown): Answer {
+  const payload = record(data)
+  if (!Array.isArray(payload.devices)) throw new Error('unexpected response shape')
+  const unknown = record(payload.summary).unknown_ids
+  return {
+    source: str(payload.source),
+    columns: strings(payload.columns),
+    askedAt: str(payload.asked_at),
+    unknownIds: typeof unknown === 'number' && unknown > 0 ? unknown : 0,
+    devices: payload.devices.map(parseDevice),
+  }
+}
+
+/** The code and message of a refusal; empty when the body has none. */
+async function refusal(response: Response): Promise<{ code: string; message: string }> {
+  const error = record(record(await response.json().catch(() => null)).error)
+  return { code: str(error.code), message: str(error.message) }
+}
+
+export type KindsState =
+  | { phase: 'loading' }
+  | { phase: 'no-role'; message: string }
+  | { phase: 'error'; message: string }
+  | ({ phase: 'ready' } & Kinds)
+
+async function loadKinds(): Promise<KindsState> {
+  const response = await apiFetch(kindsPath)
+  if (!response.ok) {
+    const { code, message } = await refusal(response)
+    if (code === 'NO_QUERY_ROLE') return { phase: 'no-role', message }
+    return { phase: 'error', message: message || `GET ${kindsPath} — ${response.status}` }
+  }
+  const kinds = parseKinds(unwrapEnvelope<unknown>(await response.json()))
+  return kinds.kinds.length === 0 ? { phase: 'no-role', message: '' } : { phase: 'ready', ...kinds }
+}
+
+export function useQueryKinds(): { state: KindsState; retry: () => void } {
+  const [attempt, setAttempt] = useState(0)
+  const [outcome, setOutcome] = useState<{ attempt: number; state: KindsState } | null>(null)
+
+  useEffect(() => {
+    let cancelled = false
+    loadKinds()
+      .catch((): KindsState => ({ phase: 'error', message: `GET ${kindsPath} — request failed` }))
+      .then((state) => {
+        if (!cancelled) setOutcome({ attempt, state })
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [attempt])
+
+  return {
+    state: outcome?.attempt === attempt ? outcome.state : { phase: 'loading' },
+    retry: useCallback(() => setAttempt((n) => n + 1), []),
+  }
+}
+
+export interface Failure {
+  /** The HTTP status; 0 when there was no usable response. */
+  status: number
+  message: string
+  /** Seconds of the Retry-After header of a 429; 0 when absent. */
+  retryAfter: number
+}
+
+export type AskState =
+  | { phase: 'idle' }
+  | { phase: 'asking' }
+  | ({ phase: 'failed' } & Failure)
+  | { phase: 'done'; answer: Answer; question: Question; seq: number }
+
+async function postQuestion(question: Question): Promise<Answer | Failure> {
+  const response = await apiFetch(queryPath, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(question),
+  })
+  if (!response.ok) {
+    return {
+      status: response.status,
+      message: (await refusal(response)).message || `POST ${queryPath} — ${response.status}`,
+      retryAfter: Math.max(0, Number(response.headers.get('Retry-After')) || 0),
+    }
+  }
+  return parseAnswer(unwrapEnvelope<unknown>(await response.json()))
+}
+
+export function useFleetQuestion(): { state: AskState; ask: (question: Question) => Promise<void> } {
+  const [state, setState] = useState<AskState>({ phase: 'idle' })
+  const ask = useCallback(async (question: Question) => {
+    setState({ phase: 'asking' })
+    try {
+      const result = await postQuestion(question)
+      setState(
+        'devices' in result
+          ? { phase: 'done', answer: result, question, seq: Date.now() }
+          : { phase: 'failed', ...result },
+      )
+    } catch {
+      setState({ phase: 'failed', status: 0, message: `POST ${queryPath} — no usable answer`, retryAfter: 0 })
+    }
+  }, [])
+  return { state, ask }
+}

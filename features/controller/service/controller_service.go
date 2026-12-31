@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -224,10 +226,6 @@ type ControllerService struct {
 	// Tags are controller-owned and survive DNA refreshes.  Wired in via
 	// SetTagStore following the late-wiring idiom; nil until wired.
 	tagStore *tagstore.Store
-
-	// tagsNodeLocal is set when tagStore holds only the tags that were set through this
-	// node of a deployment with several nodes (SetTagsNodeLocal).
-	tagsNodeLocal bool
 
 	// clockSkewWarnThreshold is the absolute clock offset above which
 	// RecordHeartbeat logs a warning (Issue #4539). Guarded by s.mu.
@@ -1341,6 +1339,22 @@ func (s *ControllerService) GetStewardCount() int {
 func (s *ControllerService) GetStewardInfo(stewardID string) (*StewardInfo, bool) {
 	info, exists, _ := s.stewardInfoChecked(context.Background(), stewardID)
 	return info, exists
+}
+
+// CheckStewardTenant returns an error when an entry of stewardID on this node does not
+// confirm that the steward belongs to tenantID: the recorded tenant cannot be read, or it is
+// another one. A caller that authorized the steward with the tenant of GetStewardInfo uses it
+// before it acts on data that all nodes share. A steward without an entry is no error: its
+// tenant comes from its record alone.
+func (s *ControllerService) CheckStewardTenant(ctx context.Context, stewardID, tenantID string) error {
+	info, exists, err := s.stewardInfoChecked(ctx, stewardID)
+	if err != nil {
+		return err
+	}
+	if exists && info.TenantID != tenantID {
+		return errors.New("the steward is recorded in another tenant than the access check used")
+	}
+	return nil
 }
 
 // stewardInfoChecked is GetStewardInfo for a caller that must not act on a tenant the
@@ -2749,24 +2763,14 @@ func (s *ControllerService) TagStore() *tagstore.Store {
 	return s.tagStore
 }
 
-// SetTagsNodeLocal says whether the tag store holds only the tags that were set through
-// this node, while other nodes of the deployment hold tags of their own. Role selection
-// (stewardTagsKnown) then does not take the store's answer for the tags of a steward that
-// has no registry entry on this node.
-func (s *ControllerService) SetTagsNodeLocal(nodeLocal bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.tagsNodeLocal = nodeLocal
-}
-
 // stewardTagsKnown reports whether a role that selects by tag can be decided for info on
 // this node. For a steward known only from its durable record it cannot when there is no
-// tag store or the store holds the tags of this node only: the steward's tags may have been
-// set through another node.
+// tag store: the steward's tags may have been set through another node. A node of a
+// cluster has the store that all nodes share.
 func (s *ControllerService) stewardTagsKnown(info *StewardInfo) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return !info.recordOnly || (s.tagStore != nil && !s.tagsNodeLocal)
+	return !info.recordOnly || s.tagStore != nil
 }
 
 // liveStewardsSnapshot returns a copy-on-read snapshot of every steward
@@ -3031,6 +3035,7 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) ([]*StewardIn
 	liveSnap := s.liveStewardsSnapshot()
 	src := s.loadFleetSources(ctx)
 	allDevices := src.deviceUnion(liveSnap)
+	src.tags = s.fleetTags(ctx, allDevices)
 	faults := fleetReadFaults{sources: src.faults, recordsUnread: src.recordsUnread}
 
 	result := make([]*StewardInfo, 0, len(allDevices))
@@ -3062,7 +3067,7 @@ func (s *ControllerService) liveFleetEntry(ctx context.Context, src fleetSources
 		return nil
 	}
 	rec := src.stewardByID[live.ID]
-	entry.Tags = s.fleetTagsCopy(live.ID, entry.Tags)
+	entry.Tags = src.tagsCopy(live.ID, entry.Tags)
 	entry.Status = FleetStatus(live.Status, live.LastContact, rec)
 	entry.UseRecordedHeartbeat(rec)
 	return &entry
@@ -3101,7 +3106,7 @@ func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSour
 
 	entry := facts.stewardInfo(deviceID, dna)
 	entry.UseRecordedHeartbeat(src.stewardByID[deviceID])
-	entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
+	entry.Tags = src.tagsCopy(deviceID, entry.Tags)
 	return entry, readOK
 }
 
@@ -3116,6 +3121,8 @@ type fleetSources struct {
 	stewardByID       map[string]*business.StewardRecord
 	faults            int
 	recordsUnread     bool
+	// tags are the controller-side tag entries of the listed devices (fleetTags).
+	tags map[string]tagstore.Tagged
 }
 
 // recordedTenant returns the tenant of deviceID by the shared rule (stewardTenant).
@@ -3202,19 +3209,26 @@ func (s *ControllerService) latestDNAForFleet(ctx context.Context, deviceID stri
 	return record.DNA, record.StoredAt, record.Status, record.TenantID, true
 }
 
-// fleetTagsCopy returns a copy of the controller-side tags for deviceID, or
-// current unchanged when there is no tag store or the device has no tags.
-func (s *ControllerService) fleetTagsCopy(deviceID string, current []string) []string {
-	if s.tagStore == nil {
-		return current
+// fleetTags reads the controller-side tags of devices in one call. Without a tag store,
+// or when it cannot be read, no device has tags; a failed read is not a fleet fault.
+func (s *ControllerService) fleetTags(ctx context.Context, devices map[string]struct{}) map[string]tagstore.Tagged {
+	tags, err := s.StoredTagsOf(ctx, slices.Collect(maps.Keys(devices)))
+	if err != nil {
+		s.logger.Warn("ListFleetStewards: failed to read steward tags",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil
 	}
-	tags := s.tagStore.TagsFor(deviceID)
+	return tags
+}
+
+// tagsCopy returns a copy of the controller-side tags of deviceID, or current unchanged
+// when the device has no tags or its entry cannot be read.
+func (src fleetSources) tagsCopy(deviceID string, current []string) []string {
+	tags := src.tags[deviceID].Tags
 	if len(tags) == 0 {
 		return current
 	}
-	tagsCopy := make([]string, len(tags))
-	copy(tagsCopy, tags)
-	return tagsCopy
+	return slices.Clone(tags)
 }
 
 // registryFacts are the facts a registry entry built from storage takes from

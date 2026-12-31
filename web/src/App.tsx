@@ -36,7 +36,8 @@
  *   /automation/grants → AppShell layout → AutomationGrantsView (Issue #5855)
  *   /directory/users, /directory/groups → AppShell layout → UsersPage / GroupsPage (Issue #5565)
  *   /directory/credentials → AppShell layout → CredentialsPage (Issue #5566)
- *   /osquery         → AppShell layout → OsqueryView (Issue #5460)
+ *   /query           → AppShell layout → QueryView (Issue #6542)
+ *   /osquery         → redirect to /query
  *   /hyperv/profiles → AppShell layout → ProfilesView (Issue #5461)
  *   /cases           → AppShell layout → CaseListView (Story #3614)
  *   /cases/:id       → AppShell layout → CockpitView (Story #3608)
@@ -64,7 +65,7 @@
  * confirmation screen re-derives RequireAuth's own guard condition locally rather
  * than being wrapped by it, for the identical reason /login/confirm does.
  */
-import { Routes, Route } from 'react-router'
+import { Routes, Route, Navigate } from 'react-router'
 import BillingReportView from './billing/BillingReportView.tsx'
 import { AuthProvider, RequireAuth } from './auth/AuthContext.tsx'
 import AppShell from './shell/AppShell.tsx'
@@ -96,7 +97,7 @@ import EmailDeliveryView from './tenants/EmailDeliveryView.tsx'
 import InstallerPage from './installer/InstallerPage.tsx'
 import ApiKeysView from './apikeys/ApiKeysView.tsx'
 import AutomationGrantsView from './automation/AutomationGrantsView.tsx'
-import OsqueryView from './osquery/OsqueryView.tsx'
+import QueryView from './query/QueryView.tsx'
 import ProfilesView from './hyperv/ProfilesView.tsx'
 import CockpitView from './cockpit/CockpitView.tsx'
 import CaseListView from './cockpit/CaseListView.tsx'
@@ -155,7 +156,8 @@ function App() {
                   <Route path="directory/users" element={<UsersPage />} />
                   <Route path="directory/groups" element={<GroupsPage />} />
                   <Route path="directory/credentials" element={<CredentialsPage />} />
-                  <Route path="osquery" element={<OsqueryView />} />
+                  <Route path="query" element={<QueryView />} />
+                  <Route path="osquery" element={<Navigate to="/query" replace />} />
                   <Route path="hyperv/profiles" element={<ProfilesView />} />
                   <Route path="cases" element={<CaseListView />} />
                   <Route path="cases/:id" element={<CockpitView />} />
