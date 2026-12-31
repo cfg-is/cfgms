@@ -426,6 +426,38 @@ func (s *DatabaseStewardStore) SetHealthReasons(ctx context.Context, stewardID s
 	return tx.Commit()
 }
 
+// RecordConnectionFailure replaces the reason set of a steward that never connected.
+// The condition is part of the UPDATE, so it cannot go stale.
+func (s *DatabaseStewardStore) RecordConnectionFailure(ctx context.Context, stewardID string, reason business.HealthReasonRecord) (bool, error) {
+	tenantID, err := s.fetchStewardTenant(ctx, stewardID)
+	if err != nil {
+		return false, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("database: failed to begin record connection failure tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := setTenantLocal(ctx, tx, tenantID); err != nil {
+		return false, fmt.Errorf("database: failed to set tenant context: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE steward_records SET health_reasons = $2
+		WHERE id = $1 AND status = $3 AND last_heartbeat_at IS NULL`,
+		stewardID, encodeHealthReasons([]business.HealthReasonRecord{reason}), string(business.StewardStatusRegistered))
+	if err != nil {
+		return false, fmt.Errorf("database: failed to record connection failure for steward %s: %w", stewardID, err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("database: failed to commit connection failure: %w", err)
+	}
+	return n > 0, nil
+}
+
 // SetLauncherIdentity replaces the launcher report (version, hash, change
 // status, declared version and placement status) on the record.
 func (s *DatabaseStewardStore) SetLauncherIdentity(ctx context.Context, stewardID string, r business.LauncherReport) error {

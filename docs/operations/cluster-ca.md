@@ -290,6 +290,11 @@ root while one intermediate was active continues to trust leaves issued under a 
 intermediate with no re-enrollment, because the steward's permanently-pinned trust anchor is
 always the root, never an intermediate.
 
+Controller nodes compare the issuer of each other's certificates, and a node loads the
+intermediate at start. Restart all nodes after a rotation: between a node with the old and one
+with the new intermediate a live query is `failed`, and a forwarded command of an operator is
+delivered as an automated one.
+
 ## Single-Node Deployments
 
 Set `ha.mode: single` (or omit `ha`) and leave `certificate.cluster_ca` unconfigured.

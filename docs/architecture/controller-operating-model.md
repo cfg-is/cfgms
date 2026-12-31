@@ -794,7 +794,7 @@ An authenticated connect to any node makes a `registered` or `lost` record `acti
 - **The stale callback.** The heartbeat monitor of a node reports a steward that the node has served and has not heard from for 60 seconds. The callback then reads the record. A record with a newer heartbeat means that a peer node serves the steward, and nothing is written. When the record cannot be read, nothing is written either.
 - **The lost sweep** (`heartbeat.LostSweep`). Every 30 seconds it judges all `active` records, so it also marks a steward that was silent before the controller started or whose serving node stopped, and one the callback could not decide. In a cluster only the node with lease-backed authority (`HasLeadership()`) sweeps, and no node does in blue-green mode, which has no such authority; a single node always sweeps. A node does not sweep in the first 6 minutes after it starts: the 5-minute cap of the steward's reconnect backoff plus the 60-second threshold. A restart of a single node, or of all nodes of a cluster, therefore does not show the fleet as lost while the stewards reconnect. When one node of a cluster stops or restarts, the other nodes keep judging: a steward of that node is `lost` once it has been silent for 60 seconds, until it connects again.
 
-**When a connected steward shows `lost`**: an authenticated connect is written to the record as a heartbeat (`EnsureSteward`; not for a `tampered` steward), so a steward that moves to another node within 60 seconds stays `active`, and one that was away for longer is `active` from the moment it connects. The record of a connected steward becomes `lost` only in these cases, and its next heartbeat write makes it `active` again:
+**When a connected steward shows `lost`**: an authenticated connect is written to the record as a heartbeat (`EnsureSteward`; for a `tampered` steward only while the record holds no heartbeat), so a steward that moves to another node within 60 seconds stays `active`, and one that was away for longer is `active` from the moment it connects. The record of a connected steward becomes `lost` only in these cases, and its next heartbeat write makes it `active` again:
 
 - A heartbeat or a connect reaches the record between a writer's read of the record and its write of `lost`. The two are separate store calls.
 - The record itself passes 60 seconds. A node writes a heartbeat to the record only when its last write for that steward is at least 30 seconds old, so a missed heartbeat or a failed write can leave a connected steward's record that old.
@@ -871,14 +871,14 @@ The controller replaces a steward's DNA wholesale on every `DNARefreshLoop` cycl
 - **Time of the change:** a steward without a shared entry gets the time of its row in the file, or the current time when that time cannot be read. A list that the union does not change keeps its time.
 - **The rows of the file are not changed,** so that a rollback to a build that reads it finds its tags.
 - **Failure:** the controller does not start when a row cannot be read or stored. The error names the file and, for a single row, the steward.
-- **Tenant of the steward:** the tag routes of a cluster node answer `500 INTERNAL_ERROR` when the node has a registry entry for the steward and cannot read its recorded tenant: the entry can name a tenant that the steward has left, and a change would apply on every node. A single node uses the tenant of its entry.
+- **Tenant of the steward:** the tag routes of a cluster node answer `500 INTERNAL_ERROR` to a caller allowed in the tenant of the node's registry entry when the recorded tenant of the steward cannot be read: the entry can name a tenant that the steward has left, and a change would apply on every node. A single node then uses the tenant of its entry.
 
 **API:**
 - `Set(ctx, stewardID, []string) error` — replace the full tag list (validates format, rejects duplicates)
 - `Get(ctx, stewardID) ([]string, error)` — returns empty slice when no tags exist (not an error)
 - `Delete(ctx, stewardID) error` — remove the entry (idempotent)
 - `Update(ctx, stewardID, fn) ([]string, error)` — change the list in one transaction
-- `TaggedFor(ctx, []string) (map[string]Tagged, error)` — the entries of many stewards in one query, each with the time of its last write
+- `TaggedFor(ctx, []string) (map[string]Tagged, error)` — the entries of many stewards in one query, each with the time of its last write; an entry that cannot be decoded is marked `Unreadable`
 
 ### Session Token Store (Issue #2774)
 
@@ -905,7 +905,7 @@ Revocation therefore takes effect at admission even while the steward record sta
 
 Every other steward stream on the shared gRPC server (BulkTransfer, FetchModuleBundle, LogStream, OsqueryQuery, SyncConfig, SyncDNA, TelemetryStream, Terminal) is covered by a stream interceptor installed in `Server.Start` (Issue #5370). It makes the same two checks at admission, the certificate serial through `cert.Manager.IsRevoked` and the record status through `IsApproved`: a revoked serial or a status that is not admitted is refused with `codes.PermissionDenied`, a lookup error with `codes.Unavailable` (fail closed) unless the other check refuses. A stream without a client certificate is refused too, with gRPC status code 16. While the stream is open the interceptor repeats both checks every 30 seconds and ends the stream once one of them refuses: the client sees `PermissionDenied`, and the handler ends with the stream, also one that waits for the steward to send or to read. A transient lookup error during a re-check keeps the stream open and is retried on the next tick. ControlChannel is skipped by the interceptor because the provider already checks it. No handler of these streams decides itself whether the status is admitted; `CheckStewardPull` decides what an admitted steward may pull.
 
-**Live queries.** The controller keeps the newest `OsqueryQuery` stream of each steward (`features/controller/osquery`). A newer stream of the same steward ends the older one, and queries that wait on the older one end as disconnected. `QuerySteward` sends a checked query to one steward and waits at most 10 seconds for its answer. When the certificate of the steward is revoked, or its record has a status that is not admitted, the interceptor ends the context of its stream, and the handler ends with it. The rows of all answers to one question share 32 MiB, of which one steward gets at most 8 MiB; rows that no longer fit are left out and the answer is partial. One node answers at most 8 live questions at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. The streams are held per controller node: a steward that is connected to another node is `not_connected` for a query on this one. [The osquery module](modules/osquery.md) describes the way of a query.
+**Live queries.** The controller keeps the newest `OsqueryQuery` stream of each steward (`features/controller/osquery`). A newer stream of the same steward ends the older one, and queries that wait on the older one end as disconnected. `QuerySteward` sends a checked query to one steward and waits at most 10 seconds for its answer. When the certificate of the steward is revoked, or its record has a status that is not admitted, the interceptor ends the context of its stream, and the handler ends with it. The rows of all answers to one question share 32 MiB, of which one steward gets at most 8 MiB; rows that no longer fit are left out and the answer is partial. One node answers at most 8 live questions at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. Each stream is held by the one controller node the steward is connected to. In a cluster, a node without the stream finds that node in the steward-routing table and asks it with `RunLiveQuery` of the [internal delivery RPC](#cluster-command-delivery--routing-table--internal-rpc--outbox-adr-031-decision-3-issue-3764). This needs `internal_delivery_listen_addr` on every node. [The osquery module](modules/osquery.md) describes the way of a query.
 
 Unary steward RPCs other than `Register` (whose certificate the provider already checks, and whose answer carries no certificate or configuration) — `Ping` and the secret-bearing `IssueInitialCredential` (Issue #5555) — are covered by a unary interceptor installed alongside the stream interceptor. It applies the same admission check before the handler runs: a revoked serial or a status that is not admitted is refused with `codes.PermissionDenied`, a lookup error with `codes.Unavailable` (fail closed), and a call without a client certificate with gRPC status code 16. Unary calls are short-lived, so there is no re-check.
 
@@ -1327,9 +1327,11 @@ For each steward, the controller tracks:
 A full sync of DNA fragments, or a DNA change event that carries them, sets the aggregate root that
 the controller node expects in the steward's heartbeats. When the store write of that DNA fails, the
 node logs the write error and expects no root (`ForgetExpectedDNAHash`), so any well-formed root in a
-later heartbeat to that node counts as a mismatch, which requests a full sync. While syncs keep failing, a root that stays the same is
-requested once in the sync-request interval (2 minutes by default) and a changed root at once. Until
-a sync is stored, the stored DNA can be older than the device.
+later heartbeat to that node counts as a mismatch, which requests a full sync. When two syncs of one
+steward end together on a node, the result of the last accepted one counts. While syncs keep
+failing, a root that stays the same is requested once in the sync-request interval (2 minutes by
+default) and a changed root at once. Until a sync is stored, the stored DNA can be older than the
+device.
 
 Every committed DNA fragment set (full sync or partial-sync delta) is also written
 into the entity graph by `pkg/entitygraph/writers/dnasync.Writer`, chained onto
@@ -1951,7 +1953,21 @@ of which node that is:
   peers, so the node that delivered the command records the completion in the
   [command signals](../operations/service-level-signals.md#limits). The call
   feeds only that recording; it delivers nothing and is not passed on by the
-  node that receives it.
+  node that receives it. The third call, `RunLiveQuery`, runs one
+  [live query](modules/osquery.md#a-query-in-a-cluster) on a steward whose query
+  stream the receiving node holds.
+
+  Each call is made with a client certificate that the calling node makes for
+  itself at start. Its CommonName is the cluster node ID and it carries the cluster
+  node marker (`cert.SetClusterNodeMarker`, OID `1.3.6.1.4.1.99999.1.5`), which no
+  other certificate gets. The key of the certificate is in memory only. The receiving
+  node takes a call when the CommonName is the ID of a cluster node and the certificate
+  is not one of a steward or an operator (admin, root scope, payload signing or bound to
+  an account). `RunLiveQuery` and the operator origin of a forwarded command also need
+  the marker, and the signing CA of the cluster as the direct issuer. A command without
+  its operator origin is delivered as an automated one, so a locked-down steward does
+  not get it. A node reads the cluster membership in at most 2 seconds; when it cannot,
+  it knows itself only and refuses the other nodes until a read works.
 
 `pkg/controlplane/internaldelivery.ClusterAwareSender` wraps the node-local
 `ControlPlaneProvider` (the grpc/memory `SendCommand`/`FanOutCommand`

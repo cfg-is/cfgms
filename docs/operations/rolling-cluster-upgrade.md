@@ -201,10 +201,11 @@ on the new revision.
 - Until a node has started on the new revision, the other nodes do not have the tags that were set
   through it, and it does not have theirs. When you drain it, its stewards connect to other nodes, and
   a role config that selects by such a tag is not in the configuration those nodes deliver or show in
-  `GET /api/v1/stewards/{id}/config`. It is in the configuration again when the drained node has
-  started on the new revision and the steward next gets its configuration from an upgraded node. So upgrade the
-  drained node at once, finish the rollout, and only then change tags or role configs that select by
-  tag.
+  `GET /api/v1/stewards/{id}/config`. (For a steward that is not attached to it, a node that is not
+  upgraded yet can answer that read with `500` instead.) It is in the configuration again when the
+  drained node has started on the new revision and the steward next gets its configuration from an
+  upgraded node. So upgrade the drained node at once, finish the rollout, and only then change tags
+  or role configs that select by tag.
 - After each start, look in the service log for `Steward tags of this node differ from the shared
   ones`. The entry has the steward ID and both lists. The stored list is the union of them, so a tag
   that was removed on another node can be back: remove it with

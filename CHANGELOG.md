@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- A steward that registered but never opened its control connection says so (Epic #7531):
+  `cfg steward list`, `cfg steward status`, the web console and the API show it as never connected,
+  with the time it registered and how long it has waited. While HTTPS reaches the controller, the
+  steward reports why its control connection fails, for example a port that does not answer, and
+  that reason shows with the time of the last attempt. State and reason go away when it connects.
 - `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
   module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
   account on Linux, and the installer registration on Windows and macOS. The device's identity goes
@@ -34,6 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web Scripts view publishes a script version into your own tenant's library with one
   passkey tap: **Publish a script version**, or **Publish a new version of** a selected script.
   `cfg` is not needed.
+- Live questions no longer end with an error on every Windows device (Epic #6542): the steward passes
+  only flags that the osquery of the platform knows. `osquery-release bundle` refuses a binary that does not hold the name of each
+  flag the module passes.
+- In these cases a device has the outcome `not_available` with a reason, and no rows, because it
+  cannot tell the live fact (Epic #6542): `firewall_state` where Windows Security Center or macOS gives
+  no state, `security_products` where Windows Security Center names no product (it does not exist on
+  Windows Server), `disk_encryption` where Windows names no BitLocker volume, and on Linux `software`
+  without a dpkg or rpm package and `services` without a systemd service. A volume whose encryption
+  macOS cannot tell has an empty `encrypted`. The state of `security_products` on macOS is `unknown`
+  when osquery gives none. On Windows `network_interfaces` gives the name
+  of an adapter, not its index, `dns` gives the servers without the DNS suffixes, and `routes` gives
+  the gateway of an IPv4 route only for a default route.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a closed
   or risky table (97 tables, and more on one platform) or an unreviewed table is refused with the
@@ -97,6 +114,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   times that limit of target devices, the controller stores a critical `fleet.question_alarm`
   audit record, writes a warning to its log and mails the administrator contacts of the
   account's tenant with the email settings of the controller. The questions are not stopped.
+- A live question reaches a device that is connected to another controller node of a cluster
+  (Epic #6542). This holds for `POST /api/v1/query` with a live kind and for
+  `POST /api/v1/osquery/query`. It needs `internal_delivery_listen_addr` on every node.
+  When the other node cannot be asked, the device has the outcome `failed` with that reason.
+  The reason text of `not_reached` is now "no connection of the device for live questions was
+  found".
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -333,6 +356,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The controller refuses an installer upload for any tenant but the root tenant with
+  `403 INSTALLER_UPLOAD_ROOT_ONLY` (Issue #7458). The public download serves only the root
+  tenant's installers, so such an upload was stored and never served. Listing, reading and
+  deleting what a tenant stored before still work.
 - The controller removes a historical DNA record of a device when it is older than 90 days, or when
   the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
   same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
@@ -493,6 +520,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   held for up to 30 seconds and then judged; any other connection is closed unread. The first
   refusal of a run is logged at warning level with the execution ID, later ones at debug level.
   The rule does not protect a `logged_in_user` run from the session user's own processes.
+- A controller node in a cluster marks the client certificate it makes for its calls to the other
+  nodes. A command of an operator that one node forwards to another keeps its operator only when
+  the calling node has such a certificate (Issue #6542). Upgrading: until every node of the cluster
+  runs the new version, an operator's command to a locked-down device can be refused when it goes
+  through a node of the version before. Commands to other devices are not affected.
+- The REST API issues no certificate for a steward (`POST /api/v1/certificates/provision`) or for an
+  operator with the ID of a controller cluster node as its name: the answer is 403 `FORBIDDEN`,
+  or 503 `SERVICE_UNAVAILABLE` when the cluster membership cannot be read (Issue #6542). The
+  command `controller bootstrap-admin` on the controller host does not check the name. A
+  collected operator certificate without a marker carries the ID of its account.
+- A device in the answer of `POST /api/v1/query` is `failed`, with a reason that ends with "the
+  query could not be checked, try again", when the controller could not check the query of its
+  platform, for example within the time limit of the check (Issue #6542).
 - `logged_in_user` scripts on Linux and macOS run the interpreter directly with the user's UID,
   primary GID and supplementary groups instead of through `sudo -u`, and a console account with
   UID 0 is refused. The script's environment is an allowlisted base (`PATH`, `LANG`, `LC_*`, `TZ`,
@@ -633,14 +673,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The nodes of a controller cluster share the tags of stewards (Issue #7477). Each node kept the tags
   that were set through it in its own SQLite file, so a role config that selects by tag was only in
   the configuration that this node resolved. The tags are now in the shared PostgreSQL database. When
-  a cluster node starts, it adds the tags of its file to the shared ones and logs a warning for
-  each steward whose lists differ at that time; it does not start when it cannot read them. See the
+  a cluster node starts, it adds the tags of its file that it has not added yet to the shared ones,
+  and logs a warning for each steward whose shared list was another one; it does not start when it
+  cannot read them. See the
   [rolling upgrade runbook](docs/operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
   A single-node controller keeps its tags in its SQLite file.
 - A controller node that could not store a steward's full DNA sync requests the DNA again at a later
   heartbeat that the steward sends to it (Issue #7477). Such a sync counted as stored, so the stored
-  DNA could stay older than the device until a later sync was stored. A controller node that knows the steward only from its durable record reads the
-  stored DNA.
+  DNA could stay older than the device until a later sync was stored. A controller node that knows
+  the steward only from its durable record reads the stored DNA.
 - A controller node answers the configuration reads of a steward that is attached to another node
   (Issue #7477). A node that knew
   a steward only from its durable record, for example because it is attached to another node,
@@ -652,7 +693,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fail with 500, and the pull with an error that leaves the steward's configuration in force, when
   the node cannot know which cluster policies and role configs apply: no DNA attributes of the
   steward are stored, or a role config that can apply to it selects by tag (`tag:` or `dna.tags:`)
-  and the controller is a cluster or the node has no tag store.
+  and the node has no tag store.
 - A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
   an approval step continued when the approval was approved later. The cancel now closes the
   approval, which then takes no decision (`409`), and an approval that is still pending for a run

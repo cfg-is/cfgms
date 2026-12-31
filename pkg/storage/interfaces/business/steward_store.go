@@ -150,8 +150,8 @@ type StewardRecord struct {
 	LastSeen time.Time `json:"last_seen"`
 
 	// LastHeartbeatAt is the time of the last heartbeat or authenticated connect that a
-	// controller node recorded (UpdateHeartbeat). A connect of a tampered steward is not
-	// recorded.
+	// controller node recorded (UpdateHeartbeat). A connect of a tampered steward is
+	// recorded only while no time is held.
 	// Distinct from LastSeen: a steward may be visible (last_seen recent) without sending heartbeats.
 	LastHeartbeatAt time.Time `json:"last_heartbeat_at"`
 
@@ -222,6 +222,47 @@ type StewardRecord struct {
 	// LastRun is the result of the latest configuration run the steward
 	// reported, or nil when none was recorded. Written only by RecordRun.
 	LastRun *StewardRunResult `json:"last_run,omitempty"`
+}
+
+// NeverConnected reports whether the steward registered and has had no connection recorded
+// since: the record is registered and holds no LastHeartbeatAt. The first
+// connection writes LastHeartbeatAt, and a re-admitted steward keeps it. False for a nil
+// record.
+func (r *StewardRecord) NeverConnected() bool {
+	return r != nil && r.Status == StewardStatusRegistered && r.LastHeartbeatAt.IsZero()
+}
+
+// ConnectionFailure returns the reported connection failure of a steward that has never
+// connected (NeverConnected). ok is false when there is none.
+func (r *StewardRecord) ConnectionFailure() (failure HealthReasonRecord, ok bool) {
+	if !r.NeverConnected() {
+		return HealthReasonRecord{}, false
+	}
+	for _, reason := range r.HealthReasons {
+		if !reason.At.IsZero() {
+			return reason, true
+		}
+	}
+	return HealthReasonRecord{}, false
+}
+
+// ShownHealthReasons returns the reasons to show for the record: HealthReasons, without a
+// connection failure once the steward is no longer NeverConnected. Such a failure stays
+// stored until the steward's next heartbeat replaces the set.
+func (r *StewardRecord) ShownHealthReasons() []HealthReasonRecord {
+	if r == nil {
+		return nil
+	}
+	if r.NeverConnected() {
+		return r.HealthReasons
+	}
+	var out []HealthReasonRecord
+	for _, reason := range r.HealthReasons {
+		if reason.At.IsZero() {
+			out = append(out, reason)
+		}
+	}
+	return out
 }
 
 // LauncherReport is the launcher report SetLauncherIdentity writes onto a
@@ -592,6 +633,9 @@ type HealthReasonRecord struct {
 	Component string `json:"component"`
 	Code      string `json:"code"`
 	Message   string `json:"message,omitempty"`
+	// At is the time the controller received the report. It is set only for a
+	// connection failure (RecordConnectionFailure).
+	At time.Time `json:"at,omitzero"`
 }
 
 // StewardFilter defines criteria for filtering steward queries.
@@ -688,6 +732,13 @@ type StewardStore interface {
 	// empty clears it). It touches only that field, so the heartbeat path never
 	// rewrites the whole record. Returns ErrStewardNotFound if no record exists.
 	SetHealthReasons(ctx context.Context, stewardID string, reasons []HealthReasonRecord) error
+
+	// RecordConnectionFailure replaces the steward's health reason set with reason,
+	// only while the stored status is registered and no last heartbeat is recorded,
+	// evaluated atomically with the write. It returns true when the write was applied
+	// and false (with a nil error) when the record is not in that state. It touches no
+	// other field. Returns ErrStewardNotFound if no record exists.
+	RecordConnectionFailure(ctx context.Context, stewardID string, reason HealthReasonRecord) (bool, error)
 
 	// SetLauncherIdentity replaces the launcher report on the steward's record
 	// with r (any value may be empty): the launcher version and hash, the state

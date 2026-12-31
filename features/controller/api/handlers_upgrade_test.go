@@ -885,6 +885,26 @@ func TestRecordedPreviousVersion(t *testing.T) {
 	}
 }
 
+// TestStewardRunningVersion_LeavesOutACutVersion verifies, through the real steward
+// registry, that a version too long for the registry, which cuts it, is not taken for the
+// version the steward runs, and that a version of ordinary length is.
+func TestStewardRunningVersion_LeavesOutACutVersion(t *testing.T) {
+	server, svc, _ := versionTestServer(t)
+	require.NoError(t, svc.RegisterSteward("s-cut-ver", "test-tenant", "addr", "active"))
+	original := &business.UpgradeRecord{StewardID: "s-cut-ver", TenantID: "test-tenant"}
+
+	require.True(t, svc.RecordHeartbeat("s-cut-ver", "v2.0.1", time.Now()))
+	assert.Equal(t, "v2.0.1", server.stewardRunningVersion(context.Background(), original))
+
+	reported := "v1.0.0-" + strings.Repeat("a", 100)
+	require.True(t, svc.RecordHeartbeat("s-cut-ver", reported, time.Now()))
+	info, ok := svc.GetStewardInfo("s-cut-ver")
+	require.True(t, ok)
+	require.NotEqual(t, reported, info.Version, "the registry cuts an over-long version")
+	require.Regexp(t, stewardBinaryVersionRe, info.Version, "what is left still looks like a version")
+	assert.Empty(t, server.stewardRunningVersion(context.Background(), original))
+}
+
 // TestStewardRunningVersion_FollowsTheRecordsTenant verifies that the running version is
 // read for a steward in the record's tenant or below it, and for no other.
 func TestStewardRunningVersion_FollowsTheRecordsTenant(t *testing.T) {

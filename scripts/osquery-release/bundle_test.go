@@ -31,7 +31,19 @@ const (
 	debMember = "./opt/osquery/bin/osqueryd"
 	macMember = "osqueryd"
 	zipName   = "osquery.windows/Program Files/osquery/osqueryd/osqueryd.exe"
+
+	// The binaries hold the flags of testFlags, as osquery holds the names of its flags.
+	linuxBinary   = "linux binary\x00json\x00disable_audit\x00"
+	macBinary     = "universal binary\x00disable_audit\x00json\x00"
+	windowsBinary = "windows binary\x00json\x00"
 )
+
+func testFlags(goos string) []string {
+	if goos == "windows" {
+		return []string{"json"}
+	}
+	return []string{"json", "disable_audit"}
+}
 
 func hexSHA256(data []byte) string {
 	sum := sha256.Sum256(data)
@@ -107,26 +119,27 @@ func newRelease(t *testing.T) *release {
 	linux := deb(tarGz(t,
 		member{name: "./usr/bin/osqueryd", content: "/opt/osquery/bin/osqueryd", typeflag: tar.TypeSymlink},
 		member{name: "../../escape", content: "never written"},
-		member{name: debMember, content: "linux binary"}))
-	mac := tarGz(t, member{name: macMember, content: "universal binary"})
-	win := zipArchive(t, member{name: "../escape.exe", content: "never written"}, member{name: zipName, content: "windows binary"})
+		member{name: debMember, content: linuxBinary}))
+	mac := tarGz(t, member{name: macMember, content: macBinary})
+	win := zipArchive(t, member{name: "../escape.exe", content: "never written"}, member{name: zipName, content: windowsBinary})
 
 	r := &release{
 		files: map[string][]byte{"osquery.deb": linux, "osqueryd.tar.gz": mac, "osquery.zip": win},
 		out:   &bytes.Buffer{},
 	}
-	macPin := osquery.ReleasePin{Archive: "osqueryd.tar.gz", ArchiveSHA256: hexSHA256(mac), Member: macMember, BinarySHA256: hexSHA256([]byte("universal binary"))}
+	macPin := osquery.ReleasePin{Archive: "osqueryd.tar.gz", ArchiveSHA256: hexSHA256(mac), Member: macMember, BinarySHA256: hexSHA256([]byte(macBinary))}
 	server := httptest.NewTLSServer(http.HandlerFunc(r.serve))
 	t.Cleanup(server.Close)
 	client := server.Client()
 	client.CheckRedirect = httpsRedirectsOnly
 	r.builder = builder{
 		pins: map[string]osquery.ReleasePin{
-			"linux-amd64":   {Archive: "osquery.deb", ArchiveSHA256: hexSHA256(linux), Member: debMember, BinarySHA256: hexSHA256([]byte("linux binary"))},
+			"linux-amd64":   {Archive: "osquery.deb", ArchiveSHA256: hexSHA256(linux), Member: debMember, BinarySHA256: hexSHA256([]byte(linuxBinary))},
 			"darwin-amd64":  macPin,
 			"darwin-arm64":  macPin,
-			"windows-amd64": {Archive: "osquery.zip", ArchiveSHA256: hexSHA256(win), Member: zipName, BinarySHA256: hexSHA256([]byte("windows binary"))},
+			"windows-amd64": {Archive: "osquery.zip", ArchiveSHA256: hexSHA256(win), Member: zipName, BinarySHA256: hexSHA256([]byte(windowsBinary))},
 		},
+		flags:   testFlags,
 		baseURL: server.URL + "/",
 		client:  client,
 		stdin:   strings.NewReader(randomSeed(t)),
@@ -182,8 +195,8 @@ func TestBundle_AllPlatforms(t *testing.T) {
 		"darwin-arm64":  "cfgms-module-osquery-darwin-arm64",
 		"windows-amd64": "cfgms-module-osquery-windows-amd64.exe",
 	}, b.Binaries)
-	assert.Equal(t, "linux binary", string(b.BinaryContent["linux-amd64"]))
-	assert.Equal(t, "windows binary", string(b.BinaryContent["windows-amd64"]))
+	assert.Equal(t, linuxBinary, string(b.BinaryContent["linux-amd64"]))
+	assert.Equal(t, windowsBinary, string(b.BinaryContent["windows-amd64"]))
 	require.Len(t, b.Signatures, 1)
 	assert.Equal(t, "cfgms", b.Signatures[0].Publisher)
 	assert.Contains(t, r.out.String(), "content hash: "+b.ContentHash)
@@ -231,6 +244,9 @@ func TestBundle_Refusals(t *testing.T) {
 		"binary is not the pinned one": {func(_ *testing.T, r *release, _ bundleOptions) {
 			change(r, func(p *osquery.ReleasePin) { p.BinarySHA256 = hexSHA256([]byte("other")) })
 		}, "binary in osquery.deb"},
+		"binary does not know a flag": {func(_ *testing.T, r *release, _ bundleOptions) {
+			r.flags = func(goos string) []string { return []string{"json", "audit", "only_" + goos} }
+		}, "does not know: --audit, --only_linux"},
 		"member is missing": {func(_ *testing.T, r *release, _ bundleOptions) {
 			change(r, func(p *osquery.ReleasePin) { p.Member = "./opt/other" })
 		}, errNoMember.Error()},
@@ -267,6 +283,17 @@ func TestBundle_Refusals(t *testing.T) {
 			require.NoError(t, globErr)
 			assert.Empty(t, work)
 		})
+	}
+}
+
+// The real command looks for the flags that the Runner passes.
+func TestCheckFlags_OfTheRunner(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin", "windows"} {
+		flags := osquery.FlagNames(goos)
+		require.NotEmpty(t, flags)
+		binary := "\x00" + strings.Join(flags, "\x00") + "\x00"
+		assert.NoError(t, checkFlags([]byte(binary), flags))
+		assert.ErrorContains(t, checkFlags([]byte(strings.Replace(binary, "\x00ephemeral\x00", "\x00", 1)), flags), "--ephemeral")
 	}
 }
 
