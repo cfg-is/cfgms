@@ -100,8 +100,16 @@ func collectSecretMatches(raw, storedHash string) bool {
 // request's bound account), because a payload-signing certificate without one is refused by
 // every verifier. A failure to bind leaves the marker unstamped, so the certificate is then
 // not a payload-signing credential at all rather than an unusable one.
+//
+// A credential without a marker gets the account binding too, so that the certificate itself
+// says that it belongs to an account. The binding gives no right: a verifier of operator
+// payloads needs the payload-signing marker first.
 func credentialMarkerModifier(markers []string, accountID string) func(*x509.Certificate) {
 	return func(template *x509.Certificate) {
+		if len(markers) == 0 {
+			// It cannot fail for the account IDs that the controller makes.
+			_ = cert.SetAccountBinding(template, accountID)
+		}
 		for _, m := range markers {
 			switch m {
 			case credentialMarkerAdmin:
