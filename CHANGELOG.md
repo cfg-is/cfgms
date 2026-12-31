@@ -89,6 +89,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `error` for a caller without `steward:read-compliance`, so `cfg steward status` sends one
   request for each steward. The compliance summary and the tenant device list do not count
   decommissioned stewards.
+- An alarm for unusual use of the fleet questions (Epic #6542). When one account asks more than
+  5 times its query limit of questions within one hour, or its questions have more than 1000
+  times that limit of target devices, the controller stores a critical `fleet.question_alarm`
+  audit record, writes a warning to its log and mails the administrator contacts of the
+  account's tenant with the email settings of the controller. The questions are not stopped.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
