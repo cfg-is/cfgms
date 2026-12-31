@@ -246,7 +246,7 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 | `connection.unknown` | The steward has not reported a reason |
 | `connection.address_unusable` | The address has no valid host and port, or is a wildcard such as `0.0.0.0` |
 | `connection.name_lookup_failed` | The host name did not resolve |
-| `connection.no_answer` | The attempt timed out: a firewall drops the port, or nothing listens on it |
+| `connection.no_answer` | The attempt timed out: a firewall drops the port, or nothing listens on it. On Windows, an outbound rule of the device's own firewall usually gives this code and not `connection.blocked_on_device`, because Windows reports the send as successful |
 | `connection.refused` | The device's operating system reported a refusal. Rare: the transport uses UDP, where a closed port usually gives `connection.no_answer` |
 | `connection.network_unreachable` | The device has no route to the address |
 | `connection.blocked_on_device` | The device's own operating system did not permit the connection |
@@ -1866,6 +1866,11 @@ the certificate would name.
 **Steward status:** a request whose `steward_id` or `common_name` names a revoked or
 deregistered steward is refused with `409 STEWARD_NOT_ACTIVE`. The certificates that such a
 steward already has can still be revoked.
+
+**Record of the certificate:** when `common_name` has the form of a steward ID and at most
+128 characters, the certificate is recorded for every node of the cluster before the
+response is sent. When the record cannot be written, the certificate is revoked and the
+request fails with `500 INTERNAL_ERROR`.
 
 **Certificate subject:** for a tenant-scoped caller, `common_name` is always the
 resolved steward's own ID and `organization` is always the steward certificate

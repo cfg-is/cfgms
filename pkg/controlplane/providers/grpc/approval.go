@@ -247,3 +247,11 @@ func (p *Provider) observeAdmittedPeer(ctx context.Context, stewardID, serial st
 		p.peerCredentialObserver.ObserveAdmittedPeer(ctx, stewardID, serial)
 	}
 }
+
+// observeAcceptedPeer tells the peer credential observer which certificate serial
+// a connection was accepted on.
+func (p *Provider) observeAcceptedPeer(ctx context.Context, stewardID, serial string) {
+	if p.peerCredentialObserver != nil && serial != "" {
+		p.peerCredentialObserver.ObserveAcceptedPeer(ctx, stewardID, serial)
+	}
+}

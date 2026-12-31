@@ -2407,21 +2407,10 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 	existing := s.provider.reportIdentityConflict(stream.Context(), stewardID, p.Addr.String(), peerSerial, provenance)
 
 	// Copy refusal (ADR-034 §2/§4), before registry.Register so a refused
-	// connection never displaces the live one. Rule 1: provenance first; a
-	// positive ApprovedMachine displaces a live connection from another host.
-	// Rule 2: otherwise the endpoint that already holds the channel keeps it.
-	displaced := (*registry.StewardConnection)(nil)
-	switch {
-	case provenance.Decision == ProvenanceCopy:
-		s.provider.logger.Warn("steward ControlChannel refused: identity in use by another device",
-			"steward_id", logging.SanitizeLogValue(stewardID))
-		return identityInUseError()
-	case existing != nil && provenance.Decision != ProvenanceApprovedMachine:
-		s.provider.logger.Warn("steward ControlChannel refused: identity already connected from another host",
-			"steward_id", logging.SanitizeLogValue(stewardID))
-		return identityInUseError()
-	case existing != nil:
-		displaced = existing
+	// connection never displaces the live one.
+	displaced, err := s.provider.refuseCopy(stewardID, provenance, existing)
+	if err != nil {
+		return err
 	}
 
 	// Create a stream sender adapter for the registry
@@ -2486,6 +2475,10 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 	if s.provider.onConnectHook != nil {
 		go s.runOnConnectHook(stream.Context(), stewardID)
 	}
+
+	// After the registration: the observer uses a store, and between the copy check and
+	// the registration that would give a second host time to pass the same check.
+	s.provider.observeAcceptedPeer(stream.Context(), stewardID, peerSerial)
 
 	// Close the stream once its steward is no longer admitted. Returning from the
 	// handler cancels the stream context, which unblocks Recv.

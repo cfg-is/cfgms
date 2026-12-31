@@ -4,11 +4,16 @@ package api
 
 import (
 	"context"
+	"crypto/x509"
 	"errors"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 	"time"
+
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/cert"
@@ -116,22 +121,42 @@ func (s *Server) recordSigningCertificate(ctx context.Context, c *cert.Certifica
 	if !bound {
 		return nil
 	}
-	if err := s.secretStore.StoreSecret(ctx, &secretsif.SecretRequest{
-		Key:         signingCertificateKeyPrefix + c.SerialNumber,
-		TenantID:    signingCertificateRecordTenant,
-		CreatedBy:   audit.SystemUserID,
-		Description: "issued payload-signing certificate",
-		Tags:        []string{signingCertificateSecretType},
-		Metadata: map[string]string{
-			secretsif.MetadataKeySecretType: signingCertificateSecretType,
-			signingCertificateMetaSerial:    c.SerialNumber,
-			signingCertificateMetaClientID:  c.ClientID,
-			signingCertificateMetaPEM:       string(c.CertificatePEM),
-		},
-	}); err != nil {
+	if err := s.secretStore.StoreSecret(ctx, certificateRecordRequest(
+		signingCertificateSecretType, signingCertificateKeyPrefix+c.SerialNumber, "issued payload-signing certificate",
+		map[string]string{
+			signingCertificateMetaSerial:   c.SerialNumber,
+			signingCertificateMetaClientID: c.ClientID,
+			signingCertificateMetaPEM:      string(c.CertificatePEM),
+		})); err != nil {
 		return fmt.Errorf("record payload-signing certificate: %w", err)
 	}
 	return nil
+}
+
+// certificateRecordRequest is the stored form of every certificate record: metadata only, with
+// secretType as its type and its tag.
+func certificateRecordRequest(secretType, key, description string, fields map[string]string) *secretsif.SecretRequest {
+	metadata := maps.Clone(fields)
+	metadata[secretsif.MetadataKeySecretType] = secretType
+	return &secretsif.SecretRequest{
+		Key:         key,
+		TenantID:    signingCertificateRecordTenant,
+		CreatedBy:   audit.SystemUserID,
+		Description: description,
+		Tags:        []string{secretType},
+		Metadata:    metadata,
+	}
+}
+
+// listCertificateRecords returns the records of one type whose key starts with keyPrefix, read
+// from the shared store.
+func (s *Server) listCertificateRecords(ctx context.Context, secretType, keyPrefix string) ([]*secretsif.SecretMetadata, error) {
+	return s.secretStore.ListSecrets(ctx, &secretsif.SecretFilter{
+		TenantID:  signingCertificateRecordTenant,
+		KeyPrefix: keyPrefix,
+		Tags:      []string{secretType},
+		Metadata:  map[string]string{secretsif.MetadataKeySecretType: secretType},
+	})
 }
 
 // isBoundSigningCertificate reports whether certPEM carries both the payload-signing marker and
@@ -184,12 +209,7 @@ func (s *Server) signingCertificateRecords(ctx context.Context) ([]*cert.Certifi
 	if s.secretStore == nil {
 		return nil, nil
 	}
-	metas, err := s.secretStore.ListSecrets(ctx, &secretsif.SecretFilter{
-		TenantID:  signingCertificateRecordTenant,
-		KeyPrefix: signingCertificateKeyPrefix,
-		Tags:      []string{signingCertificateSecretType},
-		Metadata:  map[string]string{secretsif.MetadataKeySecretType: signingCertificateSecretType},
-	})
+	metas, err := s.listCertificateRecords(ctx, signingCertificateSecretType, signingCertificateKeyPrefix)
 	if err != nil {
 		return nil, fmt.Errorf("list payload-signing certificate records: %w", err)
 	}
@@ -341,4 +361,359 @@ func certificateInfoOf(c *cert.Certificate) *cert.CertificateInfo {
 		DaysUntilExpiration: days,
 		NeedsRenewal:        days < 30,
 	}
+}
+
+// Each steward certificate has a record of its own in the same store, so that every node knows
+// it, and a steward has one entry that names its current certificate once a node has issued one or
+// accepted a connection on one. Both are filed under the common name of the certificate, which is the steward ID a connection is
+// admitted as.
+const (
+	stewardCertificateSecretType = "steward_certificate"
+	stewardCertificateKeyPrefix  = "steward-cert-"
+
+	currentStewardCertificateSecretType = "current_steward_certificate"
+	currentStewardCertificateKeyPrefix  = "current-steward-cert-"
+
+	stewardCertificateMetaCommonName = "common_name"
+	stewardCertificateMetaIssuedAt   = "issued_at"
+	stewardCertificateMetaExpiresAt  = "expires_at"
+
+	currentStewardCertificateMetaIssued   = "last_issued"
+	currentStewardCertificateMetaAccepted = "last_accepted"
+
+	// stewardCertificateMaxIDLength keeps a record key inside the length limits of the stores.
+	stewardCertificateMaxIDLength = 128
+
+	// currentStewardCertificateAttempts bounds the compare-and-swap of an entry that other nodes
+	// change at the same time.
+	currentStewardCertificateAttempts = 10
+
+	// stewardCertificateStoreTimeout bounds the store work for one certificate.
+	stewardCertificateStoreTimeout = 5 * time.Second
+
+	// stewardCertificateStartWait is how long New waits for this node's certificate directory to
+	// be recorded. The step goes on in the background after that.
+	stewardCertificateStartWait = 10 * time.Second
+
+	// stewardCertificateRetryInterval is the time between two attempts of that step.
+	stewardCertificateRetryInterval = 30 * time.Second
+)
+
+// errCurrentStewardCertificateContended is returned when the entry of a steward kept changing
+// while it was written.
+var errCurrentStewardCertificateContended = errors.New("the entry on the steward's current certificate kept changing during the write")
+
+// stewardCertificate is what a record says about one certificate of a steward. The times are
+// zero, and the client ID is empty, when they are not known.
+type stewardCertificate struct {
+	StewardID string // the common name
+	ClientID  string
+	Serial    string
+	IssuedAt  time.Time
+	ExpiresAt time.Time
+}
+
+func stewardCertificateOf(c *cert.Certificate) stewardCertificate {
+	return stewardCertificate{
+		StewardID: c.CommonName, ClientID: c.ClientID, Serial: c.SerialNumber, IssuedAt: c.CreatedAt, ExpiresAt: c.ExpiresAt,
+	}
+}
+
+// recordable reports whether c can have a record: its common name has the form of a steward ID
+// that a route accepts. That form has no ".", so the prefix of one steward's records never
+// matches a record of another.
+func (c stewardCertificate) recordable() bool {
+	return len(c.StewardID) <= stewardCertificateMaxIDLength &&
+		identifierRegex.MatchString(c.StewardID) && certSerialRE.MatchString(c.Serial)
+}
+
+func (c stewardCertificate) recordKey() string {
+	return stewardCertificateRecordPrefix(c.StewardID) + c.Serial
+}
+
+// stewardCertificateRecordPrefix is the key prefix of the records of one steward, and of no other.
+func stewardCertificateRecordPrefix(stewardID string) string {
+	return stewardCertificateKeyPrefix + stewardID + "."
+}
+
+// recordStewardCertificate writes the record of c. Writing it again stores the same content.
+func (s *Server) recordStewardCertificate(ctx context.Context, c stewardCertificate) error {
+	fields := map[string]string{
+		signingCertificateMetaSerial:     c.Serial,
+		stewardCertificateMetaCommonName: c.StewardID,
+	}
+	if c.ClientID != "" {
+		fields[signingCertificateMetaClientID] = c.ClientID
+	}
+	if !c.IssuedAt.IsZero() {
+		fields[stewardCertificateMetaIssuedAt] = c.IssuedAt.UTC().Format(time.RFC3339)
+	}
+	if !c.ExpiresAt.IsZero() {
+		fields[stewardCertificateMetaExpiresAt] = c.ExpiresAt.UTC().Format(time.RFC3339)
+	}
+	if err := s.secretStore.StoreSecret(ctx, certificateRecordRequest(
+		stewardCertificateSecretType, c.recordKey(), "issued steward certificate", fields)); err != nil {
+		return fmt.Errorf("record steward certificate: %w", err)
+	}
+	return nil
+}
+
+// recordIssuedStewardCertificate records a certificate this node has just issued to a steward and
+// names it as the last one issued. It runs before the certificate is handed out. When it fails,
+// the certificate is given to revokeUnusedCertificate and the issue request must fail. A caller that
+// goes away does not stop the writes.
+func (s *Server) recordIssuedStewardCertificate(ctx context.Context, issued stewardCertificate) error {
+	if s.secretStore == nil || !issued.recordable() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stewardCertificateStoreTimeout)
+	defer cancel()
+	err := s.recordStewardCertificate(ctx, issued)
+	if err == nil {
+		err = s.setCurrentStewardCertificate(ctx, issued.StewardID, currentStewardCertificateMetaIssued, issued.Serial)
+	}
+	if err != nil {
+		s.revokeUnusedCertificate(issued.Serial, "its record could not be written")
+	}
+	return err
+}
+
+// readCertificateRecord returns the record stored at key, or nil when there is none. It reads the
+// shared store and not this node's cache, so it sees what another node has just written.
+func (s *Server) readCertificateRecord(ctx context.Context, key string) (*secretsif.Secret, error) {
+	var record *secretsif.Secret
+	var err error
+	if direct, ok := s.secretStore.(secretsif.TenantSecretAccessor); ok {
+		record, err = direct.GetTenantSecret(ctx, signingCertificateRecordTenant, key)
+	} else {
+		record, err = s.secretStore.GetSecret(ctx, keyRecordRef(signingCertificateRecordTenant, key))
+	}
+	if errors.Is(err, secretsif.ErrSecretNotFound) {
+		return nil, nil
+	}
+	return record, err
+}
+
+// currentStewardCertificate names the certificates of a steward that are current: the last one a
+// node issued and the last one a connection was accepted on. They differ while a new certificate
+// has not reached the steward. An empty serial is not known.
+type currentStewardCertificate struct {
+	LastIssued   string
+	LastAccepted string
+}
+
+// currentStewardCertificate reads the entry of stewardID and its version. A steward with no entry
+// has version 0.
+func (s *Server) currentStewardCertificate(ctx context.Context, stewardID string) (currentStewardCertificate, int, error) {
+	record, err := s.readCertificateRecord(ctx, currentStewardCertificateKeyPrefix+stewardID)
+	if err != nil {
+		return currentStewardCertificate{}, 0, fmt.Errorf("read the entry on the steward's current certificate: %w", err)
+	}
+	if record == nil {
+		return currentStewardCertificate{}, 0, nil
+	}
+	return currentStewardCertificate{
+		LastIssued:   record.Metadata[currentStewardCertificateMetaIssued],
+		LastAccepted: record.Metadata[currentStewardCertificateMetaAccepted],
+	}, record.Version, nil
+}
+
+// setCurrentStewardCertificate sets one field of the entry of stewardID to serial and keeps the
+// other. It writes nothing when the field already has that value.
+func (s *Server) setCurrentStewardCertificate(ctx context.Context, stewardID, field, serial string) error {
+	for range currentStewardCertificateAttempts {
+		current, version, err := s.currentStewardCertificate(ctx, stewardID)
+		if err != nil {
+			return err
+		}
+		fields := map[string]string{
+			stewardCertificateMetaCommonName:      stewardID,
+			currentStewardCertificateMetaIssued:   current.LastIssued,
+			currentStewardCertificateMetaAccepted: current.LastAccepted,
+		}
+		if fields[field] == serial {
+			return nil
+		}
+		fields[field] = serial
+		req := certificateRecordRequest(currentStewardCertificateSecretType,
+			currentStewardCertificateKeyPrefix+stewardID, "current certificate of a steward", fields)
+		_, swapped, err := s.secretStore.CompareAndSwapSecret(ctx, keyRecordRef(req.TenantID, req.Key), version, req)
+		if err != nil {
+			return fmt.Errorf("write the entry on the steward's current certificate: %w", err)
+		}
+		if swapped {
+			return nil
+		}
+	}
+	return errCurrentStewardCertificateContended
+}
+
+// recordPresentedStewardCertificate records the certificate a steward presents when it has no
+// record yet.
+func (s *Server) recordPresentedStewardCertificate(ctx context.Context, presented stewardCertificate) error {
+	record, err := s.readCertificateRecord(ctx, presented.recordKey())
+	if err != nil {
+		return fmt.Errorf("read steward certificate record: %w", err)
+	}
+	if record != nil {
+		return nil
+	}
+	return s.recordStewardCertificate(ctx, presented)
+}
+
+// presentedStewardCertificate describes the certificate with this serial that stewardID presents.
+// The times come from the certificate of the connection ctx belongs to.
+func presentedStewardCertificate(ctx context.Context, stewardID, serial string) stewardCertificate {
+	presented := stewardCertificate{StewardID: stewardID, Serial: serial}
+	if leaf := peerCertificateFromContext(ctx); leaf != nil && leaf.SerialNumber.String() == serial {
+		presented.IssuedAt, presented.ExpiresAt = leaf.NotBefore, leaf.NotAfter
+	}
+	return presented
+}
+
+func peerCertificateFromContext(ctx context.Context) *x509.Certificate {
+	p, ok := peer.FromContext(ctx)
+	if !ok {
+		return nil
+	}
+	info, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok || len(info.State.PeerCertificates) == 0 {
+		return nil
+	}
+	return info.State.PeerCertificates[0]
+}
+
+// ObserveAcceptedPeer names the certificate of an accepted connection as the last one accepted
+// from the steward, and records it when it has no record. A store that does not answer does not
+// refuse the connection; the next connection tries again.
+func (s *Server) ObserveAcceptedPeer(ctx context.Context, stewardID, serial string) {
+	s.observeStewardCertificate(ctx, stewardID, serial, func(ctx context.Context, accepted stewardCertificate) error {
+		current, _, err := s.currentStewardCertificate(ctx, stewardID)
+		if err != nil || current.LastAccepted == serial {
+			return err
+		}
+		if err := s.recordPresentedStewardCertificate(ctx, accepted); err != nil {
+			return err
+		}
+		return s.setCurrentStewardCertificate(ctx, stewardID, currentStewardCertificateMetaAccepted, serial)
+	})
+}
+
+// observeStewardCertificate runs record for the certificate a steward connects with, inside
+// stewardCertificateStoreTimeout, and logs its failure. The steward may close the connection at once;
+// that does not stop record.
+func (s *Server) observeStewardCertificate(ctx context.Context, stewardID, serial string, record func(context.Context, stewardCertificate) error) {
+	presented := presentedStewardCertificate(ctx, stewardID, serial)
+	if s.secretStore == nil || !presented.recordable() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stewardCertificateStoreTimeout)
+	defer cancel()
+	if err := record(ctx, presented); err != nil {
+		s.logger.Warn("Failed to record the certificate a steward connected with",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"serial", logging.SanitizeLogValue(serial),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// recordLocalCertificates makes the certificates in this node's certificate directory known to
+// every node. The steward certificates are recorded in the background: New waits for the first
+// attempt for stewardCertificateStartWait, and a failed attempt is repeated until Close.
+func (s *Server) recordLocalCertificates() {
+	if err := s.recordLocalSigningCertificates(context.Background()); err != nil {
+		s.logger.Warn("Failed to record some of this node's payload-signing certificates; other nodes do not know them",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+	if s.certManager == nil || s.secretStore == nil {
+		return
+	}
+	attempted := make(chan struct{})
+	s.stewardCertificatesWG.Add(1)
+	go func() {
+		defer s.stewardCertificatesWG.Done()
+		s.recordLocalStewardCertificatesUntilDone(s.shutdownContext(), attempted)
+	}()
+	select {
+	case <-attempted:
+	case <-time.After(stewardCertificateStartWait):
+	}
+}
+
+// recordLocalStewardCertificatesUntilDone repeats recordLocalStewardCertificates until it
+// succeeds or ctx ends, and closes attempted after the first attempt.
+func (s *Server) recordLocalStewardCertificatesUntilDone(ctx context.Context, attempted chan<- struct{}) {
+	err := s.recordLocalStewardCertificates(ctx)
+	close(attempted)
+	for err != nil {
+		s.logger.Warn("Failed to record some of this node's steward certificates; trying again",
+			"error", logging.SanitizeLogValue(err.Error()))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(stewardCertificateRetryInterval):
+		}
+		err = s.recordLocalStewardCertificates(ctx)
+	}
+}
+
+// recordLocalStewardCertificates records every steward certificate in this node's certificate
+// directory that has no record, expired ones included. It says nothing about which one is
+// current: a different node may have issued a newer one.
+func (s *Server) recordLocalStewardCertificates(ctx context.Context) error {
+	metas, err := s.listCertificateRecords(ctx, stewardCertificateSecretType, stewardCertificateKeyPrefix)
+	if err != nil {
+		return fmt.Errorf("list steward certificate records: %w", err)
+	}
+	recorded := make(map[string]bool, len(metas))
+	for _, meta := range metas {
+		recorded[meta.Key] = true
+	}
+	infos, err := s.certManager.ListCertificates()
+	if err != nil {
+		return fmt.Errorf("list certificates: %w", err)
+	}
+	var errs []error
+	for _, info := range infos {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if local, ok := s.localStewardCertificate(info); ok && !recorded[local.recordKey()] {
+			errs = append(errs, s.recordLocalStewardCertificate(ctx, local))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// recordLocalStewardCertificate writes one record of recordLocalStewardCertificates.
+func (s *Server) recordLocalStewardCertificate(ctx context.Context, local stewardCertificate) error {
+	ctx, cancel := context.WithTimeout(ctx, stewardCertificateStoreTimeout)
+	defer cancel()
+	return s.recordStewardCertificate(ctx, local)
+}
+
+// isOperatorCertificate reports whether c has a marker that only a person's certificate has.
+func isOperatorCertificate(c *x509.Certificate) bool {
+	return cert.HasPayloadSigningMarker(c) || cert.HasAdminMarker(c) || cert.HasRootScopeMarker(c)
+}
+
+// localStewardCertificate reports whether info can be the certificate of a steward: a client
+// certificate with a recordable name and no operator marker, and not the one that this node
+// presents to its peers. One whose content cannot be read is logged and left out.
+func (s *Server) localStewardCertificate(info *cert.CertificateInfo) (stewardCertificate, bool) {
+	if info.Type != cert.CertificateTypeClient || info.CommonName == s.localNodeID() {
+		return stewardCertificate{}, false
+	}
+	stored, err := s.certManager.GetCertificate(info.SerialNumber)
+	if err == nil {
+		var parsed *x509.Certificate
+		if parsed, err = cert.ParseCertificateFromPEM(stored.CertificatePEM); err == nil {
+			local := stewardCertificateOf(stored)
+			return local, local.recordable() && !isOperatorCertificate(parsed)
+		}
+	}
+	s.logger.Warn("Skipping a certificate of this node that cannot be read",
+		"serial", logging.SanitizeLogValue(info.SerialNumber),
+		"error", logging.SanitizeLogValue(err.Error()))
+	return stewardCertificate{}, false
 }
