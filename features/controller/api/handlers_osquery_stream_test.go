@@ -143,7 +143,7 @@ func TestFleetQuery_EveryStewardOutcomeOverRealStreams(t *testing.T) {
 		"s-refused":   {"failed", "osquery: steward refused the query: not allowed here"},
 		"s-busy":      {"failed", "osquery: steward is busy: the limit of queries per minute is reached"},
 		"s-malformed": {"failed", "osquery: malformed answer: a list has more than 1 values"},
-		"s-offline":   {"not_reached", "the device has no connection for live questions to this controller"},
+		"s-offline":   {"not_reached", "no connection of the device for live questions was found"},
 	}
 	for id := range want {
 		fleet = append(fleet, id)
