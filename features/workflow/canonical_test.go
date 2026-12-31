@@ -291,6 +291,7 @@ var reviewedExclusions = map[string]bool{
 }
 
 func TestCanonicalWorkflowHash_EveryFieldCovered(t *testing.T) {
+	t.Parallel()
 	vw := &VersionedWorkflow{}
 	fillValue(reflect.ValueOf(vw).Elem(), map[reflect.Type]int{})
 	require.NotEmpty(t, vw.Steps)

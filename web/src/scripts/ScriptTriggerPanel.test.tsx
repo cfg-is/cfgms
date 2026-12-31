@@ -219,6 +219,7 @@ describe('RunPanel — Schedule and On event', () => {
     expect(row).toHaveTextContent('0 2 * * *')
     expect(row).toHaveTextContent('1.0.0')
     expect(screen.queryByText('other')).not.toBeInTheDocument()
+    expect(screen.getByRole('link', { name: 'Manage triggers' })).toHaveAttribute('href', '/workflows/triggers')
   })
 })
 

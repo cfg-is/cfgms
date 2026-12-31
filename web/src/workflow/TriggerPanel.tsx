@@ -164,7 +164,8 @@ interface TriggerPanelProps {
   onClose: () => void
   /*
    * When set (the workflow drawer's Schedule tab), the list shows only this
-   * workflow's triggers and a new trigger's workflow field defaults to it.
+   * workflow's triggers and a new trigger's workflow field defaults to it. Left out
+   * (the Triggers page), the list shows every trigger of the tenant.
    */
   workflowName?: string
   /*
@@ -174,6 +175,8 @@ interface TriggerPanelProps {
   tenantOptions?: RunTenantOption[]
   /** The tenant list behind tenantOptions is still loading. */
   tenantsLoading?: boolean
+  /** Why the tenant list could not be read: a stored clients or tenants scope is then read-only and kept. */
+  tenantsError?: string | null
   /** The user is root-scoped or in the root tenant: a trigger runs only in its own tenant. */
   rootOnly?: boolean
 }
@@ -247,13 +250,14 @@ export default function TriggerPanel({
   workflowName,
   tenantOptions,
   tenantsLoading = false,
+  tenantsError = null,
   rootOnly = false,
 }: TriggerPanelProps) {
   // No tenant list here (the builder) or a root-only user: a stored scope is read-only.
   const chooser: TenantChooser = {
     options: tenantOptions ?? [],
-    available: tenantOptions !== undefined && !rootOnly,
-    loading: tenantOptions !== undefined && !rootOnly && tenantsLoading,
+    available: tenantOptions !== undefined && tenantsError === null && !rootOnly,
+    loading: tenantOptions !== undefined && tenantsError === null && !rootOnly && tenantsLoading,
   }
   const [formSA, setFormSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
   const [claimSA, setClaimSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
@@ -295,7 +299,7 @@ export default function TriggerPanel({
 
   const [confirmRun, setConfirmRun] = useState<TriggerItem | null>(null)
   // The run across tenants of a fire opened in the shared fan-out panel, and a run picked in it.
-  const [fanoutId, setFanoutId] = useState<string | null>(null)
+  const [fanout, setFanout] = useState<{ id: string; workflowName: string } | null>(null)
   const [openRun, setOpenRun] = useState<{ tenant: string; execution: string } | null>(null)
   const [runningId, setRunningId] = useState<string | null>(null)
   const [runResult, setRunResult] = useState<{ ok: boolean; text: string } | null>(null)
@@ -835,6 +839,12 @@ export default function TriggerPanel({
         </div>
       )}
 
+      {tenantsError !== null && (
+        <div className="wf-form-error" role="alert" style={{ padding: '8px 14px' }} data-testid="trigger-tenants-error">
+          The tenants below yours could not be listed, so Runs in does not offer them: {tenantsError}
+        </div>
+      )}
+
       {toggleError && (
         <div
           className="wf-form-error"
@@ -873,24 +883,21 @@ export default function TriggerPanel({
           </div>
         ))}
 
-      {fanoutId !== null && (
+      {fanout !== null && (
         <>
           <FanoutPanel
-            key={fanoutId}
-            fanoutId={fanoutId}
+            key={fanout.id}
+            fanoutId={fanout.id}
             initial={null}
             tenantLabel={(id) => id}
             onOpenRun={(tenant, execution) => setOpenRun({ tenant, execution })}
             onClose={() => {
-              setFanoutId(null)
+              setFanout(null)
               setOpenRun(null)
             }}
           />
           {openRun !== null && (
-            <p className="mut" style={{ padding: '0 14px 8px' }} data-testid="trigger-open-run-note">
-              Run <span className="mono2">{openRun.execution}</span> in{' '}
-              <span className="mono2">{openRun.tenant}</span>: open it from the workflow&apos;s Run tab in that tenant.
-            </p>
+            <OpenRunNote run={openRun} workflowName={fanout.workflowName} />
           )}
         </>
       )}
@@ -975,7 +982,7 @@ export default function TriggerPanel({
                 onClaim={() => openClaim(t)}
                 onOpenRuns={(id) => {
                   setOpenRun(null)
-                  setFanoutId(id)
+                  setFanout({ id, workflowName: t.workflow_name ?? '' })
                 }}
                 onRun={() => {
                   setRunResult(null)
@@ -1131,6 +1138,18 @@ export default function TriggerPanel({
         </div>
       )}
     </div>
+  )
+}
+
+/* Where to follow a run picked in the fan-out panel: a library script has no Run tab. */
+function OpenRunNote({ run, workflowName }: { run: { tenant: string; execution: string }; workflowName: string }) {
+  return (
+    <p className="mut" style={{ padding: '0 14px 8px' }} data-testid="trigger-open-run-note">
+      Run <span className="mono2">{run.execution}</span> in <span className="mono2">{run.tenant}</span>:{' '}
+      {workflowName.startsWith('script-run-')
+        ? 'look in Run history on the Scripts page, with that tenant chosen. An opened run shows its execution ID.'
+        : 'open it from the workflow’s Run tab in that tenant.'}
+    </p>
   )
 }
 

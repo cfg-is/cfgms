@@ -18,7 +18,6 @@ import (
 
 	"github.com/cfgis/cfgms/pkg/operatorpayload"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // bindingWorld is a real workflow store of approvalTestTenant and the publishers whose
@@ -32,7 +31,7 @@ type bindingWorld struct {
 
 func newBindingWorld(t *testing.T) *bindingWorld {
 	t.Helper()
-	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	cs := openTestConfigStore(t)
 	return &bindingWorld{cs: cs, store: NewWorkflowStore(cs, approvalTestTenant),
 		publishers: map[string]*enginePublisher{}, revoked: map[string]time.Time{}}
 }
