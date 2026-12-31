@@ -371,6 +371,26 @@ func (s *FlatFileStewardStore) SetHealthReasons(_ context.Context, stewardID str
 	return s.writeSteward(record)
 }
 
+// RecordConnectionFailure replaces the reason set of a steward that never connected.
+// The check and the write happen under one write lock.
+func (s *FlatFileStewardStore) RecordConnectionFailure(_ context.Context, stewardID string, reason business.HealthReasonRecord) (bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	record, err := s.readSteward(stewardID)
+	if err != nil {
+		return false, err
+	}
+	if !record.NeverConnected() {
+		return false, nil
+	}
+	record.HealthReasons = []business.HealthReasonRecord{reason}
+	if err := s.writeSteward(record); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // SetLauncherIdentity replaces the launcher report (version, hash, change
 // status, declared version and placement status) on the record.
 func (s *FlatFileStewardStore) SetLauncherIdentity(_ context.Context, stewardID string, r business.LauncherReport) error {

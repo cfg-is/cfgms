@@ -827,7 +827,7 @@ func (s *Server) handleGetStewardBinaryAuthenticated(w http.ResponseWriter, r *h
 // serveAuthenticatedBinary authenticates the steward by its mTLS certificate, applies the
 // shared per-steward download limit and serves the approved binary of kind k.
 func (s *Server) serveAuthenticatedBinary(w http.ResponseWriter, r *http.Request, k binaryArtifactKind) {
-	if _, ok := s.stewardTenantFromPeerCertificate(r); !ok {
+	if _, err := s.stewardTenantFromPeerCertificate(r); err != nil {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"A registered steward mTLS certificate is required", "FORBIDDEN")
 		return

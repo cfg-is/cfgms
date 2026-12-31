@@ -62,9 +62,10 @@ func WithIdentityConflictObserver(observer IdentityConflictObserver) option {
 }
 
 // PeerCredentialObserver is told about steward credentials at ControlChannel
-// admission: a connection refused because its client certificate is revoked, and
-// a connection admitted on a certificate. The controller uses them to watch a
-// repaired steward for use of its retired credentials (Issue #5727).
+// admission: a connection refused because its client certificate is revoked, a
+// connection admitted on a certificate, and a connection accepted after the copy
+// check. The controller uses them to watch a repaired steward for use of its
+// retired credentials (Issue #5727) and to know a steward's current certificate.
 // Implementations must return quickly and cannot refuse or alter the admission.
 type PeerCredentialObserver interface {
 	// ObserveRevokedPeer is called when stewardID presented a revoked serial.
@@ -72,10 +73,14 @@ type PeerCredentialObserver interface {
 	// ObserveAdmittedPeer is called when stewardID passed the revocation and
 	// approval gates on serial.
 	ObserveAdmittedPeer(ctx context.Context, stewardID, serial string)
+	// ObserveAcceptedPeer is called once for each connection of stewardID that
+	// passed the revocation and approval gates and the copy check, on serial, after
+	// the connection is registered and its receive loop runs.
+	ObserveAcceptedPeer(ctx context.Context, stewardID, serial string)
 }
 
-// WithPeerCredentialObserver injects the observer told about revoked and
-// admitted steward certificate serials. Nil (the default) disables reporting.
+// WithPeerCredentialObserver injects the observer told about revoked, admitted
+// and accepted steward certificate serials. Nil (the default) disables reporting.
 func WithPeerCredentialObserver(observer PeerCredentialObserver) option {
 	return func(p *Provider) {
 		p.peerCredentialObserver = observer
@@ -132,6 +137,24 @@ func (p *Provider) reportIdentityConflict(ctx context.Context, stewardID, newAdd
 		Provenance:     provenance,
 	})
 	return existing
+}
+
+// refuseCopy applies the copy refusal rules of ADR-034 §2/§4 to a connection of
+// stewardID. Rule 1: provenance first; a positive ApprovedMachine displaces a live
+// connection from another host, which is returned. Rule 2: otherwise the endpoint
+// that already holds the channel keeps it.
+func (p *Provider) refuseCopy(stewardID string, provenance ProvenanceAssessment, existing *registry.StewardConnection) (displaced *registry.StewardConnection, err error) {
+	switch {
+	case provenance.Decision == ProvenanceCopy:
+		p.logger.Warn("steward ControlChannel refused: identity in use by another device",
+			"steward_id", logging.SanitizeLogValue(stewardID))
+		return nil, identityInUseError()
+	case existing != nil && provenance.Decision != ProvenanceApprovedMachine:
+		p.logger.Warn("steward ControlChannel refused: identity already connected from another host",
+			"steward_id", logging.SanitizeLogValue(stewardID))
+		return nil, identityInUseError()
+	}
+	return existing, nil
 }
 
 // addrHost returns the host part of a host:port address, or the input when it
