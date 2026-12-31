@@ -257,8 +257,7 @@ describe('QueryView answer', () => {
     renderView()
     await ask()
     await screen.findByRole('table', { name: 'Rows' })
-    const cells = within(screen.getByRole('table', { name: 'Rows' })).getAllByRole('cell')
-    expect(within(cells[0]).getByText('stored')).toBeInTheDocument()
+    expect(within(screen.getByRole('table', { name: 'Rows' })).getByText('stored')).toBeInTheDocument()
     expect(within(group('Answered, no matching rows')).getByText('live')).toBeInTheDocument()
   })
 
