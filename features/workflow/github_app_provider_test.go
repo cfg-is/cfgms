@@ -26,11 +26,17 @@ import (
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
 )
 
-// generateTestRSAKeyPEM generates a fresh 2048-bit RSA private key and returns
-// its PEM encoding. Intended for tests only.
-func generateTestRSAKeyPEM(t *testing.T) (pemBytes []byte, privateKey *rsa.PrivateKey) {
+// testRSAKey is one RSA key for the whole test process. No test needs a key that differs
+// from another test's.
+var testRSAKey = sync.OnceValues(func() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, 2048)
+})
+
+// testRSAKeyPEM returns the 2048-bit RSA private key of this test process, generated on
+// first use, and its PEM encoding.
+func testRSAKeyPEM(t *testing.T) (pemBytes []byte, privateKey *rsa.PrivateKey) {
 	t.Helper()
-	pk, err := rsa.GenerateKey(rand.Reader, 2048)
+	pk, err := testRSAKey()
 	require.NoError(t, err)
 	der := x509.MarshalPKCS1PrivateKey(pk)
 	b := pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: der})
@@ -41,7 +47,7 @@ func generateTestRSAKeyPEM(t *testing.T) (pemBytes []byte, privateKey *rsa.Priva
 // It generates a test RSA key, signs a JWT via generateGitHubAppJWT, then
 // parses and verifies the token — asserting RS256 algorithm, iss claim, and exp claim.
 func TestGitHubAppJWT_SignAndVerify(t *testing.T) {
-	privPEM, privKey := generateTestRSAKeyPEM(t)
+	privPEM, privKey := testRSAKeyPEM(t)
 	appID := "42"
 
 	signed, err := generateGitHubAppJWT(appID, string(privPEM))
@@ -315,7 +321,7 @@ func TestNewEngine_SecretsStoreThreadedToProvider(t *testing.T) {
 // (secret loading → JWT signing → HTTP token exchanges) against httptest stub servers.
 // The provider's baseURL field is set to the stub server URL so no real network calls are made.
 func TestGitHubAppProvider_ExecuteOperation_E2E(t *testing.T) {
-	privPEM, _ := generateTestRSAKeyPEM(t)
+	privPEM, _ := testRSAKeyPEM(t)
 	const appID = "99"
 	const installID = "1001"
 	const fakeInstallToken = "ghs_testInstallToken"
