@@ -1607,10 +1607,10 @@ are asked of the connected devices. A question needs a role whose
 ```bash
 cfg query kinds
 cfg query os --selector all
-cfg query services --selector tenant:acme --where "status equals failed"
+cfg query services --selector acme/all --where "status equals failed"
 cfg query os --device <device-id> --device <device-id>
 cfg query raw "SELECT name, version FROM os_version" --selector all
-cfg query raw - --selector tenant:acme < query.sql
+cfg query raw - --selector acme/all < query.sql
 ```
 
 `cfg query kinds` lists the kinds your roles allow in your own tenant, with their source, the
@@ -1632,7 +1632,7 @@ The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` a
 To narrow in steps, save an answer with `--json` and ask only the devices that had rows:
 
 ```bash
-cfg query services --selector tenant:acme --where "name equals sshd.service" --json > a.json
+cfg query services --selector acme/all --where "name equals sshd.service" --json > a.json
 cfg query processes --within a.json --where "name equals sshd"
 ```
 

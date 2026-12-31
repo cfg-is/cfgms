@@ -68,7 +68,7 @@ answered in part or with no matching rows, and those that gave no facts.
 
 Examples:
   cfg query os --selector all --where "name contains linux"
-  cfg query services --selector tenant:acme --json > a.json
+  cfg query services --selector acme/all --json > a.json
   cfg query processes --within a.json --where "name equals sshd"`,
 	Args: cobra.ExactArgs(1),
 	RunE: runQuery,

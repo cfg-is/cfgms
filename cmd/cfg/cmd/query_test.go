@@ -110,12 +110,12 @@ func queryServer(t *testing.T, data string, bodies *[]map[string]any) *httptest.
 func TestQueryCommandText(t *testing.T) {
 	var bodies []map[string]any
 	srv := queryServer(t, queryAnswerData, &bodies)
-	out, err := runQueryCfg(t, srv.URL, "query", "services", "--selector", "tenant:acme",
+	out, err := runQueryCfg(t, srv.URL, "query", "services", "--selector", "acme/all",
 		"--where", "name  contains  a b", "--where", "status equals")
 	require.NoError(t, err)
 	assert.Equal(t, queryAnswerText, out)
 	require.Len(t, bodies, 1)
-	assert.Equal(t, map[string]any{"kind": "services", "selector": "tenant:acme", "filters": []any{
+	assert.Equal(t, map[string]any{"kind": "services", "selector": "acme/all", "filters": []any{
 		map[string]any{"column": "name", "op": "contains", "value": "a b"},
 		map[string]any{"column": "status", "op": "equals", "value": ""},
 	}}, bodies[0])
@@ -273,10 +273,10 @@ func TestQueryRawCommand(t *testing.T) {
 	srv := rawQueryServer(t, &paths, &bodies)
 	const sql = "SELECT name, version FROM os_version WHERE name <> ''"
 
-	out, err := runQueryCfg(t, srv.URL, "query", "raw", sql, "--selector", "tenant:acme")
+	out, err := runQueryCfg(t, srv.URL, "query", "raw", sql, "--selector", "acme/all")
 	require.NoError(t, err)
 	assert.Equal(t, "/api/v1/query/raw", paths[0])
-	assert.Equal(t, map[string]any{"sql": sql, "selector": "tenant:acme"}, bodies[0])
+	assert.Equal(t, map[string]any{"sql": sql, "selector": "acme/all"}, bodies[0])
 	assert.Equal(t, `3 devices: 3 answered (2 with rows). Source: live. Asked at 2026-12-30T12:00:00Z.
 
 DEVICE  ID   AGE     name   version  arch
