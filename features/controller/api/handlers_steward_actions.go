@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -375,11 +376,43 @@ func (s *Server) emitStewardActionAudit(ctx context.Context, tenantID, principal
 	}
 }
 
-// localRateRecord is one node-local fixed-window counter of s.localRateCounts.
-type localRateRecord struct {
-	mu    sync.Mutex
-	start time.Time
-	count int
+// localRates holds the node-local fixed-window counters under the keys of the
+// rateCounterStore. The zero value is ready.
+type localRates struct {
+	mu     sync.Mutex
+	counts map[string]localRate
+	// swept is when the ended windows were last removed.
+	swept time.Time
+}
+
+// localRate is the count of one window.
+type localRate struct {
+	start, end time.Time
+	count      int
+}
+
+// localRatesSweep is the least time between two removals of the ended windows.
+const localRatesSweep = time.Minute
+
+// add adds amount to the count of key at now, and returns the count and the start of the
+// window. Ended windows are removed, those of other keys at most once in localRatesSweep.
+func (l *localRates) add(now time.Time, key string, window time.Duration, amount int) (int, time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.counts == nil {
+		l.counts = make(map[string]localRate)
+	}
+	if now.Sub(l.swept) >= localRatesSweep {
+		maps.DeleteFunc(l.counts, func(_ string, rate localRate) bool { return !now.Before(rate.end) })
+		l.swept = now
+	}
+	rate, ok := l.counts[key]
+	if !ok || !now.Before(rate.end) {
+		rate = localRate{start: now, end: now.Add(window)}
+	}
+	rate.count += min(amount, business.MaxRateCounterCount-rate.count)
+	l.counts[key] = rate
+	return rate.count, rate.start
 }
 
 // admitStewardAction counts one accepted action for principalID in the current fixed
@@ -432,14 +465,5 @@ func (s *Server) logSharedCounterFailure(err error) {
 // addLocalRate adds amount to the node-local count of key, and returns the count and the
 // start of the window.
 func (s *Server) addLocalRate(key string, window time.Duration, amount int) (int, time.Time) {
-	raw, _ := s.localRateCounts.LoadOrStore(key, &localRateRecord{})
-	rec := raw.(*localRateRecord)
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	now := time.Now()
-	if rec.start.IsZero() || now.Sub(rec.start) >= window {
-		rec.start, rec.count = now, 0
-	}
-	rec.count += min(amount, business.MaxRateCounterCount-rec.count)
-	return rec.count, rec.start
+	return s.localRateCounts.add(time.Now(), key, window, amount)
 }

@@ -719,8 +719,9 @@ The waiting machine polls this endpoint. Every response is one of:
 | `200 {"status": "pending"}` | Correct secret, but no admin decision yet — keep polling |
 | `200 {"status": "denied"}` | The request was denied; it will never become collectible |
 | `200 {"status": "expired"}` | The request (and its collect secret) passed its one-hour lifetime before it was collected |
+| `403 FORBIDDEN` | The account has the ID of a controller cluster node as its name, so no certificate is issued. The request is untouched |
 | `410 Gone` | Already collected — by this machine's own earlier call, or by the winner of a concurrent race. There is never a second certificate for one request |
-| `503` | Not the authoritative node for minting; the request is untouched — retry |
+| `503` | Not the authoritative node for minting, or the cluster membership cannot be read; the request is untouched — retry |
 | `200` with a certificate body | Success (below) |
 
 A successful collection returns:

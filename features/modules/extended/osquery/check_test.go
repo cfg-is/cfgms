@@ -279,6 +279,12 @@ func TestCheckQuery_Platforms(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestCheckQuery_KeepsThePlatform(t *testing.T) {
+	q, err := CheckQuery("windows", SafeTables(), "SELECT elevated_token FROM processes")
+	require.NoError(t, err)
+	assert.Equal(t, "windows", q.Platform())
+}
+
 // eachSafeTable runs f for each safe table on each platform it exists on.
 func eachSafeTable(t *testing.T, f func(t *testing.T, platform, table string)) {
 	t.Helper()
@@ -789,4 +795,21 @@ func BenchmarkCheckQuery(b *testing.B) {
 			}
 		})
 	}
+}
+
+// A check whose time ends says nothing about the query, whether the query is good or not.
+func TestCompileQuery_WithoutTimeIsNoRefusal(t *testing.T) {
+	tables := map[string]schemaTable{"uptime": testSchema(t)["uptime"]}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, query := range []string{"SELECT days FROM uptime", "SELECT nothing FROM uptime"} {
+		_, err := compileQuery(ctx, "linux", query, tables)
+		require.ErrorIs(t, err, ErrCheckFailed, query)
+		require.NotErrorIs(t, err, ErrQueryRefused, query)
+	}
+	db, err := openEmptyTables(context.Background(), "linux", tables)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	_, err = explainInTime(ctx, db, "SELECT days FROM uptime")
+	require.ErrorIs(t, err, ErrCheckFailed)
 }
