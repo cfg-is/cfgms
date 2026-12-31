@@ -709,8 +709,9 @@ func (s *Server) RolloutStore() business.RolloutStore {
 }
 
 // localNodeID returns the local HA node ID, or empty when the controller runs
-// without an HA manager. It is recorded as the owner of a rollout this node starts. In the non-single HA modes the ID comes from CFGMS_NODE_ID and is
-// stable across restarts of the same node.
+// without an HA manager. It is recorded as the owner of a rollout this node starts.
+// In the non-single HA modes the ID comes from CFGMS_NODE_ID and is stable across
+// restarts of the same node.
 func (s *Server) localNodeID() string {
 	if s.haManager == nil {
 		return ""

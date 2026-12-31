@@ -218,6 +218,19 @@ describe('ban', () => {
     expect(screen.getByRole('button', { name: /Ban — tap passkey/ })).toBeEnabled()
   })
 
+  it('treats the ban as done when the current certificate is not known, and shows the message', async () => {
+    const message = 'The ban is in force. Check the certificates of this steward.'
+    postReply = () => json(409, { error: { code: 'STEWARD_CERTIFICATES_NOT_FOUND', message } })
+    const onChanged = renderPanel(tampered())
+    const input = await openBan()
+    fireEvent.change(input, { target: { value: 'WS-ACCT-07' } })
+    fireEvent.click(screen.getByRole('button', { name: /Ban — tap passkey/ }))
+    expect((await screen.findByTestId('tamper-done')).textContent).toBe(message)
+    expect(onChanged).toHaveBeenCalled()
+    expect(screen.queryByTestId('ban-dialog')).not.toBeInTheDocument()
+    expect(screen.queryByText(/Nothing (was )?changed/)).not.toBeInTheDocument()
+  })
+
   it('shows who/what changed it on a 409 and changes nothing', async () => {
     postReply = () => json(409, { error: { code: 'STEWARD_NOT_TAMPERED', message: 'Steward is active, not tampered' } })
     renderPanel(tampered())

@@ -302,7 +302,7 @@ func (s *revocationFaultStore) Revoke(ctx context.Context, entry certinterfaces.
 
 // recordFaultStore is a real secret store that fails for certificate records only: the
 // payload-signing records, the steward records and the entries on stewards' current certificates.
-// A write whose context has ended fails, as it does on a database.
+// A call whose context has ended fails, as it does on a database.
 type recordFaultStore struct {
 	secretsif.SecretStore
 	// onStore, when set, runs before a payload-signing or steward record write fails.
@@ -315,6 +315,10 @@ type recordFaultStore struct {
 	failures int
 	// beforeSwap, when set, runs once, before the next compare-and-swap.
 	beforeSwap func()
+	// afterStore, when set, runs once, after the next record write.
+	afterStore func()
+	// beforeEntryRead, when set, runs before each read of an entry on a current certificate.
+	beforeEntryRead func()
 }
 
 var errRecordFault = errors.New("record storage unavailable")
@@ -349,7 +353,12 @@ func (s *recordFaultStore) StoreSecret(ctx context.Context, req *secretsif.Secre
 		}
 		return errRecordFault
 	}
-	return s.SecretStore.StoreSecret(ctx, req)
+	err := s.SecretStore.StoreSecret(ctx, req)
+	if run := s.afterStore; run != nil {
+		s.afterStore = nil
+		run()
+	}
+	return err
 }
 
 func (s *recordFaultStore) CompareAndSwapSecret(ctx context.Context, key string, version int, req *secretsif.SecretRequest) (int, bool, error) {
@@ -374,6 +383,12 @@ func (s *recordFaultStore) GetSecret(ctx context.Context, key string) (*secretsi
 }
 
 func (s *recordFaultStore) GetTenantSecret(ctx context.Context, tenantID, key string) (*secretsif.Secret, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.beforeEntryRead != nil && strings.HasPrefix(key, currentStewardCertificateKeyPrefix) {
+		s.beforeEntryRead()
+	}
 	if s.failsRead(key) {
 		return nil, errRecordFault
 	}
@@ -393,6 +408,9 @@ func (s *recordFaultStore) DeleteTenantSecret(ctx context.Context, tenantID, key
 }
 
 func (s *recordFaultStore) ListSecrets(ctx context.Context, filter *secretsif.SecretFilter) ([]*secretsif.SecretMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s.failsRead(filter.KeyPrefix) {
 		return nil, errRecordFault
 	}

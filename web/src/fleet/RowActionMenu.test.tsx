@@ -872,6 +872,52 @@ describe('RowActionMenu locked broken-trust copies', () => {
   })
 })
 
+describe('RowActionMenu when the current certificate is not known', () => {
+  const MESSAGE = 'The change is in force. Rotate credentials again once the steward reconnects.'
+
+  function stubNotFound(path: string) {
+    fetchMock.mockImplementation((input) => {
+      const u = String(input)
+      if (u.endsWith('/stewards/identity-clones')) return Promise.resolve(jsonRes(200, LOCKED_CLONES))
+      if (u.endsWith(path)) {
+        return Promise.resolve(
+          jsonRes(409, { error: { code: 'STEWARD_CERTIFICATES_NOT_FOUND', message: MESSAGE } }),
+        )
+      }
+      return Promise.resolve(jsonRes(404))
+    })
+  }
+
+  it('rotate shows the message of the controller', async () => {
+    stubNotFound('/credentials/rotate')
+    renderMenu()
+    openItem('Rotate credentials')
+    fireEvent.click(screen.getByRole('button', { name: 'Rotate credentials' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(MESSAGE))
+  })
+
+  it('banning a copy shows the message of the controller', async () => {
+    stubNotFound('/stewards/stw-new/tamper/ban')
+    renderMenu()
+    openItem('Move identity')
+    fireEvent.click(await screen.findByRole('radio', { name: /host-locked/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Ban' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm ban' }))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(MESSAGE))
+  })
+
+  it('moving the identity shows the message of the controller', async () => {
+    stubNotFound('/identity/move')
+    renderMenu()
+    openItem('Move identity')
+    fireEvent.click(await screen.findByRole('radio', { name: /host-locked/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(MESSAGE))
+  })
+})
+
 describe('RowActionMenu auth refresh', () => {
   it('auth refresh posts with no step-up and no presence request, and reports refresh_requested', async () => {
     fetchMock.mockResolvedValue(jsonRes(200, { data: { steward_id: 'stw-1', status: 'refresh_requested' } }))

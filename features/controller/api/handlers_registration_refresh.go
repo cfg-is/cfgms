@@ -3,6 +3,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -1123,7 +1124,7 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 		return nil, "", fmt.Errorf("certificate manager not initialized")
 	}
 
-	clientCert, serial, err := s.issueRefreshCertificate(ctx, record.ID, csrPEM)
+	clientCert, serial, err := s.issueRefreshCertificate(ctx, record, csrPEM)
 	if err != nil {
 		return nil, serial, err
 	}
@@ -1142,8 +1143,8 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 	// The gate read may be stale: re-check the durable record so a steward that
 	// became tampered meanwhile also gets the narrow response.
 	if record.Status == business.StewardStatusTampered || s.stewardIsTampered(ctx, record.ID) {
-		if err := s.checkStoredStatus(ctx, record.ID); err != nil {
-			return nil, serial, withSignedSerial(err, serial)
+		if err := s.releaseRefreshCertificate(ctx, clientCert, s.checkStoredStatus(ctx, record.ID)); err != nil {
+			return nil, serial, err
 		}
 		s.emitRefreshAudit(ctx, record.DeviceID, record.TenantID,
 			business.AuditEventAuthentication, auditActionTamperRenewal,
@@ -1175,8 +1176,8 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 
 	s.attachRefreshSigningCert(resp)
 
-	if err := s.restoreRegisteredStatusAfterRefresh(ctx, record); err != nil {
-		return nil, serial, withSignedSerial(err, serial)
+	if err := s.releaseRefreshCertificate(ctx, clientCert, s.restoreRegisteredStatusAfterRefresh(ctx, record)); err != nil {
+		return nil, serial, err
 	}
 
 	s.logger.Info("Issued refresh certificate",
@@ -1198,14 +1199,64 @@ func (s *Server) attachRefreshSigningCert(resp *RefreshCompleteResponse) {
 	}
 }
 
-// issueRefreshCertificate signs csrPEM for stewardID and records the certificate. The serial is
-// set whenever the signature succeeded, also when the certificate could not be recorded.
-func (s *Server) issueRefreshCertificate(ctx context.Context, stewardID, csrPEM string) (*cert.Certificate, string, error) {
-	clientCert, err := s.signRefreshCertificate(ctx, stewardID, csrPEM)
+// issueRefreshCertificate signs csrPEM for the steward of record, records the certificate and
+// then checks that the steward is still the one the refresh was accepted for. In that order a
+// revocation either finds the certificate or has changed the steward before the check. The
+// caller names the certificate as the last one issued when nothing can withhold it any more
+// (releaseRefreshCertificate). The serial is set whenever the signature succeeded, also when the
+// certificate is not used.
+func (s *Server) issueRefreshCertificate(ctx context.Context, record *business.StewardRecord, csrPEM string) (*cert.Certificate, string, error) {
+	clientCert, err := s.signRefreshCertificate(ctx, record.ID, csrPEM)
 	if err != nil {
 		return nil, "", err
 	}
-	return clientCert, clientCert.SerialNumber, s.recordIssuedStewardCertificate(ctx, stewardCertificateOf(clientCert))
+	serial := clientCert.SerialNumber
+	if err := s.recordSignedStewardCertificate(ctx, stewardCertificateOf(clientCert)); err != nil {
+		return nil, serial, err
+	}
+	if err := s.checkRefreshStands(ctx, record); err != nil {
+		s.revokeUnusedCertificate(serial, "the steward changed while it was issued")
+		return nil, serial, err
+	}
+	return clientCert, serial, nil
+}
+
+// releaseRefreshCertificate is the last step before a refresh hands out issued. refusal is the
+// answer of the last check of the steward: when it is nil, and an operator has not revoked the
+// certificate since it was recorded, it is named as the last one issued to the steward.
+func (s *Server) releaseRefreshCertificate(ctx context.Context, issued *cert.Certificate, refusal error) error {
+	if refusal != nil {
+		return withSignedSerial(refusal, issued.SerialNumber)
+	}
+	revoked, err := s.certManager.IsRevoked(issued.SerialNumber)
+	if err != nil {
+		return fmt.Errorf("failed to read the revocation of the certificate: %w", err)
+	}
+	if revoked {
+		return errRevokedDuringRefresh
+	}
+	return s.nameIssuedStewardCertificate(ctx, stewardCertificateOf(issued))
+}
+
+// errStewardChangedDuringRefresh is returned when an operator archived the steward or bound it to
+// another device while its refresh ran. The steward asks again and gets the answer for its new state.
+var errStewardChangedDuringRefresh = errors.New("the steward was archived or bound to another device while the certificate was issued")
+
+// errRevokedDuringRefresh is returned when an operator revoked the new certificate while the
+// refresh ran.
+var errRevokedDuringRefresh = errors.New("the certificate was revoked while it was issued")
+
+// checkRefreshStands compares the stored steward with record, the state the refresh was accepted for.
+func (s *Server) checkRefreshStands(ctx context.Context, record *business.StewardRecord) error {
+	current, err := s.stewardStore.GetSteward(ctx, record.ID)
+	if err != nil {
+		return fmt.Errorf("failed to read the steward record again: %w", err)
+	}
+	archived := current.Status == business.StewardStatusArchived && record.Status != business.StewardStatusArchived
+	if archived || current.DeviceID != record.DeviceID || !bytes.Equal(current.IdentityKeyPub, record.IdentityKeyPub) {
+		return errStewardChangedDuringRefresh
+	}
+	return nil
 }
 
 // signRefreshCertificate signs the public key of csrPEM into a client certificate for
@@ -1266,10 +1317,14 @@ func (s *Server) restoreRegisteredStatusAfterRefresh(ctx context.Context, record
 	// reconciliation (Issue #2098: TestFleetRegistrationRefresh/Archived).
 	//
 	// Never resurrect a revoked or deregistered record that changed after the
-	// lifecycle gate read it (Issue #4851).
-	restored, err := s.stewardStore.TransitionStewardStatus(ctx, record.ID, business.StewardStatusRegistered,
-		business.StewardStatusRegistered, business.StewardStatusActive, business.StewardStatusLost,
-		business.StewardStatusArchived, business.StewardStatusDormant)
+	// lifecycle gate read it (Issue #4851). An archived record is restored only when the
+	// refresh was accepted for an archived steward.
+	from := []business.StewardStatus{business.StewardStatusRegistered, business.StewardStatusActive,
+		business.StewardStatusLost, business.StewardStatusDormant}
+	if record.Status == business.StewardStatusArchived {
+		from = append(from, business.StewardStatusArchived)
+	}
+	restored, err := s.stewardStore.TransitionStewardStatus(ctx, record.ID, business.StewardStatusRegistered, from...)
 	if err != nil {
 		s.logger.Warn("Failed to persist steward status after refresh cert issuance",
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
@@ -1279,7 +1334,7 @@ func (s *Server) restoreRegisteredStatusAfterRefresh(ctx context.Context, record
 		if errors.As(s.checkStoredStatus(ctx, record.ID), &statusErr) {
 			return statusErr
 		}
-		return nil
+		return s.checkRefreshStands(ctx, record)
 	}
 	// A lock set since the transition stays in the entry too.
 	if s.controllerService != nil && !s.stewardIsTampered(ctx, record.ID) {

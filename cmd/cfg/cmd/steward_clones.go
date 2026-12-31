@@ -52,21 +52,62 @@ type APIIdentityClone struct {
 	QueuedCopies    []APIIdentityCloneCopy `json:"queued_copies"`
 }
 
+// APIStewardRevocation says which certificates of a steward an action revoked, which ones were
+// revoked before it, and which one is current.
+type APIStewardRevocation struct {
+	RevokedSerials           []string `json:"revoked_serials"`
+	PreviouslyRevokedSerials []string `json:"previously_revoked_serials"`
+	CurrentCertificate       *struct {
+		Serials []string `json:"serials"`
+		State   string   `json:"state"`
+	} `json:"current_certificate"`
+}
+
+// print writes both groups of serials, then the state of the current certificate.
+func (r APIStewardRevocation) print() {
+	if r.CurrentCertificate == nil && len(r.RevokedSerials)+len(r.PreviouslyRevokedSerials) == 0 {
+		fmt.Println("This call revoked no certificate.")
+		return
+	}
+	printSerials("Revoked by this call", r.RevokedSerials)
+	printSerials("Revoked before this call", r.PreviouslyRevokedSerials)
+	if r.CurrentCertificate == nil {
+		fmt.Println("Current certificate: not reported by the controller.")
+		return
+	}
+	when := "revoked by this call"
+	if r.CurrentCertificate.State == "revoked_before" {
+		when = "already revoked before this call"
+	}
+	fmt.Printf("Current certificate: %s, %s.\n", strings.Join(r.CurrentCertificate.Serials, " and "), when)
+}
+
+func printSerials(title string, serials []string) {
+	if len(serials) == 0 {
+		fmt.Printf("%s: none.\n", title)
+		return
+	}
+	fmt.Printf("%s:\n", title)
+	for _, serial := range serials {
+		fmt.Printf("  %s\n", serial)
+	}
+}
+
 // APIRotateCredentialsResponse is the result of a rotate-and-revoke.
 type APIRotateCredentialsResponse struct {
-	ID             string   `json:"id"`
-	Status         string   `json:"status"`
-	RevokedSerials []string `json:"revoked_serials"`
-	NextStep       string   `json:"next_step"`
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	APIStewardRevocation
+	NextStep string `json:"next_step"`
 }
 
 // APIMoveIdentityResponse is the result of an identity move.
 type APIMoveIdentityResponse struct {
-	ID             string   `json:"id"`
-	PendingID      string   `json:"pending_id"`
-	Status         string   `json:"status"`
-	RevokedSerials []string `json:"revoked_serials"`
-	NextStep       string   `json:"next_step"`
+	ID        string `json:"id"`
+	PendingID string `json:"pending_id"`
+	Status    string `json:"status"`
+	APIStewardRevocation
+	NextStep string `json:"next_step"`
 }
 
 // identityVerbError turns a non-2xx API response into an operator-readable error.
@@ -74,10 +115,14 @@ func identityVerbError(resp *http.Response) error {
 	body, _ := io.ReadAll(resp.Body)
 	var env struct {
 		Error struct {
+			Code    string `json:"code"`
 			Message string `json:"message"`
 		} `json:"error"`
 	}
 	if json.Unmarshal(body, &env) == nil && env.Error.Message != "" {
+		if env.Error.Code != "" {
+			return fmt.Errorf("%s: %s: %s", resp.Status, env.Error.Code, env.Error.Message)
+		}
 		return fmt.Errorf("%s: %s", resp.Status, env.Error.Message)
 	}
 	return fmt.Errorf("API request failed: %s - %s", resp.Status, strings.TrimSpace(string(body)))
@@ -246,11 +291,17 @@ func dash(s string) string {
 var stewardRotateCredentialsCmd = &cobra.Command{
 	Use:   "rotate-credentials <steward-id>",
 	Short: "Revoke a steward's certificates and require approval for its next refresh",
-	Long: `Revoke every client certificate issued for the steward ID and set the record to
-archived, so the next refresh is queued for approval regardless of policy.
+	Long: `Revoke every client certificate that is known for the steward ID and set the record to
+archived, so the next refresh is queued for approval regardless of policy. In a
+cluster the command covers the certificates of every node, whichever node answers.
 
-The certificate stored on the approved machine is refused immediately, including
-on streams that are already open. That machine re-admits with its device key;
+The command succeeds only when the controller knows which certificate the steward
+uses now and that one is revoked. When the controller does not know it, the record
+is not archived: repeat the command after the steward has come back online, or
+decommission the device when it is gone for good.
+
+The certificate stored on the approved machine is refused from then on; a stream
+that is already open closes at its next check. That machine re-admits with its device key;
 complete the rotation with 'cfg steward refresh approve <pending-id>'. A copy that does
 not hold the device key cannot complete the handshake.
 
@@ -276,14 +327,7 @@ func runStewardRotateCredentials(_ *cobra.Command, args []string) error {
 		return err
 	}
 	fmt.Printf("Steward %s credentials rotated; record status: %s.\n", res.ID, res.Status)
-	if len(res.RevokedSerials) == 0 {
-		fmt.Println("Revoked serials: none issued by this controller.")
-	} else {
-		fmt.Println("Revoked serials:")
-		for _, s := range res.RevokedSerials {
-			fmt.Printf("  %s\n", s)
-		}
-	}
+	res.print()
 	fmt.Printf("Next: %s\n", res.NextStep)
 	return nil
 }
@@ -325,12 +369,7 @@ func runStewardMoveIdentity(_ *cobra.Command, args []string) error {
 		return err
 	}
 	fmt.Printf("Steward %s moved to queued registration %s (%s).\n", res.ID, res.PendingID, res.Status)
-	if len(res.RevokedSerials) > 0 {
-		fmt.Println("Revoked serials:")
-		for _, s := range res.RevokedSerials {
-			fmt.Printf("  %s\n", s)
-		}
-	}
+	res.print()
 	fmt.Printf("Next: %s\n", res.NextStep)
 	return nil
 }

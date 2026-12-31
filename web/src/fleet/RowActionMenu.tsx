@@ -21,6 +21,7 @@
  */
 import { useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
+import { CERTIFICATES_NOT_FOUND_CODE, readEnvelopeError } from '../api/errorEnvelope.ts'
 
 export interface MenuItemSpec {
   id: string
@@ -395,6 +396,16 @@ function PanelHeader({ title, onBack }: { title: string; onBack: () => void }) {
   )
 }
 
+/**
+ * The line to show for a failed action: the controller's message for
+ * STEWARD_CERTIFICATES_NOT_FOUND, otherwise fallback.
+ */
+function failureLine(status: number, err: { code: string; message: string }, fallback: string): string {
+  return status === 409 && err.code === CERTIFICATES_NOT_FOUND_CODE && err.message !== ''
+    ? err.message
+    : fallback
+}
+
 function RotateCredentialsPanel({
   stewardId,
   onBack,
@@ -416,7 +427,8 @@ function RotateCredentialsPanel({
         { method: 'POST' },
       )
       if (!resp.ok) {
-        setError(`Failed to rotate credentials (${resp.status})`)
+        const err = await readEnvelopeError(resp)
+        setError(failureLine(resp.status, err, `Failed to rotate credentials (${resp.status})`))
         return
       }
       setDone(true)
@@ -475,13 +487,6 @@ function RotateCredentialsPanel({
   )
 }
 
-/** True when a 409 body carries the controller's CONFIRM_LIVE_REQUIRED code. */
-async function isConfirmLiveRequired(resp: Response): Promise<boolean> {
-  const body: unknown = await resp.json().catch(() => null)
-  const err = (body as Record<string, unknown> | null)?.error
-  return (err as Record<string, unknown> | undefined)?.code === 'CONFIRM_LIVE_REQUIRED'
-}
-
 function MoveIdentityPanel({
   stewardId,
   onBack,
@@ -532,7 +537,8 @@ function MoveIdentityPanel({
         { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' },
       )
       if (!resp.ok) {
-        setError(`Failed to ban copy (${resp.status})`)
+        const err = await readEnvelopeError(resp)
+        setError(failureLine(resp.status, err, `Failed to ban copy (${resp.status})`))
         return
       }
       setBanned(true)
@@ -561,11 +567,12 @@ function MoveIdentityPanel({
         },
       )
       if (!resp.ok) {
-        if (resp.status === 409 && (await isConfirmLiveRequired(resp))) {
+        const err = await readEnvelopeError(resp)
+        if (resp.status === 409 && err.code === 'CONFIRM_LIVE_REQUIRED') {
           setLiveWarning(true)
           return
         }
-        setError(`Failed to move identity (${resp.status})`)
+        setError(failureLine(resp.status, err, `Failed to move identity (${resp.status})`))
         return
       }
       setDone(true)
