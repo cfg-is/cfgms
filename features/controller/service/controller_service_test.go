@@ -28,6 +28,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -2430,6 +2431,43 @@ func TestListFleetStewards_IncludesTags(t *testing.T) {
 	require.Len(t, cluster, 1)
 	assert.Equal(t, []string{"prod", "eu-west"}, cluster[0].Tags,
 		"controller-assigned tags must appear in the fleet-wide result")
+}
+
+// A tag entry that cannot be read leaves its own steward without tags; the other stewards
+// keep theirs, and the list is not faulted.
+func TestListFleetStewards_UnreadableTagEntryAffectsOnlyItsSteward(t *testing.T) {
+	ctx := context.Background()
+	storage := newTestFleetStorage(t)
+	for _, id := range []string{"dev-ok", "dev-broken"} {
+		require.NoError(t, storage.Store(ctx, id, makeTestDNA(id, map[string]string{"os": "linux"}),
+			&fleetStorage.StoreOptions{TenantID: "tenant-a", Status: "active"}))
+		require.NoError(t, storage.SetDeviceTenant(ctx, id, "tenant-a"))
+	}
+	svc := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+
+	path := filepath.Join(t.TempDir(), "tags.db")
+	tags, err := tagstore.NewFromDSN(path, logging.NewNoopLogger())
+	require.NoError(t, err)
+	require.NoError(t, tags.Initialize(ctx))
+	t.Cleanup(func() { _ = tags.Close() })
+	require.NoError(t, tags.Set(ctx, "dev-ok", []string{"prod"}))
+	require.NoError(t, tags.Set(ctx, "dev-broken", []string{"prod"}))
+	db, err := sqlitefile.Open(path)
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `UPDATE steward_tags SET tags = '{' WHERE steward_id = 'dev-broken'`)
+	require.NoError(t, err)
+	require.NoError(t, db.Close())
+	svc.SetTagStore(tags)
+
+	got := map[string][]string{}
+	listed, err := svc.ListFleetStewardsCheckedFor(ctxkeys.WithSystem(ctx), "dev-broken")
+	require.NoError(t, err)
+	for _, steward := range listed {
+		got[steward.ID] = steward.Tags
+	}
+	require.Len(t, got, 2)
+	assert.Equal(t, []string{"prod"}, got["dev-ok"])
+	assert.Empty(t, got["dev-broken"])
 }
 
 // TestListFleetStewards_EmptyWhenNoStorageOrLiveStewards verifies that

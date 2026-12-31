@@ -32,10 +32,11 @@ import (
 // at test time by the real code (cert.NewManager, initialization.Run and the
 // signing-identity bootstrap of New), and every test gets its own copy of the
 // files: its own CA directory, certificate store, signing cursor and revocation
-// state. The template's config-signing key is copied into the secrets
-// repository below the controller's own data directory. A test that must prove two controllers
-// hold different CA keys creates its own CA instead. No helper here changes the
-// environment, so tests that use them may run in parallel.
+// state. The template's config-signing key is copied into the secrets repository
+// below the controller's own data directory. A test that must prove two
+// controllers hold different CA keys creates its own CA instead. Only
+// provisionControllerBaseDir, which TestMain calls before any test, changes the
+// environment, so tests that use the other helpers may run in parallel.
 
 // controllerTemplateBase holds every template of this test binary. TestMain
 // removes it after the run.
@@ -81,7 +82,7 @@ var controllerTemplates = struct {
 }{built: map[string]string{}}
 
 // secretsDirName is the directory below data_dir where a controller keeps its
-// secrets while CFGMS_SECRETS_REPO_PATH is not set, as in this test binary.
+// secrets while CFGMS_SECRETS_REPO_PATH is not set. TestMain unsets the variable.
 const secretsDirName = "secrets"
 
 // provisionSigningIdentity runs the certificate steps of New against cfg: it
@@ -192,11 +193,11 @@ func PreInitControllerForTest(t *testing.T, certPath, caPath string) {
 	require.NoError(t, copyTemplateTree(preinitTemplate.root, certPath), "copy controller template")
 }
 
-// provideDataDirForTest gives cfg a data directory, next to its database, when it
-// names none, and a secrets repository that holds the signing key of
-// PreInitControllerForTest when the data directory has no secrets yet. Every
-// controller of a test so keeps its secrets apart from those of other tests; two
-// controllers that must share secrets get the same DataDir.
+// provideDataDirForTest gives cfg a data directory when it names none: the
+// directory of its database, or a temporary one without a database. A data
+// directory without secrets gets a secrets repository that holds the signing key
+// of PreInitControllerForTest. Controllers with different data directories so keep
+// their secrets apart.
 func provideDataDirForTest(t *testing.T, cfg *config.Config) {
 	t.Helper()
 	if cfg == nil {
@@ -209,6 +210,7 @@ func provideDataDirForTest(t *testing.T, cfg *config.Config) {
 			cfg.DataDir = t.TempDir()
 		}
 	}
+	require.True(t, filepath.IsAbs(cfg.DataDir), "a test controller must not write below the source tree: %s", cfg.DataDir)
 	secrets := filepath.Join(cfg.DataDir, secretsDirName)
 	if _, err := os.Stat(secrets); err == nil {
 		return
@@ -293,9 +295,9 @@ func controllerDatabasesOf(cfg *config.Config) controllerDatabases {
 }
 
 // databaseTemplate holds the databases of a controller with every table created
-// and no other content. Creating those tables costs New about 0.4 s of CPU under
-// the race detector, and it is the same for every test. TestMain builds it before
-// any test runs, because some tests swap a registered storage provider.
+// and no other content, so that a test does not pay for creating them. TestMain
+// builds it before any test runs, because some tests swap a registered storage
+// provider.
 var databaseTemplate controllerDatabases
 
 // buildDatabaseTemplate creates the template with the code New runs to open each
@@ -342,7 +344,7 @@ func createControllerDatabases(cfg *config.Config) error {
 	if err := manager.Close(); err != nil {
 		return err
 	}
-	tags := initializeTagStore(ctx, cfg, logger)
+	tags := initializeLocalTagStore(ctx, cfg, logger)
 	if tags == nil {
 		return errors.New("the tag store did not open")
 	}
@@ -381,6 +383,7 @@ func seedDatabasesForTest(t *testing.T, cfg *config.Config) {
 	if cfg == nil || cfg.Storage == nil || cfg.Storage.Provider != "flatfile" || cfg.Storage.SQLitePath == "" {
 		return
 	}
+	require.True(t, filepath.IsAbs(cfg.Storage.SQLitePath), "a test controller must not write below the source tree: %s", cfg.Storage.SQLitePath)
 	from, to := databaseTemplate, controllerDatabasesOf(cfg)
 	require.NotEmpty(t, from.business, "TestMain builds the database template")
 	copyDatabaseForTest(t, from.business, to.business)
@@ -390,8 +393,8 @@ func seedDatabasesForTest(t *testing.T, cfg *config.Config) {
 
 // useOwnDataPlaneProvider gives srv a gRPC data plane provider of its own. The
 // registry New takes the provider from holds one for the process, because a
-// controller process runs one controller. A test that starts a controller while
-// another test builds or runs one calls this before Start.
+// controller process runs one controller. A test that starts a controller with a
+// transport while another test runs one calls this before Start.
 func useOwnDataPlaneProvider(srv *Server) {
 	srv.dataPlaneProvider = dataplaneGRPC.New()
 }
@@ -409,7 +412,7 @@ func copyDatabaseForTest(t *testing.T, from, to string) {
 
 // newOnSeededDatabases is New on databases that already hold their tables
 // (seedDatabasesForTest) and on a data directory of the test's own
-// (provideDataDirForTest). A test that is not about a first start uses it.
+// (provideDataDirForTest).
 func newOnSeededDatabases(t *testing.T, cfg *config.Config, logger logging.Logger) (*Server, error) {
 	t.Helper()
 	provideDataDirForTest(t, cfg)

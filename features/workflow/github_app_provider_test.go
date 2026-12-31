@@ -27,7 +27,7 @@ import (
 )
 
 // testRSAKey is one RSA key for the whole test process. No test needs a key that differs
-// from another test's, and a key costs over 100 ms of CPU under the race detector.
+// from another test's.
 var testRSAKey = sync.OnceValues(func() (*rsa.PrivateKey, error) {
 	return rsa.GenerateKey(rand.Reader, 2048)
 })

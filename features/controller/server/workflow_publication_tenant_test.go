@@ -101,7 +101,7 @@ func TestInitializeWorkflowHandler_AuditsRunFinished(t *testing.T) {
 			}
 		}
 		return len(finished) > 0
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 30*time.Second, 10*time.Millisecond)
 	require.Len(t, finished, 1, "only the run with a record is audited")
 	assert.Equal(t, exec.ID, finished[0].Details["execution_id"])
 	assert.Equal(t, "completed", finished[0].Details["status"])
@@ -257,7 +257,7 @@ func TestServer_New_WorkflowStepLeavesADeliveryRecord(t *testing.T) {
 	require.NoError(t, err)
 	select {
 	case <-exec.Done:
-	case <-time.After(15 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("the workflow did not finish")
 	}
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())

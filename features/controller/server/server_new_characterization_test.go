@@ -4,6 +4,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -160,6 +161,18 @@ func TestServernewChar_StorageSelection(t *testing.T) {
 		assert.False(t, logger.containsAny("Cluster storage backend initialized"))
 		assert.DirExists(t, cfg.Storage.FlatfileRoot)
 		assert.FileExists(t, cfg.Storage.SQLitePath)
+
+		// New created the tables of every store it opened: each can be read.
+		ctx := context.Background()
+		_, err = srv.storageManager.GetTenantStore().ListTenants(ctx, nil)
+		assert.NoError(t, err)
+		_, err = srv.runManager.ListRuns(ctx, "tenant-x", 1, 0)
+		assert.NoError(t, err)
+		_, err = srv.tagStore.Get(ctx, "steward-x")
+		assert.NoError(t, err)
+		_, err = srv.dnaStorageManager.ListAllDeviceIDs(ctx)
+		assert.NoError(t, err)
+		reportWiringEntity(t, srv.egProvider, "host:first-start", map[string]interface{}{"os": "linux"})
 	})
 
 	t.Run("cluster mode selects the cluster backend and fails without a reachable Postgres", func(t *testing.T) {

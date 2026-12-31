@@ -16,20 +16,20 @@ import (
 	"github.com/cfgis/cfgms/pkg/controlplane/internaldelivery"
 	"github.com/cfgis/cfgms/pkg/ha"
 	"github.com/cfgis/cfgms/pkg/logging"
-	teststorage "github.com/cfgis/cfgms/pkg/testing/storage"
 )
 
 func newTestHAManager(t *testing.T, nodeID, externalAddr string) *ha.Manager {
 	t.Helper()
-	storageManager, err := teststorage.CreateTestStorageManager()
-	require.NoError(t, err)
+	// A single-server manager is not started here and reads its members from
+	// memory, so it can sit on the shared controller's stores.
+	srv, _ := sharedServer(t, plainShape)
 
 	cfg := ha.DefaultConfig()
 	cfg.Mode = ha.SingleServerMode
 	cfg.Node.ID = nodeID
 	cfg.Node.ExternalAddress = externalAddr
 
-	manager, err := ha.NewManager(cfg, logging.NewNoopLogger(), storageManager)
+	manager, err := ha.NewManager(cfg, logging.NewNoopLogger(), srv.storageManager)
 	require.NoError(t, err)
 	return manager
 }

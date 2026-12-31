@@ -331,26 +331,8 @@ var allKnownTestTokenValues = []string{
 // started without CFGMS_SEED_TEST_TOKENS does not create any well-known test
 // tokens in the registration store.
 func TestServer_ProductionStartup_NoHardcodedTokens(t *testing.T) {
-	// Ensure the guard env var is absent — t.Setenv restores on cleanup.
-	t.Setenv("CFGMS_SEED_TEST_TOKENS", "")
-
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-	}
-
-	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	// Built with CFGMS_SEED_TEST_TOKENS unset.
+	srv, _ := sharedServer(t, plainShape)
 
 	store := srv.GetRegistrationTokenStore()
 	require.NotNil(t, store, "registration token store must be initialized")
@@ -369,23 +351,7 @@ func TestServer_ProductionStartup_NoHardcodedTokens(t *testing.T) {
 func TestServer_SeedTestTokens_WhenEnvVarEnabled(t *testing.T) {
 	t.Setenv("CFGMS_SEED_TEST_TOKENS", "1")
 
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-	}
-
-	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	srv, _ := sharedServer(t, seedTokensShape)
 
 	store := srv.GetRegistrationTokenStore()
 	require.NotNil(t, store, "registration token store must be initialized")
@@ -442,26 +408,8 @@ func TestServer_SeedTestTokens_DefaultOff(t *testing.T) {
 // TestServer_ProductionStartup_EnvVarNotSet confirms the guard is off when
 // the env var has not been set to "1".
 func TestServer_ProductionStartup_EnvVarNotSet(t *testing.T) {
-	// Use t.Setenv so the restore-on-cleanup hook runs and the test is race-safe.
-	t.Setenv("CFGMS_SEED_TEST_TOKENS", "")
-
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-	}
-
-	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	// Built with CFGMS_SEED_TEST_TOKENS unset.
+	srv, _ := sharedServer(t, plainShape)
 
 	store := srv.GetRegistrationTokenStore()
 	require.NotNil(t, store)
@@ -617,12 +565,9 @@ func newClusterTierStorageManager(t *testing.T) *interfaces.StorageManager {
 // == true, and mints its own fencing-token sequence from 1. Cluster mode must
 // refuse that substrate at startup and say which one to use instead.
 func TestInitializeHAManager_ClusterModeRejectsNodeLocalLeaseStore(t *testing.T) {
+	srv, _ := sharedServer(t, plainShape)
+	sm := srv.storageManager
 	t.Setenv("CFGMS_NODE_ID", "test-cluster-node-local-lease-store")
-
-	tempDir := t.TempDir()
-	sm, err := interfaces.CreateOSSStorageManager(tempDir+"/flatfile", tempDir+"/cfgms.db")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
 
 	require.NotNil(t, sm.GetLeaseStore(),
 		"the node-local tier supplies a lease store — that is precisely why a non-nil check is insufficient")
@@ -631,7 +576,7 @@ func TestInitializeHAManager_ClusterModeRejectsNodeLocalLeaseStore(t *testing.T)
 
 	cfg := &config.Config{HA: &config.HAConfig{Mode: "cluster"}}
 
-	_, err = initializeHAManager(cfg, logging.NewNoopLogger(), sm)
+	_, err := initializeHAManager(cfg, logging.NewNoopLogger(), sm)
 	require.Error(t, err, "cluster mode must refuse a node-local leadership lease substrate")
 	assert.Contains(t, err.Error(), "node-local lease store",
 		"error must name the substrate defect")
@@ -646,18 +591,15 @@ func TestInitializeHAManager_ClusterModeRejectsNodeLocalLeaseStore(t *testing.T)
 // mode on the node-local tier — the substrate that cannot arbitrate leadership.
 // That must fail closed at startup, not resolve into every node believing it leads.
 func TestInitializeHAManager_EnvClusterModeWithNodeLocalTierRefused(t *testing.T) {
+	srv, _ := sharedServer(t, plainShape)
+	sm := srv.storageManager
 	t.Setenv("CFGMS_NODE_ID", "test-env-cluster-node")
 	t.Setenv("CFGMS_HA_MODE", "cluster")
-
-	tempDir := t.TempDir()
-	sm, err := interfaces.CreateOSSStorageManager(tempDir+"/flatfile", tempDir+"/cfgms.db")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
 
 	// cfg.HA.Mode is "single", so server.New composed the node-local tier above.
 	cfg := &config.Config{HA: &config.HAConfig{Mode: "single"}}
 
-	_, err = initializeHAManager(cfg, logging.NewNoopLogger(), sm)
+	_, err := initializeHAManager(cfg, logging.NewNoopLogger(), sm)
 	require.Error(t, err,
 		"an env-promoted cluster mode running on the node-local storage tier must be refused")
 	assert.Contains(t, err.Error(), "node-local lease store")
@@ -704,13 +646,8 @@ func TestInitializeHAManager_BlueGreenModeHasNoLeaseAuthority(t *testing.T) {
 // surfaces an error instead of silently falling back to single-server mode.
 func TestInitializeHAManager_InvalidMode(t *testing.T) {
 	t.Parallel()
-	tempDir := t.TempDir()
-	sm, err := interfaces.CreateOSSStorageManager(
-		tempDir+"/flatfile",
-		tempDir+"/cfgms.db",
-	)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	srv, _ := sharedServer(t, plainShape)
+	sm := srv.storageManager
 
 	cfg := &config.Config{
 		HA: &config.HAConfig{
@@ -718,7 +655,7 @@ func TestInitializeHAManager_InvalidMode(t *testing.T) {
 		},
 	}
 
-	_, err = initializeHAManager(cfg, logging.NewNoopLogger(), sm)
+	_, err := initializeHAManager(cfg, logging.NewNoopLogger(), sm)
 	require.Error(t, err, "initializeHAManager must return error for invalid ha.mode")
 	assert.Contains(t, err.Error(), "invalid HA mode",
 		"error must identify the bad mode string")
@@ -980,7 +917,7 @@ func TestServerNewPublicBetaRejectsUnsignedAdhocConfiguration(t *testing.T) {
 	cfg.SecurityProfile = config.SecurityProfilePublicBeta
 	cfg.Execution.RequireSignedAdhoc = false
 
-	server, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
+	server, err := New(cfg, logging.NewNoopLogger())
 
 	require.Nil(t, server)
 	require.ErrorContains(t, err, "require_signed_adhoc")
@@ -1136,24 +1073,7 @@ func TestServer_New_Succeeds_BindAll_WithEnvVar(t *testing.T) {
 func TestSeedTestTokens_LogsNoRawTokenValues(t *testing.T) {
 	t.Setenv("CFGMS_SEED_TEST_TOKENS", "1")
 
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-	}
-
-	rec := &recordingLogger{}
-	srv, err := newOnSeededDatabases(t, cfg, rec)
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	_, rec := sharedServer(t, seedTokensShape)
 
 	for _, tokenVal := range allKnownTestTokenValues {
 		assert.False(t, rec.containsAny(tokenVal),
@@ -1167,24 +1087,7 @@ func TestSeedTestTokens_LogsNoRawTokenValues(t *testing.T) {
 func TestSeedTestTokens_LogsUsefulNonSensitiveInfo(t *testing.T) {
 	t.Setenv("CFGMS_SEED_TEST_TOKENS", "1")
 
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-	}
-
-	rec := &recordingLogger{}
-	srv, err := newOnSeededDatabases(t, cfg, rec)
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	_, rec := sharedServer(t, seedTokensShape)
 
 	assert.True(t, rec.containsAny("Seeded test registration token"),
 		"seeding path must emit at least one observable log line")
@@ -1193,13 +1096,13 @@ func TestSeedTestTokens_LogsUsefulNonSensitiveInfo(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// initializeTagStore degradation tests (Issue #2542 / #2544)
+// initializeLocalTagStore degradation tests (Issue #2542 / #2544)
 //
-// initializeTagStore returns nil (not a fallback) on any failure — the
+// initializeLocalTagStore returns nil (not a fallback) on any failure — the
 // controller must start even when tag persistence is unavailable.
 // ---------------------------------------------------------------------------
 
-// TestInitializeTagStore_NoSQLitePath_ReturnsNil verifies that initializeTagStore
+// TestInitializeTagStore_NoSQLitePath_ReturnsNil verifies that initializeLocalTagStore
 // returns nil and logs a warning when the Storage config is absent or SQLitePath
 // is empty, instead of blocking controller startup.
 func TestInitializeTagStore_NoSQLitePath_ReturnsNil(t *testing.T) {
@@ -1216,7 +1119,7 @@ func TestInitializeTagStore_NoSQLitePath_ReturnsNil(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &recordingLogger{}
-			store := initializeTagStore(ctx, tc.cfg, rec)
+			store := initializeLocalTagStore(ctx, tc.cfg, rec)
 			assert.Nil(t, store, "unconfigured SQLitePath must degrade to nil, not panic")
 			assert.True(t, rec.containsAny("not configured"),
 				"silent degradation must emit an observable warning")
@@ -1224,7 +1127,7 @@ func TestInitializeTagStore_NoSQLitePath_ReturnsNil(t *testing.T) {
 	}
 }
 
-// TestInitializeTagStore_OpenFailure_ReturnsNil verifies that initializeTagStore
+// TestInitializeTagStore_OpenFailure_ReturnsNil verifies that initializeLocalTagStore
 // returns nil and warns when the SQLite DSN cannot be opened (e.g. DSN points
 // at a directory rather than a writable file).
 func TestInitializeTagStore_OpenFailure_ReturnsNil(t *testing.T) {
@@ -1236,14 +1139,14 @@ func TestInitializeTagStore_OpenFailure_ReturnsNil(t *testing.T) {
 		Storage: &config.StorageConfig{SQLitePath: t.TempDir()},
 	}
 
-	store := initializeTagStore(ctx, cfg, rec)
+	store := initializeLocalTagStore(ctx, cfg, rec)
 	assert.Nil(t, store, "an unopenable SQLite DSN must degrade to nil")
 	assert.True(t, rec.containsAny("failed to open"),
 		"open failure must emit an observable warning")
 }
 
 // TestInitializeTagStore_InitializeFailure_ReturnsNil verifies that
-// initializeTagStore returns nil and warns when the DSN opens but schema
+// initializeLocalTagStore returns nil and warns when the DSN opens but schema
 // initialization fails: an index already holds the table's name.
 func TestInitializeTagStore_InitializeFailure_ReturnsNil(t *testing.T) {
 	ctx := context.Background()
@@ -1260,7 +1163,7 @@ func TestInitializeTagStore_InitializeFailure_ReturnsNil(t *testing.T) {
 		Storage: &config.StorageConfig{SQLitePath: dbPath},
 	}
 
-	store := initializeTagStore(ctx, cfg, rec)
+	store := initializeLocalTagStore(ctx, cfg, rec)
 	assert.Nil(t, store, "a schema-init failure must degrade to nil")
 	assert.True(t, rec.containsAny("failed to initialize"),
 		"initialize failure must emit an observable warning")
@@ -1275,7 +1178,7 @@ func TestInitializeTagStore_HappyPath_ReturnsUsableStore(t *testing.T) {
 		Storage: &config.StorageConfig{SQLitePath: dbPath},
 	}
 
-	store := initializeTagStore(ctx, cfg, logging.NewNoopLogger())
+	store := initializeLocalTagStore(ctx, cfg, logging.NewNoopLogger())
 	require.NotNil(t, store, "valid SQLitePath must return a non-nil store")
 	t.Cleanup(func() { _ = store.Close() })
 
@@ -1323,7 +1226,7 @@ func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
 			path := tc.path(t.TempDir())
 			cfg := &config.Config{Storage: &config.StorageConfig{SQLitePath: path}}
 
-			tags := initializeTagStore(ctx, cfg, logging.NewNoopLogger())
+			tags := initializeLocalTagStore(ctx, cfg, logging.NewNoopLogger())
 			require.NotNil(t, tags, "the tag store must open the configured path")
 			t.Cleanup(func() { _ = tags.Close() })
 			require.NoError(t, tags.Set(ctx, "steward-durable", []string{"env-prod"}))
@@ -1340,7 +1243,7 @@ func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
 			_, err := os.Stat(sqlitefile.FilePath(path))
 			require.NoError(t, err, "the configured path must be a file on disk")
 
-			reopenedTags := initializeTagStore(ctx, cfg, logging.NewNoopLogger())
+			reopenedTags := initializeLocalTagStore(ctx, cfg, logging.NewNoopLogger())
 			require.NotNil(t, reopenedTags)
 			t.Cleanup(func() { _ = reopenedTags.Close() })
 			got, err := reopenedTags.Get(ctx, "steward-durable")

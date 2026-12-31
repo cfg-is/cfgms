@@ -51,9 +51,7 @@ func (s *stewardEventTestStream) RecvMsg(interface{}) error                     
 
 func stewardEventPeerContext(t *testing.T, cn string) context.Context {
 	t.Helper()
-	ca, err := cfgcert.NewCA(&cfgcert.CAConfig{Organization: "CFGMS Steward Event Test", Country: "US", ValidityDays: 1, KeySize: 2048})
-	require.NoError(t, err)
-	require.NoError(t, ca.Initialize(nil))
+	ca := newWiringTestCA(t)
 	cert, err := ca.GenerateClientCertificate(&cfgcert.ClientCertConfig{CommonName: cn, ValidityDays: 1, KeySize: 2048})
 	require.NoError(t, err)
 	block, _ := pem.Decode(cert.CertificatePEM)

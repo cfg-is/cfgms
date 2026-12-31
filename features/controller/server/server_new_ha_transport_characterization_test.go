@@ -131,8 +131,7 @@ func TestServernewhatransportChar_HAWiring(t *testing.T) {
 
 func TestServernewhatransportChar_RegistrationTokenStore(t *testing.T) {
 	t.Run("the store is initialized and handed to the Server", func(t *testing.T) {
-		t.Setenv("CFGMS_SEED_TEST_TOKENS", "")
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logging.NewNoopLogger())
+		srv, _ := sharedServer(t, plainShape) // built with CFGMS_SEED_TEST_TOKENS unset
 
 		require.NotNil(t, srv.registrationTokenStore)
 		require.NotNil(t, srv.storageManager.GetRegistrationTokenStore())
@@ -152,8 +151,7 @@ func TestServernewhatransportChar_RegistrationTokenStore(t *testing.T) {
 
 	t.Run("CFGMS_SEED_TEST_TOKENS=1 seeds the test tokens and the fleet hierarchy", func(t *testing.T) {
 		t.Setenv("CFGMS_SEED_TEST_TOKENS", "1")
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
+		srv, logger := sharedServer(t, seedTokensShape)
 		ctx := context.Background()
 
 		standalone, err := srv.registrationTokenStore.GetToken(ctx, "dockertest_standalone")

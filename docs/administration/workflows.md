@@ -885,8 +885,9 @@ comes from the version's permission list.
   error and a Retry that reads it again. "Runs as" binds an
   automation grant, as `--grant` does. A root-scoped person and a person of the root tenant
   set a trigger up that runs only in their own tenant. The panel lists the triggers of that workflow, with when they fire, the pinned
-  version and their status; manage them in the workflow's Schedule tab or with
-  `cfg workflow trigger`.
+  version and their status. Manage triggers, below that list, opens the
+  [Triggers page](#where-these-are-set), where you claim, edit, enable, disable, run and delete
+  them. From the command line, use [`cfg workflow trigger`](#cfg-workflow-trigger).
 
 ### cfg workflow promote-hv-role
 
@@ -1423,6 +1424,8 @@ With `cfg`, the choice is `--revoke-set-up` on `cfg account update`, `cfg accoun
 The outcome of the last fire is shown on the trigger as `last_fire`: when, `started` or `refused` (or `failed` when the check allowed the fire but no run could be started, with the runs' reason when all failed for the same one, else `start_failed`), the reason, the tenants it ran in, the tenants it left out with the reason, and the execution IDs. Each run that did not start says why (`step_not_permitted`, `step_permissions_unavailable`, `inputs_invalid`, `version_not_verified`, `grant_run_refused` or `start_failed`), names the refused execution when one was recorded and, for a refused step or refused inputs, carries the controller's sentence (`error_detail`). Every controller node shows the stored `last_fire`. Every fire is audited as `trigger.fire`. Runs missed while a trigger did not fire are never replayed.
 
 ### Where these are set
+
+In the web console, a workflow's triggers are on the Schedule tab of its drawer in the workflow list. **All triggers**, above that list, opens the Triggers page (`/workflows/triggers`), which lists every trigger of your tenant with the same columns and actions. It is the place for a trigger whose workflow has no Schedule tab: a trigger of a library script (its workflow `script-run-<id>` is not in the workflow list) and a trigger whose workflow was deleted, which starts no run: disable it, delete it, or edit it to start another workflow. An edit there keeps the script's target selector and parameter values as they are stored. When the tenants below yours cannot be listed, the page says so and an edit keeps where the trigger runs. To set up a new trigger of a library script, use Schedule or On event in the script's run panel.
 
 In the web console the trigger form asks for the cron expression and the time zone of a schedule (empty is UTC), and the form and the claim dialog ask for the workflow version to pin, where the trigger runs ("Runs in": this tenant, all client tenants, or chosen tenants) and who authorizes the start ("Runs as": the owner, or an automation grant the user may bind). The trigger list shows the owner, the pinned version, where and as whom each trigger runs, why a trigger does not run, when an active schedule runs next, and the last fire with one line per tenant: its execution, or why it did not start. `cfg workflow trigger list` and `show` print the same; `claim` and `set` change the pinned version (`--version`), the scope (`--scope own|clients`, `--tenants`) and the authority (`--grant`, `--owner-authority`). See [cfg workflow trigger](#cfg-workflow-trigger).
 

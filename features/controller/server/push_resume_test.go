@@ -408,9 +408,16 @@ func newResumeTestServer(t *testing.T) (*Server, *recordingControlPlane) {
 	}, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop() })
+	return srv, recordPushesOf(t, srv)
+}
+
+// recordPushesOf gives srv a command publisher that records what it sends until the
+// test ends.
+func recordPushesOf(t *testing.T, srv *Server) *recordingControlPlane {
+	t.Helper()
 	rcp := &recordingControlPlane{}
 	srv.commandPublisher = makeRecordingPublisher(t, rcp)
-	return srv, rcp
+	return rcp
 }
 
 func resumeTestPayload(t *testing.T, configID, tenantID string) (push.StewardConfiguration, []byte) {
@@ -557,23 +564,7 @@ func (p *testNoPushStoreProvider) CreateWorkflowExecutionStore(_ map[string]inte
 // deployment shape, where SQLite supplies a non-nil PushStore.
 func TestPushStoreRequirement_OSSCompositeStartsCleanly(t *testing.T) {
 	t.Parallel()
-
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-	}
-
-	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
-	require.NoError(t, err, "OSS composite (flatfile+SQLite) must satisfy push store requirements")
-	t.Cleanup(func() { _ = srv.Stop() })
+	srv, _ := sharedServer(t, plainShape)
 
 	assert.NotNil(t, srv.storageManager.GetPushStore(),
 		"OSS composite must supply a non-nil push store via SQLite")

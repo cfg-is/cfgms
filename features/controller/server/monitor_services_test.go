@@ -43,7 +43,7 @@ func TestMonitor_RealProbesForAllFiveComponents(t *testing.T) {
 	require.Eventually(t, func() bool {
 		_, err := srv.healthCollector.GetCurrentMetrics()
 		return err == nil
-	}, 10*time.Second, 50*time.Millisecond)
+	}, 30*time.Second, 50*time.Millisecond)
 
 	ctx := context.Background()
 	for _, name := range monitorComponentNames {

@@ -17,7 +17,6 @@ import (
 // hook, which the engine calls just before a run's Done closes, holds the end of the
 // cancelled run open, so a step that returned at the cancel would always be seen.
 func TestComposition_ACancelledRunEndsBeforeItsStep(t *testing.T) {
-	t.Parallel()
 	const timeout = 50 * time.Millisecond
 	composite := func(strategy CompositionStrategy, limit time.Duration, comps ...WorkflowComponent) Step {
 		return Step{Name: "start", Type: StepTypeComposite, Composite: &CompositeConfig{

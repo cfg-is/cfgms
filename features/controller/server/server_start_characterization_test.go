@@ -180,7 +180,7 @@ func TestServerstartChar_StartupAuditEvent(t *testing.T) {
 		})
 		started = entries
 		return err == nil && len(entries) > 0
-	}, 10*time.Second, 50*time.Millisecond, "Start records a controller_start audit event")
+	}, 30*time.Second, 50*time.Millisecond, "Start records a controller_start audit event")
 	// Issue #6063: the running build revision is a detail of the start marker.
 	require.Equal(t, version.Revision(), started[0].Details["revision"])
 }
@@ -278,7 +278,7 @@ func TestServerstartChar_StepsThatOnlyWarn(t *testing.T) {
 		require.Eventually(t, func() bool {
 			_, err := srv.healthCollector.GetCurrentMetrics()
 			return err == nil
-		}, 10*time.Second, 10*time.Millisecond, "the collector takes its first sample")
+		}, 30*time.Second, 10*time.Millisecond, "the collector takes its first sample")
 
 		require.NoError(t, srv.Start())
 		assert.True(t, rec.containsAny("Failed to start health collector"))

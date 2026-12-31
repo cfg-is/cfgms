@@ -39,10 +39,9 @@ func sharedHandleTestSession(id string) *session.Session {
 // storage manager that supplies a session-token store is used as is.
 func TestInitializeSessionStore_UsesStorageManagerStore(t *testing.T) {
 	t.Parallel()
+	srv, _ := sharedServer(t, plainShape)
+	sm := srv.storageManager
 	cfg := servernewCharConfig(t)
-	sm, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
 	require.NotNil(t, sm.GetSessionTokenStore(), "the OSS bundle must supply a session-token store")
 
 	store, shared := initializeSessionStore(context.Background(), cfg, sm, logging.NewNoopLogger())
@@ -73,10 +72,8 @@ func TestInitializeSessionStore_ManagerWithoutStoreOpensOwn(t *testing.T) {
 // a manager supplies a store.
 func TestInitializeSessionStore_EmptyPathIgnoresManagerStore(t *testing.T) {
 	t.Parallel()
-	cfg := servernewCharConfig(t)
-	sm, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	srv, _ := sharedServer(t, plainShape)
+	sm := srv.storageManager
 
 	emptyCfg := &config.Config{Storage: &config.StorageConfig{SQLitePath: ""}}
 	store, shared := initializeSessionStore(context.Background(), emptyCfg, sm, logging.NewNoopLogger())

@@ -1306,7 +1306,7 @@ describe('TriggerPanel — owner, version, attention and last fire in the list',
     renderTriggerPanel()
     const rows = await screen.findAllByTestId('trigger-row')
     expect(rows).toHaveLength(4)
-    const [owned, legacy, stopped, partial] = rows as [HTMLElement, HTMLElement, HTMLElement, HTMLElement]
+    const [legacy, owned, partial, stopped] = rows as [HTMLElement, HTMLElement, HTMLElement, HTMLElement]
 
     expect(within(owned).getByTestId('trigger-owner')).toHaveTextContent('acct-7')
     expect(within(owned).getByTestId('trigger-version')).toHaveTextContent('1.2.0')
@@ -1388,7 +1388,7 @@ describe('TriggerPanel — owner, version, attention and last fire in the list',
       }),
     ])
     renderTriggerPanel()
-    const [stale, fine] = (await screen.findAllByTestId('trigger-row')) as [HTMLElement, HTMLElement]
+    const [fine, stale] = (await screen.findAllByTestId('trigger-row')) as [HTMLElement, HTMLElement]
     expect(within(stale).getByTestId('trigger-pinned-publication')).toHaveTextContent(
       'Publish again after: child 1.0.0, then parent',
     )
@@ -2052,6 +2052,28 @@ describe('TriggerPanel — last fire across tenants', () => {
     )
   })
 
+  it.each([
+    ['wf-1', 'open it from the workflow’s Run tab in that tenant.'],
+    ['script-run-script-1', 'look in Run history on the Scripts page, with that tenant chosen. An opened run shows its execution ID.'],
+  ])('says where to follow a run of %s picked in the fan-out panel', async (workflow, where) => {
+    routeFetch(() => [{ ...fanned(), workflow_name: workflow }], (method, url) =>
+      method === 'GET' && url === '/api/v1/workflows/fanouts/fo-7'
+        ? json(200, {
+            fanout_id: 'fo-7',
+            workflow_name: workflow,
+            version: '1.0.0',
+            state: 'complete',
+            started_at: '2026-12-06T09:00:00Z',
+            targets: [{ tenant_id: 'client-1', status: 'started', execution_id: 'exec-1' }],
+          })
+        : undefined,
+    )
+    renderTriggerPanel()
+    fireEvent.click(await screen.findByTestId('trigger-open-runs'))
+    fireEvent.click(await screen.findByTestId('fanout-open-run'))
+    expect(screen.getByTestId('trigger-open-run-note')).toHaveTextContent(`Run exec-1 in client-1: ${where}`)
+  })
+
   it('opens the shared fan-out panel for the fire\'s fanout_id', async () => {
     const sent = routeFetch(() => [fanned()], (method, url) =>
       method === 'GET' && url === '/api/v1/workflows/fanouts/fo-7'
@@ -2081,7 +2103,7 @@ const OPTS = [
   { id: 'client-2', label: 'Client Two (client-2)', parentId: 'msp-a' },
 ]
 
-function panelWith(props: { tenantOptions?: typeof OPTS; rootOnly?: boolean; tenantsLoading?: boolean; workflowName?: string }) {
+function panelWith(props: { tenantOptions?: typeof OPTS; rootOnly?: boolean; tenantsLoading?: boolean; tenantsError?: string; workflowName?: string }) {
   return (
     <MemoryRouter>
       <AuthProvider>
@@ -2357,10 +2379,32 @@ describe('TriggerPanel — edit sends exactly what it shows', () => {
     const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'clients' } }), {})
     expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent('All client tenants')
     expect(screen.getByTestId('trigger-runs-in-readonly-help')).toHaveTextContent(
-      "Where this trigger runs can be changed from the workflow's Schedule tab in the workflow list.",
+      'Where this trigger runs is kept as it is. To change it, use the Triggers page (All triggers in the workflow list).',
     )
     expect(screen.queryByTestId('trigger-runs-in-select')).toBeNull()
     expect(await save(sent)).toEqual(expectedPut({ scope: { mode: 'clients' } }))
+  })
+
+  it.each([
+    { mode: 'clients' },
+    { mode: 'tenants', tenants: ['client-1'] },
+  ])('keeps the scope $mode when the tenant list failed', async (scope) => {
+    const { sent } = await openEdit(makeTrigger({ ...base, scope }), { tenantOptions: [], tenantsError: 'GET /api/v1/tenants — 500' })
+    expect(screen.getByTestId('trigger-tenants-error')).toHaveTextContent('could not be listed')
+    expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent(scope.mode === 'clients' ? 'All client tenants' : '1 tenant: client-1')
+    expect(screen.getByTestId('trigger-runs-in-readonly-help')).toHaveTextContent('it could not be read')
+    expect(screen.getByTestId('trigger-runs-in-readonly-help')).not.toHaveTextContent('Triggers page')
+    expect(screen.queryByTestId('trigger-tenants-missing')).toBeNull()
+    expect(await save(sent)).toEqual(expectedPut({ scope }))
+  })
+
+  it('shows a clients scope as such with no tenant below, and lets it be narrowed', async () => {
+    const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'clients' } }), { tenantOptions: [] })
+    const select = screen.getByTestId('trigger-runs-in-select')
+    expect(select).toHaveDisplayValue('All client tenants')
+    fireEvent.change(select, { target: { value: '' } })
+    expect(select).toHaveDisplayValue('This tenant')
+    expect(await save(sent)).toEqual(expectedPut({}))
   })
 
   it('from the builder a tenants trigger can be renamed and keeps its tenants', async () => {
@@ -2373,6 +2417,7 @@ describe('TriggerPanel — edit sends exactly what it shows', () => {
   it('shows a mode the console does not know as sent, read-only, and sends it unchanged', async () => {
     const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'regions' } }), { tenantOptions: OPTS })
     expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent('regions')
+    expect(screen.getByTestId('trigger-runs-in-readonly-help')).toHaveTextContent(/^Where this trigger runs is kept as it is\.$/)
     expect(await save(sent)).toEqual(expectedPut({ scope: { mode: 'regions' } }))
   })
 

@@ -8,9 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/features/controller/config"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
-	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/transport/tenantqueue"
 )
 
@@ -89,34 +87,7 @@ func TestIngestAdmissionQueues_NilReceiverYieldsUsableQueues(t *testing.T) {
 // Start() gives the DNA and bulk handlers.
 func TestServer_New_ConnectAdmissionGateIsNotTheWireKeyedQueue(t *testing.T) {
 	t.Parallel()
-	logger := logging.NewNoopLogger()
-
-	tempDir := t.TempDir()
-	caDir := tempDir + "/ca"
-	PreInitControllerForTest(t, tempDir, caDir)
-
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: true,
-			CAPath:               caDir,
-			Server: &config.ServerCertificateConfig{
-				CommonName:   "ingest-admission-controller",
-				Organization: "Ingest Admission Test",
-			},
-		},
-		Transport: &config.TransportConfig{
-			ListenAddr:     "127.0.0.1:0",
-			UseCertManager: true,
-			MaxConnections: 10,
-		},
-		Storage: createTestStorageConfig(t, tempDir, "ingest-admission"),
-	}
-
-	srv, err := newOnSeededDatabases(t, cfg, logger)
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	srv, _ := sharedServer(t, transportShape)
 
 	require.NotNil(t, srv.admissionQueues, "New() must create the ingest admission gates")
 	require.NotSame(t, srv.admissionQueues.connectHeartbeatQueue(), srv.admissionQueues.dnaBulkQueue(),

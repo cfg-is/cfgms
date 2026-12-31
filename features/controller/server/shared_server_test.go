@@ -17,13 +17,14 @@ import (
 // A test that only reads what New wired takes its controller from sharedServer,
 // which builds one controller per configuration shape and test binary. Such a
 // test leaves the controller as it found it: it does not call Start or Stop,
-// assign fields of the Server or package variables, or write anything another
-// test can observe. TestMain stops the shared controllers. A test about a
-// failure, a first start, a restart, another configuration value or isolation
-// between controllers builds its own.
+// assign fields of the Server or package variables, or leave anything behind that
+// another test can observe. TestMain stops the shared controllers. A test about a
+// first start, a restart, another configuration value or a New that fails builds
+// its own.
 //
 // The first call for a shape builds its controller in the environment of that
-// moment, so a test calls sharedServer before it sets an environment variable.
+// moment. sharedServer refuses a variable that would change the controller, so a
+// test calls it before it sets one that the shape does not name.
 
 // sharedShape names a configuration that sharedServer can build.
 type sharedShape string
@@ -39,9 +40,12 @@ const (
 	// workflow.
 	autoApproveShape sharedShape = "auto-approve"
 	// transportShape is approverWiringConfig: certificate management and
-	// transport. It sets a flatfile root and a SQLite path; without them the
-	// case, nonce and tag stores are absent whatever New wires.
+	// transport.
 	transportShape sharedShape = "transport"
+	// seedTokensShape is plainShape started with CFGMS_SEED_TEST_TOKENS=1. A test
+	// sets the variable before it asks for this shape; the other shapes are built
+	// with it unset or empty.
+	seedTokensShape sharedShape = "seed-tokens"
 )
 
 type sharedController struct {
@@ -65,13 +69,23 @@ func sharedServer(t *testing.T, shape sharedShape) (*Server, *recordingLogger) {
 	if c, ok := sharedControllers.built[shape]; ok {
 		return c.srv, c.logger
 	}
+	want := map[string]string{
+		"CFGMS_SEED_TEST_TOKENS": "", "CFGMS_SEED_TEST_API_KEYS": "", "CFGMS_SECRETS_REPO_PATH": "",
+		"CFGMS_HA_MODE": "", "CFGMS_EXTERNAL_HOSTNAME": "",
+	}
+	if shape == seedTokensShape {
+		want["CFGMS_SEED_TEST_TOKENS"] = "1"
+	}
+	for name, value := range want {
+		require.Equal(t, value, os.Getenv(name), "%s does not fit the shared %s controller", name, shape)
+	}
 	base, err := controllerTemplateBaseDir()
 	require.NoError(t, err)
 	dir, err := os.MkdirTemp(base, "shared-")
 	require.NoError(t, err)
 	var cfg *config.Config
 	switch shape {
-	case plainShape:
+	case plainShape, seedTokensShape:
 		cfg = servernewCharConfigIn(dir)
 	case manualReviewShape, autoApproveShape:
 		cfg = servernewCharConfigIn(dir)

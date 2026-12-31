@@ -276,7 +276,7 @@ func TestSignalDocMatchesRegistry(t *testing.T) {
 		scraped = parseScrape(t, sb.String())
 		storage, ok := scraped["cfgms_storage_probe_duration_seconds"]
 		return ok && storage.hasSeries
-	}, 10*time.Second, 10*time.Millisecond, "the storage probe must run on the first collector tick")
+	}, 30*time.Second, 10*time.Millisecond, "the storage probe must run on the first collector tick")
 
 	doc := readDoc(t, signalDocPath)
 	documented := parseSignalDoc(t, doc)

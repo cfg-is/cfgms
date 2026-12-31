@@ -11,11 +11,11 @@ import (
 
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
-	_ "github.com/cfgis/cfgms/pkg/storage/providers/flatfile" // registers the provider of openTestConfigStore
 )
 
-// openTestConfigStore opens the registered flatfile provider's config store over a
-// directory of its own: the store that holds workflows and scripts on a controller. A test
+// openTestConfigStore opens the flatfile provider's config store over a directory of its
+// own: the store that holds workflows and scripts on a controller. pkg/testing, which tests
+// of this package import, registers the provider. A test
 // that needs no other store uses it instead of a whole storage manager, which also creates
 // every business table.
 func openTestConfigStore(t *testing.T) cfgconfig.ConfigStore {

@@ -210,16 +210,15 @@ func TestWireBatchJobStore_NoPublisherRefusesPostWith503(t *testing.T) {
 
 func TestWireBatchJobStore_NilArgumentsAreNoops(t *testing.T) {
 	t.Parallel()
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "batch-job-wiring-nil.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	srv, _ := sharedServer(t, plainShape)
+	sm := srv.storageManager
 
 	assert.NotPanics(t, func() { wireBatchJobStore(nil, sm, nil, nil, logging.NewNoopLogger()) })
 	assert.NotPanics(t, func() { wireBatchJobStore(newBareAPIServer(t), nil, nil, nil, logging.NewNoopLogger()) })
 }
 
-// batchJobNode builds one controller Server of a two-node test from cfg with its
-// batch job store and executor rewired to the store in sm.
+// batchJobNode builds a controller Server from cfg with its batch job store and
+// executor rewired to the store in sm.
 func batchJobNode(t *testing.T, cfg *config.Config, sm *interfaces.StorageManager) (*Server, business.BatchJobStore) {
 	t.Helper()
 	srv := upgradeWiringServer(t, cfg)

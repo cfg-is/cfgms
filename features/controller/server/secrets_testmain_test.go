@@ -12,8 +12,9 @@ import (
 )
 
 // TestMain provisions the external key production requires. It leaves
-// CFGMS_SECRETS_REPO_PATH unset, so each controller keeps its secrets below its own
-// data_dir and tests with different data directories can run in parallel.
+// CFGMS_SECRETS_REPO_PATH unset, so a controller keeps its secrets below its own
+// data_dir and tests with different data directories can run in parallel. A test
+// that sets the variable itself does not run in parallel.
 // ProgramData, which holds the controller base directory on Windows, is one
 // directory for the whole binary (controllerDataRootForTest).
 func TestMain(m *testing.M) {
