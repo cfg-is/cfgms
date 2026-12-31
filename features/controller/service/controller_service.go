@@ -216,6 +216,10 @@ type ControllerService struct {
 	// by signingRotationSvc.SetPublisher and heartbeat.Service.SetOnDNAHashMismatch.
 	postDNASyncHook func(stewardID string, dna *common.DNA)
 
+	// dnaStoreFailedHook is called at the end of SyncDNA instead of
+	// postDNASyncHook when the store write failed (SetDNAStoreFailedHook).
+	dnaStoreFailedHook func(stewardID string, dna *common.DNA)
+
 	// tagStore is the durable controller-side tag store (Issue #2542).
 	// Tags are controller-owned and survive DNA refreshes.  Wired in via
 	// SetTagStore following the late-wiring idiom; nil until wired.
@@ -1064,11 +1068,10 @@ func (s *ControllerService) replaceEntry(entry *StewardInfo) {
 // not wait for the write. The DNA record is stored under the steward's recorded tenant,
 // read before the lock is taken.
 //
-// The post-sync hook is called after the write, with neither lock held. It is not called
-// when the write failed: the hook tells the heartbeat service that this DNA is the current
-// one, and other controller nodes read the stored DNA. The expected hash then stays at the
-// older DNA, so a later heartbeat of the steward requests the full sync again. The answer to
-// the steward is the same in both cases. The hook may
+// The post-sync hook is called after the write, with neither lock held. It tells the
+// heartbeat service that this DNA is the current one. When the write failed, the store-failed
+// hook is called in its place: other controller nodes read the stored DNA, so the full sync
+// must be requested again. The answer to the steward is the same in both cases. A hook may
 // take other locks (for example heartbeat.Service.mu via SetExpectedDNAHash) that other
 // code holds while calling back into ControllerService, so it must never run under s.mu.
 func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*common.Status, error) {
@@ -1078,7 +1081,7 @@ func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*comm
 	tenant, _, _ := s.readStewardTenant(ctx, dna.Id)
 	status, hook, synced := s.syncAndStoreDNA(ctx, dna, tenant)
 
-	// Fire post-sync hook (Issue #2524).
+	// Fire the post-sync hook (Issue #2524) or the store-failed hook.
 	if hook != nil {
 		hook(dna.Id, dna)
 	}
@@ -1092,9 +1095,9 @@ func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*comm
 
 // syncAndStoreDNA applies the DNA sync to the registry entry and stores the snapshot,
 // under the steward's DNA write lock. It returns the response status, whether the sync
-// was applied and, on that path only, the post-sync hook (nil when none is wired or the
-// store write failed, see SyncDNA). It does not call the hook. tenant is the steward's
-// tenant as read before the lock.
+// was applied and, on that path only, the hook to call: the post-sync hook or, when the
+// store write failed, the store-failed hook (nil when it is not wired). It does not call
+// the hook. tenant is the steward's tenant as read before the lock.
 func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA, tenant tenantReading) (status *common.Status, hook func(stewardID string, dna *common.DNA), synced bool) {
 	unlock, known := s.lockDNAWrites(dna.Id)
 	defer unlock()
@@ -1128,7 +1131,7 @@ func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA
 	}
 
 	if !s.storeDNA(ctx, dna.Id, entry.tenantID, dna, entry.status) {
-		entry.hook = nil
+		entry.hook = entry.storeFailedHook
 	}
 
 	return &common.Status{
@@ -1173,12 +1176,14 @@ func dnaHasAttributes(dna *common.DNA) bool {
 }
 
 // syncedEntry is the result of applyDNASync: whether the snapshot was accepted and, when
-// it was, the tenant and status to store it with and the post-sync hook to call.
+// it was, the tenant and status to store it with and the hooks to call after the write.
 type syncedEntry struct {
 	accepted bool
 	tenantID string
 	status   string
 	hook     func(stewardID string, dna *common.DNA)
+	// storeFailedHook is called instead of hook when the store write fails.
+	storeFailedHook func(stewardID string, dna *common.DNA)
 }
 
 // applyDNASync puts dna in the steward's registry entry and returns what its store
@@ -1206,7 +1211,10 @@ func (s *ControllerService) applyDNASync(dna *common.DNA, check dnaIntegrityResu
 	}
 	steward.DNA = dna
 	steward.dnaUnread = false
-	return syncedEntry{accepted: true, tenantID: tenant.of(steward), status: steward.Status, hook: s.postDNASyncHook}, true
+	return syncedEntry{
+		accepted: true, tenantID: tenant.of(steward), status: steward.Status,
+		hook: s.postDNASyncHook, storeFailedHook: s.dnaStoreFailedHook,
+	}, true
 }
 
 // GetStewardDNA returns the DNA stored last for a steward, whichever controller
@@ -2669,6 +2677,16 @@ func (s *ControllerService) SetPostDNASyncHook(fn func(stewardID string, dna *co
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.postDNASyncHook = fn
+}
+
+// SetDNAStoreFailedHook registers a hook invoked at the end of a SyncDNA call in
+// place of the post-sync hook when the durable write of the snapshot failed. dna is
+// the snapshot that was not stored. It is never invoked without durable storage or
+// for a refused snapshot.
+func (s *ControllerService) SetDNAStoreFailedHook(fn func(stewardID string, dna *common.DNA)) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.dnaStoreFailedHook = fn
 }
 
 // SetStewardStore wires the durable fleet registry store into the service

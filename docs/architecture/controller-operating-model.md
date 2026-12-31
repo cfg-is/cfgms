@@ -1313,10 +1313,11 @@ For each steward, the controller tracks:
 | Performance metrics | Steward metric uploads | Periodic + on-demand |
 
 A full sync sets the aggregate root that the controller expects in the steward's heartbeats. When
-the store write of a full sync fails, the write error is logged and the expected root stays as it
-was, so a later heartbeat with the new root requests the full sync again; while the root stays the
-same, no more than once in the sync-request interval (2 minutes by default). Until a sync is
-stored, every read of the stored DNA gives the older DNA.
+the store write of a full sync fails, the write error is logged and the controller expects no root,
+so a later heartbeat with any well-formed root requests a full sync (`ForgetExpectedDNAHash`). While
+syncs keep failing, a root that stays the same is requested once in the sync-request interval (2
+minutes by default) and a changed root at once. Until a sync is stored, the stored DNA can be older
+than the device.
 
 Every committed DNA fragment set (full sync or partial-sync delta) is also written
 into the entity graph by `pkg/entitygraph/writers/dnasync.Writer`, chained onto

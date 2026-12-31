@@ -895,3 +895,50 @@ func countMessages(messages []string, msg string) int {
 	}
 	return n
 }
+
+// TestHeartbeatService_ForgetExpectedDNAHash: after a full sync that could not be stored any
+// root requests a sync, also the one that was expected, and the hold of a root that stays the
+// same is kept however often the sync fails.
+func TestHeartbeatService_ForgetExpectedDNAHash(t *testing.T) {
+	calls := 0
+	svc, cp := newTestService(t, func(cfg *Config) {
+		cfg.OnDNAHashMismatch = func(string) { calls++ }
+	})
+	clock := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	svc.now = func() time.Time { return clock }
+	const id = "steward-forget"
+	rootA, rootB := testRoot("A"), testRoot("B")
+	send := func(root string) {
+		t.Helper()
+		require.NoError(t, cp.sendHeartbeat(context.Background(), &controlplaneTypes.Heartbeat{
+			StewardID: id, Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
+			DNAAggregateRoot: root,
+		}))
+	}
+	svc.SetExpectedDNAHash(id, rootA)
+	send(rootA)
+	require.Equal(t, 0, calls, "precondition: root A is expected")
+
+	send(rootB)
+	require.Equal(t, 1, calls, "root B requests a sync")
+	for i := 0; i < 3; i++ {
+		svc.ForgetExpectedDNAHash(id) // the sync ran and was not stored
+		clock = clock.Add(10 * time.Second)
+		send(rootB)
+	}
+	assert.Equal(t, 1, calls, "root B is requested once within the interval, however often its sync fails")
+	clock = clock.Add(svc.dnaSyncRequestInterval)
+	send(rootB)
+	assert.Equal(t, 2, calls, "root B is requested again after the interval")
+	svc.ForgetExpectedDNAHash(id)
+
+	send(rootA)
+	assert.Equal(t, 3, calls, "the root that was expected before requests a sync at once")
+	svc.SetExpectedDNAHash(id, rootA)
+	send(rootA)
+	assert.Equal(t, 3, calls, "and nothing more once its sync is stored")
+
+	svc.ForgetExpectedDNAHash("steward-unknown")
+	_, known := svc.GetStatus("steward-unknown")
+	assert.False(t, known, "forgetting adds no steward")
+}

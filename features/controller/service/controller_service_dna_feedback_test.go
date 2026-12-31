@@ -111,6 +111,9 @@ func newDNAFeedbackFixture(t *testing.T, dnaStorage *fleetStorage.Manager) *dnaF
 		require.NoError(t, rootErr)
 		f.heartbeats.SetExpectedDNAHash(stewardID, root)
 	})
+	f.svc.SetDNAStoreFailedHook(func(stewardID string, _ *commonpb.DNA) {
+		f.heartbeats.ForgetExpectedDNAHash(stewardID)
+	})
 	return f
 }
 
@@ -176,8 +179,9 @@ func TestDNASyncFeedbackLoop_SuppressesSubsequentMismatch(t *testing.T) {
 		"heartbeat carrying the synced root must NOT trigger a mismatch after SyncDNA updates the expected hash")
 }
 
-// Every other controller node reads the stored DNA. When the store write of a sync fails, the
-// expected hash stays at what is stored, so the next heartbeat requests the full sync again.
+// Every other controller node reads the stored DNA, and this node's entry holds the DNA of the
+// last sync. When the store write of a sync fails the two can differ, so a later heartbeat requests
+// the full sync again, whether the device keeps its new DNA or returns to its earlier DNA.
 func TestDNASyncFeedbackLoop_FailedStoreWriteIsRequestedAgain(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
@@ -212,18 +216,31 @@ func TestDNASyncFeedbackLoop_FailedStoreWriteIsRequestedAgain(t *testing.T) {
 	require.Equal(t, 0, f.mismatches(), "precondition: the stored DNA is the expected one")
 
 	// The connection of the store does not wait for a lock, so the write fails.
-	release := (&slowWriteFixture{dataDir: dataDir}).holdWrites(t)
+	syncNotStored := func(dna *commonpb.DNA) {
+		t.Helper()
+		release := (&slowWriteFixture{dataDir: dataDir}).holdWrites(t)
+		defer release()
+		sync(dna)
+	}
+	for i := 0; i < 3; i++ {
+		syncNotStored(after)
+		require.Equal(t, "1.0", storedVersion(), "precondition: the write failed")
+		heartbeatOf(after)
+		assert.Equal(t, 1, f.mismatches(), "the full sync is requested again, and not on every heartbeat")
+	}
 	sync(after)
-	release()
-	require.Equal(t, "1.0", storedVersion(), "precondition: the write failed")
-
-	heartbeatOf(after)
-	assert.Equal(t, 1, f.mismatches(), "the full sync is requested again")
-	heartbeatOf(after)
-	assert.Equal(t, 1, f.mismatches(), "and not on every heartbeat")
-
-	sync(after)
-	assert.Equal(t, "2.0", storedVersion())
+	require.Equal(t, "2.0", storedVersion())
 	heartbeatOf(after)
 	assert.Equal(t, 1, f.mismatches(), "nothing is requested once the DNA is stored")
+
+	syncNotStored(before)
+	require.Equal(t, "2.0", storedVersion(), "precondition: the write failed")
+	require.Equal(t, "1.0", FlattenDNAFragments(f.svc.registryDNA("dev-feedback").GetFragments())["version"])
+	heartbeatOf(after)
+	assert.Equal(t, 2, f.mismatches(), "a device that returned to its stored DNA is asked too")
+	sync(after)
+	assert.Equal(t, "2.0", FlattenDNAFragments(f.svc.registryDNA("dev-feedback").GetFragments())["version"],
+		"that sync repairs the registry entry")
+	heartbeatOf(after)
+	assert.Equal(t, 2, f.mismatches())
 }
