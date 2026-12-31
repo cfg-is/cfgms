@@ -8470,15 +8470,49 @@ components:
           type: string
         health_reasons:
           type: array
+          description: |
+            Why the steward is not healthy. A steward with `never_connected` has
+            one entry with the component `control_connection`.
           items:
-            type: object
-            additionalProperties: true
+            $ref: '#/components/schemas/HealthReason'
+        never_connected:
+          $ref: '#/components/schemas/NeverConnected'
         tamper_codes:
           type: array
           items:
             type: string
         compliance:
           $ref: '#/components/schemas/StewardCompliance'
+    HealthReason:
+      type: object
+      properties:
+        component:
+          type: string
+        code:
+          type: string
+        message:
+          type: string
+    NeverConnected:
+      type: object
+      description: |
+        Present only for a steward that registered and has not opened its control
+        connection. It goes away when a controller node admits the connection.
+      required: [registered_at, waiting_seconds]
+      properties:
+        registered_at:
+          type: string
+          format: date-time
+        waiting_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Seconds since `registered_at`, by the controller's clock.
+        last_attempt_at:
+          type: string
+          format: date-time
+          description: |
+            Time of the last connection attempt that the controller knows of.
+            Absent when it knows of none.
     StewardCompliance:
       type: object
       description: |

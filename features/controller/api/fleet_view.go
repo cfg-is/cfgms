@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/cfgis/cfgms/features/controller/service"
@@ -166,6 +167,7 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 		HealthReasons:      healthReasonsFromRecord(rec),
 	}
 	setLauncherView(&info, business.LauncherReportOf(rec))
+	setNeverConnected(&info, rec)
 	s.attachTamperCodesTo(r.Context(), &info)
 	if rec.TenantID == "" {
 		// The compliance reads refuse such a record: it does not say who may read it.
@@ -206,11 +208,36 @@ func healthReasonsFromRecord(rec *business.StewardRecord) []HealthReasonInfo {
 	return out
 }
 
-// attachHealthReasons fills HealthReasons on each already-tenant-scoped list row
-// from the durable store with one batch read. Rows outside the list are never
-// looked up, so a scoped caller sees reasons only for stewards it may read. A
-// missing or failing store leaves the rows without reasons rather than failing
-// the list.
+// connectionUnknownMessage is the message of the connection.unknown health reason.
+const connectionUnknownMessage = "The steward has not reported why its control connection is not open."
+
+// setNeverConnected marks a view whose status is "registered" and whose durable record
+// rec has had no connection: it sets NeverConnected, clears ConnectedAt and makes connection.unknown the one
+// health reason of the control connection. Any other view is left unchanged. It must run
+// after the view has its final status and the record's health reasons.
+func setNeverConnected(info *StewardInfo, rec *business.StewardRecord) {
+	if !rec.NeverConnected() || info.Status != string(business.StewardStatusRegistered) {
+		return
+	}
+	info.ConnectedAt = time.Time{}
+	info.NeverConnected = &NeverConnectedInfo{
+		RegisteredAt:   rec.RegisteredAt,
+		WaitingSeconds: max(int64(time.Since(rec.RegisteredAt)/time.Second), 0),
+	}
+	info.HealthReasons = append(slices.DeleteFunc(info.HealthReasons, func(r HealthReasonInfo) bool {
+		return r.Component == controlplaneTypes.ComponentControlConnection
+	}), HealthReasonInfo{
+		Component: controlplaneTypes.ComponentControlConnection,
+		Code:      controlplaneTypes.ReasonCodeConnectionUnknown,
+		Message:   connectionUnknownMessage,
+	})
+}
+
+// attachHealthReasons fills HealthReasons and NeverConnected on each
+// already-tenant-scoped list row from the durable store with one batch read. Rows
+// outside the list are never looked up, so a scoped caller sees them only for stewards
+// it may read. A missing or failing store leaves the rows without them rather than
+// failing the list.
 func (s *Server) attachHealthReasons(ctx context.Context, list []StewardInfo) {
 	store := s.stewardStore
 	if store == nil || len(list) == 0 {
@@ -224,13 +251,14 @@ func (s *Server) attachHealthReasons(ctx context.Context, list []StewardInfo) {
 	}
 	byID := make(map[string]*business.StewardRecord, len(records))
 	for _, rec := range records {
-		if rec != nil && len(rec.HealthReasons) > 0 {
+		if rec != nil && (len(rec.HealthReasons) > 0 || rec.NeverConnected()) {
 			byID[rec.ID] = rec
 		}
 	}
 	for i := range list {
 		if rec, ok := byID[list[i].ID]; ok {
 			list[i].HealthReasons = healthReasonsFromRecord(rec)
+			setNeverConnected(&list[i], rec)
 		}
 	}
 }

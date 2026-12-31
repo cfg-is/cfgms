@@ -21,8 +21,9 @@
 import { type ComponentType, useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router'
 import { apiFetch } from '../api/client.ts'
-import type { HealthReason } from './health.ts'
-import { parseHealthReasons } from './useStewards.ts'
+import type { HealthReason, NeverConnected } from './health.ts'
+import { parseHealthReasons, parseNeverConnected } from './useStewards.ts'
+import NeverConnectedSection, { HealthReasonList } from './NeverConnectedSection.tsx'
 import ComplianceTab from './ComplianceTab.tsx'
 import DnaDrawer from './DnaDrawer.tsx'
 import LiveActivityTab from './LiveActivityTab.tsx'
@@ -81,6 +82,7 @@ export function PanelContent({ spec, onSelectTab }: { spec: TabSpec } & PanelPro
 interface StewardHealth {
   status: string
   reasons: HealthReason[]
+  neverConnected?: NeverConnected
   /** Stored tamper codes of the last alarm (tampered stewards only). */
   tamperCodes: string[]
   /** Host name the controller has for the steward ('' when none). */
@@ -125,6 +127,7 @@ function useStewardHealth(stewardId: string): { load: HealthLoad; reload: () => 
             health: {
               status: typeof data.status === 'string' ? data.status.trim().toLowerCase() : '',
               reasons: parseHealthReasons(data.health_reasons),
+              neverConnected: parseNeverConnected(data.never_connected),
               tamperCodes: Array.isArray(data.tamper_codes)
                 ? data.tamper_codes.filter((c): c is string => typeof c === 'string')
                 : [],
@@ -143,19 +146,6 @@ function useStewardHealth(stewardId: string): { load: HealthLoad; reload: () => 
   }, [stewardId, tick])
   const reload = useCallback(() => setTick((t) => t + 1), [])
   return { load: state.id === stewardId ? state.load : { phase: 'loading' }, reload }
-}
-
-function HealthReasonList({ reasons }: { reasons: HealthReason[] }) {
-  return (
-    <ul>
-      {reasons.map((r, i) => (
-        <li key={`${r.component}:${r.code}:${i}`}>
-          <span className="mono2">{r.component}</span> <strong>{r.code}</strong>
-          {r.message ? <> — {r.message}</> : null}
-        </li>
-      ))}
-    </ul>
-  )
 }
 
 export default function StewardAssetPage() {
@@ -224,6 +214,7 @@ export default function StewardAssetPage() {
           onSelectTab={(tab: HandsOnTab) => activateTab(tab)}
         />
       )}
+      {health?.neverConnected && <NeverConnectedSection neverConnected={health.neverConnected} />}
       {health !== null && health.reasons.length > 0 && (
         <section data-testid="health-reasons-block" aria-label="Health reasons">
           <h2>Health reasons</h2>
