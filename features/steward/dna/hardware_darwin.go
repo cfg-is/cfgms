@@ -124,6 +124,11 @@ func (d *DarwinHardwareCollector) CollectMotherboard(ctx context.Context, attrib
 		attributes["hardware_uuid"] = strings.TrimSpace(uuid)
 	}
 
+	// Serial number and manufacturer from the platform expert device
+	if output, err := darwinRunCmd(ctx, darwinHwCmdTimeout, "ioreg", "-rd1", "-c", "IOPlatformExpertDevice"); err == nil {
+		parseIORegPlatform(string(output), attributes)
+	}
+
 	// Boot time
 	if boottime, err := d.getSysctl(ctx, "kern.boottime"); err == nil {
 		attributes["boot_time"] = strings.TrimSpace(boottime)
