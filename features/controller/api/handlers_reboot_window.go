@@ -160,27 +160,11 @@ func (s *Server) handleGetTenantRebootWindow(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
-	// Read the directly declared config at this tenant's level for the "declared" field.
-	var declaredYAML string
-	configStore := s.rebootWindowConfigStore()
-	if configStore != nil {
-		if configKey, keyErr := s.rebootWindowTenantConfigKey(r.Context(), tenantID); keyErr == nil {
-			if existingEntry, getErr := configStore.GetConfig(r.Context(), configKey); getErr == nil {
-				var storedCfg stewardtypes.StewardConfig
-				if unmarshalErr := yaml.Unmarshal(existingEntry.Data, &storedCfg); unmarshalErr == nil && storedCfg.Steward.RebootWindow != nil {
-					if rawBytes, marshalErr := yaml.Marshal(storedCfg.Steward.RebootWindow); marshalErr == nil {
-						declaredYAML = string(rawBytes)
-					}
-				}
-			}
-		}
-	}
-
 	resp := buildNextOccurrenceResponse(resolvedWindow, tenantDefaultTZ)
 	resp.TenantID = tenantID
 	resp.TenantDefaultTimezone = tenantDefaultTZ
-	if declaredYAML != "" {
-		resp.DeclaredScheduleYAML = declaredYAML
+	if configKey, keyErr := s.rebootWindowTenantConfigKey(r.Context(), tenantID); keyErr == nil {
+		resp.DeclaredScheduleYAML = s.declaredRebootWindowYAML(r.Context(), configKey)
 	}
 	s.writeSuccessResponse(w, resp)
 }
@@ -205,9 +189,9 @@ func (s *Server) handlePutStewardRebootWindow(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	// Resolve the steward's tenant via the in-memory controller registry and enforce the
-	// caller's tenant boundary before touching any config. The permission middleware
-	// cannot do this for these routes (see authorizeStewardRebootWindowTenant).
+	// Resolve the steward's tenant and enforce the caller's tenant boundary before
+	// touching any config. The permission middleware cannot do this for these routes (see
+	// authorizeStewardRebootWindowTenant).
 	stewardTenant, tenantOK := s.authorizeStewardRebootWindowTenant(w, r, stewardID)
 	if !tenantOK {
 		return
@@ -285,38 +269,39 @@ func (s *Server) handleGetStewardRebootWindow(w http.ResponseWriter, r *http.Req
 			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve configuration", "INTERNAL_ERROR")
 			return
 		}
+		if !s.requireConfigOfTenant(w, stewardID, stewardTenant, effective.TenantID) {
+			return
+		}
 		if effective.Config != nil {
 			resolvedWindow = effective.Config.Steward.RebootWindow
 			tenantDefaultTZ = effective.Config.Steward.TenantDefaultTimezone
 		}
 	}
 
-	// Directly declared config at the steward level for the "declared" field.
-	var declaredYAML string
-	configStore := s.rebootWindowConfigStore()
-	if configStore != nil {
-		configKey := &cfgconfig.ConfigKey{
-			TenantID:  stewardTenant,
-			Namespace: "stewards",
-			Name:      stewardID,
-		}
-		if existingEntry, getErr := configStore.GetConfig(r.Context(), configKey); getErr == nil {
-			var storedCfg stewardtypes.StewardConfig
-			if unmarshalErr := yaml.Unmarshal(existingEntry.Data, &storedCfg); unmarshalErr == nil && storedCfg.Steward.RebootWindow != nil {
-				if rawBytes, marshalErr := yaml.Marshal(storedCfg.Steward.RebootWindow); marshalErr == nil {
-					declaredYAML = string(rawBytes)
-				}
-			}
-		}
-	}
-
 	resp := buildNextOccurrenceResponse(resolvedWindow, tenantDefaultTZ)
 	resp.StewardID = stewardID
 	resp.TenantDefaultTimezone = tenantDefaultTZ
-	if declaredYAML != "" {
-		resp.DeclaredScheduleYAML = declaredYAML
-	}
+	resp.DeclaredScheduleYAML = s.declaredRebootWindowYAML(r.Context(), stewardLevelConfigKey(stewardTenant, stewardID))
 	s.writeSuccessResponse(w, resp)
+}
+
+// declaredRebootWindowYAML returns the reboot window declared in the config document stored
+// under key, as YAML. It returns "" when there is no config store, the document is missing
+// or cannot be read or parsed, or it declares no window.
+func (s *Server) declaredRebootWindowYAML(ctx context.Context, key *cfgconfig.ConfigKey) string {
+	configStore := s.rebootWindowConfigStore()
+	if configStore == nil {
+		return ""
+	}
+	_, storedCfg, err := readLevelConfig(ctx, configStore, key)
+	if err != nil || storedCfg.Steward.RebootWindow == nil {
+		return ""
+	}
+	raw, err := yaml.Marshal(storedCfg.Steward.RebootWindow)
+	if err != nil {
+		return ""
+	}
+	return string(raw)
 }
 
 // rebootWindowConfigStore returns the ConfigStore used for reboot window operations.
@@ -365,9 +350,10 @@ func (s *Server) resolveStewardTenant(stewardID string) (string, bool) {
 	return info.TenantID, true
 }
 
-// authorizeStewardRebootWindowTenant resolves the steward's tenant and enforces the
-// caller's tenant boundary for the steward-scoped reboot_window endpoints. It returns
-// the steward's tenant, or writes the refusal response and returns ok=false.
+// authorizeStewardRebootWindowTenant resolves the steward's tenant, from this node's
+// registry or else its durable record (stewardOwnerTenantChecked), and enforces the caller's
+// tenant boundary for the steward-scoped reboot_window endpoints. It returns the
+// steward's tenant, or writes the refusal response and returns ok=false.
 //
 // The permission middleware cannot enforce this. requirePermission's isolation-engine
 // and ADR-025 boundary checks both derive the target tenant from the request path
@@ -375,7 +361,7 @@ func (s *Server) resolveStewardTenant(stewardID string) (string, bool) {
 // which yields the "tenant_id" var — or "id" only when resourceType is "tenant". These
 // routes carry a *steward* ID under {id} with resourceType "reboot_window", so both
 // extractors return "" and both checks are skipped. A steward's tenant is only knowable
-// after a registry lookup, so the check has to happen here, which is the same stance
+// after a lookup of the steward, so the check has to happen here, which is the same stance
 // every sibling steward handler takes (handlers_stewards.go).
 //
 // Refusals:
@@ -385,9 +371,14 @@ func (s *Server) resolveStewardTenant(stewardID string) (string, bool) {
 //   - root-scoped caller (ADR-025 Amendment 1 A1.3) acting on a tenant below root with
 //     no active crossing → tenant-crossing challenge (ADR-025 Decision 3), so a
 //     legitimate break-glass invocation still learns its remedy.
+//   - a durable record that cannot be read → 500 INTERNAL_ERROR, whoever asks.
 func (s *Server) authorizeStewardRebootWindowTenant(w http.ResponseWriter, r *http.Request, stewardID string) (string, bool) {
-	stewardTenant, tenantOK := s.resolveStewardTenant(stewardID)
-	if !tenantOK {
+	stewardTenant, known, err := s.stewardOwnerTenantChecked(r.Context(), stewardID)
+	if err != nil {
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve configuration", "INTERNAL_ERROR")
+		return "", false
+	}
+	if !known {
 		s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
 		return "", false
 	}
