@@ -826,7 +826,12 @@ CLI: `cfg script publish <file> --id <id> --version <v> --shell <shell> --platfo
 
 **Authentication:** Required, human channels only: a web session cookie, a `cfg` session bearer or an mTLS channel. An API key or an automation grant principal is refused with `403`.  
 **Required permission:** `script:publish` (the implicit administrator holds it; no default role holds it, and any other account holds it only when an operator grants it explicitly)  
-**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="script:publish"` in the challenge. The token is bound to the exact request body.
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="script:publish"` in the challenge. The token is bound to the exact
+request body.
 
 **Tenant:** the caller's own tenant only. A caller with no tenant is refused with `403` `NO_TENANT_SCOPE`. A root-scoped caller publishes into the root tenant's own library only; publishing into a tenant below root is not supported. A `tenant_id` field in the body is an unknown field (`400` `INVALID_REQUEST`), and a `tenant` or `tenant_id` query parameter is refused with `400` `INVALID_REQUEST`.
 
@@ -967,7 +972,11 @@ Reads the list of one version. No presence tap. The version is resolved from the
 Replaces the list of one version.
 
 **Authentication:** Required, a person only: a web session, a `cfg` session bearer or an mTLS admin certificate. An API key, a relay or a grant principal is refused with `403` `INSUFFICIENT_PERMISSIONS`.  
-**Assurance:** Strong session and a presence tap (`X-Presence-Token`).
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="script:admin"` in the challenge.
 
 ```json
 {"items": ["steward:read-scripts"], "approval_hash": "<hash>", "revision": 3}
@@ -1078,7 +1087,7 @@ A library script runs only as a step of a workflow run: run it now or on a sched
 
 #### GET /api/v1/runs
 
-Permission `steward:read-scripts`. Returns an array of runs, newest first. `limit` (default 50, clamped to 1-500) and `offset` (default 0) select the page; a page shorter than `limit` is the last one.
+Permission `steward:read-scripts`. Returns an array of runs, newest first. `limit` (default 50, clamped to 1-500; a value below 0 or above 1000 is refused with `400`) and `offset` (default 0) select the page; a page shorter than `limit` is the last one.
 
 Without `tenant` a tenant-scoped caller gets the runs of its own tenant only, and a root-scoped caller every run it may read ([Operational record reads](#operational-record-reads-and-the-root-crossing-rule)). `?tenant=<id>` lists the runs of exactly that tenant: a tenant-scoped caller names its own tenant or one below it, a root-scoped caller the root tenant or a tenant its crossing covers. A tenant-scoped caller of the root tenant needs a crossing for a tenant below it too. A tenant that needs a crossing the caller does not have answers `401` with the tenant-crossing challenge; any other tenant, an unknown one, an empty value and a repeated parameter answer `404` `TENANT_NOT_FOUND`. `503` `SERVICE_UNAVAILABLE` means the run service or the tenants could not be read. A run now with `?tenant=` belongs to the tenant it names, so its list is read with the same `?tenant=`.
 
@@ -1346,8 +1355,12 @@ One node answers at most 8 of these requests at a time; one more gets 503 `LIVE_
 The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
-**Required permission:** `osquery:execute` (strong assurance with a presence tap: an
-`X-Presence-Token` header is required)
+**Required permission:** `osquery:execute`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="osquery:execute"` in the challenge.
 
 Body fields: `catalog_id` (required; an `id` from the catalog), `params` (parameter values,
 validated against the catalog entry's schema) and `selector` (required fleet selector; a
@@ -1445,7 +1458,12 @@ The fact kinds the caller may ask of its own tenant now, and the operators.
 
 #### POST /api/v1/query
 
-**Required permission:** `osquery:execute` (strong assurance with a presence tap)
+**Required permission:** `osquery:execute`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="osquery:execute"` in the challenge.
 
 ```json
 {"kind": "os", "filters": [{"column": "name", "op": "contains", "value": "server"}], "selector": "all"}
@@ -2384,6 +2402,14 @@ A set does not change who holds `osquery:execute`.
 | `PUT /api/v1/rbac/query-sets/{id}` | `rbac:update-query-set` | Strong and a presence tap |
 | `DELETE /api/v1/rbac/query-sets/{id}` | `rbac:delete-query-set` | Strong and a presence tap |
 
+**Assurance:** the three writes (`POST`, `PUT` and `DELETE`) take a Strong session and a presence
+tap: a fresh `X-Presence-Token` for each request. The reads take no tap.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with the permission of the
+route in the challenge: `permission="rbac:create-query-set"`
+for `POST`, `permission="rbac:update-query-set"` for `PUT` and
+`permission="rbac:delete-query-set"` for `DELETE`.
+
 **Shipped sets** are `minimal-technician`, `agent-default` and `all`. They are computed by
 the controller from the reviewed table list, are marked `read_only`, and a change is
 `403 SHIPPED_QUERY_SET_IMMUTABLE`. Fact kinds marked `private` (they return command lines,
@@ -2437,13 +2463,20 @@ the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` 
 changes.
 
 **`PUT /api/v1/rbac/roles/{id}/query-set`** changes the query set of a role and nothing
-else, with the body `{"query_set_id": "<set-id>"}`. It takes `rbac:update-role` with a
-presence tap, the tenant rules of a role update and the `role.query_set_change` audit record.
+else, with the body `{"query_set_id": "<set-id>"}`. It takes the tenant rules of a role update
+and the `role.query_set_change` audit record.
 `X-Justification` (10 to 1000 characters) is required here, and in a role create or update
 that names a new set: without it the answer is `400 JUSTIFICATION_REQUIRED`. When the set was
 changed by someone else in between, the answer is `409 VERSION_CONFLICT` and nothing changes.
 Use it to change the set, so that a permission change made at the same time is not
 overwritten.
+
+**Required permission:** `rbac:update-role`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:update-role"` in the challenge.
 
 With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
 `cfg role set-query-set <role-id> --query-set <set-id> --justification <text>`.
@@ -2458,12 +2491,19 @@ limit. The older `POST /api/v1/osquery/query` does not count them. The lines of 
 [alarm](#alarm) on unusual use are multiples of the limit, so they follow a change of it.
 
 **`PUT /api/v1/rbac/roles/{id}/query-limit`** changes the limit of a role and nothing else,
-with the body `{"query_limit": 120}`. It takes `rbac:update-role` with a presence tap, a
-`X-Justification` header (10 to 1000 characters) and the tenant rules of a role update;
+with the body `{"query_limit": 120}`. It takes an `X-Justification` header (10 to 1000
+characters) and the tenant rules of a role update;
 system roles are refused, and so is an automation caller (`403 INSUFFICIENT_PERMISSIONS`).
 A value outside 1 to 6000 or an unknown body field is `400 INVALID_QUERY_LIMIT`. The stored
 value given again is `200` and nothing is written. When the limit was changed by someone
 else in between, the answer is `409 QUERY_LIMIT_CONFLICT` and nothing changes.
+
+**Required permission:** `rbac:update-role`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:update-role"` in the challenge.
 
 **Audit:** `role.query_limit_change`, with the previous limit, the new limit and the
 justification, is stored before the change, and a failure record follows when the change is
@@ -3560,11 +3600,13 @@ A role config that is applied to no steward because its selector names a tenant 
 
 Create a role config in the target tenant (`tenant` query parameter). A create over an existing name replaces that role config.
 
-**Authentication:** Required
-**Required permission:** `role:write`
+**Authentication:** Required  
+**Required permission:** `role:write`  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
-request, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with `permission="role:write"`
-in the challenge.
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="role:write"` in the challenge.
 
 **Request Body:** `name`, `selector` and `fragment` (a partial steward configuration).
 
@@ -3963,7 +4005,11 @@ Make one published version of the caller's own workflow available to every desce
 
 **Authentication:** Required  
 **Required permission:** `workflow:share` (`workflow:write` alone is not enough)  
-**Assurance:** Strong and a presence tap (`X-Presence-Token`, `permission="workflow:share"` in the challenge). An API key is refused with `403` even when it holds the permission.
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request. An API key is refused with `403` even when it holds the permission.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="workflow:share"` in the challenge.
 
 **Request Body:** `{"version": "1.2.0"}`. Unknown fields, a second JSON value and an invalid version are `400`.
 
@@ -4011,7 +4057,17 @@ Trigger immediate execution of a workflow.
 
 **Authentication:** Required
 
-**Required permission:** `workflow:execute`, strong assurance with a presence tap for a human session. Saving a workflow (`POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}`, permission `workflow:write`) takes the same tap. Scoped API keys and triggers need no tap. The steps of a running workflow take no per-step tap. A `script` step runs only from a version published with a tap; see [Workflow publication](#workflow-publication) and [Script step](#script-step).
+**Required permission:** `workflow:execute`  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key that holds the permission needs no tap
+and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:execute"` in the challenge. A person's run
+now of a library script (`script-run-<id>`) carries the person's signature over the run in place of
+the tap ([A person's run signature](#a-persons-run-signature)).
+
+A run that a trigger's schedule starts needs no tap. The steps of a running workflow take no per-step tap. A `script` step runs only from a version published with a tap; see [Workflow publication](#workflow-publication) and [Script step](#script-step).
 
 A run needs an authenticated principal; a request without one is refused with `401` (`AUTHENTICATION_REQUIRED`). The run executes in the target tenant (`tenant_id`), never in the tenant that owns the version, and runs the version the [name resolution](#workflow-engine) picks (a holder's latest version, or the version an ancestor shares); an ambiguous name is `409` `WORKFLOW_NAME_AMBIGUOUS` and starts nothing. When that version is held by an ancestor, its Publication is verified against the owner tenant, its script steps read, pin and dispatch their library scripts from the owner tenant's library (devices are still selected in the run tenant), and nested workflow references resolve in the owner tenant's store.
 
@@ -4120,7 +4176,13 @@ input and the rule it broke; the supplied value is never echoed.
 
 Run one workflow across several tenants of the caller's subtree at once (an MSP-wide run). The controller starts one run per target tenant. Each run is locked to its tenant alone, exactly as a [targeted run](#post-apiv1workflowsidexecute) with `?tenant=<target>&origin=<caller tenant>`: it executes, is stored and is audited under that tenant, its start is authorized by the caller's own permissions there, its permissions come from the permission list of the version it runs, and it has its own outcome. No run acts in two tenants, and one failed run does not hide the others.
 
-**Required permission:** `workflow:execute`, through the same gate as execute: strong assurance and a presence tap for a human session, no tap for a scoped API key. An automation-grant credential is refused (`403` `AUTOMATION_ROUTE_DENIED`).
+**Required permission:** `workflow:execute`. An automation-grant credential is refused (`403` `AUTOMATION_ROUTE_DENIED`).  
+**Assurance:** Strong session and a presence tap from a human session: a fresh
+`X-Presence-Token` for each request. A scoped API key that holds the permission needs no tap
+and no Strong session.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="workflow:execute"` in the challenge.
 
 **Workflow:** the caller's own tenant's workflow `{id}` at its latest version. A name the caller's tenant does not hold answers `404` `{"error":"workflow \"<id>\" not found"}`, as an unknown workflow does; a workflow a descendant holds, or an ancestor shares, is not a fan-out source.
 
@@ -4357,7 +4419,7 @@ The list of a version is the one set in its owner tenant. A version an MSP share
 
 The record is stored per version in the owner tenant's config store under namespace `content-permissions-workflow`, and counts only while it is bound to the version's current approval hash, which covers the canonical content hash: when the stored body of a version changes, its list no longer counts. The `GET`, `PUT`, compare-and-set, audit and refusal rules are those of [Script Version Permissions](#script-version-permissions), with the differences below.
 
-**Required permission:** `workflow:read` for `GET` (no presence tap), `workflow:write` for `PUT` (strong assurance and a presence tap; a person only).
+**Required permission:** `workflow:read` for `GET` (no presence tap), `workflow:write` for `PUT` (a person only, with a [presence tap](#put-apiv1workflowsidversionsversionpermissions)).
 
 #### GET /api/v1/workflows/{id}/versions/{version}/permissions
 
@@ -4400,6 +4462,13 @@ A refused `?tenant=` answers as on the other workflow read routes.
 #### PUT /api/v1/workflows/{id}/versions/{version}/permissions
 
 Replaces the list of one version in the caller's own tenant's workflow library, as the script `PUT`: `?tenant=` is not read, because the editor's permissions are held in its own tenant. The body, the checks and their order, the audit (`content_permissions.set`, resource type `workflow_permissions`, detail `kind` `workflow`, with the version's `content_hash`) and the answers are those of the [script `PUT`](#put-apiv1scriptsidversionsversionpermissions): every item added must be held by the editor, items already on the list may stay, the request carries the `approval_hash` and `revision` of the last `GET`, and an edit made against another body of the version is refused with `409` `VERSION_CHANGED`. A version shared down from an ancestor is not in the caller's library and answers `404` `NOT_FOUND`. A version that is not a semantic version answers `404`.
+
+**Required permission:** `workflow:write`; a person only, an API key is refused with `403`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="workflow:write"` in the challenge.
 
 CLI: `cfg workflow permissions show <id> --version <v>` and `cfg workflow permissions set <id> --version <v> [--permission <perm> ...] [--content-hash <hash>]`. `set` reads the version first and sends its approval hash and revision; without `--permission` it sets an empty list (which still marks the version edited); with `--content-hash` it refuses unless the version holds that content. `cfg workflow promote-hv-role` puts `steward:write-config` and `cluster:write-policy` on the list of the version it saves before it runs it: it refuses when the stored version does not hold exactly the content it posted, prints the items it added, and refuses when the name does not resolve to that version.
 
@@ -5328,6 +5397,12 @@ The controller must have the automation grant store installed for the grant and 
 | `GET /api/v1/automation/grants` | `automation-grant:read` | none beyond the permission |
 | `DELETE /api/v1/automation/grants/{id}` | `automation-grant:revoke` | strong, no tap |
 
+**Assurance:** `POST /api/v1/automation/grants` takes a Strong session and a presence tap: a fresh
+`X-Presence-Token` for each request. The revoke takes no tap.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="automation-grant:create"` in the challenge.
+
 ##### POST /api/v1/automation/grants
 
 Creates a grant. Body: `name` (required), `tenant_id` (optional; defaults to the caller's tenant; a root-scoped caller must supply it and passes the tenant-crossing rule for a client tenant) and `expires_at` (optional, RFC 3339, in the future, no maximum; omitted or `null` means the grant has no expiry and lasts until it is revoked). Unknown fields are refused.
@@ -5458,6 +5533,13 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 | `POST /api/v1/automation/approvals/workflows` | `content-approval:approve` | strong, presence tap |
 | `DELETE /api/v1/automation/approvals/workflows/{id}/{version}/{approval_hash}` | `content-approval:revoke` | strong, no tap |
 
+**Assurance:** `POST /api/v1/automation/approvals/scripts` and
+`POST /api/v1/automation/approvals/workflows` take a Strong session and a presence tap: a fresh
+`X-Presence-Token` for each request. The two withdraw routes take no tap.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="content-approval:approve"` in the challenge.
+
 - **List** returns `{ "mode": "...", "scripts": [...] }` (or `"workflows"`): every version in the caller's library with `content_hash`, `approval_hash`, `state` (`approved` or `pending`) and the `approval` record (`approved_by`, `approved_at`, `method`). Workflow entries also carry `reason`. A script entry with an approval carries `counts_for_run_now`: whether the stored approval still counts as a person's tap, which run now and the version's one-step workflow under a trigger or grant need, decided on the controller by the rule below, with `run_now_reason` when it does not (`its approver's tap no longer counts`, or `whether its approver's tap counts could not be decided` when the approver's records could not be read). It is not `state`: in approve mode, and in signed mode when the owner tenant trusts no keys or the version carries no signature, a workflow's script step counts a stored approval by its presence, so such a step can still run a version whose approval does not count for run now. Another person approving the version again renews it; the web script approval panel shows such an approval as "Not counted for run now", with the reason, and offers Approve, and `cfg automation approval list` shows it in its `RUN NOW` column.
 - **Approve** takes `script_id` (or `workflow_id`), `version`, `approval_hash` (required) and `content_hash` (optional; must equal the stored one). `201 Created` with the entry. The approval of a script version whose header does not request pre-approval (no `cfgms-preapproved: automation` line in the leading comment block, or an invalid one) is still recorded, and counts as a person's publication for run now, but the entry carries a `note`: for a missing line it names the line to add in the script's comment syntax (for example `# cfgms-preapproved: automation`, or `REM cfgms-preapproved: automation` for `cmd`); for an invalid header it says the header is not valid, without quoting it. An automation grant does not run the version until the header carries the line. `cfg automation approve script` and the web approval panel show the note. `400` `MISSING_FIELDS`, `404` `NOT_FOUND`, `409` `HASH_MISMATCH` (the body no longer names what the controller holds), `422` `NOT_APPROVABLE`. Audit event `content_approval.approve`.
 - **Approve** of a script version by a person whose own approval would not count as a person's tap (what that person set up was revoked moments ago, within the clock allowance, or the controller holds no account or deleted-account record of the caller) is `409` `APPROVAL_WOULD_NOT_COUNT`, whether or not an approval is stored; nothing is written or audited. A person's tapped approval of a script version stops counting when what that person set up is revoked (the same rule as for run now, above); a workflow approval counts while it is stored, so the workflow route never answers this. An approve of a version that already has an approval record decides against that record, then writes only if the record is unchanged, so approvals at the same time leave one record. While the stored approval still counts it is kept as it is: the answer is `200 OK` with `outcome` `already_approved` and `approval` naming the stored approver and time, and nothing is written. When that approval was already stored when the approve decided, no audit event is recorded; when it was stored during the approve, the caller's `content_approval.approve` event is already recorded and a `content_approval.approve_not_stored` event is attempted (below). When a stored script approval no longer counts, another person's approval replaces it: `201 Created` with `outcome` `renewed`, `approval` naming the new approver and `replaced` naming who approved before and when; the `content_approval.approve` event records `replaced_approved_by` and `replaced_approved_at`, and the earlier approval's event stays. The person who made the approval that no longer counts cannot renew it: `409` `APPROVAL_SAME_APPROVER`, nothing changed. An approval with no record before it answers `201 Created` with `outcome` `approved`. An approve that decides to write records its `content_approval.approve` event first; if the event cannot be stored nothing is written and the answer is `500` `AUDIT_UNAVAILABLE`. It then makes one conditional write that is stored only if the record is still the one it decided on, and is not decided again. When that write loses (another approval or a withdrawal changed the record in between) or fails, the controller reads the record back and then tries to record a `content_approval.approve_not_stored` event naming the approval of the earlier event (`actor`, `approved_at`) and the `cause`; if that fails too, or the controller stops between the two writes, the approve event stands alone, so check an approve event against the stored approval. The answer comes from what is stored: `200 OK` `already_approved` naming the stored approval when one that counts is stored, `409` `APPROVAL_CHANGED` when the record changed and none that counts is stored, or `503` `APPROVAL_STORE_UNAVAILABLE` when the write failed. When the record cannot be read back either, whether the approval was stored is unknown: no `approve_not_stored` event is written and the answer is `503` `APPROVAL_STORE_UNAVAILABLE` saying the approval could not be confirmed as stored; read the approvals before approving again. An answer never names an approver whose approval was not stored. A withdrawal is a conditional delete of the same record, so an approve decided before it cannot bring the withdrawn approval back. `cfg automation approve` and the web approval panels name the stored approver when it was kept and the replaced one when it was renewed.
@@ -5472,6 +5554,12 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 | `GET /api/v1/automation/libraries/{kind}/mode` | `content-library:read` | none beyond the permission |
 | `PUT /api/v1/automation/libraries/{kind}/mode` | `content-library:set-mode` | strong, presence tap |
 
+**Assurance:** `PUT /api/v1/automation/libraries/{kind}/mode` takes a Strong session and a presence
+tap: a fresh `X-Presence-Token` for each request.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="content-library:set-mode"` in the challenge.
+
 `{kind}` is `script` or `workflow` (`400` `INVALID_KIND` otherwise). Each tenant has one library per kind, with the mode `signed` (default), `approve` or `comment`. `GET` returns `{ "kind": "script", "mode": "signed" }`. `PUT` takes `{ "mode": "approve" }` (`400` `INVALID_MODE` for any other value) for the caller's own tenant's library; there is no parent floor. Setting the mode the library already has goes through the same permission, tap and audit. Audit event `content_library.mode_change` (high), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the mode unchanged.
 
 #### Unattended rollout setting
@@ -5480,6 +5568,12 @@ Approval routes act on the caller's own tenant's library. An approval is bound t
 |---|---|---|
 | `GET /api/v1/rollout-settings/unattended` | `rollout-automation:read` | none beyond the permission |
 | `PUT /api/v1/rollout-settings/unattended` | `rollout-automation:set` | strong, presence tap, no API key |
+
+**Assurance:** `PUT /api/v1/rollout-settings/unattended` takes a Strong session and a presence tap:
+a fresh `X-Presence-Token` for each request.
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rollout-automation:set"` in the challenge.
 
 One setting for the whole cell, off by default. `GET` returns `{ "enabled": false, "changed_by": "", "changed_at": null }` until a value is stored. `PUT` takes `{ "enabled": true }` (`400` `INVALID_REQUEST` for a missing or non-boolean value) and returns the stored setting. Setting the value the cell already has goes through the same permission, tap and audit. The setting is one value for every tenant, so `PUT` is open only to a caller with no tenant confinement (root scope); a tenant-scoped caller, even one holding `rollout-automation:set`, is refused with `403 FORBIDDEN`. `GET` is unchanged. Audit event `unattended_rollouts_changed` (high; principal, previous and new value), recorded before the change; `503` `AUDIT_UNAVAILABLE` leaves the setting unchanged.
 
@@ -5526,6 +5620,13 @@ A launcher rollout declares which launcher stewards run (ADR-013 Amendment 1): t
 | `POST /api/v1/launcher-rollout` | `installer:dispatch:steward` | strong, presence tap; an API key needs no tap; the rollout credential only while [unattended rollouts](#unattended-rollout-setting) are on |
 | `POST /api/v1/launcher-rollout/halt` | `installer:dispatch:steward` | strong, no tap; not gated by the unattended-rollouts setting |
 | `POST /api/v1/launcher-rollout/rollback` | `installer:dispatch:steward` | strong, no tap; not gated by the unattended-rollouts setting |
+
+**Assurance:** `POST /api/v1/launcher-rollout` takes a Strong session and a presence tap from a
+human session: a fresh `X-Presence-Token` for each request. A scoped API key that holds the
+permission needs no tap and no Strong session. Halt and rollback take no tap.
+
+**Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
+with `permission="installer:dispatch:steward"` in the challenge.
 
 The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id": "<tenant>"}`, plus `"version"` for start and rollback; unknown fields are refused. Every route answers `200` with the declaration stored at that level after the request, never the value a steward inherits:
 
@@ -6218,7 +6319,7 @@ with `Cache-Control: no-store`, including the step-up challenge.
 | Route | Permission | Floor |
 |-------|------------|-------|
 | `GET /api/v1/directory/credentials` | `directory:credential-list` | none |
-| `POST /api/v1/directory/credentials/{id}/reveal` | `directory:credential-reveal` | Strong assurance and a fresh passkey tap (`RequireUserPresence`); API keys are refused (`AllowMachine: false`) |
+| `POST /api/v1/directory/credentials/{id}/reveal` | `directory:credential-reveal` | Strong session and a presence tap; API keys are refused |
 
 Only the admin role is granted these permissions; the viewer and other roles are not.
 
@@ -6227,9 +6328,14 @@ Only the admin role is granted these permissions; the viewer and other roles are
 `resource_id` is the id the cfg declared for the account; `id` is a random 128-bit value (32
 lowercase hex characters). The value is never listed.
 
-**POST /api/v1/directory/credentials/{id}/reveal** returns the password once. Without a presence
-token it answers `401` with the `CFGMS-StepUp` challenge (`presence="required"`,
-`permission="directory:credential-reveal"`); the client retries with `X-Presence-Token`.
+**POST /api/v1/directory/credentials/{id}/reveal** returns the password once.
+
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="directory:credential-reveal"` in the challenge.
+
 **Response (200):** `{"id", "resource_id", "password"}`.
 
 | Status | Meaning |
@@ -7562,8 +7668,11 @@ published, without changing the account.
 
 **Authentication:** Required  
 **Required permission:** `account:update`  
-**Assurance:** as for [`PUT /api/v1/accounts/{username}`](#put-apiv1accountsusername)
-(strong session and a presence tap)
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="account:update"` in the challenge.
 
 **Tenant scope:** as for `PUT /api/v1/accounts/{username}`: an account owned by another
 tenant returns `404 ACCOUNT_NOT_FOUND`.
@@ -7695,8 +7804,11 @@ for a deleted account.
 
 **Authentication:** Required  
 **Required permission:** `account:update`  
-**Assurance:** as for `POST /api/v1/accounts/{username}/revoke-set-up` (strong session
-and a presence tap)
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="account:update"` in the challenge.
 
 **Tenant scope:** an unknown ID, an ID outside the caller's scope and a record that is not
 valid all return the same `404 ACCOUNT_NOT_FOUND`; a root caller subject to the
