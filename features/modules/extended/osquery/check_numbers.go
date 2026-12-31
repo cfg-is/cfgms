@@ -23,8 +23,9 @@ import "slices"
 var (
 	numberSigns = []string{"=", "==", "<>", "!=", "<", ">", "<=", ">="}
 	// The words around a comparison.
-	beforeCondition = wordSet(`where and or not on having when`)
-	afterCondition  = wordSet(`and or then where group having order limit join left inner cross union except intersect`)
+	beforeCondition    = wordSet(`where and or not on having when`)
+	afterCondition     = wordSet(`and or then where group having order limit join left inner cross union except intersect`)
+	betweenOrCondition = wordSet(`between and or where on having when then select from`)
 	// The words around a column of a list.
 	beforeResult = wordSet(`select distinct all`)
 	afterSorted  = wordSet(`asc desc nulls having order limit union except intersect`)
@@ -86,7 +87,8 @@ func (c *numberCheck) setPlaces() {
 			open = open[:len(open)-1]
 		}
 		here := &open[len(open)-1]
-		if isPlainKeyword(t, c.known) && clauseWords[t.lower] {
+		// The FROM of IS DISTINCT FROM starts nothing.
+		if isPlainKeyword(t, c.known) && clauseWords[t.lower] && !c.at(i-1).isWord("distinct") {
 			here.clause = t.lower
 		}
 		c.places[i] = *here
@@ -171,8 +173,30 @@ func (c *numberCheck) comparison(first, last int) bool {
 	return end > 0 && c.conditionStarts(first) && c.conditionEnds(end)
 }
 
+// conditionStarts reports whether a condition starts at i. After IS NOT and after the
+// AND of BETWEEN an operand starts.
 func (c *numberCheck) conditionStarts(i int) bool {
-	return c.at(i-1).isSign("(") || c.keyword(i-1, beforeCondition)
+	before := c.at(i - 1)
+	switch {
+	case before.isWord("not") && c.at(i-2).isWord("is"), before.isWord("and") && c.betweenOpen(i-2):
+		return false
+	}
+	return before.isSign("(") || c.keyword(i-1, beforeCondition)
+}
+
+// betweenOpen reports whether a BETWEEN before i, in the same brackets, has no AND yet.
+func (c *numberCheck) betweenOpen(i int) bool {
+	for depth := 0; i >= 0 && depth <= 0; i-- {
+		switch t := c.at(i); {
+		case t.isSign(")"):
+			depth--
+		case t.isSign("("):
+			depth++
+		case depth == 0 && c.keyword(i, betweenOrCondition):
+			return t.lower == "between"
+		}
+	}
+	return false
 }
 
 func (c *numberCheck) conditionEnds(i int) bool { return c.ends(i) || c.keyword(i, afterCondition) }
