@@ -172,17 +172,6 @@ Never write outside the project. Three exceptions, all in the cfgms-memory check
 17. **Look before a statement.** Before you say how a run, a script or a tool
     behaves, read the run's record or the script. If you did not, say so.
 
-## Host scripts
-
-The host scripts are in `./.claude/tooling/scripts/orc/`: `starts.sh`,
-`autoreview.sh`, `prtests.sh`, `balance.sh`, `wait-event.sh`,
-`two-reviews.sh`, `audit-done.py`, `test-complete-facts.sh`, `owner-asks.sh`
-and `ready-not-listed.sh`. The section "Orchestrator host scripts" of
-`.claude/tooling/README.md` says what each does and how to start it. Run these,
-not a private copy. A job starts only when the work needs it. Some run as jobs,
-some run once. `wait-event.sh` starts the same event watcher as
-[Watch](#watch): use one of the two, not both.
-
 ## Execution
 
 Route on `$ARGUMENTS`:
