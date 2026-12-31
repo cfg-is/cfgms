@@ -1089,7 +1089,7 @@ func (s *Server) countForQuestionAlarm(ctx context.Context, asker *queryAsker, m
 // controller's own, so its context carries nothing of the request.
 func (s *Server) raiseQuestionAlarm(alarm questionAlarm) {
 	s.logger.Warn("Unusual number of questions about the fleet",
-		alarm.subject()+"_id", logging.SanitizeLogValue(alarm.accountID),
+		"asker_type", logging.SanitizeLogValue(alarm.subject()), "asker_id", logging.SanitizeLogValue(alarm.accountID),
 		"tenant_id", logging.SanitizeLogValue(alarm.tenantID),
 		"measure", logging.SanitizeLogValue(alarm.measure),
 		"count", alarm.count,
@@ -1199,7 +1199,7 @@ func (s *Server) recordQuestionAlarmAudit(ctx context.Context, alarm questionAla
 		Detail("sender", string(source))
 	if err := s.auditManager.RecordEvent(ctx, event); err != nil {
 		s.logger.Warn("Failed to record the fleet question alarm",
-			alarm.subject()+"_id", logging.SanitizeLogValue(alarm.accountID),
+			"asker_type", logging.SanitizeLogValue(alarm.subject()), "asker_id", logging.SanitizeLogValue(alarm.accountID),
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }
