@@ -819,7 +819,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts and the total memory in its DNA (Epic #6542). On a Windows host with more than one
   processor socket the core counts are the sum over all sockets, and with `wmic` the processor
   manufacturer and the clock speed are no longer exchanged. With `wmic`, a comma in the
-  processor or BIOS texts or in the manufacturer or model of the computer no longer moves values into
+  processor, BIOS or baseboard texts or in the manufacturer or model of the computer no longer moves values into
   other attributes. Windows and macOS devices report the
   serial number of the machine (`system_serial_number`), and macOS devices the manufacturer
   (`system_manufacturer`). `system_serial_number` is left out when it holds only

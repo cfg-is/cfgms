@@ -18,8 +18,8 @@ import (
 //
 // CIM CSV differs from `wmic /format:csv`: fields are double-quoted, there is no
 // leading "Node" (hostname) column, and the column order is the Select-Object
-// order rather than alphabetical. The computer-system, CPU, total-memory and BIOS
-// facts are written from records keyed by property name, which cimRecords reads from
+// order rather than alphabetical. The computer-system, CPU, total-memory, BIOS and
+// baseboard facts are written from records keyed by property name, which cimRecords reads from
 // this output and wmicRecords from `wmic ... /value`. The other CIM parsers expect a
 // specific Select-Object order (documented per function) and populate the same
 // attribute keys as their wmic primary parser.
@@ -120,6 +120,23 @@ func wmicRecords(output string) []map[string]string {
 		current[name] = strings.TrimSpace(value)
 	}
 	return records
+}
+
+// readRecords returns the records of a WMI class: from wmic with the given arguments, or,
+// when wmic is absent (Windows Server 2025 / 11 24H2+), fails or prints no record, from the
+// Get-CimInstance command, whose output is ConvertTo-Csv. run runs a command and returns
+// its output.
+func readRecords(run func(name string, args ...string) (string, error), wmicArgs []string, cimCommand string) []map[string]string {
+	if output, err := run("wmic", append(wmicArgs, "/value")...); err == nil {
+		if records := wmicRecords(output); len(records) > 0 {
+			return records
+		}
+	}
+	output, err := run("powershell", "-NoProfile", "-NonInteractive", "-Command", cimCommand)
+	if err != nil {
+		return nil
+	}
+	return cimRecords(output)
 }
 
 // csvRecord pairs header names with the trimmed fields of one row.
@@ -250,28 +267,16 @@ func parseIORegPlatform(output string, attributes map[string]string) {
 	}
 }
 
-// parseCIMBaseboard parses Win32_BaseBoard selected as
-// Manufacturer,Product,SerialNumber,Version. Mirrors parseWMIMotherboardOutput.
-func parseCIMBaseboard(csv string, attributes map[string]string) {
-	rows := cimDataRows(csv)
-	if len(rows) == 0 {
+// setBaseboardAttributes writes the baseboard facts from Win32_BaseBoard.
+func setBaseboardAttributes(records []map[string]string, attributes map[string]string) {
+	if len(records) == 0 {
 		return
 	}
-	f := rows[0]
-	if len(f) >= 4 {
-		if f[0] != "" {
-			attributes["motherboard_manufacturer"] = f[0]
-		}
-		if f[1] != "" {
-			attributes["motherboard_product"] = f[1]
-		}
-		if f[2] != "" {
-			attributes["motherboard_serial"] = f[2]
-		}
-		if f[3] != "" {
-			attributes["motherboard_version"] = f[3]
-		}
-	}
+	first := records[0]
+	setIfPresent(attributes, "motherboard_manufacturer", first["Manufacturer"])
+	setIfPresent(attributes, "motherboard_product", first["Product"])
+	setIfPresent(attributes, "motherboard_serial", first["SerialNumber"])
+	setIfPresent(attributes, "motherboard_version", first["Version"])
 }
 
 // parseCIMSystemUUID parses Win32_ComputerSystemProduct selected as UUID.
