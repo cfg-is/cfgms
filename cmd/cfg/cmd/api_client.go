@@ -1512,7 +1512,8 @@ type APIDispatchUpgradeRequest struct {
 	Arch     string `json:"arch,omitempty"`
 }
 
-// APIDispatchUpgradeResponse is the response from POST /api/v1/stewards/upgrade.
+// APIDispatchUpgradeResponse is the response from POST /api/v1/stewards/upgrade
+// and from POST /api/v1/stewards/upgrade/{id}/rollback.
 type APIDispatchUpgradeResponse struct {
 	UpgradeID    string `json:"upgrade_id"`
 	StewardCount int    `json:"steward_count"`
@@ -1534,19 +1535,33 @@ type APIUpgradeStatusResponse struct {
 	Stewards  []APIUpgradeStewardStatus `json:"stewards"`
 }
 
-// APIRollbackRequest is the optional request body for POST /api/v1/stewards/upgrade/{id}/rollback.
+// APIRollbackRequest is the request body for POST /api/v1/stewards/upgrade/{id}/rollback.
+// Without a version the controller uses the one the steward ran before that upgrade, or
+// refuses the request when the upgrade record holds none to go back to.
 type APIRollbackRequest struct {
-	ToVersion string `json:"to_version,omitempty"`
+	Version string `json:"version,omitempty"`
 }
 
 // DispatchUpgrade calls POST /api/v1/stewards/upgrade and returns the dispatch result.
 func (c *APIClient) DispatchUpgrade(ctx context.Context, req *APIDispatchUpgradeRequest) (*APIDispatchUpgradeResponse, error) {
+	return c.postUpgrade(ctx, "/api/v1/stewards/upgrade", req)
+}
+
+// RollbackUpgrade calls POST /api/v1/stewards/upgrade/{id}/rollback and returns the new
+// upgrade record's ID and status. The route answers in the shape of a dispatch.
+func (c *APIClient) RollbackUpgrade(ctx context.Context, upgradeID string, req *APIRollbackRequest) (*APIDispatchUpgradeResponse, error) {
+	return c.postUpgrade(ctx, "/api/v1/stewards/upgrade/"+url.PathEscape(upgradeID)+"/rollback", req)
+}
+
+// postUpgrade sends a dispatch or rollback request and decodes its answer from the
+// {"data": ...} envelope.
+func (c *APIClient) postUpgrade(ctx context.Context, path string, req any) (*APIDispatchUpgradeResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	resp, err := c.doRequest(ctx, "POST", "/api/v1/stewards/upgrade", bytes.NewReader(body))
+	resp, err := c.doRequest(ctx, "POST", path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -1565,7 +1580,7 @@ func (c *APIClient) DispatchUpgrade(ctx context.Context, req *APIDispatchUpgrade
 	}
 	var result APIDispatchUpgradeResponse
 	if err := json.Unmarshal(envelope.Data, &result); err != nil {
-		return nil, fmt.Errorf("failed to decode dispatch data: %w", err)
+		return nil, fmt.Errorf("failed to decode upgrade data: %w", err)
 	}
 	return &result, nil
 }
@@ -1633,37 +1648,6 @@ func (c *APIClient) ListUpgradeStatusBySelector(ctx context.Context, selector st
 	var result APIUpgradeStatusResponse
 	if err := json.Unmarshal(envelope.Data, &result); err != nil {
 		return nil, fmt.Errorf("failed to decode status data: %w", err)
-	}
-	return &result, nil
-}
-
-// RollbackUpgrade calls POST /api/v1/stewards/upgrade/{id}/rollback.
-func (c *APIClient) RollbackUpgrade(ctx context.Context, upgradeID string, req *APIRollbackRequest) (*APIUpgradeStatusResponse, error) {
-	body, err := json.Marshal(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
-	}
-
-	resp, err := c.doRequest(ctx, "POST", "/api/v1/stewards/upgrade/"+url.PathEscape(upgradeID)+"/rollback", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-		return nil, c.parseError(resp)
-	}
-
-	// Unwrap APIResponse envelope: {"data": {...}, "timestamp": "..."}
-	var envelope struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-	var result APIUpgradeStatusResponse
-	if err := json.Unmarshal(envelope.Data, &result); err != nil {
-		return nil, fmt.Errorf("failed to decode rollback data: %w", err)
 	}
 	return &result, nil
 }

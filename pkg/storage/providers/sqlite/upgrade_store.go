@@ -35,11 +35,19 @@ func NewUpgradeStoreSQLFromDSN(dsn string) (*SQLiteUpgradeStore, error) {
 	return &SQLiteUpgradeStore{db: db}, nil
 }
 
-// Initialize creates the upgrade_records table if it does not already exist.
+// upgradeColumns lists the upgrade_records columns in the order CreateUpgrade
+// binds them and the scans read them.
+const upgradeColumns = `id, steward_id, tenant_id, version, platform, arch, sha256, status,
+	initiated_by_subject, initiated_by_tenant, initiated_by_auth_method,
+	publisher, signature_digest, bundle_signature,
+	created_at, operation_nonce, dispatched_at, completed_at, error_message, previous_version`
+
+// Initialize creates the upgrade_records table if it does not already exist and
+// adds any column an existing table lacks.
 // Safe to call multiple times (idempotent). Unlike push_store.go whose schema is
 // applied in the composite plugin's openAndInit, this store is wired standalone so
 // its own Initialize method owns the DDL.
-func (s *SQLiteUpgradeStore) Initialize(_ context.Context) error {
+func (s *SQLiteUpgradeStore) Initialize(ctx context.Context) error {
 	_, err := s.db.Exec(`
 CREATE TABLE IF NOT EXISTS upgrade_records (
     id                       TEXT NOT NULL PRIMARY KEY,
@@ -60,12 +68,15 @@ CREATE TABLE IF NOT EXISTS upgrade_records (
     operation_nonce          BLOB,
     dispatched_at            TEXT NOT NULL,
     completed_at             TEXT,
-    error_message            TEXT NOT NULL DEFAULT ''
+    error_message            TEXT NOT NULL DEFAULT '',
+    previous_version         TEXT NOT NULL DEFAULT ''
 )`)
 	if err != nil {
 		return fmt.Errorf("sqlite: failed to create upgrade_records table: %w", err)
 	}
-	return nil
+	return addMissingColumns(ctx, s.db, "upgrade_records", []columnDDL{
+		{"previous_version", `ALTER TABLE upgrade_records ADD COLUMN previous_version TEXT NOT NULL DEFAULT ''`},
+	})
 }
 
 // Close releases the database connection.
@@ -92,12 +103,9 @@ func (s *SQLiteUpgradeStore) CreateUpgrade(ctx context.Context, record *business
 		return fmt.Errorf("sqlite: bundle signature is required")
 	}
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO upgrade_records (
-			id, steward_id, tenant_id, version, platform, arch, sha256, status,
-			initiated_by_subject, initiated_by_tenant, initiated_by_auth_method,
-			publisher, signature_digest, bundle_signature,
-			created_at, operation_nonce, dispatched_at, completed_at, error_message
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		INSERT INTO upgrade_records
+			(`+upgradeColumns+`)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID,
 		record.StewardID,
 		record.TenantID,
@@ -117,6 +125,7 @@ func (s *SQLiteUpgradeStore) CreateUpgrade(ctx context.Context, record *business
 		formatTime(record.DispatchedAt),
 		nullTime(record.CompletedAt),
 		record.ErrorMessage,
+		record.PreviousVersion,
 	)
 	if err != nil {
 		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
@@ -160,12 +169,7 @@ func (s *SQLiteUpgradeStore) UpdateUpgradeStatus(ctx context.Context, id string,
 // GetUpgrade retrieves the upgrade record for the given ID.
 // Returns ErrUpgradeNotFound if no record exists.
 func (s *SQLiteUpgradeStore) GetUpgrade(ctx context.Context, id string) (*business.UpgradeRecord, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, steward_id, tenant_id, version, platform, arch, sha256, status,
-		       initiated_by_subject, initiated_by_tenant, initiated_by_auth_method,
-		       publisher, signature_digest, bundle_signature,
-		       created_at, operation_nonce, dispatched_at, completed_at, error_message
-		FROM upgrade_records WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT `+upgradeColumns+` FROM upgrade_records WHERE id = ?`, id)
 	return scanUpgradeRow(row)
 }
 
@@ -173,12 +177,8 @@ func (s *SQLiteUpgradeStore) GetUpgrade(ctx context.Context, id string) (*busine
 // ordered by created_at descending (most recent first).
 // Returns an empty slice (not an error) when no records exist.
 func (s *SQLiteUpgradeStore) ListUpgradesBySteward(ctx context.Context, stewardID string) ([]*business.UpgradeRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, steward_id, tenant_id, version, platform, arch, sha256, status,
-		       initiated_by_subject, initiated_by_tenant, initiated_by_auth_method,
-		       publisher, signature_digest, bundle_signature,
-		       created_at, operation_nonce, dispatched_at, completed_at, error_message
-		FROM upgrade_records
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+upgradeColumns+` FROM upgrade_records
 		WHERE steward_id = ?
 		ORDER BY created_at DESC, rowid DESC`, stewardID)
 	if err != nil {
@@ -192,12 +192,8 @@ func (s *SQLiteUpgradeStore) ListUpgradesBySteward(ctx context.Context, stewardI
 // ordered by created_at descending (most recent first).
 // Returns an empty slice (not an error) when no records exist.
 func (s *SQLiteUpgradeStore) ListUpgradesByTenant(ctx context.Context, tenantID string) ([]*business.UpgradeRecord, error) {
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, steward_id, tenant_id, version, platform, arch, sha256, status,
-		       initiated_by_subject, initiated_by_tenant, initiated_by_auth_method,
-		       publisher, signature_digest, bundle_signature,
-		       created_at, operation_nonce, dispatched_at, completed_at, error_message
-		FROM upgrade_records
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+upgradeColumns+` FROM upgrade_records
 		WHERE tenant_id = ?
 		ORDER BY created_at DESC, rowid DESC`, tenantID)
 	if err != nil {
@@ -218,7 +214,7 @@ func scanUpgradeRow(row *sql.Row) (*business.UpgradeRecord, error) {
 		&statusStr,
 		&r.InitiatedBy.Subject, &r.InitiatedBy.TenantID, &r.InitiatedBy.AuthMethod,
 		&r.Publisher, &r.SignatureDigest, &r.BundleSignature,
-		&createdStr, &r.OperationNonce, &dispatchedStr, &completedStr, &r.ErrorMessage,
+		&createdStr, &r.OperationNonce, &dispatchedStr, &completedStr, &r.ErrorMessage, &r.PreviousVersion,
 	)
 	if err == sql.ErrNoRows {
 		return nil, business.ErrUpgradeNotFound
@@ -240,7 +236,7 @@ func scanUpgradeRows(rows *sql.Rows) ([]*business.UpgradeRecord, error) {
 			&statusStr,
 			&r.InitiatedBy.Subject, &r.InitiatedBy.TenantID, &r.InitiatedBy.AuthMethod,
 			&r.Publisher, &r.SignatureDigest, &r.BundleSignature,
-			&createdStr, &r.OperationNonce, &dispatchedStr, &completedStr, &r.ErrorMessage,
+			&createdStr, &r.OperationNonce, &dispatchedStr, &completedStr, &r.ErrorMessage, &r.PreviousVersion,
 		); err != nil {
 			return nil, fmt.Errorf("sqlite: failed to scan upgrade record row: %w", err)
 		}

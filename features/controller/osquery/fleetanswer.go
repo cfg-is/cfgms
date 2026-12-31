@@ -23,7 +23,7 @@ const (
 	DeviceAnswered     = "answered"      // the whole result (rows may be none)
 	DevicePartial      = "partial"       // rows, but not all of them
 	DeviceNotReached   = "not_reached"   // a live question, and the device is not connected
-	DeviceNotAvailable = "not_available" // its platform has no query for the kind, or is not known
+	DeviceNotAvailable = "not_available" // its platform has no query for the kind or is not known, or the device cannot tell the fact
 	DeviceNoData       = "no_data"       // the controller has stored no such fact
 	DeviceFailed       = "failed"        // any other end without rows
 	DeviceRefused      = "refused"       // the asker may not ask this of the device, or the query check refuses the raw query for it
@@ -215,10 +215,7 @@ func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budge
 
 // matching returns the rows that pass the filters of q, in the columns of the kind.
 func matching(q Question, kind FactKind, rows []map[string]string) Table {
-	table := Table{Columns: make([]string, len(kind.Columns))}
-	for i, column := range kind.Columns {
-		table.Columns[i] = column.Name
-	}
+	table := Table{Columns: columnNames(kind)}
 	for _, row := range rows {
 		if !q.Match(row) {
 			continue
@@ -243,9 +240,14 @@ func (d *DeviceAnswer) SetLive(answer *Answer, err error, at time.Time) {
 	var noPlatform *NoPlatformQueryError
 	switch {
 	case err == nil:
+		table := Table{Columns: answer.Columns, Rows: answer.Rows}
+		if reason := takeUnable(&table); reason != "" {
+			d.Outcome, d.Reason = DeviceNotAvailable, reason
+			return
+		}
 		at = at.UTC()
 		d.ObservedAt = &at
-		d.Rows = Table{Columns: answer.Columns, Rows: answer.Rows}
+		d.Rows = table
 		d.Outcome = DeviceAnswered
 		if answer.Partial {
 			d.Outcome, d.Reason = DevicePartial, logging.SanitizeLogValue(answer.Reason)

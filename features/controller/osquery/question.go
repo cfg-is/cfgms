@@ -115,7 +115,7 @@ func (q Question) LiveQuery(platform string) (*osquerymodule.CheckedQuery, error
 		return nil, &NoPlatformQueryError{Kind: kind.Name, Platform: platform}
 	}
 	check := func(filters []Filter) (*osquerymodule.CheckedQuery, error) {
-		return osquerymodule.CheckQuery(platform, live.Tables, filteredSQL(kind, live.SQL, filters))
+		return osquerymodule.CheckQuery(platform, live.Tables, questionSQL(kind, live, filters))
 	}
 	checked, err := check(q.Filters)
 	if err == nil {
@@ -136,21 +136,69 @@ func (q Question) LiveQuery(platform string) (*osquerymodule.CheckedQuery, error
 	return nil, fmt.Errorf("osquery: question over %s: %w", kind.Name, err)
 }
 
-// filteredSQL selects the columns of the kind from its SELECT, with the filters. Rows that
-// are the same in all these columns come once: osquery can have a row for each of several
-// things that no column tells apart, such as a socket in two network namespaces.
-func filteredSQL(kind FactKind, sql string, filters []Filter) string {
+// questionSQL is the text a device gets: the SELECT of the kind with the filters. A row
+// that says the device cannot tell the fact passes every filter. Rows that are the same in
+// all columns come once: osquery can have a row for each of several things that no column
+// tells apart, such as a socket in two network namespaces.
+func questionSQL(kind FactKind, live LiveQuery, filters []Filter) string {
+	names, condition := columnNames(kind), conditionsSQL(filters)
+	if live.Unable != "" {
+		names = append([]string{unableColumn}, names...)
+		if condition != "" {
+			condition = unableColumn + " <> '' OR (" + condition + ")"
+		}
+	}
+	selected := "SELECT DISTINCT " + strings.Join(names, ", ") + " FROM (" + live.SQL + ")"
+	if condition == "" {
+		return selected
+	}
+	return selected + " WHERE " + condition
+}
+
+// takeUnable takes unableColumn out of the table and returns the reason why the device
+// cannot tell the fact, or "" when it can. The reason is always a text of the registry.
+func takeUnable(table *Table) string {
+	at := slices.Index(table.Columns, unableColumn)
+	if at < 0 {
+		return ""
+	}
+	reason := ""
+	table.Columns = slices.Delete(slices.Clone(table.Columns), at, at+1)
+	for i, row := range table.Rows {
+		if unableReasons[row[at]] {
+			reason = row[at]
+		}
+		table.Rows[i] = slices.Delete(row, at, at+1)
+	}
+	return reason
+}
+
+// unableReasons holds the Unable texts of all kinds.
+var unableReasons = func() map[string]bool {
+	reasons := map[string]bool{}
+	for _, kind := range factKinds {
+		for _, live := range kind.Live {
+			if live.Unable != "" {
+				reasons[live.Unable] = true
+			}
+		}
+	}
+	return reasons
+}()
+
+func columnNames(kind FactKind) []string {
 	names := make([]string, len(kind.Columns))
 	for i, column := range kind.Columns {
 		names[i] = column.Name
 	}
+	return names
+}
+
+// conditionsSQL returns the condition that all filters hold, or "" without a filter.
+func conditionsSQL(filters []Filter) string {
 	conditions := make([]string, len(filters))
 	for i, filter := range filters {
 		conditions[i] = filter.condition()
 	}
-	selected := "SELECT DISTINCT " + strings.Join(names, ", ") + " FROM (" + sql + ")"
-	if len(conditions) == 0 {
-		return selected
-	}
-	return selected + " WHERE " + strings.Join(conditions, " AND ")
+	return strings.Join(conditions, " AND ")
 }
