@@ -148,6 +148,7 @@ func TestNumberColumns(t *testing.T) {
 		"SELECT * FROM (SELECT pid FROM processes) WHERE pid = 7",
 		"SELECT CASE WHEN pid = 1 THEN 'a' ELSE coalesce(pid, 0) END AS n FROM processes",
 		"SELECT pid FROM processes WHERE pid GLOB '../net/x' OR (pid NOT GLOB '1*' AND pid GLOB '1')",
+		"SELECT pid FROM processes WHERE parent BETWEEN 1 AND 5 AND pid = 7 AND parent IS NOT 3 AND pid = 7",
 		"SELECT pid FROM processes WHERE pid >= 1 AND pid <> 5 OR (pid IN (7) AND 9 < pid)",
 		"SELECT name FROM processes WHERE EXISTS (SELECT 1 FROM listening_ports l WHERE l.pid = processes.pid)",
 		"SELECT name FROM processes WHERE pid = 1 UNION SELECT path FROM process_open_files WHERE pid = 2",
@@ -207,6 +208,9 @@ func TestNumberColumns(t *testing.T) {
 		{"SELECT pid FROM processes WHERE +pid = '../net/x'", false},
 		{"SELECT pid FROM processes WHERE pid LIKE '../net/x' OR pid BETWEEN 1 AND 2", false},
 		{"SELECT pid FROM processes WHERE pid < 'x'", false},
+		{"SELECT pid FROM processes WHERE '../net/x' IS NOT pid = 1", false},
+		{"SELECT pid FROM processes WHERE '../net/x' BETWEEN (1) AND pid = 1", false},
+		{"SELECT q FROM (SELECT uid IS DISTINCT FROM 1, (SELECT pid FROM processes) q FROM users) WHERE q = '../net/x'", false},
 		{"SELECT pid FROM processes WHERE pid GLOB name OR pid GLOB '1' || name", false},
 	}
 	_, err := CheckQuery("linux", probedTables,
