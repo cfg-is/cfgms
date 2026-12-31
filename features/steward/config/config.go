@@ -254,29 +254,35 @@ func loadAndRecord(path string) (StewardConfig, error) {
 	if _, err := os.Stat(path); err == nil {
 		security.SetLoadedBootConfigPath(path)
 	}
-	return loadFromPath(path)
+	config, dropped, err := loadFromPath(path)
+	recordDroppedKeys(path, dropped)
+	return config, err
 }
 
-// loadFromPath loads configuration from a specific file path
-func loadFromPath(configPath string) (StewardConfig, error) {
+// loadFromPath loads configuration from a specific file path. It also returns
+// the retired keys it ignored, which are nil when loading fails.
+func loadFromPath(configPath string) (StewardConfig, []string, error) {
 	var config StewardConfig
 
 	data, err := os.ReadFile(configPath)
 	if err != nil {
-		return config, fmt.Errorf("failed to read configuration file: %w", err)
+		return config, nil, fmt.Errorf("failed to read configuration file: %w", err)
 	}
 
-	content := string(data)
+	content := blankRetiredReferences(string(data))
 
 	// Validate that all referenced env vars (without defaults) are set
 	// This provides fail-safe behavior for missing env vars
 	if err := validateEnvVars(content); err != nil {
-		return config, fmt.Errorf("configuration validation failed: %w", err)
+		return config, nil, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
 	// Expand environment variables in the configuration content
 	// This supports ${VAR} and ${VAR:-default} syntax for explicit env var references
-	expandedData := expandEnvWithDefaults(content)
+	expandedData, dropped, err := dropRetiredKeys(expandEnvWithDefaults(content))
+	if err != nil {
+		return config, nil, err
+	}
 
 	dec := yaml.NewDecoder(strings.NewReader(expandedData))
 	dec.KnownFields(true)
@@ -285,7 +291,7 @@ func loadFromPath(configPath string) (StewardConfig, error) {
 		// streaming decoder. Treat it as an empty config: defaults are applied below
 		// and ID falls back to the hostname.
 		if !errors.Is(err, io.EOF) {
-			return config, fmt.Errorf("failed to parse configuration: %w", err)
+			return config, nil, fmt.Errorf("failed to parse configuration: %w", err)
 		}
 	}
 
@@ -304,10 +310,10 @@ func loadFromPath(configPath string) (StewardConfig, error) {
 
 	// Validate configuration
 	if err := ValidateConfiguration(config); err != nil {
-		return config, fmt.Errorf("configuration validation failed: %w", err)
+		return config, nil, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
-	return config, nil
+	return config, dropped, nil
 }
 
 // getConfigSearchPaths returns the prioritized list of configuration search
@@ -395,11 +401,6 @@ func applyDefaults(config *StewardConfig) {
 	// Default poll timeout for manual-review registration: 24h (Issue #1899).
 	if config.Steward.RegistrationPollTimeout == 0 {
 		config.Steward.RegistrationPollTimeout = 24 * time.Hour
-	}
-
-	// Default DNA refresh interval: 30m (Issue #1915).
-	if config.Steward.DNARefreshInterval == "" {
-		config.Steward.DNARefreshInterval = "30m"
 	}
 }
 

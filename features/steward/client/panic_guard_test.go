@@ -58,18 +58,16 @@ func (h *heartbeatCapture) carries(component string) *cpTypes.HealthReason {
 // returned capture.
 func newGuardClient(t *testing.T) (*TransportClient, *heartbeatCapture) {
 	t.Helper()
-	prev := heartbeatJitterMax
-	heartbeatJitterMax = 2 * time.Millisecond
-	t.Cleanup(func() { heartbeatJitterMax = prev })
-
 	hc := &heartbeatCapture{eventCapture: newEventCapture()}
 	c := &TransportClient{
 		stewardID:          "steward-guard",
 		tenantID:           "tenant-guard",
 		heartbeatInterval:  5 * time.Millisecond,
+		heartbeatJitter:    2 * time.Millisecond,
 		heartbeatStop:      make(chan struct{}),
 		convergenceStop:    make(chan struct{}),
-		dnaRefreshStop:     make(chan struct{}),
+		factSenderStop:     make(chan struct{}),
+		runEnded:           make(chan struct{}, 1),
 		convergeIntervalCh: make(chan struct{}, 1),
 		convergeInterval:   10 * time.Millisecond,
 		logger:             logging.NewNoopLogger(),
@@ -135,17 +133,16 @@ func TestGuard_Heartbeat_PanicRecoveredAndReasonClears(t *testing.T) {
 func TestGuard_DNARefresh_PanicRecordedAndHeartbeatContinues(t *testing.T) {
 	c, hc := newGuardClient(t)
 	c.dnaCollector = panicCollector{}
-	c.dnaRefreshInterval = 5 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	t.Cleanup(func() { cancel(); close(c.convergenceStop) })
 	startBeating(t, c)
-	c.StartDNARefreshLoop(ctx)
+	c.StartConvergenceLoop(ctx)
 
 	r := waitReason(t, hc, componentDNARefresh)
 	assertFixedPanicReason(t, r, componentDNARefresh, panicSecret)
 	before := len(hc.snapshot())
 	require.Eventually(t, func() bool { return len(hc.snapshot()) > before+1 }, 5*time.Second, 5*time.Millisecond,
-		"heartbeat must keep firing after the DNA loop panicked repeatedly")
+		"heartbeat must keep firing after the fact sender panicked repeatedly")
 }
 
 type panicCollector struct{}
@@ -159,11 +156,12 @@ func TestGuard_DNARefresh_ReasonClearsAfterSuccess(t *testing.T) {
 	c, _ := newGuardClient(t)
 	c.dnaCollector = panicCollector{}
 	ctx := context.Background()
-	require.False(t, c.guard(componentDNARefresh, func() { c.runDNARefreshTick(ctx, c.dnaCollector) }))
+	sender := c.newFactSender()
+	sender.guarded(ctx, sender.compare)
 	require.Len(t, c.HealthReasons(), 1)
 
-	good := &inMemoryDNACollector{attrs: map[string]string{"k": "v"}}
-	require.True(t, c.guard(componentDNARefresh, func() { c.runDNARefreshTick(ctx, good) }))
+	c.dnaCollector = &inMemoryDNACollector{attrs: map[string]string{"k": "v"}}
+	sender.guarded(ctx, sender.compare)
 	assert.Empty(t, c.HealthReasons())
 }
 

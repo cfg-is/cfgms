@@ -4,7 +4,7 @@
 //
 // Tags are controller-owned: they are never steward-reported, survive controller
 // restarts, and are not clobbered when the controller replaces a steward's DNA
-// on each DNARefreshLoop cycle. This separation is the clobber-proof source of
+// on each DNA update. This separation is the clobber-proof source of
 // truth for operator-assigned steward metadata used by the selector engine (S1b).
 package tagstore
 

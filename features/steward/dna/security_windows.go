@@ -7,6 +7,7 @@ package dna
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -106,8 +107,20 @@ func (w *WindowsSecurityCollector) CollectUsers(ctx context.Context, attributes 
 		attributes["local_admins_count"] = "0"
 	}
 
-	w.collectDomainMembership(attributes)
+	if err := w.collectDomainMembership(attributes); err != nil {
+		// The slow read reports "false" when the registry cannot be read;
+		// CollectDomain, which reports the doubt, wins over it.
+		attributes["domain_joined"] = "false"
+	}
 	return nil
+}
+
+// CollectDomain reads the domain membership from the registry.
+func (w *WindowsSecurityCollector) CollectDomain(ctx context.Context, attributes map[string]string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return w.collectDomainMembership(attributes)
 }
 
 // CollectGroups gathers local group count on Windows via wmic.
@@ -150,24 +163,32 @@ func (w *WindowsSecurityCollector) CollectCertificates(_ context.Context, attrib
 
 // collectDomainMembership reads the Tcpip Parameters registry key to detect domain membership.
 // Emits: domain_joined (true/false), domain_name (sanitised, omitted when not joined).
-func (w *WindowsSecurityCollector) collectDomainMembership(attributes map[string]string) {
+// It sets nothing and returns an error when the registry cannot be read.
+func (w *WindowsSecurityCollector) collectDomainMembership(attributes map[string]string) error {
 	key, err := registry.OpenKey(registry.LOCAL_MACHINE,
 		`SYSTEM\CurrentControlSet\Services\Tcpip\Parameters`,
 		registry.QUERY_VALUE)
-	if err != nil {
+	if errors.Is(err, registry.ErrNotExist) {
 		attributes["domain_joined"] = "false"
-		return
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("open the TCP/IP parameters key: %w", err)
 	}
 	defer func() { _ = key.Close() }()
 
 	domain, _, err := key.GetStringValue("Domain")
-	if err != nil || strings.TrimSpace(domain) == "" {
+	if err != nil && !errors.Is(err, registry.ErrNotExist) {
+		return fmt.Errorf("read the domain value: %w", err)
+	}
+	if strings.TrimSpace(domain) == "" {
 		attributes["domain_joined"] = "false"
-		return
+		return nil
 	}
 
 	attributes["domain_joined"] = "true"
 	attributes["domain_name"] = logging.SanitizeLogValue(strings.TrimSpace(domain))
+	return nil
 }
 
 // collectBitLockerState detects BitLocker-protected volumes via manage-bde -status.

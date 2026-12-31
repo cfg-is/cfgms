@@ -10,28 +10,70 @@ contract or desired-state comparison schema.
 
 ## Sources and lifecycle
 
-[`Collector`](dna.go) collects basic/environment and fast host facts synchronously,
-caches hardware results and starts background work for slower software/security
-collection. The first `Collect` starts the slow collection; it is then re-collected
-on an interval (`DefaultSlowCollectionInterval`, 30 minutes; override with
-`WithSlowCollectionInterval`, a non-positive value keeps the default), so software
-or security state that changes after start-up appears in DNA within one interval.
-Only one slow collection runs at a time per `Collector`. `Collect` and
-`RawAttributes` never wait for it: they merge the last completed result. A re-run
-whose 5-minute context expires keeps the previous result and waits one interval
-before the next attempt. `Stop()` cancels a slow run in progress, without waiting
-for it, and keeps any new run from starting; a stopped run keeps no partial result
-and does not advance `SlowCollectedAt`, and a stopped first run still releases
-`WaitForBackground`. After `Stop`, `Collect` and `RawAttributes` still return
-facts. In the steward each full controller connection builds its own `Collector`
-and stops it when that connection is disconnected, so repeated connects in one
-process never leave an earlier connection's slow run going; report-only links
-share one `Collector` for the life of the process. `SlowCollectedAt()` returns
-the completion time of the last kept run (zero before the first completes); it is
-not written into the attributes or fragments, so it does not change fragment
-hashes. Platform factories choose the concrete hardware, network, software and
-security collectors. The `*_linux.go`, `*_windows.go`, `*_darwin.go` sources
-and their tests own exact field names and failure/platform availability.
+[`Collector`](dna.go) reads facts in groups:
+
+| Facts | Read |
+|---|---|
+| host name, operating system version, kernel, domain membership, directory role | on each `Collect` and each `RawAttributes` |
+| software, services, processes, Windows features, security, network | network and the installed programs (Windows) in the first `Collect`, the rest in the background run that it starts; then again in each background run |
+| processor, memory, BIOS and system identity, boot time | in the first `Collect`; then in the first background run that starts 24 hours or more after the last attempt (`DefaultHardwareInterval`, `WithHardwareInterval`) |
+| disks | once, in the first `Collect`; they are in no stored fragment |
+
+**Background runs.** `Collect` starts a background run when none is in progress and the
+last one started 30 minutes ago (`DefaultSlowCollectionInterval`,
+`WithSlowCollectionInterval`; a non-positive value keeps the default). A run that would be
+due within the next minute counts as due (at a shorter interval, within a thirtieth of
+it), so that calls 30 minutes apart each start one. `Collect` and `RawAttributes` do not
+wait for a run: they return what the last one gave. The attribute `os` comes only from a
+background run, so `host:os` has no `os` until the first run has ended.
+
+`BackgroundRuns()` returns how many runs have ended, whether one is in progress, and a
+channel that closes when the next one ends. A caller that remembers the number it saw last
+misses no end, and several callers can wait at the same time.
+
+`StartBackgroundRun()` starts a run that is due, without a collection. The steward calls it at
+the end of each convergence run, waits for the end of the run it started, and only then calls
+`Collect`: so the facts of that run are in the same message as the others. See
+[the clock of the stored facts](../../../docs/architecture/steward-operating-model.md#the-clock-of-the-stored-facts).
+
+**What a failed read keeps.**
+
+- Operating system version and domain: a successful read replaces the values as a whole, so
+  a domain name goes when the device leaves the domain, and its values win over the ones in
+  the background result. A failed read keeps the values that it did not give, for up to two
+  background intervals after the last successful read (one hour by default). After that the
+  background result shows until a read succeeds. Each of the two reads has 10 seconds.
+- Processor, memory, BIOS and system identity: a read that failed or gave no value for a
+  fact keeps the last value. The virtualization facts are left out when their source did not
+  answer; the first read then sets a default (`none`, `baremetal`, `false`), a later one keeps
+  the last value. A later read has 2 minutes. One that runs out of them changes nothing, and
+  the next one comes a hardware interval later.
+- A background run that its 5-minute limit ends keeps the previous software and security
+  results, and the next one starts one interval later. The installed programs and the
+  network facts are kept as soon as they are read. The first run is kept with the facts it has.
+
+`cpu_count` is the number of processors that the operating system reports at each hardware
+read. The system ID uses `num_cpu`, which is fixed while the process runs.
+
+**Boot time.** `boot_time` in `host:os` is the boot instant that the kernel holds, in UTC, RFC
+3339, cut to the whole minute. A new boot ends the process, so while the process runs a
+different value can only come from a clock correction: the held value stays unless the new
+one differs by 5 minutes or more.
+
+**Stop.** `Stop()` cancels a background run in progress, without waiting for it, and keeps any
+new run from starting; a stopped run keeps no partial software or security result, does not
+advance `SlowCollectedAt` and is not counted by `BackgroundRuns`, and a stopped first run
+still releases `WaitForBackground`. After `Stop`, `Collect` and `RawAttributes` still return
+facts. In the steward each full controller connection builds its own `Collector` and stops
+it when that connection is disconnected, so repeated connects in one process never leave an
+earlier connection's run going; report-only links share one `Collector` for the life of the
+process. `SlowCollectedAt()` returns the completion time of the last kept run (zero before
+the first completes); it is not written into the attributes or fragments, so it does not
+change fragment hashes.
+
+Platform factories choose the concrete hardware, network, software and security collectors.
+The `*_linux.go`, `*_windows.go`, `*_darwin.go` sources and their tests own exact field names
+and failure/platform availability.
 
 The collector covers host identity/hardware, network interfaces/routing/DNS,
 software/packages/services/processes, and local security facts. A platform stub,
@@ -73,7 +115,7 @@ The following attributes contain raw values that must be sanitized before any lo
 | `dns_servers` | YES | `network_linux.go:118`, `network_windows.go:156` |
 | `dns_search_domains` | YES | `network_linux.go:121` |
 | `dns_domain` | YES | `network_windows.go:177` |
-| `domain_name` | YES | `security_linux.go:135` (realm), `:144` (sssd), `security_windows.go:106` |
+| `domain_name` | YES | `collectDomainMembership` in `security_linux.go` and `security_windows.go` |
 | `av_products_detected` (Windows) | YES | `security_windows.go:190` |
 | `ip_addresses`, `primary_ip` | NO — raw | Callers must sanitize before logging |
 | `mac_addresses`, `primary_mac` | NO — raw | Callers must sanitize before logging |
@@ -102,7 +144,7 @@ real Windows host. Change the table and the code together.
 
 | Fragment | Attribute Key | Stored | Value |
 |---|---|---|---|
-| `host:cpu` | `cpu_count` | always | processors that the steward process can use |
+| `host:cpu` | `cpu_count` | always | active processors of the system, in all processor groups |
 | `host:cpu` | `cpu_arch` | always | architecture the steward is built for (`amd64`) |
 | `host:cpu` | `cpu_name` | always | model name |
 | `host:cpu` | `cpu_manufacturer` | always | vendor |

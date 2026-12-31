@@ -570,7 +570,7 @@ acts on each key.
 | `logging` | object | see [`steward.logging`](#stewardlogging) | optional | steward | Log verbosity |
 | `error_handling` | object | see [`steward.error_handling`](#stewarderror_handling) | optional | steward | Per-condition error response policies |
 | `secrets` | object | see [`steward.secrets`](#stewardsecrets) | optional | steward | Secret store configuration |
-| `converge_interval` | duration string | `"30m"` | optional | steward | How often the steward re-converges desired state (`GetConvergeInterval`) |
+| `converge_interval` | duration string | `"30m"` | optional | steward | How often the steward re-converges desired state (`GetConvergeInterval`). It is also the clock of the stored facts: a connected steward reads what can change on the device at the end of each run and sends what changed (see the [Steward Operating Model](../architecture/steward-operating-model.md#the-clock-of-the-stored-facts)). |
 | `script_signing` | object | see [`steward.script_signing`](#stewardscript_signing) | optional | steward, controller | Script signature policy and trusted key allowlist. The controller merges parent and child tenant values (`MergeScriptSigningConfig`). |
 | `module_trust` | object | see [`steward.module_trust`](#stewardmodule_trust) | optional | steward | Module bundle trust policy. **Security control:** bounds what a compromised controller or admin can push to the endpoint. |
 | `signed_command_replay_window` | duration | `5m` (zero applies `features/steward/commands/handler.go` `defaultReplayWindow`) | optional | steward | Max age of an accepted signed command timestamp; shorter is stricter replay protection |
@@ -578,7 +578,6 @@ acts on each key.
 | `drift_mode` | string | `"apply"` | optional | steward (controller-delivered only) | How the steward responds to detected drift: `apply` (re-converge) or `monitor` (report only). `loadFromPath` clears any value found in the local file; only the controller-delivered cfg sets it (`features/steward/client/client_transport.go` `applyDriftModeDefault`). |
 | `upgrade` | object | see [`steward.upgrade`](#stewardupgrade) | optional | steward | Steward binary upgrade policy |
 | `registration_poll_timeout` | duration | `24h` | optional | steward | Max time to wait for manual registration approval when the controller uses `registration.workflow: manual-review`. Zero applies the default. |
-| `dna_refresh_interval` | duration string | `"30m"` | optional | steward | How often a connected steward re-collects and publishes DNA attribute deltas (`GetDNARefreshInterval`). Must be a positive duration. |
 | `observe_sweep_n` | integer | `10` (`DefaultObserveSweepN`) | optional | steward | Run the whole-domain observe sweep on every Nth convergence tick (ADR-024 Amendment 1). `0` disables the sweep; `1` runs it every tick; negative is rejected. Absent and `0` are distinguished. |
 | `tenant_default_timezone` | string | `""` | optional | steward, controller | IANA timezone applied when a `reboot_window` declares none. Set on a tenant path through the controller reboot-window API (`features/controller/api/handlers_reboot_window.go`). |
 | `reboot_window` | object | absent | optional | steward, controller | Maintenance window during which reboots are permitted, see [`steward.reboot_window`](#stewardreboot_window). Cascades MSP to Client to Group to Cluster to Role to Device with free override in either direction. |
@@ -817,6 +816,24 @@ Run later, at server start:
 | `CertificateConfig.ValidateCertificateArchitecture` | `certificate.architecture` is not `unified` |
 | `tenant.EnforceRealmGuard` | `realm_id` well-formed; set when `ha.mode: cluster` in production |
 
+### Retired keys
+
+A retired key is a setting that no longer exists (`features/config/stewardtypes/retired_keys.go`).
+
+| Key | Replaced by |
+|---|---|
+| `steward.dna_refresh_interval` | `steward.converge_interval`, the clock of the stored facts |
+
+A steward whose local file still has the key loads the file as if the key were not there: the
+value has no effect whatever it is, and a variable that only the value uses need not be set.
+The steward never changes the file. Once per start it sends one log entry to the controller,
+and writes one to its own log, with the key and the path of the file. Nobody has to act; the
+line can be deleted at any time. Only the exact path is retired: the same name in another place
+is refused like any unknown key.
+
+The controller accepts an uploaded configuration that has the key, does not store the key, and
+logs one line.
+
 ### Steward validation
 
 `features/config/stewardtypes/validation.go` `ValidateConfiguration`, called from `loadFromPath`
@@ -827,7 +844,6 @@ after `applyDefaults`.
 | `steward.id` | Must not be empty after applying defaults |
 | `steward.logging.level` | Must be `debug`, `info`, `warn`, or `error` |
 | `steward.converge_interval` | When set, must be a valid Go duration string and greater than zero |
-| `steward.dna_refresh_interval` | When set, must be a valid Go duration string and greater than zero |
 | `steward.observe_sweep_n` | Must be `0` or positive |
 | `steward.script_signing.policy` | Must be `none`, `optional`, `required`, or empty |
 | `steward.script_signing.trust_mode` | Must be `any_valid`, `trusted_keys`, `trusted_keys_and_public`, or empty |

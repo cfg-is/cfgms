@@ -3,8 +3,8 @@
 // Package client_test exercises the DNA-sync logic in TransportClient.
 //
 // These tests cover the pure, non-networked functions (delta computation,
-// hash tracking), the Heartbeat DNAHash field contract, and the periodic
-// DNA refresh loop (Issue #1915).
+// hash tracking) and the Heartbeat DNAHash field contract. The fact sender's
+// tests are in fact_sender_test.go.
 package client
 
 import (
@@ -31,7 +31,7 @@ import (
 )
 
 // ---------------------------------------------------------------------------
-// In-memory DNACollector for refresh-loop tests (Issue #1915)
+// In-memory DNACollector (Issue #1915)
 // ---------------------------------------------------------------------------
 
 // inMemoryDNACollector is a real, thread-safe implementation of the
@@ -41,16 +41,10 @@ import (
 // configured attributes, exactly as the production dnaCollectorAdapter returns
 // a copy of the collected attribute set.
 //
-// The real dna.Collector (features/steward/dna) is deliberately NOT used here
-// because it is non-deterministic by design: it stamps a fresh "timestamp"
-// attribute on every Collect call and merges asynchronously-collected
-// software/security attributes as its background goroutine completes. That
-// makes the delta-detection logic under test (no-delta-skips-publish,
-// single-attribute-change-publishes-one) impossible to assert against. This
-// collector provides the deterministic attribute stream those assertions
-// require while exercising the exact CollectAttributes contract the loop calls.
-// Use setAttrs to change what the next tick observes; the mutex prevents data
-// races between the loop goroutine and the test body.
+// Tests use it where the facts must be exactly what the test set: the real
+// dna.Collector stamps a fresh "timestamp" attribute on every read. Use setAttrs
+// to change what the next read observes; the mutex prevents data races between
+// the sender goroutine and the test body.
 type inMemoryDNACollector struct {
 	mu    sync.RWMutex
 	attrs map[string]string
@@ -104,17 +98,12 @@ func newClientWithOfflineQueue(t *testing.T) (*TransportClient, *OfflineQueue) {
 		tenantID:           "tenant-1",
 		heartbeatStop:      make(chan struct{}),
 		convergenceStop:    make(chan struct{}),
-		dnaRefreshStop:     make(chan struct{}),
+		convergeIntervalCh: make(chan struct{}, 1),
+		runEnded:           make(chan struct{}, 1),
+		factSenderStop:     make(chan struct{}),
 		convergeInterval:   30 * time.Minute,
-		dnaRefreshInterval: 10 * time.Millisecond,
 		offlineQueue:       q,
 		logger:             logger,
-		// dnaRefreshTick lets refresh-loop tests observe each fully-processed
-		// tick deterministically (one value per completed collect+publish cycle),
-		// replacing wall-clock sleeps. Unbuffered so a receive proves a tick
-		// finished. StartDNARefreshLoop's notify send is guarded by ctx.Done and
-		// dnaRefreshStop, so an un-drained channel never deadlocks the loop.
-		dnaRefreshTick: make(chan struct{}),
 	}
 	return c, q
 }
@@ -823,225 +812,6 @@ func TestSyncDNAHandler_EmptyCurrentAttrs_CollectorReturnsEmpty(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// StartDNARefreshLoop (Issue #1915)
-// ---------------------------------------------------------------------------
-
-// TestDNARefreshLoop_NoDeltaSkipsPublish verifies that when the collector
-// returns the same fragments as the last-published snapshot, the refresh loop
-// does not enqueue any event. (Issue #3330: fragment-based delta replaces flat-map diff)
-func TestDNARefreshLoop_NoDeltaSkipsPublish(t *testing.T) {
-	c, q := newClientWithOfflineQueue(t)
-
-	// Build a fragment and seed it as both "current" and "last published" so
-	// the fragment delta is empty on every tick.
-	frag := mustTestFragment(t, "host:os", map[string]interface{}{"os": "linux", "hostname": "host-a"})
-
-	c.dnaMu.Lock()
-	c.lastPublishedFragments = []*commonpb.Fragment{frag}
-	c.dnaMu.Unlock()
-
-	collector := &inMemoryDNACollector{
-		attrs: map[string]string{"hostname": "host-a", "os": "linux"},
-		frags: []*commonpb.Fragment{frag}, // same fragment → no delta
-	}
-	c.mu.Lock()
-	c.dnaCollector = collector
-	c.mu.Unlock()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	done := c.StartDNARefreshLoop(ctx)
-
-	// Wait for three fully-processed ticks; each is a no-fragment-delta skip, so
-	// none enqueues an event. Receiving proves the tick ran — no timing guess.
-	for i := 0; i < 3; i++ {
-		<-c.dnaRefreshTick
-	}
-	assert.Equal(t, 0, q.Len(),
-		"no event must be queued when the fragment delta is empty")
-
-	cancel()
-	<-done // confirm the loop goroutine has exited
-}
-
-// TestDNARefreshLoop_ChangedFragmentPublishesOne verifies that when the collector
-// returns a changed fragment, the refresh loop enqueues exactly one EventDNAChanged
-// event whose "dna" detail carries the full current fragment set as a protojson
-// JSON array. (Issue #3330: fragment-based delta replaces flat-map diff)
-func TestDNARefreshLoop_ChangedFragmentPublishesOne(t *testing.T) {
-	c, q := newClientWithOfflineQueue(t)
-
-	// Build initial and updated fragments — same ID, different hash (status changed).
-	fragOld := mustTestFragment(t, "host:os", map[string]interface{}{"os": "linux", "hostname": "host-a"})
-	fragNew := mustTestFragment(t, "host:os", map[string]interface{}{"os": "linux", "hostname": "host-b"})
-
-	// Seed lastPublishedFragments with the OLD fragment so the FIRST tick sees a change.
-	c.dnaMu.Lock()
-	c.lastPublishedFragments = []*commonpb.Fragment{fragOld}
-	c.dnaMu.Unlock()
-
-	collector := &inMemoryDNACollector{
-		attrs: map[string]string{"hostname": "host-b", "os": "linux"},
-		frags: []*commonpb.Fragment{fragNew}, // changed hash → non-empty delta
-	}
-	c.mu.Lock()
-	c.dnaCollector = collector
-	c.mu.Unlock()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	done := c.StartDNARefreshLoop(ctx)
-
-	// One fully-processed tick detects the changed fragment and enqueues the event.
-	<-c.dnaRefreshTick
-	cancel()
-	<-done // confirm the loop goroutine has exited before inspecting the queue
-
-	require.Equal(t, 1, q.Len(), "exactly one DNA event must be queued after a fragment change")
-
-	// Drain the queue and inspect the event.
-	var captured *cpTypes.Event
-	q.Drain(func(ev *cpTypes.Event) error {
-		captured = ev
-		return nil
-	})
-	require.NotNil(t, captured)
-	assert.Equal(t, cpTypes.EventDNAChanged, captured.Type)
-
-	// Details["dna"] is the protojson JSON array string produced by marshalFragmentsToJSONString.
-	// The event travels through the in-memory offline queue without transport encoding,
-	// so the value is the plain string we set — parse it to verify fragment content.
-	dnaPayload, ok := captured.Details["dna"].(string)
-	require.True(t, ok, "event details must contain a JSON string for the fragment payload")
-	require.NotEmpty(t, dnaPayload, "fragment payload must be non-empty")
-
-	// Decode the JSON array and verify it contains the updated fragment.
-	var rawElems []json.RawMessage
-	require.NoError(t, json.Unmarshal([]byte(dnaPayload), &rawElems),
-		"fragment payload must be a valid JSON array")
-	require.Len(t, rawElems, 1, "payload must contain exactly one fragment (the current set)")
-
-	// Verify the fragment ID is the one we set.
-	var fragObj map[string]interface{}
-	require.NoError(t, json.Unmarshal(rawElems[0], &fragObj))
-	assert.Equal(t, "host:os", fragObj["fragmentId"], "fragment ID must match the updated fragment")
-}
-
-// TestDNARefreshLoop_StopsOnContextCancel verifies that cancelling the context
-// stops the refresh loop within the existing 15-second graceful disconnect window.
-func TestDNARefreshLoop_StopsOnContextCancel(t *testing.T) {
-	c, q := newClientWithOfflineQueue(t)
-
-	// Collector returns attrs only, no fragments. Since fragment delta drives the
-	// publish decision (Issue #3330), nil frags → nil delta → no event queued,
-	// so the queue stays empty for every tick while the loop is running.
-	collector := &inMemoryDNACollector{attrs: map[string]string{"os": "linux"}}
-	c.mu.Lock()
-	c.dnaCollector = collector
-	c.mu.Unlock()
-
-	ctx, cancel := context.WithCancel(context.Background())
-
-	// Two fully-processed ticks confirm the loop is running; both are stable
-	// (no delta), so the queue stays empty.
-	done := c.StartDNARefreshLoop(ctx)
-	<-c.dnaRefreshTick
-	<-c.dnaRefreshTick
-	assert.Equal(t, 0, q.Len(), "no events expected while DNA is unchanged")
-
-	// Cancel and wait for the goroutine to actually exit. Only then inject a
-	// change: because the loop has provably stopped, no tick can observe it.
-	cancel()
-	<-done
-
-	collector.setAttrs(map[string]string{"os": "linux", "hostname": "new"})
-
-	assert.Equal(t, 0, q.Len(), "no events must be published after context cancellation")
-}
-
-// TestDNARefreshLoop_StopsOnDNARefreshStop verifies that closing dnaRefreshStop
-// (via Disconnect) terminates the loop even when the context is still active.
-func TestDNARefreshLoop_StopsOnDNARefreshStop(t *testing.T) {
-	c, q := newClientWithOfflineQueue(t)
-
-	// Collector returns attrs only, no fragments. Since fragment delta drives the
-	// publish decision (Issue #3330), nil frags → nil delta → no event queued,
-	// so the queue stays empty for every tick while the loop is running.
-	collector := &inMemoryDNACollector{attrs: map[string]string{"os": "linux"}}
-	c.mu.Lock()
-	c.dnaCollector = collector
-	c.mu.Unlock()
-
-	ctx := context.Background()
-	done := c.StartDNARefreshLoop(ctx)
-
-	// Two fully-processed stable ticks confirm the loop is running.
-	<-c.dnaRefreshTick
-	<-c.dnaRefreshTick
-	assert.Equal(t, 0, q.Len(), "no events expected while DNA is unchanged")
-
-	// Close the stop channel (mimics Disconnect) and wait for the goroutine to
-	// exit. Only then inject a change: the loop has provably stopped, so no tick
-	// can observe it.
-	close(c.dnaRefreshStop)
-	<-done
-
-	collector.setAttrs(map[string]string{"os": "linux", "hostname": "new"})
-
-	assert.Equal(t, 0, q.Len(), "no events must be published after dnaRefreshStop is closed")
-}
-
-// TestDNARefreshLoop_CollectorErrorSkipsTick verifies that a collection error
-// does not terminate the loop — subsequent ticks still fire.
-func TestDNARefreshLoop_CollectorErrorSkipsTick(t *testing.T) {
-	c, q := newClientWithOfflineQueue(t)
-
-	// Start with an error-producing collector.
-	errCollector := &inMemoryDNACollector{err: errors.New("transient")}
-	c.mu.Lock()
-	c.dnaCollector = errCollector
-	c.mu.Unlock()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	done := c.StartDNARefreshLoop(ctx)
-
-	// Three fully-processed ticks all fail collection; the queue must stay empty
-	// and the loop must not terminate.
-	for i := 0; i < 3; i++ {
-		<-c.dnaRefreshTick
-	}
-	assert.Equal(t, 0, q.Len(), "collection errors must not enqueue events")
-
-	// Swap to a collector that returns a fragment. Since fragment delta drives the
-	// publish decision (Issue #3330), a non-nil fragment with no prior snapshot
-	// produces a non-empty delta → event queued.
-	goodFrag := mustTestFragment(t, "host:os", map[string]interface{}{"os": "linux"})
-	goodCollector := &inMemoryDNACollector{
-		attrs: map[string]string{"os": "linux"},
-		frags: []*commonpb.Fragment{goodFrag},
-	}
-	c.mu.Lock()
-	c.dnaCollector = goodCollector
-	c.mu.Unlock()
-
-	// Drain ticks until the recovered collector publishes — proves the loop kept
-	// running after the errors. Each iteration consumes exactly one processed
-	// tick, so the wait ends deterministically once the event is enqueued.
-	for q.Len() == 0 {
-		<-c.dnaRefreshTick
-	}
-	cancel()
-	<-done
-
-	assert.Equal(t, 1, q.Len(),
-		"loop must continue after a collection error and publish when a fragment change is detected")
-}
-
-// ---------------------------------------------------------------------------
 // RefreshCurrentDNA — Issue #2521
 // ---------------------------------------------------------------------------
 
@@ -1178,39 +948,6 @@ func TestRefreshCurrentDNA_EmptyAttrsLeavesHashUnchanged(t *testing.T) {
 	c.dnaMu.RUnlock()
 	assert.Equal(t, seededHash, afterHash,
 		"currentDNAHash must be unchanged when the collector returns an empty map")
-}
-
-// TestStartDNARefreshLoop_NilCollectorWarns verifies that StartDNARefreshLoop
-// logs a warning and returns immediately when no DNACollector is configured.
-func TestStartDNARefreshLoop_NilCollectorWarns(t *testing.T) {
-	capLog := &kvCapturingLogger{}
-	c := &TransportClient{
-		heartbeatStop:      make(chan struct{}),
-		convergenceStop:    make(chan struct{}),
-		dnaRefreshStop:     make(chan struct{}),
-		convergeInterval:   30 * time.Minute,
-		dnaRefreshInterval: 10 * time.Millisecond,
-		logger:             capLog,
-		// dnaCollector intentionally nil
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	// With no collector, StartDNARefreshLoop returns synchronously (before any
-	// goroutine is spawned) and its done channel is already closed. Receiving
-	// from it is the deterministic proof that no loop was started — no sleep.
-	done := c.StartDNARefreshLoop(ctx)
-	<-done
-
-	found := false
-	for _, e := range capLog.allEntries() {
-		if e.msg == "DNA refresh loop started without a collector; DNA will not be refreshed periodically" {
-			found = true
-			break
-		}
-	}
-	assert.True(t, found, "must log a warning when dnaCollector is nil")
 }
 
 // ---------------------------------------------------------------------------
@@ -1795,12 +1532,12 @@ func TestSyncDNAHandler_FullSync_EmptyAttrsFragmentsPresent_Succeeds(t *testing.
 }
 
 // mutableFragmentAttrCollector is a real, thread-safe DNACollector whose
-// attribute map and fragment set can be swapped while the DNA refresh loop is
+// attribute map and fragment set can be swapped while the fact sender is
 // running. It is not a mock: there is no expectation recording and no
 // framework — each Collect* call returns whatever was last configured, exactly
 // as the production dnaCollectorAdapter returns whatever the underlying
 // collector and module source produced on that cycle. The mutex is what makes
-// it safe for the loop goroutine to read while the test body writes.
+// it safe for the sender goroutine to read while the test body writes.
 type mutableFragmentAttrCollector struct {
 	mu        sync.RWMutex
 	attrs     map[string]string
@@ -1899,110 +1636,6 @@ func TestPublishCurrentDNA_AttrsAndFragments_PublishesAndSetsFragmentState(t *te
 		"PublishCurrentDNA must set currentDNAAggregateRoot when attrs is also present")
 	assert.NotEmpty(t, gotHash, "the attribute snapshot hash must be refreshed")
 	assert.Equal(t, 1, q.Len(), "the attribute delta must still be published")
-}
-
-// TestDNARefreshLoop_EmptyAttrsButFragments_UpdatesFragmentState covers the
-// fragment branch of runDNARefreshTick for a hardware-facts-only steward
-// (Issue #3332): attrs is empty, so nothing is published, but each tick must
-// still update currentDNAFragments / currentDNAAggregateRoot.
-func TestDNARefreshLoop_EmptyAttrsButFragments_UpdatesFragmentState(t *testing.T) {
-	c, q := newClientWithOfflineQueue(t)
-
-	frags, expectedRoot := makeClientFragments(t, 2)
-	collector := &mutableFragmentAttrCollector{attrs: nil, fragments: frags}
-	c.mu.Lock()
-	c.dnaCollector = collector
-	c.mu.Unlock()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	done := c.StartDNARefreshLoop(ctx)
-	<-c.dnaRefreshTick // one fully-processed tick
-	cancel()
-	<-done // the loop goroutine has exited before state is inspected
-
-	c.dnaMu.RLock()
-	gotFrags := c.currentDNAFragments
-	gotRoot := c.currentDNAAggregateRoot
-	c.dnaMu.RUnlock()
-
-	require.Len(t, gotFrags, len(frags),
-		"a refresh tick must store fragments even when the attribute map is empty")
-	assert.Equal(t, expectedRoot, gotRoot,
-		"a refresh tick must set currentDNAAggregateRoot from the collected fragments")
-	assert.Equal(t, 0, q.Len(),
-		"an attribute-less tick has nothing to publish")
-}
-
-// TestDNARefreshLoop_AttrsAndFragments_UpdatesFragmentStatePerTick covers the
-// both-present case in runDNARefreshTick: the attribute snapshot is refreshed
-// AND the fragment state is updated, and a later tick picks up a changed
-// fragment set (proving the fragment branch runs on every tick, not once).
-func TestDNARefreshLoop_AttrsAndFragments_UpdatesFragmentStatePerTick(t *testing.T) {
-	c, q := newClientWithOfflineQueue(t)
-
-	// Seed lastPublishedFragments with the first fragment set so that tick 1
-	// produces an empty fragment delta and no event. The primary assertions are
-	// about DNA state (currentDNAAggregateRoot, currentDNAFragments), not about
-	// the publish path. Tick 2 onwards will see the swapped secondFrags and fire
-	// exactly one event (two new fragment IDs). (Issue #3330: fragment delta drives publish)
-	attrs := map[string]string{"hostname": "host-a", "os": "linux"}
-	firstFrags, firstRoot := makeClientFragments(t, 2)
-
-	c.dnaMu.Lock()
-	c.lastPublishedFragments = firstFrags
-	c.dnaMu.Unlock()
-
-	collector := &mutableFragmentAttrCollector{attrs: attrs, fragments: firstFrags}
-	c.mu.Lock()
-	c.dnaCollector = collector
-	c.mu.Unlock()
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	done := c.StartDNARefreshLoop(ctx)
-
-	<-c.dnaRefreshTick
-	c.dnaMu.RLock()
-	gotHash := c.currentDNAHash
-	gotRoot := c.currentDNAAggregateRoot
-	gotFrags := len(c.currentDNAFragments)
-	c.dnaMu.RUnlock()
-
-	assert.NotEmpty(t, gotHash, "the attribute branch must refresh the snapshot hash")
-	assert.Equal(t, firstRoot, gotRoot, "the fragment branch must run alongside the attribute branch")
-	assert.Equal(t, len(firstFrags), gotFrags, "all collected fragments must be stored")
-
-	// Swap the fragment set; a subsequent tick must pick it up. Ticks are
-	// counted rather than slept on: the collector swap can land after the next
-	// tick has already read the collector, so up to two further ticks are
-	// drained before the assertion.
-	secondFrags, secondRoot := makeClientFragments(t, 4)
-	collector.setFragments(secondFrags)
-
-	var latestRoot string
-	for i := 0; i < 3; i++ {
-		<-c.dnaRefreshTick
-		c.dnaMu.RLock()
-		latestRoot = c.currentDNAAggregateRoot
-		c.dnaMu.RUnlock()
-		if latestRoot == secondRoot {
-			break
-		}
-	}
-	cancel()
-	<-done
-
-	assert.Equal(t, secondRoot, latestRoot,
-		"each refresh tick must re-record the fragment state, not only the first")
-	// Fragment delta drives the publish decision (Issue #3330): swapping from
-	// firstFrags (2 entries) to secondFrags (4 entries) adds 2 new fragment IDs,
-	// producing a non-empty delta and exactly one event on the first tick that
-	// observes the new set.
-	assert.Equal(t, 1, q.Len(),
-		"a changed fragment set must publish exactly one delta event")
 }
 
 // runFullSyncDNA drives a sync_dna command through the real command handler and

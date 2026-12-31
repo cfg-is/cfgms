@@ -304,6 +304,7 @@ func (c *TransportClient) EnterReportOnly(code, message string) {
 			c.logger.Warn("Failed to close data plane session", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
+	c.setConvergeInterval(defaultConvergeInterval)
 	c.logger.Warn("Entered report-only mode", "reason", logging.SanitizeLogValue(code))
 	<-queriesEnded
 }
@@ -441,20 +442,20 @@ func (c *TransportClient) announceReportOnlyLink(ctx context.Context) {
 }
 
 // StartDNAInventoryLoop is the out-only DNA loop: it publishes the host-fact
-// inventory now, again when the collector's first slow collection has ended if a
-// fragment differs by then (StartCompleteDNAPublish), and on every refresh
-// interval, and applies nothing it receives.
-// It returns a channel closed when the periodic loop has exited.
+// inventory now, again after each background run of the collector if a fragment
+// differs by then, and on an interval of its own, because a report-only link has no
+// convergence run. It applies nothing it receives.
+// It returns a channel that is closed when the loop has ended.
 func (c *TransportClient) StartDNAInventoryLoop(ctx context.Context) <-chan struct{} {
+	sender := c.newFactSender()
+	sender.every = sender.timing.reportOnlyInterval
+	done := make(chan struct{})
 	go func() {
-		c.guard(componentDNARefresh, func() {
-			if err := c.PublishCurrentDNA(ctx); err != nil {
-				c.logger.Warn("DNA inventory publish failed", "error", logging.SanitizeLogValue(err.Error()))
-			}
-		})
-		c.publishCompleteDNA(ctx)
+		defer close(done)
+		sender.guarded(ctx, sender.compare)
+		sender.run(ctx)
 	}()
-	return c.StartDNARefreshLoop(ctx)
+	return done
 }
 
 // lockdownWatchingClient reports every error from FetchModuleBundle, including

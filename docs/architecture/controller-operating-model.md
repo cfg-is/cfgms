@@ -373,7 +373,7 @@ Stewards receive additional configuration layers beyond the tenant hierarchy: cl
 
 A device-level resource always wins. A role resource overrides cluster-policies for the same resource name. A cluster resource overrides group-level defaults.
 
-**Sourcing cluster membership:** the cluster registry is derived from steward DNA attributes published by the steward's `DNARefreshLoop` ticker (default 30 min). A steward that carries `cluster:<clusterName>.*` DNA attributes is recorded as a member of that cluster. Membership is **eventually consistent**: a steward joining or leaving a cluster can take up to one refresh interval before `ResolveConfiguration` reflects the change.
+**Sourcing cluster membership:** the cluster registry is derived from steward DNA attributes that the steward sends at the end of a convergence run when they changed (`converge_interval`, default 30 min). A steward that carries `cluster:<clusterName>.*` DNA attributes is recorded as a member of that cluster. Membership is **eventually consistent**: a steward joining or leaving a cluster can take one convergence interval, plus the run and the reads after it, before `ResolveConfiguration` reflects the change.
 
 **Authoring cluster-policies configs:** use the existing config-push path (`cfg config upload`) to store a `ConfigKey{Namespace: "cluster-policies", Name: "<clusterName>"}` document for the cluster's tenant. The resolver looks up this document automatically for every member steward. For migrating a single resource from device scope to cluster scope, the `move_resource_to_cluster` workflow step is the production path: it reads both docs, writes the resource into `cluster-policies/<clusterName>` via the raw `ConfigStore` (no service-layer equivalent exists for that namespace), and then removes it from `stewards/<stewardID>` via `ConfigurationServiceV2.SetConfiguration` (the validated + fan-out path). The cluster-first write order is the recoverability contract — a crash between the two writes leaves the resource in both docs, and re-running the step detects this and completes the device-side removal without re-writing the cluster doc. Manual `cfg config upload` authoring of whole cluster-policies documents remains the path for bulk cluster-scope changes.
 
@@ -853,9 +853,9 @@ When the controller stops, it cancels a running cycle and waits for it before it
 The tag store (`features/controller/tagstore`) provides a durable store of operator-assigned tags keyed by steward ID.
 
 **Why a separate store — not DNA attributes:**
-The controller replaces a steward's DNA wholesale on every `DNARefreshLoop` cycle (`SyncDNA` in `controller_service.go`). Any tag written into the DNA record would be clobbered on the next refresh. The tag store is the clobber-proof source of truth for controller-owned metadata. (`DNA.Attributes` — the legacy flat map that was the prior candidate for in-band tag storage — was retired in Issue #3331; DNA now carries only `DNA.Fragments`.)
+The controller replaces a steward's DNA wholesale on every DNA update that the steward sends, after a convergence run that found a change for example (`SyncDNA` in `controller_service.go`). Any tag written into the DNA record would be clobbered by the next update. The tag store is the clobber-proof source of truth for controller-owned metadata. (`DNA.Attributes` — the legacy flat map that was the prior candidate for in-band tag storage — was retired in Issue #3331; DNA now carries only `DNA.Fragments`.)
 
-**Invariant:** Admin sets tags here; DNA refresh never touches this store. Tags survive controller restarts and DNA refreshes.
+**Invariant:** Admin sets tags here; a DNA update never touches this store. Tags survive controller restarts and DNA updates.
 
 **Tag format:** `^[a-z0-9][a-z0-9-]{0,63}$` — lowercase alphanumeric start, hyphen-and-alphanumeric body, 1–64 characters. Enforced at write time. Keeps tags selector-safe without escaping.
 

@@ -7,6 +7,7 @@ package dna
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -22,17 +23,17 @@ const linuxCmdTimeout = 30 * time.Second
 
 // CollectCPU gathers detailed CPU information on Linux using /proc and utilities
 func (l *LinuxHardwareCollector) CollectCPU(ctx context.Context, attributes map[string]string) error {
-	// Basic CPU count
-	attributes["cpu_count"] = fmt.Sprintf("%d", runtime.NumCPU())
 	attributes["cpu_arch"] = runtime.GOARCH
 
 	// Parse /proc/cpuinfo for detailed CPU information
-	cmdCtx, cancel := context.WithTimeout(ctx, linuxCmdTimeout)
-	if output, err := exec.CommandContext(cmdCtx, "cat", "/proc/cpuinfo").Output(); err == nil {
+	if output, err := os.ReadFile("/proc/cpuinfo"); err == nil {
 		l.parseProcCPUInfo(string(output), attributes)
 		l.parseCPUFrequency(ctx, string(output), attributes)
+		// The processors the system has now; runtime.NumCPU is fixed at start.
+		if count := attributes["proc_cpu_count"]; count != "0" {
+			attributes["cpu_count"] = count
+		}
 	}
-	cancel()
 
 	// CPU architecture details using lscpu if available
 	cmdCtx2, cancel2 := context.WithTimeout(ctx, linuxCmdTimeout)
@@ -42,6 +43,31 @@ func (l *LinuxHardwareCollector) CollectCPU(ctx context.Context, attributes map[
 	cancel2()
 
 	return nil
+}
+
+// CollectBootTime returns the btime of /proc/stat.
+func (l *LinuxHardwareCollector) CollectBootTime(context.Context) (time.Time, error) {
+	stat, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read boot time: %w", err)
+	}
+	return parseProcStatBootTime(string(stat))
+}
+
+// parseProcStatBootTime reads the "btime <seconds since the epoch>" line.
+func parseProcStatBootTime(stat string) (time.Time, error) {
+	for _, line := range strings.Split(stat, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) != 2 || fields[0] != "btime" {
+			continue
+		}
+		seconds, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil || seconds <= 0 {
+			return time.Time{}, errors.New("read boot time: btime is not a positive number")
+		}
+		return time.Unix(seconds, 0), nil
+	}
+	return time.Time{}, errors.New("read boot time: /proc/stat has no btime")
 }
 
 // CollectMemory gathers detailed memory information on Linux
@@ -154,10 +180,20 @@ func (l *LinuxHardwareCollector) CollectMotherboard(ctx context.Context, attribu
 	return nil
 }
 
+// Sources of the virtualization facts. Variables so that tests can point them at
+// their own files and commands.
+var (
+	linuxDetectVirtCommand = "systemd-detect-virt"
+	linuxDMIProductPath    = "/sys/class/dmi/id/product_name"
+	linuxMSHVDevicePath    = "/dev/mshv"
+	linuxLsmodCommand      = "lsmod"
+)
+
 // collectVirtualizationInfo records whether the steward is running inside a VM
 // (guest) and which hypervisor, plus whether this Linux host is itself a Hyper-V
 // host (the mshv hypervisor device/module). It sets virtualization_type,
-// virtualization_role, and hyperv_host.
+// virtualization_role, and hyperv_host, and leaves out what it could not
+// determine.
 //
 // VM inventory / running-VM count is deliberately NOT collected (#1950): VM
 // presence/state is volatile runtime telemetry observed via the hyperv module's
@@ -166,65 +202,75 @@ func (l *LinuxHardwareCollector) CollectMotherboard(ctx context.Context, attribu
 // Every exec uses the argv form (exec.CommandContext(ctx, bin, args...)); no
 // command composes a shell string or pipes through a shell.
 func (l *LinuxHardwareCollector) collectVirtualizationInfo(ctx context.Context, attributes map[string]string) {
+	virtType := linuxVirtualizationType(ctx)
+	hypervHost := linuxHypervHost(ctx)
+	for key, value := range map[string]string{
+		"virtualization_type": virtType,
+		"hyperv_host":         hypervHost,
+		"virtualization_role": virtualizationRole(virtType, hypervHost),
+	} {
+		if value != "" {
+			attributes[key] = value
+		}
+	}
+}
+
+// linuxVirtualizationType returns the hypervisor, "none" on bare metal, or ""
+// when no source answered.
+func linuxVirtualizationType(ctx context.Context) string {
 	// Preferred: systemd-detect-virt. It exits non-zero with stdout "none" on
 	// bare metal, so read stdout regardless of exit status.
 	cmdCtx, cancel := context.WithTimeout(ctx, linuxCmdTimeout)
-	out, _ := exec.CommandContext(cmdCtx, "systemd-detect-virt").Output()
-	cancel()
-	virtType := strings.TrimSpace(string(out))
+	defer cancel()
+	out, _ := exec.CommandContext(cmdCtx, linuxDetectVirtCommand).Output() // #nosec G204 -- fixed command name
+	if virtType := strings.TrimSpace(string(out)); virtType != "" {
+		return virtType
+	}
 
-	// Fallback to the DMI product name when systemd-detect-virt is unavailable.
-	if virtType == "" {
-		if data, err := os.ReadFile("/sys/class/dmi/id/product_name"); err == nil {
-			pn := strings.ToLower(strings.TrimSpace(string(data)))
-			switch {
-			case strings.Contains(pn, "virtual machine"): // Hyper-V guest
-				virtType = "microsoft"
-			case strings.Contains(pn, "vmware"):
-				virtType = "vmware"
-			case strings.Contains(pn, "kvm"), strings.Contains(pn, "qemu"):
-				virtType = "kvm"
-			case strings.Contains(pn, "virtualbox"):
-				virtType = "oracle"
-			}
+	// Fallback to the DMI product name, which can only name a hypervisor.
+	if data, err := os.ReadFile(linuxDMIProductPath); err == nil { // #nosec G304 -- fixed system path
+		if virtType := virtualizationFromDMIProduct(string(data)); virtType != "" {
+			return virtType
 		}
 	}
-	if virtType == "" {
-		// Neither source resolved a type; default to "none" and note the
-		// degradation rather than emitting an empty attribute.
-		virtType = "none"
-		_ = logging.Warn(ctx, "dna: virtualization type undetermined (systemd-detect-virt and DMI both unavailable); defaulting to none", nil)
-	}
-	attributes["virtualization_type"] = virtType
+	_ = logging.Warn(ctx, "dna: virtualization type undetermined (systemd-detect-virt and DMI give none)", nil)
+	return ""
+}
 
-	// Hyper-V host detection: the mshv hypervisor device, or the mshv kernel
-	// module. Search lsmod output in Go — never an `lsmod | grep` shell pipe.
-	hypervHost := false
-	if _, err := os.Stat("/dev/mshv"); err == nil {
-		hypervHost = true
-	} else {
-		cmdCtx2, cancel2 := context.WithTimeout(ctx, linuxCmdTimeout)
-		if lsmod, lerr := exec.CommandContext(cmdCtx2, "lsmod").Output(); lerr == nil {
-			for _, line := range strings.Split(string(lsmod), "\n") {
-				if strings.HasPrefix(strings.TrimSpace(line), "mshv") {
-					hypervHost = true
-					break
-				}
-			}
-		}
-		cancel2()
-	}
-	attributes["hyperv_host"] = strconv.FormatBool(hypervHost)
-
-	// Role: guest if detected inside a VM; otherwise a Hyper-V host, or bare metal.
+func virtualizationFromDMIProduct(product string) string {
+	pn := strings.ToLower(strings.TrimSpace(product))
 	switch {
-	case virtType != "none":
-		attributes["virtualization_role"] = "guest"
-	case hypervHost:
-		attributes["virtualization_role"] = "host"
-	default:
-		attributes["virtualization_role"] = "baremetal"
+	case strings.Contains(pn, "virtual machine"): // Hyper-V guest
+		return "microsoft"
+	case strings.Contains(pn, "vmware"):
+		return "vmware"
+	case strings.Contains(pn, "kvm"), strings.Contains(pn, "qemu"):
+		return "kvm"
+	case strings.Contains(pn, "virtualbox"):
+		return "oracle"
 	}
+	return ""
+}
+
+// linuxHypervHost detects the mshv hypervisor device, or the mshv kernel module.
+// It returns "true", "false", or "" when the modules could not be listed.
+func linuxHypervHost(ctx context.Context) string {
+	if _, err := os.Stat(linuxMSHVDevicePath); err == nil {
+		return "true"
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, linuxCmdTimeout)
+	defer cancel()
+	lsmod, err := exec.CommandContext(cmdCtx, linuxLsmodCommand).Output() // #nosec G204 -- fixed command name
+	if err != nil {
+		return ""
+	}
+	// Search the output in Go — never an `lsmod | grep` shell pipe.
+	for _, line := range strings.Split(string(lsmod), "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "mshv") {
+			return "true"
+		}
+	}
+	return "false"
 }
 
 // parseProcCPUInfo parses /proc/cpuinfo for CPU details

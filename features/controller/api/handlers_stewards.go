@@ -1212,6 +1212,7 @@ func (s *Server) decodeStewardConfigBody(w http.ResponseWriter, r *http.Request,
 			s.writeErrorResponse(w, http.StatusBadRequest, "Invalid YAML body", "INVALID_YAML")
 			return config, false
 		}
+		s.noteRetiredKeys(bodyBytes, yaml.Unmarshal, stewardIDForLog)
 		s.logger.Info("Received configuration in YAML format", "steward_id", stewardIDForLog, "resources", len(config.Resources))
 		return config, true
 	}
@@ -1221,8 +1222,37 @@ func (s *Server) decodeStewardConfigBody(w http.ResponseWriter, r *http.Request,
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_YAML")
 		return config, false
 	}
+	s.noteRetiredKeys(bodyBytes, json.Unmarshal, stewardIDForLog)
 	s.logger.Info("Received configuration in JSON format", "steward_id", stewardIDForLog, "resources", len(config.Resources))
 	return config, true
+}
+
+// uploadedSettings is the part of an uploaded configuration that can hold a
+// retired key.
+type uploadedSettings struct {
+	Steward map[string]any `yaml:"steward" json:"steward"`
+}
+
+// noteRetiredKeys logs the retired keys of an uploaded configuration document.
+// The typed decode has already left them out of what is stored. The document
+// has been decoded once, so a failure here only means there is nothing to note.
+func (s *Server) noteRetiredKeys(doc []byte, unmarshal func([]byte, any) error, stewardIDForLog string) {
+	var uploaded uploadedSettings
+	if unmarshal(doc, &uploaded) == nil {
+		s.logRetiredKeys(uploaded, stewardIDForLog)
+	}
+}
+
+// logRetiredKeys writes one line for each retired key of uploaded, without its
+// value.
+func (s *Server) logRetiredKeys(uploaded uploadedSettings, targetForLog string) {
+	for _, key := range stewardtypes.RetiredKeys() {
+		if _, ok := uploaded.Steward[key.Name]; ok {
+			s.logger.Info("Uploaded configuration has a retired setting; it is not stored",
+				"key", key.String(),
+				"target", targetForLog)
+		}
+	}
 }
 
 // validateConfigResourceNames validates resource names at the handler boundary

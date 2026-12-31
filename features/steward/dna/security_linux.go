@@ -8,7 +8,9 @@ package dna
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"strconv"
@@ -32,7 +34,24 @@ func (l *LinuxSecurityCollector) CollectUsers(ctx context.Context, attributes ma
 	attributes["local_user_count"] = fmt.Sprintf("%d", userCount)
 
 	l.checkRootLocked(ctx, attributes)
-	l.collectDomainMembership(ctx, attributes)
+	if err := l.collectDomainMembership(ctx, attributes); err != nil {
+		// The slow read reports "false" when no source shows a membership;
+		// CollectDomain, which reports the doubt, wins over it.
+		if attributes["domain_joined"] == "" {
+			attributes["domain_joined"] = "false"
+		}
+	}
+	return nil
+}
+
+// CollectDomain reads the domain membership. Nothing is set when it is not
+// certain.
+func (l *LinuxSecurityCollector) CollectDomain(ctx context.Context, attributes map[string]string) error {
+	read := make(map[string]string)
+	if err := l.collectDomainMembership(ctx, read); err != nil {
+		return err
+	}
+	mergeAttributes(attributes, read)
 	return nil
 }
 
@@ -120,63 +139,108 @@ func (l *LinuxSecurityCollector) checkRootLocked(ctx context.Context, attributes
 	}
 }
 
+// Sources of the domain membership. Variables so that tests can point them at
+// their own files.
+var (
+	linuxRealmCommand      = "realm"
+	linuxSSSDConfPath      = "/etc/sssd/sssd.conf"
+	linuxWinbindConfigPath = "/etc/winbind.conf"
+)
+
 // collectDomainMembership checks AD/LDAP domain membership on Linux.
 // Priority: realm list → /etc/sssd/sssd.conf → /etc/winbind.conf presence.
-func (l *LinuxSecurityCollector) collectDomainMembership(ctx context.Context, attributes map[string]string) {
-	// Try realm list (realmd)
-	cmdCtx, cancel := context.WithTimeout(ctx, linuxSecCmdTimeout)
-	output, err := exec.CommandContext(cmdCtx, "realm", "list").Output()
-	cancel()
-	if err == nil {
-		for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
-			// First non-indented non-empty line is the realm name
-			if line != "" && !strings.HasPrefix(line, " ") {
-				attributes["domain_joined"] = "true"
-				attributes["domain_name"] = logging.SanitizeLogValue(strings.TrimSpace(line))
-				return
-			}
-		}
+// An error means that a source could not be asked: a membership that another
+// source shows is still set, but "false" never is.
+func (l *LinuxSecurityCollector) collectDomainMembership(ctx context.Context, attributes map[string]string) error {
+	realm, realmErr := linuxRealmDomain(ctx)
+	if realm != "" {
+		attributes["domain_joined"] = "true"
+		attributes["domain_name"] = logging.SanitizeLogValue(realm)
+		return nil
 	}
 
 	// Fallback: /etc/sssd/sssd.conf
-	if domain := linuxSSSDDomain(); domain != "" {
+	domain, sssdErr := linuxSSSDDomain()
+	if domain != "" {
 		attributes["domain_joined"] = "true"
 		attributes["domain_name"] = logging.SanitizeLogValue(domain)
-		return
+		return realmErr
 	}
 
 	// Fallback: /etc/winbind.conf presence (winbind/Samba)
-	if _, err := os.Stat("/etc/winbind.conf"); err == nil {
+	_, winbindErr := os.Stat(linuxWinbindConfigPath)
+	if winbindErr == nil {
 		attributes["domain_joined"] = "true"
-		return
+		return errors.Join(realmErr, sssdErr)
+	}
+	if errors.Is(winbindErr, fs.ErrNotExist) {
+		winbindErr = nil
 	}
 
+	if err := errors.Join(realmErr, sssdErr, winbindErr, ctx.Err()); err != nil {
+		return fmt.Errorf("domain membership is not certain: %w", err)
+	}
 	attributes["domain_joined"] = "false"
+	return nil
 }
 
-// linuxSSSDDomain extracts the first domain from /etc/sssd/sssd.conf if present.
-func linuxSSSDDomain() string {
-	f, err := os.Open("/etc/sssd/sssd.conf")
+// linuxRealmDomain returns the first realm that "realm list" names. A host
+// without the command has no realm and no error.
+func linuxRealmDomain(ctx context.Context) (string, error) {
+	cmdCtx, cancel := context.WithTimeout(ctx, linuxSecCmdTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(cmdCtx, linuxRealmCommand, "list") // #nosec G204 -- fixed command name
+	// A child of the command that keeps the pipe open must not outlast the limit.
+	cmd.WaitDelay = time.Second
+	output, err := cmd.Output()
+	if errors.Is(err, exec.ErrNotFound) || errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
 	if err != nil {
-		return ""
+		return "", fmt.Errorf("realm list: %w", err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(output)), "\n") {
+		// First non-indented non-empty line is the realm name
+		if line != "" && !strings.HasPrefix(line, " ") {
+			return strings.TrimSpace(line), nil
+		}
+	}
+	return "", nil
+}
+
+// linuxSSSDDomain extracts the first domain from /etc/sssd/sssd.conf. A missing
+// file gives no domain and no error.
+func linuxSSSDDomain() (string, error) {
+	f, err := os.Open(linuxSSSDConfPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
 	}
 	defer func() { _ = f.Close() }()
 
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if strings.HasPrefix(line, "domains") {
-			parts := strings.SplitN(line, "=", 2)
-			if len(parts) == 2 {
-				domains := strings.TrimSpace(parts[1])
-				first := strings.SplitN(domains, ",", 2)[0]
-				if first = strings.TrimSpace(first); first != "" {
-					return first
-				}
-			}
+		if domain := sssdDomainsLine(scanner.Text()); domain != "" {
+			return domain, nil
 		}
 	}
-	return ""
+	return "", scanner.Err()
+}
+
+// sssdDomainsLine returns the first domain of a "domains = a, b" line.
+func sssdDomainsLine(line string) string {
+	line = strings.TrimSpace(line)
+	if !strings.HasPrefix(line, "domains") {
+		return ""
+	}
+	_, domains, found := strings.Cut(line, "=")
+	if !found {
+		return ""
+	}
+	first, _, _ := strings.Cut(strings.TrimSpace(domains), ",")
+	return strings.TrimSpace(first)
 }
 
 // linuxParseGroupFile counts groups and sudo/wheel member counts from /etc/group.

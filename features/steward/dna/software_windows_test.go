@@ -515,3 +515,27 @@ func TestParseWindowsFeaturesCSV(t *testing.T) {
 		}
 	})
 }
+
+func TestWindowsCollectOSVersion(t *testing.T) {
+	col := &WindowsSoftwareCollector{}
+	attrs := make(map[string]string)
+	require.NoError(t, col.CollectOSVersion(context.Background(), attrs))
+	for _, key := range []string{"windows_caption", "windows_build_number", "windows_version"} {
+		assert.NotEmpty(t, attrs[key], key)
+	}
+	assert.Len(t, attrs, 3, "the light read gives only the version")
+
+	full := make(map[string]string)
+	col.collectOSVersion(full)
+	for key, value := range attrs {
+		assert.Equal(t, value, full[key], key)
+	}
+}
+
+func TestWindowsCollectCPU_CountsActiveProcessors(t *testing.T) {
+	attrs := make(map[string]string)
+	require.NoError(t, (&WindowsHardwareCollector{}).CollectCPU(context.Background(), attrs))
+	count, err := strconv.Atoi(attrs["cpu_count"])
+	require.NoError(t, err)
+	assert.Positive(t, count)
+}

@@ -7,15 +7,19 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/modules"
 	pkgdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -497,6 +501,9 @@ type filePackageCollector struct {
 }
 
 func (f *filePackageCollector) CollectOS(context.Context, map[string]string) error { return nil }
+func (f *filePackageCollector) CollectOSVersion(context.Context, map[string]string) error {
+	return nil
+}
 func (f *filePackageCollector) CollectServices(context.Context, map[string]string) error {
 	return nil
 }
@@ -782,4 +789,857 @@ func TestCollectorStop_BeforeCollectStartsNoRun(t *testing.T) {
 	assert.NotEmpty(t, c.RawAttributes(t.Context()))
 	assert.EqualValues(t, 0, sw.calls.Load(), "Stop before Collect means no slow run")
 	assert.True(t, c.SlowCollectedAt().IsZero())
+}
+
+// --- Fact schedule tests (Issue #7511) ---
+
+// settableSoftware is a real SoftwareCollector that replays the snapshot, with
+// an operating system version that a test can change between reads.
+type settableSoftware struct {
+	*dnasnapshot.SoftwareCollector
+
+	mu      sync.Mutex
+	version map[string]string
+	err     error
+	// gate, when non-nil, holds a slow run open until it is closed.
+	gate     chan struct{}
+	slowRuns atomic.Int32
+}
+
+func (s *settableSoftware) set(version map[string]string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.version, s.err = version, err
+}
+
+func (s *settableSoftware) CollectOSVersion(_ context.Context, attrs map[string]string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mergeAttributes(attrs, s.version)
+	return s.err
+}
+
+func (s *settableSoftware) CollectPackages(ctx context.Context, attrs map[string]string) error {
+	s.slowRuns.Add(1)
+	if s.gate != nil {
+		select {
+		case <-s.gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.SoftwareCollector.CollectPackages(ctx, attrs)
+}
+
+// settableSecurity is a real SecurityCollector with a settable domain
+// membership. Its slow read keeps reporting an outdated domain.
+type settableSecurity struct {
+	*dnasnapshot.SecurityCollector
+
+	mu     sync.Mutex
+	domain map[string]string
+	err    error
+	// slow is the membership the slow read reports.
+	slow map[string]string
+	// block makes the light read hang until its context ends.
+	block bool
+}
+
+func (s *settableSecurity) set(domain map[string]string, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.domain, s.err = domain, err
+}
+
+func (s *settableSecurity) setSlow(slow map[string]string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.slow = slow
+}
+
+func (s *settableSecurity) CollectDomain(ctx context.Context, attrs map[string]string) error {
+	if s.block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mergeAttributes(attrs, s.domain)
+	return s.err
+}
+
+// CollectCertificates is the last of the slow reads, so what it sets is what the
+// slow data holds; each replay before it writes the whole snapshot map.
+func (s *settableSecurity) CollectCertificates(ctx context.Context, attrs map[string]string) error {
+	err := s.SecurityCollector.CollectCertificates(ctx, attrs)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	mergeAttributes(attrs, s.slow)
+	return err
+}
+
+// hardwareState is what settableHardware reports.
+type hardwareState struct {
+	cpu, memory, board                   map[string]string
+	cpuErr, memoryErr, boardErr, bootErr error
+	boot                                 time.Time
+}
+
+// settableHardware is a real HardwareCollector with settable facts that counts
+// its reads.
+type settableHardware struct {
+	*dnasnapshot.HardwareCollector
+
+	mu    sync.Mutex
+	state hardwareState
+	// gate, when non-nil, holds a memory read open until it is closed.
+	gate                              chan struct{}
+	cpuReads, memoryReads, boardReads int
+	diskReads                         int
+	// blockMemory makes a memory read hang until its context ends.
+	blockMemory bool
+}
+
+func (h *settableHardware) change(f func(*hardwareState)) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	f(&h.state)
+}
+
+func (h *settableHardware) read(attrs map[string]string, count *int, pick func() (map[string]string, error)) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	*count++
+	values, err := pick()
+	mergeAttributes(attrs, values)
+	return err
+}
+
+func (h *settableHardware) CollectCPU(_ context.Context, attrs map[string]string) error {
+	return h.read(attrs, &h.cpuReads, func() (map[string]string, error) { return h.state.cpu, h.state.cpuErr })
+}
+
+func (h *settableHardware) CollectMemory(ctx context.Context, attrs map[string]string) error {
+	if h.blocking() {
+		h.change(func(*hardwareState) { h.memoryReads++ })
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	if gate := h.currentGate(); gate != nil {
+		<-gate
+	}
+	return h.read(attrs, &h.memoryReads, func() (map[string]string, error) { return h.state.memory, h.state.memoryErr })
+}
+
+func (h *settableHardware) blocking() bool {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.blockMemory
+}
+
+func (h *settableHardware) currentGate() chan struct{} {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.gate
+}
+
+func (h *settableHardware) CollectDisk(_ context.Context, _ map[string]string) error {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.diskReads++
+	return nil
+}
+
+func (h *settableHardware) CollectMotherboard(_ context.Context, attrs map[string]string) error {
+	return h.read(attrs, &h.boardReads, func() (map[string]string, error) { return h.state.board, h.state.boardErr })
+}
+
+func (h *settableHardware) CollectBootTime(context.Context) (time.Time, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.state.boot, h.state.bootErr
+}
+
+func (h *settableHardware) reads() (cpu, memory, disk, board int) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.cpuReads, h.memoryReads, h.diskReads, h.boardReads
+}
+
+// countingNetwork is a real NetworkCollector that counts its reads.
+type countingNetwork struct {
+	*dnasnapshot.NetworkCollector
+	count atomic.Int32
+}
+
+func (n *countingNetwork) CollectInterfaces(ctx context.Context, attrs map[string]string) error {
+	n.count.Add(1)
+	return n.NetworkCollector.CollectInterfaces(ctx, attrs)
+}
+
+type scheduleSources struct {
+	software *settableSoftware
+	security *settableSecurity
+	hardware *settableHardware
+	network  *countingNetwork
+}
+
+func newScheduleSources(t *testing.T) scheduleSources {
+	t.Helper()
+	snap, err := dnasnapshot.Load(dnaSnapshotFixturePath)
+	require.NoError(t, err)
+	return scheduleSources{
+		software: &settableSoftware{
+			SoftwareCollector: dnasnapshot.NewSoftwareCollector(snap.Software),
+			version:           map[string]string{"os_version": "1.0", "kernel_version": "6.0.0"},
+		},
+		security: &settableSecurity{
+			SecurityCollector: dnasnapshot.NewSecurityCollector(snap.Security),
+			domain:            map[string]string{"domain_joined": "true", "domain_name": "first.example"},
+			slow:              map[string]string{"domain_joined": "true", "domain_name": "outdated.example"},
+		},
+		hardware: &settableHardware{
+			HardwareCollector: dnasnapshot.NewHardwareCollector(snap.Hardware),
+			state: hardwareState{
+				cpu:    map[string]string{"cpu_count": "4", "cpu_arch": "amd64"},
+				memory: map[string]string{"memory_total_kb": "8000000"},
+				board:  map[string]string{"bios_version": "1.0"},
+				boot:   time.Date(2026, time.March, 1, 10, 0, 59, 500_000_000, time.UTC),
+			},
+		},
+		network: &countingNetwork{NetworkCollector: dnasnapshot.NewNetworkCollector(snap.Network)},
+	}
+}
+
+func (s scheduleSources) collector(t *testing.T, opts ...CollectorOption) *Collector {
+	t.Helper()
+	base := []CollectorOption{
+		WithSoftwareCollector(s.software),
+		WithSecurityCollector(s.security),
+		WithHardwareCollector(s.hardware),
+		WithNetworkCollector(s.network),
+		WithPDCEmulatorResolver(nil),
+	}
+	c := NewCollector(logging.NewNoopLogger(), append(base, opts...)...)
+	t.Cleanup(c.Stop)
+	return c
+}
+
+func collectDNA(t *testing.T, c *Collector) *commonpb.DNA {
+	t.Helper()
+	d, err := c.Collect(t.Context())
+	require.NoError(t, err)
+	return d
+}
+
+func fragmentFacts(d *commonpb.DNA, id string) map[string]string {
+	for _, f := range d.Fragments {
+		if f.FragmentId == id {
+			return pkgdna.FlattenFragments([]*commonpb.Fragment{f})
+		}
+	}
+	return nil
+}
+
+func awaitFirstRun(t *testing.T, c *Collector) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	c.WaitForBackground(ctx)
+	require.NoError(t, ctx.Err(), "first background run must end")
+}
+
+func TestCollect_ChangedOSVersionAndDomainShowInNextCollect(t *testing.T) {
+	s := newScheduleSources(t)
+	c := s.collector(t)
+	collectDNA(t, c)
+	awaitFirstRun(t, c)
+
+	s.software.set(map[string]string{"os_version": "2.0", "kernel_version": "6.1.0"}, nil)
+	s.security.set(map[string]string{"domain_joined": "true", "domain_name": "second.example"}, nil)
+
+	facts := fragmentFacts(collectDNA(t, c), "host:os")
+	assert.Equal(t, "2.0", facts["os_version"])
+	assert.Equal(t, "6.1.0", facts["kernel_version"])
+	assert.Equal(t, "second.example", facts["domain_name"])
+	assert.EqualValues(t, 1, s.software.slowRuns.Load(), "the slow read was not due")
+	raw := c.RawAttributes(t.Context())
+	assert.Equal(t, "2.0", raw["os_version"])
+	assert.Equal(t, "second.example", raw["domain_name"])
+}
+
+func TestCollect_SlowReadStartsShortlyBeforeItsInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t)
+		start := time.Now()
+		collectAt := func(offset time.Duration) int32 {
+			time.Sleep(time.Until(start.Add(offset)))
+			collectDNA(t, c)
+			synctest.Wait()
+			return s.software.slowRuns.Load()
+		}
+
+		require.EqualValues(t, 1, collectAt(0))
+		assert.EqualValues(t, 1, collectAt(15*time.Minute), "not 15 minutes before the interval is over")
+		assert.EqualValues(t, 2, collectAt(30*time.Minute-30*time.Second), "30 seconds before the interval is over")
+		assert.EqualValues(t, 2, s.network.count.Load())
+	})
+}
+
+func TestCollect_FrequentCollectsDoNotReadMoreOften(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t)
+		var starts []time.Time
+		for elapsed := time.Duration(0); elapsed < 2*time.Hour; elapsed += 5 * time.Second {
+			collectDNA(t, c)
+			c.RawAttributes(t.Context())
+			synctest.Wait()
+			if int(s.software.slowRuns.Load()) > len(starts) {
+				starts = append(starts, time.Now())
+			}
+			assert.Equal(t, s.software.slowRuns.Load(), s.network.count.Load(),
+				"network facts are read once with the first caller and then only by a run")
+			time.Sleep(5 * time.Second)
+		}
+		require.Greater(t, len(starts), 2)
+		for i := 1; i < len(starts); i++ {
+			assert.GreaterOrEqual(t, starts[i].Sub(starts[i-1]), 29*time.Minute)
+		}
+	})
+}
+
+func TestCollect_HardwareIsReadAgainAfterItsInterval(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		// A short slow interval gives a background run at every step below.
+		c := s.collector(t, WithSlowCollectionInterval(time.Minute))
+		first := collectDNA(t, c)
+		synctest.Wait()
+
+		s.hardware.change(func(h *hardwareState) {
+			h.cpu = map[string]string{"cpu_count": "8", "cpu_arch": "amd64"}
+			h.memory = map[string]string{"memory_total_kb": "16000000"}
+			h.board = map[string]string{"bios_version": "2.0"}
+		})
+
+		time.Sleep(DefaultHardwareInterval - time.Minute)
+		collectDNA(t, c)
+		synctest.Wait()
+		cpu, memory, disk, board := s.hardware.reads()
+		assert.Equal(t, []int{1, 1, 1, 1}, []int{cpu, memory, disk, board}, "not before 24 hours")
+
+		time.Sleep(time.Minute)
+		collectDNA(t, c)
+		synctest.Wait()
+		cpu, memory, disk, board = s.hardware.reads()
+		assert.Equal(t, []int{2, 2, 1, 2}, []int{cpu, memory, disk, board}, "once at 24 hours; disks never again")
+
+		second := collectDNA(t, c)
+		assert.Equal(t, "8", fragmentFacts(second, "host:cpu")["cpu_count"])
+		assert.Equal(t, "16000000", fragmentFacts(second, "host:memory")["memory_total_kb"])
+		for _, id := range []string{"host:cpu", "host:memory", "host:bios"} {
+			assert.NotEqual(t, hashByID(first.Fragments, id), hashByID(second.Fragments, id), id)
+		}
+		assert.Equal(t, first.Id, second.Id, "the system ID does not change with cpu_count")
+	})
+}
+
+func TestCollect_FailedOrEmptyHardwareReadKeepsValues(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t, WithHardwareInterval(time.Hour))
+		collectDNA(t, c)
+		synctest.Wait()
+		before := collectDNA(t, c)
+
+		s.hardware.change(func(h *hardwareState) {
+			h.cpu = map[string]string{}
+			h.memory, h.memoryErr = map[string]string{"memory_total_kb": "1"}, errors.New("read failed")
+			h.board = map[string]string{"bios_version": ""}
+			h.boot, h.bootErr = time.Time{}, errors.New("read failed")
+		})
+		time.Sleep(time.Hour)
+		collectDNA(t, c)
+		synctest.Wait()
+		cpu, _, _, _ := s.hardware.reads()
+		require.Equal(t, 2, cpu, "the hardware was read again")
+
+		after := collectDNA(t, c)
+		for _, id := range []string{"host:cpu", "host:memory", "host:bios"} {
+			assert.Equal(t, hashByID(before.Fragments, id), hashByID(after.Fragments, id), id)
+		}
+		assert.Equal(t, "4", fragmentFacts(after, "host:cpu")["cpu_count"])
+		assert.Equal(t, "2026-03-01T10:00:00Z", fragmentFacts(after, "host:os")["boot_time"])
+	})
+}
+
+func TestCollect_BootTimeIsHeldUntilItDiffersByFiveMinutes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t, WithHardwareInterval(time.Hour))
+		boot := s.hardware.state.boot
+		bootTimeAfter := func(next time.Time) string {
+			s.hardware.change(func(h *hardwareState) { h.boot = next })
+			time.Sleep(time.Hour)
+			collectDNA(t, c)
+			synctest.Wait()
+			return fragmentFacts(collectDNA(t, c), "host:os")["boot_time"]
+		}
+
+		assert.Equal(t, "2026-03-01T10:00:00Z", fragmentFacts(collectDNA(t, c), "host:os")["boot_time"])
+		synctest.Wait()
+		assert.Equal(t, "2026-03-01T10:00:00Z", bootTimeAfter(boot.Add(time.Second)), "one second, across a minute")
+		assert.Equal(t, "2026-03-01T10:00:00Z", bootTimeAfter(boot.Add(-time.Second)))
+		assert.Equal(t, "2026-03-01T10:05:00Z", bootTimeAfter(boot.Add(5*time.Minute)))
+	})
+}
+
+func TestCollect_OSIsAbsentUntilFirstBackgroundRunEnded(t *testing.T) {
+	s := newScheduleSources(t)
+	s.software.gate = make(chan struct{})
+	c := s.collector(t)
+
+	for range 2 {
+		assert.NotContains(t, fragmentFacts(collectDNA(t, c), "host:os"), "os")
+		assert.NotContains(t, c.RawAttributes(t.Context()), "os")
+	}
+
+	close(s.software.gate)
+	awaitFirstRun(t, c)
+	assert.Contains(t, fragmentFacts(collectDNA(t, c), "host:os"), "os")
+}
+
+// platformBootTime is the snapshot hardware collector with the platform's real
+// boot time read.
+type platformBootTime struct {
+	*dnasnapshot.HardwareCollector
+	real HardwareCollector
+}
+
+func (p platformBootTime) CollectBootTime(ctx context.Context) (time.Time, error) {
+	return p.real.CollectBootTime(ctx)
+}
+
+func TestCollect_PlatformBootTimeIsStableAndInThePast(t *testing.T) {
+	snap, err := dnasnapshot.Load(dnaSnapshotFixturePath)
+	require.NoError(t, err)
+	hw := platformBootTime{
+		HardwareCollector: dnasnapshot.NewHardwareCollector(snap.Hardware),
+		real:              NewHardwareCollector(t.Context()),
+	}
+
+	// Two collectors read the kernel independently, as two process starts do.
+	var values []string
+	for range 2 {
+		c := newSnapshotCollector(t, logging.NewNoopLogger(), WithHardwareCollector(hw))
+		t.Cleanup(c.Stop)
+		values = append(values, c.RawAttributes(t.Context())["boot_time"])
+	}
+	assert.Equal(t, values[0], values[1])
+	boot, err := time.Parse(time.RFC3339, values[0])
+	require.NoError(t, err)
+	assert.True(t, boot.Before(time.Now()), "boot time %s must be in the past", values[0])
+
+	first, err := hw.CollectBootTime(t.Context())
+	require.NoError(t, err)
+	second, err := hw.CollectBootTime(t.Context())
+	require.NoError(t, err)
+	assert.Less(t, second.Sub(first).Abs(), bootTimeTolerance)
+}
+
+func TestCollect_FailedLightReadKeepsFacts(t *testing.T) {
+	s := newScheduleSources(t)
+	c := s.collector(t)
+	collectDNA(t, c)
+	awaitFirstRun(t, c)
+	before := collectDNA(t, c)
+
+	s.software.set(nil, errors.New("read failed"))
+	s.security.set(nil, errors.New("read failed"))
+	after := collectDNA(t, c)
+	assert.Equal(t, hashByID(before.Fragments, "host:os"), hashByID(after.Fragments, "host:os"))
+
+	// What a failed read did get is taken; the rest stays.
+	s.software.set(map[string]string{"kernel_version": "7.0.0"}, errors.New("read failed"))
+	facts := fragmentFacts(collectDNA(t, c), "host:os")
+	assert.Equal(t, "7.0.0", facts["kernel_version"])
+	assert.Equal(t, "1.0", facts["os_version"])
+	assert.Equal(t, "true", facts["domain_joined"])
+	assert.Equal(t, "first.example", facts["domain_name"])
+}
+
+func TestCollect_LeftDomainRemovesDomainName(t *testing.T) {
+	s := newScheduleSources(t)
+	c := s.collector(t)
+	collectDNA(t, c)
+	awaitFirstRun(t, c)
+
+	s.security.set(map[string]string{"domain_joined": "false"}, nil)
+	facts := fragmentFacts(collectDNA(t, c), "host:os")
+	assert.Equal(t, "false", facts["domain_joined"])
+	assert.NotContains(t, facts, "domain_name", "the slow data still has an outdated name")
+	assert.NotContains(t, c.RawAttributes(t.Context()), "domain_name")
+}
+
+func TestCollect_CPUCountFallsBackToRuntimeOnFirstRead(t *testing.T) {
+	s := newScheduleSources(t)
+	s.hardware.state.cpu = map[string]string{}
+	c := s.collector(t)
+	assert.Equal(t, strconv.Itoa(runtime.NumCPU()), c.RawAttributes(t.Context())["cpu_count"])
+}
+
+func TestBackgroundRuns_CountsAndBroadcasts(t *testing.T) {
+	s := newScheduleSources(t)
+	s.software.gate = make(chan struct{})
+	c := s.collector(t)
+
+	ended, running, next := c.BackgroundRuns()
+	assert.Zero(t, ended)
+	assert.False(t, running)
+
+	collectDNA(t, c)
+	ended, running, next2 := c.BackgroundRuns()
+	assert.Zero(t, ended)
+	assert.True(t, running)
+	assert.Equal(t, next, next2)
+
+	close(s.software.gate)
+	var wg sync.WaitGroup
+	for _, listener := range []<-chan struct{}{next, next2} {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			select {
+			case <-listener:
+			case <-time.After(30 * time.Second):
+				t.Error("a listener was not signalled")
+			}
+		}()
+	}
+	wg.Wait()
+
+	// A caller that was not listening sees the run in the count.
+	ended, running, next = c.BackgroundRuns()
+	assert.EqualValues(t, 1, ended)
+	assert.False(t, running)
+	select {
+	case <-next:
+		t.Fatal("next must be open until another run ends")
+	default:
+	}
+}
+
+func TestCollect_StoppedRunStoresNothingAndIsNotCounted(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t, WithSlowCollectionInterval(time.Minute), WithHardwareInterval(time.Hour))
+		collectDNA(t, c)
+		synctest.Wait()
+
+		gate := make(chan struct{})
+		s.hardware.mu.Lock()
+		s.hardware.gate = gate
+		s.hardware.state.cpu = map[string]string{"cpu_count": "8"}
+		s.hardware.mu.Unlock()
+
+		time.Sleep(time.Hour)
+		c.maybeStartSlowCollection()
+		synctest.Wait()
+		ended, running, _ := c.BackgroundRuns()
+		require.True(t, running)
+
+		c.Stop()
+		close(gate)
+		synctest.Wait()
+		after, running, _ := c.BackgroundRuns()
+		assert.False(t, running)
+		assert.Equal(t, ended, after, "a run ended by Stop is not counted")
+		assert.Equal(t, "4", c.RawAttributes(t.Context())["cpu_count"])
+	})
+}
+
+// The slow read says "false" when it is not certain. That value stays visible
+// while the light read has given nothing, and never replaces what it did give.
+func TestCollect_UncertainDomainAgainstSlowValue(t *testing.T) {
+	t.Run("light read failed from the start", func(t *testing.T) {
+		s := newScheduleSources(t)
+		s.security.slow = map[string]string{"domain_joined": "false"}
+		s.security.set(nil, errors.New("read failed"))
+		c := s.collector(t)
+		collectDNA(t, c)
+		awaitFirstRun(t, c)
+
+		assert.Equal(t, "false", fragmentFacts(collectDNA(t, c), "host:os")["domain_joined"])
+	})
+	t.Run("light read failed after a success", func(t *testing.T) {
+		s := newScheduleSources(t)
+		s.security.slow = map[string]string{"domain_joined": "false"}
+		c := s.collector(t)
+		collectDNA(t, c)
+		awaitFirstRun(t, c)
+		s.security.set(nil, errors.New("read failed"))
+
+		facts := fragmentFacts(collectDNA(t, c), "host:os")
+		assert.Equal(t, "true", facts["domain_joined"])
+		assert.Equal(t, "first.example", facts["domain_name"])
+	})
+}
+
+func TestLightFacts_ReportsAnErrorOnce(t *testing.T) {
+	var l lightFacts
+	failed := errors.New("read failed")
+	assert.True(t, l.update(nil, failed, time.Hour))
+	assert.False(t, l.update(nil, failed, time.Hour))
+	assert.True(t, l.update(nil, errors.New("another failure"), time.Hour))
+	assert.False(t, l.update(map[string]string{}, nil, time.Hour))
+	assert.True(t, l.update(nil, errors.New("another failure"), time.Hour), "a success clears the last error")
+}
+
+// dnasnapshot repeats the key lists of the light reads.
+func TestSnapshotLightReadKeysMatch(t *testing.T) {
+	assert.ElementsMatch(t, osVersionKeys, dnasnapshot.OSVersionKeys)
+	assert.ElementsMatch(t, domainKeys, dnasnapshot.DomainKeys)
+
+	captured := map[string]string{"another_key": "x"}
+	for _, k := range append(append([]string{}, osVersionKeys...), domainKeys...) {
+		captured[k] = k
+	}
+	replayed := make(map[string]string)
+	require.NoError(t, dnasnapshot.NewSoftwareCollector(captured).CollectOSVersion(t.Context(), replayed))
+	require.NoError(t, dnasnapshot.NewSecurityCollector(captured).CollectDomain(t.Context(), replayed))
+	delete(captured, "another_key")
+	assert.Equal(t, captured, replayed)
+}
+
+func TestCollect_HangingHardwareReadDoesNotCostTheSlowRun(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t, WithSlowCollectionInterval(10*time.Minute), WithHardwareInterval(time.Hour))
+		before := collectDNA(t, c)
+		synctest.Wait()
+
+		s.hardware.change(func(h *hardwareState) { h.cpu = map[string]string{"cpu_count": "8"} })
+		s.hardware.mu.Lock()
+		s.hardware.blockMemory = true
+		s.hardware.mu.Unlock()
+		// runSlow starts a run, lets it end, and returns when it was kept.
+		runSlow := func(after, takes time.Duration) time.Time {
+			time.Sleep(after)
+			collectDNA(t, c)
+			time.Sleep(takes)
+			synctest.Wait()
+			return c.SlowCollectedAt()
+		}
+
+		start := time.Now().Add(time.Hour)
+		assert.False(t, runSlow(time.Hour, hardwareRereadTimeout).Before(start),
+			"the run with the hanging hardware read is kept")
+		_, memory, _, _ := s.hardware.reads()
+		require.Equal(t, 2, memory)
+
+		next := time.Now().Add(10 * time.Minute)
+		assert.False(t, runSlow(10*time.Minute, 0).Before(next), "a later run is kept")
+		_, memory, _, _ = s.hardware.reads()
+		assert.Equal(t, 2, memory, "not tried again before the hardware interval")
+		after := collectDNA(t, c)
+		assert.Equal(t, hashByID(before.Fragments, "host:cpu"), hashByID(after.Fragments, "host:cpu"),
+			"a re-read that ran out of time is dropped as a whole")
+
+		runSlow(time.Hour, hardwareRereadTimeout)
+		_, memory, _, _ = s.hardware.reads()
+		assert.Equal(t, 3, memory, "tried again a hardware interval later")
+	})
+}
+
+// A held light value outlives failing reads for two slow intervals, then what
+// the slow read says counts again.
+func TestCollect_HeldDomainExpiresWhileTheLightReadFails(t *testing.T) {
+	joined := map[string]string{"domain_joined": "true", "domain_name": "first.example"}
+	notJoined := map[string]string{"domain_joined": "false"}
+	for name, probe := range map[string]struct{ before, after map[string]string }{
+		"left the domain":   {joined, notJoined},
+		"joined the domain": {notJoined, joined},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				s := newScheduleSources(t)
+				s.security.set(probe.before, nil)
+				s.security.setSlow(probe.before)
+				c := s.collector(t)
+				collectDNA(t, c)
+				synctest.Wait()
+				before := collectDNA(t, c)
+
+				s.security.set(nil, errors.New("realm list: exit status 1"))
+				s.security.setSlow(probe.after)
+				domainAt := func(wait time.Duration) (string, string, *commonpb.DNA) {
+					time.Sleep(wait)
+					collectDNA(t, c)
+					synctest.Wait()
+					d := collectDNA(t, c)
+					facts := fragmentFacts(d, "host:os")
+					return facts["domain_joined"], facts["domain_name"], d
+				}
+
+				_, _, one := domainAt(0)
+				assert.Equal(t, hashByID(before.Fragments, "host:os"), hashByID(one.Fragments, "host:os"),
+					"one failed read changes nothing")
+				isJoined, domain, _ := domainAt(2 * DefaultSlowCollectionInterval)
+				assert.Equal(t, probe.before["domain_joined"], isJoined, "held within the limit")
+				assert.Equal(t, probe.before["domain_name"], domain)
+				isJoined, domain, _ = domainAt(time.Second)
+				assert.Equal(t, probe.after["domain_joined"], isJoined, "the slow value after the limit")
+				assert.Equal(t, probe.after["domain_name"], domain)
+			})
+		})
+	}
+}
+
+func TestCollect_LightReadIsBounded(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		s.security.block = true
+		c := s.collector(t)
+
+		start := time.Now()
+		attrs := c.RawAttributes(t.Context())
+		assert.Equal(t, lightReadTimeout, time.Since(start))
+		assert.Equal(t, "1.0", attrs["os_version"])
+	})
+}
+
+func TestCollect_FirstReadDefaultsAndRereadKeepsVirtualization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		s.hardware.HardwareCollector = dnasnapshot.NewHardwareCollector(nil)
+		c := s.collector(t, WithHardwareInterval(time.Hour))
+		first := c.RawAttributes(t.Context())
+		if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+			assert.Equal(t, "none", first["virtualization_type"])
+			assert.Equal(t, "baremetal", first["virtualization_role"])
+		}
+
+		s.hardware.change(func(h *hardwareState) {
+			h.board = map[string]string{"virtualization_type": "kvm", "virtualization_role": "guest"}
+		})
+		reread := func() map[string]string {
+			time.Sleep(time.Hour)
+			collectDNA(t, c)
+			synctest.Wait()
+			return c.RawAttributes(t.Context())
+		}
+		assert.Equal(t, "kvm", reread()["virtualization_type"])
+
+		// A detection that could not be made gives no key.
+		s.hardware.change(func(h *hardwareState) { h.board = map[string]string{} })
+		kept := reread()
+		assert.Equal(t, "kvm", kept["virtualization_type"])
+		assert.Equal(t, "guest", kept["virtualization_role"])
+	})
+}
+
+func TestFillFirstReadDefaults(t *testing.T) {
+	fill := func(goos string, facts map[string]string) map[string]string {
+		fillFirstReadDefaults(facts, goos)
+		delete(facts, "cpu_count")
+		return facts
+	}
+	assert.Equal(t, map[string]string{
+		"virtualization_type": "none", "virtualization_role": "baremetal", "hyperv_host": "false",
+	}, fill("linux", map[string]string{}))
+	assert.Equal(t, map[string]string{
+		"virtualization_type": "none", "virtualization_role": "host", "hyperv_role_installed": "true",
+	}, fill("windows", map[string]string{"hyperv_role_installed": "true"}))
+	assert.Equal(t, "host", fill("linux", map[string]string{"hyperv_host": "true"})["virtualization_role"])
+	assert.Equal(t, "guest", fill("linux", map[string]string{"virtualization_type": "kvm"})["virtualization_role"])
+	assert.Empty(t, fill("darwin", map[string]string{}))
+}
+
+// --- StartBackgroundRun (Issue #7423) ---
+
+// backgroundRuns is BackgroundRuns without the channel.
+func backgroundRuns(c *Collector) (ended uint64, running bool) {
+	ended, running, _ = c.BackgroundRuns()
+	return ended, running
+}
+
+func assertBackgroundRuns(t *testing.T, c *Collector, wantEnded uint64, wantRunning bool) {
+	t.Helper()
+	ended, running := backgroundRuns(c)
+	assert.Equal(t, wantEnded, ended, "ended runs")
+	assert.Equal(t, wantRunning, running, "run in progress")
+}
+
+func TestStartBackgroundRun_DoesNothingBeforeTheFirstCollect(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t)
+
+		c.StartBackgroundRun()
+		synctest.Wait()
+
+		assertBackgroundRuns(t, c, 0, false)
+		assert.Zero(t, s.software.slowRuns.Load())
+	})
+}
+
+func TestStartBackgroundRun_StartsARunOnlyWhenDue(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t)
+		collectDNA(t, c)
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 1, false)
+
+		time.Sleep(28 * time.Minute)
+		c.StartBackgroundRun()
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 1, false)
+
+		time.Sleep(time.Minute)
+		c.StartBackgroundRun()
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 2, false)
+		assert.EqualValues(t, 2, s.software.slowRuns.Load())
+	})
+}
+
+func TestStartBackgroundRun_NeverRunsTwoAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		s.software.gate = make(chan struct{})
+		c := s.collector(t, WithSlowCollectionInterval(time.Second))
+		collectDNA(t, c)
+		synctest.Wait()
+
+		time.Sleep(time.Minute) // due again, with the first run still held
+		c.StartBackgroundRun()
+		c.StartBackgroundRun()
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 0, true)
+		assert.EqualValues(t, 1, s.software.slowRuns.Load())
+
+		close(s.software.gate)
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 1, false)
+	})
+}
+
+func TestStartBackgroundRun_DoesNothingAfterStop(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t, WithSlowCollectionInterval(time.Second))
+		collectDNA(t, c)
+		synctest.Wait()
+		c.Stop()
+
+		time.Sleep(time.Minute)
+		c.StartBackgroundRun()
+		synctest.Wait()
+
+		assertBackgroundRuns(t, c, 1, false)
+		assert.EqualValues(t, 1, s.software.slowRuns.Load())
+	})
 }

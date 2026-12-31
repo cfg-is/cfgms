@@ -20,6 +20,7 @@ import (
 	"github.com/cfgis/cfgms/features/steward/client"
 	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/features/steward/discovery"
+	"github.com/cfgis/cfgms/features/steward/dna"
 	"github.com/cfgis/cfgms/features/steward/execution"
 	"github.com/cfgis/cfgms/features/steward/factory"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -521,4 +522,54 @@ func TestDNACollectorAdapter_CollectFragmentsTracked_SatisfiesFragmentCollector(
 	// Compile-time proof the adapter satisfies both interfaces.
 	var _ client.DNACollector = adapter
 	var _ client.FragmentCollector = adapter
+}
+
+// ─── Issue #7423: the adapter passes the background runs on ──────────────────
+
+// TestDNACollectorAdapter_PassesBackgroundRunsOn covers the adapter and the
+// host-facts-only form of it, which a report-only link publishes through.
+func TestDNACollectorAdapter_PassesBackgroundRunsOn(t *testing.T) {
+	type backgroundRuns interface {
+		BackgroundRuns() (uint64, bool, <-chan struct{})
+		StartBackgroundRun()
+	}
+	for name, narrow := range map[string]func(*dnaCollectorAdapter) client.DNACollector{
+		"adapter":         func(a *dnaCollectorAdapter) client.DNACollector { return a },
+		"host facts only": func(a *dnaCollectorAdapter) client.DNACollector { return a.HostFactsOnly() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			logger := logging.NewNoopLogger()
+			adapter := &dnaCollectorAdapter{logger: logger,
+				collector: newSnapshotDNACollector(t, logger, dna.WithSlowCollectionInterval(time.Nanosecond))}
+			t.Cleanup(adapter.stop)
+			runs, ok := narrow(adapter).(backgroundRuns)
+			require.True(t, ok, "the fact sender follows the background runs")
+
+			ended, running, next := runs.BackgroundRuns()
+			require.Zero(t, ended)
+			require.False(t, running)
+			runs.StartBackgroundRun()
+			_, running, _ = runs.BackgroundRuns()
+			require.False(t, running, "no run before the first collection")
+
+			narrow(adapter).CollectFragments(context.Background())
+			awaitRun(t, next)
+			ended, _, next = runs.BackgroundRuns()
+			require.EqualValues(t, 1, ended)
+
+			runs.StartBackgroundRun()
+			awaitRun(t, next)
+			ended, _, _ = runs.BackgroundRuns()
+			assert.EqualValues(t, 2, ended)
+		})
+	}
+}
+
+func awaitRun(t *testing.T, next <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-next:
+	case <-time.After(30 * time.Second):
+		t.Fatal("the background run did not end")
+	}
 }
