@@ -17,31 +17,31 @@ import (
 	blob "github.com/cfgis/cfgms/pkg/storage/interfaces/blob"
 )
 
-// uploadInstallerAt signs content at version and PUTs it as tenantID.
-func uploadInstallerAt(t *testing.T, server *Server, tenantID, platform, arch, version string, content []byte) *httptest.ResponseRecorder {
+// uploadRootInstaller signs content at version and PUTs it as an account of the root tenant.
+func uploadRootInstaller(t *testing.T, server *Server, platform, arch, version string, content []byte) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodPut,
 		signedInstallerPath(t, "/api/v1/installer/artifacts/"+platform+"/"+arch, content, version, platform, arch),
 		bytes.NewReader(content))
-	req = withTenant(req, tenantID)
+	req = withTenant(req, testRootTenantID)
 	req = withVars(req, map[string]string{"platform": platform, "arch": arch})
 	rec := httptest.NewRecorder()
 	server.handleUploadInstallerArtifact(rec, req)
 	return rec
 }
 
-func deleteInstaller(t *testing.T, server *Server, tenantID, platform, arch string) {
+func deleteInstaller(t *testing.T, server *Server, platform, arch string) {
 	t.Helper()
-	req := withTenant(httptest.NewRequest(http.MethodDelete, "/api/v1/installer/artifacts/"+platform+"/"+arch, nil), tenantID)
+	req := withTenant(httptest.NewRequest(http.MethodDelete, "/api/v1/installer/artifacts/"+platform+"/"+arch, nil), testRootTenantID)
 	req = withVars(req, map[string]string{"platform": platform, "arch": arch})
 	rec := httptest.NewRecorder()
 	server.handleDeleteInstallerArtifact(rec, req)
 	require.Equal(t, http.StatusNoContent, rec.Code, rec.Body.String())
 }
 
-func storedInstallerBytes(t *testing.T, store blob.BlobStore, tenantID, platform, arch string) []byte {
+func storedInstallerBytes(t *testing.T, store blob.BlobStore, platform, arch string) []byte {
 	t.Helper()
-	rc, _, err := store.GetBlob(context.Background(), blob.BlobKey{TenantID: tenantID, Namespace: "installers", Name: platform + "-" + arch})
+	rc, _, err := store.GetBlob(context.Background(), blob.BlobKey{TenantID: testRootTenantID, Namespace: "installers", Name: platform + "-" + arch})
 	require.NoError(t, err)
 	defer func() { _ = rc.Close() }()
 	var buf bytes.Buffer
@@ -60,59 +60,59 @@ func requireNotNewer(t *testing.T, rec *httptest.ResponseRecorder) {
 func TestInstallerFloor_OlderVersionRefused(t *testing.T) {
 	server, store := setupTestServerWithBlobStore(t)
 	newer := []byte("installer-v2")
-	require.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v2.0.0", newer).Code)
+	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "v2.0.0", newer).Code)
 
-	requireNotNewer(t, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.9.9", []byte("installer-v1")))
-	assert.Equal(t, newer, storedInstallerBytes(t, store, "t1", "linux", "amd64"), "stored artifact must be unchanged")
+	requireNotNewer(t, uploadRootInstaller(t, server, "linux", "amd64", "v1.9.9", []byte("installer-v1")))
+	assert.Equal(t, newer, storedInstallerBytes(t, store, "linux", "amd64"), "stored artifact must be unchanged")
 }
 
 func TestInstallerFloor_SurvivesDelete(t *testing.T) {
 	server, store := setupTestServerWithBlobStore(t)
-	require.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v2.0.0", []byte("installer-v2")).Code)
-	deleteInstaller(t, server, "t1", "linux", "amd64")
+	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "v2.0.0", []byte("installer-v2")).Code)
+	deleteInstaller(t, server, "linux", "amd64")
 
-	requireNotNewer(t, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.0.0", []byte("installer-v1")))
-	exists, err := store.BlobExists(context.Background(), blob.BlobKey{TenantID: "t1", Namespace: "installers", Name: "linux-amd64"})
+	requireNotNewer(t, uploadRootInstaller(t, server, "linux", "amd64", "v1.0.0", []byte("installer-v1")))
+	exists, err := store.BlobExists(context.Background(), blob.BlobKey{TenantID: testRootTenantID, Namespace: "installers", Name: "linux-amd64"})
 	require.NoError(t, err)
 	assert.False(t, exists, "refused upload must not store an artifact")
 
-	require.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v2.0.1", []byte("installer-v2.0.1")).Code)
+	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "v2.0.1", []byte("installer-v2.0.1")).Code)
 }
 
 func TestInstallerFloor_EqualVersion(t *testing.T) {
 	server, store := setupTestServerWithBlobStore(t)
 	content := []byte("installer-v1")
-	require.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.0.0", content).Code)
-	assert.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.0.0", content).Code, "identical retry is accepted")
+	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "v1.0.0", content).Code)
+	assert.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "v1.0.0", content).Code, "identical retry is accepted")
 	// 1.0.0 and v1.0.0 are the same coordinate.
-	assert.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "1.0.0", content).Code)
+	assert.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "1.0.0", content).Code)
 
-	rec := uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.0.0", []byte("different-installer"))
+	rec := uploadRootInstaller(t, server, "linux", "amd64", "v1.0.0", []byte("different-installer"))
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "INSTALLER_VERSION_NOT_NEWER")
-	assert.Equal(t, content, storedInstallerBytes(t, store, "t1", "linux", "amd64"))
+	assert.Equal(t, content, storedInstallerBytes(t, store, "linux", "amd64"))
 }
 
 func TestInstallerFloor_HigherVersionBecomesFloor(t *testing.T) {
 	server, _ := setupTestServerWithBlobStore(t)
-	require.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.0.0", []byte("a")).Code)
-	require.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.1.0", []byte("b")).Code)
-	requireNotNewer(t, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.0.0", []byte("a")))
+	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "v1.0.0", []byte("a")).Code)
+	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "v1.1.0", []byte("b")).Code)
+	requireNotNewer(t, uploadRootInstaller(t, server, "linux", "amd64", "v1.0.0", []byte("a")))
 }
 
 func TestInstallerFloor_PreReleaseBelowRelease(t *testing.T) {
 	server, _ := setupTestServerWithBlobStore(t)
-	require.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.0.0", []byte("release")).Code)
-	requireNotNewer(t, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.0.0-rc.1", []byte("rc")))
+	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "v1.0.0", []byte("release")).Code)
+	requireNotNewer(t, uploadRootInstaller(t, server, "linux", "amd64", "v1.0.0-rc.1", []byte("rc")))
 }
 
 func TestInstallerFloor_ScopedPerTenantPlatformArch(t *testing.T) {
 	server, _ := setupTestServerWithBlobStore(t)
-	require.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "v2.0.0", []byte("a")).Code)
+	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "v2.0.0", []byte("a")).Code)
 
-	assert.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "arm64", "v1.0.0", []byte("b")).Code, "other arch")
-	assert.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "windows", "amd64", "v1.0.0", []byte("c")).Code, "other platform")
-	assert.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t2", "linux", "amd64", "v1.0.0", []byte("d")).Code, "other tenant")
+	assert.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "arm64", "v1.0.0", []byte("b")).Code, "other arch")
+	assert.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "windows", "amd64", "v1.0.0", []byte("c")).Code, "other platform")
+	assert.NoError(t, server.acceptInstallerVersion(context.Background(), "t2", "linux", "amd64", "v1.0.0", "hash-d"), "other tenant")
 }
 
 // TestInstallerFloor_ConcurrentDifferentInstallersSameVersion: two different
@@ -127,7 +127,7 @@ func TestInstallerFloor_ConcurrentDifferentInstallersSameVersion(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			<-start
-			codes[i] = uploadInstallerAt(t, server, "t1", "linux", "amd64", "v3.0.0", []byte{byte('a' + i)}).Code
+			codes[i] = uploadRootInstaller(t, server, "linux", "amd64", "v3.0.0", []byte{byte('a' + i)}).Code
 		}(i)
 	}
 	close(start)
@@ -150,14 +150,14 @@ func TestInstallerUpload_VersionValidation(t *testing.T) {
 			if tc.version != "" {
 				path += "&version=" + tc.version
 			}
-			req := withTenant(httptest.NewRequest(http.MethodPut, path, bytes.NewReader(content)), "t1")
+			req := withTenant(httptest.NewRequest(http.MethodPut, path, bytes.NewReader(content)), testRootTenantID)
 			req = withVars(req, map[string]string{"platform": "linux", "arch": "amd64"})
 			rec := httptest.NewRecorder()
 			server.handleUploadInstallerArtifact(rec, req)
 
 			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 			assert.Contains(t, rec.Body.String(), tc.code)
-			blobs, err := store.ListBlobs(context.Background(), blob.BlobKey{TenantID: "t1"})
+			blobs, err := store.ListBlobs(context.Background(), blob.BlobKey{TenantID: testRootTenantID})
 			require.NoError(t, err)
 			assert.Empty(t, blobs, "nothing may be stored")
 		})
@@ -166,8 +166,8 @@ func TestInstallerUpload_VersionValidation(t *testing.T) {
 
 func TestInstallerUpload_StoresCanonicalVersionLabel(t *testing.T) {
 	server, store := setupTestServerWithBlobStore(t)
-	require.Equal(t, http.StatusOK, uploadInstallerAt(t, server, "t1", "linux", "amd64", "1.4.0", []byte("x")).Code)
-	rc, meta, err := store.GetBlob(context.Background(), blob.BlobKey{TenantID: "t1", Namespace: "installers", Name: "linux-amd64"})
+	require.Equal(t, http.StatusOK, uploadRootInstaller(t, server, "linux", "amd64", "1.4.0", []byte("x")).Code)
+	rc, meta, err := store.GetBlob(context.Background(), blob.BlobKey{TenantID: testRootTenantID, Namespace: "installers", Name: "linux-amd64"})
 	require.NoError(t, err)
 	_ = rc.Close()
 	assert.Equal(t, "v1.4.0", meta.Labels["version"])
@@ -206,10 +206,10 @@ func TestInstallerFloor_StoreFailureFailsClosed(t *testing.T) {
 	server, real := setupTestServerWithBlobStore(t)
 	server.blobStore = listFailStore{real}
 
-	rec := uploadInstallerAt(t, server, "t1", "linux", "amd64", "v1.0.0", []byte("x"))
+	rec := uploadRootInstaller(t, server, "linux", "amd64", "v1.0.0", []byte("x"))
 	require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
 	assert.Contains(t, rec.Body.String(), "STORE_ERROR")
-	exists, err := real.BlobExists(context.Background(), blob.BlobKey{TenantID: "t1", Namespace: "installers", Name: "linux-amd64"})
+	exists, err := real.BlobExists(context.Background(), blob.BlobKey{TenantID: testRootTenantID, Namespace: "installers", Name: "linux-amd64"})
 	require.NoError(t, err)
 	assert.False(t, exists)
 }
