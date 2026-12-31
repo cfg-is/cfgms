@@ -6135,23 +6135,33 @@ func (s *Server) handleDNAEvent(ctx context.Context, event *controlplaneTypes.Ev
 		}
 	}
 
-	// Update DNA in controller service
-	status, err := s.controllerService.SyncDNA(ctx, dna)
+	return s.syncEventDNA(ctx, event.StewardID, dna)
+}
+
+// syncEventDNA gives the DNA of a change event to the controller service and logs what
+// became of it.
+func (s *Server) syncEventDNA(ctx context.Context, stewardID string, dna *common.DNA) error {
+	safeStewardID := logging.SanitizeLogValue(stewardID)
+	result, err := s.controllerService.SyncDNA(ctx, dna)
 	if err != nil {
 		s.logger.Error("Failed to sync DNA",
-			"steward_id", logging.SanitizeLogValue(event.StewardID),
+			"steward_id", safeStewardID,
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to sync DNA: %w", err)
 	}
 
-	if status.Code != common.Status_OK {
+	switch {
+	case result.Code != common.Status_OK:
 		s.logger.Warn("DNA sync returned non-OK status",
-			"steward_id", logging.SanitizeLogValue(event.StewardID),
-			"status_code", status.Code,
-			"message", status.Message)
-	} else {
-		s.logger.Info("DNA synced successfully",
-			"steward_id", logging.SanitizeLogValue(event.StewardID))
+			"steward_id", safeStewardID,
+			"status_code", result.Code,
+			"message", logging.SanitizeLogValue(result.Message))
+	case result.Outcome == service.DNAStored:
+		s.logger.Info("DNA synced successfully", "steward_id", safeStewardID)
+	case result.Outcome == service.DNARefused:
+		s.logger.Warn("DNA sync refused; the stored record is unchanged", "steward_id", safeStewardID)
+	default:
+		s.logger.Warn("DNA sync accepted but not written to storage", "steward_id", safeStewardID)
 	}
 
 	return nil

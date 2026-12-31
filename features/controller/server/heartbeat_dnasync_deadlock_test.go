@@ -193,7 +193,7 @@ func TestHeartbeatAndDNASync_NoLockOrderInversion(t *testing.T) {
 	require.NoError(t, f.svc.RegisterSteward(stewardID, "tenant-1", "", "active"))
 
 	var hbErr, syncErr error
-	var syncStatus *commonpb.Status
+	var syncStatus *service.DNASyncResult
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
