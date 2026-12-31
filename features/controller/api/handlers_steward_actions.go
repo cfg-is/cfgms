@@ -403,9 +403,34 @@ func (s *Server) admitInWindow(ctx context.Context, key string, window time.Dura
 		if errors.Is(err, business.ErrRateCounterCapacityExhausted) {
 			return false, remaining
 		}
-		s.logger.Warn("Request budget: shared counter unavailable; using node-local counter",
-			"error", logging.SanitizeLogValue(err.Error()))
+		s.logSharedCounterFailure(err)
 	}
+	count, start := s.addLocalRate(key, window, 1)
+	return count <= bound, window - time.Since(start)
+}
+
+// addInWindow adds amount to the count of key in the current fixed window and returns
+// the count and the start of the window. It is admitInWindow for a count that refuses nothing: every error of the
+// shared store, also a full store, falls back to the node-local counter.
+func (s *Server) addInWindow(ctx context.Context, key string, window time.Duration, amount int) (int, time.Time) {
+	if s.rateCounterStore != nil {
+		count, start, err := s.rateCounterStore.AddWindow(ctx, key, window, amount)
+		if err == nil {
+			return count, start
+		}
+		s.logSharedCounterFailure(err)
+	}
+	return s.addLocalRate(key, window, amount)
+}
+
+func (s *Server) logSharedCounterFailure(err error) {
+	s.logger.Warn("Request budget: shared counter unavailable; using node-local counter",
+		"error", logging.SanitizeLogValue(err.Error()))
+}
+
+// addLocalRate adds amount to the node-local count of key, and returns the count and the
+// start of the window.
+func (s *Server) addLocalRate(key string, window time.Duration, amount int) (int, time.Time) {
 	raw, _ := s.localRateCounts.LoadOrStore(key, &localRateRecord{})
 	rec := raw.(*localRateRecord)
 	rec.mu.Lock()
@@ -414,6 +439,6 @@ func (s *Server) admitInWindow(ctx context.Context, key string, window time.Dura
 	if rec.start.IsZero() || now.Sub(rec.start) >= window {
 		rec.start, rec.count = now, 0
 	}
-	rec.count++
-	return rec.count <= bound, window - now.Sub(rec.start)
+	rec.count += min(amount, business.MaxRateCounterCount-rec.count)
+	return rec.count, rec.start
 }
