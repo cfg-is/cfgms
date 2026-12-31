@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -531,4 +532,46 @@ func TestTagChangeTriggersConfigSync(t *testing.T) {
 	rec = doTagRequest(server, http.MethodDelete, path, apiKey, body)
 	require.Equal(t, http.StatusOK, rec.Code)
 	assert.Len(t, cp.ReceivedIDs(), 2, "removing an absent tag must not sync")
+}
+
+// requireTagRoutesWithoutTenant sets the tag prod for a steward with an entry on the node
+// and a recorded tenant that cannot be read, and asserts what each tag route answers.
+func requireTagRoutesWithoutTenant(t *testing.T, server *Server, id string, wantCode int, wantTags []string) {
+	t.Helper()
+	records := newTestSQLiteStewardStore(t)
+	server.controllerService.SetStewardStore(records)
+	apiKey := NewEphemeralTestKey(t, server, []string{"steward:tag:write", "steward:tag:read"}, "test-tenant", 5*time.Minute)
+	addTagTestSteward(t, server, id, "test-tenant")
+	require.NoError(t, server.tagStore.Set(context.Background(), id, []string{"prod"}))
+	path := "/api/v1/stewards/" + id + "/tags"
+	require.Equal(t, http.StatusOK, doTagRequest(server, http.MethodGet, path, apiKey, nil).Code)
+	require.NoError(t, records.Close())
+
+	for _, step := range []struct{ method, tag string }{
+		{http.MethodGet, ""}, {http.MethodPost, "web"}, {http.MethodDelete, "prod"},
+	} {
+		rec := doTagRequest(server, step.method, path, apiKey, map[string]interface{}{"tags": []string{step.tag}})
+		assert.Equal(t, wantCode, rec.Code, "%s: %s", step.method, rec.Body.String())
+	}
+	tags, err := server.tagStore.Get(context.Background(), id)
+	require.NoError(t, err)
+	assert.Equal(t, wantTags, tags)
+}
+
+// A node with a tag file of its own uses the tenant of its entry.
+func TestStewardTags_UnreadableRecordedTenantOnASingleNode(t *testing.T) {
+	requireTagRoutesWithoutTenant(t, setupTagServer(t), "s-unreadable-tenant", http.StatusOK, []string{"web"})
+}
+
+// A change of shared tags applies on every node, so it needs the recorded tenant.
+func TestStewardTags_UnreadableRecordedTenantOfSharedTagsIsRefused(t *testing.T) {
+	shared := tryNewDatabaseStewardTagStore(t)
+	if shared == nil {
+		t.Skip("PostgreSQL test database not reachable: the shared tag store needs it")
+	}
+	id := fmt.Sprintf("s-unreadable-tenant-%d", time.Now().UnixNano())
+	t.Cleanup(func() { assert.NoError(t, shared.DeleteStewardTags(context.Background(), id)) })
+	server := setupTestServer(t)
+	server.SetTagStore(tagstore.NewShared(shared, logging.NewNoopLogger()))
+	requireTagRoutesWithoutTenant(t, server, id, http.StatusInternalServerError, []string{"prod"})
 }

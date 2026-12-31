@@ -43,7 +43,8 @@ type fragmentSpec struct {
 // host:software is not in this list: it holds a list rather than attribute
 // strings, and is built in software_inventory.go (shape in pkg/dna/software.go).
 // It carries the programs installed for the whole machine; store apps and
-// programs installed for one user are not included.
+// programs installed for one user are not included. host:firewall holds a list
+// too, and is built in firewall.go (shape in pkg/dna/firewall.go).
 //
 // Key-selection rationale per kind:
 //   - host:cpu: hardware identity and topology (model, vendor, arch, core counts,

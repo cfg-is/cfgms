@@ -11,6 +11,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -183,6 +185,43 @@ func TestStewardConnectionReport_Unavailable(t *testing.T) {
 	f.server.controllerService = nil
 	assert.Equal(t, http.StatusServiceUnavailable, postConnectionReport(f.server, peer, `{"code":"connection.no_answer"}`).Code)
 	assert.Empty(t, storedReasons(t, f.store, "cr-unavailable"))
+}
+
+// A fault of the controller is not answered with 403, after which a steward sends no report
+// for an hour. The other routes with the same authentication refuse the steward as before.
+func TestStewardConnectionReport_ControllerFault(t *testing.T) {
+	for name, inject := range map[string]func(t *testing.T, f connectionReportFixture){
+		"unreadable revocation list": func(t *testing.T, f connectionReportFixture) {
+			// A directory in place of the file cannot be read on any platform.
+			path := filepath.Join(f.certMgr.GetStoragePath(), "revocation.json")
+			require.NoError(t, os.RemoveAll(path))
+			require.NoError(t, os.Mkdir(path, 0o700))
+		},
+		"unreadable steward record": func(t *testing.T, f connectionReportFixture) {
+			require.NoError(t, f.store.Close())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newConnectionReportFixture(t)
+			seedRegisteredSteward(t, f.server, f.store, "cr-fault", "msp-a", true)
+			peer, _ := clientCertificate(t, f.certMgr, "cr-fault")
+			inject(t, f)
+
+			rec := postConnectionReport(f.server, peer, `{"code":"connection.no_answer"}`)
+			assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "Steward certificate could not be checked")
+			assert.NotContains(t, rec.Body.String(), "read steward record")
+			assert.NotContains(t, rec.Body.String(), "check certificate revocation")
+			for _, route := range []string{
+				"/api/v1/public/steward-revocation-manifest",
+				"/api/v1/public/steward-binaries-authenticated/v1.0.0/linux/amd64",
+			} {
+				req := httptest.NewRequest(http.MethodGet, route, nil)
+				req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{peer}}
+				assert.Equal(t, http.StatusForbidden, serveRequest(f.server, req).Code, route)
+			}
+		})
+	}
 }
 
 func TestStewardConnectionReport_InvalidBody(t *testing.T) {

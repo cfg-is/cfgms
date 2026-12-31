@@ -220,6 +220,21 @@ func tryNewDatabaseAlertStore(t *testing.T) business.AlertStore {
 	return st
 }
 
+// tryNewDatabaseStewardTagStore returns a real PostgreSQL-backed StewardTagStore, or nil
+// when the test database is not reachable.
+func tryNewDatabaseStewardTagStore(t *testing.T) business.StewardTagStore {
+	t.Helper()
+	db, err := sql.Open("postgres", testDatabaseDSN())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	if db.Ping() != nil {
+		return nil
+	}
+	st, err := database.NewDatabaseStewardTagStore(db, map[string]interface{}{})
+	require.NoError(t, err)
+	return st
+}
+
 // tryNewDatabasePendingRegistrationStore returns a real PostgreSQL-backed
 // PendingRegistrationStore obtained through DatabaseProvider.CreatePendingRegistrationStore
 // — the exact constructor a cluster-mode controller calls via CreateClusterStorageManager

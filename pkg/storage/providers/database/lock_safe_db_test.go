@@ -116,6 +116,7 @@ func allSchemaMethods(s DatabaseSchemas) []namedSchemaMethod {
 		{"CreateLeaseTable", s.CreateLeaseTable},
 		{"CreateRoutingTable", s.CreateRoutingTable},
 		{"CreateScriptRunTables", s.CreateScriptRunTables},
+		{"CreateStewardTagTables", s.CreateStewardTagTables},
 		{"CreateExecutionQueueTable", s.CreateExecutionQueueTable},
 		{"CreateNodeRegistryTable", s.CreateNodeRegistryTable},
 		{"CreateCertRevocationsTable", s.CreateCertRevocationsTable},

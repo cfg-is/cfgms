@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -216,7 +218,7 @@ type ControllerService struct {
 	ringConfig controllerconfig.DeploymentRingConfig
 
 	// postDNASyncHook is called at the end of SyncDNA after durable storage
-	// write.  Set via SetPostDNASyncHook following the late-wiring idiom used
+	// write, under the steward's DNA write lock.  Set via SetPostDNASyncHook following the late-wiring idiom used
 	// by signingRotationSvc.SetPublisher and heartbeat.Service.SetOnDNAHashMismatch.
 	postDNASyncHook func(stewardID string, dna *common.DNA)
 
@@ -228,10 +230,6 @@ type ControllerService struct {
 	// Tags are controller-owned and survive DNA refreshes.  Wired in via
 	// SetTagStore following the late-wiring idiom; nil until wired.
 	tagStore *tagstore.Store
-
-	// tagsNodeLocal is set when tagStore holds only the tags that were set through this
-	// node of a deployment with several nodes (SetTagsNodeLocal).
-	tagsNodeLocal bool
 
 	// clockSkewWarnThreshold is the absolute clock offset above which
 	// RecordHeartbeat logs a warning (Issue #4539). Guarded by s.mu.
@@ -1089,29 +1087,28 @@ type DNASyncResult struct {
 // The full DNA snapshot is written to durable storage on every accepted sync.
 //
 // The sync holds the steward's DNA write lock from before it changes the registry entry
-// until its write has ended (lockDNAWrites). s.mu is never held across a read or a write
+// until its write has ended and its hook has returned (lockDNAWrites). s.mu is never held across a read or a write
 // of the store: RecordHeartbeat of a steward with an entry and reads of the registry do
 // not wait for the write. The DNA record is stored under the steward's recorded tenant,
 // read before the lock is taken.
 //
-// The post-sync hook is called after the write, with neither lock held. It tells the
-// heartbeat service that this DNA is the current one. When the write failed, the store-failed
-// hook is called in its place: a controller node without a registry entry for the steward
-// reads the stored DNA, so the full sync must be requested again. The answer to the steward
-// is the same in both cases. A hook may
-// take other locks (for example heartbeat.Service.mu via SetExpectedDNAHash) that other
-// code holds while calling back into ControllerService, so it must never run under s.mu.
+// The post-sync hook is called after the write. It tells the heartbeat service that this
+// DNA is the current one. When the write failed, the store-failed hook is called in its
+// place: a controller node without a registry entry for the steward reads the stored DNA,
+// so the full sync must be requested again. The answer to the steward is the same in both
+// cases.
+//
+// A hook runs under the steward's DNA write lock, so the hooks of two syncs of one steward
+// run in the order of their writes and the last one tells the result of the last accepted
+// sync. A refused sync changes nothing and calls no hook. A hook must not start a DNA
+// write of the same steward: it would wait for itself. It never runs under s.mu, because it
+// takes other locks (heartbeat.Service.mu via SetExpectedDNAHash) and may read the registry.
 func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*DNASyncResult, error) {
 	s.logger.Debug("DNA sync request received", "steward_id", logging.SanitizeLogValue(dna.Id))
 
 	// An unreadable record was logged where it was read; the entry's tenant is used then.
 	tenant, _, _ := s.readStewardTenant(ctx, dna.Id)
-	result, hook := s.syncAndStoreDNA(ctx, dna, tenant)
-
-	// Fire the post-sync hook (Issue #2524) or the store-failed hook.
-	if hook != nil {
-		hook(dna.Id, dna)
-	}
+	result := s.syncAndStoreDNA(ctx, dna, tenant)
 
 	if result.Outcome == DNAStored {
 		s.logger.Debug("DNA synchronized successfully", "steward_id", logging.SanitizeLogValue(dna.Id))
@@ -1120,16 +1117,15 @@ func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*DNAS
 	return result, nil
 }
 
-// syncAndStoreDNA applies the DNA sync to the registry entry and stores the snapshot,
-// under the steward's DNA write lock. It returns the result of the sync and, when the
-// snapshot was accepted, the hook to call: the post-sync hook or, when the store write
-// failed, the store-failed hook (nil when it is not wired). It does not call the hook.
+// syncAndStoreDNA applies the DNA sync to the registry entry, stores the snapshot and, when
+// the snapshot was accepted, calls the post-sync hook or, when the store write failed, the
+// store-failed hook. All of it happens under the steward's DNA write lock.
 // tenant is the steward's tenant as read before the lock.
-func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA, tenant tenantReading) (result *DNASyncResult, hook func(stewardID string, dna *common.DNA)) {
+func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA, tenant tenantReading) *DNASyncResult {
 	unlock, known := s.lockDNAWrites(dna.Id)
 	defer unlock()
 	if !known {
-		return &DNASyncResult{Status: s.refuseUnknownSync(dna.Id)}, nil
+		return &DNASyncResult{Status: s.refuseUnknownSync(dna.Id)}
 	}
 
 	// Validate DNA integrity before writing. A degenerate snapshot (empty or
@@ -1140,7 +1136,7 @@ func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA
 
 	entry, known := s.applyDNASync(dna, check, protected, tenant)
 	if !known {
-		return &DNASyncResult{Status: s.refuseUnknownSync(dna.Id)}, nil
+		return &DNASyncResult{Status: s.refuseUnknownSync(dna.Id)}
 	}
 	if !entry.accepted {
 		s.logger.Warn("dna_integrity_rejected",
@@ -1149,7 +1145,7 @@ func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA
 		return &DNASyncResult{Status: &common.Status{
 			Code:    common.Status_OK,
 			Message: "DNA rejected: degenerate snapshot (missing core identity fields)",
-		}, Outcome: DNARefused}, nil
+		}, Outcome: DNARefused}
 	}
 	if !check.valid {
 		s.logger.Warn("dna_integrity_partial_accept",
@@ -1158,14 +1154,18 @@ func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA
 	}
 
 	outcome := s.storeDNA(ctx, dna.Id, entry.tenantID, dna, entry.status)
+	hook := entry.hook // the post-sync hook (Issue #2524)
 	if outcome == DNAStoreFailed {
-		entry.hook = entry.storeFailedHook
+		hook = entry.storeFailedHook
+	}
+	if hook != nil {
+		hook(dna.Id, dna)
 	}
 
 	return &DNASyncResult{Status: &common.Status{
 		Code:    common.Status_OK,
 		Message: "DNA synchronized",
-	}, Outcome: outcome}, entry.hook
+	}, Outcome: outcome}
 }
 
 // refuseUnknownSync logs a DNA sync of a steward without a registry entry and returns
@@ -1345,6 +1345,22 @@ func (s *ControllerService) GetStewardCount() int {
 func (s *ControllerService) GetStewardInfo(stewardID string) (*StewardInfo, bool) {
 	info, exists, _ := s.stewardInfoChecked(context.Background(), stewardID)
 	return info, exists
+}
+
+// CheckStewardTenant returns an error when an entry of stewardID on this node does not
+// confirm that the steward belongs to tenantID: the recorded tenant cannot be read, or it is
+// another one. A caller that authorized the steward with the tenant of GetStewardInfo uses it
+// before it acts on data that all nodes share. A steward without an entry is no error: its
+// tenant comes from its record alone.
+func (s *ControllerService) CheckStewardTenant(ctx context.Context, stewardID, tenantID string) error {
+	info, exists, err := s.stewardInfoChecked(ctx, stewardID)
+	if err != nil {
+		return err
+	}
+	if exists && info.TenantID != tenantID {
+		return errors.New("the steward is recorded in another tenant than the access check used")
+	}
+	return nil
 }
 
 // stewardInfoChecked is GetStewardInfo for a caller that must not act on a tenant the
@@ -2710,7 +2726,8 @@ func (s *ControllerService) UpdateStewardTenant(stewardID, newTenantID string) e
 // SetPostDNASyncHook registers a hook invoked at the end of a SyncDNA call,
 // after the full DNA snapshot has been written to durable storage; a sync whose
 // write failed does not invoke it. Without durable storage every accepted sync
-// invokes it.  Follows the
+// invokes it. The hook runs under the steward's DNA write lock (see SyncDNA), so it
+// must not start a DNA write of the same steward.  Follows the
 // same late-wiring pattern as heartbeat.Service.SetOnDNAHashMismatch — the hook
 // receiver (heartbeat.Service) is constructed after ControllerService, so the
 // hook cannot be supplied at construction time without creating an init cycle.
@@ -2723,7 +2740,7 @@ func (s *ControllerService) SetPostDNASyncHook(fn func(stewardID string, dna *co
 // SetDNAStoreFailedHook registers a hook invoked at the end of a SyncDNA call in
 // place of the post-sync hook when the durable write of the snapshot failed. dna is
 // the snapshot that was not stored. It is never invoked without durable storage or
-// for a refused snapshot.
+// for a refused snapshot. It runs under the same lock as the post-sync hook.
 func (s *ControllerService) SetDNAStoreFailedHook(fn func(stewardID string, dna *common.DNA)) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -2766,24 +2783,14 @@ func (s *ControllerService) TagStore() *tagstore.Store {
 	return s.tagStore
 }
 
-// SetTagsNodeLocal says whether the tag store holds only the tags that were set through
-// this node, while other nodes of the deployment hold tags of their own. Role selection
-// (stewardTagsKnown) then does not take the store's answer for the tags of a steward that
-// has no registry entry on this node.
-func (s *ControllerService) SetTagsNodeLocal(nodeLocal bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.tagsNodeLocal = nodeLocal
-}
-
 // stewardTagsKnown reports whether a role that selects by tag can be decided for info on
 // this node. For a steward known only from its durable record it cannot when there is no
-// tag store or the store holds the tags of this node only: the steward's tags may have been
-// set through another node.
+// tag store: the steward's tags may have been set through another node. A node of a
+// cluster has the store that all nodes share.
 func (s *ControllerService) stewardTagsKnown(info *StewardInfo) bool {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return !info.recordOnly || (s.tagStore != nil && !s.tagsNodeLocal)
+	return !info.recordOnly || s.tagStore != nil
 }
 
 // liveStewardsSnapshot returns a copy-on-read snapshot of every steward
@@ -3048,6 +3055,7 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) ([]*StewardIn
 	liveSnap := s.liveStewardsSnapshot()
 	src := s.loadFleetSources(ctx)
 	allDevices := src.deviceUnion(liveSnap)
+	src.tags = s.fleetTags(ctx, allDevices)
 	faults := fleetReadFaults{sources: src.faults, recordsUnread: src.recordsUnread}
 
 	result := make([]*StewardInfo, 0, len(allDevices))
@@ -3079,7 +3087,7 @@ func (s *ControllerService) liveFleetEntry(ctx context.Context, src fleetSources
 		return nil
 	}
 	rec := src.stewardByID[live.ID]
-	entry.Tags = s.fleetTagsCopy(live.ID, entry.Tags)
+	entry.Tags = src.tagsCopy(live.ID, entry.Tags)
 	entry.Status = FleetStatus(live.Status, live.LastContact, rec)
 	entry.UseRecordedHeartbeat(rec)
 	return &entry
@@ -3118,7 +3126,7 @@ func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSour
 
 	entry := facts.stewardInfo(deviceID, dna)
 	entry.UseRecordedHeartbeat(src.stewardByID[deviceID])
-	entry.Tags = s.fleetTagsCopy(deviceID, entry.Tags)
+	entry.Tags = src.tagsCopy(deviceID, entry.Tags)
 	return entry, readOK
 }
 
@@ -3133,6 +3141,8 @@ type fleetSources struct {
 	stewardByID       map[string]*business.StewardRecord
 	faults            int
 	recordsUnread     bool
+	// tags are the controller-side tag entries of the listed devices (fleetTags).
+	tags map[string]tagstore.Tagged
 }
 
 // recordedTenant returns the tenant of deviceID by the shared rule (stewardTenant).
@@ -3219,19 +3229,26 @@ func (s *ControllerService) latestDNAForFleet(ctx context.Context, deviceID stri
 	return record.DNA, record.StoredAt, record.Status, record.TenantID, true
 }
 
-// fleetTagsCopy returns a copy of the controller-side tags for deviceID, or
-// current unchanged when there is no tag store or the device has no tags.
-func (s *ControllerService) fleetTagsCopy(deviceID string, current []string) []string {
-	if s.tagStore == nil {
-		return current
+// fleetTags reads the controller-side tags of devices in one call. Without a tag store,
+// or when it cannot be read, no device has tags; a failed read is not a fleet fault.
+func (s *ControllerService) fleetTags(ctx context.Context, devices map[string]struct{}) map[string]tagstore.Tagged {
+	tags, err := s.StoredTagsOf(ctx, slices.Collect(maps.Keys(devices)))
+	if err != nil {
+		s.logger.Warn("ListFleetStewards: failed to read steward tags",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil
 	}
-	tags := s.tagStore.TagsFor(deviceID)
+	return tags
+}
+
+// tagsCopy returns a copy of the controller-side tags of deviceID, or current unchanged
+// when no tags of the device could be read or it has none.
+func (src fleetSources) tagsCopy(deviceID string, current []string) []string {
+	tags := src.tags[deviceID].Tags
 	if len(tags) == 0 {
 		return current
 	}
-	tagsCopy := make([]string, len(tags))
-	copy(tagsCopy, tags)
-	return tagsCopy
+	return slices.Clone(tags)
 }
 
 // registryFacts are the facts a registry entry built from storage takes from
