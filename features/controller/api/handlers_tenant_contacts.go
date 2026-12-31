@@ -140,10 +140,10 @@ const auditActionAdminContactsChangeNotified = "tenant.admin_contacts_change_not
 
 // announceAdminContactsChange mails the addresses of the list before that the list
 // was changed and records the outcome and the sender. A list that stayed the same is
-// not announced. The change is already stored:
-// this runs in a tracked goroutine on a context detached from the request, so no
-// mail problem fails, delays or undoes it. Close() waits on crossingNotifyWG. The
-// notice goes through the controller-wide sender, as the break-glass notice does.
+// not announced. The change is already stored: this runs in a tracked goroutine on a
+// context detached from the request, so no mail problem fails, delays or undoes it.
+// Close() waits on crossingNotifyWG. The notice goes through the controller-wide
+// sender, as the break-glass notice does.
 func (s *Server) announceAdminContactsChange(reqCtx context.Context, tenantID string, principal *Principal, before, saved []string) {
 	if slices.Equal(before, saved) {
 		return
