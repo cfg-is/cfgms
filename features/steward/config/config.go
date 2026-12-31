@@ -269,7 +269,9 @@ func loadFromPath(configPath string) (StewardConfig, []string, error) {
 		return config, nil, fmt.Errorf("failed to read configuration file: %w", err)
 	}
 
-	content := blankRetiredReferences(string(data))
+	var local localConfig
+	content, blanked := blankRetiredReferences(string(data))
+	local.blanked = blanked
 
 	// Validate that all referenced env vars (without defaults) are set
 	// This provides fail-safe behavior for missing env vars
@@ -279,14 +281,11 @@ func loadFromPath(configPath string) (StewardConfig, []string, error) {
 
 	// Expand environment variables in the configuration content
 	// This supports ${VAR} and ${VAR:-default} syntax for explicit env var references
-	expandedData, dropped, err := dropRetiredKeys(expandEnvWithDefaults(content))
-	if err != nil {
-		return config, nil, err
-	}
+	expandedData := expandEnvWithDefaults(content)
 
 	dec := yaml.NewDecoder(strings.NewReader(expandedData))
 	dec.KnownFields(true)
-	if err := dec.Decode(&config); err != nil {
+	if err := dec.Decode(&local); err != nil {
 		// An empty (or whitespace-only) configuration file yields io.EOF from the
 		// streaming decoder. Treat it as an empty config: defaults are applied below
 		// and ID falls back to the hostname.
@@ -294,6 +293,7 @@ func loadFromPath(configPath string) (StewardConfig, []string, error) {
 			return config, nil, fmt.Errorf("failed to parse configuration: %w", err)
 		}
 	}
+	config = local.config
 
 	// Security invariant: DriftMode must come from controller-delivered cfg only.
 	// Clear any local-file value so a tampered hostname.cfg cannot flip a
@@ -313,7 +313,7 @@ func loadFromPath(configPath string) (StewardConfig, []string, error) {
 		return config, nil, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
-	return config, dropped, nil
+	return config, local.dropped, nil
 }
 
 // getConfigSearchPaths returns the prioritized list of configuration search

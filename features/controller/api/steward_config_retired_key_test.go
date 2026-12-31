@@ -4,17 +4,31 @@ package api
 
 import (
 	"context"
+	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/protobuf/proto"
 
+	controllerpb "github.com/cfgis/cfgms/api/proto/controller"
+	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	configsignature "github.com/cfgis/cfgms/features/config/signature"
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
+	controllerTransport "github.com/cfgis/cfgms/features/controller/transport"
+	"github.com/cfgis/cfgms/pkg/cert"
+	dataplaneTypes "github.com/cfgis/cfgms/pkg/dataplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
@@ -120,30 +134,109 @@ func TestRoleUploadWithRetiredKey_AcceptedAndNotStored(t *testing.T) {
 	requireRetiredLogged(t, logger, 1, "987654")
 }
 
+// configSyncServer serves the SyncConfig RPC with the controller's handler.
+type configSyncServer struct {
+	transportpb.UnimplementedStewardTransportServer
+	handler *controllerTransport.ConfigHandler
+}
+
+func (s configSyncServer) SyncConfig(req *transportpb.ConfigSyncRequest, stream grpc.ServerStreamingServer[transportpb.ConfigChunk]) error {
+	return s.handler.HandleGRPC(stream.Context(), req, stream)
+}
+
+// pullAsSteward asks the controller for the configuration of stewardID over mTLS
+// with the certificate of that steward, and returns what the steward receives.
+func pullAsSteward(t *testing.T, s *Server, stewardID string) *controllerpb.StewardConfig {
+	t.Helper()
+	ca, err := cert.NewCA(&cert.CAConfig{Organization: "retired key test", Country: "US", ValidityDays: 1})
+	require.NoError(t, err)
+	require.NoError(t, ca.Initialize(nil))
+	caPEM, err := ca.GetCACertificate()
+	require.NoError(t, err)
+	serverCert, err := ca.GenerateServerCertificate(&cert.ServerCertConfig{CommonName: "localhost", DNSNames: []string{"localhost"}, ValidityDays: 1})
+	require.NoError(t, err)
+	clientCert, err := ca.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
+	require.NoError(t, err)
+	serverTLS, err := cert.CreateServerTLSConfig(serverCert.CertificatePEM, serverCert.PrivateKeyPEM, caPEM, tls.VersionTLS13)
+	require.NoError(t, err)
+	clientTLS, err := cert.CreateClientTLSConfig(clientCert.CertificatePEM, clientCert.PrivateKeyPEM, caPEM, "localhost", tls.VersionTLS13)
+	require.NoError(t, err)
+	signer, err := configsignature.NewSigner(&configsignature.SignerConfig{
+		PrivateKeyPEM: serverCert.PrivateKeyPEM, CertificatePEM: serverCert.CertificatePEM,
+	})
+	require.NoError(t, err)
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(serverTLS)))
+	transportpb.RegisterStewardTransportServer(server, configSyncServer{
+		handler: controllerTransport.NewConfigHandler(s.configService, logging.NewNoopLogger(), signer).
+			WithControllerService(s.controllerService),
+	})
+	served := make(chan error, 1)
+	go func() { served <- server.Serve(listener) }()
+	t.Cleanup(func() {
+		server.Stop()
+		assert.NoError(t, <-served)
+	})
+	conn, err := grpc.NewClient(listener.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)))
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, conn.Close()) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream, err := transportpb.NewStewardTransportClient(conn).SyncConfig(ctx, &transportpb.ConfigSyncRequest{StewardId: stewardID})
+	require.NoError(t, err)
+	var data []byte
+	for {
+		chunk, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		require.NoError(t, err)
+		data = append(data, chunk.GetData()...)
+	}
+	var transfer dataplaneTypes.ConfigTransfer
+	require.NoError(t, json.Unmarshal(data, &transfer))
+	var signed controllerpb.SignedConfig
+	require.NoError(t, proto.Unmarshal(transfer.Data, &signed))
+	require.NotNil(t, signed.GetConfig())
+	return signed.GetConfig()
+}
+
 func TestDocumentStoredWithRetiredKey_DeliveredWithItsOtherSettings(t *testing.T) {
 	server := setupTestServer(t)
 	store := server.configService.GetConfigStore()
 	name := stewardtypes.RetiredKeys()[0].Name
+	const value = "whenever-it-suits"
 
-	delivered := func(id, keyLine string) map[string]interface{} {
+	delivered := func(id, keyLine string) *controllerpb.StewardConfig {
 		require.NoError(t, server.controllerService.RegisterSteward(id, testRootTenantID, "", "active"))
 		require.NoError(t, store.StoreConfig(context.Background(), &cfgconfig.ConfigEntry{
 			Key:    &cfgconfig.ConfigKey{TenantID: testRootTenantID, Namespace: "stewards", Name: id},
 			Data:   []byte(retiredYAML("steward-old", keyLine)),
 			Format: cfgconfig.ConfigFormatYAML,
 		}))
-		rec := uploadAsAdmin(t, server, http.MethodGet, "/api/v1/stewards/"+id+"/config", "", "")
-		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
-		var resp struct {
-			Data ConfigurationInfo `json:"data"`
-		}
-		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
-		return resp.Data.Config
+		return pullAsSteward(t, server, id)
 	}
 
 	without := delivered("steward-old-clean", "")
-	with := delivered("steward-old-key", "  "+name+": whenever-it-suits\n")
-	assert.Equal(t, without, with)
-	assert.Contains(t, fmt.Sprint(with), "17m")
-	assert.Contains(t, fmt.Sprint(with), "motd")
+	with := delivered("steward-old-key", "  "+name+": "+value+"\n")
+	assert.True(t, proto.Equal(without, with), "the key changes nothing that is delivered")
+
+	wire, err := proto.Marshal(with)
+	require.NoError(t, err)
+	assert.NotContains(t, string(wire), name)
+	assert.NotContains(t, string(wire), value)
+
+	got, err := stewardtypes.FromProto(with)
+	require.NoError(t, err)
+	assert.Equal(t, "steward-old", got.Steward.ID)
+	assert.Equal(t, 17*time.Minute, stewardtypes.GetConvergeInterval(*got))
+	assert.Equal(t, "debug", got.Steward.Logging.Level)
+	require.Len(t, got.Resources, 1)
+	assert.Equal(t, "motd", got.Resources[0].Name)
+	assert.Equal(t, "file", got.Resources[0].Module)
+	assert.Equal(t, "/tmp/motd", got.Resources[0].Config["path"])
+	assert.Equal(t, "hello", got.Resources[0].Config["content"])
 }

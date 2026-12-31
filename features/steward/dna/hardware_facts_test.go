@@ -4,6 +4,8 @@
 package dna
 
 import (
+	"errors"
+	"os/exec"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -114,6 +116,47 @@ func TestSetComputerSystemAttributes_CommaInManufacturer(t *testing.T) {
 	assert.Equal(t, map[string]string{
 		"system_manufacturer": "Acme Corp., Inc.", "system_model": "Model A, rev 2", "system_total_memory": "16.00 GB",
 	}, got)
+}
+
+func TestHardwareReadCollect_AsksCIMWhenWMICGivesNoRecord(t *testing.T) {
+	type output struct {
+		text string
+		err  error
+	}
+	failed := errors.New("exit status 1")
+	read := hardwareRead{
+		wmicArgs: []string{"computersystem", "get", "Model", "/value"}, parseWMIC: wmicRecords,
+		cimCommand: "the CIM command", store: setComputerSystemAttributes,
+	}
+	cim := output{text: "\"Model\"\r\n\"from cim\"\r\n"}
+	fromWMIC, fromCIM := map[string]string{"system_model": "from wmic"}, map[string]string{"system_model": "from cim"}
+	for name, c := range map[string]struct {
+		wmic, cim output
+		commands  []string
+		want      map[string]string
+	}{
+		"wmic has a record":      {output{text: "\r\r\nModel=from wmic\r\r\n"}, cim, []string{"wmic"}, fromWMIC},
+		"wmic is absent":         {output{err: exec.ErrNotFound}, cim, []string{"wmic", "powershell"}, fromCIM},
+		"wmic fails with output": {output{"Model=from wmic\r\n", failed}, cim, []string{"wmic", "powershell"}, fromCIM},
+		"wmic prints no record":  {output{text: "No Instance(s) Available.\r\n"}, cim, []string{"wmic", "powershell"}, fromCIM},
+		"both fail":              {output{err: failed}, output{err: failed}, []string{"wmic", "powershell"}, map[string]string{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var commands []string
+			got := map[string]string{}
+			read.collect(func(command string, args ...string) (string, error) {
+				commands = append(commands, command)
+				if command == "wmic" {
+					assert.Equal(t, read.wmicArgs, args)
+					return c.wmic.text, c.wmic.err
+				}
+				assert.Equal(t, read.cimCommand, args[len(args)-1])
+				return c.cim.text, c.cim.err
+			}, got)
+			assert.Equal(t, c.want, got)
+			assert.Equal(t, c.commands, commands)
+		})
+	}
 }
 
 func TestWMICRecords_NoRecord(t *testing.T) {

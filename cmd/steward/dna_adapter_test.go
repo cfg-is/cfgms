@@ -531,7 +531,7 @@ func TestDNACollectorAdapter_CollectFragmentsTracked_SatisfiesFragmentCollector(
 func TestDNACollectorAdapter_PassesBackgroundRunsOn(t *testing.T) {
 	type backgroundRuns interface {
 		BackgroundRuns() (uint64, bool, <-chan struct{})
-		StartBackgroundRun()
+		StartBackgroundRun(time.Time)
 	}
 	for name, narrow := range map[string]func(*dnaCollectorAdapter) client.DNACollector{
 		"adapter":         func(a *dnaCollectorAdapter) client.DNACollector { return a },
@@ -548,7 +548,7 @@ func TestDNACollectorAdapter_PassesBackgroundRunsOn(t *testing.T) {
 			ended, running, next := runs.BackgroundRuns()
 			require.Zero(t, ended)
 			require.False(t, running)
-			runs.StartBackgroundRun()
+			runs.StartBackgroundRun(time.Now())
 			_, running, _ = runs.BackgroundRuns()
 			require.False(t, running, "no run before the first collection")
 
@@ -557,7 +557,7 @@ func TestDNACollectorAdapter_PassesBackgroundRunsOn(t *testing.T) {
 			ended, _, next = runs.BackgroundRuns()
 			require.EqualValues(t, 1, ended)
 
-			runs.StartBackgroundRun()
+			runs.StartBackgroundRun(time.Now())
 			awaitRun(t, next)
 			ended, _, _ = runs.BackgroundRuns()
 			assert.EqualValues(t, 2, ended)

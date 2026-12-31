@@ -38,7 +38,6 @@ type slowFactsCollector struct {
 	facts   []*commonpb.Fragment
 	ended   uint64
 	running bool
-	starts  int // runs StartBackgroundRun started
 	next    chan struct{}
 }
 
@@ -89,13 +88,10 @@ func (s *slowFactsCollector) BackgroundRuns() (uint64, bool, <-chan struct{}) {
 	return s.ended, s.running, s.next
 }
 
-func (s *slowFactsCollector) StartBackgroundRun() {
+func (s *slowFactsCollector) StartBackgroundRun(time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.slowRead && !s.running {
-		s.running = true
-		s.starts++
-	}
+	s.running = s.running || s.slowRead
 }
 
 // set changes the facts without a background run.
@@ -103,12 +99,6 @@ func (s *slowFactsCollector) set(facts []*commonpb.Fragment) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.facts = facts
-}
-
-func (s *slowFactsCollector) started() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.starts
 }
 
 var _ backgroundCollector = (*slowFactsCollector)(nil)
@@ -279,7 +269,7 @@ func TestFactSender_StopsWithItsConnection(t *testing.T) {
 					ctx, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					done := c.startFactSender(ctx)
-					c.signalRunEnded()
+					c.signalRunEnded(time.Now())
 					synctest.Wait()
 					sent := q.Len()
 
@@ -290,7 +280,7 @@ func TestFactSender_StopsWithItsConnection(t *testing.T) {
 
 					collector.set(collector.later)
 					collector.endRun(collector.later)
-					c.signalRunEnded()
+					c.signalRunEnded(time.Now())
 					synctest.Wait()
 					assert.Equal(t, sent, q.Len())
 				})
@@ -306,7 +296,7 @@ func TestFactSender_NilCollectorWarns(t *testing.T) {
 		c.logger = log
 		ctx, cancel := context.WithCancel(t.Context())
 		done := c.startFactSender(ctx)
-		c.signalRunEnded()
+		c.signalRunEnded(time.Now())
 		synctest.Wait()
 		cancel()
 		<-done
@@ -380,26 +370,52 @@ func TestFactSender_PublishesNothingAfterItsConnection(t *testing.T) {
 	}
 }
 
-// A connection that ends while PublishCurrentDNA collects stores and publishes
-// nothing of that collection.
-func TestPublishCurrentDNA_ConnectionEndsDuringCollection(t *testing.T) {
-	for name, end := range map[string]func(*TransportClient, context.CancelFunc){
+// A connection that ends while its DNA is collected, for PublishCurrentDNA or
+// after a configuration apply, stores and publishes nothing of that collection.
+func TestDNAPublish_ConnectionEndsDuringCollection(t *testing.T) {
+	publishes := map[string]func(*testing.T, *TransportClient, context.Context){
+		"current": func(t *testing.T, c *TransportClient, ctx context.Context) {
+			require.ErrorIs(t, c.PublishCurrentDNA(ctx), errDNAPublishEnded)
+		},
+		"after apply": func(_ *testing.T, c *TransportClient, ctx context.Context) {
+			c.publishDNAAfterApply(ctx, "config-hash")
+		},
+	}
+	ends := map[string]func(*TransportClient, context.CancelFunc){
 		"disconnect": func(c *TransportClient, _ context.CancelFunc) { _ = c.Disconnect(context.Background()) },
 		"context":    func(_ *TransportClient, cancel context.CancelFunc) { cancel() },
-	} {
-		t.Run(name, func(t *testing.T) {
-			c, q := newClientWithOfflineQueue(t)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			collector := newSlowFactsCollector(t)
-			collector.onFragments = func() { end(c, cancel) }
-			c.dnaCollector = collector
-
-			require.ErrorIs(t, c.PublishCurrentDNA(ctx), errDNAPublishEnded)
-			assert.Zero(t, q.Len())
-			assert.Empty(t, storedRoot(c))
-		})
 	}
+	for publishName, publish := range publishes {
+		for endName, end := range ends {
+			t.Run(publishName+"/"+endName, func(t *testing.T) {
+				c, q := newClientWithOfflineQueue(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				collector := newSlowFactsCollector(t)
+				collector.onFragments = func() { end(c, cancel) }
+				c.dnaCollector = collector
+
+				publish(t, c, ctx)
+
+				assert.Zero(t, q.Len())
+				assert.Empty(t, storedRoot(c))
+				assert.Empty(t, c.currentDNAAttrs)
+			})
+		}
+	}
+}
+
+func TestDNAPublish_ReportOnlyDuringTheCollectionAfterAnApply(t *testing.T) {
+	c, _ := newClientWithOfflineQueue(t)
+	collector := newSlowFactsCollector(t)
+	collector.onFragments = func() { c.EnterReportOnly(ReasonControllerLockedDown, "locked") }
+	c.dnaCollector = collector
+
+	c.publishDNAAfterApply(t.Context(), "config-hash")
+
+	assert.Zero(t, c.offlineQueue.Len())
+	assert.Empty(t, storedRoot(c))
+	assert.Empty(t, c.currentDNAAttrs)
 }
 
 // A configuration apply that read the host before the slow facts were there ends

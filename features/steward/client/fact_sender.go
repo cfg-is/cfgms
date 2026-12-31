@@ -29,9 +29,9 @@ type factTiming struct {
 }
 
 // factSender reads the facts of the host and sends what changed. One goroutine
-// does this for a connection (run), so two sends never overlap. It reads after
+// does this for a connection (run), so two of its sends never overlap. It reads after
 // each convergence run, or on its own interval on a report-only link, and when a
-// background read of the collector ends. What starts a read never carries a
+// background read of the collector ends. A message has all host fragments. What starts a read never carries a
 // value: the sender reads the current facts, and PublishDNAUpdate decides
 // whether they differ from the last ones sent.
 type factSender struct {
@@ -41,7 +41,7 @@ type factSender struct {
 	// every is the sender's own interval. Zero when convergence runs start the reads.
 	every time.Duration
 
-	// covered is the number of ended background reads whose facts were compared.
+	// covered is the number of ended background reads that led to a comparison.
 	covered uint64
 }
 
@@ -52,11 +52,12 @@ func (c *TransportClient) newFactSender() *factSender {
 	}}
 }
 
-// signalRunEnded tells the fact sender that a convergence run has ended. It never
-// blocks: a signal that is still pending covers this run too.
-func (c *TransportClient) signalRunEnded() {
+// signalRunEnded tells the fact sender that the convergence run of the tick at
+// ticked has ended. It never blocks: a signal that is still pending covers this run
+// too.
+func (c *TransportClient) signalRunEnded(ticked time.Time) {
 	select {
-	case c.runEnded <- struct{}{}:
+	case c.runEnded <- ticked:
 	default:
 	}
 }
@@ -98,10 +99,10 @@ func (s *factSender) run(ctx context.Context) {
 		case <-ctx.Done():
 		case <-s.c.factSenderStop:
 		case <-next:
-		case <-s.c.runEnded:
-			s.guarded(ctx, s.afterRun)
-		case <-tick:
-			s.guarded(ctx, s.afterRun)
+		case ticked := <-s.c.runEnded:
+			s.guarded(ctx, func(ctx context.Context) { s.afterRun(ctx, ticked) })
+		case ticked := <-tick:
+			s.guarded(ctx, func(ctx context.Context) { s.afterRun(ctx, ticked) })
 		}
 	}
 }
@@ -112,16 +113,24 @@ func (s *factSender) guarded(ctx context.Context, fn func(context.Context)) {
 
 // afterRun sends the changes since the last send in one message, with the facts of
 // a background read that is due. The observe sweep of the run is requested after
-// that: this send would remove the fragments of a sweep that had answered already.
-func (s *factSender) afterRun(ctx context.Context) {
-	s.awaitBackgroundRead(ctx)
+// that: this send would remove the host fragments of a sweep that had answered already.
+func (s *factSender) afterRun(ctx context.Context, ticked time.Time) {
+	s.awaitBackgroundRead(ctx, ticked)
 	// A run that ended during the wait is covered by the read below.
 	select {
 	case <-s.c.runEnded:
 	default:
 	}
+	// Taken before the read: a run that ends during it asks for its sweep after its
+	// own read. Deferred, so a read that panics does not lose the sweep.
+	if s.c.observeSweepDue.Swap(false) {
+		defer s.requestSweep(ctx)
+	}
 	s.compare(ctx)
-	if !s.c.dnaPublishEnded(ctx) && s.c.observeSweepDue.Swap(false) {
+}
+
+func (s *factSender) requestSweep(ctx context.Context) {
+	if !s.c.dnaPublishEnded(ctx) {
 		s.c.triggerObserveSweep(ctx)
 	}
 }
@@ -129,9 +138,9 @@ func (s *factSender) afterRun(ctx context.Context) {
 // awaitBackgroundRead starts the background read when it is due and waits for the
 // end of the one in progress, at most backgroundReadWait. One that takes longer is
 // compared when it ends.
-func (s *factSender) awaitBackgroundRead(ctx context.Context) {
+func (s *factSender) awaitBackgroundRead(ctx context.Context, ticked time.Time) {
 	if background, ok := s.background(); ok {
-		background.StartBackgroundRun()
+		background.StartBackgroundRun(ticked)
 	}
 	ended, running, next := s.backgroundRuns()
 	if running {
@@ -152,7 +161,7 @@ func (s *factSender) awaitBackgroundRead(ctx context.Context) {
 func (s *factSender) compare(ctx context.Context) {
 	err := s.c.PublishCurrentDNA(ctx)
 	if err != nil && !errors.Is(err, errDNAPublishEnded) {
-		s.c.logger.Warn("Device facts not sent; the next convergence run reads them again",
+		s.c.logger.Warn("Device facts not sent; the next read sends them",
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }

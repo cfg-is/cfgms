@@ -3,10 +3,12 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -31,7 +33,7 @@ var lastDropped struct {
 }
 
 // DroppedRetiredKeys returns the retired keys of the configuration file loaded
-// last. It is empty when that file has none.
+// last. It is empty when that file has none or did not load.
 func DroppedRetiredKeys() []DroppedRetiredKey {
 	lastDropped.Lock()
 	defer lastDropped.Unlock()
@@ -51,171 +53,148 @@ func recordDroppedKeys(path string, keys []string) {
 	lastDropped.keys = dropped
 }
 
-// envReferencePattern matches every form that expandEnvWithDefaults replaces.
-var envReferencePattern = regexp.MustCompile(`\$(\{[^}]*\}|[A-Za-z0-9_]+|[*#$@!?-])`)
+// localConfig decodes a local configuration file. It leaves the retired keys out
+// of the parsed document before the strict decode, so every other unknown key is
+// still refused. The document is never written out as text again: an alias keeps
+// the node that it had in the file.
+type localConfig struct {
+	config  StewardConfig
+	dropped []string
 
-func envToken(i int) string { return fmt.Sprintf("cfgmsenvref%dq", i) }
-
-// blankRetiredReferences replaces each environment reference that only a retired
-// value holds with a fixed word. Such a variable need not be set, and what it
-// holds cannot change how the file parses. The references are parsed as plain
-// tokens, because a raw ${NAME} is not valid inside a flow collection. Content
-// that does not parse that way is returned unchanged.
-func blankRetiredReferences(content string) string {
-	refs := envReferencePattern.FindAllStringIndex(content, -1)
-	n := 0
-	tokenized := envReferencePattern.ReplaceAllStringFunc(content, func(string) string {
-		n++
-		return envToken(n - 1)
-	})
-	var doc yaml.Node
-	if n == 0 || yaml.Unmarshal([]byte(tokenized), &doc) != nil {
-		return content
-	}
-	before := nodeText(&doc)
-	if len(removeRetiredKeys(&doc)) == 0 {
-		return content
-	}
-	after := nodeText(&doc)
-
-	var out strings.Builder
-	end := 0
-	for i, ref := range refs {
-		// A reference in a comment is in neither text and stays.
-		if token := envToken(i); strings.Contains(before, token) && !strings.Contains(after, token) {
-			out.WriteString(content[end:ref[0]])
-			out.WriteString("retired")
-			end = ref[1]
-		}
-	}
-	out.WriteString(content[end:])
-	return out.String()
+	// blanked is true when blankRetiredReferences changed the text.
+	blanked bool
 }
 
-// nodeText joins the values, anchors and tags below n. Comments are left out.
-func nodeText(n *yaml.Node) string {
-	parts := []string{n.Value, n.Anchor, n.Tag}
-	for _, child := range n.Content {
-		parts = append(parts, nodeText(child))
-	}
-	return strings.Join(parts, "\n")
+// parsedNode keeps the node that the running decoder is at.
+type parsedNode struct{ *yaml.Node }
+
+func (p *parsedNode) UnmarshalYAML(n *yaml.Node) error {
+	p.Node = n
+	return nil
 }
 
-// dropRetiredKeys removes the retired keys from content and returns the keys it
-// removed. Content without one, or that does not parse, is returned unchanged,
-// so the strict decode reports on the text as written.
-func dropRetiredKeys(content string) (string, []string, error) {
-	var doc yaml.Node
-	if yaml.Unmarshal([]byte(content), &doc) != nil {
-		return content, nil, nil
+// UnmarshalYAML implements the decoding interface of yaml.v3 that passes the
+// running decoder on: only that one decodes config with KnownFields.
+func (l *localConfig) UnmarshalYAML(unmarshal func(any) error) error {
+	var root parsedNode
+	if err := unmarshal(&root); err != nil {
+		return err
 	}
-	dropped := removeRetiredKeys(&doc)
-	if len(dropped) == 0 {
-		return content, nil, nil
+	filtered, dropped := withoutRetiredKeys(root.Node)
+	if l.blanked && reachableText(filtered, func(text string) bool { return strings.Contains(text, blankedReference) }) {
+		return errors.New("a variable of a retired setting is used outside that setting")
 	}
-	prepareForEncoding(&doc)
-	out, err := yaml.Marshal(&doc)
-	if err != nil {
-		return "", nil, fmt.Errorf("failed to encode configuration without retired keys: %w", err)
-	}
-	return string(out), dropped, nil
+	root.Content = filtered.Content
+	l.dropped = dropped
+	return unmarshal(&l.config)
 }
 
-// removeRetiredKeys removes the retired keys from doc and returns their paths.
-func removeRetiredKeys(doc *yaml.Node) []string {
-	if doc.Kind != yaml.DocumentNode || len(doc.Content) == 0 {
-		return nil
-	}
+// withoutRetiredKeys returns root without the retired keys, and the keys it left out.
+func withoutRetiredKeys(root *yaml.Node) (*yaml.Node, []string) {
 	var dropped []string
 	for _, key := range stewardtypes.RetiredKeys() {
-		found := false
-		// A value restored for an alias can be a merge map that holds the key
-		// again, so removal repeats until nothing is left.
-		for removeAtPath(doc.Content[0], []string{key.Section, key.Name}) {
-			found = true
-			restoreAnchors(doc)
-		}
-		if found {
+		filter := keyFilter{path: []string{key.Section, key.Name}, done: map[filteredNode]*yaml.Node{}}
+		if filtered := filter.apply(root, 0); filtered != root {
+			root = filtered
 			dropped = append(dropped, key.String())
 		}
 	}
-	return dropped
+	return root, dropped
 }
 
-// removeAtPath removes the key at path below the mapping n, also where a merge
-// supplies it.
-func removeAtPath(n *yaml.Node, path []string) bool {
-	if n.Kind == yaml.AliasNode {
-		return len(path) == 1 && removeFromAlias(n, path[0])
+// keyFilter leaves the key at path out of a parsed document. It changes no node.
+// What it takes the key from is a new node with the other entries of the old one,
+// so a mapping that is also used elsewhere stays complete there.
+type keyFilter struct {
+	path []string
+	done map[filteredNode]*yaml.Node
+}
+
+// filteredNode is a node together with the number of path elements above it.
+type filteredNode struct {
+	node  *yaml.Node
+	depth int
+}
+
+// apply returns n without the key at path[depth:], and n itself when the key is not
+// there. Each node is filtered once for each depth, so the work grows with the size of
+// the file and not with the number of its aliases.
+func (f *keyFilter) apply(n *yaml.Node, depth int) *yaml.Node {
+	at := filteredNode{n, depth}
+	if result, ok := f.done[at]; ok {
+		return result
 	}
-	if n.Kind != yaml.MappingNode {
-		return false
+	f.done[at] = n // for a node that contains itself; the decoder refuses it
+	result := n
+	switch n.Kind {
+	case yaml.AliasNode:
+		if target := f.apply(n.Alias, depth); target != n.Alias {
+			// Still an alias, so the decoder's limit on aliases counts it.
+			alias := *n
+			alias.Alias = target
+			result = &alias
+		}
+	case yaml.MappingNode:
+		result = f.mapping(n, depth)
 	}
-	removed := false
-	kept := make([]*yaml.Node, 0, len(n.Content))
+	f.done[at] = result
+	return result
+}
+
+func (f *keyFilter) mapping(n *yaml.Node, depth int) *yaml.Node {
+	content := make([]*yaml.Node, 0, len(n.Content))
+	changed := false
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		key, value := n.Content[i], n.Content[i+1]
-		keep, changed := removeFromPair(key, value, path)
-		if keep {
-			kept = append(kept, key, value)
-		}
-		if changed {
-			removed = true
+		kept := f.value(key, value, depth)
+		changed = changed || kept != value
+		if kept != nil {
+			content = append(content, key, kept)
 		}
 	}
-	n.Content = kept
-	return removed
+	if !changed {
+		return n
+	}
+	return withContent(n, content)
 }
 
-// removeFromPair applies removeAtPath to one entry of a mapping. keep is false
-// when the entry itself is the key at path.
-func removeFromPair(key, value *yaml.Node, path []string) (keep, removed bool) {
+// value returns the value of one entry of a mapping without the key, and nil when
+// the entry itself is the key.
+func (f *keyFilter) value(key, value *yaml.Node, depth int) *yaml.Node {
 	switch {
 	case key.ShortTag() == "!!merge":
-		return true, removeFromMerge(value, path)
-	case scalarValue(key) != path[0]:
-		return true, false
-	case len(path) == 1:
-		return false, true
+		return f.merge(value, depth)
+	case scalarValue(key) != f.path[depth]:
+		return value
+	case depth == len(f.path)-1:
+		return nil
 	default:
-		return true, removeAtPath(value, path[1:])
+		return f.apply(value, depth+1)
 	}
 }
 
-// removeFromMerge applies removeAtPath to the source or sources of a merge.
-func removeFromMerge(value *yaml.Node, path []string) bool {
+// merge applies the filter to the source, or to each source, of a merge.
+func (f *keyFilter) merge(value *yaml.Node, depth int) *yaml.Node {
 	if value.Kind != yaml.SequenceNode {
-		return removeAtPath(value, path)
+		return f.apply(value, depth)
 	}
-	removed := false
+	sources := make([]*yaml.Node, 0, len(value.Content))
+	changed := false
 	for _, source := range value.Content {
-		removed = removeAtPath(source, path) || removed
+		filtered := f.apply(source, depth)
+		changed = changed || filtered != source
+		sources = append(sources, filtered)
 	}
-	return removed
+	if !changed {
+		return value
+	}
+	return withContent(value, sources)
 }
 
-// removeFromAlias replaces an alias of a mapping that holds name with a copy
-// without it. The anchored mapping is used elsewhere and stays as it is. Merges
-// inside that mapping are not followed, so a mapping that merges itself cannot
-// recurse.
-func removeFromAlias(n *yaml.Node, name string) bool {
-	target := n.Alias
-	if target.Kind != yaml.MappingNode {
-		return false
-	}
-	var kept []*yaml.Node
-	for i := 0; i+1 < len(target.Content); i += 2 {
-		if scalarValue(target.Content[i]) != name {
-			kept = append(kept, target.Content[i], target.Content[i+1])
-		}
-	}
-	if len(kept) == len(target.Content) {
-		return false
-	}
-	replaced := *target
-	replaced.Anchor, replaced.Content = "", kept
-	*n = replaced
-	return true
+func withContent(n *yaml.Node, content []*yaml.Node) *yaml.Node {
+	replaced := *n
+	replaced.Content = content
+	return &replaced
 }
 
 func scalarValue(n *yaml.Node) string {
@@ -228,48 +207,79 @@ func scalarValue(n *yaml.Node) string {
 	return n.Value
 }
 
-// restoreAnchors gives the first alias of a removed anchor the anchored value
-// and points the later aliases at it.
-func restoreAnchors(doc *yaml.Node) {
-	present := map[*yaml.Node]bool{}
-	moved := map[*yaml.Node]*yaml.Node{}
-	var walk func(n *yaml.Node)
-	walk = func(n *yaml.Node) {
-		if n.Kind == yaml.AliasNode {
-			if to := moved[n.Alias]; to != nil {
-				n.Alias = to
-			} else if target := n.Alias; !present[target] {
-				*n = *target
-				moved[target] = n
-			}
+// reachableText calls visit with each value and tag below n, also behind aliases, until
+// visit returns true. It reports whether that happened. Comments are left out.
+func reachableText(n *yaml.Node, visit func(text string) bool) bool {
+	seen := map[*yaml.Node]bool{}
+	var walk func(n *yaml.Node) bool
+	walk = func(n *yaml.Node) bool {
+		if n == nil || seen[n] {
+			return false
 		}
-		present[n] = true
-		for _, child := range n.Content {
-			walk(child)
+		seen[n] = true
+		if visit(n.Value) || visit(n.Tag) || walk(n.Alias) {
+			return true
 		}
+		return slices.ContainsFunc(n.Content, walk)
 	}
-	walk(doc)
+	return walk(n)
 }
 
-// prepareForEncoding makes every node below n encode to what it was parsed from.
-// Comments are dropped, an empty null is spelled out (in a flow collection it
-// would be written as an empty string), and block and multi-line strings are
-// written double quoted, which is exact for any string.
-func prepareForEncoding(n *yaml.Node) {
-	n.HeadComment, n.LineComment, n.FootComment = "", "", ""
-	if n.Kind == yaml.ScalarNode {
-		switch n.ShortTag() {
-		case "!!null":
-			if n.Value == "" {
-				n.Value = "null"
-			}
-		case "!!str":
-			if n.Style&(yaml.LiteralStyle|yaml.FoldedStyle) != 0 || strings.Contains(n.Value, "\n") {
-				n.Style = n.Style&yaml.TaggedStyle | yaml.DoubleQuotedStyle
-			}
+// envReferencePattern matches the forms that expandEnvWithDefaults replaces.
+var envReferencePattern = regexp.MustCompile(`\$(\{[^}]*\}|[A-Za-z0-9_]+|[*#$@!?-])`)
+
+// blankableReference matches the references that may be blanked. A braced reference
+// runs to the next brace of the file, so one that was not closed holds other settings.
+// These forms cannot.
+var blankableReference = regexp.MustCompile(`^\$(\{\w+(:-[\w. -]*)?\}|\w+)$`)
+
+// blankedReference stands for a reference that only a retired value holds.
+const blankedReference = "cfgmsretiredreference"
+
+var envTokenPattern = regexp.MustCompile(`cfgmsenvref([0-9]+)q`)
+
+// blankRetiredReferences replaces each environment reference that only a retired
+// value holds with a fixed word, and reports whether there was one. Such a variable
+// need not be set, and what it holds cannot change how the file parses. Only the forms
+// of blankableReference are replaced. The
+// references are parsed as plain tokens, because a raw ${NAME} is not valid inside a
+// flow collection. Content that does not parse that way is returned unchanged.
+func blankRetiredReferences(content string) (string, bool) {
+	n := 0
+	tokenized := envReferencePattern.ReplaceAllStringFunc(content, func(string) string {
+		n++
+		return fmt.Sprintf("cfgmsenvref%dq", n-1)
+	})
+	var doc yaml.Node
+	if n == 0 || yaml.Unmarshal([]byte(tokenized), &doc) != nil || len(doc.Content) == 0 {
+		return content, false
+	}
+	filtered, dropped := withoutRetiredKeys(doc.Content[0])
+	if len(dropped) == 0 {
+		return content, false
+	}
+	// A reference in a comment is in neither set and stays.
+	all, used := envTokens(doc.Content[0]), envTokens(filtered)
+	next, blanked := 0, false
+	return envReferencePattern.ReplaceAllStringFunc(content, func(ref string) string {
+		token := strconv.Itoa(next)
+		next++
+		if !all[token] || used[token] || !blankableReference.MatchString(ref) {
+			return ref
 		}
-	}
-	for _, child := range n.Content {
-		prepareForEncoding(child)
-	}
+		blanked = true
+		return blankedReference
+	}), blanked
+}
+
+// envTokens returns the numbers of the reference tokens in the values below n.
+func envTokens(n *yaml.Node) map[string]bool {
+	tokens := map[string]bool{}
+	reachableText(n, func(text string) bool {
+		for _, match := range envTokenPattern.FindAllStringSubmatch(text, -1) {
+			tokens[match[1]] = true
+		}
+		return false
+	})
+	return tokens
 }

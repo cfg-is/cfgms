@@ -15,6 +15,7 @@ import (
 	"net/http/cookiejar"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1511,7 +1512,8 @@ type APIDispatchUpgradeRequest struct {
 	Arch     string `json:"arch,omitempty"`
 }
 
-// APIDispatchUpgradeResponse is the response from POST /api/v1/stewards/upgrade.
+// APIDispatchUpgradeResponse is the response from POST /api/v1/stewards/upgrade
+// and from POST /api/v1/stewards/upgrade/{id}/rollback.
 type APIDispatchUpgradeResponse struct {
 	UpgradeID    string `json:"upgrade_id"`
 	StewardCount int    `json:"steward_count"`
@@ -1533,19 +1535,33 @@ type APIUpgradeStatusResponse struct {
 	Stewards  []APIUpgradeStewardStatus `json:"stewards"`
 }
 
-// APIRollbackRequest is the optional request body for POST /api/v1/stewards/upgrade/{id}/rollback.
+// APIRollbackRequest is the request body for POST /api/v1/stewards/upgrade/{id}/rollback.
+// Without a version the controller uses the one the steward ran before that upgrade, or
+// refuses the request when the upgrade record holds none to go back to.
 type APIRollbackRequest struct {
-	ToVersion string `json:"to_version,omitempty"`
+	Version string `json:"version,omitempty"`
 }
 
 // DispatchUpgrade calls POST /api/v1/stewards/upgrade and returns the dispatch result.
 func (c *APIClient) DispatchUpgrade(ctx context.Context, req *APIDispatchUpgradeRequest) (*APIDispatchUpgradeResponse, error) {
+	return c.postUpgrade(ctx, "/api/v1/stewards/upgrade", req)
+}
+
+// RollbackUpgrade calls POST /api/v1/stewards/upgrade/{id}/rollback and returns the new
+// upgrade record's ID and status. The route answers in the shape of a dispatch.
+func (c *APIClient) RollbackUpgrade(ctx context.Context, upgradeID string, req *APIRollbackRequest) (*APIDispatchUpgradeResponse, error) {
+	return c.postUpgrade(ctx, "/api/v1/stewards/upgrade/"+url.PathEscape(upgradeID)+"/rollback", req)
+}
+
+// postUpgrade sends a dispatch or rollback request and decodes its answer from the
+// {"data": ...} envelope.
+func (c *APIClient) postUpgrade(ctx context.Context, path string, req any) (*APIDispatchUpgradeResponse, error) {
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
-	resp, err := c.doRequest(ctx, "POST", "/api/v1/stewards/upgrade", bytes.NewReader(body))
+	resp, err := c.doRequest(ctx, "POST", path, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -1564,7 +1580,7 @@ func (c *APIClient) DispatchUpgrade(ctx context.Context, req *APIDispatchUpgrade
 	}
 	var result APIDispatchUpgradeResponse
 	if err := json.Unmarshal(envelope.Data, &result); err != nil {
-		return nil, fmt.Errorf("failed to decode dispatch data: %w", err)
+		return nil, fmt.Errorf("failed to decode upgrade data: %w", err)
 	}
 	return &result, nil
 }
@@ -1632,37 +1648,6 @@ func (c *APIClient) ListUpgradeStatusBySelector(ctx context.Context, selector st
 	var result APIUpgradeStatusResponse
 	if err := json.Unmarshal(envelope.Data, &result); err != nil {
 		return nil, fmt.Errorf("failed to decode status data: %w", err)
-	}
-	return &result, nil
-}
-
-// RollbackUpgrade calls POST /api/v1/stewards/upgrade/{id}/rollback.
-func (c *APIClient) RollbackUpgrade(ctx context.Context, upgradeID string, req *APIRollbackRequest) (*APIUpgradeStatusResponse, error) {
-	body, err := json.Marshal(req)
-	if err != nil {
-		return nil, fmt.Errorf("failed to marshal request: %w", err)
-	}
-
-	resp, err := c.doRequest(ctx, "POST", "/api/v1/stewards/upgrade/"+url.PathEscape(upgradeID)+"/rollback", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted {
-		return nil, c.parseError(resp)
-	}
-
-	// Unwrap APIResponse envelope: {"data": {...}, "timestamp": "..."}
-	var envelope struct {
-		Data json.RawMessage `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-	var result APIUpgradeStatusResponse
-	if err := json.Unmarshal(envelope.Data, &result); err != nil {
-		return nil, fmt.Errorf("failed to decode rollback data: %w", err)
 	}
 	return &result, nil
 }
@@ -2648,108 +2633,125 @@ func (c *APIClient) WebAuthnRevokeCredential(ctx context.Context, username, cred
 	return nil
 }
 
-// OsqueryCatalogParam is one parameter of an OsqueryCatalogEntry.
-type OsqueryCatalogParam struct {
-	Name          string   `json:"name"`
-	Type          string   `json:"type"`
-	AllowedValues []string `json:"allowed_values,omitempty"`
+// FleetKindColumn is one column of a fact kind.
+type FleetKindColumn struct {
+	Name        string `json:"name"`
+	Description string `json:"description"`
 }
 
-// OsqueryCatalogEntry is one catalog id and its parameter schema.
-type OsqueryCatalogEntry struct {
-	ID     string                `json:"id"`
-	Params []OsqueryCatalogParam `json:"params"`
-	// Platforms names the platforms the entry exists for; empty from an older
-	// controller.
+// FleetKind is one kind of fact that can be asked for.
+type FleetKind struct {
+	Name        string            `json:"name"`
+	Description string            `json:"description"`
+	Source      string            `json:"source"`
+	Columns     []FleetKindColumn `json:"columns"`
+	// Platforms names the platforms of a live kind.
 	Platforms []string `json:"platforms,omitempty"`
 }
 
-// ListOsqueryCatalog calls GET /api/v1/osquery/catalog.
-func (c *APIClient) ListOsqueryCatalog(ctx context.Context) ([]OsqueryCatalogEntry, error) {
-	resp, err := c.doRequest(ctx, "GET", "/api/v1/osquery/catalog", nil)
+// FleetKinds is the answer of GET /api/v1/query/kinds.
+type FleetKinds struct {
+	Kinds     []FleetKind `json:"kinds"`
+	Operators []string    `json:"operators"`
+}
+
+// FleetFilter is one filter of a question.
+type FleetFilter struct {
+	Column string `json:"column"`
+	Op     string `json:"op"`
+	Value  string `json:"value"`
+}
+
+// FleetQueryRequest is the body of POST /api/v1/query: Selector or Devices.
+type FleetQueryRequest struct {
+	Kind     string        `json:"kind"`
+	Filters  []FleetFilter `json:"filters,omitempty"`
+	Selector string        `json:"selector,omitempty"`
+	Devices  []string      `json:"devices,omitempty"`
+}
+
+// FleetDevice is the entry of one device in an answer.
+type FleetDevice struct {
+	DeviceID   string              `json:"device_id"`
+	Hostname   string              `json:"hostname"`
+	Outcome    string              `json:"outcome"`
+	ObservedAt *time.Time          `json:"observed_at,omitempty"`
+	LastSeen   *time.Time          `json:"last_seen,omitempty"`
+	Reason     string              `json:"reason,omitempty"`
+	Rows       []map[string]string `json:"rows,omitempty"`
+}
+
+// FleetSummary counts the devices of an answer.
+type FleetSummary struct {
+	Devices      int `json:"devices"`
+	WithRows     int `json:"with_rows"`
+	Answered     int `json:"answered"`
+	Partial      int `json:"partial"`
+	NotReached   int `json:"not_reached"`
+	NotAvailable int `json:"not_available"`
+	NoData       int `json:"no_data"`
+	Failed       int `json:"failed"`
+	Refused      int `json:"refused"`
+	UnknownIDs   int `json:"unknown_ids"`
+}
+
+// FleetAnswer is the answer to a question about the fleet.
+type FleetAnswer struct {
+	Kind    string        `json:"kind"`
+	Source  string        `json:"source"`
+	Columns []string      `json:"columns"`
+	AskedAt time.Time     `json:"asked_at"`
+	Summary FleetSummary  `json:"summary"`
+	Devices []FleetDevice `json:"devices"`
+}
+
+// FleetQueryKinds calls GET /api/v1/query/kinds. It also returns the data as the
+// controller sent it.
+func (c *APIClient) FleetQueryKinds(ctx context.Context) (*FleetKinds, json.RawMessage, error) {
+	var kinds FleetKinds
+	raw, err := c.fleetQueryCall(ctx, http.MethodGet, "/api/v1/query/kinds", nil, &kinds)
+	return &kinds, raw, err
+}
+
+// FleetQuery calls POST /api/v1/query. The route is Strong + presence gated; the step-up
+// relay on the client answers the challenge. It also returns the data as the controller
+// sent it.
+func (c *APIClient) FleetQuery(ctx context.Context, question FleetQueryRequest) (*FleetAnswer, json.RawMessage, error) {
+	body, err := json.Marshal(question)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to encode request: %w", err)
+	}
+	var answer FleetAnswer
+	raw, err := c.fleetQueryCall(ctx, http.MethodPost, "/api/v1/query", bytes.NewReader(body), &answer)
+	return &answer, raw, err
+}
+
+// fleetQueryCall sends one request and decodes the data of the answer into out.
+func (c *APIClient) fleetQueryCall(ctx context.Context, method, path string, body io.Reader, out any) (json.RawMessage, error) {
+	resp, err := c.doRequest(ctx, method, path, body)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, c.parseError(resp)
+		err := c.parseError(resp)
+		if resp.StatusCode == http.StatusTooManyRequests {
+			if seconds, parseErr := strconv.Atoi(resp.Header.Get("Retry-After")); parseErr == nil && seconds > 0 {
+				return nil, fmt.Errorf("%w; try again after %s", err, countOf(seconds, "second", "seconds"))
+			}
+		}
+		return nil, err
 	}
 
 	var envelope struct {
-		Data []OsqueryCatalogEntry `json:"data"`
+		Data json.RawMessage `json:"data"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		return nil, fmt.Errorf("failed to decode response: %w", err)
+	}
+	if err := json.Unmarshal(envelope.Data, out); err != nil {
 		return nil, fmt.Errorf("failed to decode response: %w", err)
 	}
 	return envelope.Data, nil
-}
-
-// OsqueryStewardResult is one steward's outcome for a catalog query.
-type OsqueryStewardResult struct {
-	StewardID string              `json:"steward_id"`
-	Rows      []map[string]string `json:"rows"`
-	Error     string              `json:"error,omitempty"`
-	// Reason says why the rows of a partial result are not complete.
-	Reason string `json:"reason,omitempty"`
-	// Outcome is answered, partial, not_connected or failed; empty from an older
-	// controller.
-	Outcome string `json:"outcome,omitempty"`
-	// LastSeen is the steward's last check-in; set only on not_connected, and
-	// absent when the steward has never checked in.
-	LastSeen *time.Time `json:"last_seen,omitempty"`
-}
-
-// OsquerySummary is the per-query outcome count the controller reports.
-type OsquerySummary struct {
-	Matched      int        `json:"matched"`
-	Answered     int        `json:"answered"`
-	Partial      int        `json:"partial"`
-	NotConnected int        `json:"not_connected"`
-	Failed       int        `json:"failed"`
-	QueriedAt    *time.Time `json:"queried_at,omitempty"`
-}
-
-// OsqueryQueryResult is the decoded response of POST /api/v1/osquery/query.
-// Summary is nil when the controller sent none (an older controller).
-type OsqueryQueryResult struct {
-	Summary *OsquerySummary        `json:"summary,omitempty"`
-	Results []OsqueryStewardResult `json:"results"`
-}
-
-// QueryOsquery calls POST /api/v1/osquery/query. The route is Strong + presence
-// gated; the step-up relay on the client answers the challenge.
-func (c *APIClient) QueryOsquery(ctx context.Context, catalogID string, params map[string]string, selector string) (*OsqueryQueryResult, error) {
-	if params == nil {
-		params = map[string]string{}
-	}
-	body, err := json.Marshal(map[string]interface{}{
-		"catalog_id": catalogID,
-		"params":     params,
-		"selector":   selector,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("failed to encode request: %w", err)
-	}
-	resp, err := c.doRequest(ctx, "POST", "/api/v1/osquery/query", bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, c.parseError(resp)
-	}
-
-	var envelope struct {
-		Data OsqueryQueryResult `json:"data"`
-		OsqueryQueryResult
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
-		return nil, fmt.Errorf("failed to decode response: %w", err)
-	}
-	if envelope.Data.Results != nil || envelope.Data.Summary != nil {
-		return &envelope.Data, nil
-	}
-	return &envelope.OsqueryQueryResult, nil
 }

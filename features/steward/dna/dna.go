@@ -353,7 +353,7 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 	// before it, so the first run does not repeat them.
 	c.firstHardwareRead()
 	c.firstNetworkRead()
-	c.maybeStartSlowCollection()
+	c.maybeStartSlowCollection(time.Now())
 
 	attributes := c.gatherAttributes(ctx)
 
@@ -487,22 +487,22 @@ func (c *Collector) Stop() {
 // maybeStartSlowCollection starts a slow collection goroutine when none is
 // running, the collector has not been stopped, and either none has been
 // attempted yet or the slow-collection interval has elapsed since the last
-// attempt started. It never blocks.
+// attempt started. at is the time of this attempt. It never blocks.
 //
 // The goroutine's context is bounded by slowCollectionTimeout and derives from
 // the collector's stop context, not from the caller's, so the run outlives a
 // short-lived Collect context but ends when Stop is called.
-func (c *Collector) maybeStartSlowCollection() {
+func (c *Collector) maybeStartSlowCollection(at time.Time) {
 	c.slowStateMu.Lock()
 	if c.slowRunning || c.stopCtx.Err() != nil ||
-		(c.slowAttempted && !c.dueEveryInterval(c.slowLastAttempt)) {
+		(c.slowAttempted && !c.dueEveryInterval(c.slowLastAttempt, at)) {
 		c.slowStateMu.Unlock()
 		return
 	}
 	first := !c.slowAttempted
 	c.slowRunning = true
 	c.slowAttempted = true
-	c.slowLastAttempt = time.Now()
+	c.slowLastAttempt = at
 	c.slowStateMu.Unlock()
 
 	bgCtx, bgCancel := context.WithTimeout(c.stopCtx, slowCollectionTimeout)
@@ -514,22 +514,24 @@ func (c *Collector) maybeStartSlowCollection() {
 
 // StartBackgroundRun starts a background run when one is due, and does not wait for
 // it. A caller that wants the facts of a due run in its next Collect calls this
-// first and waits on BackgroundRuns. Before the first Collect it does nothing: that
-// one reads facts of its own before it starts the first run.
-func (c *Collector) StartBackgroundRun() {
+// first and waits on BackgroundRuns. scheduled is when the caller's own schedule
+// fired. The run counts as started then, so work of varying length before the call
+// does not make a caller with a fixed schedule skip a run. Before the first Collect
+// it does nothing: that one reads facts of its own before it starts the first run.
+func (c *Collector) StartBackgroundRun(scheduled time.Time) {
 	c.slowStateMu.Lock()
 	collected := c.slowAttempted
 	c.slowStateMu.Unlock()
 	if collected {
-		c.maybeStartSlowCollection()
+		c.maybeStartSlowCollection(scheduled)
 	}
 }
 
-// dueEveryInterval reports whether a read last made at last is due again. It is
+// dueEveryInterval reports whether a read last made at last is due again at now. It is
 // due slightly before the slow-collection interval is over.
-func (c *Collector) dueEveryInterval(last time.Time) bool {
+func (c *Collector) dueEveryInterval(last, now time.Time) bool {
 	slack := min(maxScheduleSlack, c.slowInterval/30)
-	return time.Since(last) >= c.slowInterval-slack
+	return now.Sub(last) >= c.slowInterval-slack
 }
 
 // BackgroundRuns reports on the background runs, as one consistent snapshot.
@@ -1062,17 +1064,25 @@ func (c *Collector) firstNetworkRead() {
 }
 
 // refreshNetwork re-reads the network facts in a background run and replaces the
-// cached set as a whole. The first run follows right after the first read, so it
+// cached set as a whole, unless the read failed. The first run follows right after the first read, so it
 // does not read them again.
 func (c *Collector) refreshNetwork(ctx context.Context, first bool) {
 	if first {
 		return
 	}
 	read := c.readNetwork(ctx)
-	if ctx.Err() != nil {
+	if ctx.Err() != nil || c.lostPrimaryMAC(read) {
 		return
 	}
 	c.keepNetwork(read)
+}
+
+// lostPrimaryMAC reports whether read has no primary MAC address although the cached
+// facts have one. The interfaces were not read then, and the system ID needs it.
+func (c *Collector) lostPrimaryMAC(read map[string]string) bool {
+	c.netMu.RLock()
+	defer c.netMu.RUnlock()
+	return read["primary_mac"] == "" && c.netCache["primary_mac"] != ""
 }
 
 func (c *Collector) keepNetwork(read map[string]string) {

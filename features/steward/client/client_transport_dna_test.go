@@ -99,7 +99,7 @@ func newClientWithOfflineQueue(t *testing.T) (*TransportClient, *OfflineQueue) {
 		heartbeatStop:      make(chan struct{}),
 		convergenceStop:    make(chan struct{}),
 		convergeIntervalCh: make(chan struct{}, 1),
-		runEnded:           make(chan struct{}, 1),
+		runEnded:           make(chan time.Time, 1),
 		factSenderStop:     make(chan struct{}),
 		convergeInterval:   30 * time.Minute,
 		offlineQueue:       q,

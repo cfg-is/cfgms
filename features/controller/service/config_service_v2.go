@@ -65,8 +65,8 @@ func (e *ValidationFailedError) Error() string {
 // clusterRegistryAdapter adapts *ControllerService to the clusterMembership interface
 // expected by pkg/config.InheritanceResolver. It builds a fresh Registry snapshot on
 // each MemberClusters call from the controller's live in-memory steward state, which
-// reflects the DNA fragments each steward last sent, at the end of a convergence run
-// (default every 30 min — eventually consistent by design; see Issue #2425 Out of Scope).
+// reflects the DNA fragments each steward last sent, at the latest at the end of the
+// convergence run after a change (default every 30 min — eventually consistent by design; see Issue #2425 Out of Scope).
 type clusterRegistryAdapter struct {
 	controllerSvc *ControllerService
 	configStore   cfgconfig.ConfigStore // the store the resolver reads cluster-policies from
@@ -239,7 +239,7 @@ type roleConfigAdapter struct {
 // (roleSteward). It is an error too when this node does not know the DNA or the tags that
 // decide whether a role applies (roleApplies).
 // DNA currency: os/arch/runtime_os are eventually-consistent (steward-reported, sent
-// after a convergence run; default every 30 min); tags are always-current (controller store, updated
+// at the latest after the convergence run that follows a change; default every 30 min); tags are always-current (controller store, updated
 // on each tag admin call). Dynamic-attribute correctness is tracked by epic #2520 — do
 // not block on it.
 func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID string) ([]config.RoleFragment, error) {

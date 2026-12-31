@@ -1345,7 +1345,7 @@ func TestCollect_StoppedRunStoresNothingAndIsNotCounted(t *testing.T) {
 		s.hardware.mu.Unlock()
 
 		time.Sleep(time.Hour)
-		c.maybeStartSlowCollection()
+		c.maybeStartSlowCollection(time.Now())
 		synctest.Wait()
 		ended, running, _ := c.BackgroundRuns()
 		require.True(t, running)
@@ -1577,7 +1577,7 @@ func TestStartBackgroundRun_DoesNothingBeforeTheFirstCollect(t *testing.T) {
 		s := newScheduleSources(t)
 		c := s.collector(t)
 
-		c.StartBackgroundRun()
+		c.StartBackgroundRun(time.Now())
 		synctest.Wait()
 
 		assertBackgroundRuns(t, c, 0, false)
@@ -1594,15 +1594,56 @@ func TestStartBackgroundRun_StartsARunOnlyWhenDue(t *testing.T) {
 		assertBackgroundRuns(t, c, 1, false)
 
 		time.Sleep(28 * time.Minute)
-		c.StartBackgroundRun()
+		c.StartBackgroundRun(time.Now())
 		synctest.Wait()
 		assertBackgroundRuns(t, c, 1, false)
 
 		time.Sleep(time.Minute)
-		c.StartBackgroundRun()
+		c.StartBackgroundRun(time.Now())
 		synctest.Wait()
 		assertBackgroundRuns(t, c, 2, false)
 		assert.EqualValues(t, 2, s.software.slowRuns.Load())
+	})
+}
+
+func TestCollect_FailedNetworkReadKeepsTheNetworkFacts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t)
+		id := collectDNA(t, c).Id
+		synctest.Wait()
+		mac := c.RawAttributes(t.Context())["primary_mac"]
+		require.NotEmpty(t, mac)
+
+		s.network.NetworkCollector = dnasnapshot.NewNetworkCollector(map[string]string{"dns_servers": "192.0.2.1"})
+		time.Sleep(30 * time.Minute)
+		c.StartBackgroundRun(time.Now())
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 2, false)
+
+		assert.Equal(t, mac, c.RawAttributes(t.Context())["primary_mac"])
+		assert.Equal(t, id, collectDNA(t, c).Id, "the system ID stays the same")
+	})
+}
+
+func TestStartBackgroundRun_CountsFromTheScheduledTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t)
+		collectDNA(t, c)
+		synctest.Wait()
+
+		time.Sleep(30 * time.Minute)
+		scheduled := time.Now()
+		time.Sleep(5 * time.Minute) // the caller's own work
+		c.StartBackgroundRun(scheduled)
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 2, false)
+
+		time.Sleep(25 * time.Minute)
+		c.StartBackgroundRun(scheduled.Add(30 * time.Minute))
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 3, false)
 	})
 }
 
@@ -1615,8 +1656,8 @@ func TestStartBackgroundRun_NeverRunsTwoAtOnce(t *testing.T) {
 		synctest.Wait()
 
 		time.Sleep(time.Minute) // due again, with the first run still held
-		c.StartBackgroundRun()
-		c.StartBackgroundRun()
+		c.StartBackgroundRun(time.Now())
+		c.StartBackgroundRun(time.Now())
 		synctest.Wait()
 		assertBackgroundRuns(t, c, 0, true)
 		assert.EqualValues(t, 1, s.software.slowRuns.Load())
@@ -1636,7 +1677,7 @@ func TestStartBackgroundRun_DoesNothingAfterStop(t *testing.T) {
 		c.Stop()
 
 		time.Sleep(time.Minute)
-		c.StartBackgroundRun()
+		c.StartBackgroundRun(time.Now())
 		synctest.Wait()
 
 		assertBackgroundRuns(t, c, 1, false)

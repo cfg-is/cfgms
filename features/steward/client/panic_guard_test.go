@@ -67,7 +67,7 @@ func newGuardClient(t *testing.T) (*TransportClient, *heartbeatCapture) {
 		heartbeatStop:      make(chan struct{}),
 		convergenceStop:    make(chan struct{}),
 		factSenderStop:     make(chan struct{}),
-		runEnded:           make(chan struct{}, 1),
+		runEnded:           make(chan time.Time, 1),
 		convergeIntervalCh: make(chan struct{}, 1),
 		convergeInterval:   10 * time.Millisecond,
 		logger:             logging.NewNoopLogger(),

@@ -23,7 +23,7 @@ var retiredConfigKeyReport struct {
 
 // reportRetiredConfigKeys tells the controller and the local log which retired
 // keys the loaded file has. It does nothing once a link has accepted the report;
-// until then each new link tries again.
+// until then each new client tries again.
 func reportRetiredConfigKeys(tc *client.TransportClient, logger logging.Logger) {
 	retiredConfigKeyReport.Lock()
 	defer retiredConfigKeyReport.Unlock()

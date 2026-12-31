@@ -3,6 +3,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -149,7 +150,7 @@ func TestRetiredKey_WindowsLineEndings(t *testing.T) {
 	requireSameAsWithout(t, crlf(retiredBlock("  dna_refresh_interval: 30m\n")), crlf(retiredBlock("")))
 }
 
-func TestRetiredKey_AnchorOnRemovedValueMovesToFirstAlias(t *testing.T) {
+func TestRetiredKey_AliasOfTheRemovedValueKeepsIt(t *testing.T) {
 	const resources = `resources:
   - name: r1
     module: file
@@ -183,6 +184,62 @@ func TestRetiredKey_AliasMergeThatHoldsTheKey(t *testing.T) {
 	assert.Equal(t, "30m", cfg.Resources[0].Config["dna_refresh_interval"], "the anchored mapping elsewhere is unchanged")
 }
 
+// A mapping that holds the key can supply the settings through aliases and merges at
+// any level. want is the same file without the key.
+func TestRetiredKey_SharedMappings(t *testing.T) {
+	const shared = "resources:\n  - name: r1\n    module: file\n    config:\n"
+	for name, tc := range map[string]struct{ with, without string }{
+		"whole section through a top-level merge": {
+			shared + "      s: &s {steward: {dna_refresh_interval: 30m, id: s1}}\n<<: *s\n",
+			shared + "      s: &s {steward: {dna_refresh_interval: 30m, id: s1}}\nsteward: {id: s1}\n",
+		},
+		"section is an alias of a mapping with a merge": {
+			shared + "      m: &m {dna_refresh_interval: 30m, id: s1}\n      s: &s {<<: *m, converge_interval: 15m}\nsteward: *s\n",
+			shared + "      m: &m {dna_refresh_interval: 30m, id: s1}\n      s: &s {<<: *m, converge_interval: 15m}\nsteward: {id: s1, converge_interval: 15m}\n",
+		},
+		"anchor name used again after the shared mapping": {
+			shared + "      base: &m {dna_refresh_interval: 30m, remote_terminal: {enabled: &x true}}\n      off: &x false\n" +
+				"steward:\n  id: s1\n  <<: *m\n  script_signing: {allow_public_ca: *x}\n",
+			shared + "      base: &m {dna_refresh_interval: 30m, remote_terminal: {enabled: &x true}}\n      off: &x false\n" +
+				"steward:\n  id: s1\n  remote_terminal: {enabled: true}\n  script_signing: {allow_public_ca: *x}\n",
+		},
+		"anchor name used again inside the value": {
+			shared + "      off: &x false\nsteward:\n  id: s1\n  dna_refresh_interval: {a: &y true}\n  remote_terminal: {enabled: *x}\n",
+			shared + "      off: &x false\nsteward:\n  id: s1\n  remote_terminal: {enabled: false}\n",
+		},
+	} {
+		t.Run(name, func(t *testing.T) { requireSameAsWithout(t, tc.with, tc.without) })
+	}
+}
+
+// The work must grow with the size of the file, not with the number of its aliases
+// times the size of what they name.
+func TestRetiredKey_ManyAliasesAndReferences(t *testing.T) {
+	const aliases = 4000
+	cfg, _, err := loadText(t, "resources:\n  - name: r1\n    module: file\n    config: &m {dna_refresh_interval: 30m, id: \""+
+		strings.Repeat("s", 32000)+"\"}\nsteward:\n  <<: ["+strings.Repeat("*m, ", aliases)+"]\n")
+	require.NoError(t, err)
+	assert.Len(t, cfg.Steward.ID, 32000)
+	assert.Len(t, DroppedRetiredKeys(), 1)
+
+	t.Setenv("CFGMS_TEST_RETIRED_SET", "v")
+	cfg, _, err = loadText(t, "steward:\n  id: s1\n  dna_refresh_interval: 30m\nresources:\n  - name: r1\n    module: file\n    config:\n      a: \""+
+		strings.Repeat("$CFGMS_TEST_RETIRED_SET ", 20000)+"\"\n")
+	require.NoError(t, err)
+	assert.Equal(t, strings.Repeat("v ", 20000), cfg.Resources[0].Config["a"])
+}
+
+// A default can hold a quote or a bracket, so the file can parse another way once it
+// is expanded. Then an unset variable could reach another setting unnoticed.
+func TestRetiredKey_ReferenceThatLeavesTheValueIsRefused(t *testing.T) {
+	const unset = "CFGMS_TEST_RETIRED_UNSET"
+	require.NoError(t, os.Unsetenv(unset))
+	content := "steward:\n  id: ${" + unset + ":-\"a}\n  dna_refresh_interval: \"\n  converge_interval: ${" + unset + "}\"\n"
+	_, _, err := loadText(t, content)
+	require.ErrorContains(t, err, "used outside that setting")
+	assert.Empty(t, DroppedRetiredKeys())
+}
+
 func TestRetiredKey_UnsetVariableInTheValueDoesNoHarm(t *testing.T) {
 	const unset = "CFGMS_TEST_RETIRED_UNSET"
 	require.NoError(t, os.Unsetenv(unset))
@@ -207,6 +264,37 @@ func TestRetiredKey_UnsetVariableInTheValueDoesNoHarm(t *testing.T) {
 			"steward: {id: s1, dna_refresh_interval: ${"+unset+"}}\n",
 			"steward: {id: s1}\n")
 	})
+}
+
+// A reference that is not closed runs to the next brace of the file. The settings
+// between the two stay in force.
+func TestRetiredKey_UnclosedReferenceKeepsTheSettingsAfterIt(t *testing.T) {
+	const unset = "CFGMS_TEST_RETIRED_UNSET"
+	require.NoError(t, os.Unsetenv(unset))
+
+	const settings = "  module_trust:\n    mode: strict\n  remote_terminal:\n    enabled: false\n  # end }\n"
+	requireSameAsWithout(t,
+		"steward:\n  id: s1\n  dna_refresh_interval: ${"+unset+":-30m\n"+settings,
+		"steward:\n  id: s1\n"+settings)
+
+	requireSameAsWithout(t,
+		"steward: {id: s1, dna_refresh_interval: ${"+unset+":-30m, observe_sweep_n: 3}}\n",
+		"steward: {id: s1, observe_sweep_n: 3}\n")
+}
+
+// The decoder limits how far a small file can grow through its aliases.
+func TestRetiredKey_AliasesThatMultiplyAreRefused(t *testing.T) {
+	var file strings.Builder
+	file.WriteString("steward:\n  dna_refresh_interval:\n    a0: &a0 {dna_refresh_interval: 1, id: x}\n")
+	for level := 1; level <= 8; level++ {
+		below := strings.Repeat(fmt.Sprintf("*a%d, ", level-1), 9)
+		fmt.Fprintf(&file, "    a%d: &a%d {dna_refresh_interval: 1, <<: [%s]}\n", level, level, below)
+	}
+	file.WriteString("  <<: *a8\n")
+
+	_, _, err := loadText(t, file.String())
+
+	require.ErrorContains(t, err, "excessive aliasing")
 }
 
 func TestRetiredKey_UnsetVariableElsewhereIsRefused(t *testing.T) {
@@ -237,10 +325,11 @@ func TestRetiredKey_FileThatDoesNotParse(t *testing.T) {
 
 func TestRetiredKey_SelfReferencesDoNotHang(t *testing.T) {
 	for name, content := range map[string]string{
-		"merge of itself":        "steward: &s\n  <<: *s\n",
-		"value holds itself":     "steward:\n  dna_refresh_interval: &v [*v]\n",
-		"restored into resource": "steward:\n  dna_refresh_interval: &v [*v]\nresources:\n  - name: r1\n    module: file\n    config: {a: *v}\n",
-		"merge inside removed":   "steward:\n  dna_refresh_interval: &m {<<: *m}\n  <<: *m\n",
+		"merge of itself":                    "steward: &s\n  <<: *s\n",
+		"value holds itself":                 "steward:\n  dna_refresh_interval: &v [*v]\n",
+		"restored into resource":             "steward:\n  dna_refresh_interval: &v [*v]\nresources:\n  - name: r1\n    module: file\n    config: {a: *v}\n",
+		"removed value inside its own merge": "steward:\n  dna_refresh_interval: &v {t: &t {dna_refresh_interval: 1, k: *v}}\n  <<: *t\n",
+		"merge inside removed":               "steward:\n  dna_refresh_interval: &m {<<: *m}\n  <<: *m\n",
 	} {
 		t.Run(name, func(t *testing.T) {
 			assert.NotPanics(t, func() { _, _, _ = loadText(t, content) })

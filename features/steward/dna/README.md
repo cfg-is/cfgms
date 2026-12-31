@@ -31,9 +31,11 @@ background run, so `host:os` has no `os` until the first run has ended.
 channel that closes when the next one ends. A caller that remembers the number it saw last
 misses no end, and several callers can wait at the same time.
 
-`StartBackgroundRun()` starts a run that is due, without a collection. The steward calls it at
-the end of each convergence run, waits for the end of the run it started, and only then calls
-`Collect`: so the facts of that run are in the same message as the others. See
+`StartBackgroundRun(scheduled)` starts a run that is due, without a collection. `scheduled` is
+the time from which the next one is counted. A connected steward calls it at the end of each
+convergence run with the time of that run's tick, waits for the end of the background run, at most
+5 minutes, and then calls `Collect`: so when the run ends in that time, the facts of both are in
+one message. See
 [the clock of the stored facts](../../../docs/architecture/steward-operating-model.md#the-clock-of-the-stored-facts).
 
 **What a failed read keeps.**
@@ -48,6 +50,7 @@ the end of each convergence run, waits for the end of the run it started, and on
   answer; the first read then sets a default (`none`, `baremetal`, `false`), a later one keeps
   the last value. A later read has 2 minutes. One that runs out of them changes nothing, and
   the next one comes a hardware interval later.
+- Network: a later read without a primary MAC address, when the last one had one, changes nothing.
 - A background run that its 5-minute limit ends keeps the previous software and security
   results, and the next one starts one interval later. The installed programs and the
   network facts are kept as soon as they are read. The first run is kept with the facts it has.

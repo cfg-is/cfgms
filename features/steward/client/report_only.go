@@ -91,6 +91,15 @@ func hostFactsOnly(c DNACollector) DNACollector {
 	return c
 }
 
+// linkCollector returns collector as this client may read it now, and whether the
+// client is report-only.
+func (c *TransportClient) linkCollector(collector DNACollector) (DNACollector, bool) {
+	if c.reportOnly.Load() {
+		return hostFactsOnly(collector), true
+	}
+	return collector, false
+}
+
 // offlineQueueStorage returns the directory and secret store the offline queue
 // persists with. A report-only link writes nothing to disk: its queue is in
 // memory whatever the configuration says.
@@ -441,12 +450,13 @@ func (c *TransportClient) announceReportOnlyLink(ctx context.Context) {
 	})
 }
 
-// StartDNAInventoryLoop is the out-only DNA loop: it publishes the host-fact
-// inventory now, again after each background run of the collector if a fragment
-// differs by then, and on an interval of its own, because a report-only link has no
-// convergence run. It applies nothing it receives.
+// StartDNAInventoryLoop is the out-only DNA loop: it reads the host-fact inventory
+// now, after each background run of the collector, and on an interval of its own,
+// because a report-only link has no convergence run. It publishes when a fragment
+// differs from the last publish. It applies nothing it receives.
 // It returns a channel that is closed when the loop has ended.
 func (c *TransportClient) StartDNAInventoryLoop(ctx context.Context) <-chan struct{} {
+	c.inventoryLoop.Store(true)
 	sender := c.newFactSender()
 	sender.every = sender.timing.reportOnlyInterval
 	done := make(chan struct{})
@@ -456,6 +466,13 @@ func (c *TransportClient) StartDNAInventoryLoop(ctx context.Context) <-chan stru
 		sender.run(ctx)
 	}()
 	return done
+}
+
+// ensureDNAInventoryLoop starts the inventory loop unless it was started before.
+func (c *TransportClient) ensureDNAInventoryLoop(ctx context.Context) {
+	if c.inventoryLoop.CompareAndSwap(false, true) {
+		c.StartDNAInventoryLoop(ctx)
+	}
 }
 
 // lockdownWatchingClient reports every error from FetchModuleBundle, including

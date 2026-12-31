@@ -9,7 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- The controller stores the boot time of a device, as `boot_time` in `host:os` (Epic #7423).
 - `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
   module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
   account on Linux, and the installer registration on Windows and macOS. The device's identity goes
@@ -47,7 +46,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   attributes `installed_program_count` and `installed_programs_sample`.
 - Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
   open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
-  /api/v1/osquery/query`, `cfg osquery query` and the web page show the rows. Before, no steward
+  /api/v1/osquery/query` shows the rows. Before, no steward
   opened the stream and every steward was `not_connected`. A steward runs one query at a time and at
   most 30 in a minute, and ends its stream after 120 requests in a minute. An answer over 5000 rows or
   4 MiB is cut and has the new outcome `partial` with a `reason`, and the summary has a `partial`
@@ -80,7 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   query sets and the query limit of the caller's roles, and stores a `fleet.question` audit
   record before anything is read or asked. `GET /api/v1/query/kinds` lists what the caller may
   ask. People and agent accounts only. `POST /api/v1/osquery/query` does not use the sets or the
-  limit. The web page and `cfg` do not use the new routes yet.
+  limit. `cfg query` and `cfg query kinds` take the place of `cfg osquery query` and
+  `cfg osquery catalog`: one table of all rows, the devices without a whole answer listed by
+  outcome, and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
+  place of `/osquery` and narrows an answer in the same way.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such
@@ -331,15 +333,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- What the controller stores about a connected steward follows one clock, the convergence run
-  (Epic #7423). At the end of each run the steward reads what can change on the device and sends what
-  changed in one message; before, a change could wait up to 90 minutes for a separate DNA refresh.
-  Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
-  steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
-  `cpu_count` is the number of processors of the system, no longer of the steward's process.
-- `steward.dna_refresh_interval` is retired (Epic #7423). A steward ignores it in its local file and
-  reports the path of the file once per start. Nobody has to act; an admin can delete the line at any
-  time.
+- The controller refuses an installer upload for any tenant but the root tenant with
+  `403 INSTALLER_UPLOAD_ROOT_ONLY` (Issue #7458). The public download serves only the root
+  tenant's installers, so such an upload was stored and never served. Listing, reading and
+  deleting what a tenant stored before still work.
 - The controller removes a historical DNA record of a device when it is older than 90 days, or when
   the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
   same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
@@ -460,6 +457,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoint is not killed. A relay grant stored before this release has no origin and is
   refused; a run with no origin to check (the registration workflow, a credential with no account
   or key record) gets no relay access (Epic #6900).
+- What the controller stores about a connected steward follows one clock, the convergence run
+  (Epic #7423). At the end of each run the steward reads what can change on the device and sends
+  its facts in one message when one changed; before, with the default intervals, a change could wait up
+  to 90 minutes for a separate DNA refresh.
+  Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
+  steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
+  `cpu_count` is the number of processors of the system, no longer of the steward's process.
+- `steward.dna_refresh_interval` is retired (Epic #7423). A steward ignores it in its local file and,
+  when it is connected to a controller, reports the path of the file once per start. Nobody has to
+  act; an admin can delete the setting at any time.
 - **Breaking:** a workflow version whose permission list no person set (git sync, MSP share-down,
   import, never edited, or content changed after its list was set) runs only script steps and
   control flow. Its `task`, `http`, `api`, `webhook`, `notify`, `approval`, child-workflow,
@@ -852,7 +859,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   counts and the total memory in its DNA (Epic #6542). On a Windows host with more than one
   processor socket the core counts are the sum over all sockets, and with `wmic` the processor
   manufacturer and the clock speed are no longer exchanged. With `wmic`, a comma in the
-  processor or BIOS texts or in the manufacturer or model of the computer no longer moves values into
+  processor, BIOS or baseboard texts or in the manufacturer or model of the computer no longer moves values into
   other attributes. Windows and macOS devices report the
   serial number of the machine (`system_serial_number`), and macOS devices the manufacturer
   (`system_manufacturer`). `system_serial_number` is left out when it holds only

@@ -853,7 +853,7 @@ When the controller stops, it cancels a running cycle and waits for it before it
 The tag store (`features/controller/tagstore`) provides a durable store of operator-assigned tags keyed by steward ID.
 
 **Why a separate store — not DNA attributes:**
-The controller replaces a steward's DNA wholesale on every DNA update that the steward sends, after a convergence run that found a change for example (`SyncDNA` in `controller_service.go`). Any tag written into the DNA record would be clobbered by the next update. The tag store is the clobber-proof source of truth for controller-owned metadata. (`DNA.Attributes` — the legacy flat map that was the prior candidate for in-band tag storage — was retired in Issue #3331; DNA now carries only `DNA.Fragments`.)
+The controller replaces a steward's DNA wholesale on every DNA update that it accepts from the steward, after a convergence run that found a change for example (`SyncDNA` in `controller_service.go`). Any tag written into the DNA record would be clobbered by the next update. The tag store is the clobber-proof source of truth for controller-owned metadata. (`DNA.Attributes` — the legacy flat map that was the prior candidate for in-band tag storage — was retired in Issue #3331; DNA now carries only `DNA.Fragments`.)
 
 **Invariant:** Admin sets tags here; a DNA update never touches this store. Tags survive controller restarts and DNA updates.
 

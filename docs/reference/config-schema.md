@@ -570,7 +570,7 @@ acts on each key.
 | `logging` | object | see [`steward.logging`](#stewardlogging) | optional | steward | Log verbosity |
 | `error_handling` | object | see [`steward.error_handling`](#stewarderror_handling) | optional | steward | Per-condition error response policies |
 | `secrets` | object | see [`steward.secrets`](#stewardsecrets) | optional | steward | Secret store configuration |
-| `converge_interval` | duration string | `"30m"` | optional | steward | How often the steward re-converges desired state (`GetConvergeInterval`). It is also the clock of the stored facts: a connected steward reads what can change on the device at the end of each run and sends what changed (see the [Steward Operating Model](../architecture/steward-operating-model.md#the-clock-of-the-stored-facts)). |
+| `converge_interval` | duration string | `"30m"` | optional | steward | How often the steward re-converges desired state (`GetConvergeInterval`). It is also the clock of the stored facts: a connected steward reads what can change on the device at the end of each run and sends its facts when one changed (see the [Steward Operating Model](../architecture/steward-operating-model.md#the-clock-of-the-stored-facts)). |
 | `script_signing` | object | see [`steward.script_signing`](#stewardscript_signing) | optional | steward, controller | Script signature policy and trusted key allowlist. The controller merges parent and child tenant values (`MergeScriptSigningConfig`). |
 | `module_trust` | object | see [`steward.module_trust`](#stewardmodule_trust) | optional | steward | Module bundle trust policy. **Security control:** bounds what a compromised controller or admin can push to the endpoint. |
 | `signed_command_replay_window` | duration | `5m` (zero applies `features/steward/commands/handler.go` `defaultReplayWindow`) | optional | steward | Max age of an accepted signed command timestamp; shorter is stricter replay protection |
@@ -826,9 +826,10 @@ A retired key is a setting that no longer exists (`features/config/stewardtypes/
 
 A steward whose local file still has the key loads the file as if the key were not there: the
 value has no effect whatever it is, and a variable that only the value uses need not be set.
-The steward never changes the file. Once per start it sends one log entry to the controller,
-and writes one to its own log, with the key and the path of the file. Nobody has to act; the
-line can be deleted at any time. Only the exact path is retired: the same name in another place
+The steward never changes the file. When it has a link to a controller, it reports the key once
+per start: one log entry to the controller and one in its own log, with the key and the path of
+the file. A standalone steward ignores the key without a report. Nobody has to act; the setting
+can be deleted at any time, unless another setting refers to an anchor in its value. Only the exact path is retired: the same name in another place
 is refused like any unknown key.
 
 The controller accepts an uploaded configuration that has the key, does not store the key, and

@@ -468,8 +468,11 @@ level, when the configured SQLite file exists and may hold such legacy records.
 
 ### Rollback
 
-`POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` requires an explicit `version` field
-(named target, not most-recent). The rollback is a dispatch-equivalent action: it looks up the
+`POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` takes an optional `version` field, the target
+version. When an `UpgradeRecord` is created, the version its steward last reported running is stored
+in it (`PreviousVersion`, empty when the controller knows no valid one). A request without `version`
+targets the previous version of the named record; when that is empty, or the same version the record
+dispatched, the answer is 400 `MISSING_VERSION`. The rollback is a dispatch-equivalent action: it looks up the
 original steward, fetches the target-version blob (must be approved), creates a new `UpgradeRecord`,
 and fans out `CommandPushStewardBinary`. Requires `installer:dispatch:steward` permission.
 

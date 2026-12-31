@@ -972,9 +972,9 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 	// converge_interval from it and resets the ticker accordingly.
 	// sync_config commands from the controller also trigger immediate
 	// convergence as an out-of-band optimization on top of the schedule.
-	// The loop also reads the facts of the device after each run, and when the
-	// background read ends that the publish above has started: the snapshot
-	// published there can lack its facts.
+	// With the loop starts the fact sender, which reads the facts of the device after
+	// each run, and when the background read ends that the publish above has started:
+	// the snapshot published there can lack its facts.
 	transportCl.StartConvergenceLoop(runCtx)
 
 	// Keep the client certificate current for as long as the process runs:
@@ -3803,8 +3803,8 @@ func (a *dnaCollectorAdapter) BackgroundRuns() (ended uint64, running bool, next
 }
 
 // StartBackgroundRun starts a background run that is due (dna.Collector.StartBackgroundRun).
-func (a *dnaCollectorAdapter) StartBackgroundRun() {
-	a.collector.StartBackgroundRun()
+func (a *dnaCollectorAdapter) StartBackgroundRun(scheduled time.Time) {
+	a.collector.StartBackgroundRun(scheduled)
 }
 
 // setModuleDNASource wires the module DNA producer after construction. Thread-safe:
