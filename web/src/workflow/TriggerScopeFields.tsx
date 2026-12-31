@@ -27,8 +27,9 @@ export const GRANT_HELP =
   'A grant starts only a version that is approved for automation, and the run acts with the permission list of that version. The grant must reach every tenant the trigger runs in.'
 const ROOT_ONLY =
   'From the root tenant, or with a root-scoped account, a trigger runs only in its own tenant.'
-const READ_ONLY_SCOPE =
-  'Where this trigger runs is kept as it is. To change it, use the Triggers page (All triggers in the workflow list); that needs the list of your tenants.'
+const KEPT_SCOPE = 'Where this trigger runs is kept as it is.'
+const SCOPE_ELSEWHERE = `${KEPT_SCOPE} To change it, use the Triggers page (All triggers in the workflow list).`
+const SCOPE_NEEDS_LIST = `${KEPT_SCOPE} To change it, the list of the tenants below yours is needed, and it could not be read.`
 const GRANTS_UNAVAILABLE = 'The automation grants could not be listed, so the trigger runs as you.'
 const GRANT_CHECKING = 'The automation grant is still being checked. Wait a moment, then save.'
 const GRANTS_UNCHECKED = 'Automation grants could not be read. The trigger stays bound to its current grant.'
@@ -60,6 +61,15 @@ export interface TenantChooser {
   available: boolean
   /** The tenant list is still loading: the control and the save wait. */
   loading: boolean
+  /** The tenant list could not be read here. */
+  failed?: boolean
+}
+
+/* Why the scope shown is read-only, and what changes it. */
+function readOnlyHelp(mode: string, chooser: TenantChooser, rootOnly: boolean): string {
+  if (rootOnly) return ROOT_ONLY
+  if (!KNOWN_MODES.has(mode)) return KEPT_SCOPE
+  return chooser.failed === true ? SCOPE_NEEDS_LIST : SCOPE_ELSEWHERE
 }
 
 /* The scope can be edited here: a tenant list is loaded and the stored mode is known. */
@@ -258,7 +268,7 @@ export default function TriggerScopeFields({
               {scopeText(value.scope)}
             </span>
             <span className="mut" data-testid={`${testPrefix}-runs-in-readonly-help`}>
-              {rootOnly ? ROOT_ONLY : READ_ONLY_SCOPE}
+              {readOnlyHelp(value.scope.mode, chooser, rootOnly)}
             </span>
           </>
         ) : (
