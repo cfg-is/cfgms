@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A steward that registered but never opened its control connection says so (Epic #7531):
   `cfg steward list`, `cfg steward status`, the web console and the API show it as never connected,
-  with the time it registered and how long it has waited. The state goes away when it connects.
+  with the time it registered and how long it has waited. While HTTPS reaches the controller, the
+  steward reports why its control connection fails, for example a port that does not answer, and
+  that reason shows with the time of the last attempt. State and reason go away when it connects.
 - `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
   module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
   account on Linux, and the installer registration on Windows and macOS. The device's identity goes
