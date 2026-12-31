@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"net/http"
 	"os"
@@ -116,6 +117,7 @@ import (
 	dbprovider "github.com/cfgis/cfgms/pkg/storage/providers/database"    // Postgres-backed stores; used by initializeSessionStore in cluster mode (Issue #2775)
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/flatfile"             // register flatfile provider for OSS composite manager
 	sqliteprovider "github.com/cfgis/cfgms/pkg/storage/providers/sqlite"  // register sqlite provider
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 	"github.com/cfgis/cfgms/pkg/version"
@@ -257,7 +259,7 @@ type Server struct {
 	relaySources            relaySources                             // signer, signing versions and term source the relay handler shares with the dispatcher
 	relayHandler            *api.RelayHandler                        // serves script API relay requests on the node holding the steward's session; nil without transport or run manager
 	runManager              *controllerrun.Manager                   // Issue #1673: run/job tracking (must be closed on Stop to release SQLite handle)
-	tagStore                *tagstore.Store                          // Issue #2542: durable tag store (must be closed on Stop to release SQLite handle)
+	tagStore                *tagstore.Store                          // Issue #2542: durable tag store (closed on Stop to release the SQLite handle of a single node)
 	sessionStore            session.Store                            // Issue #2774: durable session token store (must be closed on Stop to release SQLite handle)
 	sessionStoreShared      bool                                     // Issue #6672: sessionStore is a view over the storage manager's handle; the manager closes it, Server must not
 	ipTrustExpiryJob        *controllerRegistration.IPTrustExpiryJob // Issue #1697: 30-day dark-window expiry
@@ -1222,8 +1224,9 @@ func newDNAStorageManager(cfg *config.Config, logger logging.Logger, isClusterMo
 // newControllerService creates the controller service and the durable tag store
 // wired into it. With durable DNA storage its in-memory steward registry is
 // warm-loaded from a previous run on startup, so a controller restart does not
-// lose track of connected stewards. (Issue #1572) The tag store is nil when
-// SQLite is not configured.
+// lose track of connected stewards. (Issue #1572) The tag store of a single node is
+// nil when SQLite is not available; a cluster node without its tag store is an error
+// (initializeTagStore).
 func newControllerService(cfg *config.Config, logger logging.Logger, storageManager *interfaces.StorageManager, tenantManager *tenant.Manager, dnaStorageManager *dnaStorage.Manager, opened *openedStoreList) (*service.ControllerService, *tagstore.Store, error) {
 	var controllerService *service.ControllerService
 	if dnaStorageManager != nil {
@@ -1257,12 +1260,12 @@ func newControllerService(cfg *config.Config, logger logging.Logger, storageMana
 	}
 	controllerService.SetRingConfig(cfg.EffectiveRings())
 
-	// The tag store is a SQLite file of this node, also in a cluster.
-	controllerService.SetTagsNodeLocal(cfg.HA.IsClusterMode())
-
-	// Issue #2542: Wire durable SQLite-backed tag store. Nil when SQLite is not
-	// configured (tags API degrades gracefully; SetTagStore is a no-op on nil).
-	tagStoreInstance := initializeTagStore(context.Background(), cfg, logger)
+	// Issue #2542: Wire the durable tag store. Nil when a single node has no SQLite
+	// configured (the tags API answers 503).
+	tagStoreInstance, err := initializeTagStore(context.Background(), cfg, storageManager, logger)
+	if err != nil {
+		return nil, nil, err
+	}
 	if tagStoreInstance != nil {
 		opened.add(tagStoreInstance.Close)
 		controllerService.SetTagStore(tagStoreInstance)
@@ -2259,7 +2262,7 @@ func (w *apiWiring) bindAPIServerHooks() error {
 	// {id}/tags`, handlers_tags.go) read the API server's OWN tagStore field —
 	// without this call it stays nil and every tag REST request returns 503
 	// TAG_STORE_UNAVAILABLE even though tags resolve fine internally. Nil when
-	// SQLite is unconfigured (SetTagStore stores nil, leaving the field unset;
+	// a single node has no SQLite (SetTagStore stores nil, leaving the field unset;
 	// endpoints degrade to 503 by design in that case).
 	httpServer.SetTagStore(s.tagStore)
 
@@ -4504,11 +4507,11 @@ func (s *Server) closeLocalStores() {
 		}
 	}
 
-	// Close tag store — releases the SQLite connection so temp-directory cleanup
-	// succeeds on Windows (Issue #2542).
+	// Close tag store — releases the SQLite connection of a single node so
+	// temp-directory cleanup succeeds on Windows (Issue #2542).
 	if s.tagStore != nil {
 		if err := s.tagStore.Close(); err != nil {
-			s.logger.Warn("Failed to close tag store", "error", err)
+			s.logger.Warn("Failed to close tag store", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
 }
@@ -6880,15 +6883,80 @@ func initializeRunManager(
 	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger, compaction), executionQueue)
 }
 
-// initializeTagStore opens a SQLite-backed tag store at cfg.Storage.SQLitePath,
-// initializes its schema, and returns it. Returns nil (logging a warning) when
-// SQLitePath is empty or either open/Initialize fails — controller startup is
-// never blocked on tag store availability.
+// initializeTagStore returns the tag store of the controller.
+//
+// In cluster mode it is the store all nodes share, with the tags of this node's SQLite
+// file carried over into it. A failure to read or store them is an error: a node that starts without its tags
+// would deliver configurations without the roles they select.
+//
+// A single node uses the SQLite file at cfg.Storage.SQLitePath. It returns nil (logging a
+// warning) when SQLitePath is empty or either open or Initialize fails; controller startup
+// is not blocked on the tag store.
 func initializeTagStore(
 	ctx context.Context,
 	cfg *config.Config,
+	storageManager *interfaces.StorageManager,
 	logger logging.Logger,
-) *tagstore.Store {
+) (*tagstore.Store, error) {
+	if cfg.HA.IsClusterMode() {
+		return initializeSharedTagStore(ctx, cfg, storageManager, logger)
+	}
+	return initializeLocalTagStore(ctx, cfg, logger), nil
+}
+
+func initializeSharedTagStore(
+	ctx context.Context,
+	cfg *config.Config,
+	storageManager *interfaces.StorageManager,
+	logger logging.Logger,
+) (*tagstore.Store, error) {
+	shared := storageManager.GetStewardTagStore()
+	if shared == nil {
+		return nil, errors.New("cluster mode needs a storage provider with a shared steward tag store")
+	}
+	store := tagstore.NewShared(shared, logger)
+	if err := carryOverLocalTags(ctx, cfg, store, logger); err != nil {
+		return nil, err
+	}
+	logger.Info("Tag store initialized with the shared storage of the cluster")
+	return store, nil
+}
+
+// carryOverLocalTags carries the tags of the SQLite file of this node over into shared.
+// A node without such a file has nothing to carry over, and none is created.
+func carryOverLocalTags(ctx context.Context, cfg *config.Config, shared *tagstore.Store, logger logging.Logger) error {
+	if cfg.Storage == nil || cfg.Storage.SQLitePath == "" || sqlitefile.IsMemoryDSN(cfg.Storage.SQLitePath) {
+		return nil
+	}
+	// The errors name the file, never the configured DSN.
+	file := sqlitefile.FilePath(cfg.Storage.SQLitePath)
+	if _, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) {
+		logger.Info("Tag store: this node has no local tag file to carry over", "file", logging.SanitizeLogValue(file))
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("tag store: cannot read the local tag file %s: %w", file, err)
+	}
+	local, err := tagstore.NewFromDSN(cfg.Storage.SQLitePath, logger)
+	if err != nil {
+		// The outer error of NewFromDSN names the configured DSN; its cause does not.
+		return fmt.Errorf("tag store: cannot open the local tag file %s: %w", file, errors.Unwrap(err))
+	}
+	defer func() {
+		if err := local.Close(); err != nil {
+			logger.Warn("Tag store: failed to close the local tag file",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+	}()
+	if err := local.Initialize(ctx); err != nil {
+		return fmt.Errorf("tag store: cannot read the local tag file %s: %w", file, err)
+	}
+	if err := shared.CarryOverFrom(ctx, local); err != nil {
+		return fmt.Errorf("tag store: cannot carry over the tags of the local file %s: %w", file, err)
+	}
+	return nil
+}
+
+func initializeLocalTagStore(ctx context.Context, cfg *config.Config, logger logging.Logger) *tagstore.Store {
 	if cfg.Storage == nil || cfg.Storage.SQLitePath == "" {
 		logger.Warn("Tag store: SQLite path not configured, tag persistence disabled")
 		return nil
@@ -6898,16 +6966,19 @@ func initializeTagStore(
 	// initializeRunManager).
 	store, err := tagstore.NewFromDSN(cfg.Storage.SQLitePath, logger)
 	if err != nil {
-		logger.Warn("Tag store: failed to open SQLite, tag persistence disabled", "error", err)
+		logger.Warn("Tag store: failed to open SQLite, tag persistence disabled",
+			"error", logging.SanitizeLogValue(err.Error()))
 		return nil
 	}
 	if err := store.Initialize(ctx); err != nil {
-		logger.Warn("Tag store: failed to initialize schema, tag persistence disabled", "error", err)
+		logger.Warn("Tag store: failed to initialize schema, tag persistence disabled",
+			"error", logging.SanitizeLogValue(err.Error()))
 		_ = store.Close()
 		return nil
 	}
 
-	logger.Info("Tag store initialized with SQLite backend (Issue #2542)", "sqlite_path", cfg.Storage.SQLitePath)
+	logger.Info("Tag store initialized with SQLite backend (Issue #2542)",
+		"sqlite_path", logging.SanitizeLogValue(cfg.Storage.SQLitePath))
 	return store
 }
 

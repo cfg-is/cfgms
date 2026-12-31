@@ -292,9 +292,9 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 	return matched, nil
 }
 
-// errStewardTagsUnknown is returned when a role selects by tag and the steward's tags are not
-// known on this node (stewardTagsKnown): without the role the configuration is incomplete,
-// and it can look as if the steward had none.
+// errStewardTagsUnknown is returned when a role selects by tag and this node cannot know the
+// tags of the steward, because it has no tag store (stewardTagsKnown): without the role the
+// configuration is incomplete, and it can look as if the steward had none.
 var errStewardTagsUnknown = errors.New("the role selects by tag and the tags of the steward are not known on this node")
 
 // errStewardDNAUnknown is returned when a layer of the configuration depends on the DNA of a

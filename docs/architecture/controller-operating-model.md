@@ -282,7 +282,7 @@ For production fleets, a steward runs alongside the controller on each node. The
 | CA and certificates | Controller | Generated during `--init`, managed in-memory |
 | RBAC and tenant data | Controller | Stored in durable storage backend |
 | Fleet registry | Controller | Steward registrations and heartbeats persisted in `StewardStore` — survives controller restarts (Issue #663) |
-| Steward tags | Controller | Operator-assigned tags persisted in `tagstore.Store` (SQLite-backed, `features/controller/tagstore`) — survives controller restarts and DNA refreshes (Issue #2542) |
+| Steward tags | Controller | Operator-assigned tags persisted in `tagstore.Store` (`features/controller/tagstore`): the SQLite file of a single node, the shared PostgreSQL database of a cluster — survives controller restarts and DNA refreshes (Issue #2542) |
 | Storage backend | Controller | Flatfile + SQLite (default) or PostgreSQL (production scale) operations |
 | Fleet orchestration | Controller | Config distribution, steward registration, workflows |
 
@@ -425,7 +425,7 @@ ConfigKey{TenantID: "<tenant>", Namespace: "role-policies", Name: "<roleName>"}
 
 **Authoring:** `POST /api/v1/roles` (requires `role:write`), `GET /api/v1/roles` / `GET /api/v1/roles/{name}` (requires `role:read`), `DELETE /api/v1/roles/{name}` (requires `role:write`). Cross-tenant authoring is rejected with 403. See `cfg role --help` for CLI usage.
 
-**Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role entry that is malformed, or whose stored selector does not parse, is skipped with a WARN. A role-provider error (the role configs, the steward's DNA or its tags cannot be read) fails the resolution: a failed read never yields a configuration without the role layer. For a steward that the node knows only from its durable record, two more cases are errors: no DNA attributes of it are stored and its tenant has a cluster policy or a role that the DNA decides (`errStewardDNAUnknown`), and a role whose other terms match it selects by tag (`tag:` or `dna.tags:`) in a cluster, where the tag store is a file of the node, or on a node without a tag store (`stewardTagsKnown`). A pull is then answered `codes.Internal`, so the steward keeps the configuration in force.
+**Resolution:** `InheritanceResolver.ResolveConfiguration()` applies matching role fragments between cluster-policies and device-level config (Issue #2546). The `roleConfigAdapter` in `config_service_v2.go` lists all `role-policies` entries for the tenant, parses each selector via `features/controller/fleet/selector.Parse`, and returns the matching fragments sorted alphabetically by name. Multiple matching roles merge in that order; later names override earlier ones for the same resource. A role entry that is malformed, or whose stored selector does not parse, is skipped with a WARN. A role-provider error (the role configs, the steward's DNA or its tags cannot be read) fails the resolution: a failed read never yields a configuration without the role layer. For a steward that the node knows only from its durable record, two more cases are errors: no DNA attributes of it are stored and its tenant has a cluster policy or a role that the DNA decides (`errStewardDNAUnknown`), and a role whose other terms match it selects by tag (`tag:` or `dna.tags:`) on a node without a tag store (`stewardTagsKnown`). A pull is then answered `codes.Internal`, so the steward keeps the configuration in force.
 
 A role applies to stewards of its own tenant only, so its selector takes no tenant path and `POST /api/v1/roles` refuses one. Git sync into `role-policies` refuses such a role file too: nothing is stored, a role already stored under that name is kept, and the refusal is logged with a WARN and audited as `git_sync_config_refused`. A stored role config whose selector carries a path applies only when the last path segment is the role's own tenant. With any other path it matches no steward: resolution skips it with a WARN and continues, and the read routes and `cfg role ls` / `cfg role show` report it as not applied, with the reason. A stored role config whose selector does not parse is treated the same way: it matches no steward, resolution skips it with a WARN, and the read routes and both commands report it as not applied, with a fixed reason that holds no part of the selector. The usual cause is a term that takes one value (`name`, `os`, `platform`, `arch` or the same `dna.<key>`) given more than once: `selector.Parse` refuses that for every caller, and no value replaces an earlier one. The rule for a new selector is `service.ParseNewRoleSelector`, the rule for a stored one `service.ParseRoleSelector`. A resource that leaves the resolved configuration this way is no longer enforced; what is already on the host is not removed.
 
@@ -859,14 +859,26 @@ The controller replaces a steward's DNA wholesale on every `DNARefreshLoop` cycl
 
 **Tag format:** `^[a-z0-9][a-z0-9-]{0,63}$` — lowercase alphanumeric start, hyphen-and-alphanumeric body, 1–64 characters. Enforced at write time. Keeps tags selector-safe without escaping.
 
-**Implementation:** SQLite-backed (`modernc.org/sqlite`, pure-Go, CGO-free). Wired into `ControllerService` via `SetTagStore()`; accessed by later stories via `controllerService.TagStore()`.
+**Where the tags are kept:** `initializeTagStore` (`features/controller/server/server.go`) chooses the storage of `tagstore.Store`. The controller service and the REST server use the same store.
+
+- **Single node:** the table `steward_tags` of the SQLite file at `storage.sqlite_path`. When the file is not configured or cannot be opened, the controller starts without a tag store and the tag routes answer `503 TAG_STORE_UNAVAILABLE`.
+- **Cluster:** the table `cfgms_steward_tags` of the shared PostgreSQL database (`business.StewardTagStore`, Issue #7477). A tag that is set or removed through one node is set or removed on every node, so each node selects the same role configs by tag. A change of tags locks the steward's row, so changes of one steward through several nodes do not overwrite each other.
+
+**Carry-over into the cluster store:** when a cluster node starts and the file at `storage.sqlite_path` exists, it adds the tags in that file to the shared store before it serves (`CarryOverFrom`).
+
+- **Merge rule:** the stored list is the union of the shared list and the list of the node. No tag is lost. The file has no mark of a removed tag, so a tag that was removed on another node can come back. When the steward already has a shared entry and the two lists differ, the node logs, when it carries the row over, the warning `Steward tags of this node differ from the shared ones` with the steward ID, both lists and the stored list. For every other row that it carries over it logs the same fields at info level. An administrator removes a tag that is not wanted.
+- **Once:** `cfgms_steward_tag_carryovers` records each carried row by a hash of the steward ID, the tags and the time of the change, in the transaction that stores the union. The next start does not carry the same row again. A row that changed since is carried again.
+- **Time of the change:** a steward without a shared entry gets the time of its row in the file, or the current time when that time cannot be read. A list that the union does not change keeps its time.
+- **The rows of the file are not changed,** so that a rollback to a build that reads it finds its tags.
+- **Failure:** the controller does not start when a row cannot be read or stored. The error names the file and, for a single row, the steward.
+- **Tenant of the steward:** the tag routes of a cluster node answer `500 INTERNAL_ERROR` to a caller allowed in the tenant of the node's registry entry when the recorded tenant of the steward cannot be read: the entry can name a tenant that the steward has left, and a change would apply on every node. A single node then uses the tenant of its entry.
 
 **API:**
 - `Set(ctx, stewardID, []string) error` — replace the full tag list (validates format, rejects duplicates)
 - `Get(ctx, stewardID) ([]string, error)` — returns empty slice when no tags exist (not an error)
 - `Delete(ctx, stewardID) error` — remove the entry (idempotent)
-- `GetAll(ctx) (map[string][]string, error)` — all entries
-- `TagsFor(stewardID) []string` — convenience accessor with no error return; logs failures
+- `Update(ctx, stewardID, fn) ([]string, error)` — change the list in one transaction
+- `TaggedFor(ctx, []string) (map[string]Tagged, error)` — the entries of many stewards in one query, each with the time of its last write; an entry that cannot be decoded is marked `Unreadable`
 
 ### Session Token Store (Issue #2774)
 
@@ -1315,9 +1327,11 @@ For each steward, the controller tracks:
 A full sync of DNA fragments, or a DNA change event that carries them, sets the aggregate root that
 the controller node expects in the steward's heartbeats. When the store write of that DNA fails, the
 node logs the write error and expects no root (`ForgetExpectedDNAHash`), so any well-formed root in a
-later heartbeat to that node counts as a mismatch, which requests a full sync. While syncs keep failing, a root that stays the same is
-requested once in the sync-request interval (2 minutes by default) and a changed root at once. Until
-a sync is stored, the stored DNA can be older than the device.
+later heartbeat to that node counts as a mismatch, which requests a full sync. When two syncs of one
+steward end together on a node, the result of the last accepted one counts. While syncs keep
+failing, a root that stays the same is requested once in the sync-request interval (2 minutes by
+default) and a changed root at once. Until a sync is stored, the stored DNA can be older than the
+device.
 
 Every committed DNA fragment set (full sync or partial-sync delta) is also written
 into the entity graph by `pkg/entitygraph/writers/dnasync.Writer`, chained onto
