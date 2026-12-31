@@ -311,11 +311,13 @@ go build -ldflags "-X github.com/cfgis/cfgms/pkg/modules/trust.cfgmsPublisherPub
 Put it in place of `/usr/local/bin/cfgms-controller` on the controller and restart the
 `cfgms-controller` service.
 
-An upload with `cfg` also needs proof that a person or agent with a passkey is present. The bundle
-of Phase 2 belongs to no account, so it cannot give that proof. Use an admin certificate
-that is bound to an account with a passkey: `cfg` prints a URL and waits until the account
-confirms there. Or pass `--authenticator <name>`: `cfg` then answers by itself. See
-[Presence-protected actions](../../administration/operator-credentials.md#presence-protected-actions).
+Only the root tenant publishes installers, and an upload with `cfg` also needs proof that a
+person with a passkey is present. So upload with the root-scope account of a person who has
+a registered passkey. The bundle of Phase 2 belongs to no account, so it cannot give that
+proof. Use an admin certificate that is bound to the root-scope account: `cfg` prints a URL
+and waits until the account confirms there. An agent account cannot upload, so
+`--authenticator` does not work here. The controller refuses an account of another tenant
+that holds `installer:upload` with `403 INSTALLER_UPLOAD_ROOT_ONLY`.
 
 Sign the steward of the bundle and upload it, in the same shell:
 
@@ -338,9 +340,7 @@ unset CFGMS_PUBLISHER_SEED
 
 On success the upload prints `Uploaded linux/amd64 installer (<size> bytes, sha256: <hash>)`,
 and the **Installer** page of the web UI lists the artifact. Do the same for each other
-platform whose package you want to serve; on Windows the file is `cfgms-steward.exe`. The
-public download serves the artifacts of the root tenant only, so upload with an account of
-the root tenant.
+platform whose package you want to serve; on Windows the file is `cfgms-steward.exe`.
 
 The procedures in 4c to 4e also work without an upload, see 4b.
 
