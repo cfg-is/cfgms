@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A steward that registered but never opened its control connection says so (Epic #7531):
   `cfg steward list`, `cfg steward status`, the web console and the API show it as never connected,
-  with the time it registered and how long it has waited. The state goes away when it connects.
+  with the time it registered and how long it has waited. While HTTPS reaches the controller, the
+  steward reports why its control connection fails, for example a port that does not answer, and
+  that reason shows with the time of the last attempt. State and reason go away when it connects.
 - `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
   module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
   account on Linux, and the installer registration on Windows and macOS. The device's identity goes
@@ -641,6 +643,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `cfgms-steward uninstall` on Windows accepts a steward service that is stopped and already
+  marked for deletion, and `status` shows it as not installed (Epic #7516). `install` over such a
+  service waits up to 30 seconds for Windows to remove it. A service that exists but cannot be
+  opened is now an error of `uninstall`; it read as not registered. On Linux an enabled unit whose
+  file cannot be deleted is enabled again, so that it starts at the next boot.
 - The controller never advertises a wildcard transport address to stewards (Issue #7513).
   `transport.listen_addr` written as `[::]:4433` or `:4433` is treated like `0.0.0.0:4433`: the
   external address (`transport.external_address`, else `CFGMS_EXTERNAL_HOSTNAME`) replaces it, and

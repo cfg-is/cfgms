@@ -1063,20 +1063,8 @@ func (s *Server) handleProvisionCertificate(w http.ResponseWriter, r *http.Reque
 		ValidityDays: int(provisionReq.ValidityDays),
 	}
 
-	// Call provisioning service. Today's service reports every failure as both a
-	// non-nil error and Success == false, but that pairing is a service convention,
-	// not something this handler may assume: a nil response or an unsuccessful
-	// response is a failure on its own, and the log detail is derived by
-	// provisionFailureDetail so no branch dereferences a possibly-nil error. The
-	// service's Message field carries internal error text (CA state, filesystem
-	// paths) and is deliberately logged rather than returned to the caller.
-	provisionResp, err := s.certProvisioningService.ProvisionCertificate(r.Context(), req)
-	if err != nil || provisionResp == nil || !provisionResp.Success {
-		s.logger.Error("Failed to provision certificate",
-			"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
-			"common_name", logging.SanitizeLogValue(provisionReq.CommonName),
-			"error", logging.SanitizeLogValue(provisionFailureDetail(provisionResp, err)))
-		s.writeProvisionFailure(w, err)
+	provisionResp, ok := s.provisionStewardCertificate(w, r, req)
+	if !ok {
 		return
 	}
 
@@ -1099,6 +1087,44 @@ func (s *Server) handleProvisionCertificate(w http.ResponseWriter, r *http.Reque
 		map[string]interface{}{"serial_number": provisionResp.SerialNumber})
 
 	s.writeResponse(w, http.StatusCreated, result)
+}
+
+// provisionStewardCertificate issues the certificate req asks for and records it. On false the
+// response has been written.
+//
+// Today's service reports every failure as both a non-nil error and Success == false, but that
+// pairing is a service convention, not something this handler may assume: a nil response or an
+// unsuccessful response is a failure on its own, and the log detail is derived by
+// provisionFailureDetail so no branch dereferences a possibly-nil error. The service's Message
+// field carries internal error text (CA state, filesystem paths) and is deliberately logged
+// rather than returned to the caller.
+func (s *Server) provisionStewardCertificate(w http.ResponseWriter, r *http.Request, req *service.CertificateProvisioningRequest) (*service.CertificateProvisioningResponse, bool) {
+	resp, err := s.certProvisioningService.ProvisionCertificate(r.Context(), req)
+	if err == nil && resp != nil && resp.Success {
+		err = s.recordProvisionedCertificate(r.Context(), req, resp)
+		if err == nil {
+			return resp, true
+		}
+	}
+	s.logger.Error("Failed to provision certificate",
+		"steward_id", logging.SanitizeLogValue(req.StewardID),
+		"common_name", logging.SanitizeLogValue(req.CommonName),
+		"error", logging.SanitizeLogValue(provisionFailureDetail(resp, err)))
+	s.writeProvisionFailure(w, err)
+	return nil, false
+}
+
+// recordProvisionedCertificate records the certificate of a successful provisioning.
+func (s *Server) recordProvisionedCertificate(ctx context.Context, req *service.CertificateProvisioningRequest, resp *service.CertificateProvisioningResponse) error {
+	leaf, err := cert.ParseCertificateFromPEM(resp.CertificatePEM)
+	if err != nil {
+		s.revokeUnusedCertificate(resp.SerialNumber, "it could not be read")
+		return fmt.Errorf("read provisioned certificate: %w", err)
+	}
+	return s.recordIssuedStewardCertificate(ctx, stewardCertificate{
+		StewardID: leaf.Subject.CommonName, ClientID: req.StewardID, Serial: resp.SerialNumber,
+		IssuedAt: leaf.NotBefore, ExpiresAt: leaf.NotAfter,
+	})
 }
 
 // resolveTenantProvision holds a tenant-scoped provisioning request to a steward with a
