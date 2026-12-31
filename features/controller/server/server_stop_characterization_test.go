@@ -106,6 +106,7 @@ func serverstopCharInstallSnapshotProvider(t *testing.T) *serverstopCharCloseSna
 }
 
 func TestServerstopChar_AbsentComponents(t *testing.T) {
+	t.Parallel()
 	t.Run("a Server with no optional component stops without error", func(t *testing.T) {
 		rec := &recordingLogger{}
 		srv := &Server{logger: rec}
@@ -143,6 +144,7 @@ func TestServerstopChar_AbsentComponents(t *testing.T) {
 }
 
 func TestServerstopChar_StartedServerStepOrder(t *testing.T) {
+	t.Parallel()
 	srv, rec := serverstartCharNewServer(t)
 	require.NoError(t, srv.Start())
 	require.NotNil(t, srv.terminalSessionMgr)
@@ -207,6 +209,7 @@ func TestServerstopChar_AuditDrainReachesStorageBeforeItCloses(t *testing.T) {
 }
 
 func TestServerstopChar_StoppedTwice(t *testing.T) {
+	t.Parallel()
 	t.Run("a second Stop returns nil and warns on the steps that cannot repeat", func(t *testing.T) {
 		srv, rec := serverstartCharNewServer(t)
 		require.NoError(t, srv.Start())
@@ -262,6 +265,7 @@ func TestServerstopChar_FailingStepDoesNotSkipLaterSteps(t *testing.T) {
 }
 
 func TestServerstopChar_SessionStore(t *testing.T) {
+	t.Parallel()
 	t.Run("the in-memory store is closed without a warning", func(t *testing.T) {
 		rec := &recordingLogger{}
 		store := session.NewMemStore(session.DefaultConfig(), nil)

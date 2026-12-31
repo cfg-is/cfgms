@@ -7,9 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // TestServer_New_WiresCasesStoreIntoAPIServer is the REQUIRED COMPOSITION-ROOT
@@ -20,38 +17,7 @@ import (
 // indefinitely (Issue #3096) can silently occur for /api/v1/cases.
 func TestServer_New_WiresCasesStoreIntoAPIServer(t *testing.T) {
 	t.Parallel()
-	logger := logging.NewNoopLogger()
-
-	tempDir := t.TempDir()
-	caDir := tempDir + "/ca"
-	PreInitControllerForTest(t, tempDir, caDir)
-
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: true,
-			CAPath:               caDir,
-			Server: &config.ServerCertificateConfig{
-				CommonName:   "cases-wiring-controller",
-				Organization: "Cases Store Wiring Test",
-			},
-		},
-		Transport: &config.TransportConfig{
-			ListenAddr:     "127.0.0.1:0",
-			UseCertManager: true,
-			MaxConnections: 10,
-		},
-		// SQLitePath causes CreateOSSStorageManager to open the SQLite bundle,
-		// which always includes a CaseStore (SQLiteCaseStore). Without SQLitePath
-		// the bundle is absent and GetCaseStore returns nil, which would make this
-		// test a false positive.
-		Storage: createTestStorageConfig(t, tempDir, "cases-wiring"),
-	}
-
-	srv, err := New(cfg, logger)
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
+	srv, _ := sharedServer(t, transportShape)
 
 	require.NotNil(t, srv.httpServer, "API server must be initialized")
 

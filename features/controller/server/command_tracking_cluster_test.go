@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -159,22 +160,40 @@ func (n *trackingNode) listenDelivery(t *testing.T, deliveryServer *internaldeli
 	return lis.Addr().String()
 }
 
+// trackingTLSPair returns the TLS configurations of the delivery server and
+// client, from certificates that are generated once per test binary.
 func trackingTLSPair(t *testing.T) (serverTLS, clientTLS *tls.Config) {
 	t.Helper()
-	certDir, cleanup := testutil.SetupTestCerts(t)
-	t.Cleanup(cleanup)
-	read := func(name string) []byte {
-		data, err := os.ReadFile(filepath.Join(certDir, name)) // #nosec G304 -- test-generated path under the test's own temp dir
-		require.NoError(t, err)
-		return data
-	}
-	ca := read("ca.crt")
-	serverTLS, err := certpkg.CreateServerTLSConfig(read("server.crt"), read("server.key"), ca, tls.VersionTLS13)
+	pair, err := sharedTrackingTLS()
 	require.NoError(t, err)
-	clientTLS, err = certpkg.CreateClientTLSConfig(read("client.crt"), read("client.key"), ca, "cfgms-controller", tls.VersionTLS13)
-	require.NoError(t, err)
-	return serverTLS, clientTLS
+	return pair.server.Clone(), pair.client.Clone()
 }
+
+var sharedTrackingTLS = sync.OnceValues(func() (pair struct{ server, client *tls.Config }, err error) {
+	base, err := controllerTemplateBaseDir()
+	if err != nil {
+		return pair, err
+	}
+	certConfig := testutil.DefaultCertConfig()
+	if certConfig.CertDir, err = os.MkdirTemp(base, "tracking-tls-"); err != nil {
+		return pair, err
+	}
+	if err := testutil.GenerateTestCertificates(certConfig); err != nil {
+		return pair, err
+	}
+	files := map[string][]byte{}
+	for _, name := range []string{"ca.crt", "server.crt", "server.key", "client.crt", "client.key"} {
+		if files[name], err = os.ReadFile(filepath.Join(certConfig.CertDir, name)); err != nil { // #nosec G304 -- generated above in the test binary's own directory
+			return pair, err
+		}
+	}
+	pair.server, err = certpkg.CreateServerTLSConfig(files["server.crt"], files["server.key"], files["ca.crt"], tls.VersionTLS13)
+	if err != nil {
+		return pair, err
+	}
+	pair.client, err = certpkg.CreateClientTLSConfig(files["client.crt"], files["client.key"], files["ca.crt"], "cfgms-controller", tls.VersionTLS13)
+	return pair, err
+})
 
 // newTrackingCluster builds node A (no steward, a cluster sender) and node B
 // (the steward, the delivery server). With stewardOnB the routing store names
