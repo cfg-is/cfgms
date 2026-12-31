@@ -92,9 +92,9 @@ func TestCheckQuery_HostFactQueries(t *testing.T) {
 }
 
 func TestCheckQuery_ResultText(t *testing.T) {
-	checked, err := CheckQuery("linux", []string{"PROCESSES"}, "Select\r\n\tcount(*),'a''b'\nFROM Processes\n WHERE pid>=1.50")
+	checked, err := CheckQuery("linux", []string{"PROCESSES"}, "Select\r\n\tcount(*),'a''b'\nFROM Processes\n WHERE parent>=1.50")
 	require.NoError(t, err)
-	assert.Equal(t, "Select count ( * ) , 'a''b' FROM Processes WHERE pid >= 1.50", checked.SQL())
+	assert.Equal(t, "Select count ( * ) , 'a''b' FROM Processes WHERE parent >= 1.50", checked.SQL())
 	assert.Equal(t, []string{"processes"}, checked.Tables())
 }
 

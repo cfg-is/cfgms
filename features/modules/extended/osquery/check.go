@@ -46,8 +46,8 @@ func show(word string) string {
 //     allowedTables. A risky table and a closed one are refused in every case.
 //   - Columns that steer what a table reads (NoName in the review) are not named,
 //     as a column, an alias or a string, and get no other name.
-//   - Columns that hold a number but are text for osquery (Number) are equal only to a
-//     whole number of the query or to a column of the same name, and get no other name.
+//   - Columns that hold a number but are text for osquery (Number) stand
+//     only at the places that check_numbers.go lists.
 //   - Columns that no query may read (NoRead) are not named either, and a query over
 //     their table has no *.
 //   - SQLite compiles the query against empty tables with the real columns, and
@@ -184,7 +184,7 @@ func checkRules(tokens []token, shape shape, names tableNames) error {
 	if err := checkBanned(tokens, names.banned); err != nil {
 		return err
 	}
-	if err := checkNumberColumns(tokens, names.number, shape.compound); err != nil {
+	if err := checkNumberColumns(tokens, shape, names); err != nil {
 		return err
 	}
 	if names.noRead != "" && shape.star {

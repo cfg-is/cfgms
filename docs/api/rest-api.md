@@ -1310,7 +1310,7 @@ A parameter's `type` is `enum`: its value must be one of `allowed_values`.
 Runs one catalog query on every steward the `selector` matches, except a deregistered or
 revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
 responding. A steward has 10 seconds to answer. In a cluster, a steward that is connected to another controller node is asked through that node (this needs [`internal_delivery_listen_addr`](../reference/config-schema.md) on every node).
-One node answers at most 8 of these requests at a time; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
+One node answers at most 8 live requests at a time, with those of `POST /api/v1/query` and `POST /api/v1/query/raw`; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
 The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
