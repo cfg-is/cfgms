@@ -333,6 +333,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The controller refuses an installer upload for any tenant but the root tenant with
+  `403 INSTALLER_UPLOAD_ROOT_ONLY` (Issue #7458). The public download serves only the root
+  tenant's installers, so such an upload was stored and never served. Listing, reading and
+  deleting what a tenant stored before still work.
 - The controller removes a historical DNA record of a device when it is older than 90 days, or when
   the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
   same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
