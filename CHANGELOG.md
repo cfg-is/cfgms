@@ -333,6 +333,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A change of a tenant's administrator contacts (`PUT /api/v1/tenants/{id}/admin-contacts`) needs
+  a fresh presence tap (Epic #6542). The addresses that were on the list before get one mail that
+  says who changed the list and when, sent with the email settings of the controller, and the
+  outcome is recorded as `tenant.admin_contacts_change_notified`. `PUT /api/v1/tenants/{id}` takes
+  no tap.
 - The controller removes a historical DNA record of a device when it is older than 90 days, or when
   the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
   same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
