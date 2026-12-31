@@ -179,9 +179,10 @@ func TestDNASyncFeedbackLoop_SuppressesSubsequentMismatch(t *testing.T) {
 		"heartbeat carrying the synced root must NOT trigger a mismatch after SyncDNA updates the expected hash")
 }
 
-// Every other controller node reads the stored DNA, and this node's entry holds the DNA of the
-// last sync. When the store write of a sync fails the two can differ, so a later heartbeat requests
-// the full sync again, whether the device keeps its new DNA or returns to its earlier DNA.
+// A controller node without a registry entry for the steward reads the stored DNA, and this node's
+// entry holds the DNA of the last sync. When the store write of a sync fails the two can differ, so a
+// later heartbeat requests the full sync again, whether the device keeps its new DNA or returns to
+// its earlier DNA.
 func TestDNASyncFeedbackLoop_FailedStoreWriteIsRequestedAgain(t *testing.T) {
 	ctx := context.Background()
 	dataDir := t.TempDir()
@@ -196,10 +197,12 @@ func TestDNASyncFeedbackLoop_FailedStoreWriteIsRequestedAgain(t *testing.T) {
 			DNAAggregateRoot: stewardStyleRoot(t, dna),
 		}))
 	}
-	sync := func(dna *commonpb.DNA) {
+	sync := func(dna *commonpb.DNA, want DNASyncOutcome) {
 		t.Helper()
 		resp, err := f.svc.SyncDNA(ctx, dna)
 		require.NoError(t, err)
+		require.Equal(t, want, resp.Outcome)
+		require.Equal(t, commonpb.Status_OK, resp.Code)
 		require.Equal(t, "DNA synchronized", resp.Message, "the answer to the steward does not depend on the store")
 	}
 	storedVersion := func() string {
@@ -211,7 +214,7 @@ func TestDNASyncFeedbackLoop_FailedStoreWriteIsRequestedAgain(t *testing.T) {
 	before := makeTestDNA("dev-feedback", map[string]string{"os": "linux", "hostname": "fb-host", "version": "1.0"})
 	after := makeTestDNA("dev-feedback", map[string]string{"os": "linux", "hostname": "fb-host", "version": "2.0"})
 
-	sync(before)
+	sync(before, DNAStored)
 	heartbeatOf(before)
 	require.Equal(t, 0, f.mismatches(), "precondition: the stored DNA is the expected one")
 
@@ -220,7 +223,7 @@ func TestDNASyncFeedbackLoop_FailedStoreWriteIsRequestedAgain(t *testing.T) {
 		t.Helper()
 		release := (&slowWriteFixture{dataDir: dataDir}).holdWrites(t)
 		defer release()
-		sync(dna)
+		sync(dna, DNAStoreFailed)
 	}
 	for i := 0; i < 3; i++ {
 		syncNotStored(after)
@@ -228,7 +231,7 @@ func TestDNASyncFeedbackLoop_FailedStoreWriteIsRequestedAgain(t *testing.T) {
 		heartbeatOf(after)
 		assert.Equal(t, 1, f.mismatches(), "the full sync is requested again, and not on every heartbeat")
 	}
-	sync(after)
+	sync(after, DNAStored)
 	require.Equal(t, "2.0", storedVersion())
 	heartbeatOf(after)
 	assert.Equal(t, 1, f.mismatches(), "nothing is requested once the DNA is stored")
@@ -238,7 +241,7 @@ func TestDNASyncFeedbackLoop_FailedStoreWriteIsRequestedAgain(t *testing.T) {
 	require.Equal(t, "1.0", FlattenDNAFragments(f.svc.registryDNA("dev-feedback").GetFragments())["version"])
 	heartbeatOf(after)
 	assert.Equal(t, 2, f.mismatches(), "a device that returned to its stored DNA is asked too")
-	sync(after)
+	sync(after, DNAStored)
 	assert.Equal(t, "2.0", FlattenDNAFragments(f.svc.registryDNA("dev-feedback").GetFragments())["version"],
 		"that sync repairs the registry entry")
 	heartbeatOf(after)

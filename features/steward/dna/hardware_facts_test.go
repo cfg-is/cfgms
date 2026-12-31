@@ -52,14 +52,14 @@ func TestParseCPUTables(t *testing.T) {
 			"cpu_architecture": "9", "cpu_manufacturer": "GenuineIntel", "cpu_max_clock_speed": "2600MHz",
 			"cpu_name": "Example CPU, 8-Core @ 2.60GHz", "cpu_cores": "16", "cpu_logical_processors": "32",
 		}},
-		{"cim two sockets", cimRecords, cimCPUTwoSockets, map[string]string{
+		{"cim two sockets", csvRecords, cimCPUTwoSockets, map[string]string{
 			"cpu_architecture": "9", "cpu_manufacturer": "GenuineIntel", "cpu_max_clock_speed": "2600MHz",
 			"cpu_name": "Example CPU, 8-Core @ 2.60GHz", "cpu_cores": "16", "cpu_logical_processors": "32",
 		}},
-		{"one unreadable count omits the sum", cimRecords,
+		{"one unreadable count omits the sum", csvRecords,
 			"\"Name\",\"NumberOfCores\",\"NumberOfLogicalProcessors\"\r\n\"A\",\"8\",\"16\"\r\n\"A\",\"\",\"16\"\r\n",
 			map[string]string{"cpu_name": "A", "cpu_logical_processors": "32"}},
-		{"header only", cimRecords, "\"Name\",\"NumberOfCores\"\r\n", map[string]string{}},
+		{"header only", csvRecords, "\"Name\",\"NumberOfCores\"\r\n", map[string]string{}},
 		{"empty", wmicRecords, "", map[string]string{}},
 	}
 	for _, c := range cases {
@@ -78,12 +78,12 @@ func TestParseTotalMemory(t *testing.T) {
 		in   string
 		want map[string]string
 	}{
-		{"cim one column", cimRecords, "\"TotalPhysicalMemory\"\r\n\"17179869184\"\r\n",
+		{"cim one column", csvRecords, "\"TotalPhysicalMemory\"\r\n\"17179869184\"\r\n",
 			map[string]string{"memory_total_bytes": "17179869184", "memory_total_gb": "16.00"}},
 		{"wmic", wmicRecords, "\r\r\n\r\r\nTotalPhysicalMemory=17179869184\r\r\n\r\r\n",
 			map[string]string{"memory_total_bytes": "17179869184", "memory_total_gb": "16.00"}},
-		{"not a number", cimRecords, "\"TotalPhysicalMemory\"\r\n\"n/a\"\r\n", map[string]string{}},
-		{"empty", cimRecords, "", map[string]string{}},
+		{"not a number", csvRecords, "\"TotalPhysicalMemory\"\r\n\"n/a\"\r\n", map[string]string{}},
+		{"empty", csvRecords, "", map[string]string{}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -103,7 +103,7 @@ func TestSetBIOSAttributes(t *testing.T) {
 	}, wmic)
 
 	cim := map[string]string{}
-	setBIOSAttributes(cimRecords(cimBIOS), cim)
+	setBIOSAttributes(csvRecords(cimBIOS), cim)
 	assert.Equal(t, "ABC1234", cim["system_serial_number"])
 	assert.Equal(t, "R07", cim["bios_version"])
 }
@@ -165,16 +165,16 @@ func TestHardwareFactsReachFragments(t *testing.T) {
 		write func(attributes map[string]string)
 		kinds map[string]string // attribute name -> fragment kind
 	}{
-		{func(a map[string]string) { setCPUAttributes(cimRecords(cimCPUTwoSockets), a) }, map[string]string{
+		{func(a map[string]string) { setCPUAttributes(csvRecords(cimCPUTwoSockets), a) }, map[string]string{
 			"cpu_architecture": "host:cpu", "cpu_manufacturer": "host:cpu", "cpu_max_clock_speed": "host:cpu",
 			"cpu_name": "host:cpu", "cpu_cores": "host:cpu", "cpu_logical_processors": "host:cpu",
 		}},
 		{func(a map[string]string) {
-			setTotalMemory(cimRecords("\"TotalPhysicalMemory\"\r\n\"17179869184\"\r\n"), a)
+			setTotalMemory(csvRecords("\"TotalPhysicalMemory\"\r\n\"17179869184\"\r\n"), a)
 		}, map[string]string{
 			"memory_total_bytes": "host:memory", "memory_total_gb": "host:memory",
 		}},
-		{func(a map[string]string) { setBIOSAttributes(cimRecords(cimBIOS), a) }, map[string]string{"system_serial_number": "host:bios"}},
+		{func(a map[string]string) { setBIOSAttributes(csvRecords(cimBIOS), a) }, map[string]string{"system_serial_number": "host:bios"}},
 		{func(a map[string]string) { parseIORegPlatform(ioregPlatform, a) }, map[string]string{
 			"system_serial_number": "host:bios", "system_manufacturer": "host:bios",
 		}},

@@ -276,7 +276,7 @@ func (c *TransportClient) finalizeStewardBinaryUpgrade(ctx context.Context, tmpP
 	lPathOverride := c.launcherPathOverride
 	c.mu.RUnlock()
 	if pubErr := c.publishEventWithQueue(ctx, &cpTypes.Event{
-		ID:        fmt.Sprintf("evt_upg_dl_%d", time.Now().UnixNano()),
+		ID:        newEventID("upg_dl", time.Now()),
 		Type:      cpTypes.EventStewardUpgradeDownloaded,
 		StewardID: sid,
 		TenantID:  tid,
@@ -303,7 +303,7 @@ func (c *TransportClient) finalizeStewardBinaryUpgrade(ctx context.Context, tmpP
 	// Emit EventStewardUpgradeSwapped before swap so the event is delivered
 	// before the OS restarts the steward process. (Issue #1943)
 	if pubErr := c.publishEventWithQueue(ctx, &cpTypes.Event{
-		ID:        fmt.Sprintf("evt_upg_sw_%d", time.Now().UnixNano()),
+		ID:        newEventID("upg_sw", time.Now()),
 		Type:      cpTypes.EventStewardUpgradeSwapped,
 		StewardID: sid,
 		TenantID:  tid,

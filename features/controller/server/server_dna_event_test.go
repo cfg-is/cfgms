@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,6 +14,7 @@ import (
 	"google.golang.org/protobuf/encoding/protojson"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
+	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/controlplane/types"
 	stewardDNA "github.com/cfgis/cfgms/pkg/dna"
@@ -49,10 +51,10 @@ func protoJSONFragmentArray(t *testing.T, frags []*commonpb.Fragment) string {
 	return string(out)
 }
 
-// simulateTransportDecode applies the same JSON-parse step that
+// decodeAsTransport applies the same JSON-parse step that
 // stringMapToInterfaceMap uses: if the JSON-decoded value is not a plain string,
 // the parsed value is returned. For a JSON array this always produces []interface{}.
-func simulateTransportDecode(t *testing.T, jsonStr string) interface{} {
+func decodeAsTransport(t *testing.T, jsonStr string) interface{} {
 	t.Helper()
 	var parsed interface{}
 	require.NoError(t, json.Unmarshal([]byte(jsonStr), &parsed))
@@ -73,7 +75,7 @@ func TestExtractFragmentsFromDetails_ValidFragment(t *testing.T) {
 	}
 
 	jsonStr := protoJSONFragmentArray(t, []*commonpb.Fragment{frag})
-	raw := simulateTransportDecode(t, jsonStr)
+	raw := decodeAsTransport(t, jsonStr)
 
 	frags, err := extractFragmentsFromDetails(raw)
 	require.NoError(t, err)
@@ -96,7 +98,7 @@ func TestExtractFragmentsFromDetails_MultipleFragments(t *testing.T) {
 	}
 
 	jsonStr := protoJSONFragmentArray(t, frags)
-	raw := simulateTransportDecode(t, jsonStr)
+	raw := decodeAsTransport(t, jsonStr)
 
 	got, err := extractFragmentsFromDetails(raw)
 	require.NoError(t, err)
@@ -122,7 +124,7 @@ func TestExtractFragmentsFromDetails_MalformedElementSkipped(t *testing.T) {
 
 	// Build a mixed array: one valid fragment, one structurally invalid element.
 	mixedJSON := "[" + string(goodBytes) + `,{"not":"a fragment","bad":true}]`
-	raw := simulateTransportDecode(t, mixedJSON)
+	raw := decodeAsTransport(t, mixedJSON)
 
 	got, err := extractFragmentsFromDetails(raw)
 	require.NoError(t, err, "a malformed element must not cause the whole extraction to fail")
@@ -133,7 +135,7 @@ func TestExtractFragmentsFromDetails_MalformedElementSkipped(t *testing.T) {
 // TestExtractFragmentsFromDetails_EmptyArray verifies that an empty JSON array
 // produces an empty (non-nil) fragment slice with no error. (Issue #3330)
 func TestExtractFragmentsFromDetails_EmptyArray(t *testing.T) {
-	raw := simulateTransportDecode(t, "[]")
+	raw := decodeAsTransport(t, "[]")
 
 	got, err := extractFragmentsFromDetails(raw)
 	require.NoError(t, err)
@@ -161,7 +163,7 @@ func TestExtractFragmentsFromDetails_NonArrayInput(t *testing.T) {
 //
 //  1. The steward protojson-encodes a []*commonpb.Fragment into a JSON array string.
 //  2. The control-plane transport envelope round-trips that string through
-//     encoding/json (simulated here by simulateTransportDecode).
+//     encoding/json (here by decodeAsTransport).
 //  3. handleDNAEvent decodes the payload via extractFragmentsFromDetails and
 //     calls controllerService.SyncDNA with DNA.Fragments populated.
 //  4. SyncDNA stores the fragment in the registered steward's in-memory DNA;
@@ -197,7 +199,7 @@ func TestHandleDNAEvent_WireFormatRoundTripBuildsFragments(t *testing.T) {
 
 	// Simulate the transport envelope's stringMapToInterfaceMap: JSON-parse the
 	// string so it arrives as []interface{} at the controller (not a raw string).
-	raw := simulateTransportDecode(t, jsonStr)
+	raw := decodeAsTransport(t, jsonStr)
 
 	event := &types.Event{
 		ID:        "evt-e2e-3330",
@@ -237,4 +239,84 @@ func TestHandleDNAEvent_WireFormatRoundTripBuildsFragments(t *testing.T) {
 	// come out of the fragment set with no flat attribute map present.
 	assert.Equal(t, "host-e2e-3330", service.FlattenDNAFragments(info.DNA.GetFragments())["hostname"],
 		"hostname must be projectable from DNA.Fragments alone")
+}
+
+// dnaEventLogFixture is a Server on a real ControllerService with durable fleet
+// storage that already holds a complete record of its steward.
+type dnaEventLogFixture struct {
+	srv       *Server
+	fleet     *fleetStorage.Manager
+	logs      *eventCapturingLogger
+	stewardID string
+}
+
+func newDNAEventLogFixture(t *testing.T) *dnaEventLogFixture {
+	t.Helper()
+	const stewardID = "steward-dna-event-log"
+	logs := &eventCapturingLogger{}
+	fleet := newDurableFleetStorage(t, logging.NewNoopLogger())
+	svc := service.NewControllerServiceWithStorage(logs, fleet)
+	require.NoError(t, svc.RegisterStewardWithAttributes(stewardID, "root", "", "connected",
+		map[string]string{"hostname": "h", "os": "linux"}))
+	return &dnaEventLogFixture{
+		srv:       &Server{logger: logs, controllerService: svc},
+		fleet:     fleet,
+		logs:      logs,
+		stewardID: stewardID,
+	}
+}
+
+// send handles a DNA change event carrying one host:os fragment of state and
+// returns every captured log line.
+func (f *dnaEventLogFixture) send(t *testing.T, state stewardDNA.MapState) string {
+	t.Helper()
+	frag, err := stewardDNA.NewFragment("host:os", "gatherer", state)
+	require.NoError(t, err)
+	require.NoError(t, f.srv.handleDNAEvent(context.Background(), &types.Event{
+		ID:        "evt-dna-log",
+		Type:      types.EventDNAChanged,
+		StewardID: f.stewardID,
+		Timestamp: time.Now(),
+		Details: map[string]interface{}{
+			"dna": decodeAsTransport(t, protoJSONFragmentArray(t, []*commonpb.Fragment{frag})),
+		},
+	}))
+	return strings.Join(f.logs.rendered(""), "\n")
+}
+
+func TestHandleDNAEvent_RefusedSnapshotLoggedAsRefused(t *testing.T) {
+	f := newDNAEventLogFixture(t)
+
+	logs := f.send(t, stewardDNA.MapState{"hostname": "h"})
+
+	assert.Contains(t, logs, "DNA sync refused; the stored record is unchanged")
+	assert.NotContains(t, logs, "persisted")
+	assert.NotContains(t, logs, "synced")
+
+	record, err := f.fleet.GetLatestByDeviceID(context.Background(), f.stewardID)
+	require.NoError(t, err)
+	require.NotNil(t, record)
+	assert.Equal(t, "linux", service.FlattenDNAFragments(record.DNA.GetFragments())["os"])
+}
+
+func TestHandleDNAEvent_StoredSnapshotLoggedAsSynced(t *testing.T) {
+	f := newDNAEventLogFixture(t)
+
+	logs := f.send(t, stewardDNA.MapState{"hostname": "h2", "os": "linux"})
+
+	assert.Contains(t, logs, "DNA synced successfully")
+	assert.NotContains(t, logs, "DNA sync refused")
+	assert.NotContains(t, logs, "not written to storage")
+}
+
+func TestHandleDNAEvent_FailedStoreNotLoggedAsSynced(t *testing.T) {
+	f := newDNAEventLogFixture(t)
+	require.NoError(t, f.fleet.Close())
+
+	logs := f.send(t, stewardDNA.MapState{"hostname": "h2", "os": "linux"})
+
+	assert.Contains(t, logs, "Failed to persist DNA to fleet storage")
+	assert.Contains(t, logs, "DNA sync accepted but not written to storage")
+	assert.NotContains(t, logs, "synced")
+	assert.NotContains(t, logs, "DNA sync refused")
 }

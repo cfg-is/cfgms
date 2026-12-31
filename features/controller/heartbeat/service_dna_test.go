@@ -896,9 +896,9 @@ func countMessages(messages []string, msg string) int {
 	return n
 }
 
-// TestHeartbeatService_ForgetExpectedDNAHash: after a full sync that could not be stored any
-// root requests a sync, also the one that was expected, and the hold of a root that stays the
-// same is kept however often the sync fails.
+// TestHeartbeatService_ForgetExpectedDNAHash: after a full sync that could not be stored, the root
+// that was expected before requests a sync too. A root that was already requested stays held for the
+// rest of the sync-request interval, however often its sync fails.
 func TestHeartbeatService_ForgetExpectedDNAHash(t *testing.T) {
 	calls := 0
 	svc, cp := newTestService(t, func(cfg *Config) {

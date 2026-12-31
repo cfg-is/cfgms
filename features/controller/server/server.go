@@ -5935,11 +5935,11 @@ func expectedDNAHash(dna *common.DNA) (string, error) {
 	return dnaStorage.ContentHash(dna)
 }
 
-// wirePostDNASyncExpectedHash makes each full sync whose DNA was stored update the
-// expected hash in the heartbeat service, suppressing repeated mismatch
-// triggers once the steward's DNA is in sync (Issue #2524). A full sync that
-// could not be stored makes the heartbeat service forget the expected hash, so
-// that the full sync is requested again.
+// wirePostDNASyncExpectedHash makes each accepted SyncDNA call update the expected
+// hash in the heartbeat service, suppressing repeated mismatch triggers once the
+// steward's DNA is in sync (Issue #2524). When the durable write of the snapshot
+// failed, the heartbeat service forgets the expected hash instead, so that the
+// full sync is requested again.
 func wirePostDNASyncExpectedHash(logger logging.Logger, controllerService *service.ControllerService, heartbeatService *heartbeat.Service) {
 	if controllerService == nil || heartbeatService == nil {
 		return
@@ -6112,23 +6112,33 @@ func (s *Server) handleDNAEvent(ctx context.Context, event *controlplaneTypes.Ev
 		}
 	}
 
-	// Update DNA in controller service
-	status, err := s.controllerService.SyncDNA(ctx, dna)
+	return s.syncEventDNA(ctx, event.StewardID, dna)
+}
+
+// syncEventDNA gives the DNA of a change event to the controller service and logs what
+// became of it.
+func (s *Server) syncEventDNA(ctx context.Context, stewardID string, dna *common.DNA) error {
+	safeStewardID := logging.SanitizeLogValue(stewardID)
+	result, err := s.controllerService.SyncDNA(ctx, dna)
 	if err != nil {
 		s.logger.Error("Failed to sync DNA",
-			"steward_id", logging.SanitizeLogValue(event.StewardID),
+			"steward_id", safeStewardID,
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to sync DNA: %w", err)
 	}
 
-	if status.Code != common.Status_OK {
+	switch {
+	case result.Code != common.Status_OK:
 		s.logger.Warn("DNA sync returned non-OK status",
-			"steward_id", logging.SanitizeLogValue(event.StewardID),
-			"status_code", status.Code,
-			"message", status.Message)
-	} else {
-		s.logger.Info("DNA synced successfully",
-			"steward_id", logging.SanitizeLogValue(event.StewardID))
+			"steward_id", safeStewardID,
+			"status_code", result.Code,
+			"message", logging.SanitizeLogValue(result.Message))
+	case result.Outcome == service.DNAStored:
+		s.logger.Info("DNA synced successfully", "steward_id", safeStewardID)
+	case result.Outcome == service.DNARefused:
+		s.logger.Warn("DNA sync refused; the stored record is unchanged", "steward_id", safeStewardID)
+	default:
+		s.logger.Warn("DNA sync accepted but not written to storage", "steward_id", safeStewardID)
 	}
 
 	return nil

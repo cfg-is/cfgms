@@ -7,12 +7,20 @@ package dna
 
 import (
 	"context"
+	"os"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	commonpb "github.com/cfgis/cfgms/api/proto/common"
+	pkgdna "github.com/cfgis/cfgms/pkg/dna"
+	entitygraphtypes "github.com/cfgis/cfgms/pkg/entitygraph/types"
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // TestWindowsHyperVCollector runs the real Windows motherboard collector and
@@ -125,3 +133,121 @@ func TestRunCommand_NormalCommandSucceeds(t *testing.T) {
 	require.NoError(t, err)
 	assert.Contains(t, out, "cfgms")
 }
+
+// TestWindowsHardwareFacts compares the facts that this host stores with the
+// README table, once read through CIM only and once with the collector as
+// shipped. It reports keys only: the values can identify the host.
+func TestWindowsHardwareFacts(t *testing.T) {
+	var fromCIM, fromCollector map[string]map[string]string
+
+	t.Run("read through CIM", func(t *testing.T) {
+		attributes := cimHardwareAttributes(t)
+		fragments, _, err := PartitionHostFacts(attributes, entitygraphtypes.DefaultTaxonomy(), nil)
+		require.NoError(t, err)
+		fromCIM = factsByFragment(fragments)
+		assertDocumentedWindowsHardwareFacts(t, fromCIM)
+	})
+
+	t.Run("collector as shipped", func(t *testing.T) {
+		collector := NewCollector(logging.NewLogger("error"))
+		t.Cleanup(collector.Stop)
+		collected, err := collector.Collect(t.Context())
+		require.NoError(t, err)
+		fromCollector = factsByFragment(collected.Fragments)
+		assertDocumentedWindowsHardwareFacts(t, fromCollector)
+		assertSystemDriveFacts(t, collector.RawAttributes(t.Context()))
+	})
+
+	t.Run("both give the same processor and memory facts", func(t *testing.T) {
+		require.NotNil(t, fromCIM, "run this subtest together with the two before it")
+		require.NotNil(t, fromCollector, "run this subtest together with the two before it")
+		for _, kind := range []string{"host:cpu", "host:memory"} {
+			assert.ElementsMatch(t, sortedKeysWithPrefix(fromCIM[kind], []string{""}),
+				sortedKeysWithPrefix(fromCollector[kind], []string{""}), "keys of %s", kind)
+			for key, value := range fromCIM[kind] {
+				assert.True(t, value == fromCollector[kind][key], "%s has two different values", key)
+			}
+		}
+	})
+}
+
+// cimHardwareAttributes returns the attributes of the hardware fragments and the
+// disks, read without wmic whether or not this host has it.
+func cimHardwareAttributes(t *testing.T) map[string]string {
+	t.Helper()
+	attributes := map[string]string{}
+	for _, read := range []struct {
+		name     string
+		read     hardwareRead
+		optional bool // a virtual machine can have no such object
+	}{
+		{name: "processor", read: cpuRead},
+		{name: "memory total", read: memoryTotalRead},
+		{name: "memory modules", read: memoryModulesRead, optional: true},
+		{name: "physical disks", read: physicalDisksRead},
+		{name: "logical drives", read: logicalDrivesRead},
+		{name: "computer system", read: computerSystemRead},
+		{name: "BIOS", read: biosRead},
+		{name: "baseboard", read: baseboardRead, optional: true},
+		{name: "system UUID", read: systemUUIDRead},
+	} {
+		before := len(attributes)
+		read.read.collectFromCIM(t.Context(), attributes)
+		if !read.optional {
+			assert.Greater(t, len(attributes), before, "the CIM read of the %s must give a fact", read.name)
+		}
+	}
+	assertSystemDriveFacts(t, attributes)
+
+	// These facts come from the Go runtime, the registry and DISM on every host.
+	require.NoError(t, (&GenericHardwareCollector{}).CollectCPU(t.Context(), attributes))
+	(&WindowsHardwareCollector{}).collectHyperVInfo(t.Context(), attributes)
+	return attributes
+}
+
+// assertSystemDriveFacts checks the facts of the drive that Windows runs from: a
+// fixed drive (type 3) with a file system and a size.
+func assertSystemDriveFacts(t *testing.T, attributes map[string]string) {
+	t.Helper()
+	prefix := "logical_drive_" + strings.TrimSuffix(os.Getenv("SystemDrive"), ":")
+	assert.True(t, attributes[prefix+"_drive_type"] == "3", "the system drive must have type 3")
+	_, err := strconv.ParseFloat(attributes[prefix+"_filesystem"], 64)
+	assert.Error(t, err, "the file system of the system drive must not be a number")
+	for _, key := range []string{prefix + "_filesystem", prefix + "_free_space_gb", prefix + "_total_size_gb", "logical_drive_count"} {
+		assert.True(t, attributes[key] != "", "%s must be collected", key)
+	}
+}
+
+// factsByFragment decodes each fragment into its attribute keys and values.
+func factsByFragment(fragments []*commonpb.Fragment) map[string]map[string]string {
+	facts := make(map[string]map[string]string, len(fragments))
+	for _, f := range fragments {
+		facts[f.FragmentId] = pkgdna.FlattenFragments([]*commonpb.Fragment{f})
+	}
+	return facts
+}
+
+func assertDocumentedWindowsHardwareFacts(t *testing.T, facts map[string]map[string]string) {
+	t.Helper()
+	for kind, documented := range documentedWindowsHardwareFacts(t) {
+		for key, always := range documented {
+			if _, stored := facts[kind][key]; always && !stored {
+				t.Errorf("README.md marks %s as always stored in %s, and this host does not store it", key, kind)
+			}
+		}
+		for key := range facts[kind] {
+			if _, listed := documented[key]; !listed {
+				t.Errorf("this host stores %s in %s, and README.md does not list it", key, kind)
+			}
+		}
+	}
+
+	cpu := facts["host:cpu"]
+	_, err := strconv.ParseFloat(cpu["cpu_name"], 64)
+	assert.Error(t, err, "cpu_name must not be a number")
+	cores, err := strconv.Atoi(cpu["cpu_cores"])
+	assert.True(t, err == nil && cores > 0, "cpu_cores must be a number above 0")
+	assert.True(t, clockSpeedPattern.MatchString(cpu["cpu_max_clock_speed"]), "cpu_max_clock_speed must have the form <n>MHz")
+}
+
+var clockSpeedPattern = regexp.MustCompile(`^[0-9]+MHz$`)

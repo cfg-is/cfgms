@@ -1059,6 +1059,28 @@ func (s *ControllerService) replaceEntry(entry *StewardInfo) {
 	s.stewards[entry.ID] = entry
 }
 
+// DNASyncOutcome says what became of a DNA snapshot given to SyncDNA.
+type DNASyncOutcome int
+
+const (
+	// DNANotStored means no write was tried: this node has no durable DNA storage, or no
+	// registry entry for the steward.
+	DNANotStored DNASyncOutcome = iota
+	// DNAStored means the snapshot was written to durable storage.
+	DNAStored
+	// DNARefused means the integrity check refused the snapshot; the record is unchanged.
+	DNARefused
+	// DNAStoreFailed means the snapshot was accepted and its write to durable storage failed.
+	DNAStoreFailed
+)
+
+// DNASyncResult is the answer to a DNA sync: the response status and what became of
+// the snapshot.
+type DNASyncResult struct {
+	*common.Status
+	Outcome DNASyncOutcome
+}
+
 // SyncDNA handles DNA synchronization requests.
 // The full DNA snapshot is written to durable storage on every accepted sync.
 //
@@ -1070,39 +1092,40 @@ func (s *ControllerService) replaceEntry(entry *StewardInfo) {
 //
 // The post-sync hook is called after the write, with neither lock held. It tells the
 // heartbeat service that this DNA is the current one. When the write failed, the store-failed
-// hook is called in its place: other controller nodes read the stored DNA, so the full sync
-// must be requested again. The answer to the steward is the same in both cases. A hook may
+// hook is called in its place: a controller node without a registry entry for the steward
+// reads the stored DNA, so the full sync must be requested again. The answer to the steward
+// is the same in both cases. A hook may
 // take other locks (for example heartbeat.Service.mu via SetExpectedDNAHash) that other
 // code holds while calling back into ControllerService, so it must never run under s.mu.
-func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*common.Status, error) {
+func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*DNASyncResult, error) {
 	s.logger.Debug("DNA sync request received", "steward_id", logging.SanitizeLogValue(dna.Id))
 
 	// An unreadable record was logged where it was read; the entry's tenant is used then.
 	tenant, _, _ := s.readStewardTenant(ctx, dna.Id)
-	status, hook, synced := s.syncAndStoreDNA(ctx, dna, tenant)
+	result, hook := s.syncAndStoreDNA(ctx, dna, tenant)
 
 	// Fire the post-sync hook (Issue #2524) or the store-failed hook.
 	if hook != nil {
 		hook(dna.Id, dna)
 	}
 
-	if synced {
+	if result.Outcome == DNAStored {
 		s.logger.Debug("DNA synchronized successfully", "steward_id", logging.SanitizeLogValue(dna.Id))
 	}
 
-	return status, nil
+	return result, nil
 }
 
 // syncAndStoreDNA applies the DNA sync to the registry entry and stores the snapshot,
-// under the steward's DNA write lock. It returns the response status, whether the sync
-// was applied and, on that path only, the hook to call: the post-sync hook or, when the
-// store write failed, the store-failed hook (nil when it is not wired). It does not call
-// the hook. tenant is the steward's tenant as read before the lock.
-func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA, tenant tenantReading) (status *common.Status, hook func(stewardID string, dna *common.DNA), synced bool) {
+// under the steward's DNA write lock. It returns the result of the sync and, when the
+// snapshot was accepted, the hook to call: the post-sync hook or, when the store write
+// failed, the store-failed hook (nil when it is not wired). It does not call the hook.
+// tenant is the steward's tenant as read before the lock.
+func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA, tenant tenantReading) (result *DNASyncResult, hook func(stewardID string, dna *common.DNA)) {
 	unlock, known := s.lockDNAWrites(dna.Id)
 	defer unlock()
 	if !known {
-		return s.refuseUnknownSync(dna.Id), nil, false
+		return &DNASyncResult{Status: s.refuseUnknownSync(dna.Id)}, nil
 	}
 
 	// Validate DNA integrity before writing. A degenerate snapshot (empty or
@@ -1113,16 +1136,16 @@ func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA
 
 	entry, known := s.applyDNASync(dna, check, protected, tenant)
 	if !known {
-		return s.refuseUnknownSync(dna.Id), nil, false
+		return &DNASyncResult{Status: s.refuseUnknownSync(dna.Id)}, nil
 	}
 	if !entry.accepted {
 		s.logger.Warn("dna_integrity_rejected",
 			"steward_id", logging.SanitizeLogValue(dna.Id),
 			"missing_fields", check.missingFields)
-		return &common.Status{
+		return &DNASyncResult{Status: &common.Status{
 			Code:    common.Status_OK,
 			Message: "DNA rejected: degenerate snapshot (missing core identity fields)",
-		}, nil, false
+		}, Outcome: DNARefused}, nil
 	}
 	if !check.valid {
 		s.logger.Warn("dna_integrity_partial_accept",
@@ -1130,14 +1153,15 @@ func (s *ControllerService) syncAndStoreDNA(ctx context.Context, dna *common.DNA
 			"missing_fields", check.missingFields)
 	}
 
-	if !s.storeDNA(ctx, dna.Id, entry.tenantID, dna, entry.status) {
+	outcome := s.storeDNA(ctx, dna.Id, entry.tenantID, dna, entry.status)
+	if outcome == DNAStoreFailed {
 		entry.hook = entry.storeFailedHook
 	}
 
-	return &common.Status{
+	return &DNASyncResult{Status: &common.Status{
 		Code:    common.Status_OK,
 		Message: "DNA synchronized",
-	}, entry.hook, true
+	}, Outcome: outcome}, entry.hook
 }
 
 // refuseUnknownSync logs a DNA sync of a steward without a registry entry and returns
@@ -1196,8 +1220,8 @@ type syncedEntry struct {
 // with no prior record has nothing to protect, so a genuinely-present field (e.g.
 // hostname, collected synchronously) is not discarded merely because a sibling field
 // (e.g. os, collected only by an async background gatherer) has not arrived on this same
-// first sync (Issue #3807): the corrected snapshot can take until the steward's next
-// 30-minute DNA refresh.
+// first sync (Issue #3807): the complete snapshot follows only when the steward's slow
+// collection has ended.
 func (s *ControllerService) applyDNASync(dna *common.DNA, check dnaIntegrityResult, protected bool, tenant tenantReading) (entry syncedEntry, known bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1254,12 +1278,12 @@ func (s *ControllerService) durableDNAProtected(stewardID string) bool {
 	return unread || dnaHasAttributes(dna)
 }
 
-// storeDNA writes a DNA snapshot to durable storage. It is safe to call
-// concurrently. A failed write is logged and reported as false; with no durable
-// storage or no DNA there is nothing to write, which is no failure.
-func (s *ControllerService) storeDNA(ctx context.Context, stewardID, tenantID string, dna *common.DNA, status string) bool {
+// storeDNA writes a DNA snapshot to durable storage and reports what became of it:
+// DNAStored, DNAStoreFailed, or DNANotStored when there is no durable storage or no DNA.
+// It is safe to call concurrently; errors are logged but do not propagate to callers.
+func (s *ControllerService) storeDNA(ctx context.Context, stewardID, tenantID string, dna *common.DNA, status string) DNASyncOutcome {
 	if s.dnaStorage == nil || dna == nil {
-		return true
+		return DNANotStored
 	}
 	opts := &fleetStorage.StoreOptions{
 		TenantID: tenantID,
@@ -1270,9 +1294,9 @@ func (s *ControllerService) storeDNA(ctx context.Context, stewardID, tenantID st
 			"steward_id", logging.SanitizeLogValue(stewardID),
 			"tenant_id", logging.SanitizeLogValue(tenantID),
 			"error", logging.SanitizeLogValue(err.Error()))
-		return false
+		return DNAStoreFailed
 	}
-	return true
+	return DNAStored
 }
 
 // generateStewardID generates a unique steward ID
