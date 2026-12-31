@@ -85,7 +85,7 @@ type Server struct {
 	injectedMetricsListener         net.Listener
 	injectedInternalListener        net.Listener
 	injectedDeliveryListener        net.Listener
-	deliveryPeerNodeIDs             func() []string // cluster node IDs authorized to call the delivery RPC (nil denies every caller)
+	deliveryPeerNodeIDs             internaldelivery.NodeIDSource // cluster node IDs authorized to call the delivery RPC (nil denies every caller)
 	deliveryGRPCServer              *grpc.Server
 	router                          *mux.Router
 	metricsRouter                   *mux.Router
@@ -211,7 +211,7 @@ type Server struct {
 	webAuthnElevateThrottle         sync.Map                                 // Issue #2965: per-session/per-IP failed elevation throttle; key="session:<id>"|"ip:<ip>", value=*elevateThrottleRecord
 	operatorPayloadSignSessions     sync.Map                                 // Issue #3695: pending operator-payload sign ceremonies; key=sessionID, value=*operatorPayloadSignSession
 	operatorPayloadSignThrottle     sync.Map                                 // Issue #3695: per-session/per-IP failed sign-ceremony throttle; key="session:<id>"|"ip:<ip>", value=*elevateThrottleRecord
-	localRateCounts                 sync.Map                                 // Issue #4628: node-local fallback of admitInWindow; key=the rateCounterStore key, value=*localRateRecord
+	localRateCounts                 localRates                               // Issue #4628: node-local fallback of admitInWindow and addInWindow
 	passkeyLoginSessions            sync.Map                                 // Issue #2993: pending passkey login ceremonies; key=ceremonyID, value=*passkeyLoginSession
 	passkeyLoginThrottle            sync.Map                                 // Issue #2993: per-account/per-IP failed login throttle; key="account:<username>"|"ip:<ip>", value=*elevateThrottleRecord
 	passkeyEnrollSessions           sync.Map                                 // Issue #2966: first-passkey enrollment ceremonies; key=tokenHash, value=*webAuthnPendingSession
@@ -263,6 +263,7 @@ type Server struct {
 	crossingNotifyWG                sync.WaitGroup                           // Issue #4713: tracks in-flight break-glass announcement goroutines so Close() can wait for them before the audit manager stops
 	shutdownCtx                     context.Context                          // Issue #6326: parent of every detached store-touching goroutine (cert-binding persists, API-key index scans); cancelled at the start of teardown so Close() bounds them
 	shutdownCancel                  context.CancelFunc                       // Issue #6326: cancels shutdownCtx; nil on *Server literals built without New()
+	stewardCertificatesWG           sync.WaitGroup                           // tracks recordLocalCertificates so Close() can wait for it before secretStore.Close()
 	certBindingLastUsedWG           sync.WaitGroup                           // Issue #3715: tracks in-flight recordCertBindingUse goroutines so Close() can wait for them before secretStore.Close()
 	grantRunEndWG                   sync.WaitGroup                           // tracks grant trigger run-end goroutines (grantFireStarter.StartRun) so Close() can wait for them
 	grantRunEndMu                   sync.Mutex                               // guards grantRunEndClosed and orders every grantRunEndWG.Add before Close's Wait
@@ -532,10 +533,7 @@ func New(
 	server.loadAPIKeysAndScan()
 
 	// Certificates issued before records existed become known to every node here.
-	if err := server.recordLocalSigningCertificates(context.Background()); err != nil {
-		logger.Warn("Failed to record some of this node's payload-signing certificates; other nodes do not know them",
-			"error", logging.SanitizeLogValue(err.Error()))
-	}
+	server.recordLocalCertificates()
 
 	server.seedTestAPIKeys()
 
@@ -1134,6 +1132,14 @@ func (s *Server) setupRouter() {
 		s.handleGetStewardRevocationManifest,
 	).Methods("GET")
 
+	// Steward connection report (Issue #7531): a steward that cannot open its control
+	// connection says why, over HTTPS. Authenticated by the handler from
+	// r.TLS.PeerCertificates, like the revocation manifest above.
+	s.router.HandleFunc(
+		"/api/v1/public/steward-connection-report",
+		s.handleStewardConnectionReport,
+	).Methods("POST")
+
 	// Git-sync webhook (Issue #666, #3263): pre-registered here so gorilla/mux can
 	// match it before the SPA PathPrefix("/") catch-all below (routes are matched in
 	// registration order).  The handler is resolved lazily at request time so it can
@@ -1352,32 +1358,40 @@ func (s *Server) Start() error {
 			}
 		}()
 	}
-	if deliveryListener != nil {
-		// The listener's client CA pool is the public API pool (controller CA,
-		// which also signs every steward and admin client certificate) plus the
-		// HA peer CA, so the handshake alone does not establish "peer controller
-		// node". The interceptor is what enforces that identity, mirroring the
-		// CN allowlist pkg/ha's Raft transport applies on the sibling internal
-		// listener. It is constructed here rather than by the caller so the
-		// delivery service can never be served unauthenticated; a nil node-ID
-		// source denies every call.
-		peerAuth := internaldelivery.NewPeerAuthorizer(s.deliveryPeerNodeIDs, s.logger)
-		deliveryServer := grpc.NewServer(
-			grpc.Creds(credentials.NewTLS(internalTLSConfig)),
-			grpc.UnaryInterceptor(peerAuth.UnaryInterceptor),
-		)
-		clusterdeliverypb.RegisterDeliveryServiceServer(deliveryServer, s.deliveryHandler)
-		s.deliveryGRPCServer = deliveryServer
-		go func() {
-			s.logger.Info("Starting private mTLS internal delivery server", "address", deliveryListener.Addr().String())
-			if serveErr := deliveryServer.Serve(deliveryListener); serveErr != nil {
-				s.logger.Error("Private internal delivery server failed", "error", serveErr)
-			}
-		}()
-	}
+	s.startDeliveryServer(deliveryListener, internalTLSConfig)
 
 	s.logger.Info("REST API server started", "address", publicServer.Addr, "private_metrics_address", metricsServer.Addr)
 	return nil
+}
+
+// startDeliveryServer serves the internal delivery service on deliveryListener. Without a
+// listener it does nothing.
+func (s *Server) startDeliveryServer(deliveryListener net.Listener, internalTLSConfig *tls.Config) {
+	if deliveryListener == nil {
+		return
+	}
+	// The listener's client CA pool is the public API pool (controller CA,
+	// which also signs every steward and admin client certificate) plus the
+	// HA peer CA, so the handshake alone does not establish "peer controller
+	// node". The interceptor is what enforces that identity, mirroring the
+	// CN allowlist pkg/ha's Raft transport applies on the sibling internal
+	// listener. It is constructed here rather than by the caller so the
+	// delivery service can never be served unauthenticated; a nil node-ID
+	// source denies every call.
+	peerAuth := internaldelivery.NewPeerAuthorizer(s.deliveryPeerNodeIDs, s.logger)
+	deliveryServer := grpc.NewServer(
+		grpc.Creds(credentials.NewTLS(internalTLSConfig)),
+		grpc.UnaryInterceptor(peerAuth.UnaryInterceptor),
+		internaldelivery.ServerKeepalive(),
+	)
+	clusterdeliverypb.RegisterDeliveryServiceServer(deliveryServer, s.deliveryHandler)
+	s.deliveryGRPCServer = deliveryServer
+	go func() {
+		s.logger.Info("Starting private mTLS internal delivery server", "address", deliveryListener.Addr().String())
+		if serveErr := deliveryServer.Serve(deliveryListener); serveErr != nil {
+			s.logger.Error("Private internal delivery server failed", "error", logging.SanitizeLogValue(serveErr.Error()))
+		}
+	}()
 }
 
 func validatePrivateListenAddr(address string) error {
@@ -1568,6 +1582,8 @@ func (s *Server) teardown(ctx context.Context, errs *closeErrors) {
 		s.certBindingLastUsedWG.Wait()
 		// Issue #4574: detached API-key index scans read the same store.
 		s.apiKeyIndexWG.Wait()
+		// So does the recording of this node's steward certificates.
+		s.stewardCertificatesWG.Wait()
 	}))
 	// Grant trigger run-end goroutines stop on the shutdown context cancelled above
 	// and check it again before they write; this waits only for a run-binding write
@@ -2127,7 +2143,7 @@ func (s *Server) SetRegistry(r registry.Registry) {
 // controller CA also signs steward and admin certificates), so this is the
 // control that keeps a steward or admin certificate from reaching the service.
 // A nil peerNodeIDs denies every caller.
-func (s *Server) SetDeliveryHandler(handler *internaldelivery.Server, listenAddr string, peerNodeIDs func() []string) {
+func (s *Server) SetDeliveryHandler(handler *internaldelivery.Server, listenAddr string, peerNodeIDs internaldelivery.NodeIDSource) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.deliveryHandler = handler
@@ -2876,7 +2892,8 @@ func (s *Server) setupTLS() (*tls.Config, error) {
 	return s.setupLegacyTLS()
 }
 
-// setupManagedTLS configures TLS using managed certificates.
+// setupManagedTLS configures TLS using managed certificates. The server certificate is
+// sent with its issuer chain, because the clients trust the root of the controller CA.
 func (s *Server) setupManagedTLS() (*tls.Config, error) {
 	serverCert, err := s.getServerCertificate()
 	if err != nil {
@@ -2890,7 +2907,7 @@ func (s *Server) setupManagedTLS() (*tls.Config, error) {
 		return nil, fmt.Errorf("failed to get controller CA certificate: %w", err)
 	}
 
-	tlsConfig, err := cert.CreateServerTLSConfig(serverCert.CertificatePEM, serverCert.PrivateKeyPEM, controllerCACertPEM, tls.VersionTLS12)
+	tlsConfig, err := cert.CreateServerTLSConfig(serverCert.ChainPEM(), serverCert.PrivateKeyPEM, controllerCACertPEM, tls.VersionTLS12)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create TLS config: %w", err)
 	}

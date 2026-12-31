@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -299,17 +300,50 @@ func (s *revocationFaultStore) Revoke(ctx context.Context, entry certinterfaces.
 	return s.RevocationStore.Revoke(ctx, entry)
 }
 
-// recordFaultStore is a real secret store that fails for payload-signing certificate records only.
+// recordFaultStore is a real secret store that fails for certificate records only: the
+// payload-signing records, the steward records and the entries on stewards' current certificates.
+// A write whose context has ended fails, as it does on a database.
 type recordFaultStore struct {
 	secretsif.SecretStore
-	// onStore, when set, runs before a record write fails.
+	// onStore, when set, runs before a payload-signing or steward record write fails.
 	onStore func()
+	// prefixes, when set, are the only key prefixes that fail.
+	prefixes []string
+	// writesOnly lets reads and lists through.
+	writesOnly bool
+	// failures, when positive, is how many calls fail before the store works again.
+	failures int
+	// beforeSwap, when set, runs once, before the next compare-and-swap.
+	beforeSwap func()
 }
 
 var errRecordFault = errors.New("record storage unavailable")
 
+func (s *recordFaultStore) fails(key string) bool {
+	prefixes := s.prefixes
+	if prefixes == nil {
+		prefixes = []string{signingCertificateKeyPrefix, stewardCertificateKeyPrefix, currentStewardCertificateKeyPrefix}
+	}
+	if !slices.ContainsFunc(prefixes, func(prefix string) bool { return strings.HasPrefix(key, prefix) }) {
+		return false
+	}
+	if s.failures == 0 {
+		return true
+	}
+	s.failures--
+	if s.failures == 0 {
+		s.prefixes = []string{}
+	}
+	return true
+}
+
+func (s *recordFaultStore) failsRead(key string) bool { return !s.writesOnly && s.fails(key) }
+
 func (s *recordFaultStore) StoreSecret(ctx context.Context, req *secretsif.SecretRequest) error {
-	if strings.HasPrefix(req.Key, signingCertificateKeyPrefix) {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if s.fails(req.Key) {
 		if s.onStore != nil {
 			s.onStore()
 		}
@@ -318,15 +352,48 @@ func (s *recordFaultStore) StoreSecret(ctx context.Context, req *secretsif.Secre
 	return s.SecretStore.StoreSecret(ctx, req)
 }
 
+func (s *recordFaultStore) CompareAndSwapSecret(ctx context.Context, key string, version int, req *secretsif.SecretRequest) (int, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
+	if s.fails(req.Key) {
+		return 0, false, errRecordFault
+	}
+	if run := s.beforeSwap; run != nil {
+		s.beforeSwap = nil
+		run()
+	}
+	return s.SecretStore.CompareAndSwapSecret(ctx, key, version, req)
+}
+
 func (s *recordFaultStore) GetSecret(ctx context.Context, key string) (*secretsif.Secret, error) {
-	if strings.Contains(key, signingCertificateKeyPrefix) {
+	if s.failsRead(key[strings.LastIndex(key, "/")+1:]) {
 		return nil, errRecordFault
 	}
 	return s.SecretStore.GetSecret(ctx, key)
 }
 
+func (s *recordFaultStore) GetTenantSecret(ctx context.Context, tenantID, key string) (*secretsif.Secret, error) {
+	if s.failsRead(key) {
+		return nil, errRecordFault
+	}
+	direct, ok := s.SecretStore.(secretsif.TenantSecretAccessor)
+	if !ok {
+		return nil, errors.New("the wrapped store has no tenant access")
+	}
+	return direct.GetTenantSecret(ctx, tenantID, key)
+}
+
+func (s *recordFaultStore) DeleteTenantSecret(ctx context.Context, tenantID, key string) error {
+	direct, ok := s.SecretStore.(secretsif.TenantSecretAccessor)
+	if !ok {
+		return errors.New("the wrapped store has no tenant access")
+	}
+	return direct.DeleteTenantSecret(ctx, tenantID, key)
+}
+
 func (s *recordFaultStore) ListSecrets(ctx context.Context, filter *secretsif.SecretFilter) ([]*secretsif.SecretMetadata, error) {
-	if filter.KeyPrefix == signingCertificateKeyPrefix {
+	if s.failsRead(filter.KeyPrefix) {
 		return nil, errRecordFault
 	}
 	return s.SecretStore.ListSecrets(ctx, filter)

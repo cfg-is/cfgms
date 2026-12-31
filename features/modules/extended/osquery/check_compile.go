@@ -21,21 +21,22 @@ const compileTimeout = 5 * time.Second
 
 // compileQuery compiles the query against empty tables with the real columns of
 // the given tables. It runs nothing. It returns the tables that the compiled
-// program opens. The database is private, in memory, and gone after the check.
+// program opens. The database is private, in memory, and gone after the check. An error
+// that is not about the query wraps ErrCheckFailed.
 func compileQuery(ctx context.Context, platform, query string, tables map[string]schemaTable) ([]string, error) {
 	ctx, cancel := context.WithTimeout(ctx, compileTimeout)
 	defer cancel()
 	db, err := openEmptyTables(ctx, platform, tables)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrCheckFailed, err)
 	}
 	defer func() { _ = db.Close() }() // in memory, nothing to lose
 
 	roots, err := rootPages(ctx, db)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w: %w", ErrCheckFailed, err)
 	}
-	program, err := explain(ctx, db, query)
+	program, err := explainInTime(ctx, db, query)
 	if err != nil {
 		return nil, err
 	}
@@ -91,6 +92,15 @@ func rootPages(ctx context.Context, db *sql.DB) (map[int64]string, error) {
 type instruction struct {
 	opcode         string
 	p1, p2, p3, p5 int64
+}
+
+// explainInTime is explain. When ctx ended, what SQLite says is not about the query.
+func explainInTime(ctx context.Context, db *sql.DB, query string) ([]instruction, error) {
+	program, err := explain(ctx, db, query)
+	if ctx.Err() != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCheckFailed, ctx.Err())
+	}
+	return program, err
 }
 
 func explain(ctx context.Context, db *sql.DB, query string) ([]instruction, error) {

@@ -52,7 +52,7 @@ func show(word string) string {
 //     the program opens at most four of these tables and nothing else.
 //
 // Every refusal wraps ErrQueryRefused and holds no text of the query except
-// single words.
+// single words. A check that could not be made is ErrCheckFailed and no refusal.
 func CheckQuery(platform string, allowedTables []string, query string) (*CheckedQuery, error) {
 	tokens, err := readQuery(query)
 	if err != nil {
@@ -74,6 +74,9 @@ func CheckQuery(platform string, allowedTables []string, query string) (*Checked
 		return nil, refuse("the query is longer than %d bytes with one space between its parts", maxQuerySize)
 	}
 	opened, err := compileQuery(context.Background(), platform, text, tables)
+	if errors.Is(err, ErrCheckFailed) {
+		return nil, ErrCheckFailed // without what SQLite says
+	}
 	if errors.Is(err, ErrQueryRefused) {
 		return nil, err
 	}
@@ -82,7 +85,7 @@ func CheckQuery(platform string, allowedTables []string, query string) (*Checked
 	}
 	names := slices.Concat(opened, slices.Collect(maps.Keys(tables)))
 	slices.Sort(names)
-	return &CheckedQuery{sql: text, tables: slices.Compact(names)}, nil
+	return &CheckedQuery{platform: platform, sql: text, tables: slices.Compact(names)}, nil
 }
 
 // readQuery checks the size and the encoding, splits the query into tokens and

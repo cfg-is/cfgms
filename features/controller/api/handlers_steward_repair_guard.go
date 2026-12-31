@@ -404,8 +404,10 @@ func (s *Server) ObserveRevokedPeer(ctx context.Context, stewardID, serial strin
 
 // ObserveAdmittedPeer records, once, the first connection on the serial a repair
 // issued: audit event steward_tamper_repair_new_serial_seen. It is durable and
-// visible to every node, and it arms the revoked-serial hook.
+// visible to every node, and it arms the revoked-serial hook. The certificate itself is recorded
+// too when it has no record.
 func (s *Server) ObserveAdmittedPeer(ctx context.Context, stewardID, serial string) {
+	s.observeStewardCertificate(ctx, stewardID, serial, s.recordPresentedStewardCertificate)
 	if s.stewardStore == nil || s.auditManager == nil || serial == "" {
 		return
 	}

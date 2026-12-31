@@ -794,7 +794,7 @@ An authenticated connect to any node makes a `registered` or `lost` record `acti
 - **The stale callback.** The heartbeat monitor of a node reports a steward that the node has served and has not heard from for 60 seconds. The callback then reads the record. A record with a newer heartbeat means that a peer node serves the steward, and nothing is written. When the record cannot be read, nothing is written either.
 - **The lost sweep** (`heartbeat.LostSweep`). Every 30 seconds it judges all `active` records, so it also marks a steward that was silent before the controller started or whose serving node stopped, and one the callback could not decide. In a cluster only the node with lease-backed authority (`HasLeadership()`) sweeps, and no node does in blue-green mode, which has no such authority; a single node always sweeps. A node does not sweep in the first 6 minutes after it starts: the 5-minute cap of the steward's reconnect backoff plus the 60-second threshold. A restart of a single node, or of all nodes of a cluster, therefore does not show the fleet as lost while the stewards reconnect. When one node of a cluster stops or restarts, the other nodes keep judging: a steward of that node is `lost` once it has been silent for 60 seconds, until it connects again.
 
-**When a connected steward shows `lost`**: an authenticated connect is written to the record as a heartbeat (`EnsureSteward`; not for a `tampered` steward), so a steward that moves to another node within 60 seconds stays `active`, and one that was away for longer is `active` from the moment it connects. The record of a connected steward becomes `lost` only in these cases, and its next heartbeat write makes it `active` again:
+**When a connected steward shows `lost`**: an authenticated connect is written to the record as a heartbeat (`EnsureSteward`; for a `tampered` steward only while the record holds no heartbeat), so a steward that moves to another node within 60 seconds stays `active`, and one that was away for longer is `active` from the moment it connects. The record of a connected steward becomes `lost` only in these cases, and its next heartbeat write makes it `active` again:
 
 - A heartbeat or a connect reaches the record between a writer's read of the record and its write of `lost`. The two are separate store calls.
 - The record itself passes 60 seconds. A node writes a heartbeat to the record only when its last write for that steward is at least 30 seconds old, so a missed heartbeat or a failed write can leave a connected steward's record that old.
@@ -893,7 +893,7 @@ Revocation therefore takes effect at admission even while the steward record sta
 
 Every other steward stream on the shared gRPC server (BulkTransfer, FetchModuleBundle, LogStream, OsqueryQuery, SyncConfig, SyncDNA, TelemetryStream, Terminal) is covered by a stream interceptor installed in `Server.Start` (Issue #5370). It makes the same two checks at admission, the certificate serial through `cert.Manager.IsRevoked` and the record status through `IsApproved`: a revoked serial or a status that is not admitted is refused with `codes.PermissionDenied`, a lookup error with `codes.Unavailable` (fail closed) unless the other check refuses. A stream without a client certificate is refused too, with gRPC status code 16. While the stream is open the interceptor repeats both checks every 30 seconds and ends the stream once one of them refuses: the client sees `PermissionDenied`, and the handler ends with the stream, also one that waits for the steward to send or to read. A transient lookup error during a re-check keeps the stream open and is retried on the next tick. ControlChannel is skipped by the interceptor because the provider already checks it. No handler of these streams decides itself whether the status is admitted; `CheckStewardPull` decides what an admitted steward may pull.
 
-**Live queries.** The controller keeps the newest `OsqueryQuery` stream of each steward (`features/controller/osquery`). A newer stream of the same steward ends the older one, and queries that wait on the older one end as disconnected. `QuerySteward` sends a checked query to one steward and waits at most 10 seconds for its answer. When the certificate of the steward is revoked, or its record has a status that is not admitted, the interceptor ends the context of its stream, and the handler ends with it. The rows of all answers to one question share 32 MiB, of which one steward gets at most 8 MiB; rows that no longer fit are left out and the answer is partial. One node answers at most 8 live questions at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. The streams are held per controller node: a steward that is connected to another node is `not_connected` for a query on this one. [The osquery module](modules/osquery.md) describes the way of a query.
+**Live queries.** The controller keeps the newest `OsqueryQuery` stream of each steward (`features/controller/osquery`). A newer stream of the same steward ends the older one, and queries that wait on the older one end as disconnected. `QuerySteward` sends a checked query to one steward and waits at most 10 seconds for its answer. When the certificate of the steward is revoked, or its record has a status that is not admitted, the interceptor ends the context of its stream, and the handler ends with it. The rows of all answers to one question share 32 MiB, of which one steward gets at most 8 MiB; rows that no longer fit are left out and the answer is partial. One node answers at most 8 live questions at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. Each stream is held by the one controller node the steward is connected to. In a cluster, a node without the stream finds that node in the steward-routing table and asks it with `RunLiveQuery` of the [internal delivery RPC](#cluster-command-delivery--routing-table--internal-rpc--outbox-adr-031-decision-3-issue-3764). This needs `internal_delivery_listen_addr` on every node. [The osquery module](modules/osquery.md) describes the way of a query.
 
 Unary steward RPCs other than `Register` (whose certificate the provider already checks, and whose answer carries no certificate or configuration) — `Ping` and the secret-bearing `IssueInitialCredential` (Issue #5555) — are covered by a unary interceptor installed alongside the stream interceptor. It applies the same admission check before the handler runs: a revoked serial or a status that is not admitted is refused with `codes.PermissionDenied`, a lookup error with `codes.Unavailable` (fail closed), and a call without a client certificate with gRPC status code 16. Unary calls are short-lived, so there is no re-check.
 
@@ -933,6 +933,18 @@ After the revocation and approval gates, and before `registry.Register`, `transp
 A same-host reconnect (a restarting steward) is neither a conflict nor a refusal; the new stream replaces the stale one as before.
 
 The refusal is `codes.PermissionDenied` with an `errdetails.ErrorInfo` detail: `Reason: "IDENTITY_IN_USE"`, `Domain: "cfgms.io"`. The message text is fixed and never names the other endpoint's address, hostname or provenance. The refusal is the only admission refusal that carries a reason; revocation (`PermissionDenied`, "client certificate revoked") and the approval gate ("steward reconnect not approved") carry none and are not treated as copies. A steward that receives `IDENTITY_IN_USE` re-keys and registers as a new device with `clone_of` (see the steward operating model); the controller records `clone_of` on the pending registration and shows it in `cfg registration pending`.
+
+### Records of Steward Certificates
+
+The certificate directory (`pkg/cert` `FileStore`) belongs to one node. The controller's secret store, which the nodes of a cluster share, therefore holds one record for each client certificate issued to a steward, beside the records of payload-signing certificates (`features/controller/api/signing_certificate_records.go`). A record names the certificate by common name and serial, and has the client ID and the validity times when they are known. It never holds a key. It is filed under the common name, because that is the steward ID a connection is admitted as. A common name that is longer than 128 characters or that no steward route accepts as an ID gets no record.
+
+A record is written in three places:
+
+- **At issue.** The immediate registration, the claim of an approved registration, the refresh (a repair included) and `POST /api/v1/certificates/provision` write the record before they answer with the certificate. When it cannot be written, the certificate is revoked and the request fails.
+- **At start.** A starting node goes through its certificate directory and records each client certificate that carries no payload-signing, admin or root-scope marker, also when it has expired. The certificate that the node presents to its peers is left out. This runs in the background. The start waits up to 10 seconds for the first attempt, and a failed attempt is repeated every 30 seconds. A certificate whose content cannot be read is logged and left out.
+- **At connect.** When a connection passes the revocation and approval gates on a certificate with no record, the node writes one. For a connection that is then refused as a copy, the node tries this on the first connection with that certificate only.
+
+**The current certificate.** A steward has one entry that names two serials: the last certificate issued, and the last one a connection was accepted on. The first is written with the record at issue. The second is written on the control channel, after the copy check and the registration of the connection, only when it differs from the stored one. The two are different while a new certificate has not reached the steward. A record written at start names no certificate as current: the node cannot tell whether a different node issued a newer one. A node that cannot write at connect logs a warning and does not refuse the steward; the next accepted connection tries again.
 
 ### Operator Actions on a Detected Clone (Issue #4951, ADR-034 §5)
 
@@ -1312,6 +1324,13 @@ For each steward, the controller tracks:
 | Steward version | Heartbeat `Version` field + `steward.version` DNA attribute | With each heartbeat and DNA delta |
 | Performance metrics | Steward metric uploads | Periodic + on-demand |
 
+A full sync of DNA fragments, or a DNA change event that carries them, sets the aggregate root that
+the controller node expects in the steward's heartbeats. When the store write of that DNA fails, the
+node logs the write error and expects no root (`ForgetExpectedDNAHash`), so any well-formed root in a
+later heartbeat to that node counts as a mismatch, which requests a full sync. While syncs keep failing, a root that stays the same is
+requested once in the sync-request interval (2 minutes by default) and a changed root at once. Until
+a sync is stored, the stored DNA can be older than the device.
+
 Every committed DNA fragment set (full sync or partial-sync delta) is also written
 into the entity graph by `pkg/entitygraph/writers/dnasync.Writer`, chained onto
 `features/controller/transport.DNAHandler` via `WithEntityGraph` (Issue #4444,
@@ -1587,7 +1606,7 @@ Each steward re-verifies the proof it receives. Under `requireSignedAdhoc` the d
 - **Written at start.** Each node, when it starts, records every unexpired account-bound payload-signing certificate in its own certificate directory that has no record. A certificate issued before records existed is therefore known to every node once the node that holds it has started with this version. A failure is logged as a warning and does not stop the start.
 - **Read on every node.** The roster, `GET /api/v1/certificates`, `GET /api/v1/certificates/{serial}` and `POST /api/v1/certificates/{serial}/revoke` read the records together with the node's own certificate directory, and count each serial once. The roster still lists only unexpired certificates whose account is enabled and holds `operator-payload:sign`.
 
-Certificates without the payload-signing marker or without an account binding are not recorded; the certificate routes read them from the certificate directory of the node that serves the request.
+A certificate without the payload-signing marker or without an account binding has no record of this kind; the certificate routes read it from the certificate directory of the node that serves the request. Steward certificates have records of their own ([Records of Steward Certificates](#records-of-steward-certificates)), which these routes and the roster do not read.
 
 An inline command is a duplicate only when its device, text, shell and parameters are all the same as those of an execution the device's queue holds and has not yet sent. The queue's de-duplication key of an inline command (`QueuedExecution.dedupKey`) is a digest over the device, parameters, shell and text; only the digest is stored, and the text never appears in a log or an error. The operator, signature, nonce, target list and timeout are not part of it. Two different commands for one device, or one command in two shells, are therefore separate executions and both run. When `run.SynthesizeCommandRunForDevices` meets a duplicate, nothing is queued for the new run's job: the job ends `cancelled` with result code `deduplicated` and a completion time, exactly as for a library script run (see "A duplicate run ends at once" below), and once the run is `running` it is recomputed, so a run whose every job was a duplicate ends `cancelled`. A failure to record that outcome rolls the run back like any other synthesis failure, and the rollback never cancels the other run's queue entry. An inline command queued by the previous controller version keeps its old key, so one identical command queued after the upgrade is not de-duplicated against it and both run.
 
@@ -1932,7 +1951,21 @@ of which node that is:
   peers, so the node that delivered the command records the completion in the
   [command signals](../operations/service-level-signals.md#limits). The call
   feeds only that recording; it delivers nothing and is not passed on by the
-  node that receives it.
+  node that receives it. The third call, `RunLiveQuery`, runs one
+  [live query](modules/osquery.md#a-query-in-a-cluster) on a steward whose query
+  stream the receiving node holds.
+
+  Each call is made with a client certificate that the calling node makes for
+  itself at start. Its CommonName is the cluster node ID and it carries the cluster
+  node marker (`cert.SetClusterNodeMarker`, OID `1.3.6.1.4.1.99999.1.5`), which no
+  other certificate gets. The key of the certificate is in memory only. The receiving
+  node takes a call when the CommonName is the ID of a cluster node and the certificate
+  is not one of a steward or an operator (admin, root scope, payload signing or bound to
+  an account). `RunLiveQuery` and the operator origin of a forwarded command also need
+  the marker, and the signing CA of the cluster as the direct issuer. A command without
+  its operator origin is delivered as an automated one, so a locked-down steward does
+  not get it. A node reads the cluster membership in at most 2 seconds; when it cannot,
+  it knows itself only and refuses the other nodes until a read works.
 
 `pkg/controlplane/internaldelivery.ClusterAwareSender` wraps the node-local
 `ControlPlaneProvider` (the grpc/memory `SendCommand`/`FanOutCommand`

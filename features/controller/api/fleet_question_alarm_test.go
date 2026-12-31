@@ -129,6 +129,48 @@ func TestQuestionAlarm_ANewWindowRaisesAgain(t *testing.T) {
 	assert.Len(t, questionAlarms(t, server, asMSPA), 2)
 }
 
+// The alarm of the first window comes in its last minute, so the note that it was raised is
+// still there when the next window passes the line.
+func TestQuestionAlarm_LateInOneWindowAndEarlyInTheNext(t *testing.T) {
+	server := askerServer(t)
+	one := alarmAccount(t, server, "al-late", 1)
+	key := questionAlarmKey(measureQuestions, one.accountID)
+	raise := func(windowAge time.Duration) {
+		server.localRateCounts.add(time.Now().Add(-windowAge), key, questionAlarmWindow, 5)
+		server.countForQuestionAlarm(context.Background(), one, measureQuestions, 1)
+	}
+
+	raise(59 * time.Minute)
+	require.Len(t, questionAlarms(t, server, asMSPA), 1)
+
+	server.localRateCounts.mu.Lock()
+	ended := server.localRateCounts.counts[key]
+	ended.end = time.Now()
+	server.localRateCounts.counts[key] = ended
+	server.localRateCounts.mu.Unlock()
+	raise(0)
+	assert.Len(t, questionAlarms(t, server, asMSPA), 2)
+}
+
+func TestLocalRates_EndedWindowsAreRemoved(t *testing.T) {
+	var rates localRates
+	start := time.Now()
+	rates.add(start, "short", time.Minute, 1)
+	rates.add(start, "long", time.Hour, 2)
+
+	count, _ := rates.add(start.Add(time.Minute), "short", time.Minute, 1)
+	assert.Equal(t, 1, count, "a new window")
+	count, windowStart := rates.add(start.Add(2*time.Minute), "long", time.Hour, 3)
+	assert.Equal(t, 5, count)
+	assert.True(t, start.Equal(windowStart))
+	assert.Len(t, rates.counts, 1, "the ended window is gone")
+
+	count, _ = rates.add(start.Add(time.Hour), "long", time.Hour, business.MaxRateCounterCount)
+	assert.Equal(t, business.MaxRateCounterCount, count)
+	count, _ = rates.add(start.Add(time.Hour), "long", time.Hour, 1)
+	assert.Equal(t, business.MaxRateCounterCount, count, "stops at the highest count")
+}
+
 func TestQuestionAlarm_ARefusedByLimitQuestionDoesNotCount(t *testing.T) {
 	server := askerServer(t)
 	counters := pkgtesting.SetupTestRateCounterStore()
