@@ -1269,13 +1269,13 @@ func TestSeedTestTokens_LogsUsefulNonSensitiveInfo(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// initializeTagStore degradation tests (Issue #2542 / #2544)
+// initializeLocalTagStore degradation tests (Issue #2542 / #2544)
 //
-// initializeTagStore returns nil (not a fallback) on any failure — the
+// initializeLocalTagStore returns nil (not a fallback) on any failure — the
 // controller must start even when tag persistence is unavailable.
 // ---------------------------------------------------------------------------
 
-// TestInitializeTagStore_NoSQLitePath_ReturnsNil verifies that initializeTagStore
+// TestInitializeTagStore_NoSQLitePath_ReturnsNil verifies that initializeLocalTagStore
 // returns nil and logs a warning when the Storage config is absent or SQLitePath
 // is empty, instead of blocking controller startup.
 func TestInitializeTagStore_NoSQLitePath_ReturnsNil(t *testing.T) {
@@ -1292,7 +1292,7 @@ func TestInitializeTagStore_NoSQLitePath_ReturnsNil(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			rec := &recordingLogger{}
-			store := initializeTagStore(ctx, tc.cfg, rec)
+			store := initializeLocalTagStore(ctx, tc.cfg, rec)
 			assert.Nil(t, store, "unconfigured SQLitePath must degrade to nil, not panic")
 			assert.True(t, rec.containsAny("not configured"),
 				"silent degradation must emit an observable warning")
@@ -1300,7 +1300,7 @@ func TestInitializeTagStore_NoSQLitePath_ReturnsNil(t *testing.T) {
 	}
 }
 
-// TestInitializeTagStore_OpenFailure_ReturnsNil verifies that initializeTagStore
+// TestInitializeTagStore_OpenFailure_ReturnsNil verifies that initializeLocalTagStore
 // returns nil and warns when the SQLite DSN cannot be opened (e.g. DSN points
 // at a directory rather than a writable file).
 func TestInitializeTagStore_OpenFailure_ReturnsNil(t *testing.T) {
@@ -1312,14 +1312,14 @@ func TestInitializeTagStore_OpenFailure_ReturnsNil(t *testing.T) {
 		Storage: &config.StorageConfig{SQLitePath: t.TempDir()},
 	}
 
-	store := initializeTagStore(ctx, cfg, rec)
+	store := initializeLocalTagStore(ctx, cfg, rec)
 	assert.Nil(t, store, "an unopenable SQLite DSN must degrade to nil")
 	assert.True(t, rec.containsAny("failed to open"),
 		"open failure must emit an observable warning")
 }
 
 // TestInitializeTagStore_InitializeFailure_ReturnsNil verifies that
-// initializeTagStore returns nil and warns when the DSN opens but schema
+// initializeLocalTagStore returns nil and warns when the DSN opens but schema
 // initialization fails: an index already holds the table's name.
 func TestInitializeTagStore_InitializeFailure_ReturnsNil(t *testing.T) {
 	ctx := context.Background()
@@ -1336,7 +1336,7 @@ func TestInitializeTagStore_InitializeFailure_ReturnsNil(t *testing.T) {
 		Storage: &config.StorageConfig{SQLitePath: dbPath},
 	}
 
-	store := initializeTagStore(ctx, cfg, rec)
+	store := initializeLocalTagStore(ctx, cfg, rec)
 	assert.Nil(t, store, "a schema-init failure must degrade to nil")
 	assert.True(t, rec.containsAny("failed to initialize"),
 		"initialize failure must emit an observable warning")
@@ -1351,7 +1351,7 @@ func TestInitializeTagStore_HappyPath_ReturnsUsableStore(t *testing.T) {
 		Storage: &config.StorageConfig{SQLitePath: dbPath},
 	}
 
-	store := initializeTagStore(ctx, cfg, logging.NewNoopLogger())
+	store := initializeLocalTagStore(ctx, cfg, logging.NewNoopLogger())
 	require.NotNil(t, store, "valid SQLitePath must return a non-nil store")
 	t.Cleanup(func() { _ = store.Close() })
 
@@ -1399,7 +1399,7 @@ func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
 			path := tc.path(t.TempDir())
 			cfg := &config.Config{Storage: &config.StorageConfig{SQLitePath: path}}
 
-			tags := initializeTagStore(ctx, cfg, logging.NewNoopLogger())
+			tags := initializeLocalTagStore(ctx, cfg, logging.NewNoopLogger())
 			require.NotNil(t, tags, "the tag store must open the configured path")
 			t.Cleanup(func() { _ = tags.Close() })
 			require.NoError(t, tags.Set(ctx, "steward-durable", []string{"env-prod"}))
@@ -1416,7 +1416,7 @@ func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
 			_, err := os.Stat(sqlitefile.FilePath(path))
 			require.NoError(t, err, "the configured path must be a file on disk")
 
-			reopenedTags := initializeTagStore(ctx, cfg, logging.NewNoopLogger())
+			reopenedTags := initializeLocalTagStore(ctx, cfg, logging.NewNoopLogger())
 			require.NotNil(t, reopenedTags)
 			t.Cleanup(func() { _ = reopenedTags.Close() })
 			got, err := reopenedTags.Get(ctx, "steward-durable")

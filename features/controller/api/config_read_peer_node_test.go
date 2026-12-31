@@ -28,7 +28,8 @@ import (
 )
 
 // Issue #7477: every node of a cluster answers the configuration reads of a steward, also a
-// node that knows the steward only from its durable record.
+// node that knows the steward only from its durable record. Such a node answers 500 when it
+// cannot know which layers apply, for example a tag role on a node with no tag store.
 
 const configPeerSteward = "steward-config-peer"
 
@@ -178,19 +179,11 @@ func TestStewardConfigAndRebootWindow_ServedFromDurableRecord(t *testing.T) {
 	requireNoEntry(t, nodeB)
 }
 
-// Each node of a cluster has a tag store of its own, so node B does not know the tag that was
-// set through node A. It does not answer with a configuration that lacks the role the tag
-// selects.
-func TestStewardConfigAndRebootWindow_TagsOfThePeerNodeAreNotKnown(t *testing.T) {
+// A node without a tag store cannot know the tags of a steward it has no entry for. It does
+// not answer with a configuration that lacks the role the tag selects.
+func TestStewardConfigAndRebootWindow_PeerNodeWithoutATagStoreCannotKnowTheTags(t *testing.T) {
 	nodeA, nodeB := setupConfigPeerNodes(t)
-	own, err := tagstore.NewFromDSN(filepath.Join(t.TempDir(), "tags-b.db"), logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NoError(t, own.Initialize(ctxkeys.WithSystem(context.Background())))
-	t.Cleanup(func() { _ = own.Close() })
-	nodeB.controllerService.SetTagStore(own)
-	for _, node := range []*Server{nodeA, nodeB} {
-		node.controllerService.SetTagsNodeLocal(true)
-	}
+	nodeB.controllerService.SetTagStore(nil)
 
 	for _, route := range configPeerRoutes {
 		t.Run(route, func(t *testing.T) {

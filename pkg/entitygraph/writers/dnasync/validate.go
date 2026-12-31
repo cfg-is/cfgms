@@ -49,9 +49,11 @@ var osqueryBoundsTable = map[string]osqueryFragmentBounds{
 	},
 }
 
-// validateContent checks a fragment before storage: host:software, whatever
-// authority it claims, against the shape and bounds in pkg/dna, and the other
-// host:* kinds of osquery against osqueryBoundsTable. Other fragments pass.
+// validateContent checks a fragment before the entity graph stores it:
+// host:software and host:firewall, whatever authority they claim, against the
+// shape and bounds in pkg/dna, and the other host:* kinds of osquery against
+// osqueryBoundsTable.
+// Other fragments pass.
 //
 // The signed module wrapper proves the code path is trusted, not that the
 // hardware/OS state it reports is sane (threat model: steward host may be
@@ -59,6 +61,12 @@ var osqueryBoundsTable = map[string]osqueryFragmentBounds{
 func validateContent(frag *commonpb.Fragment) error {
 	if frag.GetFragmentId() == pkgdna.SoftwareFragmentKind {
 		if _, err := pkgdna.DecodeSoftwareInventory(frag.GetCanonicalBytes()); err != nil {
+			return fmt.Errorf("fragment %q: %w", frag.GetFragmentId(), err)
+		}
+		return nil
+	}
+	if frag.GetFragmentId() == pkgdna.FirewallFragmentKind {
+		if _, err := pkgdna.DecodeFirewallProfiles(frag.GetCanonicalBytes()); err != nil {
 			return fmt.Errorf("fragment %q: %w", frag.GetFragmentId(), err)
 		}
 		return nil
