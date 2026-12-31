@@ -283,7 +283,9 @@ anything is sent.
   (`INVALID_VERSION`). The controller refuses a version older than the newest accepted for that
   tenant, platform and arch, including after the artifact is deleted, and refuses a different
   installer at an already accepted version (`409 INSTALLER_VERSION_NOT_NEWER`). There is no
-  override: to undo a release, re-sign the older code under a higher version. The form does not
+  override: to undo a release, re-sign the older code under a higher version. Only the root
+  tenant publishes installers: an upload for any other tenant is refused
+  (`403 INSTALLER_UPLOAD_ROOT_ONLY`). The form does not
   send without all five fields, and shows the controller's refusal message.
 - **Delete** — the **Delete** action on an artifact row asks for an inline **Confirm**, then
   sends `DELETE` to the same path.

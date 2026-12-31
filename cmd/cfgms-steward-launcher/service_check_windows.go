@@ -54,7 +54,9 @@ const (
 // (cannot connect to the SCM in a non-elevated context, a transient RPC fault)
 // is returned as (false, err) so the caller SKIPS this tick rather than
 // attempting a recreate it could not complete — recreating on an access error
-// would just fail, and a false "missing" would issue a needless CreateService.
+// would just fail. This is a more precise sentinel match than Uninstall's
+// catch-all in manager_windows.go:303, deliberately, because here a false
+// "missing" verdict would issue a needless CreateService.
 func serviceRegistrationOK(name string) (bool, error) {
 	scm, err := mgr.Connect()
 	if err != nil {

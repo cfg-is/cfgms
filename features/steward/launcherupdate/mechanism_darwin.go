@@ -15,7 +15,7 @@ import (
 // the LaunchDaemon com.cfgms.steward, and the guard runs as the LaunchDaemon
 // com.cfgms.launcher-guard, defined by the fixed plist guardPlistPath in
 // /Library/LaunchDaemons with RunAtLoad and KeepAlive SuccessfulExit false
-// (detachedjob.Job.Plist). Spawn writes the plist and bootstraps it (detachedjob.Job), so
+// (guardPlist). Spawn writes the plist and bootstraps it (detachedjob.Job), so
 // the guard runs outside the steward service, lives through the service
 // restart and comes back after a reboot while the change is pending. The guard
 // removes the plist and boots its job out once no change is pending

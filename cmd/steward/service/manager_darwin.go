@@ -247,8 +247,6 @@ func unloadAndRemovePlist(path string) error {
 	if err := os.Remove(path); err != nil {
 		return fmt.Errorf("failed to remove plist: %w", err)
 	}
-	// After a loss of power the definition must not be back.
-	syncDir(filepath.Dir(path))
 	return nil
 }
 

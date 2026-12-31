@@ -131,7 +131,7 @@ func trustedGuardExe(t *testing.T, root, rel string) string {
 }
 
 // trustGuardExe makes every directory from root/versions/ down to exe pass
-// detachedjob.CheckTrustedDir (trustTestDir) and exe pass detachedjob.CheckTrustedFile
+// checkTrustedDir (trustTestDir) and exe pass checkTrustedFile
 // (trustTestFile): on POSIX mode 0755 whatever the umask of the test run, on
 // Windows owner Administrators and a SYSTEM and Administrators DACL whatever
 // the test account and the inherited ACL.

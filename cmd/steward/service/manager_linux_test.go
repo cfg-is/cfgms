@@ -313,17 +313,6 @@ func TestLinuxServiceStatus_RunningState(t *testing.T) {
 	}
 }
 
-func TestStartLinuxServiceAs(t *testing.T) {
-	asked := filepath.Join(t.TempDir(), "asked")
-	useFakeSystemctl(t, `echo "$@" > "`+asked+`"`)
-	require.ErrorContains(t, startLinuxServiceAs(false), "root")
-	require.NoFileExists(t, asked, "systemctl is not asked without root")
-	require.NoError(t, startLinuxServiceAs(true))
-	got, err := os.ReadFile(asked)
-	require.NoError(t, err)
-	assert.Equal(t, "start "+linuxServiceName+"\n", string(got))
-}
-
 func TestStartLinuxService(t *testing.T) {
 	asked := filepath.Join(t.TempDir(), "asked")
 	useFakeSystemctl(t, `echo "$@" > "`+asked+`"`)

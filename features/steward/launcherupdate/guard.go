@@ -71,7 +71,7 @@ func GuardExitStatus(err error) int { return guardExitStatus(runtime.GOOS, err) 
 // GuardExitCannotRetry for an error carrying ErrGuardCannotRetry, 1 otherwise.
 // On darwin an error carrying ErrGuardCannotRetry exits 0: launchd has no
 // RestartPreventExitStatus and restarts the guard job on any unsuccessful
-// exit (detachedjob.Job.Plist), so only a successful exit keeps it from restarting in a
+// exit (guardPlist), so only a successful exit keeps it from restarting in a
 // loop; the registration stays for the next boot.
 func guardExitStatus(goos string, err error) int {
 	switch {

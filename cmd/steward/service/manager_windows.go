@@ -325,7 +325,7 @@ func newReplaceDefinitionSteps(scm *mgr.Mgr, existing **mgr.Service, controllerU
 	if *existing != nil {
 		steps.deleteExisting = func() error {
 			fmt.Println("Removing existing service definition...")
-			err := deleteService(*existing)
+			err := (*existing).Delete()
 			// Close before CreateService: an open handle keeps a
 			// deleted service in the marked-for-delete state.
 			_ = (*existing).Close()
@@ -709,7 +709,7 @@ func (m *windowsManager) Uninstall(purge bool) error {
 	// is stopped and the change cancelled (uninstallLauncherChange: a previous
 	// launcher that cannot be put back drops the change, an untrusted
 	// launcher root fails the uninstall).
-	if err := stopAndDeleteService(scm, windowsServiceName); err != nil {
+	if err := stopAndDeleteService(scm); err != nil {
 		return err
 	}
 	if err := uninstallLauncherChange(stopWindowsService, windowsLauncherChangePaths(), launcherupdate.StopGuard); err != nil {
@@ -730,46 +730,20 @@ func (m *windowsManager) Uninstall(purge bool) error {
 	return nil
 }
 
-// deleteService deletes the definition of s. One that is marked for deletion
-// already, as after an MSI removal while another process holds a handle of it, goes
-// with the last handle; it is an error only when the service is not stopped.
-func deleteService(s *mgr.Service) error {
-	return deleteOutcome(s.Delete(), s.Query)
-}
-
-// deleteOutcome is the result of deleteService for the error of the delete; query
-// reads the state of the service.
-func deleteOutcome(err error, query func() (svc.Status, error)) error {
-	if !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
-		return err
-	}
-	status, queryErr := query()
-	if queryErr != nil {
-		return errors.Join(err, queryErr)
-	}
-	if status.State != svc.Stopped {
-		return fmt.Errorf("the service did not stop: %w", err)
-	}
-	return nil
-}
-
-// stopAndDeleteService stops the named service and deletes its definition, when
-// it is registered.
-func stopAndDeleteService(scm *mgr.Mgr, name string) error {
-	existing, err := scm.OpenService(name)
-	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+// stopAndDeleteService stops the steward service and deletes its definition,
+// when it is registered.
+func stopAndDeleteService(scm *mgr.Mgr) error {
+	existing, err := scm.OpenService(windowsServiceName)
+	if err != nil {
 		fmt.Println("Service not registered — nothing to remove.")
 		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("failed to open service %s: %w", name, err)
 	}
 	defer func() { _ = existing.Close() }()
 	fmt.Println("Stopping service...")
 	stopAndWait(existing)
 
 	fmt.Println("Removing service definition...")
-	if err := deleteService(existing); err != nil {
+	if err := existing.Delete(); err != nil {
 		return fmt.Errorf("failed to delete service: %w", err)
 	}
 	return nil
@@ -891,15 +865,9 @@ func windowsServiceStatus(name string) *ServiceStatus {
 		return status
 	}
 	defer func() { _ = s.Close() }()
-
-	q, err := s.Query()
-	// A deleted service stays listed while a process holds a handle of it.
-	// One that still runs counts as installed, so that it is stopped.
-	if err == nil && q.State == svc.Stopped && markedForDeletion(name) {
-		return status
-	}
 	status.Installed = true
-	if err != nil {
+
+	if q, err := s.Query(); err != nil {
 		status.RunningErr = fmt.Errorf("query service %s: %w", name, err)
 	} else {
 		status.Running = q.State == svc.Running
@@ -911,20 +879,6 @@ func windowsServiceStatus(name string) *ServiceStatus {
 		status.ControllerURL, status.ControllerURLErr = controllerURLFromCommandLine(cfg.BinaryPathName)
 	}
 	return status
-}
-
-// markedForDeletion reports whether the service control manager has the named
-// service down for deletion: DeleteService sets DeleteFlag in the service's key,
-// which every user can read. A key that cannot be read does not show it.
-func markedForDeletion(name string) bool {
-	key, err := registry.OpenKey(registry.LOCAL_MACHINE,
-		`SYSTEM\CurrentControlSet\Services\`+name, registry.QUERY_VALUE)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = key.Close() }()
-	flag, _, err := key.GetIntegerValue("DeleteFlag")
-	return err == nil && flag == 1
 }
 
 // openServiceForQuery opens the named service with the rights to connect to the

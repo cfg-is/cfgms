@@ -330,6 +330,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The controller refuses an installer upload for any tenant but the root tenant with
+  `403 INSTALLER_UPLOAD_ROOT_ONLY` (Issue #7458). The public download serves only the root
+  tenant's installers, so such an upload was stored and never served. Listing, reading and
+  deleting what a tenant stored before still work.
 - The controller removes a historical DNA record of a device when it is older than 90 days, or when
   the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
   same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
@@ -593,11 +597,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- `cfgms-steward uninstall` on Windows accepts a steward service that is stopped and already
-  marked for deletion, and `status` shows it as not installed (Epic #7516). `install` over such a
-  service waits up to 30 seconds for Windows to remove it. A service that exists but cannot be
-  opened is now an error of `uninstall`; it read as not registered. On Linux an enabled unit whose
-  file cannot be deleted is enabled again, so that it starts at the next boot.
 - The controller never advertises a wildcard transport address to stewards (Issue #7513).
   `transport.listen_addr` written as `[::]:4433` or `:4433` is treated like `0.0.0.0:4433`: the
   external address (`transport.external_address`, else `CFGMS_EXTERNAL_HOSTNAME`) replaces it, and
