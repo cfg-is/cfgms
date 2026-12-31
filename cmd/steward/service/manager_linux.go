@@ -6,6 +6,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -289,10 +290,7 @@ func (m *linuxManager) Uninstall(purge bool) error {
 	}
 
 	fmt.Println("Disabling service...")
-	// Ignore disable error — service may not be enabled.
-	_ = exec.Command(systemctlPath, "disable", linuxServiceName).Run()
-
-	if err := removeSystemdUnitFile(linuxSystemdUnit); err != nil {
+	if err := disableAndRemoveUnit(linuxSystemdUnit); err != nil {
 		return err
 	}
 
@@ -314,6 +312,24 @@ func (m *linuxManager) Uninstall(purge bool) error {
 	return nil
 }
 
+// disableAndRemoveUnit disables the service and removes its unit file at
+// unitPath. When the file cannot be removed, a unit that was enabled is enabled
+// again: the service is still installed, so it must start at the next boot.
+func disableAndRemoveUnit(unitPath string) error {
+	state, _ := exec.Command(systemctlPath, "is-enabled", linuxServiceName).Output()
+	wasEnabled := strings.TrimSpace(string(state)) == "enabled"
+	// Ignore disable error — service may not be enabled.
+	_ = exec.Command(systemctlPath, "disable", linuxServiceName).Run()
+	err := removeSystemdUnitFile(unitPath)
+	if err == nil || !wasEnabled {
+		return err
+	}
+	if out, enableErr := exec.Command(systemctlPath, "enable", linuxServiceName).CombinedOutput(); enableErr != nil {
+		return errors.Join(err, fmt.Errorf("systemctl enable %s failed: %w\n%s", linuxServiceName, enableErr, out))
+	}
+	return err
+}
+
 // removeSystemdUnitFile removes the unit file at path when it exists.
 func removeSystemdUnitFile(path string) error {
 	if _, err := os.Stat(path); err == nil {
@@ -321,6 +337,8 @@ func removeSystemdUnitFile(path string) error {
 		if err := os.Remove(path); err != nil {
 			return fmt.Errorf("failed to remove systemd unit: %w", err)
 		}
+		// After a loss of power the definition must not be back.
+		syncDir(filepath.Dir(path))
 	}
 	return nil
 }
@@ -344,7 +362,12 @@ func (m *linuxManager) Stop() error {
 
 // Start starts the systemd service.
 func (m *linuxManager) Start() error {
-	if !m.IsElevated() {
+	return startLinuxServiceAs(m.IsElevated())
+}
+
+// startLinuxServiceAs is Start for a caller that is root or not.
+func startLinuxServiceAs(root bool) error {
+	if !root {
 		return fmt.Errorf("start requires root privileges: re-run with sudo")
 	}
 	return startLinuxService()
