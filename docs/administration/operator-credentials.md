@@ -1678,6 +1678,11 @@ The steps are those of every module that is not in the installer:
 The device installs the module when it applies the configuration, and answers live questions from
 then on, without a restart.
 
+"no connection of the device for live questions was found" has another cause than the module: the
+device is `not_reached`. It is off or cannot reach the controller, its steward is a version that
+cannot answer live questions, or its steward only reports a security refusal and takes no requests.
+Look at the last contact and the steward version of the device (`cfg steward status`).
+
 ## cfg query-set — Query Sets
 
 A query set names what a role may ask devices for. The controller uses the set of a role for
