@@ -84,6 +84,25 @@ When the certificate of a steward is revoked, the controller ends its open strea
 (every 30 seconds). When a steward goes into report-only mode it closes the stream itself, so no
 operator can query a locked host this way.
 
+## A question of a workflow run
+
+`AskForRun` (`osquery.RunAsker` in `features/controller/osquery`, implemented by the controller's
+API server) answers a question for a workflow run or an agent run as `POST /api/v1/query` answers a
+person. It has no HTTP route, and no workflow step calls it. Controller code that starts or carries
+the run fills in the run, workflow, tenant and query set ids; only the question and its targets may
+come from the input of the workflow. A run asks fact kinds only: there is no field for raw SQL.
+
+- The query set is named by the run, with no default. It is read from the store for each question
+  and is a shipped set or one that a role of the run's tenant could name.
+- Only the devices of the run's own tenant are asked, never those of a tenant below it. A selector
+  that names another tenant is refused, and a device id of another tenant counts as unknown.
+- Each workflow has the query limit of the shipped role for agent accounts, counted apart from
+  accounts in the counter that the controller nodes share. The alarm on unusual use names it as a
+  workflow.
+- The audit record, stored in the run's tenant before anything is asked, names the workflow, the run
+  and the query set.
+- A refusal is one of the errors of `runs.go`, told apart with `errors.Is`.
+
 ## Safe-table review
 
 `tables.go` holds one entry for each table of the pinned release. An entry gives one of three
