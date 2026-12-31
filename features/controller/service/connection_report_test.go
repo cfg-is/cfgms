@@ -47,6 +47,13 @@ func TestConnectionReportReason_EveryCodeFits(t *testing.T) {
 	}
 }
 
+// On Windows a rule of the device's own firewall usually ends as an attempt without an
+// answer, so the sentence for that code sends the reader to the device's firewall too.
+func TestConnectionReportReason_NoAnswerNamesTheDeviceFirewall(t *testing.T) {
+	reason, _ := connectionReportReason(controlplaneTypes.ReasonCodeConnectionNoAnswer, "controller.example.com:4433")
+	assert.Contains(t, reason.Message, "no firewall, also on the device,")
+}
+
 func TestConnectionReportReason_UntrustedInput(t *testing.T) {
 	for _, code := range []string{"", "nonsense", "<script>", controlplaneTypes.ReasonCodeConnectionUnknown} {
 		reason, _ := connectionReportReason(code, "")
