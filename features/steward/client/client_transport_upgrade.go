@@ -710,7 +710,7 @@ func (c *TransportClient) controllerEndpointHost() string {
 // A non-200 status is surfaced as errUpgradeHTTPStatus wrapping the code so the
 // self-fetch tenant fallback can distinguish 404 from other failures.
 func (c *TransportClient) downloadBinaryForUpgrade(ctx context.Context, rawURL, dstPath string) (hexSHA256 string, sizeBytes int64, respHeaders http.Header, err error) {
-	httpClient, err := c.buildHTTPClientForUpgrade()
+	httpClient, err := c.buildControllerHTTPClient()
 	if err != nil {
 		return "", 0, nil, fmt.Errorf("build http client: %w", err)
 	}
@@ -816,10 +816,10 @@ func (c *TransportClient) pushDownloadRetryWait(h http.Header) time.Duration {
 	return base + time.Duration(rand.Int63n(int64(time.Second))) //#nosec G404 -- retry jitter spreads load and is not a security value
 }
 
-// buildHTTPClientForUpgrade creates an *http.Client that authenticates using the
-// steward's mTLS client certificate against the controller's HTTPS download endpoint.
+// buildControllerHTTPClient creates an *http.Client that authenticates using the
+// steward's mTLS client certificate against the controller's HTTPS API.
 // When c.upgradeHTTPClient is non-nil (injectable for tests), it is returned directly.
-func (c *TransportClient) buildHTTPClientForUpgrade() (*http.Client, error) {
+func (c *TransportClient) buildControllerHTTPClient() (*http.Client, error) {
 	c.mu.RLock()
 	override := c.upgradeHTTPClient
 	caCertPEM := c.caCertPEM

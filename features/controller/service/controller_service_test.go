@@ -2946,6 +2946,46 @@ func TestEnsureSteward_TamperedRecordKeepsStatus(t *testing.T) {
 	})
 }
 
+// The first connect of a tampered steward is recorded, on a node that has its entry and on
+// one that has not. A later one is not: the restore check reads the last heartbeat.
+func TestEnsureSteward_TamperedFirstConnectIsRecorded(t *testing.T) {
+	ctx := context.Background()
+	for name, known := range map[string]bool{"absent entry": false, "existing entry": true} {
+		t.Run(name, func(t *testing.T) {
+			st := pkgtesting.SetupTestStorage(t).GetStewardStore()
+			require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
+				ID: "dev-first", TenantID: "tenant-a", Status: business.StewardStatusTampered,
+			}))
+			newSvc := func() *ControllerService {
+				storage := newTestFleetStorage(t)
+				require.NoError(t, storage.SetDeviceTenant(ctx, "dev-first", "tenant-a"))
+				svc := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+				svc.SetStewardStore(st)
+				return svc
+			}
+			record := func() *business.StewardRecord {
+				rec, err := st.GetSteward(ctx, "dev-first")
+				require.NoError(t, err)
+				return rec
+			}
+
+			svc := newSvc()
+			if known {
+				require.NoError(t, svc.RegisterSteward("dev-first", "tenant-a", "addr", "active"))
+			}
+			require.True(t, record().LastHeartbeatAt.IsZero())
+			svc.EnsureSteward("dev-first", "", "active")
+			first := record()
+			assert.False(t, first.LastHeartbeatAt.IsZero())
+			assert.Equal(t, business.StewardStatusTampered, first.Status)
+
+			// Another node, whose write limit does not hold the write back.
+			newSvc().EnsureSteward("dev-first", "", "active")
+			assert.Equal(t, first.LastHeartbeatAt, record().LastHeartbeatAt)
+		})
+	}
+}
+
 // TestListFleetStewards_NotLiveStewardCarriesDurableVersion proves the version
 // reaches the fleet list for a steward attached to a peer node: it has a durable
 // StewardRecord but no entry in this node's live registry, so the durable
