@@ -801,42 +801,56 @@ func partQuestion(kind stewardosquery.FactKind, devices []fleet.StewardResult) *
 }
 
 // prepareQuestion does what must be done for a question before its audit record: the
-// source of each of its parts is there, the query of each device to ask is checked, and
-// a place for live and one for stored questions is taken as the parts need them, for a
-// raw query also one of those for raw queries.
+// source of each of its parts is there, a place for live and one for stored questions is
+// taken as the parts need them, for a raw query also one of those for raw queries, and
+// the query of each device to ask is checked. On an error it holds no place.
 func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 	devices []fleet.StewardResult, grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
 	prepared := partQuestion(kind, devices)
 	if prepared.asks && s.osqueryDispatcher == nil || prepared.reads && s.controllerService == nil {
 		return nil, errQuestionUnavailable
 	}
+	var release func()
+	var ok bool
 	if q.raw != nil {
-		return s.prepareRawQuestion(q, devices, grants)
+		release, ok = s.takeRawPlaces(q.asker.accountID)
+	} else {
+		release, ok = s.takeQuestionPlaces(prepared.asks, prepared.reads)
 	}
-	if prepared.asks {
-		var err error
-		if prepared.checks, err = checkKindQuestion(q.question, prepared.devices); err != nil {
-			return nil, err
-		}
-	}
-	release, ok := s.takeQuestionPlaces(prepared.asks, prepared.reads)
 	if !ok {
 		return nil, errQuestionBusy
 	}
-	prepared.release = release
-	return prepared, nil
-}
-
-// prepareRawQuestion is prepareQuestion for a raw query, which has a live part only.
-func (s *Server) prepareRawQuestion(q fleetQuestion, devices []fleet.StewardResult,
-	grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
-	prepared, err := checkRawQuestion(q, devices, grants)
+	kept := false
+	defer func() {
+		if !kept { // an error or a panic
+			release()
+		}
+	}()
+	prepared, err := checkQuestion(q, prepared, devices, grants)
 	if err != nil {
 		return nil, err
 	}
-	prepared.asks = true
-	prepared.release, err = s.takeRawPlaces(q.asker.accountID)
-	return prepared, err
+	prepared.release, kept = release, true
+	return prepared, nil
+}
+
+// checkQuestion checks the queries of the devices to ask. A raw query has a live part only.
+func checkQuestion(q fleetQuestion, parted *preparedQuestion,
+	devices []fleet.StewardResult, grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
+	if q.raw != nil {
+		prepared, err := checkRawQuestion(q, devices, grants)
+		if err != nil {
+			return nil, err
+		}
+		prepared.asks = true
+		return prepared, nil
+	}
+	if !parted.asks {
+		return parted, nil
+	}
+	var err error
+	parted.checks, err = checkKindQuestion(q.question, parted.devices)
+	return parted, err
 }
 
 // takeQuestionPlaces takes a live place, a stored place or both, all or none. release
@@ -880,20 +894,20 @@ func (s *Server) runQuestion(ctx context.Context, prepared *preparedQuestion,
 
 // takeRawPlaces takes one of the few places for raw queries and one of the live places,
 // both or none. release gives both back.
-func (s *Server) takeRawPlaces(accountID string) (release func(), _ error) {
+func (s *Server) takeRawPlaces(accountID string) (release func(), ok bool) {
 	releaseRaw, ok := s.rawQuestions.Take(accountID)
 	if !ok {
-		return nil, errQuestionBusy
+		return nil, false
 	}
 	releaseLive, ok := takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions)
 	if !ok {
 		releaseRaw()
-		return nil, errQuestionBusy
+		return nil, false
 	}
 	return func() {
 		releaseLive()
 		releaseRaw()
-	}, nil
+	}, true
 }
 
 // checkKindQuestion checks the live query of a question over a fact kind for each device.
@@ -1013,6 +1027,9 @@ func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, source
 			Severity(business.AuditSeverityHigh).
 			Details(asked).
 			Details(targets.details())
+		if q.unknownIDs > 0 && targets.tenantID == q.asker.tenantID {
+			event.Detail("unknown_ids", q.unknownIDs)
+		}
 		// The selector can name other tenants, so only the tenant of the asker has it.
 		if q.selector != "" && targets.tenantID == q.asker.tenantID {
 			event.Detail("selector", logging.SanitizeLogValue(q.selector))
@@ -1369,6 +1386,7 @@ func (s *Server) fleetQueryDevices(w http.ResponseWriter, r *http.Request, targe
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
 		return nil, 0, false
 	}
+	filter.RecordedTenants = true // what the roles allow is decided for each tenant
 	devices, err := s.fleetQuery.Search(r.Context(), filter)
 	if err != nil {
 		s.logger.Error("Fleet query failed for a question",

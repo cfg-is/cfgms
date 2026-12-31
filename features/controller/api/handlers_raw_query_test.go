@@ -378,7 +378,9 @@ func TestRawQuery_NothingIsAskedWithoutAPlaceOrTheAuditRecord(t *testing.T) {
 	refusedWith(t, postRawQuery(t, server, person, rawBySelector(rawUptime)), http.StatusServiceUnavailable, "QUERY_BUSY")
 	assert.EqualValues(t, maxLiveOsqueryQuestions, server.osqueryQuestions.Load())
 	assert.Zero(t, server.rawQuestions.Taken(), "without a live place it holds no raw one")
+	refusedWith(t, postRawQuery(t, server, person, rawBySelector("SELECT * FROM no_such_table")), http.StatusServiceUnavailable, "QUERY_BUSY")
 	server.osqueryQuestions.Store(0)
+	refusedWith(t, postRawQuery(t, server, person, rawBySelector("SELECT * FROM no_such_table")), http.StatusBadRequest, "QUERY_REFUSED")
 	assertNothingAsked(t, server)
 
 	require.NoError(t, server.auditManager.Stop(context.Background()))
