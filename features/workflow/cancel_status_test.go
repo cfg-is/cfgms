@@ -264,9 +264,11 @@ func TestCancel_AtAGateSettlesTheGrantBinding(t *testing.T) {
 }
 
 // overBeforeMark is a real approval store that reads the stored run before each MarkResumed.
+// The cancel and the end of the resumed steps can both call it at the same time.
 type overBeforeMark struct {
 	business.ApprovalStore
 	engine *Engine
+	mu     sync.Mutex
 	over   []bool
 }
 
@@ -279,7 +281,9 @@ func (s *overBeforeMark) MarkResumed(ctx context.Context, tenantID, approvalID s
 	if err != nil {
 		return err
 	}
+	s.mu.Lock()
 	s.over = append(s.over, stored.over)
+	s.mu.Unlock()
 	return s.ApprovalStore.MarkResumed(ctx, tenantID, approvalID, now)
 }
 
