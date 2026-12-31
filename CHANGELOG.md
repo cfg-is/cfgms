@@ -59,6 +59,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (name, version and publisher of the programs installed for the whole machine; store apps and
   programs installed for one user are not included). The steward no longer reports the
   attributes `installed_program_count` and `installed_programs_sample`.
+- A Windows device reports the state in force of its domain, private and public firewall
+  profiles as DNA, in a new fragment `host:firewall` (Epic #6542). Each is `on`, `off` or
+  `unknown`, also when group policy sets the state.
 - Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
   open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
   /api/v1/osquery/query` shows the rows. Before, no steward
