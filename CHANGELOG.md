@@ -613,6 +613,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
   failed at the step with "checkpoint could not be stored", because the controller's secret store
   does not take the name the checkpoint had.
+- A controller node answers the configuration reads of a steward that is attached to another node
+  (Issue #7477). A node that knew
+  a steward only from its durable record, for example because it is attached to another node,
+  answered `GET /api/v1/stewards/{id}/config` with 400 and the `reboot-window` routes of the steward
+  with 404, and left the role configs out of `/config/effective`. `GET
+  /api/v1/tenants/{tenant_id}/reboot-window` answers a caller of a tenant above it (below root),
+  who got 500. A steward that pulls its configuration from a node that has its record and no
+  registry entry is served too. For a steward without a registry entry on the node, these reads
+  fail with 500, and the pull with an error that leaves the steward's configuration in force, when
+  the node cannot know which cluster policies and role configs apply: no DNA attributes of the
+  steward are stored, or a role config that can apply to it selects by tag (`tag:` or `dna.tags:`)
+  and the controller is a cluster or the node has no tag store.
 - A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
   an approval step continued when the approval was approved later. The cancel now closes the
   approval, which then takes no decision (`409`), and an approval that is still pending for a run
