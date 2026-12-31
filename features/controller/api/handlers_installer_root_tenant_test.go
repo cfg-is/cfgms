@@ -89,7 +89,8 @@ func TestInstallerArtifacts_RootScoped_UsesRootTenant(t *testing.T) {
 
 // TestInstallerArtifacts_RootScopedClientTenant_RequiresCrossing guards Issue #4634:
 // a root-scoped admin selecting a client tenant with ?tenant= is challenged without
-// a crossing and nothing is stored; with one the upload lands in that tenant.
+// a crossing. With one its upload is refused, because only the root tenant publishes
+// installers. Neither upload stores anything.
 func TestInstallerArtifacts_RootScopedClientTenant_RequiresCrossing(t *testing.T) {
 	server, store := setupTestServerWithBlobStore(t)
 	prepareSelectedTenantServer(t, server)
@@ -115,9 +116,15 @@ func TestInstallerArtifacts_RootScopedClientTenant_RequiresCrossing(t *testing.T
 
 	grantSelectedTenantCrossing(t, server, caller.ID)
 	rec = upload()
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	require.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "INSTALLER_UPLOAD_ROOT_ONLY")
 	err = getInstallerBlob(t, store, clientKey)
-	require.NoError(t, err, "with a crossing the artifact is stored under the selected tenant")
+	assert.ErrorIs(t, err, blob.ErrBlobNotFound, "a refused upload must store nothing")
+
+	putInstaller(t, store, "msp-sel", "linux-amd64", []byte("client-binary"))
+	rec = httptest.NewRecorder()
+	server.handleListInstallerArtifacts(rec, installerRequestAs(t, http.MethodGet, "/api/v1/installer/artifacts?tenant=msp-sel", caller, nil, "", ""))
+	assert.Equal(t, []string{"linux-amd64"}, installerArtifactNames(t, rec), "with a crossing the selected tenant's artifacts are listed")
 
 	rec = httptest.NewRecorder()
 	server.handleListInstallerArtifacts(rec, installerRequestAs(t, http.MethodGet, "/api/v1/installer/artifacts", caller, nil, "", ""))
