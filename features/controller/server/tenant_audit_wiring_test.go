@@ -34,7 +34,7 @@ func TestServer_TenantManager_AuditWiring_RecordsConfigSourceEvent(t *testing.T)
 		Storage: createTestStorageConfig(t, tempDir, "tenant-audit-wiring"),
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })

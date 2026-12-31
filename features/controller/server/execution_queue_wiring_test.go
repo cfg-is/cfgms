@@ -67,6 +67,7 @@ func isolatedQueueDatabaseDSN(t *testing.T) string {
 func TestNewScriptDispatchStage_ClusterQueueDeliversAndUsesTheSecretStore(t *testing.T) {
 	dsn := isolatedQueueDatabaseDSN(t)
 	cfg := &config.Config{
+		DataDir: t.TempDir(),
 		HA:      &config.HAConfig{Mode: "cluster"},
 		Storage: &config.StorageConfig{Provider: "database", Config: map[string]interface{}{"dsn": dsn}},
 	}
