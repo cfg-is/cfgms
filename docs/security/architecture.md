@@ -49,18 +49,24 @@ were retired end-to-end (no migration shim; pre-production clean break):
   Basic-assurance session callers receive `401` with a
   `WWW-Authenticate: CFGMS-StepUp` challenge; a Strong caller without a
   presence token receives the same challenge with `presence="required"`.
-  Three identities can complete an account creation:
+  Three kinds of account can complete an account creation:
   - **A root-scope account with a passkey.** It reaches Strong with a passkey
     login session, a WebAuthn-elevated session or its bound mTLS admin
     certificate, and gives the tap with its passkey.
-  - **A tenant-scoped account with a passkey that holds `account:create`.** It
-    creates accounts in its own tenant only, grants only permissions it holds
-    itself, and gives the tap with its own passkey.
+  - **A tenant-scoped account with a passkey that holds `account:create`**, unless
+    it belongs to the root tenant itself. It creates accounts in its own tenant
+    and the tenants below it, grants only permissions it holds itself, and gives
+    the tap with its own passkey.
   - **The root agent account.** Its fixed permission list holds
     `account:create` but not `account:update` or `account:delete`, and the
     handler limits it to creating a new tenant-scoped account: a root-scope
     account, an existing username or a credential reset is refused with
     `403 ROOT_AGENT_LIMITED`.
+
+  A script run whose content permission list names `account:create` or
+  `account:update` makes the request without a tap of its own, in the run's
+  tenant: the person who set the list held the permission and gave a tap then
+  (see [Auth-Tier Policy](#auth-tier-policy)).
 
   A root-scope identity creating an account in a client tenant also needs an
   active tenant crossing into that tenant. Who can give the tap is described in
@@ -82,8 +88,9 @@ were retired end-to-end (no migration shim; pre-production clean break):
   and per-source-IP with exponential backoff and no hard lockout (see
   Web Login below).
 
-**Threat notes:** creating or changing an account takes a Strong credential and
-a presence tap that is bound to the one request it approves, so a stolen API key
+**Threat notes:** outside a script run that a person gave the permission,
+creating or changing an account takes a Strong credential and a presence tap
+that is bound to the one request it approves, so a stolen API key
 cannot mint a web account or enroll a passkey for it, and a hijacked session
 cannot do so without a fresh gesture on the account holder's authenticator.
 Deleting an account takes a Strong credential and, unless a tenant's assurance
@@ -321,7 +328,7 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `steward:service-control` | `POST /api/v1/stewards/{id}/services/{name}/actions`; `POST /api/v1/stewards/{id}/actions/prepare` when the request body targets a service |
 | `steward:process-control` | `POST /api/v1/stewards/{id}/processes/{pid}/actions`; `POST /api/v1/stewards/{id}/actions/prepare` when the request body targets a process |
 | `terminal:create` | `GET /api/v1/terminal/ws/{steward_id}`, `POST /api/v1/terminal/prepare/{steward_id}`, `POST /api/v1/terminal/tickets/{steward_id}` |
-| `operator-payload:sign` | `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/operator-payload/sign/finish` |
+| `operator-payload:sign` | `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/operator-payload/sign/finish`, `POST /api/v1/operator-payload/library-run/envelope` |
 | `account:delete` | `DELETE /api/v1/accounts/{username}` |
 | `account:revoke-enrollment-link` | `POST /api/v1/accounts/{username}/enrollment-link/revoke`, `POST /api/v1/accounts/{username}/enrollment-key/revoke` |
 | `webauthn:revoke` | `POST /api/v1/accounts/{username}/webauthn/revoke/{credential_id}` |
@@ -359,7 +366,7 @@ The canonical source of truth is `permissionAssurance` in `features/controller/a
 
 For a permission with `RequireUserPresence: true` (ADR-021 Decision 4), `AssuranceStrong` alone is not sufficient. `requirePermission` additionally requires an `X-Presence-Token` header: a short-lived, single-use token minted by `POST /api/v1/webauthn/presence/finish` after a WebAuthn assertion with `userVerification: "required"`. The token is bound to the principal that made the gesture and to the one request it approves (method, path with its query, body hash and permission). The path is compared in its percent-encoded form, so a token bound to `/a%2Fb` does not satisfy a request to `/a/b`. A request without one receives `401` with `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="strong", presence="required", permission="<permission ID>"`.
 
-The table lists every presence-gated permission. A route in the third column is exempt through `PresenceExemptRoutes`: it needs Strong and no tap. The last column says what an API-key principal that holds the permission gets: `403`, or, where the entry sets `AllowMachine: true`, the request passes with no step-up and no tap. `TestSecurityArchitectureDoc_PresenceTableMatchesRegistry` and `TestSecurityArchitectureDoc_PresenceTableNamesExemptRoutes` (`features/controller/api`) fail when the first column or the exempt routes differ from the registry.
+The table lists every presence-gated permission. A route in the third column is exempt through `PresenceExemptRoutes`: it needs Strong and no tap. The last column says what an API-key principal that holds the permission gets: `403`, or, where the entry sets `AllowMachine: true`, the request passes the assurance and presence checks with no step-up and no tap. The `TestSecurityArchitectureDoc_*` tests (`features/controller/api`) compare the permissions, the exempt routes and the API-key answer with the registry, and the routes that need a tap with the answers of the controller's router.
 
 <!-- presence-gated-permissions-table -->
 | Permission | A tap is required on | No tap on (Strong only) | API key |
@@ -396,8 +403,8 @@ The table lists every presence-gated permission. A route in the third column is 
 | `script:publish` | `POST /api/v1/scripts`, `POST /api/v1/scripts/{id}/versions` | — | `403` |
 | `hyperv-profile:create` | `POST /api/v1/hyperv/profiles` | — | `403` |
 | `hyperv-profile:delete` | `DELETE /api/v1/hyperv/profiles/{name}` | — | `403` |
-| `workflow:write` | `POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}` | — | passes |
-| `workflow:execute` | `POST /api/v1/workflows/{id}/execute` | `DELETE /api/v1/runs/{run_id}` (a run a workflow execution started), `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}`, `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` (the library reads that pick and check a script to run now) | passes |
+| `workflow:write` | `POST /api/v1/workflows`, `PUT /api/v1/workflows/{id}`, `DELETE /api/v1/workflows/{id}`, `PUT /api/v1/workflows/{id}/versions/{version}/permissions` | — | passes, except on the version's permission list: only a person sets it, an API key gets `403` |
+| `workflow:execute` | `POST /api/v1/workflows/{id}/execute` (a person's run now of a library script, `script-run-<id>`, carries the person's signature over that run instead of a tap), `POST /api/v1/workflows/{id}/fanout` | `DELETE /api/v1/runs/{run_id}` (a run a workflow execution started), `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}`, `GET /api/v1/scripts/{id}/versions/{version}/run-workflow` (the library reads that pick and check a script to run now) | passes |
 | `workflow:share` | `PUT /api/v1/workflows/{id}/share` | `DELETE /api/v1/workflows/{id}/share` | `403` |
 | `trigger:create` | `POST /api/v1/triggers` | — | `403` |
 | `trigger:update` | `PUT /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/claim` | — | `403` |
@@ -420,21 +427,21 @@ What the tap protects:
 - **Standing permission for machines:** an automation grant, a content approval, a library's approval mode and the unattended-rollout setting each let automation act later with no person present.
 - **Content offered to other tenants:** sharing a published workflow lets every descendant tenant's users run it in their own tenants.
 
-The exempt routes are reads, and actions that stop or remove something (cancel a run, halt a rollout, roll back an upgrade, disable or delete a trigger, delete a role, withdraw a workflow share). `POST /api/v1/runs/command` is exempt because each command already carries a per-action operator signature.
+The exempt routes are reads, and actions that stop or remove something (cancel a run, halt a rollout, roll back an upgrade, disable or delete a trigger, delete a role, withdraw a workflow share). `POST /api/v1/runs/command` is exempt because each command already carries a per-action operator signature. For the same reason a person's run now of a library script needs no presence token: the execute handler refuses it without the person's signature over that exact run (`400 RUN_SIGNATURE_REQUIRED`). A tenant's assurance policy that requires presence for `workflow:execute` asks for the tap as well.
 
 The read-only dry run for the CIDR match set — `GET /api/v1/registration/approve-by-cidr/preview` — is *not* in this set. It mutates nothing and is gated on `registration:list-pending` (Machine assurance), so an operator can inspect exactly which entries a call would approve before spending a presence gesture on the mutation.
 
-**Rationale:** Endpoints in the Strong set can issue credentials, modify trust anchors, or alter the authorization model itself. Requiring `AssuranceStrong` means a stolen API key, or a session with no current strong proof, cannot reach them: the caller presents an mTLS admin certificate or makes a passkey assertion, at login or through the step-up. The presence-gated set adds a gesture for each request, so a hijacked Strong session cannot perform those actions on its own.
+**Rationale:** Endpoints in the Strong set can issue credentials, modify trust anchors, or alter the authorization model itself. Requiring `AssuranceStrong` means a session with no current strong proof, or a stolen API key outside the `AllowMachine` entries, cannot reach them: the caller presents an mTLS admin certificate or makes a passkey assertion, at login or through the step-up. The presence-gated set adds a gesture for each request, so a hijacked Strong session cannot perform those actions on its own.
 
 #### Who can give a tap
 
-The presence routes (`POST /api/v1/webauthn/presence/begin` and `/finish`) require `webauthn:assert-presence` at `AssuranceStrong`, and the account that calls them must have a registered WebAuthn credential that it is permitted to use (`409 NO_CREDENTIALS` otherwise). The step-up routes need `webauthn:elevate` and follow the same rule for who holds it. Neither is a grantable permission: account, API-key and automation-grant creation accept only the IDs in `knownPermissions`, and these two are not among them. A permission list that names them grants nothing.
+The presence routes (`POST /api/v1/webauthn/presence/begin` and `/finish`) require `webauthn:assert-presence` at `AssuranceStrong`, and the account that calls them must have a registered WebAuthn credential that it is permitted to use (`409 NO_CREDENTIALS` otherwise). The step-up routes need `webauthn:elevate`, follow the same rule for who holds it, and raise a web session only (the same account on a `cfg` session or an admin certificate gets `400 SESSION_REQUIRED`). Neither is a grantable permission: account, API-key and automation-grant creation accept only the IDs in `knownPermissions`, and these two are not among them. A permission list that names them grants nothing.
 
-`hasPermission` holds both IDs for every principal of an account on a channel a person signs in on: a web session cookie, a `cfg` session, or an admin certificate bound to the account (see [Principal Model and Implicit Admin](#principal-model-and-implicit-admin-adr-025-amendment-3)). That includes tenant-scoped accounts, people and agents. API keys, automation grants, rollout credentials, relay principals and stewards never hold them. Three kinds of account give a tap:
+With one exception, named below, `hasPermission` holds both IDs for every principal of an account on a channel a person signs in on: a web session cookie, a `cfg` session, or an admin certificate bound to the account (see [Principal Model and Implicit Admin](#principal-model-and-implicit-admin-adr-025-amendment-3)). That includes tenant-scoped accounts, people and agents. API keys, automation grants, rollout credentials, relay principals and stewards never hold them. A caller with no account cannot give a tap: an admin certificate bound to no account is refused with `403 ADMIN_CERT_UNBOUND`, and a `cfg` session with no bound account, where the controller accepts one, is an implicit admin and holds both IDs, but stays at Basic and gets the step-up challenge on the presence routes. Three kinds of account give a tap:
 
 - **A root-scope account** that is not a root agent account. It holds every permission as an implicit admin, so with a passkey it can give the tap on every route in the table. A route that acts on a client tenant still needs a tenant crossing.
-- **A tenant-scoped account**, person or agent. With a passkey it gives the tap for the actions whose permission it holds, in its own tenant subtree. An account that is not root-scope but belongs to the root tenant itself does not give a tap: its tenant subtree is every tenant, which a root-scope identity reaches only inside a tenant crossing, so it is refused on the presence and step-up routes with `403 INSUFFICIENT_PERMISSIONS`.
-- **The root agent account** (ADR-021 Amendment 11): a root-scope account that carries the software-authenticator flag. It is not an implicit admin; its fixed permission list (`rootAgentPermissions` in `features/controller/api/root_agent_permissions.go`) is all it holds, and that list includes `webauthn:assert-presence`. It taps with its software authenticator, for the three presence-gated permissions on that list: `account:create`, `module:approve` and `steward:execute-scripts`. [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions) describes how its `cfg` session answers the challenge.
+- **A tenant-scoped account**, person or agent. With a passkey it gives the tap for the actions whose permission it holds, in its own tenant subtree. The exception is an account that is not root-scope but belongs to the root tenant itself. It holds neither ID and does not give a tap: its tenant subtree is every tenant, which a root-scope identity reaches only inside a tenant crossing, so it is refused on the presence and step-up routes with `403 INSUFFICIENT_PERMISSIONS`.
+- **The root agent account** (ADR-021 Amendment 11): a root-scope account that carries the software-authenticator flag. It is not an implicit admin; its fixed permission list (`rootAgentPermissions` in `features/controller/api/root_agent_permissions.go`) is all it holds, and that list includes `webauthn:assert-presence`. It taps with its software authenticator, for the presence-gated permissions on that list that have a route with a tap: `account:create` and `module:approve`. The list also holds `steward:execute-scripts`, whose routes are exempt. [Presence-protected actions](../administration/operator-credentials.md#presence-protected-actions) describes how its `cfg` session answers the challenge.
 
 A tap adds no permission. The guarded route checks its own permission first, and tenant isolation and the tenant crossing rules are unchanged, so a tenant-scoped account completes a presence-gated action exactly when it holds that action's permission and the target is in its own tenant subtree. Without the permission it receives `403 INSUFFICIENT_PERMISSIONS` on the guarded route. A presence token is single-use, short-lived, and bound to the account that ran the ceremony and to the exact request: method, path, body hash and permission. The presence ceremony needs a Strong session; the step-up needs only Basic.
 
