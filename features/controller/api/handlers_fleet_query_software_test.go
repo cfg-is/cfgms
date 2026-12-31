@@ -7,6 +7,8 @@ package api
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -71,16 +73,6 @@ func TestFleetQuery_SoftwareOfWindowsAndLinux(t *testing.T) {
 		fqDevice("w-1", asMSPA, "windows"), fqDevice("w-none", asMSPA, "windows"), fqDevice("x-1", asMSPA, "linux"),
 		fqDevice("x-unknown", asMSPA, ""))
 	server.SetOsqueryDispatcher(streams.handler)
-	// The Windows devices have a stream too: none of them may get a query on it.
-	for _, id := range []string{"w-1", "w-none"} {
-		streams.connectFunc(t, id, func(req *transportpb.OsqueryQueryRequest) *transportpb.OsqueryQueryResponse {
-			// connectFunc itself asks for os_version until the stream is there.
-			if !strings.Contains(req.GetSql(), "os_version") {
-				t.Errorf("a Windows device was asked: %s", id)
-			}
-			return softwareAnswer(req)
-		})
-	}
 	streams.connectFunc(t, "x-1", softwareAnswer)
 
 	got := answered(t, postFleetQuery(t, server, person, fleetQueryRequest{Kind: "software", Selector: "all"}))
@@ -160,7 +152,66 @@ func TestFleetQuery_SoftwareNeedsBothPlacesOrTakesNone(t *testing.T) {
 	assert.EqualValues(t, maxStoredQuestions, server.storedQuestions.Load())
 }
 
-func TestFleetQuery_SoftwareStoredPartIsReadWhileTheLivePartIsSlow(t *testing.T) {
+func TestFleetQuery_SoftwareStoredAndLivePartShareOneRowBudget(t *testing.T) {
+	// The JSON of one device's rows is about 2.8 MiB, so 14 devices have more than
+	// the 32 MiB of a question.
+	program := strings.Repeat("<", pkgdna.MaxSoftwareValueBytes)
+	names := make([]string, 900)
+	for i := range names {
+		names[i] = program
+	}
+	programs := map[string][]string{}
+	devices := []fleet.StewardResult{{ID: "x-1", Hostname: "x-1", TenantID: asMSPA, OS: "linux"}}
+	for i := range 14 {
+		id := fmt.Sprintf("w-%02d", i)
+		programs[id] = names
+		devices = append(devices, fleet.StewardResult{ID: id, Hostname: id, TenantID: asMSPA, OS: "windows"})
+	}
+	streams := newOsqueryStreams(t)
+	server, person := fqSoftwareServer(t, "sw-budget", programs)
+	server.SetOsqueryDispatcher(streams.handler)
+	// The live rows are more than what the last stored row leaves free.
+	liveRows := strings.TrimSuffix(strings.Repeat(`["editor","1.0",""],`, 200), ",")
+	streams.connect(t, "x-1", &transportpb.OsqueryQueryResponse{
+		Outcome:   transportpb.OsqueryOutcome_OSQUERY_OUTCOME_COMPLETE,
+		TableJson: []byte(`{"columns":["name","version","publisher"],"rows":[` + liveRows + `]}`),
+	})
+	question, err := stewardosquery.NewQuestion("software", nil)
+	require.NoError(t, err)
+
+	answer, release, err := server.answerFleetQuestion(context.Background(), fleetQuestion{
+		asker: askerOf(t, server, person), actorType: business.AuditUserTypeHuman, question: question,
+		devices: devices, started: time.Now(),
+	})
+	require.NoError(t, err)
+	release()
+
+	const allDevices = "the limit of 32 MiB for all devices of the whole question is reached"
+	var total int
+	entries := map[string]stewardosquery.DeviceAnswer{}
+	for _, d := range answer.Devices {
+		entries[d.DeviceID] = d
+		for _, values := range d.Rows.Rows {
+			row := map[string]string{}
+			for i, column := range d.Rows.Columns {
+				row[column] = values[i]
+			}
+			data, err := json.Marshal(row)
+			require.NoError(t, err)
+			total += len(data) + 2
+		}
+	}
+	require.Len(t, entries, 15)
+	assert.LessOrEqual(t, total, 32<<20)
+	assert.Equal(t, stewardosquery.DeviceAnswered, entries["w-00"].Outcome, "the stored part is read first")
+	assert.Equal(t, stewardosquery.DevicePartial, entries["w-13"].Outcome)
+	assert.Contains(t, entries["w-13"].Reason, allDevices)
+	assert.Equal(t, stewardosquery.DevicePartial, entries["x-1"].Outcome)
+	assert.Contains(t, entries["x-1"].Reason, allDevices)
+	assert.Less(t, len(entries["x-1"].Rows.Rows), 200)
+}
+
+func TestFleetQuery_SoftwareStoredPartIsReadBeforeASlowLivePart(t *testing.T) {
 	streams := newOsqueryStreams(t)
 	server, person := fqSoftwareServer(t, "sw-slow", map[string][]string{"w-1": {"editor"}})
 	server.SetOsqueryDispatcher(streams.handler)

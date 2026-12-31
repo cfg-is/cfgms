@@ -43,8 +43,11 @@ import "slices"
 //   - NoRead: columns that make osquery open a path a local user chooses. It does
 //     so only when a query reads one of them, so a query may neither name them nor
 //     use a *.
+//   - Number: columns that hold a number and that osquery uses as text. A
+//     query may not compare them with a text.
 //   - Accepted: steering columns a query may name. In a safe table each one only
-//     picks rows the table lists anyway, or is an id that the table itself checks.
+//     picks rows the table lists anyway, or is an id that is checked: by the
+//     table itself, or by the query check when it is a Number column.
 //     In a risky table the reason of the table covers what they do.
 //
 // No safe table lets text of the asker choose a place on the network that the
@@ -269,13 +272,13 @@ var tableReviews = map[string]TableReview{
 	"process_etw_events":               {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
 	"process_events":                   {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
 	"process_file_events":              {Verdict: VerdictClosed, Reason: "needs event collection, which stays off; the table would be empty"},
-	"process_memory_map":               {Verdict: VerdictSafe},
-	"process_namespaces":               {Verdict: VerdictSafe},
-	"process_open_files":               {Verdict: VerdictSafe, Private: true},
+	"process_memory_map":               {Verdict: VerdictSafe, Number: []string{"pid"}},
+	"process_namespaces":               {Verdict: VerdictSafe, Number: []string{"pid"}},
+	"process_open_files":               {Verdict: VerdictSafe, Private: true, Number: []string{"pid"}},
 	"process_open_handles":             {Verdict: VerdictSafe, Private: true, Accepted: []string{"pid"}},
 	"process_open_pipes":               {Verdict: VerdictSafe},
-	"process_open_sockets":             {Verdict: VerdictSafe, Accepted: []string{"pid"}},
-	"processes":                        {Verdict: VerdictSafe},
+	"process_open_sockets":             {Verdict: VerdictSafe, Accepted: []string{"pid"}, Number: []string{"pid"}},
+	"processes":                        {Verdict: VerdictSafe, Number: []string{"pid"}},
 	"programs":                         {Verdict: VerdictClosed, Reason: "the DNA of the device holds its installed software, so no query is needed"},
 	"prometheus_metrics":               {Verdict: VerdictClosed, Reason: "is always empty here, because a run has no list of targets"},
 	"python_packages":                  {Verdict: VerdictSafe, NoName: []string{"directory"}},

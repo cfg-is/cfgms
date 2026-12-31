@@ -65,6 +65,8 @@ export interface DeviceAnswer {
   hostname: string
   tenantId: string
   outcome: Outcome
+  /** 'live' or 'stored'. */
+  source: string
   observedAt: string
   lastSeen: string
   reason: string
@@ -131,6 +133,7 @@ function parseDevice(item: unknown): DeviceAnswer {
     hostname: str(d.hostname),
     tenantId: str(d.tenant_id),
     outcome: outcome ?? 'failed',
+    source: str(d.source),
     observedAt: str(d.observed_at),
     lastSeen: str(d.last_seen),
     reason: outcome === undefined ? reason || 'the controller sent no outcome this page knows' : reason,
