@@ -5,6 +5,8 @@ package api
 import (
 	"context"
 	"crypto/tls"
+	"encoding/binary"
+	"io"
 	"net"
 	"sync"
 	"testing"
@@ -332,4 +334,142 @@ func TestServerStart_DeliveryListenerWithAnImportedIntermediate(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.True(t, resp.GetNotConnected())
+}
+
+// The certificate of an account is refused on every call, also without a marker and with
+// the name of a cluster node.
+func TestDeliveryListener_RefusesAnUnmarkedOperatorCertificate(t *testing.T) {
+	const nodeID = "node-peer"
+	server := newDeliveryListenerServer(t, newTLSTestCertManager(t))
+	fx := issueRenewableCredential(t, server, "delivery-tenant", nodeID, ApproveCredentialRequestBody{}, nil)
+	require.Equal(t, nodeID, fx.oldCert.Subject.CommonName)
+	deliveryListener := bindLoopbackListener(t)
+	server.SetDeliveryListener(deliveryListener)
+	server.SetDeliveryHandler(newDeliveryHandler(t), deliveryListener.Addr().String(), nodesOf(nodeID))
+	startDelivery(t, server)
+
+	rootPEM, err := server.certManager.GetCACertificate()
+	require.NoError(t, err)
+	clientTLS, err := cert.CreateClientTLSConfig(nil, nil, rootPEM, "localhost", tls.VersionTLS13)
+	require.NoError(t, err)
+	clientTLS.Certificates = []tls.Certificate{{Certificate: [][]byte{fx.oldCert.Raw}, PrivateKey: fx.oldKey}}
+	conn, err := grpc.NewClient(deliveryListener.Addr().String(), grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)))
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	client := deliverypb.NewDeliveryServiceClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	for name, call := range map[string]func() error{
+		"DeliverCommand": func() error {
+			_, err := client.DeliverCommand(ctx, &deliverypb.DeliverCommandRequest{StewardId: "steward-1"})
+			return err
+		},
+		"ReportCommandEvents": func() error {
+			_, err := client.ReportCommandEvents(ctx, &deliverypb.ReportCommandEventsRequest{})
+			return err
+		},
+		"RunLiveQuery": func() error {
+			_, err := client.RunLiveQuery(ctx, &deliverypb.RunLiveQueryRequest{StewardId: "steward-1"})
+			return err
+		},
+	} {
+		assert.Equal(t, codes.PermissionDenied, status.Code(call()), name)
+	}
+	assert.Len(t, deliverypb.DeliveryService_ServiceDesc.Methods, 3, "a new call belongs into this test")
+}
+
+// startDelivery starts server and closes it at the end of the test.
+func startDelivery(t *testing.T, server *Server) {
+	t.Helper()
+	require.NoError(t, server.Start())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		assert.NoError(t, server.Close(ctx))
+	})
+}
+
+// The frames of HTTP/2 that the ping test needs (RFC 9113, section 6).
+const (
+	frameHeaders  = 1
+	frameSettings = 4
+	framePing     = 6
+	frameGoAway   = 7
+	flagAck       = 1
+	flagEndHeader = 4
+)
+
+func http2Frame(kind, flags byte, stream uint32, payload []byte) []byte {
+	frame := []byte{byte(len(payload) >> 16), byte(len(payload) >> 8), byte(len(payload)), kind, flags}
+	return append(binary.BigEndian.AppendUint32(frame, stream), payload...)
+}
+
+// The delivery listener takes the pings of ClusterAwareSender, which come every 10 seconds
+// during a call. A gRPC client pings no faster than that, so the test writes the frames
+// itself. The server allows two pings that come too early and ends the connection at the
+// third. The last ping comes after a pause that is too short only for a server without
+// internaldelivery.ServerKeepalive.
+func TestServerStart_DeliveryListenerTakesThePingsOfAPeer(t *testing.T) {
+	certMgr := newTLSTestCertManager(t)
+	server := newDeliveryListenerServer(t, certMgr)
+	deliveryListener := bindLoopbackListener(t)
+	server.SetDeliveryListener(deliveryListener)
+	server.SetDeliveryHandler(newDeliveryHandler(t), deliveryListener.Addr().String(), nodesOf("node-peer"))
+	startDelivery(t, server)
+
+	clientTLS := deliveryClientTLS(t, certMgr, "node-peer", "CFGMS")
+	clientTLS.NextProtos = []string{"h2"}
+	conn, err := tls.Dial("tcp", deliveryListener.Addr().String(), clientTLS)
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.NoError(t, conn.SetDeadline(time.Now().Add(30*time.Second)))
+	write := func(frame []byte) {
+		t.Helper()
+		_, err := conn.Write(frame)
+		require.NoError(t, err)
+	}
+	// settled writes settings and reads until the server confirms them. It is false when the
+	// server says goodbye before.
+	settled := func() bool {
+		t.Helper()
+		write(http2Frame(frameSettings, 0, 0, nil))
+		for {
+			header := make([]byte, 9)
+			_, err := io.ReadFull(conn, header)
+			require.NoError(t, err)
+			_, err = io.CopyN(io.Discard, conn, int64(header[0])<<16|int64(header[1])<<8|int64(header[2]))
+			require.NoError(t, err)
+			switch {
+			case header[3] == frameGoAway:
+				return false
+			case header[3] == frameSettings && header[4]&flagAck != 0:
+				return true
+			}
+		}
+	}
+	// A call that sent its headers and no request yet is open.
+	var headers []byte
+	for _, field := range [][2]string{
+		{":method", "POST"}, {":scheme", "https"}, {":path", deliverypb.DeliveryService_DeliverCommand_FullMethodName},
+		{":authority", "localhost"}, {"content-type", "application/grpc"}, {"te", "trailers"},
+	} {
+		headers = append(headers, 0, byte(len(field[0])))
+		headers = append(headers, field[0]...)
+		headers = append(headers, byte(len(field[1])))
+		headers = append(headers, field[1]...)
+	}
+	write([]byte("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"))
+	require.True(t, settled())
+	write(http2Frame(frameHeaders, flagEndHeader, 1, headers))
+	pingAnswered := func() bool {
+		write(http2Frame(framePing, 0, 0, make([]byte, 8)))
+		return settled()
+	}
+
+	for range 3 {
+		require.True(t, pingAnswered(), "two early pings are allowed")
+	}
+	<-time.After(6 * time.Second) // more than the shortest time between two pings
+	assert.True(t, pingAnswered(), "the server ended the connection of a peer that pings")
 }
