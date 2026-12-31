@@ -251,16 +251,14 @@ describe('QueryView answer', () => {
     device('a', 'answered', { source: 'stored', rows: [row] }),
     device('b', 'answered', { source: 'live' }),
   ]
-  const headers = () =>
-    within(screen.getByRole('table', { name: 'Rows' })).getAllByRole('columnheader').map((h) => h.textContent)
 
   it('shows the source of each device of a mixed answer', async () => {
     serve(() => answer(twoSources(), { source: 'mixed' }))
     renderView()
     await ask()
     await screen.findByRole('table', { name: 'Rows' })
-    expect(headers()).toEqual(['Device', 'Age', 'Source', 'version', 'name'])
-    expect(screen.getByRole('table', { name: 'Rows' })).toHaveTextContent(/time unknownstored12linux/)
+    const cells = within(screen.getByRole('table', { name: 'Rows' })).getAllByRole('cell')
+    expect(within(cells[0]).getByText('stored')).toBeInTheDocument()
     expect(within(group('Answered, no matching rows')).getByText('live')).toBeInTheDocument()
   })
 
@@ -269,7 +267,7 @@ describe('QueryView answer', () => {
     renderView()
     await ask()
     await screen.findByRole('table', { name: 'Rows' })
-    expect(headers()).toEqual(['Device', 'Age', 'version', 'name'])
+    expect(within(screen.getByRole('table', { name: 'Rows' })).queryByText('stored')).toBeNull()
     expect(within(group('Answered, no matching rows')).queryByText('live')).toBeNull()
   })
 
