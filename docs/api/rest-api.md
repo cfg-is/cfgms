@@ -231,17 +231,33 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 **`last_seen`** is the steward's last heartbeat or authenticated connection, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
 
-<a id="never-connected"></a>**`never_connected`.** A steward joins in two steps: it registers over HTTPS, then it opens its control connection on the transport port. Commands and configuration use the control connection. A steward that did the first step and not the second has the object `never_connected` in every route that returns a steward: this list with and without `?q=`, `GET /api/v1/stewards/{id}` and `POST /api/v1/fleet/resolve`. Its `status` is `registered`.
+<a id="never-connected"></a>**`never_connected`.** A steward joins in two steps: it registers over HTTPS, then it opens its control connection on the transport port. Commands and configuration use the control connection. A steward that did the first step and not the second has the object `never_connected` in every route that returns a steward: this list with and without `?q=`, `GET /api/v1/stewards/{id}` and `POST /api/v1/fleet/resolve`. Its `status` is `registered`, and its `connected_at` is the zero time `0001-01-01T00:00:00Z`.
 
 | Field | Description |
 |-------|-------------|
 | `registered_at` | Time the steward registered |
 | `waiting_seconds` | Seconds since then, by the controller's clock |
-| `last_attempt_at` | Time of the last connection attempt that the controller knows of. Absent when it knows of none |
+| `last_attempt_at` | Time of the last recorded report of a failed connection attempt, by the controller's clock. Absent when there is none |
 
-`health_reasons` of such a steward holds one entry with the component `control_connection`: why the connection is not open. Its `code` is `connection.unknown` when no reason has been reported.
+`health_reasons` of such a steward holds one entry with the component `control_connection`: why the connection is not open. When the steward has reported a reason over HTTPS, the `message` is the controller's text for the code, followed by the address the steward dialled when that has at most 128 bytes and only the characters of a host and port.
 
-The state comes from the steward's durable record, so every controller node gives the same answer. It ends when a controller node admits the steward's control connection; nobody has to clear it. A steward that connected before does not get it, also when it is `registered` again after a re-admission; the one exception is a steward that was [tampered and restored before its first heartbeat](../architecture/steward-operating-model.md#registered-but-never-connected). A registration that waits for approval does not have it either: such a device is not registered yet (see `GET /api/v1/registration/pending`).
+| `code` | Meaning |
+|--------|---------|
+| `connection.unknown` | The steward has not reported a reason |
+| `connection.address_unusable` | The address has no valid host and port, or is a wildcard such as `0.0.0.0` |
+| `connection.name_lookup_failed` | The host name did not resolve |
+| `connection.no_answer` | The attempt timed out: a firewall drops the port, or nothing listens on it |
+| `connection.refused` | The device's operating system reported a refusal. Rare: the transport uses UDP, where a closed port usually gives `connection.no_answer` |
+| `connection.network_unreachable` | The device has no route to the address |
+| `connection.blocked_on_device` | The device's own operating system did not permit the connection |
+| `connection.certificate_untrusted` | The device does not trust the certificate that answered |
+| `connection.certificate_name` | The certificate that answered is for another name |
+| `connection.certificate_expired` | The certificate that answered is outside its validity period |
+| `connection.certificate_refused` | The controller refused the steward's certificate |
+| `connection.identity_refused` | The controller refused the steward's identity |
+| `connection.failed` | Any other failure |
+
+The state comes from the steward's durable record, so every controller node gives the same answer. The state and the reason end when a controller node admits the steward's control connection; nobody has to clear them. A steward that connected before does not get it, also when it is `registered` again after a re-admission, or after a restore from `tampered`. A registration that waits for approval does not have it either: such a device is not registered yet (see `GET /api/v1/registration/pending`).
 
 <a id="steward-list-defaults"></a>**Stewards left out by default.** A list with no `q` and no filter parameter (`os`, `platform`, `arch`, `status`, `hostname`, `tag`) leaves out **deregistered**, **quarantined** and **operator-hidden** stewards. Each `include_*` parameter adds its own kind; a steward of two kinds, for example hidden and quarantined, needs both parameters. This is the same for every caller, root-scoped or tenant-scoped, and `limit` and `offset` do not change it: `total` counts the stewards that the list returns over all pages. A hidden steward that is `tampered` is listed. A list with `q` or with a filter parameter leaves out none of the three: it returns every steward that matches, whatever its status, and ignores the `include_*` parameters.
 
@@ -1322,7 +1338,7 @@ A parameter's `type` is `enum`: its value must be one of `allowed_values`.
 Runs one catalog query on every steward the `selector` matches, except a deregistered or
 revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
 responding. A steward has 10 seconds to answer. In a cluster, a steward that is connected to another controller node is asked through that node (this needs [`internal_delivery_listen_addr`](../reference/config-schema.md) on every node).
-One node answers at most 8 live requests at a time, with those of `POST /api/v1/query` and `POST /api/v1/query/raw`; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
+One node answers at most 8 live requests at a time, with those of `POST /api/v1/query` and `POST /api/v1/query/raw`; one more of this route gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
 The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
@@ -1587,7 +1603,8 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
 The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
 `columns` holds the columns of all devices that have rows, each once, in the order of the
 devices. The rows of a device have the columns that this device returned, so a row can lack
-some of `columns`. A device whose platform is not known is `not_available`, unless its tenant is
+some of `columns`. Do not name a column `cfgms_cannot_tell`: the controller keeps that name for
+itself. A device whose platform is not known is `not_available`, unless its tenant is
 refused in step 5.
 
 ##### Audit
@@ -1614,7 +1631,8 @@ that were stored before it stay.
 The record of a raw query has the resource type `raw_query` and no filters. `tables` lists the
 tables that the query reads. `query` is the text that the devices get, with one space between
 its parts. The record holds it as a list of pieces: put together they are the text, without what was redacted. In a
-string literal, what follows a word like `password` or `token` and an `=` or `:` is redacted. The
+string literal, what follows a word like `password` or `token` and an `=` or `:` is redacted, up to
+the next comma or line break, or to the end of a value in double quotes. The
 text outside of string literals is always whole. `query_redacted` is `true` when something was
 taken out of the text.
 
@@ -1934,6 +1952,11 @@ the certificate would name.
 **Steward status:** a request whose `steward_id` or `common_name` names a revoked or
 deregistered steward is refused with `409 STEWARD_NOT_ACTIVE`. The certificates that such a
 steward already has can still be revoked.
+
+**Record of the certificate:** when `common_name` has the form of a steward ID and at most
+128 characters, the certificate is recorded for every node of the cluster before the
+response is sent. When the record cannot be written, the certificate is revoked and the
+request fails with `500 INTERNAL_ERROR`.
 
 **Certificate subject:** for a tenant-scoped caller, `common_name` is always the
 resolved steward's own ID and `organization` is always the steward certificate

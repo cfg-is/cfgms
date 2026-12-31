@@ -203,7 +203,7 @@ that may not even be read is `NoRead`: a query may not name it, and may not use 
 A column that holds a number, but that osquery uses as text, is `Number`: `pid` in `processes`,
 `process_open_files`, `process_open_sockets`, `process_memory_map` and `process_namespaces`. A query
 may name it only as a whole function argument, alone as a column of the result or of a subquery in `FROM`,
-in `GROUP BY`, `ORDER BY` and `USING`, and in a comparison: `=`, `<>`, `<` and the like with 1 to 18 digits
+in `GROUP BY`, `ORDER BY` and `USING`, and in a comparison that stands where a condition starts, for example after `WHERE`, `ON`, `AND` or `(`: `=`, `<>`, `<` and the like with 1 to 18 digits
 or another `pid`, `IN` with a list of such numbers, `IS NULL`, `IS NOT NULL`, and `GLOB` with a text. In a query with
 `UNION`, `EXCEPT` or `INTERSECT` it may not be a column of the result, stand in `USING` or be compared with
 another `pid`, and `*` is not allowed. `CAST(pid AS INTEGER)` is allowed wherever a value is.

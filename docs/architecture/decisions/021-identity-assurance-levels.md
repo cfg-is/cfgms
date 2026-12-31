@@ -1569,3 +1569,27 @@ A Claude session must be able to set up and run a test cluster on its own. Found
 
 - An agent session can run a test cluster with an admin certificate, within the root agent allowlist.
 - Defaults stay at the strongest setting; the weaker behaviour needs an explicit, logged operator choice.
+
+## Amendment 17 (2026-12-31): A person taps for each change to what a device gets or runs
+
+**Status:** Accepted · **Deciders:** Founder · **Amends:** Decision 4; Amendment 9, note on Issue #5298
+
+### Context
+
+Decision 4 keeps the list of actions that need a presence tap small, and makes each addition a founder decision. Later amendments and notes added actions one at a time. Founder decision (2026-12-31): one rule covers every action by which a person changes what a device gets or runs.
+
+### Decision
+
+1. **These actions need a fresh presence tap from a person:** a config push, a config write or delete for one device, a config rollback, starting or resuming a device job, moving a device to another tenant, and removing the agent from a device.
+2. **One tap covers one request.** A request may name many devices. The tap is bound to that request, as for every other presence tap.
+3. **Agent removal** accepts the person's operator signature for that removal in place of the tap. A locked steward accepts only the signature.
+4. **No tap:** reads, a rollback preview, cancelling a rollback, pausing or cancelling a job, and decommission alone, which removes no software from the device.
+5. **Automation is unchanged.** An API key keeps the routes it can use today and gets no new one. A step of a running workflow asks for no tap.
+6. Live queries, and actions that already take a person's operator signature for each request, keep their own rule.
+
+### Consequences
+
+- A person who changes many devices in one request taps once.
+- The note on Issue #5298 stays true for API keys. For people, config push joins the actions that it lists.
+- An admin certificate whose account holds no passkey cannot do these actions. On a new controller, an administrator registers a passkey first.
+- A new route by which a person changes what a device gets or runs needs the tap from the start.
