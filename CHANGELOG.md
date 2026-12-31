@@ -61,6 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (name, version and publisher of the programs installed for the whole machine; store apps and
   programs installed for one user are not included). The steward no longer reports the
   attributes `installed_program_count` and `installed_programs_sample`.
+- A Windows device reports the state in force of its domain, private and public firewall
+  profiles as DNA, in a new fragment `host:firewall` (Epic #6542). Each is `on`, `off` or
+  `unknown`, also when group policy sets the state.
 - Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
   open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
   /api/v1/osquery/query` shows the rows. Before, no steward
@@ -679,10 +682,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
   failed at the step with "checkpoint could not be stored", because the controller's secret store
   does not take the name the checkpoint had.
+- The nodes of a controller cluster share the tags of stewards (Issue #7477). Each node kept the tags
+  that were set through it in its own SQLite file, so a role config that selects by tag was only in
+  the configuration that this node resolved. The tags are now in the shared PostgreSQL database. When
+  a cluster node starts, it adds the tags of its file that it has not added yet to the shared ones,
+  and logs a warning for each steward whose shared list was another one; it does not start when it
+  cannot read them. See the
+  [rolling upgrade runbook](docs/operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
+  A single-node controller keeps its tags in its SQLite file.
 - A controller node that could not store a steward's full DNA sync requests the DNA again at a later
   heartbeat that the steward sends to it (Issue #7477). Such a sync counted as stored, so the stored
-  DNA could stay older than the device until a later sync was stored. A controller node that knows the steward only from its durable record reads the
-  stored DNA.
+  DNA could stay older than the device until a later sync was stored. A controller node that knows
+  the steward only from its durable record reads the stored DNA.
 - A controller node answers the configuration reads of a steward that is attached to another node
   (Issue #7477). A node that knew
   a steward only from its durable record, for example because it is attached to another node,
@@ -694,7 +705,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fail with 500, and the pull with an error that leaves the steward's configuration in force, when
   the node cannot know which cluster policies and role configs apply: no DNA attributes of the
   steward are stored, or a role config that can apply to it selects by tag (`tag:` or `dna.tags:`)
-  and the controller is a cluster or the node has no tag store.
+  and the node has no tag store.
 - A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
   an approval step continued when the approval was approved later. The cancel now closes the
   approval, which then takes no decision (`409`), and an approval that is still pending for a run

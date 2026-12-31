@@ -549,14 +549,18 @@ func (s *Server) attachStewardTags(ctx context.Context, list []StewardInfo) {
 	if ts == nil || len(list) == 0 {
 		return
 	}
-	all, err := ts.GetAll(ctx)
+	ids := make([]string, len(list))
+	for i := range list {
+		ids[i] = list[i].ID
+	}
+	tagged, err := ts.TaggedFor(ctx, ids)
 	if err != nil {
 		s.logger.Warn("Failed to read steward tags for list",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
 	for i := range list {
-		if tags := all[list[i].ID]; len(tags) > 0 {
+		if tags := tagged[list[i].ID].Tags; len(tags) > 0 {
 			list[i].Tags = tags
 		}
 	}
