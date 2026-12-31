@@ -14,6 +14,11 @@ type SoftwareCollector interface {
 	// CollectOS gathers detailed operating system information
 	CollectOS(ctx context.Context, attributes map[string]string) error
 
+	// CollectOSVersion gathers only the operating system version and the kernel
+	// version. It is cheap enough to run on every collection and does not set
+	// "os". An error means that not every one of its facts was read.
+	CollectOSVersion(ctx context.Context, attributes map[string]string) error
+
 	// CollectPackages gathers installed packages/applications
 	CollectPackages(ctx context.Context, attributes map[string]string) error
 
@@ -45,6 +50,11 @@ func (g *GenericSoftwareCollector) CollectOS(_ context.Context, attributes map[s
 	attributes["runtime_os"] = runtime.GOOS
 	attributes["runtime_compiler"] = runtime.Compiler
 
+	return nil
+}
+
+// CollectOSVersion sets nothing: there is no portable source of the version.
+func (g *GenericSoftwareCollector) CollectOSVersion(context.Context, map[string]string) error {
 	return nil
 }
 

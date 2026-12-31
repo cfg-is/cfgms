@@ -7,6 +7,7 @@ package dna
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -54,6 +55,29 @@ func (d *DarwinSoftwareCollector) CollectOS(ctx context.Context, attributes map[
 	}
 
 	return nil
+}
+
+// CollectOSVersion reads the macOS version from sw_vers and the kernel release
+// from uname.
+func (d *DarwinSoftwareCollector) CollectOSVersion(ctx context.Context, attributes map[string]string) error {
+	var errs []error
+	for _, read := range []struct {
+		key  string
+		argv []string
+	}{
+		{"os_version", []string{"sw_vers", "-productVersion"}},
+		{"os_build", []string{"sw_vers", "-buildVersion"}},
+		{"os_name", []string{"sw_vers", "-productName"}},
+		{"kernel_version", []string{"uname", "-r"}},
+	} {
+		output, err := darwinRunCmd(ctx, darwinSwCmdTimeout, read.argv[0], read.argv[1:]...)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read %s: %w", read.key, err))
+			continue
+		}
+		attributes[read.key] = strings.TrimSpace(string(output))
+	}
+	return errors.Join(errs...)
 }
 
 // CollectPackages gathers installed packages/applications on macOS

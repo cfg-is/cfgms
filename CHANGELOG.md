@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The controller stores the boot time of a device, as `boot_time` in `host:os` (Epic #7423).
 - `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
   module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
   account on Linux, and the installer registration on Windows and macOS. The device's identity goes
@@ -333,6 +334,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A steward sends the facts of its background read (Windows features, software) when the read ends,
+  not at the next DNA refresh 30 minutes later (Epic #7423). A changed operating system version or
+  domain shows at the next refresh. Processor, memory and BIOS facts are read again once a day, and
+  `cpu_count` is the number of processors of the system, no longer of the steward's process.
 - The controller removes a historical DNA record of a device when it is older than 90 days, or when
   the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
   same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a

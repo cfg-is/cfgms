@@ -91,13 +91,13 @@ type DNACollector interface {
 	CollectFragments(ctx context.Context) []*commonpb.Fragment
 }
 
-// backgroundCollector is implemented by a DNACollector whose first collection
-// returns before its slow facts are read.
+// backgroundCollector is implemented by a DNACollector that reads its slow facts
+// in background runs.
 type backgroundCollector interface {
-	// WaitForBackground blocks until the first slow collection has ended or ctx
-	// is done. It reports whether that run's facts were kept, so that collections
-	// from now on carry them.
-	WaitForBackground(ctx context.Context) bool
+	// BackgroundRuns returns how many background runs have ended, whether one is
+	// in progress, and a channel that is closed when the next one ends. A run
+	// that ended with the collector is not counted.
+	BackgroundRuns() (ended uint64, running bool, next <-chan struct{})
 }
 
 // ObserveModuleLoader loads steward modules by name for the Tier-2 whole-domain
@@ -3651,54 +3651,64 @@ func (c *TransportClient) dnaPublishEnded(ctx context.Context) bool {
 	}
 }
 
-// StartCompleteDNAPublish publishes the DNA once more as soon as the collector's
-// first slow collection has ended. Call it after the first PublishCurrentDNA of
-// a connection: that one does not wait for the slow collection, so its snapshot
-// can lack the slow facts, and the controller refuses a snapshot without a
-// required one for a steward it has a record of. Nothing is sent when no fragment
-// differs from the last publish.
+// StartBackgroundDNAPublish publishes the DNA each time a background run of the
+// collector ends, so slow facts are sent when they are read and not at the next
+// refresh. Call it after the first PublishCurrentDNA of a connection: that one does
+// not wait for the first run, so its snapshot can lack the slow facts, and the
+// controller refuses a snapshot without a required one for a steward it has a
+// record of. A run that ended before the call counts too. Nothing is sent when no
+// fragment differs from the last publish.
 //
-// It does not block. The wait ends with ctx or Disconnect, and then nothing is
-// published. The returned channel is closed when the work has ended.
-func (c *TransportClient) StartCompleteDNAPublish(ctx context.Context) <-chan struct{} {
+// It does not block. The work ends with ctx or Disconnect; the returned channel is
+// closed then.
+func (c *TransportClient) StartBackgroundDNAPublish(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		c.publishCompleteDNA(ctx)
+		c.publishAfterBackgroundRuns(ctx)
 	}()
 	return done
 }
 
-func (c *TransportClient) publishCompleteDNA(ctx context.Context) {
+func (c *TransportClient) publishAfterBackgroundRuns(ctx context.Context) {
 	c.mu.RLock()
 	background, ok := c.dnaCollector.(backgroundCollector)
 	c.mu.RUnlock()
 	if !ok {
 		return
 	}
-	waitCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	go func() {
-		select {
-		case <-c.dnaRefreshStop:
-			cancel()
-		case <-waitCtx.Done():
+	var published uint64
+	for {
+		ended, _, next := background.BackgroundRuns()
+		if ended == published {
+			select {
+			case <-next:
+				continue
+			case <-ctx.Done():
+				return
+			case <-c.dnaRefreshStop:
+				return
+			}
 		}
-	}()
-	if !background.WaitForBackground(waitCtx) || c.dnaPublishEnded(waitCtx) {
-		return
+		if c.dnaPublishEnded(ctx) {
+			return
+		}
+		published = ended
+		c.guard(componentDNARefresh, func() { c.publishBackgroundRun(ctx) })
 	}
-	c.guard(componentDNARefresh, func() {
-		err := c.PublishCurrentDNA(waitCtx)
-		switch {
-		case errors.Is(err, errDNAPublishEnded):
-		case err != nil:
-			c.logger.Warn("DNA publish after the background collection failed",
-				"error", logging.SanitizeLogValue(err.Error()))
-		default:
-			c.logger.Info("DNA collected again after the background collection ended")
-		}
-	})
+}
+
+// publishBackgroundRun publishes the DNA with the facts of the last background run.
+func (c *TransportClient) publishBackgroundRun(ctx context.Context) {
+	err := c.PublishCurrentDNA(ctx)
+	switch {
+	case errors.Is(err, errDNAPublishEnded):
+	case err != nil:
+		c.logger.Warn("DNA publish after the background collection failed",
+			"error", logging.SanitizeLogValue(err.Error()))
+	default:
+		c.logger.Info("DNA collected again after the background collection ended")
+	}
 }
 
 // StartDNARefreshLoop starts a background goroutine that re-collects system DNA
