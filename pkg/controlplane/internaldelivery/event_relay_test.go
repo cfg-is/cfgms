@@ -102,7 +102,7 @@ func startEventPeer(t *testing.T, ca *peerAuthCA, cp controlplaneInterfaces.Cont
 func startLoggedEventPeer(t *testing.T, ca *peerAuthCA, cp controlplaneInterfaces.ControlPlaneProvider, withAuthorizer bool) (string, *rpcLog) {
 	t.Helper()
 	log := &rpcLog{}
-	authorizer := NewPeerAuthorizer(func() []string { return relayClusterNodes }, logging.NewNoopLogger())
+	authorizer := NewPeerAuthorizer(nodesOf(relayClusterNodes...), logging.NewNoopLogger())
 	handler := NewServer(registry.NewRegistry(), cp, logging.NewNoopLogger())
 	if withAuthorizer {
 		handler.SetPeerAuthorizer(authorizer)
@@ -145,7 +145,7 @@ type listingNodeResolver struct {
 	fakeNodeResolver
 }
 
-func (r *listingNodeResolver) PeerDeliveryAddrs() map[string]string { return r.addrs }
+func (r *listingNodeResolver) PeerDeliveryAddrs(context.Context) map[string]string { return r.addrs }
 
 // releaseOnCleanup closes block at cleanup unless the test already did, so a
 // peer handler never outlives the test.
@@ -247,7 +247,7 @@ func TestRelayCommandEvent_PeerWithoutRPCOrAuthorizationDoesNotStopRelay(t *test
 	ca := newPeerAuthCA(t)
 	// node-a refuses the caller: its authorizer does not know node-c.
 	denyingCP := &eventRecordingCP{tracks: true}
-	denyAuth := NewPeerAuthorizer(func() []string { return []string{"node-x"} }, logging.NewNoopLogger())
+	denyAuth := NewPeerAuthorizer(nodesOf("node-x"), logging.NewNoopLogger())
 	denyHandler := NewServer(registry.NewRegistry(), denyingCP, logging.NewNoopLogger())
 	denyHandler.SetPeerAuthorizer(denyAuth)
 	denySrv := grpc.NewServer(grpc.Creds(credentials.NewTLS(ca.serverTLS(t))), grpc.UnaryInterceptor(denyAuth.UnaryInterceptor))
@@ -393,7 +393,7 @@ func verifiedPeerContext(t *testing.T, ca *peerAuthCA, commonName string) contex
 
 func newAuthorizedServer(cp controlplaneInterfaces.ControlPlaneProvider) *Server {
 	srv := NewServer(registry.NewRegistry(), cp, logging.NewNoopLogger())
-	srv.SetPeerAuthorizer(NewPeerAuthorizer(func() []string { return relayClusterNodes }, logging.NewNoopLogger()))
+	srv.SetPeerAuthorizer(NewPeerAuthorizer(nodesOf(relayClusterNodes...), logging.NewNoopLogger()))
 	return srv
 }
 
@@ -637,7 +637,7 @@ type hangingLister struct {
 	release chan struct{}
 }
 
-func (l *hangingLister) PeerDeliveryAddrs() map[string]string {
+func (l *hangingLister) PeerDeliveryAddrs(context.Context) map[string]string {
 	select {
 	case l.entered <- struct{}{}:
 	default:

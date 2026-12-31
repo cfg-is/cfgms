@@ -614,7 +614,8 @@ func checkKindQuestion(question stewardosquery.Question, devices []fleet.Steward
 
 // checkRawQuestion checks a raw query for each device, with the tables that the asker may
 // read raw in the tenant of that device. Without a device it checks with the tables of
-// the asker's own tenant. The error is the refusal of a query that no device may run.
+// the asker's own tenant. A device for which the query could not be checked is not refused:
+// its check has the error. The error of checkRawQuestion is that of CheckRaw.
 func checkRawQuestion(q fleetQuestion, devices []fleet.StewardResult, grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
 	tables := make(map[string]stewardosquery.RawTableList, len(grants))
 	for tenantID, grant := range grants {
@@ -632,16 +633,22 @@ func checkRawQuestion(q fleetQuestion, devices []fleet.StewardResult, grants map
 	if err != nil {
 		return nil, err
 	}
+	return splitRawDevices(devices, checks, query), nil
+}
+
+// splitRawDevices parts the devices of a checked raw query: those that the query check
+// refuses it for get their answer now, the others keep their check.
+func splitRawDevices(devices []fleet.StewardResult, checks []stewardosquery.QueryCheck, query *osquerymodule.CheckedQuery) *preparedQuestion {
 	prepared := &preparedQuestion{query: query}
 	for i, device := range devices {
-		if err := checks[i].Err; err != nil && !errors.Is(err, stewardosquery.ErrPlatformUnknown) {
+		if err := checks[i].Err; errors.Is(err, osquerymodule.ErrQueryRefused) {
 			prepared.refused = append(prepared.refused, newRefusedAnswer(device, stewardosquery.FactLive, err))
 			continue
 		}
 		prepared.devices = append(prepared.devices, device)
 		prepared.checks = append(prepared.checks, checks[i])
 	}
-	return prepared, nil
+	return prepared
 }
 
 // tenantGrants decides once for each tenant of the devices what the asker may ask there.
@@ -963,6 +970,9 @@ func (s *Server) writeFleetQueryError(w http.ResponseWriter, err error) {
 		s.writeErrorResponse(w, http.StatusBadRequest, unaskable.Error(), "INVALID_QUESTION")
 	case errors.Is(err, osquerymodule.ErrQueryRefused):
 		s.writeErrorResponse(w, http.StatusBadRequest, logging.SanitizeLogValue(err.Error()), "QUERY_REFUSED")
+	case errors.Is(err, osquerymodule.ErrCheckFailed): // only a raw query ends here
+		s.writeErrorResponse(w, http.StatusServiceUnavailable,
+			"The query could not be checked, try again", "QUERY_NOT_CHECKED")
 	case errors.Is(err, errRawNotAllowed):
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"Your roles do not allow raw queries for these devices", "RAW_NOT_ALLOWED")

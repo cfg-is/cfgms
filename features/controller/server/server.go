@@ -221,6 +221,7 @@ type Server struct {
 	controlPlane                    controlplaneInterfaces.ControlPlaneProvider // Story #363 / #514
 	connRegistry                    registry.Registry                           // Issue #1572: shared steward connection registry (CP provider + API server)
 	clusterAwareSender              *internaldelivery.ClusterAwareSender        // ADR-031 Decision 3, Issue #3764: dispatch-path cluster fallback; nil outside cluster mode
+	deliveryServer                  *internaldelivery.Server                    // runs what peer nodes send; nil without a transport
 	admissionQueues                 *ingestAdmissionQueues                      // Issue #3759: per-tenant ingest admission gates, split by bucket-key trust level
 	heartbeatService                *heartbeat.Service
 	lostSweep                       *heartbeat.LostSweep // marks silent steward records lost; built when the heartbeat service starts
@@ -1105,6 +1106,20 @@ func startWORMAuditSink(cfg *config.Config, logger logging.Logger, storageManage
 	return wormAuditStore, nil
 }
 
+// newAccessManagers builds the RBAC and audit managers, and the tenant manager that
+// needs both.
+func newAccessManagers(cfg *config.Config, logger logging.Logger, storageManager *interfaces.StorageManager) (*rbac.Manager, *audit.Manager, *tenant.Manager, error) {
+	rbacManager, auditManager, err := newRBACAndAuditManagers(cfg, logger, storageManager)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tenantManager, err := newTenantManager(cfg, storageManager, rbacManager, auditManager)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return rbacManager, auditManager, tenantManager, nil
+}
+
 // newRBACAndAuditManagers builds the RBAC manager and the unified audit manager
 // over the pluggable stores, then seeds the default permissions and roles.
 func newRBACAndAuditManagers(cfg *config.Config, logger logging.Logger, storageManager *interfaces.StorageManager) (*rbac.Manager, *audit.Manager, error) {
@@ -1564,14 +1579,9 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		return nil, auditSinkErr
 	}
 
-	rbacManager, auditManager, rbacAuditErr := newRBACAndAuditManagers(cfg, logger, storageManager)
-	if rbacAuditErr != nil {
-		return nil, rbacAuditErr
-	}
-
-	tenantManager, tenantErr := newTenantManager(cfg, storageManager, rbacManager, auditManager)
-	if tenantErr != nil {
-		return nil, tenantErr
+	rbacManager, auditManager, tenantManager, accessErr := newAccessManagers(cfg, logger, storageManager)
+	if accessErr != nil {
+		return nil, accessErr
 	}
 
 	// Detect HA cluster mode from cfg.HA (populated by LoadWithPath from ha.mode YAML
@@ -1665,6 +1675,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// RPC service handler and the dispatch-path cluster fallback it backs. Both
 	// stay nil outside cluster mode (see the wiring block below).
 	var deliveryServer *internaldelivery.Server
+	members := newClusterMembership(haManager, logger) // the one reader for the sender and the delivery server
 	var clusterAwareSender *internaldelivery.ClusterAwareSender
 	// hoistedSigner is the static signing cert captured at boot. It is kept for
 	// the config handler's nil-certManager fallback path. The command publisher and
@@ -1749,10 +1760,10 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		commandTracker := commands.NewTracker(commands.TrackerConfig{Logger: logger})
 		trackedLocal, sender, dispatchControlPlane := trackCommandDelivery(commandTracker, controlPlane,
 			func(local controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
-				return newClusterDispatchSender(cfg, logger, certManager, haManager, routingStore, local)
+				return newClusterDispatchSender(cfg, logger, certManager, haManager, members, routingStore, local)
 			})
 		clusterAwareSender = sender
-		deliveryServer = newInternalDeliveryServer(cfg, connRegistry, trackedLocal, haManager, logger)
+		deliveryServer = newInternalDeliveryServer(cfg, connRegistry, trackedLocal, members, certManager, logger)
 		registerRoutingDisconnectCleanup(connRegistry, routingStore, routingHook.localNodeID, logger)
 
 		// Every controller-signed command (publisher, dispatcher, relay) picks its
@@ -1940,6 +1951,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 			lockdown:                lockdown,
 			routingStore:            routingStore,
 			deliveryServer:          deliveryServer,
+			clusterMembers:          members,
 			signingRotationSvc:      signingRotationSvc,
 			scriptMonitor:           scriptMonitor,
 			scriptLibrary:           scriptLibrary,
@@ -1977,6 +1989,7 @@ type apiWiringInputs struct {
 	lockdown                *controllerFleet.Lockdown
 	routingStore            business.RoutingStore
 	deliveryServer          *internaldelivery.Server
+	clusterMembers          *clusterMembership
 	signingRotationSvc      *service.SigningRotationService
 	scriptMonitor           *scriptmodule.ExecutionMonitor
 	scriptLibrary           *scriptmodule.TenantScriptRepository
@@ -2498,7 +2511,8 @@ func (w *apiWiring) wireRoutingAndDelivery() {
 	// CommonName is their cluster node ID, exactly as pkg/ha's Raft transport
 	// requires on the sibling internal listener. Outside cluster mode it returns
 	// no IDs, so the endpoint (which is itself unstarted there) denies everything.
-	httpServer.SetDeliveryHandler(w.deliveryServer, s.cfg.InternalDeliveryListenAddr, clusterPeerNodeIDs(s.haManager))
+	s.deliveryServer = w.deliveryServer // wireOsqueryHandler binds its live queries at Start
+	httpServer.SetDeliveryHandler(w.deliveryServer, s.cfg.InternalDeliveryListenAddr, clusterPeerNodeIDs(w.clusterMembers))
 }
 
 // wireSigningRotation wires the signing rotation and retirement services into
@@ -3913,9 +3927,17 @@ func (s *Server) wireTerminalHandler(composite *compositeTransportServer) error 
 
 // wireOsqueryHandler wires osquery ad-hoc fleet query dispatch (Issue #3569).
 // The handler holds the streams of the stewards and sends queries over them; the
-// controller never runs osquery itself.
+// controller never runs osquery itself. In a cluster it asks the node that holds
+// a stream this node does not have, and runs the queries of peer nodes on its own
+// streams. It is called before the delivery listener starts.
 func (s *Server) wireOsqueryHandler(composite *compositeTransportServer) {
 	osqueryHandler := stewardosquery.NewOsqueryHandler(s.logger).WithLockdown(s.lockdown)
+	if s.clusterAwareSender != nil {
+		osqueryHandler.WithForwarder(s.clusterAwareSender)
+	}
+	if s.deliveryServer != nil {
+		s.deliveryServer.SetLiveQueryRunner(osqueryHandler)
+	}
 	composite.SetOsqueryHandler(osqueryHandler)
 	if s.httpServer != nil {
 		s.httpServer.SetOsqueryDispatcher(osqueryHandler)
@@ -5682,7 +5704,7 @@ func loadConfigSigner(cfg *config.Config, logger logging.Logger, certManager *ce
 // a single-node deployment dispatches on the node-local controlPlane exactly as
 // before. Every reason the fallback cannot be built is logged and leaves the
 // node-local path in place.
-func newClusterDispatchSender(cfg *config.Config, logger logging.Logger, certManager *cert.Manager, haManager *ha.Manager, routingStore business.RoutingStore, controlPlane controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
+func newClusterDispatchSender(cfg *config.Config, logger logging.Logger, certManager *cert.Manager, haManager *ha.Manager, members *clusterMembership, routingStore business.RoutingStore, controlPlane controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
 	if haManager == nil || !cfg.HA.IsClusterMode() || routingStore == nil || certManager == nil || cfg.InternalDeliveryListenAddr == "" {
 		return nil
 	}
@@ -5691,7 +5713,7 @@ func newClusterDispatchSender(cfg *config.Config, logger logging.Logger, certMan
 	if deliveryClientTLS == nil {
 		return nil
 	}
-	resolver, resErr := newHAClusterNodeResolver(haManager, cfg.InternalDeliveryListenAddr, logger)
+	resolver, resErr := newHAClusterNodeResolver(members, cfg.InternalDeliveryListenAddr)
 	if resErr != nil {
 		logger.Warn("internaldelivery: invalid InternalDeliveryListenAddr, cluster dispatch fallback disabled", "error", resErr)
 		return nil
@@ -5722,11 +5744,17 @@ func selectDispatchControlPlane(local controlplaneInterfaces.ControlPlaneProvide
 // ExtKeyUsage ServerAuth only, so a peer's RequireAndVerifyClientCert handshake
 // rejects it outright; and its CommonName is the fixed "cfgms-internal", which
 // cannot identify which node is calling. The CommonName here is the local
-// cluster node ID, which is what the receiving node's PeerAuthorizer allowlists.
+// cluster node ID, which is what the receiving node's PeerAuthorizer allowlists,
+// and the certificate carries the cluster node marker, which that authorizer
+// requires for a live query and for the operator origin of a command. No other
+// certificate gets the marker. The certificate is made at each start and its key is
+// in memory only. It is sent with its issuer chain: a peer trusts the root of the
+// cluster CA, which can be an imported intermediate.
 func newDeliveryClientTLSConfig(logger logging.Logger, certManager *cert.Manager, localNodeID string) *tls.Config {
-	deliveryClientCert, dErr := certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName:   localNodeID,
-		ValidityDays: 365,
+	deliveryClientCert, dErr := certManager.GenerateUnstoredClientCertificate(&cert.ClientCertConfig{
+		CommonName:       localNodeID,
+		ValidityDays:     365,
+		TemplateModifier: cert.SetClusterNodeMarker,
 	})
 	if dErr != nil {
 		logger.Warn("internaldelivery: peer client certificate unavailable, cluster dispatch fallback disabled", "error", dErr)
@@ -5738,7 +5766,7 @@ func newDeliveryClientTLSConfig(logger logging.Logger, certManager *cert.Manager
 		return nil
 	}
 	deliveryClientTLS, tlsErr := cert.CreateClientTLSConfig(
-		deliveryClientCert.CertificatePEM, deliveryClientCert.PrivateKeyPEM, caCertPEM, "", tls.VersionTLS13)
+		deliveryClientCert.ChainPEM(), deliveryClientCert.PrivateKeyPEM, caCertPEM, "", tls.VersionTLS13)
 	if tlsErr != nil {
 		logger.Warn("internaldelivery: failed to build client TLS config, cluster dispatch fallback disabled", "error", tlsErr)
 		return nil
@@ -6107,23 +6135,33 @@ func (s *Server) handleDNAEvent(ctx context.Context, event *controlplaneTypes.Ev
 		}
 	}
 
-	// Update DNA in controller service
-	status, err := s.controllerService.SyncDNA(ctx, dna)
+	return s.syncEventDNA(ctx, event.StewardID, dna)
+}
+
+// syncEventDNA gives the DNA of a change event to the controller service and logs what
+// became of it.
+func (s *Server) syncEventDNA(ctx context.Context, stewardID string, dna *common.DNA) error {
+	safeStewardID := logging.SanitizeLogValue(stewardID)
+	result, err := s.controllerService.SyncDNA(ctx, dna)
 	if err != nil {
 		s.logger.Error("Failed to sync DNA",
-			"steward_id", logging.SanitizeLogValue(event.StewardID),
+			"steward_id", safeStewardID,
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to sync DNA: %w", err)
 	}
 
-	if status.Code != common.Status_OK {
+	switch {
+	case result.Code != common.Status_OK:
 		s.logger.Warn("DNA sync returned non-OK status",
-			"steward_id", logging.SanitizeLogValue(event.StewardID),
-			"status_code", status.Code,
-			"message", status.Message)
-	} else {
-		s.logger.Info("DNA synced successfully",
-			"steward_id", logging.SanitizeLogValue(event.StewardID))
+			"steward_id", safeStewardID,
+			"status_code", result.Code,
+			"message", logging.SanitizeLogValue(result.Message))
+	case result.Outcome == service.DNAStored:
+		s.logger.Info("DNA synced successfully", "steward_id", safeStewardID)
+	case result.Outcome == service.DNARefused:
+		s.logger.Warn("DNA sync refused; the stored record is unchanged", "steward_id", safeStewardID)
+	default:
+		s.logger.Warn("DNA sync accepted but not written to storage", "steward_id", safeStewardID)
 	}
 
 	return nil

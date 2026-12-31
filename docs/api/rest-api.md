@@ -1386,6 +1386,9 @@ Each step refuses before the next one runs.
    over a mixed kind that does both needs both places, and takes both or none. Raw queries hold only [some of the 8](#post-apiv1queryraw).
 8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
 
+When this node could not check the query of a platform, the devices of that platform are `failed`
+and the reason ends with "the query could not be checked, try again". It says nothing about the query.
+
 503 `SERVICE_UNAVAILABLE` means that the source of the kind or the fleet query is not
 configured on this node.
 
@@ -1402,7 +1405,7 @@ configured on this node.
      "observed_at": "2026-12-30T14:03:06Z", "last_seen": "2026-12-30T14:02:00Z",
      "rows": [{"days": "3", "hours": "1", "minutes": "2", "total_seconds": "262920"}]},
     {"device_id": "s-2", "hostname": "h-2", "tenant_id": "acme-corp", "outcome": "not_reached", "source": "live",
-     "last_seen": "2026-12-29T09:00:00Z", "reason": "the device has no connection for live questions to this controller"}
+     "last_seen": "2026-12-29T09:00:00Z", "reason": "no connection of the device for live questions was found"}
   ]},
  "timestamp": "2026-12-30T14:03:06Z"}
 ```
@@ -1428,10 +1431,10 @@ came. For stored facts it is the time of the DNA collection that gave the facts,
 |---------|---------|
 | `answered` | The whole result; there may be no rows. For a live kind, rows that are the same in every column come once |
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list |
-| `not_reached` | Device that is asked: it has no open query stream on this node |
+| `not_reached` | Device that is asked: no open query stream of the device was found. In a cluster, a device that is connected to another controller node is asked through that node |
 | `not_available` | Device that is asked: the platform has no query for the kind, or is not known |
 | `no_data` | Stored facts: the controller holds no such fact. A device without custom properties is `answered` with no rows |
-| `failed` | Any other end; `reason` says which. The work on the devices ends 12 seconds after the request started |
+| `failed` | Any other end; `reason` says which, for example that the controller node that holds the connection of the device could not be asked. The work on the devices ends 12 seconds after the request started |
 | `refused` | The query sets do not allow the kind, or a raw query, in the tenant of the device, or the query check refuses the raw query for the device |
 
 #### POST /api/v1/query/raw
@@ -1461,7 +1464,9 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
   devices of such a tenant have the outcome `refused`.
 - Step 6: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
   asked and no audit record is stored. When it passes for some devices, those for which it
-  does not pass have the outcome `refused` with the reason. When no device matched, or the platform of none is known,
+  does not pass have the outcome `refused` with the reason, and those for which this node could not
+  check it are `failed`. When it passes for no device and this node could not make one of the
+  checks, the answer is 503 `QUERY_NOT_CHECKED`: try again. When no device matched, or the platform of none is known,
   the check must pass on one of Linux, macOS and Windows.
 - Step 7: raw queries hold at most 4 of the 8 live places of a node, and those of one account
   at most 2. A raw query over either number is 503 `QUERY_BUSY` too. It keeps its place until
@@ -1834,6 +1839,8 @@ caller may choose `common_name`. For every caller, the certificate's organizatio
 always the steward certificate organization — any other `organization` is refused with
 `403 FORBIDDEN` — and a `steward_id` or `common_name` naming a controller cluster node is
 refused with `403 FORBIDDEN`, so this endpoint never mints a controller peer identity.
+When the cluster membership cannot be read, the answer is `503 SERVICE_UNAVAILABLE` and no
+certificate is issued.
 
 **Validity ceiling:** `validity_days` may not exceed 825. A request above the ceiling
 is refused with `400 BAD_REQUEST` — the requested period is never silently clamped
@@ -2077,6 +2084,10 @@ principal that is not account-bound with `403 ACCOUNT_BINDING_REQUIRED`. In each
 nothing is issued. A certificate issued without the extension is refused by the
 controller and the steward; request a new credential.
 
+**Name:** a principal whose name is the ID of a controller cluster node is refused with
+`403 FORBIDDEN`. When the cluster membership cannot be read, the answer is
+`503 SERVICE_UNAVAILABLE`. In both cases nothing is issued.
+
 **Request Body:**
 
 ```json
@@ -2117,6 +2128,10 @@ permission is registered for this endpoint.
 presented certificate's own serial — there is no separate caller-supplied target.
 An unset caller scope, or one that disagrees with the resolved account's own tenant,
 is refused with `403 NO_ACCOUNT_BINDING` (Issue #4316 fail-closed contract).
+
+**Name:** an account whose username is the ID of a controller cluster node is refused with
+`403 FORBIDDEN`. When the cluster membership cannot be read, the answer is
+`503 SERVICE_UNAVAILABLE`. In both cases the presented certificate stays valid.
 
 **Request Body:**
 
