@@ -71,6 +71,7 @@ func TestLiveQuery_WithoutFilters(t *testing.T) {
 	checked, err := q.LiveQuery("linux")
 	require.NoError(t, err)
 	assert.NotContains(t, checked.SQL(), "WHERE")
+	assert.True(t, strings.HasPrefix(checked.SQL(), "SELECT DISTINCT "), "equal rows come once: %s", checked.SQL())
 }
 
 func TestNewQuestion_Refusals(t *testing.T) {

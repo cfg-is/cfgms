@@ -51,10 +51,75 @@ func runCommand(ctx context.Context, name string, args ...string) (string, error
 	return string(output), err
 }
 
-// commandRunner runs the commands of readRecords with runCommand.
-func commandRunner(ctx context.Context) func(name string, args ...string) (string, error) {
+// commandsUntil returns the commandRunner whose commands end with ctx.
+func commandsUntil(ctx context.Context) commandRunner {
 	return func(name string, args ...string) (string, error) { return runCommand(ctx, name, args...) }
 }
+
+var (
+	cpuRead = hardwareRead{
+		wmicArgs:   []string{"cpu", "get", "Name,Manufacturer,MaxClockSpeed,NumberOfCores,NumberOfLogicalProcessors,Architecture", "/value"},
+		parseWMIC:  wmicRecords,
+		cimCommand: "Get-CimInstance -ClassName Win32_Processor | Select-Object Name,Manufacturer,MaxClockSpeed,NumberOfCores,NumberOfLogicalProcessors,Architecture | ConvertTo-Csv -NoTypeInformation",
+		store:      setCPUAttributes,
+	}
+
+	memoryTotalRead = hardwareRead{
+		wmicArgs:   []string{"computersystem", "get", "TotalPhysicalMemory", "/value"},
+		parseWMIC:  wmicRecords,
+		cimCommand: "Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object TotalPhysicalMemory | ConvertTo-Csv -NoTypeInformation",
+		store:      setTotalMemory,
+	}
+
+	memoryModulesRead = hardwareRead{
+		wmicArgs:   []string{"memorychip", "get", "Capacity,Speed,MemoryType,FormFactor", "/format:csv"},
+		parseWMIC:  csvRecords,
+		cimCommand: "Get-CimInstance -ClassName Win32_PhysicalMemory | Select-Object Capacity,FormFactor,MemoryType,Speed | ConvertTo-Csv -NoTypeInformation",
+		store:      setMemoryModuleAttributes,
+	}
+
+	physicalDisksRead = hardwareRead{
+		wmicArgs:   []string{"diskdrive", "get", "Model,Size,MediaType,InterfaceType", "/format:csv"},
+		parseWMIC:  csvRecords,
+		cimCommand: "Get-CimInstance -ClassName Win32_DiskDrive | Select-Object InterfaceType,MediaType,Model,Size | ConvertTo-Csv -NoTypeInformation",
+		store:      setPhysicalDiskAttributes,
+	}
+
+	logicalDrivesRead = hardwareRead{
+		wmicArgs:   []string{"logicaldisk", "get", "Size,FreeSpace,FileSystem,DriveType,DeviceID", "/format:csv"},
+		parseWMIC:  csvRecords,
+		cimCommand: "Get-CimInstance -ClassName Win32_LogicalDisk | Select-Object DeviceID,DriveType,Size,FreeSpace,FileSystem | ConvertTo-Csv -NoTypeInformation",
+		store:      setLogicalDriveAttributes,
+	}
+
+	computerSystemRead = hardwareRead{
+		wmicArgs:   []string{"computersystem", "get", "Manufacturer,Model,TotalPhysicalMemory", "/value"},
+		parseWMIC:  wmicRecords,
+		cimCommand: "Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object Manufacturer,Model,TotalPhysicalMemory | ConvertTo-Csv -NoTypeInformation",
+		store:      setComputerSystemAttributes,
+	}
+
+	biosRead = hardwareRead{
+		wmicArgs:   []string{"bios", "get", "Manufacturer,SMBIOSBIOSVersion,ReleaseDate,SerialNumber", "/value"},
+		parseWMIC:  wmicRecords,
+		cimCommand: "Get-CimInstance -ClassName Win32_BIOS | Select-Object Manufacturer,ReleaseDate,SMBIOSBIOSVersion,SerialNumber | ConvertTo-Csv -NoTypeInformation",
+		store:      setBIOSAttributes,
+	}
+
+	baseboardRead = hardwareRead{
+		wmicArgs:   []string{"baseboard", "get", "Manufacturer,Product,Version,SerialNumber", "/format:csv"},
+		parseWMIC:  csvRecords,
+		cimCommand: "Get-CimInstance -ClassName Win32_BaseBoard | Select-Object Manufacturer,Product,SerialNumber,Version | ConvertTo-Csv -NoTypeInformation",
+		store:      setBaseboardAttributes,
+	}
+
+	systemUUIDRead = hardwareRead{
+		wmicArgs:   []string{"csproduct", "get", "UUID", "/format:csv"},
+		parseWMIC:  csvRecords,
+		cimCommand: "Get-CimInstance -ClassName Win32_ComputerSystemProduct | Select-Object UUID | ConvertTo-Csv -NoTypeInformation",
+		store:      setSystemUUID,
+	}
+)
 
 // CollectCPU gathers detailed CPU information on Windows using WMI.
 func (w *WindowsHardwareCollector) CollectCPU(ctx context.Context, attributes map[string]string) error {
@@ -62,34 +127,15 @@ func (w *WindowsHardwareCollector) CollectCPU(ctx context.Context, attributes ma
 	attributes["cpu_count"] = fmt.Sprintf("%d", runtime.NumCPU())
 	attributes["cpu_arch"] = runtime.GOARCH
 
-	setCPUAttributes(readRecords(commandRunner(ctx),
-		[]string{"cpu", "get", "Name,Manufacturer,MaxClockSpeed,NumberOfCores,NumberOfLogicalProcessors,Architecture"},
-		"Get-CimInstance -ClassName Win32_Processor | Select-Object Name,Manufacturer,MaxClockSpeed,NumberOfCores,NumberOfLogicalProcessors,Architecture | ConvertTo-Csv -NoTypeInformation"), attributes)
+	cpuRead.collect(commandsUntil(ctx), attributes)
 
 	return nil
 }
 
 // CollectMemory gathers detailed memory information on Windows.
-// The wmic call is attempted first; PowerShell is used only as a fallback.
 func (w *WindowsHardwareCollector) CollectMemory(ctx context.Context, attributes map[string]string) error {
-	// Physical memory total
-	setTotalMemory(readRecords(commandRunner(ctx),
-		[]string{"computersystem", "get", "TotalPhysicalMemory"},
-		"Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object TotalPhysicalMemory | ConvertTo-Csv -NoTypeInformation"), attributes)
-
-	// Memory modules — primary: wmic
-	modOutput, err := runCommand(ctx, "wmic", "memorychip", "get",
-		"Capacity,Speed,MemoryType,FormFactor", "/format:csv")
-	if err == nil {
-		w.parseWMIMemoryModulesOutput(modOutput, attributes)
-	} else {
-		// Fallback: Get-CimInstance (wmic absent on Windows Server 2025 / 11 24H2+)
-		psOut, psErr := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"Get-CimInstance -ClassName Win32_PhysicalMemory | Select-Object Capacity,FormFactor,MemoryType,Speed | ConvertTo-Csv -NoTypeInformation")
-		if psErr == nil {
-			parseCIMMemoryModules(psOut, attributes)
-		}
-	}
+	memoryTotalRead.collect(commandsUntil(ctx), attributes)
+	memoryModulesRead.collect(commandsUntil(ctx), attributes)
 
 	// Virtual memory — primary: PowerShell (no wmic equivalent)
 	vmOutput, err := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
@@ -103,67 +149,18 @@ func (w *WindowsHardwareCollector) CollectMemory(ctx context.Context, attributes
 
 // CollectDisk gathers disk and storage information on Windows.
 func (w *WindowsHardwareCollector) CollectDisk(ctx context.Context, attributes map[string]string) error {
-	// Physical disk — primary: wmic
-	diskOutput, err := runCommand(ctx, "wmic", "diskdrive", "get",
-		"Model,Size,MediaType,InterfaceType", "/format:csv")
-	if err == nil {
-		w.parseWMIDiskOutput(diskOutput, attributes)
-	} else {
-		// Fallback: Get-CimInstance (wmic absent on Windows Server 2025 / 11 24H2+)
-		psOut, psErr := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"Get-CimInstance -ClassName Win32_DiskDrive | Select-Object InterfaceType,MediaType,Model,Size | ConvertTo-Csv -NoTypeInformation")
-		if psErr == nil {
-			parseCIMPhysicalDisks(psOut, attributes)
-		}
-	}
-
-	// Logical disk — primary: wmic
-	logicalOutput, err := runCommand(ctx, "wmic", "logicaldisk", "get",
-		"Size,FreeSpace,FileSystem,DriveType,DeviceID", "/format:csv")
-	if err == nil {
-		w.parseWMILogicalDiskOutput(logicalOutput, attributes)
-	} else {
-		// Fallback: PowerShell
-		psOut, psErr := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"Get-CimInstance -ClassName Win32_LogicalDisk | Select-Object DeviceID,Size,FreeSpace,FileSystem | ConvertTo-Csv -NoTypeInformation")
-		if psErr == nil {
-			w.parsePowerShellDiskUsageOutput(psOut, attributes)
-		}
-	}
+	physicalDisksRead.collect(commandsUntil(ctx), attributes)
+	logicalDrivesRead.collect(commandsUntil(ctx), attributes)
 
 	return nil
 }
 
 // CollectMotherboard gathers motherboard and system information on Windows.
 func (w *WindowsHardwareCollector) CollectMotherboard(ctx context.Context, attributes map[string]string) error {
-	// Computer system info
-	setComputerSystemAttributes(readRecords(commandRunner(ctx),
-		[]string{"computersystem", "get", "Manufacturer,Model,TotalPhysicalMemory"},
-		"Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object Manufacturer,Model,TotalPhysicalMemory | ConvertTo-Csv -NoTypeInformation"), attributes)
-
-	// BIOS info
-	setBIOSAttributes(readRecords(commandRunner(ctx),
-		[]string{"bios", "get", "Manufacturer,SMBIOSBIOSVersion,ReleaseDate,SerialNumber"},
-		"Get-CimInstance -ClassName Win32_BIOS | Select-Object Manufacturer,ReleaseDate,SMBIOSBIOSVersion,SerialNumber | ConvertTo-Csv -NoTypeInformation"), attributes)
-
-	// Baseboard info
-	setBaseboardAttributes(readRecords(commandRunner(ctx),
-		[]string{"baseboard", "get", "Manufacturer,Product,Version,SerialNumber"},
-		"Get-CimInstance -ClassName Win32_BaseBoard | Select-Object Manufacturer,Product,SerialNumber,Version | ConvertTo-Csv -NoTypeInformation"), attributes)
-
-	// System UUID — primary: wmic
-	uuidOutput, err := runCommand(ctx, "wmic", "csproduct", "get",
-		"UUID", "/format:csv")
-	if err == nil {
-		w.parseWMIUUIDOutput(uuidOutput, attributes)
-	} else {
-		// Fallback: Get-CimInstance (wmic absent on Windows Server 2025 / 11 24H2+)
-		psOut, psErr := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"Get-CimInstance -ClassName Win32_ComputerSystemProduct | Select-Object UUID | ConvertTo-Csv -NoTypeInformation")
-		if psErr == nil {
-			parseCIMSystemUUID(psOut, attributes)
-		}
-	}
+	computerSystemRead.collect(commandsUntil(ctx), attributes)
+	biosRead.collect(commandsUntil(ctx), attributes)
+	baseboardRead.collect(commandsUntil(ctx), attributes)
+	systemUUIDRead.collect(commandsUntil(ctx), attributes)
 
 	// OS version for hardware context — native registry reads (no process spawn)
 	w.collectOSVersionFromRegistry(attributes)
@@ -250,49 +247,6 @@ func (w *WindowsHardwareCollector) collectHyperVInfo(ctx context.Context, attrib
 	_ = logging.Warn(ctx, "dna: DISM returned no State for Microsoft-Hyper-V-All; omitting hyperv_enabled", nil)
 }
 
-// parseWMIMemoryModulesOutput parses WMI memory modules output
-func (w *WindowsHardwareCollector) parseWMIMemoryModulesOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	var moduleCount int
-	var totalCapacity int64
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Node") {
-			continue
-		}
-
-		fields := strings.Split(line, ",")
-		if len(fields) >= 5 {
-			moduleCount++
-			if capacity, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
-				totalCapacity += capacity
-			}
-
-			// Store first module details as sample
-			if moduleCount == 1 {
-				if fields[1] != "" {
-					attributes["memory_module_capacity"] = fields[1]
-				}
-				if fields[2] != "" {
-					attributes["memory_module_form_factor"] = fields[2]
-				}
-				if fields[3] != "" {
-					attributes["memory_module_type"] = fields[3]
-				}
-				if fields[4] != "" {
-					attributes["memory_module_speed"] = fields[4] + "MHz"
-				}
-			}
-		}
-	}
-
-	if moduleCount > 0 {
-		attributes["memory_module_count"] = fmt.Sprintf("%d", moduleCount)
-		attributes["memory_modules_total_capacity"] = fmt.Sprintf("%d", totalCapacity)
-	}
-}
-
 // parsePowerShellVirtualMemoryOutput parses PowerShell virtual memory output
 func (w *WindowsHardwareCollector) parsePowerShellVirtualMemoryOutput(output string, attributes map[string]string) {
 	lines := strings.Split(output, "\n")
@@ -315,134 +269,6 @@ func (w *WindowsHardwareCollector) parsePowerShellVirtualMemoryOutput(output str
 			}
 		}
 		break // Only process first pagefile
-	}
-}
-
-// parseWMIDiskOutput parses WMI physical disk output
-func (w *WindowsHardwareCollector) parseWMIDiskOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	var diskCount int
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Node") {
-			continue
-		}
-
-		fields := strings.Split(line, ",")
-		if len(fields) >= 5 {
-			diskCount++
-			prefix := fmt.Sprintf("physical_disk_%d", diskCount)
-
-			if fields[1] != "" {
-				attributes[prefix+"_interface"] = fields[1]
-			}
-			if fields[2] != "" {
-				attributes[prefix+"_media_type"] = fields[2]
-			}
-			if fields[3] != "" {
-				attributes[prefix+"_model"] = fields[3]
-			}
-			if fields[4] != "" {
-				if size, err := strconv.ParseInt(fields[4], 10, 64); err == nil {
-					attributes[prefix+"_size_bytes"] = fmt.Sprintf("%d", size)
-					attributes[prefix+"_size_gb"] = fmt.Sprintf("%.2f", float64(size)/1024/1024/1024)
-				}
-			}
-		}
-	}
-
-	if diskCount > 0 {
-		attributes["physical_disk_count"] = fmt.Sprintf("%d", diskCount)
-	}
-}
-
-// parseWMILogicalDiskOutput parses WMI logical disk output
-func (w *WindowsHardwareCollector) parseWMILogicalDiskOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	var driveCount int
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Node") {
-			continue
-		}
-
-		fields := strings.Split(line, ",")
-		if len(fields) >= 6 && fields[1] != "" {
-			driveCount++
-			prefix := fmt.Sprintf("logical_drive_%s", strings.ReplaceAll(fields[1], ":", ""))
-
-			attributes[prefix+"_device"] = fields[1]
-			if fields[2] != "" {
-				attributes[prefix+"_drive_type"] = fields[2]
-			}
-			if fields[3] != "" {
-				attributes[prefix+"_filesystem"] = fields[3]
-			}
-			if fields[4] != "" {
-				if freeSpace, err := strconv.ParseInt(fields[4], 10, 64); err == nil {
-					attributes[prefix+"_free_space_gb"] = fmt.Sprintf("%.2f", float64(freeSpace)/1024/1024/1024)
-				}
-			}
-			if fields[5] != "" {
-				if totalSize, err := strconv.ParseInt(fields[5], 10, 64); err == nil {
-					attributes[prefix+"_total_size_gb"] = fmt.Sprintf("%.2f", float64(totalSize)/1024/1024/1024)
-				}
-			}
-		}
-	}
-
-	if driveCount > 0 {
-		attributes["logical_drive_count"] = fmt.Sprintf("%d", driveCount)
-	}
-}
-
-// parsePowerShellDiskUsageOutput parses PowerShell disk usage output
-func (w *WindowsHardwareCollector) parsePowerShellDiskUsageOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	for i, line := range lines {
-		if i == 0 { // Skip header
-			continue
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		fields := w.parseCSVLine(line)
-		if len(fields) >= 4 && fields[0] != "" {
-			prefix := fmt.Sprintf("ps_drive_%s", strings.ReplaceAll(fields[0], ":", ""))
-
-			if fields[1] != "" {
-				attributes[prefix+"_filesystem"] = fields[1]
-			}
-			if fields[2] != "" {
-				if freeSpace, err := strconv.ParseInt(fields[2], 10, 64); err == nil {
-					attributes[prefix+"_free_space_gb"] = fmt.Sprintf("%.2f", float64(freeSpace)/1024/1024/1024)
-				}
-			}
-			if fields[3] != "" {
-				if totalSize, err := strconv.ParseInt(fields[3], 10, 64); err == nil {
-					attributes[prefix+"_total_size_gb"] = fmt.Sprintf("%.2f", float64(totalSize)/1024/1024/1024)
-				}
-			}
-		}
-	}
-}
-
-func (w *WindowsHardwareCollector) parseWMIUUIDOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Node") {
-			continue
-		}
-
-		fields := strings.Split(line, ",")
-		if len(fields) >= 2 && fields[1] != "" {
-			attributes["system_uuid"] = fields[1]
-		}
 	}
 }
 

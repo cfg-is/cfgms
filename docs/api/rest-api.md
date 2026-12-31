@@ -1524,7 +1524,7 @@ came. For stored facts it is the time of the DNA collection that gave the facts,
 
 | Outcome | Meaning |
 |---------|---------|
-| `answered` | The whole result; there may be no rows |
+| `answered` | The whole result; there may be no rows. For a live kind, rows that are the same in every column come once |
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list |
 | `not_reached` | Device that is asked: it has no open query stream on this node |
 | `not_available` | Device that is asked: the platform has no query for the kind, or is not known |
