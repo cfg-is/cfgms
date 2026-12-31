@@ -20,7 +20,7 @@ import (
 // (ADR-013 Amendment 1, point 6): the guard runs the test guard program
 // (realguard_test.go) as SYSTEM from a throwaway task, registered through the
 // production spawner, and removes that task through the production
-// registration (windowsTaskRegistration).
+// registration (jobRegistration).
 
 // spawnTaskGuard installs the test guard program in mode under a fresh root,
 // names a throwaway task for it (the task file next to it, which
@@ -57,7 +57,7 @@ func throwawayTaskSpawner(t *testing.T, root, exe string) windowsGuardSpawner {
 			ciAnnotate(t, fmt.Sprintf("cleanup: stop the guard task: %v", err))
 			t.Errorf("cleanup: stop the guard task: %v", err)
 		}
-		assert.False(t, guardTaskRegistered(name), "the throwaway task is gone after cleanup")
+		assert.False(t, testTask(name).Registered(), "the throwaway task is gone after cleanup")
 		removeWhenNotRunning(t, exe, 30*time.Second)
 	})
 	return sp
@@ -82,7 +82,7 @@ func waitTaskGone(t *testing.T, sp windowsGuardSpawner, exe string, limit time.D
 	for {
 		// guard.lock is probed only once the task is gone, so the probe never
 		// competes with a guard that is starting.
-		registered := guardTaskRegistered(sp.taskName)
+		registered := testTask(sp.taskName).Registered()
 		held, err := false, error(nil)
 		if !registered {
 			held, err = guardLockHeld(context.Background(), Paths{Root: sp.root})
@@ -122,7 +122,7 @@ func requireGuardExitIfWritten(t *testing.T, exe, want string) {
 
 // TestRealWindowsGuardTask_RemovesItsOwnTask: a process Task Scheduler runs
 // from the guard task deletes that task through the production registration
-// (windowsTaskRegistration.Remove, which never runs /End). The guard calls
+// (jobRegistration.Remove, which never runs /End). The guard calls
 // Remove as its very last step, after everything else is final, so the design
 // holds whether or not Task Scheduler ends the running instance of a deleted
 // task. Which one it does is recorded (lingered.txt is written

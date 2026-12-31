@@ -3,7 +3,7 @@
 
 //go:build !windows
 
-package launcherupdate
+package detachedjob
 
 import (
 	"os"
@@ -14,13 +14,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testTempPrefix = ".acme-collector-"
+
 func TestWriteRegistrationFile(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "launchers")
 	path := filepath.Join(dir, "guard.plist")
-	require.NoError(t, writeRegistrationFile(path, []byte("one")))
+	require.NoError(t, writeRegistrationFile(path, testTempPrefix, []byte("one")))
 	// A second write replaces an existing file, even one with a loose mode.
 	require.NoError(t, os.Chmod(path, 0o666))
-	require.NoError(t, writeRegistrationFile(path, []byte("two")))
+	require.NoError(t, writeRegistrationFile(path, testTempPrefix, []byte("two")))
 
 	b, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -39,7 +41,7 @@ func TestWriteRegistrationFileReplacesSymlink(t *testing.T) {
 	require.NoError(t, os.WriteFile(target, []byte("keep"), 0o600))
 	path := filepath.Join(dir, "guard.plist")
 	require.NoError(t, os.Symlink(target, path))
-	require.NoError(t, writeRegistrationFile(path, []byte("x")))
+	require.NoError(t, writeRegistrationFile(path, testTempPrefix, []byte("x")))
 	b, _ := os.ReadFile(target)
 	assert.Equal(t, "keep", string(b), "the symlink target is not written through")
 	fi, err := os.Lstat(path)
@@ -47,33 +49,30 @@ func TestWriteRegistrationFileReplacesSymlink(t *testing.T) {
 	assert.True(t, fi.Mode().IsRegular())
 }
 
-// TestWriteRegistrationFile_TempPrefix: the temp file is named with the fixed
-// prefix removeRegistrationTemps looks for.
-func TestWriteRegistrationFile_TempPrefix(t *testing.T) {
-	assert.Equal(t, ".cfgms-launcher-guard-", registrationTempPrefix)
-}
-
 // TestRemoveRegistrationTemps: temp files an interrupted write left in the
 // registration directory are removed; nothing else is, and a missing
 // directory is not an error.
 func TestRemoveRegistrationTemps(t *testing.T) {
 	dir := t.TempDir()
-	leftover := filepath.Join(dir, registrationTempPrefix+"123")
+	leftover := filepath.Join(dir, testTempPrefix+"123")
 	require.NoError(t, os.WriteFile(leftover, []byte("partial"), 0o600))
-	keep := []string{filepath.Join(dir, "cfgms-launcher-guard.service"), filepath.Join(dir, "other.service"), filepath.Join(dir, ".cfgms-other")}
+	keep := []string{filepath.Join(dir, "acme-collector.service"), filepath.Join(dir, "other.service"), filepath.Join(dir, ".acme-other")}
 	for _, k := range keep {
 		require.NoError(t, os.WriteFile(k, nil, 0o600))
 	}
-	subdir := filepath.Join(dir, registrationTempPrefix+"dir")
+	subdir := filepath.Join(dir, testTempPrefix+"dir")
 	require.NoError(t, os.Mkdir(subdir, 0o755))
 
-	require.NoError(t, removeRegistrationTemps(dir))
+	require.NoError(t, removeRegistrationTemps(dir, testTempPrefix))
 	assert.NoFileExists(t, leftover)
 	for _, k := range keep {
 		assert.FileExists(t, k)
 	}
 	assert.DirExists(t, subdir, "only regular files and links are removed")
-	require.NoError(t, removeRegistrationTemps(filepath.Join(dir, "missing")))
+
+	require.NoError(t, removeRegistrationTemps(dir, ""))
+	assert.FileExists(t, keep[0], "an empty prefix removes nothing")
+	require.NoError(t, removeRegistrationTemps(filepath.Join(dir, "missing"), testTempPrefix))
 }
 
 // TestSyncDir: the registration directory is synced after the rename.
