@@ -13,7 +13,7 @@ when the signed osquery bundle is installed in its module cache: those over the 
 the real osquery binary on Linux only; the fleet suite in the merge queue
 (`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
 is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
-itself for a query. `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
+itself for a query; an operator [gives it to the devices](../../administration/operator-credentials.md#devices-need-the-osquery-module-for-live-questions). `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
 asks fact kinds and enforces the fact kinds of the query sets. Its kind `software` asks Linux
 and macOS devices and answers for Windows devices from their DNA, without contacting them. `POST /api/v1/query/raw` takes a raw
 query over the tables of the sets that allow one. `POST /api/v1/osquery/query` does not
