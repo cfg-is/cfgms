@@ -125,10 +125,10 @@ describe('AppShell', () => {
     expect(screen.getByRole('link', { name: /^approvals$/i })).toHaveAttribute('href', '/approvals')
   })
 
-  it('renders the Fleet query entry directly under Fleet as a link to /osquery (Issue #5460)', async () => {
+  it('renders the Fleet query entry directly under Fleet as a link to /query (Issue #6542)', async () => {
     await renderShell()
     const query = screen.getByRole('link', { name: /^fleet query$/i })
-    expect(query).toHaveAttribute('href', '/osquery')
+    expect(query).toHaveAttribute('href', '/query')
     const links = within(screen.getByRole('navigation')).getAllByRole('link')
     const fleetIndex = links.indexOf(screen.getByRole('link', { name: /^fleet$/i }))
     expect(links[fleetIndex + 1]).toBe(query)

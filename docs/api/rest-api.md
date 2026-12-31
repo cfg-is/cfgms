@@ -231,6 +231,18 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 **`last_seen`** is the steward's last heartbeat or authenticated connection, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
 
+<a id="never-connected"></a>**`never_connected`.** A steward joins in two steps: it registers over HTTPS, then it opens its control connection on the transport port. Commands and configuration use the control connection. A steward that did the first step and not the second has the object `never_connected` in every route that returns a steward: this list with and without `?q=`, `GET /api/v1/stewards/{id}` and `POST /api/v1/fleet/resolve`. Its `status` is `registered`.
+
+| Field | Description |
+|-------|-------------|
+| `registered_at` | Time the steward registered |
+| `waiting_seconds` | Seconds since then, by the controller's clock |
+| `last_attempt_at` | Time of the last connection attempt that the controller knows of. Absent when it knows of none |
+
+`health_reasons` of such a steward holds one entry with the component `control_connection`: why the connection is not open. Its `code` is `connection.unknown` when no reason has been reported.
+
+The state comes from the steward's durable record, so every controller node gives the same answer. It ends when a controller node admits the steward's control connection; nobody has to clear it. A steward that connected before does not get it, also when it is `registered` again after a re-admission; the one exception is a steward that was [tampered and restored before its first heartbeat](../architecture/steward-operating-model.md#registered-but-never-connected). A registration that waits for approval does not have it either: such a device is not registered yet (see `GET /api/v1/registration/pending`).
+
 <a id="steward-list-defaults"></a>**Stewards left out by default.** A list with no `q` and no filter parameter (`os`, `platform`, `arch`, `status`, `hostname`, `tag`) leaves out **deregistered**, **quarantined** and **operator-hidden** stewards. Each `include_*` parameter adds its own kind; a steward of two kinds, for example hidden and quarantined, needs both parameters. This is the same for every caller, root-scoped or tenant-scoped, and `limit` and `offset` do not change it: `total` counts the stewards that the list returns over all pages. A hidden steward that is `tampered` is listed. A list with `q` or with a filter parameter leaves out none of the three: it returns every steward that matches, whatever its status, and ignores the `include_*` parameters.
 
 **Authentication:** Required  
@@ -1388,8 +1400,8 @@ Result fields (one entry per matched steward):
 
 A question names one fact kind and filters on its columns. It never carries SQL. A `stored`
 kind is answered from what the controller holds, so no steward is contacted and offline
-devices answer too. A `live` kind is asked of the connected devices. The web page and `cfg`
-do not use these routes yet.
+devices answer too. A `live` kind is asked of the connected devices. The web page `/query`
+and `cfg query` use these routes.
 
 A person or an agent account asks, with the [query sets](#query-sets) and the
 [query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
@@ -1493,7 +1505,7 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 | `answered` | The whole result; there may be no rows |
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device |
 | `not_reached` | Live kind: the device has no open query stream on this node |
-| `not_available` | Live kind: the platform has no query for the kind, or is not known |
+| `not_available` | Live kind: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
 | `no_data` | Stored kind: the controller holds no such fact. A device without custom properties is `answered` with no rows |
 | `failed` | Any other end; `reason` says which. The work on the devices ends 12 seconds after the request started |
 | `refused` | The query sets do not allow the kind in the tenant of the device |
@@ -1502,9 +1514,18 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 
 Before anything is read or asked, the controller stores a `fleet.question` record in the
 tenant of the account and one in each other tenant that has a device in the question. A
-record holds the account, the kind, its source, the filters, the number of devices of that
-tenant, at most 10 of their ids, and the address and user agent of the client. It does not
-hold the answer.
+record holds the account, the kind, its source, the filters, and the address and user agent
+of the client. The record in the tenant of the account also holds the first 1024 bytes of
+the `selector` when the request had one. A record does not hold the answer.
+
+`device_count` and `device_ids` are the devices of that tenant in the question for which the
+roles of the account allow it, also when a device is not connected or has no stored fact.
+`refused_count` and `refused_device_ids` are the other ones. The result is `denied` when all devices of the tenant are
+refused, else `success`. One record holds at most 1000 ids: a tenant with more devices has
+more records, numbered with `record` and `records`, and the counts in each are those of the
+whole tenant. A question that is refused as a whole has no record. When a record cannot be
+stored, the answer is 503 `AUDIT_UNAVAILABLE` and nothing is asked; records of the question
+that were stored before it stay.
 
 ##### Alarm
 

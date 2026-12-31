@@ -57,6 +57,7 @@ func UpgradeStoreContract(t *testing.T, store UpgradeStore) {
 		rec := newRecord("roundtrip", "steward-a-"+suffix, tenant1)
 		rec.BundleSignature = []byte("ed25519-signature-over-content-hash-0123456789abcdef0123456789ab")
 		rec.OperationNonce = []byte("32byterandomnoncefortheupgrade12")
+		rec.PreviousVersion = "v1.2.2"
 		require.NoError(t, store.CreateUpgrade(ctx, rec))
 
 		got, err := store.GetUpgrade(ctx, id("roundtrip"))
@@ -65,6 +66,7 @@ func UpgradeStoreContract(t *testing.T, store UpgradeStore) {
 		assert.Equal(t, "steward-a-"+suffix, got.StewardID)
 		assert.Equal(t, tenant1, got.TenantID)
 		assert.Equal(t, "v1.2.3", got.Version)
+		assert.Equal(t, "v1.2.2", got.PreviousVersion)
 		assert.Equal(t, "linux", got.Platform)
 		assert.Equal(t, "amd64", got.Arch)
 		assert.Equal(t, rec.SHA256, got.SHA256)
@@ -166,6 +168,7 @@ func UpgradeStoreContract(t *testing.T, store UpgradeStore) {
 		r1.CreatedAt = created.Add(-2 * time.Second)
 		r2 := newRecord("ls-2", stewardX, tenant1)
 		r2.CreatedAt = created.Add(-1 * time.Second)
+		r2.PreviousVersion = "v1.2.2"
 		r3 := newRecord("ls-3", stewardY, tenant1)
 
 		require.NoError(t, store.CreateUpgrade(ctx, r1))
@@ -177,6 +180,8 @@ func UpgradeStoreContract(t *testing.T, store UpgradeStore) {
 		require.Len(t, list, 2)
 		assert.Equal(t, id("ls-2"), list[0].ID, "most recent first")
 		assert.Equal(t, id("ls-1"), list[1].ID)
+		assert.Equal(t, "v1.2.2", list[0].PreviousVersion)
+		assert.Empty(t, list[1].PreviousVersion, "a record created with no previous version reads empty")
 
 		listY, err := store.ListUpgradesBySteward(ctx, stewardY)
 		require.NoError(t, err)

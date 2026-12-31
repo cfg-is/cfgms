@@ -638,7 +638,7 @@ DNA is a deterministic, hashable dataset with a **two-level (Merkle-style) hash*
 
 - **Heartbeats** carry the aggregate root (control plane, every heartbeat interval)
 - **Start**: each connection publishes its DNA after it connects, and again when the first slow software and security run has ended if a fragment differs by then (see [slow software/security refresh](#dna-digital-native-attributes)), without waiting for the DNA refresh interval
-- **Config apply**: after a successful `sync_config` apply the steward re-collects its host and module fragments, stores them as its current fragment set (which updates the aggregate root), and publishes that set at once, so the controller's stored DNA shows the post-apply state and the next heartbeat carries the new root
+- **Config apply**: after a successful `sync_config` apply the steward re-collects its host and module fragments, stores them as its current fragment set (which updates the aggregate root), and publishes that set at once, so the controller's stored DNA shows the post-apply state and the next heartbeat carries the new root. When the connection is closed before that collection ends, the set is neither stored nor published
 - **Partial sync**: on a root mismatch the controller diffs manifests and requests only the changed/added/removed fragments' bytes (data plane), then recomputes the root to prove its copy is fully in sync — no whole-DNA re-transfer
 - **Full sync** is required only on initial registration. Its fragments are the stored host fragment set that the current heartbeat aggregate root covers, not a fresh collection, so the root the controller computes over a full sync equals the heartbeat root until the steward stores a new set
 
@@ -1724,6 +1724,23 @@ The controller sends nothing when it admits a control channel; a refusal arrives
 A refusal that arrives mid-session (for example, a steward deregistered while connected) is answered in process: the steward reports `identity.refused` and asks for re-admission with its device key without a restart (see [Failure Modes](#failure-modes-table)). For a deregistered or revoked steward the controller refuses that too. When the controller answers that it has no record of the device, a running steward takes the [broken trust](#broken-trust-new-identity) path when its rules allow it: it re-keys and registers as a new device. A certificate renewal that gets this answer does the same. Step 3, the registration with the present device key, is for a steward that has not connected since it started.
 
 The only state that needs someone at the device is a steward whose controller now runs under a different root: the steward refuses a root it is not [pinned to](#controller-root-pin) by design, in every trust mode, until a person [enrolls it again](../deployment/steward-refresh-management.md#moving-a-steward-to-another-controller-root).
+
+### Registered but Never Connected
+
+Registration is HTTPS; everything after it uses the control connection on the
+transport port (gRPC over QUIC, UDP). When the first works and the second does
+not, the controller holds a record with status `registered` and no heartbeat.
+It shows such a steward as never connected, with the time it registered and how
+long it has waited, in `cfg steward list`, `cfg steward status`, the web console
+and the API ([fields](../api/rest-api.md#never-connected)).
+
+The controller derives the state on every read: the shown status and the status
+of the durable record are both `registered`, and the record holds no heartbeat.
+An admitted control connection records a heartbeat, so the state ends by itself
+on every controller node. A re-admission keeps the recorded heartbeat, so it
+does not bring the state back. A connection of a [tampered](#tamper-alarm-and-the-latch)
+steward is not recorded as a heartbeat: a steward that was restored before its
+first heartbeat shows the state until its next heartbeat or connection.
 
 ### Approval Workflow
 
