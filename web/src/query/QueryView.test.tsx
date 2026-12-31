@@ -247,6 +247,32 @@ describe('QueryView answer', () => {
     expect(within(group('Failed')).queryByText('bad', { exact: true })).toBeNull()
   })
 
+  const twoSources = () => [
+    device('a', 'answered', { source: 'stored', rows: [row] }),
+    device('b', 'answered', { source: 'live' }),
+  ]
+  const headers = () =>
+    within(screen.getByRole('table', { name: 'Rows' })).getAllByRole('columnheader').map((h) => h.textContent)
+
+  it('shows the source of each device of a mixed answer', async () => {
+    serve(() => answer(twoSources(), { source: 'mixed' }))
+    renderView()
+    await ask()
+    await screen.findByRole('table', { name: 'Rows' })
+    expect(headers()).toEqual(['Device', 'Age', 'Source', 'version', 'name'])
+    expect(screen.getByRole('table', { name: 'Rows' })).toHaveTextContent(/time unknownstored12linux/)
+    expect(within(group('Answered, no matching rows')).getByText('live')).toBeInTheDocument()
+  })
+
+  it('shows no source per device when all have the same', async () => {
+    serve(() => answer(twoSources(), { source: 'stored' }))
+    renderView()
+    await ask()
+    await screen.findByRole('table', { name: 'Rows' })
+    expect(headers()).toEqual(['Device', 'Age', 'version', 'name'])
+    expect(within(group('Answered, no matching rows')).queryByText('live')).toBeNull()
+  })
+
   it('shows the source of a mixed answer and its notes', async () => {
     const note = 'Windows: the list holds the programs installed for the whole machine. <b>not markup</b>'
     serve(() => answer([device('a', 'answered', { source: 'stored', rows: [row] })], { source: 'mixed', notes: [note] }))

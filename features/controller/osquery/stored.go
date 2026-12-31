@@ -134,6 +134,9 @@ func softwareRows(stored StoredSource) ([]map[string]string, time.Time, string, 
 	case inventory.Total > len(rows):
 		notAll = fmt.Sprintf("the list is not complete: the device reported %d of %d programs", len(rows), inventory.Total)
 	default:
+		// A record that is marked incomplete and counts no program beyond its rows. A
+		// steward counts each entry it cannot read in Total, so its cut list takes the
+		// case above; this text is for a record of any other form.
 		notAll = "the list is not complete: some entries could not be read"
 	}
 	return rows, observedTime(stored, pkgdna.SoftwareFragmentKind), notAll, nil

@@ -38,7 +38,8 @@ The mail "Fleet question alarm" and the `fleet.question_alarm` audit record say 
 account passed the [alarm line](../api/rest-api.md#alarm) for questions or target devices
 within an hour. The account's questions are still answered. When they name a workflow in
 place of an account, the questions came from its runs; their `fleet.question` records hold
-the `run_id`. Steps 2 and 3 are for accounts: a workflow has a fixed limit.
+the `run_id`. Steps 2 and 3 are for accounts: a workflow has a fixed limit. If the use is not
+expected, stop the triggers that start the workflow (`POST /api/v1/triggers/{id}/disable`).
 
 1. Read the `fleet.question` audit records of the account (`GET /api/v1/audit/entries`): the
    kinds, filters, raw queries, number of devices, and client address and user agent. A question that was
