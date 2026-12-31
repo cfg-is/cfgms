@@ -209,6 +209,7 @@ func TestNumberColumns(t *testing.T) {
 		{"SELECT pid FROM processes WHERE pid LIKE '../net/x' OR pid BETWEEN 1 AND 2", false},
 		{"SELECT pid FROM processes WHERE pid < 'x'", false},
 		{"SELECT pid FROM processes WHERE '../net/x' IS NOT pid = 1", false},
+		{"SELECT 1 FROM users WHERE description IS NOT DISTINCT FROM (SELECT pid FROM processes)", false},
 		{"SELECT pid FROM processes WHERE '../net/x' BETWEEN (1) AND pid = 1", false},
 		{"SELECT q FROM (SELECT uid IS DISTINCT FROM 1, (SELECT pid FROM processes) q FROM users) WHERE q = '../net/x'", false},
 		{"SELECT pid FROM processes WHERE pid GLOB name OR pid GLOB '1' || name", false},
@@ -216,6 +217,10 @@ func TestNumberColumns(t *testing.T) {
 	_, err := CheckQuery("linux", probedTables,
 		"SELECT n FROM (SELECT 1 AS n UNION ALL SELECT * FROM (SELECT pid FROM process_open_files)) WHERE n = '../net/x'")
 	assert.ErrorContains(t, err, "SELECT * is not allowed together with UNION")
+	for _, platform := range testPlatforms {
+		_, err := CheckQuery(platform, probedTables, "SELECT name FROM processes WHERE pid = 'x'")
+		assert.ErrorContains(t, err, "the column pid may only stand alone", platform)
+	}
 
 	for _, tc := range refused {
 		_, err := CheckQuery("linux", probedTables, tc.query)

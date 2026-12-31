@@ -10,15 +10,15 @@ import "slices"
 // column, also one from around a subquery. So this is the list of the places where a
 // query may name one; checkNumberColumns refuses every other place, also a harmless one:
 //
-//   - in the brackets of CAST and of a function;
+//   - in CAST, or as a whole argument of a function;
 //   - alone as a column of the result, of the query or of a subquery in FROM;
 //   - in GROUP BY, ORDER BY and USING;
-//   - in a comparison that stands alone or between AND, OR and NOT, with a whole number,
-//     a list of them, NULL, or a column of the same name, or with GLOB and one text,
-//     which SQLite does not hand over as an equality.
+//   - in a comparison that stands alone or between AND, OR and NOT: =, <> or an order
+//     sign with digits or a column of the same name, IN with a list of digits, IS NULL,
+//     and GLOB with one text, which SQLite does not hand over as an equality.
 //
-// The result and the comparison of two columns are refused with UNION, EXCEPT and
-// INTERSECT, where the first part names the columns of the others.
+// The result, USING and the comparison of two columns are refused with UNION, EXCEPT
+// and INTERSECT, where the first part names the columns of the others.
 
 var (
 	numberSigns = []string{"=", "==", "<>", "!=", "<", ">", "<=", ">="}
@@ -104,7 +104,7 @@ func (c *numberCheck) bracketAt(i int) brackets {
 	switch {
 	case c.at(i + 1).isWord("select"):
 		inFrom := c.places[i].clause == "from" || c.places[i].clause == "on"
-		if c.keyword(i-1, wordSet("from join")) || (before.isSign(",") && inFrom) {
+		if (c.keyword(i-1, wordSet("from join")) && !c.at(i-2).isWord("distinct")) || (before.isSign(",") && inFrom) {
 			return bracketTable
 		}
 	case before.isWord("using"):
@@ -202,7 +202,7 @@ func (c *numberCheck) betweenOpen(i int) bool {
 func (c *numberCheck) conditionEnds(i int) bool { return c.ends(i) || c.keyword(i, afterCondition) }
 
 // operandBefore returns the first token of the whole number or number column that ends
-// at i, or -1.
+// at i, or -1. In a compound query a column is no such operand.
 func (c *numberCheck) operandBefore(i int) int {
 	switch {
 	case isWhole(c.at(i)):
@@ -241,7 +241,8 @@ func (c *numberCheck) rightSide(i int) int {
 	return 0
 }
 
-// operandAfter returns the place after the whole number or number column at i, or 0.
+// operandAfter returns the place after the whole number or number column at i, or 0. In
+// a compound query a column is no such operand.
 func (c *numberCheck) operandAfter(i int) int {
 	if isWhole(c.at(i)) {
 		return i + 1

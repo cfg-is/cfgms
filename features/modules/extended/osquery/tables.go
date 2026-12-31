@@ -407,7 +407,7 @@ var platformReviews = map[string]map[string]TableReview{
 		"jetbrains_plugins": {Verdict: VerdictRisky, Reason: reasonUserPath},
 		"npm_packages":      {Verdict: VerdictRisky, Reason: reasonUserPath, NoName: []string{"directory", "path", "max_depth"}},
 		// osquery looks for the program file only when a query reads one of these.
-		"processes":         {Verdict: VerdictSafe, NoRead: []string{"path", "on_disk"}},
+		"processes":         {Verdict: VerdictSafe, NoRead: []string{"path", "on_disk"}, Number: []string{"pid"}},
 		"python_packages":   {Verdict: VerdictRisky, Reason: reasonUserPath, NoName: []string{"directory"}},
 		"ssh_configs":       {Verdict: VerdictRisky, Reason: reasonLinkedFileWindows, Accepted: []string{"uid"}},
 		"startup_items":     {Verdict: VerdictRisky, Reason: reasonUserPath},
