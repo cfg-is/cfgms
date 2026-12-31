@@ -1431,7 +1431,7 @@ came. For stored facts it is the time of the DNA collection that gave the facts,
 |---------|---------|
 | `answered` | The whole result; there may be no rows. For a live kind, rows that are the same in every column come once |
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list |
-| `not_reached` | Device that is asked: no open query stream of the device was found. In a cluster, a device that is connected to another controller node is asked through that node |
+| `not_reached` | Device that is asked: no open query stream of the device was found. In a cluster, a device that is connected to another controller node is asked through that node, when [`internal_delivery_listen_addr`](../reference/config-schema.md) is set on every node |
 | `not_available` | Device that is asked: the platform has no query for the kind, or is not known |
 | `no_data` | Stored facts: the controller holds no such fact. A device without custom properties is `answered` with no rows |
 | `failed` | Any other end; `reason` says which, for example that the controller node that holds the connection of the device could not be asked. The work on the devices ends 12 seconds after the request started |
@@ -1459,6 +1459,7 @@ before it runs it.
 The body rules, the order of the refusals, the query limit, the alarm, the 8 live places and
 the time limit are those of `POST /api/v1/query`. These steps differ:
 
+- Step 1: there is no `INVALID_QUESTION`. An empty or wrong `sql` is refused in step 6.
 - Step 5: 403 `RAW_NOT_ALLOWED` when no device is in a tenant where the sets allow raw queries,
   or when no device matched and they allow none in the tenant of the account. Otherwise the
   devices of such a tenant have the outcome `refused`.
@@ -1475,13 +1476,14 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
 The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
 `columns` holds the columns of all devices that have rows, each once, in the order of the
 devices. The rows of a device have the columns that this device returned, so a row can lack
-some of `columns`. A device whose platform is not known is `not_available`.
+some of `columns`. A device whose platform is not known is `not_available`, unless its tenant is
+refused in step 5.
 
 ##### Audit
 
 Before anything is read or asked, the controller stores a `fleet.question` record in the
 tenant of the account and one in each other tenant that has a device in the question. A
-record holds the account, the kind, its source, the filters, and the address and user agent
+record holds the account, the kind, its source, the filters or the raw query, and the address and user agent
 of the client. The record in the tenant of the account also holds the first 1024 bytes of
 the `selector` when the request had one. A record does not hold the answer. The filters, and
 the text of a raw query, are in the record of every tenant that has a device in the question,
@@ -1525,7 +1527,7 @@ is raised once in a window for each measure, by the first question that finds th
 the line. When the shared counter fails within a window, a node may raise it once more by its
 own count, or count too few questions to raise it.
 
-The controller logs a warning, sends one mail to the administrator contacts of the tenant of
+The controller logs a warning, sends at most one mail to the administrator contacts of the tenant of
 the account through the controller-wide sender, and stores a `fleet.question_alarm` record
 (security event, critical) in that tenant. The record holds `account_id`, `measure`, `count`,
 `line`, `query_limit`, `window`, `sender` and `notification`, which is the outcome of the
