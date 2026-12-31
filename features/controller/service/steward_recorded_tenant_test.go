@@ -510,3 +510,15 @@ func TestConfigurationResolution_UnreadableTenantFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckStewardTenant(t *testing.T) {
+	ctx := context.Background()
+	p := newMovePair(t, true, true)
+
+	assert.NoError(t, p.peer.CheckStewardTenant(ctx, movedSteward, formerTenant))
+	assert.ErrorContains(t, p.peer.CheckStewardTenant(ctx, movedSteward, newTenant), "another tenant")
+	assert.NoError(t, p.peer.CheckStewardTenant(ctx, "dev-unknown", formerTenant))
+
+	p.records.failReads()
+	assert.ErrorIs(t, p.peer.CheckStewardTenant(ctx, movedSteward, formerTenant), errFleetSourcesUnreadable)
+}
