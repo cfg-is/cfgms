@@ -192,7 +192,7 @@ func cimHardwareAttributes(t *testing.T) map[string]string {
 		{name: "system UUID", read: systemUUIDRead},
 	} {
 		before := len(attributes)
-		read.read.collectFromCIM(t.Context(), attributes)
+		read.read.collectFromCIM(commandsUntil(t.Context()), attributes)
 		if !read.optional {
 			assert.Greater(t, len(attributes), before, "the CIM read of the %s must give a fact", read.name)
 		}

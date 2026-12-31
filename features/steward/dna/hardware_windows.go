@@ -51,14 +51,9 @@ func runCommand(ctx context.Context, name string, args ...string) (string, error
 	return string(output), err
 }
 
-// hardwareRead is one read of a WMI class with both tools that can make it. Its
-// commands are constants: no value may be put into them at run time.
-type hardwareRead struct {
-	wmicArgs []string
-	// parseWMIC reads the output format that the last of wmicArgs selects.
-	parseWMIC  func(output string) []map[string]string
-	cimCommand string
-	store      func(records []map[string]string, attributes map[string]string)
+// commandsUntil returns the commandRunner whose commands end with ctx.
+func commandsUntil(ctx context.Context) commandRunner {
+	return func(name string, args ...string) (string, error) { return runCommand(ctx, name, args...) }
 }
 
 var (
@@ -126,41 +121,21 @@ var (
 	}
 )
 
-// collect stores the facts of the read from wmic, or from CIM when wmic is absent
-// (Windows Server 2025 / 11 24H2+), fails or gives no record.
-func (r hardwareRead) collect(ctx context.Context, attributes map[string]string) {
-	if output, err := runCommand(ctx, "wmic", r.wmicArgs...); err == nil {
-		if records := r.parseWMIC(output); len(records) > 0 {
-			r.store(records, attributes)
-			return
-		}
-	}
-	r.collectFromCIM(ctx, attributes)
-}
-
-// collectFromCIM stores the facts of the read from Get-CimInstance.
-func (r hardwareRead) collectFromCIM(ctx context.Context, attributes map[string]string) {
-	output, err := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command", r.cimCommand)
-	if err == nil {
-		r.store(csvRecords(output), attributes)
-	}
-}
-
 // CollectCPU gathers detailed CPU information on Windows using WMI.
 func (w *WindowsHardwareCollector) CollectCPU(ctx context.Context, attributes map[string]string) error {
 	// Basic CPU count from runtime (always available)
 	attributes["cpu_count"] = fmt.Sprintf("%d", runtime.NumCPU())
 	attributes["cpu_arch"] = runtime.GOARCH
 
-	cpuRead.collect(ctx, attributes)
+	cpuRead.collect(commandsUntil(ctx), attributes)
 
 	return nil
 }
 
 // CollectMemory gathers detailed memory information on Windows.
 func (w *WindowsHardwareCollector) CollectMemory(ctx context.Context, attributes map[string]string) error {
-	memoryTotalRead.collect(ctx, attributes)
-	memoryModulesRead.collect(ctx, attributes)
+	memoryTotalRead.collect(commandsUntil(ctx), attributes)
+	memoryModulesRead.collect(commandsUntil(ctx), attributes)
 
 	// Virtual memory — primary: PowerShell (no wmic equivalent)
 	vmOutput, err := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
@@ -174,18 +149,18 @@ func (w *WindowsHardwareCollector) CollectMemory(ctx context.Context, attributes
 
 // CollectDisk gathers disk and storage information on Windows.
 func (w *WindowsHardwareCollector) CollectDisk(ctx context.Context, attributes map[string]string) error {
-	physicalDisksRead.collect(ctx, attributes)
-	logicalDrivesRead.collect(ctx, attributes)
+	physicalDisksRead.collect(commandsUntil(ctx), attributes)
+	logicalDrivesRead.collect(commandsUntil(ctx), attributes)
 
 	return nil
 }
 
 // CollectMotherboard gathers motherboard and system information on Windows.
 func (w *WindowsHardwareCollector) CollectMotherboard(ctx context.Context, attributes map[string]string) error {
-	computerSystemRead.collect(ctx, attributes)
-	biosRead.collect(ctx, attributes)
-	baseboardRead.collect(ctx, attributes)
-	systemUUIDRead.collect(ctx, attributes)
+	computerSystemRead.collect(commandsUntil(ctx), attributes)
+	biosRead.collect(commandsUntil(ctx), attributes)
+	baseboardRead.collect(commandsUntil(ctx), attributes)
+	systemUUIDRead.collect(commandsUntil(ctx), attributes)
 
 	// OS version for hardware context — native registry reads (no process spawn)
 	w.collectOSVersionFromRegistry(attributes)
