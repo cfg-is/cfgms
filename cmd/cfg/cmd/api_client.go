@@ -2696,6 +2696,7 @@ type FleetDevice struct {
 	DeviceID   string              `json:"device_id"`
 	Hostname   string              `json:"hostname"`
 	Outcome    string              `json:"outcome"`
+	Source     string              `json:"source"`
 	ObservedAt *time.Time          `json:"observed_at,omitempty"`
 	LastSeen   *time.Time          `json:"last_seen,omitempty"`
 	Reason     string              `json:"reason,omitempty"`
@@ -2724,6 +2725,8 @@ type FleetAnswer struct {
 	AskedAt time.Time     `json:"asked_at"`
 	Summary FleetSummary  `json:"summary"`
 	Devices []FleetDevice `json:"devices"`
+	// Notes say what the rows of the answer do not hold.
+	Notes []string `json:"notes,omitempty"`
 }
 
 // FleetQueryKinds calls GET /api/v1/query/kinds. It also returns the data as the

@@ -7,6 +7,7 @@ package osquery
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -27,7 +28,10 @@ func CheckParents(path string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(checkUpwards(parent), checkUpwards(resolved))
+	if err := checkUpwards(parent); err != nil {
+		return err
+	}
+	return checkUpwards(resolved)
 }
 
 // checkUpwards checks dir and every folder above it.
@@ -39,7 +43,7 @@ func checkUpwards(dir string) error {
 		}
 		owner, ok := info.Sys().(*syscall.Stat_t)
 		if !ok || !onlyOwnerWrites(info.Mode(), int(owner.Uid)) {
-			return errParentNotProtected
+			return fmt.Errorf("%w: %s", errParentNotProtected, dir)
 		}
 		above := filepath.Dir(dir)
 		if above == dir {
