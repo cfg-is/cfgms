@@ -95,7 +95,11 @@ var installerUploadCmd = &cobra.Command{
 	Use:   "upload <file>",
 	Short: "Upload an installer artifact to the controller",
 	Long: `Upload the steward binary of one platform to the controller. The install package of
-that platform holds the upload of the root tenant. An MSI or a .pkg is not a steward binary.
+that platform holds this binary. An MSI or a .pkg is not a steward binary.
+
+Only the root tenant publishes installers: use the root-scope account of a person with a
+registered passkey, which confirms the upload. An agent account cannot upload. The controller
+refuses an account of another tenant that holds installer:upload with INSTALLER_UPLOAD_ROOT_ONLY.
 
 Streams the file to PUT /api/v1/installer/artifacts/{platform}/{arch} using
 the admin bundle mTLS auth. Prints the uploaded size and SHA-256 checksum on success.

@@ -351,7 +351,7 @@ func startChild(binPath string, dir runDir, tables []string, limits Limits, kill
 	// #nosec G204 -- binPath passed the bundle check, the tree check and the
 	// compiled-in pin. The arguments are fixed; the table names come from a
 	// CheckedQuery.
-	c := &child{cmd: exec.Command(binPath, dir.args(tables)...), stderr: &headBuffer{max: maxStderrBytes}, limits: limits}
+	c := &child{cmd: exec.Command(binPath, dir.args(runtime.GOOS, tables)...), stderr: &headBuffer{max: maxStderrBytes}, limits: limits}
 	c.cmd.Dir = dir.path
 	c.cmd.Env = dir.env()
 	c.cmd.WaitDelay = pipeWaitDelay

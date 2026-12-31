@@ -8,7 +8,8 @@
 //	osquery-release bundle --cache <dir> --out <root> [--platform <os>-<arch>]... [--seed-stdin]
 //
 // builds and signs the module bundle from the official release files. Their
-// names and hashes are pinned in features/modules/extended/osquery/release.go.
+// names and hashes are pinned in features/modules/extended/osquery/release.go. A
+// binary that does not hold the name of each flag of the module (FlagNames) is refused.
 //
 //	osquery-release schema --specs <dir> --out <file>
 //

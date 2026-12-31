@@ -311,11 +311,13 @@ go build -ldflags "-X github.com/cfgis/cfgms/pkg/modules/trust.cfgmsPublisherPub
 Put it in place of `/usr/local/bin/cfgms-controller` on the controller and restart the
 `cfgms-controller` service.
 
-An upload with `cfg` also needs proof that a person or agent with a passkey is present. The bundle
-of Phase 2 belongs to no account, so it cannot give that proof. Use an admin certificate
-that is bound to an account with a passkey: `cfg` prints a URL and waits until the account
-confirms there. Or pass `--authenticator <name>`: `cfg` then answers by itself. See
-[Presence-protected actions](../../administration/operator-credentials.md#presence-protected-actions).
+Only the root tenant publishes installers, and an upload with `cfg` also needs proof that a
+person with a passkey is present. So upload with the root-scope account of a person who has
+a registered passkey. The bundle of Phase 2 belongs to no account, so it cannot give that
+proof. Use an admin certificate that is bound to the root-scope account: `cfg` prints a URL
+and waits until the account confirms there. An agent account cannot upload, so
+`--authenticator` does not work here. The controller refuses an account of another tenant
+that holds `installer:upload` with `403 INSTALLER_UPLOAD_ROOT_ONLY`.
 
 Sign the steward of the bundle and upload it, in the same shell:
 
@@ -338,9 +340,7 @@ unset CFGMS_PUBLISHER_SEED
 
 On success the upload prints `Uploaded linux/amd64 installer (<size> bytes, sha256: <hash>)`,
 and the **Installer** page of the web UI lists the artifact. Do the same for each other
-platform whose package you want to serve; on Windows the file is `cfgms-steward.exe`. The
-public download serves the artifacts of the root tenant only, so upload with an account of
-the root tenant.
+platform whose package you want to serve; on Windows the file is `cfgms-steward.exe`.
 
 The procedures in 4c to 4e also work without an upload, see 4b.
 
@@ -766,6 +766,20 @@ steward-def456  connected  1.0.0    2026-05-19 00:00:31   steward-2
 
 Note the `ID` values for each steward — you'll need them in Phase 6.
 
+A steward joins in two steps: it registers over HTTPS (port 9080), then it opens its control
+connection (port 4433/UDP). When the first step worked and the second did not, the list says so,
+with the time of the registration and how long the steward has waited:
+
+```
+ID              STATUS                        REASONS             VERSION  LAST SEEN                                            HOSTNAME
+--              ------                        -------             -------  ---------                                            --------
+steward-abc123  registered (never connected)  connection.unknown           never, registered 2026-05-19 00:00:30, waiting 2h5m  steward-1
+```
+
+`cfg steward status <STEWARD_ID>` and the device's page in the web console show the same. The
+state goes away by itself when the steward connects. A new steward can show it for a few seconds
+while it opens its first connection.
+
 ### Inspect a specific steward
 
 ```bash
@@ -1109,6 +1123,7 @@ sudo sh -c 'tail -F /var/log/cfgms/*.log'
 | Steward registration fails: `x509: certificate signed by unknown authority` | The steward does not have the controller CA certificate | Install again with `--controller-ca` and `--fingerprint` (4c to 4e). For a steward that runs in the foreground, set `CFGMS_HTTP_CA_CERT_PATH` to a copy of the certificate. |
 | Steward registration fails: `token expired` or `token not found` | Token expired or already used | `cfg token create` to issue a new token |
 | Steward registration fails: `controller URL not set` | Neither `--controller-url` nor compile-baked URL set | Pass `--controller-url` to the install (4c to 4e). The MSI has no property for the URL: build it with `-ControllerURL` (4d). |
+| `cfg steward list` shows `registered (never connected)` | The steward registered over HTTPS and cannot open its control connection | Check that 4433/UDP is open from the steward to the controller, and that `transport.external_address` in `controller.cfg` is an address the steward can reach |
 | `Connected Stewards: 0` in controller metrics | Stewards registered but not connecting on 4433/UDP | Check firewall — port 4433 must be open for UDP |
 | `curl` REST API call returns `401` | No valid auth credentials | Extract cert/key from admin bundle; see Phase 5 |
 | Convergence not running | Managed identity, connection or convergence failed; explicit `--config` selects standalone mode | Inspect steward logs, stored-identity access and controller connectivity. A registered steward can start from its stored identity without a new token. |
