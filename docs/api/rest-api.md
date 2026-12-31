@@ -231,6 +231,34 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 **`last_seen`** is the steward's last heartbeat or authenticated connection, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
 
+<a id="never-connected"></a>**`never_connected`.** A steward joins in two steps: it registers over HTTPS, then it opens its control connection on the transport port. Commands and configuration use the control connection. A steward that did the first step and not the second has the object `never_connected` in every route that returns a steward: this list with and without `?q=`, `GET /api/v1/stewards/{id}` and `POST /api/v1/fleet/resolve`. Its `status` is `registered`.
+
+| Field | Description |
+|-------|-------------|
+| `registered_at` | Time the steward registered |
+| `waiting_seconds` | Seconds since then, by the controller's clock |
+| `last_attempt_at` | Time of the last recorded report of a failed connection attempt, by the controller's clock. Absent when there is none |
+
+`health_reasons` of such a steward holds one entry with the component `control_connection`: why the connection is not open. The steward reports it over HTTPS; the `message` is the controller's text for the code, followed by the address the steward dialled when that has at most 128 bytes and only the characters of a host and port.
+
+| `code` | Meaning |
+|--------|---------|
+| `connection.unknown` | The steward has not reported a reason |
+| `connection.address_unusable` | The address has no valid host and port, or is a wildcard such as `0.0.0.0` |
+| `connection.name_lookup_failed` | The host name did not resolve |
+| `connection.no_answer` | The attempt timed out: a firewall drops the port, or nothing listens on it |
+| `connection.refused` | The device's operating system reported a refusal. Rare: the transport uses UDP, where a closed port usually gives `connection.no_answer` |
+| `connection.network_unreachable` | The device has no route to the address |
+| `connection.blocked_on_device` | The device's own operating system did not permit the connection |
+| `connection.certificate_untrusted` | The device does not trust the certificate that answered |
+| `connection.certificate_name` | The certificate that answered is for another name |
+| `connection.certificate_expired` | The certificate that answered is outside its validity period |
+| `connection.certificate_refused` | The controller refused the steward's certificate |
+| `connection.identity_refused` | The controller refused the steward's identity |
+| `connection.failed` | Any other failure |
+
+The state comes from the steward's durable record, so every controller node gives the same answer. The state and the reason end when a controller node admits the steward's control connection; nobody has to clear them. A steward that connected before does not get it, also when it is `registered` again after a re-admission; the one exception is a steward that was [tampered and restored before its first heartbeat](../architecture/steward-operating-model.md#registered-but-never-connected). A registration that waits for approval does not have it either: such a device is not registered yet (see `GET /api/v1/registration/pending`).
+
 <a id="steward-list-defaults"></a>**Stewards left out by default.** A list with no `q` and no filter parameter (`os`, `platform`, `arch`, `status`, `hostname`, `tag`) leaves out **deregistered**, **quarantined** and **operator-hidden** stewards. Each `include_*` parameter adds its own kind; a steward of two kinds, for example hidden and quarantined, needs both parameters. This is the same for every caller, root-scoped or tenant-scoped, and `limit` and `offset` do not change it: `total` counts the stewards that the list returns over all pages. A hidden steward that is `tampered` is listed. A list with `q` or with a filter parameter leaves out none of the three: it returns every steward that matches, whatever its status, and ignores the `include_*` parameters.
 
 **Authentication:** Required  

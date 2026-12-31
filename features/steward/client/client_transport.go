@@ -217,6 +217,9 @@ type TransportClient struct {
 	// controllerHTTPSBaseURL is the controller HTTPS REST base for the desired_version
 	// self-fetch path (Issue #2833). Empty disables self-fetch (degrade safe).
 	controllerHTTPSBaseURL string
+	// connectReports tells the controller over HTTPS why a connection attempt
+	// failed (connect_report.go). Nil on a client not built by NewTransportClient.
+	connectReports *connectReporter
 
 	// Control plane provider (gRPC, Story #516)
 	controlPlane controlplaneInterfaces.ControlPlaneProvider
@@ -1070,6 +1073,7 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		logger:              cfg.Logger,
 	}
 	c.applyReportOnlyConfig(cfg)
+	c.connectReports = newConnectReporter(c)
 
 	c.configApplyMu.share(cfg.CertStoreDir)
 	return c, nil
@@ -1387,6 +1391,8 @@ func (c *TransportClient) newControlPlaneProvider(ctx context.Context, stewardID
 
 	provider := grpcCP.New(grpcCP.ModeClient, grpcCP.WithHostAttributes(c.hostAttributes),
 		grpcCP.WithOnIdentityRejected(c.fireIdentityRejected),
+		// Why a connection attempt failed goes to the controller over HTTPS.
+		grpcCP.WithOnConnectFailure(c.connectReports.report),
 		// The first message of every stream, the first and each reconnect, is the
 		// capability declaration, derived from what this build handles. The
 		// controller never replies and nothing here waits for it, so an older
@@ -2060,7 +2066,7 @@ func (c *TransportClient) startRevocationManifestRefresh(ctx context.Context, re
 			"error", logging.SanitizeLogValue(urlErr.Error()))
 		return
 	}
-	httpClient, clientErr := c.buildHTTPClientForUpgrade()
+	httpClient, clientErr := c.buildControllerHTTPClient()
 	if clientErr != nil {
 		c.logger.Warn("Revocation manifest fetch disabled: cannot build mTLS HTTP client",
 			"error", logging.SanitizeLogValue(clientErr.Error()))
@@ -3812,6 +3818,8 @@ func (c *TransportClient) SetShutdownFunc(runCtx context.Context, fn func()) {
 // Disconnect closes all gRPC connections to the controller. The first call
 // then runs the SetOnDisconnect hook, if one is set, without holding c.mu.
 func (c *TransportClient) Disconnect(ctx context.Context) error {
+	// Before c.mu is taken: a report in progress reads the client under it.
+	c.connectReports.stop()
 	hook := c.disconnectLocked(ctx)
 	// After c.mu is released: it waits for running module calls.
 	c.closeModuleProcesses(ctx)

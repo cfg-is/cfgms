@@ -1725,6 +1725,52 @@ A refusal that arrives mid-session (for example, a steward deregistered while co
 
 The only state that needs someone at the device is a steward whose controller now runs under a different root: the steward refuses a root it is not [pinned to](#controller-root-pin) by design, in every trust mode, until a person [enrolls it again](../deployment/steward-refresh-management.md#moving-a-steward-to-another-controller-root).
 
+### Registered but Never Connected
+
+Registration is HTTPS; everything after it uses the control connection on the
+transport port (gRPC over QUIC, UDP). When the first works and the second does
+not, the controller holds a record with status `registered` and no heartbeat.
+It shows such a steward as never connected, with the time it registered and how
+long it has waited, in `cfg steward list`, `cfg steward status`, the web console
+and the API ([fields](../api/rest-api.md#never-connected)).
+
+The controller derives the state on every read: the shown status and the status
+of the durable record are both `registered`, and the record holds no heartbeat.
+An admitted control connection records a heartbeat, so the state ends by itself
+on every controller node. A re-admission keeps the recorded heartbeat, so it
+does not bring the state back. A connection of a [tampered](#tamper-alarm-and-the-latch)
+steward is not recorded as a heartbeat: a steward that was restored before its
+first heartbeat shows the state until its next heartbeat or connection.
+
+**The reason.** When an attempt to open the control connection fails, the
+steward derives one `connection.*` code
+([list](../api/rest-api.md#never-connected)) and sends it, with the address it
+dialled, to `POST /api/v1/public/steward-connection-report` on the controller's
+HTTPS API. A stream that ends before anything was received counts as a failed
+attempt. The error text itself is not sent. The report uses the steward's client
+certificate, does not follow a redirect and never delays an attempt. Each
+connection client starts at most one report every 15 seconds, and when several
+failures wait only the latest is sent. After a `403` it waits an hour and after
+a `404` ten minutes. When the client disconnects, a report that is due gets up
+to 2 seconds to be sent. An unanswered port gives its first report after about
+20 seconds, the time limit of one attempt. A steward without an `https`
+controller URL logs once that it cannot report.
+
+The controller takes the steward from the certificate, never from the body, and
+refuses a revoked certificate, an operator's certificate and an unknown,
+deregistered, revoked, archived or dormant steward. It stores the code with its
+own time and its own sentence for that code; an unknown code becomes
+`connection.failed`, and an address that is longer than 128 bytes or has other
+characters than those of a host and port is left out. A report that follows the
+stored one within 10 seconds gets `429`. The reason is one entry in the
+steward's health reasons, so the REASONS column, `cfg steward status`, the web
+console and the API show it, with `connection.unknown` as long as none was
+reported. It is stored only while the steward has never connected: for any other
+steward whose report it accepts the controller answers `"recorded": false`, and
+that connection client sends no further report. The reason is hidden as soon as
+the connection is recorded, and the steward's next heartbeat replaces it in the
+record.
+
 ### Approval Workflow
 
 Registration approval runs through the controller's workflow engine via the `RegistrationApprovalHook`. Built-in workflows:

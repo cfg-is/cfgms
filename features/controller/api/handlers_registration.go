@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/rbac/authdefense"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/cert"
@@ -2247,4 +2249,70 @@ func (s *Server) isLockedAdmission(ctx context.Context, entry *business.PendingR
 func (s *Server) refusedByStatus(ctx context.Context, entry *business.PendingRegistrationEntry) bool {
 	var statusErr *stewardStatusError
 	return errors.As(s.checkStoredStatus(ctx, entry.StewardID), &statusErr)
+}
+
+// maxConnectionReportBodyBytes bounds the body of a steward connection report.
+const maxConnectionReportBodyBytes = 4 << 10
+
+// stewardConnectionReportResponse is the answer to a connection report, inside the success envelope.
+type stewardConnectionReportResponse struct {
+	// Recorded is false when the controller needs no further report.
+	Recorded bool `json:"recorded"`
+}
+
+// handleStewardConnectionReport handles POST /api/v1/public/steward-connection-report: a
+// steward that cannot open its control connection reports why. The caller is identified by
+// its mTLS client certificate only, as in handleGetStewardRevocationManifest; the report
+// is about the certificate's CommonName and nothing in the body names a steward.
+func (s *Server) handleStewardConnectionReport(w http.ResponseWriter, r *http.Request) {
+	if s.controllerService == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Controller service not available", "SERVICE_UNAVAILABLE")
+		return
+	}
+	if _, ok := s.stewardTenantFromPeerCertificate(r); !ok {
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"A registered steward mTLS certificate is required", "FORBIDDEN")
+		return
+	}
+	// Without a certificate manager the revocation of the certificate was not checked.
+	if s.certManager == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Certificate manager not available", "SERVICE_UNAVAILABLE")
+		return
+	}
+	var report struct {
+		Code    string `json:"code"`
+		Address string `json:"address"`
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxConnectionReportBodyBytes))
+	if err != nil || json.Unmarshal(body, &report) != nil || report.Code == "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid connection report", "INVALID_REQUEST")
+		return
+	}
+
+	stewardID := r.TLS.PeerCertificates[0].Subject.CommonName
+	recorded, err := s.controllerService.RecordConnectionFailure(r.Context(), stewardID, report.Code, report.Address)
+	if err != nil {
+		s.writeConnectionReportError(w, r, stewardID, err)
+		return
+	}
+	s.writeSuccessResponse(w, stewardConnectionReportResponse{Recorded: recorded})
+}
+
+// writeConnectionReportError answers a connection report of stewardID that failed with err.
+func (s *Server) writeConnectionReportError(w http.ResponseWriter, r *http.Request, stewardID string, err error) {
+	switch {
+	case errors.Is(err, service.ErrConnectionReportTooSoon):
+		w.Header().Set("Retry-After", strconv.Itoa(int(service.ConnectionReportMinInterval/time.Second)))
+		s.writeErrorResponse(w, http.StatusTooManyRequests, "Connection report sent too soon", "RATE_LIMITED")
+	case errors.Is(err, business.ErrStewardNotFound):
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"A registered steward mTLS certificate is required", "FORBIDDEN")
+	case r.Context().Err() != nil:
+		// The steward went away; there is nobody to answer.
+	default:
+		s.logger.Error("Failed to record steward connection report",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to record connection report", "INTERNAL_ERROR")
+	}
 }

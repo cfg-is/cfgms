@@ -190,6 +190,10 @@ type ControllerService struct {
 	healthReasonsMu sync.Mutex
 	healthReasons   map[string]healthReasonsState
 
+	// connectionReports holds the IDs of the stewards whose connection failure report
+	// this node handles now (RecordConnectionFailure).
+	connectionReports sync.Map
+
 	// launcherIdentities caches the launcher identity this node last persisted
 	// per steward so a steady heartbeat causes no store write. Own mutex: never
 	// held across storage I/O.
