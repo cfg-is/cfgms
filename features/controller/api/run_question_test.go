@@ -378,3 +378,18 @@ func TestRunQuestion_ACancelledContextEndsTheQuestion(t *testing.T) {
 	}
 	assert.Zero(t, server.osqueryQuestions.Load())
 }
+
+func TestRunQuestion_NeedsAnActiveTenant(t *testing.T) {
+	server, _ := fqServer(t, fqDevice("act-a", asMSPA, "linux"))
+	storeSet(t, server, asMSPA, "set-active", "uptime")
+	ctx := ctxkeys.WithSystem(context.Background())
+	run := runOf("wf-active", "uptime")
+	run.QuerySetID = "set-active"
+
+	gone := run
+	gone.TenantID = "no-such-tenant"
+	runRefused(t, server, gone, stewardosquery.ErrTenantNotActive, "no tenant")
+	_, err := server.tenantManager.SuspendTenant(ctx, asMSPA)
+	require.NoError(t, err)
+	runRefused(t, server, run, stewardosquery.ErrTenantNotActive, "suspended")
+}

@@ -44,6 +44,7 @@ type RunAsker interface {
 // Refusals of AskForRun.
 var (
 	ErrInvalidQuestion     = errors.New("the question of the run is not valid")
+	ErrTenantNotActive     = errors.New("the tenant of the run does not exist or is not active")
 	ErrQuerySetNotAllowed  = errors.New("the query set does not exist or the tenant of the run may not use it")
 	ErrKindNotAllowed      = errors.New("the query set does not allow this kind of question")
 	ErrQueryLimitReached   = errors.New("too many questions of this workflow in a minute")

@@ -1378,19 +1378,20 @@ Each step refuses before the next one runs.
 5. The query sets, decided for each tenant of the devices: 403 `KIND_NOT_ALLOWED` when every
    device is refused, or when no device matched and the kind is not allowed in the tenant of
    the account. Otherwise the devices of a refused tenant have the outcome `refused`.
-6. Devices that are asked: a filter value that the query check refuses is 400
-   `INVALID_QUESTION`.
-7. 503 `QUERY_BUSY`: for a question that asks devices when this node already runs 8 live
+6. 503 `QUERY_BUSY`: for a question that asks devices when this node already runs 8 live
    requests, this route and `POST /api/v1/query/raw` together;
    for a question that reads stored facts when it already answers 8 such questions. A question
    over a mixed kind that does both needs both places, and takes both or none. Raw queries hold only [some of the 8](#post-apiv1queryraw).
+7. Devices that are asked: a filter value that the query check refuses is 400
+   `INVALID_QUESTION`.
 8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
 
 When this node could not check the query of a platform, the devices of that platform are `failed`
 and the reason ends with "the query could not be checked, try again". It says nothing about the query.
 
 503 `SERVICE_UNAVAILABLE` means that the source of the kind or the fleet query is not
-configured on this node.
+configured on this node. 500 `INTERNAL_ERROR` can mean that the controller could not read which
+tenant each device belongs to. Nothing is asked then.
 
 ##### Answer
 
@@ -1412,8 +1413,8 @@ configured on this node.
 
 The `source` of each entry is that of its device. The `source` of the answer is `stored` or
 `live` when all devices of the question have that source, else `mixed`; with no device it is
-the source of the kind. The stored and the live part of a question run at the same time,
-within one time limit and one 32 MiB budget for their rows.
+the source of the kind. The stored part of a question is read first, then the devices are
+asked, within one time limit and one 32 MiB budget for their rows.
 
 `notes` is a list of texts that say what the rows do not hold, and is left out when there is
 none. An answer with a Windows device whose software came from stored facts has the note
@@ -1459,19 +1460,19 @@ before it runs it.
 The body rules, the order of the refusals, the query limit, the alarm, the 8 live places and
 the time limit are those of `POST /api/v1/query`. These steps differ:
 
-- Step 1: there is no `INVALID_QUESTION`. An empty or wrong `sql` is refused in step 6.
+- Step 1: there is no `INVALID_QUESTION`. An empty or wrong `sql` is refused in step 7.
 - Step 5: 403 `RAW_NOT_ALLOWED` when no device is in a tenant where the sets allow raw queries,
   or when no device matched and they allow none in the tenant of the account. Otherwise the
   devices of such a tenant have the outcome `refused`.
-- Step 6: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
+- Step 6: raw queries hold at most 4 of the 8 live places of a node, and those of one account
+  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. It keeps its place until
+  its answer is written.
+- Step 7: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
   asked and no audit record is stored. When it passes for some devices, those for which it
   does not pass have the outcome `refused` with the reason, and those for which this node could not
   check it are `failed`. When it passes for no device and this node could not make one of the
   checks, the answer is 503 `QUERY_NOT_CHECKED`: try again. When no device matched, or the platform of none is known,
   the check must pass on one of Linux, macOS and Windows.
-- Step 7: raw queries hold at most 4 of the 8 live places of a node, and those of one account
-  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. It keeps its place until
-  its answer is written.
 
 The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
 `columns` holds the columns of all devices that have rows, each once, in the order of the
@@ -1485,8 +1486,9 @@ Before anything is read or asked, the controller stores a `fleet.question` recor
 tenant of the account and one in each other tenant that has a device in the question. A
 record holds the account, the kind, its source, the filters or the raw query, and the address and user agent
 of the client. The record in the tenant of the account also holds the first 1024 bytes of
-the `selector` when the request had one. A record does not hold the answer. The filters, and
-the text of a raw query, are in the record of every tenant that has a device in the question,
+the `selector` when the request had one. It also has `unknown_ids`, the number of ids in
+`devices` that named no device for this caller, when there are any. A record does not hold the
+answer. The filters, and the text of a raw query, are in the record of every tenant that has a device in the question,
 so its auditors can read them.
 
 `device_count` and `device_ids` are the devices of that tenant in the question for which the
