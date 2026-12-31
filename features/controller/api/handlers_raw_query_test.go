@@ -320,6 +320,33 @@ func TestRawQuery_ATableOfOnePlatform(t *testing.T) {
 	refusedWith(t, postRawQuery(t, server, person, rawByIDs(rawDebs, "p-win")), http.StatusBadRequest, "QUERY_REFUSED")
 }
 
+// A device for which this node could not check the query is not refused, so the audit
+// record does not name it among the refused ones, and its answer is failed.
+func TestRawQuery_ACheckThatCouldNotBeMade(t *testing.T) {
+	devices := []fleet.StewardResult{{ID: "c-failed"}, {ID: "c-refused"}, {ID: "c-unknown"}, {ID: "c-good"}}
+	query, err := osquerymodule.CheckQuery("linux", []string{"uptime"}, rawUptime)
+	require.NoError(t, err)
+	checks := []stewardosquery.QueryCheck{{Err: osquerymodule.ErrCheckFailed}, {Err: osquerymodule.ErrQueryRefused},
+		{Err: stewardosquery.ErrPlatformUnknown}, {Query: query}}
+
+	prepared := splitRawDevices(devices, checks, query)
+
+	assert.Equal(t, []fleet.StewardResult{devices[0], devices[2], devices[3]}, prepared.devices)
+	assert.Equal(t, []stewardosquery.QueryCheck{checks[0], checks[2], checks[3]}, prepared.checks)
+	require.Len(t, prepared.refused, 1)
+	assert.Equal(t, stewardosquery.DeviceRefused, prepared.refused[0].Outcome)
+	assert.Same(t, query, prepared.query)
+	var entry stewardosquery.DeviceAnswer
+	entry.SetLive(nil, checks[0].Err, time.Now())
+	assert.Equal(t, stewardosquery.DeviceFailed, entry.Outcome)
+	assert.Equal(t, "the query could not be checked, try again", entry.Reason)
+
+	server, _ := rawServer(t, "rq-unchecked", []string{"uptime"})
+	rec := httptest.NewRecorder()
+	server.writeFleetQueryError(rec, osquerymodule.ErrCheckFailed)
+	refusedWith(t, rec, http.StatusServiceUnavailable, "QUERY_NOT_CHECKED")
+}
+
 func TestRawQuery_ARootCallerNeedsACrossing(t *testing.T) {
 	server, _ := rawServer(t, "rq-below-root", []string{"uptime"}, fqDevice("r-a", asMSPA, "linux"))
 	wireCrossingStore(t, server)

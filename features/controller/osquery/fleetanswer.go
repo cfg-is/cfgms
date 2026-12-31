@@ -252,7 +252,7 @@ func (d *DeviceAnswer) SetLive(answer *Answer, err error, at time.Time) {
 		}
 		return
 	case errors.Is(err, ErrStewardNotConnected):
-		d.Outcome, d.Reason = DeviceNotReached, "the device has no connection for live questions to this controller"
+		d.Outcome, d.Reason = DeviceNotReached, "no connection of the device for live questions was found"
 		return
 	case errors.Is(err, ErrPlatformUnknown), errors.As(err, &noPlatform):
 		d.Outcome = DeviceNotAvailable

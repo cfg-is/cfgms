@@ -100,8 +100,16 @@ func collectSecretMatches(raw, storedHash string) bool {
 // request's bound account), because a payload-signing certificate without one is refused by
 // every verifier. A failure to bind leaves the marker unstamped, so the certificate is then
 // not a payload-signing credential at all rather than an unusable one.
+//
+// A credential without a marker gets the account binding too, so that the certificate itself
+// says that it belongs to an account. The binding gives no right: a verifier of operator
+// payloads needs the payload-signing marker first.
 func credentialMarkerModifier(markers []string, accountID string) func(*x509.Certificate) {
 	return func(template *x509.Certificate) {
+		if len(markers) == 0 {
+			// It cannot fail for the account IDs that the controller makes.
+			_ = cert.SetAccountBinding(template, accountID)
+		}
 		for _, m := range markers {
 			switch m {
 			case credentialMarkerAdmin:
@@ -213,6 +221,47 @@ func (s *Server) signAndBindCollectedCertificate(ctx context.Context, claimed *p
 	return issued, acct, nil
 }
 
+// mayCollect reports whether the certificate of req can be signed now. On false the
+// response has been written: the state of a request that cannot be collected, or why
+// nothing is signed. It runs before the request is claimed, so a refusal uses up nothing.
+func (s *Server) mayCollect(w http.ResponseWriter, r *http.Request, reqRecord *pendingCredentialRequest) bool {
+	if reqRecord.Status == credentialRequestStatusCollected {
+		w.WriteHeader(http.StatusGone)
+		return false
+	}
+	if time.Now().UTC().After(reqRecord.ExpiresAt) {
+		s.writeSuccessResponse(w, credentialRequestCollectStatusResponse{Status: "expired"})
+		return false
+	}
+	switch reqRecord.Status {
+	case credentialRequestStatusPending:
+		s.writeSuccessResponse(w, credentialRequestCollectStatusResponse{Status: "pending"})
+		return false
+	case credentialRequestStatusDenied:
+		s.writeSuccessResponse(w, credentialRequestCollectStatusResponse{Status: "denied"})
+		return false
+	case credentialRequestStatusApproved:
+		// Fall through to the minting branch below.
+	default:
+		s.writeSuccessResponse(w, credentialRequestCollectStatusResponse{Status: reqRecord.Status})
+		return false
+	}
+
+	if s.certManager == nil {
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Certificate manager not available", "SERVICE_UNAVAILABLE")
+		return false
+	}
+	acct, err := s.getAccountByID(r.Context(), reqRecord.BoundAccountID)
+	if err != nil {
+		s.logger.Error("Failed to look up the bound account for collect",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to collect credential request", "STORE_ERROR")
+		return false
+	}
+	// signAndBindCollectedCertificate reports an account that is gone.
+	return acct == nil || !s.refuseClusterNodeName(r.Context(), w, acct.Username)
+}
+
 // handleCollectCredentialRequest handles POST /api/v1/credential-requests/{id}/collect.
 // Unauthenticated by API key or mTLS — gated entirely on the collect secret presented
 // as a bearer credential (Issue #3719), mirroring handleLodgeCredentialRequest.
@@ -256,30 +305,7 @@ func (s *Server) handleCollectCredentialRequest(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	if reqRecord.Status == credentialRequestStatusCollected {
-		w.WriteHeader(http.StatusGone)
-		return
-	}
-	if time.Now().UTC().After(reqRecord.ExpiresAt) {
-		s.writeSuccessResponse(w, credentialRequestCollectStatusResponse{Status: "expired"})
-		return
-	}
-	switch reqRecord.Status {
-	case credentialRequestStatusPending:
-		s.writeSuccessResponse(w, credentialRequestCollectStatusResponse{Status: "pending"})
-		return
-	case credentialRequestStatusDenied:
-		s.writeSuccessResponse(w, credentialRequestCollectStatusResponse{Status: "denied"})
-		return
-	case credentialRequestStatusApproved:
-		// Fall through to the minting branch below.
-	default:
-		s.writeSuccessResponse(w, credentialRequestCollectStatusResponse{Status: reqRecord.Status})
-		return
-	}
-
-	if s.certManager == nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Certificate manager not available", "SERVICE_UNAVAILABLE")
+	if !s.mayCollect(w, r, reqRecord) {
 		return
 	}
 

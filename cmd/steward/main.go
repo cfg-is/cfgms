@@ -961,6 +961,9 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 		subsysState.markHealthy("dna")
 		logger.Info("Initial DNA snapshot published")
 	}
+	// The snapshot above can lack the facts of the slow collection, which the
+	// first collection starts in the background. Send the DNA again when it ends.
+	transportCl.StartCompleteDNAPublish(runCtx)
 
 	// Check for launcher-written upgrade flag files and emit lifecycle events.
 	// Must run before the heartbeat loop so the controller learns commit/rollback
@@ -3801,6 +3804,13 @@ var newHostDNACollector = func(logger logging.Logger) *dna.Collector {
 // disconnected, or when the connect fails after the adapter was built.
 func (a *dnaCollectorAdapter) stop() {
 	a.collector.Stop()
+}
+
+// WaitForBackground waits for the collector's first slow collection, until ctx is
+// done. It reports whether that run's facts were kept.
+func (a *dnaCollectorAdapter) WaitForBackground(ctx context.Context) bool {
+	a.collector.WaitForBackground(ctx)
+	return !a.collector.SlowCollectedAt().IsZero()
 }
 
 // setModuleDNASource wires the module DNA producer after construction. Thread-safe:

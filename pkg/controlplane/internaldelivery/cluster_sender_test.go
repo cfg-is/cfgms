@@ -32,7 +32,7 @@ type fakeNodeResolver struct {
 	addrs map[string]string
 }
 
-func (r *fakeNodeResolver) ResolveDeliveryAddr(nodeID string) (string, bool) {
+func (r *fakeNodeResolver) ResolveDeliveryAddr(_ context.Context, nodeID string) (string, bool) {
 	addr, ok := r.addrs[nodeID]
 	return addr, ok
 }

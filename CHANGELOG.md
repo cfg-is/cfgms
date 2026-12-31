@@ -101,6 +101,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   times that limit of target devices, the controller stores a critical `fleet.question_alarm`
   audit record, writes a warning to its log and mails the administrator contacts of the
   account's tenant with the email settings of the controller. The questions are not stopped.
+- A live question reaches a device that is connected to another controller node of a cluster
+  (Epic #6542). This holds for `POST /api/v1/query` with a live kind, `POST /api/v1/query/raw`
+  and `POST /api/v1/osquery/query`. It needs `internal_delivery_listen_addr` on every node.
+  When the other node cannot be asked, the device has the outcome `failed` with that reason.
+  The reason text of `not_reached` is now "no connection of the device for live questions was
+  found".
 - The fact kind `software` is answered for Windows devices (Issue #6542). `POST /api/v1/query`,
   `cfg query software` and the web page `/query` read their installed programs from the DNA that
   the controller holds, without contacting them. Linux and macOS devices are asked live. The
@@ -342,6 +348,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A controller node in a cluster marks the client certificate it makes for its calls to the other
+  nodes. A command of an operator that one node forwards to another keeps its operator only when
+  the calling node has such a certificate (Issue #6542). Upgrading: until every node of the cluster
+  runs the new version, an operator's command to a locked-down device can be refused when it goes
+  through a node of the version before. Commands to other devices are not affected.
+- No certificate is issued for a steward by `POST /api/v1/certificates/provision`, or for an
+  operator, with the ID of a controller cluster node as its name: the answer is 403 `FORBIDDEN`,
+  or 503 `SERVICE_UNAVAILABLE` when the cluster membership cannot be read (Issue #6542). A
+  collected operator certificate without a marker carries the ID of its account.
+- A device in the answer of `POST /api/v1/query` is `failed`, with a reason that ends with "the
+  query could not be checked, try again", when the controller could not check the query of its
+  platform, for example within the time limit of the check (Issue #6542).
 - The controller removes a historical DNA record of a device when it is older than 90 days, or when
   the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
   same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
