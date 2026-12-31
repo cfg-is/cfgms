@@ -528,7 +528,7 @@ func TestClusterNode_CarryOverOfMoreRowsThanOneBatch(t *testing.T) {
 	}
 }
 
-// A write to the shared store that fails stops the start. The next start carries the rows
+// A shared entry that cannot be merged stops the start. The next start carries the rows
 // that are left, and no earlier row a second time.
 func TestClusterNode_FailedSharedWriteStopsTheStart(t *testing.T) {
 	ctx := context.Background()

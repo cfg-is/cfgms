@@ -1246,7 +1246,7 @@ func newControllerService(cfg *config.Config, logger logging.Logger, storageMana
 	controllerService.SetRingConfig(cfg.EffectiveRings())
 
 	// Issue #2542: Wire the durable tag store. Nil when a single node has no SQLite
-	// configured (tags API degrades gracefully; SetTagStore is a no-op on nil).
+	// configured (the tags API answers 503).
 	tagStoreInstance, err := initializeTagStore(context.Background(), cfg, storageManager, logger)
 	if err != nil {
 		return nil, nil, err
@@ -6858,7 +6858,7 @@ func initializeRunManager(
 // initializeTagStore returns the tag store of the controller.
 //
 // In cluster mode it is the store all nodes share, with the tags of this node's SQLite
-// file carried over into it. Any failure is an error: a node that starts without its tags
+// file carried over into it. A failure to read or store them is an error: a node that starts without its tags
 // would deliver configurations without the roles they select.
 //
 // A single node uses the SQLite file at cfg.Storage.SQLitePath. It returns nil (logging a

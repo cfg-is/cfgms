@@ -10,9 +10,9 @@ import (
 // StewardTagEntry is the stored controller tags of one steward.
 type StewardTagEntry struct {
 	StewardID string
-	// Tags is never nil. An entry with no tags is a steward whose tags were all removed.
+	// Tags is nil only when the entry is Unreadable. An entry can have no tags.
 	Tags []string
-	// ChangedAt is the time the tags were last changed.
+	// ChangedAt is the time the tags were last written.
 	ChangedAt time.Time
 	// Unreadable says that the stored list cannot be decoded; Tags is then empty. Only
 	// ListStewardTags returns such an entry.
@@ -33,8 +33,8 @@ type StewardTagCarryOver struct {
 // of a cluster (Issue #7477). The tag rules (format, order, merge) belong to the caller,
 // features/controller/tagstore; the store keeps the lists as they are given.
 //
-// An entry has no tenant: it is keyed by steward ID, and the caller authorizes the steward
-// before it reads or writes the entry.
+// An entry has no tenant: it is keyed by steward ID. Code that shows or changes an entry
+// for a user authorizes that user for the steward first; the store does not.
 type StewardTagStore interface {
 	// GetStewardTags returns the entry of stewardID, or nil when it has none.
 	GetStewardTags(ctx context.Context, stewardID string) (*StewardTagEntry, error)
@@ -62,7 +62,7 @@ type StewardTagStore interface {
 	//
 	// merge gets the current tags and exists, which is false when the steward has no entry. An
 	// entry whose tags were all removed exists and has no tags. A new entry gets
-	// entry.ChangedAt as its time, and an entry whose list merge returns unchanged keeps its own.
+	// entry.ChangedAt as its time (the current time when it is zero), and an entry whose list merge returns unchanged keeps its own.
 	CarryOverStewardTags(ctx context.Context, entry StewardTagCarryOver, merge func(current []string, exists bool) ([]string, error)) (carried bool, err error)
 
 	// CarriedOverStewardTagSources returns those of sources that CarryOverStewardTags has recorded.

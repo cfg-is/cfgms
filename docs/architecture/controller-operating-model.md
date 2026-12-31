@@ -859,25 +859,26 @@ The controller replaces a steward's DNA wholesale on every `DNARefreshLoop` cycl
 
 **Tag format:** `^[a-z0-9][a-z0-9-]{0,63}$` — lowercase alphanumeric start, hyphen-and-alphanumeric body, 1–64 characters. Enforced at write time. Keeps tags selector-safe without escaping.
 
-**Where the tags are kept:** `initializeTagStore` (`features/controller/server/server.go`) chooses the storage of `tagstore.Store`. It is wired into `ControllerService` via `SetTagStore()` and read via `TagStore()`.
+**Where the tags are kept:** `initializeTagStore` (`features/controller/server/server.go`) chooses the storage of `tagstore.Store`. The controller service and the REST server use the same store.
 
 - **Single node:** the table `steward_tags` of the SQLite file at `storage.sqlite_path`. When the file is not configured or cannot be opened, the controller starts without a tag store and the tag routes answer `503 TAG_STORE_UNAVAILABLE`.
 - **Cluster:** the table `cfgms_steward_tags` of the shared PostgreSQL database (`business.StewardTagStore`, Issue #7477). A tag that is set or removed through one node is set or removed on every node, so each node selects the same role configs by tag. A change of tags locks the steward's row, so changes of one steward through several nodes do not overwrite each other.
 
 **Carry-over into the cluster store:** when a cluster node starts and the file at `storage.sqlite_path` exists, it adds the tags in that file to the shared store before it serves (`CarryOverFrom`).
 
-- **Merge rule:** the stored list is the union of the shared list and the list of the node. No tag is lost. The file has no mark of a removed tag, so a tag that was removed on another node can come back. When the steward already has a shared entry and the two lists differ, the node logs the warning `Steward tags of this node differ from the shared ones` with the steward ID, both lists and the stored list. For every other steward it logs the same fields at info level. An administrator removes a tag that is not wanted.
+- **Merge rule:** the stored list is the union of the shared list and the list of the node. No tag is lost. The file has no mark of a removed tag, so a tag that was removed on another node can come back. When the steward already has a shared entry and the two lists differ, the node logs, when it carries the row over, the warning `Steward tags of this node differ from the shared ones` with the steward ID, both lists and the stored list. For every other row that it carries over it logs the same fields at info level. An administrator removes a tag that is not wanted.
 - **Once:** `cfgms_steward_tag_carryovers` records each carried row by a hash of the steward ID, the tags and the time of the change, in the transaction that stores the union. The next start does not carry the same row again. A row that changed since is carried again.
-- **Time of the change:** a steward without a shared entry gets the time of its row in the file. A list that the union does not change keeps its time.
+- **Time of the change:** a steward without a shared entry gets the time of its row in the file, or the current time when that time cannot be read. A list that the union does not change keeps its time.
 - **The rows of the file are not changed,** so that a rollback to a build that reads it finds its tags.
 - **Failure:** the controller does not start when a row cannot be read or stored. The error names the file and, for a single row, the steward.
+- **Tenant of the steward:** the tag routes of a cluster node answer `500 INTERNAL_ERROR` when the node has a registry entry for the steward and cannot read its recorded tenant: the entry can name a tenant that the steward has left, and a change would apply on every node. A single node uses the tenant of its entry.
 
 **API:**
 - `Set(ctx, stewardID, []string) error` — replace the full tag list (validates format, rejects duplicates)
 - `Get(ctx, stewardID) ([]string, error)` — returns empty slice when no tags exist (not an error)
 - `Delete(ctx, stewardID) error` — remove the entry (idempotent)
 - `Update(ctx, stewardID, fn) ([]string, error)` — change the list in one transaction
-- `TaggedFor(ctx, []string) (map[string]Tagged, error)` — the entries of many stewards in one query, each with the time of its last change
+- `TaggedFor(ctx, []string) (map[string]Tagged, error)` — the entries of many stewards in one query, each with the time of its last write
 
 ### Session Token Store (Issue #2774)
 

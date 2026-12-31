@@ -28,8 +28,8 @@ Tags are controller-owned metadata assigned to stewards by operators. They are:
 A cluster node that has a file at `storage.sqlite_path` adds the entries of its `steward_tags` table to the shared store at startup (`CarryOverFrom`). The controller does not start when that fails.
 
 - Each state of a local row (steward ID, tags, update time) is carried over once. A tag removed through the shared store does not come back when the node starts again. A row changed afterwards, for example by a rollback to a build that uses the file, is carried over again.
-- The shared entry becomes the sorted union of both lists. When the steward already had a shared entry and the two lists differ, the node logs a warning with both lists and the stored one: a tag that was removed on another node can be back. Every other steward is logged with the same fields at info level.
-- A steward without a shared entry gets the update time of its local row. A list that the union does not change keeps its time.
+- The shared entry becomes the union of both lists, sorted when the union adds a tag. When the steward already had a shared entry and the two lists differ, the node logs a warning with both lists and the stored one: a tag that was removed on another node can be back. Every other row that is carried over is logged with the same fields at info level.
+- A steward without a shared entry gets the update time of its local row, or the current time when that time cannot be read. A list that the union does not change keeps its time.
 - The local rows are not changed or deleted.
 
 ## API

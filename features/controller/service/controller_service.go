@@ -3222,7 +3222,7 @@ func (s *ControllerService) fleetTags(ctx context.Context, devices map[string]st
 }
 
 // tagsCopy returns a copy of the controller-side tags of deviceID, or current unchanged
-// when the device has no tags or its entry cannot be read.
+// when no tags of the device could be read or it has none.
 func (src fleetSources) tagsCopy(deviceID string, current []string) []string {
 	tags := src.tags[deviceID].Tags
 	if len(tags) == 0 {

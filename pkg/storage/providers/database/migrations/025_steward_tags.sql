@@ -4,10 +4,10 @@
 -- cfgms_steward_tags holds the tags of one steward as a JSON array, shared by every
 -- controller node. cfgms_steward_tag_carryovers records each source whose tags were
 -- carried over into the table, so that a source is carried over only once. Neither table
--- has a tenant column or row-level security: an entry is keyed by steward ID, and the
--- caller authorizes the steward before it reads or writes the entry.
+-- has a tenant column or row-level security: an entry is keyed by steward ID, and
+-- code that shows or changes one for a user authorizes that user for the steward first.
 --
--- The controller applies the same statements at startup via
+-- A controller in cluster mode applies the same statements at startup via
 -- DatabaseSchemas.CreateStewardTagTables (schemas.go). This file is for operators who
 -- provision schema out-of-band. Every statement is idempotent.
 --

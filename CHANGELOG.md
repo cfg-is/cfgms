@@ -633,8 +633,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The nodes of a controller cluster share the tags of stewards (Issue #7477). Each node kept the tags
   that were set through it in its own SQLite file, so a role config that selects by tag was only in
   the configuration that this node resolved. The tags are now in the shared PostgreSQL database. When
-  a cluster node starts, it adds the tags of its file to the shared ones and logs a warning for each
-  steward whose lists differ; it does not start when it cannot read them. See the
+  a cluster node starts, it adds the tags of its file to the shared ones and logs a warning for
+  each steward whose lists differ at that time; it does not start when it cannot read them. See the
   [rolling upgrade runbook](docs/operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
   A single-node controller keeps its tags in its SQLite file.
 - A controller node that could not store a steward's full DNA sync requests the DNA again at a later

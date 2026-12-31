@@ -14,7 +14,7 @@ import (
 )
 
 // StewardTagStoreContract verifies the behaviour every StewardTagStore must have: entries,
-// listing, deletion, atomic updates and the once-per-source carry-over. Steward IDs and
+// listing, deletion, updates and the once-per-source carry-over. Steward IDs and
 // sources are unique per call, so the store need not be empty.
 func StewardTagStoreContract(t *testing.T, store StewardTagStore) {
 	t.Helper()

@@ -49,10 +49,10 @@ type carryOverCounts struct {
 // store s. Each state of a local row is carried over once, so a tag removed through the
 // shared store does not come back when the node starts again, and a row changed since it
 // was carried over is carried again. The shared entry becomes the union of both lists:
-// no tag is lost, and a tag removed on another node can be back. Each steward is logged
-// with its lists before the union is stored. The
-// local rows are not changed. The first row that cannot be read or stored ends the call
-// with an error that names its steward.
+// no tag is lost, and a tag removed on another node can be back. Each row that is carried
+// over is logged with its lists before the union is stored. The local rows are not
+// changed. The first row that cannot be carried over ends the call with an error that
+// names its steward.
 func (s *Store) CarryOverFrom(ctx context.Context, local *Store) error {
 	shared, isShared := s.backend.(*sharedBackend)
 	file, isFile := local.backend.(*sqliteBackend)

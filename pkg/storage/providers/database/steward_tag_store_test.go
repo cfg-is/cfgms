@@ -191,8 +191,8 @@ func TestStewardTagStore_NodesCreateTheSchemaAtOnce(t *testing.T) {
 }
 
 // TestStewardTagStore_ListThatCannotBeDecoded checks a row whose JSONB value is not a list
-// of strings: the listing marks it and returns the others, and every other read or write of
-// it is an error.
+// of strings: the listing marks it and returns the others. A read, an update and a carry-over
+// of the entry are errors.
 func TestStewardTagStore_ListThatCannotBeDecoded(t *testing.T) {
 	db := setupTestDatabase(t)
 	t.Cleanup(func() { _ = db.Close() })

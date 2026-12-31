@@ -484,6 +484,7 @@ steward to the live registry. The answer is `500 INTERNAL_ERROR`, never a
 configuration that lacks a layer, in these cases:
 
 - the record or the stored DNA cannot be read;
+- the steward's tags cannot be read, and its tenant has a role config;
 - no DNA attributes of the steward are stored, and its tenant has a cluster policy
   or a role config that selects by more than `id:` and does not exclude the
   steward by it;

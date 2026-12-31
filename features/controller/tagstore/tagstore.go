@@ -36,8 +36,8 @@ type Store struct {
 	logger  logging.Logger
 }
 
-// backend is where a Store keeps the entries. The Store validates the tags; a backend
-// keeps the lists as they are given. The methods have the semantics of the Store methods
+// backend is where a Store keeps the entries. Set and Update of the Store validate the
+// tags; a backend keeps the lists as they are given. The methods have the semantics of the Store methods
 // of the same name.
 type backend interface {
 	initialize(ctx context.Context) error
@@ -54,6 +54,13 @@ type backend interface {
 // times (idempotent).
 func (s *Store) Initialize(ctx context.Context) error {
 	return s.backend.initialize(ctx)
+}
+
+// Shared reports whether every controller node that uses the same storage has the tags of
+// this store.
+func (s *Store) Shared() bool {
+	_, shared := s.backend.(*sharedBackend)
+	return shared
 }
 
 // Close releases the database connection of a SQLite store. A shared store has nothing of

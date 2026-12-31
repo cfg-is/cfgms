@@ -44,7 +44,7 @@ func NewDatabaseStewardTagStore(db *sql.DB, _ map[string]interface{}) (*Database
 
 const stewardTagColumns = `steward_id, tags, changed_at`
 
-// decodeStewardTags reads a stored JSON array. The result is never nil.
+// decodeStewardTags reads a stored JSON array. The result is nil only with an error.
 func decodeStewardTags(raw []byte) ([]string, error) {
 	var tags []string
 	if err := json.Unmarshal(raw, &tags); err != nil {

@@ -1169,8 +1169,8 @@ func (sm *StorageManager) SetRolloutStore(s business.RolloutStore) {
 }
 
 // GetStewardTagStore returns the shared steward tag store (Issue #7477), or nil when
-// the provider does not implement StewardTagStoreCreator. It is nil for SQLite: a single
-// node keeps its own tag table.
+// the manager is not one of a cluster or its provider does not implement
+// StewardTagStoreCreator. A single node keeps its own tag table.
 //
 //duplication:justified pkg/storage/interfaces/provider.go -- same Get/Set accessor pair as GetScriptRunStore and the other StorageManager stores; the fields are distinct typed interfaces
 func (sm *StorageManager) GetStewardTagStore() business.StewardTagStore {

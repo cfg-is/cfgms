@@ -150,9 +150,10 @@ func sameTagSet(a, b []string) bool {
 // response and returns false. Out-of-scope and not-found both return 404
 // STEWARD_NOT_FOUND (authorizeStewardScope) so a cross-tenant caller cannot use the
 // response code as an existence oracle for steward IDs — replaces the prior 403
-// FORBIDDEN on cross-tenant, which let the two responses be told apart. The tags are
-// shared by the nodes of a cluster, so a steward whose recorded tenant cannot be read is
-// refused with 500 INTERNAL_ERROR: this node's entry may name a tenant it has left.
+// FORBIDDEN on cross-tenant, which let the two responses be told apart. When the
+// tags are shared by the nodes of a cluster, a steward with an entry on this node whose
+// recorded tenant cannot be read is refused with 500 INTERNAL_ERROR: the entry may name a
+// tenant it has left.
 func (s *Server) resolveStewardForTags(w http.ResponseWriter, r *http.Request) (string, bool) {
 	vars := mux.Vars(r)
 	stewardID := vars["id"]
@@ -165,6 +166,12 @@ func (s *Server) resolveStewardForTags(w http.ResponseWriter, r *http.Request) (
 	tenantID, ok := s.authorizeStewardScopeTenant(w, r, stewardID, "/api/v1/stewards/{id}/tags")
 	if !ok {
 		return "", false
+	}
+	s.mu.RLock()
+	shared := s.tagStore != nil && s.tagStore.Shared()
+	s.mu.RUnlock()
+	if !shared {
+		return stewardID, true
 	}
 	if err := s.controllerService.CheckStewardTenant(r.Context(), stewardID, tenantID); err != nil {
 		s.logger.Error("Steward tags withheld: the tenant of the steward is not confirmed",
