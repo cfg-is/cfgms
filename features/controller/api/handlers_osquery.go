@@ -24,6 +24,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/health"
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -1418,7 +1419,7 @@ func (s *Server) searchQuestionDevices(ctx context.Context, filter fleet.Filter,
 var _ stewardosquery.RunAsker = (*Server)(nil)
 
 // AskForRun answers the question of a workflow run or an agent run. Each step refuses
-// before the next runs: the question, its query set, the limit of the workflow, the
+// before the next runs: the question, the tenant of the run, its query set, the limit of the workflow, the
 // devices, what the set allows, the audit record.
 func (s *Server) AskForRun(ctx context.Context, run stewardosquery.RunQuestion) (*stewardosquery.FleetAnswer, func(), error) {
 	started := time.Now()
@@ -1481,6 +1482,9 @@ func (s *Server) runAsker(ctx context.Context, run stewardosquery.RunQuestion) (
 	if s.rbacManager == nil || s.rbacManager.GetRBACStore() == nil {
 		return nil, stewardosquery.ErrQuestionUnavailable
 	}
+	if err := s.runTenantActive(ctx, run.TenantID); err != nil {
+		return nil, err
+	}
 	set, err := s.roleQuerySet(ctx, s.rbacManager.GetRBACStore(),
 		&common.Role{TenantId: run.TenantID, QuerySetId: run.QuerySetID})
 	if err != nil {
@@ -1493,6 +1497,21 @@ func (s *Server) runAsker(ctx context.Context, run stewardosquery.RunQuestion) (
 		{TenantID: run.TenantID, Set: set, QueryLimit: business.AgentQueryLimit},
 	})
 	return &queryAsker{accountID: run.WorkflowID, tenantID: run.TenantID, reach: reach, workflow: true}, nil
+}
+
+// runTenantActive refuses the question of a run whose tenant is not active.
+func (s *Server) runTenantActive(ctx context.Context, tenantID string) error {
+	if s.tenantManager == nil {
+		return stewardosquery.ErrQuestionUnavailable
+	}
+	found, err := s.tenantManager.GetTenant(ctx, tenantID)
+	switch {
+	case errors.Is(err, tenant.ErrTenantNotFound), err == nil && (found == nil || found.Status != business.TenantStatusActive):
+		return stewardosquery.ErrTenantNotActive
+	case err != nil:
+		return fmt.Errorf("failed to read the tenant of the run: %w", err)
+	}
+	return nil
 }
 
 // runDevices returns the devices of the tenant of the run that its targets name, and the
