@@ -25,12 +25,12 @@ var (
 	mixedKindNames = []string{"software"}
 )
 
-func columnNames(kind FactKind) []string {
-	names := make([]string, len(kind.Columns))
-	for i, column := range kind.Columns {
-		names[i] = column.Name
+// queryColumns are the columns of the rows a device returns.
+func queryColumns(kind FactKind, live LiveQuery) []string {
+	if live.Unable == "" {
+		return columnNames(kind)
 	}
-	return names
+	return append([]string{unableColumn}, columnNames(kind)...)
 }
 
 func TestFactKinds_Registry(t *testing.T) {
@@ -95,12 +95,12 @@ func TestFactKinds_EveryLiveQueryPassesTheCheck(t *testing.T) {
 		for platform, live := range kind.Live {
 			t.Run(kind.Name+"/"+platform, func(t *testing.T) {
 				assert.Contains(t, []string{"linux", "darwin", "windows"}, platform)
-				checked, err := osquerymodule.CheckQuery(platform, live.Tables, live.SQL)
+				checked, err := osquerymodule.CheckQuery(platform, live.Tables, questionSQL(kind, live, nil))
 				require.NoError(t, err)
 				assert.ElementsMatch(t, live.Tables, checked.Tables(), "the declared tables are the tables read")
 				got, err := osquerymodule.ResultColumns(platform, checked)
 				require.NoError(t, err)
-				assert.Equal(t, columnNames(kind), got)
+				assert.Equal(t, queryColumns(kind, live), got)
 			})
 		}
 	}
