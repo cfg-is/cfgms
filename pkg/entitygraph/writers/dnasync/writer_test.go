@@ -1348,3 +1348,28 @@ func TestSoftwareFragment_Ingest(t *testing.T) {
 			[]*commonpb.Fragment{bad}, nil, types.DefaultTaxonomy()))
 	}
 }
+
+// TestFirewallFragment_Ingest verifies that a well-formed host:firewall fragment
+// is stored and a hostile one is refused, whatever authority it claims.
+func TestFirewallFragment_Ingest(t *testing.T) {
+	p := newTestProvider(t)
+	w := newTestWriter(t, p)
+	ctx := context.Background()
+
+	profiles := pkgdna.NewFirewallProfiles(pkgdna.FirewallOn, pkgdna.FirewallOff, pkgdna.FirewallUnknown)
+	good, err := pkgdna.NewFragment(pkgdna.FirewallFragmentKind, "gatherer", profiles.State())
+	require.NoError(t, err)
+	require.NoError(t, w.WriteFragmentDelta(ctx, "steward-F1",
+		[]*commonpb.Fragment{good}, nil, types.DefaultTaxonomy()))
+	require.Len(t, stateHistory(t, p, mustParseEID(t, "host:steward-F1/host:firewall")), 1)
+
+	for _, authority := range []string{"gatherer", "osquery"} {
+		bad := &commonpb.Fragment{
+			FragmentId:     pkgdna.FirewallFragmentKind,
+			Authority:      authority,
+			CanonicalBytes: makeTestCanonBytes(map[string]string{"profiles": "domain=off"}),
+		}
+		require.Error(t, w.WriteFragmentDelta(ctx, "steward-F2",
+			[]*commonpb.Fragment{bad}, nil, types.DefaultTaxonomy()))
+	}
+}
