@@ -92,18 +92,25 @@ func DecodeFirewallProfiles(canonical []byte) (FirewallProfiles, error) {
 		return none, fmt.Errorf("firewall profiles: %d profiles, want %d", len(list), len(profiles))
 	}
 	for i, item := range list {
-		entry, ok := item.(map[string]interface{})
-		if !ok || len(entry) != 2 {
-			return none, fmt.Errorf("firewall profiles: profile %d is not a name and a state", i)
-		}
-		if name, ok := entry[firewallKeyName].(string); !ok || name != profiles[i].Name {
-			return none, fmt.Errorf("firewall profiles: profile %d is not %s", i, profiles[i].Name)
-		}
-		state, ok := entry[firewallKeyState].(string)
-		if !ok || (state != FirewallOn && state != FirewallOff && state != FirewallUnknown) {
-			return none, fmt.Errorf("firewall profiles: profile %d has no known state", i)
+		state, ok := decodeFirewallState(item, profiles[i].Name)
+		if !ok {
+			return none, fmt.Errorf("firewall profiles: entry %d is not %s with a known state", i, profiles[i].Name)
 		}
 		profiles[i].State = state
 	}
 	return profiles, nil
+}
+
+// decodeFirewallState returns the state of the entry of the profile name, and
+// false when item is not exactly that name with a known state.
+func decodeFirewallState(item interface{}, name string) (string, bool) {
+	entry, ok := item.(map[string]interface{})
+	if !ok || len(entry) != 2 || entry[firewallKeyName] != name {
+		return "", false
+	}
+	switch state := entry[firewallKeyState]; state {
+	case FirewallOn, FirewallOff, FirewallUnknown:
+		return state.(string), true
+	}
+	return "", false
 }
