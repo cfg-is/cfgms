@@ -55,6 +55,20 @@ bucket hashing and the fragment constructors (`CanonicalizeFragment`,
 [`pkg/dna`](../../../pkg/dna), which the controller imports; this package keeps
 the collector, the assembler and the host-fact partitioning.
 
+## Windows firewall profiles (`host:firewall`)
+
+A Windows steward reports the state in force of the domain, private and public
+firewall profiles in the fragment `host:firewall`; Linux and macOS stewards send
+no such fragment. The reader (`firewall_windows.go`) enumerates
+`MSFT_NetFirewallProfile` of `root\StandardCimv2` in the `ActiveStore` over WMI,
+so a state that group policy sets is included. Each state is `on`, `off` or
+`unknown`. One read per collection gives both the fragment and the attributes
+`windows_firewall_<profile>_profile` (`enabled` or `disabled`; absent when
+unknown). A failed read gives three times `unknown`; no earlier result is kept.
+A collection waits at most 10 seconds for the read, and while a read hangs no
+second one starts. The fragment shape is in
+[`pkg/dna/firewall.go`](../../../pkg/dna/firewall.go).
+
 ## Sensitivity and logs
 
 Inventory can expose host identifiers, usernames, addresses and installed software.
