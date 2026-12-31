@@ -608,6 +608,10 @@ func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID str
 	if stewardID == "" || s.controllerService == nil {
 		return "", false
 	}
+	// The CommonName of an operator certificate is an account name, never a steward ID.
+	if cert.HasAdminMarker(peerCert) || cert.HasPayloadSigningMarker(peerCert) {
+		return "", false
+	}
 	// certManager may be nil in deployments that have not initialised certificate
 	// management; the caller refuses such a request with 503 before serving anything,
 	// so there is no path where a revocation check is skipped and a manifest is served.

@@ -8444,6 +8444,8 @@ components:
         connected_at:
           type: string
           format: date-time
+          description: |
+            The zero time `0001-01-01T00:00:00Z` for a steward with `never_connected`.
         metrics:
           type: object
           additionalProperties: true
@@ -8472,7 +8474,9 @@ components:
           type: array
           description: |
             Why the steward is not healthy. A steward with `never_connected` has
-            one entry with the component `control_connection`.
+            one entry with the component `control_connection`: the reason it last
+            reported for its failed control connection, or `connection.unknown`
+            when it has reported none. The entry goes away with `never_connected`.
           items:
             $ref: '#/components/schemas/HealthReason'
         never_connected:
@@ -8511,8 +8515,8 @@ components:
           type: string
           format: date-time
           description: |
-            Time of the last connection attempt that the controller knows of.
-            Absent when it knows of none.
+            Time of the last recorded report of a failed connection attempt, by the
+            controller's clock. Absent when there is none.
     StewardCompliance:
       type: object
       description: |
