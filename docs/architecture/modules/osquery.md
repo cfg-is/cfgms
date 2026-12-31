@@ -11,8 +11,9 @@ when the signed osquery bundle is installed in its module cache: those over the 
 `POST /api/v1/query/raw` (`cfg query raw` and the same page), and the catalog queries of
 `POST /api/v1/osquery/query`. The path of a catalog query was run with
 the real osquery binary on Linux only; the fleet suite in the merge queue
-(`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
-is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
+(`make test-e2e-fleet`) runs these live tests with the pinned release. The live fact kinds were
+also asked of a Windows Server host. The macOS code is built and unit-tested; it was not run on a
+live host, and neither was a Windows client. A steward does not fetch the bundle by
 itself for a query; an operator [gives it to the devices](../../administration/operator-credentials.md#devices-need-the-osquery-module-for-live-questions). `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
 asks fact kinds and enforces the fact kinds of the query sets. Its kinds `software` and
 `firewall_state` answer for Windows devices from their DNA, without contacting them, and ask the others when the kind has a query for the platform. `POST /api/v1/query/raw` takes a raw
