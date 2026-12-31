@@ -476,6 +476,27 @@ tenant's own stewards: the root tenant's access does not extend to its
 descendants (ADR-025), and the request is refused. Root/unscoped callers may
 read any steward's configuration.
 
+**Steward outside the live registry.** A steward that is not in the live registry of
+the node that answers, for example one attached to another node, is served from
+its durable record: the configuration is resolved for the tenant in the record,
+and its role configs are selected by the stored DNA. The read does not add the
+steward to the live registry. The answer is `500 INTERNAL_ERROR`, never a
+configuration that lacks a layer, in these cases:
+
+- the record or the stored DNA cannot be read;
+- no DNA attributes of the steward are stored, and its tenant has a cluster policy
+  or a role config that selects by more than `id:` and does not exclude the
+  steward by it;
+- the controller is a cluster, or the node has no tag store, and a role config of
+  the steward's tenant has a `tag:` or `dna.tags:` term and its other terms match
+  the steward.
+
+A steward ID that the controller has no record of is answered
+`400 CONFIG_ERROR`.
+`GET /api/v1/stewards/{id}/config/effective` and
+`GET /api/v1/stewards/{id}/reboot-window` serve a steward from its durable record
+the same way; their answers for an ID with no record are in their own sections.
+
 **Parameters:**
 
 - `id` (path): Steward ID
@@ -597,12 +618,34 @@ the steward itself.
 **Tenant scope:** the same as `GET /api/v1/stewards/{id}/config`: a scoped
 caller may read a steward of its own tenant or of a descendant of it, and a
 caller confined to the root tenant reads only that tenant's own stewards. A
-steward outside the caller's subtree, or not in the live registry of the
-controller node that answers, is rejected with `404 STEWARD_NOT_FOUND`.
+steward outside the caller's subtree, or one that the controller has no record
+of, is rejected with `404 STEWARD_NOT_FOUND`.
 
 **Parameters:**
 
 - `id` (path): Steward ID
+
+#### GET /api/v1/tenants/{tenant_id}/reboot-window
+
+Get the reboot window in effect for a tenant, resolved from the configuration of
+the tenant and the tenants above it, with its next occurrence and the schedule
+declared on the tenant itself.
+
+**Authentication:** Required  
+**Required permission:** `reboot_window:read`
+
+**Tenant scope:** a scoped caller may read its own tenant and every descendant of
+it, and gets the same answer as a caller of the target tenant. A tenant outside
+the caller's subtree, a tenant above the caller's own included, is refused with
+`403 CROSS_TENANT_ACCESS_DENIED`. The request of a caller confined to the root
+tenant is refused for every other tenant, with `500 INTERNAL_ERROR`: the root
+tenant's access does not extend to its descendants (ADR-025). A root caller
+subject to the boundary needs an active crossing for a tenant below root (see
+[Tenant Scope](#tenant-scope)).
+
+**Parameters:**
+
+- `tenant_id` (path): Tenant ID
 
 #### POST /api/v1/stewards/{id}/config/validate
 

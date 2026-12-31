@@ -1,19 +1,18 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 CFGMS Contributors
 
-package launcherupdate
+package detachedjob
 
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"syscall"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
-// Principals that may own or write the launcher directories: SYSTEM,
+// Principals that may own or write a trusted directory: SYSTEM,
 // BUILTIN\Administrators, TrustedInstaller (Program Files) and CREATOR OWNER.
 const (
 	sidSystem           = "S-1-5-18"
@@ -33,37 +32,13 @@ const dirWriteRights = windows.FILE_WRITE_DATA | windows.FILE_APPEND_DATA | wind
 	fileDeleteChild | windows.FILE_WRITE_ATTRIBUTES | windows.DELETE |
 	windows.WRITE_DAC | windows.WRITE_OWNER | windows.GENERIC_WRITE | windows.GENERIC_ALL
 
-// checkTrustedDirs refuses a launcher root whose directories another account
-// could change: the root, versions\, launchers\ and launchers\previous must be real
-// directories (no reparse point), owned by SYSTEM or Administrators, whose
-// DACL grants write rights to no principal but SYSTEM, Administrators,
-// TrustedInstaller and CREATOR OWNER. The guard checks them before it acts,
-// because it copies launchers\previous to the fixed path.
-//
-// launchers\ and launchers\previous are private (checkPrivateDir): they grant
-// nothing, not even read, to anyone but SYSTEM, Administrators and
-// TrustedInstaller, so no standard user can open guard.lock and block a
-// guard. The root and versions\ may keep the Program Files read grants.
-func checkTrustedDirs(p Paths) error {
-	for _, dir := range trustedDirList(p) {
-		check := checkTrustedDir
-		if dir == p.Dir() || dir == filepath.Dir(p.PreviousPath()) {
-			check = checkPrivateDir
-		}
-		if err := check(dir); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// privateDirSDDL is the ACL the steward gives launchers\: owner
+// privateDirSDDL is the ACL of a private directory: owner
 // Administrators, a protected DACL with full control for SYSTEM and
 // Administrators that files and folders below inherit.
 const privateDirSDDL = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
 
-// securePrivateDir sets privateDirSDDL on dir, replacing what it inherited.
-func securePrivateDir(dir string) error {
+// SecurePrivateDir sets privateDirSDDL on dir, replacing what it inherited.
+func SecurePrivateDir(dir string) error {
 	sd, err := windows.SecurityDescriptorFromString(privateDirSDDL)
 	if err != nil {
 		return err
@@ -81,22 +56,23 @@ func securePrivateDir(dir string) error {
 		owner, nil, dacl, nil)
 }
 
-// checkTrustedDir checks a directory that may grant read access to anyone
-// but write access only to the trusted principals.
-func checkTrustedDir(dir string) error { return checkDir(dir, false) }
+// CheckTrustedDir refuses a directory another account could change: it must be
+// a plain directory (no reparse point), owned by SYSTEM or Administrators,
+// whose DACL grants write rights to no principal but SYSTEM, Administrators,
+// TrustedInstaller and CREATOR OWNER. Read grants to anyone are allowed.
+func CheckTrustedDir(dir string) error { return checkPath(dir, true, false) }
 
-// checkPrivateDir checks a directory that may grant nothing to anyone but
-// SYSTEM, Administrators and TrustedInstaller.
-func checkPrivateDir(dir string) error { return checkDir(dir, true) }
+// CheckPrivateDir is CheckTrustedDir for a directory that may grant nothing,
+// not even read, to anyone but SYSTEM, Administrators and TrustedInstaller, so
+// no standard user can open (and lock) a file in it.
+func CheckPrivateDir(dir string) error { return checkPath(dir, true, true) }
 
-func checkDir(dir string, private bool) error { return checkPath(dir, true, private) }
-
-// checkTrustedFile is checkTrustedDir for a regular file: it must be a plain
+// CheckTrustedFile is CheckTrustedDir for a regular file: it must be a plain
 // file (no directory, no reparse point), owned by SYSTEM or Administrators,
 // and grant write rights (dirWriteRights, which hold the file write, delete,
 // DACL and owner rights) to no principal but SYSTEM, Administrators,
 // TrustedInstaller and CREATOR OWNER; read and execute grants are allowed.
-func checkTrustedFile(path string) error { return checkPath(path, false, false) }
+func CheckTrustedFile(path string) error { return checkPath(path, false, false) }
 
 // checkPath refuses path (a reparse point is not followed) unless it is a
 // plain directory (wantDir) or a plain file (!wantDir) whose owner and DACL
@@ -125,8 +101,8 @@ func checkPath(path string, wantDir, private bool) error {
 // checkDirDescriptor walks the owner and DACL like checkTokenFileDescriptor in
 // cmd/steward/service/token_windows.go, but allows read-only grants to anyone
 // (Program Files grants Users read and execute) and refuses only write rights.
-// checkTrustedFile uses it for a file as well. It is not shared with that
-// checker: the launcher binary links launcherupdate and must not pull in
+// CheckTrustedFile uses it for a file as well. It is not shared with that
+// checker: the launcher binary links this package and must not pull in
 // cmd/steward/service, and the rule differs.
 func checkDirDescriptor(sd *windows.SECURITY_DESCRIPTOR, dir string, private bool) error {
 	owner, _, err := sd.Owner()
@@ -188,10 +164,6 @@ func trustedACESID(sid string, private bool) bool {
 	}
 	return false
 }
-
-// openNoFollow is zero on Windows: launchers\ is private to SYSTEM and
-// Administrators (privateDirSDDL), so no other account can plant a link there.
-const openNoFollow = 0
 
 // accountNameIsSystem reports whether the account name resolves to
 // LocalSystem (S-1-5-18), such as "SYSTEM" or "NT AUTHORITY\SYSTEM".
