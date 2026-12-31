@@ -174,6 +174,8 @@ func requireRealSystemd(t *testing.T) {
 func realSystemctl() string { return SystemctlPath() }
 
 // firstExisting returns the first candidate that exists, or the first one.
+//
+//duplication:justified features/steward/detachedjob/job_linux.go -- a few lines the tests need for journalctl and systemd-run; the original stays private to its package
 func firstExisting(candidates []string) string {
 	for _, c := range candidates {
 		if _, err := os.Stat(c); err == nil {
