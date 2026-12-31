@@ -258,6 +258,7 @@ export default function TriggerPanel({
     options: tenantOptions ?? [],
     available: tenantOptions !== undefined && tenantsError === null && !rootOnly,
     loading: tenantOptions !== undefined && tenantsError === null && !rootOnly && tenantsLoading,
+    failed: tenantsError !== null,
   }
   const [formSA, setFormSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
   const [claimSA, setClaimSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
