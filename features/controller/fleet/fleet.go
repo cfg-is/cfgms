@@ -36,6 +36,15 @@ type StewardProvider interface {
 	GetAllStewards() []StewardData
 }
 
+// RecordedTenantProvider is a StewardProvider that can also say whether the tenants it
+// gives are the recorded ones (Filter.RecordedTenants).
+type RecordedTenantProvider interface {
+	StewardProvider
+	// GetStewardsWithRecordedTenant is GetAllStewards, or an error when the records that
+	// hold the tenants could not be read.
+	GetStewardsWithRecordedTenant(ctx context.Context) ([]StewardData, error)
+}
+
 // Filter defines criteria for filtering stewards. All fields are optional.
 // Multiple non-empty fields are AND-combined.
 type Filter struct {
@@ -56,6 +65,9 @@ type Filter struct {
 	Name             string            // Glob match on DNA["hostname"] via path.Match (use name: selector key)
 	DeviceID         string            // Match by exact device ID (id: selector)
 	IDs              []string          // Match stewards whose ID is any of these (OR within the set; id: selector)
+	// RecordedTenants matches nothing by itself: the search fails when the tenants of the
+	// stewards could not be read. A caller that decides by tenant sets it.
+	RecordedTenants bool
 }
 
 // StewardResult is a device record returned by a fleet query.
@@ -79,9 +91,9 @@ type StewardResult struct {
 type Selection struct {
 	// Stewards match the filter.
 	Stewards []StewardResult
-	// Undecided stewards do not match by what is known of them, and may match by their DNA,
-	// which could not be read (DNAUnread). Every term of the filter that needs no DNA
-	// matches them, so each is in the tenant scope of the filter.
+	// Undecided stewards are in the IDs, the tenant scope and the status of the filter, but
+	// do not match it by what is known of them without their DNA, which could not be read
+	// (DNAUnread).
 	Undecided []StewardResult
 }
 

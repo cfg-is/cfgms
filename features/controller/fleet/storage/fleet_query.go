@@ -38,6 +38,8 @@ type FleetFilter struct {
 	Limit int
 	// Offset skips the first N results for pagination.
 	Offset int
+	// WithoutDNA leaves the DNA out of the records: it is neither read nor decoded.
+	WithoutDNA bool
 }
 
 // FleetRecord is a lightweight steward record returned by fleet queries.
@@ -51,6 +53,7 @@ type FleetRecord struct {
 	Status       string        `json:"status"`
 	Version      int64         `json:"version"`
 	StoredAt     time.Time     `json:"stored_at"`
+	ContentHash  string        `json:"content_hash"`
 	DNA          *commonpb.DNA `json:"dna,omitempty"`
 }
 
@@ -125,6 +128,11 @@ func fleetQuerySQL(filter *FleetFilter, placeholder func(n int) string) (string,
 		}
 	}
 
+	dnaColumn := "h.dna_json"
+	if filter.WithoutDNA {
+		dnaColumn = "''"
+	}
+
 	// Subquery: keep only the latest version per device
 	query := `
 		WITH latest AS (
@@ -133,10 +141,10 @@ func fleetQuerySQL(filter *FleetFilter, placeholder func(n int) string) (string,
 			GROUP BY device_id
 		)
 		SELECT h.device_id, h.tenant_id, h.os, h.architecture, h.hostname,
-		       h.status, h.version, h.timestamp, h.dna_json
+		       h.status, h.version, h.timestamp, h.content_hash, ` + dnaColumn + `
 		FROM dna_history h
 		INNER JOIN latest l ON h.device_id = l.device_id AND h.version = l.max_version
-	` // #nosec G202 -- latestWhere holds static text and placeholders only
+	` // #nosec G202 -- latestWhere and dnaColumn hold static text and placeholders only
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
@@ -185,7 +193,7 @@ func runFleetQuery(ctx context.Context, db *sql.DB, logger logging.Logger, numbe
 	}
 	defer rows.Close() //nolint:errcheck // rows.Close() error is non-actionable after row iteration completes
 
-	records, err := scanFleetRecords(rows, logger)
+	records, err := scanFleetRecords(rows, filter.WithoutDNA, logger)
 	if err != nil {
 		return nil, err
 	}
@@ -201,8 +209,8 @@ func runFleetQuery(ctx context.Context, db *sql.DB, logger logging.Logger, numbe
 }
 
 // scanFleetRecords reads the rows of a fleet query. A record whose DNA cannot be
-// decoded is returned without DNA.
-func scanFleetRecords(rows *sql.Rows, logger logging.Logger) ([]*FleetRecord, error) {
+// decoded is returned without DNA, and so is every record with withoutDNA.
+func scanFleetRecords(rows *sql.Rows, withoutDNA bool, logger logging.Logger) ([]*FleetRecord, error) {
 	var records []*FleetRecord
 	for rows.Next() {
 		var rec FleetRecord
@@ -218,20 +226,14 @@ func scanFleetRecords(rows *sql.Rows, logger logging.Logger) ([]*FleetRecord, er
 			&rec.Status,
 			&rec.Version,
 			&storedAt,
+			&rec.ContentHash,
 			&dnaJSON,
 		); err != nil {
 			return nil, fmt.Errorf("failed to scan fleet record: %w", err)
 		}
 		rec.StoredAt = storedAt
-
-		// Deserialize DNA from JSON
-		var dna commonpb.DNA
-		if err := json.Unmarshal([]byte(dnaJSON), &dna); err != nil {
-			logger.Warn("Failed to unmarshal DNA JSON for fleet record",
-				"device_id", logging.SanitizeLogValue(rec.DeviceID),
-				"error", logging.SanitizeLogValue(err.Error()))
-		} else {
-			rec.DNA = &dna
+		if !withoutDNA {
+			rec.DNA = decodeFleetDNA(rec.DeviceID, dnaJSON, logger)
 		}
 
 		records = append(records, &rec)
@@ -241,6 +243,18 @@ func scanFleetRecords(rows *sql.Rows, logger logging.Logger) ([]*FleetRecord, er
 		return nil, fmt.Errorf("fleet query row iteration error: %w", err)
 	}
 	return records, nil
+}
+
+// decodeFleetDNA decodes the stored DNA of a device. A failure is logged and gives nil.
+func decodeFleetDNA(deviceID, dnaJSON string, logger logging.Logger) *commonpb.DNA {
+	var dna commonpb.DNA
+	if err := json.Unmarshal([]byte(dnaJSON), &dna); err != nil {
+		logger.Warn("Failed to unmarshal DNA JSON for fleet record",
+			"device_id", logging.SanitizeLogValue(deviceID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil
+	}
+	return &dna
 }
 
 // ListAllDeviceIDs returns the device IDs of all stewards in storage.

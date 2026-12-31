@@ -57,6 +57,25 @@ describe('StewardsUndecidedNotice', () => {
     expect(screen.getByRole('status')).toHaveTextContent('b')
   })
 
+  it('keeps the shown report when a dismissed one arrives again', async () => {
+    render(<StewardsUndecidedNotice />)
+    await answer(report(1, ['a']))
+    fireEvent.click(screen.getByTestId('undecided-dismiss-btn'))
+    await answer(report(1, ['b']))
+    await answer(report(1, ['a']))
+    expect(screen.getByRole('status')).toHaveTextContent('cannot be read: b')
+  })
+
+  it('does not show again any of the reports that were dismissed', async () => {
+    render(<StewardsUndecidedNotice />)
+    for (const id of ['a', 'b']) {
+      await answer(report(1, [id]))
+      fireEvent.click(screen.getByTestId('undecided-dismiss-btn'))
+    }
+    await answer(report(1, ['a']))
+    expect(screen.queryByTestId('undecided-notice')).toBeNull()
+  })
+
   it.each([
     'not json',
     'null',

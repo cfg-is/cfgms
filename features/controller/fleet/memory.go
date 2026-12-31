@@ -4,6 +4,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"path"
 	"slices"
 	"strings"
@@ -28,10 +29,13 @@ func (q *MemoryQuery) Search(ctx context.Context, filter Filter) ([]StewardResul
 	return selection.Stewards, err
 }
 
-// Resolve returns the stewards matching the filter, and apart from them the ones whose
-// unread DNA may match it.
-func (q *MemoryQuery) Resolve(_ context.Context, filter Filter) (Selection, error) {
-	all := q.provider.GetAllStewards()
+// Resolve returns the stewards matching the filter, and apart from them the undecided ones
+// (Selection.Undecided).
+func (q *MemoryQuery) Resolve(ctx context.Context, filter Filter) (Selection, error) {
+	all, err := q.stewards(ctx, filter)
+	if err != nil {
+		return Selection{}, err
+	}
 	named := namedBy(filter)
 	selection := Selection{Stewards: make([]StewardResult, 0, len(all))}
 	for _, s := range all {
@@ -49,8 +53,11 @@ func (q *MemoryQuery) Resolve(_ context.Context, filter Filter) (Selection, erro
 }
 
 // Count returns the number of stewards matching the filter.
-func (q *MemoryQuery) Count(_ context.Context, filter Filter) (int, error) {
-	all := q.provider.GetAllStewards()
+func (q *MemoryQuery) Count(ctx context.Context, filter Filter) (int, error) {
+	all, err := q.stewards(ctx, filter)
+	if err != nil {
+		return 0, err
+	}
 	named := namedBy(filter)
 	count := 0
 	for _, s := range all {
@@ -59,6 +66,19 @@ func (q *MemoryQuery) Count(_ context.Context, filter Filter) (int, error) {
 		}
 	}
 	return count, nil
+}
+
+var errNoRecordedTenants = errors.New("the fleet source cannot tell the recorded tenants")
+
+func (q *MemoryQuery) stewards(ctx context.Context, filter Filter) ([]StewardData, error) {
+	if !filter.RecordedTenants {
+		return q.provider.GetAllStewards(), nil
+	}
+	provider, ok := q.provider.(RecordedTenantProvider)
+	if !ok {
+		return nil, errNoRecordedTenants
+	}
+	return provider.GetStewardsWithRecordedTenant(ctx)
 }
 
 // namedBy returns the check of a steward ID against the IDs of the filter, which holds for
@@ -145,8 +165,9 @@ func matchesTagsAndValues(attrs map[string]string, f Filter, dnaUnread bool) boo
 		}
 	}
 	for k, v := range f.DNAAttributes {
-		// An absent attribute equals an empty value, but not when the DNA is unread.
-		if got, known := attrs[k]; got != v || (dnaUnread && !known) {
+		// An absent attribute equals an empty value, but not when the DNA is unread. The
+		// tags are then only the ones the controller keeps.
+		if got, known := attrs[k]; got != v || (dnaUnread && (!known || k == "tags")) {
 			return false
 		}
 	}

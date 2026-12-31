@@ -3,11 +3,12 @@
 
 /*
  * Notice for stewards a fleet selection left out because their stored DNA cannot
- * be read (X-Stewards-Undecided). It stays until the operator dismisses it; a
- * later answer that names the same stewards does not bring it back. Styled as the
- * elevation banner; every server string renders as a JSX text node.
+ * be read (X-Stewards-Undecided). It shows the latest report until the operator
+ * dismisses it. A dismissed report is not shown again while the app shell stays
+ * mounted. Styled as the elevation banner; every server string renders as a
+ * JSX text node.
  */
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { onStewardsUndecided, type UndecidedStewards } from '../api/client.ts'
 import './ElevationBanner.css'
 
@@ -24,27 +25,36 @@ function noticeText({ count, stewardIds }: UndecidedStewards): string {
   return `${subject}: ${shown.join(', ')}${more > 0 ? ` and ${more} more` : ''}`
 }
 
+function reportKey({ count, stewardIds }: UndecidedStewards): string {
+  return JSON.stringify([count, stewardIds])
+}
+
 export default function StewardsUndecidedNotice() {
-  const [latest, setLatest] = useState<UndecidedStewards | null>(null)
-  const [dismissed, setDismissed] = useState('')
+  const [shown, setShown] = useState<UndecidedStewards | null>(null)
+  const dismissed = useRef(new Set<string>())
 
   useEffect(() => {
-    onStewardsUndecided(setLatest)
+    onStewardsUndecided((report) => {
+      if (!dismissed.current.has(reportKey(report))) setShown(report)
+    })
     return () => onStewardsUndecided(null)
   }, [])
 
-  if (latest === null) return null
-  const key = JSON.stringify([latest.count, latest.stewardIds])
-  if (key === dismissed) return null
+  if (shown === null) return null
+
+  const dismiss = () => {
+    dismissed.current.add(reportKey(shown))
+    setShown(null)
+  }
 
   return (
     <div className="elevbanner" role="status" data-testid="undecided-notice">
       <div className="elevbanner-row">
-        <span className="elevbanner-text">{noticeText(latest)}</span>
+        <span className="elevbanner-text">{noticeText(shown)}</span>
         <button
           type="button"
           className="elevbanner-end"
-          onClick={() => setDismissed(key)}
+          onClick={dismiss}
           data-testid="undecided-dismiss-btn"
         >
           Dismiss

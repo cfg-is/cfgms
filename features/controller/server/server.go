@@ -7341,7 +7341,7 @@ func (a *serverBatchjobFleetQuery) Lookup(_ context.Context, ids []string) ([]ba
 	metas := make([]batchjob.StewardMeta, 0, len(ids))
 	for _, sd := range (&serverFleetStewardProvider{svc: a.svc}).GetAllStewards() {
 		if _, ok := want[sd.ID]; ok {
-			metas = append(metas, batchjob.StewardMeta{ID: sd.ID, DNAAttributes: sd.DNAAttributes})
+			metas = append(metas, batchjob.StewardMeta{ID: sd.ID, DNAAttributes: sd.DNAAttributes, DNAUnread: sd.DNAUnread})
 		}
 	}
 	return metas, nil

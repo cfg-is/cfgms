@@ -50,7 +50,7 @@ var ordinaryQueries = []struct {
 	{"linux", "SELECT u.username, group_concat(p.name, ', ') FROM process_open_files f, users u, processes p WHERE f.pid = p.pid AND p.uid = u.uid GROUP BY u.uid", []string{"process_open_files", "processes", "users"}},
 	{"linux", "SELECT round(100.0 * sum(blocks_available) / sum(blocks), 1) || ' %' AS free FROM mounts WHERE blocks > 0", []string{"mounts"}},
 	{"linux", "SELECT DISTINCT cast(major AS text) || '.' || coalesce(minor, 0) FROM os_version", []string{"os_version"}},
-	{"linux", "SELECT a.pid, b.pid FROM processes a JOIN processes b ON a.pid = b.parent WHERE a.pid IS NOT NULL LIMIT 5 OFFSET 10", []string{"processes"}},
+	{"linux", "SELECT a.pid, b.pid FROM processes a JOIN processes b ON CAST(a.pid AS INTEGER) = b.parent WHERE a.pid IS NOT NULL LIMIT 5 OFFSET 10", []string{"processes"}},
 	{"linux", "SELECT n FROM (SELECT name AS n, count(*) AS c FROM processes GROUP BY name) AS t WHERE t.c BETWEEN 2 AND 9", []string{"processes"}},
 	{"linux", "SELECT name FROM processes WHERE cmdline = 'it''s; -- not /* a \"comment\" ?'", []string{"processes"}},
 	{"linux", "SELECT name FROM processes WHERE name = 'Prüfung'", []string{"processes"}},
@@ -92,9 +92,9 @@ func TestCheckQuery_HostFactQueries(t *testing.T) {
 }
 
 func TestCheckQuery_ResultText(t *testing.T) {
-	checked, err := CheckQuery("linux", []string{"PROCESSES"}, "Select\r\n\tcount(*),'a''b'\nFROM Processes\n WHERE pid>=1.50")
+	checked, err := CheckQuery("linux", []string{"PROCESSES"}, "Select\r\n\tcount(*),'a''b'\nFROM Processes\n WHERE parent>=1.50")
 	require.NoError(t, err)
-	assert.Equal(t, "Select count ( * ) , 'a''b' FROM Processes WHERE pid >= 1.50", checked.SQL())
+	assert.Equal(t, "Select count ( * ) , 'a''b' FROM Processes WHERE parent >= 1.50", checked.SQL())
 	assert.Equal(t, []string{"processes"}, checked.Tables())
 }
 

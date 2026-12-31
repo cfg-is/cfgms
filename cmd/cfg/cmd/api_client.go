@@ -2656,6 +2656,9 @@ type FleetKind struct {
 type FleetKinds struct {
 	Kinds     []FleetKind `json:"kinds"`
 	Operators []string    `json:"operators"`
+	// Raw says whether raw queries are allowed, over RawTables.
+	Raw       bool            `json:"raw"`
+	RawTables []FleetRawTable `json:"raw_tables"`
 }
 
 // FleetFilter is one filter of a question.
@@ -2665,12 +2668,30 @@ type FleetFilter struct {
 	Value  string `json:"value"`
 }
 
-// FleetQueryRequest is the body of POST /api/v1/query: Selector or Devices.
+// FleetTarget names the devices of a question: Selector or Devices.
+type FleetTarget struct {
+	Selector string   `json:"selector,omitempty"`
+	Devices  []string `json:"devices,omitempty"`
+}
+
+// FleetQueryRequest is the body of POST /api/v1/query.
 type FleetQueryRequest struct {
-	Kind     string        `json:"kind"`
-	Filters  []FleetFilter `json:"filters,omitempty"`
-	Selector string        `json:"selector,omitempty"`
-	Devices  []string      `json:"devices,omitempty"`
+	Kind    string        `json:"kind"`
+	Filters []FleetFilter `json:"filters,omitempty"`
+	FleetTarget
+}
+
+// FleetRawQueryRequest is the body of POST /api/v1/query/raw.
+type FleetRawQueryRequest struct {
+	SQL string `json:"sql"`
+	FleetTarget
+}
+
+// FleetRawTable is a table that a raw query may name.
+type FleetRawTable struct {
+	Name      string   `json:"name"`
+	Platforms []string `json:"platforms"`
+	Columns   []string `json:"columns"`
 }
 
 // FleetDevice is the entry of one device in an answer.
@@ -2720,12 +2741,22 @@ func (c *APIClient) FleetQueryKinds(ctx context.Context) (*FleetKinds, json.RawM
 // relay on the client answers the challenge. It also returns the data as the controller
 // sent it.
 func (c *APIClient) FleetQuery(ctx context.Context, question FleetQueryRequest) (*FleetAnswer, json.RawMessage, error) {
+	return c.fleetAnswerCall(ctx, "/api/v1/query", question)
+}
+
+// FleetRawQuery calls POST /api/v1/query/raw, which is gated as FleetQuery is.
+func (c *APIClient) FleetRawQuery(ctx context.Context, question FleetRawQueryRequest) (*FleetAnswer, json.RawMessage, error) {
+	return c.fleetAnswerCall(ctx, "/api/v1/query/raw", question)
+}
+
+// fleetAnswerCall posts a question and decodes the answer.
+func (c *APIClient) fleetAnswerCall(ctx context.Context, path string, question any) (*FleetAnswer, json.RawMessage, error) {
 	body, err := json.Marshal(question)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to encode request: %w", err)
 	}
 	var answer FleetAnswer
-	raw, err := c.fleetQueryCall(ctx, http.MethodPost, "/api/v1/query", bytes.NewReader(body), &answer)
+	raw, err := c.fleetQueryCall(ctx, http.MethodPost, path, bytes.NewReader(body), &answer)
 	return &answer, raw, err
 }
 

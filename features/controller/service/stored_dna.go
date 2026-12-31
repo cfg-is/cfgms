@@ -15,9 +15,8 @@ import (
 
 // storedDNABatch is the number of stewards one fleet query names. Each name is
 // one SQL parameter, and a statement takes at most 32766 of them in SQLite and
-// 65535 in PostgreSQL. Each query also reads the version of every stored record,
-// so a small batch costs more in total, and a large one holds more records at
-// once and delays writes for longer.
+// 65535 in PostgreSQL. A small batch costs more round trips, and a large one holds
+// more records at once and delays writes for longer.
 const storedDNABatch = 1000
 
 // StoredDNA is the DNA stored last for a steward.
@@ -40,7 +39,7 @@ type StoredDNA struct {
 func (s *ControllerService) StoredDNAOf(ctx context.Context, stewardIDs []string) (map[string]StoredDNA, error) {
 	unique := slices.Compact(slices.Sorted(slices.Values(stewardIDs)))
 	found := make(map[string]StoredDNA, len(unique))
-	err := s.eachStoredRecord(ctx, unique, func(id string, record *fleetStorage.DNARecord, readOK bool) {
+	err := s.eachStoredRecord(ctx, unique, s.latestDNARecords, func(id string, record *fleetStorage.DNARecord, readOK bool) {
 		if stored := s.storedDNAFrom(id, record, readOK); stored.DNA != nil || stored.Unreadable {
 			found[id] = stored
 		}
@@ -51,19 +50,23 @@ func (s *ControllerService) StoredDNAOf(ctx context.Context, stewardIDs []string
 	return found, nil
 }
 
-// storedRecordVisitor takes the result of the read of one steward's stored record:
-// record is nil when there is none or it cannot be read, and readOK is false only in
-// the second case.
+// storedRecordVisitor takes the result of the read of one steward's stored record.
+// readOK is false when its DNA cannot be read; record is then nil, or has the other
+// columns and no DNA. With readOK true, a nil record says that there is none.
 type storedRecordVisitor func(stewardID string, record *fleetStorage.DNARecord, readOK bool)
 
-// eachStoredRecord reads the latest stored record of each of the stewards, in batches
-// of storedDNABatch, and gives each result to visit. The IDs are unique. The only error
-// is that of a context that ended; visit is then not called for the rest.
-func (s *ControllerService) eachStoredRecord(ctx context.Context, stewardIDs []string, visit storedRecordVisitor) error {
+// storedBatchReader reads the latest stored record of each named device that has one. A
+// record that cannot be decoded has no DNA.
+type storedBatchReader func(ctx context.Context, deviceIDs []string) (map[string]*fleetStorage.DNARecord, error)
+
+// eachStoredRecord reads the latest stored record of each of the stewards with read, in
+// batches of storedDNABatch, and gives each result to visit. The IDs are unique. The
+// only error is that of a context that ended; visit is then not called for the rest.
+func (s *ControllerService) eachStoredRecord(ctx context.Context, stewardIDs []string, read storedBatchReader, visit storedRecordVisitor) error {
 	// An empty batch is never queried: a fleet query without names reads every
 	// device.
 	for batch := range slices.Chunk(stewardIDs, storedDNABatch) {
-		if err := s.readStoredBatch(ctx, batch, visit); err != nil {
+		if err := s.readStoredBatch(ctx, batch, read, visit); err != nil {
 			return err
 		}
 	}
@@ -73,11 +76,11 @@ func (s *ControllerService) eachStoredRecord(ctx context.Context, stewardIDs []s
 // readStoredBatch reads one batch for eachStoredRecord. When the batch cannot be read
 // as a whole, it reads each steward by itself, so that one bad record does not hide the
 // others.
-func (s *ControllerService) readStoredBatch(ctx context.Context, batch []string, visit storedRecordVisitor) error {
+func (s *ControllerService) readStoredBatch(ctx context.Context, batch []string, read storedBatchReader, visit storedRecordVisitor) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	records, err := s.latestDNARecords(ctx, batch)
+	records, err := read(ctx, batch)
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return ctxErr
@@ -91,7 +94,7 @@ func (s *ControllerService) readStoredBatch(ctx context.Context, batch []string,
 		record := records[id]
 		// A fleet query returns a record it cannot decode without DNA.
 		if record != nil && record.DNA == nil {
-			visit(id, nil, false)
+			visit(id, record, false)
 			continue
 		}
 		visit(id, record, true)
@@ -114,17 +117,22 @@ func (s *ControllerService) readStoredEach(ctx context.Context, batch []string, 
 // latestDNARecords returns the latest stored record of each named device that
 // has one, with its DNA, tenant, status and time.
 func (s *ControllerService) latestDNARecords(ctx context.Context, deviceIDs []string) (map[string]*fleetStorage.DNARecord, error) {
+	return s.queryDNARecords(ctx, &fleetStorage.FleetFilter{DeviceIDs: deviceIDs})
+}
+
+// queryDNARecords returns the records of a fleet query by device ID.
+func (s *ControllerService) queryDNARecords(ctx context.Context, filter *fleetStorage.FleetFilter) (map[string]*fleetStorage.DNARecord, error) {
 	if s.dnaStorage == nil {
 		return nil, nil
 	}
-	result, err := s.dnaStorage.QueryFleet(ctx, &fleetStorage.FleetFilter{DeviceIDs: deviceIDs})
+	result, err := s.dnaStorage.QueryFleet(ctx, filter)
 	if err != nil {
 		return nil, err
 	}
 	records := make(map[string]*fleetStorage.DNARecord, len(result.Records))
 	for _, r := range result.Records {
-		records[r.DeviceID] = &fleetStorage.DNARecord{DeviceID: r.DeviceID, DNA: r.DNA,
-			TenantID: r.TenantID, Status: r.Status, StoredAt: r.StoredAt}
+		records[r.DeviceID] = &fleetStorage.DNARecord{DeviceID: r.DeviceID, DNA: r.DNA, Version: r.Version,
+			ContentHash: r.ContentHash, TenantID: r.TenantID, Status: r.Status, StoredAt: r.StoredAt}
 	}
 	return records, nil
 }

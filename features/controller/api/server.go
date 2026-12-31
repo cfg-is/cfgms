@@ -39,6 +39,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/health"
 	"github.com/cfgis/cfgms/features/controller/modules/resolution"
+	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 	"github.com/cfgis/cfgms/features/controller/push"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/features/controller/service"
@@ -247,6 +248,7 @@ type Server struct {
 	absentCapabilities              []interfaces.AbsentCapability            // Issue #3409: declared-optional capabilities absent in this deployment
 	osqueryDispatcher               stewardOsqueryDispatcher                 // Issue #3569: controller-side dispatch to steward OsqueryQuery streams
 	osqueryQuestions                atomic.Int32                             // live osquery requests on this node now, at most maxLiveOsqueryQuestions
+	rawQuestions                    stewardosquery.RawPlaces                 // raw queries on this node now, which also hold a place of osqueryQuestions
 	storedQuestions                 atomic.Int32                             // questions that read stored facts on this node now, at most maxStoredQuestions
 	enrolmentTokenMintLimiter       *sourceRateLimiter                       // Issue #3717: per-source rate limit on enrolment-token mint
 	credentialRequestLodgeLimiter   *sourceRateLimiter                       // Issue #3717: per-source rate limit on credential-request lodge
@@ -880,10 +882,22 @@ func (a *controllerServiceAdapter) GetAllStewards() []fleet.StewardData {
 	// System-internal (ctxkeys.WithSystem, Issue #4665): tenant scoping is applied
 	// downstream by MemoryQuery.Search via Filter.TenantSubtree/TenantID, not at
 	// the provider level, and a bare context would be refused.
-	infos := a.svc.ListFleetStewards(ctxkeys.WithSystem(context.Background()))
+	return stewardFleetData(a.svc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
+}
+
+// GetStewardsWithRecordedTenant implements fleet.RecordedTenantProvider.
+func (a *controllerServiceAdapter) GetStewardsWithRecordedTenant(ctx context.Context) ([]fleet.StewardData, error) {
+	infos, err := a.svc.ListFleetStewardsWithRecordedTenant(ctxkeys.WithSystem(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return stewardFleetData(infos), nil
+}
+
+func stewardFleetData(infos []*service.StewardInfo) []fleet.StewardData {
 	result := make([]fleet.StewardData, 0, len(infos))
 	for _, info := range infos {
-		// ListFleetStewards already copies Tags from the tag store.
+		// The fleet list already copies Tags from the tag store.
 		result = append(result, buildStewardFleetData(info, info.Tags))
 	}
 	return result

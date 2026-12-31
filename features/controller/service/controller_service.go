@@ -25,6 +25,7 @@ import (
 	controllerconfig "github.com/cfgis/cfgms/features/controller/config"
 	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/tagstore"
+	"github.com/cfgis/cfgms/pkg/cache"
 	"github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
@@ -170,6 +171,9 @@ type ControllerService struct {
 	mu         sync.RWMutex
 	stewards   map[string]*StewardInfo
 	dnaStorage *fleetStorage.Manager
+	// keptDNA holds the stored DNA records that the fleet list read last (keptDNARecords).
+	// It is set with dnaStorage.
+	keptDNA *cache.Cache
 
 	// dnaWriteLocks holds the locks of lockDNAWrites, one for a steward, which order the
 	// DNA writes of that steward on this node. Only a steward with a registry entry has
@@ -381,8 +385,9 @@ type StewardInfo struct {
 	Tags []string
 }
 
-// DNAUnread reports that the stored DNA of the steward could not be read, so DNA is an
-// empty stub and no fact of the steward's DNA is known.
+// DNAUnread reports that the stored DNA of the steward was not read, because it cannot be
+// or because the source of this entry reads none, so DNA is an empty stub and no fact of
+// the steward's DNA is known.
 func (i *StewardInfo) DNAUnread() bool { return i.dnaUnread }
 
 // maxVersionLen is the maximum number of bytes stored for a steward-supplied
@@ -427,6 +432,7 @@ func NewControllerServiceWithStorage(logger logging.Logger, storage *fleetStorag
 		logger:     logger,
 		stewards:   make(map[string]*StewardInfo),
 		dnaStorage: storage,
+		keptDNA:    newKeptDNA(),
 	}
 	return svc
 }
@@ -2917,7 +2923,7 @@ func clusterTenantInScope(ctx context.Context, ancestry TenantAncestryFunc, logg
 // themselves through the shared routing table before falling back to the
 // durable outbox (Issue #3757).
 //
-// Reads durable storage directly on every call, the same pattern
+// Asks durable storage on every call, the same pattern
 // POST /api/v1/fleet/resolve and `steward list` already use, rather than the
 // retired StartClusterRefresh/refreshClusterInventory in-memory cache (which
 // had a populate-lag window before its first tick and could serve minutes-old
@@ -2931,8 +2937,9 @@ func clusterTenantInScope(ctx context.Context, ancestry TenantAncestryFunc, logg
 // DNA: the entry's DNA is used for a steward that has a control connection to this
 // node and whose entry is not marked dnaUnread. For any other steward it is the DNA
 // stored last, read in batches (eachStoredRecord): the entry can hold the DNA of an
-// earlier time (see currentDNA). When no DNA of it is stored, the entry's DNA
-// stays. Without DNA storage every entry keeps its DNA. The registry is not changed.
+// earlier time (see currentDNA). DNA read by an earlier list is used again only while
+// the store names the same latest record (keptDNARecords). When none is stored, or the
+// latest record holds no fact, the entry's DNA stays. Without DNA storage every entry keeps its DNA. The registry is not changed.
 //
 // Degradation: a list-level failure (ListDeviceTenants, ListAllDeviceIDs,
 // ListStewards) degrades the entire class of devices that source would
@@ -3027,18 +3034,10 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) (stewards []*
 	list := fleetList{service: s, src: src, callerTenant: callerTenant,
 		waiting: make(map[string]*StewardInfo), result: make([]*StewardInfo, 0, len(allDevices))}
 	for deviceID := range allDevices {
-		live, ok := liveSnap[deviceID]
-		if !ok {
-			list.waiting[deviceID] = nil
-			continue
-		}
-		entry := s.liveFleetEntry(ctx, src, live, callerTenant)
-		switch {
-		case entry == nil:
-		case needsStored(live):
-			list.waiting[deviceID] = entry
-		default:
-			list.result = append(list.result, entry)
+		if live := liveSnap[deviceID]; live != nil {
+			list.addLive(ctx, live, needsStored(live))
+		} else {
+			list.addDurable(ctx, deviceID)
 		}
 	}
 	list.addStored(ctx)
@@ -3063,9 +3062,9 @@ func (s *ControllerService) liveFleetEntry(ctx context.Context, src fleetSources
 }
 
 // durableFleetEntry builds the fleet entry of deviceID, which has no entry on this
-// node, from the durable sources; record is its latest DNA record (nil when there is
-// none or it cannot be read, and readOK false in the second case). It returns nil for a
-// device whose tenant cannot be resolved or is outside the caller's scope.
+// node, from the durable sources; record and readOK are what a storedRecordVisitor takes.
+// It returns nil for a device whose tenant cannot be resolved or is outside the caller's
+// scope.
 func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSources, deviceID, callerTenant string, record *fleetStorage.DNARecord, readOK bool) *StewardInfo {
 	var stored fleetStorage.DNARecord
 	if record != nil {

@@ -499,6 +499,10 @@ func (p *fleetTestStewardProvider) GetAllStewards() []fleet.StewardData {
 	return p.stewards
 }
 
+func (p *fleetTestStewardProvider) GetStewardsWithRecordedTenant(context.Context) ([]fleet.StewardData, error) {
+	return p.stewards, nil
+}
+
 func makeSeedSteward(id, hostname, os, arch string, tags string) fleet.StewardData {
 	return fleet.StewardData{
 		ID:            id,

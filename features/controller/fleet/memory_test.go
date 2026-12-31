@@ -4,6 +4,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -520,6 +521,7 @@ func TestMemoryQuery_Resolve_StewardWithUnreadDNA(t *testing.T) {
 		"no term needs the DNA":            {Filter{TenantID: "client-1"}, []string{"unread", "read"}, nil},
 		"named by ID":                      {Filter{IDs: []string{"unread"}}, []string{"unread"}, nil},
 		"controller tag":                   {Filter{Tags: []string{"kiosk"}}, []string{"unread"}, nil},
+		"the tags attribute":               {Filter{DNAAttributes: map[string]string{"tags": "kiosk"}}, nil, []string{"unread"}},
 		"version of the record":            {Filter{DNAAttributes: map[string]string{"steward.version": "v1.2.3"}}, []string{"unread"}, nil},
 		"os":                               {Filter{OS: "linux"}, []string{"read"}, []string{"unread"}},
 		"hostname":                         {Filter{Name: "h*"}, []string{"read"}, []string{"unread"}},
@@ -543,6 +545,49 @@ func TestMemoryQuery_Resolve_StewardWithUnreadDNA(t *testing.T) {
 			count, err := q.Count(context.Background(), tc.filter)
 			require.NoError(t, err)
 			assert.Equal(t, len(searched), count)
+		})
+	}
+}
+
+// recordedProvider is a staticProvider that knows whether the records could be read.
+type recordedProvider struct {
+	staticProvider
+	err error
+}
+
+func (p *recordedProvider) GetStewardsWithRecordedTenant(context.Context) ([]StewardData, error) {
+	return p.stewards, p.err
+}
+
+func TestMemoryQuery_RecordedTenants(t *testing.T) {
+	steward := testSteward("s1", "tenant-a", "online", nil)
+	unread := errors.New("records could not be read")
+	filter := Filter{TenantID: "tenant-a", RecordedTenants: true}
+	for name, tc := range map[string]struct {
+		provider StewardProvider
+		want     error
+	}{
+		"read":                       {&recordedProvider{staticProvider: staticProvider{stewards: []StewardData{steward}}}, nil},
+		"not read":                   {&recordedProvider{staticProvider: staticProvider{stewards: []StewardData{steward}}, err: unread}, unread},
+		"a source without that read": {&staticProvider{stewards: []StewardData{steward}}, errNoRecordedTenants},
+	} {
+		t.Run(name, func(t *testing.T) {
+			query := NewMemoryQuery(tc.provider)
+			found, err := query.Search(context.Background(), filter)
+			require.ErrorIs(t, err, tc.want)
+			count, err := query.Count(context.Background(), filter)
+			require.ErrorIs(t, err, tc.want)
+			if tc.want == nil {
+				assert.Len(t, found, 1)
+				assert.Equal(t, 1, count)
+				return
+			}
+			assert.Empty(t, found)
+			assert.Zero(t, count)
+
+			found, err = query.Search(context.Background(), Filter{TenantID: "tenant-a"})
+			require.NoError(t, err, "a search that does not decide by tenant goes on")
+			assert.Len(t, found, 1)
 		})
 	}
 }

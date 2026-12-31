@@ -6,9 +6,11 @@ import (
 	"context"
 	"maps"
 	"slices"
+	"time"
 
 	"github.com/cfgis/cfgms/api/proto/common"
 	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
+	"github.com/cfgis/cfgms/pkg/cache"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
@@ -23,14 +25,39 @@ type fleetList struct {
 	result  []*StewardInfo
 }
 
+// addLive puts the entry of a steward that has an entry on this node, live, into the
+// result, or into waiting when its stored DNA must be read.
+func (l *fleetList) addLive(ctx context.Context, live *StewardInfo, needsStored bool) {
+	entry := l.service.liveFleetEntry(ctx, l.src, live, l.callerTenant)
+	switch {
+	case entry == nil:
+	case needsStored:
+		l.waiting[live.ID] = entry
+	default:
+		l.result = append(l.result, entry)
+	}
+}
+
+// addDurable puts a device without an entry on this node into waiting. One whose recorded
+// tenant is outside the caller's scope is left out before its DNA is read.
+func (l *fleetList) addDurable(ctx context.Context, deviceID string) {
+	tenantID := l.src.recordedTenant(deviceID, "")
+	if tenantID == "" || clusterTenantInScope(ctx, l.service.tenantAncestry, l.service.logger, l.callerTenant, tenantID) {
+		l.waiting[deviceID] = nil
+	}
+}
+
 // addStored reads the stored records of the waiting devices and adds their entries to
 // the result. A device whose record is not read is taken as unread: all of them when the
 // DNA history cannot be listed, the rest when the context ends.
 func (l *fleetList) addStored(ctx context.Context) {
 	ids := slices.Sorted(maps.Keys(l.waiting))
+	if l.callerTenant == "" {
+		l.service.dropKeptDNA(ids)
+	}
 	if !l.src.historyUnread {
 		// The only error is that of an ended context; what it left is added below.
-		if err := l.service.eachStoredRecord(ctx, ids, func(id string, record *fleetStorage.DNARecord, readOK bool) {
+		if err := l.service.eachStoredRecord(ctx, ids, l.service.keptDNARecords, func(id string, record *fleetStorage.DNARecord, readOK bool) {
 			l.add(ctx, id, record, readOK)
 		}); err != nil {
 			l.service.logger.Warn("ListFleetStewards: read of stored DNA ended early",
@@ -57,6 +84,75 @@ func (l *fleetList) add(ctx context.Context, id string, record *fleetStorage.DNA
 	if entry != nil {
 		l.result = append(l.result, entry)
 	}
+}
+
+// newKeptDNA returns the cache of keptDNARecords: the last record read of each steward. A
+// record is served only after a check that it is still the latest one, so its age does not
+// make it wrong. One that is over its lifetime is read again.
+func newKeptDNA() *cache.Cache {
+	return cache.NewCache(cache.CacheConfig{Name: "fleet-stored-dna", DefaultTTL: 24 * time.Hour})
+}
+
+// keptDNARecords is latestDNARecords for the fleet list, which reads the same stewards on
+// every call. It asks the store which record of each device is the latest, without the
+// DNA, and reads the DNA only of those whose latest record is not in keptDNA.
+func (s *ControllerService) keptDNARecords(ctx context.Context, deviceIDs []string) (map[string]*fleetStorage.DNARecord, error) {
+	records, err := s.queryDNARecords(ctx, &fleetStorage.FleetFilter{DeviceIDs: deviceIDs, WithoutDNA: true})
+	if err != nil {
+		return nil, err
+	}
+	var changed []string
+	for id, latest := range records {
+		if kept, ok := s.keptDNA.Get(id); ok && sameDNARecord(kept.(*fleetStorage.DNARecord), latest) {
+			latest.DNA = cloneDNA(kept.(*fleetStorage.DNARecord).DNA)
+		} else {
+			changed = append(changed, id)
+		}
+	}
+	if len(changed) == 0 {
+		return records, nil
+	}
+	read, err := s.latestDNARecords(ctx, changed)
+	if err != nil {
+		return nil, err
+	}
+	for _, id := range changed {
+		record, ok := read[id]
+		if !ok { // removed since the first query
+			delete(records, id)
+			continue
+		}
+		records[id] = record
+		if record.DNA != nil {
+			kept := *record
+			kept.DNA = cloneDNA(record.DNA)
+			_ = s.keptDNA.Set(id, &kept, 0) // never fails
+		}
+	}
+	return records, nil
+}
+
+// sameDNARecord reports whether a and b are one stored record. A store writes a version
+// again when two nodes choose the same one, so the time and the content decide too.
+func sameDNARecord(a, b *fleetStorage.DNARecord) bool {
+	return a.Version == b.Version && a.StoredAt.Equal(b.StoredAt) && a.ContentHash == b.ContentHash
+}
+
+// dropKeptDNA gives back the kept records of the devices that a list of the whole fleet
+// did not read from the store: they are connected to this node now, gone, or not listed
+// because a source could not be read.
+func (s *ControllerService) dropKeptDNA(read []string) {
+	if s.keptDNA == nil {
+		return
+	}
+	inUse := make(map[string]struct{}, len(read))
+	for _, id := range read {
+		inUse[id] = struct{}{}
+	}
+	s.keptDNA.DeleteMany(slices.DeleteFunc(s.keptDNA.Keys(), func(id string) bool {
+		_, ok := inUse[id]
+		return ok
+	}))
 }
 
 // useStoredDNA gives entry, a copy of a registry entry without its DNA, the DNA that

@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -139,4 +140,176 @@ func TestFleetSelection_ConfigPushNamesTheStewardItLeftOut(t *testing.T) {
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &pushed))
 	assert.Empty(t, pushed.Deliveries)
 	assert.JSONEq(t, selectionStewardReport, rec.Header().Get(stewardsUndecidedHeader))
+}
+
+// Issue #7477: each route that selects stewards by a filter names the steward whose stored
+// DNA cannot be read, and does not act on it.
+
+// unreadRoute sends one request whose selection only the unread DNA decides. The server it
+// builds reads the fleet of node, and the request asserts that the steward was not acted on.
+type unreadRoute struct {
+	name string
+	send func(t *testing.T, node *Server) *httptest.ResponseRecorder
+}
+
+func TestFleetSelection_EveryRouteNamesTheStewardWithUnreadDNA(t *testing.T) {
+	_, nodeB, dataDir := setupSelectionPeerNodes(t)
+	breakStoredDNA(t, dataDir, selectionSteward)
+
+	routes := []unreadRoute{
+		{"GET /api/v1/stewards?os", listUnread("/api/v1/stewards?os=linux")},
+		{"GET /api/v1/stewards?q", listUnread("/api/v1/stewards?q=os:linux")},
+		{"POST /api/v1/jobs", jobUnread},
+		{"POST /api/v1/stewards/upgrade", upgradeUnread},
+		{"POST /api/v1/runs/command", runCommandUnread},
+		{"POST /api/v1/osquery/query", osqueryUnread},
+		{"POST /api/v1/query", factQueryUnread},
+		{"POST /api/v1/query/raw", rawQueryUnread},
+		{"POST /api/v1/rollout", rolloutUnread},
+		{"POST /api/v1/operator-payload/sign/begin", signBeginUnread},
+	}
+	for _, route := range routes {
+		t.Run(route.name, func(t *testing.T) {
+			rec := route.send(t, nodeB)
+			assert.JSONEq(t, selectionStewardReport, rec.Header().Get(stewardsUndecidedHeader),
+				"status %d: %s", rec.Code, rec.Body.String())
+		})
+	}
+}
+
+// Issue #7477: a root caller that may read a client tenant only with a tenant crossing is
+// told nothing about the stewards of that tenant.
+func TestFleetSelection_UndecidedStewardsOfAWalledOffTenantAreNotNamed(t *testing.T) {
+	_, nodeB, dataDir := setupSelectionPeerNodes(t)
+	wireCrossingStore(t, nodeB)
+	breakStoredDNA(t, dataDir, selectionSteward)
+
+	listAs := func(operator *Principal) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards?os=linux", nil)
+		nodeB.handleListStewards(rec, asRootOperator(req, operator, nil))
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		return rec
+	}
+
+	assert.Empty(t, listAs(boundRootOperator("unread-no-crossing")).Header().Get(stewardsUndecidedHeader))
+
+	operator := boundRootOperator("unread-crossing")
+	grantCrossing(t, nodeB, operator.ID, "client-1")
+	assert.JSONEq(t, selectionStewardReport, listAs(operator).Header().Get(stewardsUndecidedHeader))
+}
+
+func listUnread(path string) func(*testing.T, *Server) *httptest.ResponseRecorder {
+	return func(t *testing.T, node *Server) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-API-Key", NewEphemeralTestKey(t, node, []string{"steward:list"}, "client-1", ephemeralTTL))
+		rec := serveRequest(node, req)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		var listed []StewardInfo
+		handlersstewardsCharData(t, rec, &listed)
+		assert.Empty(t, listed)
+		return rec
+	}
+}
+
+func jobUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
+	server := setupTestServer(t)
+	store := newTestBatchJobStoreForAPI()
+	server.batchJobStore = store
+	setRealJobExecutor(server, store)
+	server.fleetQuery = node.fleetQuery
+
+	rec := postCreateJobAs(server, adminPrincipal(), `{"selector":"os:linux"}`)
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	var created createJobResponse
+	handlersstewardsCharData(t, rec, &created)
+	assert.Zero(t, created.TargetCount)
+	return rec
+}
+
+func upgradeUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
+	server, store := setupUpgradeServer(t, "client-1", nil)
+	server.fleetQuery = node.fleetQuery
+	body, err := json.Marshal(dispatchUpgradeRequest{
+		Selector: "os:linux", Version: "v0.5.21", Platform: "linux", Arch: "amd64"})
+	require.NoError(t, err)
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/stewards/upgrade", bytes.NewReader(body))
+	server.handleDispatchUpgrade(rec, withAdminPrincipal(req))
+	records, err := store.ListUpgradesBySteward(context.Background(), selectionSteward)
+	require.NoError(t, err)
+	assert.Empty(t, records)
+	return rec
+}
+
+func runCommandUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
+	server, _, queue := setupRunServer(t, nil)
+	server.fleetQuery = node.fleetQuery
+	caller := runPrincipal("unread-runner", []string{"steward:execute-scripts"}, "")
+	content := []byte("echo hello")
+
+	rec := postRunCommand(t, server, caller, withEnvelopeFields(map[string]interface{}{
+		"target":  "os:linux",
+		"content": base64.StdEncoding.EncodeToString(content),
+		"shell":   "bash",
+	}, signedOperatorEnvelopeFields(t, server, caller.ID, content, "bash", []string{selectionSteward})))
+	assert.Equal(t, "NO_TARGETS_MATCHED", errCode(t, rec.Body.Bytes()))
+	assert.Empty(t, queue.PeekForDevice(selectionSteward))
+	return rec
+}
+
+func osqueryUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
+	server := setupTestServer(t)
+	server.SetOsqueryDispatcher(silentDispatcher{t})
+	server.fleetQuery = node.fleetQuery
+	body := osqueryQueryRequest{CatalogID: "host_info", Selector: "os:linux"}
+
+	rec := httptest.NewRecorder()
+	server.handleOsqueryQuery(rec, makeOsqueryRequest(t, server, body, osqueryStrongPrincipal()))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	return rec
+}
+
+// askOnNode sends a fleet question as a person of the MSP above the steward.
+func askOnNode(t *testing.T, node, server *Server, person *Principal, path string, body any) *httptest.ResponseRecorder {
+	t.Helper()
+	createTestTenant(t, server, "client-1", asMSPA)
+	server.fleetQuery = node.fleetQuery
+	rec := routeCall(t, server, person, http.MethodPost, path, body, "osquery:execute")
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	return rec
+}
+
+func factQueryUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
+	server, person := fqServer(t)
+	return askOnNode(t, node, server, person, "/api/v1/query",
+		fleetQueryRequest{Kind: "uptime", Selector: "os:linux"})
+}
+
+func rawQueryUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
+	server, person := rawServer(t, "unread-raw", []string{"uptime"})
+	return askOnNode(t, node, server, person, "/api/v1/query/raw",
+		fleetRawQueryRequest{SQL: rawUptime, Selector: "os:linux"})
+}
+
+func rolloutUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
+	server, _, _ := setupRolloutServer(t, "client-1", nil)
+	server.fleetQuery = node.fleetQuery
+	rec := doStartRollout(server, "client-1", "v0.5.21")
+	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	return rec
+}
+
+func signBeginUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
+	server, username := setupOperatorPayloadSignServer(t)
+	server.fleetQuery = node.fleetQuery
+	injectSignCredential(t, server, username, []byte("cred-1"), []byte("pubkey"), 0)
+	body, err := json.Marshal(OperatorPayloadSignBeginRequest{
+		Selector: "os:linux", Content: []byte("echo hi"), Shell: "bash"})
+	require.NoError(t, err)
+
+	rec := doSignBegin(t, server, &Principal{ID: testAccountID(t, server, username)}, "sess", bytes.NewReader(body))
+	assert.Equal(t, "NO_TARGETS_MATCHED", errCode(t, rec.Body.Bytes()))
+	return rec
 }

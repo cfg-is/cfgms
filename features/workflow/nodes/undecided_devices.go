@@ -8,11 +8,12 @@ import (
 	"strings"
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
+	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
-// outputUndecidedDevices is the output key of a script step that lists the devices its
-// targets left out because their stored DNA could not be read.
+// outputUndecidedDevices is the output key of a script step or a ring health step that
+// lists the devices it left out because their stored DNA could not be read.
 const outputUndecidedDevices = "undecided_devices"
 
 // maxLoggedUndecidedDevices is the most device IDs the warning names.
@@ -52,4 +53,12 @@ func reportUndecidedDevices(ctx context.Context, node string, undecided []fleet.
 	if collected, ok := ctx.Value(undecidedCollectorKey{}).(*[]string); ok && len(ids) > 0 {
 		*collected = ids
 	}
+}
+
+// withUndecidedDevices adds the IDs of the devices a step left out to its output.
+func withUndecidedDevices(result workflow.StepResult, ids []string) workflow.StepResult {
+	if len(ids) > 0 {
+		result.Output[outputUndecidedDevices] = ids
+	}
+	return result
 }

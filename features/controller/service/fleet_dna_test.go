@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -245,4 +246,126 @@ func logValue(keysAndValues []any, key string) any {
 		}
 	}
 	return nil
+}
+
+// The list keeps the DNA that it read and reads it again only when the store holds another
+// latest record. The DNA of a record is broken here without a change of its version, time
+// or content hash, so a list that read it again would show the steward as unread.
+func TestListFleetStewards_KeepsUnchangedDNA(t *testing.T) {
+	dataDir := t.TempDir()
+	storage := openFleetStorageAt(t, dataDir)
+	t.Cleanup(func() { _ = storage.Close() })
+	writer := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+	node := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+	for _, id := range []string{"same", "changed"} {
+		require.NoError(t, storage.SetDeviceTenant(context.Background(), id, "tenant-a"))
+		storeHostDNA(t, storage, id, "first-host")
+	}
+
+	first := listedByID(t, node)["same"]
+	require.Equal(t, "first-host", dnaFact(first, "hostname"))
+	first.DNA.Fragments = nil
+	breakStoredColumn(t, dataDir, "dna_json", "same")
+	storeHostDNA(t, storage, "changed", "second-host")
+
+	listed := listedByID(t, node)
+	assert.Equal(t, "first-host", dnaFact(listed["same"], "hostname"),
+		"the kept DNA answers, and a caller that changed its copy did not change it")
+	listed["same"].DNA.Fragments = nil
+	assert.Equal(t, "first-host", dnaFact(listedByID(t, node)["same"], "hostname"))
+	assert.Equal(t, "second-host", dnaFact(listed["changed"], "hostname"))
+	assert.True(t, listedByID(t, writer)["same"].DNAUnread(), "precondition: the stored DNA cannot be read")
+}
+
+// Two nodes that store at one time can write the same version, so a record is the kept
+// one only with the same time and content.
+func TestListFleetStewards_SameVersionWithOtherContent(t *testing.T) {
+	kept := fleetStorage.DNARecord{Version: 3, StoredAt: time.Unix(100, 0), ContentHash: "a"}
+	assert.True(t, sameDNARecord(&kept, &fleetStorage.DNARecord{Version: 3, StoredAt: time.Unix(100, 0).UTC(), ContentHash: "a"}))
+	assert.False(t, sameDNARecord(&kept, &fleetStorage.DNARecord{Version: 4, StoredAt: time.Unix(100, 0), ContentHash: "a"}))
+	assert.False(t, sameDNARecord(&kept, &fleetStorage.DNARecord{Version: 3, StoredAt: time.Unix(101, 0), ContentHash: "a"}))
+	assert.False(t, sameDNARecord(&kept, &fleetStorage.DNARecord{Version: 3, StoredAt: time.Unix(100, 0), ContentHash: "b"}))
+}
+
+// A list of the whole fleet gives back the kept DNA of a steward that it no longer reads
+// from the store. A list for one tenant leaves the DNA of the others kept.
+func TestListFleetStewards_DropsKeptDNA(t *testing.T) {
+	f := newLoadedEntryFixture(t)
+	listedByID(t, f.nodeB)
+	require.Contains(t, f.nodeB.keptDNA.Keys(), "cluster-member")
+
+	connectTo(t, f.nodeB)
+	f.nodeB.ListFleetStewards(context.WithValue(context.Background(), ctxkeys.TenantID, "tenant-other"))
+	assert.Contains(t, f.nodeB.keptDNA.Keys(), "cluster-member")
+	listedByID(t, f.nodeB)
+	assert.Empty(t, f.nodeB.keptDNA.Keys())
+}
+
+// A device whose tenant only its DNA record holds stays listed with that tenant, as
+// unread, when the DNA of the record cannot be decoded.
+func TestListFleetStewards_UnreadableDNAOfADeviceKnownFromItsRecordOnly(t *testing.T) {
+	dataDir := t.TempDir()
+	storage := openFleetStorageAt(t, dataDir)
+	t.Cleanup(func() { _ = storage.Close() })
+	require.NoError(t, storage.Store(context.Background(), "history-only",
+		makeTestDNA("history-only", map[string]string{"hostname": "host"}),
+		&fleetStorage.StoreOptions{TenantID: "tenant-a", Status: "active"}))
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dataDir, "dna.db")+"?_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	_, err = db.Exec(`DELETE FROM device_tenant WHERE device_id = ?`, "history-only")
+	require.NoError(t, err)
+	mapping, err := storage.ListDeviceTenants(context.Background())
+	require.NoError(t, err)
+	require.NotContains(t, mapping, "history-only")
+	breakStoredColumn(t, dataDir, "dna_json", "history-only")
+
+	listed := listedByID(t, NewControllerServiceWithStorage(logging.NewNoopLogger(), storage))
+
+	require.Contains(t, listed, "history-only")
+	assert.Equal(t, "tenant-a", listed["history-only"].TenantID)
+	assert.True(t, listed["history-only"].DNAUnread())
+}
+
+// cancellingStewardStore ends a context when the fleet list reads the steward records,
+// which it does after it has listed the DNA history.
+type cancellingStewardStore struct {
+	business.StewardStore
+	cancel context.CancelFunc
+}
+
+func (s *cancellingStewardStore) ListStewards(ctx context.Context) ([]*business.StewardRecord, error) {
+	records, err := s.StewardStore.ListStewards(ctx)
+	s.cancel()
+	return records, err
+}
+
+// A list whose context has ended, before it starts or before the stored DNA is read,
+// still holds a steward with an entry on the node, as unread and without the DNA of the
+// entry.
+func TestListFleetStewards_EndedContext(t *testing.T) {
+	for name, endsDuringList := range map[string]bool{"before the list": false, "before the read of stored DNA": true} {
+		t.Run(name, func(t *testing.T) {
+			storage := newTestFleetStorage(t)
+			node := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+			require.NoError(t, node.RegisterStewardWithAttributes("away", "tenant-a", "addr", "active",
+				map[string]string{"hostname": "entry-host"}))
+			storeHostDNA(t, storage, "away", "stored-host")
+			ctx, cancel := context.WithCancel(ctxkeys.WithSystem(context.Background()))
+			defer cancel()
+			if endsDuringList {
+				node.SetStewardStore(&cancellingStewardStore{
+					StewardStore: pkgtesting.SetupTestStorage(t).GetStewardStore(), cancel: cancel})
+			} else {
+				cancel()
+			}
+
+			listed := node.ListFleetStewards(ctx)
+
+			require.Error(t, ctx.Err())
+			require.Len(t, listed, 1)
+			assert.True(t, listed[0].DNAUnread())
+			assert.Empty(t, listed[0].DNA.GetFragments())
+		})
+	}
 }

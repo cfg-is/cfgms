@@ -510,6 +510,20 @@ func assertNamedDeviceQueries(t *testing.T, mgr *Manager) {
 	versions, total = versionsOf(FleetFilter{DeviceIDs: names, Limit: 2, Offset: 2})
 	assert.Equal(t, map[string]string{"named-3": "2"}, versions)
 	assert.Equal(t, int64(3), total)
+
+	// Without DNA a record names the same version, time and content as with it.
+	with, err := mgr.QueryFleet(ctx, &FleetFilter{DeviceIDs: names})
+	require.NoError(t, err)
+	without, err := mgr.QueryFleet(ctx, &FleetFilter{DeviceIDs: names, WithoutDNA: true})
+	require.NoError(t, err)
+	require.Len(t, without.Records, len(with.Records))
+	for i, record := range without.Records {
+		assert.Nil(t, record.DNA)
+		assert.NotEmpty(t, record.ContentHash)
+		full := *with.Records[i]
+		full.DNA = nil
+		assert.Equal(t, full, *record)
+	}
 }
 
 func TestFleetQuery_NamedDevices(t *testing.T) {
