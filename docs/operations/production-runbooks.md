@@ -39,7 +39,7 @@ account passed the [alarm line](../api/rest-api.md#alarm) for questions or targe
 within an hour. The account's questions are still answered.
 
 1. Read the `fleet.question` audit records of the account (`GET /api/v1/audit/entries`): the
-   kinds, filters, number of devices, and client address and user agent. A question that was
+   kinds, filters, raw queries, number of devices, and client address and user agent. A question that was
    refused counts and may have no record.
 2. If the use is not expected, disable the account
    (`cfg account update <username> --disabled=true`), which refuses its next requests. Its
