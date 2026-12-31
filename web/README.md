@@ -371,8 +371,8 @@ values render an em-dash placeholder.
 | Company       | `tenant` (tenant path; **not emitted by the controller yet** — renders `—` until it is) |
 | Last user     | `current_user`                                                                          |
 | IP            | `primary_ip`                                                                            |
-| Health        | derived from `status` + `last_seen` (see below)                                         |
-| Last check-in | `last_seen`, relative (`12s ago` … `3d ago`; `—` = never)                               |
+| Health        | `never_connected`, else derived from `status` + `last_seen` (see below)                 |
+| Last check-in | `last_seen`, relative (`12s ago` … `3d ago`; `—` = never); with `never_connected`, `never, waiting 2h` |
 | OS            | `dna.os`, fallback `os_pretty_name`                                                     |
 | Agent         | `version`, fallback `steward.version`                                                   |
 | Launcher      | `launcher_version` / `launcher_sha256`, fallback `steward.launcher.version` / `steward.launcher.sha256` |
@@ -458,13 +458,22 @@ app has a router; the seam is marked in `FleetOverview.tsx`.
 [`src/fleet/health.ts`](src/fleet/health.ts) folds lifecycle `status` and
 `last_seen` staleness into one cell, colored only by semantic state tokens:
 active/online + heartbeat ≤ 5 min → **Healthy** (ok); active/online but
-older (or never) → **Unreachable** (crit); `degraded` → **Degraded**
+older (or never) → **Degraded** (warn); `degraded` → **Degraded**
 (warn); `lost`/`offline` → **Unreachable** (crit); `revoked` → **Revoked**
 (crit); `registered`/`dormant`/`archived` → neutral; unknown statuses
 render neutral with the raw label as inert text. The 5-minute threshold is
 a display heuristic (the payload pins no heartbeat contract), anchored at
 fetch time; Go's zero time (`0001-01-01T00:00:00Z`) is treated as "never
 seen".
+
+A steward that registered but never opened its control connection carries
+`never_connected` (`registered_at`, `waiting_seconds`, optional
+`last_attempt_at`). Its row reads **Never connected** (warn) with the waiting
+time as of the fetch, and the asset page and drawer show a "Never connected"
+section ([`NeverConnectedSection.tsx`](src/fleet/NeverConnectedSection.tsx))
+with the registration time, waiting time, last attempt (`unknown` when none
+was reported) and, in the drawer, the health reasons. A field with an unusable
+registration or waiting time is ignored.
 
 ## Registration console (Story #2934)
 

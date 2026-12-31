@@ -459,6 +459,15 @@ type HealthReason struct {
 	Message   string `json:"message,omitempty"`
 }
 
+// Control connection health reason. The controller puts it on a steward that registered
+// and has not opened its control connection.
+const (
+	// ComponentControlConnection is the health-reason component of the control connection.
+	ComponentControlConnection = "control_connection"
+	// ReasonCodeConnectionUnknown: the steward has reported no reason.
+	ReasonCodeConnectionUnknown = "connection.unknown"
+)
+
 // Tamper reason codes. This is the single definition; consumers import these
 // and never redefine them.
 const (

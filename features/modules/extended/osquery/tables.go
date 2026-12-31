@@ -44,7 +44,7 @@ import "slices"
 //     so only when a query reads one of them, so a query may neither name them nor
 //     use a *.
 //   - Number: columns that hold a number and that osquery uses as text. A
-//     query may not compare them with a text.
+//     query may name them only at the places that check_numbers.go lists.
 //   - Accepted: steering columns a query may name. In a safe table each one only
 //     picks rows the table lists anyway, or is an id that is checked: by the
 //     table itself, or by the query check when it is a Number column.

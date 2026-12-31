@@ -220,8 +220,10 @@ the table definitions of the release and fails when a table, or a column that th
 that may not even be read is `NoRead`: a query may not name it, and may not use `*` over its table.
 A column that holds a number, but that osquery uses as text, is `Number`: `pid` in `processes`,
 `process_open_files`, `process_open_sockets`, `process_memory_map` and `process_namespaces`. A query
-may show it, sort and group by it, and join two tables on it. It may be equal only to a whole number
-or to another `pid`, and it gets no other name. `CAST(pid AS INTEGER)` compares it with anything else.
+may name it only as a function argument, alone as a column of the result or of a subquery in `FROM`,
+in `GROUP BY`, `ORDER BY` and `USING`, and in a comparison with `NULL`, a whole number of at most 18 digits,
+a list of them or another `pid`, or with `GLOB` and a text. In a query with `UNION`, `EXCEPT` or `INTERSECT` it may not be a column of the result
+or be compared with another `pid`, and `*` is not allowed. `CAST(pid AS INTEGER)` is allowed wherever a value is.
 
 A query set holds tables without a platform. It can hold a table that is safe on one platform and
 risky or closed on another; the query check of the platform refuses it there.
