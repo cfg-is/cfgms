@@ -149,10 +149,10 @@ real Windows host. Change the table and the code together.
 
 ## Must-Collect Attributes
 
-These attributes are the minimum set that a steward binary must collect. The
-controller gets only the attributes that a `host:*` fragment holds (the key lists in
-`fragments.go`), so only those can be used in a selector (`dna.<key>:<value>`). The
-others in these tables stay in the steward.
+These attributes are the minimum set that a steward binary must collect. Of the
+attributes in these tables, the controller gets only those that a `host:*` fragment holds
+(the key lists in `fragments.go`), so only those can be used in a selector
+(`dna.<key>:<value>`). The others stay in the steward.
 [`test/integration/dna_snapshot_test.go`](../../../test/integration/dna_snapshot_test.go)
 asserts that each one is present and non-empty on the platforms it covers. Change
 this list and that test together.

@@ -1561,7 +1561,7 @@ Every device that matched has one entry, ordered by hostname and then id, and
 `devices`. `with_rows` counts the entries with at least one row. `unknown_ids` counts the ids
 in `devices` that named no device for this caller. `observed_at` is the time a live answer
 came. For stored facts it is the time of the last DNA update that the controller holds; a connected
-device sends one when a fact changed or a configuration was applied, so an older time does not
+device sends one when a fact changed or a fetched configuration was applied, so an older time does not
 mean that the device is offline. For `custom_properties` it is the
 time the tags were last changed. `last_seen` is present when a heartbeat is on record.
 
