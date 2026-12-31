@@ -117,7 +117,11 @@ func TestStewardStatus_WithoutNeverConnected(t *testing.T) {
 }
 
 func TestStewardNeverConnected_HostileText(t *testing.T) {
+	const hostile = "x\x1b[2J\nforged"
 	row := neverConnectedRow("")
+	for _, field := range []string{"id", "connection_state", "key_protection_level", "key_algorithm", "tenant_id", "group"} {
+		row[field] = hostile
+	}
 	row["status"] = "registered\x1b[2J\nforged"
 	row["version"] = "1.0\x1b[2J\nforged"
 	row["dna"] = map[string]any{"hostname": "h\x1b[2J\nforged", "os": "o\x1b[2J\nforged", "architecture": "a\nforged"}
@@ -127,7 +131,18 @@ func TestStewardNeverConnected_HostileText(t *testing.T) {
 		"message":   "why\r\nForged line:\x1b[31m",
 	}}
 	runs := stewardListRuns()
-	runs["status"] = stewardStatusRun
+	runs["status"] = func() error { return runStewardStatus(stewardStatusCmd, []string{"all"}) }
+	runs["status of two stewards"] = func() error {
+		payload, err := json.Marshal(map[string]any{"data": row})
+		if err != nil {
+			return err
+		}
+		one, two := StewardInfo{ID: hostile}, StewardInfo{ID: "second\nforged"}
+		printStewardStatusResults([]StewardInfo{one, two}, map[string]fanOutResult{
+			stewardKey(one): {Payload: payload}, stewardKey(two): {Payload: payload},
+		})
+		return nil
+	}
 	for name, run := range runs {
 		t.Run(name, func(t *testing.T) {
 			out := runStewardAgainst(t, row, run)

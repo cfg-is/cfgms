@@ -1502,7 +1502,7 @@ func statusLastSeen(s stewardStatusInfo) string {
 
 // printStewardStatus prints the labelled status fields of one steward.
 func printStewardStatus(s stewardStatusInfo) {
-	fmt.Printf("ID:               %s\n", s.ID)
+	fmt.Printf("ID:               %s\n", sanitizeTerminal(s.ID))
 	fmt.Printf("Status:           %s\n", sanitizeTerminal(s.Status))
 	printNeverConnected(s.NeverConnected)
 	fmt.Printf("Connection:       %s\n", sanitizeTerminal(s.ConnectionState))
@@ -1525,17 +1525,17 @@ func printStewardStatus(s stewardStatusInfo) {
 	if keyProtection == "" {
 		keyProtection = "unknown"
 	}
-	fmt.Printf("key_protection_level: %s\n", keyProtection)
+	fmt.Printf("key_protection_level: %s\n", sanitizeTerminal(keyProtection))
 	if s.KeyAlgorithm != "" {
-		fmt.Printf("key_algorithm:        %s\n", s.KeyAlgorithm)
+		fmt.Printf("key_algorithm:        %s\n", sanitizeTerminal(s.KeyAlgorithm))
 	}
 	printHealthReasons(s.HealthReasons)
 	printStewardDNA(s.DNA)
 	if s.TenantID != "" {
-		fmt.Printf("Tenant ID:        %s\n", s.TenantID)
+		fmt.Printf("Tenant ID:        %s\n", sanitizeTerminal(s.TenantID))
 	}
 	if s.Group != "" {
-		fmt.Printf("Group:            %s\n", s.Group)
+		fmt.Printf("Group:            %s\n", sanitizeTerminal(s.Group))
 	}
 }
 
@@ -1684,22 +1684,24 @@ func printStewardStatusResults(matches []StewardInfo, results map[string]fanOutR
 	for _, m := range matches {
 		key := stewardKey(m)
 		r := results[key]
+		// The key holds the hostname, which the steward reports.
+		name := sanitizeTerminal(key)
 		if r.Err != nil {
 			if len(matches) > 1 {
-				fmt.Fprintf(os.Stderr, "error: %s: %v\n", key, r.Err)
+				fmt.Fprintf(os.Stderr, "error: %s: %v\n", name, r.Err)
 			}
 			continue
 		}
 
 		if len(matches) > 1 {
-			fmt.Printf("=== %s ===\n", key)
+			fmt.Printf("=== %s ===\n", name)
 		}
 
 		var apiResp struct {
 			Data stewardStatusInfo `json:"data"`
 		}
 		if err := json.Unmarshal(r.Payload, &apiResp); err != nil {
-			fmt.Fprintf(os.Stderr, "error: %s: failed to parse result: %v\n", key, err)
+			fmt.Fprintf(os.Stderr, "error: %s: failed to parse result: %v\n", name, err)
 			continue
 		}
 
