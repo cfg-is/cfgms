@@ -267,7 +267,7 @@ var knownPermissions = map[string]bool{
 	"case:intake-assist": true,
 	// OSquery ad-hoc fleet query dispatch (Issue #3569): gates POST /api/v1/osquery/query
 	// (catalog queries), POST /api/v1/query and POST /api/v1/query/raw (Issue #6542), which
-	// dispatch queries to targeted stewards. Carries AssuranceStrong +
+	// send queries to targeted stewards or read their stored facts. Carries AssuranceStrong +
 	// RequireUserPresence in permissionAssurance (catalog templates may reach sensitive host state).
 	"osquery:execute": true,
 	// Catalog listing (Issue #5449): gates GET /api/v1/osquery/catalog and GET /api/v1/query/kinds. A read of ids,

@@ -2784,7 +2784,7 @@ paths:
                       operators:
                         type: array
                         items: {type: string, enum: [equals, not_equals, contains, starts_with, greater, less]}
-                      raw: {type: boolean, description: The caller may send raw queries in its own tenant.}
+                      raw: {type: boolean, description: The query sets of the caller allow raw queries in its own tenant.}
                       raw_tables:
                         type: array
                         description: Empty when raw is false.
@@ -2928,7 +2928,7 @@ paths:
               additionalProperties: false
               required: [sql]
               properties:
-                sql: {type: string, minLength: 1, maxLength: 8192}
+                sql: {type: string, minLength: 1, maxLength: 8192, description: At most 8192 bytes of UTF-8.}
                 selector: {type: string, description: Give either selector or devices.}
                 devices:
                   type: array

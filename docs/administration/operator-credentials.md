@@ -1623,7 +1623,7 @@ are allowed there. When they are, it lists the raw tables with their platforms a
 It does not take `--where`: write the condition in the SQL. `-` in place of the SQL reads it from
 standard input; `--within -` cannot be used with it. When the controller refuses the query, `cfg`
 prints the reason. The page `/query` offers the same choice, **By kind** or **Raw query**, to an
-account that may send raw queries.
+account whose sets allow both, and only the SQL field when they allow raw queries and no kind.
 
 `cfg query <kind>` takes exactly one of `--selector`, `--device` (repeatable) and `--within`.
 `--where "<column> <operator> <value>"` is repeatable; the value may be empty and may hold spaces, but not at its start.

@@ -1374,7 +1374,8 @@ name there in a raw query.
 
 `platforms` of a kind is present for a live kind only.
 
-`raw` is `true` when a query set of the caller allows raw queries in its own tenant.
+`raw` is `true` when a query set of the caller that allows raw queries has at least one table
+to read in its own tenant. A raw query also needs the permission `osquery:execute`.
 `raw_tables` are the tables of those sets, and `[]` when `raw` is `false`. `platforms` are
 those on which the table is safe; the query check refuses it on the others. `columns` are
 those that a query may name on at least one of these platforms.
@@ -1479,8 +1480,8 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 | `sql` | One `SELECT` of 1 to 8192 bytes that passes the [query check](../architecture/modules/osquery.md#query-check) |
 | `selector`, `devices` | As for `POST /api/v1/query`: give either one |
 
-A person or an agent account may send a raw query when a query set of its roles has
-`allow_raw`. The query may read the tables of the sets with `allow_raw` only; a table of
+A person or an agent account that holds the permission may send a raw query when a query set of
+its roles has `allow_raw` and at least one table. The query may read the tables of the sets with `allow_raw` only; a table of
 another set is refused. This is decided for each tenant of the devices, and each device is
 checked with the tables that are allowed in its own tenant. The steward checks the query again
 before it runs it.
@@ -1492,8 +1493,8 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
   or when no device matched and they allow none in the tenant of the account. Otherwise the
   devices of such a tenant have the outcome `refused`.
 - Step 6: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
-  asked and no audit record is stored. When it passes for some devices, the others have the
-  outcome `refused` with the reason. When no device matched, or the platform of none is known,
+  asked and no audit record is stored. When it passes for some devices, those for which it
+  does not pass have the outcome `refused` with the reason. When no device matched, or the platform of none is known,
   the check must pass on one of Linux, macOS and Windows.
 - Step 7: raw queries hold at most 4 of the 8 live places of a node, and those of one account
   at most 2. A raw query over either number is 503 `QUERY_BUSY` too. It keeps its place until
