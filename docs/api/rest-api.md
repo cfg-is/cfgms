@@ -1573,7 +1573,12 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 
 #### POST /api/v1/query/raw
 
-**Required permission:** `osquery:execute` (strong assurance with a presence tap)
+**Required permission:** `osquery:execute`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="osquery:execute"` in the challenge.
 
 ```json
 {"sql": "SELECT name, version FROM os_version", "selector": "all"}
