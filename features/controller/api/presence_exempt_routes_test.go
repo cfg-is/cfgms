@@ -79,6 +79,9 @@ var exemptCases = []exemptCase{
 	{http.MethodGet, "/api/v1/scripts/{id}", "/api/v1/scripts/s1", "workflow:execute", "workflow", "execute", false},
 	{http.MethodGet, "/api/v1/scripts/{id}/versions/{version}/run-workflow", "/api/v1/scripts/s1/versions/1.0.0/run-workflow", "workflow:execute", "workflow", "execute", false},
 	{http.MethodPost, "/api/v1/workflows/{id}/execute", "/api/v1/workflows/w1/execute", "workflow:execute", "workflow", "execute", true},
+	// tenant:update: changing the administrator contacts takes a tap; the tenant update does not.
+	{http.MethodPut, "/api/v1/tenants/{id}/admin-contacts", "/api/v1/tenants/test-tenant/admin-contacts", "tenant:update", "tenant", "update", true},
+	{http.MethodPut, "/api/v1/tenants/{id}", "/api/v1/tenants/test-tenant", "tenant:update", "tenant", "update", false},
 }
 
 func presenceStrongPrincipal(perm string) *Principal {

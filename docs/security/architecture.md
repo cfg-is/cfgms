@@ -299,7 +299,6 @@ Routes that require elevated assurance are declared in `permissionAssurance` (`f
 | `registration:approve` | `POST /api/v1/registration/{id}/approve`, `POST /api/v1/registration/approve-all` |
 | `registration:manage-ip-trust` | `POST /api/v1/registration/ip-trust`, `DELETE /api/v1/registration/ip-trust/{tenant_id}/{cidr}` |
 | `tenant:create` | `POST /api/v1/tenants` |
-| `tenant:update` | `PUT /api/v1/tenants/{id}`, `PUT /api/v1/tenants/{id}/admin-contacts` |
 | `tenant:manage` | `POST /api/v1/tenants/{id}/suspend`, `POST /api/v1/tenants/{id}/restore`, `POST /api/v1/tenants/{id}/config-source/test`, `PUT /api/v1/tenants/{id}/config-source/credential`, `PUT /api/v1/tenants/{id}/m365-connection`, `DELETE /api/v1/tenants/{id}/m365-connection`, `POST /api/v1/tenants/{id}/m365-gdap-customers`, `POST /api/v1/tenants/{id}/m365-gdap-links` |
 | `tenant:delete` | `POST /api/v1/tenants/{id}/delete`, `DELETE /api/v1/tenants/{id}/delete` |
 | `tenant:crossing-grant` | `POST /api/v1/tenants/{id}/access-grants` |
@@ -383,6 +382,7 @@ The table lists every presence-gated permission. A route in the third column is 
 | `rollout-credential:create` | `POST /api/v1/rollout-credentials` | — | `403` |
 | `directory:credential-reveal` | `POST /api/v1/directory/credentials/{id}/reveal` | — | `403` |
 | `tenant:approve-delete` | `POST /api/v1/tenants/{id}/delete/approve` | — | `403` |
+| `tenant:update` | `PUT /api/v1/tenants/{id}/admin-contacts` | `PUT /api/v1/tenants/{id}` | `403` |
 | `tenant:crossing-break-glass` | `POST /api/v1/tenants/{id}/break-glass` | — | `403` |
 | `tenant:crossing-approve-break-glass` | `POST /api/v1/tenants/{id}/break-glass/{crossing_id}/approve` | — | `403` |
 | `refresh:set-policy` | `PUT /api/v1/tenants/{tenant_path}/refresh-policy` | — | `403` |

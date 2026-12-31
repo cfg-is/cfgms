@@ -62,34 +62,35 @@ type Requirement struct {
 // same tier as tenant:read.
 var permissionAssurance = map[string]Requirement{
 	// Former tier3Permissions set — 20 entries, all migrated to Min: AssuranceStrong.
-	"certificate:provision":               {Min: session.AssuranceStrong},                            // POST /certificates/provision
-	"certificate:rotate":                  {Min: session.AssuranceStrong},                            // POST /certificates/signing/rotate, /signing/revoke and /signing/elect
-	"certificate:revoke":                  {Min: session.AssuranceStrong},                            // POST /certificates/{serial}/revoke (Issue #3129)
-	"rbac:create-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/roles
-	"rbac:update-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /rbac/roles/{id}
-	"rbac:delete-role":                    {Min: session.AssuranceStrong},                            // DELETE /rbac/roles/{id}
-	"rbac:list-query-sets":                {Min: session.AssuranceStrong},                            // GET /rbac/query-sets and /query-sets/kinds
-	"rbac:read-query-set":                 {Min: session.AssuranceStrong},                            // GET /rbac/query-sets/{id}
-	"rbac:create-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/query-sets
-	"rbac:update-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /rbac/query-sets/{id}
-	"rbac:delete-query-set":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // DELETE /rbac/query-sets/{id}
-	"rbac:assign-role":                    {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/subjects/{id}/roles
-	"rbac:revoke-role":                    {Min: session.AssuranceStrong},                            // DELETE /rbac/subjects/{id}/roles/{role_id}
-	"api-key:create":                      {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /api-keys
-	"api-key:delete":                      {Min: session.AssuranceStrong},                            // DELETE /api-keys/{id}
-	"registration:create-token":           {Min: session.AssuranceStrong},                            // POST /registration/tokens
-	"registration:delete-token":           {Min: session.AssuranceStrong},                            // DELETE /registration/tokens/{token}
-	"registration:revoke-token":           {Min: session.AssuranceStrong},                            // POST /registration/tokens/{token}/revoke
-	"registration:rotate-token":           {Min: session.AssuranceStrong},                            // POST /registration/tokens/{tenant_id}/rotate
-	"registration:approve":                {Min: session.AssuranceStrong},                            // POST /registration/{id}/approve + approve-all
-	"registration:manage-ip-trust":        {Min: session.AssuranceStrong},                            // POST + DELETE /registration/ip-trust
-	"tenant:create":                       {Min: session.AssuranceStrong},                            // POST /tenants
-	"tenant:delete":                       {Min: session.AssuranceStrong},                            // POST /tenants/{id}/delete, DELETE /tenants/{id}/delete (Issue #3182)
-	"tenant:approve-delete":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /tenants/{id}/delete/approve (Issue #3182)
-	"notification:configure":              {Min: session.AssuranceStrong},                            // GET/PUT/POST /notifications/email... (Issue #4710)
-	"notification:configure-msp":          {Min: session.AssuranceStrong},                            // GET/PUT/DELETE /tenants/{id}/email-sender (Issue #6243)
-	"report:manage":                       {Min: session.AssuranceStrong},                            // POST/DELETE /reports/custom-templates, POST /reports/custom-templates/{id}/share
-	"tenant:update":                       {Min: session.AssuranceStrong},                            // PUT  /tenants/{id}
+	"certificate:provision":        {Min: session.AssuranceStrong},                            // POST /certificates/provision
+	"certificate:rotate":           {Min: session.AssuranceStrong},                            // POST /certificates/signing/rotate, /signing/revoke and /signing/elect
+	"certificate:revoke":           {Min: session.AssuranceStrong},                            // POST /certificates/{serial}/revoke (Issue #3129)
+	"rbac:create-role":             {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/roles
+	"rbac:update-role":             {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /rbac/roles/{id}
+	"rbac:delete-role":             {Min: session.AssuranceStrong},                            // DELETE /rbac/roles/{id}
+	"rbac:list-query-sets":         {Min: session.AssuranceStrong},                            // GET /rbac/query-sets and /query-sets/kinds
+	"rbac:read-query-set":          {Min: session.AssuranceStrong},                            // GET /rbac/query-sets/{id}
+	"rbac:create-query-set":        {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/query-sets
+	"rbac:update-query-set":        {Min: session.AssuranceStrong, RequireUserPresence: true}, // PUT  /rbac/query-sets/{id}
+	"rbac:delete-query-set":        {Min: session.AssuranceStrong, RequireUserPresence: true}, // DELETE /rbac/query-sets/{id}
+	"rbac:assign-role":             {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /rbac/subjects/{id}/roles
+	"rbac:revoke-role":             {Min: session.AssuranceStrong},                            // DELETE /rbac/subjects/{id}/roles/{role_id}
+	"api-key:create":               {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /api-keys
+	"api-key:delete":               {Min: session.AssuranceStrong},                            // DELETE /api-keys/{id}
+	"registration:create-token":    {Min: session.AssuranceStrong},                            // POST /registration/tokens
+	"registration:delete-token":    {Min: session.AssuranceStrong},                            // DELETE /registration/tokens/{token}
+	"registration:revoke-token":    {Min: session.AssuranceStrong},                            // POST /registration/tokens/{token}/revoke
+	"registration:rotate-token":    {Min: session.AssuranceStrong},                            // POST /registration/tokens/{tenant_id}/rotate
+	"registration:approve":         {Min: session.AssuranceStrong},                            // POST /registration/{id}/approve + approve-all
+	"registration:manage-ip-trust": {Min: session.AssuranceStrong},                            // POST + DELETE /registration/ip-trust
+	"tenant:create":                {Min: session.AssuranceStrong},                            // POST /tenants
+	"tenant:delete":                {Min: session.AssuranceStrong},                            // POST /tenants/{id}/delete, DELETE /tenants/{id}/delete (Issue #3182)
+	"tenant:approve-delete":        {Min: session.AssuranceStrong, RequireUserPresence: true}, // POST /tenants/{id}/delete/approve (Issue #3182)
+	"notification:configure":       {Min: session.AssuranceStrong},                            // GET/PUT/POST /notifications/email... (Issue #4710)
+	"notification:configure-msp":   {Min: session.AssuranceStrong},                            // GET/PUT/DELETE /tenants/{id}/email-sender (Issue #6243)
+	"report:manage":                {Min: session.AssuranceStrong},                            // POST/DELETE /reports/custom-templates, POST /reports/custom-templates/{id}/share
+	// tenant:update: PUT /tenants/{id}/admin-contacts takes a presence tap; the tenant update itself, PUT /tenants/{id}, does not.
+	"tenant:update":                       {Min: session.AssuranceStrong, RequireUserPresence: true, PresenceExemptRoutes: []string{"PUT /api/v1/tenants/{id}"}},
 	"tenant:manage":                       {Min: session.AssuranceStrong},                            // POST /tenants/{id}/suspend, POST /tenants/{id}/config-source/test
 	"tenant:crossing-grant":               {Min: session.AssuranceStrong},                            // POST /tenants/{id}/access-grants
 	"tenant:crossing-end":                 {Min: session.AssuranceStrong},                            // DELETE /tenants/{id}/access-grants/{crossing_id}
