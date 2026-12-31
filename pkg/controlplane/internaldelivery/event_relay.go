@@ -193,7 +193,7 @@ func (c *ClusterAwareSender) relayToPeers(ctx context.Context, batch []relayItem
 	if !ok {
 		return
 	}
-	addrs := lister.PeerDeliveryAddrs()
+	addrs := lister.PeerDeliveryAddrs(ctx)
 	nodeIDs := make([]string, 0, len(addrs))
 	for nodeID := range addrs {
 		if nodeID != c.localNodeID {

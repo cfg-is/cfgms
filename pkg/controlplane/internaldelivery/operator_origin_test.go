@@ -6,6 +6,7 @@ package internaldelivery
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"net"
 	"sync"
 	"testing"
@@ -71,7 +72,7 @@ func startOriginPeer(t *testing.T, ca *peerAuthCA, stewardID string) (string, *o
 	reg := registry.NewRegistry()
 	require.NoError(t, reg.Register(&registry.StewardConnection{StewardID: stewardID, Sender: fakeSender{}, ConnectedAt: time.Now()}))
 
-	authorizer := NewPeerAuthorizer(func() []string { return []string{"node-a", "node-b"} }, logging.NewNoopLogger())
+	authorizer := NewPeerAuthorizer(nodesOf("node-a", "node-b"), logging.NewNoopLogger()).WithNodeCA(ca.ca.IsSigningCA)
 	handler := NewServer(reg, capture, logging.NewNoopLogger())
 	handler.SetPeerAuthorizer(authorizer)
 
@@ -109,7 +110,7 @@ func originCmd(id string) *controlplaneTypes.SignedCommand {
 func TestClusterAwareSender_OperatorOriginSurvivesForwarding(t *testing.T) {
 	ca := newPeerAuthCA(t)
 	addr, capture := startOriginPeer(t, ca, "steward-remote")
-	sender := originSender(t, addr, ca.clientTLS(t, "node-a", "CFGMS", nil))
+	sender := originSender(t, addr, ca.nodeTLS(t, "node-a"))
 
 	opCtx := controlplaneInterfaces.WithOperatorOrigin(context.Background(), "alice")
 	require.NoError(t, sender.SendCommand(opCtx, originCmd("marked")))
@@ -124,7 +125,7 @@ func TestClusterAwareSender_OperatorOriginSurvivesForwarding(t *testing.T) {
 func TestClusterAwareSender_FanOutForwardsOperatorOrigin(t *testing.T) {
 	ca := newPeerAuthCA(t)
 	addr, capture := startOriginPeer(t, ca, "steward-remote")
-	sender := originSender(t, addr, ca.clientTLS(t, "node-a", "CFGMS", nil))
+	sender := originSender(t, addr, ca.nodeTLS(t, "node-a"))
 
 	opCtx := controlplaneInterfaces.WithOperatorOrigin(context.Background(), "alice")
 	result, err := sender.FanOutCommand(opCtx, originCmd("fan"), []string{"steward-remote"})
@@ -134,14 +135,60 @@ func TestClusterAwareSender_FanOutForwardsOperatorOrigin(t *testing.T) {
 	assert.Equal(t, "alice", capture.snapshot()[0].principal)
 }
 
-// A caller holding a steward or admin certificate cannot supply the marker.
-func TestDeliverCommand_StewardOrAdminCertificateCannotSupplyOperatorOrigin(t *testing.T) {
+// The command of a caller without the cluster node marker is delivered, without the
+// operator origin.
+func TestDeliverCommand_OperatorOriginNeedsTheClusterNodeMarker(t *testing.T) {
+	ca := newPeerAuthCA(t)
+	addr, capture := startOriginPeer(t, ca, "steward-remote")
+	opCtx := controlplaneInterfaces.WithOperatorOrigin(context.Background(), "alice")
+
+	for _, tc := range []struct {
+		name      string
+		clientTLS *tls.Config
+		want      originSeen
+	}{
+		{"no marker", ca.clientTLS(t, "node-a", "CFGMS", nil), originSeen{commandID: "no marker"}},
+		{"node marker", ca.nodeTLS(t, "node-a"), originSeen{commandID: "node marker", principal: "alice", marked: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, originSender(t, addr, tc.clientTLS).SendCommand(opCtx, originCmd(tc.name)))
+
+			seen := capture.snapshot()
+			require.NotEmpty(t, seen)
+			assert.Equal(t, tc.want, seen[len(seen)-1])
+		})
+	}
+}
+
+// A marked certificate whose name is not that of a cluster node is refused.
+func TestDeliverCommand_MarkedCertificateOfAnUnknownNode(t *testing.T) {
 	ca := newPeerAuthCA(t)
 	addr, capture := startOriginPeer(t, ca, "steward-remote")
 
+	_, err := callDelivery(t, addr, ca.nodeTLS(t, "node-x"))
+
+	assert.Equal(t, codes.PermissionDenied, status.Code(err))
+	assert.Empty(t, capture.snapshot())
+}
+
+// The certificate of an operator or a steward is refused, also with the name of a node
+// and the cluster node marker.
+func TestDeliverCommand_RefusesTheCertificateOfAnOperatorOrASteward(t *testing.T) {
+	ca := newPeerAuthCA(t)
+	addr, capture := startOriginPeer(t, ca, "steward-remote")
+
+	node := func(also func(*x509.Certificate)) *tls.Config {
+		return ca.clientTLS(t, "node-b", "CFGMS", func(template *x509.Certificate) {
+			cert.SetClusterNodeMarker(template)
+			also(template)
+		})
+	}
 	for name, clientTLS := range map[string]*tls.Config{
-		"steward": ca.clientTLS(t, "node-b", StewardCertOrganization, nil),
-		"admin":   ca.clientTLS(t, "node-b", "CFGMS", cert.SetAdminMarker),
+		"steward":         ca.clientTLS(t, "node-b", StewardCertOrganization, cert.SetClusterNodeMarker),
+		"admin":           node(cert.SetAdminMarker),
+		"root scope":      node(cert.SetRootScopeMarker),
+		"payload signing": node(cert.SetPayloadSigningMarker),
+		"account binding": node(func(template *x509.Certificate) { require.NoError(t, cert.SetAccountBinding(template, "acct-1")) }),
 	} {
 		t.Run(name, func(t *testing.T) {
 			conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(clientTLS)))
@@ -179,7 +226,7 @@ func TestServer_DeliverCommand_DoesNotRestoreMarkerWithoutPeerAuthorization(t *t
 
 	// An authorizer is bound but the call carries no verified peer certificate.
 	withAuthorizer := NewServer(reg, capture, logging.NewNoopLogger())
-	withAuthorizer.SetPeerAuthorizer(NewPeerAuthorizer(func() []string { return []string{"node-a"} }, logging.NewNoopLogger()))
+	withAuthorizer.SetPeerAuthorizer(NewPeerAuthorizer(nodesOf("node-a"), logging.NewNoopLogger()))
 	_, err = withAuthorizer.DeliverCommand(context.Background(), req)
 	require.NoError(t, err)
 

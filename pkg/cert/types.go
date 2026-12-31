@@ -298,6 +298,12 @@ type Certificate struct {
 	ClientID string
 }
 
+// ChainPEM returns the certificate followed by its IssuerChainPEM. This is what a TLS peer
+// needs that trusts only the root.
+func (c *Certificate) ChainPEM() []byte {
+	return append(append([]byte{}, c.CertificatePEM...), c.IssuerChainPEM...)
+}
+
 // CertificateInfo contains certificate information without sensitive data
 type CertificateInfo struct {
 	// Certificate type

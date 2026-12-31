@@ -71,6 +71,11 @@ func newDeliveryHandler(t *testing.T) *internaldelivery.Server {
 	return internaldelivery.NewServer(registry.NewRegistry(), controlPlane, logging.NewNoopLogger())
 }
 
+// nodesOf is a NodeIDSource with these nodes.
+func nodesOf(ids ...string) internaldelivery.NodeIDSource {
+	return func(context.Context) ([]string, error) { return ids, nil }
+}
+
 // deliveryClientTLS mints a client certificate from certMgr's CA and returns a
 // client TLS config presenting it. commonName carries the caller identity the
 // PeerAuthorizer checks; organization distinguishes a steward leaf
@@ -139,7 +144,7 @@ func TestServerStart_RejectsUnsafeDeliveryListenAddr(t *testing.T) {
 	server := newDeliveryListenerServer(t, certMgr)
 	metricsAddr := server.cfg.MetricsListenAddr
 
-	server.SetDeliveryHandler(newDeliveryHandler(t), "0.0.0.0:19099", func() []string { return []string{"node-a"} })
+	server.SetDeliveryHandler(newDeliveryHandler(t), "0.0.0.0:19099", nodesOf("node-a"))
 
 	err := server.Start()
 
@@ -164,7 +169,7 @@ func TestServerStart_FailsWhenDeliveryListenerCannotBind(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = occupied.Close() }()
 
-	server.SetDeliveryHandler(newDeliveryHandler(t), occupied.Addr().String(), func() []string { return []string{"node-a"} })
+	server.SetDeliveryHandler(newDeliveryHandler(t), occupied.Addr().String(), nodesOf("node-a"))
 
 	err = server.Start()
 
@@ -189,7 +194,7 @@ func TestServerStartClose_DeliveryListenerServesAuthorizedPeersOnly(t *testing.T
 	deliveryListener := bindLoopbackListener(t)
 	deliveryAddr := deliveryListener.Addr().String()
 	server.SetDeliveryListener(deliveryListener)
-	server.SetDeliveryHandler(newDeliveryHandler(t), deliveryAddr, func() []string { return []string{"node-peer"} })
+	server.SetDeliveryHandler(newDeliveryHandler(t), deliveryAddr, nodesOf("node-peer"))
 
 	require.NoError(t, server.Start())
 	require.NotNil(t, server.deliveryGRPCServer, "Start must publish the delivery gRPC server")
@@ -247,13 +252,13 @@ func TestServerClose_DeliveryGracefulStopHonoursContext(t *testing.T) {
 	deliveryListener := bindLoopbackListener(t)
 	deliveryAddr := deliveryListener.Addr().String()
 	server.SetDeliveryListener(deliveryListener)
-	server.SetDeliveryHandler(newDeliveryHandler(t), deliveryAddr, func() []string {
+	server.SetDeliveryHandler(newDeliveryHandler(t), deliveryAddr, func(context.Context) ([]string, error) {
 		select {
 		case entered <- struct{}{}:
 		default:
 		}
 		<-release
-		return []string{"node-peer"}
+		return []string{"node-peer"}, nil
 	})
 
 	require.NoError(t, server.Start())
@@ -296,4 +301,35 @@ func TestServerClose_DeliveryGracefulStopHonoursContext(t *testing.T) {
 	case <-time.After(15 * time.Second):
 		t.Fatal("the held delivery RPC never completed after being released")
 	}
+}
+
+// With an imported intermediate CA, the listener as Start builds it and a node that calls
+// it trust only the offline root, so each sends the intermediate with its certificate.
+func TestServerStart_DeliveryListenerWithAnImportedIntermediate(t *testing.T) {
+	certMgr := newTestIntermediateCertManager(t)
+	server := newDeliveryListenerServer(t, certMgr)
+	deliveryListener := bindLoopbackListener(t)
+	addr := deliveryListener.Addr().String()
+	server.SetDeliveryListener(deliveryListener)
+	server.SetDeliveryHandler(newDeliveryHandler(t), addr, nodesOf("node-peer"))
+	require.NoError(t, server.Start())
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		assert.NoError(t, server.Close(ctx))
+	})
+
+	leaf, err := certMgr.GenerateUnstoredClientCertificate(&cert.ClientCertConfig{
+		CommonName: "node-peer", ValidityDays: 1, TemplateModifier: cert.SetClusterNodeMarker,
+	})
+	require.NoError(t, err)
+	rootPEM, err := certMgr.GetCACertificate()
+	require.NoError(t, err)
+	clientTLS, err := cert.CreateClientTLSConfig(leaf.ChainPEM(), leaf.PrivateKeyPEM, rootPEM, "localhost", tls.VersionTLS13)
+	require.NoError(t, err)
+
+	resp, err := deliverCommandAs(t, addr, clientTLS, "steward-not-here")
+
+	require.NoError(t, err)
+	assert.True(t, resp.GetNotConnected())
 }

@@ -952,6 +952,9 @@ func (s *Server) writeFleetQueryError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errQuestionBusy):
 		s.writeErrorResponse(w, http.StatusServiceUnavailable,
 			"Too many questions are running on this controller, try again in a few seconds", "QUERY_BUSY")
+	case errors.Is(err, osquerymodule.ErrCheckFailed):
+		s.writeErrorResponse(w, http.StatusServiceUnavailable,
+			"The query could not be checked, try again", "QUERY_NOT_CHECKED")
 	case errors.Is(err, errQuestionNotAudited):
 		s.writeErrorResponse(w, http.StatusServiceUnavailable,
 			"The question could not be recorded, so nothing was asked", "AUDIT_UNAVAILABLE")
