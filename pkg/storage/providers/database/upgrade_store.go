@@ -48,7 +48,7 @@ func NewDatabaseUpgradeStore(db *sql.DB, _ map[string]interface{}) (*DatabaseUpg
 const upgradeColumns = `id, steward_id, tenant_id, version, platform, arch, sha256, status,
 	initiated_by_subject, initiated_by_tenant, initiated_by_auth_method,
 	publisher, signature_digest, bundle_signature,
-	created_at, operation_nonce, dispatched_at, completed_at, error_message`
+	created_at, operation_nonce, dispatched_at, completed_at, error_message, previous_version`
 
 // CreateUpgrade implements business.UpgradeStore. A record without a bundle
 // signature is refused: the publisher-signature provenance cannot be added later.
@@ -75,12 +75,13 @@ func (s *DatabaseUpgradeStore) CreateUpgrade(ctx context.Context, record *busine
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO cfgms_upgrade_records
 			(`+upgradeColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19)`,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)`,
 		record.ID, record.StewardID, record.TenantID, record.Version, record.Platform, record.Arch,
 		record.SHA256, string(record.Status),
 		record.InitiatedBy.Subject, record.InitiatedBy.TenantID, record.InitiatedBy.AuthMethod,
 		record.Publisher, record.SignatureDigest, record.BundleSignature,
 		record.CreatedAt, nonce, record.DispatchedAt, record.CompletedAt, record.ErrorMessage,
+		record.PreviousVersion,
 	); err != nil {
 		var pqErr *pq.Error
 		if errors.As(err, &pqErr) && pqErr.Code == pgUniqueViolation {
@@ -99,7 +100,8 @@ func scanUpgrade(row rowScanner) (*business.UpgradeRecord, error) {
 		&status,
 		&r.InitiatedBy.Subject, &r.InitiatedBy.TenantID, &r.InitiatedBy.AuthMethod,
 		&r.Publisher, &r.SignatureDigest, &r.BundleSignature,
-		&r.CreatedAt, &r.OperationNonce, &r.DispatchedAt, &completed, &r.ErrorMessage); err != nil {
+		&r.CreatedAt, &r.OperationNonce, &r.DispatchedAt, &completed, &r.ErrorMessage,
+		&r.PreviousVersion); err != nil {
 		return nil, err
 	}
 	r.Status = business.UpgradeStatus(status)

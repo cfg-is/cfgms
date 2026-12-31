@@ -66,6 +66,13 @@ type UpgradeRecord struct {
 	// Version is the target binary version.
 	Version string
 
+	// PreviousVersion is the version the steward reported running when the record
+	// was created. It is empty when the steward reported none, or none that is a
+	// valid binary version, and on records created before the field existed. It is left
+	// out of JSON because the upgrade status route writes this record as its answer, and
+	// that answer does not carry it.
+	PreviousVersion string `json:"-"`
+
 	// Platform is the target OS platform (e.g. "linux", "windows").
 	Platform string
 
