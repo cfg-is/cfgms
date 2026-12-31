@@ -15,6 +15,7 @@
  * value — never dangerouslySetInnerHTML.
  */
 import { useState } from 'react'
+import { Link } from 'react-router'
 import { apiFetch } from '../api/client.ts'
 import {
   entryKey,
@@ -357,6 +358,9 @@ export default function WorkflowListView() {
             >
               {showApprovals ? 'Close library approvals' : 'Library approvals'}
             </button>
+            <Link to="/workflows/triggers" className="wf-btn-secondary" data-testid="all-triggers-link">
+              All triggers
+            </Link>
             <button
               type="button"
               className="wf-btn-secondary"
