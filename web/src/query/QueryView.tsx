@@ -46,6 +46,13 @@ const operatorLabels = new Map([
 const sourceLabels = new Map([
   ['stored', 'Stored facts'],
   ['live', 'Live'],
+  ['mixed', 'Live and stored facts'],
+])
+
+const sourceHints = new Map([
+  ['stored', 'Answered from stored facts.'],
+  ['live', 'Answered live by the connected devices.'],
+  ['mixed', 'Answered live or from stored facts, by platform.'],
 ])
 
 /** The devices listed under the table. An 'answered' one is listed when it has no rows. */
@@ -98,6 +105,7 @@ const queryStyles = `
 .fq-group li{display:flex;flex-wrap:wrap;gap:4px 14px;padding:6px 0;font-size:12.5px;color:var(--text-secondary);overflow-wrap:anywhere;}
 .fq-group li + li{border-top:1px solid var(--border);}
 .fq-pad{padding:10px 16px;}
+.fq-note{margin:0;padding:0 16px 10px;overflow-wrap:anywhere;}
 @media (max-width:780px){
   .fq-filter{grid-template-columns:1fr;}
   .fq-form .fq-kind{max-width:none;}
@@ -303,8 +311,7 @@ function KindFields({ kinds, kind, operators, filters, onKind, onFilters }: {
           ))}
         </select>
         <span className="fq-hint">
-          {kind.description}{' '}
-          {kind.source === 'live' ? 'Answered live by the connected devices.' : 'Answered from stored facts.'}
+          {kind.description} {sourceHints.get(kind.source)}
         </span>
       </div>
 
@@ -564,6 +571,11 @@ export default function QueryView() {
           </div>
           {state.phase === 'done' && (
             <>
+              {state.answer.notes.map((note, i) => (
+                <p className="fq-hint fq-note" key={i}>
+                  {note}
+                </p>
+              ))}
               {state.answer.devices.length === 0 && (
                 <div className="notice">
                   <h3>No devices matched</h3>

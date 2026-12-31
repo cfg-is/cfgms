@@ -247,6 +247,28 @@ describe('QueryView answer', () => {
     expect(within(group('Failed')).queryByText('bad', { exact: true })).toBeNull()
   })
 
+  it('shows the source of a mixed answer and its notes', async () => {
+    const note = 'Windows: the list holds the programs installed for the whole machine. <b>not markup</b>'
+    serve(() => answer([device('a', 'answered', { source: 'stored', rows: [row] })], { source: 'mixed', notes: [note] }))
+    renderView()
+    await ask()
+    expect(await screen.findByText(/^Live and stored facts · asked/)).toBeInTheDocument()
+    expect(screen.getByText(note)).toBeInTheDocument()
+  })
+
+  it('says how a mixed kind is answered', async () => {
+    const software = { name: 'software', description: 'Installed software.', source: 'mixed', columns: columns('name') }
+    serve(
+      () => answer([]),
+      () => jsonResponse(200, envelope({ ...kinds, kinds: [software] })),
+    )
+    renderView()
+    await screen.findByLabelText('Fact kind')
+    expect(
+      screen.getByText(/Installed software\. Answered live or from stored facts, by platform\./),
+    ).toBeInTheDocument()
+  })
+
   it('renders 200 rows at a time', async () => {
     serve(() => answer([device('a', 'answered', { rows: Array.from({ length: 450 }, () => row) })]))
     renderView()

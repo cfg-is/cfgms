@@ -76,6 +76,8 @@ export interface Answer {
   columns: string[]
   askedAt: string
   unknownIds: number
+  /** What the controller says the rows do not hold. */
+  notes: string[]
   devices: DeviceAnswer[]
 }
 
@@ -145,6 +147,7 @@ export function parseAnswer(data: unknown): Answer {
     columns: strings(payload.columns),
     askedAt: str(payload.asked_at),
     unknownIds: typeof unknown === 'number' && unknown > 0 ? unknown : 0,
+    notes: strings(payload.notes),
     devices: payload.devices.map(parseDevice),
   }
 }
