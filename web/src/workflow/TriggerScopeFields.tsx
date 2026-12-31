@@ -11,7 +11,7 @@
  *
  * The rule: the fields never show a scope or authority different from the one sent.
  * effectiveScopeAuthority computes what is sent; the fields render exactly that.
- * A stored scope the chooser cannot edit (no tenant list here, a root-only user, a
+ * A stored scope other than own that the chooser cannot edit (no tenant list, a root-only user, a
  * mode this console does not know) is shown read-only and sent unchanged.
  *
  * Security A9.1: tenant labels, grant names and IDs are rendered as JSX text only.
@@ -28,7 +28,7 @@ export const GRANT_HELP =
 const ROOT_ONLY =
   'From the root tenant, or with a root-scoped account, a trigger runs only in its own tenant.'
 const READ_ONLY_SCOPE =
-  "Where this trigger runs can be changed from the workflow's Schedule tab in the workflow list."
+  'Where this trigger runs is kept as it is. To change it, use the Triggers page (All triggers in the workflow list); that needs the list of your tenants.'
 const GRANTS_UNAVAILABLE = 'The automation grants could not be listed, so the trigger runs as you.'
 const GRANT_CHECKING = 'The automation grant is still being checked. Wait a moment, then save.'
 const GRANTS_UNCHECKED = 'Automation grants could not be read. The trigger stays bound to its current grant.'
@@ -56,7 +56,7 @@ export const DEFAULT_SCOPE_AUTHORITY: ScopeAuthority = { scope: { mode: 'own' },
 export interface TenantChooser {
   /** Tenants below the user's own; empty with `available` true offers only this tenant. */
   options: RunTenantOption[]
-  /** False without a tenant list here (the builder) or for a root-only user. */
+  /** False when the caller has no tenant list to offer (the builder, a failed read) or for a root-only user. */
   available: boolean
   /** The tenant list is still loading: the control and the save wait. */
   loading: boolean
@@ -216,9 +216,11 @@ export default function TriggerScopeFields({
   const editable = scopeEditable(value, chooser)
   const sent = effectiveScopeAuthority(value, chooser)
   const missing = missingTenants(value, chooser)
-  const canChoose = editable && chooser.options.length > 0
-  const readOnly = !chooser.loading && !editable && value.scope.mode !== 'own'
   const mode = sent.scope.mode
+  const canChoose = editable && chooser.options.length > 0
+  // The stored mode is offered also when no tenant is below, so the select names it.
+  const offers = (m: string) => canChoose || (editable && mode === m)
+  const readOnly = !chooser.loading && !editable && value.scope.mode !== 'own'
   const chosen = new Set(sent.scope.tenants ?? [])
   const encoded =
     mode === 'clients' ? encodeRunIn({ kind: 'all' }) : mode === 'tenants' ? encodeRunIn({ kind: 'chosen' }) : ''
@@ -256,7 +258,7 @@ export default function TriggerScopeFields({
               {scopeText(value.scope)}
             </span>
             <span className="mut" data-testid={`${testPrefix}-runs-in-readonly-help`}>
-              {READ_ONLY_SCOPE}
+              {rootOnly ? ROOT_ONLY : READ_ONLY_SCOPE}
             </span>
           </>
         ) : (
@@ -268,8 +270,8 @@ export default function TriggerScopeFields({
             data-testid={`${testPrefix}-runs-in-select`}
           >
             <option value="">{chooser.loading ? 'Loading tenants…' : 'This tenant'}</option>
-            {canChoose && <option value={encodeRunIn({ kind: 'all' })}>All client tenants</option>}
-            {canChoose && <option value={encodeRunIn({ kind: 'chosen' })}>Chosen tenants…</option>}
+            {offers('clients') && <option value={encodeRunIn({ kind: 'all' })}>All client tenants</option>}
+            {offers('tenants') && <option value={encodeRunIn({ kind: 'chosen' })}>Chosen tenants…</option>}
           </select>
         )}
         {rootOnly && !readOnly && (
