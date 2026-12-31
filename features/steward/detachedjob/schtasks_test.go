@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 CFGMS Contributors
 
-package launcherupdate
+package detachedjob
 
 import (
-	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -16,12 +15,22 @@ import (
 
 // These tests pin the exact schtasks.exe argument vectors and the parsing of
 // its output. They are pure functions, so they run on every OS; the Windows
-// spawner that executes them is exercised for real in
-// mechanism_windows_test.go.
+// operations that execute them is exercised for real in
+// features/steward/launcherupdate (mechanism_windows_test.go).
 
-const testTask = `\CFGMS\LauncherGuard`
+const testTask = `\Acme\Collector`
 
-const testGuardExe = `C:\Program Files\CFGMS\versions\1.2.3\cfgms-steward.exe`
+const testExe = `C:\Program Files\Acme\releases\2.0\acme-collector.exe`
+
+// otherJob is a job that shares no name, path, argument or limit with the
+// launcher guard.
+func otherJob(exe string) Job {
+	return Job{
+		SystemdUnit: "acme-collector", LaunchdLabel: "com.acme.collector", WindowsTask: testTask,
+		Description: "Acme collector", Exe: exe, Subcommand: "collect-run", After: "network-online.target",
+		NoRestartExit: 64, TimeLimit: "PT2H", TempPrefix: ".acme-collector-",
+	}
+}
 
 func TestSchtasksArgs_ExactArgv(t *testing.T) {
 	xmlPath := `C:\Program Files\CFGMS\launchers\guard-task.xml`
@@ -45,8 +54,8 @@ func decodeUTF16LE(t *testing.T, raw []byte) string {
 	return string(utf16.Decode(u))
 }
 
-func TestGuardTaskXML_Content(t *testing.T) {
-	raw, err := guardTaskXML(testGuardExe)
+func TestTaskXML_Content(t *testing.T) {
+	raw, err := otherJob(testExe).TaskXML()
 	require.NoError(t, err)
 	doc := decodeUTF16LE(t, raw)
 	assert.True(t, strings.HasPrefix(doc, `<?xml version="1.0" encoding="UTF-16"?>`), doc)
@@ -63,60 +72,60 @@ func TestGuardTaskXML_Content(t *testing.T) {
 	assert.Equal(t, "true", s.AllowHardTerminate)
 	assert.Equal(t, "false", s.StartWhenAvailable)
 	assert.Equal(t, "true", s.AllowStartOnDemand)
-	assert.Equal(t, "PT30M", s.ExecutionTimeLimit)
-	assert.Equal(t, testGuardExe, task.Actions.Exec.Command)
-	assert.Equal(t, GuardSubcommand, task.Actions.Exec.Arguments)
-	assert.Equal(t, "true", task.Triggers.Boot.Enabled, "a boot trigger starts the guard again after a reboot while the change is pending")
+	assert.Equal(t, "PT2H", s.ExecutionTimeLimit)
+	assert.Equal(t, testExe, task.Actions.Exec.Command)
+	assert.Equal(t, "collect-run", task.Actions.Exec.Arguments)
+	assert.Equal(t, "true", task.Triggers.Boot.Enabled, "a boot trigger runs the job again after a reboot while it is registered")
 	assert.Equal(t, 1, strings.Count(doc, "<BootTrigger>"), "the boot trigger is the only trigger")
 	for _, other := range []string{"<LogonTrigger", "<TimeTrigger", "<CalendarTrigger", "<EventTrigger", "<IdleTrigger", "<RegistrationTrigger", "<SessionStateChangeTrigger"} {
 		assert.NotContains(t, doc, other)
 	}
-	assert.NotContains(t, doc, "RestartOnFailure", "Task Scheduler never restarts a guard that failed: exit status 78 must not loop")
-	assert.NotContains(t, doc, "<Delay>", "the boot trigger starts the guard at once")
+	assert.NotContains(t, doc, "RestartOnFailure", "Task Scheduler never restarts a job that failed: a failing job must not loop")
+	assert.NotContains(t, doc, "<Delay>", "the boot trigger runs the job at once")
 }
 
-func TestGuardTaskXML_EscapesCommand(t *testing.T) {
-	raw, err := guardTaskXML(`C:\a&b<c\cfgms-steward.exe`)
+func TestTaskXML_EscapesCommand(t *testing.T) {
+	raw, err := otherJob(`C:\a&b<c\cfgms-steward.exe`).TaskXML()
 	require.NoError(t, err)
 	doc := decodeUTF16LE(t, raw)
 	assert.Contains(t, doc, `C:\a&amp;b&lt;c\cfgms-steward.exe`)
 }
 
-func TestVerifyGuardTask(t *testing.T) {
-	raw, err := guardTaskXML(testGuardExe)
+func TestVerifyTaskXML(t *testing.T) {
+	raw, err := otherJob(testExe).TaskXML()
 	require.NoError(t, err)
 	// schtasks /Query /XML may print UTF-16 (as written) or 8-bit text that
 	// still declares UTF-16; both must verify.
-	require.NoError(t, verifyGuardTask(raw, testGuardExe))
-	require.NoError(t, verifyGuardTask([]byte(decodeUTF16LE(t, raw)), testGuardExe))
+	require.NoError(t, otherJob(testExe).VerifyTaskXML(raw))
+	require.NoError(t, otherJob(testExe).VerifyTaskXML([]byte(decodeUTF16LE(t, raw))))
 
-	assert.Error(t, verifyGuardTask(raw, `C:\Program Files\CFGMS\versions\9\cfgms-steward.exe`), "another command")
+	assert.Error(t, otherJob(`C:\Program Files\CFGMS\versions\9\cfgms-steward.exe`).VerifyTaskXML(raw), "another command")
 	other := strings.Replace(decodeUTF16LE(t, raw), "S-1-5-18", "S-1-5-21-1-2-3-1001", 1)
-	assert.Error(t, verifyGuardTask([]byte(other), testGuardExe), "another principal")
-	args := strings.Replace(decodeUTF16LE(t, raw), "<Arguments>launcher-guard</Arguments>", "<Arguments>x</Arguments>", 1)
-	assert.Error(t, verifyGuardTask([]byte(args), testGuardExe), "other arguments")
-	assert.Error(t, verifyGuardTask([]byte("ERROR: not xml"), testGuardExe))
-	assert.Error(t, verifyGuardTask(nil, testGuardExe))
+	assert.Error(t, otherJob(testExe).VerifyTaskXML([]byte(other)), "another principal")
+	args := strings.Replace(decodeUTF16LE(t, raw), "<Arguments>collect-run</Arguments>", "<Arguments>x</Arguments>", 1)
+	assert.Error(t, otherJob(testExe).VerifyTaskXML([]byte(args)), "other arguments")
+	assert.Error(t, otherJob(testExe).VerifyTaskXML([]byte("ERROR: not xml")))
+	assert.Error(t, otherJob(testExe).VerifyTaskXML(nil))
 }
 
-// The guard task's trigger and instance policy as xml.MarshalIndent writes
-// them in guardTaskXML.
+// The task's trigger and instance policy as xml.MarshalIndent writes
+// them in Job.TaskXML.
 const (
 	bootEnabled   = "<BootTrigger>\n      <Enabled>true</Enabled>"
 	triggersBlock = "<Triggers>\n    " + bootEnabled + "\n    </BootTrigger>\n  </Triggers>"
 	ignoreNew     = "<MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>"
-	guardSD       = "<SecurityDescriptor>" + guardTaskSecurityDescriptor + "</SecurityDescriptor>"
+	guardSD       = "<SecurityDescriptor>" + taskSecurityDescriptor + "</SecurityDescriptor>"
 )
 
-// TestVerifyGuardTask_RejectsBypasses: a registration that would run anything
-// besides the guard, as anyone but SYSTEM, at any other time than at boot and
+// TestVerifyTaskXML_RejectsBypasses: a registration that would run anything
+// besides the job, as anyone but SYSTEM, at any other time than at boot and
 // on demand, without its boot trigger, that Task Scheduler would restart after
-// a failure, that would end a running guard or run a second one when it is
+// a failure, that would end a running instance or run a second one when it is
 // started again (any instance policy but IgnoreNew), or whose security
 // descriptor lets anyone but SYSTEM and Administrators read or change it is
 // refused.
-func TestVerifyGuardTask_RejectsBypasses(t *testing.T) {
-	raw, err := guardTaskXML(testGuardExe)
+func TestVerifyTaskXML_RejectsBypasses(t *testing.T) {
+	raw, err := otherJob(testExe).TaskXML()
 	require.NoError(t, err)
 	doc := decodeUTF16LE(t, raw)
 	mutate := func(old, repl string) []byte {
@@ -140,12 +149,12 @@ func TestVerifyGuardTask_RejectsBypasses(t *testing.T) {
 		"no descriptor":      mutate(guardSD, ""),
 		"empty descriptor":   mutate(guardSD, "<SecurityDescriptor></SecurityDescriptor>"),
 		"two descriptors":    mutate(guardSD, guardSD+guardSD),
-		"users may read":     mutate(guardSD, sdElem(guardTaskSecurityDescriptor+"(A;;FR;;;BU)")),
+		"users may read":     mutate(guardSD, sdElem(taskSecurityDescriptor+"(A;;FR;;;BU)")),
 		"everyone":           mutate(guardSD, sdElem("D:(A;;FA;;;WD)")),
 		"no dacl":            mutate(guardSD, sdElem("O:BAG:SY")),
 		"null dacl":          mutate(guardSD, sdElem("D:NO_ACCESS_CONTROL")),
-		"owner users":        mutate(guardSD, sdElem("O:BU"+guardTaskSecurityDescriptor)),
-		"sacl":               mutate(guardSD, sdElem(guardTaskSecurityDescriptor+"S:(AU;FA;FA;;;WD)")),
+		"owner users":        mutate(guardSD, sdElem("O:BU"+taskSecurityDescriptor)),
+		"sacl":               mutate(guardSD, sdElem(taskSecurityDescriptor+"S:(AU;FA;FA;;;WD)")),
 		"inheriting dacl":    mutate(guardSD, sdElem("D:AI(A;;FA;;;SY)(A;;FA;;;BA)")),
 		"no registration":    mutate("<RegistrationInfo>", "<RegistrationInfo2>"),
 		"second principal":   mutate("</Principal>", `</Principal><Principal id="Other"><UserId>S-1-5-18</UserId></Principal>`),
@@ -157,101 +166,59 @@ func TestVerifyGuardTask_RejectsBypasses(t *testing.T) {
 	}
 	for name, out := range cases {
 		t.Run(name, func(t *testing.T) {
-			assert.Error(t, verifyGuardTask(out, testGuardExe))
+			assert.Error(t, otherJob(testExe).VerifyTaskXML(out))
 		})
 	}
 
-	assert.NoError(t, verifyGuardTask([]byte(doc+"\r\n"), testGuardExe), "trailing whitespace is fine")
+	assert.NoError(t, otherJob(testExe).VerifyTaskXML([]byte(doc+"\r\n")), "trailing whitespace is fine")
 }
 
 // sdElem is a RegistrationInfo SecurityDescriptor element holding sddl.
 func sdElem(sddl string) string { return "<SecurityDescriptor>" + sddl + "</SecurityDescriptor>" }
 
-// TestVerifyGuardTask_ToleratesExportForms: the export may quote the
+// TestVerifyTaskXML_ToleratesExportForms: the export may quote the
 // command or change its case, may name SYSTEM by account name (resolved to
 // S-1-5-18 on Windows only), and may print the security descriptor with
 // SYSTEM or Administrators as owner and group and a protected DACL.
-func TestVerifyGuardTask_ToleratesExportForms(t *testing.T) {
-	raw, err := guardTaskXML(testGuardExe)
+func TestVerifyTaskXML_ToleratesExportForms(t *testing.T) {
+	raw, err := otherJob(testExe).TaskXML()
 	require.NoError(t, err)
 	doc := decodeUTF16LE(t, raw)
 
-	quoted := strings.Replace(doc, "<Command>"+testGuardExe+"</Command>",
-		"<Command>&quot;"+strings.ToLower(testGuardExe)+"&quot;</Command>", 1)
+	quoted := strings.Replace(doc, "<Command>"+testExe+"</Command>",
+		"<Command>&quot;"+strings.ToLower(testExe)+"&quot;</Command>", 1)
 	require.NotEqual(t, doc, quoted)
-	assert.NoError(t, verifyGuardTask([]byte(quoted), testGuardExe), "quoted, lower-case command")
+	assert.NoError(t, otherJob(testExe).VerifyTaskXML([]byte(quoted)), "quoted, lower-case command")
 
 	named := strings.Replace(doc, "<UserId>S-1-5-18</UserId>", "<UserId>SYSTEM</UserId>", 1)
 	require.NotEqual(t, doc, named)
 	if runtime.GOOS == "windows" {
-		assert.NoError(t, verifyGuardTask([]byte(named), testGuardExe), "SYSTEM resolves to S-1-5-18")
+		assert.NoError(t, otherJob(testExe).VerifyTaskXML([]byte(named)), "SYSTEM resolves to S-1-5-18")
 	} else {
-		assert.Error(t, verifyGuardTask([]byte(named), testGuardExe), "only the SID is accepted off Windows")
+		assert.Error(t, otherJob(testExe).VerifyTaskXML([]byte(named)), "only the SID is accepted off Windows")
 	}
 	implicit := strings.Replace(doc, bootEnabled, "<BootTrigger>", 1)
 	require.NotEqual(t, doc, implicit)
-	assert.NoError(t, verifyGuardTask([]byte(implicit), testGuardExe), "a boot trigger without Enabled is enabled")
+	assert.NoError(t, otherJob(testExe).VerifyTaskXML([]byte(implicit)), "a boot trigger without Enabled is enabled")
 	selfClosing := strings.Replace(doc, triggersBlock, "<Triggers>\r\r\n    <BootTrigger />\r\r\n  </Triggers>", 1)
 	require.NotEqual(t, doc, selfClosing)
-	assert.NoError(t, verifyGuardTask([]byte(selfClosing), testGuardExe), "Windows exports an empty boot trigger as <BootTrigger />")
+	assert.NoError(t, otherJob(testExe).VerifyTaskXML([]byte(selfClosing)), "Windows exports an empty boot trigger as <BootTrigger />")
 	for _, sd := range []string{
-		"O:BAG:SY" + guardTaskSecurityDescriptor,
-		"O:SYG:S-1-5-18" + guardTaskSecurityDescriptor,
+		"O:BAG:SY" + taskSecurityDescriptor,
+		"O:SYG:S-1-5-18" + taskSecurityDescriptor,
 		"D:P(A;;FA;;;SY)(A;;FA;;;BA)",
-		" " + guardTaskSecurityDescriptor + "\n",
+		" " + taskSecurityDescriptor + "\n",
 	} {
 		exported := strings.Replace(doc, guardSD, sdElem(sd), 1)
 		require.NotEqual(t, doc, exported)
-		assert.NoError(t, verifyGuardTask([]byte(exported), testGuardExe), "descriptor %q", sd)
+		assert.NoError(t, otherJob(testExe).VerifyTaskXML([]byte(exported)), "descriptor %q", sd)
 	}
 	defaultPolicy := strings.Replace(doc, ignoreNew, "", 1)
 	require.NotEqual(t, doc, defaultPolicy)
-	assert.NoError(t, verifyGuardTask([]byte(defaultPolicy), testGuardExe), "no MultipleInstancesPolicy is IgnoreNew, the default")
+	assert.NoError(t, otherJob(testExe).VerifyTaskXML([]byte(defaultPolicy)), "no MultipleInstancesPolicy is IgnoreNew, the default")
 	users := strings.Replace(doc, "<UserId>S-1-5-18</UserId>", "<UserId>BUILTIN\\Users</UserId>", 1)
-	assert.Error(t, verifyGuardTask([]byte(users), testGuardExe), "another account")
-	other := strings.Replace(doc, "<Command>"+testGuardExe+"</Command>",
-		"<Command>&quot;"+testGuardExe+".x&quot;</Command>", 1)
-	assert.Error(t, verifyGuardTask([]byte(other), testGuardExe), "another command")
-}
-
-// testGuardRoot is a launcher root in the running OS's path syntax. The
-// validator never touches the disk; a literal root keeps the test free of
-// temp-dir names (8.3 short names with '~' on Windows runners).
-func testGuardRoot() string {
-	if runtime.GOOS == "windows" {
-		return `C:\Program Files\CFGMS`
-	}
-	return "/opt/cfgms"
-}
-
-func TestValidateWindowsGuardExe(t *testing.T) {
-	root := testGuardRoot()
-	versions := filepath.Join(root, "versions")
-	sep := string(filepath.Separator)
-	good := filepath.Join(versions, "1.2.3", "cfgms-steward.exe")
-	require.NoError(t, validateWindowsGuardExe(root, good))
-
-	bad := map[string]string{
-		"relative":            filepath.Join("versions", "1.2.3", "cfgms-steward.exe"),
-		"not clean":           versions + sep + "1.2.3" + sep + ".." + sep + "1.2.3" + sep + "cfgms-steward.exe",
-		"outside versions":    filepath.Join(root, "cfgms-steward.exe"),
-		"versions dir itself": versions,
-		"sibling prefix":      filepath.Join(root, "versionsX", "1", "cfgms-steward.exe"),
-		"quote":               filepath.Join(versions, `1"2`, "cfgms-steward.exe"),
-		"percent":             filepath.Join(versions, "%TEMP%", "cfgms-steward.exe"),
-		"too long":            filepath.Join(versions, strings.Repeat("a", 260), "cfgms-steward.exe"),
-		"ampersand":           filepath.Join(versions, "1&2", "cfgms-steward.exe"),
-		"tilde":               filepath.Join(versions, "1~2", "cfgms-steward.exe"),
-		"colon not drive":     filepath.Join(versions, "1:2", "cfgms-steward.exe"),
-		"stream":              filepath.Join(versions, "1", "cfgms-steward.exe:alt"),
-		"non-ascii":           filepath.Join(versions, "1é", "cfgms-steward.exe"),
-		"newline":             filepath.Join(versions, "1\n2", "cfgms-steward.exe"),
-		"empty":               "",
-	}
-	for name, exe := range bad {
-		t.Run(name, func(t *testing.T) {
-			assert.Error(t, validateWindowsGuardExe(root, exe))
-		})
-	}
-	assert.Error(t, validateWindowsGuardExe("", good), "an empty root never validates")
+	assert.Error(t, otherJob(testExe).VerifyTaskXML([]byte(users)), "another account")
+	other := strings.Replace(doc, "<Command>"+testExe+"</Command>",
+		"<Command>&quot;"+testExe+".x&quot;</Command>", 1)
+	assert.Error(t, otherJob(testExe).VerifyTaskXML([]byte(other)), "another command")
 }

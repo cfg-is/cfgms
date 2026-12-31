@@ -123,7 +123,7 @@ func TestSystemdSpawn_RegistersEnablesThenStarts(t *testing.T) {
 		"reset-failed cfgms-launcher-guard.service",
 		"start cfgms-launcher-guard.service",
 	}, systemctlCalls(t, calls))
-	want, err := guardUnitFile(s.root, exe)
+	want, err := s.job(exe).UnitFile()
 	require.NoError(t, err)
 	require.Equal(t, string(want), string(readFile(t, s.unitPath)))
 	info, err := os.Lstat(s.unitPath)
@@ -193,64 +193,6 @@ func TestSystemdSpawn_LockHeldChangesNothing(t *testing.T) {
 	require.True(t, fileGone(s.unitPath))
 }
 
-// TestSystemdRegistration_Remove: removal disables the unit, removes the unit
-// file and reloads systemd.
-func TestSystemdRegistration_Remove(t *testing.T) {
-	tool, calls := recordingSystemctl(t, "inactive", "")
-	unitPath := filepath.Join(t.TempDir(), guardServiceUnit)
-	writeFile(t, unitPath, []byte("[Unit]\n"))
-	r := systemdRegistration{systemctl: tool, unitPath: unitPath}
-	require.NoError(t, r.Remove(context.Background()))
-	require.True(t, fileGone(unitPath))
-	require.Equal(t, []string{"disable cfgms-launcher-guard.service", "daemon-reload"}, systemctlCalls(t, calls))
-}
-
-// TestSystemdRegistration_RemoveWithoutUnitFile: with the unit file already
-// gone (for example removed before a crash), removal still disables and
-// reloads. A disable that fails because there is no unit file is not an
-// error, and a boot symlink left without its unit file is removed.
-func TestSystemdRegistration_RemoveWithoutUnitFile(t *testing.T) {
-	calls := filepath.Join(t.TempDir(), "calls")
-	tool := stubTool(t, "systemctl", `echo "$*" >> '`+calls+`'
-case "$1" in
-disable) echo "Failed to disable unit: Unit file cfgms-launcher-guard.service does not exist." >&2; exit 1 ;;
-esac
-exit 0`)
-	dir := t.TempDir()
-	unitPath := filepath.Join(dir, guardServiceUnit)
-	wants := filepath.Join(dir, "multi-user.target.wants", guardServiceUnit)
-	require.NoError(t, os.MkdirAll(filepath.Dir(wants), 0o755))
-	require.NoError(t, os.Symlink(unitPath, wants))
-	r := systemdRegistration{systemctl: tool, unitPath: unitPath}
-	require.NoError(t, r.Remove(context.Background()))
-	require.Equal(t, []string{"disable cfgms-launcher-guard.service", "daemon-reload"}, systemctlCalls(t, calls))
-	require.True(t, fileGone(wants), "the dangling boot symlink is removed")
-
-	// A regular file at the symlink's place is not ours; it stays.
-	writeFile(t, wants, []byte("not a link"))
-	require.NoError(t, r.Remove(context.Background()))
-	require.FileExists(t, wants)
-}
-
-// TestSystemdRegistration_ReloadFailureIsReported: daemon-reload is not
-// optional; its failure is returned.
-func TestSystemdRegistration_ReloadFailureIsReported(t *testing.T) {
-	tool := stubTool(t, "systemctl", `[ "$1" = daemon-reload ] && { echo "Failed to reload daemon" >&2; exit 1; }; exit 0`)
-	r := systemdRegistration{systemctl: tool, unitPath: filepath.Join(t.TempDir(), guardServiceUnit)}
-	require.ErrorContains(t, r.Remove(context.Background()), "Failed to reload daemon")
-}
-
-// TestSystemdRegistration_DisableFailureKeepsTheUnitFile: when disable fails
-// the unit file stays, so a later removal can retry it.
-func TestSystemdRegistration_DisableFailureKeepsTheUnitFile(t *testing.T) {
-	tool := stubTool(t, "systemctl", `echo "Failed to connect to bus" >&2; exit 1`)
-	unitPath := filepath.Join(t.TempDir(), guardServiceUnit)
-	writeFile(t, unitPath, []byte("[Unit]\n"))
-	err := systemdRegistration{systemctl: tool, unitPath: unitPath}.Remove(context.Background())
-	require.ErrorContains(t, err, "Failed to connect to bus")
-	require.FileExists(t, unitPath)
-}
-
 // TestSystemdStop: StopGuard's path stops the unit (one that is not loaded is
 // already stopped), waits for guard.lock, removes the registration and resets
 // a failed state, so systemd keeps no stale failed entry of the guard. A
@@ -293,15 +235,4 @@ func TestSystemdWithdraw(t *testing.T) {
 	require.True(t, fileGone(s.unitPath))
 	require.Equal(t, []string{"stop cfgms-launcher-guard.service", "disable cfgms-launcher-guard.service", "daemon-reload",
 		"reset-failed cfgms-launcher-guard.service"}, systemctlCalls(t, calls)[before:])
-}
-
-// TestSystemdRegistration_RemovesLeftoverTemps: removal also deletes temp
-// files an interrupted unit file write left in the unit directory.
-func TestSystemdRegistration_RemovesLeftoverTemps(t *testing.T) {
-	tool, _ := recordingSystemctl(t, "inactive", "")
-	unitPath := filepath.Join(t.TempDir(), guardServiceUnit)
-	leftover := filepath.Join(filepath.Dir(unitPath), registrationTempPrefix+"42")
-	writeFile(t, leftover, []byte("partial"))
-	require.NoError(t, systemdRegistration{systemctl: tool, unitPath: unitPath}.Remove(context.Background()))
-	require.True(t, fileGone(leftover))
 }

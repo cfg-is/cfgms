@@ -312,3 +312,25 @@ func TestLinuxServiceStatus_RunningState(t *testing.T) {
 		})
 	}
 }
+
+func TestStartLinuxService(t *testing.T) {
+	asked := filepath.Join(t.TempDir(), "asked")
+	useFakeSystemctl(t, `echo "$@" > "`+asked+`"`)
+	require.NoError(t, startLinuxService())
+	got, err := os.ReadFile(asked)
+	require.NoError(t, err)
+	assert.Equal(t, "start "+linuxServiceName+"\n", string(got))
+
+	useFakeSystemctl(t, "echo unit is masked >&2; exit 1")
+	err = startLinuxService()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "systemctl start "+linuxServiceName+" failed")
+	assert.Contains(t, err.Error(), "unit is masked")
+}
+
+func TestLinuxManagerStartRequiresElevation(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("skipping elevation check — running as root")
+	}
+	assert.ErrorContains(t, New("/usr/bin/cfgms-steward").Start(), "root")
+}

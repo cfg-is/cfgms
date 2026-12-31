@@ -613,9 +613,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
   later entries were not on disk. A start now uses one file of each log, where it could
   use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
+- A Windows device without `wmic` collects its logical drives under the names of a device with
+  `wmic` (`logical_drive_<letter>_*`), with the drive type and `logical_drive_count` (Issue #7424).
+  The names `ps_drive_<letter>_*`, which held the size as the file system, are gone. On a device with
+  `wmic`, a comma in a motherboard or disk text no longer moves parts of it into the next facts.
 - A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
   failed at the step with "checkpoint could not be stored", because the controller's secret store
   does not take the name the checkpoint had.
+- A controller node answers the configuration reads of a steward that is attached to another node
+  (Issue #7477). A node that knew
+  a steward only from its durable record, for example because it is attached to another node,
+  answered `GET /api/v1/stewards/{id}/config` with 400 and the `reboot-window` routes of the steward
+  with 404, and left the role configs out of `/config/effective`. `GET
+  /api/v1/tenants/{tenant_id}/reboot-window` answers a caller of a tenant above it (below root),
+  who got 500. A steward that pulls its configuration from a node that has its record and no
+  registry entry is served too. For a steward without a registry entry on the node, these reads
+  fail with 500, and the pull with an error that leaves the steward's configuration in force, when
+  the node cannot know which cluster policies and role configs apply: no DNA attributes of the
+  steward are stored, or a role config that can apply to it selects by tag (`tag:` or `dna.tags:`)
+  and the controller is a cluster or the node has no tag store.
 - A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
   an approval step continued when the approval was approved later. The cancel now closes the
   approval, which then takes no decision (`409`), and an approval that is still pending for a run
@@ -814,6 +830,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role selector needs cannot be read. The steward keeps its configuration in force and pulls again
   (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
   pull until that DNA can be read again or the steward syncs its DNA.
+
+- A Windows device without `wmic` reports the processor name, manufacturer, clock speed and core
+  counts and the total memory in its DNA (Epic #6542). On a Windows host with more than one
+  processor socket the core counts are the sum over all sockets, and with `wmic` the processor
+  manufacturer and the clock speed are no longer exchanged. With `wmic`, a comma in the
+  processor, BIOS or baseboard texts or in the manufacturer or model of the computer no longer moves values into
+  other attributes. Windows and macOS devices report the
+  serial number of the machine (`system_serial_number`), and macOS devices the manufacturer
+  (`system_manufacturer`). `system_serial_number` is left out when it holds only
+  zeros or one of eight known placeholder texts of firmware, such as "To Be Filled By O.E.M.".
 
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
   heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry

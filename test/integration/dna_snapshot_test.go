@@ -7,7 +7,6 @@ package integration
 
 import (
 	"os"
-	"os/exec"
 	"runtime"
 	"sort"
 	"strings"
@@ -28,10 +27,6 @@ import (
 //   - must-collect-privileged: validated when present; when absent and the
 //     runner is not elevated, a WARN is logged and the assertion is skipped
 //     (an unprivileged runner cannot read e.g. encryption state).
-//   - #2147 carve-out: on a Windows host where wmic has been removed, the memory
-//     collector's CIM fallback does not yet populate memory_total_gb; that gap is
-//     tracked by #2147, so its absence there is a WARN, not a failure. The carve-
-//     out auto-tightens once memory_total_gb is collected.
 
 // collectFullSnapshot spawns a real Collector, triggers and waits for background
 // collection, then returns the merged full-snapshot attributes via RawAttributes.
@@ -113,22 +108,6 @@ func checkPrivileged(t *testing.T, attrs map[string]string, key string, elevated
 	}
 }
 
-// assertMemoryTotalGB asserts memory_total_gb with the #2147 carve-out: absence
-// is tolerated (WARN) only on a Windows host where wmic has been removed and the
-// CIM-fallback parser gap (#2147) is responsible; present values are always
-// validated, and absence for any other reason is a hard failure.
-func assertMemoryTotalGB(t *testing.T, attrs map[string]string) {
-	t.Helper()
-	if v, ok := attrs["memory_total_gb"]; ok && strings.TrimSpace(v) != "" {
-		return
-	}
-	if runtime.GOOS == "windows" && !wmicAvailable() {
-		t.Logf("WARN: memory_total_gb absent on a wmic-less Windows host; the memory CIM-fallback parser gap is tracked by #2147 — skipping (enforced once #2147 lands)")
-		return
-	}
-	t.Errorf("must-collect attribute %q is missing or empty", "memory_total_gb")
-}
-
 // runnerIsElevated reports whether the test runner has elevated privileges.
 // os.Geteuid() returns 0 for root on Linux; on Windows it returns -1, so Windows
 // runs are treated as unprivileged here (privileged attrs are validated when
@@ -136,11 +115,6 @@ func assertMemoryTotalGB(t *testing.T, attrs map[string]string) {
 // platform-specific code outside this integration test's scope.
 func runnerIsElevated() bool {
 	return os.Geteuid() == 0
-}
-
-func wmicAvailable() bool {
-	_, err := exec.LookPath("wmic")
-	return err == nil
 }
 
 // assertAllPlatformMustCollect asserts the cross-platform must-collect set
@@ -169,7 +143,7 @@ func TestDNASnapshotLinux(t *testing.T) {
 	assertAllPlatformMustCollect(t, attrs)
 	requireOneOf(t, attrs, "os_name", "os_pretty_name")
 	requireNonEmpty(t, attrs, "kernel_version")
-	assertMemoryTotalGB(t, attrs)
+	requireNonEmpty(t, attrs, "memory_total_gb")
 	requireNonEmpty(t, attrs, "local_user_count")
 	requireNonEmpty(t, attrs, "domain_joined")
 	requireNonEmpty(t, attrs, "av_products_detected")
@@ -190,7 +164,7 @@ func TestDNASnapshotWindows(t *testing.T) {
 	assertAllPlatformMustCollect(t, attrs)
 	requireOneOf(t, attrs, "windows_caption", "windows_version")
 	requireNonEmpty(t, attrs, "windows_build_number")
-	assertMemoryTotalGB(t, attrs)
+	requireNonEmpty(t, attrs, "memory_total_gb")
 	requireNonEmpty(t, attrs, "local_user_count")
 	requireNonEmpty(t, attrs, "domain_joined")
 	requireNonEmpty(t, attrs, "av_products_detected")

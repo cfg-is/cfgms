@@ -287,3 +287,10 @@ func TestDarwinServiceStatus_RunningUnknownWithoutRoot(t *testing.T) {
 	assert.NoError(t, elevated.RunningErr)
 	assert.ErrorIs(t, darwinServiceStatus(path, false).RunningErr, fs.ErrPermission)
 }
+
+func TestDarwinManagerStartRequiresElevation(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("skipping elevation check — running as root")
+	}
+	assert.ErrorContains(t, New("/usr/local/bin/cfgms-steward").Start(), "root")
+}
