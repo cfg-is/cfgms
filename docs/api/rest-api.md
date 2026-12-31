@@ -1426,7 +1426,7 @@ came. For stored facts it is the time of the DNA collection that gave the facts,
 
 | Outcome | Meaning |
 |---------|---------|
-| `answered` | The whole result; there may be no rows |
+| `answered` | The whole result; there may be no rows. For a live kind, rows that are the same in every column come once |
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list |
 | `not_reached` | Device that is asked: it has no open query stream on this node |
 | `not_available` | Device that is asked: the platform has no query for the kind, or is not known |
@@ -1492,6 +1492,10 @@ whole tenant. A question that is refused as a whole has no record. When a record
 stored, the answer is 503 `AUDIT_UNAVAILABLE` and nothing is asked; records of the question
 that were stored before it stay.
 
+A [question of a workflow run](../architecture/modules/osquery.md#a-question-of-a-workflow-run)
+has such records too. They hold the workflow in place of the account, `run_id` and
+`query_set_id`, and no address and no user agent.
+
 The record of a raw query has the resource type `raw_query` and no filters. `tables` lists the
 tables that the query reads. `query` is the text that the devices get, with one space between
 its parts. The record holds all of it, as a list of pieces: put together they are the text. In a
@@ -1524,6 +1528,10 @@ mail: `sent`, `partial`, `failed`, `not_configured` or `no_contacts`. The mail n
 account, the tenant, the measure, the count, the line, the query limit and the time. It holds
 no question text and no device name. What to do:
 [fleet question alarm](../operations/production-runbooks.md#fleet-question-alarm).
+
+A workflow whose runs ask questions is counted in the same way, for each of its tenants by
+itself, with a limit of 600 questions in a minute that no role changes. Its record holds
+`workflow_id` in place of `account_id`, and its mail names the workflow.
 
 ### Steward Service and Process Actions
 

@@ -1139,7 +1139,7 @@ func (s *Server) AskForRun(ctx context.Context, run stewardosquery.RunQuestion) 
 	return answer, release, nil
 }
 
-// checkRunQuestion checks what needs no store: the ids, the targets and the question.
+// checkRunQuestion checks the ids, that one kind of target is given, and the question.
 func checkRunQuestion(run stewardosquery.RunQuestion) (stewardosquery.Question, error) {
 	var none stewardosquery.Question
 	for _, field := range []struct{ name, value string }{
@@ -1159,9 +1159,9 @@ func checkRunQuestion(run stewardosquery.RunQuestion) (stewardosquery.Question, 
 	return question, nil
 }
 
-// runAsker reads the query set of the run from the store and returns the asker that the
-// run is: the workflow in its tenant, with that set and the limit of the shipped role for
-// agent accounts. A run may use a set that a role of its tenant could name (roleQuerySet).
+// runAsker returns the asker that the run is: the workflow in its tenant, with the query
+// set as it is now and AgentQueryLimit. A run may use a set that a role of its tenant could
+// name (roleQuerySet).
 func (s *Server) runAsker(ctx context.Context, run stewardosquery.RunQuestion) (*queryAsker, error) {
 	if s.rbacManager == nil || s.rbacManager.GetRBACStore() == nil {
 		return nil, stewardosquery.ErrQuestionUnavailable

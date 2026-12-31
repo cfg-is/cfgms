@@ -90,13 +90,14 @@ person. It has no HTTP route, and no workflow step calls it. Controller code tha
 the run fills in the run, workflow, tenant and query set ids; only the question and its targets may
 come from the input of the workflow. A run asks fact kinds only: there is no field for raw SQL.
 
-- The query set is named by the run, with no default. It is read from the store for each question
-  and is a shipped set or one that a role of the run's tenant could name.
+- The query set is named by the run, with no default. It is a shipped set or one that a role of the
+  run's tenant could name; a set that is not shipped is read from the store for each question.
 - Only the devices of the run's own tenant are asked, never those of a tenant below it. A selector
   that names another tenant is refused, and a device id of another tenant counts as unknown.
-- Each workflow has the query limit of the shipped role for agent accounts, counted apart from
-  accounts in the counter that the controller nodes share. The alarm on unusual use names it as a
-  workflow.
+- Each workflow may ask 600 questions a minute in a tenant, the limit that the shipped role for
+  agent accounts starts with. A changed role does not change it. It is counted apart from accounts,
+  on all controller nodes that share a rate counter store, else on each node by itself. The alarm on
+  unusual use names it as a workflow.
 - The audit record, stored in the run's tenant before anything is asked, names the workflow, the run
   and the query set.
 - A refusal is one of the errors of `runs.go`, told apart with `errors.Is`.

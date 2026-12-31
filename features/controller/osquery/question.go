@@ -135,11 +135,10 @@ func (q Question) LiveQuery(platform string) (*osquerymodule.CheckedQuery, error
 	return nil, fmt.Errorf("osquery: question over %s: %w", kind.Name, err)
 }
 
-// filteredSQL selects the columns of the kind from its SELECT, with the filters.
+// filteredSQL selects the columns of the kind from its SELECT, with the filters. Rows that
+// are the same in all these columns come once: osquery can have a row for each of several
+// things that no column tells apart, such as a socket in two network namespaces.
 func filteredSQL(kind FactKind, sql string, filters []Filter) string {
-	if len(filters) == 0 {
-		return sql
-	}
 	names := make([]string, len(kind.Columns))
 	for i, column := range kind.Columns {
 		names[i] = column.Name
@@ -148,5 +147,9 @@ func filteredSQL(kind FactKind, sql string, filters []Filter) string {
 	for i, filter := range filters {
 		conditions[i] = filter.condition()
 	}
-	return "SELECT " + strings.Join(names, ", ") + " FROM (" + sql + ") WHERE " + strings.Join(conditions, " AND ")
+	selected := "SELECT DISTINCT " + strings.Join(names, ", ") + " FROM (" + sql + ")"
+	if len(conditions) == 0 {
+		return selected
+	}
+	return selected + " WHERE " + strings.Join(conditions, " AND ")
 }

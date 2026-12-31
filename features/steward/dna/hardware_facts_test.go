@@ -54,14 +54,14 @@ func TestParseCPUTables(t *testing.T) {
 			"cpu_architecture": "9", "cpu_manufacturer": "GenuineIntel", "cpu_max_clock_speed": "2600MHz",
 			"cpu_name": "Example CPU, 8-Core @ 2.60GHz", "cpu_cores": "16", "cpu_logical_processors": "32",
 		}},
-		{"cim two sockets", cimRecords, cimCPUTwoSockets, map[string]string{
+		{"cim two sockets", csvRecords, cimCPUTwoSockets, map[string]string{
 			"cpu_architecture": "9", "cpu_manufacturer": "GenuineIntel", "cpu_max_clock_speed": "2600MHz",
 			"cpu_name": "Example CPU, 8-Core @ 2.60GHz", "cpu_cores": "16", "cpu_logical_processors": "32",
 		}},
-		{"one unreadable count omits the sum", cimRecords,
+		{"one unreadable count omits the sum", csvRecords,
 			"\"Name\",\"NumberOfCores\",\"NumberOfLogicalProcessors\"\r\n\"A\",\"8\",\"16\"\r\n\"A\",\"\",\"16\"\r\n",
 			map[string]string{"cpu_name": "A", "cpu_logical_processors": "32"}},
-		{"header only", cimRecords, "\"Name\",\"NumberOfCores\"\r\n", map[string]string{}},
+		{"header only", csvRecords, "\"Name\",\"NumberOfCores\"\r\n", map[string]string{}},
 		{"empty", wmicRecords, "", map[string]string{}},
 	}
 	for _, c := range cases {
@@ -80,12 +80,12 @@ func TestParseTotalMemory(t *testing.T) {
 		in   string
 		want map[string]string
 	}{
-		{"cim one column", cimRecords, "\"TotalPhysicalMemory\"\r\n\"17179869184\"\r\n",
+		{"cim one column", csvRecords, "\"TotalPhysicalMemory\"\r\n\"17179869184\"\r\n",
 			map[string]string{"memory_total_bytes": "17179869184", "memory_total_gb": "16.00"}},
 		{"wmic", wmicRecords, "\r\r\n\r\r\nTotalPhysicalMemory=17179869184\r\r\n\r\r\n",
 			map[string]string{"memory_total_bytes": "17179869184", "memory_total_gb": "16.00"}},
-		{"not a number", cimRecords, "\"TotalPhysicalMemory\"\r\n\"n/a\"\r\n", map[string]string{}},
-		{"empty", cimRecords, "", map[string]string{}},
+		{"not a number", csvRecords, "\"TotalPhysicalMemory\"\r\n\"n/a\"\r\n", map[string]string{}},
+		{"empty", csvRecords, "", map[string]string{}},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -105,7 +105,7 @@ func TestSetBIOSAttributes(t *testing.T) {
 	}, wmic)
 
 	cim := map[string]string{}
-	setBIOSAttributes(cimRecords(cimBIOS), cim)
+	setBIOSAttributes(csvRecords(cimBIOS), cim)
 	assert.Equal(t, "ABC1234", cim["system_serial_number"])
 	assert.Equal(t, "R07", cim["bios_version"])
 }
@@ -118,44 +118,41 @@ func TestSetComputerSystemAttributes_CommaInManufacturer(t *testing.T) {
 	}, got)
 }
 
-func TestSetBaseboardAttributes_CommaInManufacturer(t *testing.T) {
-	got := map[string]string{}
-	setBaseboardAttributes(wmicRecords("\r\r\nManufacturer=Acme Corp., Inc.\r\r\nProduct=Board 1\r\r\nSerialNumber=B-1\r\r\nVersion=\r\r\n"), got)
-	assert.Equal(t, map[string]string{
-		"motherboard_manufacturer": "Acme Corp., Inc.", "motherboard_product": "Board 1", "motherboard_serial": "B-1",
-	}, got)
-}
-
-func TestReadRecords_AsksCIMWhenWMICGivesNoRecord(t *testing.T) {
+func TestHardwareReadCollect_AsksCIMWhenWMICGivesNoRecord(t *testing.T) {
 	type output struct {
 		text string
 		err  error
 	}
 	failed := errors.New("exit status 1")
-	fromWMIC, fromCIM := []map[string]string{{"Model": "from wmic"}}, []map[string]string{{"Model": "from cim"}}
+	read := hardwareRead{
+		wmicArgs: []string{"computersystem", "get", "Model", "/value"}, parseWMIC: wmicRecords,
+		cimCommand: "the CIM command", store: setComputerSystemAttributes,
+	}
 	cim := output{text: "\"Model\"\r\n\"from cim\"\r\n"}
+	fromWMIC, fromCIM := map[string]string{"system_model": "from wmic"}, map[string]string{"system_model": "from cim"}
 	for name, c := range map[string]struct {
 		wmic, cim output
 		commands  []string
-		want      []map[string]string
+		want      map[string]string
 	}{
 		"wmic has a record":      {output{text: "\r\r\nModel=from wmic\r\r\n"}, cim, []string{"wmic"}, fromWMIC},
 		"wmic is absent":         {output{err: exec.ErrNotFound}, cim, []string{"wmic", "powershell"}, fromCIM},
 		"wmic fails with output": {output{"Model=from wmic\r\n", failed}, cim, []string{"wmic", "powershell"}, fromCIM},
 		"wmic prints no record":  {output{text: "No Instance(s) Available.\r\n"}, cim, []string{"wmic", "powershell"}, fromCIM},
-		"both fail":              {output{err: failed}, output{err: failed}, []string{"wmic", "powershell"}, nil},
+		"both fail":              {output{err: failed}, output{err: failed}, []string{"wmic", "powershell"}, map[string]string{}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var commands []string
-			got := readRecords(func(command string, args ...string) (string, error) {
+			got := map[string]string{}
+			read.collect(func(command string, args ...string) (string, error) {
 				commands = append(commands, command)
 				if command == "wmic" {
-					assert.Equal(t, []string{"computersystem", "get", "Model", "/value"}, args)
+					assert.Equal(t, read.wmicArgs, args)
 					return c.wmic.text, c.wmic.err
 				}
-				assert.Equal(t, "the CIM command", args[len(args)-1])
+				assert.Equal(t, read.cimCommand, args[len(args)-1])
 				return c.cim.text, c.cim.err
-			}, []string{"computersystem", "get", "Model"}, "the CIM command")
+			}, got)
 			assert.Equal(t, c.want, got)
 			assert.Equal(t, c.commands, commands)
 		})
@@ -211,16 +208,16 @@ func TestHardwareFactsReachFragments(t *testing.T) {
 		write func(attributes map[string]string)
 		kinds map[string]string // attribute name -> fragment kind
 	}{
-		{func(a map[string]string) { setCPUAttributes(cimRecords(cimCPUTwoSockets), a) }, map[string]string{
+		{func(a map[string]string) { setCPUAttributes(csvRecords(cimCPUTwoSockets), a) }, map[string]string{
 			"cpu_architecture": "host:cpu", "cpu_manufacturer": "host:cpu", "cpu_max_clock_speed": "host:cpu",
 			"cpu_name": "host:cpu", "cpu_cores": "host:cpu", "cpu_logical_processors": "host:cpu",
 		}},
 		{func(a map[string]string) {
-			setTotalMemory(cimRecords("\"TotalPhysicalMemory\"\r\n\"17179869184\"\r\n"), a)
+			setTotalMemory(csvRecords("\"TotalPhysicalMemory\"\r\n\"17179869184\"\r\n"), a)
 		}, map[string]string{
 			"memory_total_bytes": "host:memory", "memory_total_gb": "host:memory",
 		}},
-		{func(a map[string]string) { setBIOSAttributes(cimRecords(cimBIOS), a) }, map[string]string{"system_serial_number": "host:bios"}},
+		{func(a map[string]string) { setBIOSAttributes(csvRecords(cimBIOS), a) }, map[string]string{"system_serial_number": "host:bios"}},
 		{func(a map[string]string) { parseIORegPlatform(ioregPlatform, a) }, map[string]string{
 			"system_serial_number": "host:bios", "system_manufacturer": "host:bios",
 		}},

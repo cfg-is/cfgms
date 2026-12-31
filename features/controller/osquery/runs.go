@@ -49,7 +49,7 @@ var (
 	ErrQueryLimitReached   = errors.New("too many questions of this workflow in a minute")
 	ErrQuestionBusy        = errors.New("too many questions are running on this controller")
 	ErrQuestionNotAudited  = errors.New("the audit record of the question could not be stored, so nothing was asked")
-	ErrQuestionUnavailable = errors.New("this kind of question is not available on this controller")
+	ErrQuestionUnavailable = errors.New("the question cannot be answered on this controller")
 )
 
 // QueryLimitError is ErrQueryLimitReached with the time until the workflow can ask again.

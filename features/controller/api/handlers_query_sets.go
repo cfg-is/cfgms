@@ -1010,7 +1010,7 @@ func (s *Server) queryGrant(ctx context.Context, asker *queryAsker, deviceTenant
 }
 
 // countQuestion counts one question of the asker against its query limit. An admitted
-// question also counts towards the alarm; wait is the time until the next is admitted.
+// question also counts towards the alarm. wait is the rest of the window.
 func (s *Server) countQuestion(ctx context.Context, asker *queryAsker) (admitted bool, wait time.Duration) {
 	admitted, wait = s.admitInWindow(ctx, questionKeyPrefix+asker.counterID(), questionWindow, int(asker.reach.QueryLimit()))
 	if admitted {
