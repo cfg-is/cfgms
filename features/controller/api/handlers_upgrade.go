@@ -45,6 +45,7 @@ type dispatchUpgradeResponse struct {
 }
 
 // rollbackRequest is the JSON body for POST /api/v1/stewards/upgrade/{upgrade_id}/rollback.
+// An empty Version selects the previous version of the named record (rollbackTarget).
 type rollbackRequest struct {
 	Version string `json:"version"`
 }
@@ -79,15 +80,16 @@ type approvedBinaryMessages struct {
 
 // upgradeRecordSpec is the input for newDispatchedUpgradeRecord.
 type upgradeRecordSpec struct {
-	stewardID  string
-	tenantID   string
-	version    string
-	platform   string
-	arch       string
-	authMethod string
-	userID     string
-	bin        approvedBinary
-	nonce      []byte
+	stewardID       string
+	tenantID        string
+	version         string
+	previousVersion string
+	platform        string
+	arch            string
+	authMethod      string
+	userID          string
+	bin             approvedBinary
+	nonce           []byte
 }
 
 // createdUpgrade pairs a dispatched steward with its new upgrade record ID.
@@ -171,14 +173,15 @@ func (s *Server) loadApprovedBinary(w http.ResponseWriter, r *http.Request, blob
 // newDispatchedUpgradeRecord builds an UpgradeRecord in the dispatched state.
 func newDispatchedUpgradeRecord(id string, sp upgradeRecordSpec) *business.UpgradeRecord {
 	return &business.UpgradeRecord{
-		ID:        id,
-		StewardID: sp.stewardID,
-		TenantID:  sp.tenantID,
-		Version:   sp.version,
-		Platform:  sp.platform,
-		Arch:      sp.arch,
-		SHA256:    sp.bin.sha256,
-		Status:    business.UpgradeStatusDispatched,
+		ID:              id,
+		StewardID:       sp.stewardID,
+		TenantID:        sp.tenantID,
+		Version:         sp.version,
+		PreviousVersion: sp.previousVersion,
+		Platform:        sp.platform,
+		Arch:            sp.arch,
+		SHA256:          sp.bin.sha256,
+		Status:          business.UpgradeStatusDispatched,
 		InitiatedBy: business.InitiatedByIdentity{
 			Subject:    sp.userID,
 			TenantID:   sp.tenantID,
@@ -191,6 +194,20 @@ func newDispatchedUpgradeRecord(id string, sp upgradeRecordSpec) *business.Upgra
 		OperationNonce:  sp.nonce,
 		DispatchedAt:    time.Now().UTC(),
 	}
+}
+
+// maxPreviousVersionLen is the length limit of the previous version on an upgrade record,
+// which a steward reports.
+const maxPreviousVersionLen = 64
+
+// recordedPreviousVersion returns the version a steward reports running in the form an
+// upgrade record keeps it: unchanged when it is a valid steward binary version within the
+// length limit and holds no "..", which a blob name must not contain; else empty.
+func recordedPreviousVersion(running string) string {
+	if len(running) > maxPreviousVersionLen || strings.Contains(running, "..") || !stewardBinaryVersionRe.MatchString(running) {
+		return ""
+	}
+	return running
 }
 
 // pushStewardBinaryParams builds the CommandPushStewardBinary parameters. Stewards
@@ -368,15 +385,16 @@ func (s *Server) createDispatchRecords(w http.ResponseWriter, r *http.Request, s
 
 		upgradeID := uuid.New().String()
 		record := newDispatchedUpgradeRecord(upgradeID, upgradeRecordSpec{
-			stewardID:  st.ID,
-			tenantID:   recordTenantID,
-			version:    req.Version,
-			platform:   req.Platform,
-			arch:       req.Arch,
-			authMethod: authMethod,
-			userID:     callerUserID,
-			bin:        bin,
-			nonce:      nonce,
+			stewardID:       st.ID,
+			tenantID:        recordTenantID,
+			version:         req.Version,
+			previousVersion: recordedPreviousVersion(st.RunningVersion),
+			platform:        req.Platform,
+			arch:            req.Arch,
+			authMethod:      authMethod,
+			userID:          callerUserID,
+			bin:             bin,
+			nonce:           nonce,
 		})
 		if createErr := s.upgradeStore.CreateUpgrade(r.Context(), record); createErr != nil {
 			s.logger.Error("Failed to create upgrade record",
@@ -609,16 +627,52 @@ func (s *Server) loadRollbackOriginal(w http.ResponseWriter, r *http.Request, up
 	return original, true
 }
 
-// decodeRollbackRequest decodes and validates the rollback body, writing a 400
-// response on failure.
-func (s *Server) decodeRollbackRequest(w http.ResponseWriter, r *http.Request) (rollbackRequest, bool) {
+// rollbackTarget returns the version a rollback of original installs when the request
+// names none: the version the steward ran before that upgrade. It is empty when the
+// record holds no previous version, or one equal to the version it installed.
+func rollbackTarget(original *business.UpgradeRecord) string {
+	if original.PreviousVersion == original.Version {
+		return ""
+	}
+	return original.PreviousVersion
+}
+
+// stewardRunningVersion returns the version that the steward of original runs now, for the
+// previous version of a rollback record. It is empty when the fleet knows no valid one for a
+// steward in the record's tenant or below it. A failed lookup is logged and does not stop
+// the rollback.
+func (s *Server) stewardRunningVersion(ctx context.Context, original *business.UpgradeRecord) string {
+	if s.fleetQuery == nil {
+		return ""
+	}
+	stewards, err := s.fleetQuery.Search(ctx, fleet.Filter{DeviceID: original.StewardID})
+	if err != nil {
+		s.logger.Warn("Failed to read the running version of a steward for its rollback record",
+			"error", logging.SanitizeLogValue(err.Error()),
+			"steward_id", logging.SanitizeLogValue(original.StewardID))
+		return ""
+	}
+	if len(stewards) == 0 || !s.tenantSubtreeContains(ctx, original.TenantID, stewards[0].TenantID) {
+		return ""
+	}
+	return recordedPreviousVersion(stewards[0].RunningVersion)
+}
+
+// decodeRollbackRequest decodes the rollback body, fills in the target of a request that
+// names no version (rollbackTarget) and validates it, writing a 400 response on failure.
+func (s *Server) decodeRollbackRequest(w http.ResponseWriter, r *http.Request, original *business.UpgradeRecord) (rollbackRequest, bool) {
 	var req rollbackRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid request body", "INVALID_BODY")
 		return req, false
 	}
 	if req.Version == "" {
-		s.writeErrorResponse(w, http.StatusBadRequest, "version is required for rollback", "MISSING_VERSION")
+		req.Version = rollbackTarget(original)
+	}
+	if req.Version == "" {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"The upgrade record holds no earlier version to roll back to; name the target with --to-version (cfg) or the version field (API)",
+			"MISSING_VERSION")
 		return req, false
 	}
 	if !stewardBinaryVersionRe.MatchString(req.Version) {
@@ -652,15 +706,16 @@ func (s *Server) createRollbackRecord(w http.ResponseWriter, r *http.Request, or
 	}
 	rollbackUpgradeID := uuid.New().String()
 	record := newDispatchedUpgradeRecord(rollbackUpgradeID, upgradeRecordSpec{
-		stewardID:  original.StewardID,
-		tenantID:   effectiveTenantID,
-		version:    version,
-		platform:   original.Platform,
-		arch:       original.Arch,
-		authMethod: rollbackAuthMethod,
-		userID:     callerUserID,
-		bin:        bin,
-		nonce:      nonce,
+		stewardID:       original.StewardID,
+		tenantID:        effectiveTenantID,
+		version:         version,
+		previousVersion: s.stewardRunningVersion(r.Context(), original),
+		platform:        original.Platform,
+		arch:            original.Arch,
+		authMethod:      rollbackAuthMethod,
+		userID:          callerUserID,
+		bin:             bin,
+		nonce:           nonce,
 	})
 	if createErr := s.upgradeStore.CreateUpgrade(r.Context(), record); createErr != nil {
 		s.logger.Error("Failed to create rollback upgrade record",
@@ -705,7 +760,8 @@ func (s *Server) publishRollbackCommand(stewardID, rollbackUpgradeID, version st
 
 // handleUpgradeRollback handles POST /api/v1/stewards/upgrade/{upgrade_id}/rollback.
 // Dispatches CommandPushStewardBinary for the target version to the steward referenced
-// by the original upgrade record. Requires installer:dispatch:steward permission.
+// by the original upgrade record. The target is the request's version or, when it names
+// none, the version the steward ran before that upgrade. Requires installer:dispatch:steward permission.
 func (s *Server) handleUpgradeRollback(w http.ResponseWriter, r *http.Request) {
 	if s.upgradeStore == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable,
@@ -744,7 +800,7 @@ func (s *Server) handleUpgradeRollback(w http.ResponseWriter, r *http.Request) {
 	// (the blob store requires a non-empty tenant; matches installerBlobTenant) — Issue #1999.
 	rollbackBlobTenant := installerBlobTenant(callerTenantID)
 
-	req, ok := s.decodeRollbackRequest(w, r)
+	req, ok := s.decodeRollbackRequest(w, r, original)
 	if !ok {
 		return
 	}

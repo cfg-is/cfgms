@@ -192,6 +192,49 @@ func TestUpgradeStore_SchemaIdempotent(t *testing.T) {
 	require.NotNil(t, reg, "cfgms_upgrade_records must exist")
 }
 
+// TestUpgradeStore_AddsPreviousVersionToExistingTable proves a
+// cfgms_upgrade_records table without previous_version gains the column when the
+// store starts, reads its old record with an empty previous version and stores a
+// new one.
+func TestUpgradeStore_AddsPreviousVersionToExistingTable(t *testing.T) {
+	db := setupTestDatabase(t)
+	t.Cleanup(func() { _ = db.Close() })
+	ctx := context.Background()
+	_, err := NewDatabaseUpgradeStore(db, getTestConfig())
+	require.NoError(t, err)
+	_, err = db.ExecContext(ctx, `ALTER TABLE cfgms_upgrade_records DROP COLUMN previous_version`)
+	require.NoError(t, err)
+	tx, err := db.BeginTx(ctx, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tx.Rollback() })
+	require.NoError(t, setTenantLocal(ctx, tx, "tenant-old"))
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO cfgms_upgrade_records (id, steward_id, tenant_id, version, platform, arch, sha256, status,
+			initiated_by_subject, initiated_by_tenant, initiated_by_auth_method,
+			publisher, signature_digest, bundle_signature, created_at, dispatched_at)
+		VALUES ('old-upgrade', 'steward-old', 'tenant-old', 'v1.0.0', 'linux', 'amd64', 'abc', 'committed',
+			'operator', 'tenant-old', 'mtls', 'cfgms', 'sha256:cafe', '\xcafe', now(), now())`)
+	require.NoError(t, err)
+	require.NoError(t, tx.Commit())
+
+	store, err := NewDatabaseUpgradeStore(db, getTestConfig())
+	require.NoError(t, err)
+	_, err = NewDatabaseUpgradeStore(db, getTestConfig())
+	require.NoError(t, err)
+
+	got, err := store.GetUpgrade(ctx, "old-upgrade")
+	require.NoError(t, err)
+	assert.Equal(t, "v1.0.0", got.Version)
+	assert.Empty(t, got.PreviousVersion)
+
+	rec := upgradeTestRecord("new-upgrade", "steward-old", "tenant-old")
+	rec.PreviousVersion = "v1.0.0"
+	require.NoError(t, store.CreateUpgrade(ctx, rec))
+	got, err = store.GetUpgrade(ctx, "new-upgrade")
+	require.NoError(t, err)
+	assert.Equal(t, "v1.0.0", got.PreviousVersion)
+}
+
 // TestDatabaseProvider_CreateUpgradeStore proves the provider creator returns a
 // working store on the shared pool.
 func TestDatabaseProvider_CreateUpgradeStore(t *testing.T) {
