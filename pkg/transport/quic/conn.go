@@ -6,10 +6,12 @@ package quic
 import (
 	"context"
 	"crypto/tls"
+	"errors"
 	"maps"
 	"net"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	quicgo "github.com/quic-go/quic-go"
@@ -33,6 +35,8 @@ type Conn struct {
 	// written can be delivered. Only a listener sets it, because it tracks the
 	// connection and closes it when the listener closes first.
 	deferClose bool
+	// readFailure is the QUIC transport error that ended a Read, if any.
+	readFailure atomic.Pointer[quicgo.TransportError]
 }
 
 // closeParallelism is how many connections a listener closes at a time.
@@ -112,7 +116,21 @@ func newConnWithCloseHook(quicConn *quicgo.Conn, stream *quicgo.Stream, localAdd
 
 // Read reads data from the QUIC stream.
 func (c *Conn) Read(b []byte) (int, error) {
-	return c.stream.Read(b)
+	n, err := c.stream.Read(b)
+	if err != nil {
+		var te *quicgo.TransportError
+		if errors.As(err, &te) {
+			c.readFailure.CompareAndSwap(nil, te)
+		}
+	}
+	return n, err
+}
+
+// ReadFailure returns the QUIC transport error that ended a Read of c, or nil.
+// A TLS server refuses a client certificate after the client's handshake is
+// complete, so that refusal reaches the client here and not from Dial.
+func (c *Conn) ReadFailure() *quicgo.TransportError {
+	return c.readFailure.Load()
 }
 
 // Write writes data to the QUIC stream.
