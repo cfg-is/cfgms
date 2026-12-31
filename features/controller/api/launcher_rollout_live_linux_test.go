@@ -125,3 +125,17 @@ func liveLeftovers() []string {
 	}
 	return left
 }
+
+// liveRemovalFolder is the folder of the detached removal job, and liveRemovalRemainder
+// the folder that a remote removal may leave until the next restart: none on Linux.
+const (
+	liveRemovalFolder    = "/opt/cfgms-removal"
+	liveRemovalRemainder = ""
+	liveRemovalUnit      = "cfgms-agent-removal"
+)
+
+// liveRemovalJobDiagnostics is systemd's view of the removal job and its journal.
+func liveRemovalJobDiagnostics() [][2]string {
+	return [][2]string{{"removal job", liveCommandOutput("systemctl", "status", "--no-pager", liveRemovalUnit) +
+		liveCommandOutput("journalctl", "--no-pager", "-n", "80", "-u", liveRemovalUnit)}}
+}

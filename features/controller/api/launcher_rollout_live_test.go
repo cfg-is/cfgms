@@ -137,6 +137,8 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 	r.phaseRollback(t)
 	r.fail.enter("full removal")
 	r.phaseFullRemoval(t, before)
+	r.fail.enter("remote removal")
+	r.phaseRemoteRemoval(t, before)
 }
 
 // setupLiveRollout checks the host (privilege, no existing install, then check
@@ -565,16 +567,19 @@ func (r *liveRollout) phaseInstalled(t *testing.T) {
 }
 
 // waitRegistered waits until the installed steward registered in
-// LauncherFlowTenant and records its ID.
+// LauncherFlowTenant, under another ID than that of an earlier install of this
+// test, and records its ID.
 func (r *liveRollout) waitRegistered(t *testing.T) {
 	t.Helper()
+	known := r.stewardID
 	r.waitFor(t, 4*time.Minute, "the installed steward to register in tenant "+controllerapi.LauncherFlowTenant, func() (bool, string) {
-		ids := r.tenantStewards()
-		if len(ids) > 0 {
-			r.stewardID = ids[0]
-			return true, ""
+		for _, id := range r.tenantStewards() {
+			if id != known {
+				r.stewardID = id
+				return true, ""
+			}
 		}
-		return false, "no steward in tenant " + controllerapi.LauncherFlowTenant
+		return false, "no new steward in tenant " + controllerapi.LauncherFlowTenant
 	})
 	t.Logf("installed steward registered as %s", r.stewardID)
 }

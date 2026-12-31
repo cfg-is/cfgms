@@ -205,6 +205,17 @@ type signedStewardRequest struct {
 // targets and the single proof of a signed request for stewardID. It writes the
 // refusal and returns false.
 func (s *Server) checkStewardProofRequest(w http.ResponseWriter, req *stewardProofRequest, stewardID string) (signedStewardRequest, bool) {
+	return s.checkProofRequest(w, req, func(targets []string) string {
+		if len(targets) != 1 || targets[0] != stewardID {
+			return "targets must be exactly the addressed steward"
+		}
+		return ""
+	})
+}
+
+// checkProofRequest is checkStewardProofRequest with targetsFault as the rule for the
+// targets: it returns what is wrong with them, or "".
+func (s *Server) checkProofRequest(w http.ResponseWriter, req *stewardProofRequest, targetsFault func([]string) string) (signedStewardRequest, bool) {
 	signed := signedStewardRequest{nonce: req.Nonce, targets: req.Targets}
 	var ok bool
 	if signed.justification, ok = s.checkStewardJustification(w, req.Justification); !ok {
@@ -213,8 +224,8 @@ func (s *Server) checkStewardProofRequest(w http.ResponseWriter, req *stewardPro
 	if signed.expiresAt, ok = s.checkStewardEnvelopeWindow(w, req); !ok {
 		return signed, false
 	}
-	if len(req.Targets) != 1 || req.Targets[0] != stewardID {
-		s.writeErrorResponse(w, http.StatusBadRequest, "targets must be exactly the addressed steward", "INVALID_TARGETS")
+	if fault := targetsFault(req.Targets); fault != "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, fault, "INVALID_TARGETS")
 		return signed, false
 	}
 	signed.proof, signed.signature, ok = s.stewardActionProof(w, req)
@@ -263,6 +274,7 @@ type stewardSignedTarget struct {
 	stewardID   string
 	principalID string
 	action      operatorpayload.Action
+	details     []auditDetail // added to the audit of a refused request
 }
 
 // admitSignedStewardRequest verifies the operator envelope over target.action and
@@ -270,6 +282,15 @@ type stewardSignedTarget struct {
 // credential's id. A refusal is audited as denied, written and reported as false.
 func (s *Server) admitSignedStewardRequest(w http.ResponseWriter, r *http.Request, target stewardSignedTarget, signed signedStewardRequest) (string, bool) {
 	credentialID, err := s.verifyOperatorActionEnvelope(r.Context(), target.stewardID, target.action, signed.targets, signed.nonce, signed.expiresAt, signed.proof)
+	return credentialID, s.admitVerifiedRequest(w, r, target, signed, credentialID, err, s.resolveMaxTargetsForTenant(r.Context(), target.tenantID))
+}
+
+// admitVerifiedRequest takes the result of the envelope check: it refuses a request
+// that did not verify, and counts any other one against the principal's budget, once
+// for each steward the envelope names. A refusal is audited as denied, written and
+// reported as false.
+func (s *Server) admitVerifiedRequest(w http.ResponseWriter, r *http.Request, target stewardSignedTarget, signed signedStewardRequest,
+	credentialID string, err error, bound int) bool {
 	if err != nil {
 		s.logger.Warn("Steward action refused: operator envelope not verified",
 			"steward_id", logging.SanitizeLogValue(target.stewardID),
@@ -280,22 +301,21 @@ func (s *Server) admitSignedStewardRequest(w http.ResponseWriter, r *http.Reques
 			reason = bindingReason
 		}
 		s.emitStewardActionAudit(r.Context(), target.tenantID, target.principalID, target.stewardID, target.action, signed.justification, credentialID, "",
-			business.AuditResultDenied, reason)
+			business.AuditResultDenied, reason, target.details...)
 		s.writeErrorResponse(w, http.StatusForbidden, "invalid operator signature", "INVALID_SIGNATURE")
-		return credentialID, false
+		return false
 	}
 
-	// Fan-out bound (#3698): each request names one target, so the bound on signed
-	// targets per request would not limit a burst of single-target requests. Count
-	// accepted actions per principal instead; only a verified request counts.
-	bound := s.resolveMaxTargetsForTenant(r.Context(), target.tenantID)
-	if !s.admitStewardAction(r.Context(), target.principalID, bound) {
+	// Fan-out bound (#3698): the bound on signed targets per request would not limit a
+	// burst of requests. Count the stewards of verified requests per principal instead,
+	// also those of a request the count then refuses.
+	if !s.admitStewardAction(r.Context(), target.principalID, len(signed.targets), bound) {
 		s.emitStewardActionAudit(r.Context(), target.tenantID, target.principalID, target.stewardID, target.action, signed.justification, credentialID, "",
-			business.AuditResultDenied, fmt.Sprintf("action budget of %d per %s exceeded", bound, stewardActionBudgetWindow))
+			business.AuditResultDenied, fmt.Sprintf("action budget of %d per %s exceeded", bound, stewardActionBudgetWindow), target.details...)
 		s.writeErrorResponse(w, http.StatusTooManyRequests, "steward action budget exceeded", "ACTION_BUDGET_EXCEEDED")
-		return credentialID, false
+		return false
 	}
-	return credentialID, true
+	return true
 }
 
 // handlePostStewardAction handles the service and process action endpoints. The
@@ -397,7 +417,7 @@ func (s *Server) handlePostStewardAction(kind string) http.HandlerFunc {
 // recorded as "signer_id": the audit manager redacts any key containing "credential". The completion of an
 // accepted request is audited by the dispatcher when the steward reports.
 func (s *Server) emitStewardActionAudit(ctx context.Context, tenantID, principalID, stewardID string, action operatorpayload.Action,
-	justification, credentialID, runID string, result business.AuditResult, reason string) {
+	justification, credentialID, runID string, result business.AuditResult, reason string, extra ...auditDetail) {
 	if s.auditManager == nil {
 		return
 	}
@@ -425,6 +445,9 @@ func (s *Server) emitStewardActionAudit(ctx context.Context, tenantID, principal
 	if image := action.Parameters["image"]; image != "" {
 		b = b.Detail("image", image)
 	}
+	for _, d := range extra {
+		b = b.Detail(d.Key, logging.SanitizeLogValue(d.Value))
+	}
 	if reason != "" {
 		b = b.Detail("rejection_reason", reason)
 	}
@@ -442,11 +465,23 @@ type localRateRecord struct {
 	count int
 }
 
-// admitStewardAction counts one accepted action for principalID in the current fixed
-// window and reports whether it is within bound.
-func (s *Server) admitStewardAction(ctx context.Context, principalID string, bound int) bool {
-	admitted, _ := s.admitInWindow(ctx, stewardActionBudgetKeyPrefix+principalID, stewardActionBudgetWindow, bound)
-	return admitted
+// admitStewardAction counts an accepted action on amount stewards for principalID in the
+// current fixed window and reports whether the count is within bound. A store with no room
+// for the counter denies, as in admitInWindow.
+func (s *Server) admitStewardAction(ctx context.Context, principalID string, amount, bound int) bool {
+	key := stewardActionBudgetKeyPrefix + principalID
+	if s.rateCounterStore != nil {
+		count, _, err := s.rateCounterStore.AddWindow(ctx, key, stewardActionBudgetWindow, amount)
+		if err == nil {
+			return count <= bound
+		}
+		if errors.Is(err, business.ErrRateCounterCapacityExhausted) {
+			return false
+		}
+		s.logSharedCounterFailure(err)
+	}
+	count, _ := s.addLocalRate(key, stewardActionBudgetWindow, amount)
+	return count <= bound
 }
 
 // admitInWindow counts one event for key in the current fixed window. It reports whether

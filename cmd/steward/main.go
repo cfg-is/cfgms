@@ -47,6 +47,7 @@ import (
 	"github.com/cfgis/cfgms/features/steward/dna"
 	"github.com/cfgis/cfgms/features/steward/factory"
 	"github.com/cfgis/cfgms/features/steward/registration"
+	"github.com/cfgis/cfgms/features/steward/removaljob"
 	"github.com/cfgis/cfgms/pkg/cert"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -584,6 +585,7 @@ Entry paths:
 		buildPrepareImageCommand(),
 		buildDexSpikeCommand(),
 		buildLauncherGuardCommand(),
+		buildAgentRemovalCommand(),
 	)
 
 	return root
@@ -1238,6 +1240,8 @@ Platforms:
 
 Requires elevated privileges (Administrator on Windows, root on Linux/macOS).
 Install is idempotent: running it again updates the binary and restarts the service.
+It refuses while a remote removal of the agent is running, and removes what an
+earlier removal left.
 
 --regtoken-file is required. The token file is checked (root-only on
 Linux/macOS, SYSTEM and Administrators only on Windows) and its content is
@@ -1354,12 +1358,20 @@ func installWithToken(regToken, controllerURL, caCertPath, fingerprint string) e
 		caCertPEM = string(data)
 	}
 
-	mgr := service.New(exe)
+	mgr := newServiceManager(exe)
 
 	if !mgr.IsElevated() {
 		return fmt.Errorf("install requires elevated privileges\n" +
 			"  Windows: right-click the binary and select 'Run as administrator'\n" +
 			"  Linux/macOS: re-run with sudo")
+	}
+
+	// The job of an earlier removal would remove the new installation.
+	if err := withdrawRemovalJob(); err != nil {
+		if errors.Is(err, removaljob.ErrRemovalRunning) {
+			return fmt.Errorf("%w on this device: wait until it ends, then install again", err)
+		}
+		return fmt.Errorf("failed to remove what an earlier removal left: %w", err)
 	}
 
 	return mgr.Install(regToken, controllerURL, caCertPEM, fingerprint)
@@ -1383,6 +1395,11 @@ func runUninstall(purge, all bool) error {
 			"  Linux/macOS: re-run with sudo")
 	}
 
+	return uninstallWith(mgr, exe, purge, all)
+}
+
+// uninstallWith is runUninstall once the caller's rights are checked.
+func uninstallWith(mgr service.Manager, exe string, purge, all bool) error {
 	if all {
 		return runFullRemoval(exe, mgr)
 	}
@@ -2345,9 +2362,12 @@ func connectPersistedRegistration(
 	// after InitializeConfigExecutor creates it (Issue #2435).
 	dnaAdapter := newDNACollectorAdapter(logger, nil)
 
+	httpsBase := resolveControllerHTTPSBaseURL(controllerURL, logger)
+
 	transportClient, err := client.NewTransportClient(&client.TransportConfig{
 		ControllerURL:                   reg.TransportAddress,
-		ControllerHTTPSBaseURL:          resolveControllerHTTPSBaseURL(controllerURL, logger),
+		ControllerHTTPSBaseURL:          httpsBase,
+		Remover:                         newAgentRemover(httpsBase, certStoreDir, logger),
 		RegistrationToken:               token,
 		CACertPEM:                       reg.CACert,
 		ClientCertPEM:                   reg.ClientCert,
@@ -2758,9 +2778,11 @@ func (d storedIdentityDialer) connect(ctx context.Context, id *StewardIdentity, 
 // baseConfig returns the transport config for addr built from the stored identity
 // and the process-level dependencies.
 func (d storedIdentityDialer) baseConfig(id *StewardIdentity, addr string) *client.TransportConfig {
+	httpsBase := resolveControllerHTTPSBaseURL(d.controllerURL, d.logger)
 	return &client.TransportConfig{
 		ControllerURL:          addr,
-		ControllerHTTPSBaseURL: resolveControllerHTTPSBaseURL(d.controllerURL, d.logger),
+		ControllerHTTPSBaseURL: httpsBase,
+		Remover:                newAgentRemover(httpsBase, d.certStoreDir, d.logger),
 		RegistrationToken:      d.token,
 		CACertPEM:              id.CACertPEM,
 		ServerCertPEM:          id.ServerCertPEM,

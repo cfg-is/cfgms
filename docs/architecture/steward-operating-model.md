@@ -863,6 +863,97 @@ Privileged steward commands carry an operator-signed envelope in addition to the
 
 From the `cfg` CLI, `cfg steward service` and `cfg steward process` sign with the operator's X.509 payload-signing credential: one envelope per matched steward, whose signed targets are that single steward id, signed immediately before its own submit with a fresh nonce and the 5-minute expiry. If the step-up ceremony outlasts the envelope and the controller refuses it as `ENVELOPE_EXPIRED`, the CLI signs a new envelope and submits it as a new request once; it never resends a stale one.
 
+### Remote Removal (`steward.remove`)
+
+`steward.remove` removes the agent from the device. It is a signed steward action that targets
+the steward's own ID and takes no parameters. An unlocked steward that verifies the
+controller's command signature accepts it without an operator envelope; an envelope that is
+present is verified. A locked steward runs it only with a person's signature. A steward that
+becomes locked or report-only while an unsigned removal starts discards the job, removes
+nothing and reports `failed`. When that request joined a removal which already runs, the job is
+not discarded, and the reason says that the earlier removal is still running.
+
+Before anything changes, the steward checks that the controller's HTTPS address is known, that
+its stored identity can be read, that it runs as root or an administrator, that it is installed
+as an OS service, that the removal would not refuse the device (a link in the way,
+certificates that the acme module issued), that it can build the client the report is sent with
+and that the OS can run the job. It then copies its program into the job folder, writes the
+marker `removal.json`, registers and starts the job, and waits up to 30 seconds for the job to
+take its lock. The start has 3 minutes, not the 30 seconds of other commands, and ends when the
+client shuts down. The completion event says `ok` when the job runs, or `failed` or
+`unsupported` with the reason. After sending it, the steward writes the file `go`; the job
+waits up to 1 minute for it. A second request while the job runs joins that removal, which
+reports the execution id of the first request.
+
+The job performs the removal of `cfgms-steward uninstall --purge --all`. When only the identity
+is left, it reports `finished` with notes about what stays on the device, then removes the
+identity, also when the report was not delivered. A run sends that report in one of its tries
+only. A removal of the identity that fails is tried
+3 times in the same run, 5 seconds apart, and then at the next boot. A job that runs again after
+it recorded that only the identity is left removes only the identity.
+
+What a failure does depends on the service:
+
+- While the steward service is still installed, the job starts it again when it does not run,
+  reports `failed` with the reason, keeps the identity and removes its registration. A person
+  has to ask again.
+- After the service is removed, nobody can ask the device again. The job tries the removal 3
+  times, 30 seconds apart, then reports `failed` with the reason and the note that the device
+  tries again at its next start, and stays registered. Once the controller has taken that
+  report it is not sent again. A later success reports `finished` with the same execution id.
+- When it cannot be found out whether the service is installed, a failure is handled like one
+  after the service is removed: the job stays registered.
+
+The job records that the service is gone (`service_removed` in its marker) when its uninstall
+step succeeds, when it looks for the service and finds none (when the removal starts, after the
+step that runs the installer's removal, after a failed try, and before and after the `finished`
+report), and when it records that only the identity is left. A record that could not be saved
+is saved again with the next change of the marker, also when a failed removal is left to the
+next boot. On Windows a stopped service that is marked for deletion, which stays listed
+while a program holds a handle of it, counts as not installed.
+
+A job does not remove a new installation:
+
+- `cfgms-steward install` (which the MSI, the macOS package and the Linux install script run)
+  refuses while a removal job runs, and otherwise removes what an earlier job left before it
+  installs.
+- The marker holds the steward ID of the stored identity. When the identity folder holds another
+  one, the device was enrolled again: the job removes nothing more, sends nothing and removes
+  itself. A missing or unreadable identity does not stop the job.
+- A steward service that is installed is a new installation when the job runs again after it
+  recorded that the service is gone, or after `finished`. Within one run it is one when the job had seen the
+  service to be absent. The job then removes nothing more, keeps the identity and removes
+  itself. When the controller has no outcome yet, it first sends a `failed` report that says
+  a steward was installed again.
+- A job that runs again and cannot find out whether such a service is installed removes
+  nothing and stays registered, until its tenth start is past.
+
+The report is an HTTPS request with the steward's client certificate. The server is trusted only
+through the CA of the stored identity, which on an install-pinned steward must also match the
+installer CA; when that fails, through the installer CA if it verifies against the identity's
+pin. The marker holds the path of the installer CA file.
+
+A send that fails is repeated after 5 seconds, doubling up to 5 minutes, for at most 1 hour
+(`finished`) or 10 minutes (`failed`). After a first 401, 403 or 404 answer it is repeated for
+at most 10 more minutes. Any other 4xx answer except 408, 425 and 429, or a missing identity,
+ends the sending at once.
+
+A shutdown during the job keeps the identity and the registration, and the job goes on at the
+next boot. A marker that cannot be read keeps them too. The first 10 starts of the job may
+remove something, the tenth included; a later start removes nothing of the agent, and only ends
+the job. When the removal did not reach the identity, that later start first reports `failed`,
+with the last failure that the job recorded, unless the controller has a failure already; a
+failure report that was recorded before and not delivered is not sent again. Of a finished
+removal it only removes the job, with an error in the log that names the identity folder when
+it is still there. A job that cannot remove itself after its tenth start is not restarted
+before the next boot.
+
+On macOS, launchd starts a job that ends with another status than 0 again every minute without
+a limit. The job therefore ends with status 0 there on every error that starting it again
+cannot fix, among them a marker that cannot be read or saved, a lock that cannot be taken, a
+registration that cannot be removed and every error after its tenth start. The job's names are
+listed in [fleet upgrades](../deployment/fleet-upgrades.md#removal-job-names-for-allowlisting).
+
 ## Entry Paths
 
 The steward binary supports these entry paths:

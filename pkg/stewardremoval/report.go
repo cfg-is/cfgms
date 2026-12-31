@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -33,6 +34,9 @@ const (
 	OutcomeFailed   Outcome = "failed"
 )
 
+// StartTimeout bounds how long a steward takes to start the job of a removal.
+const StartTimeout = 3 * time.Minute
+
 // Limits of a report. Text limits are in bytes.
 const (
 	MaxReasonBytes = 1000
@@ -48,6 +52,13 @@ const maxReportBytes = 16 << 10
 const maxAnswerBytes = 4 << 10
 
 var executionIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
+
+// ErrUnsupported means a device cannot remove its agent in a job of its own.
+var ErrUnsupported = errors.New("remote removal is not supported")
+
+// ErrStillRunning means that a removal cannot be taken back, because it is one
+// that another request started.
+var ErrStillRunning = errors.New("an earlier removal of this device is still running")
 
 // ErrRefused wraps a 4xx answer that sending the same report again cannot change.
 var ErrRefused = errors.New("controller refused the removal report")

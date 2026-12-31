@@ -42,6 +42,16 @@ type Handler struct {
 	// remoteTerminalDisabled is steward-local policy (Issue #5146).
 	remoteTerminalDisabled atomic.Bool
 
+	// remover runs steward.remove; nil means unsupported. Protected by mu.
+	remover Remover
+	// removalHost is what the steward tells a removal. Protected by mu.
+	removalHost RemovalHost
+	// removalMu lets one removal at a time run.
+	removalMu sync.Mutex
+
+	// commandTimeoutOverride replaces defaultCommandTimeout; tests set it.
+	commandTimeoutOverride time.Duration
+
 	// Command handlers
 	handlers map[cpTypes.CommandType]CommandFunc
 
@@ -582,6 +592,7 @@ func (h *Handler) HandleCommand(ctx context.Context, signed *cpTypes.SignedComma
 	}
 	restoreOperatorProofParams(signed)
 	restorePersonRunScriptID(signed)
+	restoreRemovalExecutionID(signed)
 
 	if err := h.admitCommand(cmd); err != nil {
 		return err
@@ -767,6 +778,23 @@ func commandTimeout(cmd *cpTypes.Command) time.Duration {
 	return time.Duration(secs * float64(time.Second))
 }
 
+// commandContext is the context cmd runs in.
+func (h *Handler) commandContext(cmd *cpTypes.Command) (context.Context, context.CancelFunc) {
+	if isRemoval(cmd) {
+		return h.removalContext()
+	}
+	timeout := commandTimeout(cmd)
+	switch {
+	case cmd.Type == cpTypes.CommandExecuteScript:
+		// The script executor enforces its own deadline (commandTimeout) and reports
+		// the timeout; the outer context outlives it so that report can still be sent.
+		timeout += scriptReportGrace
+	case h.commandTimeoutOverride > 0:
+		timeout = h.commandTimeoutOverride
+	}
+	return context.WithTimeout(context.Background(), timeout)
+}
+
 // recordCommandStatus writes a command's status to the store when one is configured.
 // A store error is logged under failureMsg and does not stop the command's lifecycle.
 func (h *Handler) recordCommandStatus(ctx context.Context, commandID string, status business.CommandStatus,
@@ -798,15 +826,7 @@ func (h *Handler) executeCommand(cmd *cpTypes.Command, endSigningPush func()) {
 		"type", logging.SanitizeLogValue(string(cmd.Type)),
 		"timestamp", cmd.Timestamp)
 
-	// Create execution context with timeout
-	timeout := commandTimeout(cmd)
-	if cmd.Type == cpTypes.CommandExecuteScript {
-		// The script executor enforces its own deadline (commandTimeout) and reports
-		// the timeout; the outer context outlives it so that report can still be sent.
-		timeout += scriptReportGrace
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := h.commandContext(cmd)
 	defer cancel()
 
 	// Track in-flight cancellation (CancelFunc only — not persisted).

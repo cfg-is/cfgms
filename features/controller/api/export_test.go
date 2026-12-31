@@ -50,6 +50,7 @@ func NewLauncherRolloutDriver(t *testing.T, srv *Server) *LauncherRolloutDriver 
 	f := launcherRolloutFixtureOn(launcherFixtureOn(newApproveFixtureOn(t, srv, newStewardBinaryFixture(t))))
 	registerStewardUpgradeRoutes(srv, f.router.PathPrefix("/api/v1").Subrouter())
 	registerStewardRoutes(srv, f.router.PathPrefix("/api/v1").Subrouter())
+	registerStewardRemovalRoutes(srv, f.router.PathPrefix("/api/v1").Subrouter())
 	return &LauncherRolloutDriver{f: f}
 }
 
@@ -214,6 +215,23 @@ func (d *LauncherRolloutDriver) StewardStatuses(stewardID string) (live, durable
 	rec, err := d.f.srv.stewardStore.GetSteward(context.Background(), stewardID)
 	require.NoError(d.f.t, err)
 	return info.Status, string(rec.Status)
+}
+
+// RequestAgentRemoval asks for the removal of the agent of stewardID through POST
+// /api/v1/stewards/{id}/removal, as a person of LauncherFlowTenant who signs the
+// request with an operator certificate bound to the account.
+func (d *LauncherRolloutDriver) RequestAgentRemoval(stewardID string) *httptest.ResponseRecorder {
+	d.f.t.Helper()
+	n := &actionNode{t: d.f.t, server: d.f.srv, router: d.f.router}
+	signed := n.signAction(stewardRemovalAction(stewardID), map[string]interface{}{}, actionOpts{steward: stewardID})
+	person := actionPrincipal(testSignerAccountID)
+	person.TenantID = LauncherFlowTenant
+	return n.do(http.MethodPost, "/api/v1/stewards/"+url.PathEscape(stewardID)+"/removal", person, signed.body)
+}
+
+// StewardRecord returns the durable record of stewardID.
+func (d *LauncherRolloutDriver) StewardRecord(stewardID string) (*business.StewardRecord, error) {
+	return d.f.srv.stewardStore.GetSteward(context.Background(), stewardID)
 }
 
 // HaltLauncherRollout removes stewardID's own launcher declaration through POST

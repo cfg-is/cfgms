@@ -96,15 +96,26 @@ func (j Job) WaitUnloaded(ctx context.Context) error {
 // Unregister from inside: launchd stops the job's process. A plist or job that
 // is already gone is not an error.
 func (j Job) Unregister(ctx context.Context) error {
+	return errors.Join(j.RemoveRegistrationFiles(), j.Bootout(ctx))
+}
+
+// RemoveRegistrationFiles is the first part of Unregister: it deletes the
+// plist, the files of AlsoRemove and temp files an interrupted plist write
+// left. A job that stays loaded runs on. A job that has more to delete from
+// inside calls it, deletes, and calls Bootout last.
+func (j Job) RemoveRegistrationFiles() error {
 	var errs []error
 	for _, path := range append([]string{j.plistPath()}, j.AlsoRemove...) {
 		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			errs = append(errs, fmt.Errorf("detachedjob: remove plist: %w", err))
 		}
 	}
-	errs = append(errs, removeRegistrationTemps(filepath.Dir(j.plistPath()), j.TempPrefix))
-	return errors.Join(append(errs, bootoutJob(ctx, j.target()))...)
+	return errors.Join(append(errs, removeRegistrationTemps(filepath.Dir(j.plistPath()), j.TempPrefix))...)
 }
+
+// Bootout is the last part of Unregister: it boots the job out of launchd,
+// which ends a running instance. A job that is not loaded is not an error.
+func (j Job) Bootout(ctx context.Context) error { return bootoutJob(ctx, j.target()) }
 
 // bootoutJob boots the job target out. A job that is still exiting, or not
 // loaded, counts as gone. When the caller is the job itself, launchd's

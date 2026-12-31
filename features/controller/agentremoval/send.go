@@ -99,15 +99,21 @@ func planConnect(record *business.StewardRecord, now time.Time) step {
 	return stepSign
 }
 
-// planPerson is what a person's request is to do; signed says it carries a proof.
-func planPerson(record *business.StewardRecord, signed bool) step {
+// planPerson is what a person's request is to do; signed says it carries a proof the
+// steward accepts. Without one a locked steward's removal waits for a signature, but
+// one that already runs on the device stays started, and one whose signed command just
+// went out stays sent until the time for its answer is over.
+func planPerson(record *business.StewardRecord, signed bool, now time.Time) step {
 	switch {
 	case !record.Removal.Open() || !record.Status.MayConnect():
 		return stepNone
-	case record.Status == business.StewardStatusTampered && !signed:
-		return stepSign
+	case record.Status != business.StewardStatusTampered || signed:
+		return stepSend
+	case record.Removal.State == business.StewardRemovalSigning || record.Removal.State == business.StewardRemovalStarted ||
+		untilDue(record.Removal, now) > 0:
+		return stepNone
 	}
-	return stepSend
+	return stepSign
 }
 
 // attempt is one occasion to act on a removal: a person's request or a connect.
@@ -141,7 +147,7 @@ func (s *Service) Request(ctx context.Context, steward *business.StewardRecord, 
 		return nil, err
 	}
 	signed := len(sig.Params) > 0
-	plan := func(record *business.StewardRecord) step { return planPerson(record, signed) }
+	plan := func(record *business.StewardRecord) step { return planPerson(record, signed, s.now()) }
 	if _, err := s.advance(ctx, steward.ID, attempt{sig: sig, tenant: &steward.TenantID, plan: plan}); err != nil {
 		if errors.Is(err, ErrConflict) {
 			return nil, err

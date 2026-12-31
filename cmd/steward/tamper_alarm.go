@@ -421,15 +421,21 @@ func trustSourceProven(id *StewardIdentity, compiledURL, installURL string, fact
 // would normally use does not verify. It returns "" when there is none. An
 // identity without a pin has nothing to verify against.
 func reconstructPinnedCA(id *StewardIdentity, logger logging.Logger) string {
+	return reconstructPinnedCAFrom(id, func() string { return resolveRegistrationCACertPath(logger) })
+}
+
+// reconstructPinnedCAFrom is reconstructPinnedCA with the installer CA file that
+// installerCA names.
+func reconstructPinnedCAFrom(id *StewardIdentity, installerCA func() string) string {
 	if id.CAPinFingerprint == "" {
 		return ""
 	}
-	path := resolveRegistrationCACertPath(logger)
+	path := installerCA()
 	if path == "" {
 		return ""
 	}
-	// #nosec G304 -- path comes from resolveRegistrationCACertPath: the explicit
-	// installer CA option or the fixed service CA path.
+	// #nosec G304 -- the installer CA option or the fixed service CA path, as
+	// resolveRegistrationCACertPath gives it.
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		return ""

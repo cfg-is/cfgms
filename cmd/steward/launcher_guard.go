@@ -6,11 +6,13 @@ package main
 import (
 	"os"
 	"os/signal"
+	"runtime"
 	"syscall"
 
 	"github.com/spf13/cobra"
 
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
+	"github.com/cfgis/cfgms/features/steward/removaljob"
 )
 
 // buildLauncherGuardCommand returns the hidden `cfgms-steward launcher-guard`
@@ -40,8 +42,19 @@ func buildLauncherGuardCommand() *cobra.Command {
 }
 
 // commandExitStatus is the process exit status for a non-nil error returned by
-// the root command: launcherupdate.GuardExitCannotRetry for a launcher guard
-// error that carries launcherupdate.ErrGuardCannotRetry (the Linux guard unit
-// does not restart on it; on macOS, where launchd has no such exception, 0 so
-// that the guard job is not restarted), 1 for every other error.
-func commandExitStatus(err error) int { return launcherupdate.GuardExitStatus(err) }
+// the root command. An error of the removal job gives removaljob.ExitStatus. A
+// launcher guard error that carries
+// launcherupdate.ErrGuardCannotRetry gives launcherupdate.GuardExitCannotRetry
+// (the Linux guard unit does not restart on it; on macOS, where launchd has no
+// such exception, 0 so that the guard job is not restarted). Every other error
+// gives 1.
+func commandExitStatus(err error) int { return commandExitStatusOn(runtime.GOOS, err) }
+
+// commandExitStatusOn is commandExitStatus for the OS goos, as far as the
+// removal job is concerned.
+func commandExitStatusOn(goos string, err error) int {
+	if removaljob.IsRunError(err) {
+		return removaljob.ExitStatusOn(goos, err)
+	}
+	return launcherupdate.GuardExitStatus(err)
+}

@@ -121,6 +121,7 @@ func (c *TransportClient) EnableLockedTools(cfg LockedToolsConfig) error {
 	handler.RegisterExecuteScriptHandler()
 	handler.RegisterOpenTerminalHandler(&terminalDialer{c: c})
 	handler.RegisterStewardActionHandler()
+	c.wireRemoval(handler)
 	if cfg.DisableRemoteTerminal || c.remoteTerminalDisabled {
 		handler.DisableRemoteTerminal()
 	}
@@ -135,6 +136,12 @@ func (c *TransportClient) EnableLockedTools(cfg LockedToolsConfig) error {
 	})
 	trust.ReportBakedState()
 	return nil
+}
+
+// wireRemoval gives handler what steward.remove runs with.
+func (c *TransportClient) wireRemoval(handler *commands.Handler) {
+	handler.SetRemover(c.remover)
+	handler.SetRemovalHost(commands.RemovalHost{Locked: c.IsReportOnly, Lifetime: c.untilDisconnect})
 }
 
 // setLockedToolsReason records (or, for "", clears) the locked-tools health reason.
