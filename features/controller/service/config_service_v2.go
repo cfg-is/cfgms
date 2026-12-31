@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -66,6 +69,7 @@ func (e *ValidationFailedError) Error() string {
 // (default 30 min — eventually consistent by design; see Issue #2425 Out of Scope).
 type clusterRegistryAdapter struct {
 	controllerSvc *ControllerService
+	configStore   cfgconfig.ConfigStore // the store the resolver reads cluster-policies from
 }
 
 // MemberClusters returns the sorted cluster names that stewardID belongs to,
@@ -94,11 +98,28 @@ func (a *clusterRegistryAdapter) MemberClusters(stewardID string) []string {
 // stewardID's own DNA, cannot be read (ListFleetStewardsCheckedFor) it returns
 // an error instead of a membership built from what could be read, so the
 // resolution fails instead of dropping the cluster layer (which could leave
-// the steward with "no configuration").
+// the steward with "no configuration"). So it does for a steward with no registry entry on
+// this node of which no DNA attributes are stored, when its tenant has cluster policies: a
+// node that has the entry may know the membership.
 func (a *clusterRegistryAdapter) MemberClustersChecked(ctx context.Context, stewardID string) ([]string, error) {
+	recordOnly := !a.controllerSvc.hasEntry(stewardID) // before the list is built, so an entry it holds is in the list
 	stewards, err := a.controllerSvc.ListFleetStewardsCheckedFor(ctxkeys.WithSystem(ctx), stewardID)
 	if err != nil {
 		return nil, fmt.Errorf("cluster membership: %w", err)
+	}
+	own := slices.IndexFunc(stewards, func(s *StewardInfo) bool { return s.ID == stewardID })
+	if own >= 0 && recordOnly && !dnaHasAttributes(stewards[own].DNA) {
+		policies, err := a.configStore.ListConfigs(ctx, &cfgconfig.ConfigFilter{
+			TenantID:  stewards[own].TenantID,
+			Namespace: "cluster-policies",
+		})
+		// The store of a git-sourced tenant reports a repository without the directory so.
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("cluster membership: list cluster-policies: %w", err)
+		}
+		if len(policies) > 0 {
+			return nil, fmt.Errorf("cluster membership: %w", errStewardDNAUnknown)
+		}
 	}
 	return MemberClustersAmong(stewardID, stewards), nil
 }
@@ -215,7 +236,8 @@ type roleConfigAdapter struct {
 // stewardID's current DNA + controller-stored tags, sorted alphabetically by role name.
 // The roles are those of the steward's recorded tenant; when it cannot be read, or is no
 // longer the one the configuration is resolved for, the result is an error and no role
-// (roleSteward).
+// (roleSteward). It is an error too when this node does not know the DNA or the tags that
+// decide whether a role applies (roleApplies).
 // DNA currency: os/arch/runtime_os are eventually-consistent (steward-reported, refreshed
 // on DNARefreshLoop; default 30 min); tags are always-current (controller store, updated
 // on each tag admin call). Dynamic-attribute correctness is tracked by epic #2520 — do
@@ -249,8 +271,11 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 		if !ok {
 			continue
 		}
-		count, _ := q.Count(ctx, filter)
-		if count > 0 {
+		applies, err := a.roleApplies(ctx, q, info, filter)
+		if err != nil {
+			return nil, fmt.Errorf("role adapter: role %s: %w", logging.SanitizeLogValue(rc.Name), err)
+		}
+		if applies {
 			matched = append(matched, config.RoleFragment{
 				Name:   rc.Name,
 				Config: rc.Fragment,
@@ -265,6 +290,54 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 	})
 
 	return matched, nil
+}
+
+// errStewardTagsUnknown is returned when a role selects by tag and the steward's tags are not
+// known on this node (stewardTagsKnown): without the role the configuration is incomplete,
+// and it can look as if the steward had none.
+var errStewardTagsUnknown = errors.New("the role selects by tag and the tags of the steward are not known on this node")
+
+// errStewardDNAUnknown is returned when a layer of the configuration depends on the DNA of a
+// steward with no registry entry on this node and no DNA attributes of it are stored. The node
+// that has the entry may hold DNA that was not stored, so this is not a steward without
+// attributes.
+var errStewardDNAUnknown = errors.New("no DNA attributes are stored for a steward that has no registry entry on this node")
+
+// dependsOnDNA reports whether the steward's DNA decides if filter matches the steward of q:
+// its id: terms do not exclude the steward and it has another term. A tag: term is one,
+// because the DNA can hold tags too.
+func dependsOnDNA(ctx context.Context, q *fleet.MemoryQuery, filter fleet.Filter) bool {
+	byID := fleet.Filter{IDs: filter.IDs}
+	count, _ := q.Count(ctx, byID)
+	return count > 0 && !reflect.DeepEqual(filter, byID)
+}
+
+// dependsOnTags reports whether the steward's tags decide if filter matches the steward of q:
+// it has a tag: term, or a dna.tags: term, which is compared with the same merged tags
+// (MergeControllerTags), and its other terms match.
+func dependsOnTags(ctx context.Context, q *fleet.MemoryQuery, filter fleet.Filter) bool {
+	if _, dnaTags := filter.DNAAttributes["tags"]; !dnaTags && len(filter.Tags) == 0 {
+		return false
+	}
+	filter.Tags = nil
+	filter.DNAAttributes = maps.Clone(filter.DNAAttributes)
+	delete(filter.DNAAttributes, "tags")
+	count, _ := q.Count(ctx, filter)
+	return count > 0
+}
+
+// roleApplies reports whether filter, the selector of a role, matches info, for which q was
+// built (stewardSelectorQuery). It is an error when this node does not know the DNA or the
+// tags that decide it.
+func (a *roleConfigAdapter) roleApplies(ctx context.Context, q *fleet.MemoryQuery, info *StewardInfo, filter fleet.Filter) (bool, error) {
+	if info.recordOnly && !dnaHasAttributes(info.DNA) && dependsOnDNA(ctx, q, filter) {
+		return false, errStewardDNAUnknown
+	}
+	if !a.controllerSvc.stewardTagsKnown(info) && dependsOnTags(ctx, q, filter) {
+		return false, errStewardTagsUnknown
+	}
+	count, _ := q.Count(ctx, filter)
+	return count > 0, nil
 }
 
 // parseRoleEntry parses a stored role config of tenantID and its selector. ok is false, and
@@ -327,6 +400,7 @@ func (s *ControllerService) stewardSelectorQuery(ctx context.Context, info *Stew
 		if dna, err = s.rereadUnreadDNA(ctx, info.ID); err != nil {
 			return nil, err
 		}
+		info.DNA = dna // the caller's copy: it sees which DNA the selector is evaluated against
 	}
 	var attrs map[string]string
 	if dna != nil {
@@ -497,7 +571,7 @@ func NewConfigurationServiceV2(logger logging.Logger, storageManager *interfaces
 		ir = config.NewInheritanceResolverWithRoles(
 			router,
 			storageManager.GetTenantStore(),
-			&clusterRegistryAdapter{controllerSvc: controllerSvc},
+			&clusterRegistryAdapter{controllerSvc: controllerSvc, configStore: router},
 			&roleConfigAdapter{
 				controllerSvc: controllerSvc,
 				configStore:   storageManager.GetConfigStore(),

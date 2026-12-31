@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
+  module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
+  account on Linux, and the installer registration on Windows and macOS. The device's identity goes
+  last, and only when the steps before it succeeded. What modules configured on the device stays.
+  Next to a controller only the steward's own files go. On a Linux or macOS host with a controller,
+  `uninstall --purge` now removes only the launcher's own files below `/opt/cfgms`.
 - `cfg steward run-result` shows each device's exit code, output and error text under the job
   table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
   device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB
@@ -576,6 +582,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The controller never advertises a wildcard transport address to stewards (Issue #7513).
+  `transport.listen_addr` written as `[::]:4433` or `:4433` is treated like `0.0.0.0:4433`: the
+  external address (`transport.external_address`, else `CFGMS_EXTERNAL_HOSTNAME`) replaces it, and
+  the controller refuses to start when there is none, when it is a wildcard itself or holds a port
+  or a URL, or when the wildcard bind has no port. An external IPv6 literal, with or without
+  brackets, is advertised as `[2001:db8::10]:4433` and is an IP address in the transport
+  certificate. **Action:** if `listen_addr` is `[::]:<port>` or `:<port>`, set one of the two
+  before the upgrade; with any wildcard bind, write it without a port. For `cfg controller upgrade
+  restart`, give `cfg` the variables of the service: the candidate runs in its environment.
+  `cfgms-controller --listen-transport-addr :4434` changes only the port and keeps the configured
+  host, so the candidate of a controller on a specific address needs no external address.
 - `cfgms-steward status` shows the controller address of the installed service, and says whether it
   comes from the service or is built into the binary (Issue #7421). It showed only the built-in one,
   so a steward installed with `--controller-url` was reported with none. A new `Controller CA:` line
@@ -590,13 +607,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
   failed at the step with "checkpoint could not be stored", because the controller's secret store
   does not take the name the checkpoint had.
-- Every controller node answers the configuration reads of a steward (Issue #7477). A node that knew
+- A controller node answers the configuration reads of a steward that is attached to another node
+  (Issue #7477). A node that knew
   a steward only from its durable record, for example because it is attached to another node,
   answered `GET /api/v1/stewards/{id}/config` with 400 and the `reboot-window` routes of the steward
   with 404, and left the role configs out of `/config/effective`. `GET
   /api/v1/tenants/{tenant_id}/reboot-window` answers a caller of a tenant above it (below root),
   who got 500. A steward that pulls its configuration from a node that has its record and no
-  registry entry is served too.
+  registry entry is served too. For a steward without a registry entry on the node, these reads
+  fail with 500, and the pull with an error that leaves the steward's configuration in force, when
+  the node cannot know which cluster policies and role configs apply: no DNA attributes of the
+  steward are stored, or a role config that can apply to it selects by tag (`tag:` or `dna.tags:`)
+  and the controller is a cluster or the node has no tag store.
 - A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
   an approval step continued when the approval was approved later. The cancel now closes the
   approval, which then takes no decision (`409`), and an approval that is still pending for a run

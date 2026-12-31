@@ -70,6 +70,10 @@ func firstExisting(candidates []string) string {
 	return candidates[0]
 }
 
+// SystemctlPath is the fixed path of systemctl on this host, for callers
+// that must not look it up in PATH.
+func SystemctlPath() string { return firstExisting(systemctlCandidates) }
+
 func restartArgv(unit string) []string { return []string{"restart", unit} }
 
 // The fixed systemctl argument lists for the guard unit.

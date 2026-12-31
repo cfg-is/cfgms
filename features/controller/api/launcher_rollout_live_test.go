@@ -29,7 +29,11 @@ package api_test
 //     the steward. The declared v1.6.0 is newer, so v1.0.0 is admitted and carries the
 //     downgrade authorization; the steward, which runs v1.5.0, places the older
 //     launcher, the guard commits it and the controller receives a report made after
-//     the placement with launcher v1.0.0 and change state committed for v1.0.0.
+//     the placement with launcher v1.0.0 and change state committed for v1.0.0;
+//  5. full removal: runs `cfgms-steward uninstall --purge --all` twice from the install
+//     bundle. The first run leaves no service, no guard, no service account and no
+//     CFGMS-named path that was not there before the install (liveNamedPaths); the
+//     second finds nothing to do and succeeds (launcher_rollout_live_removal_test.go).
 //
 // Gate: it installs the production service and writes production paths, so it runs
 // only with CFGMS_LIVE_STEWARD_INSTALL=1, on a disposable CI runner (jobs
@@ -116,6 +120,7 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 	r.fail.enter("build")
 	r.build(t)
 	r.fail.enter("prepare host")
+	before := liveNamedPaths(r.h.env)
 	livePrepareHost(t, r.h)
 	r.reportOnFailure(t)
 	r.fail.enter("install")
@@ -123,12 +128,15 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 
 	r.fail.enter("installed")
 	r.phaseInstalled(t)
+	r.requireIdentityOnDisk(t)
 	r.fail.enter("rollout")
 	r.phaseRollout(t)
 	r.fail.enter("fallback")
 	r.phaseFallback(t)
 	r.fail.enter("rollback")
 	r.phaseRollback(t)
+	r.fail.enter("full removal")
+	r.phaseFullRemoval(t, before)
 }
 
 // setupLiveRollout checks the host (privilege, no existing install, then check

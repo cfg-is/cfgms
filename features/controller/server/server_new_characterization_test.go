@@ -479,7 +479,7 @@ func TestServernewChar_RegionFailures(t *testing.T) {
 		srv, err := New(cfg, logger)
 		assert.Nil(t, srv)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "transport.listen_addr binds 0.0.0.0 but no external address is configured")
+		assert.Contains(t, err.Error(), `transport.listen_addr "0.0.0.0:4433" binds every interface but no external address is configured`)
 		assert.False(t, logger.containsAny("Config validated, proceeding with storage initialization"))
 	})
 

@@ -476,13 +476,23 @@ tenant's own stewards: the root tenant's access does not extend to its
 descendants (ADR-025), and the request is refused. Root/unscoped callers may
 read any steward's configuration.
 
-**Any controller node answers.** A steward that is not in the live registry of
+**Steward outside the live registry.** A steward that is not in the live registry of
 the node that answers, for example one attached to another node, is served from
 its durable record: the configuration is resolved for the tenant in the record,
-and its role configs are selected as for a steward in the live registry. The read
-does not add the steward to the live registry. When the record or the stored DNA
-cannot be read, the answer is `500 INTERNAL_ERROR`. A steward ID that the
-controller has no record of is answered `400 CONFIG_ERROR`.
+and its role configs are selected by the stored DNA. The read does not add the
+steward to the live registry. The answer is `500 INTERNAL_ERROR`, never a
+configuration that lacks a layer, in these cases:
+
+- the record or the stored DNA cannot be read;
+- no DNA attributes of the steward are stored, and its tenant has a cluster policy
+  or a role config that selects by more than `id:` and does not exclude the
+  steward by it;
+- the controller is a cluster, or the node has no tag store, and a role config of
+  the steward's tenant has a `tag:` or `dna.tags:` term and its other terms match
+  the steward.
+
+A steward ID that the controller has no record of is answered
+`400 CONFIG_ERROR`.
 `GET /api/v1/stewards/{id}/config/effective` and
 `GET /api/v1/stewards/{id}/reboot-window` serve a steward from its durable record
 the same way; their answers for an ID with no record are in their own sections.

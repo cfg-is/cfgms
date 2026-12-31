@@ -103,6 +103,10 @@ type Manager interface {
 	// installed but not running succeeds. Requires elevated privileges.
 	Stop() error
 
+	// Start starts the installed service. Starting a service that already runs
+	// succeeds. Requires elevated privileges.
+	Start() error
+
 	// RegistrationTokenConfigured reports whether the registration token file
 	// exists and is non-empty. It never returns the token, and it does not read
 	// the service definition, which carries only the file path.
