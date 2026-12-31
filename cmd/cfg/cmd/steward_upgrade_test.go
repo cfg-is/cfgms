@@ -514,14 +514,14 @@ func TestRunStewardUpgradeStatus_EmptyResult(t *testing.T) {
 // Rollback tests
 // ---------------------------------------------------------------------------
 
-func TestRunStewardUpgradeRollback_RequiresUpgradeIDOrVersion(t *testing.T) {
+func TestRunStewardUpgradeRollback_RequiresUpgradeID(t *testing.T) {
 	saveStewardUpgradeGlobals(t)
 	stewardUpgradeID = ""
 	stewardUpgradeToVersion = ""
 
 	err := runStewardUpgradeRollback(stewardUpgradeRollbackCmd, []string{})
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "rollback requires")
+	assert.Contains(t, err.Error(), "rollback requires --upgrade-id")
 }
 
 func TestRunStewardUpgradeRollback_ToVersionAloneRequiresUpgradeID(t *testing.T) {
@@ -534,96 +534,41 @@ func TestRunStewardUpgradeRollback_ToVersionAloneRequiresUpgradeID(t *testing.T)
 	assert.Contains(t, err.Error(), "--upgrade-id")
 }
 
-func TestRunStewardUpgradeRollback_Success(t *testing.T) {
-	var requestPath, requestMethod string
-	var requestBody []byte
+// TestRunStewardUpgradeRollback_RequestAndOutput pins the request cfg sends and what it
+// prints, for the answer shape the rollback route writes (202 with upgrade_id,
+// steward_count and status).
+func TestRunStewardUpgradeRollback_RequestAndOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name, toVersion, wantBody string
+	}{
+		{"without --to-version", "", `{}`},
+		{"with --to-version", "v0.5.10", `{"version":"v0.5.10"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requestPath, requestMethod, requestBody string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				requestPath, requestMethod, requestBody = r.URL.Path, r.Method, string(body)
+				writeUpgradeDispatchResponse(w, "new-record-id", 1)
+			}))
+			defer server.Close()
 
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestPath = r.URL.Path
-		requestMethod = r.Method
-		requestBody, _ = io.ReadAll(r.Body)
-		stewards := []APIUpgradeStewardStatus{
-			{Device: "device-1", Status: "rolled_back"},
-		}
-		writeEnvelopedResponse(w, http.StatusOK, APIUpgradeStatusResponse{
-			UpgradeID: "upgrade-rollback-id",
-			Stewards:  stewards,
+			saveStewardUpgradeGlobals(t)
+			stewardURL = server.URL
+			stewardTLSInsecure = true
+			stewardUpgradeID = "original-record-id"
+			stewardUpgradeToVersion = tc.toVersion
+
+			output := captureStdout(t, func() {
+				require.NoError(t, runStewardUpgradeRollback(stewardUpgradeRollbackCmd, []string{}))
+			})
+
+			assert.Equal(t, http.MethodPost, requestMethod)
+			assert.Equal(t, "/api/v1/stewards/upgrade/original-record-id/rollback", requestPath)
+			assert.JSONEq(t, tc.wantBody, requestBody)
+			assert.Equal(t, "Upgrade id: new-record-id\nStatus: accepted\n", output)
 		})
-	}))
-	defer server.Close()
-
-	saveStewardUpgradeGlobals(t)
-	stewardURL = server.URL
-	stewardTLSInsecure = true
-	stewardUpgradeID = "upgrade-rollback-id"
-	stewardUpgradeToVersion = ""
-
-	output := captureStdout(t, func() {
-		err := runStewardUpgradeRollback(stewardUpgradeRollbackCmd, []string{})
-		require.NoError(t, err)
-	})
-
-	assert.Equal(t, http.MethodPost, requestMethod)
-	assert.Equal(t, "/api/v1/stewards/upgrade/upgrade-rollback-id/rollback", requestPath)
-	assert.Contains(t, output, "device-1")
-	assert.Contains(t, output, "rolled_back")
-
-	var body map[string]interface{}
-	require.NoError(t, json.Unmarshal(requestBody, &body))
-	// to_version should be empty/absent
-	assert.Empty(t, body["to_version"])
-}
-
-func TestRunStewardUpgradeRollback_WithToVersion(t *testing.T) {
-	var requestBody []byte
-
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestBody, _ = io.ReadAll(r.Body)
-		stewards := []APIUpgradeStewardStatus{
-			{Device: "device-1", Status: "rolled_back"},
-		}
-		writeEnvelopedResponse(w, http.StatusOK, APIUpgradeStatusResponse{
-			UpgradeID: "upgrade-tv-id",
-			Stewards:  stewards,
-		})
-	}))
-	defer server.Close()
-
-	saveStewardUpgradeGlobals(t)
-	stewardURL = server.URL
-	stewardTLSInsecure = true
-	stewardUpgradeID = "upgrade-tv-id"
-	stewardUpgradeToVersion = "v0.5.10"
-
-	_ = captureStdout(t, func() {
-		require.NoError(t, runStewardUpgradeRollback(stewardUpgradeRollbackCmd, []string{}))
-	})
-
-	var body map[string]interface{}
-	require.NoError(t, json.Unmarshal(requestBody, &body))
-	assert.Equal(t, "v0.5.10", body["to_version"])
-}
-
-func TestRunStewardUpgradeRollback_EmptyResult(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		writeEnvelopedResponse(w, http.StatusOK, APIUpgradeStatusResponse{
-			UpgradeID: "upgrade-empty-rollback-id",
-			Stewards:  []APIUpgradeStewardStatus{},
-		})
-	}))
-	defer server.Close()
-
-	saveStewardUpgradeGlobals(t)
-	stewardURL = server.URL
-	stewardTLSInsecure = true
-	stewardUpgradeID = "upgrade-empty-rollback-id"
-
-	output := captureStdout(t, func() {
-		err := runStewardUpgradeRollback(stewardUpgradeRollbackCmd, []string{})
-		require.NoError(t, err)
-	})
-
-	assert.Contains(t, output, "No stewards")
+	}
 }
 
 func TestRunStewardUpgradeRollback_HTTPErrorReturnsError(t *testing.T) {

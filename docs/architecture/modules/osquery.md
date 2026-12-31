@@ -284,4 +284,7 @@ answer to give.
 ## A new osquery release
 
 `scripts/osquery-release` builds the signed bundle from the official release files and writes
-the table schema from the source archive. The steps are in its package comment.
+the table schema from the source archive. The steps are in its package comment. `bundle` looks for
+the name of each flag that the runner passes (`FlagNames`) in the binary of each platform and
+refuses a binary without one: osquery ends with an error at a flag it does not know, and the
+flags differ per platform.
