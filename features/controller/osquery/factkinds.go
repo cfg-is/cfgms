@@ -143,7 +143,7 @@ func orUnable(able, unable string, q LiveQuery) LiveQuery {
 }
 
 // fromOrNull starts the FROM of a query that needs a row also when its table is empty:
-// all columns of the table are NULL there. "ON one = 1" ends it.
+// all columns of the table are NULL there. The table and "ON one = 1" follow it.
 const fromOrNull = "FROM (SELECT 1 AS one) LEFT JOIN "
 
 // private marks the kind as private.

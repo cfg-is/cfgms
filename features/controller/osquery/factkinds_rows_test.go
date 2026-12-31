@@ -15,7 +15,7 @@ import (
 )
 
 // askTables runs the question over a kind in SQLite, on tables that setup makes with the
-// columns and values osquery has on the platform.
+// columns osquery has on the platform.
 func askTables(t *testing.T, platform, kind string, filters []Filter, setup ...string) DeviceAnswer {
 	t.Helper()
 	db, err := sqlitefile.Open(":memory:")
@@ -91,8 +91,8 @@ func TestSecurityKinds_AnswerOnlyWhatTheDeviceCanTell(t *testing.T) {
 			filters: []Filter{{"state", OpEquals, "Off"}, {"type", OpEquals, "Antivirus"}},
 			setup:   []string{products}, reason: "names no security product"},
 		"bitlocker": {platform: "windows", kind: "disk_encryption",
-			setup: []string{bitlocker, `INSERT INTO bitlocker_info VALUES ('C:', 1, 1, 'XTS-AES-128')`},
-			want:  [][]string{{"C:", "1", "XTS-AES-128", "on"}}},
+			setup: []string{bitlocker, `INSERT INTO bitlocker_info VALUES ('C:', 1, 1, 'XTS_AES_128')`},
+			want:  [][]string{{"C:", "1", "XTS_AES_128", "on"}}},
 		"no bitlocker": {platform: "windows", kind: "disk_encryption", setup: []string{bitlocker},
 			reason: "Windows names no volume"},
 		"macos volumes": {platform: "darwin", kind: "disk_encryption",

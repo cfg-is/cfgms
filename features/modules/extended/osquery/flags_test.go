@@ -17,7 +17,7 @@ var commonFlags = []string{
 	"disable_logging", "logger_path", "disable_watchdog", "enable_tables",
 }
 
-// One unknown flag makes every query of a platform fail, and one missing flag leaves a
+// One unknown flag makes every query of a platform fail. A missing disable flag leaves a
 // part of osquery switched on.
 func TestFlagNames_PerPlatform(t *testing.T) {
 	want := map[string][]string{

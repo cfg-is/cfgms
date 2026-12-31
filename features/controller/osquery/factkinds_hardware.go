@@ -15,13 +15,16 @@ var diskUnix = query("SELECT name, model, serial, size * block_size AS size_byte
 
 var encryptionColumns = columns(
 	"name", "volume name",
-	"encrypted", "1 when the volume is encrypted, empty when the device cannot tell",
+	"encrypted", "1 when the volume is encrypted, empty when macOS cannot tell",
 	"method", "encryption method",
 	"status", "encryption or protection status as the platform reports it",
 )
 
-// osquery writes 0 into encrypted also when it could not find out. The status says so.
-var encryptionUnix = query("SELECT name, CASE encryption_status WHEN 'encrypted' THEN 1 WHEN 'not encrypted' THEN 0 ELSE '' END AS encrypted, type AS method, encryption_status AS status FROM disk_encryption", "disk_encryption")
+var encryptionLinux = query("SELECT name, encrypted, type AS method, encryption_status AS status FROM disk_encryption", "disk_encryption")
+
+// On macOS osquery writes 0 into encrypted also when it could not find out. The status is then undefined.
+var encryptionDarwin = query("SELECT name, CASE encryption_status WHEN 'encrypted' THEN 1 WHEN 'not encrypted' THEN 0 ELSE '' END AS encrypted, "+
+	"type AS method, encryption_status AS status FROM disk_encryption", "disk_encryption")
 
 var hardwareFactKinds = []FactKind{
 	live("disks", "Disks and block devices.", diskColumns, map[string]LiveQuery{
@@ -31,8 +34,8 @@ var hardwareFactKinds = []FactKind{
 			"disk_info"),
 	}),
 	live("disk_encryption", "Encryption state of each volume.", encryptionColumns, map[string]LiveQuery{
-		"linux":  encryptionUnix,
-		"darwin": encryptionUnix,
+		"linux":  encryptionLinux,
+		"darwin": encryptionDarwin,
 		"windows": orUnable("conversion_status IS NOT NULL", "Windows names no volume for BitLocker on this device, so the encryption of its volumes is not known",
 			query("SELECT drive_letter AS name, CASE WHEN conversion_status = 0 THEN 0 ELSE 1 END AS encrypted, "+
 				"encryption_method AS method, CASE protection_status WHEN 1 THEN 'on' WHEN 0 THEN 'off' ELSE 'unknown' END AS status "+

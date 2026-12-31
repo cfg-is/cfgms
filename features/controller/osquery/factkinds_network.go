@@ -52,7 +52,7 @@ var networkFactKinds = []FactKind{
 	), map[string]LiveQuery{
 		"linux":  routesUnix,
 		"darwin": routesUnix,
-		// For an IPv4 route osquery gives the gateway of the adapter there, not the one of the route.
+		// There osquery gives an IPv4 route the gateway of its adapter, except on the loopback interface.
 		"windows": query("SELECT destination, netmask, gateway, interface, metric FROM routes "+
 			"WHERE netmask = 0 OR instr(destination, ':') > 0 "+
 			"UNION ALL SELECT destination, netmask, '' AS gateway, interface, metric FROM routes "+
