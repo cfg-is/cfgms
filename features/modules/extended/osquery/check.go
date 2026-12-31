@@ -46,7 +46,7 @@ func show(word string) string {
 //     allowedTables. A risky table and a closed one are refused in every case.
 //   - Columns that steer what a table reads (NoName in the review) are not named,
 //     as a column, an alias or a string, and get no other name.
-//   - Columns that osquery uses as a number without a check (Number) are equal only to a
+//   - Columns that hold a number but are text for osquery (Number) are equal only to a
 //     whole number of the query or to a column of the same name, and get no other name.
 //   - Columns that no query may read (NoRead) are not named either, and a query over
 //     their table has no *.
