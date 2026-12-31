@@ -145,40 +145,15 @@ func (s *Server) handleRequestStewardRemoval(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	answer := s.requestRemoval(r.Context(), svc, record, target, signed.justification, credentialID,
-		removalSignatureParams(signed.signature, signed.targets, signed.nonce, signed.expiresAt))
-	if answer.code != "" {
-		s.writeErrorResponse(w, answer.status, answer.message, answer.code)
+	removal, err := svc.Request(r.Context(), record, agentremoval.Signature{
+		Principal: principal.ID,
+		Params:    removalSignatureParams(signed.signature, signed.targets, signed.nonce, signed.expiresAt),
+	})
+	if err != nil {
+		s.refuseStewardRemoval(w, r, target, signed.justification, credentialID, err)
 		return
 	}
-	s.writeResponse(w, http.StatusAccepted, answer.removal)
-}
-
-// removalAnswer is what a verified request came to for one steward: its removal, or
-// the refusal.
-type removalAnswer struct {
-	removal *AgentRemovalView
-	status  int
-	message string
-	code    string
-	result  business.AuditResult
-}
-
-// requestRemoval asks for the removal of record's agent, retires the steward when its
-// agent is already gone, and audits what came of it. params is the envelope that goes
-// to the device, nil when none does.
-func (s *Server) requestRemoval(ctx context.Context, svc *agentremoval.Service, record *business.StewardRecord,
-	target stewardSignedTarget, justification, credentialID string, params map[string]interface{}) removalAnswer {
-	removal, err := svc.Request(ctx, record, agentremoval.Signature{Principal: target.principalID, Params: params})
-	var answer removalAnswer
-	if err != nil {
-		answer = s.removalRefusal(record.ID, err)
-	} else {
-		answer = s.removalTaken(ctx, record.ID, removal)
-	}
-	s.emitStewardActionAudit(ctx, target.tenantID, target.principalID, record.ID, target.action, justification, credentialID, "",
-		answer.result, answer.message)
-	return answer
+	s.answerStewardRemoval(w, r, target, signed.justification, credentialID, removal)
 }
 
 // decodeRemovalRequest reads and checks the body of a removal request for
@@ -194,18 +169,25 @@ func (s *Server) decodeRemovalRequest(w http.ResponseWriter, r *http.Request, st
 	return s.checkStewardProofRequest(w, &req, stewardID)
 }
 
-// removalTaken is the answer for a removal the service took. A finished removal of a
+// answerStewardRemoval answers a removal the service took. A finished removal of a
 // steward that is still registered means that the retirement after its report
 // failed: this request completes it.
-func (s *Server) removalTaken(ctx context.Context, stewardID string, removal *business.StewardRemoval) removalAnswer {
-	if err := s.retireIfFinished(ctx, stewardID, removal); err != nil {
-		s.logger.Error("Steward with a removed agent not retired",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return removalAnswer{status: http.StatusServiceUnavailable, message: "The agent is removed but the steward could not be retired",
-			code: "REMOVAL_RETIRE_FAILED", result: business.AuditResultError}
+func (s *Server) answerStewardRemoval(w http.ResponseWriter, r *http.Request, target stewardSignedTarget,
+	justification, credentialID string, removal *business.StewardRemoval) {
+	record := func(result business.AuditResult, reason string) {
+		s.emitStewardActionAudit(r.Context(), target.tenantID, target.principalID, target.stewardID, target.action,
+			justification, credentialID, "", result, reason)
 	}
-	return removalAnswer{removal: agentRemovalView(removal), result: business.AuditResultSuccess}
+	if err := s.retireIfFinished(r.Context(), target.stewardID, removal); err != nil {
+		s.logger.Error("Steward with a removed agent not retired",
+			"steward_id", logging.SanitizeLogValue(target.stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		record(business.AuditResultError, "the steward could not be retired")
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "The agent is removed but the steward could not be retired", "REMOVAL_RETIRE_FAILED")
+		return
+	}
+	record(business.AuditResultSuccess, "")
+	s.writeResponse(w, http.StatusAccepted, agentRemovalView(removal))
 }
 
 // claimRemovalNonce claims the signature's nonce, so that one signature requests
@@ -228,7 +210,7 @@ func (s *Server) claimRemovalNonce(w http.ResponseWriter, r *http.Request, targe
 		return true
 	}
 	s.emitStewardActionAudit(r.Context(), target.tenantID, target.principalID, target.stewardID, target.action, signed.justification, credentialID, "",
-		result, message, target.details...)
+		result, message)
 	s.writeErrorResponse(w, status, message, code)
 	return false
 }
@@ -280,18 +262,22 @@ func removalSignatureParams(sig *controllerrun.CommandSignature, targets []strin
 	return params
 }
 
-// removalRefusal is the answer for a removal the service did not take.
-func (s *Server) removalRefusal(stewardID string, err error) removalAnswer {
+// refuseStewardRemoval answers a removal the service did not take.
+func (s *Server) refuseStewardRemoval(w http.ResponseWriter, r *http.Request, target stewardSignedTarget, justification, credentialID string, err error) {
+	status, message, code, result := http.StatusInternalServerError, "Failed to request the removal", "INTERNAL_ERROR", business.AuditResultError
 	switch {
 	case errors.Is(err, agentremoval.ErrRetired):
-		return removalAnswer{status: http.StatusConflict, message: "The steward may not connect", code: "STEWARD_RETIRED", result: business.AuditResultDenied}
+		status, message, code, result = http.StatusConflict, "The steward may not connect", "STEWARD_RETIRED", business.AuditResultDenied
 	case errors.Is(err, agentremoval.ErrConflict):
-		return removalAnswer{status: http.StatusConflict, message: "The removal changed at the same time", code: "REMOVAL_CONFLICT", result: business.AuditResultError}
+		status, message, code = http.StatusConflict, "The removal changed at the same time", "REMOVAL_CONFLICT"
+	default:
+		s.logger.Error("Failed to request agent removal",
+			"steward_id", logging.SanitizeLogValue(target.stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
-	s.logger.Error("Failed to request agent removal",
-		"steward_id", logging.SanitizeLogValue(stewardID),
-		"error", logging.SanitizeLogValue(err.Error()))
-	return removalAnswer{status: http.StatusInternalServerError, message: "Failed to request the removal", code: "INTERNAL_ERROR", result: business.AuditResultError}
+	s.emitStewardActionAudit(r.Context(), target.tenantID, target.principalID, target.stewardID, target.action, justification, credentialID, "",
+		result, message)
+	s.writeErrorResponse(w, status, message, code)
 }
 
 // handleStewardRemovalReport handles POST /api/v1/public/steward-removal-report. The

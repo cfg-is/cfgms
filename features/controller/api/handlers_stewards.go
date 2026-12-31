@@ -716,6 +716,7 @@ func (s *Server) handleGetSteward(w http.ResponseWriter, r *http.Request) {
 	apiStewardInfo.Status = service.FleetStatus(apiStewardInfo.Status, stewardInfo.LastContact, durableRec)
 	stewardInfo.UseRecordedHeartbeat(durableRec)
 	apiStewardInfo.LastSeen = stewardInfo.LastHeartbeat
+	setNeverConnected(&apiStewardInfo, durableRec)
 	s.attachTamperCodesTo(r.Context(), &apiStewardInfo)
 	apiStewardInfo.Compliance = s.stewardDetailCompliance(r, stewardInfo)
 

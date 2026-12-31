@@ -44,8 +44,14 @@ CREATE TABLE IF NOT EXISTS cfgms_upgrade_records (
     operation_nonce          BYTEA,
     dispatched_at            TIMESTAMP WITH TIME ZONE NOT NULL,
     completed_at             TIMESTAMP WITH TIME ZONE,
-    error_message            TEXT NOT NULL DEFAULT ''
+    error_message            TEXT NOT NULL DEFAULT '',
+    previous_version         TEXT NOT NULL DEFAULT ''
 );
+
+-- previous_version is the version the steward reported running when the record
+-- was created, empty if none. A table without the column gains it here; it has
+-- a default, so code that does not name it keeps working.
+ALTER TABLE cfgms_upgrade_records ADD COLUMN IF NOT EXISTS previous_version TEXT NOT NULL DEFAULT '';
 
 -- Per-steward listing (and the non-terminal-upgrade check that reads it) and
 -- per-tenant listing, newest first.

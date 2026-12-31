@@ -228,6 +228,14 @@ type StewardRecord struct {
 	Removal *StewardRemoval `json:"removal,omitempty"`
 }
 
+// NeverConnected reports whether the steward registered and has had no connection recorded
+// since: the record is registered and holds no LastHeartbeatAt. A connection
+// writes LastHeartbeatAt, except while the steward is tampered, and a re-admitted steward
+// keeps it. False for a nil record.
+func (r *StewardRecord) NeverConnected() bool {
+	return r != nil && r.Status == StewardStatusRegistered && r.LastHeartbeatAt.IsZero()
+}
+
 // LauncherReport is the launcher report SetLauncherIdentity writes onto a
 // steward record. Each field is stored in the StewardRecord field of the same
 // name.

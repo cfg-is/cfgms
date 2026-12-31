@@ -322,7 +322,7 @@ func TestAdmitQuestion_WithoutASharedCountAndWithAFullStore(t *testing.T) {
 	admitted, _ := admit(server, asker)
 	require.True(t, admitted)
 	assertOverLimit(t, server, asker)
-	assert.True(t, server.admitStewardAction(context.Background(), asker.accountID, 1, 1), "an action has its own count")
+	assert.True(t, server.admitStewardAction(context.Background(), asker.accountID, 1), "an action has its own count")
 
 	server.rateCounterStore = pkgtesting.SetupTestRateCounterStoreWithMaxKeys(1)
 	_, _, err := server.rateCounterStore.Increment(context.Background(), "occupied", time.Minute)

@@ -92,6 +92,8 @@ type StewardInfo struct {
 	// Removal is the requested removal of the agent from the device, read from the
 	// durable record. Omitted when none was requested.
 	Removal *AgentRemovalView `json:"removal,omitempty"`
+	// NeverConnected is set for a registered steward that has had no connection recorded.
+	NeverConnected *NeverConnectedInfo `json:"never_connected,omitempty"`
 	// TamperCodes are the tamper codes of the last alarm, kept until an operator
 	// restores or bans the steward even after a healthy heartbeat replaces the live
 	// reasons. Read from the latest steward_tamper_alarm audit event, capped and
@@ -101,6 +103,17 @@ type StewardInfo struct {
 	// and there it is always present; a caller who may not read the verdict gets the
 	// reason in its Error field.
 	Compliance *StewardComplianceInfo `json:"compliance,omitempty"`
+}
+
+// NeverConnectedInfo describes a steward that registered and has not opened its control
+// connection.
+type NeverConnectedInfo struct {
+	RegisteredAt time.Time `json:"registered_at"`
+	// WaitingSeconds is the time since RegisteredAt on the controller clock, never negative.
+	WaitingSeconds int64 `json:"waiting_seconds"`
+	// LastAttemptAt is the time of the last reported failed connection attempt, nil when
+	// none was reported.
+	LastAttemptAt *time.Time `json:"last_attempt_at,omitempty"`
 }
 
 // HealthReasonInfo is one machine-readable health reason in an API response.

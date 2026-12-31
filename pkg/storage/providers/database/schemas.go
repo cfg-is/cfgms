@@ -1841,7 +1841,8 @@ func (s DatabaseSchemas) CreateRolloutRecordsTable(ctx context.Context, db schem
 
 // CreateUpgradeRecordsTable creates the cfgms_upgrade_records table with RLS
 // (Issue #5977): the durable state of steward upgrades and rollbacks, shared by
-// every controller node. Idempotent and additive only. Migration 016 documents
+// every controller node. Idempotent and additive only. previous_version is added
+// with a default to a table that lacks it. Migration 016 documents
 // this schema. The (steward_id, created_at) and (tenant_id, created_at) indexes
 // serve the per-steward and per-tenant listings, newest first.
 func (s DatabaseSchemas) CreateUpgradeRecordsTable(ctx context.Context, db schemaExecutor) error {
@@ -1866,8 +1867,10 @@ func (s DatabaseSchemas) CreateUpgradeRecordsTable(ctx context.Context, db schem
 			operation_nonce          BYTEA,
 			dispatched_at            TIMESTAMP WITH TIME ZONE NOT NULL,
 			completed_at             TIMESTAMP WITH TIME ZONE,
-			error_message            TEXT NOT NULL DEFAULT ''
+			error_message            TEXT NOT NULL DEFAULT '',
+			previous_version         TEXT NOT NULL DEFAULT ''
 		);`,
+		`ALTER TABLE cfgms_upgrade_records ADD COLUMN IF NOT EXISTS previous_version TEXT NOT NULL DEFAULT ''`,
 		"CREATE INDEX IF NOT EXISTS idx_upgrade_records_steward_created ON cfgms_upgrade_records(steward_id, created_at DESC);",
 		"CREATE INDEX IF NOT EXISTS idx_upgrade_records_tenant_created ON cfgms_upgrade_records(tenant_id, created_at DESC);",
 	}

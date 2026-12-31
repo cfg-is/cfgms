@@ -13,7 +13,6 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -60,10 +59,8 @@ type failingStore struct {
 	business.StewardStore
 	fail      bool // the retirement of a steward
 	failRead  bool
-	failWrite bool   // a removal write
-	loseWrite bool   // a removal write lost to another writer
-	failsFor  string // the steward whose removal write fails
-	onWrite   func() // runs before each removal write
+	failWrite bool // a removal write
+	loseWrite bool // a removal write lost to another writer
 	// beforeRetire runs once, right before the status of a steward changes.
 	beforeRetire func()
 }
@@ -96,11 +93,8 @@ func (s *failingStore) GetSteward(ctx context.Context, id string) (*business.Ste
 }
 
 func (s *failingStore) CompareAndSetRemoval(ctx context.Context, id string, revision int64, next business.StewardRemoval) (*business.StewardRemoval, bool, error) {
-	if s.onWrite != nil {
-		s.onWrite()
-	}
 	switch {
-	case s.failWrite || id == s.failsFor:
+	case s.failWrite:
 		return nil, false, errStoreUnavailable
 	case s.loseWrite:
 		return nil, false, nil
@@ -506,16 +500,9 @@ func TestHandleRequestStewardRemoval_NoActor_Returns401(t *testing.T) {
 }
 
 // webAuthnRemovalRequest signs the removal of an offline, locked steward in the
-// browser. It returns the node, the person and the request body. Without a signing
-// certificate no credential manifest can be built.
+// browser: prepare, sign/begin and sign/finish. It returns the node, the person and
+// the request body. Without a signing certificate no credential manifest can be built.
 func webAuthnRemovalRequest(t *testing.T, withSigningCertificate bool) (*removalNode, *Principal, map[string]interface{}) {
-	t.Helper()
-	return webAuthnSignedRemoval(t, withSigningCertificate, stewardRemovalAction(removalSteward), removalSteward)
-}
-
-// webAuthnSignedRemoval signs action for targets in the browser with one tap: sign/begin
-// and sign/finish. The first steward is locked, every other one is offline.
-func webAuthnSignedRemoval(t *testing.T, withSigningCertificate bool, action operatorpayload.Action, targets ...string) (*removalNode, *Principal, map[string]interface{}) {
 	t.Helper()
 	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
 	credID := []byte("removal-cred")
@@ -535,16 +522,13 @@ func webAuthnSignedRemoval(t *testing.T, withSigningCertificate bool, action ope
 	n := newRemovalNode(t, server)
 	ctx := context.Background()
 	require.NoError(t, n.store.UpdateStewardStatus(ctx, removalSteward, business.StewardStatusTampered))
-	for _, id := range targets[1:] {
-		n.addSteward(id, saTenant, business.StewardStatusLost)
-	}
 
 	p := &Principal{ID: acct.ID, Name: username, TenantID: saTenant, Assurance: session.AssuranceStrong,
 		ImplicitAdmin: true, AccountBound: true}
-	content, err := operatorpayload.ActionContent(action)
+	content, err := operatorpayload.ActionContent(stewardRemovalAction(removalSteward))
 	require.NoError(t, err)
 	begin, err := json.Marshal(OperatorPayloadSignBeginRequest{
-		Selector: "id:" + strings.Join(targets, ","), Content: content, Shell: operatorpayload.ActionShell,
+		Selector: "id:" + removalSteward, Content: content, Shell: operatorpayload.ActionShell,
 	})
 	require.NoError(t, err)
 	rec := doSignBegin(t, server, p, "sess", bytes.NewReader(begin))
@@ -553,7 +537,7 @@ func webAuthnSignedRemoval(t *testing.T, withSigningCertificate bool, action ope
 	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &struct {
 		Data *OperatorPayloadSignBeginResponse `json:"data"`
 	}{&begun}))
-	assert.ElementsMatch(t, targets, begun.Envelope.Targets)
+	assert.Equal(t, []string{removalSteward}, begun.Envelope.Targets)
 
 	assertion := webauthntest.Assert(t, priv, credID, tvRPID, tvOrigin,
 		base64.RawURLEncoding.EncodeToString(begun.Assertion.Response.Challenge))

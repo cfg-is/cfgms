@@ -231,6 +231,18 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 **`last_seen`** is the steward's last heartbeat or authenticated connection, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
 
+<a id="never-connected"></a>**`never_connected`.** A steward joins in two steps: it registers over HTTPS, then it opens its control connection on the transport port. Commands and configuration use the control connection. A steward that did the first step and not the second has the object `never_connected` in every route that returns a steward: this list with and without `?q=`, `GET /api/v1/stewards/{id}` and `POST /api/v1/fleet/resolve`. Its `status` is `registered`.
+
+| Field | Description |
+|-------|-------------|
+| `registered_at` | Time the steward registered |
+| `waiting_seconds` | Seconds since then, by the controller's clock |
+| `last_attempt_at` | Time of the last connection attempt that the controller knows of. Absent when it knows of none |
+
+`health_reasons` of such a steward holds one entry with the component `control_connection`: why the connection is not open. Its `code` is `connection.unknown` when no reason has been reported.
+
+The state comes from the steward's durable record, so every controller node gives the same answer. It ends when a controller node admits the steward's control connection; nobody has to clear it. A steward that connected before does not get it, also when it is `registered` again after a re-admission; the one exception is a steward that was [tampered and restored before its first heartbeat](../architecture/steward-operating-model.md#registered-but-never-connected). A registration that waits for approval does not have it either: such a device is not registered yet (see `GET /api/v1/registration/pending`).
+
 <a id="steward-list-defaults"></a>**Stewards left out by default.** A list with no `q` and no filter parameter (`os`, `platform`, `arch`, `status`, `hostname`, `tag`) leaves out **deregistered**, **quarantined** and **operator-hidden** stewards. Each `include_*` parameter adds its own kind; a steward of two kinds, for example hidden and quarantined, needs both parameters. This is the same for every caller, root-scoped or tenant-scoped, and `limit` and `offset` do not change it: `total` counts the stewards that the list returns over all pages. A hidden steward that is `tampered` is listed. A list with `q` or with a filter parameter leaves out none of the three: it returns every steward that matches, whatever its status, and ignores the `include_*` parameters.
 
 **Authentication:** Required  
@@ -996,8 +1008,7 @@ The proof carries one credential block, never both:
   count, which `sign/finish` has already done.
 
 An envelope whose `expires_at` is past, or more than 5 minutes ahead, is refused, as is one
-whose signed `targets` are not exactly the addressed steward (a
-[removal from many stewards](#post-apiv1stewardsremovals) signs all of them). A refused envelope returns
+whose signed `targets` are not exactly the addressed steward. A refused envelope returns
 `invalid operator signature` with no further detail.
 
 The controller forwards the signed envelope to the steward unchanged and never re-signs or
@@ -1436,51 +1447,6 @@ Response `202`: `{"data": <removal>}`
 | 503 | `SERVICE_UNAVAILABLE`, `MANIFEST_UNAVAILABLE` | No store or removal service, the nonce could not be checked, or no WebAuthn manifest for a locked steward. No removal is recorded |
 | 503 | `REMOVAL_RETIRE_FAILED` | The agent is removed, but its steward could not be retired. Request the removal again |
 
-#### POST /api/v1/stewards/removals
-
-**Required permission:** `steward:decommission`, at strong assurance.
-
-Asks for the removal of the agent of every steward the signed envelope names, with one tap or
-one signature. The body has the fields of the request for one steward. `targets` is the list from
-`sign/begin`, unchanged, and names each steward once. `POST /api/v1/stewards/removals/prepare`
-(same permission, no body) returns the `content` and `shell` to sign. The signature covers the
-whole list, so another list needs a new signature, and it is no signature for the route of one
-steward.
-
-- **The proof stays on the controller.** The controller verifies it and sends a steward that is
-  not locked the same command as after a request for one steward. A locked steward verifies a
-  person's signature over its own removal, so its removal is recorded as `waiting_signature`:
-  request it for that steward alone. A removal that is `started`, or whose signed command was
-  sent less than a minute ago, stays as it is.
-- **Limit.** The list may be as long as the smallest target bound of the caller's tenant and of
-  the tenants of the stewards it names. Once the proof has verified, every target counts against
-  the per-principal action budget, also one that is not found and also when the budget then
-  refuses the list.
-- **Refused whole.** A tenant that needs a crossing, a list over the limit, a proof that does not
-  verify and a list with no steward the caller may act on refuse the request, and no removal is
-  recorded.
-- **Otherwise each steward has its own result.** The nonce is claimed as for one steward. After
-  that the controller works through the list for up to 5 minutes, also when the caller closes the
-  connection. A steward it did not get to by then has the error `INTERNAL_ERROR`.
-
-Response `202`: `{"data": {"results": [{"steward_id": "...", "removal": <removal>}, {"steward_id": "...", "error": {"code": "...", "message": "..."}}]}}`,
-in the order of `targets`. A result has `removal` or `error`. The `error` codes are
-`STEWARD_NOT_FOUND`, `STEWARD_RETIRED`, `REMOVAL_CONFLICT`, `INTERNAL_ERROR` and
-`REMOVAL_RETIRE_FAILED`, with the meaning they have above.
-
-The whole request is refused with these answers, which mean what they mean above:
-
-| Status | Code | Meaning |
-|--------|------|---------|
-| 400 | the codes above | Malformed request; `INVALID_TARGETS` also for an empty list and a steward named twice |
-| 400 | `BLAST_RADIUS_EXCEEDED` | The list is longer than the limit |
-| 401 | | As above |
-| 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this list |
-| 404 | `STEWARD_NOT_FOUND` | The list holds no steward the caller may act on |
-| 409 | `REMOVAL_SIGNATURE_NONCE_USED` | As above |
-| 429 | `ACTION_BUDGET_EXCEEDED` | The list and what was counted before it in the same one minute window are over the limit |
-| 503 | `SERVICE_UNAVAILABLE` | As above |
-
 #### The `removal` object
 
 `id`, `state`, `requested_at`, `requested_by`, `updated_at`, `sent_at`, `started_at`,
@@ -1672,7 +1638,7 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 | `answered` | The whole result; there may be no rows |
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device |
 | `not_reached` | Live kind: the device has no open query stream on this node |
-| `not_available` | Live kind: the platform has no query for the kind, or is not known |
+| `not_available` | Live kind: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
 | `no_data` | Stored kind: the controller holds no such fact. A device without custom properties is `answered` with no rows |
 | `failed` | Any other end; `reason` says which. The work on the devices ends 12 seconds after the request started |
 | `refused` | The query sets do not allow the kind in the tenant of the device |
@@ -1777,8 +1743,7 @@ Response `202`: `{"data": {"run_id": "..."}}`
 
 The action budget is counted per principal in the cluster-visible rate counter store (a
 node-local counter when none is wired) and only for requests that pass verification; a refused
-request queues nothing. A [removal from many stewards](#post-apiv1stewardsremovals) counts once
-for each steward it names. A queued action that is not delivered within 2 minutes ends `expired`.
+request queues nothing. A queued action that is not delivered within 2 minutes ends `expired`.
 
 #### Run fields for actions
 

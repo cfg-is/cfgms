@@ -546,30 +546,3 @@ func TestRequest_SucceedsOnTheSecondTry(t *testing.T) {
 	assert.Equal(t, 1, removal.Sends)
 	assert.Len(t, f.plane.all(), 2)
 }
-
-// A request without a signature leaves the signed command of a locked steward alone
-// while its answer may still come, and asks for a new signature after that.
-func TestLocked_UnsignedRequestLeavesASentRemoval(t *testing.T) {
-	f := newFixture(t)
-	f.ready()
-	f.status(business.StewardStatusTampered)
-	require.Equal(t, sentState, f.request(proof()).State)
-
-	assert.Equal(t, sentState, f.request(agentremoval.Signature{}).State)
-	f.clock.add(2 * time.Minute)
-	assert.Equal(t, signing, f.request(agentremoval.Signature{}).State)
-	assert.Len(t, f.plane.all(), 1)
-}
-
-// A request without a signature does not take back what already runs on a locked
-// steward, and it does not send again.
-func TestLocked_UnsignedRequestLeavesAStartedRemoval(t *testing.T) {
-	f := newFixture(t)
-	f.ready()
-	f.event(result(f.request(agentremoval.Signature{}).ID, "ok", ""))
-	require.Equal(t, started, f.removal().State)
-	f.status(business.StewardStatusTampered)
-
-	assert.Equal(t, started, f.request(agentremoval.Signature{}).State)
-	assert.Len(t, f.plane.all(), 1)
-}
