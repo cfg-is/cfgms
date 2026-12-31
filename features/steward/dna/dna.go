@@ -234,7 +234,7 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 
 	// Collect network information (fast on all platforms)
 	netStart := time.Now()
-	c.collectNetworkInfo(ctx, attributes)
+	firewall := c.collectNetworkInfo(ctx, attributes)
 	c.logger.Debug("Network info collected", "duration", time.Since(netStart))
 
 	// Collect directory-role facts (not cached: the PDC-emulator role can move)
@@ -298,6 +298,9 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 	// supplied the other host facts.
 	c.firstSoftware.Do(func() { c.keepSoftware(c.collectInstalledSoftware(ctx)) })
 	hostFragments = c.appendSoftwareFragment(hostFragments, &hostEnvelopes)
+
+	// The firewall profiles too, as read in this collection.
+	hostFragments = c.appendFirewallFragment(hostFragments, &hostEnvelopes, firewall)
 
 	// Build the sorted manifest and compute the aggregate root for partial-sync.
 	var manifest []*commonpb.ManifestEntry
@@ -722,8 +725,31 @@ func (c *Collector) appendSoftwareFragment(
 	return append(fragments, fragment)
 }
 
-// collectNetworkInfo collects network configuration information using platform-specific collectors.
-func (c *Collector) collectNetworkInfo(ctx context.Context, attributes map[string]string) {
+// appendFirewallFragment adds the host:firewall fragment of obs, which is nil
+// when the platform has no firewall profiles.
+func (c *Collector) appendFirewallFragment(
+	fragments []*commonpb.Fragment, envelopes *map[string]*commonpb.FragmentEnvelope, obs *firewallObservation,
+) []*commonpb.Fragment {
+	if obs == nil {
+		return fragments
+	}
+	fragment, envelope, err := firewallFragment(*obs)
+	if err != nil {
+		c.logger.Error("Failed to build the firewall fragment",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return fragments
+	}
+	if *envelopes == nil {
+		*envelopes = make(map[string]*commonpb.FragmentEnvelope)
+	}
+	(*envelopes)[fragment.FragmentId] = envelope
+	return append(fragments, fragment)
+}
+
+// collectNetworkInfo collects network configuration information using
+// platform-specific collectors. It returns the reading of the firewall profiles,
+// or nil when the collector has no such profiles.
+func (c *Collector) collectNetworkInfo(ctx context.Context, attributes map[string]string) *firewallObservation {
 	netCollector := c.network
 	if netCollector == nil {
 		netCollector = NewNetworkCollector()
@@ -745,9 +771,23 @@ func (c *Collector) collectNetworkInfo(ctx context.Context, attributes map[strin
 	}
 
 	// Collect firewall configuration
-	if err := netCollector.CollectFirewall(ctx, attributes); err != nil {
-		c.logger.Error("Failed to collect firewall information", "error", err)
+	source, ok := netCollector.(firewallProfilesSource)
+	if !ok {
+		if err := netCollector.CollectFirewall(ctx, attributes); err != nil {
+			c.logger.Error("Failed to collect firewall information",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		return nil
 	}
+	// One reading gives the attributes and the fragment.
+	profiles, err := source.FirewallProfiles(ctx)
+	if err != nil {
+		c.logger.Error("Failed to read the firewall profiles",
+			"error", logging.SanitizeLogValue(err.Error()))
+		profiles = unknownFirewallProfiles()
+	}
+	setFirewallAttributes(profiles, attributes)
+	return &firewallObservation{profiles: profiles, readAt: time.Now()}
 }
 
 // collectDirectoryRoleInfo collects ad_pdc_emulator on the baseline fast path, so
