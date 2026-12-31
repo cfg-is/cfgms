@@ -14,7 +14,8 @@ import (
 // lists it, and POST /api/v1/query answers a question over one of its kinds. It is
 // not a query language. A stored kind
 // is read from what the controller already holds; a live kind is asked of the
-// device with one SELECT per platform over tables of the safe-table review.
+// device with one SELECT per platform over tables of the safe-table review. A
+// mixed kind is a live kind that is read from stored DNA on some platforms.
 // The column names of a kind are the same on every platform.
 
 // FactSource says where the values of a fact kind come from.
@@ -25,6 +26,9 @@ const (
 	FactStored FactSource = "stored"
 	// FactLive is a kind asked of the device.
 	FactLive FactSource = "live"
+	// FactMixed is a kind asked of the device on some platforms and read from
+	// stored DNA on others. SourceOn says which of the two a platform has.
+	FactMixed FactSource = "mixed"
 )
 
 // FactColumn is one column of a fact kind.
@@ -50,10 +54,26 @@ type FactKind struct {
 	// platform without a safe table for the kind is absent. Nil for a stored
 	// kind.
 	Live map[string]LiveQuery
+	// StoredOn holds, per platform (a GOOS value), the id of the DNA fragment
+	// that a mixed kind is read from. Nil for every other kind.
+	StoredOn map[string]string
 	// Private marks a kind that returns a command line, arguments or script
 	// text, where a person may have typed a secret. A private kind is in
 	// neither shipped set without raw queries, whatever its tables are.
 	Private bool
+}
+
+// SourceOn says where the values of the kind come from for a device with the
+// platform (a GOOS value). A mixed kind is live on a platform that has no stored
+// fragment, an unknown one too.
+func (k FactKind) SourceOn(platform string) FactSource {
+	if k.Source != FactMixed {
+		return k.Source
+	}
+	if _, ok := k.StoredOn[platform]; ok {
+		return FactStored
+	}
+	return FactLive
 }
 
 // Tables returns the tables the kind reads on any platform, sorted. A stored
@@ -97,6 +117,7 @@ func LookupFactKind(name string) (FactKind, error) {
 func (k FactKind) clone() FactKind {
 	k.Columns = slices.Clone(k.Columns)
 	k.Live = maps.Clone(k.Live)
+	k.StoredOn = maps.Clone(k.StoredOn)
 	for platform, query := range k.Live {
 		query.Tables = slices.Clone(query.Tables)
 		k.Live[platform] = query
@@ -123,6 +144,14 @@ func live(name, description string, cols []FactColumn, queries map[string]LiveQu
 
 func query(sql string, tables ...string) LiveQuery {
 	return LiveQuery{SQL: sql, Tables: tables}
+}
+
+// storedOn makes a live kind mixed: on the platform it is read from the DNA
+// fragment, not asked of the device.
+func storedOn(kind FactKind, platform, fragment string) FactKind {
+	kind.Source = FactMixed
+	kind.StoredOn = map[string]string{platform: fragment}
+	return kind
 }
 
 // private marks the kind as private.

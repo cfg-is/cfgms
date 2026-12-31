@@ -366,8 +366,8 @@ func queryFactKindInfos() []queryFactKindInfo {
 			info.Columns = append(info.Columns, queryColumnInfo(column))
 		}
 		for _, platform := range osquery.QueryPlatforms() {
-			// A stored kind has no query and is read for every platform.
-			if _, live := kind.Live[platform]; live || kind.Source == osquery.FactStored {
+			// A platform has a query for the kind, or the kind is read from stored facts there.
+			if _, live := kind.Live[platform]; live || kind.SourceOn(platform) == osquery.FactStored {
 				info.Platforms = append(info.Platforms, platform)
 			}
 		}

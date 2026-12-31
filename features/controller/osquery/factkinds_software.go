@@ -3,8 +3,13 @@
 
 package osquery
 
+import pkgdna "github.com/cfgis/cfgms/pkg/dna"
+
+const softwareKind = "software"
+
 var softwareFactKinds = []FactKind{
-	live("software", "Installed software.", columns(
+	storedOn(live(softwareKind, "Installed software. On Windows it is read from stored facts and holds the "+
+		"programs installed for the whole machine only.", columns(
 		"name", "package or application name",
 		"version", "installed version",
 		"publisher", "publisher or maintainer, empty when the platform does not report one",
@@ -14,7 +19,7 @@ var softwareFactKinds = []FactKind{
 		"darwin": query("SELECT name, bundle_short_version AS version, '' AS publisher FROM apps "+
 			"UNION ALL SELECT name, version, '' AS publisher FROM homebrew_packages", "apps", "homebrew_packages"),
 		// The programs table is closed on windows.
-	}),
+	}), "windows", pkgdna.SoftwareFragmentKind),
 	live("patches", "Installed operating system updates.", columns(
 		"id", "update identifier",
 		"description", "kind of update",

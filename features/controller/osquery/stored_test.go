@@ -238,6 +238,7 @@ func TestStoredFactsTags(t *testing.T) {
 func TestStoredFactsRefusesOtherKinds(t *testing.T) {
 	var liveKinds int
 	for _, kind := range osquery.FactKinds() {
+		// A mixed kind is read from stored DNA on some platforms.
 		if kind.Source != osquery.FactLive {
 			continue
 		}
