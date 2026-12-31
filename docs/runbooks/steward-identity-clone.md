@@ -44,7 +44,8 @@ approved machine is refused at the next connection, and a stream that is already
 closed at its next re-check. The command prints which serials it revoked, which ones were
 revoked before, and the state of the certificate the steward uses now. It sets the
 record to `archived`, so the next refresh is queued for approval whatever the refresh
-policy says. The approved machine runs the normal
+policy says. Only a steward that is locked meanwhile can get a new certificate without that approval,
+and it stays locked. The approved machine runs the normal
 re-admission handshake with its device key; finish with `cfg steward refresh approve <pending-id>`
 after you have checked that machine. A copy that does not hold the device key cannot
 complete the handshake.
@@ -67,7 +68,8 @@ A move that reports this has moved the identity. When the previous machine conne
 certificate is recorded; run `rotate-credentials` then. That also ends the certificate of the
 machine that has the identity, which asks for a new one. A ban that reports this is in force,
 and nothing has to be repeated. A link of a locked copy that reports this has not changed the
-copy. When the old identity can never connect again, the link cannot be completed: ban the copy
+record of the copy. When it is the copy whose current certificate is not known, the copy's known
+certificates are revoked. When the old identity can never connect again, the link cannot be completed: ban the copy
 and register the device as a new steward.
 
 **Limit for file-backed keys.** If the device key is stored in a file

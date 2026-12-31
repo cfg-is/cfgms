@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -332,6 +333,10 @@ func TestStewardRevocation_OvertakenRefreshIsWithheld(t *testing.T) {
 		}, business.StewardStatusArchived},
 		"certificate in use not known": {false, func(t *testing.T, f *revocationCluster) {
 			requireNotFoundAnswer(t, rotate(f))
+		}, business.StewardStatusActive},
+		"certificate revoked by the other node": {true, func(t *testing.T, f *revocationCluster) {
+			_, err := f.second.server.revokeStewardCertificates(context.Background(), refreshSteward)
+			require.NoError(t, err)
 		}, business.StewardStatusRegistered},
 		"bound to another device": {true, func(t *testing.T, f *revocationCluster) {
 			require.NoError(t, f.storage.GetStewardStore().RebindStewardIdentity(context.Background(),
@@ -357,6 +362,286 @@ func TestStewardRevocation_OvertakenRefreshIsWithheld(t *testing.T) {
 			assert.Equal(t, tt.status, f.record(t, refreshSteward).Status)
 			assert.Equal(t, current, currentOf(t, f.second, refreshSteward).LastIssued, "the withheld certificate is not current")
 			requireStewardCertificatesRevoked(t, f.first)
+		})
+	}
+}
+
+// queueRefresh sends the refresh of an archived steward to the first node, where it waits for an
+// approval, and returns the pending ID.
+func (f *revocationCluster) queueRefresh(t *testing.T, deviceKey ed25519.PrivateKey) string {
+	t.Helper()
+	queued := refreshWith(t, f.first, deviceKey)
+	require.Equal(t, http.StatusAccepted, queued.Code, queued.Body.String())
+	var resp RefreshCompleteResponse
+	require.NoError(t, json.Unmarshal(queued.Body.Bytes(), &resp))
+	return resp.PendingID
+}
+
+func approveRefreshOn(n signingCertNode, pendingID string) *httptest.ResponseRecorder {
+	return callClone(n.server.handleApproveRefresh, http.MethodPost, "/", map[string]string{"pending_id": pendingID}, stewardCertTenant, nil)
+}
+
+// The steward is archived already when its refresh is approved, so a rotation on the other node
+// that runs during the approval changes neither its status nor its device.
+func TestStewardRevocation_RotationDuringAnApproval(t *testing.T) {
+	steps := map[string]func(f *revocationCluster, rotate func()){
+		"before the certificate is recorded": func(f *revocationCluster, rotate func()) { f.first.failRecords().beforeStore = rotate },
+		"after the certificate is recorded":  func(f *revocationCluster, rotate func()) { f.first.failRecords().afterStore = rotate },
+		"before the status changes": func(f *revocationCluster, rotate func()) {
+			f.first.server.stewardStore = &hookedStewardStore{StewardStore: f.storage.GetStewardStore(), onTransition: rotate}
+		},
+		"before the certificate is named": func(f *revocationCluster, rotate func()) { f.first.failRecords().beforeSwap = rotate },
+	}
+	for name, at := range steps {
+		t.Run(name, func(t *testing.T) {
+			f := newRevocationCluster(t)
+			deviceKey := f.addRefreshSteward(t)
+			current := provisionedSerial(t, f.second, refreshSteward)
+			rotated(t, rotateOn(f.second, stewardCertTenant, refreshSteward))
+			pendingID := f.queueRefresh(t, deviceKey)
+			ran := false
+			at(f, func() {
+				ran = true
+				rotated(t, rotateOn(f.second, stewardCertTenant, refreshSteward))
+			})
+			if store, ok := f.first.server.secretStore.(*recordFaultStore); ok {
+				store.prefixes = []string{}
+			}
+
+			rec := approveRefreshOn(f.first, pendingID)
+			require.True(t, ran, "the rotation ran during the approval")
+			assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			assert.Equal(t, business.StewardStatusArchived, f.record(t, refreshSteward).Status)
+			assert.Equal(t, current, currentOf(t, f.second, refreshSteward).LastIssued, "the withheld certificate is not current")
+			requireStewardCertificatesRevoked(t, f.first)
+
+			// The steward asks again and an approval lets it in.
+			approved := approveRefreshOn(f.first, f.queueRefresh(t, deviceKey))
+			require.Equal(t, http.StatusOK, approved.Code, approved.Body.String())
+			assert.Equal(t, business.StewardStatusRegistered, f.record(t, refreshSteward).Status)
+			f.requireRevocation(t, false, currentOf(t, f.second, refreshSteward).LastIssued)
+		})
+	}
+}
+
+// Two rotations of one steward overlap: the one on the second node begins first, and the one on
+// the first node runs while the second node reads the records.
+func TestStewardRevocation_OverlappingRotations(t *testing.T) {
+	tests := map[string]struct {
+		known  bool
+		inner  int
+		status business.StewardStatus
+	}{
+		"the later one succeeds": {true, http.StatusOK, business.StewardStatusArchived},
+		"both fail":              {false, http.StatusConflict, business.StewardStatusActive},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := newRevocationCluster(t)
+			addActive(t, f)
+			if tt.known {
+				provisionedSerial(t, f.first, revSubject)
+			}
+			store := f.second.failRecords()
+			store.prefixes = []string{}
+			store.beforeList = func() {
+				inner := rotateOn(f.first, cloneTenant, revSubject)
+				assert.Equal(t, tt.inner, inner.Code, inner.Body.String())
+				store.prefixes = []string{stewardCertificateKeyPrefix}
+			}
+
+			outer := rotateOn(f.second, cloneTenant, revSubject)
+			assert.Equal(t, http.StatusInternalServerError, outer.Code, outer.Body.String())
+			assert.Equal(t, tt.status, f.record(t, revSubject).Status)
+			assert.Contains(t, outer.Body.String(), "a newer rotation of this steward")
+		})
+	}
+}
+
+// The steps of two rotations, in the orders that one request inside the other cannot make.
+func TestStewardRotation_Steps(t *testing.T) {
+	type steps struct {
+		older, later *stewardRotation
+		began        func(*testing.T, signingCertNode) *stewardRotation
+	}
+	ctx := context.Background()
+	succeed := func(t *testing.T, r *stewardRotation) {
+		t.Helper()
+		require.NoError(t, r.succeed(ctx, r.server.newStewardRevocation(revSubject)))
+		require.NoError(t, r.archive(ctx))
+	}
+	tests := map[string]struct {
+		run  func(*testing.T, *revocationCluster, steps)
+		want business.StewardStatus
+	}{
+		"older succeeds, later fails": {func(t *testing.T, _ *revocationCluster, s steps) {
+			succeed(t, s.older)
+			require.ErrorIs(t, s.later.giveBack(ctx), errRotationOvertaken)
+		}, business.StewardStatusArchived},
+		"later succeeds, older fails": {func(t *testing.T, _ *revocationCluster, s steps) {
+			succeed(t, s.later)
+			require.ErrorIs(t, s.older.giveBack(ctx), errRotationOvertaken)
+		}, business.StewardStatusArchived},
+		"later fails, older succeeds": {func(t *testing.T, _ *revocationCluster, s steps) {
+			require.NoError(t, s.later.giveBack(ctx))
+			succeed(t, s.older)
+		}, business.StewardStatusArchived},
+		"older fails, later fails": {func(t *testing.T, _ *revocationCluster, s steps) {
+			require.ErrorIs(t, s.older.giveBack(ctx), errRotationOvertaken)
+			require.NoError(t, s.later.giveBack(ctx))
+		}, business.StewardStatusActive},
+		"older succeeds while the later one gives the status back": {func(t *testing.T, f *revocationCluster, s steps) {
+			store := f.first.failRecords()
+			store.prefixes = []string{}
+			// The older one has archived the record before the later one changes it.
+			store.beforeSwap = func() { require.NoError(t, s.older.succeed(ctx, s.older.server.newStewardRevocation(revSubject))) }
+			require.ErrorIs(t, s.later.giveBack(ctx), errRotationOvertaken)
+		}, business.StewardStatusArchived},
+		"older succeeds and an operator issues a certificate while the later one gives the status back": {func(t *testing.T, f *revocationCluster, s steps) {
+			store := f.first.failRecords()
+			store.prefixes = []string{}
+			store.beforeSwap = func() {
+				succeed(t, s.older)
+				require.NoError(t, f.storage.GetStewardStore().UpdateStewardStatus(ctx, revSubject, business.StewardStatusActive))
+				provisionedSerial(t, f.second, revSubject)
+			}
+			require.ErrorIs(t, s.later.giveBack(ctx), errRotationOvertaken)
+		}, business.StewardStatusArchived},
+		"a third one starts while the later one gives the status back, and fails": {func(t *testing.T, f *revocationCluster, s steps) {
+			store := f.first.failRecords()
+			store.prefixes = []string{}
+			store.beforeSwap = func() { require.NoError(t, s.began(t, f.second).giveBack(ctx)) }
+			require.ErrorIs(t, s.later.giveBack(ctx), errRotationOvertaken)
+		}, business.StewardStatusActive},
+		"a third one after a success fails": {func(t *testing.T, f *revocationCluster, s steps) {
+			succeed(t, s.later)
+			require.NoError(t, s.began(t, f.second).giveBack(ctx))
+		}, business.StewardStatusArchived},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := newRevocationCluster(t)
+			addActive(t, f)
+			began := func(t *testing.T, n signingCertNode) *stewardRotation {
+				t.Helper()
+				rotation, err := n.server.beginRotation(ctx, f.record(t, revSubject))
+				require.NoError(t, err)
+				return rotation
+			}
+			tt.run(t, f, steps{older: began(t, f.second), later: began(t, f.first), began: began})
+			assert.Equal(t, tt.want, f.record(t, revSubject).Status)
+		})
+	}
+}
+
+// Another rotation counts itself between the count and the archive step of this one. Both fail.
+func TestStewardRotation_TwoBeginTogether(t *testing.T) {
+	f := newRevocationCluster(t)
+	addActive(t, f)
+	f.second.server.stewardStore = &hookedStewardStore{
+		StewardStore: f.storage.GetStewardStore(),
+		onTransition: func() { requireNotFoundAnswer(t, rotateOn(f.first, cloneTenant, revSubject)) },
+	}
+
+	outer := rotateOn(f.second, cloneTenant, revSubject)
+	assert.Equal(t, http.StatusConflict, outer.Code, outer.Body.String())
+	assert.Equal(t, business.StewardStatusActive, f.record(t, revSubject).Status)
+}
+
+func TestStewardRotation_EntryNotWritable(t *testing.T) {
+	failWrites := func(store *recordFaultStore) {
+		store.prefixes, store.writesOnly = []string{currentStewardCertificateKeyPrefix}, true
+	}
+	tests := map[string]struct {
+		fail    func(*recordFaultStore)
+		revoked bool
+		failure string
+	}{
+		"at the start": {failWrites, false, "rotation_not_begun"},
+		"at the end": {func(store *recordFaultStore) {
+			store.prefixes = []string{}
+			store.beforeList = func() { failWrites(store) }
+		}, true, revocationFailed},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := newRevocationCluster(t)
+			addActive(t, f)
+			serial := provisionedSerial(t, f.first, revSubject)
+			tt.fail(f.second.failRecords())
+
+			rec := rotateOn(f.second, cloneTenant, revSubject)
+			assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			assert.Equal(t, business.StewardStatusActive, f.record(t, revSubject).Status)
+			f.requireRevocation(t, tt.revoked, serial)
+			events := f.env(f.second).auditActions(t, auditActionCredentialsRotated)
+			require.Len(t, events, 1)
+			assert.Equal(t, business.AuditResultFailure, events[0].Result)
+			assert.Equal(t, tt.failure, events[0].Details["failure"])
+		})
+	}
+}
+
+// After a rotation the steward's entry says that a refresh needs an approval, also when the
+// status of the record does not.
+func TestStewardRotation_NextRefreshNeedsAnApproval(t *testing.T) {
+	rotatedSteward := func(t *testing.T, status business.StewardStatus) (*revocationCluster, ed25519.PrivateKey) {
+		f := newRevocationCluster(t)
+		deviceKey := f.addRefreshSteward(t)
+		provisionedSerial(t, f.second, refreshSteward)
+		rotated(t, rotateOn(f.second, stewardCertTenant, refreshSteward))
+		require.NoError(t, f.storage.GetStewardStore().UpdateStewardStatus(context.Background(), refreshSteward, status))
+		return f, deviceKey
+	}
+	t.Run("queued until it is approved", func(t *testing.T) {
+		f, deviceKey := rotatedSteward(t, business.StewardStatusActive)
+		approved := approveRefreshOn(f.first, f.queueRefresh(t, deviceKey))
+		require.Equal(t, http.StatusOK, approved.Code, approved.Body.String())
+		assert.False(t, currentOf(t, f.second, refreshSteward).ApprovalRequired)
+		assert.Equal(t, http.StatusOK, refreshWith(t, f.first, deviceKey).Code, "the policy decides again")
+	})
+	t.Run("a locked steward renews and still needs it later", func(t *testing.T) {
+		f, deviceKey := rotatedSteward(t, business.StewardStatusTampered)
+		renewed := refreshWith(t, f.first, deviceKey)
+		require.Equal(t, http.StatusOK, renewed.Code, renewed.Body.String())
+		assert.True(t, currentOf(t, f.second, refreshSteward).ApprovalRequired)
+	})
+	t.Run("a certificate issued by an operator takes its place", func(t *testing.T) {
+		f, deviceKey := rotatedSteward(t, business.StewardStatusActive)
+		provisionedSerial(t, f.second, refreshSteward)
+		assert.Equal(t, http.StatusOK, refreshWith(t, f.first, deviceKey).Code)
+	})
+	t.Run("entry not readable", func(t *testing.T) {
+		f, deviceKey := rotatedSteward(t, business.StewardStatusActive)
+		f.first.failRecords().prefixes = []string{currentStewardCertificateKeyPrefix}
+		assert.Equal(t, http.StatusInternalServerError, refreshWith(t, f.first, deviceKey).Code)
+	})
+}
+
+// A rotation runs after the refresh has loaded the record, on a tenant whose policy accepts it.
+func TestStewardRevocation_RotationDuringAnAcceptedRefresh(t *testing.T) {
+	for name, lateStatus := range map[string]business.StewardStatus{
+		"record archived": business.StewardStatusArchived, "record not archived": business.StewardStatusActive,
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRevocationCluster(t)
+			deviceKey := f.addRefreshSteward(t)
+			current := provisionedSerial(t, f.second, refreshSteward)
+			store := f.first.failRecords()
+			store.prefixes = []string{}
+			reads := 0
+			store.beforeEntryRead = func() {
+				if reads++; reads == 2 { // the gate has read the entry, the count is read next
+					rotated(t, rotateOn(f.second, stewardCertTenant, refreshSteward))
+					require.NoError(t, f.storage.GetStewardStore().UpdateStewardStatus(context.Background(), refreshSteward, lateStatus))
+				}
+			}
+
+			rec := refreshWith(t, f.first, deviceKey)
+			assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			assert.Equal(t, current, currentOf(t, f.second, refreshSteward).LastIssued, "the withheld certificate is not current")
+			requireStewardCertificatesRevoked(t, f.first)
+			f.queueRefresh(t, deviceKey)
 		})
 	}
 }
@@ -412,7 +697,7 @@ func TestStewardRevocation_StatusChangesDuringARotation(t *testing.T) {
 			serial := provisionedSerial(t, f.first, revSubject)
 			store := f.second.failRecords()
 			store.prefixes = []string{}
-			store.beforeEntryRead = func() { set(t, f, status) }
+			store.beforeList = func() { set(t, f, status) }
 
 			rec := rotateOn(f.second, cloneTenant, revSubject)
 			require.Equal(t, code, rec.Code, rec.Body.String())
@@ -609,7 +894,10 @@ func TestStewardRevocation_PendingStartStepChangesNothing(t *testing.T) {
 }
 
 func TestStewardRevocation_CertificateIssuedDuringTheCall(t *testing.T) {
-	for name, at := range map[string]int{"before the entry is first read": 1, "after the known certificates are revoked": 2} {
+	for name, at := range map[string]int{
+		"before the rotation is counted": 1, "before the known certificates are listed": 2,
+		"after the known certificates are revoked": 3, "before the rotation ends": 4,
+	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRevocationCluster(t)
 			addActive(t, f)
@@ -630,6 +918,65 @@ func TestStewardRevocation_CertificateIssuedDuringTheCall(t *testing.T) {
 			f.requireRevocation(t, true, serials...)
 		})
 	}
+}
+
+// The record is archived after the certificate of a refresh was recorded and before the refresh
+// changes the status.
+func TestStewardRevocation_ArchivedDuringAnAcceptedRefresh(t *testing.T) {
+	f := newRevocationCluster(t)
+	deviceKey := f.addRefreshSteward(t)
+	stewards := f.storage.GetStewardStore()
+	f.first.server.stewardStore = &hookedStewardStore{StewardStore: stewards, onTransition: func() {
+		require.NoError(t, stewards.UpdateStewardStatus(context.Background(), refreshSteward, business.StewardStatusArchived))
+	}}
+
+	rec := refreshWith(t, f.first, deviceKey)
+	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+	assert.Equal(t, business.StewardStatusArchived, f.record(t, refreshSteward).Status)
+	requireStewardCertificatesRevoked(t, f.first)
+}
+
+func TestStewardRevocation_ApprovalIsStoredWhenTheRequestEnds(t *testing.T) {
+	f := newRevocationCluster(t)
+	deviceKey := f.addRefreshSteward(t)
+	provisionedSerial(t, f.second, refreshSteward)
+	rotated(t, rotateOn(f.second, stewardCertTenant, refreshSteward))
+	pendingID := f.queueRefresh(t, deviceKey)
+	store := f.first.failRecords()
+	store.prefixes = []string{}
+	var request context.Context
+
+	callClone(func(w http.ResponseWriter, r *http.Request) {
+		request, store.beforeSwap = context.WithCancel(r.Context())
+		f.first.server.handleApproveRefresh(w, r.WithContext(request))
+	}, http.MethodPost, "/", map[string]string{"pending_id": pendingID}, stewardCertTenant, nil)
+	require.Error(t, request.Err(), "the request ended before the certificate was named")
+	entry, err := f.first.server.pendingRefreshStore.GetPendingRefreshByID(context.Background(), pendingID)
+	require.NoError(t, err)
+	assert.Equal(t, business.PendingRefreshStatusApproved, entry.Status)
+	assert.NotEmpty(t, entry.ClaimBundle)
+}
+
+// Two certificates are issued during the call. The first is on the list and is named last, and
+// the second is not on the list.
+func TestStewardRevocation_CertificatesIssuedCrosswise(t *testing.T) {
+	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
+		provisionedSerial(t, f.first, caller.subject)
+		ctx := context.Background()
+		listed := stewardCertificate{StewardID: caller.subject, Serial: "7001"}
+		hidden := stewardCertificate{StewardID: caller.subject, Serial: "7002"}
+		require.NoError(t, f.first.server.recordStewardCertificate(ctx, listed))
+		store := f.second.failRecords()
+		store.prefixes = []string{}
+		store.afterList = func() {
+			require.NoError(t, f.first.server.recordIssuedStewardCertificate(ctx, hidden))
+			require.NoError(t, f.first.server.setCurrentStewardCertificate(ctx, caller.subject, currentStewardCertificateMetaIssued, listed.Serial))
+		}
+
+		rec := caller.call(t, f, f.second)
+		require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+		f.requireRevocation(t, true, listed.Serial, hidden.Serial)
+	})
 }
 
 func TestStewardRevocation_FinishesWhenTheCallerGoesAway(t *testing.T) {

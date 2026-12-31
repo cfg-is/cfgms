@@ -727,6 +727,7 @@ export default function WorkflowDrawer({ workflow, onClose }: WorkflowDrawerProp
               workflowName={workflow.name}
               tenantOptions={runTenants}
               tenantsLoading={tenantsLoading}
+              tenantsError={tenantsError}
               rootOnly={triggerRootOnly}
               onClose={() => setActiveTab('steps')}
             />

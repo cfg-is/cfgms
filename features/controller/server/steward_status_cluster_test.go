@@ -438,32 +438,48 @@ func TestStewardCertificatesOnTwoNodes_RotationAndReadmission(t *testing.T) {
 	c.requireAccepted(t, c.b, steward, renewed)
 }
 
+// An open stream on node A ends after a step on node B.
 func TestStewardCertificatesOnTwoNodes_OpenStreamCloses(t *testing.T) {
-	c := newStatusCluster(t)
-	steward, old := c.register(t, c.a)
-
-	refused := make(chan error, 1)
-	_, err := steward.dial(t, c.a, old, time.Second, func(cause error) {
-		select {
-		case refused <- cause:
-		default:
-		}
-	})
-	require.NoError(t, err)
-	require.Eventually(t, func() bool { _, held := c.a.reg.Get(steward.id); return held },
-		statusClusterWait, 10*time.Millisecond, "node A holds the stream")
-
-	c.rotate(t, c.b, steward, old.serial)
-
-	require.Eventually(t, func() bool { _, held := c.a.reg.Get(steward.id); return !held },
-		statusClusterWait, 10*time.Millisecond, "node A ends the open stream")
-	select {
-	case cause := <-refused:
+	tests := map[string]struct {
+		step  func(*testing.T, *statusCluster, statusSteward, statusCredential)
+		cause string
+	}{
 		// The rotation archives the steward and then revokes the certificate, and the re-check of
 		// the stream can run between the two. Both end the stream.
-		assert.ErrorContains(t, cause, "code = PermissionDenied")
-	case <-time.After(statusClusterWait):
-		t.Fatal("the steward was not told why its stream ended")
+		"rotation": {func(t *testing.T, c *statusCluster, steward statusSteward, old statusCredential) {
+			c.rotate(t, c.b, steward, old.serial)
+		}, "code = PermissionDenied"},
+		// The steward keeps its status, so only the revocation can end the stream.
+		"revocation of the certificate alone": {func(t *testing.T, c *statusCluster, _ statusSteward, old statusCredential) {
+			require.NoError(t, c.b.certs.Revoke(old.serial))
+		}, revokedStatusText},
 	}
-	c.requireRefused(t, steward, old)
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			c := newStatusCluster(t)
+			steward, old := c.register(t, c.a)
+			refused := make(chan error, 1)
+			_, err := steward.dial(t, c.a, old, time.Second, func(cause error) {
+				select {
+				case refused <- cause:
+				default:
+				}
+			})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { _, held := c.a.reg.Get(steward.id); return held },
+				statusClusterWait, 10*time.Millisecond, "node A holds the stream")
+
+			tt.step(t, c, steward, old)
+
+			require.Eventually(t, func() bool { _, held := c.a.reg.Get(steward.id); return !held },
+				statusClusterWait, 10*time.Millisecond, "node A ends the open stream")
+			select {
+			case cause := <-refused:
+				assert.ErrorContains(t, cause, tt.cause)
+			case <-time.After(statusClusterWait):
+				t.Fatal("the steward was not told why its stream ended")
+			}
+			c.requireRefused(t, steward, old)
+		})
+	}
 }

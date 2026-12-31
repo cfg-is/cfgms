@@ -849,32 +849,47 @@ func (e *Engine) startWorkflow(ctx context.Context, workflow Workflow, variables
 		Done:                 make(chan struct{}),
 	}
 
-	// Store execution
 	e.mutex.Lock()
 	e.executions[executionID] = execution
 	e.mutex.Unlock()
+	e.launch(execution, workflow, releaseRestricted)
+
+	return execution, nil
+}
+
+// launch stores a new execution and runs its steps in the background; release ends what
+// holds the bounds of a restricted run. Shutdown cancels the run and waits for it and for
+// its store writes. Once Shutdown has begun nothing is started: the execution ends as
+// cancelled, as a run that a shutdown cuts short, and is stored only in that state. The
+// caller makes that one write, so it can come after Shutdown has returned.
+func (e *Engine) launch(execution *WorkflowExecution, workflow Workflow, release func()) {
+	logger := e.logger.WithTenant(execution.TenantID)
+	if !e.startBackground() {
+		execution.Finish(StatusCancelled, time.Now(), "", nil)
+		execution.Cancel()
+		release()
+		e.persistExecution(execution)
+		close(execution.Done)
+		logger.InfoCtx(execution.Context, "Workflow execution not started: the engine is shut down",
+			"operation", "workflow_execute",
+			"execution_id", execution.ID)
+		return
+	}
+	defer e.background.Done()
 	e.persistExecution(execution)
 
-	logger := e.logger.WithTenant(tenantID)
-
-	logger.InfoCtx(ctx, "Starting workflow execution",
+	logger.InfoCtx(execution.Context, "Starting workflow execution",
 		"operation", "workflow_execute",
-		"execution_id", executionID,
+		"execution_id", execution.ID,
 		"workflow", workflow.Name,
 		"step_count", len(workflow.Steps))
 
-	// Start execution in goroutine. Shutdown cancels the run and waits for it, so
-	// no store write happens after Shutdown returns.
-	stop := context.AfterFunc(e.baseCtx, cancel)
-	e.background.Add(1)
-	go func() {
-		defer e.background.Done()
+	stop := context.AfterFunc(e.baseCtx, execution.Cancel)
+	e.background.Go(func() {
 		defer stop()
-		defer releaseRestricted()
+		defer release()
 		e.executeWorkflowAsync(execution, workflow)
-	}()
-
-	return execution, nil
+	})
 }
 
 // executeWorkflowAsync executes the workflow asynchronously

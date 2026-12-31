@@ -501,7 +501,8 @@ function MoveIdentityPanel({
   const [done, setDone] = useState(false)
   const [busy, setBusy] = useState(false)
   const [banning, setBanning] = useState(false)
-  const [banned, setBanned] = useState(false)
+  // The line that says the ban is in force, once it is.
+  const [banned, setBanned] = useState<string | null>(null)
   const [liveWarning, setLiveWarning] = useState(false)
 
   useEffect(() => {
@@ -538,10 +539,15 @@ function MoveIdentityPanel({
       )
       if (!resp.ok) {
         const err = await readEnvelopeError(resp)
-        setError(failureLine(resp.status, err, `Failed to ban copy (${resp.status})`))
+        // With this code the ban is in force, so it is not offered again.
+        if (resp.status === 409 && err.code === CERTIFICATES_NOT_FOUND_CODE) {
+          setBanned(err.message || 'Copy banned')
+          return
+        }
+        setError(`Failed to ban copy (${resp.status})`)
         return
       }
-      setBanned(true)
+      setBanned('Copy banned')
     } catch {
       setError('Failed to ban copy')
     } finally {
@@ -592,9 +598,9 @@ function MoveIdentityPanel({
           {error}
         </div>
       )}
-      {done || banned ? (
+      {done || banned !== null ? (
         <div className="rmove-ok" role="status">
-          {done ? 'Identity moved' : 'Copy banned'}
+          {done ? 'Identity moved' : banned}
         </div>
       ) : (
         <>

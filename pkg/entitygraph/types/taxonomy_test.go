@@ -144,11 +144,11 @@ func TestTaxonomy_DNAFragmentKinds(t *testing.T) {
 }
 
 // TestTaxonomy_HostObserveOnlyKinds verifies the host:* observe-only kinds
-// of ADR-017 §8 and host:software are registered.
+// of ADR-017 §8, host:software and host:firewall are registered.
 func TestTaxonomy_HostObserveOnlyKinds(t *testing.T) {
 	tx := types.DefaultTaxonomy()
 
-	observeKinds := []string{"host:cpu", "host:memory", "host:os", "host:bios", "host:software"}
+	observeKinds := []string{"host:cpu", "host:memory", "host:os", "host:bios", "host:software", "host:firewall"}
 
 	for _, kind := range observeKinds {
 		t.Run(kind, func(t *testing.T) {
@@ -190,11 +190,11 @@ func TestTaxonomy_UnregisteredKindReturnsFalse(t *testing.T) {
 	}
 }
 
-// TestTaxonomy_VersionThree verifies the taxonomy version of the registry that
-// holds the host:software kind.
-func TestTaxonomy_VersionThree(t *testing.T) {
+// TestTaxonomy_VersionFour verifies the taxonomy version of the registry that
+// holds the host:firewall kind.
+func TestTaxonomy_VersionFour(t *testing.T) {
 	tx := types.DefaultTaxonomy()
-	assert.Equal(t, 3, tx.Version, "taxonomy with host:software is version 3")
+	assert.Equal(t, 4, tx.Version, "taxonomy with host:firewall is version 4")
 }
 
 // TestTaxonomy_ClusterUntouched verifies that the cluster kind retains its

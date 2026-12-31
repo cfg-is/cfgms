@@ -515,9 +515,20 @@ func (s *Server) validateRefreshCSR(w http.ResponseWriter, csrPEM string) bool {
 // always queue for an operator, every other status (tampered included) consults
 // the tenant's refresh policy (require_approval when no policy store is set).
 func (s *Server) routeRefreshByLifecycle(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, deviceID string, req *RefreshCompleteRequest) {
-	switch record.Status {
-	case business.StewardStatusArchived:
-		// Archived: add pending refresh and return 202 — policy is skipped.
+	needsApproval, err := s.refreshNeedsApproval(r.Context(), record.ID)
+	if err != nil {
+		s.logger.Error("Failed to read whether a refresh needs an approval", "steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+		s.emitRefreshAudit(r.Context(), deviceID, record.TenantID,
+			business.AuditEventSystemEvent, "refresh_error",
+			business.AuditResultError, business.AuditSeverityMedium,
+			map[string]interface{}{"reason": "store_error"})
+		s.writeStatusError(w, http.StatusInternalServerError, "failed to look up device")
+		return
+	}
+	switch {
+	case record.Status == business.StewardStatusArchived || needsApproval && record.Status != business.StewardStatusTampered:
+		// Archived, or rotated and not approved since: add pending refresh and return 202 —
+		// policy is skipped.
 		s.handleRefreshQueueEntry(w, r, record, deviceID, req.Provenance, req.CSRPEM, 0, 0, "archived")
 
 	default:
@@ -965,7 +976,7 @@ func (s *Server) handleRefreshByPolicy(
 			}
 		}
 		// No stored provenance baseline, or sufficient provenance match: issue cert immediately.
-		resp, _, err := s.buildRefreshClaimResponse(r.Context(), record, csrPEM)
+		resp, _, err := s.buildRefreshResponse(r.Context(), record, csrPEM, false)
 		if s.refuseRefreshByError(w, r, err, deviceID, "refresh_rejected", nil) {
 			return
 		}
@@ -1110,7 +1121,13 @@ func (s *Server) expireRefresh(ctx context.Context, pendingID string) {
 	}
 }
 
-// buildRefreshClaimResponse signs the steward-submitted CSR into a new mTLS
+// buildRefreshClaimResponse is buildRefreshResponse for a refresh that an operator has approved,
+// or for the completion of a repair that an operator has asked for.
+func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business.StewardRecord, csrPEM string) (*RefreshCompleteResponse, string, error) {
+	return s.buildRefreshResponse(ctx, record, csrPEM, true)
+}
+
+// buildRefreshResponse signs the steward-submitted CSR into a new mTLS
 // certificate for a steward that has passed the registration-refresh gate
 // (Issue #3781). Mirrors the cert issuance in buildClaimResponse — the
 // controller never generates or sees a private key for this credential.
@@ -1118,13 +1135,15 @@ func (s *Server) expireRefresh(ctx context.Context, pendingID string) {
 // step returned an error, so callers can audit the issuance regardless.
 // The error is a *stewardStatusError when the stored status changed after the caller's
 // check. The serial is empty when nothing was signed. The caller uses the certificate
-// only when the error is nil.
-func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business.StewardRecord, csrPEM string) (*RefreshCompleteResponse, string, error) {
+// only when the error is nil. approved says that an operator has approved this refresh.
+func (s *Server) buildRefreshResponse(ctx context.Context, record *business.StewardRecord, csrPEM string, approved bool) (*RefreshCompleteResponse, string, error) {
 	if s.certManager == nil {
 		return nil, "", fmt.Errorf("certificate manager not initialized")
 	}
 
-	clientCert, serial, err := s.issueRefreshCertificate(ctx, record, csrPEM)
+	issue, err := s.issueRefreshCertificate(ctx, record, csrPEM)
+	issue.approved = approved
+	clientCert, serial := issue.certificate, issue.serial
 	if err != nil {
 		return nil, serial, err
 	}
@@ -1132,6 +1151,7 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 
 	caCert, err := s.certManager.GetCACertificate()
 	if err != nil || len(caCert) == 0 {
+		s.revokeUnusedCertificate(serial, "the CA certificate is not available")
 		return nil, serial, fmt.Errorf("CA certificate unavailable: %w", err)
 	}
 
@@ -1143,7 +1163,7 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 	// The gate read may be stale: re-check the durable record so a steward that
 	// became tampered meanwhile also gets the narrow response.
 	if record.Status == business.StewardStatusTampered || s.stewardIsTampered(ctx, record.ID) {
-		if err := s.releaseRefreshCertificate(ctx, clientCert, s.checkStoredStatus(ctx, record.ID)); err != nil {
+		if err := s.releaseRefreshCertificate(ctx, record, issue, s.checkStoredStatus(ctx, record.ID)); err != nil {
 			return nil, serial, err
 		}
 		s.emitRefreshAudit(ctx, record.DeviceID, record.TenantID,
@@ -1176,7 +1196,7 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 
 	s.attachRefreshSigningCert(resp)
 
-	if err := s.releaseRefreshCertificate(ctx, clientCert, s.restoreRegisteredStatusAfterRefresh(ctx, record)); err != nil {
+	if err := s.releaseRefreshCertificate(ctx, record, issue, s.restoreRegisteredStatusAfterRefresh(ctx, record)); err != nil {
 		return nil, serial, err
 	}
 
@@ -1199,52 +1219,101 @@ func (s *Server) attachRefreshSigningCert(resp *RefreshCompleteResponse) {
 	}
 }
 
+// refreshIssue is the certificate of a refresh that is not handed out yet.
+type refreshIssue struct {
+	certificate *cert.Certificate
+	serial      string // set whenever the signature succeeded, also when the certificate is not used
+	rotation    int    // the count of the steward's rotations before the signature
+	approved    bool   // an operator has approved the refresh
+	locked      bool   // the refresh was accepted for a locked steward, which needs no approval
+}
+
+// claim lets the refresh name its certificate in the entry of the steward, in the state the entry
+// has now. An approval takes away the mark that the next refresh needs one.
+func (i refreshIssue) claim(entry *currentStewardCertificate) error {
+	if entry.Rotation != i.rotation || entry.ApprovalRequired && !i.approved && !i.locked {
+		return errStewardChangedDuringRefresh
+	}
+	if i.approved {
+		entry.ApprovalRequired = false
+	}
+	return nil
+}
+
 // issueRefreshCertificate signs csrPEM for the steward of record, records the certificate and
 // then checks that the steward is still the one the refresh was accepted for. In that order a
 // revocation either finds the certificate or has changed the steward before the check. The
 // caller names the certificate as the last one issued when nothing can withhold it any more
-// (releaseRefreshCertificate). The serial is set whenever the signature succeeded, also when the
-// certificate is not used.
-func (s *Server) issueRefreshCertificate(ctx context.Context, record *business.StewardRecord, csrPEM string) (*cert.Certificate, string, error) {
+// (releaseRefreshCertificate).
+func (s *Server) issueRefreshCertificate(ctx context.Context, record *business.StewardRecord, csrPEM string) (refreshIssue, error) {
+	rotation, err := s.rotationCount(ctx, record.ID)
+	issue := refreshIssue{rotation: rotation, locked: record.Status == business.StewardStatusTampered}
+	if err != nil {
+		return issue, err
+	}
 	clientCert, err := s.signRefreshCertificate(ctx, record.ID, csrPEM)
 	if err != nil {
-		return nil, "", err
+		return issue, err
 	}
-	serial := clientCert.SerialNumber
+	issue.certificate, issue.serial = clientCert, clientCert.SerialNumber
 	if err := s.recordSignedStewardCertificate(ctx, stewardCertificateOf(clientCert)); err != nil {
-		return nil, serial, err
+		return issue, err
 	}
-	if err := s.checkRefreshStands(ctx, record); err != nil {
-		s.revokeUnusedCertificate(serial, "the steward changed while it was issued")
-		return nil, serial, err
+	err = s.checkRotationCount(ctx, record.ID, issue.rotation)
+	if err == nil {
+		err = s.checkRefreshStands(ctx, record)
 	}
-	return clientCert, serial, nil
-}
-
-// releaseRefreshCertificate is the last step before a refresh hands out issued. refusal is the
-// answer of the last check of the steward: when it is nil, and an operator has not revoked the
-// certificate since it was recorded, it is named as the last one issued to the steward.
-func (s *Server) releaseRefreshCertificate(ctx context.Context, issued *cert.Certificate, refusal error) error {
-	if refusal != nil {
-		return withSignedSerial(refusal, issued.SerialNumber)
-	}
-	revoked, err := s.certManager.IsRevoked(issued.SerialNumber)
 	if err != nil {
-		return fmt.Errorf("failed to read the revocation of the certificate: %w", err)
+		s.revokeUnusedCertificate(issue.serial, "the steward changed while it was issued")
+		return issue, err
 	}
-	if revoked {
-		return errRevokedDuringRefresh
-	}
-	return s.nameIssuedStewardCertificate(ctx, stewardCertificateOf(issued))
+	return issue, nil
 }
 
-// errStewardChangedDuringRefresh is returned when an operator archived the steward or bound it to
-// another device while its refresh ran. The steward asks again and gets the answer for its new state.
-var errStewardChangedDuringRefresh = errors.New("the steward was archived or bound to another device while the certificate was issued")
+// releaseRefreshCertificate is the last step before a refresh hands out the certificate of issue.
+// refusal is the answer of the last check of the steward. When it is nil, no rotation has started
+// since the signature and no operator has revoked the certificate, the certificate is named as the
+// last one issued to the steward. Otherwise it is withheld and revoked, and a steward that was archived when
+// the refresh was accepted is archived again.
+func (s *Server) releaseRefreshCertificate(ctx context.Context, record *business.StewardRecord, issue refreshIssue, refusal error) error {
+	if refusal != nil {
+		s.revokeUnusedCertificate(issue.serial, "the steward changed while it was issued")
+		s.archiveAfterWithheldRefresh(ctx, record)
+		return withSignedSerial(refusal, issue.serial)
+	}
+	revoked, err := s.certManager.IsRevoked(issue.serial)
+	switch {
+	case err != nil:
+		err = fmt.Errorf("failed to read the revocation of the certificate: %w", err)
+	case revoked:
+		err = errRevokedDuringRefresh
+	default:
+		err = s.nameIssuedStewardCertificate(ctx, stewardCertificateOf(issue.certificate), issue.claim)
+	}
+	if err != nil {
+		s.archiveAfterWithheldRefresh(ctx, record)
+	}
+	return err
+}
+
+// errStewardChangedDuringRefresh is returned when an operator rotated the steward's credentials or
+// bound it to another device while its refresh ran. The steward asks again and gets the answer for
+// its new state.
+var errStewardChangedDuringRefresh = errors.New("the steward's credentials were rotated or it was bound to another device while the certificate was issued")
 
 // errRevokedDuringRefresh is returned when an operator revoked the new certificate while the
 // refresh ran.
 var errRevokedDuringRefresh = errors.New("the certificate was revoked while it was issued")
+
+// checkRotationCount reports errStewardChangedDuringRefresh when a rotation of the steward has
+// started since the count was rotation.
+func (s *Server) checkRotationCount(ctx context.Context, stewardID string, rotation int) error {
+	current, err := s.rotationCount(ctx, stewardID)
+	if err == nil && current != rotation {
+		err = errStewardChangedDuringRefresh
+	}
+	return err
+}
 
 // checkRefreshStands compares the stored steward with record, the state the refresh was accepted for.
 func (s *Server) checkRefreshStands(ctx context.Context, record *business.StewardRecord) error {
@@ -1662,6 +1731,8 @@ func (s *Server) refuseEndedRefresh(w http.ResponseWriter, r *http.Request, entr
 // the entry approved. On false the response has been written.
 func (s *Server) storeApprovedRefresh(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, entry *business.PendingRefreshEntry, bundle []byte, serial string) bool {
 	pendingID := entry.PendingID
+	// The certificate is current already, so a caller that goes away does not stop its delivery.
+	r = r.WithContext(context.WithoutCancel(r.Context()))
 	if err := s.pendingRefreshStore.StoreClaimBundle(r.Context(), pendingID, bundle); err != nil {
 		s.logger.Error("Failed to store claim bundle", "pending_id", logging.SanitizeLogValue(pendingID), "error", logging.SanitizeLogValue(err.Error()))
 		s.writeStatusError(w, http.StatusInternalServerError, "failed to store claim bundle")

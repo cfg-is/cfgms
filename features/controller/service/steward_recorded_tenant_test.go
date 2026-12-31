@@ -289,12 +289,16 @@ func TestConfigurationResolution_UsesTheRecordedTenant(t *testing.T) {
 		assert.Equal(t, "role-"+tenantID, fragments[0].Name, "MatchingRoleFragments")
 
 		// A selector with a tenant path matches stewards of that tenant only.
-		matches, err := p.peer.StewardMatchesSelector(ctx, movedSteward, tenantID+"/os:linux")
+		matches, err := p.peer.StewardMatchesSelector(ctx, tenantID, movedSteward, tenantID+"/os:linux")
 		require.NoError(t, err)
 		assert.True(t, matches, "StewardMatchesSelector, tenant %s", tenantID)
-		matches, err = p.peer.StewardMatchesSelector(ctx, movedSteward, other+"/os:linux")
+		matches, err = p.peer.StewardMatchesSelector(ctx, tenantID, movedSteward, other+"/os:linux")
 		require.NoError(t, err)
 		assert.False(t, matches, "StewardMatchesSelector, tenant %s", other)
+		// A role of a tenant the steward is not in does not apply to it.
+		matches, err = p.peer.StewardMatchesSelector(ctx, other, movedSteward, "os:linux")
+		require.NoError(t, err)
+		assert.False(t, matches, "StewardMatchesSelector, role of %s", other)
 	}
 
 	assertResolves(formerTenant, newTenant)
@@ -502,11 +506,23 @@ func TestConfigurationResolution_UnreadableTenantFailsClosed(t *testing.T) {
 			require.ErrorIs(t, err, errFleetSourcesUnreadable, "MatchingRoleFragments")
 			assert.Empty(t, fragments)
 
-			matches, err := p.peer.StewardMatchesSelector(ctx, movedSteward, "os:linux")
+			matches, err := p.peer.StewardMatchesSelector(ctx, newTenant, movedSteward, "os:linux")
 			require.ErrorIs(t, err, errFleetSourcesUnreadable, "StewardMatchesSelector")
 			assert.False(t, matches)
 
 			assertTenant(t, p.peer, formerTenant)
 		})
 	}
+}
+
+func TestCheckStewardTenant(t *testing.T) {
+	ctx := context.Background()
+	p := newMovePair(t, true, true)
+
+	assert.NoError(t, p.peer.CheckStewardTenant(ctx, movedSteward, formerTenant))
+	assert.ErrorContains(t, p.peer.CheckStewardTenant(ctx, movedSteward, newTenant), "another tenant")
+	assert.NoError(t, p.peer.CheckStewardTenant(ctx, "dev-unknown", formerTenant))
+
+	p.records.failReads()
+	assert.ErrorIs(t, p.peer.CheckStewardTenant(ctx, movedSteward, formerTenant), errFleetSourcesUnreadable)
 }

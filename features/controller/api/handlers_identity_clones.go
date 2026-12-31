@@ -9,7 +9,6 @@ import (
 	"errors"
 	"maps"
 	"net/http"
-	"slices"
 	"sort"
 	"time"
 
@@ -369,12 +368,12 @@ type rotateCredentialsResponse struct {
 // handleRotateCredentials handles POST /api/v1/stewards/{id}/credentials/rotate
 // (ADR-034 §5 removal): archive the record, so the next refresh is queued for
 // approval whatever the refresh policy says, and revoke every client certificate
-// known for the steward (revokeStewardCertificates). The record is archived first:
-// a refresh that is accepted from then on is queued, and one that is under way is
-// withheld (checkRefreshStands) or its certificate is revoked here. When the
-// revocation fails or the current certificate is not known, the record gets its
-// status back. The record is archived again at the end, because the approval of a refresh or
-// the rollback of another rotation can have changed it meanwhile.
+// known for the steward, as revokeStewardCertificates does. The rotation is counted
+// and the record is archived first (beginRotation): the certificate of a refresh that
+// is under way is withheld or is revoked here. When the revocation fails or the current
+// certificate is not known, the record gets its status back. The record is archived
+// again at the end, because the approval of a refresh or the rollback of another
+// rotation can have changed it meanwhile.
 func (s *Server) handleRotateCredentials(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireActingPrincipal(w, r)
 	if !ok {
@@ -386,15 +385,19 @@ func (s *Server) handleRotateCredentials(w http.ResponseWriter, r *http.Request)
 	}
 	// The first step changes the record, so a caller that goes away does not stop the others.
 	ctx := context.WithoutCancel(r.Context())
-	if !s.archiveForRotation(ctx, w, record) {
-		return
-	}
-	revocation, err := s.revokeStewardCertificates(ctx, record.ID)
+	rotation, err := s.beginRotation(ctx, record)
 	if err != nil {
-		s.undoRotation(ctx, w, principal.ID, record, revocation, err)
+		s.refuseRotation(ctx, w, principal.ID, record, err)
 		return
 	}
-	if !s.confirmArchived(ctx, w, principal.ID, record, revocation) {
+	revocation, err := rotation.revoke(ctx)
+	if err != nil {
+		s.undoRotation(ctx, w, principal.ID, rotation, revocation, err)
+		return
+	}
+	// The status can have changed since, for example through the approval of a refresh.
+	if err := rotation.archive(ctx); err != nil {
+		s.refuseUnfinishedRotation(ctx, w, principal.ID, record, revocation, err)
 		return
 	}
 	if s.controllerService != nil {
@@ -415,68 +418,45 @@ func (s *Server) handleRotateCredentials(w http.ResponseWriter, r *http.Request)
 	})
 }
 
-// rotatableStatuses are the statuses of a steward whose credentials can be rotated.
-var rotatableStatuses = []business.StewardStatus{business.StewardStatusRegistered, business.StewardStatusActive,
-	business.StewardStatusLost, business.StewardStatusDormant, business.StewardStatusArchived}
-
-// archiveAttempts bounds how often archiveForRotation reads a record again that changed its status.
-const archiveAttempts = 3
-
-// archiveForRotation moves the record to archived and leaves in record the state it had just
-// before, so that a rollback gives back exactly that status. On false the response has been written.
-func (s *Server) archiveForRotation(ctx context.Context, w http.ResponseWriter, record *business.StewardRecord) bool {
-	for range archiveAttempts {
-		if !slices.Contains(rotatableStatuses, record.Status) {
-			break
-		}
-		archived, err := s.stewardStore.TransitionStewardStatus(ctx, record.ID, business.StewardStatusArchived, record.Status)
-		if archived {
-			return true
-		}
-		var current *business.StewardRecord
-		if err == nil {
-			current, err = s.stewardStore.GetSteward(ctx, record.ID)
-		}
-		if err != nil {
-			s.logger.Error("rotate credentials: archive failed",
-				"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
-			s.writeErrorResponse(w, http.StatusInternalServerError, "The record could not be archived and no certificate was revoked; retry", "INTERNAL_ERROR")
-			return false
-		}
-		*record = *current
+// refuseRotation answers a rotation that could not begin, and audits a failure of a store.
+func (s *Server) refuseRotation(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, err error) {
+	if errors.Is(err, errStewardNotRotatable) {
+		s.writeErrorResponse(w, http.StatusConflict, "Steward changed during the request; reload", "STEWARD_NOT_ACTIVE")
+		return
 	}
-	s.writeErrorResponse(w, http.StatusConflict, "Steward changed during the request; reload", "STEWARD_NOT_ACTIVE")
-	return false
+	s.logger.Error("rotate credentials: the rotation could not begin",
+		"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+	s.auditFailedRevocation(ctx, actorID, auditActionCredentialsRotated, record, StewardRevocation{}, "rotation_not_begun", nil)
+	s.writeErrorResponse(w, http.StatusInternalServerError, "The rotation could not begin and no certificate was revoked; check the status of the steward, then retry", "INTERNAL_ERROR")
 }
 
-// confirmArchived archives the record at the end of a rotation, also when its status changed since
-// the first step. On false the failure has been audited and the response has been written.
-func (s *Server) confirmArchived(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, revocation StewardRevocation) bool {
-	archived, err := s.stewardStore.TransitionStewardStatus(ctx, record.ID, business.StewardStatusArchived, rotatableStatuses...)
-	if archived {
-		return true
-	}
-	s.auditFailedRevocation(ctx, actorID, auditActionCredentialsRotated, record, revocation, "archive_failed", nil)
-	if err == nil {
-		s.writeErrorResponse(w, http.StatusConflict, "Certificates revoked, but the steward changed during the request; reload", "STEWARD_NOT_ACTIVE")
-		return false
-	}
+// refuseUnfinishedRotation audits and answers a rotation that revoked the certificates and could
+// not leave the record archived.
+func (s *Server) refuseUnfinishedRotation(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, revocation StewardRevocation, err error) {
 	s.logger.Error("rotate credentials: archive failed",
 		"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+	s.auditFailedRevocation(ctx, actorID, auditActionCredentialsRotated, record, revocation, "archive_failed", nil)
+	if errors.Is(err, errStewardNotRotatable) {
+		s.writeErrorResponse(w, http.StatusConflict, "Certificates revoked, but the steward changed during the request; reload", "STEWARD_NOT_ACTIVE")
+		return
+	}
 	s.writeErrorResponse(w, http.StatusInternalServerError, "Certificates revoked but the record could not be archived; retry", "INTERNAL_ERROR")
-	return false
 }
 
 // undoRotation gives the record its status back after the revocation of a rotation failed with
 // cause, and answers the request. A status that changed since the record was archived stays.
-func (s *Server) undoRotation(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, revocation StewardRevocation, cause error) {
+func (s *Server) undoRotation(ctx context.Context, w http.ResponseWriter, actorID string, rotation *stewardRotation, revocation StewardRevocation, cause error) {
+	record := rotation.record
 	s.logger.Error("rotate credentials: revocation failed",
 		"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(cause.Error()))
 	rollback := ""
-	if _, err := s.stewardStore.TransitionStewardStatus(ctx, record.ID, record.Status, business.StewardStatusArchived); err != nil {
-		s.logger.Error("rotate credentials: rollback of the status failed",
+	if err := rotation.giveBack(ctx); err != nil {
+		s.logger.Error("rotate credentials: the status was not given back",
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
-		rollback = ". The record could not be given its status back and is archived"
+		rollback = ". The record was not given its status back"
+		if errors.Is(err, errRotationOvertaken) {
+			rollback = ". The controller has counted a newer rotation of this steward, which decides the status of the record"
+		}
 	}
 	var unknown *currentCertificateUnknownError
 	if errors.As(cause, &unknown) {
@@ -484,7 +464,7 @@ func (s *Server) undoRotation(ctx context.Context, w http.ResponseWriter, actorI
 		return
 	}
 	s.auditFailedRevocation(ctx, actorID, auditActionCredentialsRotated, record, revocation, revocationFailed, nil)
-	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to revoke certificates; retry"+rollback, "INTERNAL_ERROR")
+	s.writeErrorResponse(w, http.StatusInternalServerError, "The rotation failed and certificates of the steward can still be valid; retry"+rollback, "INTERNAL_ERROR")
 }
 
 // Values of the audit detail "failure" of an action whose revocation did not succeed.

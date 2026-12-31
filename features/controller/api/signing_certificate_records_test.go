@@ -315,10 +315,20 @@ type recordFaultStore struct {
 	failures int
 	// beforeSwap, when set, runs once, before the next compare-and-swap.
 	beforeSwap func()
-	// afterStore, when set, runs once, after the next record write.
-	afterStore func()
+	// beforeStore and afterStore, when set, run once, before and after the next record write.
+	beforeStore, afterStore func()
+	// beforeList and afterList, when set, run once, before and after the next listing.
+	beforeList, afterList func()
 	// beforeEntryRead, when set, runs before each read of an entry on a current certificate.
 	beforeEntryRead func()
+}
+
+// runOnce clears a hook and runs it.
+func runOnce(hook *func()) {
+	if run := *hook; run != nil {
+		*hook = nil
+		run()
+	}
 }
 
 var errRecordFault = errors.New("record storage unavailable")
@@ -353,11 +363,9 @@ func (s *recordFaultStore) StoreSecret(ctx context.Context, req *secretsif.Secre
 		}
 		return errRecordFault
 	}
+	runOnce(&s.beforeStore)
 	err := s.SecretStore.StoreSecret(ctx, req)
-	if run := s.afterStore; run != nil {
-		s.afterStore = nil
-		run()
-	}
+	runOnce(&s.afterStore)
 	return err
 }
 
@@ -368,10 +376,7 @@ func (s *recordFaultStore) CompareAndSwapSecret(ctx context.Context, key string,
 	if s.fails(req.Key) {
 		return 0, false, errRecordFault
 	}
-	if run := s.beforeSwap; run != nil {
-		s.beforeSwap = nil
-		run()
-	}
+	runOnce(&s.beforeSwap)
 	return s.SecretStore.CompareAndSwapSecret(ctx, key, version, req)
 }
 
@@ -411,10 +416,13 @@ func (s *recordFaultStore) ListSecrets(ctx context.Context, filter *secretsif.Se
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	runOnce(&s.beforeList)
 	if s.failsRead(filter.KeyPrefix) {
 		return nil, errRecordFault
 	}
-	return s.SecretStore.ListSecrets(ctx, filter)
+	metas, err := s.SecretStore.ListSecrets(ctx, filter)
+	runOnce(&s.afterList)
+	return metas, err
 }
 
 // failRecords makes every read and write of a record fail on n.

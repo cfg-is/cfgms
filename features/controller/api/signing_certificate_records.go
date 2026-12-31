@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // A certificate directory belongs to one node, so every issued payload-signing certificate is
@@ -383,6 +385,11 @@ const (
 	currentStewardCertificateMetaIssued   = "last_issued"
 	currentStewardCertificateMetaAccepted = "last_accepted"
 
+	currentStewardCertificateMetaRotation     = "rotation"
+	currentStewardCertificateMetaStatusBefore = "status_before_rotation"
+	currentStewardCertificateMetaApproval     = "approval_required"
+	currentStewardCertificateMetaLastSuccess  = "last_successful_rotation"
+
 	// stewardCertificateMaxIDLength keeps a record key inside the length limits of the stores.
 	stewardCertificateMaxIDLength = 128
 
@@ -432,8 +439,11 @@ func stewardCertificateOf(c *cert.Certificate) stewardCertificate {
 // that a route accepts. That form has no ".", so the prefix of one steward's records never
 // matches a record of another.
 func (c stewardCertificate) recordable() bool {
-	return len(c.StewardID) <= stewardCertificateMaxIDLength &&
-		identifierRegex.MatchString(c.StewardID) && certSerialRE.MatchString(c.Serial)
+	return recordableStewardID(c.StewardID) && certSerialRE.MatchString(c.Serial)
+}
+
+func recordableStewardID(id string) bool {
+	return len(id) <= stewardCertificateMaxIDLength && identifierRegex.MatchString(id)
 }
 
 func (c stewardCertificate) recordKey() string {
@@ -476,7 +486,11 @@ func (s *Server) recordIssuedStewardCertificate(ctx context.Context, issued stew
 		if err := s.recordStewardCertificate(ctx, issued); err != nil {
 			return err
 		}
-		return s.setCurrentStewardCertificate(ctx, issued.StewardID, currentStewardCertificateMetaIssued, issued.Serial)
+		return s.updateCurrentStewardCertificate(ctx, issued.StewardID, func(entry *currentStewardCertificate) error {
+			entry.LastIssued = issued.Serial
+			entry.ApprovalRequired = false
+			return nil
+		})
 	})
 }
 
@@ -488,10 +502,14 @@ func (s *Server) recordSignedStewardCertificate(ctx context.Context, signed stew
 	})
 }
 
-// nameIssuedStewardCertificate is the second half: the certificate is handed out next.
-func (s *Server) nameIssuedStewardCertificate(ctx context.Context, issued stewardCertificate) error {
+// nameIssuedStewardCertificate is the second half: the certificate is handed out next. claim looks
+// at the entry in the same compare-and-swap and can refuse with errStewardChangedDuringRefresh.
+func (s *Server) nameIssuedStewardCertificate(ctx context.Context, issued stewardCertificate, claim func(*currentStewardCertificate) error) error {
 	return s.recordNewStewardCertificate(ctx, issued, func(ctx context.Context) error {
-		return s.setCurrentStewardCertificate(ctx, issued.StewardID, currentStewardCertificateMetaIssued, issued.Serial)
+		return s.updateCurrentStewardCertificate(ctx, issued.StewardID, func(entry *currentStewardCertificate) error {
+			entry.LastIssued = issued.Serial
+			return claim(entry)
+		})
 	})
 }
 
@@ -505,7 +523,11 @@ func (s *Server) recordNewStewardCertificate(ctx context.Context, c stewardCerti
 	defer cancel()
 	err := write(ctx)
 	if err != nil {
-		s.revokeUnusedCertificate(c.Serial, "its record could not be written")
+		cause := "its record could not be written"
+		if errors.Is(err, errStewardChangedDuringRefresh) {
+			cause = "the steward changed while it was issued"
+		}
+		s.revokeUnusedCertificate(c.Serial, cause)
 	}
 	return err
 }
@@ -528,10 +550,37 @@ func (s *Server) readCertificateRecord(ctx context.Context, key string) (*secret
 
 // currentStewardCertificate names the certificates of a steward that are current: the last one a
 // node issued and the last one a connection was accepted on. They differ while a new certificate
-// has not reached the steward. An empty serial is not known.
+// has not reached the steward. An empty serial is not known. The entry also counts the rotations
+// of the steward's credentials (stewardRotation).
 type currentStewardCertificate struct {
 	LastIssued   string
 	LastAccepted string
+
+	// Rotation is the count of the rotations that have started and of those that have succeeded.
+	Rotation int
+	// LastSuccess is the count that the last successful rotation left, 0 when none was.
+	LastSuccess int
+	// StatusBefore is the status the steward had before the rotations that are open. It is empty
+	// while none is.
+	StatusBefore business.StewardStatus
+	// ApprovalRequired is set by a rotation that succeeds: the next refresh waits for an approval.
+	ApprovalRequired bool
+}
+
+// metadata is the stored form of the entry of stewardID.
+func (c currentStewardCertificate) metadata(stewardID string) map[string]string {
+	fields := map[string]string{
+		stewardCertificateMetaCommonName:      stewardID,
+		currentStewardCertificateMetaIssued:   c.LastIssued,
+		currentStewardCertificateMetaAccepted: c.LastAccepted,
+	}
+	if c.Rotation > 0 {
+		fields[currentStewardCertificateMetaRotation] = strconv.Itoa(c.Rotation)
+		fields[currentStewardCertificateMetaLastSuccess] = strconv.Itoa(c.LastSuccess)
+		fields[currentStewardCertificateMetaStatusBefore] = string(c.StatusBefore)
+		fields[currentStewardCertificateMetaApproval] = strconv.FormatBool(c.ApprovalRequired)
+	}
+	return fields
 }
 
 // currentStewardCertificate reads the entry of stewardID and its version. A steward with no entry
@@ -544,31 +593,54 @@ func (s *Server) currentStewardCertificate(ctx context.Context, stewardID string
 	if record == nil {
 		return currentStewardCertificate{}, 0, nil
 	}
-	return currentStewardCertificate{
+	entry := currentStewardCertificate{
 		LastIssued:   record.Metadata[currentStewardCertificateMetaIssued],
 		LastAccepted: record.Metadata[currentStewardCertificateMetaAccepted],
-	}, record.Version, nil
+		StatusBefore: business.StewardStatus(record.Metadata[currentStewardCertificateMetaStatusBefore]),
+
+		ApprovalRequired: record.Metadata[currentStewardCertificateMetaApproval] == "true",
+	}
+	for field, count := range map[string]*int{
+		currentStewardCertificateMetaRotation:    &entry.Rotation,
+		currentStewardCertificateMetaLastSuccess: &entry.LastSuccess,
+	} {
+		if stored := record.Metadata[field]; stored != "" {
+			if *count, err = strconv.Atoi(stored); err != nil {
+				return currentStewardCertificate{}, 0, fmt.Errorf("read the rotation count of the steward: %w", err)
+			}
+		}
+	}
+	return entry, record.Version, nil
 }
 
 // setCurrentStewardCertificate sets one field of the entry of stewardID to serial and keeps the
-// other. It writes nothing when the field already has that value.
+// others. It writes nothing when the field already has that value.
 func (s *Server) setCurrentStewardCertificate(ctx context.Context, stewardID, field, serial string) error {
+	return s.updateCurrentStewardCertificate(ctx, stewardID, func(entry *currentStewardCertificate) error {
+		if field == currentStewardCertificateMetaIssued {
+			entry.LastIssued = serial
+		} else {
+			entry.LastAccepted = serial
+		}
+		return nil
+	})
+}
+
+// updateCurrentStewardCertificate changes the entry of stewardID with one compare-and-swap, and
+// runs change again when another node changed the entry meanwhile. It writes nothing when change
+// changes nothing or fails.
+func (s *Server) updateCurrentStewardCertificate(ctx context.Context, stewardID string, change func(*currentStewardCertificate) error) error {
 	for range currentStewardCertificateAttempts {
-		current, version, err := s.currentStewardCertificate(ctx, stewardID)
+		stored, version, err := s.currentStewardCertificate(ctx, stewardID)
 		if err != nil {
 			return err
 		}
-		fields := map[string]string{
-			stewardCertificateMetaCommonName:      stewardID,
-			currentStewardCertificateMetaIssued:   current.LastIssued,
-			currentStewardCertificateMetaAccepted: current.LastAccepted,
+		next := stored
+		if err := change(&next); err != nil || next == stored {
+			return err
 		}
-		if fields[field] == serial {
-			return nil
-		}
-		fields[field] = serial
 		req := certificateRecordRequest(currentStewardCertificateSecretType,
-			currentStewardCertificateKeyPrefix+stewardID, "current certificate of a steward", fields)
+			currentStewardCertificateKeyPrefix+stewardID, "current certificate of a steward", next.metadata(stewardID))
 		_, swapped, err := s.secretStore.CompareAndSwapSecret(ctx, keyRecordRef(req.TenantID, req.Key), version, req)
 		if err != nil {
 			return fmt.Errorf("write the entry on the steward's current certificate: %w", err)
@@ -828,37 +900,47 @@ func (e *currentCertificateUnknownError) repeatAdvice() string {
 // A revocation reaches the control plane through the admission gate (checkPeerRevocation), which
 // open streams repeat. A caller that goes away does not stop it.
 func (s *Server) revokeStewardCertificates(ctx context.Context, stewardID string) (StewardRevocation, error) {
-	run := &stewardRevocationRun{server: s, stewardID: stewardID, done: map[string]bool{}}
-	run.result = StewardRevocation{RevokedSerials: []string{}, PreviouslyRevokedSerials: []string{}}
-	if s.secretStore == nil {
-		return run.result, errors.New("the certificate records are not available")
+	return s.newStewardRevocation(stewardID).execute(ctx)
+}
+
+func (s *Server) newStewardRevocation(stewardID string) *stewardRevocationRun {
+	return &stewardRevocationRun{server: s, stewardID: stewardID, done: map[string]bool{},
+		result: StewardRevocation{RevokedSerials: []string{}, PreviouslyRevokedSerials: []string{}}}
+}
+
+// execute is revokeStewardCertificates. A rotation can execute its run again: the result then
+// covers all of them.
+func (r *stewardRevocationRun) execute(ctx context.Context) (StewardRevocation, error) {
+	if r.server.secretStore == nil {
+		return r.result, errors.New("the certificate records are not available")
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), stewardRevocationTimeout)
 	defer cancel()
-	current, err := run.revokeAll(ctx)
-	sort.Strings(run.result.RevokedSerials)
-	sort.Strings(run.result.PreviouslyRevokedSerials)
+	current, err := r.revokeAll(ctx)
+	sort.Strings(r.result.RevokedSerials)
+	sort.Strings(r.result.PreviouslyRevokedSerials)
 	if err != nil {
-		return run.result, err
+		return r.result, err
 	}
 	if len(current) == 0 {
-		return run.result, &currentCertificateUnknownError{revocation: run.result}
+		return r.result, &currentCertificateUnknownError{revocation: r.result}
 	}
-	run.result.CurrentCertificate = &RevokedCurrentCertificate{Serials: current, State: certificateRevokedBefore}
+	r.result.CurrentCertificate = &RevokedCurrentCertificate{Serials: current, State: certificateRevokedBefore}
 	for _, serial := range current {
-		if slices.Contains(run.result.RevokedSerials, serial) {
-			run.result.CurrentCertificate.State = certificateRevokedNow
+		if slices.Contains(r.result.RevokedSerials, serial) {
+			r.result.CurrentCertificate.State = certificateRevokedNow
 		}
 	}
-	return run.result, nil
+	return r.result, nil
 }
 
-// stewardRevocationRun is one call of revokeStewardCertificates.
+// stewardRevocationRun is one call of revokeStewardCertificates, or the calls of one rotation.
 type stewardRevocationRun struct {
 	server    *Server
 	stewardID string
 	done      map[string]bool // the serials looked at
 	result    StewardRevocation
+	listedFor currentStewardCertificate // the entry as it was before the last listing
 }
 
 // revokeAll revokes every known certificate and returns the current ones. The entry on the current
@@ -873,12 +955,12 @@ func (r *stewardRevocationRun) revokeAll(ctx context.Context) ([]string, error) 
 		if err := r.revoke(known); err != nil {
 			return nil, err
 		}
-		current, err := r.current(ctx, newestLocal)
+		entry, _, err := r.server.currentStewardCertificate(ctx, r.stewardID)
 		if err != nil {
 			return nil, err
 		}
-		if !slices.ContainsFunc(current, func(serial string) bool { return !r.done[serial] }) {
-			return current, nil
+		if r.covers(entry) {
+			return r.current(entry, newestLocal), nil
 		}
 	}
 	return nil, errCurrentStewardCertificateContended
@@ -892,23 +974,24 @@ func (s *Server) currentStewardCertificateKnown(ctx context.Context, stewardID s
 	if err != nil {
 		return false, err
 	}
-	current, err := run.current(ctx, newestLocal)
-	return len(current) > 0, err
+	return len(run.current(run.listedFor, newestLocal)) > 0, nil
 }
 
-// current returns the serials that are the steward's current certificate. newestLocal is the newest
-// one in this node's directory.
-func (r *stewardRevocationRun) current(ctx context.Context, newestLocal string) ([]string, error) {
-	entry, _, err := r.server.currentStewardCertificate(ctx, r.stewardID)
-	if err != nil {
-		return nil, err
-	}
+// covers reports whether entry names the certificates it named before the records were listed.
+// Every certificate is recorded before it is named, so a certificate that is handed out and is
+// not on the list has changed the entry.
+func (r *stewardRevocationRun) covers(entry currentStewardCertificate) bool {
+	return entry.LastIssued == r.listedFor.LastIssued && entry.LastAccepted == r.listedFor.LastAccepted
+}
+
+// current returns the serials of the steward's current certificate, none when it is not known.
+func (r *stewardRevocationRun) current(entry currentStewardCertificate, newestLocal string) []string {
 	current := entry.serials()
 	if len(current) == 0 && newestLocal != "" && !r.server.cfg.HA.IsClusterMode() {
 		// This node is the only issuer, so its newest certificate is the current one.
 		current = []string{newestLocal}
 	}
-	return current, nil
+	return current
 }
 
 // serials returns the known serials of the entry, each once.
@@ -930,6 +1013,7 @@ func (r *stewardRevocationRun) knownSerials(ctx context.Context) (serials []stri
 	if err != nil {
 		return nil, "", err
 	}
+	r.listedFor = entry
 	serials = entry.serials()
 	metas, err := r.server.listCertificateRecords(ctx, stewardCertificateSecretType, stewardCertificateRecordPrefix(r.stewardID))
 	if err != nil {

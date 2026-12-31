@@ -897,14 +897,16 @@ describe('RowActionMenu when the current certificate is not known', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(MESSAGE))
   })
 
-  it('banning a copy shows the message of the controller', async () => {
+  it('banning a copy counts as done, with the message of the controller', async () => {
     stubNotFound('/stewards/stw-new/tamper/ban')
     renderMenu()
     openItem('Move identity')
     fireEvent.click(await screen.findByRole('radio', { name: /host-locked/ }))
     fireEvent.click(screen.getByRole('button', { name: 'Ban' }))
     fireEvent.click(screen.getByRole('button', { name: 'Confirm ban' }))
-    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(MESSAGE))
+    await waitFor(() => expect(screen.getByRole('status').textContent).toBe(MESSAGE))
+    expect(screen.queryByRole('button', { name: 'Ban' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument()
   })
 
   it('moving the identity shows the message of the controller', async () => {
