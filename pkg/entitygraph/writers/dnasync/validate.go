@@ -49,9 +49,10 @@ var osqueryBoundsTable = map[string]osqueryFragmentBounds{
 	},
 }
 
-// validateContent checks a fragment before storage: host:software and
-// host:firewall, whatever authority they claim, against the shape and bounds in
-// pkg/dna, and the other host:* kinds of osquery against osqueryBoundsTable.
+// validateContent checks a fragment before the entity graph stores it:
+// host:software and host:firewall, whatever authority they claim, against the
+// shape and bounds in pkg/dna, and the other host:* kinds of osquery against
+// osqueryBoundsTable.
 // Other fragments pass.
 //
 // The signed module wrapper proves the code path is trusted, not that the

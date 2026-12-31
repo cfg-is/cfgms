@@ -232,7 +232,8 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 	c.collectHardwareInfo(ctx, attributes)
 	c.logger.Debug("Hardware info collected", "duration", time.Since(hwStart))
 
-	// Collect network information (fast on all platforms)
+	// Collect network information; on Windows this waits up to
+	// 10 seconds for WMI
 	netStart := time.Now()
 	firewall := c.collectNetworkInfo(ctx, attributes)
 	c.logger.Debug("Network info collected", "duration", time.Since(netStart))

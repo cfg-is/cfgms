@@ -6,13 +6,13 @@ package dna
 import "fmt"
 
 // The host:firewall fragment carries the state in force of the three Windows
-// firewall profiles. The steward builds it with FirewallProfiles.State and the
-// controller reads it with DecodeFirewallProfiles; the shape is defined here and
-// nowhere else.
+// firewall profiles. The steward builds it with FirewallProfiles.State;
+// DecodeFirewallProfiles reads it and refuses a wrong shape. The shape is
+// defined here and nowhere else.
 //
 // The profiles are a list, so FlattenFragments leaves them out of the flat
-// attributes and out of selectors. The observation time is in the fragment
-// envelope, so the hash changes only when a state changes.
+// attributes and out of selectors. The fragment holds no time, so its hash
+// changes only when a state changes.
 const (
 	FirewallFragmentKind = "host:firewall"
 
