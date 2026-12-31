@@ -75,6 +75,7 @@ import AuditView from './audit/AuditView.tsx'
 import ConfigListView from './config/ConfigListView.tsx'
 import WorkflowBuilder from './workflow/WorkflowBuilder.tsx'
 import WorkflowListView from './workflow/WorkflowListView.tsx'
+import TriggersView from './workflow/TriggersView.tsx'
 import ApprovalsView from './workflow/ApprovalsView.tsx'
 import AccountsView from './accounts/AccountsView.tsx'
 import CertificatesView from './certificates/CertificatesView.tsx'
@@ -134,6 +135,7 @@ function App() {
                   <Route path="config" element={<ConfigListView />} />
                   <Route path="modules" element={<ModuleReviewQueue />} />
                   <Route path="workflows" element={<WorkflowListView />} />
+                  <Route path="workflows/triggers" element={<TriggersView />} />
                   <Route path="approvals" element={<ApprovalsView />} />
                   <Route path="accounts" element={<AccountsView />} />
                   <Route path="certificates" element={<CertificatesView />} />
