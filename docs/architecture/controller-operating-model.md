@@ -893,7 +893,7 @@ Revocation therefore takes effect at admission even while the steward record sta
 
 Every other steward stream on the shared gRPC server (BulkTransfer, FetchModuleBundle, LogStream, OsqueryQuery, SyncConfig, SyncDNA, TelemetryStream, Terminal) is covered by a stream interceptor installed in `Server.Start` (Issue #5370). It makes the same two checks at admission, the certificate serial through `cert.Manager.IsRevoked` and the record status through `IsApproved`: a revoked serial or a status that is not admitted is refused with `codes.PermissionDenied`, a lookup error with `codes.Unavailable` (fail closed) unless the other check refuses. A stream without a client certificate is refused too, with gRPC status code 16. While the stream is open the interceptor repeats both checks every 30 seconds and ends the stream once one of them refuses: the client sees `PermissionDenied`, and the handler ends with the stream, also one that waits for the steward to send or to read. A transient lookup error during a re-check keeps the stream open and is retried on the next tick. ControlChannel is skipped by the interceptor because the provider already checks it. No handler of these streams decides itself whether the status is admitted; `CheckStewardPull` decides what an admitted steward may pull.
 
-**Live queries.** The controller keeps the newest `OsqueryQuery` stream of each steward (`features/controller/osquery`). A newer stream of the same steward ends the older one, and queries that wait on the older one end as disconnected. `QuerySteward` sends a checked query to one steward and waits at most 10 seconds for its answer. When the certificate of the steward is revoked, or its record has a status that is not admitted, the interceptor ends the context of its stream, and the handler ends with it. The rows of all answers to one question share 32 MiB, of which one steward gets at most 8 MiB; rows that no longer fit are left out and the answer is partial. One node answers at most 8 live questions at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. The streams are held per controller node: a steward that is connected to another node is `not_connected` for a query on this one. [The osquery module](modules/osquery.md) describes the way of a query.
+**Live queries.** The controller keeps the newest `OsqueryQuery` stream of each steward (`features/controller/osquery`). A newer stream of the same steward ends the older one, and queries that wait on the older one end as disconnected. `QuerySteward` sends a checked query to one steward and waits at most 10 seconds for its answer. When the certificate of the steward is revoked, or its record has a status that is not admitted, the interceptor ends the context of its stream, and the handler ends with it. The rows of all answers to one question share 32 MiB, of which one steward gets at most 8 MiB; rows that no longer fit are left out and the answer is partial. One node answers at most 8 live questions at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. Each stream is held by the one controller node the steward is connected to. In a cluster, a node without the stream finds that node in the steward-routing table and asks it with `RunLiveQuery` of the [internal delivery RPC](#cluster-command-delivery--routing-table--internal-rpc--outbox-adr-031-decision-3-issue-3764). This needs `internal_delivery_listen_addr` on every node. [The osquery module](modules/osquery.md) describes the way of a query.
 
 Unary steward RPCs other than `Register` (whose certificate the provider already checks, and whose answer carries no certificate or configuration) — `Ping` and the secret-bearing `IssueInitialCredential` (Issue #5555) — are covered by a unary interceptor installed alongside the stream interceptor. It applies the same admission check before the handler runs: a revoked serial or a status that is not admitted is refused with `codes.PermissionDenied`, a lookup error with `codes.Unavailable` (fail closed), and a call without a client certificate with gRPC status code 16. Unary calls are short-lived, so there is no re-check.
 
@@ -1311,6 +1311,13 @@ For each steward, the controller tracks:
 | DNA fragments | Full sync (initial) or partial-sync deltas (data plane); stored **versioned/append-only** | On root mismatch, initial registration, or as changes occur |
 | Steward version | Heartbeat `Version` field + `steward.version` DNA attribute | With each heartbeat and DNA delta |
 | Performance metrics | Steward metric uploads | Periodic + on-demand |
+
+A full sync of DNA fragments, or a DNA change event that carries them, sets the aggregate root that
+the controller node expects in the steward's heartbeats. When the store write of that DNA fails, the
+node logs the write error and expects no root (`ForgetExpectedDNAHash`), so any well-formed root in a
+later heartbeat to that node counts as a mismatch, which requests a full sync. While syncs keep failing, a root that stays the same is
+requested once in the sync-request interval (2 minutes by default) and a changed root at once. Until
+a sync is stored, the stored DNA can be older than the device.
 
 Every committed DNA fragment set (full sync or partial-sync delta) is also written
 into the entity graph by `pkg/entitygraph/writers/dnasync.Writer`, chained onto
@@ -1932,7 +1939,21 @@ of which node that is:
   peers, so the node that delivered the command records the completion in the
   [command signals](../operations/service-level-signals.md#limits). The call
   feeds only that recording; it delivers nothing and is not passed on by the
-  node that receives it.
+  node that receives it. The third call, `RunLiveQuery`, runs one
+  [live query](modules/osquery.md#a-query-in-a-cluster) on a steward whose query
+  stream the receiving node holds.
+
+  Each call is made with a client certificate that the calling node makes for
+  itself at start. Its CommonName is the cluster node ID and it carries the cluster
+  node marker (`cert.SetClusterNodeMarker`, OID `1.3.6.1.4.1.99999.1.5`), which no
+  other certificate gets. The key of the certificate is in memory only. The receiving
+  node takes a call when the CommonName is the ID of a cluster node and the certificate
+  is not one of a steward or an operator (admin, root scope, payload signing or bound to
+  an account). `RunLiveQuery` and the operator origin of a forwarded command also need
+  the marker, and the signing CA of the cluster as the direct issuer. A command without
+  its operator origin is delivered as an automated one, so a locked-down steward does
+  not get it. A node reads the cluster membership in at most 2 seconds; when it cannot,
+  it knows itself only and refuses the other nodes until a read works.
 
 `pkg/controlplane/internaldelivery.ClusterAwareSender` wraps the node-local
 `ControlPlaneProvider` (the grpc/memory `SendCommand`/`FanOutCommand`

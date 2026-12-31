@@ -102,7 +102,7 @@ func (s *Server) handleRequestSigningCredential(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	commonName, ok := s.signingCredentialCommonName(w, principal)
+	commonName, ok := s.signingCredentialCommonName(r.Context(), w, principal)
 	if !ok {
 		return
 	}
@@ -198,7 +198,7 @@ func (s *Server) issueSigningCredential(ctx context.Context, pubKey *ecdsa.Publi
 // The certificate's identity is the authenticated principal's own identity, never a
 // client-supplied field — a caller-chosen CommonName would let any principal holding this
 // permission mint a signing credential impersonating someone else.
-func (s *Server) signingCredentialCommonName(w http.ResponseWriter, principal *Principal) (string, bool) {
+func (s *Server) signingCredentialCommonName(ctx context.Context, w http.ResponseWriter, principal *Principal) (string, bool) {
 	if !principal.AccountBound || principal.ID == "" {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"A payload-signing credential can only be issued to an account-bound principal", "ACCOUNT_BINDING_REQUIRED")
@@ -213,6 +213,9 @@ func (s *Server) signingCredentialCommonName(w http.ResponseWriter, principal *P
 	commonName := principal.Name
 	if commonName == "" {
 		commonName = principal.ID
+	}
+	if s.refuseClusterNodeName(ctx, w, commonName) {
+		return "", false
 	}
 	return commonName, true
 }
