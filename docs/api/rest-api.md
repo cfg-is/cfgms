@@ -1556,13 +1556,15 @@ Every device that matched has one entry, ordered by hostname and then id, and
 `answered + partial + not_reached + not_available + no_data + failed + refused` equals
 `devices`. `with_rows` counts the entries with at least one row. `unknown_ids` counts the ids
 in `devices` that named no device for this caller. `observed_at` is the time a live answer
-came. For stored facts it is the time of the DNA collection that gave the facts, and for
-`custom_properties` the time the tags were last changed. `last_seen` is present when a heartbeat is on record.
+came. For stored facts it is the time of the last DNA update that the controller holds; a connected
+device sends one when a fact changed or a configuration was applied, so an older time does not
+mean that the device is offline. For `custom_properties` it is the
+time the tags were last changed. `last_seen` is present when a heartbeat is on record.
 
 | Outcome | Meaning |
 |---------|---------|
 | `answered` | The whole result; there may be no rows. For a live kind, rows that are the same in every column come once |
-| `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list, and for stored `firewall_state` which profiles the device could not read |
+| `partial` | Not the whole answer; `reason` says why. For a cut list it names the limit: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list, and for stored `firewall_state` it names the profiles that the device could not read, whose `state` is `unknown` |
 | `not_reached` | Device that is asked: no open query stream of the device was found, on this node or, in a cluster, on the node to which the controller has the device connected. That node is asked when [`internal_delivery_listen_addr`](../reference/config-schema.md) is set on every node |
 | `not_available` | Device that is asked: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
 | `no_data` | Stored facts: the controller holds no such fact. A device without custom properties is `answered` with no rows |

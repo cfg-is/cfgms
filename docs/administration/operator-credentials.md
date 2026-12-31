@@ -1603,7 +1603,7 @@ the source of a kind of fact:
 *stored* facts come from the DNA and tags it holds, and no device is contacted; *live* facts
 are asked of the connected devices. A *mixed* kind is live on some platforms and stored on
 others: `software` asks Linux and macOS devices and reads the DNA of Windows devices, without
-contacting them. The Windows list holds the programs installed for the whole machine only; the
+contacting them; `firewall_state` asks macOS devices and reads the DNA of Windows devices. The Windows software list holds the programs installed for the whole machine only; the
 answer says so in a note under the first line. A question needs a role whose
 [query set](#cfg-query-set--query-sets) holds the kind. See
 [Questions about the fleet](../api/rest-api.md#questions-about-the-fleet) for the rules.

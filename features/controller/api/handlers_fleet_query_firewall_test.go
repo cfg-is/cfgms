@@ -7,6 +7,7 @@ package api
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -45,6 +46,8 @@ func TestFleetQuery_FirewallStateOfWindowsIsStored(t *testing.T) {
 	for _, d := range got.Devices {
 		switch d.DeviceID {
 		case "w-off":
+			require.NotNil(t, d.ObservedAt)
+			assert.Equal(t, time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC), *d.ObservedAt)
 			assert.Equal(t, []map[string]string{{"name": "domain", "state": "on"}, {"name": "private", "state": "off"},
 				{"name": "public", "state": "on"}}, d.Rows)
 		case "w-unread":

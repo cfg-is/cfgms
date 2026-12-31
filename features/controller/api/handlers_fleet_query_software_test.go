@@ -38,9 +38,7 @@ func fqFragmentServer(t *testing.T, name string, kinds []string, fragments map[s
 	for id, fragment := range fragments {
 		require.NoError(t, storage.Store(context.Background(), id, &common.DNA{
 			Id: id, Fragments: []*common.Fragment{fragment},
-			Envelopes: map[string]*common.FragmentEnvelope{
-				fragment.GetFragmentId(): {ObservedAt: timestamppb.New(time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC))},
-			},
+			LastUpdated: timestamppb.New(time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)),
 		}, nil))
 	}
 	return server, person

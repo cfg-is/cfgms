@@ -66,9 +66,8 @@ type StoredSource struct {
 }
 
 // StoredFacts returns the rows of one device for a stored fact kind, or for a mixed
-// kind on a platform where it is stored, keyed by the column names of the kind, and the
-// time of the DNA collection they are from. Every column
-// is present and is empty when the device reported no value.
+// kind on a platform where it is stored, keyed by the column names of the kind, and their
+// time. Every column is present and is empty when the device reported no value.
 //
 // The kind custom_properties comes from the operator tags: one row per tag, in
 // the order of the sorted tags, with the time of the last tag change, which is

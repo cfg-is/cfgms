@@ -33,7 +33,7 @@ var securityFactKinds = []FactKind{
 	storedOn(live(firewallKind, "State of the host firewall. On Windows it is read from stored facts, with one "+
 		"row for each of the profiles domain, private and public.", columns(
 		"name", "firewall the state is from, on Windows the profile",
-		"state", "on, off, or unknown when the device could not read it",
+		"state", "on or off; on Windows unknown when the device could not read it",
 	), map[string]LiveQuery{
 		"darwin": orUnable("ifnull(global_state IN (0, 1, 2), 0)", "macOS gives no state of the application firewall on this device",
 			query("SELECT 'application_firewall' AS name, CASE global_state WHEN 0 THEN 'off' ELSE 'on' END AS state "+

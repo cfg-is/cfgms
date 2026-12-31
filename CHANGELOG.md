@@ -134,8 +134,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   installed for one user only are not included, and the answer says so in `notes`.
 - The fact kind `firewall_state` is answered for Windows devices, servers and clients alike, from
   the DNA that the controller holds (Epic #6542): one row for each of the profiles domain, private
-  and public with the state `on`, `off` or `unknown`. No Windows device is contacted. macOS devices
-  are asked live.
+  and public with the state `on`, `off` or `unknown`. No Windows device is contacted. A device
+  whose steward does not report `host:firewall` has the outcome `no_data`. macOS devices are asked
+  live.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
