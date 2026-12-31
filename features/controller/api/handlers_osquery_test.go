@@ -17,7 +17,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/features/controller/fleet"
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	"github.com/cfgis/cfgms/pkg/session"
@@ -99,21 +98,6 @@ func osqueryStrongPrincipal() *Principal {
 // linuxDNA is the operating system of the stewards in the test fleets. A query is
 // checked for the platform of its steward, so a steward without one gets none.
 var linuxDNA = map[string]string{"os": "linux"}
-
-// fleetWithStewardIDs builds a fleet.FleetQuery backed by stewards with the given IDs.
-func fleetWithStewardIDs(ids ...string) fleet.FleetQuery {
-	data := make([]fleet.StewardData, len(ids))
-	for i, id := range ids {
-		data[i] = fleet.StewardData{
-			ID:       id,
-			TenantID: "root",
-			Status:   "online",
-
-			DNAAttributes: linuxDNA,
-		}
-	}
-	return seededFleetQuery(data...)
-}
 
 // dispatchedStewardIDs returns the set of steward IDs the stub dispatcher saw.
 func dispatchedStewardIDs(d *stubOsqueryDispatcher) map[string]bool {
