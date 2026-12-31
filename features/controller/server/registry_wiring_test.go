@@ -25,36 +25,7 @@ import (
 // VanillaState scenario.
 func TestServer_New_WiresSharedConnectionRegistry(t *testing.T) {
 	t.Parallel()
-	logger := logging.NewNoopLogger()
-
-	tempDir := t.TempDir()
-	// cert.NewManager with StoragePath=tempDir stores the CA at tempDir/ca/;
-	// CAPath is tempDir+"/ca" so loadExistingCertificateManager derives StoragePath=tempDir.
-	caDir := tempDir + "/ca"
-	PreInitControllerForTest(t, tempDir, caDir)
-
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: true,
-			CAPath:               caDir,
-			Server: &config.ServerCertificateConfig{
-				CommonName:   "registry-wiring-controller",
-				Organization: "Registry Wiring Test",
-			},
-		},
-		Transport: &config.TransportConfig{
-			ListenAddr:     "127.0.0.1:0",
-			UseCertManager: true,
-			MaxConnections: 10,
-		},
-		Storage: createTestStorageConfig(t, tempDir, "registry-wiring"),
-	}
-
-	srv, err := New(cfg, logger)
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	srv, _ := sharedServer(t, transportShape)
 
 	// A registry must have been created for the transport-enabled controller.
 	require.NotNil(t, srv.connRegistry, "transport-enabled controller must create a connection registry")
@@ -89,7 +60,7 @@ func TestServer_New_NoTransport_NoRegistry(t *testing.T) {
 		Storage: createTestStorageConfig(t, tempDir, "no-transport"),
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })

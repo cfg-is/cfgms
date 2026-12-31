@@ -56,7 +56,7 @@ func TestPlatformArch_RoleConfigSelector(t *testing.T) {
 		{"pa-no-arch", "platform:linux", true},
 		{"pa-no-arch", "arch:amd64", false},
 	} {
-		got, err := svc.StewardMatchesSelector(ctx, tc.steward, tc.selector)
+		got, err := svc.StewardMatchesSelector(ctx, "tenant-pa", tc.steward, tc.selector)
 		require.NoError(t, err, tc.selector)
 		assert.Equal(t, tc.want, got, "%s matches %q", tc.steward, tc.selector)
 	}

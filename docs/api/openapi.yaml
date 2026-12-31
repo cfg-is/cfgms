@@ -2916,6 +2916,8 @@ paths:
           description: A device is in a tenant the caller may not act on (STEWARD_NOT_FOUND)
         '429':
           description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
+        '500':
+          description: The roles of the account (STORE_ERROR) or the tenants of the devices (INTERNAL_ERROR) could not be read
         '503':
           description: AUDIT_UNAVAILABLE, QUERY_BUSY or SERVICE_UNAVAILABLE
 
@@ -2960,6 +2962,8 @@ paths:
           description: A device is in a tenant the caller may not act on (STEWARD_NOT_FOUND)
         '429':
           description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
+        '500':
+          description: The roles of the account (STORE_ERROR) or the tenants of the devices (INTERNAL_ERROR) could not be read
         '503':
           description: AUDIT_UNAVAILABLE, QUERY_BUSY, QUERY_NOT_CHECKED or SERVICE_UNAVAILABLE
 
