@@ -270,8 +270,8 @@ var knownPermissions = map[string]bool{
 	// send queries to targeted stewards or read their stored facts. Carries AssuranceStrong +
 	// RequireUserPresence in permissionAssurance (catalog templates may reach sensitive host state).
 	"osquery:execute": true,
-	// Catalog listing (Issue #5449): gates GET /api/v1/osquery/catalog and GET /api/v1/query/kinds. A read of ids,
-	// parameter schemas and the names of tables and columns only (never SQL); intentionally absent from permissionAssurance.
+	// Catalog listing (Issue #5449): gates GET /api/v1/osquery/catalog and GET /api/v1/query/kinds. A read of what
+	// can be asked, never of SQL or of an answer; intentionally absent from permissionAssurance.
 	"osquery:list-catalog": true,
 	// CLI session management (Issue #3584, Epic #3178). These three permissions were
 	// deliberately absent from knownPermissions before #3576 landed: without per-request

@@ -1338,7 +1338,7 @@ A parameter's `type` is `enum`: its value must be one of `allowed_values`.
 Runs one catalog query on every steward the `selector` matches, except a deregistered or
 revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
 responding. A steward has 10 seconds to answer. In a cluster, a steward that is connected to another controller node is asked through that node (this needs [`internal_delivery_listen_addr`](../reference/config-schema.md) on every node).
-One node answers at most 8 live requests at a time, with those of `POST /api/v1/query` and `POST /api/v1/query/raw`; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
+One node answers at most 8 live requests at a time, with those of `POST /api/v1/query` and `POST /api/v1/query/raw`; one more of this route gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
 The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
@@ -1581,7 +1581,8 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
 The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
 `columns` holds the columns of all devices that have rows, each once, in the order of the
 devices. The rows of a device have the columns that this device returned, so a row can lack
-some of `columns`. A device whose platform is not known is `not_available`, unless its tenant is
+some of `columns`. Do not name a column `cfgms_cannot_tell`: the controller keeps that name for
+itself. A device whose platform is not known is `not_available`, unless its tenant is
 refused in step 5.
 
 ##### Audit
@@ -1608,7 +1609,8 @@ that were stored before it stay.
 The record of a raw query has the resource type `raw_query` and no filters. `tables` lists the
 tables that the query reads. `query` is the text that the devices get, with one space between
 its parts. The record holds it as a list of pieces: put together they are the text, without what was redacted. In a
-string literal, what follows a word like `password` or `token` and an `=` or `:` is redacted. The
+string literal, what follows a word like `password` or `token` and an `=` or `:` is redacted, up to
+the next comma or line break, or to the end of a value in double quotes. The
 text outside of string literals is always whole. `query_redacted` is `true` when something was
 taken out of the text.
 

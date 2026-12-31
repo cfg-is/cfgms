@@ -78,7 +78,7 @@ var queryRawCmd = &cobra.Command{
 	Use:   "raw <sql>",
 	Short: "Ask a raw query in SQL about the fleet",
 	Long: `Ask the connected devices one SELECT over the tables that your roles allow in raw
-queries. 'cfg query kinds' lists these tables and their columns. - in place of the SQL reads
+queries. 'cfg query kinds' lists those of your own tenant and their columns. - in place of the SQL reads
 it from standard input.
 
 Name the devices with exactly one of --selector, --device and --within, as for
