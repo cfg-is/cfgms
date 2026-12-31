@@ -48,6 +48,9 @@ type Manager struct {
 	suspendMu sync.Mutex
 
 	// Root tenant resolution cache (root.go, Issue #4542).
+	// contactsMu makes reading and replacing an administrator contact list one step.
+	contactsMu sync.Mutex
+
 	rootMu         sync.Mutex
 	rootID         string
 	rootResolved   bool

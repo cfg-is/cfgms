@@ -76,7 +76,7 @@ func (e *guardEnv) withMail(t *testing.T) {
 	if _, err := e.server.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: cloneTenant, ParentID: testRootTenantID}); err != nil && !errors.Is(err, tenant.ErrTenantExists) {
 		require.NoError(t, err)
 	}
-	_, err := e.server.tenantManager.SetAdminContacts(ctx, cloneTenant, []string{"admin@acme-corp.example"})
+	_, _, err := e.server.tenantManager.SetAdminContacts(ctx, cloneTenant, []string{"admin@acme-corp.example"})
 	require.NoError(t, err)
 	e.smtp = newEmailTestSMTPServer(t)
 	attachEmail(t, e.server, e.smtp)

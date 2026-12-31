@@ -1092,13 +1092,7 @@ func (s *Server) composeQuestionAlarmEmail(ctx context.Context, alarm questionAl
 	if stored, err := s.loadAccountByIDFresh(ctx, alarm.accountID); err == nil && stored != nil && stored.Username != "" {
 		account = stored.Username + " (" + alarm.accountID + ")"
 	}
-	tenantName := alarm.tenantID
-	if s.tenantManager != nil {
-		if t, err := s.tenantManager.GetTenant(ctx, alarm.tenantID); err == nil && t != nil && t.Name != "" {
-			tenantName = t.Name
-		}
-	}
-	tenantName = headerSafe(tenantName)
+	tenantName := s.mailTenantName(ctx, alarm.tenantID)
 
 	counted := "Questions asked"
 	if alarm.measure == measureDevices {

@@ -8,7 +8,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/cfgis/cfgms/pkg/logging"
 	notifif "github.com/cfgis/cfgms/pkg/notification/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -52,57 +51,20 @@ func (s *Server) announceBreakGlassActive(reqCtx context.Context, crossing *busi
 // contacts and returns the outcome and the sender used. The platform owes this
 // notice to the tenant, so it always goes through the controller-wide sender
 // (emailRulePlatformOnly): an MSP's sender, which the MSP can misconfigure or
-// lose, never carries it. Addresses are never logged.
+// lose, never carries it.
 func (s *Server) sendBreakGlassEmail(ctx context.Context, crossing *business.TenantCrossing) (string, emailSenderSource) {
-	notifier, source := s.resolveEmailSender(ctx, emailRulePlatformOnly, crossing.TenantID)
-	if notifier == nil {
-		return breakGlassNotifyNotConfigured, source
-	}
-	if s.tenantManager == nil {
-		return breakGlassNotifyNoContacts, source
-	}
-	contacts, err := s.tenantManager.GetAdminContacts(ctx, crossing.TenantID)
-	if err != nil {
-		s.logger.Error("Break-glass notification: reading administrator contacts failed",
-			"tenant_id", logging.SanitizeLogValue(crossing.TenantID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return breakGlassNotifyFailed, source
-	}
-	if len(contacts) == 0 {
-		return breakGlassNotifyNoContacts, source
-	}
-
-	result, err := notifier.Send(ctx, s.composeBreakGlassEmail(ctx, crossing, contacts))
-	var accepted, rejected int
-	if result != nil {
-		accepted, rejected = len(result.Accepted()), len(result.Failed())
-	}
-	if err != nil {
-		s.logger.Warn("Break-glass notification email failed",
-			"sender", string(source),
-			"tenant_id", logging.SanitizeLogValue(crossing.TenantID),
-			"failure", emailSendFailureKind(err))
-	}
-	switch {
-	case accepted == 0:
-		return breakGlassNotifyFailed, source
-	case rejected > 0 || err != nil:
-		return breakGlassNotifyPartial, source
-	default:
-		return breakGlassNotifySent, source
-	}
+	return s.notifyTenantAdmins(ctx, emailRulePlatformOnly, crossing.TenantID,
+		func() bool { return true },
+		func(contacts []string) notifif.Message {
+			return s.composeBreakGlassEmail(ctx, crossing, contacts)
+		})
 }
 
 // composeBreakGlassEmail builds the notice. The justification is deliberately
 // absent: free text may be sensitive, and MSP admins read it in the console and the
 // audit view.
 func (s *Server) composeBreakGlassEmail(ctx context.Context, crossing *business.TenantCrossing, contacts []string) notifif.Message {
-	tenantName := crossing.TenantID
-	if s.tenantManager != nil {
-		if t, err := s.tenantManager.GetTenant(ctx, crossing.TenantID); err == nil && t != nil && t.Name != "" {
-			tenantName = t.Name
-		}
-	}
+	tenantName := s.mailTenantName(ctx, crossing.TenantID)
 	operator := crossing.PrincipalID
 	if acct, err := s.getAccountByID(ctx, crossing.PrincipalID); err == nil && acct != nil && acct.Username != "" {
 		operator = acct.Username
@@ -111,7 +73,6 @@ func (s *Server) composeBreakGlassEmail(ctx context.Context, crossing *business.
 	if crossing.ApprovedAt != nil {
 		start = *crossing.ApprovedAt
 	}
-	tenantName = headerSafe(tenantName)
 
 	body := fmt.Sprintf(`Platform support has started a break-glass elevation into your tenant.
 
@@ -136,6 +97,18 @@ The justification given for this elevation is visible to your administrators in 
 		Subject: "Break-glass access started on tenant " + tenantName,
 		Body:    body,
 	}
+}
+
+// mailTenantName is how a notice names a tenant: its name, or its ID when the name
+// cannot be read, safe for a mail header.
+func (s *Server) mailTenantName(ctx context.Context, tenantID string) string {
+	name := tenantID
+	if s.tenantManager != nil {
+		if t, err := s.tenantManager.GetTenant(ctx, tenantID); err == nil && t != nil && t.Name != "" {
+			name = t.Name
+		}
+	}
+	return headerSafe(name)
 }
 
 // headerSafe removes line breaks so a value cannot inject headers or lines.

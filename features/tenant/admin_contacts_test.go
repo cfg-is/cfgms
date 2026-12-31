@@ -4,6 +4,8 @@ package tenant
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -63,8 +65,70 @@ func TestManager_ResolveMSPAdminContacts_UsesOwningMSP(t *testing.T) {
 		_, err := m.CreateTenant(ctx, r)
 		require.NoError(t, err)
 	}
-	_, err := m.SetAdminContacts(ctx, "msp-a", []string{"ops@example.com"})
+	_, _, err := m.SetAdminContacts(ctx, "msp-a", []string{"ops@example.com"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"ops@example.com"}, m.ResolveMSPAdminContacts(ctx, "client-1"))
 	assert.Empty(t, m.ResolveMSPAdminContacts(ctx, "missing"))
+}
+
+func TestManager_SetAdminContacts_ReturnsTheListBefore(t *testing.T) {
+	m := newTestTenantManager(t)
+	ctx := context.Background()
+	_, err := m.CreateTenant(ctx, &TenantRequest{ID: "msp-a", ParentID: testRootTenantID})
+	require.NoError(t, err)
+
+	before, saved, err := m.SetAdminContacts(ctx, "msp-a", []string{"a@example.com"})
+	require.NoError(t, err)
+	assert.Empty(t, before)
+	assert.Equal(t, []string{"a@example.com"}, saved)
+
+	before, saved, err = m.SetAdminContacts(ctx, "msp-a", []string{})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"a@example.com"}, before)
+	assert.Empty(t, saved)
+}
+
+// Changes made at the same time run one after the other, so each one is answered
+// with the list that it replaced.
+func TestManager_SetAdminContacts_ConcurrentChangesEachGetTheirListBefore(t *testing.T) {
+	m := newTestTenantManager(t)
+	ctx := context.Background()
+	_, err := m.CreateTenant(ctx, &TenantRequest{ID: "msp-a", ParentID: testRootTenantID})
+	require.NoError(t, err)
+
+	const changes = 8
+	type change struct {
+		before, saved []string
+		err           error
+	}
+	results := make(chan change, changes)
+	for i := range changes {
+		go func() {
+			before, saved, err := m.SetAdminContacts(ctx, "msp-a", []string{fmt.Sprintf("u%d@example.com", i)})
+			results <- change{before, saved, err}
+		}()
+	}
+
+	// next maps the list a change replaced to the list it stored.
+	next := map[string]string{}
+	for range changes {
+		select {
+		case r := <-results:
+			require.NoError(t, r.err)
+			next[strings.Join(r.before, ",")] = strings.Join(r.saved, ",")
+		case <-time.After(30 * time.Second):
+			t.Fatal("a change did not finish")
+		}
+	}
+	require.Len(t, next, changes, "no two changes replaced the same list")
+
+	last := ""
+	for range changes {
+		var ok bool
+		last, ok = next[last]
+		require.True(t, ok, "the changes form one chain from the empty list")
+	}
+	stored, err := m.GetAdminContacts(ctx, "msp-a")
+	require.NoError(t, err)
+	assert.Equal(t, last, strings.Join(stored, ","))
 }

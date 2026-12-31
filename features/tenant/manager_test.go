@@ -2025,7 +2025,7 @@ func TestManager_AdminContacts_RoundTripAndPreservedOnUpdate(t *testing.T) {
 	td, err := m.CreateTenant(ctx, &TenantRequest{ID: "msp-a", ParentID: testRootTenantID})
 	require.NoError(t, err)
 
-	got, err := m.SetAdminContacts(ctx, td.ID, []string{"Ops@Example.com", "ops@example.com", "sec@example.com"})
+	_, got, err := m.SetAdminContacts(ctx, td.ID, []string{"Ops@Example.com", "ops@example.com", "sec@example.com"})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"ops@example.com", "sec@example.com"}, got)
 
@@ -2047,7 +2047,7 @@ func TestManager_AdminContacts_RoundTripAndPreservedOnUpdate(t *testing.T) {
 	assert.Equal(t, got, read)
 
 	// Empty list clears.
-	_, err = m.SetAdminContacts(ctx, td.ID, []string{})
+	_, _, err = m.SetAdminContacts(ctx, td.ID, []string{})
 	require.NoError(t, err)
 	read, _ = m.GetAdminContacts(ctx, td.ID)
 	assert.Empty(t, read)
@@ -2107,10 +2107,10 @@ func TestManager_ResolveMSPAdminContacts(t *testing.T) {
 
 	assert.Empty(t, m.ResolveMSPAdminContacts(ctx, "site-1"), "unset resolves empty")
 
-	_, err := m.SetAdminContacts(ctx, "msp-a", []string{"ops@example.com"})
+	_, _, err := m.SetAdminContacts(ctx, "msp-a", []string{"ops@example.com"})
 	require.NoError(t, err)
 	// Contacts on a non-seam tenant must not be used.
-	_, err = m.SetAdminContacts(ctx, "client-1", []string{"other@example.com"})
+	_, _, err = m.SetAdminContacts(ctx, "client-1", []string{"other@example.com"})
 	require.NoError(t, err)
 
 	assert.Equal(t, []string{"ops@example.com"}, m.ResolveMSPAdminContacts(ctx, "site-1"))

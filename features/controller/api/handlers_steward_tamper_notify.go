@@ -179,14 +179,23 @@ func (s *Server) notifyStewardTamper(ctx context.Context, stewardID, tenantID st
 // not_configured, no_contacts and a failed contact read never start a cooldown;
 // it returns false to suppress the send (cooldown).
 func (s *Server) notifyTenantAdmins(ctx context.Context, rule emailSenderRule, tenantID string, claim func() bool, compose func(contacts []string) notifif.Message) (string, emailSenderSource) {
+	return s.notifyContacts(ctx, rule, tenantID, func() ([]string, error) {
+		if s.tenantManager == nil {
+			return nil, nil
+		}
+		return s.tenantManager.GetAdminContacts(ctx, tenantID)
+	}, claim, compose)
+}
+
+// notifyContacts is notifyTenantAdmins with the addresses supplied by read, which
+// is called only when a sender is available. It is the one place that sends a
+// notice to administrator contacts and turns the result into an outcome.
+func (s *Server) notifyContacts(ctx context.Context, rule emailSenderRule, tenantID string, read func() ([]string, error), claim func() bool, compose func(contacts []string) notifif.Message) (string, emailSenderSource) {
 	notifier, source := s.resolveEmailSender(ctx, rule, tenantID)
 	if notifier == nil {
 		return tamperNotifyNotConfigured, source
 	}
-	if s.tenantManager == nil {
-		return tamperNotifyNoContacts, source
-	}
-	contacts, err := s.tenantManager.GetAdminContacts(ctx, tenantID)
+	contacts, err := read()
 	if err != nil {
 		s.logger.Error("Administrator notification: reading contacts failed",
 			"tenant_id", logging.SanitizeLogValue(tenantID),
@@ -251,13 +260,7 @@ func tamperSendOutcome(result *notifif.DeliveryResult, err error) string {
 // composeStewardTamperEmail builds the notice. It names the steward and the
 // exact-set codes only: no host details, paths or free text from the steward.
 func (s *Server) composeStewardTamperEmail(ctx context.Context, stewardID, tenantID string, codes []string, contacts []string) notifif.Message {
-	tenantName := tenantID
-	if s.tenantManager != nil {
-		if t, err := s.tenantManager.GetTenant(ctx, tenantID); err == nil && t != nil && t.Name != "" {
-			tenantName = t.Name
-		}
-	}
-	tenantName = headerSafe(tenantName)
+	tenantName := s.mailTenantName(ctx, tenantID)
 	stewardID = headerSafe(stewardID)
 
 	body := fmt.Sprintf(`A steward has reported tampering on its own host and is now marked tampered.

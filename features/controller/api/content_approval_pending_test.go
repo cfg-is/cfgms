@@ -60,7 +60,7 @@ func newPendingFixture(t *testing.T) *pendingFixture {
 
 func setTenantContacts(t *testing.T, server *Server, tenantID string, addrs ...string) {
 	t.Helper()
-	_, err := server.tenantManager.SetAdminContacts(context.Background(), tenantID, addrs)
+	_, _, err := server.tenantManager.SetAdminContacts(context.Background(), tenantID, addrs)
 	require.NoError(t, err)
 }
 

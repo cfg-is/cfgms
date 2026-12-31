@@ -294,7 +294,7 @@ func TestRootReadPolicy_EndToEnd(t *testing.T) {
 				e := newE2ERootRead(t)
 				smtp := newEmailTestSMTPServer(t)
 				attachEmail(t, e.server, smtp)
-				_, err := e.server.tenantManager.SetAdminContacts(context.Background(), sweepMSP,
+				_, _, err := e.server.tenantManager.SetAdminContacts(context.Background(), sweepMSP,
 					[]string{"ops@acme-corp.example", "sec@acme-corp.example"})
 				require.NoError(t, err)
 
