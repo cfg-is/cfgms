@@ -3,90 +3,114 @@
 
 package osquery
 
+import "slices"
+
 // This file is the rule for the columns that osquery uses as text, although they hold
-// a number (TableReview.Number). SQLite hands osquery the other side of every
-// equality with such a column, also one from around a subquery. So the bare column may be
-// shown, sorted, ordered by size and used in a calculation, but it may be equal only to
-// a whole number that stands in the query or to a column of the same name.
+// a number (TableReview.Number). SQLite can hand osquery each comparison of such a
+// column, also one from around a subquery. So this is the list of the places where a
+// query may name one; checkNumberColumns refuses every other place, also a harmless one:
 //
-// The rule is a list of what is allowed, by the tokens beside the column. What is not in
-// it is refused, also when it is harmless: CAST(column AS INTEGER) is always possible,
-// because SQLite does not hand a condition on an expression to osquery.
+//   - in the brackets of CAST and of a function;
+//   - alone as a column of the result, of the query or of a subquery in FROM;
+//   - in GROUP BY, ORDER BY and USING;
+//   - in a comparison that stands alone or between AND, OR and NOT, with a whole number,
+//     a list of them, NULL, or a column of the same name, or with GLOB and one text,
+//     which SQLite does not hand over as an equality.
+//
+// The result and the comparison of two columns are refused with UNION, EXCEPT and
+// INTERSECT, where the first part names the columns of the others.
 
 var (
-	// calculationSigns make the column part of an expression.
-	calculationSigns = []string{"+", "-", "*", "/", "%", "||"}
-	// orderSigns compare without an equality.
-	orderSigns = []string{"<", ">", "<=", ">=", "<>", "!="}
-	// beforeExpression are the words after which an expression starts.
-	beforeExpression = wordSet(`select distinct all where and or not on by having case when then else between`)
-	// afterExpression are the words that end an expression.
-	afterExpression = wordSet(`from where and or order group having limit asc desc nulls when then else end
-		union except intersect join inner left cross`)
-	// afterNumberColumn may also follow a number column. IN, IS and = have rules of their own.
-	afterNumberColumn = wordSet(`not like glob between`)
+	numberSigns = []string{"=", "==", "<>", "!=", "<", ">", "<=", ">="}
+	// The words around a comparison.
+	beforeCondition = wordSet(`where and or not on having when`)
+	afterCondition  = wordSet(`and or then where group having order limit join left inner cross union except intersect`)
+	// The words around a column of a list.
+	beforeResult = wordSet(`select distinct all`)
+	afterSorted  = wordSet(`asc desc nulls having order limit union except intersect`)
+	// clauseWords start a part of a SELECT.
+	clauseWords = wordSet(`select from on where group having order limit`)
 )
 
-// place says what stands around a token.
-type place int
+// maxWholeDigits keeps a whole number within 64 bits.
+const maxWholeDigits = 18
+
+// brackets says what a pair of brackets holds.
+type brackets int
 
 const (
-	placeOther place = iota // a group, a list of IN or a row value
-	placeQuery              // the query itself or a subquery
-	placeCall               // the arguments of a function or of CAST
-	placeUsing              // the columns of USING
+	bracketOther brackets = iota // a group, a list of IN, a row value or another subquery
+	bracketTable                 // no bracket, or a subquery in FROM
+	bracketCall                  // the arguments of a function or of CAST
+	bracketUsing                 // the columns of USING
 )
+
+// place says where a token stands: in which brackets, and after which clause word there.
+type place struct {
+	in     brackets
+	clause string
+}
 
 type numberCheck struct {
 	tokens   []token
 	columns  map[string]bool
-	places   []place // of each token
+	known    map[string]bool // see tableNames
+	places   []place         // of each token
 	compound bool
 }
 
-// checkNumberColumns refuses a use of a number column that could compare it with
-// anything but a number.
-func checkNumberColumns(tokens []token, columns map[string]bool, compound bool) error {
-	if len(columns) == 0 {
+func checkNumberColumns(tokens []token, shape shape, names tableNames) error {
+	if len(names.number) == 0 {
 		return nil
 	}
-	c := &numberCheck{tokens: tokens, columns: columns, places: placesOf(tokens), compound: compound}
+	if shape.compound && shape.star {
+		return refuse("SELECT * is not allowed together with UNION, EXCEPT or INTERSECT for these tables; name the columns")
+	}
+	c := &numberCheck{tokens: tokens, columns: names.number, known: names.known, compound: shape.compound}
+	c.setPlaces()
 	for i := range tokens {
 		if c.isColumn(i) && !c.allowed(i) {
 			name := show(tokens[i].raw)
-			return refuse("the column %s may only be compared with whole numbers or a column %s, and gets no other name; "+
-				"write CAST(%s AS INTEGER) for anything else", name, name, name)
+			return refuse("the column %s may only stand alone as a column of the result, in GROUP BY, ORDER BY or USING, or "+
+				"be compared with whole numbers or a column %s; write CAST(%s AS INTEGER) for anything else", name, name, name)
 		}
 	}
 	return nil
 }
 
-func placesOf(tokens []token) []place {
-	places := make([]place, len(tokens))
-	open := []place{placeQuery}
-	for i, t := range tokens {
+func (c *numberCheck) setPlaces() {
+	c.places = make([]place, len(c.tokens))
+	open := []place{{in: bracketTable}}
+	for i, t := range c.tokens {
 		if t.isSign(")") && len(open) > 1 {
 			open = open[:len(open)-1]
 		}
-		places[i] = open[len(open)-1]
+		here := &open[len(open)-1]
+		if isPlainKeyword(t, c.known) && clauseWords[t.lower] {
+			here.clause = t.lower
+		}
+		c.places[i] = *here
 		if t.isSign("(") {
-			open = append(open, placeAfter(tokenAt(tokens, i-1), tokenAt(tokens, i+1)))
+			open = append(open, place{in: c.bracketAt(i)})
 		}
 	}
-	return places
 }
 
-// placeAfter returns the place that a bracket between two tokens opens.
-func placeAfter(before, after token) place {
+// bracketAt returns what the bracket that opens at i holds.
+func (c *numberCheck) bracketAt(i int) brackets {
+	before := c.at(i - 1)
 	switch {
-	case after.isWord("select"):
-		return placeQuery
+	case c.at(i + 1).isWord("select"):
+		inFrom := c.places[i].clause == "from" || c.places[i].clause == "on"
+		if c.keyword(i-1, wordSet("from join")) || (before.isSign(",") && inFrom) {
+			return bracketTable
+		}
 	case before.isWord("using"):
-		return placeUsing
+		return bracketUsing
 	case before.isWord("cast"), before.kind == tokenWord && allowedFunctions[before.lower]:
-		return placeCall
+		return bracketCall
 	}
-	return placeOther
+	return bracketOther
 }
 
 func (c *numberCheck) at(i int) token { return tokenAt(c.tokens, i) }
@@ -96,127 +120,135 @@ func (c *numberCheck) isColumn(i int) bool {
 	return t.kind == tokenWord && c.columns[t.lower]
 }
 
-// start returns the place of the first token of the column at i, with its table.
-func (c *numberCheck) start(i int) int {
+// keyword reports whether token i is one of the words and not also a name in this query.
+func (c *numberCheck) keyword(i int, words map[string]bool) bool {
+	t := c.at(i)
+	return isPlainKeyword(t, c.known) && words[t.lower]
+}
+
+// ends reports whether token i ends the query or the brackets.
+func (c *numberCheck) ends(i int) bool { return i >= len(c.tokens) || c.at(i).isSign(")") }
+
+func (c *numberCheck) allowed(i int) bool {
+	first := i
 	if c.at(i - 1).isSign(".") {
+		first = i - 2
+	}
+	return c.argument(first, i) || c.comparison(first, i) || c.sorted(first, i) ||
+		(!c.compound && (c.places[i].in == bracketUsing || c.result(first, i)))
+}
+
+// argument reports whether the column from first to last is a whole argument.
+func (c *numberCheck) argument(first, last int) bool {
+	before, after := c.at(first-1), c.at(last+1)
+	return c.places[last].in == bracketCall && (before.isSign("(") || before.isSign(",") || before.isWord("distinct")) &&
+		(after.isSign(")") || after.isSign(",") || after.isWord("as"))
+}
+
+// sorted reports whether the column from first to last is a whole term of GROUP BY or
+// ORDER BY.
+func (c *numberCheck) sorted(first, last int) bool {
+	clause, before := c.places[last].clause, c.at(first-1)
+	return (clause == "group" || clause == "order") && (before.isWord("by") || before.isSign(",")) &&
+		(c.at(last+1).isSign(",") || c.ends(last+1) || c.keyword(last+1, afterSorted))
+}
+
+// result reports whether the column from first to last is a column of the result as it
+// is, of the query or of a subquery in FROM.
+func (c *numberCheck) result(first, last int) bool {
+	return c.places[last] == place{in: bracketTable, clause: "select"} && (c.at(first-1).isSign(",") || c.keyword(first-1, beforeResult)) &&
+		(c.at(last+1).isSign(",") || c.at(last+1).isWord("from"))
+}
+
+// comparison reports whether the column from first to last is one side of an allowed
+// comparison with nothing else at its ends.
+func (c *numberCheck) comparison(first, last int) bool {
+	if oneOf(c.at(first-1), numberSigns) {
+		other := c.operandBefore(first - 2)
+		return other >= 0 && c.conditionStarts(other) && c.conditionEnds(last+1)
+	}
+	end := c.rightSide(last + 1)
+	return end > 0 && c.conditionStarts(first) && c.conditionEnds(end)
+}
+
+func (c *numberCheck) conditionStarts(i int) bool {
+	return c.at(i-1).isSign("(") || c.keyword(i-1, beforeCondition)
+}
+
+func (c *numberCheck) conditionEnds(i int) bool { return c.ends(i) || c.keyword(i, afterCondition) }
+
+// operandBefore returns the first token of the whole number or number column that ends
+// at i, or -1.
+func (c *numberCheck) operandBefore(i int) int {
+	switch {
+	case isWhole(c.at(i)):
+		return i
+	case !c.isColumn(i) || c.compound:
+		return -1
+	case c.at(i - 1).isSign("."):
 		return i - 2
 	}
 	return i
 }
 
-func (c *numberCheck) allowed(i int) bool {
-	before, after := c.at(c.start(i)-1), c.at(i+1)
-	if oneOf(before, calculationSigns) {
-		return true
+// rightSide returns the place after an operator at i and what it compares with, or 0.
+func (c *numberCheck) rightSide(i int) int {
+	if oneOf(c.at(i), numberSigns) {
+		return c.operandAfter(i + 1)
 	}
-	return c.allowedBefore(c.start(i)-1, before) && (oneOf(after, calculationSigns) || c.allowedAfter(i, after))
-}
-
-func (c *numberCheck) allowedBefore(i int, before token) bool {
-	switch {
-	case isEquality(before):
-		return c.numberBefore(i - 1)
-	case before.isSign("("), before.isSign(","), oneOf(before, orderSigns):
-		return true
+	if c.at(i).isWord("is") {
+		if c.at(i + 1).isWord("not") {
+			i++
+		}
+		if c.at(i + 1).isWord("null") {
+			return i + 2
+		}
+		return 0
 	}
-	return before.kind == tokenWord && beforeExpression[before.lower]
-}
-
-func (c *numberCheck) allowedAfter(i int, after token) bool {
-	switch {
-	case c.endsList(i, after):
-		return c.listAllowed(i)
-	case isEquality(after):
-		return c.numberAfter(i + 2)
-	case after.isWord("in"):
-		return c.numberList(i + 2)
-	case after.isWord("is"):
-		return c.null(i + 2)
-	case after.isWord("as"):
-		return c.at(c.start(i) - 2).isWord("cast")
-	case oneOf(after, orderSigns):
-		return true
+	if c.at(i).isWord("not") {
+		i++
 	}
-	return after.kind == tokenWord && (afterExpression[after.lower] || afterNumberColumn[after.lower])
-}
-
-// null reports whether NULL or NOT NULL starts at i.
-func (c *numberCheck) null(i int) bool {
-	return c.at(i).isWord("null") || (c.at(i).isWord("not") && c.at(i+1).isWord("null"))
-}
-
-// endsList reports whether the token after the column at i ends an item or the query.
-func (c *numberCheck) endsList(i int, after token) bool {
-	return i+1 >= len(c.tokens) || after.isSign(",") || after.isSign(")")
-}
-
-// listAllowed reports whether the column at i may stand alone in its list. A group, a
-// list of IN and a row value would compare it with something outside the brackets.
-func (c *numberCheck) listAllowed(i int) bool {
-	switch c.places[i] {
-	case placeQuery, placeCall:
-		return true
-	case placeUsing:
-		return !c.compound
+	if c.at(i).isWord("glob") && c.at(i+1).kind == tokenText {
+		return i + 2
 	}
-	// The end of a longer expression: (a = 1 AND pid < pid).
-	before := c.at(c.start(i) - 1)
-	return isEquality(before) || oneOf(before, orderSigns)
-}
-
-// numberBefore reports whether the operand that ends at i, before an equality, is only a
-// whole number or a number column.
-func (c *numberCheck) numberBefore(i int) bool {
-	if !c.isNumber(i) {
-		return false
+	if c.at(i).isWord("in") && c.at(i+1).isSign("(") {
+		return c.numbersAfter(i + 2)
 	}
-	before := c.at(c.start(i) - 1)
-	return before.isSign("(") || before.isSign(",") || (before.kind == tokenWord && beforeExpression[before.lower])
+	return 0
 }
 
-// numberAfter reports the same for the operand that starts at i, after an equality.
-func (c *numberCheck) numberAfter(i int) bool {
+// operandAfter returns the place after the whole number or number column at i, or 0.
+func (c *numberCheck) operandAfter(i int) int {
+	if isWhole(c.at(i)) {
+		return i + 1
+	}
 	if c.at(i + 1).isSign(".") {
 		i += 2
 	}
-	after := c.at(i + 1)
-	return c.isNumber(i) && (i+1 >= len(c.tokens) || after.isSign(")") || after.isSign(",") ||
-		(after.kind == tokenWord && (afterExpression[after.lower] || after.lower == "as")))
-}
-
-// isNumber reports whether token i is a whole number or a number column. A compound SELECT
-// gives a column of another part the name of the first one, so a column is not enough there.
-func (c *numberCheck) isNumber(i int) bool {
-	return isWhole(c.at(i)) || (c.isColumn(i) && !c.compound)
-}
-
-func isWhole(t token) bool { return t.kind == tokenNumber && digits(t.raw) == len(t.raw) }
-
-// numberList reports whether a list of whole numbers in brackets starts at i.
-func (c *numberCheck) numberList(i int) bool {
-	if !c.at(i).isSign("(") {
-		return false
+	if c.isColumn(i) && !c.compound {
+		return i + 1
 	}
-	for i++; ; i += 2 {
-		if !isWhole(c.at(i)) {
-			return false
-		}
+	return 0
+}
+
+// numbersAfter returns the place after a list of whole numbers and its bracket, or 0.
+func (c *numberCheck) numbersAfter(i int) int {
+	for isWhole(c.at(i)) {
 		if c.at(i + 1).isSign(")") {
-			return true
+			return i + 2
 		}
 		if !c.at(i + 1).isSign(",") {
-			return false
+			return 0
 		}
+		i += 2
 	}
+	return 0
 }
 
-func isEquality(t token) bool { return t.isSign("=") || t.isSign("==") }
+func isWhole(t token) bool {
+	return t.kind == tokenNumber && len(t.raw) <= maxWholeDigits && digits(t.raw) == len(t.raw)
+}
 
 func oneOf(t token, signs []string) bool {
-	for _, sign := range signs {
-		if t.isSign(sign) {
-			return true
-		}
-	}
-	return false
+	return t.kind == tokenSign && slices.Contains(signs, t.raw)
 }

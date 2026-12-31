@@ -29,6 +29,14 @@ export interface HealthReason {
   message?: string
 }
 
+/** Registration without a control connection (GET /api/v1/stewards never_connected). */
+export interface NeverConnected {
+  registered_at: string
+  /** Seconds since registration, measured by the controller when it answered. */
+  waiting_seconds: number
+  last_attempt_at?: string
+}
+
 export interface Health {
   label: string
   tone: HealthTone
@@ -56,6 +64,15 @@ export function parseLastSeen(lastSeen: string | undefined): number | null {
   const ms = Date.parse(lastSeen)
   if (Number.isNaN(ms) || ms < MIN_VALID_MS) return null
   return ms
+}
+
+/** Health cell value of a fleet row: a never-connected steward is named as such. */
+export function stewardHealth(
+  steward: { status?: string; last_seen?: string; never_connected?: NeverConnected },
+  nowMs: number,
+): Health {
+  if (steward.never_connected) return { label: 'Never connected', tone: 'warn' }
+  return deriveHealth(steward.status, steward.last_seen, nowMs)
 }
 
 /** Fold lifecycle status + heartbeat staleness into the Health cell value. */
@@ -153,6 +170,11 @@ export async function fetchFleetHealth(): Promise<FleetHealth> {
   }
 }
 
+/** Date and time in the viewer's locale, for a timestamp that passed validation. */
+export function formatAbsoluteTime(timestamp: string): string {
+  return new Date(timestamp).toLocaleString()
+}
+
 /** Relative check-in age for the Last check-in column; em-dash when never. */
 export function formatLastSeen(
   lastSeen: string | undefined,
@@ -160,9 +182,14 @@ export function formatLastSeen(
 ): string {
   const seen = parseLastSeen(lastSeen)
   if (seen === null) return '—'
-  const diff = Math.max(0, nowMs - seen)
-  if (diff < 60_000) return `${Math.floor(diff / 1000)}s ago`
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m ago`
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h ago`
-  return `${Math.floor(diff / 86_400_000)}d ago`
+  return `${formatAge(nowMs - seen)} ago`
+}
+
+/** Duration in its largest whole unit (`12s`, `3m`, `2h`, `4d`); negative reads as 0s. */
+export function formatAge(durationMs: number): string {
+  const diff = Math.max(0, durationMs)
+  if (diff < 60_000) return `${Math.floor(diff / 1000)}s`
+  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)}m`
+  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)}h`
+  return `${Math.floor(diff / 86_400_000)}d`
 }

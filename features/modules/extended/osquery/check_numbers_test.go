@@ -141,12 +141,15 @@ func TestNumberColumns(t *testing.T) {
 		"SELECT pid, count(pid), max(pid) AS top, count(DISTINCT pid) FROM process_open_files GROUP BY pid HAVING count(*) > 1",
 		"SELECT pid FROM processes WHERE CAST(pid AS INTEGER) = parent",
 		"SELECT pid FROM processes WHERE CAST(pid AS TEXT) = '../net/x'",
-		"SELECT pid FROM processes WHERE +pid = '../net/x' OR pid + 0 = '../net/x' OR pid || '' = '../net/x'",
+		"SELECT p.pid, p.name FROM processes p, (SELECT DISTINCT pid, path FROM process_open_files) f WHERE NOT f.pid = p.pid AND p.pid > 10",
+		"SELECT n FROM (SELECT 1 AS n UNION ALL SELECT CAST(pid AS INTEGER) FROM process_open_files) WHERE n = '../net/x'",
+		"SELECT end FROM (SELECT CAST(pid AS INTEGER) end FROM process_memory_map) WHERE end = '../net/x'",
 		"SELECT pid FROM processes WHERE coalesce(pid, '') = '../net/x'",
 		"SELECT * FROM (SELECT pid FROM processes) WHERE pid = 7",
-		"SELECT pid = 1 AS own, CASE pid WHEN 1 THEN 'a' ELSE pid END AS n FROM processes",
-		"SELECT pid FROM processes WHERE pid BETWEEN 1 AND 5 AND pid < 'x' AND pid GLOB '1*'",
-		"SELECT name FROM processes WHERE EXISTS (SELECT pid FROM listening_ports l WHERE l.pid = processes.pid)",
+		"SELECT CASE WHEN pid = 1 THEN 'a' ELSE coalesce(pid, 0) END AS n FROM processes",
+		"SELECT pid FROM processes WHERE pid GLOB '../net/x' OR (pid NOT GLOB '1*' AND pid GLOB '1')",
+		"SELECT pid FROM processes WHERE pid >= 1 AND pid <> 5 OR (pid IN (7) AND 9 < pid)",
+		"SELECT name FROM processes WHERE EXISTS (SELECT 1 FROM listening_ports l WHERE l.pid = processes.pid)",
 		"SELECT name FROM processes WHERE pid = 1 UNION SELECT path FROM process_open_files WHERE pid = 2",
 	}
 	for _, query := range allowed {
@@ -192,10 +195,27 @@ func TestNumberColumns(t *testing.T) {
 		{"SELECT pid, count(*) FROM process_open_files GROUP BY pid HAVING pid = '../net/x'", true},
 		{"SELECT pid FROM process_open_files WHERE pid = 1.5", false},
 		{"SELECT pid AS process FROM process_open_files", false},
+		{"SELECT pid FROM process_open_files WHERE pid = 9223372036854775808", true},
+		{"SELECT n FROM (SELECT 1 AS n UNION ALL SELECT pid FROM process_open_files) WHERE n = '../net/x'", true},
+		{"SELECT parent FROM (SELECT parent FROM processes UNION ALL SELECT pid FROM process_open_files) WHERE parent = '../net/x'", true},
+		{"SELECT 1 FROM (SELECT pid, 1 AS n FROM processes UNION ALL SELECT 1, pid FROM processes) WHERE n = '../net/x'", true},
+		{"SELECT 1 FROM users u JOIN (SELECT parent FROM processes UNION ALL SELECT pid FROM process_open_files) s ON s.parent = u.description", true},
+		{"SELECT end FROM (SELECT pid end FROM process_memory_map) WHERE end = '../net/x'", true},
+		{"SELECT 1 FROM (SELECT f.pid end FROM process_open_files f) s, process_memory_map m WHERE s.end = '../net/x'", true},
+		{"SELECT 1 FROM users WHERE description = (SELECT pid FROM processes)", false},
+		{"SELECT 1 FROM users WHERE description IN (SELECT pid FROM processes)", false},
+		{"SELECT pid FROM processes WHERE +pid = '../net/x'", false},
+		{"SELECT pid FROM processes WHERE pid LIKE '../net/x' OR pid BETWEEN 1 AND 2", false},
+		{"SELECT pid FROM processes WHERE pid < 'x'", false},
+		{"SELECT pid FROM processes WHERE pid GLOB name OR pid GLOB '1' || name", false},
 	}
+	_, err := CheckQuery("linux", probedTables,
+		"SELECT n FROM (SELECT 1 AS n UNION ALL SELECT * FROM (SELECT pid FROM process_open_files)) WHERE n = '../net/x'")
+	assert.ErrorContains(t, err, "SELECT * is not allowed together with UNION")
+
 	for _, tc := range refused {
 		_, err := CheckQuery("linux", probedTables, tc.query)
-		assert.ErrorContains(t, err, "may only be compared with whole numbers", tc.query)
+		assert.ErrorContains(t, err, "the column pid may only stand alone", tc.query)
 		values, err := handedPIDs(t, db, handed, tc.query)
 		assert.NoError(t, err, tc.query)
 		if tc.reaches {
@@ -216,7 +236,7 @@ func TestNumberColumns_NoAcceptedQueryHandsOverText(t *testing.T) {
 		if depth > 0 && r.IntN(4) == 0 {
 			return pick("(%s)", "+%s", "CAST(%s AS INTEGER)", "coalesce(%s, 1)", "%s || '/x'", "(SELECT %s)")
 		}
-		return pick("pid", "a.pid", "b.pid", "pid", "a.pid", "'../net/x'", "1", "7", "a.name", "c", "parent")
+		return pick("pid", "a.pid", "b.pid", "pid", "a.pid", "'../net/x'", "1", "7", "a.name", "c", "parent", "a.end", "b.c")
 	}
 	fill := func(depth int) string {
 		text := operand(depth)
@@ -234,7 +254,7 @@ func TestNumberColumns_NoAcceptedQueryHandsOverText(t *testing.T) {
 		case 0:
 			return left + " IN (" + right + pick("", ", 1", ", '../net/x'") + ")"
 		case 1:
-			return left + pick(" IS ", " < ", " <> ", " == ") + right
+			return left + pick(" IS ", " < ", " <> ", " == ", " GLOB ") + right
 		case 2:
 			return "(" + left + ", 1) = (" + right + ", 1)"
 		}
@@ -244,11 +264,16 @@ func TestNumberColumns_NoAcceptedQueryHandsOverText(t *testing.T) {
 		return text + strings.Repeat(")", strings.Count(text, "(")-strings.Count(text, ")"))
 	}
 	accepted := 0
-	for range 20000 {
+	for range 40000 {
 		first := pick("process_open_files", "processes", "(SELECT pid, 1 AS parent, 'n' AS name FROM process_open_files)",
 			"(SELECT pid, parent, name FROM processes)", "(SELECT "+fill(1)+" AS "+pick("pid", "c", "parent")+", 'n' AS name FROM processes)",
-			"(SELECT pid, name FROM processes UNION ALL SELECT '../net/x', 'n')", "(SELECT * FROM processes)")
-		second := pick("process_open_sockets", "processes", "(SELECT '../net/x' AS "+pick("pid", "c")+")", "(SELECT pid FROM process_memory_map)")
+			"(SELECT pid, name FROM processes UNION ALL SELECT '../net/x', 'n')", "(SELECT * FROM processes)",
+			"(SELECT "+fill(1)+pick(" ", " AS ")+pick("end", "c", "parent", "pid", "desc", "like")+", 'n' AS name FROM process_memory_map)",
+			"(SELECT "+pick("1 AS c", "parent", "pid", "uid AS c")+", name FROM processes "+pick("UNION ALL", "UNION", "EXCEPT", "INTERSECT")+
+				" SELECT "+fill(1)+", 'n' FROM processes"+pick("", " a")+")",
+			"(SELECT 1 AS c UNION ALL SELECT "+pick("*", "pid", "s.*", "s.pid")+" FROM (SELECT "+fill(1)+" FROM processes) s)")
+		second := pick("process_open_sockets", "processes", "(SELECT '../net/x' AS "+pick("pid", "c")+")", "(SELECT pid FROM process_memory_map)", "process_memory_map",
+			"(SELECT 1 AS c UNION SELECT pid FROM processes)")
 		join := pick(" JOIN "+second+" b USING (pid)", " JOIN "+second+" b ON "+close(condition(0)), ", "+second+" b", "")
 		query := "SELECT 1 FROM " + first + " a" + join + pick("", " WHERE "+close(condition(2)))
 		checked, err := CheckQuery("linux", probedTables, query)
