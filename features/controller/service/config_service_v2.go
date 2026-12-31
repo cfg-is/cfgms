@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
+	"maps"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -66,6 +69,7 @@ func (e *ValidationFailedError) Error() string {
 // (default 30 min — eventually consistent by design; see Issue #2425 Out of Scope).
 type clusterRegistryAdapter struct {
 	controllerSvc *ControllerService
+	configStore   cfgconfig.ConfigStore // the store the resolver reads cluster-policies from
 }
 
 // MemberClusters returns the sorted cluster names that stewardID belongs to,
@@ -94,11 +98,28 @@ func (a *clusterRegistryAdapter) MemberClusters(stewardID string) []string {
 // stewardID's own DNA, cannot be read (ListFleetStewardsCheckedFor) it returns
 // an error instead of a membership built from what could be read, so the
 // resolution fails instead of dropping the cluster layer (which could leave
-// the steward with "no configuration").
+// the steward with "no configuration"). So it does for a steward with no registry entry on
+// this node of which no DNA attributes are stored, when its tenant has cluster policies: a
+// node that has the entry may know the membership.
 func (a *clusterRegistryAdapter) MemberClustersChecked(ctx context.Context, stewardID string) ([]string, error) {
+	recordOnly := !a.controllerSvc.hasEntry(stewardID) // before the list is built, so an entry it holds is in the list
 	stewards, err := a.controllerSvc.ListFleetStewardsCheckedFor(ctxkeys.WithSystem(ctx), stewardID)
 	if err != nil {
 		return nil, fmt.Errorf("cluster membership: %w", err)
+	}
+	own := slices.IndexFunc(stewards, func(s *StewardInfo) bool { return s.ID == stewardID })
+	if own >= 0 && recordOnly && !dnaHasAttributes(stewards[own].DNA) {
+		policies, err := a.configStore.ListConfigs(ctx, &cfgconfig.ConfigFilter{
+			TenantID:  stewards[own].TenantID,
+			Namespace: "cluster-policies",
+		})
+		// The store of a git-sourced tenant reports a repository without the directory so.
+		if err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return nil, fmt.Errorf("cluster membership: list cluster-policies: %w", err)
+		}
+		if len(policies) > 0 {
+			return nil, fmt.Errorf("cluster membership: %w", errStewardDNAUnknown)
+		}
 	}
 	return MemberClustersAmong(stewardID, stewards), nil
 }
@@ -215,7 +236,8 @@ type roleConfigAdapter struct {
 // stewardID's current DNA + controller-stored tags, sorted alphabetically by role name.
 // The roles are those of the steward's recorded tenant; when it cannot be read, or is no
 // longer the one the configuration is resolved for, the result is an error and no role
-// (roleSteward).
+// (roleSteward). It is an error too when this node does not know the DNA or the tags that
+// decide whether a role applies (roleApplies).
 // DNA currency: os/arch/runtime_os are eventually-consistent (steward-reported, refreshed
 // on DNARefreshLoop; default 30 min); tags are always-current (controller store, updated
 // on each tag admin call). Dynamic-attribute correctness is tracked by epic #2520 — do
@@ -234,6 +256,9 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 		return nil, fmt.Errorf("role adapter: list role-policies for tenant %s: %w",
 			logging.SanitizeLogValue(info.TenantID), err)
 	}
+	if len(entries) == 0 {
+		return nil, nil // nothing to select, so the steward's DNA and tags are not needed
+	}
 
 	q, err := a.controllerSvc.stewardSelectorQuery(ctx, info)
 	if err != nil {
@@ -242,27 +267,15 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 
 	var matched []config.RoleFragment
 	for _, entry := range entries {
-		var rc storedRoleConfig
-		if err := json.Unmarshal(entry.Data, &rc); err != nil {
-			a.logger.Warn("role adapter: skipping malformed role config entry",
-				"name", logging.SanitizeLogValue(entry.Key.Name),
-				"error", logging.SanitizeLogValue(err.Error()))
+		rc, filter, ok := a.parseRoleEntry(entry, info.TenantID)
+		if !ok {
 			continue
 		}
-		filter, err := ParseRoleSelector(rc.Selector, info.TenantID)
-		if errors.Is(err, ErrRoleSelectorOtherTenant) {
-			a.logger.Warn("role adapter: skipping role config whose selector names another tenant",
-				"name", logging.SanitizeLogValue(entry.Key.Name))
-			continue
-		}
+		applies, err := a.roleApplies(ctx, q, info, filter)
 		if err != nil {
-			a.logger.Warn("role adapter: skipping role config with unparseable selector",
-				"name", logging.SanitizeLogValue(rc.Name),
-				"error", logging.SanitizeLogValue(err.Error()))
-			continue
+			return nil, fmt.Errorf("role adapter: role %s: %w", logging.SanitizeLogValue(rc.Name), err)
 		}
-		count, _ := q.Count(ctx, filter)
-		if count > 0 {
+		if applies {
 			matched = append(matched, config.RoleFragment{
 				Name:   rc.Name,
 				Config: rc.Fragment,
@@ -279,11 +292,85 @@ func (a *roleConfigAdapter) MatchingRoleFragments(ctx context.Context, stewardID
 	return matched, nil
 }
 
-// roleSteward returns the entry of stewardID with its recorded tenant, or nil when it has
-// none. It returns an error when that tenant cannot be read, or is not the one the
-// configuration is being resolved for (resolveCascade).
+// errStewardTagsUnknown is returned when a role selects by tag and the steward's tags are not
+// known on this node (stewardTagsKnown): without the role the configuration is incomplete,
+// and it can look as if the steward had none.
+var errStewardTagsUnknown = errors.New("the role selects by tag and the tags of the steward are not known on this node")
+
+// errStewardDNAUnknown is returned when a layer of the configuration depends on the DNA of a
+// steward with no registry entry on this node and no DNA attributes of it are stored. The node
+// that has the entry may hold DNA that was not stored, so this is not a steward without
+// attributes.
+var errStewardDNAUnknown = errors.New("no DNA attributes are stored for a steward that has no registry entry on this node")
+
+// dependsOnDNA reports whether the steward's DNA decides if filter matches the steward of q:
+// its id: terms do not exclude the steward and it has another term. A tag: term is one,
+// because the DNA can hold tags too.
+func dependsOnDNA(ctx context.Context, q *fleet.MemoryQuery, filter fleet.Filter) bool {
+	byID := fleet.Filter{IDs: filter.IDs}
+	count, _ := q.Count(ctx, byID)
+	return count > 0 && !reflect.DeepEqual(filter, byID)
+}
+
+// dependsOnTags reports whether the steward's tags decide if filter matches the steward of q:
+// it has a tag: term, or a dna.tags: term, which is compared with the same merged tags
+// (MergeControllerTags), and its other terms match.
+func dependsOnTags(ctx context.Context, q *fleet.MemoryQuery, filter fleet.Filter) bool {
+	if _, dnaTags := filter.DNAAttributes["tags"]; !dnaTags && len(filter.Tags) == 0 {
+		return false
+	}
+	filter.Tags = nil
+	filter.DNAAttributes = maps.Clone(filter.DNAAttributes)
+	delete(filter.DNAAttributes, "tags")
+	count, _ := q.Count(ctx, filter)
+	return count > 0
+}
+
+// roleApplies reports whether filter, the selector of a role, matches info, for which q was
+// built (stewardSelectorQuery). It is an error when this node does not know the DNA or the
+// tags that decide it.
+func (a *roleConfigAdapter) roleApplies(ctx context.Context, q *fleet.MemoryQuery, info *StewardInfo, filter fleet.Filter) (bool, error) {
+	if info.recordOnly && !dnaHasAttributes(info.DNA) && dependsOnDNA(ctx, q, filter) {
+		return false, errStewardDNAUnknown
+	}
+	if !a.controllerSvc.stewardTagsKnown(info) && dependsOnTags(ctx, q, filter) {
+		return false, errStewardTagsUnknown
+	}
+	count, _ := q.Count(ctx, filter)
+	return count > 0, nil
+}
+
+// parseRoleEntry parses a stored role config of tenantID and its selector. ok is false, and
+// the reason is logged, for a role that cannot apply: a malformed entry, an unparseable
+// selector or a selector that names another tenant.
+func (a *roleConfigAdapter) parseRoleEntry(entry *cfgconfig.ConfigEntry, tenantID string) (rc storedRoleConfig, filter fleet.Filter, ok bool) {
+	if err := json.Unmarshal(entry.Data, &rc); err != nil {
+		a.logger.Warn("role adapter: skipping malformed role config entry",
+			"name", logging.SanitizeLogValue(entry.Key.Name),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return rc, filter, false
+	}
+	filter, err := ParseRoleSelector(rc.Selector, tenantID)
+	if errors.Is(err, ErrRoleSelectorOtherTenant) {
+		a.logger.Warn("role adapter: skipping role config whose selector names another tenant",
+			"name", logging.SanitizeLogValue(entry.Key.Name))
+		return rc, filter, false
+	}
+	if err != nil {
+		a.logger.Warn("role adapter: skipping role config with unparseable selector",
+			"name", logging.SanitizeLogValue(rc.Name),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return rc, filter, false
+	}
+	return rc, filter, true
+}
+
+// roleSteward returns stewardID with its recorded tenant, from its entry on this node or
+// its durable record (configurationSteward), or nil when it has neither. It returns an
+// error when that tenant cannot be read, or is not the one the configuration is being
+// resolved for (resolveCascade).
 func (a *roleConfigAdapter) roleSteward(ctx context.Context, stewardID string) (*StewardInfo, error) {
-	info, exists, err := a.controllerSvc.stewardInfoChecked(ctx, stewardID)
+	info, exists, err := a.controllerSvc.configurationSteward(ctx, stewardID)
 	if err != nil {
 		return nil, fmt.Errorf("role adapter: %w", err)
 	}
@@ -302,11 +389,10 @@ func (a *roleConfigAdapter) roleSteward(ctx context.Context, stewardID string) (
 // platform: and arch: terms work, and the controller-stored tags merged in so
 // tag: selector terms work. It is the one place a steward's selector-visible
 // attributes are assembled, shared by roleConfigAdapter and
-// StewardMatchesSelector so the two cannot disagree. A tag store that cannot
-// be read, or a steward whose stored DNA could not be read when its registry
-// entry was built and still cannot be (rereadUnreadDNA), is an error, never
-// "no tags" or "no attributes": a selector evaluated without them would leave
-// a role out of the steward's config.
+// StewardMatchesSelector so both evaluate a selector the same way. A tag store that cannot
+// be read, or stored DNA that cannot be read for a steward marked dnaUnread
+// (rereadUnreadDNA), is an error, never "no tags" or "no attributes": a
+// selector evaluated without them would leave a role out of the steward's config.
 func (s *ControllerService) stewardSelectorQuery(ctx context.Context, info *StewardInfo) (*fleet.MemoryQuery, error) {
 	dna := info.DNA
 	if info.dnaUnread {
@@ -314,6 +400,7 @@ func (s *ControllerService) stewardSelectorQuery(ctx context.Context, info *Stew
 		if dna, err = s.rereadUnreadDNA(ctx, info.ID); err != nil {
 			return nil, err
 		}
+		info.DNA = dna // the caller's copy: it sees which DNA the selector is evaluated against
 	}
 	var attrs map[string]string
 	if dna != nil {
@@ -338,9 +425,9 @@ func (s *ControllerService) stewardSelectorQuery(ctx context.Context, info *Stew
 // StewardMatchesSelector reports whether stewardID's current DNA + controller-stored
 // tags satisfy the role selector expression. It uses the same evaluation as
 // roleConfigAdapter.MatchingRoleFragments, with the steward's tenant as the role's
-// tenant. An unknown steward does not match, and a selector that names another tenant
-// matches no steward; an unparseable selector, or a recorded tenant or tags that cannot
-// be read, is an error.
+// tenant. A steward with no entry on this node does not match, and a selector that names
+// another tenant matches no steward; an unparseable selector, or a recorded tenant or tags
+// that cannot be read, is an error.
 func (s *ControllerService) StewardMatchesSelector(ctx context.Context, stewardID, selectorExpr string) (bool, error) {
 	info, exists, err := s.stewardInfoChecked(ctx, stewardID)
 	if err != nil {
@@ -484,7 +571,7 @@ func NewConfigurationServiceV2(logger logging.Logger, storageManager *interfaces
 		ir = config.NewInheritanceResolverWithRoles(
 			router,
 			storageManager.GetTenantStore(),
-			&clusterRegistryAdapter{controllerSvc: controllerSvc},
+			&clusterRegistryAdapter{controllerSvc: controllerSvc, configStore: router},
 			&roleConfigAdapter{
 				controllerSvc: controllerSvc,
 				configStore:   storageManager.GetConfigStore(),
@@ -656,7 +743,7 @@ func (s *ConfigurationServiceV2) configurationTenant(ctx context.Context, stewar
 		return ctx, tenantID, nil, nil
 	}
 
-	stewardInfo, exists, err := s.controllerSvc.stewardInfoChecked(ctx, stewardID)
+	stewardInfo, exists, err := s.controllerSvc.configurationSteward(ctx, stewardID)
 	if err != nil {
 		return ctx, "", nil, err
 	}
@@ -862,40 +949,37 @@ func (s *ConfigurationServiceV2) SetConfiguration(ctx context.Context, tenantID,
 
 // GetEffectiveConfiguration returns the effective configuration with inheritance metadata.
 //
-// tenantID is trusted as given only when stewardID is empty (a tenant-only
-// cascade, e.g. GET /api/v1/tenants/{id}/reboot-window, where there is no
-// steward resource to resolve an owner for). When stewardID names a live
-// steward, its tenant is resolved authoritatively here — mirroring
-// GetConfiguration's guard (Issue #1572) — rather than trusting the tenantID a
-// caller supplies; when its recorded tenant cannot be read, an error is returned.
-// For a steward the live registry does not know, tenantID is the tenant to
-// resolve. Either way the caller must be allowed to read that tenant: its own or,
-// with a tenant scope, a descendant of it (configurationReadContext).
+// stewardID may be empty: the result is then the cascade of tenantID alone, e.g. for
+// GET /api/v1/tenants/{id}/reboot-window. When stewardID names a steward with an entry on
+// this node or a durable record, its recorded tenant decides (Issues #1572, #4346) and
+// tenantID is not used; when that tenant cannot be read, an error is returned. For a
+// steward with neither, tenantID is the tenant to resolve.
 //
-// Before Issue #4346 this was a bare passthrough with no check at all: its
-// caller, handleGetEffectiveConfig, set tenantID from the caller's OWN session
-// context and passed it straight through as if it were the target steward's
-// tenant, without ever looking up which tenant stewardID actually belongs to.
+// In each case the caller must be allowed to read the tenant that is resolved: its own or,
+// with a tenant scope, a descendant of it, and the read resolves under the scope of that
+// tenant (configurationReadContext). The TenantID of the result names it.
 func (s *ConfigurationServiceV2) GetEffectiveConfiguration(ctx context.Context, tenantID, stewardID string) (*config.EffectiveConfiguration, error) {
 	if stewardID != "" && s.controllerSvc != nil {
-		stewardInfo, exists, err := s.controllerSvc.stewardInfoChecked(ctx, stewardID)
+		stewardInfo, exists, err := s.controllerSvc.configurationSteward(ctx, stewardID)
 		if err != nil {
 			return nil, err
 		}
 		if exists {
 			tenantID = stewardInfo.TenantID
 		}
-		readCtx, reqTenant, denied := s.configurationReadContext(ctx, tenantID)
-		if denied {
-			s.logger.Warn("Effective configuration request cross-tenant access denied",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"steward_tenant", logging.SanitizeLogValue(tenantID),
-				"request_tenant", logging.SanitizeLogValue(reqTenant))
-			return nil, fmt.Errorf("cross-tenant access denied for steward %s", logging.SanitizeLogValue(stewardID))
-		}
-		ctx = readCtx
 	}
-	return s.resolveCascade(ctx, tenantID, stewardID)
+	readCtx, reqTenant, denied := s.configurationReadContext(ctx, tenantID)
+	if denied {
+		s.logger.Warn("Effective configuration request cross-tenant access denied",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"tenant_id", logging.SanitizeLogValue(tenantID),
+			"request_tenant", logging.SanitizeLogValue(reqTenant))
+		if stewardID == "" {
+			return nil, fmt.Errorf("cross-tenant access denied for tenant %s", logging.SanitizeLogValue(tenantID))
+		}
+		return nil, fmt.Errorf("cross-tenant access denied for steward %s", logging.SanitizeLogValue(stewardID))
+	}
+	return s.resolveCascade(readCtx, tenantID, stewardID)
 }
 
 // GetConfigStore returns the underlying config store for direct namespace access
@@ -1290,11 +1374,11 @@ func tenantGuardDenies(ctx context.Context, stewardTenant string) (reqTenant str
 }
 
 // configurationReadContext decides whether the caller in ctx may read the configuration of
-// a steward in stewardTenant, and returns the context to resolve it under. It is
+// stewardTenant, or of a steward in it, and returns the context to resolve it under. It is
 // tenantGuardDenies, wider for reads only: a caller whose tenant scope is an ancestor of
 // stewardTenant may read too (ADR-025, Decision 1). The config router refuses a tenant
 // scope the documents of its descendants, so that caller's read resolves under the scope
-// of the steward's own tenant. reqTenant names the caller's tenant for logging.
+// of stewardTenant. reqTenant names the caller's tenant for logging.
 func (s *ConfigurationServiceV2) configurationReadContext(ctx context.Context, stewardTenant string) (readCtx context.Context, reqTenant string, denied bool) {
 	reqTenant, denied = tenantGuardDenies(ctx, stewardTenant)
 	if !denied || !s.ancestorScopeMayRead(ctx, stewardTenant) {
