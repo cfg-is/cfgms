@@ -2797,30 +2797,51 @@ func (c *TransportClient) decodeVerifiedConfig(commandID, version string, config
 // plus the module state the apply just captured) and stores the fragments as
 // the current host set before publishing: the event then carries the
 // post-apply fragments, and the aggregate root the next heartbeat reports
-// covers that same set. Same order as runDNARefreshTick.
+// covers that same set. Same order as runDNARefreshTick. When ctx or the
+// connection has ended by the end of the collection, nothing is stored or published.
 func (c *TransportClient) publishDNAAfterApply(ctx context.Context, configHash string) {
 	c.mu.RLock()
 	collector := c.dnaCollector
 	c.mu.RUnlock()
-	currentDNA := c.collectDNAAfterApply(ctx, collector)
-	currentDNA["config_hash"] = configHash
-	if pubErr := c.PublishDNAUpdate(ctx, currentDNA, configHash, ""); pubErr != nil {
-		c.logger.Info("DNA update after config apply skipped", "error", logging.SanitizeLogValue(pubErr.Error()))
+	currentDNA, err := c.collectDNAAfterApply(ctx, collector)
+	if err == nil {
+		currentDNA["config_hash"] = configHash
+		err = c.PublishDNAUpdate(ctx, currentDNA, configHash, "")
+	}
+	if err != nil {
+		c.logger.Info("DNA update after config apply skipped", "error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
 // collectDNAAfterApply stores the DNA of the host as it is after an apply and
-// returns the attributes to publish.
-func (c *TransportClient) collectDNAAfterApply(ctx context.Context, collector DNACollector) map[string]string {
+// returns the attributes to publish. When no attributes can be collected, these
+// are the attributes of the last publish.
+func (c *TransportClient) collectDNAAfterApply(ctx context.Context, collector DNACollector) (map[string]string, error) {
 	c.dnaCollectMu.Lock()
 	defer c.dnaCollectMu.Unlock()
-	attrs := c.dnaAttrsAfterApply(ctx, collector)
+	var attrs map[string]string
+	var frags []*commonpb.Fragment
 	if collector != nil {
-		if frags := collector.CollectFragments(ctx); len(frags) > 0 {
-			c.setCurrentHostDNAFragments(frags)
+		var err error
+		if attrs, err = collector.CollectAttributes(ctx); err != nil {
+			attrs = nil
+			c.logger.Info("Composite DNA collect after config apply failed; using cached snapshot",
+				"error", logging.SanitizeLogValue(err.Error()))
 		}
+		frags = collector.CollectFragments(ctx)
 	}
-	return attrs
+	if err := c.storeCollectedDNA(ctx, attrs, frags); err != nil {
+		return nil, err
+	}
+	if len(attrs) > 0 {
+		return attrs, nil
+	}
+	c.dnaMu.RLock()
+	defer c.dnaMu.RUnlock()
+	if c.lastPublishedDNA == nil {
+		return make(map[string]string), nil
+	}
+	return copyStringMap(c.lastPublishedDNA), nil
 }
 
 // GetConfiguration retrieves the configuration from the controller via the gRPC
@@ -3410,30 +3431,6 @@ func (c *TransportClient) triggerVersionConvergence(ctx context.Context, desired
 	}
 }
 
-// dnaAttrsAfterApply returns the attribute map syncConfigNow publishes after a
-// successful apply: a fresh composite collect, stored as the current snapshot,
-// or a copy of the last published snapshot when the collect fails or is empty.
-func (c *TransportClient) dnaAttrsAfterApply(ctx context.Context, collector DNACollector) map[string]string {
-	if collector != nil {
-		attrs, err := collector.CollectAttributes(ctx)
-		if err == nil && len(attrs) > 0 {
-			c.setCurrentDNAFromAttrs(attrs)
-			return attrs
-		}
-		if err != nil {
-			c.logger.Info("Composite DNA collect after config apply failed; using cached snapshot",
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
-	}
-	c.dnaMu.RLock()
-	cached := copyStringMap(c.lastPublishedDNA)
-	c.dnaMu.RUnlock()
-	if cached == nil {
-		cached = make(map[string]string)
-	}
-	return cached
-}
-
 // setCurrentDNAFromAttrs enriches raw collected attributes with the running
 // steward version, then atomically updates currentDNAAttrs and currentDNAHash
 // under dnaMu. It does not touch lastPublishedDNA, so heartbeat hash and
@@ -3619,10 +3616,19 @@ func (c *TransportClient) collectCurrentDNA(ctx context.Context, collector DNACo
 	if err != nil {
 		return nil, err
 	}
-	frags := collector.CollectFragments(ctx)
+	if err := c.storeCollectedDNA(ctx, attrs, collector.CollectFragments(ctx)); err != nil {
+		return nil, err
+	}
+	return attrs, nil
+}
+
+// storeCollectedDNA makes a collection the current snapshot. When ctx or the
+// connection has ended it stores nothing and returns errDNAPublishEnded: a
+// collection cut short by ctx can lack facts, and no publish may follow. The
+// caller holds dnaCollectMu.
+func (c *TransportClient) storeCollectedDNA(ctx context.Context, attrs map[string]string, frags []*commonpb.Fragment) error {
 	if c.dnaPublishEnded(ctx) {
-		// A collection cut short by ctx can lack facts, so it is not stored either.
-		return nil, errDNAPublishEnded
+		return errDNAPublishEnded
 	}
 	if len(frags) > 0 {
 		c.setCurrentHostDNAFragments(frags)
@@ -3630,7 +3636,7 @@ func (c *TransportClient) collectCurrentDNA(ctx context.Context, collector DNACo
 	if len(attrs) > 0 {
 		c.setCurrentDNAFromAttrs(attrs)
 	}
-	return attrs, nil
+	return nil
 }
 
 // dnaPublishEnded reports whether ctx or the connection has ended.
