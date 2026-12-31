@@ -769,3 +769,43 @@ func TestWindowsServiceStatus_NotRegistered(t *testing.T) {
 	assert.NoError(t, status.InstalledErr)
 	assert.NoError(t, status.ControllerURLErr)
 }
+
+// TestStartWindowsService runs against the real service control manager: a service
+// that is not there, one that Windows refuses to start, and one that runs.
+func TestStartWindowsService(t *testing.T) {
+	requireElevatedToken(t, "connecting to the SCM with full access and creating a service need Administrator")
+	scm, err := mgr.Connect()
+	require.NoError(t, err)
+	defer func() { _ = scm.Disconnect() }()
+
+	name := fmt.Sprintf("CFGMSStartTest_%d", os.Getpid())
+	err = startWindowsService(name)
+	require.ErrorIs(t, err, windows.ERROR_SERVICE_DOES_NOT_EXIST)
+	assert.Contains(t, err.Error(), name+" is not installed")
+
+	s, err := scm.CreateService(name, `C:\Windows\System32\cmd.exe`, mgr.Config{StartType: mgr.StartDisabled})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_ = s.Delete()
+		_ = s.Close()
+	})
+	err = startWindowsService(name)
+	require.ErrorIs(t, err, windows.ERROR_SERVICE_DISABLED)
+	assert.Contains(t, err.Error(), "failed to start service "+name)
+
+	// Windows starts the event log service with the system.
+	assert.NoError(t, startWindowsService("EventLog"), "a service that runs is left as it is")
+}
+
+func TestWindowsManagerStart(t *testing.T) {
+	m := &windowsManager{}
+	if m.IsElevated() {
+		// The check lets this run through to the service control manager.
+		if status := windowsServiceStatus(windowsServiceName); status.Installed || status.InstalledErr != nil {
+			t.Skipf("the steward service is installed on this host, or its state cannot be read (%v); the test does not start it", status.InstalledErr)
+		}
+		assert.ErrorIs(t, m.Start(), windows.ERROR_SERVICE_DOES_NOT_EXIST)
+		return
+	}
+	assert.ErrorContains(t, m.Start(), "Administrator")
+}
