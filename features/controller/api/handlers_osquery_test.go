@@ -181,6 +181,7 @@ func TestFleetQuery_APIKeyRejectedAtTheRoute(t *testing.T) {
 	server.router.ServeHTTP(rec, req)
 
 	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "INSUFFICIENT_PERMISSIONS")
 	assert.Empty(t, rec.Header().Get("WWW-Authenticate"), "a key cannot step up")
 	assert.Empty(t, auditEntriesByAction(t, server, fleetQuestionAction))
 }

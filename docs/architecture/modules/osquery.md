@@ -7,17 +7,16 @@ code.
 
 **What works today.** A steward opens the live query stream and answers live questions,
 when the signed osquery bundle is installed in its module cache: those over the live fact kinds, which
-`cfg query` and the web page `/query` ask, the raw queries of
-`POST /api/v1/query/raw` (`cfg query raw` and the same page), and the catalog queries of
-`POST /api/v1/osquery/query`. The path of a catalog query was run with
-the real osquery binary on Linux only; the fleet suite in the merge queue
+`cfg query` and the web page `/query` ask, and the raw queries of
+`POST /api/v1/query/raw` (`cfg query raw` and the same page). The path of a question over a fact
+kind was run with the real osquery binary on Linux only; the fleet suite in the merge queue
 (`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
 is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
 itself for a query. `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
 asks fact kinds and enforces the fact kinds of the query sets. Its kind `software` asks Linux
-and macOS devices and answers for Windows devices from their DNA, without contacting them. `POST /api/v1/query/raw` takes a raw
-query over the tables of the sets that allow one. `POST /api/v1/osquery/query` does not
-use the sets. The use of osquery for DNA is not implemented.
+and macOS devices and answers for Windows devices from their DNA, without contacting them.
+`POST /api/v1/query/raw` takes a raw query over the tables of the sets that allow one. The use of
+osquery for DNA is not implemented.
 
 ## The rules do not trust the controller
 
@@ -28,14 +27,13 @@ can then read what the safe tables show, and nothing else, through this path.
 
 ## The way of a query
 
-1. `POST /api/v1/osquery/query` takes a catalog id and parameters (`catalog.go`), never SQL, and
-   `POST /api/v1/query` a fact kind and filters. Only `POST /api/v1/query/raw` takes SQL, and checks
-   it once for each distinct pair of operating system and allowed tables among the targets
-   (`CheckRaw` in `features/controller/osquery`). For a catalog query, before the controller asks a
-   steward it fills the entry with the parameters and runs `Check` once for each operating system
-   in the fleet records of the targets. A steward without a known operating system gets no query and
-   is `failed`. An entry can exist for some platforms only: `installed_packages` exists only for
-   Linux.
+1. `POST /api/v1/query` takes a fact kind and filters, never SQL. Only `POST /api/v1/query/raw`
+   takes SQL, and checks it once for each distinct pair of operating system and allowed tables
+   among the targets (`CheckRaw` in `features/controller/osquery`). For a fact kind, before the
+   controller asks a steward it builds the `SELECT` of the kind for the operating system in the
+   fleet record of each target and checks it once for each operating system (`LiveQuery`). A
+   steward without a known operating system, or with one for which the kind has no query, gets no
+   query and is `not_available`.
 2. `QuerySteward` (`features/controller/osquery`) takes only a `CheckedQuery`. It sends the SQL,
    the table names and a random request id on the stream the steward holds open. An answer
    counts only when it comes on the stream of that steward and with that request id, within 10
@@ -66,7 +64,7 @@ refused and the steward is `failed`.
 | Size of an answer | 4 MiB as sent | the steward cuts, `partial` |
 | Rows of all stewards for one question | 32 MiB as the API returns them | the controller keeps the rows that fit, `partial`; the reason names the whole question |
 | Rows of one steward in it | 8 MiB of the 32 | same; so one device cannot take the place of all others |
-| Questions at the same time | 8 for each controller node | one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward |
+| Questions at the same time | 8 for each controller node, raw queries at most 4 of them | one more gets 503 `QUERY_BUSY` and reaches no steward |
 | Queries of one steward | one at a time, 30 in a minute | one more gets `BUSY` |
 | Requests to one steward | 120 in a minute, refused ones too | one more ends the stream; the steward opens it again at its slowest pace |
 
