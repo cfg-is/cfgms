@@ -242,12 +242,13 @@ func (d runDir) remove() error {
 	return fmt.Errorf("%w: remove the private folder: %w", ErrWorkFolder, err)
 }
 
-// args returns the whole argument list. Only the tables of the query are
+// args returns the whole argument list for the osquery of a platform (a GOOS value).
+// osquery ends with an error at a flag it does not know. Only the tables of the query are
 // switched on. Sources of flags, configuration, extensions and state are all
 // pointed at the private folder, so files of an osquery that is installed on the
 // host have no effect.
-func (d runDir) args(tables []string) []string {
-	return []string{
+func (d runDir) args(goos string, tables []string) []string {
+	args := []string{
 		"-S",
 		"--json",
 		"--flagfile=" + d.flagFile(),
@@ -257,7 +258,6 @@ func (d runDir) args(tables []string) []string {
 		"--extensions_autoload=" + d.extensionsFile(),
 		"--extensions_socket=" + d.join("osquery.em"),
 		"--disable_events",
-		"--disable_audit",
 		"--disable_carver",
 		"--carver_disable_function",
 		"--disable_distributed",
@@ -270,6 +270,23 @@ func (d runDir) args(tables []string) []string {
 		"--disable_watchdog",
 		"--enable_tables=" + strings.Join(tables, ","),
 	}
+	if goos != "windows" { // osquery has no audit publisher and no such flag there
+		args = append(args, "--disable_audit")
+	}
+	return args
+}
+
+// FlagNames returns the names of the long flags the Runner passes to osquery on a
+// platform (a GOOS value).
+func FlagNames(goos string) []string {
+	var names []string
+	for _, arg := range (runDir{}).args(goos, nil) {
+		if name, long := strings.CutPrefix(arg, "--"); long {
+			name, _, _ = strings.Cut(name, "=")
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // env returns the whole environment. It is built from nothing: the environment

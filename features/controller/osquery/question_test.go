@@ -34,7 +34,7 @@ func TestLiveQuery_EveryKindPlatformColumnAndOperatorPassesTheCheck(t *testing.T
 						assert.ElementsMatch(t, live.Tables, checked.Tables())
 						got, err := osquerymodule.ResultColumns(platform, checked)
 						require.NoError(t, err)
-						assert.Equal(t, columnNames(kind), got)
+						assert.Equal(t, queryColumns(kind, live), got)
 					}
 				}
 			})
