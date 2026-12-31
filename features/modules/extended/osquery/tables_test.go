@@ -124,6 +124,11 @@ func platformProblems(general, entry TableReview) []string {
 			problems = append(problems, c+" may be read")
 		}
 	}
+	for _, c := range general.Number {
+		if !slices.Contains(entry.Number, c) && !slices.Contains(entry.NoName, c) {
+			problems = append(problems, c+" may be compared with a text")
+		}
+	}
 	for _, c := range entry.Accepted {
 		if !slices.Contains(general.Accepted, c) {
 			problems = append(problems, c+" is accepted")
@@ -141,6 +146,8 @@ func TestPlatformEntriesAreOnlyStricter(t *testing.T) {
 		}
 	}
 	assert.Equal(t, []string{"more open verdict"}, platformProblems(TableReview{Verdict: VerdictRisky}, TableReview{Verdict: VerdictSafe}))
+	assert.Equal(t, []string{"pid may be compared with a text"},
+		platformProblems(TableReview{Verdict: VerdictSafe, Number: []string{"pid"}}, TableReview{Verdict: VerdictSafe}))
 	assert.Equal(t, []string{"path may be named"},
 		platformProblems(TableReview{Verdict: VerdictSafe, NoName: []string{"path"}}, TableReview{Verdict: VerdictRisky}))
 }
