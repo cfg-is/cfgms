@@ -8,8 +8,11 @@
   Questions about the fleet (Issue #6542), route /query, nav entry "Fleet
   query". The kinds come from GET /api/v1/query/kinds; a question is
   POST /api/v1/query {kind, filters, selector | devices} behind a passkey
-  presence tap (the shared StepUpModal, not drawn here). Every device of the
-  answer is listed with its outcome. Text from devices renders as literal text.
+  presence tap (the shared StepUpModal, not drawn here). When the kinds answer
+  has raw, the person can choose a raw query: POST /api/v1/query/raw
+  {sql, selector | devices}, with the list of raw_tables under the field. Every
+  device of the answer is listed with its outcome. Text from devices renders as
+  literal text.
   Design tokens are inlined from docs/design/web-ui-design-tokens.css (source of
   truth); shell chrome mirrors web/src/shell/AppShell.css. The dashed top strip
   is a review harness (state + theme), not product UI. URL params
@@ -300,7 +303,11 @@ textarea{resize:vertical; min-height:92px; line-height:1.5;}
 
 /* ---- fleet query page ---- */
 .form{display:flex; flex-direction:column; gap:14px;}
-.form select, .form input{font-family:var(--font-mono); font-size:13px;}
+.form select, .form input, .form textarea{font-family:var(--font-mono); font-size:13px;}
+.mode label{display:inline-flex; gap:6px; align-items:center; font-size:var(--text-sm);}
+.tables{list-style:none; margin:0; padding:0; max-height:260px; overflow-y:auto; border:1px solid var(--border); border-radius:var(--radius);}
+.tables li{display:flex; flex-direction:column; gap:2px; padding:6px 11px; font-family:var(--font-mono); font-size:12px;}
+.tables li + li{border-top:1px solid var(--border);}
 .form .kind{max-width:320px;}
 .filter{display:grid; grid-template-columns:minmax(0,1fr) minmax(0,160px) minmax(0,2fr) auto; gap:8px; align-items:center;}
 .row{display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center;}
@@ -322,8 +329,8 @@ textarea{resize:vertical; min-height:92px; line-height:1.5;}
 .group li + li{border-top:1px solid var(--border);}
 .notice{padding:30px 16px; text-align:center;}
 [data-s]{display:none;}
-body.s-ready [data-s~="ready"],body.s-narrowed [data-s~="narrowed"],body.s-idle [data-s~="idle"],body.s-loading [data-s~="loading"],body.s-kinderr [data-s~="kinderr"],body.s-norole [data-s~="norole"],body.s-asking [data-s~="asking"],body.s-nomatch [data-s~="nomatch"],body.s-refused [data-s~="refused"],body.s-limit [data-s~="limit"],body.s-busy [data-s~="busy"],body.s-cancelled [data-s~="cancelled"]{display:revert;}
-body.s-ready .flexs[data-s~="ready"],body.s-narrowed .flexs[data-s~="narrowed"],body.s-idle .flexs[data-s~="idle"],body.s-loading .flexs[data-s~="loading"],body.s-kinderr .flexs[data-s~="kinderr"],body.s-norole .flexs[data-s~="norole"],body.s-asking .flexs[data-s~="asking"],body.s-nomatch .flexs[data-s~="nomatch"],body.s-refused .flexs[data-s~="refused"],body.s-limit .flexs[data-s~="limit"],body.s-busy .flexs[data-s~="busy"],body.s-cancelled .flexs[data-s~="cancelled"]{display:flex;}
+body.s-ready [data-s~="ready"],body.s-narrowed [data-s~="narrowed"],body.s-idle [data-s~="idle"],body.s-loading [data-s~="loading"],body.s-kinderr [data-s~="kinderr"],body.s-norole [data-s~="norole"],body.s-asking [data-s~="asking"],body.s-nomatch [data-s~="nomatch"],body.s-refused [data-s~="refused"],body.s-limit [data-s~="limit"],body.s-busy [data-s~="busy"],body.s-cancelled [data-s~="cancelled"],body.s-raw [data-s~="raw"],body.s-rawrefused [data-s~="rawrefused"]{display:revert;}
+body.s-ready .flexs[data-s~="ready"],body.s-narrowed .flexs[data-s~="narrowed"],body.s-idle .flexs[data-s~="idle"],body.s-loading .flexs[data-s~="loading"],body.s-kinderr .flexs[data-s~="kinderr"],body.s-norole .flexs[data-s~="norole"],body.s-asking .flexs[data-s~="asking"],body.s-nomatch .flexs[data-s~="nomatch"],body.s-refused .flexs[data-s~="refused"],body.s-limit .flexs[data-s~="limit"],body.s-busy .flexs[data-s~="busy"],body.s-cancelled .flexs[data-s~="cancelled"],body.s-raw .flexs[data-s~="raw"],body.s-rawrefused .flexs[data-s~="rawrefused"]{display:flex;}
 @media (max-width:780px){
   .filter{grid-template-columns:1fr;}
   .form .kind{max-width:none;}
@@ -335,7 +342,7 @@ body.s-ready .flexs[data-s~="ready"],body.s-narrowed .flexs[data-s~="narrowed"],
 
 <div class="harness" role="group" aria-label="Mockup controls">
   <span class="hl">Mockup · #6542 fleet query</span>
-  <div class="grp" id="stateGrp"><button data-state="ready" aria-pressed="true">Answer</button><button data-state="narrowed" aria-pressed="false">Narrowed</button><button data-state="idle" aria-pressed="false">First visit</button><button data-state="loading" aria-pressed="false">Loading kinds</button><button data-state="kinderr" aria-pressed="false">Kinds error</button><button data-state="norole" aria-pressed="false">No role</button><button data-state="asking" aria-pressed="false">Asking</button><button data-state="nomatch" aria-pressed="false">Nothing matched</button><button data-state="refused" aria-pressed="false">Refused 403</button><button data-state="limit" aria-pressed="false">Limit 429</button><button data-state="busy" aria-pressed="false">Busy 503</button><button data-state="cancelled" aria-pressed="false">Passkey cancelled</button></div>
+  <div class="grp" id="stateGrp"><button data-state="ready" aria-pressed="true">Answer</button><button data-state="narrowed" aria-pressed="false">Narrowed</button><button data-state="idle" aria-pressed="false">First visit</button><button data-state="loading" aria-pressed="false">Loading kinds</button><button data-state="kinderr" aria-pressed="false">Kinds error</button><button data-state="norole" aria-pressed="false">No role</button><button data-state="asking" aria-pressed="false">Asking</button><button data-state="nomatch" aria-pressed="false">Nothing matched</button><button data-state="refused" aria-pressed="false">Refused 403</button><button data-state="limit" aria-pressed="false">Limit 429</button><button data-state="busy" aria-pressed="false">Busy 503</button><button data-state="cancelled" aria-pressed="false">Passkey cancelled</button><button data-state="raw" aria-pressed="false">Raw query</button><button data-state="rawrefused" aria-pressed="false">Raw refused</button></div>
   <span class="sp"></span>
   <div class="grp" id="themeGrp">
     <button data-theme-mode="auto" aria-pressed="true">Auto</button>
@@ -359,15 +366,30 @@ body.s-ready .flexs[data-s~="ready"],body.s-narrowed .flexs[data-s~="narrowed"],
         <div class="pbody" data-s="loading"><div class="skel" style="height:36px"></div></div>
         <div class="pbody row flexs" data-s="kinderr"><span><b>Could not load the kinds of question.</b> Failed to read the roles of the account</span><button class="btn-sec">Try again</button></div>
         <div class="notice" data-s="norole"><h3>A role is needed</h3><p>This account may not ask any kind of question. Ask an administrator for a role that allows queries.</p></div>
-        <div class="pbody form flexs" data-s="ready narrowed idle asking nomatch refused limit busy cancelled">
-          <div class="field kind"><label for="kind">Fact kind</label><select id="kind"><option>os</option><option>uptime</option></select></div>
-          <span class="hint">Operating system name and version. Answered from stored facts.</span>
-          <div class="field"><span class="lbl">Filters</span>
-            <div class="filter"><select aria-label="Filter 1 column"><option>name</option></select><select aria-label="Filter 1 operator"><option>contains</option></select><input type="text" aria-label="Filter 1 value" value="server"><button class="btn-sec">Remove</button></div>
-            <div class="row"><button class="btn-sec">Add filter</button></div>
+        <div class="pbody form flexs" data-s="ready narrowed idle asking nomatch refused limit busy cancelled raw rawrefused">
+          <div class="row mode flexs" role="group" aria-label="Kind of question">
+            <label data-s="ready narrowed idle asking nomatch refused limit busy cancelled"><input type="radio" checked> By kind</label><label data-s="raw rawrefused"><input type="radio"> By kind</label>
+            <label data-s="ready narrowed idle asking nomatch refused limit busy cancelled"><input type="radio"> Raw query</label><label data-s="raw rawrefused"><input type="radio" checked> Raw query</label>
+          </div>
+          <div class="form flexs" data-s="ready narrowed idle asking nomatch refused limit busy cancelled">
+            <div class="field kind"><label for="kind">Fact kind</label><select id="kind"><option>os</option><option>uptime</option></select></div>
+            <span class="hint">Operating system name and version. Answered from stored facts.</span>
+            <div class="field"><span class="lbl">Filters</span>
+              <div class="filter"><select aria-label="Filter 1 column"><option>name</option></select><select aria-label="Filter 1 operator"><option>contains</option></select><input type="text" aria-label="Filter 1 value" value="server"><button class="btn-sec">Remove</button></div>
+              <div class="row"><button class="btn-sec">Add filter</button></div>
+            </div>
+          </div>
+          <div class="form flexs" data-s="raw rawrefused">
+            <div class="field"><label for="sql">SQL</label><textarea id="sql" rows="4" spellcheck="false">SELECT name, version FROM os_version</textarea>
+              <span class="hint">One SELECT over the tables below, asked of the connected devices. Ctrl+Enter or Cmd+Enter asks.</span>
+              <div class="msg msg-crit" data-s="rawrefused"><span><b>Not asked.</b> Your roles do not allow raw queries for these devices</span></div>
+            </div>
+            <div class="field"><label for="tables">Tables</label><input type="text" id="tables" placeholder="Filter by table or column name">
+              <ul class="tables" aria-label="Raw query tables"><li><b>os_version</b><span class="hint">darwin, linux, windows</span><span>name, version</span></li><li><b>uptime</b><span class="hint">darwin, linux, windows</span><span>days, hours, minutes, seconds, total_seconds</span></li></ul>
+            </div>
           </div>
           <div class="field"><span class="lbl">Devices</span>
-            <div data-s="ready idle asking nomatch refused limit busy cancelled"><input type="text" aria-label="Devices" value="tag:edge"><span class="search-hint">id: name: os: tag: dna.&lt;key&gt;:</span></div>
+            <div data-s="ready idle asking nomatch refused limit busy cancelled raw rawrefused"><input type="text" aria-label="Devices" value="tag:edge"><span class="search-hint">id: name: os: tag: dna.&lt;key&gt;:</span></div>
             <div class="row flexs" data-s="narrowed"><b>3 devices of an earlier answer</b><button class="btn-sec">Use a selector instead</button></div>
           </div>
           <div class="msg msg-crit" data-s="refused"><span><b>Not asked.</b> Your roles do not allow this kind of question for these devices</span></div>
@@ -375,15 +397,15 @@ body.s-ready .flexs[data-s~="ready"],body.s-narrowed .flexs[data-s~="narrowed"],
           <div class="msg msg-crit" data-s="busy"><span><b>The controller could not take the question.</b> Too many questions are running on this controller, try again in a few seconds</span></div>
           <div class="msg msg-crit" data-s="cancelled"><span><b>Not asked. The passkey check or tenant crossing was cancelled.</b></span></div>
           <div class="runbar"><span class="hint">Questions only read. You confirm with your passkey.</span>
-            <span data-s="ready narrowed idle nomatch refused limit busy cancelled"><button class="btn">Ask</button></span>
+            <span data-s="ready narrowed idle nomatch refused limit busy cancelled raw rawrefused"><button class="btn">Ask</button></span>
             <span data-s="asking"><button class="btn" disabled>Asking…</button></span></div>
         </div>
       </section>
 
-      <section class="panel" data-s="ready narrowed idle asking nomatch refused limit busy cancelled" aria-label="Answer">
+      <section class="panel" data-s="ready narrowed idle asking nomatch refused limit busy cancelled raw rawrefused" aria-label="Answer">
         <div class="head"><h2>Answer</h2>
-          <span data-s="idle">No question asked yet.</span>
-          <span data-s="refused limit busy cancelled">No answer.</span>
+          <span data-s="idle raw">No question asked yet.</span>
+          <span data-s="refused limit busy cancelled rawrefused">No answer.</span>
           <span data-s="asking">Asking. The answer shows when every device is accounted for.</span>
           <span data-s="ready narrowed"><b>10 devices · 3 with rows · 1 partial · 3 answered · 2 not reached · 1 failed · 1 no data · 1 not available · 1 refused</b> · Stored facts · asked 10:42 · os · tag:edge</span>
           <span data-s="nomatch"><b>0 devices · 0 with rows</b> · Stored facts · asked 10:42 · os · tag:none</span>

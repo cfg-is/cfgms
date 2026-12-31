@@ -46,6 +46,8 @@ func show(word string) string {
 //     allowedTables. A risky table and a closed one are refused in every case.
 //   - Columns that steer what a table reads (NoName in the review) are not named,
 //     as a column, an alias or a string, and get no other name.
+//   - Columns that hold a number but are text for osquery (Number) stand
+//     only at the places that check_numbers.go lists.
 //   - Columns that no query may read (NoRead) are not named either, and a query over
 //     their table has no *.
 //   - SQLite compiles the query against empty tables with the real columns, and
@@ -149,10 +151,11 @@ type tableNames struct {
 	banned map[string]bool // columns that may not be named
 	noName bool            // a table has a NoName column
 	noRead string          // a table with a NoRead column, or empty
+	number map[string]bool // columns that may only be compared with numbers
 }
 
 func namesOf(tables map[string]schemaTable, platform string) tableNames {
-	names := tableNames{known: map[string]bool{}, banned: maps.Clone(bannedColumns)}
+	names := tableNames{known: map[string]bool{}, banned: maps.Clone(bannedColumns), number: map[string]bool{}}
 	for name, table := range tables {
 		review, _ := reviewFor(platform, name)
 		names.known[name] = true
@@ -162,6 +165,9 @@ func namesOf(tables map[string]schemaTable, platform string) tableNames {
 		for _, column := range withAliases(table, slices.Concat(review.NoName, review.NoRead)) {
 			names.banned[column] = true
 			names.noName = true
+		}
+		for _, column := range withAliases(table, review.Number) {
+			names.number[column] = true
 		}
 		if len(review.NoRead) > 0 {
 			names.noRead = name
@@ -176,6 +182,9 @@ func checkRules(tokens []token, shape shape, names tableNames) error {
 		return err
 	}
 	if err := checkBanned(tokens, names.banned); err != nil {
+		return err
+	}
+	if err := checkNumberColumns(tokens, shape, names); err != nil {
 		return err
 	}
 	if names.noRead != "" && shape.star {

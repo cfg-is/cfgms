@@ -266,12 +266,12 @@ var knownPermissions = map[string]bool{
 	// et al. (Issue #3303) and entity:write (Issue #3374).
 	"case:intake-assist": true,
 	// OSquery ad-hoc fleet query dispatch (Issue #3569): gates POST /api/v1/osquery/query
-	// and POST /api/v1/query (Issue #6542),
-	// which dispatches catalog queries to targeted stewards. Carries AssuranceStrong +
+	// (catalog queries), POST /api/v1/query and POST /api/v1/query/raw (Issue #6542), which
+	// send queries to targeted stewards or read their stored facts. Carries AssuranceStrong +
 	// RequireUserPresence in permissionAssurance (catalog templates may reach sensitive host state).
 	"osquery:execute": true,
-	// Catalog listing (Issue #5449): gates GET /api/v1/osquery/catalog and GET /api/v1/query/kinds. A read of ids and
-	// parameter schemas only (never SQL); intentionally absent from permissionAssurance.
+	// Catalog listing (Issue #5449): gates GET /api/v1/osquery/catalog and GET /api/v1/query/kinds. A read of ids,
+	// parameter schemas and the names of tables and columns only (never SQL); intentionally absent from permissionAssurance.
 	"osquery:list-catalog": true,
 	// CLI session management (Issue #3584, Epic #3178). These three permissions were
 	// deliberately absent from knownPermissions before #3576 landed: without per-request
