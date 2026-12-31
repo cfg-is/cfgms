@@ -637,6 +637,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
   failed at the step with "checkpoint could not be stored", because the controller's secret store
   does not take the name the checkpoint had.
+- A controller node that could not store a steward's full DNA sync requests the DNA again at a later
+  heartbeat that the steward sends to it (Issue #7477). Such a sync counted as stored, so the stored
+  DNA could stay older than the device until a later sync was stored. A controller node that knows the steward only from its durable record reads the
+  stored DNA.
 - A controller node answers the configuration reads of a steward that is attached to another node
   (Issue #7477). A node that knew
   a steward only from its durable record, for example because it is attached to another node,

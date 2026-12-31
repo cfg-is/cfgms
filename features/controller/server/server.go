@@ -5935,9 +5935,11 @@ func expectedDNAHash(dna *common.DNA) (string, error) {
 	return dnaStorage.ContentHash(dna)
 }
 
-// wirePostDNASyncExpectedHash makes each successful full sync update the
-// expected hash in the heartbeat service, suppressing repeated mismatch
-// triggers once the steward's DNA is in sync (Issue #2524).
+// wirePostDNASyncExpectedHash makes each accepted SyncDNA call update the expected
+// hash in the heartbeat service, suppressing repeated mismatch triggers once the
+// steward's DNA is in sync (Issue #2524). When the durable write of the snapshot
+// failed, the heartbeat service forgets the expected hash instead, so that the
+// full sync is requested again.
 func wirePostDNASyncExpectedHash(logger logging.Logger, controllerService *service.ControllerService, heartbeatService *heartbeat.Service) {
 	if controllerService == nil || heartbeatService == nil {
 		return
@@ -5950,6 +5952,9 @@ func wirePostDNASyncExpectedHash(logger logging.Logger, controllerService *servi
 			return
 		}
 		heartbeatService.SetExpectedDNAHash(stewardID, hash)
+	})
+	controllerService.SetDNAStoreFailedHook(func(stewardID string, _ *common.DNA) {
+		heartbeatService.ForgetExpectedDNAHash(stewardID)
 	})
 	logger.Info("Post-DNA-sync hook wired (Issue #2524)")
 }
