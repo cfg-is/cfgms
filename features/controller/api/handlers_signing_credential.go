@@ -127,7 +127,7 @@ func (s *Server) handleRequestSigningCredential(w http.ResponseWriter, r *http.R
 
 	s.logger.Info("Issued payload-signing credential",
 		"principal", logging.SanitizeLogValue(commonName),
-		"serial", issuedCert.SerialNumber)
+		"serial", logging.SanitizeLogValue(issuedCert.SerialNumber))
 
 	s.emitOperatorAudit(r, principal, auditTenantOrSystem(principal.TenantID), business.AuditEventSecurityEvent,
 		"signing_credential_issued", "signing_credential", issuedCert.SerialNumber,
