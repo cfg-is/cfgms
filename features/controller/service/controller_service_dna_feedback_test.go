@@ -247,3 +247,55 @@ func TestDNASyncFeedbackLoop_FailedStoreWriteIsRequestedAgain(t *testing.T) {
 	heartbeatOf(after)
 	assert.Equal(t, 2, f.mismatches())
 }
+
+// Two DNA syncs of one steward end together: the first is stored, and the write of the second
+// fails. The registry entry then holds the DNA of the second and the store that of the first, so
+// the root of the first must not be the expected one, also when its hook is the slower of the two.
+func TestDNASyncFeedbackLoop_TheLastSyncDecidesTheExpectedRoot(t *testing.T) {
+	ctx := context.Background()
+	dnaStorage := openFleetStorageAt(t, t.TempDir())
+	t.Cleanup(func() { _ = dnaStorage.Close() })
+	f := newDNAFeedbackFixture(t, dnaStorage)
+	first := makeTestDNA("dev-feedback", map[string]string{"os": "linux", "hostname": "fb-host", "version": "1.0"})
+	second := makeTestDNA("dev-feedback", map[string]string{"os": "linux", "hostname": "fb-host", "version": "2.0"})
+
+	type syncEnd struct {
+		result *DNASyncResult
+		err    error
+	}
+	secondEnd := make(chan syncEnd, 1)
+	setExpected := f.svc.postDNASyncHook
+	f.svc.SetPostDNASyncHook(func(stewardID string, dna *commonpb.DNA) {
+		// The first sync is stored. When its DNA write lock is free, the second sync can
+		// overtake this hook, and the test lets it: it goes on after the second has ended.
+		lock := f.svc.dnaWriteLock(stewardID)
+		overtakes := lock.TryLock()
+		if overtakes {
+			lock.Unlock()
+		}
+		assert.NoError(t, dnaStorage.Close(), "a write of a closed store fails")
+		ended := make(chan struct{})
+		go func() {
+			defer close(ended)
+			result, err := f.svc.SyncDNA(ctx, second)
+			secondEnd <- syncEnd{result, err}
+		}()
+		if overtakes {
+			<-ended
+		}
+		setExpected(stewardID, dna)
+	})
+
+	result, err := f.svc.SyncDNA(ctx, first)
+	require.NoError(t, err)
+	require.Equal(t, DNAStored, result.Outcome)
+	last := <-secondEnd
+	require.NoError(t, last.err)
+	require.Equal(t, DNAStoreFailed, last.result.Outcome)
+
+	require.NoError(t, f.cp.injectHeartbeat(ctx, &controlplaneTypes.Heartbeat{
+		StewardID: "dev-feedback", Status: controlplaneTypes.StatusHealthy, Timestamp: time.Now(),
+		DNAAggregateRoot: stewardStyleRoot(t, first),
+	}))
+	assert.Equal(t, 1, f.mismatches(), "the full sync is requested again")
+}
