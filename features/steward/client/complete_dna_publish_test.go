@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -111,6 +112,22 @@ func TestStartCompleteDNAPublish_PublishesOnceWhenTheSlowFactsAreThere(t *testin
 	assert.Equal(t, 2, q.Len())
 }
 
+// Time stands still inside a synctest bubble, so both publishes carry the same
+// timestamp, as they can on a coarse clock. The offline queue must keep both.
+func TestPublishCurrentDNA_KeepsTwoEventsOfOneClockTick(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, q := newClientWithOfflineQueue(t)
+		collector := newSlowFactsCollector(t)
+		c.dnaCollector = collector
+
+		require.NoError(t, c.PublishCurrentDNA(t.Context()))
+		collector.finish(true)
+		require.NoError(t, c.PublishCurrentDNA(t.Context()))
+
+		assert.Equal(t, 2, q.Len())
+	})
+}
+
 func TestStartCompleteDNAPublish_PublishesNothingWhenItsWaitEnds(t *testing.T) {
 	for name, end := range map[string]func(*TransportClient, *slowFactsCollector, context.CancelFunc){
 		"disconnect": func(c *TransportClient, _ *slowFactsCollector, _ context.CancelFunc) {
@@ -141,7 +158,7 @@ func TestStartCompleteDNAPublish_PublishesNothingWhenItsWaitEnds(t *testing.T) {
 	}
 }
 
-// A connection that ends while its DNA is being collected stores and publishes
+// A connection that ends while PublishCurrentDNA collects stores and publishes
 // nothing of that collection.
 func TestPublishCurrentDNA_ConnectionEndsDuringCollection(t *testing.T) {
 	for name, end := range map[string]func(*TransportClient, context.CancelFunc){

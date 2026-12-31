@@ -441,9 +441,9 @@ func (c *TransportClient) announceReportOnlyLink(ctx context.Context) {
 }
 
 // StartDNAInventoryLoop is the out-only DNA loop: it publishes the host-fact
-// inventory now, once more when the collector's first slow collection has ended
-// (StartCompleteDNAPublish) and on every refresh interval, and applies nothing it
-// receives.
+// inventory now, again when the collector's first slow collection has ended if a
+// fragment differs by then (StartCompleteDNAPublish), and on every refresh
+// interval, and applies nothing it receives.
 // It returns a channel closed when the periodic loop has exited.
 func (c *TransportClient) StartDNAInventoryLoop(ctx context.Context) <-chan struct{} {
 	go func() {

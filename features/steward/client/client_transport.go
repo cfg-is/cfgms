@@ -3033,7 +3033,7 @@ func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[str
 	}
 
 	event := &cpTypes.Event{
-		ID:        fmt.Sprintf("evt_dna_%d", time.Now().UnixNano()),
+		ID:        newEventID("dna", time.Now()),
 		Type:      cpTypes.EventDNAChanged,
 		StewardID: stewardID,
 		TenantID:  tenantID,
@@ -3071,7 +3071,7 @@ func (c *TransportClient) publishConfigStatus(report *cpTypes.ConfigStatusReport
 	c.lastConfigMu.RUnlock()
 
 	event := &cpTypes.Event{
-		ID:        fmt.Sprintf("evt_cfg_%d", time.Now().UnixNano()),
+		ID:        newEventID("cfg", time.Now()),
 		Type:      cpTypes.EventConfigApplied,
 		StewardID: stewardID,
 		TenantID:  tenantID,
@@ -4372,7 +4372,7 @@ func (c *TransportClient) PublishUpgradeLifecycleEvent(ctx context.Context, even
 	}
 
 	return c.publishEventWithQueue(ctx, &cpTypes.Event{
-		ID:        fmt.Sprintf("evt_upg_lc_%d", time.Now().UnixNano()),
+		ID:        newEventID("upg_lc", time.Now()),
 		Type:      et,
 		StewardID: sid,
 		TenantID:  tid,
@@ -5314,18 +5314,15 @@ func (c *TransportClient) notifyObserveSweepTick(ctx context.Context) {
 	}
 }
 
-// observeSweepEventSeq is a monotonically increasing counter appended to
-// Tier-2 observe sweep event IDs. time.Now().UnixNano() alone can collide
-// when checkAndTriggerObserveSweep fires in tight succession under coarse
-// clock resolution (observed on Windows CI runners); the offline queue
-// de-duplicates events by ID, so a collision silently drops the later event.
-// The counter guarantees uniqueness independent of clock resolution.
-var observeSweepEventSeq atomic.Int64
+// eventSeq numbers the event IDs that newEventID makes in this process.
+var eventSeq atomic.Int64
 
-// newObserveSweepEventID builds a collision-resistant ID for a Tier-2 observe
-// sweep event from a nanosecond timestamp and a monotonic sequence number.
-func newObserveSweepEventID(nowUnixNano, seq int64) string {
-	return fmt.Sprintf("evt_obs_%d_%d", nowUnixNano, seq)
+// newEventID returns the ID of an event of the given kind made at the given time.
+// The offline queue drops an event whose ID it already holds, and two events can
+// be made within one tick of a coarse clock (seen on Windows CI runners). The
+// sequence number keeps their IDs apart, so the later event is not lost.
+func newEventID(kind string, at time.Time) string {
+	return fmt.Sprintf("evt_%s_%d_%d", kind, at.UnixNano(), eventSeq.Add(1))
 }
 
 // triggerObserveSweep publishes an EventObserveSweepRequest carrying the current
@@ -5353,7 +5350,7 @@ func (c *TransportClient) triggerObserveSweep(ctx context.Context) {
 	}
 
 	event := &cpTypes.Event{
-		ID:        newObserveSweepEventID(time.Now().UnixNano(), observeSweepEventSeq.Add(1)),
+		ID:        newEventID("obs", time.Now()),
 		Type:      cpTypes.EventObserveSweepRequest,
 		StewardID: sid,
 		TenantID:  tid,

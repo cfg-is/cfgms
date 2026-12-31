@@ -221,6 +221,10 @@ type ControllerService struct {
 	// SetTagStore following the late-wiring idiom; nil until wired.
 	tagStore *tagstore.Store
 
+	// tagsNodeLocal is set when tagStore holds only the tags that were set through this
+	// node of a deployment with several nodes (SetTagsNodeLocal).
+	tagsNodeLocal bool
+
 	// clockSkewWarnThreshold is the absolute clock offset above which
 	// RecordHeartbeat logs a warning (Issue #4539). Guarded by s.mu.
 	clockSkewWarnThreshold time.Duration
@@ -355,8 +359,13 @@ type StewardInfo struct {
 	// selectors) reads the stored DNA again while it is set and fails when that
 	// read fails; the stub is never stored over the unreadable record. Cleared
 	// when the steward's DNA is next synced to this node or a read of the
-	// stored DNA succeeds (rereadUnreadDNA).
+	// stored DNA succeeds (rereadUnreadDNA). recordedSteward sets it too, on a
+	// StewardInfo that is no registry entry and whose DNA it did not read.
 	dnaUnread bool
+
+	// recordOnly is set by recordedSteward on a StewardInfo that is no registry entry of
+	// this node: it comes from the steward's durable record.
+	recordOnly bool
 
 	// Tags holds the controller-assigned tags for this steward (Issue #3494).
 	// Populated only by ListFleetStewards; never by GetStewardInfo, so
@@ -1338,6 +1347,49 @@ func (s *ControllerService) stewardInfoChecked(ctx context.Context, stewardID st
 	copied.Metrics = copyMetrics(info.Metrics)
 	copied.HealthReasons = append([]business.HealthReasonRecord(nil), info.HealthReasons...)
 	return &copied, true, readErr
+}
+
+// configurationSteward returns the steward a configuration is resolved for: its entry on
+// this node (stewardInfoChecked) or, when there is none, what its durable record says of
+// it, so a node the steward never contacted resolves its configuration too. Nothing is
+// written to the registry. known is false for a steward with neither; a record that cannot
+// be read is an error, never an unknown steward.
+func (s *ControllerService) configurationSteward(ctx context.Context, stewardID string) (info *StewardInfo, known bool, err error) {
+	info, known, err = s.stewardInfoChecked(ctx, stewardID)
+	if known || err != nil {
+		return info, known, err
+	}
+	return s.recordedSteward(ctx, stewardID)
+}
+
+// recordedSteward builds the StewardInfo of a steward from its durable record alone. The
+// result carries no DNA and is marked dnaUnread, so a role selector reads the stored DNA
+// (stewardSelectorQuery) and callers that need only the tenant do not. A record without a
+// tenant does not say whose configuration the steward gets: known is false for it, as for a
+// steward without a record and for the empty ID of a tenant-only resolution, which a store
+// may refuse to look up.
+func (s *ControllerService) recordedSteward(ctx context.Context, stewardID string) (info *StewardInfo, known bool, err error) {
+	if s.stewardStore == nil || stewardID == "" {
+		return nil, false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, stewardTenantReadTimeout)
+	defer cancel()
+	rec, err := s.stewardStore.GetSteward(ctx, stewardID)
+	if errors.Is(err, business.ErrStewardNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		s.logger.Warn("Failed to read the durable record of a steward that has no entry on this node",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, false, fmt.Errorf("steward record: %w", errFleetSourcesUnreadable)
+	}
+	if rec == nil || rec.TenantID == "" {
+		return nil, false, nil
+	}
+	info = mergeStewardRecord(registryFacts{}, rec).stewardInfo(stewardID, nil)
+	info.dnaUnread, info.recordOnly = true, true
+	return info, true, nil
 }
 
 // TenantForDevice returns the tenant that owns deviceID, where a device ID is a
@@ -2669,6 +2721,26 @@ func (s *ControllerService) TagStore() *tagstore.Store {
 	return s.tagStore
 }
 
+// SetTagsNodeLocal says whether the tag store holds only the tags that were set through
+// this node, while other nodes of the deployment hold tags of their own. Role selection
+// (stewardTagsKnown) then does not take the store's answer for the tags of a steward that
+// has no registry entry on this node.
+func (s *ControllerService) SetTagsNodeLocal(nodeLocal bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.tagsNodeLocal = nodeLocal
+}
+
+// stewardTagsKnown reports whether a role that selects by tag can be decided for info on
+// this node. For a steward known only from its durable record it cannot when there is no
+// tag store or the store holds the tags of this node only: the steward's tags may have been
+// set through another node.
+func (s *ControllerService) stewardTagsKnown(info *StewardInfo) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return !info.recordOnly || (s.tagStore != nil && !s.tagsNodeLocal)
+}
+
 // liveStewardsSnapshot returns a copy-on-read snapshot of every steward
 // currently connected to this node's local control-plane registry. DNA is
 // deep-cloned and Metrics is shallow-copied under the read lock, so callers
@@ -2883,12 +2955,14 @@ func (s *ControllerService) stewardDNAUnread(stewardID string) bool {
 	return ok && entry.dnaUnread
 }
 
-// rereadUnreadDNA reads again the stored DNA of stewardID, whose registry
-// entry is marked dnaUnread. When the read succeeds the entry takes the stored
-// DNA (when a record exists), the mark is cleared and the entry's DNA is
-// returned; the record may have become readable again, or the steward synced
-// its DNA through another controller node. When it fails the mark stays and
-// the read fault is returned. A DNA sync that cleared the mark meanwhile wins.
+// rereadUnreadDNA reads the stored DNA of stewardID, whose StewardInfo is marked
+// dnaUnread. For a steward with no registry entry (recordedSteward) it returns
+// what is stored, nil when there is none. For one with an entry it is a second
+// read: when it succeeds the entry takes the stored DNA (when a record exists),
+// the mark is cleared and the entry's DNA is returned; the record may have
+// become readable again, or the steward synced its DNA through another
+// controller node. When it fails the mark stays and the fault is
+// returned. A DNA sync that cleared the mark meanwhile wins.
 func (s *ControllerService) rereadUnreadDNA(ctx context.Context, stewardID string) (*common.DNA, error) {
 	record, readOK := s.readLatestDNA(ctx, stewardID)
 	if !readOK {
@@ -2898,7 +2972,10 @@ func (s *ControllerService) rereadUnreadDNA(ctx context.Context, stewardID strin
 	defer s.mu.Unlock()
 	entry, ok := s.stewards[stewardID]
 	if !ok {
-		return nil, nil
+		if record == nil {
+			return nil, nil
+		}
+		return record.DNA, nil
 	}
 	if entry.dnaUnread {
 		if record != nil {

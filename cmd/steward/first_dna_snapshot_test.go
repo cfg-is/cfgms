@@ -43,7 +43,8 @@ import (
 	"github.com/cfgis/cfgms/pkg/transport/tenantqueue"
 )
 
-// dnaWait bounds every wait of these tests; none of them is expected to take it.
+// dnaWait bounds the waits of these tests, except the start of a steward, which has
+// lifecycleConnectBound. None of them is expected to take it.
 const dnaWait = 30 * time.Second
 
 const (

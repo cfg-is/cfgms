@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 )
 
 // The systemd part of the end-to-end launcher rollout tests, whose shared
@@ -80,11 +82,11 @@ func (s systemdTestService) start(t *testing.T, argv []string) {
 		_ = exec.Command(realSystemctl(), "daemon-reload").Run()        //nolint:gosec // test: fixed path and args
 		_ = exec.Command(realSystemctl(), "reset-failed", s.unit).Run() //nolint:gosec // test: fixed path, test unit name
 	})
-	if err := writeRegistrationFile(s.unitPath(), []byte(unit)); err != nil {
+	if err := writeServiceFile(s.unitPath(), []byte(unit)); err != nil {
 		t.Fatal(err)
 	}
 	for _, args := range [][]string{{"daemon-reload"}, {"start", s.unit}} {
-		if err := systemctlRun(context.Background(), realSystemctl(), args); err != nil {
+		if err := detachedjob.RunSystemctl(context.Background(), realSystemctl(), args...); err != nil {
 			t.Fatal(err)
 		}
 	}

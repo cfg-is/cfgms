@@ -313,12 +313,21 @@ func (s *windowsTestService) log(*testing.T) string {
 	}
 	if s.task != "" {
 		fmt.Fprintf(&b, "--- task %s ---\n%s\n", s.task,
-			commandOutput(schtasksPath(), "/Query", "/TN", s.task, "/V", "/FO", "LIST"))
+			commandOutput(systemTool("schtasks.exe"), "/Query", "/TN", s.task, "/V", "/FO", "LIST"))
 	}
 	fmt.Fprintf(&b, "--- Service Control Manager events ---\n%s\n", commandOutput(
-		filepath.Join(systemDirectory(), "wevtutil.exe"), "qe", "System",
+		systemTool("wevtutil.exe"), "qe", "System",
 		"/q:*[System[Provider[@Name='Service Control Manager']]]", "/c:8", "/rd:true", "/f:text"))
 	return b.String()
+}
+
+// systemTool is name in the Windows system directory.
+func systemTool(name string) string {
+	dir, err := windows.GetSystemDirectory()
+	if err != nil {
+		dir = `C:\Windows\System32`
+	}
+	return filepath.Join(dir, name)
 }
 
 // commandOutput runs a fixed system tool for the diagnostics, bounded to 20

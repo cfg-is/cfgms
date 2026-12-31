@@ -1242,6 +1242,9 @@ func newControllerService(cfg *config.Config, logger logging.Logger, storageMana
 	}
 	controllerService.SetRingConfig(cfg.EffectiveRings())
 
+	// The tag store is a SQLite file of this node, also in a cluster.
+	controllerService.SetTagsNodeLocal(cfg.HA.IsClusterMode())
+
 	// Issue #2542: Wire durable SQLite-backed tag store. Nil when SQLite is not
 	// configured (tags API degrades gracefully; SetTagStore is a no-op on nil).
 	tagStoreInstance := initializeTagStore(context.Background(), cfg, logger)

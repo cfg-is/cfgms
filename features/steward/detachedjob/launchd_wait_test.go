@@ -3,7 +3,7 @@
 
 //go:build !windows
 
-package launcherupdate
+package detachedjob
 
 import (
 	"context"
@@ -53,7 +53,7 @@ func (s *scriptedLaunchctl) requireCalls(t *testing.T, n int, argv ...string) {
 // still be loaded for a moment; the wait polls `launchctl print` until it
 // answers 113.
 func TestWaitJobGone_PollsPrintUntilNotLoaded(t *testing.T) {
-	l := &scriptedLaunchctl{t: t, codes: []int{0, 0, launchctlNotFound}}
+	l := &scriptedLaunchctl{t: t, codes: []int{0, 0, LaunchctlNotFound}}
 	if err := waitJobGone(context.Background(), l.run, "system/x", time.Second, time.Millisecond); err != nil {
 		t.Fatalf("waitJobGone: %v", err)
 	}
@@ -90,7 +90,7 @@ func TestBootstrapRetrying_RetriesInputOutputError(t *testing.T) {
 func TestBootstrapRetrying_GivesUpAfterAttempts(t *testing.T) {
 	l := &scriptedLaunchctl{t: t, codes: []int{launchctlIOError}}
 	err := bootstrapRetrying(context.Background(), l.run, "/L/x.plist", 3, time.Millisecond)
-	if launchctlExitCode(err) != launchctlIOError {
+	if LaunchctlExitCode(err) != launchctlIOError {
 		t.Fatalf("bootstrapRetrying = %v, want exit status 5", err)
 	}
 	l.requireCalls(t, 3, "bootstrap", "system", "/L/x.plist")
@@ -100,7 +100,7 @@ func TestBootstrapRetrying_GivesUpAfterAttempts(t *testing.T) {
 // at once.
 func TestBootstrapRetrying_OtherFailureIsNotRetried(t *testing.T) {
 	l := &scriptedLaunchctl{t: t, codes: []int{1}}
-	if err := bootstrapRetrying(context.Background(), l.run, "/L/x.plist", 4, time.Millisecond); launchctlExitCode(err) != 1 {
+	if err := bootstrapRetrying(context.Background(), l.run, "/L/x.plist", 4, time.Millisecond); LaunchctlExitCode(err) != 1 {
 		t.Fatalf("bootstrapRetrying = %v, want exit status 1", err)
 	}
 	l.requireCalls(t, 1, "bootstrap", "system", "/L/x.plist")

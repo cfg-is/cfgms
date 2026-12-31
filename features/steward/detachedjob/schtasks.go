@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 // Copyright 2026 CFGMS Contributors
 
-package launcherupdate
+package detachedjob
 
 import (
 	"bytes"
@@ -16,35 +16,35 @@ import (
 	"unicode/utf16"
 )
 
-// The schtasks.exe argument vectors, the guard task definition and its
-// verification that the Windows guard spawner (mechanism_windows.go) uses.
-// They are pure functions without a build tag so their exact output is tested
-// on every OS; only Windows executes them.
+// The schtasks.exe argument vectors, the Windows task definition and its
+// verification that the Windows operations (job_windows.go) use. They are pure
+// functions without a build tag so their exact output is tested on every OS;
+// only Windows executes them.
 
-// maxGuardExeLen keeps the guard path within MAX_PATH.
-const maxGuardExeLen = 259
+// maxWindowsExeLen keeps the executable path within MAX_PATH.
+const maxWindowsExeLen = 259
 
-// systemSID is the LocalSystem account the guard task runs as.
+// systemSID is the LocalSystem account the task runs as.
 const systemSID = "S-1-5-18"
 
-// guardTaskSecurityDescriptor lets only SYSTEM and Administrators read or
-// change the registered task.
-const guardTaskSecurityDescriptor = "D:(A;;FA;;;SY)(A;;FA;;;BA)"
+// taskSecurityDescriptor lets only SYSTEM and Administrators read or change
+// the registered task.
+const taskSecurityDescriptor = "D:(A;;FA;;;SY)(A;;FA;;;BA)"
 
-// guardTaskSDPattern is guardTaskSecurityDescriptor as an export may print
-// it: an owner and a group may be named, each SYSTEM or Administrators (by
-// alias or SID), and the DACL may be protected (P). The DACL itself must be
-// exactly the guard's: full access for SYSTEM and Administrators, nothing
-// else, and no SACL.
-var guardTaskSDPattern = regexp.MustCompile(`^(O:(SY|BA|S-1-5-18|S-1-5-32-544))?(G:(SY|BA|S-1-5-18|S-1-5-32-544))?D:P?\(A;;FA;;;SY\)\(A;;FA;;;BA\)$`)
+// taskSDPattern is taskSecurityDescriptor as an export may print it: an owner
+// and a group may be named, each SYSTEM or Administrators (by alias or SID),
+// and the DACL may be protected (P). The DACL itself must be exactly the
+// task's: full access for SYSTEM and Administrators, nothing else, and no
+// SACL.
+var taskSDPattern = regexp.MustCompile(`^(O:(SY|BA|S-1-5-18|S-1-5-32-544))?(G:(SY|BA|S-1-5-18|S-1-5-32-544))?D:P?\(A;;FA;;;SY\)\(A;;FA;;;BA\)$`)
 
 const taskSchemaNS = "http://schemas.microsoft.com/windows/2004/02/mit/task"
 
-// taskDefinition is the subset of the Task Scheduler 1.2 schema the guard task
-// uses. Its one trigger is a boot trigger: Spawn starts the task with /Run,
-// and Task Scheduler starts it again at boot for as long as the task stays
-// registered, which is while a launcher change is pending. The elements are in
-// the order `schtasks /Query /XML` exports them.
+// taskDefinition is the subset of the Task Scheduler 1.2 schema a job's task
+// uses. Its one trigger is a boot trigger: Start runs the task with /Run, and
+// Task Scheduler starts it again at boot for as long as the task stays
+// registered. The elements are in the order `schtasks /Query /XML` exports
+// them.
 type taskDefinition struct {
 	XMLName          xml.Name             `xml:"Task"`
 	Version          string               `xml:"version,attr"`
@@ -101,21 +101,21 @@ type taskExec struct {
 	Arguments string `xml:"Arguments"`
 }
 
-// guardTaskXML returns the guard task definition as UTF-16 LE with a byte
+// TaskXML returns the job's Windows task definition as UTF-16 LE with a byte
 // order mark, the encoding schtasks /Create /XML reads. It runs
-// `<stewardExe> launcher-guard` as SYSTEM at the highest run level, on demand
-// and at boot, on battery too, for at most 30 minutes, and never starts a
-// second instance. It has no RestartOnFailure setting, so Task Scheduler never
-// starts a guard again because it failed: a guard that exits with
-// GuardExitCannotRetry does not loop, and runs again only at the next boot or
-// steward start.
-func guardTaskXML(stewardExe string) ([]byte, error) {
+// `<Exe> <Subcommand>` as SYSTEM at the highest run level, on demand and at
+// boot, on battery too, for at most TimeLimit, and never starts a second
+// instance. It has no RestartOnFailure setting, so Task Scheduler never starts
+// the job again because it failed: a job that exits with an error does not
+// loop, and runs again only at the next boot or Start. The caller checks Exe
+// (ValidateWindowsExe); TaskXML only escapes it.
+func (j Job) TaskXML() ([]byte, error) {
 	task := taskDefinition{
 		Version: "1.2",
 		Xmlns:   taskSchemaNS,
 		RegistrationInfo: taskRegistrationInfo{
-			Description:        "CFGMS launcher guard (ADR-013 Amendment 1)",
-			SecurityDescriptor: guardTaskSecurityDescriptor,
+			Description:        j.taskDescription(),
+			SecurityDescriptor: taskSecurityDescriptor,
 		},
 		Triggers:   taskTriggers{Boot: taskBootTrigger{Enabled: "true"}},
 		Principals: taskPrincipals{Principal: taskPrincipal{ID: "Author", UserID: systemSID, RunLevel: "HighestAvailable"}},
@@ -127,13 +127,13 @@ func guardTaskXML(stewardExe string) ([]byte, error) {
 			StartWhenAvailable:         "false",
 			AllowStartOnDemand:         "true",
 			Enabled:                    "true",
-			ExecutionTimeLimit:         "PT30M",
+			ExecutionTimeLimit:         j.TimeLimit,
 		},
-		Actions: taskActions{Context: "Author", Exec: taskExec{Command: stewardExe, Arguments: GuardSubcommand}},
+		Actions: taskActions{Context: "Author", Exec: taskExec{Command: j.Exe, Arguments: j.Subcommand}},
 	}
 	body, err := xml.MarshalIndent(task, "", "  ")
 	if err != nil {
-		return nil, fmt.Errorf("launcherupdate: encode guard task: %w", err)
+		return nil, fmt.Errorf("detachedjob: encode task: %w", err)
 	}
 	doc := `<?xml version="1.0" encoding="UTF-16"?>` + "\r\n" + string(body) + "\r\n"
 	units := utf16.Encode([]rune(doc))
@@ -151,7 +151,7 @@ type xmlElem struct {
 }
 
 // taskReadBack is the registered task as `schtasks /Query /XML` prints it,
-// decoded so that anything besides the guard's own definition shows up:
+// decoded so that anything besides the job's own definition shows up:
 // the security descriptor, every principal, every action, every trigger, the
 // instance policy, a restart setting and every unknown element.
 type taskReadBack struct {
@@ -185,28 +185,28 @@ type taskReadBack struct {
 	Any []xmlElem `xml:",any"`
 }
 
-// verifyGuardTask checks the `schtasks /Query /TN <task> /XML` output. The
-// task must be a Task Scheduler task with exactly one principal, SYSTEM, one
-// action, an Exec of exactly `<stewardExe> launcher-guard` in that
+// VerifyTaskXML checks the `schtasks /Query /TN <task> /XML` output against
+// the job. The task must be a Task Scheduler task with exactly one principal,
+// SYSTEM, one action, an Exec of exactly `<Exe> <Subcommand>` in that
 // principal's context, one enabled boot trigger and no other trigger, the
-// IgnoreNew instance policy, no RestartOnFailure setting, the guard's
-// security descriptor (checkTaskSecurityDescriptor), no unknown element and
-// nothing after the document.
-func verifyGuardTask(out []byte, stewardExe string) error {
+// IgnoreNew instance policy, no RestartOnFailure setting, the job's security
+// descriptor (checkTaskSecurityDescriptor), no unknown element and nothing
+// after the document.
+func (j Job) VerifyTaskXML(out []byte) error {
 	var task taskReadBack
-	if err := decodeTaskReadBack(decodeSchtasksText(out), &task); err != nil {
-		return fmt.Errorf("launcherupdate: read registered guard task: %w", err)
+	if err := decodeTaskReadBack(DecodeTaskText(out), &task); err != nil {
+		return fmt.Errorf("detachedjob: read registered task: %w", err)
 	}
 	if err := checkTaskShape(&task); err != nil {
-		return fmt.Errorf("launcherupdate: registered guard task: %w", err)
+		return fmt.Errorf("detachedjob: registered task: %w", err)
 	}
 	p := task.Principals.Principal[0]
 	if !isSystemAccount(p.UserID) || task.Actions.Context != p.ID {
-		return fmt.Errorf("launcherupdate: registered guard task runs as %q (context %q), not SYSTEM", p.UserID, task.Actions.Context)
+		return fmt.Errorf("detachedjob: registered task runs as %q (context %q), not SYSTEM", p.UserID, task.Actions.Context)
 	}
 	e := task.Actions.Exec[0]
-	if !sameGuardCommand(e.Command, stewardExe) || e.Arguments != GuardSubcommand || len(e.Any) != 0 {
-		return fmt.Errorf("launcherupdate: registered guard task runs %q %q, not the guard", e.Command, e.Arguments)
+	if !sameCommand(e.Command, j.Exe) || e.Arguments != j.Subcommand || len(e.Any) != 0 {
+		return fmt.Errorf("detachedjob: registered task runs %q %q, not %q %q", e.Command, e.Arguments, j.Exe, j.Subcommand)
 	}
 	return nil
 }
@@ -217,14 +217,14 @@ func isSystemAccount(userID string) bool {
 	return userID == systemSID || accountNameIsSystem(userID)
 }
 
-// sameGuardCommand compares the exported command with the guard path: Windows
-// paths ignore case, and an export may quote the path.
-func sameGuardCommand(command, stewardExe string) bool {
+// sameCommand compares the exported command with the job's executable:
+// Windows paths ignore case, and an export may quote the path.
+func sameCommand(command, exe string) bool {
 	c := strings.TrimSpace(command)
 	if len(c) >= 2 && c[0] == '"' && c[len(c)-1] == '"' {
 		c = c[1 : len(c)-1]
 	}
-	return strings.EqualFold(c, stewardExe)
+	return strings.EqualFold(c, exe)
 }
 
 // checkTaskShape refuses a document that is not exactly one Task in the Task
@@ -252,32 +252,32 @@ func checkTaskShape(task *taskReadBack) error {
 }
 
 // checkTaskSecurityDescriptor requires exactly one RegistrationInfo
-// SecurityDescriptor, and that it is guardTaskSecurityDescriptor
-// (guardTaskSDPattern): a registration that anyone else may read or change is
+// SecurityDescriptor, and that it is taskSecurityDescriptor
+// (taskSDPattern): a registration that anyone else may read or change is
 // refused.
 func checkTaskSecurityDescriptor(task *taskReadBack) error {
 	if task.RegistrationInfo == nil || len(task.RegistrationInfo.SecurityDescriptor) != 1 {
 		return errors.New("not exactly one security descriptor")
 	}
 	sd := strings.TrimSpace(task.RegistrationInfo.SecurityDescriptor[0])
-	if !guardTaskSDPattern.MatchString(sd) {
-		return fmt.Errorf("security descriptor %q, not %q", sd, guardTaskSecurityDescriptor)
+	if !taskSDPattern.MatchString(sd) {
+		return fmt.Errorf("security descriptor %q, not %q", sd, taskSecurityDescriptor)
 	}
 	return nil
 }
 
 // checkTaskSettings refuses a RestartOnFailure setting, which would start a
-// failed guard again, and any instance policy but IgnoreNew (an export may
-// leave it out, as it is the default): Spawn runs a registration that
-// verifies while a guard may run from it already, and only IgnoreNew makes
-// that run a no-op. StopExisting would end that guard, Parallel and Queue
-// would run a second one.
+// failed job again, and any instance policy but IgnoreNew (an export may
+// leave it out, as it is the default): Start may run a registration that
+// verifies while the job runs from it already, and only IgnoreNew makes that
+// run a no-op. StopExisting would end that instance, Parallel and Queue would
+// run a second one.
 func checkTaskSettings(task *taskReadBack) error {
 	if task.Settings == nil {
 		return nil
 	}
 	if task.Settings.RestartOnFailure != nil {
-		return errors.New("a RestartOnFailure setting would restart a failed guard")
+		return errors.New("a RestartOnFailure setting would restart a failed job")
 	}
 	if policy := strings.TrimSpace(task.Settings.MultipleInstancesPolicy); policy != "" && policy != "IgnoreNew" {
 		return fmt.Errorf("instance policy %q, not IgnoreNew", policy)
@@ -341,10 +341,11 @@ func ignorableToken(tok xml.Token) bool {
 	return false
 }
 
-// decodeSchtasksText returns out as UTF-8: UTF-16 LE (with a byte order mark,
-// or recognised by its zero high bytes) is decoded; anything else is taken as
-// it is (the guard path is ASCII, so an 8-bit code page reads the same).
-func decodeSchtasksText(out []byte) []byte {
+// DecodeTaskText returns schtasks output as UTF-8: UTF-16 LE (with a byte
+// order mark, or recognised by its zero high bytes) is decoded; anything else
+// is taken as it is (an executable path that passes ValidateWindowsExe is
+// ASCII, so an 8-bit code page reads the same).
+func DecodeTaskText(out []byte) []byte {
 	hasBOM := len(out) >= 2 && out[0] == 0xFF && out[1] == 0xFE
 	looksUTF16 := len(out) >= 2 && out[0] != 0 && out[1] == 0
 	if !hasBOM && !looksUTF16 {
@@ -384,7 +385,7 @@ func schtasksQueryXMLArgs(taskName string) []string {
 }
 
 // schtasksRunArgs starts the task now. It has no /I: /I runs the task
-// ignoring its constraints, and with it Task Scheduler starts a second guard
+// ignoring its constraints, and with it Task Scheduler starts a second instance
 // beside one it already runs instead of keeping to the task's IgnoreNew
 // instance policy. The task has no condition that /I would be needed for (it
 // runs on battery and allows a start on demand).
@@ -397,43 +398,42 @@ func schtasksEndArgs(taskName string) []string {
 	return []string{"/End", "/TN", taskName}
 }
 
-// validateWindowsGuardExe accepts only a clean absolute path strictly below
-// <root>\versions\ made of the characters [A-Za-z0-9 ._+:()-] and the path
-// separator (a colon only after the drive letter), within MAX_PATH. The
-// allowlist keeps quotes, percent signs (Task Scheduler expands environment
-// variables), XML-special and non-ASCII characters and alternate data streams
-// out of the task. The prefix compare ignores case because Windows
-// paths do; the spawner using it is Windows-only.
-func validateWindowsGuardExe(root, exe string) error {
-	if root == "" || !filepath.IsAbs(exe) || filepath.Clean(exe) != exe {
-		return fmt.Errorf("launcherupdate: guard executable must be a clean absolute path: %q", exe)
+// ValidateWindowsExe accepts only a clean absolute path strictly below base
+// made of the characters [A-Za-z0-9 ._+:()-] and the path separator (a colon
+// only after the drive letter), within MAX_PATH. The allowlist keeps quotes,
+// percent signs (Task Scheduler expands environment variables), XML-special
+// and non-ASCII characters and alternate data streams out of the task. The
+// prefix compare ignores case because Windows paths do.
+func ValidateWindowsExe(base, exe string) error {
+	if !filepath.IsAbs(base) || !filepath.IsAbs(exe) || filepath.Clean(exe) != exe {
+		return fmt.Errorf("detachedjob: executable must be a clean absolute path: %q", exe)
 	}
-	if err := checkGuardPathChars(exe); err != nil {
+	if err := checkWindowsPathChars(exe); err != nil {
 		return err
 	}
-	prefix := filepath.Join(root, "versions") + string(filepath.Separator)
+	prefix := filepath.Clean(base) + string(filepath.Separator)
 	if len(exe) <= len(prefix) || !strings.EqualFold(exe[:len(prefix)], prefix) {
-		return fmt.Errorf("launcherupdate: guard executable is not under %s: %q", prefix, exe)
+		return fmt.Errorf("detachedjob: executable is not under %s: %q", prefix, exe)
 	}
-	if len(exe) > maxGuardExeLen {
-		return fmt.Errorf("launcherupdate: guard executable path is too long: %q", exe)
+	if len(exe) > maxWindowsExeLen {
+		return fmt.Errorf("detachedjob: executable path is too long: %q", exe)
 	}
 	return nil
 }
 
-// checkGuardPathChars refuses a character outside the allowlist, and a ':'
+// checkWindowsPathChars refuses a character outside the allowlist, and a ':'
 // anywhere but after the drive letter (elsewhere it names an alternate data
 // stream or is not a path at all).
-func checkGuardPathChars(exe string) error {
+func checkWindowsPathChars(exe string) error {
 	for i, r := range exe {
-		if !guardPathRune(r) || (r == ':' && i != 1) {
-			return fmt.Errorf("launcherupdate: guard executable path contains %q at %d: %q", r, i, exe)
+		if !windowsPathRune(r) || (r == ':' && i != 1) {
+			return fmt.Errorf("detachedjob: executable path contains %q at %d: %q", r, i, exe)
 		}
 	}
 	return nil
 }
 
-func guardPathRune(r rune) bool {
+func windowsPathRune(r rune) bool {
 	switch {
 	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
 		return true

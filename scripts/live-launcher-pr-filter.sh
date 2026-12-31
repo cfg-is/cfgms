@@ -37,7 +37,8 @@
 # request. Each entry names code the live tests exercise:
 #
 #   - the real service managers (systemd, launchd, SCM), the guard, the
-#     launcher placement and rollback: features/steward/launcherupdate/
+#     launcher placement and rollback: features/steward/launcherupdate/ and
+#     features/steward/detachedjob/
 #   - the launcher program itself: cmd/cfgms-steward-launcher/
 #   - the steward install, uninstall and purge that write the production
 #     service definition: cmd/steward/service/, the full removal
@@ -72,6 +73,7 @@ set -uo pipefail
 
 ENTRIES=(
     features/steward/launcherupdate/
+    features/steward/detachedjob/
     cmd/cfgms-steward-launcher/
     cmd/steward/service/
     features/steward/removal/
