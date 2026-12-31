@@ -352,7 +352,7 @@ last reported running. Without `--to-version` the rollback targets that version.
 `--to-version` is needed when the record holds no version to go back to:
 
 - the controller knew no version of the steward when it created the record, or one that it does
-  not store: a version is stored only in the form `vX.Y.Z` or `vX.Y.Z-suffix`, with at most 64
+  not store: a version is stored only in the form `vX.Y.Z` or `vX.Y.Z-suffix`, with at most 63
   characters and no `..`;
 - the steward already ran the version that the upgrade dispatched;
 - the record was written by a controller release that did not store the previous version.
