@@ -11,8 +11,9 @@ import (
 	"unicode/utf8"
 )
 
-// AccountBindingOID is the CFGMS-private OID of the extension that binds a payload-signing
-// certificate to the account that owns it. Arc: 1.3.6.1.4.1.99999.1.4 — sibling to
+// AccountBindingOID is the CFGMS-private OID of the extension that binds a certificate to the
+// account that owns it: a payload-signing certificate, or a collected certificate without a
+// marker. Arc: 1.3.6.1.4.1.99999.1.4 — sibling to
 // AdminMarkerOID (.1.1), RootScopeMarkerOID (.1.2) and PayloadSigningMarkerOID (.1.3); see
 // AdminMarkerOID's NOTE on the placeholder PEN.
 //
@@ -57,7 +58,8 @@ func ValidateAccountBindingID(accountID string) error {
 // refuses an ID that could not be read back by AccountBindingFromCertificate, so a certificate
 // is never issued with a binding no verifier would accept.
 //
-// Use it alongside SetPayloadSigningMarker when issuing a payload-signing credential; the
+// Use it alongside SetPayloadSigningMarker when issuing a payload-signing credential, and
+// alone for an operator certificate without a marker. It gives no right by itself. The
 // restricted-caller rule of SetPayloadSigningMarker applies equally, because a binding naming
 // an account other than the requester's would let one operator sign as another.
 func SetAccountBinding(template *x509.Certificate, accountID string) error {
