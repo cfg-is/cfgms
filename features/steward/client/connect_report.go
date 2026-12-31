@@ -30,6 +30,10 @@ const (
 	// connectReportStopGrace is how long stop lets a report that is due be sent. A
 	// steward whose identity was refused disconnects right after the failed attempt.
 	connectReportStopGrace = 2 * time.Second
+	// connectReportNotNeededPause is the wait after "recorded": false. The controller needs
+	// no report of a steward that has connected, but does of one that an operator restores
+	// from another status before it ever connected.
+	connectReportNotNeededPause = time.Hour
 	// connectReportForbiddenPause and connectReportNoRoutePause are the waits after a
 	// controller that answers 403 or 404. The controller counts a 403 towards the
 	// failure limit of the source address, which a site shares. A 404 comes from a
@@ -200,13 +204,16 @@ func (r *connectReporter) deliver(report connectReport) (pause time.Duration, en
 		return 0, true
 	}
 
-	outcome, end, err := r.send(url, report)
+	outcome, recorded, err := r.send(url, report)
 	if r.ctx.Err() != nil {
 		return 0, true
 	}
 	if err == nil {
 		r.lastFailure = ""
-		return r.interval, end
+		if !recorded {
+			return connectReportNotNeededPause, false
+		}
+		return r.interval, false
 	}
 	if outcome != r.lastFailure {
 		r.lastFailure = outcome
@@ -232,8 +239,8 @@ var (
 func statusOutcome(code int) string { return fmt.Sprintf("status %d", code) }
 
 // send posts report to url. outcome names the kind of a failure and err describes
-// it. end is true when the controller needs no report from this client ("recorded": false).
-func (r *connectReporter) send(url string, report connectReport) (outcome string, end bool, err error) {
+// it. recorded is false without an error when the controller needs no report now.
+func (r *connectReporter) send(url string, report connectReport) (outcome string, recorded bool, err error) {
 	body, err := json.Marshal(report)
 	if err != nil {
 		return "encode", false, err
@@ -277,5 +284,5 @@ func (r *connectReporter) send(url string, report connectReport) (outcome string
 	if answer.Data.Recorded == nil {
 		return "response", false, fmt.Errorf("the controller's answer does not say whether the report was recorded")
 	}
-	return "", !*answer.Data.Recorded, nil
+	return "", *answer.Data.Recorded, nil
 }

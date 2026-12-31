@@ -39,6 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web Scripts view publishes a script version into your own tenant's library with one
   passkey tap: **Publish a script version**, or **Publish a new version of** a selected script.
   `cfg` is not needed.
+- Live questions no longer end with an error on every Windows device (Epic #6542): the steward passes
+  only flags that the osquery of the platform knows. `osquery-release bundle` refuses a binary that does not hold the name of each
+  flag the module passes.
+- In these cases a device has the outcome `not_available` with a reason, and no rows, because it
+  cannot tell the live fact (Epic #6542): `firewall_state` where Windows Security Center or macOS gives
+  no state, `security_products` where Windows Security Center names no product (it does not exist on
+  Windows Server), `disk_encryption` where Windows names no BitLocker volume, and on Linux `software`
+  without a dpkg or rpm package and `services` without a systemd service. A volume whose encryption
+  macOS cannot tell has an empty `encrypted`. The state of `security_products` on macOS is `unknown`
+  when osquery gives none. On Windows `network_interfaces` gives the name
+  of an adapter, not its index, `dns` gives the servers without the DNS suffixes, and `routes` gives
+  the gateway of an IPv4 route only for a default route.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a closed
   or risky table (97 tables, and more on one platform) or an unreviewed table is refused with the
@@ -338,6 +350,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The controller refuses an installer upload for any tenant but the root tenant with
+  `403 INSTALLER_UPLOAD_ROOT_ONLY` (Issue #7458). The public download serves only the root
+  tenant's installers, so such an upload was stored and never served. Listing, reading and
+  deleting what a tenant stored before still work.
 - The controller removes a historical DNA record of a device when it is older than 90 days, or when
   the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
   same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a

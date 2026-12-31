@@ -2344,12 +2344,25 @@ func (s *ControllerService) transitionOnConnect(stewardID string, to business.St
 // heartbeat, when the record's status durable is one that transitionOnConnect moves. A
 // steward that reconnects in a running process sends its first heartbeat only at the next
 // tick, and until then heartbeat.LostSweep would judge it by the time from before the
-// outage. A tampered record is left out: the restore check reads its last heartbeat.
+// outage. Of a tampered steward only the first connect is written, when the record holds no
+// heartbeat, so that a restore knows that it connected: the restore check reads the time of
+// the last heartbeat together with the reasons that heartbeat reported.
 func (s *ControllerService) recordConnect(stewardID string, durable business.StewardStatus) {
 	switch durable {
 	case business.StewardStatusRegistered, business.StewardStatusLost, business.StewardStatusActive:
 		s.persistHeartbeat(stewardID, "")
+	case business.StewardStatusTampered:
+		if s.holdsNoHeartbeat(stewardID) {
+			s.persistHeartbeat(stewardID, "")
+		}
 	}
+}
+
+// holdsNoHeartbeat reports whether the steward's durable record can be read and holds no
+// heartbeat time.
+func (s *ControllerService) holdsNoHeartbeat(stewardID string) bool {
+	rec, err := s.stewardStore.GetSteward(context.Background(), stewardID)
+	return err == nil && rec != nil && rec.LastHeartbeatAt.IsZero()
 }
 
 // durableStatus returns the status in the steward's durable record. A missing

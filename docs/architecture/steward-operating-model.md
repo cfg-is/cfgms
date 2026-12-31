@@ -1738,9 +1738,9 @@ The controller derives the state on every read: the shown status and the status
 of the durable record are both `registered`, and the record holds no heartbeat.
 An admitted control connection records a heartbeat, so the state ends by itself
 on every controller node. A re-admission keeps the recorded heartbeat, so it
-does not bring the state back. A connection of a [tampered](#tamper-alarm-and-the-latch)
-steward is not recorded as a heartbeat: a steward that was restored before its
-first heartbeat shows the state until its next heartbeat or connection.
+does not bring the state back. The first connection of a
+[tampered](#tamper-alarm-and-the-latch) steward is recorded too, so a restore
+does not bring it back either.
 
 **The reason.** When an attempt to open the control connection fails, the
 steward derives one `connection.*` code
@@ -1767,9 +1767,9 @@ steward's health reasons, so the REASONS column, `cfg steward status`, the web
 console and the API show it, with `connection.unknown` as long as none was
 reported. It is stored only while the steward has never connected: for any other
 steward whose report it accepts the controller answers `"recorded": false`, and
-that connection client sends no further report. The reason is hidden as soon as
-the connection is recorded, and the steward's next heartbeat replaces it in the
-record.
+that connection client waits an hour before it reports again. The reason is
+hidden as soon as the connection is recorded, and the steward's next heartbeat
+replaces it in the record.
 
 ### Approval Workflow
 

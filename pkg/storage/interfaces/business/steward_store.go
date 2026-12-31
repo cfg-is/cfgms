@@ -150,8 +150,8 @@ type StewardRecord struct {
 	LastSeen time.Time `json:"last_seen"`
 
 	// LastHeartbeatAt is the time of the last heartbeat or authenticated connect that a
-	// controller node recorded (UpdateHeartbeat). A connect of a tampered steward is not
-	// recorded.
+	// controller node recorded (UpdateHeartbeat). A connect of a tampered steward is
+	// recorded only while no time is held.
 	// Distinct from LastSeen: a steward may be visible (last_seen recent) without sending heartbeats.
 	LastHeartbeatAt time.Time `json:"last_heartbeat_at"`
 
@@ -225,9 +225,9 @@ type StewardRecord struct {
 }
 
 // NeverConnected reports whether the steward registered and has had no connection recorded
-// since: the record is registered and holds no LastHeartbeatAt. A connection
-// writes LastHeartbeatAt, except while the steward is tampered, and a re-admitted steward
-// keeps it. False for a nil record.
+// since: the record is registered and holds no LastHeartbeatAt. The first
+// connection writes LastHeartbeatAt, and a re-admitted steward keeps it. False for a nil
+// record.
 func (r *StewardRecord) NeverConnected() bool {
 	return r != nil && r.Status == StewardStatusRegistered && r.LastHeartbeatAt.IsZero()
 }

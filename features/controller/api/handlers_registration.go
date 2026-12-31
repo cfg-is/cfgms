@@ -2256,7 +2256,7 @@ const maxConnectionReportBodyBytes = 4 << 10
 
 // stewardConnectionReportResponse is the answer to a connection report, inside the success envelope.
 type stewardConnectionReportResponse struct {
-	// Recorded is false when the controller needs no further report.
+	// Recorded is false when the controller needs no report now.
 	Recorded bool `json:"recorded"`
 }
 

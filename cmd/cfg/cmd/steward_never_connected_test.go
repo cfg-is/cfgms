@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -152,6 +153,27 @@ func TestStewardNeverConnected_HostileText(t *testing.T) {
 			assert.NotContains(t, out, "\nforged")
 			assert.NotContains(t, out, "\nForged line:")
 		})
+	}
+}
+
+// The error lines name the device by its hostname and ID, which the terminal must not act on.
+func TestPrintStewardStatusResults_HostileNameInErrors(t *testing.T) {
+	const hostile = "x\x1b[2J\nforged"
+	failed, unreadable := StewardInfo{ID: "one" + hostile}, StewardInfo{ID: "two" + hostile}
+	var out string
+	errOut := captureStderr(t, func() {
+		out = captureStdout(t, func() {
+			printStewardStatusResults([]StewardInfo{failed, unreadable}, map[string]fanOutResult{
+				stewardKey(failed):     {Err: errors.New("no answer")},
+				stewardKey(unreadable): {Payload: json.RawMessage("{")},
+			})
+		})
+	})
+	assert.Contains(t, errOut, "error: "+sanitizeTerminal(stewardKey(failed))+": no answer\n")
+	assert.Contains(t, errOut, "error: "+sanitizeTerminal(stewardKey(unreadable))+": failed to parse result: ")
+	for _, text := range []string{out, errOut} {
+		assert.NotContains(t, text, "\x1b")
+		assert.NotContains(t, text, "\nforged")
 	}
 }
 

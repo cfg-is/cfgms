@@ -242,34 +242,27 @@ func TestConnectReport_ReportOnlyLink(t *testing.T) {
 	assert.Equal(t, cpTypes.ReasonCodeConnectionCertificateUntrusted, got.body.Code)
 }
 
-func TestConnectReport_ControllerEndsReporting(t *testing.T) {
-	s := newReportServer(t)
-	s.respond(http.StatusOK, answerNotRecorded)
-	c, _ := s.client(t, s.url, time.Millisecond)
-
-	c.connectReports.report(cpTypes.ReasonCodeConnectionNoAnswer, "controller.example.com:4433")
-	require.Eventually(t, func() bool { return ended(c.connectReports) }, 60*time.Second, 10*time.Millisecond)
-
-	c.connectReports.report(cpTypes.ReasonCodeConnectionFailed, "controller.example.com:4433")
-	assert.Nil(t, c.connectReports.take(), "no more reports from this client")
-	assert.Len(t, s.reports(), 1)
-}
-
-// A controller that refuses the caller, or has no such route, is asked again only after
-// a longer pause; other failures wait for the interval.
-func TestConnectReport_PauseAfterARefusal(t *testing.T) {
+// A controller that needs no report, refuses the caller or has no such route is asked
+// again only after a longer pause; after any other answer the interval holds.
+func TestConnectReport_PauseByAnswer(t *testing.T) {
 	s := newReportServer(t)
 	c, _ := s.client(t, s.url, time.Millisecond)
-	for status, want := range map[int]time.Duration{
-		http.StatusForbidden:           time.Hour,
-		http.StatusNotFound:            10 * time.Minute,
-		http.StatusTooManyRequests:     time.Millisecond,
-		http.StatusInternalServerError: time.Millisecond,
+	for name, tc := range map[string]struct {
+		status int
+		answer string
+		want   time.Duration
+	}{
+		"recorded":     {http.StatusOK, answerRecorded, time.Millisecond},
+		"not needed":   {http.StatusOK, answerNotRecorded, time.Hour},
+		"forbidden":    {http.StatusForbidden, "", time.Hour},
+		"no route":     {http.StatusNotFound, "", 10 * time.Minute},
+		"too soon":     {http.StatusTooManyRequests, "", time.Millisecond},
+		"server error": {http.StatusInternalServerError, "", time.Millisecond},
 	} {
-		s.respond(status, "")
+		s.respond(tc.status, tc.answer)
 		pause, end := c.connectReports.deliver(connectReport{Code: cpTypes.ReasonCodeConnectionNoAnswer})
-		assert.Equal(t, want, pause, "status %d", status)
-		assert.False(t, end, "status %d", status)
+		assert.Equal(t, tc.want, pause, name)
+		assert.False(t, end, name)
 	}
 }
 
@@ -294,9 +287,9 @@ func TestConnectReport_RedirectIsNotFollowed(t *testing.T) {
 	s.redirect(target.url)
 	c, _ := s.client(t, s.url, time.Millisecond)
 
-	_, end, err := c.connectReports.send(s.url+connectReportPath, connectReport{Code: cpTypes.ReasonCodeConnectionNoAnswer})
+	_, recorded, err := c.connectReports.send(s.url+connectReportPath, connectReport{Code: cpTypes.ReasonCodeConnectionNoAnswer})
 	assert.ErrorContains(t, err, "status 307")
-	assert.False(t, end)
+	assert.False(t, recorded)
 	assert.Empty(t, target.reports())
 }
 

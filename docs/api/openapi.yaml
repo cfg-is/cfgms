@@ -8370,6 +8370,8 @@ components:
         connected_at:
           type: string
           format: date-time
+          description: |
+            The zero time `0001-01-01T00:00:00Z` for a steward with `never_connected`.
         metrics:
           type: object
           additionalProperties: true

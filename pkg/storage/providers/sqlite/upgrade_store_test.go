@@ -524,3 +524,63 @@ func sameIDs(want, got []string) error {
 	}
 	return nil
 }
+
+// TestUpgradeStore_InitializeAddsPreviousVersion proves a database file whose
+// upgrade_records table has no previous_version column gains it on Initialize,
+// reads its old record with an empty previous version and stores a new one.
+func TestUpgradeStore_InitializeAddsPreviousVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "old_upgrades.db")
+	old, err := openDB(path)
+	require.NoError(t, err)
+	_, err = old.Exec(`
+CREATE TABLE upgrade_records (
+    id                       TEXT NOT NULL PRIMARY KEY,
+    steward_id               TEXT NOT NULL,
+    tenant_id                TEXT NOT NULL,
+    version                  TEXT NOT NULL,
+    platform                 TEXT NOT NULL,
+    arch                     TEXT NOT NULL,
+    sha256                   TEXT NOT NULL,
+    status                   TEXT NOT NULL,
+    initiated_by_subject     TEXT NOT NULL,
+    initiated_by_tenant      TEXT NOT NULL,
+    initiated_by_auth_method TEXT NOT NULL,
+    publisher                TEXT NOT NULL,
+    signature_digest         TEXT NOT NULL,
+    bundle_signature         BLOB NOT NULL,
+    created_at               TEXT NOT NULL,
+    operation_nonce          BLOB,
+    dispatched_at            TEXT NOT NULL,
+    completed_at             TEXT,
+    error_message            TEXT NOT NULL DEFAULT ''
+)`)
+	require.NoError(t, err)
+	_, err = old.Exec(`
+INSERT INTO upgrade_records (id, steward_id, tenant_id, version, platform, arch, sha256, status,
+    initiated_by_subject, initiated_by_tenant, initiated_by_auth_method,
+    publisher, signature_digest, bundle_signature, created_at, dispatched_at)
+VALUES ('old-upgrade', 'steward-old', 'tenant-old', 'v1.0.0', 'linux', 'amd64', 'abc', 'committed',
+    'operator', 'tenant-old', 'mtls', 'cfgms', 'sha256:cafe', x'cafe',
+    '2026-12-01T10:00:00Z', '2026-12-01T10:00:00Z')`)
+	require.NoError(t, err)
+	require.NoError(t, old.Close())
+
+	store, err := NewUpgradeStoreSQLFromDSN(path)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close() })
+	ctx := context.Background()
+	require.NoError(t, store.Initialize(ctx))
+	require.NoError(t, store.Initialize(ctx))
+
+	got, err := store.GetUpgrade(ctx, "old-upgrade")
+	require.NoError(t, err)
+	assert.Equal(t, "v1.0.0", got.Version)
+	assert.Empty(t, got.PreviousVersion)
+
+	rec := testUpgradeRecord("new-upgrade")
+	rec.PreviousVersion = "v1.0.0"
+	require.NoError(t, store.CreateUpgrade(ctx, rec))
+	got, err = store.GetUpgrade(ctx, "new-upgrade")
+	require.NoError(t, err)
+	assert.Equal(t, "v1.0.0", got.PreviousVersion)
+}

@@ -344,13 +344,15 @@ func selectedInstallerRoute(t *testing.T) selectedTenantRoute {
 	upload := do(http.MethodPut, signedInstallerPath(t, "/api/v1/installer/artifacts/linux/amd64?tenant=msp-sel", content, testInstallerVersion, "linux", "amd64"), content, server.handleUploadInstallerArtifact)
 	return selectedTenantRoute{
 		ops: map[string]selectedTenantOp{
-			"upload": {upload, http.StatusOK},
+			// The admitted caller passes the selected-tenant check; the upload is then
+			// refused because only the root tenant publishes installers.
+			"upload": {upload, http.StatusForbidden},
 			"get":    {do(http.MethodGet, "/api/v1/installer/artifacts/linux/amd64?tenant=msp-sel", nil, server.handleGetInstallerArtifact), http.StatusOK},
 			"list":   {do(http.MethodGet, "/api/v1/installer/artifacts?tenant=msp-sel", nil, server.handleListInstallerArtifacts), http.StatusOK},
 			"delete": {do(http.MethodDelete, "/api/v1/installer/artifacts/linux/amd64?tenant=msp-sel", nil, server.handleDeleteInstallerArtifact), http.StatusNoContent},
 		},
 		seed: func() string {
-			require.Equal(t, http.StatusOK, upload(certificateRootPrincipal()).Code)
+			putInstaller(t, store, "msp-sel", "linux-amd64", content)
 			sum := sha256.Sum256(content)
 			return hex.EncodeToString(sum[:])
 		},
@@ -546,7 +548,10 @@ func TestSelectedTenant_UnmarkedRootPrincipal_Refused(t *testing.T) {
 				ctl := op.call(certificateRootPrincipal())
 				require.Equal(t, op.admitted, ctl.Code, ctl.Body.String())
 				switch opName {
-				case "create", "upload":
+				case "upload":
+					assert.Contains(t, ctl.Body.String(), "INSTALLER_UPLOAD_ROOT_ONLY")
+					assert.Empty(t, route.stored(), "no installer is stored for a client tenant")
+				case "create":
 					assert.NotEmpty(t, route.stored(), "the admitted request writes the record")
 				case "delete":
 					assert.Empty(t, route.stored(), "the admitted request deletes the record")
