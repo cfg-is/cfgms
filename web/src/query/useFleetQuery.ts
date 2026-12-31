@@ -6,10 +6,10 @@
  *
  *   GET  /api/v1/query/kinds → useQueryKinds (the fact kinds this account may ask, the
  *                              operators, and the tables of its raw queries)
- *   POST /api/v1/query       → useFleetQuestion (Strong assurance with a presence tap)
+ *   POST /api/v1/query       → useFleetQuestion (Strong assurance)
  *   POST /api/v1/query/raw   → useFleetQuestion, for a question in SQL
  *
- * apiFetch and StepUpModal handle the presence tap and the tenant crossing. A
+ * apiFetch and StepUpModal handle the step-up and the tenant crossing. A
  * cancelled one comes back as the original 401, which is the 'cancelled' failure.
  *
  * Security A9.1: host names, cells and reasons come from devices. Every wire value
