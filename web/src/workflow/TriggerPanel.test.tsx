@@ -2379,7 +2379,7 @@ describe('TriggerPanel — edit sends exactly what it shows', () => {
     const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'clients' } }), {})
     expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent('All client tenants')
     expect(screen.getByTestId('trigger-runs-in-readonly-help')).toHaveTextContent(
-      'Where this trigger runs is kept as it is. To change it, use the Triggers page (All triggers in the workflow list)',
+      'Where this trigger runs is kept as it is. To change it, use the Triggers page (All triggers in the workflow list).',
     )
     expect(screen.queryByTestId('trigger-runs-in-select')).toBeNull()
     expect(await save(sent)).toEqual(expectedPut({ scope: { mode: 'clients' } }))
@@ -2392,6 +2392,8 @@ describe('TriggerPanel — edit sends exactly what it shows', () => {
     const { sent } = await openEdit(makeTrigger({ ...base, scope }), { tenantOptions: [], tenantsError: 'GET /api/v1/tenants — 500' })
     expect(screen.getByTestId('trigger-tenants-error')).toHaveTextContent('could not be listed')
     expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent(scope.mode === 'clients' ? 'All client tenants' : '1 tenant: client-1')
+    expect(screen.getByTestId('trigger-runs-in-readonly-help')).toHaveTextContent('it could not be read')
+    expect(screen.getByTestId('trigger-runs-in-readonly-help')).not.toHaveTextContent('Triggers page')
     expect(screen.queryByTestId('trigger-tenants-missing')).toBeNull()
     expect(await save(sent)).toEqual(expectedPut({ scope }))
   })
@@ -2415,6 +2417,7 @@ describe('TriggerPanel — edit sends exactly what it shows', () => {
   it('shows a mode the console does not know as sent, read-only, and sends it unchanged', async () => {
     const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'regions' } }), { tenantOptions: OPTS })
     expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent('regions')
+    expect(screen.getByTestId('trigger-runs-in-readonly-help')).toHaveTextContent(/^Where this trigger runs is kept as it is\.$/)
     expect(await save(sent)).toEqual(expectedPut({ scope: { mode: 'regions' } }))
   })
 
