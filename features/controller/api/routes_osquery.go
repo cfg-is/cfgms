@@ -20,4 +20,11 @@ func registerOsqueryRoutes(s *Server, api *mux.Router) {
 	// GET /osquery/catalog — list catalog ids and parameter schemas (Issue #5449).
 	osquery.Handle("/catalog",
 		s.requirePermission("osquery", "list-catalog")(http.HandlerFunc(s.handleOsqueryCatalog))).Methods("GET")
+
+	// POST /query and GET /query/kinds — questions about the fleet over fact kinds
+	// (Issue #6542). The roles of the account decide what it may ask.
+	api.Handle("/query",
+		s.requirePermission("osquery", "execute")(http.HandlerFunc(s.handleFleetQuery))).Methods("POST")
+	api.Handle("/query/kinds",
+		s.requirePermission("osquery", "list-catalog")(http.HandlerFunc(s.handleFleetQueryKinds))).Methods("GET")
 }

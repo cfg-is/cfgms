@@ -63,8 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cfg query-set`. Every role names a set (`query_set_id`, `minimal-technician` unless an
   operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
   and changing a role's set need a presence tap and are audited, changing a role's set needs
-  a justification, and automation can do none of them. The set is stored and managed now; the
-  query workspace that follows enforces it. `cfg query-set kinds` and
+  a justification, and automation can do none of them. The question route below enforces the fact
+  kinds of a set. `cfg query-set kinds` and
   `GET /api/v1/rbac/query-sets/kinds` also list the risky tables with their reasons.
 - Query limits. A role has a limit on the questions one holder may ask in a minute
   (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
@@ -72,8 +72,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   justification and an audit record, people only. Each new tenant gets the read-only role
   Tenant Agent (`agent-default` set, 600 per minute). `GET /api/v1/rbac/subjects/{id}/roles`
   and `cfg role assigned` show each role's set and limit. A query set is no longer created for
-  a tenant that does not exist. The limit is stored and managed now; the question service
-  that counts questions is the part that enforces it.
+  a tenant that does not exist. The question route below counts the questions and enforces the limit.
+- Questions about the fleet. `POST /api/v1/query` takes a fact kind, filters and a selector or
+  device ids, and answers with one entry and outcome for each device: stored facts without
+  contacting a steward, live facts from the connected ones. It enforces the fact kinds of the
+  query sets and the query limit of the caller's roles, and stores a `fleet.question` audit
+  record before anything is read or asked. `GET /api/v1/query/kinds` lists what the caller may
+  ask. People and agent accounts only. `POST /api/v1/osquery/query` does not use the sets or the
+  limit. The web page and `cfg` do not use the new routes yet.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such
@@ -607,6 +613,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
   failed at the step with "checkpoint could not be stored", because the controller's secret store
   does not take the name the checkpoint had.
+- A controller node answers the configuration reads of a steward that is attached to another node
+  (Issue #7477). A node that knew
+  a steward only from its durable record, for example because it is attached to another node,
+  answered `GET /api/v1/stewards/{id}/config` with 400 and the `reboot-window` routes of the steward
+  with 404, and left the role configs out of `/config/effective`. `GET
+  /api/v1/tenants/{tenant_id}/reboot-window` answers a caller of a tenant above it (below root),
+  who got 500. A steward that pulls its configuration from a node that has its record and no
+  registry entry is served too. For a steward without a registry entry on the node, these reads
+  fail with 500, and the pull with an error that leaves the steward's configuration in force, when
+  the node cannot know which cluster policies and role configs apply: no DNA attributes of the
+  steward are stored, or a role config that can apply to it selects by tag (`tag:` or `dna.tags:`)
+  and the controller is a cluster or the node has no tag store.
 - A cancelled workflow run stays cancelled (Epic #6490). A run that was cancelled while it waited at
   an approval step continued when the approval was approved later. The cancel now closes the
   approval, which then takes no decision (`409`), and an approval that is still pending for a run
@@ -805,6 +823,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role selector needs cannot be read. The steward keeps its configuration in force and pulls again
   (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
   pull until that DNA can be read again or the steward syncs its DNA.
+
+- A Windows device without `wmic` reports the processor name, manufacturer, clock speed and core
+  counts and the total memory in its DNA (Epic #6542). On a Windows host with more than one
+  processor socket the core counts are the sum over all sockets, and with `wmic` the processor
+  manufacturer and the clock speed are no longer exchanged. With `wmic`, a comma in the
+  processor or BIOS texts or in the manufacturer or model of the computer no longer moves values into
+  other attributes. Windows and macOS devices report the
+  serial number of the machine (`system_serial_number`), and macOS devices the manufacturer
+  (`system_manufacturer`). `system_serial_number` is left out when it holds only
+  zeros or one of eight known placeholder texts of firmware, such as "To Be Filled By O.E.M.".
 
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
   heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry

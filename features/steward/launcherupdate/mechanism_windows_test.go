@@ -6,10 +6,12 @@
 package launcherupdate
 
 import (
+	"bytes"
 	"context"
+	"encoding/xml"
 	"fmt"
+	"io"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -19,7 +21,15 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 )
+
+// testTask is the guard job under the task name name, for the operations that
+// need the name only.
+func testTask(name string) detachedjob.Job {
+	return windowsGuardSpawner{taskName: name}.job("")
+}
 
 // These tests drive the real Service Control Manager and Task Scheduler. They
 // always use throwaway names, never CFGMSSteward or \CFGMS\LauncherGuard, so a
@@ -36,18 +46,10 @@ func TestWindowsProductionMechanismNames(t *testing.T) {
 	assert.Equal(t, `\CFGMS\LauncherGuard`, s.taskName)
 	assert.Equal(t, DefaultPaths().Root, s.root)
 
-	reg, ok := defaultGuardRegistration().(windowsTaskRegistration)
+	reg, ok := defaultGuardRegistration().(jobRegistration)
 	require.True(t, ok, "the production guard removes its task registration")
-	assert.Equal(t, `\CFGMS\LauncherGuard`, reg.taskName)
-	assert.Equal(t, `C:\Program Files\CFGMS\launchers\guard-task.xml`, reg.definitionPath)
-}
-
-func TestWindowsSchtasksPath(t *testing.T) {
-	ciReportOnFailure(t)
-	sysDir, err := windows.GetSystemDirectory()
-	mustNoError(t, err)
-	assert.Equal(t, filepath.Join(sysDir, "schtasks.exe"), schtasksPath())
-	mustNoError(t, requireRegularFile(schtasksPath()))
+	assert.Equal(t, `\CFGMS\LauncherGuard`, reg.job.WindowsTask)
+	assert.Equal(t, `C:\Program Files\CFGMS\launchers\guard-task.xml`, reg.job.TaskDefinitionPath)
 }
 
 // longTempDir is t.TempDir with 8.3 short names (RUNNER~1) expanded, so the
@@ -69,7 +71,7 @@ func TestRealWindowsStopGuard_UnregisteredTaskIsNotAnError(t *testing.T) {
 	ciReportOnFailure(t)
 	requireElevated(t)
 	name := fmt.Sprintf(`\CFGMSLauncherGuardTest_none_%d_%d`, os.Getpid(), time.Now().UnixNano())
-	assert.False(t, guardTaskRegistered(name))
+	assert.False(t, testTask(name).Registered())
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	mustNoError(t, windowsGuardSpawner{taskName: name, root: t.TempDir()}.stop(ctx))
@@ -223,14 +225,12 @@ func throwawayTask(t *testing.T, release, helperExe string) string {
 		_ = os.WriteFile(release, []byte("release"), 0o600)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
-		if guardTaskRegistered(name) {
-			// /End fails for a task that is not running; the delete decides.
-			_ = runSchtasks(ctx, schtasksPath(), schtasksEndArgs(name))
-		}
-		if err := unregisterGuardTask(ctx, schtasksPath(), name); err != nil {
+		// /End fails for a task that is not running; the delete decides.
+		testTask(name).Stop(ctx)
+		if err := testTask(name).Delete(ctx); err != nil {
 			t.Errorf("delete throwaway task: %v", err)
 		}
-		assert.False(t, guardTaskRegistered(name), "the task is gone after cleanup")
+		assert.False(t, testTask(name).Registered(), "the task is gone after cleanup")
 		if helperExe != "" {
 			removeWhenNotRunning(t, helperExe, 30*time.Second)
 		}
@@ -280,18 +280,24 @@ func TestRealWindowsGuardSpawner_RunsGuardAsSystem(t *testing.T) {
 	defer cancel()
 	mustNoError(t, sp.Spawn(ctx, exe))
 	assert.Equal(t, "S-1-5-18", waitForFile(t, ran, 60*time.Second), "the guard runs as LocalSystem")
-	assert.True(t, guardTaskRegistered(sp.taskName))
-	// #nosec G204 -- fixed schtasks argv, test task name
-	def, err := exec.Command(schtasksPath(), schtasksQueryXMLArgs(sp.taskName)...).Output()
+	assert.True(t, testTask(sp.taskName).Registered())
+	def, err := sp.job(exe).RegisteredTaskXML(ctx)
 	mustNoError(t, err)
-	mustNoError(t, verifyGuardTask(def, exe), "the registered task runs the guard as SYSTEM")
+	mustNoError(t, sp.job(exe).VerifyTaskXML(def), "the registered task runs the guard as SYSTEM")
 	for _, want := range []string{"IgnoreNew", "PT30M"} {
-		assert.Contains(t, string(decodeSchtasksText(def)), want)
+		assert.Contains(t, string(detachedjob.DecodeTaskText(def)), want)
 	}
 	// Windows exports the boot trigger as an empty element (<BootTrigger />),
 	// so the test decodes the export instead of matching its text.
-	var exported taskReadBack
-	mustNoError(t, decodeTaskReadBack(decodeSchtasksText(def), &exported))
+	var exported struct {
+		Triggers *struct {
+			Boot []struct{} `xml:"BootTrigger"`
+		} `xml:"Triggers"`
+	}
+	d := xml.NewDecoder(bytes.NewReader(detachedjob.DecodeTaskText(def)))
+	// The text is UTF-8 by now, whatever its declaration names.
+	d.CharsetReader = func(_ string, r io.Reader) (io.Reader, error) { return r, nil }
+	mustNoError(t, d.Decode(&exported))
 	require.NotNil(t, exported.Triggers, "the registered task has triggers")
 	assert.Len(t, exported.Triggers.Boot, 1, "the registered task starts at boot")
 
@@ -316,7 +322,7 @@ func TestRealWindowsGuardSpawner_RunsGuardAsSystem(t *testing.T) {
 	held, err := guardLockHeld(ctx, Paths{Root: root})
 	mustNoError(t, err)
 	assert.False(t, held, "no guard holds guard.lock after stopGuardTask")
-	assert.False(t, guardTaskRegistered(sp.taskName))
+	assert.False(t, testTask(sp.taskName).Registered())
 	assert.True(t, fileGone(guardTaskDefinitionPath(Paths{Root: root})), "the task definition file is removed")
 }
 
@@ -338,10 +344,9 @@ func TestRealWindowsGuardSpawner_ExePathWithSpace(t *testing.T) {
 	defer cancel()
 	mustNoError(t, sp.Spawn(ctx, exe))
 	assert.Equal(t, "S-1-5-18", waitForFile(t, filepath.Join(filepath.Dir(exe), guardRanFile), 60*time.Second))
-	// #nosec G204 -- fixed schtasks argv, test task name
-	def, err := exec.Command(schtasksPath(), schtasksQueryXMLArgs(sp.taskName)...).Output()
+	def, err := sp.job(exe).RegisteredTaskXML(ctx)
 	mustNoError(t, err)
-	mustNoError(t, verifyGuardTask(def, exe), "the registered command is the path with its space")
+	mustNoError(t, sp.job(exe).VerifyTaskXML(def), "the registered command is the path with its space")
 }
 
 // TestRealWindowsGuardSpawner_GuardThatNeverStartsFails: when the task runs
@@ -367,10 +372,10 @@ func TestRealWindowsGuardSpawner_GuardThatNeverStartsFails(t *testing.T) {
 	defer cancel()
 	err := sp.Spawn(ctx, exe)
 	require.ErrorIs(t, err, ErrGuardNotStarted)
-	assert.True(t, guardTaskRegistered(sp.taskName), "the failed Spawn left its task registered")
+	assert.True(t, testTask(sp.taskName).Registered(), "the failed Spawn left its task registered")
 
 	mustNoError(t, sp.Withdraw(ctx))
-	assert.False(t, guardTaskRegistered(sp.taskName), "Withdraw deletes the task")
+	assert.False(t, testTask(sp.taskName).Registered(), "Withdraw deletes the task")
 	assert.True(t, fileGone(guardTaskDefinitionPath(Paths{Root: root})), "and its definition file")
 	var _ GuardWithdrawer = sp
 }
@@ -403,7 +408,7 @@ func TestRealWindowsGuardSpawner_UntrustedGuardExe_RegistersNothing(t *testing.T
 	} {
 		setDirSDDL(t, c.path, c.sddl)
 		require.ErrorIs(t, sp.Spawn(context.Background(), exe), ErrUntrustedDir, c.name)
-		assert.False(t, guardTaskRegistered(sp.taskName), "%s: no task is registered", c.name)
+		assert.False(t, testTask(sp.taskName).Registered(), "%s: no task is registered", c.name)
 		assert.True(t, fileGone(guardTaskDefinitionPath(p)), "%s: no task definition is written", c.name)
 		setDirSDDL(t, c.path, c.trusted)
 		mustNoError(t, checkGuardRegistrationTrusted(p, exe), "after %s was undone", c.name)
@@ -427,7 +432,7 @@ func TestRealWindowsGuardSpawner_UntrustedPreviousDir_RegistersNothing(t *testin
 
 	setDirSDDL(t, previous, trustedDirSDDL+"(A;OICI;0x1200a9;;;BU)")
 	require.ErrorIs(t, sp.Spawn(context.Background(), exe), ErrUntrustedDir, "launchers\\previous grants Users read")
-	assert.False(t, guardTaskRegistered(sp.taskName), "no task is registered")
+	assert.False(t, testTask(sp.taskName).Registered(), "no task is registered")
 	assert.True(t, fileGone(guardTaskDefinitionPath(p)), "no task definition is written")
 	setDirSDDL(t, previous, trustedDirSDDL)
 	mustNoError(t, checkGuardRegistrationTrusted(p, exe), "after launchers\\previous was trusted again")
@@ -485,7 +490,7 @@ func TestRealWindowsGuardSpawner_PreflightRefusesUntrustedGuardExe(t *testing.T)
 	staged, err := p.VersionDir("1.1.0")
 	mustNoError(t, err)
 	assert.True(t, fileGone(staged), "no candidate is staged")
-	assert.False(t, guardTaskRegistered(sp.taskName), "no task is registered")
+	assert.False(t, testTask(sp.taskName).Registered(), "no task is registered")
 }
 
 // TestWindowsStillServiceProcess: the service process is terminated only
