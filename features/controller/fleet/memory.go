@@ -4,6 +4,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"path"
 	"slices"
 	"strings"
@@ -23,8 +24,11 @@ func NewMemoryQuery(provider StewardProvider) *MemoryQuery {
 
 // Search returns all stewards matching the filter. Fields are AND-combined.
 // An empty filter returns all stewards.
-func (q *MemoryQuery) Search(_ context.Context, filter Filter) ([]StewardResult, error) {
-	all := q.provider.GetAllStewards()
+func (q *MemoryQuery) Search(ctx context.Context, filter Filter) ([]StewardResult, error) {
+	all, err := q.stewards(ctx, filter)
+	if err != nil {
+		return nil, err
+	}
 	named := namedBy(filter)
 	results := make([]StewardResult, 0, len(all))
 	for _, s := range all {
@@ -36,8 +40,11 @@ func (q *MemoryQuery) Search(_ context.Context, filter Filter) ([]StewardResult,
 }
 
 // Count returns the number of stewards matching the filter.
-func (q *MemoryQuery) Count(_ context.Context, filter Filter) (int, error) {
-	all := q.provider.GetAllStewards()
+func (q *MemoryQuery) Count(ctx context.Context, filter Filter) (int, error) {
+	all, err := q.stewards(ctx, filter)
+	if err != nil {
+		return 0, err
+	}
 	named := namedBy(filter)
 	count := 0
 	for _, s := range all {
@@ -46,6 +53,19 @@ func (q *MemoryQuery) Count(_ context.Context, filter Filter) (int, error) {
 		}
 	}
 	return count, nil
+}
+
+var errNoRecordedTenants = errors.New("the fleet source cannot tell the recorded tenants")
+
+func (q *MemoryQuery) stewards(ctx context.Context, filter Filter) ([]StewardData, error) {
+	if !filter.RecordedTenants {
+		return q.provider.GetAllStewards(), nil
+	}
+	provider, ok := q.provider.(RecordedTenantProvider)
+	if !ok {
+		return nil, errNoRecordedTenants
+	}
+	return provider.GetStewardsWithRecordedTenant(ctx)
 }
 
 // namedBy returns the check of a steward ID against the IDs of the filter, which holds for

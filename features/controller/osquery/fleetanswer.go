@@ -22,10 +22,10 @@ const (
 	DeviceAnswered     = "answered"      // the whole result (rows may be none)
 	DevicePartial      = "partial"       // rows, but not all of them
 	DeviceNotReached   = "not_reached"   // a live question, and the device is not connected
-	DeviceNotAvailable = "not_available" // its platform has no query for the kind, or the device cannot tell the fact
+	DeviceNotAvailable = "not_available" // its platform has no query for the kind or is not known, or the device cannot tell the fact
 	DeviceNoData       = "no_data"       // the controller has stored no such fact
 	DeviceFailed       = "failed"        // any other end without rows
-	DeviceRefused      = "refused"       // the asker may not ask the kind of this device
+	DeviceRefused      = "refused"       // the asker may not ask this of the device, or the query check refuses the raw query for it
 )
 
 var (

@@ -83,6 +83,7 @@ func ReviewOf(platform, table string) (TableReview, bool) {
 	review.NoName = slices.Clone(review.NoName)
 	review.NoRead = slices.Clone(review.NoRead)
 	review.Accepted = slices.Clone(review.Accepted)
+	review.Number = slices.Clone(review.Number)
 	return review, ok
 }
 
@@ -97,6 +98,30 @@ func TablesForPlatform(platform string) []string {
 		review, _ := reviewFor(platform, name)
 		return review.Verdict != VerdictSafe || !slices.Contains(tables[name].Platforms, platform)
 	})
+}
+
+// needsQuotes holds the columns of safe tables that SQLite reads as a keyword without
+// quotes, which a query may not have. A test finds one that is missing here.
+var needsQuotes = wordSet(`set`)
+
+// QueryColumns returns the columns that a query over the table may name on a platform
+// (a GOOS value), in the order of the schema. There are none where the table is not
+// safe or does not exist.
+func QueryColumns(platform, table string) []string {
+	tables, err := pinnedSchema()
+	review, _ := reviewFor(platform, table)
+	if err != nil || review.Verdict != VerdictSafe || !slices.Contains(tables[table].Platforms, platform) {
+		return nil
+	}
+	banned := namesOf(map[string]schemaTable{table: tables[table]}, platform).banned
+	var columns []string
+	for _, column := range tables[table].columnsOn(platform) {
+		name := strings.ToLower(column.Name)
+		if !banned[name] && !neverKeywords[name] && !needsQuotes[name] {
+			columns = append(columns, column.Name)
+		}
+	}
+	return columns
 }
 
 // ExistsOn returns the platforms (GOOS values) on which the schema has the table,
