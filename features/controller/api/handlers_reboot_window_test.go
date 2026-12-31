@@ -9,6 +9,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/gorilla/mux"
@@ -807,4 +809,45 @@ func TestPutStewardRebootWindow_UnparsableStoredConfig_5xxNoWrite(t *testing.T) 
 	after, err := server.rebootWindowConfigStore().GetConfig(ctx, key)
 	require.NoError(t, err)
 	assert.Equal(t, seeded, after.Data, "stored document must be unchanged")
+}
+
+// TestGetTenantRebootWindow_AncestorCallerGetsTenantAnswer: a caller of a tenant above the
+// target gets the target's own answer; the root tenant's access does not extend that far.
+func TestGetTenantRebootWindow_AncestorCallerGetsTenantAnswer(t *testing.T) {
+	server := setupTestServer(t)
+	seedTenantTree(t, server) // root > msp-a > client-1; root > msp-b
+	ctx := context.Background()
+	_, err := server.tenantManager.CreateTenant(ctx, &tenant.TenantRequest{ID: "site-1", ParentID: "client-1"})
+	require.NoError(t, err)
+	v, ok := testTenantStores.Load(server.tenantManager)
+	require.True(t, ok)
+	server.SetTenantStore(rebootWindowPathStore{path: v.(tenant.Store).GetTenantPath})
+
+	get := func(callerTenant string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/tenants/client-1/reboot-window", nil)
+		req.Header.Set("X-API-Key", NewEphemeralTestKey(t, server, []string{"reboot_window:read"}, callerTenant, ephemeralTTL))
+		return serveRequest(server, req)
+	}
+	put := httptest.NewRequest(http.MethodPut, "/api/v1/tenants/client-1/reboot-window",
+		strings.NewReader(`{"schedule_yaml":`+strconv.Quote(sampleScheduleYAML)+`,"tenant_default_timezone":"Europe/Paris"}`))
+	put.Header.Set("X-API-Key", NewEphemeralTestKey(t, server, []string{"reboot_window:override"}, "client-1", ephemeralTTL))
+	require.Equal(t, http.StatusOK, serveRequest(server, put).Code)
+
+	var own, ancestor rebootWindowResponse
+	ownRec := get("client-1")
+	require.Equal(t, http.StatusOK, ownRec.Code, ownRec.Body.String())
+	handlersstewardsCharData(t, ownRec, &own)
+	assert.Equal(t, "scheduled", own.Status)
+	assert.Equal(t, "Europe/Paris", own.TenantDefaultTimezone)
+	assert.NotEmpty(t, own.DeclaredScheduleYAML)
+	ancestorRec := get("msp-a")
+	require.Equal(t, http.StatusOK, ancestorRec.Code, ancestorRec.Body.String())
+	handlersstewardsCharData(t, ancestorRec, &ancestor)
+	assert.Equal(t, own, ancestor)
+
+	requireErrorCode(t, get("site-1"), http.StatusForbidden, "CROSS_TENANT_ACCESS_DENIED")
+	requireErrorCode(t, get("msp-b"), http.StatusForbidden, "CROSS_TENANT_ACCESS_DENIED")
+	// The route's tenant check admits a caller confined to the root tenant; the
+	// configuration service refuses it.
+	requireErrorCode(t, get(testRootTenantID), http.StatusInternalServerError, "INTERNAL_ERROR")
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
@@ -32,10 +33,12 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/service"
+	"github.com/cfgis/cfgms/features/controller/tagstore"
 	cfgcert "github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/config"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	dataplaneTypes "github.com/cfgis/cfgms/pkg/dataplane/types"
+	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -500,6 +503,59 @@ func TestHandleGRPC_NoConfigurationReturnsNotFound(t *testing.T) {
 	assert.Empty(t, stream.chunks, "no chunk may be sent when there is no configuration")
 	assert.Equal(t, 0, logger.WarnCount(), "no configuration is a normal state: no Warn")
 	assert.Equal(t, 0, logger.ErrorCount(), "no configuration is a normal state: no Error")
+}
+
+// A steward that pulls from a node that knows it only from its durable record, and does not
+// know its tags, is answered codes.Internal when a role of its tenant selects by tag.
+// codes.NotFound would make it drop the configuration in force.
+func TestHandleGRPC_UnknownTagsAreNotNotFound(t *testing.T) {
+	const stewardID = "steward-of-a-peer"
+	ctx := ctxkeys.WithSystem(context.Background())
+
+	storageManager := pkgtesting.SetupTestStorage(t)
+	require.NoError(t, storageManager.GetTenantStore().CreateTenant(ctx,
+		&business.TenantData{ID: "tenant-a", Name: "tenant-a", Status: business.TenantStatusActive}))
+	require.NoError(t, storageManager.GetStewardStore().RegisterSteward(ctx,
+		&business.StewardRecord{ID: stewardID, TenantID: "tenant-a", Status: business.StewardStatusActive}))
+	role, err := json.Marshal(map[string]interface{}{"name": "kiosk", "selector": "tag:kiosk", "fragment": stewardtypes.StewardConfig{}})
+	require.NoError(t, err)
+	require.NoError(t, storageManager.GetConfigStore().StoreConfig(ctx, &cfgconfig.ConfigEntry{
+		Key:  &cfgconfig.ConfigKey{TenantID: "tenant-a", Namespace: "role-policies", Name: "kiosk"},
+		Data: role, Format: cfgconfig.ConfigFormatJSON,
+	}))
+
+	dnaConfig := fleetStorage.DefaultConfig()
+	dnaConfig.DataDir = t.TempDir()
+	dnaStorage, err := fleetStorage.NewManager(dnaConfig, logging.NewNoopLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = dnaStorage.Close() })
+	osFragment, err := sdna.NewFragment("host:os", "test", sdna.MapState{"os": "linux"})
+	require.NoError(t, err)
+	require.NoError(t, dnaStorage.Store(ctx, stewardID, &common.DNA{Id: stewardID, Fragments: []*common.Fragment{osFragment}},
+		&fleetStorage.StoreOptions{TenantID: "tenant-a", Status: "active"}))
+	controllerSvc := service.NewControllerServiceWithStorage(logging.NewNoopLogger(), dnaStorage)
+	controllerSvc.SetStewardStore(storageManager.GetStewardStore())
+	tags, err := tagstore.NewFromDSN(filepath.Join(t.TempDir(), "tags.db"), logging.NewNoopLogger())
+	require.NoError(t, err)
+	require.NoError(t, tags.Initialize(ctx))
+	t.Cleanup(func() { _ = tags.Close() })
+	controllerSvc.SetTagStore(tags)
+	svc := service.NewConfigurationServiceV2(logging.NewNoopLogger(), storageManager, controllerSvc)
+	t.Cleanup(svc.Close)
+
+	ca := newTestCA(t)
+	h := NewConfigHandler(svc, logging.NewNoopLogger(), newTestSignerFromCA(t, ca)).WithControllerService(controllerSvc)
+	pull := func() (codes.Code, *testConfigStream) {
+		stream := &testConfigStream{}
+		return status.Code(h.HandleGRPC(peerContextWithCA(t, ca, stewardID), &transportpb.ConfigSyncRequest{StewardId: stewardID}, stream)), stream
+	}
+	code, _ := pull()
+	require.Equal(t, codes.NotFound, code, "precondition: with its tags known, the steward has no configuration")
+
+	controllerSvc.SetTagsNodeLocal(true)
+	code, stream := pull()
+	assert.Equal(t, codes.Internal, code)
+	assert.Empty(t, stream.chunks)
 }
 
 // TestHandleGRPC_UnknownStewardIsNotNotFound is the required test for Issue #7034:

@@ -3,7 +3,7 @@
 
 //go:build !windows
 
-package launcherupdate
+package detachedjob
 
 import (
 	"fmt"
@@ -12,26 +12,19 @@ import (
 	"syscall"
 )
 
-// checkTrustedDirs refuses a launcher root whose directories another account
-// could change: the root, versions/, launchers/ and launchers/previous must be real
-// directories (no symlink), owned by the process's effective uid (root in
-// production) and not writable by group or other. The guard checks them
-// before it acts, because it copies launchers/previous to the fixed path.
-func checkTrustedDirs(p Paths) error {
-	for _, dir := range trustedDirList(p) {
-		if err := checkTrustedDir(dir); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func checkTrustedDir(dir string) error {
+// CheckTrustedDir refuses a directory another account could change: it must be
+// a real directory (no symlink), owned by the process's effective uid (root in
+// production) and not writable by group or other.
+func CheckTrustedDir(dir string) error {
 	return checkTrustedPath(dir, fs.FileInfo.IsDir, "a directory")
 }
 
-// checkTrustedFile is checkTrustedDir for a regular file.
-func checkTrustedFile(path string) error {
+// CheckPrivateDir is CheckTrustedDir on POSIX: the owner and mode rules are
+// the same. On Windows it also refuses read access for other accounts.
+func CheckPrivateDir(dir string) error { return CheckTrustedDir(dir) }
+
+// CheckTrustedFile is CheckTrustedDir for a regular file.
+func CheckTrustedFile(path string) error {
 	return checkTrustedPath(path, func(i fs.FileInfo) bool { return i.Mode().IsRegular() }, "a regular file")
 }
 
@@ -59,12 +52,9 @@ func checkTrustedPath(path string, isKind func(fs.FileInfo) bool, kind string) e
 	return nil
 }
 
-// securePrivateDir needs nothing on POSIX: the directory is created 0755 by
-// the root-owned steward, and checkTrustedDirs checks owner and mode.
-func securePrivateDir(string) error { return nil }
-
-// openNoFollow makes an open fail on a symlink at the last path element.
-const openNoFollow = syscall.O_NOFOLLOW
+// SecurePrivateDir needs nothing on POSIX: the directory is created 0755 by
+// the root-owned caller, and CheckPrivateDir checks owner and mode.
+func SecurePrivateDir(string) error { return nil }
 
 // accountNameIsSystem is false off Windows: only the SID names SYSTEM.
 func accountNameIsSystem(string) bool { return false }

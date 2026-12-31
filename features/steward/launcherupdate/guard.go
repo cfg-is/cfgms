@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 	"github.com/cfgis/cfgms/pkg/atomicfile"
 )
 
@@ -45,7 +46,7 @@ const (
 
 // ErrUntrustedDir is returned when a launcher directory could be changed by
 // an account other than the one the guard runs as; the guard then does nothing.
-var ErrUntrustedDir = errors.New("launcherupdate: launcher directory is not trusted")
+var ErrUntrustedDir = detachedjob.ErrUntrustedDir
 
 // ErrGuardCannotRetry marks a guard failure that running the guard again at
 // once would only repeat: pending.json cannot be read, the launcher
