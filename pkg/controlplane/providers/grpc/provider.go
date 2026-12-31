@@ -1829,9 +1829,11 @@ func WithOnIdentityRejected(cb func(cause error)) option {
 // WithOnConnectFailure installs a callback invoked once for each failed attempt
 // to open the control stream (client mode), with a connection.* reason code of
 // pkg/controlplane/types and the address the attempt dialled. The end of an
-// opened stream before anything was received counts as a failed attempt. It is
-// not called for an attempt that Stop or Reconnect ended. It runs on the
-// goroutine that dials or receives, so it must not block.
+// opened stream before anything was received counts as a failed attempt. That is
+// also the end of a stream that the controller admitted and sent nothing on: the
+// client cannot tell the two apart. The controller records a report only of a
+// steward that has never connected. It is not called for an attempt that Stop or Reconnect ended. It runs on
+// the goroutine that dials or receives, so it must not block.
 func WithOnConnectFailure(cb func(code, address string)) option {
 	return func(p *Provider) { p.onConnectFailure = cb }
 }
