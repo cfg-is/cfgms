@@ -358,6 +358,37 @@ func TestRLSWritePolicy_StewardRunAndMove(t *testing.T) {
 	requireNamed(rlsWriteTenantB, 1)
 }
 
+// TestRLSWritePolicy_StewardRemovalAndMove runs CompareAndSetRemoval and
+// UpdateStewardTenant as a role that row-level security applies to.
+func TestRLSWritePolicy_StewardRemovalAndMove(t *testing.T) {
+	db := getTestDB(t)
+	defer func() { _ = db.Close() }()
+	ctx := context.Background()
+	require.NoError(t, NewDatabaseSchemas().CreateStewardRecordsTable(ctx, db))
+	id := "rls-steward-removal-" + rlsWriteTenantA
+	rlsSeedStewardRecord(t, db, id, rlsWriteTenantA)
+
+	probe, err := sql.Open("postgres", provisionRLSWriteProbeRole(t, db, []string{"steward_records"}))
+	require.NoError(t, err)
+	defer func() { _ = probe.Close() }()
+	store := &DatabaseStewardStore{db: probe}
+
+	stored, applied, err := store.CompareAndSetRemoval(ctx, id, 0, business.StewardRemoval{
+		ID: "exec-1", State: business.StewardRemovalPending, RequestedBy: "admin-1"})
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Equal(t, rlsWriteTenantA, stored.TenantID)
+
+	require.NoError(t, store.UpdateStewardTenant(ctx, id, rlsWriteTenantA, rlsWriteTenantB))
+	rec, err := (&DatabaseStewardStore{db: db}).GetSteward(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, rlsWriteTenantB, rec.TenantID)
+	require.NotNil(t, rec.Removal)
+	require.Equal(t, business.StewardRemovalCancelled, rec.Removal.State)
+	require.Equal(t, int64(2), rec.Removal.Revision)
+	require.Empty(t, rec.Removal.RequestedBy)
+}
+
 // TestRLSWritePolicy_StewardRecordsTenantMove_UnauthorizedRefused is the companion
 // to the IntentionallyAllowed test above and the acceptance-review remedy for
 // PR #4361: the identical cross-tenant move, issued by a session that never sets

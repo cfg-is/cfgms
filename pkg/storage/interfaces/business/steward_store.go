@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 )
@@ -100,13 +101,11 @@ const (
 // that only the registration-refresh flow (ADR-010 §3/§4) ends is not in it. The locked
 // state is, because such a steward must keep reporting; what it may receive is a separate
 // decision.
-func (s StewardStatus) MayConnect() bool {
-	switch s {
-	case StewardStatusRegistered, StewardStatusActive, StewardStatusLost, StewardStatusTampered:
-		return true
-	default:
-		return false
-	}
+func (s StewardStatus) MayConnect() bool { return slices.Contains(MayConnectStatuses(), s) }
+
+// MayConnectStatuses returns the states for which MayConnect is true.
+func MayConnectStatuses() []StewardStatus {
+	return []StewardStatus{StewardStatusRegistered, StewardStatusActive, StewardStatusLost, StewardStatusTampered}
 }
 
 // StewardRecord holds the durable fleet registration data for a single steward.
@@ -222,6 +221,11 @@ type StewardRecord struct {
 	// LastRun is the result of the latest configuration run the steward
 	// reported, or nil when none was recorded. Written only by RecordRun.
 	LastRun *StewardRunResult `json:"last_run,omitempty"`
+
+	// Removal is the requested removal of the agent, or nil when none was
+	// requested. After registration it is written only by CompareAndSetRemoval,
+	// UpdateStewardTenant and the two rebind methods.
+	Removal *StewardRemoval `json:"removal,omitempty"`
 }
 
 // NeverConnected reports whether the steward registered and has had no connection recorded
@@ -725,6 +729,17 @@ type StewardStore interface {
 	// exists. Read the result through GetSteward.
 	DeclareCapabilities(ctx context.Context, stewardID, connectionID string, c StewardCapabilityRecord) (applied bool, err error)
 
+	// CompareAndSetRemoval stores next as the steward's Removal only when the
+	// stored revision is expectRevision (0 when none is stored), evaluated
+	// atomically with the write. The stored removal has revision
+	// expectRevision+1 and the steward's tenant; next.Revision is ignored, and a
+	// next.TenantID that is set and is not the steward's is not applied. It touches
+	// only that field. It returns the stored removal with applied=true, or the
+	// present one (nil when none) with applied=false and a nil error. An invalid
+	// next (StewardRemoval.Validate) is an error and nothing is written. Returns
+	// ErrStewardNotFound if no record exists.
+	CompareAndSetRemoval(ctx context.Context, stewardID string, expectRevision int64, next StewardRemoval) (stored *StewardRemoval, applied bool, err error)
+
 	// RecordRun replaces the steward's LastRun with run, evaluated atomically
 	// with the write. It touches only that field (not last_seen). It returns
 	// applied=false with a nil error, leaving the record unchanged, when
@@ -749,7 +764,9 @@ type StewardStore interface {
 	// tenant already holds deviceID the call returns ErrStewardDeviceIDConflict
 	// and changes nothing. Returns ErrStewardNotFound if no record exists.
 	// Only the operator move-identity endpoint may call it; the repair path
-	// calls the compare-and-swap sibling RebindStewardIdentityIf instead.
+	// calls the compare-and-swap sibling RebindStewardIdentityIf instead. The
+	// same write ends an open or failed Removal as cancelled and drops a finished
+	// one (StewardRemoval.Rebound).
 	RebindStewardIdentity(ctx context.Context, stewardID, deviceID string, identityKeyPub []byte, keyProtectionLevel, keyAlgorithm string) error
 
 	// RebindStewardIdentityIf performs the same field replacement and clears the

@@ -284,6 +284,8 @@ Get information about a specific steward, including connection state and active 
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
+A steward with a requested removal of its agent carries [`removal`](#remote-removal-of-the-agent), here and in the list. A deregistered steward keeps it.
+
 #### GET /api/v1/stewards/{id}/dna
 
 Get DNA information for a specific steward. Every controller node answers with the DNA that was stored last for the steward, also a node the steward has never connected to.
@@ -1012,7 +1014,9 @@ whose signed `targets` are not exactly the addressed steward. A refused envelope
 The controller forwards the signed envelope to the steward unchanged and never re-signs or
 strips it. For a WebAuthn proof it also attaches `webauthn_manifest`, a CA-signed roster of
 the credentials authorized for that steward's tenant, so the steward can verify the
-assertion independently. Nonce single-use is enforced by the steward.
+assertion independently. Nonce single-use is enforced by the steward. For a
+[removal of the agent](#remote-removal-of-the-agent) the controller enforces it as well
+(`409 REMOVAL_SIGNATURE_NONCE_USED`).
 
 ### Steward Identity Clones
 
@@ -1396,6 +1400,135 @@ Result fields (one entry per matched steward):
 | 503 | `LIVE_QUERY_BUSY` | This node already answers 8 live queries; no steward was asked. Try again in a few seconds |
 | 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
 
+### Remote Removal of the Agent
+
+A person asks for the removal of the CFGMS agent from a device. The controller sends the signed
+command `steward.remove` only to a steward that declares the capability `remote_removal_v1`. The
+steward of this version does not declare it. For a steward without it the removal waits. Once the
+controller knows what the steward declares, `reason` says that the steward must be upgraded.
+
+#### POST /api/v1/stewards/{id}/removal
+
+**Required permission:** `steward:decommission`, at strong assurance.
+
+The request always carries a person's operator envelope over the action `steward.remove` for
+this steward (see [Signed Action Envelope](#signed-action-envelope)). The content to sign comes
+from `actions/prepare`, and the nonce, expiry and targets from
+`POST /api/v1/operator-payload/sign/begin` with selector `id:<steward id>`. The controller
+verifies the envelope before it writes anything.
+
+Body fields: `justification`, `nonce`, `expires_at`, `targets` and exactly one of `signature`
+or `webauthn`, with the rules of the [action routes](#post-apiv1stewardsidservicesnameactions).
+Another field is refused. The request counts against the same per-principal action budget.
+
+**One signature, one request.** The controller claims the envelope's `nonce` durably after it
+has verified the envelope and counted the request against the budget. A second request with the
+same nonce is `409 REMOVAL_SIGNATURE_NONCE_USED`, also when the first one failed after the claim:
+sign the removal again. The nonce records of removals and of run signatures are separate.
+
+The steward does not need to be connected. A request for a steward with an open removal joins it
+and starts its count of sends again, and one after a failed removal takes it up again under the
+same `id`. A request for a steward that may still connect and holds a `finished` removal starts no
+removal: it retires the steward's identity and returns that removal.
+
+Response `202`: `{"data": <removal>}`
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 400 | `INVALID_REQUEST`, `INVALID_TARGETS`, `MISSING_JUSTIFICATION`, `INVALID_JUSTIFICATION`, `MISSING_NONCE`, `INVALID_EXPIRES_AT`, `ENVELOPE_EXPIRED`, `ENVELOPE_TTL_EXCEEDED` | Malformed request |
+| 401 | | Below strong assurance (step-up challenge) or tenant-crossing challenge |
+| 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this removal |
+| 404 | `STEWARD_NOT_FOUND` | Steward unknown or outside the caller's tenant |
+| 409 | `STEWARD_RETIRED` | The steward's status admits no connection. When it was retired during the request and a command had gone out, the answer is `202` with the ended removal |
+| 409 | `REMOVAL_CONFLICT` | The stored removal kept changing, or the steward moved to another tenant during the request |
+| 409 | `REMOVAL_SIGNATURE_NONCE_USED` | The signature's nonce was used before |
+| 429 | `ACTION_BUDGET_EXCEEDED` | The action budget is used up |
+| 500 | `INTERNAL_ERROR` | The removal could not be recorded or read. It may be recorded: read the steward before the next request |
+| 503 | `SERVICE_UNAVAILABLE`, `MANIFEST_UNAVAILABLE` | No store or removal service, the nonce could not be checked, or no WebAuthn manifest for a locked steward. No removal is recorded |
+| 503 | `REMOVAL_RETIRE_FAILED` | The agent is removed, but its steward could not be retired. Request the removal again |
+
+#### The `removal` object
+
+`id`, `state`, `requested_at`, `requested_by`, `updated_at`, `sent_at`, `started_at`,
+`ended_at`, `reason` and `left` (what stays on the device). Unset fields are omitted.
+
+| `state` | Meaning |
+|---------|---------|
+| `pending` | No command is known to have reached the steward. The controller sends one when the steward connects |
+| `waiting_signature` | The steward is locked. A person has to send a signed request while it is connected |
+| `sent` | The command is sent, or it is not known whether it was delivered |
+| `started` | The device started the removal job |
+| `finished` | The job reported that the agent is removed. The controller retires the steward's identity |
+| `failed` | The removal did not finish; `reason` says why. A later `finished` report of the same removal replaces this state, as long as the report route still accepts the steward's certificate (it does not once the steward is deregistered or banned) |
+| `cancelled` | The removal ended and takes no report |
+
+A removal in `pending`, `waiting_signature`, `sent` or `started` is open. These end an open
+removal without the device's report:
+
+- `DELETE /api/v1/stewards/{id}`, `POST /api/v1/stewards/{id}/credentials/rotate`, a tamper ban,
+  the retirement of a locked copy that is linked to its old identity, and a move to another tenant.
+  When the controller knows that no command for the removal was sent it becomes `cancelled`.
+  Otherwise it becomes `failed`, and `reason` says that what happened on the device is not known.
+- A change of the steward's device identity (`identity/move`, the link of a locked copy, a tamper
+  repair). The removal becomes `cancelled`, also after a send, so that a report cannot retire the
+  machine that now holds the identity. The same change also makes a `failed` removal `cancelled`
+  and drops a `finished` one. It stays so when the controller undoes the change because a later
+  step failed: request the removal again.
+
+A connect acts on an open removal as follows:
+
+- An unlocked steward gets a `sent` command again after 1 minute without an answer, and a
+  `started` one after 15 minutes without a report.
+- A locked steward does not get the command again. A `sent` removal becomes `waiting_signature`
+  after 1 minute without an answer; a `started` one stays `started`.
+- After 10 sends since the last request, a connect that finds the answer overdue ends the
+  removal as `failed`.
+- When the answer is not overdue yet, the controller node that holds the connection looks once more
+  when it is. It looks once more after 1 minute when it is not known whether the steward supports
+  the removal, or when the send failed for another reason than a missing connection.
+
+Only a locked steward receives the person's proof. When a signed request cannot reach a locked
+steward, `reason` says to sign again while the device is connected. A failed or refused answer to
+a command older than the last one sent changes nothing.
+
+A change of state writes one audit event: `steward.removal_requested`, `_waiting_signature`,
+`_sent`, `_started`, `_finished`, `_failed` or `_cancelled`. `_sent` is written only after a
+command went out or may have gone out; a send that leaves the state as it was writes nothing, and
+a send that did not happen writes no `_sent` event. The actor is the person who asked, decommissioned, banned or moved;
+the steward for its answer or report; and the controller (`system`) otherwise. The event of a
+removal that a tenant move ended is in the source tenant. Each accepted request is also audited as
+`steward_action.request` with the justification and the signing credential.
+
+#### POST /api/v1/public/steward-removal-report
+
+The removal job on the device posts its outcome here. The steward's client certificate
+authorizes the request, and its common name names the steward. Requests are limited per source
+address (240 per minute).
+
+Body, at most 16 KiB, no other fields: `execution_id`, `outcome` (`finished` or `failed`),
+`reason` (required for `failed`, absent for `finished`; at most 1000 bytes) and `left` (at most 20
+notes of at most 300 bytes each). Text is UTF-8 without control characters and without invisible
+format characters (Unicode category `Cf`, among them those that change the text direction).
+
+For `finished` the controller deregisters the steward when its status still admits a connection,
+expires its open refresh requests, closes its connection and writes `steward.decommissioned` under
+the person who asked for the removal. A banned or already retired steward keeps its status.
+
+Sending the same report again is of use after a `5xx` or `429` answer, and for a short time after a
+`401`, `403` or `404`, which a rollout or a proxy can cause. It does not change another `4xx`.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 204 | | The outcome is recorded |
+| 400 | `INVALID_REPORT` | The body breaks the rules above |
+| 401 | `AUTHENTICATION_REQUIRED` | No client certificate |
+| 403 | `FORBIDDEN` | The certificate is revoked, or names no steward that may connect |
+| 409 | `UNKNOWN_REMOVAL` | `execution_id` is not the steward's removal, or that removal is `cancelled` |
+| 429 | | Over the per-source limit. The body is plain text, with a `Retry-After` header |
+| 503 | `SERVICE_UNAVAILABLE` | The report or the retirement could not be stored |
+
+Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
+
 ### Questions about the fleet
 
 A question names one fact kind and filters on its columns. It never carries SQL. A `stored`
@@ -1571,7 +1704,11 @@ re-implements canonicalization. The nonce, expiry and targets come from
 `POST /api/v1/operator-payload/sign/begin` with selector `id:<steward id>`, never from here.
 
 **Required permission:** `steward:service-control` for `target_kind` `service`,
-`steward:process-control` for `process`
+`steward:process-control` for `process`, `steward:decommission` for `steward`
+
+For `target_kind` `steward` the `action` is `remove` and `target_name` is the steward ID in the
+path ([Remote Removal of the Agent](#remote-removal-of-the-agent)). This kind also answers for a
+steward that is not connected.
 
 Response: `{"data": {"content": "<base64 canonical action content>", "shell": "steward-action"}}`
 

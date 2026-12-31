@@ -78,6 +78,7 @@ func (s *FlatFileStewardStore) readSteward(stewardID string) (*business.StewardR
 		return nil, fmt.Errorf("flatfile: failed to unmarshal steward record: %w", err)
 	}
 	record.LastRun = record.LastRun.ForTenant(record.TenantID)
+	record.Removal = record.Removal.ForTenant(record.TenantID)
 	return &record, nil
 }
 
@@ -119,6 +120,7 @@ func (s *FlatFileStewardStore) RegisterSteward(_ context.Context, record *busine
 	r := *record
 	r.Capabilities = record.Capabilities.Clone()
 	r.LastRun = record.LastRun.Clone()
+	r.Removal = business.RegisteredStewardRemoval(record)
 	r.RegisteredAt = now
 	r.LastSeen = now
 	if r.Status == "" {
@@ -283,6 +285,7 @@ func (s *FlatFileStewardStore) readAllStewards() ([]*business.StewardRecord, err
 			continue // skip malformed files
 		}
 		record.LastRun = record.LastRun.ForTenant(record.TenantID)
+		record.Removal = record.Removal.ForTenant(record.TenantID)
 		records = append(records, &record)
 	}
 	return records, nil
@@ -459,6 +462,30 @@ func (s *FlatFileStewardStore) RecordRun(_ context.Context, stewardID string, ru
 	return true, nil
 }
 
+// CompareAndSetRemoval replaces the steward's removal when the stored revision is
+// expectRevision; the compare and the write happen under one lock.
+func (s *FlatFileStewardStore) CompareAndSetRemoval(_ context.Context, stewardID string, expectRevision int64, next business.StewardRemoval) (*business.StewardRemoval, bool, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+
+	record, err := s.readSteward(stewardID)
+	if err != nil {
+		return nil, false, err
+	}
+	stored, applied, err := business.NextStewardRemoval(record.Removal, record.TenantID, expectRevision, next)
+	if err != nil {
+		return nil, false, fmt.Errorf("flatfile: %w", err)
+	}
+	if !applied {
+		return stored, false, nil
+	}
+	record.Removal = stored
+	if err := s.writeSteward(record); err != nil {
+		return nil, false, err
+	}
+	return stored, true, nil
+}
+
 // SetStewardProvenance replaces the steward's provenance baseline.
 func (s *FlatFileStewardStore) SetStewardProvenance(_ context.Context, stewardID, provenanceJSON string) error {
 	s.mutex.Lock()
@@ -502,24 +529,35 @@ func (s *FlatFileStewardStore) rebindLocked(stewardID string, expectedOldKey *[]
 	if expectedOldKey != nil && !bytes.Equal(record.IdentityKeyPub, *expectedOldKey) {
 		return business.ErrIdentityKeyChanged
 	}
-	if deviceID != "" {
-		all, err := s.readAllStewards()
-		if err != nil {
-			return fmt.Errorf("flatfile: failed to scan for device_id conflict: %w", err)
-		}
-		for _, r := range all {
-			if r.TenantID == record.TenantID && r.DeviceID == deviceID && r.ID != record.ID &&
-				r.Status != business.StewardStatusDeregistered {
-				return business.ErrStewardDeviceIDConflict
-			}
-		}
+	if err := s.checkRebindDeviceID(record, deviceID); err != nil {
+		return err
 	}
 	record.DeviceID = deviceID
 	record.IdentityKeyPub = identityKeyPub
 	record.KeyProtectionLevel = keyProtectionLevel
 	record.KeyAlgorithm = keyAlgorithm
 	record.LastProvenanceJSON = ""
+	record.Removal = record.Removal.Rebound(time.Now().UTC())
 	return s.writeSteward(record)
+}
+
+// checkRebindDeviceID refuses a device_id that another live steward of record's
+// tenant holds. s.mutex is held.
+func (s *FlatFileStewardStore) checkRebindDeviceID(record *business.StewardRecord, deviceID string) error {
+	if deviceID == "" {
+		return nil
+	}
+	all, err := s.readAllStewards()
+	if err != nil {
+		return fmt.Errorf("flatfile: failed to scan for device_id conflict: %w", err)
+	}
+	for _, r := range all {
+		if r.TenantID == record.TenantID && r.DeviceID == deviceID && r.ID != record.ID &&
+			r.Status != business.StewardStatusDeregistered {
+			return business.ErrStewardDeviceIDConflict
+		}
+	}
+	return nil
 }
 
 // UpdateStewardTenant moves a steward to a different tenant by updating its
@@ -541,6 +579,7 @@ func (s *FlatFileStewardStore) UpdateStewardTenant(_ context.Context, stewardID,
 	}
 	record.TenantID = newTenantID
 	record.LastRun = record.LastRun.WithoutDetails()
+	record.Removal = record.Removal.Moved(newTenantID, time.Now().UTC())
 	return s.writeSteward(record)
 }
 

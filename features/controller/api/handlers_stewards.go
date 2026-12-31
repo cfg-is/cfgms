@@ -26,6 +26,7 @@ import (
 	common "github.com/cfgis/cfgms/api/proto/common"
 	controller "github.com/cfgis/cfgms/api/proto/controller"
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
+	"github.com/cfgis/cfgms/features/controller/agentremoval"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	"github.com/cfgis/cfgms/features/controller/modules/resolution"
@@ -515,6 +516,7 @@ func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 	info.KeyProtectionLevel = rec.KeyProtectionLevel
 	info.KeyAlgorithm = effectiveKeyAlgorithm(rec.KeyAlgorithm)
 	info.HealthReasons = healthReasonsFromRecord(rec)
+	info.Removal = agentRemovalViewOf(rec)
 	if info.LauncherVersion == "" && info.LauncherSHA256 == "" {
 		info.LauncherVersion, info.LauncherSHA256 = rec.LauncherVersion, rec.LauncherSHA256
 	}
@@ -535,13 +537,13 @@ func applyDurableRecord(info *StewardInfo, rec *business.StewardRecord) {
 }
 
 // attachStewardTags populates Tags (and, from the durable store, health
-// reasons) on each already-tenant-scoped list row with a
+// reasons and a requested removal) on each already-tenant-scoped list row with a
 // single batch read of the tag store, avoiding one request per row (Issue #4595).
 // Tags are looked up only for rows in the list, so a scoped caller never sees tags
 // for stewards outside its visible set. A missing or failing store leaves Tags
 // empty rather than failing the list.
 func (s *Server) attachStewardTags(ctx context.Context, list []StewardInfo) {
-	s.attachHealthReasons(ctx, list)
+	s.attachRecordFacts(ctx, list)
 	s.attachTamperCodes(ctx, list)
 	s.mu.RLock()
 	ts := s.tagStore
@@ -1622,14 +1624,45 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	// Tombstone in durable storage — authoritative; must succeed before in-memory updates.
-	if err := s.stewardStore.DeregisterSteward(r.Context(), stewardID); err != nil {
+	if err := s.retireSteward(r.Context(), stewardID, record); err != nil {
 		s.logger.Error("decommission failed: store write error",
 			"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to decommission steward", "INTERNAL_ERROR")
 		return
 	}
-	s.expireDeviceRefreshes(r.Context(), record)
+	s.endAgentRemoval(r.Context(), stewardID, removalEndedDecommission, principal.ID)
+
+	// Emit audit event.
+	auditTenantID := auditTenantOrSystem(callerTenant)
+	principalID := principal.ID
+	s.emitDecommissionAudit(r.Context(), auditTenantID, principalID, business.AuditUserTypeHuman, stewardID)
+
+	s.logger.Info("Steward decommissioned",
+		"steward_id", logging.SanitizeLogValue(stewardID),
+		"principal_id", logging.SanitizeLogValue(principalID))
+
+	s.writeSuccessResponse(w, map[string]interface{}{
+		"id":     stewardID,
+		"status": string(business.StewardStatusDeregistered),
+	})
+}
+
+// retireSteward ends a steward's identity: it tombstones the durable record, ends the
+// device's refresh requests, updates the in-memory registry and drops the session this
+// node holds. Only the tombstone can fail; it is written first, so a retry is safe.
+// record is nil for a steward whose record was written just now.
+func (s *Server) retireSteward(ctx context.Context, stewardID string, record *business.StewardRecord) error {
+	// Tombstone in durable storage — authoritative; must succeed before in-memory updates.
+	if err := s.stewardStore.DeregisterSteward(ctx, stewardID); err != nil {
+		return err
+	}
+	s.releaseRetiredSteward(ctx, stewardID, record)
+	return nil
+}
+
+// releaseRetiredSteward is what follows the tombstone of retireSteward.
+func (s *Server) releaseRetiredSteward(ctx context.Context, stewardID string, record *business.StewardRecord) {
+	s.expireDeviceRefreshes(ctx, record)
 
 	// Update in-memory status — best-effort; durable storage already succeeded.
 	if err := s.controllerService.UpdateStewardStatus(stewardID, string(business.StewardStatusDeregistered)); err != nil {
@@ -1645,24 +1678,10 @@ func (s *Server) handleDecommissionSteward(w http.ResponseWriter, r *http.Reques
 	if reg != nil {
 		reg.Unregister(stewardID)
 	}
-
-	// Emit audit event.
-	auditTenantID := auditTenantOrSystem(callerTenant)
-	principalID := principal.ID
-	s.emitDecommissionAudit(r.Context(), auditTenantID, principalID, stewardID)
-
-	s.logger.Info("Steward decommissioned",
-		"steward_id", logging.SanitizeLogValue(stewardID),
-		"principal_id", logging.SanitizeLogValue(principalID))
-
-	s.writeSuccessResponse(w, map[string]interface{}{
-		"id":     stewardID,
-		"status": string(business.StewardStatusDeregistered),
-	})
 }
 
 // emitDecommissionAudit records a steward-decommission audit event. No-op when auditManager is nil.
-func (s *Server) emitDecommissionAudit(ctx context.Context, tenantID, principalID, stewardID string) {
+func (s *Server) emitDecommissionAudit(ctx context.Context, tenantID, actorID string, actorType business.AuditUserType, stewardID string) {
 	if s.auditManager == nil {
 		return
 	}
@@ -1670,13 +1689,13 @@ func (s *Server) emitDecommissionAudit(ctx context.Context, tenantID, principalI
 		Tenant(tenantID).
 		Type(business.AuditEventSystemAccess).
 		Action("steward.decommissioned").
-		User(principalID, business.AuditUserTypeHuman).
+		User(actorID, actorType).
 		Resource("steward", stewardID, "").
 		Result(business.AuditResultSuccess).
 		Severity(business.AuditSeverityHigh)
 	if err := s.auditManager.RecordEvent(ctx, b); err != nil {
 		s.logger.Warn("Failed to emit decommission audit event",
-			"error", err, "steward_id", logging.SanitizeLogValue(stewardID))
+			"error", logging.SanitizeLogValue(err.Error()), "steward_id", logging.SanitizeLogValue(stewardID))
 	}
 }
 
@@ -2438,6 +2457,13 @@ func (s *Server) applyStewardMove(w http.ResponseWriter, r *http.Request, mv ste
 	// the tenant column. GetSteward above already confirmed the steward exists,
 	// so a guard-loss error here means a concurrent move already changed its
 	// tenant — a conflict, not a fresh not-found.
+	// The move ends an open agent removal; its audit event needs what it was.
+	before, readErr := s.stewardStore.GetSteward(r.Context(), mv.stewardID)
+	if readErr != nil {
+		s.logger.Warn("steward move: record not read before the move",
+			"steward_id", logging.SanitizeLogValue(mv.stewardID),
+			"error", logging.SanitizeLogValue(readErr.Error()))
+	}
 	if err := s.stewardStore.UpdateStewardTenant(r.Context(), mv.stewardID, mv.oldTenantID, mv.newTenantID); err != nil {
 		if err == business.ErrStewardNotFound {
 			s.logger.Info("steward move lost the compare-and-swap: tenant changed concurrently",
@@ -2456,6 +2482,10 @@ func (s *Server) applyStewardMove(w http.ResponseWriter, r *http.Request, mv ste
 		)
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to update steward tenant", "INTERNAL_ERROR")
 		return false
+	}
+
+	if before != nil && before.TenantID == mv.oldTenantID {
+		s.auditRemovalEndedByStore(r.Context(), before, agentremoval.Person(mv.principal.ID))
 	}
 
 	// Update the live in-memory registry and the durable device_tenant mapping that

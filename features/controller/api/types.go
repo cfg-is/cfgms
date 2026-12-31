@@ -89,6 +89,9 @@ type StewardInfo struct {
 	// non-healthy status, read from the durable record so every controller node
 	// returns the same answer. Omitted when the steward reports none.
 	HealthReasons []HealthReasonInfo `json:"health_reasons,omitempty"`
+	// Removal is the requested removal of the agent from the device, read from the
+	// durable record. Omitted when none was requested.
+	Removal *AgentRemovalView `json:"removal,omitempty"`
 	// NeverConnected is set for a registered steward that has had no connection recorded.
 	NeverConnected *NeverConnectedInfo `json:"never_connected,omitempty"`
 	// TamperCodes are the tamper codes of the last alarm, kept until an operator
@@ -405,4 +408,22 @@ func ValidationErrorFromProto(err *controller.ValidationError) ValidationError {
 		Code:       err.Code,
 		Suggestion: err.Suggestion,
 	}
+}
+
+// AgentRemovalView is the state of a requested removal of the agent.
+type AgentRemovalView struct {
+	ID string `json:"id"`
+	// State is "pending", "waiting_signature", "sent", "started", "finished",
+	// "failed" or "cancelled".
+	State       string     `json:"state"`
+	RequestedAt time.Time  `json:"requested_at"`
+	RequestedBy string     `json:"requested_by,omitempty"`
+	UpdatedAt   time.Time  `json:"updated_at"`
+	SentAt      *time.Time `json:"sent_at,omitempty"`
+	StartedAt   *time.Time `json:"started_at,omitempty"`
+	EndedAt     *time.Time `json:"ended_at,omitempty"`
+	// Reason says why the removal failed, waits or was cancelled.
+	Reason string `json:"reason,omitempty"`
+	// Left holds notes of what stays on the device.
+	Left []string `json:"left,omitempty"`
 }
