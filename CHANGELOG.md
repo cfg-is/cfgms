@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
+  module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
+  account on Linux, and the installer registration on Windows and macOS. The device's identity goes
+  last, and only when the steps before it succeeded. What modules configured on the device stays.
+  Next to a controller only the steward's own files go. On a Linux or macOS host with a controller,
+  `uninstall --purge` now removes only the launcher's own files below `/opt/cfgms`.
 - `cfg steward run-result` shows each device's exit code, output and error text under the job
   table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
   device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB
@@ -78,8 +84,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ask, with the tables for raw queries. People and agent accounts only. `cfg query raw` and the
   **Raw query** choice on `/query` send raw queries. `POST /api/v1/osquery/query` does not use the sets or the
   limit. `cfg query` and `cfg query kinds` take the place of `cfg osquery query` and
-  `cfg osquery catalog`: one table of all rows, every other device with its outcome and reason,
-  and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
+  `cfg osquery catalog`: one table of all rows, the devices without a whole answer listed by
+  outcome, and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
   place of `/osquery` and narrows an answer in the same way.
 - An alarm for unusual use of the fleet questions (Epic #6542). When one account asks more than
   5 times its query limit of questions within one hour, or its questions have more than 1000
@@ -817,6 +823,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role selector needs cannot be read. The steward keeps its configuration in force and pulls again
   (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
   pull until that DNA can be read again or the steward syncs its DNA.
+
+- A Windows device without `wmic` reports the processor name, manufacturer, clock speed and core
+  counts and the total memory in its DNA (Epic #6542). On a Windows host with more than one
+  processor socket the core counts are the sum over all sockets, and with `wmic` the processor
+  manufacturer and the clock speed are no longer exchanged. With `wmic`, a comma in the
+  processor, BIOS or baseboard texts or in the manufacturer or model of the computer no longer moves values into
+  other attributes. Windows and macOS devices report the
+  serial number of the machine (`system_serial_number`), and macOS devices the manufacturer
+  (`system_manufacturer`). `system_serial_number` is left out when it holds only
+  zeros or one of eight known placeholder texts of firmware, such as "To Be Filled By O.E.M.".
 
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
   heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry

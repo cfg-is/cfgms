@@ -18,9 +18,11 @@ import (
 //
 // CIM CSV differs from `wmic /format:csv`: fields are double-quoted, there is no
 // leading "Node" (hostname) column, and the column order is the Select-Object
-// order rather than alphabetical. Each parser therefore expects a specific
-// Select-Object order (documented per function) and populates exactly the same
-// attribute keys as its wmic primary parser — no new host-identifying field.
+// order rather than alphabetical. The computer-system, CPU, total-memory, BIOS and
+// baseboard facts are written from records keyed by property name, which cimRecords reads from
+// this output and wmicRecords from `wmic ... /value`. The other CIM parsers expect a
+// specific Select-Object order (documented per function) and populate the same
+// attribute keys as their wmic primary parser.
 
 // splitCSVLine splits one ConvertTo-Csv line into unquoted fields, honoring
 // double-quoted fields, embedded commas, and "" escaped quotes (RFC 4180).
@@ -69,72 +71,212 @@ func cimDataRows(csv string) [][]string {
 	return rows
 }
 
-// parseCIMComputerSystem parses Win32_ComputerSystem selected as
-// Manufacturer,Model,TotalPhysicalMemory. Mirrors parseWMIComputerSystemOutput.
-func parseCIMComputerSystem(csv string, attributes map[string]string) {
-	rows := cimDataRows(csv)
-	if len(rows) == 0 {
+// setComputerSystemAttributes writes manufacturer, model and total memory from
+// Win32_ComputerSystem.
+func setComputerSystemAttributes(records []map[string]string, attributes map[string]string) {
+	if len(records) == 0 {
 		return
 	}
-	f := rows[0]
-	if len(f) >= 3 {
-		if f[0] != "" {
-			attributes["system_manufacturer"] = f[0]
+	first := records[0]
+	setIfPresent(attributes, "system_manufacturer", first["Manufacturer"])
+	setIfPresent(attributes, "system_model", first["Model"])
+	if total, err := strconv.ParseInt(first["TotalPhysicalMemory"], 10, 64); err == nil {
+		attributes["system_total_memory"] = fmt.Sprintf("%.2f GB", float64(total)/1024/1024/1024)
+	}
+}
+
+// cimRecords returns each data row of ConvertTo-Csv output keyed by the header
+// names.
+func cimRecords(csv string) []map[string]string {
+	var header []string
+	for _, raw := range strings.Split(csv, "\n") {
+		if line := strings.TrimSpace(raw); line != "" {
+			header = splitCSVLine(line)
+			break
 		}
-		if f[1] != "" {
-			attributes["system_model"] = f[1]
+	}
+	var records []map[string]string
+	for _, row := range cimDataRows(csv) {
+		records = append(records, csvRecord(header, row))
+	}
+	return records
+}
+
+// wmicRecords returns the records of `wmic ... /value` output, one `Name=value` line for
+// each property. A comma in a value is part of the value. A name that comes again starts
+// the next record.
+func wmicRecords(output string) []map[string]string {
+	var records []map[string]string
+	var current map[string]string
+	for _, line := range strings.Split(output, "\n") {
+		name, value, found := strings.Cut(strings.TrimSpace(line), "=")
+		if !found {
+			continue
 		}
-		if f[2] != "" {
-			if total, err := strconv.ParseInt(f[2], 10, 64); err == nil {
-				attributes["system_total_memory"] = fmt.Sprintf("%.2f GB", float64(total)/1024/1024/1024)
-			}
+		if _, again := current[name]; again || current == nil {
+			current = map[string]string{}
+			records = append(records, current)
+		}
+		current[name] = strings.TrimSpace(value)
+	}
+	return records
+}
+
+// readRecords returns the records of a WMI class: from wmic with the given arguments, or,
+// when wmic is absent (Windows Server 2025 / 11 24H2+), fails or prints no record, from the
+// Get-CimInstance command, whose output is ConvertTo-Csv. run runs a command and returns
+// its output.
+func readRecords(run func(name string, args ...string) (string, error), wmicArgs []string, cimCommand string) []map[string]string {
+	if output, err := run("wmic", append(wmicArgs, "/value")...); err == nil {
+		if records := wmicRecords(output); len(records) > 0 {
+			return records
+		}
+	}
+	output, err := run("powershell", "-NoProfile", "-NonInteractive", "-Command", cimCommand)
+	if err != nil {
+		return nil
+	}
+	return cimRecords(output)
+}
+
+// csvRecord pairs header names with the trimmed fields of one row.
+func csvRecord(header, row []string) map[string]string {
+	record := make(map[string]string, len(header))
+	for i, name := range header {
+		if i < len(row) {
+			record[name] = strings.TrimSpace(row[i])
+		}
+	}
+	return record
+}
+
+// setIfPresent writes value under key unless value is empty.
+func setIfPresent(attributes map[string]string, key, value string) {
+	if value != "" {
+		attributes[key] = value
+	}
+}
+
+// setCPUAttributes writes the CPU facts. Win32_Processor has one row per socket:
+// the descriptive values come from the first row and the core counts are summed
+// over all rows.
+func setCPUAttributes(records []map[string]string, attributes map[string]string) {
+	if len(records) == 0 {
+		return
+	}
+	first := records[0]
+	setIfPresent(attributes, "cpu_architecture", first["Architecture"])
+	setIfPresent(attributes, "cpu_manufacturer", first["Manufacturer"])
+	setIfPresent(attributes, "cpu_name", first["Name"])
+	if speed := first["MaxClockSpeed"]; speed != "" {
+		attributes["cpu_max_clock_speed"] = speed + "MHz"
+	}
+	setIfPresent(attributes, "cpu_cores", sumColumn(records, "NumberOfCores"))
+	setIfPresent(attributes, "cpu_logical_processors", sumColumn(records, "NumberOfLogicalProcessors"))
+}
+
+// sumColumn adds up an integer column. It returns "" if any row has no readable
+// value, so that a partial total is never reported.
+func sumColumn(records []map[string]string, column string) string {
+	var total uint64
+	for _, record := range records {
+		n, err := strconv.ParseUint(record[column], 10, 32)
+		if err != nil {
+			return ""
+		}
+		total += n
+	}
+	return strconv.FormatUint(total, 10)
+}
+
+// setTotalMemory writes the total memory from Win32_ComputerSystem.
+func setTotalMemory(records []map[string]string, attributes map[string]string) {
+	if len(records) == 0 {
+		return
+	}
+	total, err := strconv.ParseInt(records[0]["TotalPhysicalMemory"], 10, 64)
+	if err != nil {
+		return
+	}
+	attributes["memory_total_bytes"] = strconv.FormatInt(total, 10)
+	attributes["memory_total_gb"] = fmt.Sprintf("%.2f", float64(total)/1024/1024/1024)
+}
+
+// setBIOSAttributes writes the BIOS facts and the serial number from Win32_BIOS.
+func setBIOSAttributes(records []map[string]string, attributes map[string]string) {
+	if len(records) == 0 {
+		return
+	}
+	first := records[0]
+	setIfPresent(attributes, "bios_manufacturer", first["Manufacturer"])
+	setIfPresent(attributes, "bios_release_date", first["ReleaseDate"])
+	setIfPresent(attributes, "bios_version", first["SMBIOSBIOSVersion"])
+	setSystemSerialNumber(first["SerialNumber"], attributes)
+}
+
+// placeholderSerials are texts that firmware reports when the vendor never
+// stored a serial number (compared in lower case).
+var placeholderSerials = map[string]bool{
+	"to be filled by o.e.m.": true,
+	"default string":         true,
+	"system serial number":   true,
+	"none":                   true,
+	"not specified":          true,
+	"not applicable":         true,
+	"n/a":                    true,
+	"0123456789":             true,
+}
+
+// setDMIValue writes one trimmed value of the firmware tables, and the serial number of the
+// machine only when setSystemSerialNumber takes it.
+func setDMIValue(name, value string, attributes map[string]string) {
+	if name == "system_serial_number" {
+		setSystemSerialNumber(value, attributes)
+		return
+	}
+	attributes[name] = strings.TrimSpace(value)
+}
+
+// setSystemSerialNumber writes system_serial_number unless serial is empty, all
+// zeros or a firmware placeholder.
+func setSystemSerialNumber(serial string, attributes map[string]string) {
+	serial = strings.TrimSpace(serial)
+	if strings.Trim(serial, "0") == "" || placeholderSerials[strings.ToLower(serial)] {
+		return
+	}
+	attributes["system_serial_number"] = serial
+}
+
+// parseIORegPlatform parses `ioreg -rd1 -c IOPlatformExpertDevice` output, whose
+// property lines read `"name" = "text"` or `"name" = <"text">`.
+func parseIORegPlatform(output string, attributes map[string]string) {
+	for _, line := range strings.Split(output, "\n") {
+		key, value, found := strings.Cut(line, "=")
+		if !found {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		value = strings.TrimSuffix(strings.TrimPrefix(value, "<"), ">")
+		value = strings.Trim(value, `"`)
+		switch strings.Trim(strings.TrimSpace(key), `"`) {
+		case "IOPlatformSerialNumber":
+			setSystemSerialNumber(value, attributes)
+		case "manufacturer":
+			setIfPresent(attributes, "system_manufacturer", value)
 		}
 	}
 }
 
-// parseCIMBIOS parses Win32_BIOS selected as
-// Manufacturer,ReleaseDate,SMBIOSBIOSVersion. Mirrors parseWMIBIOSOutput.
-func parseCIMBIOS(csv string, attributes map[string]string) {
-	rows := cimDataRows(csv)
-	if len(rows) == 0 {
+// setBaseboardAttributes writes the baseboard facts from Win32_BaseBoard.
+func setBaseboardAttributes(records []map[string]string, attributes map[string]string) {
+	if len(records) == 0 {
 		return
 	}
-	f := rows[0]
-	if len(f) >= 3 {
-		if f[0] != "" {
-			attributes["bios_manufacturer"] = f[0]
-		}
-		if f[1] != "" {
-			attributes["bios_release_date"] = f[1]
-		}
-		if f[2] != "" {
-			attributes["bios_version"] = f[2]
-		}
-	}
-}
-
-// parseCIMBaseboard parses Win32_BaseBoard selected as
-// Manufacturer,Product,SerialNumber,Version. Mirrors parseWMIMotherboardOutput.
-func parseCIMBaseboard(csv string, attributes map[string]string) {
-	rows := cimDataRows(csv)
-	if len(rows) == 0 {
-		return
-	}
-	f := rows[0]
-	if len(f) >= 4 {
-		if f[0] != "" {
-			attributes["motherboard_manufacturer"] = f[0]
-		}
-		if f[1] != "" {
-			attributes["motherboard_product"] = f[1]
-		}
-		if f[2] != "" {
-			attributes["motherboard_serial"] = f[2]
-		}
-		if f[3] != "" {
-			attributes["motherboard_version"] = f[3]
-		}
-	}
+	first := records[0]
+	setIfPresent(attributes, "motherboard_manufacturer", first["Manufacturer"])
+	setIfPresent(attributes, "motherboard_product", first["Product"])
+	setIfPresent(attributes, "motherboard_serial", first["SerialNumber"])
+	setIfPresent(attributes, "motherboard_version", first["Version"])
 }
 
 // parseCIMSystemUUID parses Win32_ComputerSystemProduct selected as UUID.

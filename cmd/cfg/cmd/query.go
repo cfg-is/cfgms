@@ -47,7 +47,7 @@ var queryCmd = &cobra.Command{
 	Use:   "query <kind>",
 	Short: "Ask a question about the fleet",
 	Long: `Ask a question about the fleet: a kind of fact with filters. 'cfg query kinds' lists the
-kinds your roles allow and their columns. The controller picks the source by the kind:
+kinds your roles allow in your own tenant and their columns. The controller picks the source by the kind:
 stored facts come from the DNA and tags it holds, and no device is contacted; live facts
 are asked of the connected devices. 'cfg query raw' asks a query in SQL.
 
@@ -94,7 +94,7 @@ Examples:
 var queryKindsCmd = &cobra.Command{
 	Use:   "kinds",
 	Short: "List the kinds of fact you may ask for",
-	Long: `List the kinds of fact your roles allow, with the source of each, the platforms of each
+	Long: `List the kinds of fact your roles allow in your own tenant, with the source of each, the platforms of each
 live kind, its columns and the filter operators. Then say whether raw queries are allowed
 and, when they are, list their tables with platforms and columns.
 
@@ -155,7 +155,7 @@ func runQueryKinds(cmd *cobra.Command, _ []string) error {
 
 func printQueryKinds(out io.Writer, kinds *FleetKinds) error {
 	if len(kinds.Kinds) == 0 {
-		_, _ = fmt.Fprintln(out, "Your roles allow no kind of question.")
+		_, _ = fmt.Fprintln(out, "Your roles allow no kind of question in your own tenant.")
 	} else {
 		w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 		_, _ = fmt.Fprintln(w, "NAME\tSOURCE\tPLATFORMS\tCOLUMNS")
@@ -375,7 +375,7 @@ func printQueryJSON(out io.Writer, raw json.RawMessage) error {
 	var b strings.Builder
 	for _, r := range indented.String() {
 		switch {
-		case r < 0x7f || !(unicode.IsControl(r) || unicode.Is(unicode.Cf, r)):
+		case r < 0x7f || !unicode.IsControl(r) && !unicode.Is(unicode.Cf, r):
 			b.WriteRune(r)
 		case r > 0xffff:
 			high, low := utf16.EncodeRune(r)
@@ -517,7 +517,12 @@ func queryGroups(askedAt time.Time) []queryGroup {
 	return []queryGroup{
 		{"PARTIAL", outcomePartial, reasonAndAge},
 		{"ANSWERED, NO MATCHING ROWS", outcomeAnswered, age},
-		{"NOT REACHED", outcomeNotReached, func(d FleetDevice) string { return lastSeenText(d.LastSeen, askedAt) }},
+		{"NOT REACHED", outcomeNotReached, func(d FleetDevice) string {
+			if d.Reason == "" {
+				return lastSeenText(d.LastSeen, askedAt)
+			}
+			return lastSeenText(d.LastSeen, askedAt) + "; " + escapeControl(d.Reason)
+		}},
 		{"FAILED", outcomeFailed, reason},
 		{"NO DATA", outcomeNoData, func(FleetDevice) string { return "" }},
 		{"NOT AVAILABLE", outcomeNotAvailable, reason},

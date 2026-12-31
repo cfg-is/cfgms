@@ -51,28 +51,20 @@ func runCommand(ctx context.Context, name string, args ...string) (string, error
 	return string(output), err
 }
 
+// commandRunner runs the commands of readRecords with runCommand.
+func commandRunner(ctx context.Context) func(name string, args ...string) (string, error) {
+	return func(name string, args ...string) (string, error) { return runCommand(ctx, name, args...) }
+}
+
 // CollectCPU gathers detailed CPU information on Windows using WMI.
-// The wmic call is attempted first; PowerShell is used only as a fallback.
 func (w *WindowsHardwareCollector) CollectCPU(ctx context.Context, attributes map[string]string) error {
 	// Basic CPU count from runtime (always available)
 	attributes["cpu_count"] = fmt.Sprintf("%d", runtime.NumCPU())
 	attributes["cpu_arch"] = runtime.GOARCH
 
-	// Primary: wmic
-	output, err := runCommand(ctx, "wmic", "cpu", "get",
-		"Name,Manufacturer,MaxClockSpeed,NumberOfCores,NumberOfLogicalProcessors,Architecture",
-		"/format:csv")
-	if err == nil {
-		w.parseWMICPUOutput(output, attributes)
-		return nil
-	}
-
-	// Fallback: PowerShell Get-CimInstance (modern replacement for Get-WmiObject)
-	psOutput, psErr := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-		"Get-CimInstance -ClassName Win32_Processor | Select-Object Name,Manufacturer,MaxClockSpeed,NumberOfCores,NumberOfLogicalProcessors,Architecture | ConvertTo-Csv -NoTypeInformation")
-	if psErr == nil {
-		w.parsePowerShellCPUOutput(psOutput, attributes)
-	}
+	setCPUAttributes(readRecords(commandRunner(ctx),
+		[]string{"cpu", "get", "Name,Manufacturer,MaxClockSpeed,NumberOfCores,NumberOfLogicalProcessors,Architecture"},
+		"Get-CimInstance -ClassName Win32_Processor | Select-Object Name,Manufacturer,MaxClockSpeed,NumberOfCores,NumberOfLogicalProcessors,Architecture | ConvertTo-Csv -NoTypeInformation"), attributes)
 
 	return nil
 }
@@ -80,19 +72,10 @@ func (w *WindowsHardwareCollector) CollectCPU(ctx context.Context, attributes ma
 // CollectMemory gathers detailed memory information on Windows.
 // The wmic call is attempted first; PowerShell is used only as a fallback.
 func (w *WindowsHardwareCollector) CollectMemory(ctx context.Context, attributes map[string]string) error {
-	// Physical memory total — primary: wmic
-	memOutput, err := runCommand(ctx, "wmic", "computersystem", "get",
-		"TotalPhysicalMemory", "/format:csv")
-	if err == nil {
-		w.parseWMIMemoryOutput(memOutput, attributes)
-	} else {
-		// Fallback: PowerShell
-		psOut, psErr := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object TotalPhysicalMemory | ConvertTo-Csv -NoTypeInformation")
-		if psErr == nil {
-			w.parseWMIMemoryOutput(psOut, attributes)
-		}
-	}
+	// Physical memory total
+	setTotalMemory(readRecords(commandRunner(ctx),
+		[]string{"computersystem", "get", "TotalPhysicalMemory"},
+		"Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object TotalPhysicalMemory | ConvertTo-Csv -NoTypeInformation"), attributes)
 
 	// Memory modules — primary: wmic
 	modOutput, err := runCommand(ctx, "wmic", "memorychip", "get",
@@ -153,47 +136,20 @@ func (w *WindowsHardwareCollector) CollectDisk(ctx context.Context, attributes m
 
 // CollectMotherboard gathers motherboard and system information on Windows.
 func (w *WindowsHardwareCollector) CollectMotherboard(ctx context.Context, attributes map[string]string) error {
-	// Computer system info — primary: wmic
-	csOutput, err := runCommand(ctx, "wmic", "computersystem", "get",
-		"Manufacturer,Model,TotalPhysicalMemory", "/format:csv")
-	if err == nil {
-		w.parseWMIComputerSystemOutput(csOutput, attributes)
-	} else {
-		// Fallback: Get-CimInstance (wmic absent on Windows Server 2025 / 11 24H2+)
-		psOut, psErr := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object Manufacturer,Model,TotalPhysicalMemory | ConvertTo-Csv -NoTypeInformation")
-		if psErr == nil {
-			parseCIMComputerSystem(psOut, attributes)
-		}
-	}
+	// Computer system info
+	setComputerSystemAttributes(readRecords(commandRunner(ctx),
+		[]string{"computersystem", "get", "Manufacturer,Model,TotalPhysicalMemory"},
+		"Get-CimInstance -ClassName Win32_ComputerSystem | Select-Object Manufacturer,Model,TotalPhysicalMemory | ConvertTo-Csv -NoTypeInformation"), attributes)
 
-	// BIOS info — primary: wmic
-	biosOutput, err := runCommand(ctx, "wmic", "bios", "get",
-		"Manufacturer,SMBIOSBIOSVersion,ReleaseDate", "/format:csv")
-	if err == nil {
-		w.parseWMIBIOSOutput(biosOutput, attributes)
-	} else {
-		// Fallback: Get-CimInstance (wmic absent on Windows Server 2025 / 11 24H2+)
-		psOut, psErr := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"Get-CimInstance -ClassName Win32_BIOS | Select-Object Manufacturer,ReleaseDate,SMBIOSBIOSVersion | ConvertTo-Csv -NoTypeInformation")
-		if psErr == nil {
-			parseCIMBIOS(psOut, attributes)
-		}
-	}
+	// BIOS info
+	setBIOSAttributes(readRecords(commandRunner(ctx),
+		[]string{"bios", "get", "Manufacturer,SMBIOSBIOSVersion,ReleaseDate,SerialNumber"},
+		"Get-CimInstance -ClassName Win32_BIOS | Select-Object Manufacturer,ReleaseDate,SMBIOSBIOSVersion,SerialNumber | ConvertTo-Csv -NoTypeInformation"), attributes)
 
-	// Baseboard info — primary: wmic
-	bbOutput, err := runCommand(ctx, "wmic", "baseboard", "get",
-		"Manufacturer,Product,Version,SerialNumber", "/format:csv")
-	if err == nil {
-		w.parseWMIMotherboardOutput(bbOutput, attributes)
-	} else {
-		// Fallback: Get-CimInstance (wmic absent on Windows Server 2025 / 11 24H2+)
-		psOut, psErr := runCommand(ctx, "powershell", "-NoProfile", "-NonInteractive", "-Command",
-			"Get-CimInstance -ClassName Win32_BaseBoard | Select-Object Manufacturer,Product,SerialNumber,Version | ConvertTo-Csv -NoTypeInformation")
-		if psErr == nil {
-			parseCIMBaseboard(psOut, attributes)
-		}
-	}
+	// Baseboard info
+	setBaseboardAttributes(readRecords(commandRunner(ctx),
+		[]string{"baseboard", "get", "Manufacturer,Product,Version,SerialNumber"},
+		"Get-CimInstance -ClassName Win32_BaseBoard | Select-Object Manufacturer,Product,SerialNumber,Version | ConvertTo-Csv -NoTypeInformation"), attributes)
 
 	// System UUID — primary: wmic
 	uuidOutput, err := runCommand(ctx, "wmic", "csproduct", "get",
@@ -292,96 +248,6 @@ func (w *WindowsHardwareCollector) collectHyperVInfo(ctx context.Context, attrib
 	}
 	// Feature info returned but no State line — treat as undeterminable.
 	_ = logging.Warn(ctx, "dna: DISM returned no State for Microsoft-Hyper-V-All; omitting hyperv_enabled", nil)
-}
-
-// parseWMICPUOutput parses WMI CPU output
-func (w *WindowsHardwareCollector) parseWMICPUOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Node") {
-			continue
-		}
-
-		fields := strings.Split(line, ",")
-		if len(fields) >= 7 {
-			// Skip the Node field (first field)
-			if len(fields) > 1 && fields[1] != "" {
-				attributes["cpu_architecture"] = fields[1]
-			}
-			if len(fields) > 2 && fields[2] != "" {
-				attributes["cpu_max_clock_speed"] = fields[2] + "MHz"
-			}
-			if len(fields) > 3 && fields[3] != "" {
-				attributes["cpu_manufacturer"] = fields[3]
-			}
-			if len(fields) > 4 && fields[4] != "" {
-				attributes["cpu_name"] = fields[4]
-			}
-			if len(fields) > 5 && fields[5] != "" {
-				attributes["cpu_cores"] = fields[5]
-			}
-			if len(fields) > 6 && fields[6] != "" {
-				attributes["cpu_logical_processors"] = fields[6]
-			}
-		}
-	}
-}
-
-// parsePowerShellCPUOutput parses PowerShell CPU output (fallback)
-func (w *WindowsHardwareCollector) parsePowerShellCPUOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	for i, line := range lines {
-		if i == 0 { // Skip header
-			continue
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-
-		fields := w.parseCSVLine(line)
-		if len(fields) >= 6 {
-			if fields[0] != "" {
-				attributes["cpu_architecture_ps"] = fields[0]
-			}
-			if fields[1] != "" {
-				attributes["cpu_manufacturer_ps"] = fields[1]
-			}
-			if fields[2] != "" {
-				attributes["cpu_max_clock_speed_ps"] = fields[2] + "MHz"
-			}
-			if fields[3] != "" {
-				attributes["cpu_name_ps"] = fields[3]
-			}
-			if fields[4] != "" {
-				attributes["cpu_cores_ps"] = fields[4]
-			}
-			if fields[5] != "" {
-				attributes["cpu_logical_processors_ps"] = fields[5]
-			}
-		}
-		break // Design decision: only the first CPU is reported; multi-CPU systems report aggregate metrics via the performance counter path, not per-CPU.
-	}
-}
-
-// parseWMIMemoryOutput parses WMI memory output
-func (w *WindowsHardwareCollector) parseWMIMemoryOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Node") {
-			continue
-		}
-
-		fields := strings.Split(line, ",")
-		if len(fields) >= 2 && fields[1] != "" {
-			if totalMem, err := strconv.ParseInt(fields[1], 10, 64); err == nil {
-				attributes["memory_total_bytes"] = fmt.Sprintf("%d", totalMem)
-				attributes["memory_total_gb"] = fmt.Sprintf("%.2f", float64(totalMem)/1024/1024/1024)
-			}
-		}
-	}
 }
 
 // parseWMIMemoryModulesOutput parses WMI memory modules output
@@ -560,80 +426,6 @@ func (w *WindowsHardwareCollector) parsePowerShellDiskUsageOutput(output string,
 				if totalSize, err := strconv.ParseInt(fields[3], 10, 64); err == nil {
 					attributes[prefix+"_total_size_gb"] = fmt.Sprintf("%.2f", float64(totalSize)/1024/1024/1024)
 				}
-			}
-		}
-	}
-}
-
-func (w *WindowsHardwareCollector) parseWMIComputerSystemOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Node") {
-			continue
-		}
-
-		fields := strings.Split(line, ",")
-		if len(fields) >= 4 {
-			if fields[1] != "" {
-				attributes["system_manufacturer"] = fields[1]
-			}
-			if fields[2] != "" {
-				attributes["system_model"] = fields[2]
-			}
-			if fields[3] != "" {
-				if totalMem, err := strconv.ParseInt(fields[3], 10, 64); err == nil {
-					attributes["system_total_memory"] = fmt.Sprintf("%.2f GB", float64(totalMem)/1024/1024/1024)
-				}
-			}
-		}
-	}
-}
-
-func (w *WindowsHardwareCollector) parseWMIBIOSOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Node") {
-			continue
-		}
-
-		fields := strings.Split(line, ",")
-		if len(fields) >= 4 {
-			if fields[1] != "" {
-				attributes["bios_manufacturer"] = fields[1]
-			}
-			if fields[2] != "" {
-				attributes["bios_release_date"] = fields[2]
-			}
-			if fields[3] != "" {
-				attributes["bios_version"] = fields[3]
-			}
-		}
-	}
-}
-
-func (w *WindowsHardwareCollector) parseWMIMotherboardOutput(output string, attributes map[string]string) {
-	lines := strings.Split(output, "\n")
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "Node") {
-			continue
-		}
-
-		fields := strings.Split(line, ",")
-		if len(fields) >= 5 {
-			if fields[1] != "" {
-				attributes["motherboard_manufacturer"] = fields[1]
-			}
-			if fields[2] != "" {
-				attributes["motherboard_product"] = fields[2]
-			}
-			if fields[3] != "" {
-				attributes["motherboard_serial"] = fields[3]
-			}
-			if fields[4] != "" {
-				attributes["motherboard_version"] = fields[4]
 			}
 		}
 	}

@@ -22,6 +22,40 @@ import (
 // install (ensureLauncherGuard).
 const ensureGuardTimeout = 2 * time.Minute
 
+// launcherStateFiles are the files the launcher keeps directly under its root.
+var launcherStateFiles = []string{"state.json", "state.lock", "current.txt", "previous.txt"}
+
+// removeLauncherRootFiles removes what the launcher owns under p.Root (the
+// versioned layout, its state files and the change files) and leaves every
+// other file there.
+func removeLauncherRootFiles(p launcherupdate.Paths) error {
+	versions := filepath.Join(p.Root, "versions")
+	if _, err := os.Stat(versions); err == nil {
+		fmt.Printf("Removing %s...\n", versions)
+		if err := os.RemoveAll(versions); err != nil {
+			return fmt.Errorf("failed to remove launcher versions dir: %w", err)
+		}
+	}
+	for _, name := range launcherStateFiles {
+		if err := removeIfPresent(filepath.Join(p.Root, name), "launcher state file"); err != nil {
+			return err
+		}
+	}
+	return removeLauncherChangeFiles(p)
+}
+
+// removeIfPresent removes the file at path when it exists; what names it in the error.
+func removeIfPresent(path, what string) error {
+	if _, err := os.Stat(path); err != nil {
+		return nil
+	}
+	fmt.Printf("Removing %s...\n", path)
+	if err := os.Remove(path); err != nil {
+		return fmt.Errorf("failed to remove %s: %w", what, err)
+	}
+	return nil
+}
+
 // removeLauncherChangeFiles removes what a launcher change
 // (features/steward/launcherupdate) leaves behind: <root>/launchers (staged
 // and previous launchers, the change markers, the guard lock, the Windows

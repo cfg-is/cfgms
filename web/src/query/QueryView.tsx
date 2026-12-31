@@ -133,9 +133,9 @@ function Device({ device, showTenant }: { device: DeviceAnswer; showTenant: bool
 
 function detail(device: DeviceAnswer, askedAt: string): string {
   if (device.outcome === 'not_reached') {
-    return parseLastSeen(device.lastSeen) === null
-      ? 'no check-in recorded'
-      : `last seen ${age(device.lastSeen, askedAt)}`
+    const seen =
+      parseLastSeen(device.lastSeen) === null ? 'no check-in recorded' : `last seen ${age(device.lastSeen, askedAt)}`
+    return device.reason === '' ? seen : `${seen} · ${device.reason}`
   }
   if (device.outcome === 'answered') return `facts: ${age(device.observedAt, askedAt)}`
   if (device.outcome === 'partial') {
