@@ -859,30 +859,26 @@ func TestGetConfiguration_StewardWithoutEntry_UnreadableDNAIsAnError(t *testing.
 	assert.ErrorIs(t, err, errFleetSourcesUnreadable)
 }
 
-// The tags of a steward that a node knows only from its record are not known when the nodes
-// hold their own tags, or when the node has no tag store. A role that selects by tag then
-// fails the reads: the steward is neither served without the role nor told that it has no
-// configuration.
+// The tags of a steward that a node knows only from its record are not known when the node
+// has no tag store. A role that selects by tag then fails the reads: the steward is neither
+// served without the role nor told that it has no configuration.
 func TestGetConfiguration_StewardWithoutEntry_UnknownTagsAreAnError(t *testing.T) {
 	for name, tc := range map[string]struct {
-		selector  string
-		tagStore  bool
-		nodeLocal bool
-		wantErr   bool
+		selector string
+		tagStore bool
+		wantErr  bool
 	}{
-		"tag term, tags of this node only":      {selector: "tag:kiosk", tagStore: true, nodeLocal: true, wantErr: true},
-		"dna.tags term, tags of this node only": {selector: "dna.tags:kiosk", tagStore: true, nodeLocal: true, wantErr: true},
-		"tag term, no tag store":                {selector: "os:linux tag:kiosk", wantErr: true},
-		"tag term, tags of every node":          {selector: "tag:kiosk", tagStore: true},
-		"no tag term, tags of this node only":   {selector: "os:linux", tagStore: true, nodeLocal: true},
-		"tag term of a role for another os":     {selector: "os:windows tag:kiosk", tagStore: true, nodeLocal: true},
+		"tag term, no tag store":            {selector: "os:linux tag:kiosk", wantErr: true},
+		"dna.tags term, no tag store":       {selector: "dna.tags:kiosk", wantErr: true},
+		"tag term, with a tag store":        {selector: "tag:kiosk", tagStore: true},
+		"no tag term, no tag store":         {selector: "os:linux"},
+		"tag term of a role for another os": {selector: "os:windows tag:kiosk"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			f := newRecordOnlyFixture(t)
 			if tc.tagStore {
 				f.svc.controllerSvc.SetTagStore(newTestTagStore(t))
 			}
-			f.svc.controllerSvc.SetTagsNodeLocal(tc.nodeLocal)
 			storeRoleConfig(t, f.svc.GetConfigStore(), "child", "added-role", tc.selector, stewardtypes.StewardConfig{})
 
 			ctx := tenantScopeCtx("child")
