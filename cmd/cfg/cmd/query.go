@@ -547,10 +547,13 @@ func groupOf(d FleetDevice) string {
 	return outcomeFailed
 }
 
-// printQueryAnswer prints the summary, one table of all rows and one block for each
+// printQueryAnswer prints the summary, the notes of the controller, one table of all rows and one block for each
 // group of devices that the table does not say all about.
 func printQueryAnswer(out io.Writer, a *FleetAnswer) error {
 	_, _ = fmt.Fprintln(out, querySummaryLine(a))
+	for _, note := range a.Notes {
+		_, _ = fmt.Fprintln(out, escapeControl(note))
+	}
 	if err := printQueryRows(out, a); err != nil {
 		return err
 	}
