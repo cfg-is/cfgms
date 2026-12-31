@@ -1540,7 +1540,9 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
   devices of such a tenant have the outcome `refused`.
 - Step 6: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
   asked and no audit record is stored. When it passes for some devices, those for which it
-  does not pass have the outcome `refused` with the reason. When no device matched, or the platform of none is known,
+  does not pass have the outcome `refused` with the reason, and those for which this node could not
+  check it are `failed`. When it passes for no device and this node could not make one of the
+  checks, the answer is 503 `QUERY_NOT_CHECKED`: try again. When no device matched, or the platform of none is known,
   the check must pass on one of Linux, macOS and Windows.
 - Step 7: raw queries hold at most 4 of the 8 live places of a node, and those of one account
   at most 2. A raw query over either number is 503 `QUERY_BUSY` too. It keeps its place until

@@ -82,6 +82,41 @@ func TestCheckRaw_RefusedForEveryTarget(t *testing.T) {
 	assert.Equal(t, []string{"deb_packages"}, passed.Tables())
 }
 
+// A check that could not be made is no refusal: the query can pass the next time.
+func TestCheckRaw_ACheckThatCouldNotBeMade(t *testing.T) {
+	const sql = "SELECT days FROM uptime"
+	tables, other := rawTables("uptime"), rawTables("users")
+	checks := 0
+	check := func(platform string, names []string, sql string) (*osquerymodule.CheckedQuery, error) {
+		checks++
+		if platform == "windows" {
+			return nil, osquerymodule.ErrCheckFailed
+		}
+		return osquerymodule.CheckQuery(platform, names, sql)
+	}
+	windows, linux := osquery.RawTarget{Platform: "windows", Tables: tables}, osquery.RawTarget{Platform: "linux", Tables: tables}
+	refused := osquery.RawTarget{Platform: "linux", Tables: other}
+
+	got, passed, err := osquery.CheckRawWith(check, sql, []osquery.RawTarget{windows, linux, refused, windows})
+	require.NoError(t, err)
+	require.NotNil(t, passed)
+	assert.Equal(t, 3, checks, "each pair is checked once")
+	assert.Equal(t, []osquery.QueryCheck{{Err: osquerymodule.ErrCheckFailed}, {Query: passed}, got[2], {Err: osquerymodule.ErrCheckFailed}}, got)
+	assert.ErrorIs(t, got[2].Err, osquerymodule.ErrQueryRefused)
+
+	for name, targets := range map[string][]osquery.RawTarget{
+		"after a refusal":      {refused, windows},
+		"before a refusal":     {windows, refused},
+		"no platform is known": {{Tables: other}},
+	} {
+		got, passed, err := osquery.CheckRawWith(check, sql, targets)
+		require.ErrorIs(t, err, osquerymodule.ErrCheckFailed, name)
+		assert.NotErrorIs(t, err, osquerymodule.ErrQueryRefused, name)
+		assert.Nil(t, got, name)
+		assert.Nil(t, passed, name)
+	}
+}
+
 func TestRawTables_ListsWhatAQueryMayName(t *testing.T) {
 	tables := osquery.RawTables([]string{"uptime", "npm_packages", "file", "no_such_table"})
 	require.Len(t, tables, 2)

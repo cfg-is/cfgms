@@ -102,8 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audit record, writes a warning to its log and mails the administrator contacts of the
   account's tenant with the email settings of the controller. The questions are not stopped.
 - A live question reaches a device that is connected to another controller node of a cluster
-  (Epic #6542). This holds for `POST /api/v1/query` with a live kind and for
-  `POST /api/v1/osquery/query`. It needs `internal_delivery_listen_addr` on every node.
+  (Epic #6542). This holds for `POST /api/v1/query` with a live kind, `POST /api/v1/query/raw`
+  and `POST /api/v1/osquery/query`. It needs `internal_delivery_listen_addr` on every node.
   When the other node cannot be asked, the device has the outcome `failed` with that reason.
   The reason text of `not_reached` is now "no connection of the device for live questions was
   found".

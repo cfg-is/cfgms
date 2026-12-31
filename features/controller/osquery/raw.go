@@ -62,10 +62,13 @@ type QueryCheck struct {
 // rawChecker checks one query once for each distinct pair of a platform and a table
 // list, because a check compiles it.
 type rawChecker struct {
-	sql     string
-	done    map[rawPair]QueryCheck
-	passed  *osquerymodule.CheckedQuery // the first one
-	refusal error                       // the first one
+	sql        string
+	checkQuery func(platform string, tables []string, sql string) (*osquerymodule.CheckedQuery, error)
+	done       map[rawPair]QueryCheck
+	passed     *osquerymodule.CheckedQuery // the first one
+	// refusal is the first refusal. A check that could not be made takes its place: then
+	// it is not known that the query passes nowhere.
+	refusal error
 }
 
 type rawPair struct {
@@ -81,10 +84,10 @@ func (c *rawChecker) check(target RawTarget) QueryCheck {
 	if result, known := c.done[pair]; known {
 		return result
 	}
-	query, err := osquerymodule.CheckQuery(target.Platform, target.Tables.names, c.sql)
+	query, err := c.checkQuery(target.Platform, target.Tables.names, c.sql)
 	c.done[pair] = QueryCheck{Query: query, Err: err}
 	switch {
-	case err != nil && c.refusal == nil:
+	case err != nil && (c.refusal == nil || !errors.Is(err, osquerymodule.ErrQueryRefused)):
 		c.refusal = err
 	case err == nil && c.passed == nil:
 		c.passed = query
@@ -109,25 +112,31 @@ func (c *rawChecker) checkAnywhere(targets []RawTarget) {
 // checks are in the order of the targets. passed is the query as it is sent to a device:
 // its text and tables are the same for every target for which it passes.
 //
-// The error is errNoRawTarget, or a refusal, which wraps the ErrQueryRefused of the osquery
-// module: the query passes for no target. When the platform of every target is unknown, the
-// query must pass on one of the platforms that osquery runs on.
+// The error is errNoRawTarget, or the query passes for no target. Then it is a refusal, which
+// wraps the ErrQueryRefused of the osquery module, or the ErrCheckFailed of that module when
+// a check could not be made. When the platform of every target is unknown, the query must
+// pass on one of the platforms that osquery runs on.
 func CheckRaw(sql string, targets []RawTarget) (checks []QueryCheck, passed *osquerymodule.CheckedQuery, _ error) {
 	if len(targets) == 0 {
 		return nil, nil, errNoRawTarget
 	}
-	checker := rawChecker{sql: sql, done: map[rawPair]QueryCheck{}}
+	checker := rawChecker{sql: sql, checkQuery: osquerymodule.CheckQuery, done: map[rawPair]QueryCheck{}}
+	return checker.checkTargets(targets)
+}
+
+// checkTargets is CheckRaw for at least one target.
+func (c *rawChecker) checkTargets(targets []RawTarget) (checks []QueryCheck, passed *osquerymodule.CheckedQuery, _ error) {
 	checks = make([]QueryCheck, len(targets))
 	for i, target := range targets {
-		checks[i] = checker.check(target)
+		checks[i] = c.check(target)
 	}
-	if len(checker.done) == 0 {
-		checker.checkAnywhere(targets)
+	if len(c.done) == 0 {
+		c.checkAnywhere(targets)
 	}
-	if checker.passed == nil {
-		return nil, nil, checker.refusal
+	if c.passed == nil {
+		return nil, nil, c.refusal
 	}
-	return checks, checker.passed, nil
+	return checks, c.passed, nil
 }
 
 // RawTable is a table that a caller may name in a raw query.
