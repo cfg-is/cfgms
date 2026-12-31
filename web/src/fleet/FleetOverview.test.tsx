@@ -52,6 +52,7 @@ interface StewardSpec {
   version?: string
   tags?: string[]
   health_reasons?: { component: string; code: string; message?: string }[]
+  never_connected?: unknown
 }
 
 function makeSteward(spec: StewardSpec): Steward {
@@ -66,6 +67,9 @@ function makeSteward(spec: StewardSpec): Steward {
     version: spec.version ?? 'v0.42',
     ...(spec.tags ? { tags: spec.tags } : {}),
     ...(spec.health_reasons ? { health_reasons: spec.health_reasons } : {}),
+    ...(spec.never_connected !== undefined
+      ? { never_connected: spec.never_connected as Steward['never_connected'] }
+      : {}),
     dna: {
       hostname: spec.hostname ?? spec.id,
       os: 'linux',
@@ -562,6 +566,92 @@ describe('health reasons and tampered state', () => {
     await screen.findByRole('table')
     expect(screen.getByTestId('health-reasons').textContent).toBe('<img src=x onerror=alert(1)>')
     expect(container.querySelector('img')).toBeNull()
+  })
+})
+
+describe('never-connected steward', () => {
+  const registeredAt = '2026-12-31T10:00:00Z'
+  const waiting = (extra: Record<string, unknown> = {}) =>
+    makeSteward({
+      id: 'nc1',
+      hostname: 'waiting-host',
+      status: 'registered',
+      lastSeenMsAgo: null,
+      never_connected: { registered_at: registeredAt, waiting_seconds: 7500, ...extra },
+      health_reasons: [
+        { component: 'control_connection', code: 'connection.refused', message: 'Refused.' },
+      ],
+    })
+
+  it('labels the row and shows the waiting time with the registration time as title', async () => {
+    mockFleet([waiting()])
+    renderFleet()
+    await screen.findByRole('table')
+    const pill = screen.getByText('Never connected')
+    expect(pill.className).toContain('warn')
+    expect(pill.getAttribute('title')).toBe('connection.refused: Refused.')
+    expect(screen.getByText('never, waiting 2h').getAttribute('title')).toBe(
+      `Registered ${new Date(registeredAt).toLocaleString()}`,
+    )
+  })
+
+  it('sorts before every steward that checked in, whatever its registration time', async () => {
+    mockFleet([
+      makeSteward({ id: 's1', hostname: 'old', lastSeenMsAgo: 2 * 3_600_000 }),
+      { ...waiting(), last_seen: new Date().toISOString() },
+    ])
+    renderFleet()
+    await screen.findByRole('table')
+    fireEvent.click(screen.getByRole('columnheader', { name: /last check-in/i }))
+    expect(dataRows().map(firstCellText)).toEqual(['waiting-host', 'old'])
+  })
+
+  it('leaves a registered steward without the field, or with a malformed one, as it was', async () => {
+    mockFleet([
+      makeSteward({ id: 'a', status: 'registered', lastSeenMsAgo: null }),
+      makeSteward({
+        id: 'b',
+        status: 'registered',
+        lastSeenMsAgo: null,
+        never_connected: { registered_at: registeredAt, waiting_seconds: '7500' },
+      }),
+    ])
+    renderFleet()
+    await screen.findByRole('table')
+    expect(screen.getAllByText('Registered')).toHaveLength(2)
+    expect(screen.queryByText('Never connected')).not.toBeInTheDocument()
+    expect(screen.queryByText(/never, waiting/)).not.toBeInTheDocument()
+  })
+
+  it('sorts by the label shown in the Health column', async () => {
+    mockFleet([
+      makeSteward({ id: 'r', hostname: 'reg-host', status: 'registered', lastSeenMsAgo: null }),
+      waiting(),
+    ])
+    renderFleet()
+    await screen.findByRole('table')
+    fireEvent.click(screen.getByRole('columnheader', { name: /health/i }))
+    const rows = screen.getAllByRole('row')
+    expect(rows[1]!.textContent).toContain('Never connected')
+    expect(rows[2]!.textContent).toContain('reg-host')
+  })
+
+  it('shows the section in the drawer and drops it once a refetch omits the field', async () => {
+    mockFleet([waiting()])
+    renderFleet()
+    await screen.findByRole('table')
+    fireEvent.click(screen.getByText('never, waiting 2h'))
+    const block = await screen.findByTestId('never-connected-block')
+    expect(block.textContent).toContain(new Date(registeredAt).toLocaleString())
+    expect(block.textContent).toContain('unknown')
+    expect(block.textContent).toContain('connection.refused')
+    expect(block.textContent).toContain('Refused.')
+
+    mockFleet([makeSteward({ id: 'nc1', hostname: 'waiting-host', status: 'active' })])
+    fireEvent.click(screen.getByTestId('hidden-toggle'))
+    await screen.findByText('Healthy')
+    expect(screen.getByTestId('steward-drawer')).toBeInTheDocument()
+    expect(screen.queryByTestId('never-connected-block')).not.toBeInTheDocument()
   })
 })
 
