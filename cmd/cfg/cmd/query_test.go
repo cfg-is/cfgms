@@ -56,7 +56,7 @@ const queryAnswerData = `{"kind":"services","source":"stored","columns":["name",
  {"device_id":"d-1","hostname":"web","outcome":"answered","observed_at":"2026-12-30T09:00:00Z","rows":[{"status":"running","name":"sshd"},{"status":"stopped","name":"cups\u001b[2J"}]},
  {"device_id":"d-2","hostname":"web","outcome":"answered","observed_at":"2026-12-28T12:00:00Z"},
  {"device_id":"d-3","hostname":"db","outcome":"partial","reason":"cut","rows":[{"name":"db","status":""}]},
- {"device_id":"d-4","hostname":"off","outcome":"not_reached","last_seen":"2026-12-27T12:00:00Z"},
+ {"device_id":"d-4","hostname":"off","outcome":"not_reached","last_seen":"2026-12-27T12:00:00Z","reason":"no connection"},
  {"device_id":"d-5","hostname":"bsd","outcome":"not_available","reason":"no query for this platform"},
  {"device_id":"d-6","hostname":"new","outcome":"no_data"},
  {"device_id":"d-7","hostname":"busy","outcome":"failed","reason":"busy\u202e"},
@@ -76,7 +76,7 @@ ANSWERED, NO MATCHING ROWS (1)
   web  d-2  2d ago
 
 NOT REACHED (1)
-  off  d-4  last seen 2026-12-27T12:00:00Z (3d before the question)
+  off  d-4  last seen 2026-12-27T12:00:00Z (3d before the question); no connection
 
 FAILED (1)
   busy  d-7  busy\u202e

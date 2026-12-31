@@ -9,6 +9,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
+  module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
+  account on Linux, and the installer registration on Windows and macOS. The device's identity goes
+  last, and only when the steps before it succeeded. What modules configured on the device stays.
+  Next to a controller only the steward's own files go. On a Linux or macOS host with a controller,
+  `uninstall --purge` now removes only the launcher's own files below `/opt/cfgms`.
 - `cfg steward run-result` shows each device's exit code, output and error text under the job
   table (Epic #6900), and with `-o json` prints the run and its jobs. Control characters in a
   device's text (other than line ends and tabs) are shown as `?`, and a text longer than 64 KB
@@ -74,8 +80,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   record before anything is read or asked. `GET /api/v1/query/kinds` lists what the caller may
   ask. People and agent accounts only. `POST /api/v1/osquery/query` does not use the sets or the
   limit. `cfg query` and `cfg query kinds` take the place of `cfg osquery query` and
-  `cfg osquery catalog`: one table of all rows, every other device with its outcome and reason,
-  and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
+  `cfg osquery catalog`: one table of all rows, the devices without a whole answer listed by
+  outcome, and `--within <answer>` to ask only the devices that had rows. The web page `/query` takes the
   place of `/osquery` and narrows an answer in the same way.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
@@ -585,6 +591,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- The controller never advertises a wildcard transport address to stewards (Issue #7513).
+  `transport.listen_addr` written as `[::]:4433` or `:4433` is treated like `0.0.0.0:4433`: the
+  external address (`transport.external_address`, else `CFGMS_EXTERNAL_HOSTNAME`) replaces it, and
+  the controller refuses to start when there is none, when it is a wildcard itself or holds a port
+  or a URL, or when the wildcard bind has no port. An external IPv6 literal, with or without
+  brackets, is advertised as `[2001:db8::10]:4433` and is an IP address in the transport
+  certificate. **Action:** if `listen_addr` is `[::]:<port>` or `:<port>`, set one of the two
+  before the upgrade; with any wildcard bind, write it without a port. For `cfg controller upgrade
+  restart`, give `cfg` the variables of the service: the candidate runs in its environment.
+  `cfgms-controller --listen-transport-addr :4434` changes only the port and keeps the configured
+  host, so the candidate of a controller on a specific address needs no external address.
 - `cfgms-steward status` shows the controller address of the installed service, and says whether it
   comes from the service or is built into the binary (Issue #7421). It showed only the built-in one,
   so a steward installed with `--controller-url` was reported with none. A new `Controller CA:` line

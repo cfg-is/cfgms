@@ -1610,11 +1610,11 @@ cfg query services --selector tenant:acme --where "status equals failed"
 cfg query os --device <device-id> --device <device-id>
 ```
 
-`cfg query kinds` lists the kinds your roles allow, with their source, the platforms of each live
+`cfg query kinds` lists the kinds your roles allow in your own tenant, with their source, the platforms of each live
 kind, their columns and the operators.
 
 `cfg query <kind>` takes exactly one of `--selector`, `--device` (repeatable) and `--within`.
-`--where "<column> <operator> <value>"` is repeatable; the value may hold spaces and may be empty.
+`--where "<column> <operator> <value>"` is repeatable; the value may be empty and may hold spaces, but not at its start.
 The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` and `less`.
 
 To narrow in steps, save an answer with `--json` and ask only the devices that had rows:
@@ -1629,7 +1629,7 @@ cfg query processes --within a.json --where "name equals sshd"
 The first line of the text output counts the devices by outcome and names the source and the time
 of the question. One table holds the rows of all devices; `AGE` is the age of the facts of the
 device when the question was asked, or `time unknown`. Blocks after it list the devices that
-answered in part, answered with no matching rows, were not reached (with the time last seen),
+answered in part, answered with no matching rows, were not reached (with the time last seen and the reason),
 failed, have no data, cannot be asked on their platform, or that your roles do not allow you to
 ask. Every device of the answer is shown. When a role's question limit is reached, `cfg` says
 after how many seconds to try again.

@@ -15,16 +15,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// installFakeSystemctl puts a real executable named systemctl first on PATH.
+// installFakeSystemctl uses a real executable of its own as systemctl.
 // It appends its arguments to a log file and exits with exitCode, so the stop
 // path runs the real exec.Command code against a real process.
 func installFakeSystemctl(t *testing.T, exitCode int) (logPath string) {
 	t.Helper()
-	dir := t.TempDir()
-	logPath = filepath.Join(dir, "calls.log")
-	script := "#!/bin/sh\necho \"$@\" >> " + logPath + "\nexit " + string(rune('0'+exitCode)) + "\n"
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "systemctl"), []byte(script), 0700)) //#nosec G306 -- test helper must be executable
-	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	logPath = filepath.Join(t.TempDir(), "calls.log")
+	useFakeSystemctl(t, "echo \"$@\" >> "+logPath+"\nexit "+string(rune('0'+exitCode)))
 	return logPath
 }
 

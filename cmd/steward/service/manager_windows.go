@@ -752,54 +752,24 @@ func stopAndDeleteService(scm *mgr.Mgr) error {
 // purgeInstalledBinaries removes the launcher binary, its versioned staging
 // layout and the legacy bare-steward binary. Uninstall calls it on purge.
 func (m *windowsManager) purgeInstalledBinaries() error {
-	// Launcher binary + versioned layout (versions\, state.json, its lock file
-	// and the legacy pointer files) for launcher-managed installs. Remove the
-	// specific known paths only — windowsInstallDir also holds MSI-owned
+	// Launcher binary + versioned layout for launcher-managed installs. Remove
+	// the specific known paths only — windowsInstallDir also holds MSI-owned
 	// files (cfgms-steward.exe, modules\), so never RemoveAll the root.
-	if _, err := os.Stat(windowsLauncherPath); err == nil {
-		fmt.Printf("Removing %s...\n", windowsLauncherPath)
-		if err := os.Remove(windowsLauncherPath); err != nil {
-			return fmt.Errorf("failed to remove launcher: %w", err)
-		}
-	}
-	versionsDir := filepath.Join(windowsInstallDir, "versions")
-	if _, err := os.Stat(versionsDir); err == nil {
-		fmt.Printf("Removing %s...\n", versionsDir)
-		if err := os.RemoveAll(versionsDir); err != nil {
-			return fmt.Errorf("failed to remove launcher versions dir: %w", err)
-		}
+	if err := removeIfPresent(windowsLauncherPath, "launcher"); err != nil {
+		return err
 	}
 	if err := removeLauncherStateFiles(windowsInstallDir); err != nil {
 		return err
 	}
 	// Legacy bare-steward binary (pre-launcher direct-service installs).
-	if _, err := os.Stat(windowsInstallPath); err == nil {
-		fmt.Printf("Removing %s...\n", windowsInstallPath)
-		if err := os.Remove(windowsInstallPath); err != nil {
-			return fmt.Errorf("failed to remove binary: %w", err)
-		}
-	}
-	return nil
+	return removeIfPresent(windowsInstallPath, "binary")
 }
 
-// launcherStateFiles are the files the launcher keeps directly under its root.
-var launcherStateFiles = []string{"state.json", "state.lock", "current.txt", "previous.txt"}
-
-// removeLauncherStateFiles removes the launcher's state files from root, the
-// launcher change directory root\launchers and the change's incoming temp file
-// next to the launcher (features/steward/launcherupdate; the launcher's fixed
-// path is root\cfgms-steward-launcher.exe), and leaves every other file there.
+// removeLauncherStateFiles removes the launcher's files under root
+// (removeLauncherRootFiles; the launcher's fixed path is
+// root\cfgms-steward-launcher.exe) and leaves every other file there.
 func removeLauncherStateFiles(root string) error {
-	for _, stateFile := range launcherStateFiles {
-		p := filepath.Join(root, stateFile)
-		if _, err := os.Stat(p); err == nil {
-			fmt.Printf("Removing %s...\n", p)
-			if err := os.Remove(p); err != nil {
-				return fmt.Errorf("failed to remove launcher state file: %w", err)
-			}
-		}
-	}
-	return removeLauncherChangeFiles(launcherupdate.Paths{
+	return removeLauncherRootFiles(launcherupdate.Paths{
 		Root:         root,
 		LauncherPath: filepath.Join(root, filepath.Base(windowsLauncherPath)),
 	})
@@ -834,6 +804,29 @@ func (m *windowsManager) Stop() error {
 		return fmt.Errorf("failed to stop service %s: %w", windowsServiceName, err)
 	}
 	return waitForStop(existing, 30*time.Second)
+}
+
+// Start starts the Windows service; a service that already runs is left as it is.
+func (m *windowsManager) Start() error {
+	if !m.IsElevated() {
+		return fmt.Errorf("start requires Administrator privileges: right-click the binary and select 'Run as administrator'")
+	}
+	scm, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("failed to connect to Windows Service Control Manager: %w", err)
+	}
+	defer func() { _ = scm.Disconnect() }()
+
+	existing, err := scm.OpenService(windowsServiceName)
+	if err != nil {
+		return fmt.Errorf("service %s is not installed: %w", windowsServiceName, err)
+	}
+	defer func() { _ = existing.Close() }()
+
+	if err := existing.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+		return fmt.Errorf("failed to start service %s: %w", windowsServiceName, err)
+	}
+	return nil
 }
 
 // RegistrationTokenConfigured reports whether the registration token file exists

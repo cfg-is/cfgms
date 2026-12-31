@@ -46,6 +46,10 @@ func (m *stubManager) Stop() error {
 	return fmt.Errorf("service stop is not supported on %s", runtime.GOOS)
 }
 
+func (m *stubManager) Start() error {
+	return fmt.Errorf("service start is not supported on %s", runtime.GOOS)
+}
+
 func (m *stubManager) RegistrationTokenConfigured() (bool, error) {
 	return tokenFileConfigured(platformTokenFilePath())
 }

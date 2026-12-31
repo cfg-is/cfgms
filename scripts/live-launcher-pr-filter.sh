@@ -40,8 +40,10 @@
 #     launcher placement and rollback: features/steward/launcherupdate/
 #   - the launcher program itself: cmd/cfgms-steward-launcher/
 #   - the steward install, uninstall and purge that write the production
-#     service definition: cmd/steward/service/, and the launcher guard command
-#     and the launcher's registration-token handling in cmd/steward/
+#     service definition: cmd/steward/service/, the full removal
+#     (features/steward/removal/, cmd/steward/full_removal*), and the launcher
+#     guard command and the launcher's registration-token handling in
+#     cmd/steward/
 #   - the steward side of a rollout and of the floor steward upgrade: the
 #     launcher and upgrade parts of features/steward/client/
 #   - the controller side: launcher publish, approve, rollout, rollback and
@@ -72,6 +74,8 @@ ENTRIES=(
     features/steward/launcherupdate/
     cmd/cfgms-steward-launcher/
     cmd/steward/service/
+    features/steward/removal/
+    'cmd/steward/full_removal*'
     'cmd/steward/launcher_guard*'
     'cmd/steward/legacy_regtoken*'
     'features/steward/client/client_transport_launcher*'
