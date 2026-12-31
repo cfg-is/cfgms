@@ -937,6 +937,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   refuse it with `403 SCRIPT_CANNOT_ASK`. An API key with `osquery:list-catalog` could read the
   catalog; `GET /api/v1/query/kinds` refuses it with `403 CALLER_CANNOT_ASK`. An API key could not
   run a catalog query, and on both `POST` routes it gets `403 INSUFFICIENT_PERMISSIONS`.
+  The audit action `osquery.query.dispatch` is not written any more; a question is recorded as
+  `fleet.question`.
 
 - The catalog query `file_info` is removed from the osquery catalog, the web page and the
   documents (Epic #6542). It read a path that the caller chose, which the review of the osquery
