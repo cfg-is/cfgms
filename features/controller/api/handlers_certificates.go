@@ -916,8 +916,8 @@ func (s *Server) certOwnerTenantForAudit(ctx context.Context, clientID string) s
 	return ""
 }
 
-// refuseClusterNodeName refuses a certificate that would carry the ID of a controller
-// cluster node: only a node makes a certificate with its ID, for itself (Issue #4665).
+// refuseClusterNodeName refuses a request to the REST API for a certificate that would carry
+// the ID of a controller cluster node (Issue #4665).
 // The provisioning route and the routes that issue a certificate for an operator ask here
 // before they sign. When the cluster membership cannot be read, no certificate is issued.
 // On true the response has been written.

@@ -191,7 +191,8 @@ type installerArtifactInfo struct {
 // Namespace "installers", Name "<platform>-<arch>". Returns 200 with the
 // computed size and SHA-256 checksum on success. The request must carry a
 // publisher signature (?signature=, URL-safe base64) over the installer message;
-// unsigned or wrongly signed bodies are refused, audited and never stored.
+// unsigned or wrongly signed bodies are refused, audited and never stored. So is an
+// upload whose resolved tenant (installerTenant) is not the root tenant.
 func (s *Server) handleUploadInstallerArtifact(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireActingPrincipal(w, r)
 	if !ok {
@@ -228,7 +229,7 @@ func (s *Server) handleUploadInstallerArtifact(w http.ResponseWriter, r *http.Re
 		s.writeErrorResponse(w, ref.status, ref.message, ref.code)
 	}
 
-	canonVersion, sigBytes, ref := parseInstallerUploadQuery(r.URL.Query())
+	canonVersion, sigBytes, ref := s.admitInstallerUpload(r, tenantID)
 	if ref != nil {
 		refuse(ref)
 		return
@@ -315,6 +316,22 @@ func (s *Server) validInstallerTarget(w http.ResponseWriter, platform, arch stri
 		return false
 	}
 	return true
+}
+
+// admitInstallerUpload judges an upload for tenantID before the handler reads its body. It
+// refuses every tenant but the root tenant, the only one whose artifacts
+// buildInstallPackage serves, and every upload while no root tenant resolves. Otherwise it
+// returns what parseInstallerUploadQuery reads from the query.
+func (s *Server) admitInstallerUpload(r *http.Request, tenantID string) (string, []byte, *installerRefusal) {
+	switch s.rootTenantID(r.Context()) {
+	case "":
+		return "", nil, &installerRefusal{http.StatusServiceUnavailable, "root tenant unavailable", "ROOT_TENANT_UNAVAILABLE"}
+	case tenantID:
+		return parseInstallerUploadQuery(r.URL.Query())
+	default:
+		return "", nil, &installerRefusal{http.StatusForbidden,
+			"Only the provider's root tenant publishes installers", "INSTALLER_UPLOAD_ROOT_ONLY"}
+	}
 }
 
 // parseInstallerUploadQuery reads the signature and version query params of an
