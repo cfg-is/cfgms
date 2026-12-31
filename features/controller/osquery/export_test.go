@@ -68,5 +68,12 @@ func (h *OsqueryHandler) SetPeerCheck(check func(platform string, tables []strin
 	h.peerChecks.check = check
 }
 
+// CheckRawWith is CheckRaw with another check of one query, for at least one target.
+func CheckRawWith(check func(platform string, tables []string, sql string) (*osquerymodule.CheckedQuery, error),
+	sql string, targets []RawTarget) ([]QueryCheck, *osquerymodule.CheckedQuery, error) {
+	checker := rawChecker{sql: sql, checkQuery: check, done: map[rawPair]QueryCheck{}}
+	return checker.checkTargets(targets)
+}
+
 // SetLogger replaces the logger of the handler.
 func (h *OsqueryHandler) SetLogger(logger logging.Logger) { h.logger = logger }
