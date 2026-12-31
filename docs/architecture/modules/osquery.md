@@ -72,15 +72,17 @@ says so. A silent device has another text, "no answer in time": the holding node
 
 The holding node logs one line at Info for each query it runs for another node: the ID of that
 node, the steward and the operator, not the SQL. A node that cannot be asked, a refused caller, a
-refused query and a failed membership read are logged at most once a minute each.
+refused query, a query that failed for another reason and a failed membership read are logged at
+most once a minute each.
 
-A node has at most 256 queries open on other nodes at a time, over all questions, and at most 64 of
-them on one node, so three nodes that do not reply leave places for the others. One more waits for a
-place, and is `failed` with "too many live questions to devices of other controller nodes are
-running" when less than 1 of its 10 seconds is left. A holding node runs at most 1024 queries of
-other nodes at a time, 64 from each of 16 nodes, and refuses one more at once; the asked node
-reports it with the same text. The asked node pings a connection that is silent for 10 seconds
-during a call and closes it when no reply comes in 5 seconds.
+A node has at most 256 queries open on other nodes at a time, over all questions, and at most 128
+of them on one node, so one node that does not reply leaves half of the places for the others. One
+more waits for a place, and is `failed` with "too many live questions to devices of other controller
+nodes are running" when less than 1 of its 10 seconds is left. Devices that do not answer hold their
+places until their time ends, so other devices of the same node can end with this text. A holding
+node runs at most 1024 queries of other nodes at a time, 128 from each of 8 nodes, and refuses one
+more at once; the asked node reports it with the same text. The asked node pings a connection that
+is silent for 10 seconds during a call and closes it when no reply comes in 5 seconds.
 
 | Outcome of the steward | Meaning | Result in the API |
 |---|---|---|

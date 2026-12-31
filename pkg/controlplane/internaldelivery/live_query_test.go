@@ -373,7 +373,7 @@ func TestForwardLiveQuery_TimeEndedBeforeTheCall(t *testing.T) {
 
 func TestLiveQueryPlaces_OfANewNode(t *testing.T) {
 	assert.Equal(t, 256, cap(NewClusterAwareSender(nil, "node-a", nil, nil, nil, nil).liveQueryPlaces))
-	assert.Equal(t, 64, cap(NewClusterAwareSender(nil, "node-a", nil, nil, nil, nil).livePlacesOf("node-b")))
+	assert.Equal(t, 128, cap(NewClusterAwareSender(nil, "node-a", nil, nil, nil, nil).livePlacesOf("node-b")))
 	assert.Equal(t, 1024, cap(NewServer(nil, nil, nil).liveQueryPlaces))
 }
 
@@ -435,7 +435,8 @@ func TestForwardLiveQuery_ASilentNodeLeavesPlacesForTheOthers(t *testing.T) {
 	assert.Len(t, sender.liveQueryPlaces, 1, "one that waits for its node holds no other place")
 }
 
-// A query with too little time left is not sent, also when a place is free.
+// A query with too little time left is not sent, also when a place is free. The places are
+// not the reason, so the node could not be asked.
 func TestForwardLiveQuery_WithTooLittleTimeLeftIsNotSent(t *testing.T) {
 	ca := newPeerAuthCA(t)
 	runner := &liveRunner{}
@@ -443,11 +444,70 @@ func TestForwardLiveQuery_WithTooLittleTimeLeftIsNotSent(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), minLiveQueryTime-100*time.Millisecond)
 	defer cancel()
 
-	assert.ErrorIs(t, awaitError(t, startForward(ctx, sender)), ErrTooManyLiveQueries)
+	assert.ErrorIs(t, awaitError(t, startForward(ctx, sender)), ErrPeerUnreachable)
 	assert.Empty(t, runner.calls())
 	assert.Empty(t, sender.liveQueryPlaces)
 	assert.Empty(t, sender.livePlacesOf("node-b"))
 	assert.Equal(t, time.Second, minLiveQueryTime)
+}
+
+// The time of a query ends while it waits for a place: the places are the reason.
+func TestForwardLiveQuery_TimeEndsDuringTheWaitForAPlace(t *testing.T) {
+	ca := newPeerAuthCA(t)
+	runner := &liveRunner{}
+	sender := peerSender(t, ca, startLivePeer(t, ca, runner))
+	sender.liveQueryPlaces = make(chan struct{}) // never a place
+	ctx, cancel := context.WithTimeout(context.Background(), minLiveQueryTime+500*time.Millisecond)
+	defer cancel()
+
+	assert.ErrorIs(t, awaitError(t, startForward(ctx, sender)), ErrTooManyLiveQueries)
+	assert.Empty(t, runner.calls())
+	assert.Empty(t, sender.livePlacesOf("node-b"))
+}
+
+// shortContext is a context with little time left.
+type shortContext struct{ context.Context }
+
+func (shortContext) Deadline() (time.Time, bool) {
+	return time.Now().Add(minLiveQueryTime / 2), true
+}
+
+// A place that comes when too little time is left is given back.
+func TestWaitForLiveQueryPlace_APlaceThatComesTooLate(t *testing.T) {
+	sender := NewClusterAwareSender(nil, "node-a", nil, nil, nil, nil)
+
+	_, err := sender.waitForLiveQueryPlace(shortContext{t.Context()}, "node-b")
+
+	assert.ErrorIs(t, err, ErrTooManyLiveQueries)
+	assert.Empty(t, sender.liveQueryPlaces)
+	assert.Empty(t, sender.livePlacesOf("node-b"))
+}
+
+// Queries that fail on the receiving node are logged there once a minute for each node
+// that asks.
+func TestRunLiveQuery_LogsFailuresOnceAMinuteForEachNode(t *testing.T) {
+	ca := newPeerAuthCA(t)
+	logger := logging.NewCapturingLogger()
+	handler := NewServer(nil, nil, logger)
+	clock := &setClock{now: time.Now()}
+	handler.callerLog = NewLogPause(clock)
+	handler.SetPeerAuthorizer(NewPeerAuthorizer(nodesOf("node-a", "node-c"), nil).WithNodeCA(ca.ca.IsSigningCA))
+	handler.SetLiveQueryRunner(failingRunner(errors.New("broken")))
+	addr := serveDeliveryHandler(t, ca, handler)
+	ask := func(node string, lines int) {
+		t.Helper()
+		sender := liveSender(t, ca.nodeTLS(t, node), "node-b", map[string]string{"node-b": addr})
+		_, err := sender.ForwardLiveQuery(liveContext(t), liveRequest())
+		require.ErrorIs(t, err, ErrPeerUnreachable)
+		assert.Len(t, logger.WarnEntries, lines)
+	}
+
+	ask("node-a", 1)
+	ask("node-a", 1)
+	ask("node-c", 2)
+	clock.now = clock.now.Add(time.Minute + time.Second)
+	ask("node-a", 3)
+	assert.Equal(t, "node-a", logger.WarnEntries[2]["peer_node_id"])
 }
 
 // frozenLink passes bytes between a client and target until freeze is closed. Then it

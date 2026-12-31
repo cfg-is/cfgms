@@ -50,14 +50,14 @@ const (
 	// and one question may name every device of the fleet. A query over the limit waits
 	// for a place until its time ends.
 	maxForwardedLiveQueries = 256
-	// maxLiveQueriesPerNode bounds those of them on one node. A node that does not reply
-	// keeps the places of its queries until their time ends; three such nodes leave
+	// maxLiveQueriesPerNode bounds those of them on one node. A query keeps its place until
+	// its answer comes or its time ends, so one node that does not reply leaves half of the
 	// places for the others.
-	maxLiveQueriesPerNode = maxForwardedLiveQueries / 4
+	maxLiveQueriesPerNode = maxForwardedLiveQueries / 2
 	// maxPeerLiveQueries bounds the live queries that this node runs at a time for all
-	// other nodes: it has room for sixteen nodes that use all their places here. A query
+	// other nodes: it has room for eight nodes that use all their places here. A query
 	// over the limit is refused at once, because it waited on the asking node already.
-	maxPeerLiveQueries = 16 * maxLiveQueriesPerNode
+	maxPeerLiveQueries = 8 * maxLiveQueriesPerNode
 
 	// minLiveQueryTime is what a query needs at least: the way to the other node, the
 	// check there, the steward, and the way back. With less time left it is not sent.
@@ -164,9 +164,12 @@ func (s *Server) RunLiveQuery(ctx context.Context, req *deliverypb.RunLiveQueryR
 	if ctx.Err() != nil {
 		return nil, status.FromContextError(ctx.Err()).Err()
 	}
-	s.logger.Warn("internaldelivery: live query failed",
-		"steward_id", logging.SanitizeLogValue(req.GetStewardId()),
-		"error", logging.SanitizeLogValue(err.Error()))
+	if s.callerLog.First(callerLogKey("live query failed", caller)) {
+		s.logger.Warn("internaldelivery: live query failed; more of them for this node in the next minute are not logged",
+			"peer_node_id", logging.SanitizeLogValue(caller.id),
+			"steward_id", logging.SanitizeLogValue(req.GetStewardId()),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
 	return nil, status.Error(codes.Internal, "live query failed")
 }
 
@@ -177,9 +180,10 @@ func (s *Server) RunLiveQuery(ctx context.Context, req *deliverypb.RunLiveQueryR
 // Without such a node, or when that node has no stream of the steward, the error is
 // ErrStewardNotConnected. A node that cannot be asked, or that gave no reply before
 // the time ended, is ErrPeerUnreachable; why is in the log, once a minute for each
-// node. That a node has no answer of the steward in time is a reply: ErrNoAnswerInTime.
-// A query that gets no place in time, here or on that node, is ErrTooManyLiveQueries. In
-// time means that minLiveQueryTime is left.
+// node. It is also the error when less than minLiveQueryTime is left before the query
+// asks for a place. That a node has no answer of the steward in time is a reply:
+// ErrNoAnswerInTime. A query that waits for a place until less than minLiveQueryTime is
+// left, or that gets none on that node, is ErrTooManyLiveQueries.
 // When ctx is cancelled, or ended before the call, the error is its cause.
 func (c *ClusterAwareSender) ForwardLiveQuery(ctx context.Context, req *deliverypb.RunLiveQueryRequest) (*transportpb.OsqueryQueryResponse, error) {
 	if ctx.Err() != nil { // no time was left to ask anybody
@@ -191,6 +195,9 @@ func (c *ClusterAwareSender) ForwardLiveQuery(ctx context.Context, req *delivery
 		return nil, err
 	}
 
+	if !timeForLiveQuery(ctx) {
+		return nil, c.peerUnreachable(ctx, stewardID, nodeID, errors.New("no time was left to ask the node"))
+	}
 	leave, err := c.waitForLiveQueryPlace(ctx, nodeID)
 	if err != nil {
 		return nil, err
@@ -212,6 +219,12 @@ func (c *ClusterAwareSender) ForwardLiveQuery(ctx context.Context, req *delivery
 	return resp.GetAnswer(), nil
 }
 
+// timeForLiveQuery reports whether the time that ctx has left is enough for a query.
+func timeForLiveQuery(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	return !ok || time.Until(deadline) >= minLiveQueryTime
+}
+
 // waitForLiveQueryPlace takes one of the maxLiveQueriesPerNode places of nodeID and one of
 // the maxForwardedLiveQueries places, and returns what gives them back. It takes the place
 // of the node first, so that a query that waits for its node holds no place of the others.
@@ -225,7 +238,7 @@ func (c *ClusterAwareSender) waitForLiveQueryPlace(ctx context.Context, nodeID s
 		return nil, err
 	}
 	leave = func() { <-c.liveQueryPlaces; <-ofNode }
-	if deadline, ok := ctx.Deadline(); ok && time.Until(deadline) < minLiveQueryTime {
+	if !timeForLiveQuery(ctx) {
 		leave()
 		return nil, ErrTooManyLiveQueries
 	}

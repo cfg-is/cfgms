@@ -247,3 +247,24 @@ func TestServer_DeliverCommand_LockdownRefusalIsNotNotConnected(t *testing.T) {
 	assert.Equal(t, codes.FailedPrecondition, status.Code(err))
 	assert.Nil(t, resp)
 }
+
+// Requests that run as automated are logged once a minute for each node that forwards them.
+func TestRestoreOperatorOrigin_LogsOnceAMinuteForEachNode(t *testing.T) {
+	logger := logging.NewCapturingLogger()
+	server := NewServer(nil, nil, logger)
+	clock := &setClock{now: time.Now()}
+	server.callerLog = NewLogPause(clock)
+	forward := func(node string, lines int) {
+		t.Helper()
+		ctx := server.restoreOperatorOrigin(t.Context(), &deliverypb.DeliverCommandRequest{OperatorOrigin: true, OperatorPrincipal: "alice"}, peerNode{id: node})
+		_, marked := controlplaneInterfaces.OperatorOriginFrom(ctx)
+		assert.False(t, marked)
+		assert.Len(t, logger.WarnEntries, lines)
+	}
+
+	forward("node-a", 1)
+	forward("node-a", 1)
+	forward("node-c", 2)
+	clock.now = clock.now.Add(time.Minute + time.Second)
+	forward("node-a", 3)
+}

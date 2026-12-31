@@ -51,6 +51,9 @@ type Server struct {
 	liveQueries LiveQueryRunner
 	// liveQueryPlaces has an entry for each live query of a peer that runs.
 	liveQueryPlaces chan struct{}
+
+	// callerLog limits the log lines about the calls of one node, by callerLogKey.
+	callerLog *LogPause
 }
 
 // SetPeerAuthorizer binds the authorizer of RunLiveQuery, ReportCommandEvents and
@@ -73,12 +76,17 @@ func (s *Server) restoreOperatorOrigin(ctx context.Context, req operatorOriginRe
 		return ctx
 	}
 	if !caller.marked {
-		s.logger.Warn("internaldelivery: a forwarded request runs as automated: the certificate of the caller is not a marked one of the signing CA",
-			"peer_node_id", logging.SanitizeLogValue(caller.id))
+		if s.callerLog.First(callerLogKey("runs as automated", caller)) {
+			s.logger.Warn("internaldelivery: a forwarded request runs as automated: the certificate of the caller is not a marked one of the signing CA; more of them from this node in the next minute are not logged",
+				"peer_node_id", logging.SanitizeLogValue(caller.id))
+		}
 		return ctx
 	}
 	return controlplaneInterfaces.WithOperatorOrigin(ctx, req.GetOperatorPrincipal())
 }
+
+// callerLogKey is the key in callerLog for one kind of log line about caller.
+func callerLogKey(kind string, caller peerNode) string { return kind + "\n" + caller.id }
 
 // commandContext returns the context a forwarded command is sent with. Who the
 // caller is matters only for a command that asks for the operator-origin marker.
@@ -104,6 +112,7 @@ func NewServer(reg registry.Registry, controlPlane controlplaneInterfaces.Contro
 	return &Server{
 		registry: reg, controlPlane: controlPlane, logger: logger,
 		liveQueryPlaces: make(chan struct{}, maxPeerLiveQueries),
+		callerLog:       NewLogPause(nil),
 	}
 }
 
