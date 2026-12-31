@@ -638,7 +638,7 @@ func (q fleetQuestion) kind() (stewardosquery.FactKind, error) {
 	return stewardosquery.LookupFactKind(q.question.Kind)
 }
 
-// kindName is the name of the kind of the question, as in the registry.
+// kindName is the name of the kind of the question: that of the registry, or RawKind.
 func (q fleetQuestion) kindName() string {
 	if q.raw != nil {
 		return stewardosquery.RawKind
@@ -784,8 +784,7 @@ func questionSource(kind stewardosquery.FactKind, devices []fleet.StewardResult)
 }
 
 // partQuestion parts the devices of a question into those to ask and those whose facts
-// are read from the store. Without a device a stored kind has the stored part, and every
-// other kind the live one.
+// are read from the store. Without a device it has neither part.
 func partQuestion(kind stewardosquery.FactKind, devices []fleet.StewardResult) *preparedQuestion {
 	prepared := &preparedQuestion{}
 	for _, device := range devices {
@@ -796,8 +795,8 @@ func partQuestion(kind stewardosquery.FactKind, devices []fleet.StewardResult) *
 			prepared.devices = append(prepared.devices, device)
 		}
 	}
-	prepared.reads = len(prepared.stored) > 0 || len(devices) == 0 && kind.Source == stewardosquery.FactStored
-	prepared.asks = len(prepared.devices) > 0 || len(devices) == 0 && kind.Source != stewardosquery.FactStored
+	prepared.reads = len(prepared.stored) > 0
+	prepared.asks = len(prepared.devices) > 0
 	return prepared
 }
 

@@ -119,9 +119,9 @@ func TestFleetQuery_SoftwareOfWindowsOnlyNeedsNoDispatcher(t *testing.T) {
 	require.Len(t, entries, 1)
 	assert.Equal(t, "stored", entries[0].Details["source"])
 
-	// Without a device the kind is a live one: it needs the dispatcher.
-	refusedWith(t, postFleetQuery(t, server, person, byIDs("software", []string{"no-such"})),
-		http.StatusServiceUnavailable, "SERVICE_UNAVAILABLE")
+	// Without a device nothing is asked: no dispatcher and no place is needed.
+	got = answered(t, postFleetQuery(t, server, person, byIDs("software", []string{"no-such"})))
+	assert.Empty(t, got.outcomes())
 }
 
 func TestFleetQuery_SoftwareOfLinuxOnlyNeedsNoStore(t *testing.T) {
