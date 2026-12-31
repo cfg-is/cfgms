@@ -802,7 +802,7 @@ func partQuestion(kind stewardosquery.FactKind, devices []fleet.StewardResult) *
 
 // prepareQuestion does what must be done for a question before its audit record: the
 // source of each of its parts is there, a place for live and one for stored questions is
-// taken as the parts need them, for a raw query also one of those for raw queries, and
+// taken as the parts need them, for a raw query always a live one and one of those for raw queries, and
 // the query of each device to ask is checked. On an error it holds no place.
 func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 	devices []fleet.StewardResult, grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
