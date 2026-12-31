@@ -2769,7 +2769,10 @@ paths:
                           properties:
                             name: {type: string}
                             description: {type: string}
-                            source: {type: string, enum: [stored, live]}
+                            source:
+                              type: string
+                              enum: [stored, live, mixed]
+                              description: A mixed kind is live on some platforms and stored on others.
                             columns:
                               type: array
                               items:
@@ -2779,7 +2782,7 @@ paths:
                                   description: {type: string}
                             platforms:
                               type: array
-                              description: Present for a live kind only.
+                              description: Present for a live and a mixed kind.
                               items: {type: string}
                       operators:
                         type: array
@@ -2811,7 +2814,8 @@ paths:
       summary: Answer a question about the fleet
       description: >-
         Takes a fact kind, filters and either a fleet selector or device ids, never SQL. Stored
-        kinds are answered without contacting a steward. The query sets and the query limit of the
+        kinds are answered without contacting a steward, and so is the kind software for Windows
+        devices. The query sets and the query limit of the
         caller's roles apply, and an audit record is stored before anything is read or asked.
         Requires osquery:execute with a presence tap. See the REST API guide, "Questions about the
         fleet".
@@ -2856,7 +2860,16 @@ paths:
                     type: object
                     properties:
                       kind: {type: string}
-                      source: {type: string, enum: [stored, live]}
+                      source:
+                        type: string
+                        enum: [stored, live, mixed]
+                        description: >-
+                          stored or live when all devices of the question have that source, else
+                          mixed. With no device, the source of the kind.
+                      notes:
+                        type: array
+                        description: What the rows do not hold. Left out when there is nothing to say.
+                        items: {type: string}
                       columns: {type: array, items: {type: string}}
                       asked_at: {type: string, format: date-time}
                       summary:
@@ -8804,6 +8817,7 @@ components:
           type: string
         source:
           type: string
+          enum: [stored, live, mixed]
         columns:
           type: array
           items:

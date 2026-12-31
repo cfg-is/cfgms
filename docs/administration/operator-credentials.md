@@ -1600,7 +1600,10 @@ and [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up
 A question names a kind of fact and filters, or it is a raw query in SQL. The controller picks
 the source of a kind of fact:
 *stored* facts come from the DNA and tags it holds, and no device is contacted; *live* facts
-are asked of the connected devices. A question needs a role whose
+are asked of the connected devices. A *mixed* kind is live on some platforms and stored on
+others: `software` asks Linux and macOS devices and reads the DNA of Windows devices, without
+contacting them. The Windows list holds the programs installed for the whole machine only; the
+answer says so in a note under the first line. A question needs a role whose
 [query set](#cfg-query-set--query-sets) holds the kind. See
 [Questions about the fleet](../api/rest-api.md#questions-about-the-fleet) for the rules.
 
@@ -1614,7 +1617,7 @@ cfg query raw - --selector tenant:acme < query.sql
 ```
 
 `cfg query kinds` lists the kinds your roles allow in your own tenant, with their source, the
-platforms of each live kind, their columns and the operators. Then it says whether raw queries
+platforms of each live and mixed kind, their columns and the operators. Then it says whether raw queries
 are allowed there. When they are, it lists the raw tables with their platforms and columns.
 
 `cfg query raw "<sql>"` sends one `SELECT` to the connected devices. It needs a query set with

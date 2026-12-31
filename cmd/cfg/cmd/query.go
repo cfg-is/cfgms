@@ -49,8 +49,9 @@ var queryCmd = &cobra.Command{
 	Long: `Ask a question about the fleet: a kind of fact with filters. 'cfg query kinds' lists the
 kinds your roles allow in your own tenant and their columns. The controller picks the
 source by the kind: stored facts come from the DNA and tags it holds, and no device is
-contacted; live facts are asked of the connected devices. 'cfg query raw' asks a query in
-SQL.
+contacted; live facts are asked of the connected devices. A mixed kind, such as software, is
+live on some platforms and stored on others. Notes of the controller follow the first line.
+'cfg query raw' asks a query in SQL.
 
 Name the devices with exactly one of:
 
@@ -96,7 +97,7 @@ var queryKindsCmd = &cobra.Command{
 	Use:   "kinds",
 	Short: "List the kinds of fact you may ask for",
 	Long: `List the kinds of fact your roles allow in your own tenant, with the source of each, the
-platforms of each live kind, its columns and the filter operators. Then say whether raw
+platforms of each live and mixed kind, its columns and the filter operators. Then say whether raw
 queries are allowed there and, when they are, list their tables with platforms and columns.
 
 Example:

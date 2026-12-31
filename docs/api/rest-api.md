@@ -1345,7 +1345,9 @@ Result fields (one entry per matched steward):
 
 A question names one fact kind and filters on its columns. A `stored`
 kind is answered from what the controller holds, so no steward is contacted and offline
-devices answer too. A `live` kind is asked of the connected devices. The web page `/query`
+devices answer too. A `live` kind is asked of the connected devices. A `mixed` kind is asked
+of the connected devices on some platforms and answered from what the controller holds on
+others. The web page `/query`
 and `cfg query` ask fact kinds. A [raw query](#post-apiv1queryraw) is one SQL `SELECT` over
 the tables that the query sets of the caller allow. It is always live. The web page and
 `cfg query raw` send it too.
@@ -1372,7 +1374,15 @@ name there in a raw query.
  "timestamp": "2026-12-30T14:03:05Z"}
 ```
 
-`platforms` of a kind is present for a live kind only.
+`platforms` of a kind is present for a live and a mixed kind.
+
+| Kind | Source | Linux and macOS | Windows |
+|------|--------|-----------------|---------|
+| `software` | `mixed` | Asked of the device | Answered from the DNA that the controller holds. No Windows device is contacted |
+
+For Windows the list holds the programs installed for the whole machine. Store apps and
+programs installed for one user only are not included. A device whose platform is not known is
+treated as a live one and is `not_available`.
 
 `raw` is `true` when a query set of the caller that allows raw queries has at least one table
 to read in its own tenant. A raw query also needs the permission `osquery:execute`.
@@ -1423,10 +1433,12 @@ Each step refuses before the next one runs.
 5. The query sets, decided for each tenant of the devices: 403 `KIND_NOT_ALLOWED` when every
    device is refused, or when no device matched and the kind is not allowed in the tenant of
    the account. Otherwise the devices of a refused tenant have the outcome `refused`.
-6. Live kinds: a filter value that the query check refuses is 400 `INVALID_QUESTION`.
-7. 503 `QUERY_BUSY`: for a live kind when this node already runs 8 live requests, this route,
-   `POST /api/v1/query/raw` and `POST /api/v1/osquery/query` together; for a stored kind when it already answers 8
-   questions over stored kinds. Raw queries hold only [some of the 8](#post-apiv1queryraw).
+6. Devices that are asked: a filter value that the query check refuses is 400
+   `INVALID_QUESTION`.
+7. 503 `QUERY_BUSY`: for a question that asks devices when this node already runs 8 live
+   requests, this route, `POST /api/v1/query/raw` and `POST /api/v1/osquery/query` together;
+   for a question that reads stored facts when it already answers 8 such questions. A question
+   over a mixed kind that does both needs both places, and takes both or none. Raw queries hold only [some of the 8](#post-apiv1queryraw).
 8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
 
 503 `SERVICE_UNAVAILABLE` means that the source of the kind or the fleet query is not
@@ -1450,20 +1462,30 @@ configured on this node.
  "timestamp": "2026-12-30T14:03:06Z"}
 ```
 
+The `source` of each entry is that of its device. The `source` of the answer is `stored` or
+`live` when all devices of the question have that source, else `mixed`; with no device it is
+the source of the kind. The stored and the live part of a question run at the same time,
+within one time limit and one 32 MiB budget for their rows.
+
+`notes` is a list of texts that say what the rows do not hold, and is left out when there is
+none. An answer with a Windows device whose software came from stored facts has the note
+`Windows: the list holds the programs installed for the whole machine. Store apps and programs
+installed for one user only are not included.`
+
 Every device that matched has one entry, ordered by hostname and then id, and
 `answered + partial + not_reached + not_available + no_data + failed + refused` equals
 `devices`. `with_rows` counts the entries with at least one row. `unknown_ids` counts the ids
 in `devices` that named no device for this caller. `observed_at` is the time a live answer
-came. For a stored kind it is the time of the DNA collection that gave the facts, and for
+came. For stored facts it is the time of the DNA collection that gave the facts, and for
 `custom_properties` the time the tags were last changed. `last_seen` is present when a heartbeat is on record.
 
 | Outcome | Meaning |
 |---------|---------|
 | `answered` | The whole result; there may be no rows |
-| `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device |
-| `not_reached` | Live kind: the device has no open query stream on this node |
-| `not_available` | Live kind: the platform has no query for the kind, or is not known |
-| `no_data` | Stored kind: the controller holds no such fact. A device without custom properties is `answered` with no rows |
+| `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list |
+| `not_reached` | Device that is asked: it has no open query stream on this node |
+| `not_available` | Device that is asked: the platform has no query for the kind, or is not known |
+| `no_data` | Stored facts: the controller holds no such fact. A device without custom properties is `answered` with no rows |
 | `failed` | Any other end; `reason` says which. The work on the devices ends 12 seconds after the request started |
 | `refused` | The query sets do not allow the kind, or a raw query, in the tenant of the device, or the query check refuses the raw query for the device |
 
