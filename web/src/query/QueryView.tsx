@@ -154,12 +154,13 @@ function detail(device: DeviceAnswer, askedAt: string): string {
 }
 
 /** One group of devices under the table, with a bounded number in the page at a time. */
-function Group({ title, tone, devices, askedAt, showTenant }: {
+function Group({ title, tone, devices, askedAt, showTenant, showSource }: {
   title: string
   tone: string
   devices: DeviceAnswer[]
   askedAt: string
   showTenant: boolean
+  showSource: boolean
 }) {
   const [limit, setLimit] = useState(rowStep)
   return (
@@ -173,6 +174,7 @@ function Group({ title, tone, devices, askedAt, showTenant }: {
         {devices.slice(0, limit).map((device, i) => (
           <li key={i}>
             <Device device={device} showTenant={showTenant} />
+            {showSource && <span>{device.source || '—'}</span>}
             <span>{detail(device, askedAt)}</span>
           </li>
         ))}
@@ -198,6 +200,7 @@ function ShowMore({ shown, total, what, more }: { shown: number; total: number; 
 
 function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolean }) {
   const [limit, setLimit] = useState(rowStep)
+  const mixed = answer.source === 'mixed'
   const rows = answer.devices.flatMap((device) => device.rows.map((row) => ({ device, row })))
 
   return (
@@ -209,6 +212,7 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
               <tr>
                 <th scope="col">Device</th>
                 <th scope="col">Age</th>
+                {mixed && <th scope="col">Source</th>}
                 {answer.columns.map((c) => (
                   <th scope="col" key={c}>
                     {c}
@@ -224,6 +228,7 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
                     {device.outcome === 'partial' && <span className="pill warn">partial</span>}
                   </td>
                   <td>{age(device.observedAt, answer.askedAt)}</td>
+                  {mixed && <td>{device.source || '—'}</td>}
                   {answer.columns.map((c) => (
                     <td key={c}>{row.get(c) || '—'}</td>
                   ))}
@@ -247,6 +252,8 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
             devices={devices}
             askedAt={answer.askedAt}
             showTenant={showTenant}
+            // These groups have facts of a device, so a mixed answer says where they are from.
+            showSource={mixed && (outcome === 'answered' || outcome === 'partial')}
           />
         )
       })}

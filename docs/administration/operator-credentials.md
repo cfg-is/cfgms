@@ -1646,7 +1646,10 @@ with `--within` in the same way.
 
 The first line of the text output counts the devices by outcome and names the source and the time
 of the question. One table holds the rows of all devices; `AGE` is the age of the facts of the
-device when the question was asked, or `time unknown`. Blocks after it list the devices that
+device when the question was asked, or `time unknown`. When the source of the answer is `mixed`,
+a `SOURCE` column after `AGE` says `live` or `stored` for the device of each row, and the lists
+of devices that answered in part or with no matching rows say it too. The page `/query` shows the
+same in a **Source** column and in those two lists. Blocks after it list the devices that
 answered in part, answered with no matching rows, were not reached (with the time last seen and the reason),
 failed, have no data, cannot be asked on their platform, or that your roles do not allow you to
 ask. Every device of the answer is shown. When a role's question limit is reached, `cfg` says

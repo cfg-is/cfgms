@@ -392,6 +392,28 @@ func TestQueryKindsCommandListsRawTables(t *testing.T) {
 		"uptime      darwin          days\n", out)
 }
 
+func TestQueryAnswerShowsTheSourceOfEachDeviceOfAMixedAnswer(t *testing.T) {
+	answer := FleetAnswer{
+		Kind: "software", Source: "mixed", Columns: []string{"name"},
+		Devices: []FleetDevice{
+			{DeviceID: "w-1", Hostname: "host-w", Outcome: "answered", Source: "stored",
+				Rows: []map[string]string{{"name": "editor"}}},
+			{DeviceID: "x-1", Hostname: "host-x", Outcome: "answered", Source: "live"},
+		},
+	}
+	var out bytes.Buffer
+	require.NoError(t, printQueryAnswer(&out, &answer))
+	assert.Regexp(t, `DEVICE +ID +AGE +SOURCE +name\nhost-w +w-1 +time unknown +stored +editor\n`, out.String())
+	assert.Regexp(t, `host-x +x-1 +live +time unknown`, out.String())
+
+	answer.Source = "stored"
+	out.Reset()
+	require.NoError(t, printQueryAnswer(&out, &answer))
+	assert.Regexp(t, `DEVICE +ID +AGE +name\nhost-w +w-1 +time unknown +editor\n`, out.String())
+	assert.Regexp(t, `host-x +x-1 +time unknown`, out.String())
+	assert.NotContains(t, out.String(), "live")
+}
+
 func TestQueryCommandShowsTheNotesOfAMixedAnswer(t *testing.T) {
 	const note = "Windows: the list holds the programs installed for the whole machine."
 	var out bytes.Buffer
