@@ -204,7 +204,7 @@ Collects the outcome of a queued request, with a fresh challenge's proof. The ap
 - `401` bad or expired proof, `403` rejected request, or revoked or deregistered steward.
 - `404` — unknown, expired, already claimed, belonging to another device, or signed for another steward (the device registered again since): the steward files a new request. A `200` lost in transit therefore costs one more approval under `require_approval`.
 
-Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`). An approval answers `403` when the steward is revoked or deregistered, and `409` when the request is no longer `pending`, or was made by an earlier steward of the device before it registered again; neither delivers a certificate. A decommission sets the `pending` and `approved` requests of the steward's device to `expired`. A successful move to another tenant does the same in the tenant that the steward leaves. Both leave the requests as they are when another active steward of that tenant is on the same device.
+Operators approve or reject queued requests with `cfg steward refresh list|approve|reject` (`/api/v1/stewards/refresh/pending`, `/api/v1/stewards/refresh/{pending_id}/approve|reject`). An approval answers `403` when the steward is revoked or deregistered, and `409` when the request is no longer `pending`, or was made by an earlier steward of the device before it registered again; neither delivers a certificate. A decommission sets the `pending` and `approved` requests of the steward's device to `expired`.
 
 Each `403` for a revoked or deregistered steward writes an audit event (`refresh_challenge_rejected`, `refresh_rejected`, `refresh_claim_rejected` or `refresh_admin_approve_rejected`) whose `reason` is `revoked` or `deregistered`. The device of a deregistered steward can enroll again with a registration token (`POST /api/v1/register`); it is then a new steward. With an unchanged device key it needs a token that it has not used before: a token it used answers `409`.
 
@@ -341,37 +341,6 @@ Set the operator-controlled visibility flag on a steward. Hidden stewards are ex
 | `403` | API key (machine-assurance) caller — use a web session |
 | `404` | Steward not found, or steward belongs to a different tenant |
 | `503` | Durable store unavailable |
-
-#### DELETE /api/v1/stewards/{id}
-
-Decommission a steward. Its record becomes `deregistered` and is kept for audit, its control connection is closed (at once on the node that answers, at the next re-check, 30 seconds apart, on other nodes), and the `pending` and `approved` refresh requests of its device in the steward's tenant become `expired`, unless another active steward of that tenant is on the same device.
-
-This removes no software from the device. On a device that still runs, the agent stays installed and can go on applying its last configuration, and the controller refuses it. See [Steward Decommission](../administration/steward-management.md#steward-decommission).
-
-**Required permission:** `steward:decommission` at strong assurance
-
-**Response:**
-
-```json
-{
-  "data": {
-    "id": "steward-001",
-    "status": "deregistered"
-  },
-  "timestamp": "2026-01-12T10:30:05Z"
-}
-```
-
-**Error responses:**
-
-| Status | Condition |
-|--------|-----------|
-| `400` | Invalid steward ID format |
-| `401` | Not signed in, or a step-up or a [tenant crossing](#tenant-scope) is needed |
-| `403` | The caller may not decommission stewards |
-| `404` | Steward not found, or its tenant is outside the caller's subtree |
-| `500` | The record cannot be read or changed |
-| `503` | No durable store is configured, the caller's authorization cannot be checked, or, with the code `CHANGES_PAUSED`, the controller accepts no changes at the moment |
 
 #### GET /api/v1/stewards/{id}/connection
 
@@ -1372,6 +1341,128 @@ Result fields (one entry per matched steward):
 | 503 | `LIVE_QUERY_BUSY` | This node already answers 8 live queries; no steward was asked. Try again in a few seconds |
 | 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
 
+### Questions about the fleet
+
+A question names one fact kind and filters on its columns. It never carries SQL. A `stored`
+kind is answered from what the controller holds, so no steward is contacted and offline
+devices answer too. A `live` kind is asked of the connected devices. The web page and `cfg`
+do not use these routes yet.
+
+A person or an agent account asks, with the [query sets](#query-sets) and the
+[query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
+are refused. An assignment with conditions does not count.
+
+#### GET /api/v1/query/kinds
+
+The fact kinds the caller may ask of its own tenant now, and the operators.
+
+**Required permission:** `osquery:list-catalog`
+
+```json
+{"data": {"kinds": [{"name": "uptime", "description": "Time since the device started.", "source": "live",
+                     "columns": [{"name": "days", "description": "whole days"}],
+                     "platforms": ["darwin", "linux", "windows"]}],
+          "operators": ["equals", "not_equals", "contains", "starts_with", "greater", "less"]},
+ "timestamp": "2026-12-30T14:03:05Z"}
+```
+
+`platforms` is present for a live kind only.
+
+#### POST /api/v1/query
+
+**Required permission:** `osquery:execute` (strong assurance with a presence tap)
+
+```json
+{"kind": "os", "filters": [{"column": "name", "op": "contains", "value": "server"}], "selector": "all"}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `kind` | Name of the fact kind |
+| `filters` | At most 8; a row must pass all of them. A value has at most 256 bytes and no control character |
+| `selector` | Fleet selector, scoped to tenants as for `POST /api/v1/osquery/query` |
+| `devices` | Steward ids, at most 10000. Give either `selector` or `devices` |
+
+The body has at most 1 MiB and no other field. Deregistered and revoked stewards are left out.
+
+| Operator | A row passes when |
+|----------|-------------------|
+| `equals`, `not_equals` | The column is, or is not, the value |
+| `contains`, `starts_with` | The column contains, or starts with, the value |
+| `greater`, `less` | Both are numbers and compare so as 64-bit floating point |
+
+Text operators ignore the case of ASCII letters only, and `%` and `_` stand for themselves. A
+number is an optional minus sign and digits with an optional decimal point between digits. A
+value that the device did not report is the empty text, which passes `not_equals`. A platform
+does not report every column of the stored kinds.
+
+To narrow an answer, send the `device_id` values of the devices that have rows as `devices`,
+with one more filter or another kind. The controller keeps nothing between the requests.
+
+##### Order of the refusals
+
+Each step refuses before the next one runs.
+
+1. The request and the question: 400 `INVALID_JSON`, `INVALID_TARGET` or `INVALID_QUESTION`.
+2. The caller: 403 `SCRIPT_CANNOT_ASK`, `CALLER_CANNOT_ASK` or `NO_QUERY_ROLE`.
+3. The limit of the role: 429 `QUERY_LIMIT_REACHED` with `Retry-After`.
+4. The devices: 400 `INVALID_SELECTOR`, 403 `CROSS_TENANT`, 404 `STEWARD_NOT_FOUND`, or the
+   tenant-crossing challenge (401) for a root caller.
+5. The query sets, decided for each tenant of the devices: 403 `KIND_NOT_ALLOWED` when every
+   device is refused, or when no device matched and the kind is not allowed in the tenant of
+   the account. Otherwise the devices of a refused tenant have the outcome `refused`.
+6. Live kinds: a filter value that the query check refuses is 400 `INVALID_QUESTION`.
+7. 503 `QUERY_BUSY`: for a live kind when this node already runs 8 live requests, this route
+   and `POST /api/v1/osquery/query` together; for a stored kind when it already answers 8
+   questions over stored kinds.
+8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
+
+503 `SERVICE_UNAVAILABLE` means that the source of the kind or the fleet query is not
+configured on this node.
+
+##### Answer
+
+```json
+{"data": {
+  "kind": "uptime", "source": "live", "columns": ["days", "hours", "minutes", "total_seconds"],
+  "asked_at": "2026-12-30T14:03:05Z",
+  "summary": {"devices": 2, "with_rows": 1, "answered": 1, "partial": 0, "not_reached": 1,
+              "not_available": 0, "no_data": 0, "failed": 0, "refused": 0, "unknown_ids": 0},
+  "devices": [
+    {"device_id": "s-1", "hostname": "h-1", "tenant_id": "acme-corp", "outcome": "answered", "source": "live",
+     "observed_at": "2026-12-30T14:03:06Z", "last_seen": "2026-12-30T14:02:00Z",
+     "rows": [{"days": "3", "hours": "1", "minutes": "2", "total_seconds": "262920"}]},
+    {"device_id": "s-2", "hostname": "h-2", "tenant_id": "acme-corp", "outcome": "not_reached", "source": "live",
+     "last_seen": "2026-12-29T09:00:00Z", "reason": "the device has no connection for live questions to this controller"}
+  ]},
+ "timestamp": "2026-12-30T14:03:06Z"}
+```
+
+Every device that matched has one entry, ordered by hostname and then id, and
+`answered + partial + not_reached + not_available + no_data + failed + refused` equals
+`devices`. `with_rows` counts the entries with at least one row. `unknown_ids` counts the ids
+in `devices` that named no device for this caller. `observed_at` is the time a live answer
+came. For a stored kind it is the time of the DNA collection that gave the facts, and for
+`custom_properties` the time the tags were last changed. `last_seen` is present when a heartbeat is on record.
+
+| Outcome | Meaning |
+|---------|---------|
+| `answered` | The whole result; there may be no rows |
+| `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device |
+| `not_reached` | Live kind: the device has no open query stream on this node |
+| `not_available` | Live kind: the platform has no query for the kind, or is not known |
+| `no_data` | Stored kind: the controller holds no such fact. A device without custom properties is `answered` with no rows |
+| `failed` | Any other end; `reason` says which. The work on the devices ends 12 seconds after the request started |
+| `refused` | The query sets do not allow the kind in the tenant of the device |
+
+##### Audit
+
+Before anything is read or asked, the controller stores a `fleet.question` record in the
+tenant of the account and one in each other tenant that has a device in the question. A
+record holds the account, the kind, its source, the filters, the number of devices of that
+tenant, at most 10 of their ids, and the address and user agent of the client. It does not
+hold the answer.
+
 ### Steward Service and Process Actions
 
 An operator can start, stop or restart a service, or end, suspend or resume a process, on
@@ -2147,9 +2238,10 @@ caller without a tenant crossing, `401` with the crossing challenge.
 A query set names the fact kinds and osquery tables a caller may ask for, and whether it
 allows raw queries (`allow_raw`). With a set that allows them, a person and an agent account
 alike may write a raw query; API keys and scripts may not. Every role has one set
-(`query_set_id` in the role create, read, list and update bodies). The set is stored and
-managed now; the query workspace that follows enforces it, the rule for raw queries included.
-It does not change who may run `osquery:execute`.
+(`query_set_id` in the role create, read, list and update bodies).
+[`POST /api/v1/query`](#questions-about-the-fleet) enforces the fact kinds of the sets. No
+route takes a raw query, and the older `POST /api/v1/osquery/query` does not use the sets.
+A set does not change who holds `osquery:execute`.
 
 | Route | Permission | Assurance |
 |---|---|---|
@@ -2228,8 +2320,9 @@ With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
 
 Every role has a query limit (`query_limit` in the role create, read, list and update bodies
 and in `GET /api/v1/rbac/subjects/{id}/roles`): the number of questions one holder of the
-role may ask in a minute, 1 to 6000, 60 unless another is chosen. The limit is stored and
-managed now; the question service that counts questions is the part that enforces it.
+role may ask in a minute, 1 to 6000, 60 unless another is chosen.
+[`POST /api/v1/query`](#questions-about-the-fleet) counts the questions and enforces the
+limit. The older `POST /api/v1/osquery/query` does not count them.
 
 **`PUT /api/v1/rbac/roles/{id}/query-limit`** changes the limit of a role and nothing else,
 with the body `{"query_limit": 120}`. It takes `rbac:update-role` with a presence tap, a

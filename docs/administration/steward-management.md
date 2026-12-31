@@ -64,9 +64,6 @@ tenant:
 
 - The steward is subject to the **destination** tenant's refresh policy. The source
   tenant's refresh schedule is no longer applied.
-- After a successful move the refresh requests of the device in the source tenant, waiting or
-  approved, are set to `expired`. They stay when another active steward of that tenant is on
-  the same device.
 - Module trust and publisher trust are resolved from the **destination** tenant's
   configuration. No trust decision from the source tenant is carried over.
 - Nothing keys trust on an `(old-tenant, device-key)` tuple. The old-tenant context
@@ -115,12 +112,6 @@ its in-memory status is set to `deregistered`, and its active QUIC/gRPC session 
 Its waiting and approved refresh requests are set to `expired`. To enroll the
 device again, see
 [Decommissioned stewards](../deployment/steward-refresh-management.md#decommissioned-stewards).
-
-**Decommission does not remove software from the device.** It is meant for a device that is gone.
-On a device that still runs, the agent stays installed with its private key and identity and can go
-on applying the configuration it received last. It keeps trying to connect and is refused, so no
-command from the controller reaches it. When you want the agent off the device,
-[remove it there](#remove-the-agent-from-a-device-by-hand) first, then decommission the steward.
 
 **Authentication and authorization**
 

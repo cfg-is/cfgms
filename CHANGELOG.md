@@ -9,8 +9,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `cfg steward decommission` and the web console say that a decommission does not remove software:
-  on a device that still runs, the agent stays installed (Epic #7516).
 - `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
   module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
   account on Linux, and the installer registration on Windows and macOS. The device's identity goes
@@ -65,8 +63,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `cfg query-set`. Every role names a set (`query_set_id`, `minimal-technician` unless an
   operator chose another; `cfg role set-query-set`). Creating, changing and deleting a set
   and changing a role's set need a presence tap and are audited, changing a role's set needs
-  a justification, and automation can do none of them. The set is stored and managed now; the
-  query workspace that follows enforces it. `cfg query-set kinds` and
+  a justification, and automation can do none of them. The question route below enforces the fact
+  kinds of a set. `cfg query-set kinds` and
   `GET /api/v1/rbac/query-sets/kinds` also list the risky tables with their reasons.
 - Query limits. A role has a limit on the questions one holder may ask in a minute
   (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
@@ -74,8 +72,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   justification and an audit record, people only. Each new tenant gets the read-only role
   Tenant Agent (`agent-default` set, 600 per minute). `GET /api/v1/rbac/subjects/{id}/roles`
   and `cfg role assigned` show each role's set and limit. A query set is no longer created for
-  a tenant that does not exist. The limit is stored and managed now; the question service
-  that counts questions is the part that enforces it.
+  a tenant that does not exist. The question route below counts the questions and enforces the limit.
+- Questions about the fleet. `POST /api/v1/query` takes a fact kind, filters and a selector or
+  device ids, and answers with one entry and outcome for each device: stored facts without
+  contacting a steward, live facts from the connected ones. It enforces the fact kinds of the
+  query sets and the query limit of the caller's roles, and stores a `fleet.question` audit
+  record before anything is read or asked. `GET /api/v1/query/kinds` lists what the caller may
+  ask. People and agent accounts only. `POST /api/v1/osquery/query` does not use the sets or the
+  limit. The web page and `cfg` do not use the new routes yet.
 - A device whose last configuration run failed to apply a resource is no longer called compliant
   (Epic #7420). It is at least `warning` in the compliance endpoints, the web app and `cfg steward
   status`, and the compliance report, the Compliance tab and `cfg steward status` name such
@@ -807,6 +811,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   role selector needs cannot be read. The steward keeps its configuration in force and pulls again
   (Epic #6896). After a controller restart, a steward whose stored DNA cannot be read gets a failed
   pull until that DNA can be read again or the steward syncs its DNA.
+
+- A Windows device without `wmic` reports the processor name, manufacturer, clock speed and core
+  counts and the total memory in its DNA (Epic #6542). On a Windows host with more than one
+  processor socket the core counts are the sum over all sockets, and with `wmic` the processor
+  manufacturer and the clock speed are no longer exchanged. With `wmic`, a comma in the
+  processor or BIOS texts or in the manufacturer or model of the computer no longer moves values into
+  other attributes. Windows and macOS devices report the
+  serial number of the machine (`system_serial_number`), and macOS devices the manufacturer
+  (`system_manufacturer`). `system_serial_number` is left out when it holds only
+  zeros or one of eight known placeholder texts of firmware, such as "To Be Filled By O.E.M.".
 
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
   heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry

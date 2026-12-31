@@ -7,8 +7,8 @@ package cmd
 // cfg role set-query-set and set-query-limit. A query set names the fact kinds and
 // osquery tables a caller may ask for; the query limit of a role is the number of
 // questions one holder may ask in a minute. The controller stores and manages the
-// sets, and the set and limit of each role; the query workspace that follows enforces
-// them.
+// sets, and the set and limit of each role. POST /api/v1/query enforces the fact kinds
+// of the sets and the limit; cfg osquery query does not use them.
 
 import (
 	"bytes"
@@ -91,8 +91,8 @@ has one set;
 'cfg role set-query-set' changes it. The sets minimal-technician, agent-default and all
 are shipped and read-only.
 
-The sets are stored and managed now. They are enforced by the query workspace that
-follows: today no query is allowed or refused because of a set.
+POST /api/v1/query enforces the fact kinds of a set. 'cfg osquery query' does not use
+the sets.
 
 Creating, changing and deleting a set takes a presence tap.`,
 }
@@ -167,7 +167,7 @@ which needs rbac:update-role and takes a presence tap). Only the set changes: a 
 change made at the same time is kept. The set is a shipped set or a custom set of the role's
 tenant or of a tenant above it. System roles cannot be changed.
 
-The set is stored now and enforced by the query workspace that follows.
+POST /api/v1/query enforces the fact kinds of the set.
 
 --justification is required (10 to 1000 plain-text characters).
 
@@ -185,8 +185,8 @@ role may ask in a minute, 1 to 6000 (PUT /api/v1/rbac/roles/{id}/query-limit, wh
 rbac:update-role and takes a presence tap). Only the limit changes. System roles cannot be
 changed.
 
-The limit is stored and managed now; the question service that counts questions is the
-part that enforces it.
+POST /api/v1/query counts the questions and enforces the limit; 'cfg osquery query'
+does not count them.
 
 --justification is required (10 to 1000 plain-text characters).
 
