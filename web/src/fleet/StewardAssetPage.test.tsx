@@ -513,6 +513,52 @@ describe('health reasons and tampered banner', () => {
   })
 })
 
+describe('never-connected section on the asset page', () => {
+  const registeredAt = '2026-12-31T10:00:00Z'
+
+  function mockSteward(extra: Record<string, unknown>) {
+    fetchMock.mockImplementation((input) =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify(
+            String(input).endsWith('/dna')
+              ? { data: { attributes: {} } }
+              : { data: { id: 'stw-001', status: 'registered', ...extra } },
+          ),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      ),
+    )
+  }
+
+  it('shows the section above the health reasons', async () => {
+    const attemptAt = '2026-12-31T12:04:10Z'
+    mockSteward({
+      never_connected: {
+        registered_at: registeredAt,
+        waiting_seconds: 7500,
+        last_attempt_at: attemptAt,
+      },
+      health_reasons: [{ component: 'control_connection', code: 'connection.no_answer' }],
+    })
+    renderAssetPage()
+    const block = await screen.findByTestId('never-connected-block')
+    expect(block.textContent).toContain(new Date(registeredAt).toLocaleString())
+    expect(block.textContent).toContain('2h')
+    expect(block.textContent).toContain(new Date(attemptAt).toLocaleString())
+    expect(block.textContent).not.toContain('connection.no_answer')
+    const reasons = screen.getByTestId('health-reasons-block')
+    expect(block.compareDocumentPosition(reasons)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+  })
+
+  it('is absent without the field', async () => {
+    mockSteward({})
+    renderAssetPage()
+    await waitFor(() => expect(screen.queryByTestId('tamper-loading')).not.toBeInTheDocument())
+    expect(screen.queryByTestId('never-connected-block')).not.toBeInTheDocument()
+  })
+})
+
 describe('tamper panel on the asset page (Story #5668)', () => {
   function mockStewardPayload(data: Record<string, unknown>, status = 200) {
     fetchMock.mockImplementation((input) => {

@@ -36,7 +36,7 @@ import {
   type Steward,
 } from './columns.ts'
 
-import { deriveHealth, fetchFleetHealth, parseLastSeen, type FleetHealth } from './health.ts'
+import { fetchFleetHealth, parseLastSeen, stewardHealth, type FleetHealth } from './health.ts'
 import BulkActionBar from './BulkActionBar.tsx'
 import ColumnPicker from './ColumnPicker.tsx'
 import FleetTable, { type SortState } from './FleetTable.tsx'
@@ -68,8 +68,12 @@ export function buildPageList(current: number, pages: number): (number | '…')[
 }
 
 function sortValue(key: ColumnKey, steward: Steward, nowMs: number): string | number {
-  if (key === 'seen') return parseLastSeen(steward.last_seen) ?? Number.NEGATIVE_INFINITY
-  if (key === 'health') return deriveHealth(steward.status, steward.last_seen, nowMs).label
+  if (key === 'seen') {
+    // last_seen of a steward that never connected is its registration time.
+    if (steward.never_connected) return Number.NEGATIVE_INFINITY
+    return parseLastSeen(steward.last_seen) ?? Number.NEGATIVE_INFINITY
+  }
+  if (key === 'health') return stewardHealth(steward, nowMs).label
   const column = COLUMNS.find((c) => c.key === key)
   return column ? column.value(steward).toLowerCase() : ''
 }
@@ -392,6 +396,7 @@ export default function FleetOverview() {
       {drawerStewardId !== null && (
         <StewardDrawer
           stewardId={drawerStewardId}
+          steward={page?.stewards.find((s) => s.id === drawerStewardId)}
           onClose={() => setDrawerStewardId(null)}
         />
       )}
