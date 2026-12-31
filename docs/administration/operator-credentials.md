@@ -1615,7 +1615,7 @@ cfg query raw - --selector tenant:acme < query.sql
 
 `cfg query kinds` lists the kinds your roles allow in your own tenant, with their source, the
 platforms of each live kind, their columns and the operators. Then it says whether raw queries
-are allowed. When they are, it lists the raw tables with their platforms and columns.
+are allowed there. When they are, it lists the raw tables with their platforms and columns.
 
 `cfg query raw "<sql>"` sends one `SELECT` to the connected devices. It needs a query set with
 `allow_raw`, and it may read only the tables of such sets. It takes the same `--selector`,

@@ -383,7 +383,7 @@ func TestQueryKindsCommandListsRawTables(t *testing.T) {
 
 	out, err := runQueryCfg(t, srv.URL, "query", "kinds")
 	require.NoError(t, err)
-	assert.Equal(t, "Your roles allow no kind of question.\n"+
+	assert.Equal(t, "Your roles allow no kind of question in your own tenant.\n"+
 		"Operators: equals\n"+
 		"Raw queries: allowed\n"+
 		"TABLE       PLATFORMS       COLUMNS\n"+
