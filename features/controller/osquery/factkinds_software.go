@@ -3,8 +3,6 @@
 
 package osquery
 
-import pkgdna "github.com/cfgis/cfgms/pkg/dna"
-
 const softwareKind = "software"
 
 var softwareFactKinds = []FactKind{
@@ -19,7 +17,7 @@ var softwareFactKinds = []FactKind{
 		"darwin": query("SELECT name, bundle_short_version AS version, '' AS publisher FROM apps "+
 			"UNION ALL SELECT name, version, '' AS publisher FROM homebrew_packages", "apps", "homebrew_packages"),
 		// The programs table is closed on windows.
-	}), "windows", pkgdna.SoftwareFragmentKind),
+	}), "windows"),
 	live("patches", "Installed operating system updates.", columns(
 		"id", "update identifier",
 		"description", "kind of update",

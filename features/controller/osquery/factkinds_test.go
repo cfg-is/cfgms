@@ -58,7 +58,7 @@ func TestFactKinds_Registry(t *testing.T) {
 			mixed = append(mixed, kind.Name)
 			assert.NotEmpty(t, kind.Live, kind.Name)
 			assert.NotEmpty(t, kind.StoredOn, kind.Name)
-			for platform := range kind.StoredOn {
+			for _, platform := range kind.StoredOn {
 				assert.NotContains(t, kind.Live, platform, "%s has one source on %s", kind.Name, platform)
 			}
 		default:
@@ -74,7 +74,7 @@ func TestFactKind_SourceOn(t *testing.T) {
 	software, err := LookupFactKind("software")
 	require.NoError(t, err)
 	assert.Equal(t, FactMixed, software.Source)
-	assert.Equal(t, map[string]string{"windows": "host:software"}, software.StoredOn)
+	assert.Equal(t, []string{"windows"}, software.StoredOn)
 	assert.Contains(t, software.Description, "installed for the whole machine")
 	for platform, source := range map[string]FactSource{
 		"windows": FactStored, "linux": FactLive, "darwin": FactLive, "freebsd": FactLive, "": FactLive,
@@ -132,7 +132,7 @@ func TestFactKinds_ReturnsCopies(t *testing.T) {
 
 	software, err := LookupFactKind("software")
 	require.NoError(t, err)
-	software.StoredOn["linux"] = "host:os"
+	software.StoredOn[0] = "linux"
 	software, err = LookupFactKind("software")
 	require.NoError(t, err)
 	assert.NotContains(t, software.StoredOn, "linux")

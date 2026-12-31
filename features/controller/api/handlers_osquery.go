@@ -867,20 +867,21 @@ func (s *Server) takeQuestionPlaces(live, stored bool) (release func(), ok bool)
 func (s *Server) runQuestion(ctx context.Context, prepared *preparedQuestion,
 	question stewardosquery.Question, kind stewardosquery.FactKind) []stewardosquery.DeviceAnswer {
 	budget := stewardosquery.NewBudget()
+	if !prepared.reads {
+		return s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget)
+	}
+	if !prepared.asks {
+		return s.readStoredQuestion(ctx, prepared.stored, question, kind, budget)
+	}
 	var asked []stewardosquery.DeviceAnswer
 	var wg sync.WaitGroup
 	defer wg.Wait() // also after a panic: the places are held while devices are asked
-	if prepared.asks {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			asked = s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget)
-		}()
-	}
-	var read []stewardosquery.DeviceAnswer
-	if prepared.reads {
-		read = s.readStoredQuestion(ctx, prepared.stored, question, kind, budget)
-	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		asked = s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget)
+	}()
+	read := s.readStoredQuestion(ctx, prepared.stored, question, kind, budget)
 	wg.Wait()
 	return append(asked, read...)
 }

@@ -54,9 +54,9 @@ type FactKind struct {
 	// platform without a safe table for the kind is absent. Nil for a stored
 	// kind.
 	Live map[string]LiveQuery
-	// StoredOn holds, per platform (a GOOS value), the id of the DNA fragment
-	// that a mixed kind is read from. Nil for every other kind.
-	StoredOn map[string]string
+	// StoredOn are the platforms (GOOS values) on which a mixed kind is read from
+	// stored DNA. Nil for every other kind.
+	StoredOn []string
 	// Private marks a kind that returns a command line, arguments or script
 	// text, where a person may have typed a secret. A private kind is in
 	// neither shipped set without raw queries, whatever its tables are.
@@ -64,13 +64,13 @@ type FactKind struct {
 }
 
 // SourceOn says where the values of the kind come from for a device with the
-// platform (a GOOS value). A mixed kind is live on a platform that has no stored
-// fragment, an unknown one too.
+// platform (a GOOS value). A mixed kind is live on every platform that StoredOn does
+// not name, an unknown one too.
 func (k FactKind) SourceOn(platform string) FactSource {
 	if k.Source != FactMixed {
 		return k.Source
 	}
-	if _, ok := k.StoredOn[platform]; ok {
+	if slices.Contains(k.StoredOn, platform) {
 		return FactStored
 	}
 	return FactLive
@@ -117,7 +117,7 @@ func LookupFactKind(name string) (FactKind, error) {
 func (k FactKind) clone() FactKind {
 	k.Columns = slices.Clone(k.Columns)
 	k.Live = maps.Clone(k.Live)
-	k.StoredOn = maps.Clone(k.StoredOn)
+	k.StoredOn = slices.Clone(k.StoredOn)
 	for platform, query := range k.Live {
 		query.Tables = slices.Clone(query.Tables)
 		k.Live[platform] = query
@@ -146,11 +146,11 @@ func query(sql string, tables ...string) LiveQuery {
 	return LiveQuery{SQL: sql, Tables: tables}
 }
 
-// storedOn makes a live kind mixed: on the platform it is read from the DNA
-// fragment, not asked of the device.
-func storedOn(kind FactKind, platform, fragment string) FactKind {
+// storedOn makes a live kind mixed: on the platforms it is read from stored DNA, not
+// asked of the device. StoredFacts knows the fragment.
+func storedOn(kind FactKind, platforms ...string) FactKind {
 	kind.Source = FactMixed
-	kind.StoredOn = map[string]string{platform: fragment}
+	kind.StoredOn = platforms
 	return kind
 }
 

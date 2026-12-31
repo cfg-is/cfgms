@@ -97,8 +97,8 @@ var queryKindsCmd = &cobra.Command{
 	Use:   "kinds",
 	Short: "List the kinds of fact you may ask for",
 	Long: `List the kinds of fact your roles allow in your own tenant, with the source of each, the
-platforms of each live and mixed kind, its columns and the filter operators. Then say whether raw
-queries are allowed there and, when they are, list their tables with platforms and columns.
+platforms of each live and mixed kind, its columns and the filter operators. Then say
+whether raw queries are allowed there and, when they are, list their tables with platforms and columns.
 
 Example:
   cfg query kinds`,
