@@ -11,7 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - A steward that registered but never opened its control connection says so (Epic #7531):
   `cfg steward list`, `cfg steward status`, the web console and the API show it as never connected,
-  with the time it registered and how long it has waited. The state goes away when it connects.
+  with the time it registered and how long it has waited. While HTTPS reaches the controller, the
+  steward reports why its control connection fails, for example a port that does not answer, and
+  that reason shows with the time of the last attempt. State and reason go away when it connects.
 - `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
   module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
   account on Linux, and the installer registration on Windows and macOS. The device's identity goes
@@ -59,6 +61,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (name, version and publisher of the programs installed for the whole machine; store apps and
   programs installed for one user are not included). The steward no longer reports the
   attributes `installed_program_count` and `installed_programs_sample`.
+- A Windows device reports the state in force of its domain, private and public firewall
+  profiles as DNA, in a new fragment `host:firewall` (Epic #6542). Each is `on`, `off` or
+  `unknown`, also when group policy sets the state.
 - Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
   open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
   /api/v1/osquery/query` shows the rows. Before, no steward

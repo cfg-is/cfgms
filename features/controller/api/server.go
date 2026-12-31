@@ -1148,6 +1148,14 @@ func (s *Server) setupRouter() {
 		s.handleGetStewardRevocationManifest,
 	).Methods("GET")
 
+	// Steward connection report (Issue #7531): a steward that cannot open its control
+	// connection says why, over HTTPS. Authenticated by the handler from
+	// r.TLS.PeerCertificates, like the revocation manifest above.
+	s.router.HandleFunc(
+		"/api/v1/public/steward-connection-report",
+		s.handleStewardConnectionReport,
+	).Methods("POST")
+
 	// Git-sync webhook (Issue #666, #3263): pre-registered here so gorilla/mux can
 	// match it before the SPA PathPrefix("/") catch-all below (routes are matched in
 	// registration order).  The handler is resolved lazily at request time so it can
