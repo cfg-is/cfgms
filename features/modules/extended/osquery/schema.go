@@ -83,6 +83,7 @@ func ReviewOf(platform, table string) (TableReview, bool) {
 	review.NoName = slices.Clone(review.NoName)
 	review.NoRead = slices.Clone(review.NoRead)
 	review.Accepted = slices.Clone(review.Accepted)
+	review.Number = slices.Clone(review.Number)
 	return review, ok
 }
 

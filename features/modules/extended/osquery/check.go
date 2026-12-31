@@ -151,7 +151,7 @@ type tableNames struct {
 	banned map[string]bool // columns that may not be named
 	noName bool            // a table has a NoName column
 	noRead string          // a table with a NoRead column, or empty
-	number map[string]bool // columns that may only be compared with numbers
+	number map[string]bool // Number columns, see check_numbers.go
 }
 
 func namesOf(tables map[string]schemaTable, platform string) tableNames {

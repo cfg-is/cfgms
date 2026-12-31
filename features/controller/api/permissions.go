@@ -270,8 +270,8 @@ var knownPermissions = map[string]bool{
 	// facts. Carries AssuranceStrong in permissionAssurance, with no presence tap.
 	"osquery:execute": true,
 	// Listing what may be asked (Issue #5449, #6542): gates GET /api/v1/query/kinds. A read
-	// of the names of fact kinds, operators, tables and columns only (never SQL);
-	// intentionally absent from permissionAssurance.
+	// of what can be asked, never of SQL or of an answer; intentionally absent from
+	// permissionAssurance.
 	"osquery:list-catalog": true,
 	// CLI session management (Issue #3584, Epic #3178). These three permissions were
 	// deliberately absent from knownPermissions before #3576 landed: without per-request
