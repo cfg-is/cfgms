@@ -5,6 +5,9 @@ package dna
 import (
 	"context"
 	"errors"
+	"os"
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -789,4 +792,51 @@ func TestBuildOwnedKindSet(t *testing.T) {
 	assert.True(t, owned["file"], "file must be owned")
 	assert.True(t, owned["directory"], "directory must be owned")
 	assert.False(t, owned["host:cpu"], "host:cpu must not be owned by these modules")
+}
+
+// documentedWindowsHardwareFacts reads the README table of the hardware facts
+// that a Windows steward stores: fragment kind -> attribute key -> whether the
+// table marks the key "always". There is no copy of the table in the tests.
+func documentedWindowsHardwareFacts(t *testing.T) map[string]map[string]bool {
+	t.Helper()
+	readme, err := os.ReadFile("README.md")
+	require.NoError(t, err)
+	_, section, found := strings.Cut(string(readme), "## Hardware facts of a Windows steward")
+	require.True(t, found, "README.md must have the section on Windows hardware facts")
+	section, _, _ = strings.Cut(section, "\n## ")
+
+	facts := map[string]map[string]bool{}
+	for _, line := range strings.Split(section, "\n") {
+		cells := strings.Split(strings.TrimSpace(line), "|")
+		if len(cells) == 1 || strings.HasPrefix(cells[1], "---") || strings.TrimSpace(cells[1]) == "Fragment" {
+			continue
+		}
+		require.Len(t, cells, 6, "a table row has four columns")
+		kind := strings.Trim(strings.TrimSpace(cells[1]), "`")
+		key := strings.Trim(strings.TrimSpace(cells[2]), "`")
+		stored := strings.TrimSpace(cells[3])
+		require.Contains(t, []string{"always", "when the device reports it"}, stored, "column Stored of %s", key)
+		if facts[kind] == nil {
+			facts[kind] = map[string]bool{}
+		}
+		require.NotContains(t, facts[kind], key, "a key has one row")
+		facts[kind][key] = stored == "always"
+	}
+	for _, kind := range []string{"host:cpu", "host:memory", "host:bios"} {
+		require.NotEmpty(t, facts[kind], "README.md must list the facts of %s", kind)
+	}
+	require.Len(t, facts, 3, "the table covers the three hardware fragments only")
+	return facts
+}
+
+// TestDocumentedWindowsHardwareFactsAreStored fails when the README names a key
+// that no fragment, or another fragment, stores.
+func TestDocumentedWindowsHardwareFactsAreStored(t *testing.T) {
+	for kind, keys := range documentedWindowsHardwareFacts(t) {
+		i := slices.IndexFunc(hostFactFragmentSpecs, func(s fragmentSpec) bool { return s.kind == kind })
+		require.GreaterOrEqual(t, i, 0, "no fragment spec for %s", kind)
+		for key := range keys {
+			assert.Contains(t, hostFactFragmentSpecs[i].keys, key, "README.md names %s in %s", key, kind)
+		}
+	}
 }
