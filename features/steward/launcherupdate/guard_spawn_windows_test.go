@@ -6,7 +6,6 @@ package launcherupdate
 import (
 	"context"
 	"fmt"
-	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -36,8 +35,8 @@ func startHoldingTask(t *testing.T) (windowsGuardSpawner, string) {
 	mustNoError(t, WritePending(p, Pending{Version: "2"}))
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	mustNoError(t, createGuardTask(ctx, schtasksPath(), sp.taskName, p, exe), "register the guard task")
-	mustNoError(t, runSchtasks(ctx, schtasksPath(), schtasksRunArgs(sp.taskName)), "run the guard task")
+	mustNoError(t, sp.job(exe).Register(ctx), "register the guard task")
+	mustNoError(t, sp.job(exe).Start(ctx), "run the guard task")
 	waitGuardRuns(t, exe, 1, time.Minute)
 	requireTaskRunning(t, sp.taskName, exe, true, "Task Scheduler runs the guard task")
 	return sp, exe
@@ -57,12 +56,12 @@ func waitGuardRuns(t *testing.T, exe string, n int, limit time.Duration) {
 	}
 }
 
-// requireTaskRunning checks guardTaskRunning against want.
+// requireTaskRunning checks the guard job's Running against want.
 func requireTaskRunning(t *testing.T, taskName, exe string, want bool, what string) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	running, err := guardTaskRunning(ctx, taskName)
+	running, err := testTask(taskName).Running(ctx)
 	mustNoError(t, err, "read the state of the guard task")
 	if running != want {
 		msg := fmt.Sprintf("%s: task running=%v, want %v\n%s", what, running, want, taskDiagnostics(exe))
@@ -79,7 +78,7 @@ func releaseHoldingTask(t *testing.T, sp windowsGuardSpawner, exe string) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
 	for {
-		running, err := guardTaskRunning(ctx, sp.taskName)
+		running, err := testTask(sp.taskName).Running(ctx)
 		mustNoError(t, err, "read the state of the guard task")
 		if !running {
 			return
@@ -97,13 +96,15 @@ func releaseHoldingTask(t *testing.T, sp windowsGuardSpawner, exe string) {
 // requireRegisteredFor checks that the registered task verifies for exe.
 func requireRegisteredFor(t *testing.T, taskName, exe, what string) {
 	t.Helper()
-	// #nosec G204 -- fixed schtasks argv, test task name
-	def, err := exec.Command(schtasksPath(), schtasksQueryXMLArgs(taskName)...).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	job := windowsGuardSpawner{taskName: taskName}.job(exe)
+	def, err := job.RegisteredTaskXML(ctx)
 	mustNoError(t, err, "read back the guard task")
-	mustNoError(t, verifyGuardTask(def, exe), what)
+	mustNoError(t, job.VerifyTaskXML(def), what)
 }
 
-// TestRealWindowsGuardTaskRunning_FollowsTheTask: guardTaskRunning reports a
+// TestRealWindowsGuardTaskRunning_FollowsTheTask: the job's Running reports a
 // task that is not registered, and one that is registered but not running, as
 // not running, and a task whose program Task Scheduler runs as running.
 func TestRealWindowsGuardTaskRunning_FollowsTheTask(t *testing.T) {
@@ -111,13 +112,13 @@ func TestRealWindowsGuardTaskRunning_FollowsTheTask(t *testing.T) {
 	requireElevated(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	running, err := guardTaskRunning(ctx, fmt.Sprintf(`\CFGMSLauncherGuardTest_none_%d`, time.Now().UnixNano()))
+	running, err := testTask(fmt.Sprintf(`\CFGMSLauncherGuardTest_none_%d`, time.Now().UnixNano())).Running(ctx)
 	mustNoError(t, err, "an unregistered task")
 	assert.False(t, running, "an unregistered task does not run")
 
 	sp, exe := startHoldingTask(t)
 	releaseHoldingTask(t, sp, exe)
-	assert.True(t, guardTaskRegistered(sp.taskName), "the finished task stays registered")
+	assert.True(t, testTask(sp.taskName).Registered(), "the finished task stays registered")
 	requireTaskRunning(t, sp.taskName, exe, false, "a registered task whose program exited")
 }
 
@@ -176,18 +177,4 @@ func TestRealWindowsGuardSpawner_NeverReplacesARunningTask(t *testing.T) {
 	mustNoError(t, sp.Spawn(ctx, other), "a task that no longer runs is replaced")
 	requireRegisteredFor(t, sp.taskName, other, "the registration now runs the other executable")
 	assert.Equal(t, "S-1-5-18", waitForFile(t, filepath.Join(filepath.Dir(other), guardRanFile), 60*time.Second))
-}
-
-// TestSplitTaskName: a task path splits into its Task Scheduler folder and
-// its name; a task at the root is in folder \.
-func TestSplitTaskName(t *testing.T) {
-	for in, want := range map[string][2]string{
-		`\CFGMS\LauncherGuard`:        {`\CFGMS`, "LauncherGuard"},
-		`\CFGMSLauncherGuardTest_1_2`: {`\`, "CFGMSLauncherGuardTest_1_2"},
-		`\A\B\C`:                      {`\A\B`, "C"},
-		`NoFolder`:                    {`\`, "NoFolder"},
-	} {
-		folder, name := splitTaskName(in)
-		assert.Equal(t, want, [2]string{folder, name}, in)
-	}
 }

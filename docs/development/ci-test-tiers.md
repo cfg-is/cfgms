@@ -396,7 +396,8 @@ real launchd) and `windows-launcher-guard-live` on `windows-latest` (runs
 `changes.outputs.live_launcher == 'true'`: they run on the daily `schedule`, on a manual `workflow_dispatch`, and on a pull
 request that changes launcher or install code. `scripts/live-launcher-pr-filter.sh` decides that for a pull request from an
 explicit list of paths, not from the Go package closure (the rollout tests build `features/controller/api`, whose closure is
-nearly the whole controller). The list names the launcher update code (`features/steward/launcherupdate/`), the launcher program
+nearly the whole controller). The list names the launcher update code (`features/steward/launcherupdate/`,
+`features/steward/detachedjob/`), the launcher program
 (`cmd/cfgms-steward-launcher/`), the steward install code (`cmd/steward/service/` and the launcher guard and registration-token
 files of `cmd/steward/`), the full removal (`features/steward/removal/`, `cmd/steward/full_removal*`), the launcher and upgrade files of `features/steward/client/` and `features/controller/api/`, the
 launcher declaration files of `features/controller/service/` and `pkg/config/`, `pkg/modules/trust/launcher.go`, the floor release

@@ -5,7 +5,7 @@
  * Fleet query page (Issue #6542) — the /query route, built to
  * docs/design/mockups/fleet-query.html. The person picks a fact kind, adds
  * filters, names the devices and asks. The controller answers from stored facts
- * or from the connected devices, by the kind. An account that may send raw
+ * or from the connected devices, by the kind and the platform. An account that may send raw
  * queries can write one in SQL in place of the kind and the filters. An answer can
  * be narrowed: the next question goes to the ids of its devices that have rows.
  *
@@ -445,7 +445,7 @@ export default function QueryView() {
         <h1>Fleet query</h1>
         <p>
           Ask a question about the fleet. The controller answers from the facts it holds or asks the connected
-          devices, by the kind of fact. Each question needs your passkey and is audited.
+          devices, by the kind of fact and the platform of the device. Each question needs your passkey and is audited.
         </p>
       </div>
 

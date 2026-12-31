@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 	"github.com/cfgis/cfgms/pkg/atomicfile"
 )
 
@@ -78,8 +79,9 @@ func removeIfExists(path string) error {
 }
 
 // ensureLaunchersDir creates the launchers directory dir when it is missing
-// and gives it the private ACL securePrivateDir sets (Windows), so that the
-// markers, guard.lock and guard.log created in it inherit that ACL.
+// and gives it the private ACL that detachedjob.SecurePrivateDir sets
+// (Windows), so that the markers, guard.lock and guard.log created in it
+// inherit that ACL.
 func ensureLaunchersDir(dir string) error {
 	_, err := os.Lstat(dir)
 	if err == nil {
@@ -93,5 +95,5 @@ func ensureLaunchersDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	return securePrivateDir(dir)
+	return detachedjob.SecurePrivateDir(dir)
 }
