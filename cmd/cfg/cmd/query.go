@@ -289,7 +289,7 @@ func printQueryJSON(out io.Writer, raw json.RawMessage) error {
 	var b strings.Builder
 	for _, r := range indented.String() {
 		switch {
-		case r < 0x7f || !(unicode.IsControl(r) || unicode.Is(unicode.Cf, r)):
+		case r < 0x7f || !unicode.IsControl(r) && !unicode.Is(unicode.Cf, r):
 			b.WriteRune(r)
 		case r > 0xffff:
 			high, low := utf16.EncodeRune(r)
