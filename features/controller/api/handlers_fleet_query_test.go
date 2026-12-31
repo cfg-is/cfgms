@@ -358,6 +358,12 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 		assert.Equal(t, http.MethodPost, e.Method)
 		assert.Equal(t, "/api/v1/query", e.Path)
 		assert.NotEmpty(t, e.IPAddress)
+		if e.TenantID == asMSPA {
+			assert.Equal(t, "all", e.Details["selector"])
+			assert.ElementsMatch(t, []any{"l-ok", "l-off", "l-busy", "l-unknown", "l-bsd"}, e.Details["device_ids"])
+		} else {
+			assert.NotContains(t, e.Details, "selector", "it can name other tenants")
+		}
 	}
 	assert.EqualValues(t, 5, counts[asMSPA])
 	assert.EqualValues(t, 1, counts[qaClient])
@@ -639,4 +645,60 @@ func TestFleetQuery_KindsRoute(t *testing.T) {
 	rec = httptest.NewRecorder()
 	server.handleFleetQueryKinds(rec, withPrincipal(httptest.NewRequest(http.MethodGet, "/api/v1/query/kinds", nil), &key))
 	refusedWith(t, rec, http.StatusForbidden, "CALLER_CANNOT_ASK")
+}
+
+func TestFleetQuery_TheAuditRecordsNameEveryDevice(t *testing.T) {
+	server, _ := fqServer(t)
+	fqStored(t, server, nil, nil)
+	asker := askerOf(t, server, fqPerson(t, server, "fq-audited", asMSPA, "fq-role"))
+	question, err := stewardosquery.NewQuestion("os", nil)
+	require.NoError(t, err)
+	devices := []fleet.StewardResult{{ID: "elsewhere", TenantID: asMSPB, OS: "linux"}}
+	var want []any
+	for i := range 2 * maxAuditDeviceIDs {
+		id := fmt.Sprintf("many-%04d", i)
+		devices, want = append(devices, fleet.StewardResult{ID: id, TenantID: asMSPA, OS: "linux"}), append(want, id)
+	}
+	devices = append(devices, fleet.StewardResult{ID: "one-more", TenantID: asMSPA, OS: "linux"})
+	want = append(want, "one-more")
+
+	_, release, err := server.answerFleetQuestion(context.Background(), fleetQuestion{
+		asker: asker, actorType: business.AuditUserTypeHuman, question: question, devices: devices, started: time.Now(),
+	})
+	require.NoError(t, err)
+	release()
+
+	var named []any
+	records := map[any]bool{}
+	for _, e := range auditEntriesByAction(t, server, fleetQuestionAction) {
+		if e.TenantID == asMSPB {
+			assert.Equal(t, business.AuditResultDenied, e.Result)
+			assert.EqualValues(t, 0, e.Details["device_count"])
+			assert.Empty(t, e.Details["device_ids"])
+			assert.EqualValues(t, 1, e.Details["refused_count"])
+			assert.Equal(t, []any{"elsewhere"}, e.Details["refused_device_ids"])
+			continue
+		}
+		assert.Equal(t, asMSPA, e.TenantID)
+		assert.Equal(t, business.AuditResultSuccess, e.Result)
+		assert.EqualValues(t, 2*maxAuditDeviceIDs+1, e.Details["device_count"])
+		assert.EqualValues(t, 3, e.Details["records"])
+		records[e.Details["record"]] = true
+		ids, _ := e.Details["device_ids"].([]any)
+		assert.LessOrEqual(t, len(ids), maxAuditDeviceIDs)
+		named = append(named, ids...)
+	}
+	assert.Len(t, records, 3)
+	assert.ElementsMatch(t, want, named)
+}
+
+func TestTenantRecords_AskedAndRefusedShareARecord(t *testing.T) {
+	asked, refused := make([]string, maxAuditDeviceIDs-1), make([]string, 3)
+	records := tenantRecords("t", asked, refused)
+	require.Len(t, records, 2)
+	assert.Len(t, records[0].asked, maxAuditDeviceIDs-1)
+	assert.Len(t, records[0].refused, 1)
+	assert.Empty(t, records[1].asked)
+	assert.Len(t, records[1].refused, 2)
+	assert.Len(t, tenantRecords("t", nil, nil), 1)
 }

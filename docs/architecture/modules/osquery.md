@@ -5,9 +5,10 @@ device with the official osquery binary of one pinned release. This page describ
 rules that every query passes, how a query reaches a device and where each part lives in the
 code.
 
-**What works today.** A steward opens the live query stream and answers the queries of the
-catalog, when the signed osquery bundle is installed in its module cache. `POST
-/api/v1/osquery/query`, `cfg osquery query` and the web page give the rows. The path was run with
+**What works today.** A steward opens the live query stream and answers live questions,
+when the signed osquery bundle is installed in its module cache: those over the live fact kinds, which
+`cfg query` and the web page `/query` ask, and the catalog queries of
+`POST /api/v1/osquery/query`. The path of a catalog query was run with
 the real osquery binary on Linux only; the fleet suite in the merge queue
 (`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
 is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
@@ -160,7 +161,8 @@ The entry of a table in `tables.go` applies to every platform that has it. A sec
 - **Windows, risky:** `npm_packages`, `python_packages`, `startup_items`, `user_ssh_keys`,
   `certificates`, `firefox_addons`, `vscode_extensions`, `jetbrains_plugins` and `ai_agent_skills`.
   They open a path from the registry of a user, or files in the folder of a user. On Windows such a
-  path or a link can name another machine, and the device would sign in there. `ie_extensions`,
+  path or a link can name another machine, and the device would sign in there. `ssh_configs` is
+  risky on every platform and has this reason on Windows too. `ie_extensions`,
   `autoexec` and `recent_files`, which exist only on Windows, are risky in the general list.
   `processes` stays safe, but a query may not read its columns `path` and `on_disk`, by name or with
   `SELECT *`: osquery looks for the program file only when a query reads one of them.
