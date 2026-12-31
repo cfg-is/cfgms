@@ -39,9 +39,9 @@ func FuzzSplitCSVLine(f *testing.F) {
 	})
 }
 
-// FuzzCimDataRows fuzzes the multi-row CSV splitter.
-// Exercises header-skip + blank-line-skip logic on arbitrary byte sequences.
-func FuzzCimDataRows(f *testing.F) {
+// FuzzCSVRecords fuzzes the reader that keys CSV rows by header name, on arbitrary
+// byte sequences.
+func FuzzCSVRecords(f *testing.F) {
 	seeds := []string{
 		"\"Manufacturer\",\"Model\",\"TotalPhysicalMemory\"\r\n\"HP\",\"HP ProDesk 600 G5 SFF\",\"34123063296\"\r\n",
 		"\"Capacity\",\"FormFactor\",\"MemoryType\",\"Speed\"\r\n\"17179869184\",\"8\",\"0\",\"2667\"\r\n\"8589934592\",\"8\",\"0\",\"3200\"\r\n",
@@ -55,14 +55,14 @@ func FuzzCimDataRows(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, csv string) {
-		_ = cimDataRows(csv)
+		_ = csvRecords(csv)
 	})
 }
 
-// FuzzParseComputerSystem fuzzes the full parse pipeline for
-// Win32_ComputerSystem output, including the strconv.ParseInt path on the
+// FuzzParseCIMComputerSystem fuzzes the full parse pipeline for
+// Win32_ComputerSystem CIM output, including the strconv.ParseInt path on the
 // TotalPhysicalMemory field.
-func FuzzParseComputerSystem(f *testing.F) {
+func FuzzParseCIMComputerSystem(f *testing.F) {
 	seeds := []string{
 		"\"Manufacturer\",\"Model\",\"TotalPhysicalMemory\"\r\n\"HP\",\"HP ProDesk 600 G5 SFF\",\"34123063296\"\r\n",
 		"\"Manufacturer\",\"Model\",\"TotalPhysicalMemory\"\r\n\"Dell\",\"OptiPlex 7080\",\"not-a-number\"\r\n",
@@ -75,7 +75,7 @@ func FuzzParseComputerSystem(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, csv string) {
 		attrs := map[string]string{}
-		parseComputerSystem(csv, attrs)
+		setComputerSystemAttributes(csvRecords(csv), attrs)
 	})
 }
 
@@ -94,6 +94,26 @@ func FuzzParseCIMMemoryModules(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, csv string) {
 		attrs := map[string]string{}
-		parseCIMMemoryModules(csv, attrs)
+		setMemoryModuleAttributes(csvRecords(csv), attrs)
+	})
+}
+
+// FuzzHardwareFactParsers fuzzes the wmic and CIM records and the ioreg
+// parser; only crash-freedom matters.
+func FuzzHardwareFactParsers(f *testing.F) {
+	for _, s := range []string{wmicCPUTwoSockets, cimCPUTwoSockets, wmicBIOS, cimBIOS, ioregPlatform, ""} {
+		f.Add(s)
+	}
+
+	f.Fuzz(func(t *testing.T, in string) {
+		parseIORegPlatform(in, map[string]string{})
+		for _, records := range [][]map[string]string{wmicRecords(in), csvRecords(in)} {
+			for _, set := range []func([]map[string]string, map[string]string){
+				setComputerSystemAttributes, setCPUAttributes, setTotalMemory, setBIOSAttributes,
+				setBaseboardAttributes, setSystemUUID, setMemoryModuleAttributes, setPhysicalDiskAttributes, setLogicalDriveAttributes,
+			} {
+				set(records, map[string]string{})
+			}
+		}
 	})
 }

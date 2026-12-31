@@ -175,25 +175,24 @@ func TestWindowsHardwareFacts(t *testing.T) {
 // disks, read without wmic whether or not this host has it.
 func cimHardwareAttributes(t *testing.T) map[string]string {
 	t.Helper()
-	w := &WindowsHardwareCollector{}
 	attributes := map[string]string{}
 	for _, read := range []struct {
 		name     string
-		run      func(context.Context, map[string]string)
+		read     hardwareRead
 		optional bool // a virtual machine can have no such object
 	}{
-		{name: "processor", run: w.readCPUFromCIM},
-		{name: "memory total", run: w.readMemoryTotalFromCIM},
-		{name: "memory modules", run: w.readMemoryModulesFromCIM, optional: true},
-		{name: "physical disks", run: w.readPhysicalDisksFromCIM},
-		{name: "logical drives", run: w.readLogicalDrivesFromCIM},
-		{name: "computer system", run: w.readComputerSystemFromCIM},
-		{name: "BIOS", run: w.readBIOSFromCIM},
-		{name: "baseboard", run: w.readBaseboardFromCIM, optional: true},
-		{name: "system UUID", run: w.readSystemUUIDFromCIM},
+		{name: "processor", read: cpuRead},
+		{name: "memory total", read: memoryTotalRead},
+		{name: "memory modules", read: memoryModulesRead, optional: true},
+		{name: "physical disks", read: physicalDisksRead},
+		{name: "logical drives", read: logicalDrivesRead},
+		{name: "computer system", read: computerSystemRead},
+		{name: "BIOS", read: biosRead},
+		{name: "baseboard", read: baseboardRead, optional: true},
+		{name: "system UUID", read: systemUUIDRead},
 	} {
 		before := len(attributes)
-		read.run(t.Context(), attributes)
+		read.read.collectFromCIM(t.Context(), attributes)
 		if !read.optional {
 			assert.Greater(t, len(attributes), before, "the CIM read of the %s must give a fact", read.name)
 		}
@@ -202,7 +201,7 @@ func cimHardwareAttributes(t *testing.T) map[string]string {
 
 	// These facts come from the Go runtime, the registry and DISM on every host.
 	require.NoError(t, (&GenericHardwareCollector{}).CollectCPU(t.Context(), attributes))
-	w.collectHyperVInfo(t.Context(), attributes)
+	(&WindowsHardwareCollector{}).collectHyperVInfo(t.Context(), attributes)
 	return attributes
 }
 

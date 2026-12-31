@@ -131,7 +131,7 @@ func (s *stewardStream) take(id string) chan<- *transportpb.OsqueryQueryResponse
 // send sends req when no other request is being sent. A steward that does not
 // read blocks Send, so the caller waits only until ctx ends. The blocked call
 // keeps the turn, so there is never more than one.
-func (s *stewardStream) send(ctx context.Context, req *transportpb.OsqueryQueryRequest) error {
+func (s *stewardStream) send(ctx context.Context, logger logging.Logger, req *transportpb.OsqueryQueryRequest) error {
 	select {
 	case s.turn <- struct{}{}:
 	case <-ctx.Done():
@@ -146,8 +146,10 @@ func (s *stewardStream) send(ctx context.Context, req *transportpb.OsqueryQueryR
 	}()
 	select {
 	case err := <-sent:
-		if err != nil {
-			return fmt.Errorf("osquery: sending request to steward: %w", err)
+		if err != nil { // gRPC ends the stream
+			logger.Warn("Sending a query to a steward failed",
+				"steward_id", logging.SanitizeLogValue(req.GetStewardId()), "error", logging.SanitizeLogValue(err.Error()))
+			return ErrStewardDisconnected
 		}
 		return nil
 	case <-ctx.Done():
@@ -288,7 +290,7 @@ func (h *OsqueryHandler) QuerySteward(ctx context.Context, stewardID string, q *
 	answer := s.expect(id)
 	defer s.take(id)
 	req := &transportpb.OsqueryQueryRequest{StewardId: stewardID, RequestId: id, Sql: q.SQL(), Tables: q.Tables()}
-	if err := s.send(ctx, req); err != nil {
+	if err := s.send(ctx, h.logger, req); err != nil {
 		return nil, err
 	}
 	select {
