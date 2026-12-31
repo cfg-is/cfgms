@@ -355,18 +355,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A controller node in a cluster marks the client certificate it makes for its calls to the other
-  nodes. A command of an operator that one node forwards to another keeps its operator only when
-  the calling node has such a certificate (Issue #6542). Upgrading: until every node of the cluster
-  runs the new version, an operator's command to a locked-down device can be refused when it goes
-  through a node of the version before. Commands to other devices are not affected.
-- No certificate is issued for a steward by `POST /api/v1/certificates/provision`, or for an
-  operator, with the ID of a controller cluster node as its name: the answer is 403 `FORBIDDEN`,
-  or 503 `SERVICE_UNAVAILABLE` when the cluster membership cannot be read (Issue #6542). A
-  collected operator certificate without a marker carries the ID of its account.
-- A device in the answer of `POST /api/v1/query` is `failed`, with a reason that ends with "the
-  query could not be checked, try again", when the controller could not check the query of its
-  platform, for example within the time limit of the check (Issue #6542).
+- The controller refuses an installer upload for any tenant but the root tenant with
+  `403 INSTALLER_UPLOAD_ROOT_ONLY` (Issue #7458). The public download serves only the root
+  tenant's installers, so such an upload was stored and never served. Listing, reading and
+  deleting what a tenant stored before still work.
 - The controller removes a historical DNA record of a device when it is older than 90 days, or when
   the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
   same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a
@@ -527,6 +519,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   held for up to 30 seconds and then judged; any other connection is closed unread. The first
   refusal of a run is logged at warning level with the execution ID, later ones at debug level.
   The rule does not protect a `logged_in_user` run from the session user's own processes.
+- A controller node in a cluster marks the client certificate it makes for its calls to the other
+  nodes. A command of an operator that one node forwards to another keeps its operator only when
+  the calling node has such a certificate (Issue #6542). Upgrading: until every node of the cluster
+  runs the new version, an operator's command to a locked-down device can be refused when it goes
+  through a node of the version before. Commands to other devices are not affected.
+- The REST API issues no certificate for a steward (`POST /api/v1/certificates/provision`) or for an
+  operator with the ID of a controller cluster node as its name: the answer is 403 `FORBIDDEN`,
+  or 503 `SERVICE_UNAVAILABLE` when the cluster membership cannot be read (Issue #6542). The
+  command `controller bootstrap-admin` on the controller host does not check the name. A
+  collected operator certificate without a marker carries the ID of its account.
+- A device in the answer of `POST /api/v1/query` is `failed`, with a reason that ends with "the
+  query could not be checked, try again", when the controller could not check the query of its
+  platform, for example within the time limit of the check (Issue #6542).
 - `logged_in_user` scripts on Linux and macOS run the interpreter directly with the user's UID,
   primary GID and supplementary groups instead of through `sudo -u`, and a console account with
   UID 0 is refused. The script's environment is an allowlisted base (`PATH`, `LANG`, `LC_*`, `TZ`,
