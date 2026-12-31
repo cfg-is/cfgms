@@ -158,25 +158,38 @@ func TestStartCompleteDNAPublish_PublishesNothingWhenItsWaitEnds(t *testing.T) {
 	}
 }
 
-// A connection that ends while PublishCurrentDNA collects stores and publishes
-// nothing of that collection.
-func TestPublishCurrentDNA_ConnectionEndsDuringCollection(t *testing.T) {
-	for name, end := range map[string]func(*TransportClient, context.CancelFunc){
+// A connection that ends while its DNA is collected, for PublishCurrentDNA or
+// after a configuration apply, stores and publishes nothing of that collection.
+func TestDNAPublish_ConnectionEndsDuringCollection(t *testing.T) {
+	publishes := map[string]func(*testing.T, *TransportClient, context.Context){
+		"current": func(t *testing.T, c *TransportClient, ctx context.Context) {
+			require.ErrorIs(t, c.PublishCurrentDNA(ctx), errDNAPublishEnded)
+		},
+		"after apply": func(_ *testing.T, c *TransportClient, ctx context.Context) {
+			c.publishDNAAfterApply(ctx, "config-hash")
+		},
+	}
+	ends := map[string]func(*TransportClient, context.CancelFunc){
 		"disconnect": func(c *TransportClient, _ context.CancelFunc) { _ = c.Disconnect(context.Background()) },
 		"context":    func(_ *TransportClient, cancel context.CancelFunc) { cancel() },
-	} {
-		t.Run(name, func(t *testing.T) {
-			c, q := newClientWithOfflineQueue(t)
-			ctx, cancel := context.WithCancel(t.Context())
-			defer cancel()
-			collector := newSlowFactsCollector(t)
-			collector.onFragments = func() { end(c, cancel) }
-			c.dnaCollector = collector
+	}
+	for publishName, publish := range publishes {
+		for endName, end := range ends {
+			t.Run(publishName+"/"+endName, func(t *testing.T) {
+				c, q := newClientWithOfflineQueue(t)
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				collector := newSlowFactsCollector(t)
+				collector.onFragments = func() { end(c, cancel) }
+				c.dnaCollector = collector
 
-			require.ErrorIs(t, c.PublishCurrentDNA(ctx), errDNAPublishEnded)
-			assert.Zero(t, q.Len())
-			assert.Empty(t, storedRoot(c))
-		})
+				publish(t, c, ctx)
+
+				assert.Zero(t, q.Len())
+				assert.Empty(t, storedRoot(c))
+				assert.Empty(t, c.currentDNAAttrs)
+			})
+		}
 	}
 }
 
