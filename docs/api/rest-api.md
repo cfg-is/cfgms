@@ -1337,7 +1337,7 @@ those that a query may name on at least one of these platforms.
 
 #### POST /api/v1/query
 
-**Required permission:** `osquery:execute` (strong assurance with a presence tap)
+**Required permission:** `osquery:execute` (strong assurance, no presence tap)
 
 ```json
 {"kind": "os", "filters": [{"column": "name", "op": "contains", "value": "server"}], "selector": "all"}
@@ -1439,7 +1439,7 @@ came. For stored facts it is the time of the DNA collection that gave the facts,
 
 #### POST /api/v1/query/raw
 
-**Required permission:** `osquery:execute` (strong assurance with a presence tap)
+**Required permission:** `osquery:execute` (strong assurance, no presence tap)
 
 ```json
 {"sql": "SELECT name, version FROM os_version", "selector": "all"}

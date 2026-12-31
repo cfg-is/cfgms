@@ -346,6 +346,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- A question about the fleet needs no presence tap (Epic #6542). `POST /api/v1/query` and
+  `POST /api/v1/query/raw`, and with them `cfg query` and the web page `/query`, need a strong
+  sign-in and `osquery:execute`. API keys and scripts are refused.
 - A controller node in a cluster marks the client certificate it makes for its calls to the other
   nodes. A command of an operator that one node forwards to another keeps its operator only when
   the calling node has such a certificate (Issue #6542). Upgrading: until every node of the cluster

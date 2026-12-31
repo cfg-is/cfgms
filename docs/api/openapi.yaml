@@ -2817,8 +2817,8 @@ paths:
         kinds are answered without contacting a steward, and so is the kind software for Windows
         devices. The query sets and the query limit of the
         caller's roles apply, and an audit record is stored before anything is read or asked.
-        Requires osquery:execute with a presence tap. See the REST API guide, "Questions about the
-        fleet".
+        Requires osquery:execute at strong assurance, with no presence tap. See the REST API
+        guide, "Questions about the fleet".
       operationId: askFleetQuestion
       tags:
         - Fleet
@@ -2927,8 +2927,8 @@ paths:
         read the tables of the query sets of the caller's roles that allow raw queries, decided
         for the tenant of each device. It is always live. People and agent accounts only. The
         query limit of the caller's roles applies, and an audit record with the text is stored
-        before a device is asked. Requires osquery:execute with a presence tap. See the REST API
-        guide, "Questions about the fleet".
+        before a device is asked. Requires osquery:execute at strong assurance, with no presence
+        tap. See the REST API guide, "Questions about the fleet".
       operationId: askFleetRawQuery
       tags:
         - Fleet
