@@ -34,6 +34,9 @@ type TableReview struct {
 	// NoRead lists the columns a query over this table may neither name nor get
 	// with a *.
 	NoRead []string
+	// Number lists the columns that osquery puts into a path as text although they hold
+	// a number. A query may not compare them with a text (check_numbers.go).
+	Number []string
 	// Accepted lists the steering columns a query over this table may name.
 	Accepted []string
 }
