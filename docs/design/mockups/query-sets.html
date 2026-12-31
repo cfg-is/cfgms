@@ -375,7 +375,7 @@ body.s-role .flexs[data-s~="role"]{display:flex;}
           <div class="field" data-s="new"><label for="tenant">Tenant (empty: your own)</label><input id="tenant" type="text"></div>
           <label><input type="checkbox"> Allow raw queries</label>
           <span class="hint">An account whose role has this set may write raw queries over the tables of the set.</span>
-          <fieldset class="box"><legend class="lbl">Fact kinds</legend><span class="hint">Picking a fact kind also picks the tables it needs.</span>
+          <fieldset class="box"><legend class="lbl">Fact kinds</legend><span class="hint">Picking a fact kind also picks the tables it needs. Removing it removes them too, except a table that another picked kind needs or that was picked before without a kind.</span>
             <ul class="list"><li><label><input type="checkbox" checked> uptime</label><span class="hint">Time since start.</span></li><li><label><input type="checkbox"> running_processes</label><span class="pill pill-warn">private</span></li></ul></fieldset>
           <fieldset class="box"><legend class="lbl">Tables</legend><input type="text" aria-label="Filter tables" placeholder="Filter tables"><span class="hint">1 of 60 tables picked</span>
             <ul class="list"><li><label><input type="checkbox" checked disabled> uptime</label><span class="hint">needed by uptime</span></li><li><label><input type="checkbox"> processes</label><span class="pill pill-warn">command lines</span></li><li><label><input type="checkbox"> shell_history</label><span class="pill pill-warn">private</span></li></ul></fieldset>

@@ -169,6 +169,68 @@ describe('QuerySetsView create, copy and edit', () => {
     expect(opener).toHaveFocus()
   })
 
+  // Two kinds need the table processes, so that one can go while the other stays.
+  const shared = {
+    ...catalog,
+    kinds: [...catalog.kinds, { name: 'process_list', description: 'Processes.', private: false, tables: ['processes'] }],
+  }
+  const readsShared = (url: string) => (url === `${base}/kinds` ? data(shared) : reads()(url))
+  const saved = { read: readsShared, write: () => data({ ...own, id: 'set-2', name: 'night' }, 201) }
+  const kindBox = (name: string) => box(name, 'Fact kinds')
+
+  it('removes the tables of a kind with the kind', async () => {
+    const writes = show(saved)
+    await startNew()
+    type('Name *', 'night')
+    fireEvent.click(kindBox('uptime'))
+    fireEvent.click(kindBox('command_lines'))
+    expect(box('processes')).toBeChecked()
+    fireEvent.click(kindBox('command_lines'))
+    expect(box('processes')).not.toBeChecked()
+    fireEvent.click(screen.getByLabelText('Allow raw queries'))
+    click('Save set')
+    await tap()
+    expect(await screen.findByText('Saved query set night.')).toBeInTheDocument()
+    expect(writes[0]!.body).toMatchObject({ fact_kinds: ['uptime'], tables: ['uptime'], allow_raw: true })
+  })
+
+  it('keeps a table that another picked kind needs, until that kind goes too', async () => {
+    show(saved)
+    await startNew()
+    fireEvent.click(kindBox('command_lines'))
+    fireEvent.click(kindBox('process_list'))
+    fireEvent.click(kindBox('command_lines'))
+    expect(box('processes')).toBeChecked()
+    fireEvent.click(kindBox('process_list'))
+    expect(box('processes')).not.toBeChecked()
+  })
+
+  it('keeps a table that was picked by hand before the kind', async () => {
+    const writes = show(saved)
+    await startNew()
+    type('Name *', 'night')
+    fireEvent.click(box('processes'))
+    fireEvent.click(kindBox('command_lines'))
+    fireEvent.click(kindBox('command_lines'))
+    expect(box('processes')).toBeChecked()
+    click('Save set')
+    await tap()
+    expect(await screen.findByText('Saved query set night.')).toBeInTheDocument()
+    expect(writes[0]!.body).toMatchObject({ fact_kinds: [], tables: ['processes'] })
+    expect(screen.queryByRole('region', { name: 'New query set' })).not.toBeInTheDocument()
+  })
+
+  it('removes the tables of a kind that came with a copied set, and keeps the others', async () => {
+    const writes = show(saved)
+    await select('all')
+    fireEvent.click(await screen.findByRole('button', { name: 'Copy to a new set' }))
+    fireEvent.click(kindBox('command_lines'))
+    click('Save set')
+    await tap()
+    expect(await screen.findByText('Saved query set night.')).toBeInTheDocument()
+    expect(writes[0]!.body).toMatchObject({ fact_kinds: ['uptime'], tables: ['shell_history', 'uptime'] })
+  })
+
   it('does not offer a risky table and shows its reason per platform', async () => {
     show()
     await startNew()
@@ -225,6 +287,9 @@ describe('QuerySetsView create, copy and edit', () => {
     expect(screen.getByLabelText('Name *')).toHaveValue('typed name')
     click(/Load the set again \(replaces/)
     await waitFor(() => expect(screen.getByLabelText('Name *')).toHaveValue('desk two'))
+    // The tables of the loaded set belong to its kinds, as in a form that was just opened.
+    fireEvent.click(box('uptime', 'Fact kinds'))
+    expect(box('uptime')).not.toBeChecked()
     click('Save set')
     await tap()
     expect(writes[1]!.body).toMatchObject({ version: 4 })

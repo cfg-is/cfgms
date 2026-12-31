@@ -62,20 +62,46 @@ function toggled(names: string[], name: string, on: boolean): string[] {
   return on ? [...new Set([...names, name])].sort() : names.filter((n) => n !== name)
 }
 
+const kindHint =
+  'Picking a fact kind also picks the tables it needs. Removing it removes them too, except a table ' +
+  'that another picked kind needs or that was picked before without a kind.'
+
+/** The tables that the named fact kinds need. */
+function neededTables(catalog: Catalog, factKinds: string[]): Set<string> {
+  return new Set(catalog.kinds.filter((k) => factKinds.includes(k.name)).flatMap((k) => k.tables))
+}
+
+/** The tables of the draft that no fact kind of it needs: a person picked them for themselves. */
+function ownTablesOf(catalog: Catalog, draft: QuerySetDraft): string[] {
+  const needed = neededTables(catalog, draft.factKinds)
+  return draft.tables.filter((t) => !needed.has(t))
+}
+
 function KindPicker({
   catalog,
   draft,
+  ownTables,
   onChange,
 }: {
   catalog: Catalog
   draft: QuerySetDraft
+  /** Tables that stay when a fact kind that needs them is removed. */
+  ownTables: string[]
   onChange: (part: Partial<QuerySetDraft>) => void
 }) {
+  function pick(kind: Catalog['kinds'][number], on: boolean) {
+    const factKinds = toggled(draft.factKinds, kind.name, on)
+    const needed = neededTables(catalog, factKinds)
+    const tables = on
+      ? [...new Set([...draft.tables, ...kind.tables])].sort()
+      : draft.tables.filter((t) => !kind.tables.includes(t) || needed.has(t) || ownTables.includes(t))
+    onChange({ factKinds, tables })
+  }
   const ids = useId()
   return (
     <fieldset className="qs-box">
       <legend className="wf-form-label">Fact kinds</legend>
-      <span className="mut">Picking a fact kind also picks the tables it needs.</span>
+      <span className="mut">{kindHint}</span>
       <ul className="qs-list">
         {catalog.kinds.map((kind) => (
           <li key={kind.name}>
@@ -84,12 +110,7 @@ function KindPicker({
                 type="checkbox"
                 aria-describedby={describedBy(kind.private && `${ids}-${kind.name}-private`)}
                 checked={draft.factKinds.includes(kind.name)}
-                onChange={(e) =>
-                  onChange({
-                    factKinds: toggled(draft.factKinds, kind.name, e.target.checked),
-                    ...(e.target.checked ? { tables: [...new Set([...draft.tables, ...kind.tables])].sort() } : {}),
-                  })
-                }
+                onChange={(e) => pick(kind, e.target.checked)}
               />
               <span className="mono2">{kind.name}</span>
             </label>
@@ -105,11 +126,11 @@ function KindPicker({
 function TablePicker({
   catalog,
   draft,
-  onChange,
+  onPick,
 }: {
   catalog: Catalog
   draft: QuerySetDraft
-  onChange: (part: Partial<QuerySetDraft>) => void
+  onPick: (table: string, on: boolean) => void
 }) {
   const [filter, setFilter] = useState('')
   const ids = useId()
@@ -150,7 +171,7 @@ function TablePicker({
                   )}
                   checked={draft.tables.includes(table.name)}
                   disabled={neededBy.length > 0 && draft.tables.includes(table.name)}
-                  onChange={(e) => onChange({ tables: toggled(draft.tables, table.name, e.target.checked) })}
+                  onChange={(e) => onPick(table.name, e.target.checked)}
                 />
                 <span className="mono2">{table.name}</span>
               </label>
@@ -216,6 +237,7 @@ export default function QuerySetEditor({
   onClose: () => void
 }) {
   const [draft, setDraft] = useState(initial)
+  const [ownTables, setOwnTables] = useState(() => ownTablesOf(catalog, initial))
   const [target, setTarget] = useState(initialTarget)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -227,6 +249,10 @@ export default function QuerySetEditor({
   const focusLater = useFocusLater()
 
   const change = (part: Partial<QuerySetDraft>) => setDraft((d) => ({ ...d, ...part }))
+  function pickTable(table: string, on: boolean) {
+    change({ tables: toggled(draft.tables, table, on) })
+    setOwnTables((own) => toggled(own, table, on))
+  }
 
   async function save() {
     if (draft.name.trim() === '') {
@@ -254,6 +280,7 @@ export default function QuerySetEditor({
     try {
       const stored = await readQuerySet(target.id)
       setDraft(draftOf(stored))
+      setOwnTables(ownTablesOf(catalog, draftOf(stored)))
       setTarget({ id: stored.id, version: stored.version })
       setError(null)
       setConflict(false)
@@ -296,8 +323,8 @@ export default function QuerySetEditor({
         <span className="mut">
           An account whose role has this set may write raw queries over the tables of the set.
         </span>
-        <KindPicker catalog={catalog} draft={draft} onChange={change} />
-        <TablePicker catalog={catalog} draft={draft} onChange={change} />
+        <KindPicker catalog={catalog} draft={draft} ownTables={ownTables} onChange={change} />
+        <TablePicker catalog={catalog} draft={draft} onPick={pickTable} />
         <RiskyTables catalog={catalog} />
         {error !== null && (
           <div className="wf-form-error" role="alert">

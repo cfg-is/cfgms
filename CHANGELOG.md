@@ -687,6 +687,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot read them. See the
   [rolling upgrade runbook](docs/operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
   A single-node controller keeps its tags in its SQLite file.
+- A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
+  A steward that the node of the edit knew only from its durable record, for example because it is
+  attached to another node, got the change only when it next fetched its configuration. A deregistered
+  or revoked steward no longer gets a config sync from a role edit. The request no longer waits for
+  the sends. A node now selects the role configs and cluster policies of a steward that is not
+  connected to it by the DNA stored last, not by the DNA it loaded at its start.
 - A controller node that could not store a steward's full DNA sync requests the DNA again at a later
   heartbeat that the steward sends to it (Issue #7477). Such a sync counted as stored, so the stored
   DNA could stay older than the device until a later sync was stored. A controller node that knows

@@ -1719,7 +1719,9 @@ to do for an existing tenant, see [Query limit](../api/rest-api.md#query-limit).
 
 The **Query sets** page (`/query-sets`) lists the sets and shows the fact kinds and tables of
 each. It creates, changes, copies and deletes the sets of a tenant. A shipped set, and a set of
-a tenant above yours, can only be copied. The **Roles** tab of **Accounts** shows the query set and question limit of each role and
+a tenant above yours, can only be copied. In the form a fact kind brings the tables it needs, and
+removing it removes them again, except a table that another picked kind needs or that was picked
+before without a kind. The **Roles** tab of **Accounts** shows the query set and question limit of each role and
 changes them, with a justification. Each change asks for a passkey tap. The page offers a change
 only to a root-scope account, or to an account whose own permissions include it and that can
 read its own account record.
