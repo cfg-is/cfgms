@@ -29,6 +29,31 @@ CREATE TABLE batch_jobs (
     initiated_by    TEXT
 );`
 
+// oldUpgradeRecordsTable is the upgrade_records table without the
+// previous_version column.
+const oldUpgradeRecordsTable = `
+CREATE TABLE upgrade_records (
+    id                       TEXT NOT NULL PRIMARY KEY,
+    steward_id               TEXT NOT NULL,
+    tenant_id                TEXT NOT NULL,
+    version                  TEXT NOT NULL,
+    platform                 TEXT NOT NULL,
+    arch                     TEXT NOT NULL,
+    sha256                   TEXT NOT NULL,
+    status                   TEXT NOT NULL,
+    initiated_by_subject     TEXT NOT NULL,
+    initiated_by_tenant      TEXT NOT NULL,
+    initiated_by_auth_method TEXT NOT NULL,
+    publisher                TEXT NOT NULL,
+    signature_digest         TEXT NOT NULL,
+    bundle_signature         BLOB NOT NULL,
+    created_at               TEXT NOT NULL,
+    operation_nonce          BLOB,
+    dispatched_at            TEXT NOT NULL,
+    completed_at             TEXT,
+    error_message            TEXT NOT NULL DEFAULT ''
+);`
+
 type schemaRow struct{ Type, Name, TblName, SQL string }
 
 func readSchema(t *testing.T, path string) []schemaRow {
@@ -86,6 +111,15 @@ func seedOldBatchJobs(t *testing.T, path string) {
 	require.NoError(t, err)
 }
 
+func seedOldUpgradeRecords(t *testing.T, path string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", path)
+	require.NoError(t, err)
+	defer func() { _ = db.Close() }()
+	_, err = db.Exec(oldUpgradeRecordsTable)
+	require.NoError(t, err)
+}
+
 // TestOpenBusinessStores_SchemaEqualsPerStoreInitialisation proves a file
 // initialised by one OpenBusinessStores equals one initialised by the business
 // schema followed by the per-store creators (Issue #6672).
@@ -97,6 +131,7 @@ func TestOpenBusinessStores_SchemaEqualsPerStoreInitialisation(t *testing.T) {
 		{name: "fresh file", seed: func(*testing.T, string) {}},
 		{name: "existing file initialised before", seed: func(t *testing.T, path string) { initNewWay(t, path) }},
 		{name: "existing file with batch_jobs predating pause_reason and control_actions_json", seed: seedOldBatchJobs},
+		{name: "existing file with upgrade_records predating previous_version", seed: seedOldUpgradeRecords},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -114,15 +149,20 @@ func TestOpenBusinessStores_SchemaEqualsPerStoreInitialisation(t *testing.T) {
 			require.Equal(t, oldSchema, newSchema)
 
 			// The migrated batch_jobs table carries the added columns either way.
-			var found bool
+			var found, foundUpgrade bool
 			for _, r := range newSchema {
 				if r.Name == "batch_jobs" {
 					found = true
 					require.Contains(t, r.SQL, "pause_reason")
 					require.Contains(t, r.SQL, "control_actions_json")
 				}
+				if r.Name == "upgrade_records" {
+					foundUpgrade = true
+					require.Contains(t, r.SQL, "previous_version")
+				}
 			}
 			require.True(t, found, "batch_jobs table must exist")
+			require.True(t, foundUpgrade, "upgrade_records table must exist")
 		})
 	}
 }
