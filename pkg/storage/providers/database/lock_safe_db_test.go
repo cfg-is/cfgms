@@ -549,6 +549,7 @@ func addColumnLockCases() []struct {
 		{"cfgms_script_run_jobs", s.CreateScriptRunTables},
 		{"cfgms_script_runs", s.CreateScriptRunTables},
 		{"cfgms_tenants", both(s.BackfillTenantLifecycle, s.BackfillTenantBillingLabel)},
+		{"cfgms_upgrade_records", s.CreateUpgradeRecordsTable},
 		{"command_records", s.BackfillCommandRecordsDeliveryStatus},
 		{"pending_refresh_requests", s.CreatePendingRefreshRequestsTable},
 		{"rbac_roles", both(s.AddRBACRolesQuerySetColumn, s.AddRBACRolesQueryLimitColumn)},
