@@ -197,8 +197,9 @@ func newDispatchedUpgradeRecord(id string, sp upgradeRecordSpec) *business.Upgra
 }
 
 // maxPreviousVersionLen is the length limit of the previous version on an upgrade record,
-// which a steward reports.
-const maxPreviousVersionLen = 64
+// which a steward reports. The steward registry cuts a heartbeat version to 64 bytes, so a
+// version of that length can be the start of a longer one; the limit is one byte below it.
+const maxPreviousVersionLen = 63
 
 // recordedPreviousVersion returns the version a steward reports running in the form an
 // upgrade record keeps it: unchanged when it is a valid steward binary version within the

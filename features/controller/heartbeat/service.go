@@ -64,9 +64,11 @@ type StewardStatus struct {
 	// expectedDNAHash is the host aggregate root the controller expects the
 	// steward to report, set after a successful full DNA sync. Compared against
 	// the heartbeat's DNAAggregateRoot to detect DNA the controller has not seen.
-	// Empty means the controller has never fully synced this steward; a
-	// well-formed heartbeat root then counts as a mismatch, so the steward is
-	// asked for the full sync the controller is missing.
+	// Empty means the controller knows no root to expect, for example because it
+	// has never fully synced this steward or could not store its last full sync
+	// (ForgetExpectedDNAHash); a well-formed heartbeat root then counts as a
+	// mismatch, so the steward is asked for the full sync the controller is
+	// missing.
 	expectedDNAHash string
 
 	// syncRequestRoot is the heartbeat root the last full-sync request was made
@@ -682,6 +684,20 @@ func (s *Service) SetExpectedDNAHash(stewardID, hash string) {
 	}
 	status.expectedDNAHash = hash
 	status.clearSyncRequest()
+}
+
+// ForgetExpectedDNAHash empties the expected root of a steward whose full DNA sync could not
+// be stored: the DNA in the registry and the stored DNA can then differ, so no root is
+// expected and any well-formed heartbeat root counts as a mismatch. Unlike SetExpectedDNAHash
+// it keeps a held full-sync request: while syncs keep failing, a root that stays the same is
+// requested once per sync-request interval, and a changed root at once. Nothing is kept for a
+// steward the service does not know, which has no expected root.
+func (s *Service) ForgetExpectedDNAHash(stewardID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if status, exists := s.stewards[stewardID]; exists {
+		status.expectedDNAHash = ""
+	}
 }
 
 // GetUnhealthyStewards returns a list of unhealthy steward IDs.
