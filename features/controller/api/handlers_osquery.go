@@ -618,12 +618,14 @@ type fleetQuestion struct {
 // the roles of the asker do not allow the kind, stores the audit records, and only
 // then reads stored facts or asks devices. release is never nil on success: the
 // caller calls it when it no longer holds the answer. The errors are those above,
-// an *osquery.UnaskableValueError, or an internal one.
+// an *osquery.UnaskableValueError, or an internal one. The devices count towards the
+// alarm on unusual use, also those of a question that is refused.
 func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (answered *stewardosquery.FleetAnswer, release func(), _ error) {
 	kind, err := stewardosquery.LookupFactKind(q.question.Kind)
 	if err != nil {
 		return nil, nil, err
 	}
+	s.countForQuestionAlarm(ctx, q.asker, measureDevices, len(q.devices))
 	answer := &stewardosquery.FleetAnswer{
 		Kind: kind.Name, Source: kind.Source, AskedAt: q.started.UTC(),
 		Devices: make([]stewardosquery.DeviceAnswer, 0, len(q.devices)),

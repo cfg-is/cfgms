@@ -811,20 +811,25 @@ func (m *windowsManager) Start() error {
 	if !m.IsElevated() {
 		return fmt.Errorf("start requires Administrator privileges: right-click the binary and select 'Run as administrator'")
 	}
+	return startWindowsService(windowsServiceName)
+}
+
+// startWindowsService is Start for the service name.
+func startWindowsService(name string) error {
 	scm, err := mgr.Connect()
 	if err != nil {
 		return fmt.Errorf("failed to connect to Windows Service Control Manager: %w", err)
 	}
 	defer func() { _ = scm.Disconnect() }()
 
-	existing, err := scm.OpenService(windowsServiceName)
+	existing, err := scm.OpenService(name)
 	if err != nil {
-		return fmt.Errorf("service %s is not installed: %w", windowsServiceName, err)
+		return fmt.Errorf("service %s is not installed: %w", name, err)
 	}
 	defer func() { _ = existing.Close() }()
 
 	if err := existing.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
-		return fmt.Errorf("failed to start service %s: %w", windowsServiceName, err)
+		return fmt.Errorf("failed to start service %s: %w", name, err)
 	}
 	return nil
 }

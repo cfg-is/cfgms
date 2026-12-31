@@ -1515,6 +1515,32 @@ whole tenant. A question that is refused as a whole has no record. When a record
 stored, the answer is 503 `AUDIT_UNAVAILABLE` and nothing is asked; records of the question
 that were stored before it stay.
 
+##### Alarm
+
+An unusual number of questions, or of target devices, raises an alarm. The alarm refuses and
+stops nothing. It counts each account over a fixed window of 1 hour, on all controller nodes
+that share a rate counter store, else on each node by itself. When the shared counter cannot
+be used, the node counts by itself and logs a warning.
+
+| Measure | What is counted | The alarm is raised when the count passes |
+|---------|-----------------|--------------------------------------------|
+| `questions` | Each question that the [query limit](#query-limit) admits, also one that is refused later | 5 times the query limit |
+| `devices` | The devices that the questions target, also those that are refused | 1000 times the query limit |
+
+The query limit is the highest of the account's roles at the time of the question. The alarm
+is raised once in a window for each measure, by the first question that finds the count above
+the line. When the shared counter fails within a window, a node may raise it once more by its
+own count, or count too few questions to raise it.
+
+The controller logs a warning, sends one mail to the administrator contacts of the tenant of
+the account through the controller-wide sender, and stores a `fleet.question_alarm` record
+(security event, critical) in that tenant. The record holds `account_id`, `measure`, `count`,
+`line`, `query_limit`, `window`, `sender` and `notification`, which is the outcome of the
+mail: `sent`, `partial`, `failed`, `not_configured` or `no_contacts`. The mail names the
+account, the tenant, the measure, the count, the line, the query limit and the time. It holds
+no question text and no device name. What to do:
+[fleet question alarm](../operations/production-runbooks.md#fleet-question-alarm).
+
 ### Steward Service and Process Actions
 
 An operator can start, stop or restart a service, or end, suspend or resume a process, on
@@ -2374,7 +2400,8 @@ Every role has a query limit (`query_limit` in the role create, read, list and u
 and in `GET /api/v1/rbac/subjects/{id}/roles`): the number of questions one holder of the
 role may ask in a minute, 1 to 6000, 60 unless another is chosen.
 [`POST /api/v1/query`](#questions-about-the-fleet) counts the questions and enforces the
-limit. The older `POST /api/v1/osquery/query` does not count them.
+limit. The older `POST /api/v1/osquery/query` does not count them. The lines of the
+[alarm](#alarm) on unusual use are multiples of the limit, so they follow a change of it.
 
 **`PUT /api/v1/rbac/roles/{id}/query-limit`** changes the limit of a role and nothing else,
 with the body `{"query_limit": 120}`. It takes `rbac:update-role` with a presence tap, a
