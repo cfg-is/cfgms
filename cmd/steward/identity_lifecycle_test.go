@@ -206,6 +206,15 @@ func (s *testTransportServer) ControlChannel(stream grpc.BidiStreamingServer[tra
 	return s.control.ControlChannel(stream)
 }
 
+// SyncDNA serves the full DNA sync with the controller's DNAHandler when the test
+// set one.
+func (s *testTransportServer) SyncDNA(stream grpc.ClientStreamingServer[transportpb.DNAChunk, transportpb.DNASyncResponse]) error {
+	if h := s.endpoint.dnaHandler.Load(); h != nil {
+		return h.HandleGRPC(stream)
+	}
+	return s.UnimplementedStewardTransportServer.SyncDNA(stream)
+}
+
 // SyncConfig records the client certificate of the fetch and answers it with the
 // controller's ConfigHandler.
 func (s *testTransportServer) SyncConfig(req *transportpb.ConfigSyncRequest, stream grpc.ServerStreamingServer[transportpb.ConfigChunk]) error {
@@ -256,6 +265,7 @@ type testEndpoint struct {
 	refusePulls   atomic.Bool // SyncConfig answers with the typed lockdown refusal
 	silentLogs    atomic.Bool // LogStream holds its stream open and answers nothing
 	silentStreams atomic.Int64
+	dnaHandler    atomic.Pointer[controllerTransport.DNAHandler]
 
 	mu        sync.Mutex
 	signer    signature.Signer // nil until a configuration is assigned
