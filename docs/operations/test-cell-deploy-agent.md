@@ -172,7 +172,7 @@ publish it again if it is no longer approved, then call `POST /api/v1/rollout`
 with the previous `target_version`. The rollout treats it as any other target.
 For a single upgrade that was dispatched with `POST /api/v1/stewards/upgrade`,
 `POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` with
-`{"version": "<previous version>"}` restores that version; it is audited as
+`{"version": "<previous version>"}` dispatches that version; it is audited as
 `steward_upgrade_rolled_back` and, like halt, is not gated by the setting.
 
 ### 7. Post deploy markers

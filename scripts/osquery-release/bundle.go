@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
@@ -35,7 +36,9 @@ const (
 
 // builder turns pinned release files into one signed bundle root.
 type builder struct {
-	pins    map[string]osquery.ReleasePin
+	pins map[string]osquery.ReleasePin
+	// flags returns the flags the module passes to osquery on a GOOS value.
+	flags   func(goos string) []string
 	baseURL string
 	client  *http.Client
 	stdin   io.Reader
@@ -51,6 +54,7 @@ type bundleOptions struct {
 func runBundle(args []string, stdout io.Writer) error {
 	b := builder{
 		pins:    osquery.ReleasePins(),
+		flags:   osquery.FlagNames,
 		baseURL: osquery.ReleaseBaseURL,
 		client:  &http.Client{Timeout: downloadTimeout, CheckRedirect: httpsRedirectsOnly},
 		stdin:   os.Stdin,
@@ -182,7 +186,32 @@ func (b builder) verifiedBinary(platform, cache string) ([]byte, error) {
 	if err := checkSHA256(binary, pin.BinarySHA256); err != nil {
 		return nil, fmt.Errorf("binary in %s: %w", pin.Archive, err)
 	}
+	if err := checkFlags(binary, b.flags(goosOf(platform))); err != nil {
+		return nil, fmt.Errorf("binary in %s: %w", pin.Archive, err)
+	}
 	return binary, nil
+}
+
+// goosOf returns the GOOS part of a platform.
+func goosOf(platform string) string {
+	goos, _, _ := strings.Cut(platform, "-")
+	return goos
+}
+
+// checkFlags refuses a binary that does not hold the name of each flag. osquery registers
+// a flag with its name as a C string, and ends with an error at a flag it does not know:
+// a bundle with such a binary would answer no query.
+func checkFlags(binary []byte, flags []string) error {
+	var unknown []string
+	for _, name := range flags {
+		if !bytes.Contains(binary, []byte("\x00"+name+"\x00")) {
+			unknown = append(unknown, "--"+name)
+		}
+	}
+	if len(unknown) > 0 {
+		return fmt.Errorf("the module passes flags this binary does not know: %s", strings.Join(unknown, ", "))
+	}
+	return nil
 }
 
 // archive returns the bytes of a release file from the cache, or downloads it

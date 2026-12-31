@@ -1508,7 +1508,7 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 | `answered` | The whole result; there may be no rows |
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device |
 | `not_reached` | Live kind: no open query stream of the device was found. In a cluster, a device that is connected to another controller node is asked through that node, when [`internal_delivery_listen_addr`](../reference/config-schema.md) is set on every node |
-| `not_available` | Live kind: the platform has no query for the kind, or is not known |
+| `not_available` | Live kind: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
 | `no_data` | Stored kind: the controller holds no such fact. A device without custom properties is `answered` with no rows |
 | `failed` | Any other end; `reason` says which, for example that the controller node that holds the connection of the device could not be asked. The work on the devices ends 12 seconds after the request started |
 | `refused` | The query sets do not allow the kind, or a raw query, in the tenant of the device, or the query check refuses the raw query for the device |
