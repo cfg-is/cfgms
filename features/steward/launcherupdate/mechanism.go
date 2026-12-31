@@ -6,6 +6,8 @@ package launcherupdate
 import (
 	"context"
 	"errors"
+
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 )
 
 // GuardSubcommand is the fixed steward subcommand that runs the guard. The
@@ -23,7 +25,7 @@ var ErrGuardRunning = errors.New("launcherupdate: a launcher guard is already ru
 // reports ErrGuardRunning although no guard holds guard.lock; Place's wait for
 // a running guard covers it on macOS (runningGuardWaitFor). It is defined for
 // every OS so that wait can be computed and tested everywhere.
-const guardRestartThrottle = 60
+const guardRestartThrottle = detachedjob.LaunchdThrottleSeconds
 
 // ErrFixedPathMayBeEmpty is returned when moving a launcher into the fixed
 // path failed and putting the launcher that was there back failed too. The

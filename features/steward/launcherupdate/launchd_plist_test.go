@@ -9,11 +9,7 @@
 package launcherupdate
 
 import (
-	"encoding/xml"
-	"errors"
-	"os/exec"
 	"reflect"
-	"strconv"
 	"strings"
 	"testing"
 )
@@ -45,25 +41,8 @@ func TestGuardPlistPath_FixedAndLoadedAtBoot(t *testing.T) {
 	}
 }
 
-func TestBootoutDone(t *testing.T) {
-	if !bootoutDone(nil) {
-		t.Error("a bootout that succeeded is done")
-	}
-	if !bootoutDone(exitStatusErr(t, 36)) {
-		t.Error("a job still exiting (EINPROGRESS) is done")
-	}
-	for _, code := range []int{1, 3, 5, 113} {
-		if bootoutDone(exitStatusErr(t, code)) {
-			t.Errorf("exit %d counted as done; print must decide", code)
-		}
-	}
-	if bootoutDone(errors.New("cannot exec")) {
-		t.Error("a launchctl that could not run is not done")
-	}
-}
-
 func TestGuardPlistExactContent(t *testing.T) {
-	got, err := guardPlist("com.cfgms.launcher-guard", "/opt/cfgms/versions/1.0/cfgms-steward")
+	got, err := guardJob("/opt/cfgms/versions/1.0/cfgms-steward").Plist()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -95,71 +74,5 @@ func TestGuardPlistExactContent(t *testing.T) {
 	}
 	if strings.Contains(string(got), "LaunchOnlyOnce") {
 		t.Fatal("the guard plist must not set LaunchOnlyOnce")
-	}
-}
-
-func TestGuardPlistEscapesAndStaysWellFormed(t *testing.T) {
-	got, err := guardPlist("l", `/opt/cfgms/versions/a&b<c>"d/cfgms-steward`)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(got), "a&b") || strings.Contains(string(got), "<c>") {
-		t.Fatalf("value not escaped:\n%s", got)
-	}
-	d := xml.NewDecoder(strings.NewReader(string(got)))
-	d.Strict = true
-	for {
-		if _, err := d.Token(); err != nil {
-			if err.Error() != "EOF" {
-				t.Fatalf("plist not well-formed: %v", err)
-			}
-			break
-		}
-	}
-}
-
-func exitStatusErr(t *testing.T, code int) error {
-	t.Helper()
-	err := exec.Command("/bin/sh", "-c", "exit "+strconv.Itoa(code)).Run()
-	if err == nil {
-		t.Fatalf("exit %d returned no error", code)
-	}
-	return err
-}
-
-func TestJobState(t *testing.T) {
-	for in, want := range map[string]string{
-		"system/x = {\n\tactive count = 1\n\tstate = running\n}": "running",
-		"system/x = {\n\tstate = not running\n}":                 "not running",
-		"system/x = {\n\tstate = spawn scheduled\n}":             "spawn scheduled",
-		"": "", "nothing here": "",
-	} {
-		if got := jobState(in); got != want {
-			t.Errorf("jobState(%q) = %q, want %q", in, got, want)
-		}
-	}
-}
-
-func TestClassifyGuardJob(t *testing.T) {
-	bootout, err := classifyGuardJob(nil, exitStatusErr(t, 113))
-	if bootout || err != nil {
-		t.Fatalf("113 = (%v, %v), want not loaded", bootout, err)
-	}
-	for _, code := range []int{1, 3, 112} {
-		if _, err := classifyGuardJob([]byte("boom"), exitStatusErr(t, code)); err == nil || errors.Is(err, ErrGuardRunning) {
-			t.Errorf("exit %d = %v, want a plain error", code, err)
-		}
-	}
-	if _, err := classifyGuardJob(nil, errors.New("cannot exec")); err == nil || errors.Is(err, ErrGuardRunning) {
-		t.Errorf("non-exit error = %v", err)
-	}
-	bootout, err = classifyGuardJob([]byte("\tstate = not running\n"), nil)
-	if !bootout || err != nil {
-		t.Fatalf("not running = (%v, %v), want bootout", bootout, err)
-	}
-	for _, out := range []string{"\tstate = running\n", "\tstate = spawn scheduled\n", "no state line", ""} {
-		if bootout, err := classifyGuardJob([]byte(out), nil); bootout || !errors.Is(err, ErrGuardRunning) {
-			t.Errorf("out %q = (%v, %v), want ErrGuardRunning", out, bootout, err)
-		}
 	}
 }
