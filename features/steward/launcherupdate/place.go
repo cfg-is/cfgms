@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 	"github.com/cfgis/cfgms/pkg/atomicfile"
 	"github.com/cfgis/cfgms/pkg/version"
 )
@@ -537,7 +538,7 @@ func prepareStageDir(p Paths, version string) (string, error) {
 	}
 	// launchers\ gets its private ACL (Windows) before anything is created
 	// in it, so everything below inherits it.
-	if err := securePrivateDir(p.Dir()); err != nil {
+	if err := detachedjob.SecurePrivateDir(p.Dir()); err != nil {
 		return "", fmt.Errorf("launcherupdate: secure %s: %w", p.Dir(), err)
 	}
 	previous := filepath.Dir(p.PreviousPath())
@@ -547,7 +548,7 @@ func prepareStageDir(p Paths, version string) (string, error) {
 	// previous\ gets the private ACL and owner explicitly too (Windows): a
 	// directory takes its owner from the creating token, not from launchers\,
 	// and the guard trusts only a SYSTEM or Administrators owner.
-	if err := securePrivateDir(previous); err != nil {
+	if err := detachedjob.SecurePrivateDir(previous); err != nil {
 		return "", fmt.Errorf("launcherupdate: secure %s: %w", previous, err)
 	}
 	if err := checkTrustedDirs(p); err != nil {
