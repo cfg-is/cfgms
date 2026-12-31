@@ -39,6 +39,52 @@ can then read what the safe tables show, and nothing else, through this path.
    gives exactly one answer for each request. When the stream ends first, the query is stopped and
    there is no answer; the controller reports a disconnected steward.
 
+### A query in a cluster
+
+A steward holds its query stream with one controller node. When another node is asked and has no
+stream of the steward, it finds the holding node in the steward-routing table and calls
+`RunLiveQuery` of the internal delivery service there
+([controller operating model](../controller-operating-model.md#cluster-command-delivery--routing-table--internal-rpc--outbox-adr-031-decision-3-issue-3764)).
+Every node needs `internal_delivery_listen_addr` for this.
+
+The holding node accepts the call only with the client certificate a controller node makes for
+itself: its name is the ID of a cluster node, it carries the cluster node marker, and the signing
+CA of the cluster issued it
+([client certificates](../../security/certificate-architecture.md#client-purposeclient--certificatetypeclient-type2)).
+The holding node trusts the asking node for who may ask (tenant, roles, query set), and itself
+checks the marker, the membership, the lockdown and the query. It runs `CheckQuery` again, sends
+the query on its own stream and never asks a third node. A query that passes and a refusal are kept
+for one minute, so the same platform, tables and SQL are checked once and not for each device. A
+check that could not be made, such as one over its time limit, is made again for the next request;
+the query is `failed` with "the query could not be checked, try again".
+
+The holding node returns the answer of the steward without decoding the rows. The asked node checks
+the answer as it checks one of its own stream, with the limits below. The 10 seconds run on the
+asked node, and a caller that goes away ends the query on both nodes.
+
+A node uses a read of the cluster membership again for 2 seconds, so a node that joins or leaves
+is seen after that time at the latest. One read takes at most 2 seconds. When it fails, the node
+finds no other node and refuses their calls until a read works.
+
+When no node is found, or the holding node has no stream, the device is not connected for the
+query. When the holding node cannot be asked or does not reply, the query is `failed` and the text
+says so. A silent device has another text, "no answer in time": the holding node ends its wait
+500 ms before the time of the request ends, so that this reply arrives.
+
+The holding node logs one line at Info for each query it runs for another node: the ID of that
+node, the steward and the operator, not the SQL. A node that cannot be asked, a refused caller, a
+refused query, a query that failed for another reason and a failed membership read are logged at
+most once a minute each.
+
+A node has at most 256 queries open on other nodes at a time, over all questions, and at most 128
+of them on one node, so one node that does not reply leaves half of the places for the others. One
+more waits for a place, and is `failed` with "too many live questions to devices of other controller
+nodes are running" when less than 1 of its 10 seconds is left. Devices that do not answer hold their
+places until their time ends, so other devices of the same node can end with this text. A holding
+node runs at most 1024 queries of other nodes at a time, 128 from each of 8 nodes, and refuses one
+more at once; the asked node reports it with the same text. The asked node pings a connection that
+is silent for 10 seconds during a call and closes it when no reply comes in 5 seconds.
+
 | Outcome of the steward | Meaning | Result in the API |
 |---|---|---|
 | `COMPLETE` | all rows | `answered` |
@@ -214,4 +260,7 @@ answer to give.
 ## A new osquery release
 
 `scripts/osquery-release` builds the signed bundle from the official release files and writes
-the table schema from the source archive. The steps are in its package comment.
+the table schema from the source archive. The steps are in its package comment. `bundle` looks for
+the name of each flag that the runner passes (`FlagNames`) in the binary of each platform and
+refuses a binary without one: osquery ends with an error at a flag it does not know, and the
+flags differ per platform.

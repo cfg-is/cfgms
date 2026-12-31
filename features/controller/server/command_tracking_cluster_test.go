@@ -56,11 +56,16 @@ type trackingNode struct {
 // pkg/ha membership, as in that package's tests.
 type staticNodeResolver map[string]string
 
-func (r staticNodeResolver) PeerDeliveryAddrs() map[string]string { return r }
+func (r staticNodeResolver) PeerDeliveryAddrs(context.Context) map[string]string { return r }
 
-func (r staticNodeResolver) ResolveDeliveryAddr(nodeID string) (string, bool) {
+func (r staticNodeResolver) ResolveDeliveryAddr(_ context.Context, nodeID string) (string, bool) {
 	addr, ok := r[nodeID]
 	return addr, ok
+}
+
+// nodesOf is a NodeIDSource with these nodes.
+func nodesOf(ids ...string) internaldelivery.NodeIDSource {
+	return func(context.Context) ([]string, error) { return ids, nil }
 }
 
 // discardSender stands in for a steward stream in the connection registry; the
@@ -139,7 +144,7 @@ func (n *trackingNode) connectAnsweringSteward(t *testing.T, stewardID string) {
 // local provider on a real mTLS gRPC listener and returns its address.
 func (n *trackingNode) serveDelivery(t *testing.T, reg registry.Registry, serverTLS *tls.Config) string {
 	t.Helper()
-	deliveryServer := newInternalDeliveryServer(&config.Config{}, reg, n.local, nil, logging.NewNoopLogger())
+	deliveryServer := newInternalDeliveryServer(&config.Config{}, reg, n.local, newClusterMembership(nil, logging.NewNoopLogger()), nil, logging.NewNoopLogger())
 	return n.listenDelivery(t, deliveryServer, serverTLS)
 }
 

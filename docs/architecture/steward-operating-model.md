@@ -1775,6 +1775,23 @@ A refusal that arrives mid-session (for example, a steward deregistered while co
 
 The only state that needs someone at the device is a steward whose controller now runs under a different root: the steward refuses a root it is not [pinned to](#controller-root-pin) by design, in every trust mode, until a person [enrolls it again](../deployment/steward-refresh-management.md#moving-a-steward-to-another-controller-root).
 
+### Registered but Never Connected
+
+Registration is HTTPS; everything after it uses the control connection on the
+transport port (gRPC over QUIC, UDP). When the first works and the second does
+not, the controller holds a record with status `registered` and no heartbeat.
+It shows such a steward as never connected, with the time it registered and how
+long it has waited, in `cfg steward list`, `cfg steward status`, the web console
+and the API ([fields](../api/rest-api.md#never-connected)).
+
+The controller derives the state on every read: the shown status and the status
+of the durable record are both `registered`, and the record holds no heartbeat.
+An admitted control connection records a heartbeat, so the state ends by itself
+on every controller node. A re-admission keeps the recorded heartbeat, so it
+does not bring the state back. A connection of a [tampered](#tamper-alarm-and-the-latch)
+steward is not recorded as a heartbeat: a steward that was restored before its
+first heartbeat shows the state until its next heartbeat or connection.
+
 ### Approval Workflow
 
 Registration approval runs through the controller's workflow engine via the `RegistrationApprovalHook`. Built-in workflows:

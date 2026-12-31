@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strings"
 )
 
 // This file is the fact-kind registry: the fixed list of facts that a query set
@@ -38,6 +39,9 @@ type FactColumn struct {
 type LiveQuery struct {
 	SQL    string
 	Tables []string
+	// Unable is the reason a caller sees for a device that cannot tell the fact.
+	// Empty when the query does not look for that.
+	Unable string
 }
 
 // FactKind is one entry of the registry.
@@ -124,6 +128,23 @@ func live(name, description string, cols []FactColumn, queries map[string]LiveQu
 func query(sql string, tables ...string) LiveQuery {
 	return LiveQuery{SQL: sql, Tables: tables}
 }
+
+// unableColumn is a column beside the ones of the kind: empty in a row of the fact, and
+// the reason in a row that says the device cannot tell it. SetLive takes it out.
+const unableColumn = "cannot_tell"
+
+// orUnable makes a query that starts with SELECT return its rows where the condition able
+// holds, and the reason unable in unableColumn where it does not. able is never NULL.
+func orUnable(able, unable string, q LiveQuery) LiveQuery {
+	q.Unable = unable
+	q.SQL = "SELECT CASE WHEN " + able + " THEN '' ELSE " + quoted(unable) + " END AS " + unableColumn + ", " +
+		strings.TrimPrefix(q.SQL, "SELECT ")
+	return q
+}
+
+// fromOrNull starts the FROM of a query that needs a row also when its table is empty:
+// all columns of the table are NULL there. The table and "ON one = 1" follow it.
+const fromOrNull = "FROM (SELECT 1 AS one) LEFT JOIN "
 
 // private marks the kind as private.
 func private(kind FactKind) FactKind {

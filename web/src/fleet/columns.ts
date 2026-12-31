@@ -17,7 +17,7 @@
  * read back are untrusted input and are shape-validated before use.
  */
 
-import type { HealthReason } from './health.ts'
+import type { HealthReason, NeverConnected } from './health.ts'
 
 export interface StewardDNA {
   hostname?: string
@@ -43,6 +43,7 @@ export interface Steward {
   hidden?: boolean
   tags?: string[]
   health_reasons?: HealthReason[]
+  never_connected?: NeverConnected
 }
 
 export interface StewardPage {

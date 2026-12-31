@@ -231,6 +231,18 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 **`last_seen`** is the steward's last heartbeat or authenticated connection, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
 
+<a id="never-connected"></a>**`never_connected`.** A steward joins in two steps: it registers over HTTPS, then it opens its control connection on the transport port. Commands and configuration use the control connection. A steward that did the first step and not the second has the object `never_connected` in every route that returns a steward: this list with and without `?q=`, `GET /api/v1/stewards/{id}` and `POST /api/v1/fleet/resolve`. Its `status` is `registered`.
+
+| Field | Description |
+|-------|-------------|
+| `registered_at` | Time the steward registered |
+| `waiting_seconds` | Seconds since then, by the controller's clock |
+| `last_attempt_at` | Time of the last connection attempt that the controller knows of. Absent when it knows of none |
+
+`health_reasons` of such a steward holds one entry with the component `control_connection`: why the connection is not open. Its `code` is `connection.unknown` when no reason has been reported.
+
+The state comes from the steward's durable record, so every controller node gives the same answer. It ends when a controller node admits the steward's control connection; nobody has to clear it. A steward that connected before does not get it, also when it is `registered` again after a re-admission; the one exception is a steward that was [tampered and restored before its first heartbeat](../architecture/steward-operating-model.md#registered-but-never-connected). A registration that waits for approval does not have it either: such a device is not registered yet (see `GET /api/v1/registration/pending`).
+
 <a id="steward-list-defaults"></a>**Stewards left out by default.** A list with no `q` and no filter parameter (`os`, `platform`, `arch`, `status`, `hostname`, `tag`) leaves out **deregistered**, **quarantined** and **operator-hidden** stewards. Each `include_*` parameter adds its own kind; a steward of two kinds, for example hidden and quarantined, needs both parameters. This is the same for every caller, root-scoped or tenant-scoped, and `limit` and `offset` do not change it: `total` counts the stewards that the list returns over all pages. A hidden steward that is `tampered` is listed. A list with `q` or with a filter parameter leaves out none of the three: it returns every steward that matches, whatever its status, and ignores the `include_*` parameters.
 
 **Authentication:** Required  
@@ -1309,7 +1321,7 @@ A parameter's `type` is `enum`: its value must be one of `allowed_values`.
 
 Runs one catalog query on every steward the `selector` matches, except a deregistered or
 revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
-responding. A steward has 10 seconds to answer. The query is dispatched from the controller node that serves the request.
+responding. A steward has 10 seconds to answer. In a cluster, a steward that is connected to another controller node is asked through that node (this needs [`internal_delivery_listen_addr`](../reference/config-schema.md) on every node).
 One node answers at most 8 of these requests at a time; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
 The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
@@ -1365,8 +1377,8 @@ Result fields (one entry per matched steward):
 |-------|----------|
 | `answered` | The steward returned the whole result; `rows` may be empty |
 | `partial` | The steward returned an answer, but not all rows. `reason` says why: the device cut it at its row limit (5000) or size limit (4 MiB), or the controller cut it at the limit for one device (8 MiB) or for all devices of the whole question (32 MiB). `rows` is absent when no row fitted |
-| `not_connected` | The steward has no open query stream on the controller node that served the request, so nothing was sent to it. `error` is set. `last_seen` is the time of its last heartbeat in the fleet record; it is absent when the steward has never checked in |
-| `failed` | Any other end. The controller sent no query: the steward is locked down, its operating system is not known yet, or the catalog query does not exist for its platform. Or the steward gave no rows: it refused the query, was busy, has no osquery that it may run, stopped the query, sent an answer in a wrong form, or did not answer in time. `error` has the text |
+| `not_connected` | No open query stream of the steward was found, on the controller node that served the request or, in a cluster, on the node the routing table names for it. Nothing was sent to the steward. `error` is set. `last_seen` is the time of its last heartbeat in the fleet record; it is absent when the steward has never checked in |
+| `failed` | Any other end. The controller sent no query: the steward is locked down, its operating system is not known yet, or the catalog query does not exist for its platform. Or, in a cluster, the node that holds the connection of the steward could not be asked, or its query check or lockdown check refused the query. Or the steward gave no rows: it refused the query, was busy, has no osquery that it may run, stopped the query, sent an answer in a wrong form, or did not answer in time. `error` has the text |
 
 | Status | Code | Meaning |
 |--------|------|---------|
@@ -1460,6 +1472,9 @@ Each step refuses before the next one runs.
    questions over stored kinds.
 8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
 
+When this node could not check the query of a platform, the devices of that platform are `failed`
+and the reason ends with "the query could not be checked, try again". It says nothing about the query.
+
 503 `SERVICE_UNAVAILABLE` means that the source of the kind or the fleet query is not
 configured on this node.
 
@@ -1476,7 +1491,7 @@ configured on this node.
      "observed_at": "2026-12-30T14:03:06Z", "last_seen": "2026-12-30T14:02:00Z",
      "rows": [{"days": "3", "hours": "1", "minutes": "2", "total_seconds": "262920"}]},
     {"device_id": "s-2", "hostname": "h-2", "tenant_id": "acme-corp", "outcome": "not_reached", "source": "live",
-     "last_seen": "2026-12-29T09:00:00Z", "reason": "the device has no connection for live questions to this controller"}
+     "last_seen": "2026-12-29T09:00:00Z", "reason": "no connection of the device for live questions was found"}
   ]},
  "timestamp": "2026-12-30T14:03:06Z"}
 ```
@@ -1493,10 +1508,14 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 | `answered` | The whole result; there may be no rows |
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device |
 | `not_reached` | Live kind: the device has no open query stream on this node |
-| `not_available` | Live kind: the platform has no query for the kind, or is not known |
+| `not_available` | Live kind: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
 | `no_data` | Stored kind: the controller holds no such fact. A device without custom properties is `answered` with no rows |
-| `failed` | Any other end; `reason` says which. The work on the devices ends 12 seconds after the request started |
+| `failed` | Any other end; `reason` says which, for example that the controller node that holds the connection of the device could not be asked. The work on the devices ends 12 seconds after the request started |
 | `refused` | The query sets do not allow the kind in the tenant of the device |
+
+In a cluster with `internal_delivery_listen_addr` on every node, a device that is connected to
+another controller node is asked through that node, and `not_reached` means that no node was found
+that has an open query stream of the device.
 
 ##### Audit
 
@@ -1842,6 +1861,8 @@ caller may choose `common_name`. For every caller, the certificate's organizatio
 always the steward certificate organization — any other `organization` is refused with
 `403 FORBIDDEN` — and a `steward_id` or `common_name` naming a controller cluster node is
 refused with `403 FORBIDDEN`, so this endpoint never mints a controller peer identity.
+When the cluster membership cannot be read, the answer is `503 SERVICE_UNAVAILABLE` and no
+certificate is issued.
 
 **Validity ceiling:** `validity_days` may not exceed 825. A request above the ceiling
 is refused with `400 BAD_REQUEST` — the requested period is never silently clamped
@@ -2085,6 +2106,10 @@ principal that is not account-bound with `403 ACCOUNT_BINDING_REQUIRED`. In each
 nothing is issued. A certificate issued without the extension is refused by the
 controller and the steward; request a new credential.
 
+**Name:** a principal whose name is the ID of a controller cluster node is refused with
+`403 FORBIDDEN`. When the cluster membership cannot be read, the answer is
+`503 SERVICE_UNAVAILABLE`. In both cases nothing is issued.
+
 **Request Body:**
 
 ```json
@@ -2125,6 +2150,10 @@ permission is registered for this endpoint.
 presented certificate's own serial — there is no separate caller-supplied target.
 An unset caller scope, or one that disagrees with the resolved account's own tenant,
 is refused with `403 NO_ACCOUNT_BINDING` (Issue #4316 fail-closed contract).
+
+**Name:** an account whose username is the ID of a controller cluster node is refused with
+`403 FORBIDDEN`. When the cluster membership cannot be read, the answer is
+`503 SERVICE_UNAVAILABLE`. In both cases the presented certificate stays valid.
 
 **Request Body:**
 

@@ -208,6 +208,53 @@ func TestSetPayloadSigningMarker_Architecture(t *testing.T) {
 			"add to allow-list or move to an allowed file: %v", violations)
 }
 
+// TestSetClusterNodeMarker_Architecture holds the list of the production files that
+// name SetClusterNodeMarker or ClusterNodeMarkerOID. A node makes the marked
+// certificate for itself only, so no route and no tool that issues a certificate for
+// somebody else is in the list. The names are looked for in the code, not in its
+// comments, and without a package name, so that an import under another name is found.
+func TestSetClusterNodeMarker_Architecture(t *testing.T) {
+	allowed := map[string]bool{
+		"pkg/cert/cluster_node_marker.go":      true,
+		"features/controller/server/server.go": true,
+	}
+	repoRoot := findRepoRoot(t)
+
+	var found []string
+	require.NoError(t, filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, err error) error {
+		switch {
+		case err != nil:
+			return err
+		case d.IsDir() && (d.Name() == "worktrees" || d.Name() == ".cache"):
+			return filepath.SkipDir
+		case d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go"):
+			return nil
+		}
+		content, err := os.ReadFile(path) // #nosec G304 -- repo scan reads controlled source files
+		if err != nil || !bytes.Contains(content, []byte("ClusterNodeMarker")) {
+			return err
+		}
+		rel, err := filepath.Rel(repoRoot, path)
+		if err != nil {
+			return err
+		}
+		file, err := parser.ParseFile(token.NewFileSet(), path, content, parser.SkipObjectResolution)
+		if err != nil {
+			return err
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			name, ok := n.(*ast.Ident)
+			if ok && (name.Name == "SetClusterNodeMarker" || name.Name == "ClusterNodeMarkerOID") && !allowed[filepath.ToSlash(rel)] {
+				found = append(found, rel)
+			}
+			return true
+		})
+		return nil
+	}))
+
+	assert.Empty(t, found, "only a node that makes a certificate for itself sets the cluster node marker")
+}
+
 // findRepoRoot walks up from the working directory to find the repository root (go.mod presence).
 func findRepoRoot(t *testing.T) string {
 	t.Helper()
