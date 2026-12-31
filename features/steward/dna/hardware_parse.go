@@ -21,6 +21,39 @@ import (
 // functions write the facts from these records, so a fact has one name and one meaning
 // whatever tool gave it.
 
+// commandRunner runs a command and returns its output.
+type commandRunner func(name string, args ...string) (string, error)
+
+// hardwareRead is one read of a WMI class with both tools that can make it. Its
+// commands are constants: no value may be put into them at run time.
+type hardwareRead struct {
+	wmicArgs []string
+	// parseWMIC reads the output format that the last of wmicArgs selects.
+	parseWMIC  func(output string) []map[string]string
+	cimCommand string
+	store      func(records []map[string]string, attributes map[string]string)
+}
+
+// collect stores the facts of the read from wmic, or from CIM when wmic is absent
+// (Windows Server 2025 / 11 24H2+), fails or gives no record.
+func (r hardwareRead) collect(run commandRunner, attributes map[string]string) {
+	if output, err := run("wmic", r.wmicArgs...); err == nil {
+		if records := r.parseWMIC(output); len(records) > 0 {
+			r.store(records, attributes)
+			return
+		}
+	}
+	r.collectFromCIM(run, attributes)
+}
+
+// collectFromCIM stores the facts of the read from Get-CimInstance.
+func (r hardwareRead) collectFromCIM(run commandRunner, attributes map[string]string) {
+	output, err := run("powershell", "-NoProfile", "-NonInteractive", "-Command", r.cimCommand)
+	if err == nil {
+		r.store(csvRecords(output), attributes)
+	}
+}
+
 // splitCSVLine splits one ConvertTo-Csv line into unquoted fields, honoring
 // double-quoted fields, embedded commas, and "" escaped quotes (RFC 4180).
 func splitCSVLine(line string) []string {

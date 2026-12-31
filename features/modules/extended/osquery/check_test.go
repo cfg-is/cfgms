@@ -381,7 +381,7 @@ func TestReviewedColumnsArePinned(t *testing.T) {
 		"windows.ai_agent_skills risky", "windows.certificates risky", "windows.firefox_addons risky",
 		"windows.jetbrains_plugins risky", "windows.npm_packages risky",
 		"windows.processes.path", "windows.processes.on_disk",
-		"windows.python_packages risky", "windows.startup_items risky", "windows.user_ssh_keys risky", "windows.vscode_extensions risky",
+		"windows.python_packages risky", "windows.ssh_configs risky", "windows.startup_items risky", "windows.user_ssh_keys risky", "windows.vscode_extensions risky",
 		"windows.device_file closed", "windows.device_hash closed", "windows.device_partitions closed", "windows.file closed",
 		"windows.hash closed", "windows.yara_file closed", "windows.yara_process closed",
 	}, stricter)
