@@ -860,29 +860,22 @@ func (s *Server) takeQuestionPlaces(live, stored bool) (release func(), ok bool)
 	}, true
 }
 
-// runQuestion asks and reads the devices of a prepared question. Both parts run at the
-// same time, so a slow device does not use up the time to read the store. They share one
-// time limit, that of ctx, and one budget for their rows.
+// runQuestion asks and reads the devices of a prepared question. The stored part, which
+// is short, is read first, and the live devices are asked with what it leaves. They share
+// one time limit, that of ctx, and one budget for their rows, so the rows that the budget
+// cuts from the stored part do not depend on the live devices. The entries of the live
+// part come first.
 func (s *Server) runQuestion(ctx context.Context, prepared *preparedQuestion,
 	question stewardosquery.Question, kind stewardosquery.FactKind) []stewardosquery.DeviceAnswer {
 	budget := stewardosquery.NewBudget()
-	if !prepared.reads {
-		return s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget)
+	var read []stewardosquery.DeviceAnswer
+	if prepared.reads {
+		read = s.readStoredQuestion(ctx, prepared.stored, question, kind, budget)
 	}
 	if !prepared.asks {
-		return s.readStoredQuestion(ctx, prepared.stored, question, kind, budget)
+		return read
 	}
-	var asked []stewardosquery.DeviceAnswer
-	var wg sync.WaitGroup
-	defer wg.Wait() // also after a panic: the places are held while devices are asked
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		asked = s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget)
-	}()
-	read := s.readStoredQuestion(ctx, prepared.stored, question, kind, budget)
-	wg.Wait()
-	return append(asked, read...)
+	return append(s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget), read...)
 }
 
 // takeRawPlaces takes one of the few places for raw queries and one of the live places,

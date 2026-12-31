@@ -1510,8 +1510,8 @@ configured on this node.
 
 The `source` of each entry is that of its device. The `source` of the answer is `stored` or
 `live` when all devices of the question have that source, else `mixed`; with no device it is
-the source of the kind. The stored and the live part of a question run at the same time,
-within one time limit and one 32 MiB budget for their rows.
+the source of the kind. The stored part of a question is read first, then the devices are
+asked, within one time limit and one 32 MiB budget for their rows.
 
 `notes` is a list of texts that say what the rows do not hold, and is left out when there is
 none. An answer with a Windows device whose software came from stored facts has the note
