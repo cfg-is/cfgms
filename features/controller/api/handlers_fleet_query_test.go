@@ -657,12 +657,29 @@ func TestFleetQuery_KindsRoute(t *testing.T) {
 	assert.Nil(t, platforms["os"])
 	assert.Equal(t, []string{"windows"}, platforms["patches"])
 	assert.Equal(t, stewardosquery.Operators(), body.Data.Operators)
+	assert.NotContains(t, strings.ToUpper(rec.Body.String()), "SELECT", "never the text of a query")
 
 	key := *person
 	key.Channel = AuthChannelAPIKey
 	rec = httptest.NewRecorder()
 	server.handleFleetQueryKinds(rec, withPrincipal(httptest.NewRequest(http.MethodGet, "/api/v1/query/kinds", nil), &key))
 	refusedWith(t, rec, http.StatusForbidden, "CALLER_CANNOT_ASK")
+}
+
+// GET /api/v1/query/kinds takes osquery:list-catalog. A key that holds it passes the
+// permission gate and is refused as a caller that is no person.
+func TestFleetQuery_KindsRouteRequiresPermission(t *testing.T) {
+	server, _ := fqServer(t)
+	for permission, code := range map[string]string{
+		"steward:read": "INSUFFICIENT_PERMISSIONS", "osquery:list-catalog": "CALLER_CANNOT_ASK",
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/query/kinds", nil)
+		req.Header.Set("X-API-Key", NewTestKey(t, server, []string{permission}))
+		rec := httptest.NewRecorder()
+		server.router.ServeHTTP(rec, req)
+		assert.Equal(t, http.StatusForbidden, rec.Code, "%s: %s", permission, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), code, permission)
+	}
 }
 
 func TestFleetQuery_TheAuditRecordsNameEveryDevice(t *testing.T) {

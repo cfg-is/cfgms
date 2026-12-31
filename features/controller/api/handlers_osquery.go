@@ -31,11 +31,9 @@ import (
 
 // stewardOsqueryDispatcher is the minimal interface satisfied by *osquery.OsqueryHandler.
 // Defined here to keep the api package self-contained and to allow test doubles.
-// It takes a checked query only: the controller validates catalog_id and params
-// against the catalog before any fan-out (Issue #5449), builds the SQL from the
-// catalog entry and checks it for the platform of each steward. The steward
-// checks the SQL again before it runs it. The queries of one request share one
-// budget for the rows of their answers.
+// It takes a checked query only: the controller checks the query for the platform of
+// each steward before any fan-out, and the steward checks the SQL again before it runs
+// it. The queries of one request share one budget for the rows of their answers.
 type stewardOsqueryDispatcher interface {
 	QuerySteward(ctx context.Context, stewardID string, query *osquerymodule.CheckedQuery, budget *stewardosquery.Budget) (*stewardosquery.Answer, error)
 }
@@ -45,155 +43,6 @@ type stewardOsqueryDispatcher interface {
 // answers. The number of stewards of one request has no limit of its own: a slow one
 // must not make the others wait.
 const maxLiveOsqueryQuestions = 8
-
-// osqueryQueryRequest is the JSON body for POST /api/v1/osquery/query.
-type osqueryQueryRequest struct {
-	CatalogID string            `json:"catalog_id"`
-	Params    map[string]string `json:"params,omitempty"`
-	Selector  string            `json:"selector"`
-}
-
-// Per-steward outcome values carried on the wire in osqueryStewardResult.Outcome
-// (Epic #6439). These are distinct from the osqueryOutcome* set below, which is
-// the request-level signal label (ok/partial/failed) of the live-query metrics.
-const (
-	osqueryResultAnswered     = "answered"      // the steward returned the whole result (rows may be empty)
-	osqueryResultPartial      = "partial"       // the steward returned rows, but not all of them
-	osqueryResultNotConnected = "not_connected" // no open query stream on this node; nothing was sent
-	osqueryResultFailed       = "failed"        // any other end without rows: not sent, refused, or ended in an error
-)
-
-// osqueryStewardResult is one steward's result within the aggregate response.
-// Rows holds the answer of an answered or partial steward; Reason says why the
-// rows of a partial steward are not complete; Error holds the sanitized error
-// text of a not_connected or failed steward. Outcome is always one of the
-// osqueryResult* values. LastSeen is set only on a not_connected result, from
-// the fleet record's last heartbeat (see osqueryLastSeen).
-type osqueryStewardResult struct {
-	StewardID string       `json:"steward_id"`
-	Rows      osqueryTable `json:"rows,omitzero"`
-	Error     string       `json:"error,omitempty"`
-	Reason    string       `json:"reason,omitempty"`
-	Outcome   string       `json:"outcome"`
-	LastSeen  *time.Time   `json:"last_seen,omitempty"`
-}
-
-// osqueryTable holds the rows of one steward, written as stewardosquery.Table writes them.
-type osqueryTable struct {
-	columns []string
-	rows    [][]string
-}
-
-// IsZero makes omitzero leave out a table without rows.
-func (t osqueryTable) IsZero() bool { return len(t.rows) == 0 }
-
-func (t osqueryTable) MarshalJSON() ([]byte, error) {
-	return stewardosquery.Table{Columns: t.columns, Rows: t.rows}.MarshalJSON()
-}
-
-// osqueryQuerySummary states how complete the answer is: how many stewards the
-// selector matched and how many of them ended in each outcome. QueriedAt is the
-// UTC time the fan-out was dispatched.
-type osqueryQuerySummary struct {
-	Matched      int       `json:"matched"`
-	Answered     int       `json:"answered"`
-	Partial      int       `json:"partial"`
-	NotConnected int       `json:"not_connected"`
-	Failed       int       `json:"failed"`
-	QueriedAt    time.Time `json:"queried_at"`
-}
-
-// osqueryQueryResponse is returned by POST /api/v1/osquery/query: a summary of
-// the answer's completeness and one result per matched steward, in match order.
-type osqueryQueryResponse struct {
-	Summary osqueryQuerySummary    `json:"summary"`
-	Results []osqueryStewardResult `json:"results"`
-}
-
-// handleOsqueryQuery handles POST /api/v1/osquery/query.
-//
-// Accepts a catalog query ID, optional typed parameters, and a fleet selector.
-// Sends the checked query to each targeted steward (QuerySteward) and returns
-// per-steward results with partial success on individual steward failures. Each
-// result carries an outcome (answered, partial, not_connected or failed),
-// and the response carries a summary with the matched count, the count per
-// outcome and the dispatch time. Every execution is audited.
-func (s *Server) handleOsqueryQuery(w http.ResponseWriter, r *http.Request) {
-	if s.osqueryDispatcher == nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Osquery dispatch not configured", "SERVICE_UNAVAILABLE")
-		return
-	}
-
-	principal, ok := s.requireActingPrincipal(w, r)
-	if !ok {
-		return
-	}
-
-	req, entry, ok := s.decodeOsqueryQueryRequest(w, r)
-	if !ok {
-		return
-	}
-
-	filter, ok := s.osqueryTargetFilter(w, r, req.Selector, "POST /api/v1/osquery/query")
-	if !ok {
-		return
-	}
-
-	if s.fleetQuery == nil {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
-		return
-	}
-
-	release, ok := s.reserveOsqueryQuestion(w)
-	if !ok {
-		return
-	}
-	defer release() // after the response is written: until then its rows are in memory
-
-	stewards, err := s.fleetQuery.Search(r.Context(), filter)
-	if err != nil {
-		s.logger.Error("Fleet query failed during osquery dispatch",
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve fleet selector", "INTERNAL_ERROR")
-		return
-	}
-
-	stewards = fleet.OnlyReachable(stewards)
-
-	// A query runs on every matched steward: each one's tenant must pass the
-	// caller's tenant decision, crossing included (Issue #4665).
-	if !s.authorizeFleetTargets(w, r, stewards, "POST /api/v1/osquery/query") {
-		return
-	}
-
-	stewardIDs := make([]string, 0, len(stewards))
-	for _, sr := range stewards {
-		stewardIDs = append(stewardIDs, sr.ID)
-	}
-
-	// Fan-out to all targeted stewards concurrently; collect partial results.
-	dispatchStart := time.Now()
-	results := s.fanOutOsqueryQuery(r.Context(), stewards, entry, req.Params)
-	s.recordOsqueryQuerySignals(time.Since(dispatchStart), results)
-
-	s.emitOsqueryAudit(r, principal.ID, req.CatalogID, stewardIDs)
-
-	s.writeSuccessResponse(w, osqueryQueryResponse{
-		Summary: summarizeOsqueryResults(results, dispatchStart),
-		Results: results,
-	})
-}
-
-// reserveOsqueryQuestion takes one of the maxLiveOsqueryQuestions places. The caller
-// gives it back with release. On false the response has been written.
-func (s *Server) reserveOsqueryQuestion(w http.ResponseWriter) (release func(), ok bool) {
-	release, ok = takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions)
-	if !ok {
-		s.writeErrorResponse(w, http.StatusServiceUnavailable,
-			"Too many live queries are running on this controller, try again in a few seconds", "LIVE_QUERY_BUSY")
-	}
-	return release, ok
-}
 
 // takeQuestionPlace takes one of the places that counter counts. The caller gives it
 // back with release.
@@ -206,50 +55,12 @@ func takeQuestionPlace(counter *atomic.Int32, places int32) (release func(), ok 
 	return release, true
 }
 
-// decodeOsqueryQueryRequest decodes the body of POST /api/v1/osquery/query and
-// validates its catalog_id and params against the catalog. It returns the request
-// and its catalog entry. On false the error response has been written.
-func (s *Server) decodeOsqueryQueryRequest(w http.ResponseWriter, r *http.Request) (osqueryQueryRequest, *osquerymodule.CatalogEntry, bool) {
-	var req osqueryQueryRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
-		return osqueryQueryRequest{}, nil, false
-	}
-
-	if req.CatalogID == "" {
-		s.writeErrorResponse(w, http.StatusBadRequest, "catalog_id is required", "MISSING_CATALOG_ID")
-		return osqueryQueryRequest{}, nil, false
-	}
-
-	entry, err := osquerymodule.LookupCatalogEntry(req.CatalogID)
-	if err != nil {
-		s.logger.Debug("Unknown osquery catalog id",
-			"catalog_id", logging.SanitizeLogValue(req.CatalogID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusBadRequest, "Unknown catalog_id", "INVALID_CATALOG_ID")
-		return osqueryQueryRequest{}, nil, false
-	}
-	if err := osquerymodule.ValidateParams(entry, req.Params); err != nil {
-		s.logger.Debug("Invalid osquery params",
-			"catalog_id", logging.SanitizeLogValue(req.CatalogID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid params for catalog_id", "INVALID_PARAMS")
-		return osqueryQueryRequest{}, nil, false
-	}
-	return req, entry, true
-}
-
-// osqueryTargetFilter parses the fleet selector of an osquery dispatch and enforces the
+// questionSelectorFilter parses the fleet selector of a question and enforces the
 // caller's tenant authorization boundary on it. On false the response has been written.
-func (s *Server) osqueryTargetFilter(w http.ResponseWriter, r *http.Request, selectorExpr, route string) (fleet.Filter, bool) {
-	if selectorExpr == "" {
-		s.writeErrorResponse(w, http.StatusBadRequest, "selector is required", "MISSING_SELECTOR")
-		return fleet.Filter{}, false
-	}
-
+func (s *Server) questionSelectorFilter(w http.ResponseWriter, r *http.Request, selectorExpr, route string) (fleet.Filter, bool) {
 	filter, parsedTenantPath, err := selector.Parse(selectorExpr)
 	if err != nil {
-		s.logger.Debug("Invalid osquery selector",
+		s.logger.Debug("Invalid selector of a question",
 			"selector", logging.SanitizeLogValue(selectorExpr),
 			"error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid selector", "INVALID_SELECTOR")
@@ -259,26 +70,13 @@ func (s *Server) osqueryTargetFilter(w http.ResponseWriter, r *http.Request, sel
 	// Enforce the tenant authz boundary. selector.Parse deliberately does not do
 	// this — it returns the parsed tenant path and leaves the decision to the
 	// caller. fleet.Filter{TenantSubtree: ""} is unrestricted, so an unset
-	// TenantSubtree would fan a catalog query out across every tenant's stewards.
+	// TenantSubtree would fan a question out across every tenant's stewards.
 	sc := selectorScope{bound: callerTenantFilter(r.Context()), actionRoute: route}
 	if rerr := s.scopeSelector(r, &filter, parsedTenantPath, sc); rerr != nil {
 		s.writeSelectorResolveError(w, rerr)
 		return fleet.Filter{}, false
 	}
 	return filter, true
-}
-
-// fanOutOsqueryQuery queries every steward concurrently and returns one result per
-// steward, in stewards order. A steward's failure is recorded in its own result.
-func (s *Server) fanOutOsqueryQuery(ctx context.Context, stewards []fleet.StewardResult, entry *osquerymodule.CatalogEntry, params map[string]string) []osqueryStewardResult {
-	checks := checkOsqueryPlatforms(stewards, func(platform string) (*osquerymodule.CheckedQuery, error) {
-		return entry.Check(platform, params)
-	})
-	results := make([]osqueryStewardResult, len(stewards))
-	s.askStewards(ctx, stewards, checks, stewardosquery.NewBudget(), func(i int, answer *stewardosquery.Answer, err error) {
-		results[i] = newOsqueryStewardResult(stewards[i], answer, err)
-	})
-	return results
 }
 
 // askStewards sends each steward its checked query, all at the same time, and returns
@@ -320,37 +118,11 @@ func checkOsqueryPlatforms(stewards []fleet.StewardResult, check func(platform s
 	return checks
 }
 
-// newOsqueryStewardResult classifies one steward's dispatch result. A nil error
-// is answered, or partial when the steward or the controller cut the rows; the
-// controller's ErrStewardNotConnected sentinel (matched by identity, wrapped or
-// not) is not_connected; every other error is failed. The sanitized error text is
-// kept on both error outcomes.
-func newOsqueryStewardResult(sr fleet.StewardResult, answer *stewardosquery.Answer, dispErr error) osqueryStewardResult {
-	res := osqueryStewardResult{StewardID: sr.ID}
-	switch {
-	case dispErr == nil && answer.Partial:
-		res.Rows = osqueryTable{columns: answer.Columns, rows: answer.Rows}
-		res.Reason = logging.SanitizeLogValue(answer.Reason)
-		res.Outcome = osqueryResultPartial
-	case dispErr == nil:
-		res.Rows = osqueryTable{columns: answer.Columns, rows: answer.Rows}
-		res.Outcome = osqueryResultAnswered
-	case errors.Is(dispErr, stewardosquery.ErrStewardNotConnected):
-		res.Error = logging.SanitizeLogValue(dispErr.Error())
-		res.Outcome = osqueryResultNotConnected
-		res.LastSeen = osqueryLastSeen(sr.LastHeartbeat)
-	default:
-		res.Error = logging.SanitizeLogValue(dispErr.Error())
-		res.Outcome = osqueryResultFailed
-	}
-	return res
-}
-
-// osqueryLastSeen returns the last_seen value of a not_connected result: the
-// fleet record's last heartbeat in UTC. A zero heartbeat (the steward was never
-// heard from) yields nil, so last_seen is omitted. This zero-time rule lives
-// here alone so it can be changed in one place.
-func osqueryLastSeen(lastHeartbeat time.Time) *time.Time {
+// deviceLastSeen returns the last_seen value of a device: the fleet record's last
+// heartbeat in UTC. A zero heartbeat (the steward was never heard from) yields nil, so
+// last_seen is omitted. This zero-time rule lives here alone so it can be changed in
+// one place.
+func deviceLastSeen(lastHeartbeat time.Time) *time.Time {
 	if lastHeartbeat.IsZero() {
 		return nil
 	}
@@ -358,28 +130,8 @@ func osqueryLastSeen(lastHeartbeat time.Time) *time.Time {
 	return &t
 }
 
-// summarizeOsqueryResults counts the results by outcome. Every result lands in
-// exactly one count, so answered + partial + not_connected + failed == matched holds
-// by construction; an unrecognised outcome counts as failed.
-func summarizeOsqueryResults(results []osqueryStewardResult, queriedAt time.Time) osqueryQuerySummary {
-	sum := osqueryQuerySummary{Matched: len(results), QueriedAt: queriedAt.UTC()}
-	for _, res := range results {
-		switch res.Outcome {
-		case osqueryResultAnswered:
-			sum.Answered++
-		case osqueryResultPartial:
-			sum.Partial++
-		case osqueryResultNotConnected:
-			sum.NotConnected++
-		default:
-			sum.Failed++
-		}
-	}
-	return sum
-}
-
 // Live-query signals (Issue #6059). Every label value comes from the closed sets
-// below; the catalog ID, query text and steward IDs never reach a label.
+// below; the fact kind, query text and steward IDs never reach a label.
 const (
 	osqueryOutcomeOK      = "ok"      // every targeted steward answered
 	osqueryOutcomePartial = "partial" // some, not all, answered
@@ -468,22 +220,10 @@ func osqueryOutcome(ok, failed int) string {
 }
 
 // recordOsqueryQuerySignals records the duration, outcome and per-steward result
-// counts of a fan-out that reached dispatch. No-op when s.healthCollector is nil.
-// A failed record is logged and dropped: a missing signal never fails the request.
-func (s *Server) recordOsqueryQuerySignals(elapsed time.Duration, results []osqueryStewardResult) {
-	var ok, failed int
-	for _, res := range results {
-		if res.Error != "" {
-			failed++
-		} else {
-			ok++
-		}
-	}
-	s.recordOsqueryCounts(elapsed, ok, failed)
-}
-
-// recordOsqueryCounts is recordOsqueryQuerySignals for a fan-out that is already counted.
-func (s *Server) recordOsqueryCounts(elapsed time.Duration, ok, failed int) {
+// counts of a fan-out that reached dispatch: ok stewards answered, failed ones did not.
+// No-op when s.healthCollector is nil. A failed record is logged and dropped: a missing
+// signal never fails the request.
+func (s *Server) recordOsqueryQuerySignals(elapsed time.Duration, ok, failed int) {
 	sig := s.osqueryQuerySignalsFor()
 	if sig == nil {
 		return
@@ -502,54 +242,6 @@ func (s *Server) recordOsqueryCounts(elapsed time.Duration, ok, failed int) {
 	if failed > 0 {
 		record(sig.stewards.Add(float64(failed), map[string]string{"result": osqueryStewardFailed}))
 	}
-}
-
-// emitOsqueryAudit records an osquery dispatch audit event.
-// stewardIDs is the list of targeted steward IDs. No-op when auditManager is nil.
-//
-// The query has already run on the endpoints when this is called, so the write
-// must not depend on the client still being connected: it uses a context that
-// keeps the request's values but is not cancelled with it, bounded by
-// auditWriteTimeout so a stalled audit path cannot hold the goroutine open.
-func (s *Server) emitOsqueryAudit(r *http.Request, actorID, catalogID string, stewardIDs []string) {
-	if s.auditManager == nil {
-		return
-	}
-
-	b := audit.NewEventBuilder().
-		Tenant("root").
-		Type(business.AuditEventSystemAccess).
-		Action("osquery.query.dispatch").
-		User(actorID, business.AuditUserTypeHuman).
-		Resource("osquery_catalog", logging.SanitizeLogValue(catalogID), "").
-		Result(business.AuditResultSuccess).
-		Severity(business.AuditSeverityHigh).
-		Request(s.getRequestID(r), r.Method, r.URL.Path, extractSourceIP(r, s.trustedProxies), r.Header.Get("User-Agent")).
-		Detail("catalog_id", logging.SanitizeLogValue(catalogID)).
-		Detail("target_count", fmt.Sprintf("%d", len(stewardIDs)))
-
-	for i, sid := range stewardIDs {
-		if i >= 10 {
-			// Cap per-steward detail entries to avoid unbounded audit record size.
-			b = b.Detail("targets_truncated", "true")
-			break
-		}
-		b = b.Detail(fmt.Sprintf("steward_%d", i), logging.SanitizeLogValue(sid))
-	}
-
-	ctx, cancel := detachedAuditContext(r.Context())
-	defer cancel()
-	if err := s.auditManager.RecordEvent(ctx, b); err != nil {
-		s.logger.Warn("Failed to emit osquery audit event",
-			"error", logging.SanitizeLogValue(err.Error()),
-			"catalog_id", logging.SanitizeLogValue(catalogID))
-	}
-}
-
-// handleOsqueryCatalog handles GET /api/v1/osquery/catalog: the catalog entry ids
-// and parameter schemas, never the SQL text (Issue #5449).
-func (s *Server) handleOsqueryCatalog(w http.ResponseWriter, _ *http.Request) {
-	s.writeSuccessResponse(w, osquerymodule.ListCatalog())
 }
 
 // Questions about the fleet (Issue #6542): POST /api/v1/query, POST /api/v1/query/raw and
@@ -868,6 +560,9 @@ func (s *Server) takeQuestionPlaces(live, stored bool) (release func(), ok bool)
 func (s *Server) runQuestion(ctx context.Context, prepared *preparedQuestion,
 	question stewardosquery.Question, kind stewardosquery.FactKind) []stewardosquery.DeviceAnswer {
 	budget := stewardosquery.NewBudget()
+	if !prepared.asks && !prepared.reads { // no device: nothing is dispatched or measured
+		return nil
+	}
 	if !prepared.reads {
 		return s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget)
 	}
@@ -1109,7 +804,7 @@ func tenantRecords(tenantID string, asked, refused []string) []questionTargets {
 func newDeviceAnswer(device fleet.StewardResult, source stewardosquery.FactSource) stewardosquery.DeviceAnswer {
 	return stewardosquery.DeviceAnswer{
 		DeviceID: device.ID, Hostname: device.Hostname, TenantID: device.TenantID,
-		Source: source, LastSeen: osqueryLastSeen(device.LastHeartbeat),
+		Source: source, LastSeen: deviceLastSeen(device.LastHeartbeat),
 	}
 }
 
@@ -1136,7 +831,7 @@ func (s *Server) askLiveQuestion(ctx context.Context, devices []fleet.StewardRes
 			ok++
 		}
 	}
-	s.recordOsqueryCounts(time.Since(dispatchStart), ok, len(entries)-ok)
+	s.recordOsqueryQuerySignals(time.Since(dispatchStart), ok, len(entries)-ok)
 	return entries
 }
 
@@ -1360,7 +1055,7 @@ func (s *Server) fleetQueryDevices(w http.ResponseWriter, r *http.Request, targe
 	var filter fleet.Filter
 	if len(ids) == 0 {
 		var ok bool
-		if filter, ok = s.osqueryTargetFilter(w, r, target.selector, target.route); !ok {
+		if filter, ok = s.questionSelectorFilter(w, r, target.selector, target.route); !ok {
 			return nil, 0, false
 		}
 	} else {
