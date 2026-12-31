@@ -246,7 +246,7 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 | `connection.unknown` | The steward has not reported a reason |
 | `connection.address_unusable` | The address has no valid host and port, or is a wildcard such as `0.0.0.0` |
 | `connection.name_lookup_failed` | The host name did not resolve |
-| `connection.no_answer` | The attempt timed out: a firewall drops the port, or nothing listens on it |
+| `connection.no_answer` | The attempt timed out: a firewall drops the port, or nothing listens on it. On Windows, an outbound rule of the device's own firewall usually gives this code and not `connection.blocked_on_device`, because Windows reports the send as successful |
 | `connection.refused` | The device's operating system reported a refusal. Rare: the transport uses UDP, where a closed port usually gives `connection.no_answer` |
 | `connection.network_unreachable` | The device has no route to the address |
 | `connection.blocked_on_device` | The device's own operating system did not permit the connection |

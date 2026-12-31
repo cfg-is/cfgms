@@ -963,9 +963,10 @@ export function useTriggerList(attention?: string): UseTriggerListResult {
         if (!response.ok)
           throw new Error(`GET /api/v1/triggers — ${response.status}`)
         const body: unknown = await response.json()
+        // The controller answers in no fixed order: sorted, a row keeps its place when the list is read again.
         const parsed = parseTriggerList(
           (body as Record<string, unknown> | null)?.triggers,
-        )
+        ).sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id))
         if (cancelled) return
         setOutcome({ key, data: parsed, fetchedAtMs: Date.now() })
       })
