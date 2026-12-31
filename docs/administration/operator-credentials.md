@@ -1648,6 +1648,32 @@ failed, have no data, cannot be asked on their platform, or that your roles do n
 ask. Every device of the answer is shown. When a role's question limit is reached, `cfg` says
 after how many seconds to try again.
 
+### Devices need the osquery module for live questions
+
+A device answers a live question, or a raw query, only when the `osquery` module of the publisher
+`cfgms` is installed on it. The steward installer does not carry this module. Without it the
+device is `failed` with "osquery is not installed on this device". Stored facts do not need it.
+The steps are those of every module that is not in the installer:
+
+1. A signed bundle is in the git repository `osquery` below the `cfgms` entry of
+   `module_sources`, with its version as the tag
+   ([publishing](../operations/module-publishing.md#2-publishing-a-module)).
+   `scripts/osquery-release` builds this bundle.
+2. The configuration of the device names the module and the version of that bundle:
+
+   ```yaml
+   required_modules:
+     - name: "cfgms/osquery"
+       version: "0.2.0"
+   ```
+
+3. The first upload of such a configuration fetches the bundle and is refused with
+   `REQUIRED_MODULE_NOT_APPROVED`. [Approve it](../operations/module-publishing.md#4-approving-a-module)
+   with `cfg module approve cfgms/osquery@0.2.0`, then upload the configuration again.
+
+The device installs the module when it applies the configuration, and answers live questions from
+then on, without a restart.
+
 ## cfg query-set — Query Sets
 
 A query set names what a role may ask devices for. The controller uses the set of a role for
