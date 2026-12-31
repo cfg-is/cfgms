@@ -91,6 +91,15 @@ type DNACollector interface {
 	CollectFragments(ctx context.Context) []*commonpb.Fragment
 }
 
+// backgroundCollector is implemented by a DNACollector whose first collection
+// returns before its slow facts are read.
+type backgroundCollector interface {
+	// WaitForBackground blocks until the first slow collection has ended or ctx
+	// is done. It reports whether that run's facts were kept, so that collections
+	// from now on carry them.
+	WaitForBackground(ctx context.Context) bool
+}
+
 // ObserveModuleLoader loads steward modules by name for the Tier-2 whole-domain
 // observe sweep (Issue #3104, ADR-024 Amendment 1 §3). Production code wraps
 // factory.ModuleFactory; tests inject a deterministic in-memory implementation.
@@ -440,6 +449,13 @@ type TransportClient struct {
 	lastPublishedDNA        map[string]string    // full DNA from the last PublishDNAUpdate call (used as config-apply fallback)
 	currentDNAFragments     []*commonpb.Fragment // fragments from last fragment-collection (Issue #2906)
 	currentDNAAggregateRoot string               // AggregateRoot of currentDNAFragments (Issue #2906)
+
+	// dnaCollectMu makes each read of the collector and the store of its fragments
+	// one step. Without it, a collection that read the host before the slow facts
+	// arrived could be stored after one that has them. The observe sweep merges
+	// into the stored set without it. Taken before dnaMu; no network send runs
+	// under it.
+	dnaCollectMu sync.Mutex
 
 	// Bulk lane: per-object fragments are held apart from currentDNAFragments so
 	// the host aggregate root, the control-plane DNA event and full-sync
@@ -2786,16 +2802,25 @@ func (c *TransportClient) publishDNAAfterApply(ctx context.Context, configHash s
 	c.mu.RLock()
 	collector := c.dnaCollector
 	c.mu.RUnlock()
-	currentDNA := c.dnaAttrsAfterApply(ctx, collector)
+	currentDNA := c.collectDNAAfterApply(ctx, collector)
+	currentDNA["config_hash"] = configHash
+	if pubErr := c.PublishDNAUpdate(ctx, currentDNA, configHash, ""); pubErr != nil {
+		c.logger.Info("DNA update after config apply skipped", "error", logging.SanitizeLogValue(pubErr.Error()))
+	}
+}
+
+// collectDNAAfterApply stores the DNA of the host as it is after an apply and
+// returns the attributes to publish.
+func (c *TransportClient) collectDNAAfterApply(ctx context.Context, collector DNACollector) map[string]string {
+	c.dnaCollectMu.Lock()
+	defer c.dnaCollectMu.Unlock()
+	attrs := c.dnaAttrsAfterApply(ctx, collector)
 	if collector != nil {
 		if frags := collector.CollectFragments(ctx); len(frags) > 0 {
 			c.setCurrentHostDNAFragments(frags)
 		}
 	}
-	currentDNA["config_hash"] = configHash
-	if pubErr := c.PublishDNAUpdate(ctx, currentDNA, configHash, ""); pubErr != nil {
-		c.logger.Info("DNA update after config apply skipped", "error", logging.SanitizeLogValue(pubErr.Error()))
-	}
+	return attrs
 }
 
 // GetConfiguration retrieves the configuration from the controller via the gRPC
@@ -3441,6 +3466,8 @@ func (c *TransportClient) RefreshCurrentDNA(ctx context.Context) error {
 		return nil
 	}
 
+	c.dnaCollectMu.Lock()
+	defer c.dnaCollectMu.Unlock()
 	attrs, err := collector.CollectAttributes(ctx)
 	if err != nil {
 		return fmt.Errorf("DNA collection failed: %w", err)
@@ -3549,6 +3576,9 @@ func (c *TransportClient) storeDNAFragments(fragments []*commonpb.Fragment, keep
 // host-only publish would REMOVE previously-published module keys (cluster:*,
 // vm:*) — the clobber that made module DNA flicker in and out (#2520). Use this
 // for one-shot startup/selector publishes instead of a raw host-only collector.
+//
+// When ctx or the connection ends during the collection, nothing is stored or
+// published and the error is errDNAPublishEnded.
 func (c *TransportClient) PublishCurrentDNA(ctx context.Context) error {
 	c.mu.RLock()
 	collector := c.dnaCollector
@@ -3556,30 +3586,113 @@ func (c *TransportClient) PublishCurrentDNA(ctx context.Context) error {
 	if collector == nil {
 		return nil
 	}
-	attrs, err := collector.CollectAttributes(ctx)
+	return c.collectAndPublishDNA(ctx, collector)
+}
+
+// errDNAPublishEnded reports a DNA publish given up because its context or its
+// connection ended.
+var errDNAPublishEnded = errors.New("DNA publish ended with its connection")
+
+// collectAndPublishDNA collects from collector, makes the result the current
+// snapshot and publishes it.
+func (c *TransportClient) collectAndPublishDNA(ctx context.Context, collector DNACollector) error {
+	attrs, err := c.collectCurrentDNA(ctx, collector)
 	if err != nil {
 		return err
 	}
-	// Collect fragments alongside attrs so a hardware-facts-only steward (empty
-	// attrs) still updates its partial-sync state (Issue #3332).
-	frags := collector.CollectFragments(ctx)
-	if len(attrs) == 0 && len(frags) == 0 {
+	if len(attrs) == 0 {
+		// Nothing attribute-based to publish; the fragment state is updated.
 		return nil
 	}
-	// Fragments are recorded whenever they are present, not only on the
-	// attrs-empty path: a steward with managed resources has BOTH a non-empty
-	// attribute map and host:* fragments, and returning early after the publish
-	// would leave currentDNAFragments/currentDNAAggregateRoot stale for the
-	// sync_dna partial-sync path. Same ordering as runDNARefreshTick.
+	return c.PublishDNAUpdate(ctx, attrs, "", "")
+}
+
+// collectCurrentDNA collects attributes and fragments from collector and stores
+// them as the current snapshot, so heartbeats carry a truthful hash also when no
+// publish follows. The fragments are stored whenever there are any: a
+// hardware-facts-only steward has no attributes and still needs its partial-sync
+// state (Issue #3332). It returns the attributes.
+func (c *TransportClient) collectCurrentDNA(ctx context.Context, collector DNACollector) (map[string]string, error) {
+	c.dnaCollectMu.Lock()
+	defer c.dnaCollectMu.Unlock()
+	attrs, err := collector.CollectAttributes(ctx)
+	if err != nil {
+		return nil, err
+	}
+	frags := collector.CollectFragments(ctx)
+	if c.dnaPublishEnded(ctx) {
+		// A collection cut short by ctx can lack facts, so it is not stored either.
+		return nil, errDNAPublishEnded
+	}
 	if len(frags) > 0 {
 		c.setCurrentHostDNAFragments(frags)
 	}
-	if len(attrs) == 0 {
-		// Nothing attribute-based to publish; the fragment state is updated above.
-		return nil
+	if len(attrs) > 0 {
+		c.setCurrentDNAFromAttrs(attrs)
 	}
-	c.setCurrentDNAFromAttrs(attrs)
-	return c.PublishDNAUpdate(ctx, attrs, "", "")
+	return attrs, nil
+}
+
+// dnaPublishEnded reports whether ctx or the connection has ended.
+func (c *TransportClient) dnaPublishEnded(ctx context.Context) bool {
+	select {
+	case <-ctx.Done():
+		return true
+	case <-c.dnaRefreshStop:
+		return true
+	default:
+		return false
+	}
+}
+
+// StartCompleteDNAPublish publishes the DNA once more as soon as the collector's
+// first slow collection has ended. Call it after the first PublishCurrentDNA of
+// a connection: that one does not wait for the slow collection, so its snapshot
+// can lack the slow facts, and the controller refuses a snapshot without a
+// required one for a steward it has a record of. Nothing is sent when no fragment
+// differs from the last publish.
+//
+// It does not block. The wait ends with ctx or Disconnect, and then nothing is
+// published. The returned channel is closed when the work has ended.
+func (c *TransportClient) StartCompleteDNAPublish(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		c.publishCompleteDNA(ctx)
+	}()
+	return done
+}
+
+func (c *TransportClient) publishCompleteDNA(ctx context.Context) {
+	c.mu.RLock()
+	background, ok := c.dnaCollector.(backgroundCollector)
+	c.mu.RUnlock()
+	if !ok {
+		return
+	}
+	waitCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		select {
+		case <-c.dnaRefreshStop:
+			cancel()
+		case <-waitCtx.Done():
+		}
+	}()
+	if !background.WaitForBackground(waitCtx) || c.dnaPublishEnded(waitCtx) {
+		return
+	}
+	c.guard(componentDNARefresh, func() {
+		err := c.PublishCurrentDNA(waitCtx)
+		switch {
+		case errors.Is(err, errDNAPublishEnded):
+		case err != nil:
+			c.logger.Warn("DNA publish after the background collection failed",
+				"error", logging.SanitizeLogValue(err.Error()))
+		default:
+			c.logger.Info("DNA collected again after the background collection ended")
+		}
+	})
 }
 
 // StartDNARefreshLoop starts a background goroutine that re-collects system DNA
@@ -3645,30 +3758,9 @@ func (c *TransportClient) StartDNARefreshLoop(ctx context.Context) <-chan struct
 // refresh loop. Collection or publish errors are logged and swallowed so a
 // transient failure never terminates the loop.
 func (c *TransportClient) runDNARefreshTick(ctx context.Context, collector DNACollector) {
-	attrs, err := collector.CollectAttributes(ctx)
-	if err != nil {
-		c.logger.Warn("DNA refresh collection failed", "error", err)
-		return
-	}
-	// Collect fragments alongside attrs so a hardware-facts-only steward (empty
-	// attrs) still updates its partial-sync state on each tick (Issue #3332).
-	frags := collector.CollectFragments(ctx)
-	if len(attrs) == 0 && len(frags) == 0 {
-		return
-	}
-	// Update currentDNAFragments BEFORE PublishDNAUpdate so the fragment delta
-	// computed inside PublishDNAUpdate reflects this tick's collected state, not
-	// the previous tick's. (Issue #3330)
-	if len(frags) > 0 {
-		c.setCurrentHostDNAFragments(frags)
-	}
-	if len(attrs) > 0 {
-		// Always refresh the current snapshot so heartbeats carry a truthful hash
-		// even when no delta is published. (Issue #2521)
-		c.setCurrentDNAFromAttrs(attrs)
-		if err := c.PublishDNAUpdate(ctx, attrs, "", ""); err != nil {
-			c.logger.Warn("DNA refresh publish failed", "error", err)
-		}
+	err := c.collectAndPublishDNA(ctx, collector)
+	if err != nil && !errors.Is(err, errDNAPublishEnded) {
+		c.logger.Warn("DNA refresh failed", "error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
