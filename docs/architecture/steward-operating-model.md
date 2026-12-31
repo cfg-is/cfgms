@@ -638,7 +638,7 @@ DNA is a deterministic, hashable dataset with a **two-level (Merkle-style) hash*
 
 - **Heartbeats** carry the aggregate root (control plane, every heartbeat interval)
 - **Start**: each connection publishes its DNA after it connects, and again when the first slow software and security run has ended if a fragment differs by then (see [slow software/security refresh](#dna-digital-native-attributes)), without waiting for the DNA refresh interval
-- **Config apply**: after a successful `sync_config` apply the steward re-collects its host and module fragments, stores them as its current fragment set (which updates the aggregate root), and publishes that set at once, so the controller's stored DNA shows the post-apply state and the next heartbeat carries the new root
+- **Config apply**: after a successful `sync_config` apply the steward re-collects its host and module fragments, stores them as its current fragment set (which updates the aggregate root), and publishes that set at once, so the controller's stored DNA shows the post-apply state and the next heartbeat carries the new root. When the connection is closed before that collection ends, the set is neither stored nor published
 - **Partial sync**: on a root mismatch the controller diffs manifests and requests only the changed/added/removed fragments' bytes (data plane), then recomputes the root to prove its copy is fully in sync — no whole-DNA re-transfer
 - **Full sync** is required only on initial registration. Its fragments are the stored host fragment set that the current heartbeat aggregate root covers, not a fresh collection, so the root the controller computes over a full sync equals the heartbeat root until the steward stores a new set
 

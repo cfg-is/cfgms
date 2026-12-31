@@ -173,16 +173,16 @@ describe('App', () => {
     expect(screen.getByRole('link', { name: /^cluster nodes$/i })).toHaveAttribute('href', '/cluster')
   })
 
-  it('the osquery route is reachable when signed in', async () => {
+  it.each(['/query', '/osquery'])('%s shows the fleet query page when signed in', async (path) => {
     fetchMock.mockImplementation(() => Promise.resolve(jsonResponse(200, { data: [] })))
     render(
-      <MemoryRouter initialEntries={['/osquery']}>
+      <MemoryRouter initialEntries={[path]}>
         <App />
       </MemoryRouter>,
     )
     expect(await screen.findByRole('heading', { name: 'Fleet query', level: 1 })).toBeInTheDocument()
     expect(screen.getByRole('navigation')).toBeInTheDocument()
-    expect(screen.getByRole('link', { name: /^fleet query$/i })).toHaveAttribute('href', '/osquery')
+    expect(screen.getByRole('link', { name: /^fleet query$/i })).toHaveAttribute('href', '/query')
   })
 
   it('the directory credentials route is reachable when signed in', async () => {
