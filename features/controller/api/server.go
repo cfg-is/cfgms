@@ -263,6 +263,7 @@ type Server struct {
 	crossingNotifyWG                sync.WaitGroup                           // Issue #4713: tracks in-flight break-glass announcement goroutines so Close() can wait for them before the audit manager stops
 	shutdownCtx                     context.Context                          // Issue #6326: parent of every detached store-touching goroutine (cert-binding persists, API-key index scans); cancelled at the start of teardown so Close() bounds them
 	shutdownCancel                  context.CancelFunc                       // Issue #6326: cancels shutdownCtx; nil on *Server literals built without New()
+	stewardCertificatesWG           sync.WaitGroup                           // tracks recordLocalCertificates so Close() can wait for it before secretStore.Close()
 	certBindingLastUsedWG           sync.WaitGroup                           // Issue #3715: tracks in-flight recordCertBindingUse goroutines so Close() can wait for them before secretStore.Close()
 	grantRunEndWG                   sync.WaitGroup                           // tracks grant trigger run-end goroutines (grantFireStarter.StartRun) so Close() can wait for them
 	grantRunEndMu                   sync.Mutex                               // guards grantRunEndClosed and orders every grantRunEndWG.Add before Close's Wait
@@ -532,10 +533,7 @@ func New(
 	server.loadAPIKeysAndScan()
 
 	// Certificates issued before records existed become known to every node here.
-	if err := server.recordLocalSigningCertificates(context.Background()); err != nil {
-		logger.Warn("Failed to record some of this node's payload-signing certificates; other nodes do not know them",
-			"error", logging.SanitizeLogValue(err.Error()))
-	}
+	server.recordLocalCertificates()
 
 	server.seedTestAPIKeys()
 
@@ -1584,6 +1582,8 @@ func (s *Server) teardown(ctx context.Context, errs *closeErrors) {
 		s.certBindingLastUsedWG.Wait()
 		// Issue #4574: detached API-key index scans read the same store.
 		s.apiKeyIndexWG.Wait()
+		// So does the recording of this node's steward certificates.
+		s.stewardCertificatesWG.Wait()
 	}))
 	// Grant trigger run-end goroutines stop on the shutdown context cancelled above
 	// and check it again before they write; this waits only for a run-binding write

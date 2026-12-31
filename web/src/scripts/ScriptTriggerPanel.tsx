@@ -9,7 +9,8 @@
  * create (POST /api/v1/triggers, one tap, the set-up check pins the published
  * content) with the targets and parameter values the run panel collected, stored as
  * the trigger's variables: the run inputs of every fire. An event's payload never
- * sets them. The panel also lists the triggers of that workflow.
+ * sets them. The panel also lists the triggers of that workflow and links to the Triggers
+ * page (TriggersView), where they are claimed, changed, run and deleted.
  *
  * Where the trigger runs is its scope, chosen in "Runs in" (TriggerScopeFields, as on a
  * workflow's Schedule tab): this tenant (the default, no scope sent), all client tenants
@@ -26,6 +27,7 @@
  * text are rendered as JSX text nodes only.
  */
 import { useState } from 'react'
+import { Link } from 'react-router'
 import TriggerScopeFields, {
   effectiveScopeAuthority,
   scopeAuthorityProblem,
@@ -218,6 +220,9 @@ export default function ScriptTriggerPanel({
             ))}
           </ul>
         )}
+        <Link to="/workflows/triggers" data-testid="script-triggers-manage">
+          Manage triggers
+        </Link>
       </div>
     </div>
   )

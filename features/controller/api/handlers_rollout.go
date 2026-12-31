@@ -173,7 +173,7 @@ func (s *Server) handleStartRollout(w http.ResponseWriter, r *http.Request) {
 		RingsTotal:     len(rings.Rings),
 		Status:         business.RolloutStatusInProgress,
 		StartedAt:      time.Now().UTC(),
-		OwnerNodeID:    s.rolloutOwnerNodeID(),
+		OwnerNodeID:    s.localNodeID(),
 	}
 
 	if err := s.rolloutStore.CreateRollout(r.Context(), record); err != nil {
@@ -708,11 +708,10 @@ func (s *Server) RolloutStore() business.RolloutStore {
 	return s.rolloutStore
 }
 
-// rolloutOwnerNodeID returns the ID recorded as the owner of a rollout this node
-// starts: the local HA node ID, or empty when the controller runs without an HA
-// manager. In the non-single HA modes the ID comes from CFGMS_NODE_ID and is
+// localNodeID returns the local HA node ID, or empty when the controller runs
+// without an HA manager. It is recorded as the owner of a rollout this node starts. In the non-single HA modes the ID comes from CFGMS_NODE_ID and is
 // stable across restarts of the same node.
-func (s *Server) rolloutOwnerNodeID() string {
+func (s *Server) localNodeID() string {
 	if s.haManager == nil {
 		return ""
 	}
@@ -740,7 +739,7 @@ func (s *Server) HaltOrphanedRollouts(ctx context.Context) (int, error) {
 	if store == nil {
 		return 0, nil
 	}
-	owner := s.rolloutOwnerNodeID()
+	owner := s.localNodeID()
 	records, err := store.ListInProgressRollouts(ctx)
 	if err != nil {
 		return 0, fmt.Errorf("list in-progress rollouts: %w", err)

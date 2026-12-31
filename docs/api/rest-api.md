@@ -507,17 +507,21 @@ read any steward's configuration.
 **Steward outside the live registry.** A steward that is not in the live registry of
 the node that answers, for example one attached to another node, is served from
 its durable record: the configuration is resolved for the tenant in the record,
-and its role configs are selected by the stored DNA. The read does not add the
+and its role configs are selected by the stored DNA and the steward's tags. The read does not add the
 steward to the live registry. The answer is `500 INTERNAL_ERROR`, never a
 configuration that lacks a layer, in these cases:
 
 - the record or the stored DNA cannot be read;
+- the steward's tags cannot be read, and its tenant has a role config;
 - no DNA attributes of the steward are stored, and its tenant has a cluster policy
   or a role config that selects by more than `id:` and does not exclude the
   steward by it;
-- the controller is a cluster, or the node has no tag store, and a role config of
-  the steward's tenant has a `tag:` or `dna.tags:` term and its other terms match
-  the steward.
+- the node has no tag store, and a role config of the steward's tenant has a `tag:`
+  or `dna.tags:` term and its other terms match the steward.
+
+During the upgrade of a cluster to the revision that shares the steward tags, a
+role config that selects by a tag can be missing from the answer; see
+[Steward tags during the rollout](../operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
 
 A steward ID that the controller has no record of is answered
 `400 CONFIG_ERROR`.
@@ -1866,6 +1870,11 @@ the certificate would name.
 **Steward status:** a request whose `steward_id` or `common_name` names a revoked or
 deregistered steward is refused with `409 STEWARD_NOT_ACTIVE`. The certificates that such a
 steward already has can still be revoked.
+
+**Record of the certificate:** when `common_name` has the form of a steward ID and at most
+128 characters, the certificate is recorded for every node of the cluster before the
+response is sent. When the record cannot be written, the certificate is revoked and the
+request fails with `500 INTERNAL_ERROR`.
 
 **Certificate subject:** for a tenant-scoped caller, `common_name` is always the
 resolved steward's own ID and `organization` is always the steward certificate

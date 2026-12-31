@@ -1829,9 +1829,11 @@ func WithOnIdentityRejected(cb func(cause error)) option {
 // WithOnConnectFailure installs a callback invoked once for each failed attempt
 // to open the control stream (client mode), with a connection.* reason code of
 // pkg/controlplane/types and the address the attempt dialled. The end of an
-// opened stream before anything was received counts as a failed attempt. It is
-// not called for an attempt that Stop or Reconnect ended. It runs on the
-// goroutine that dials or receives, so it must not block.
+// opened stream before anything was received counts as a failed attempt. That is
+// also the end of a stream that the controller admitted and sent nothing on: the
+// client cannot tell the two apart. The controller records a report only of a
+// steward that has never connected. It is not called for an attempt that Stop or Reconnect ended. It runs on
+// the goroutine that dials or receives, so it must not block.
 func WithOnConnectFailure(cb func(code, address string)) option {
 	return func(p *Provider) { p.onConnectFailure = cb }
 }
@@ -2405,21 +2407,10 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 	existing := s.provider.reportIdentityConflict(stream.Context(), stewardID, p.Addr.String(), peerSerial, provenance)
 
 	// Copy refusal (ADR-034 §2/§4), before registry.Register so a refused
-	// connection never displaces the live one. Rule 1: provenance first; a
-	// positive ApprovedMachine displaces a live connection from another host.
-	// Rule 2: otherwise the endpoint that already holds the channel keeps it.
-	displaced := (*registry.StewardConnection)(nil)
-	switch {
-	case provenance.Decision == ProvenanceCopy:
-		s.provider.logger.Warn("steward ControlChannel refused: identity in use by another device",
-			"steward_id", logging.SanitizeLogValue(stewardID))
-		return identityInUseError()
-	case existing != nil && provenance.Decision != ProvenanceApprovedMachine:
-		s.provider.logger.Warn("steward ControlChannel refused: identity already connected from another host",
-			"steward_id", logging.SanitizeLogValue(stewardID))
-		return identityInUseError()
-	case existing != nil:
-		displaced = existing
+	// connection never displaces the live one.
+	displaced, err := s.provider.refuseCopy(stewardID, provenance, existing)
+	if err != nil {
+		return err
 	}
 
 	// Create a stream sender adapter for the registry
@@ -2484,6 +2475,10 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 	if s.provider.onConnectHook != nil {
 		go s.runOnConnectHook(stream.Context(), stewardID)
 	}
+
+	// After the registration: the observer uses a store, and between the copy check and
+	// the registration that would give a second host time to pass the same check.
+	s.provider.observeAcceptedPeer(stream.Context(), stewardID, peerSerial)
 
 	// Close the stream once its steward is no longer admitted. Returning from the
 	// handler cancels the stream context, which unblocks Recv.

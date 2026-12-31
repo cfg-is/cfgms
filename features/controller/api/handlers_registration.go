@@ -604,10 +604,7 @@ func (s *Server) buildClaimResponse(ctx context.Context, entry *business.Pending
 		return nil, fmt.Errorf("failed to retrieve token for claim: %w", err)
 	}
 
-	validityDays := 365
-	if s.cfg.Certificate != nil && s.cfg.Certificate.ClientCertValidityDays > 0 {
-		validityDays = s.cfg.Certificate.ClientCertValidityDays
-	}
+	validityDays := s.clientCertValidityDays()
 
 	// Sign the exact CSR the steward submitted with the original registration POST
 	// (Issue #3780) — the controller never generates or sees a private key for
@@ -642,6 +639,9 @@ func (s *Server) buildClaimResponse(ctx context.Context, entry *business.Pending
 			"tenant_id":   entry.TenantID,
 			"cert_serial": clientCert.SerialNumber,
 		})
+	if err := s.recordIssuedStewardCertificate(ctx, stewardCertificateOf(clientCert)); err != nil {
+		return nil, err
+	}
 
 	caCert, err := s.certManager.GetCACertificate()
 	if err != nil || len(caCert) == 0 {
@@ -1444,8 +1444,8 @@ func (s *Server) persistPendingRegistration(w http.ResponseWriter, r *http.Reque
 	return false
 }
 
-// signRegisterCert signs the steward's CSR, releasing the token claim and writing
-// the 500 response when signing fails.
+// signRegisterCert signs the steward's CSR and records the certificate, releasing the
+// token claim and writing the 500 response when either fails.
 func (s *Server) signRegisterCert(w http.ResponseWriter, r *http.Request, adm *registerAdmission, validityDays int) (*cert.Certificate, bool) {
 	stewardID := adm.stewardID
 	clientCert, err := s.certManager.SignClientCertificateRequest(adm.csr.PublicKey, &cert.ClientCertConfig{
@@ -1454,6 +1454,9 @@ func (s *Server) signRegisterCert(w http.ResponseWriter, r *http.Request, adm *r
 		ClientID:     stewardID,
 		ValidityDays: validityDays,
 	})
+	if err == nil {
+		err = s.recordIssuedStewardCertificate(r.Context(), stewardCertificateOf(clientCert))
+	}
 	if err == nil {
 		return clientCert, true
 	}
@@ -2269,9 +2272,13 @@ func (s *Server) handleStewardConnectionReport(w http.ResponseWriter, r *http.Re
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Controller service not available", "SERVICE_UNAVAILABLE")
 		return
 	}
-	if _, ok := s.stewardTenantFromPeerCertificate(r); !ok {
+	if _, err := s.stewardTenantFromPeerCertificate(r); errors.Is(err, errNotRegisteredSteward) {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"A registered steward mTLS certificate is required", "FORBIDDEN")
+		return
+	} else if err != nil {
+		// Not a 403: after one the steward sends no report for an hour.
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Steward certificate could not be checked", "SERVICE_UNAVAILABLE")
 		return
 	}
 	// Without a certificate manager the revocation of the certificate was not checked.
