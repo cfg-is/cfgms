@@ -341,6 +341,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the calling node has such a certificate (Issue #6542). Upgrading: until every node of the cluster
   runs the new version, an operator's command to a locked-down device can be refused when it goes
   through a node of the version before. Commands to other devices are not affected.
+- No certificate is issued for a steward by `POST /api/v1/certificates/provision`, or for an
+  operator, with the ID of a controller cluster node as its name: the answer is 403 `FORBIDDEN`,
+  or 503 `SERVICE_UNAVAILABLE` when the cluster membership cannot be read (Issue #6542). A
+  collected operator certificate without a marker carries the ID of its account.
+- A device in the answer of `POST /api/v1/query` is `failed`, with a reason that ends with "the
+  query could not be checked, try again", when the controller could not check the query of its
+  platform, for example within the time limit of the check (Issue #6542).
 - The controller removes a historical DNA record of a device when it is older than 90 days, or when
   the device has more than 1000 historical records, the oldest first (Epic #7429). The rule is the
   same on SQLite and PostgreSQL; before, PostgreSQL kept every record. The current DNA record of a

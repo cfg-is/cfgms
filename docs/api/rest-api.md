@@ -1460,8 +1460,8 @@ Each step refuses before the next one runs.
    questions over stored kinds.
 8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
 
-503 `QUERY_NOT_CHECKED` means that this node could not check the query. It says nothing about the
-query: try again.
+When this node could not check the query of a platform, the devices of that platform are `failed`
+and the reason ends with "the query could not be checked, try again". It says nothing about the query.
 
 503 `SERVICE_UNAVAILABLE` means that the source of the kind or the fleet query is not
 configured on this node.
@@ -1836,6 +1836,8 @@ caller may choose `common_name`. For every caller, the certificate's organizatio
 always the steward certificate organization — any other `organization` is refused with
 `403 FORBIDDEN` — and a `steward_id` or `common_name` naming a controller cluster node is
 refused with `403 FORBIDDEN`, so this endpoint never mints a controller peer identity.
+When the cluster membership cannot be read, the answer is `503 SERVICE_UNAVAILABLE` and no
+certificate is issued.
 
 **Validity ceiling:** `validity_days` may not exceed 825. A request above the ceiling
 is refused with `400 BAD_REQUEST` — the requested period is never silently clamped
@@ -2079,6 +2081,10 @@ principal that is not account-bound with `403 ACCOUNT_BINDING_REQUIRED`. In each
 nothing is issued. A certificate issued without the extension is refused by the
 controller and the steward; request a new credential.
 
+**Name:** a principal whose name is the ID of a controller cluster node is refused with
+`403 FORBIDDEN`. When the cluster membership cannot be read, the answer is
+`503 SERVICE_UNAVAILABLE`. In both cases nothing is issued.
+
 **Request Body:**
 
 ```json
@@ -2119,6 +2125,10 @@ permission is registered for this endpoint.
 presented certificate's own serial — there is no separate caller-supplied target.
 An unset caller scope, or one that disagrees with the resolved account's own tenant,
 is refused with `403 NO_ACCOUNT_BINDING` (Issue #4316 fail-closed contract).
+
+**Name:** an account whose username is the ID of a controller cluster node is refused with
+`403 FORBIDDEN`. When the cluster membership cannot be read, the answer is
+`503 SERVICE_UNAVAILABLE`. In both cases the presented certificate stays valid.
 
 **Request Body:**
 
