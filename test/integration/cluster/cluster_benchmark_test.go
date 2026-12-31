@@ -243,7 +243,7 @@ type benchNodeResolver struct {
 	addrs map[string]string
 }
 
-func (r *benchNodeResolver) ResolveDeliveryAddr(nodeID string) (string, bool) {
+func (r *benchNodeResolver) ResolveDeliveryAddr(_ context.Context, nodeID string) (string, bool) {
 	addr, ok := r.addrs[nodeID]
 	return addr, ok
 }
@@ -320,7 +320,7 @@ func benchStartNodeBListener(b *testing.B, stewardID string, serverTLS *tls.Conf
 	// The peer authorizer the API server installs in production: only mTLS
 	// leaves whose CommonName is a live cluster node ID are admitted.
 	peerAuth := internaldelivery.NewPeerAuthorizer(
-		func() []string { return authorizedNodeIDs }, logging.NewNoopLogger())
+		func(context.Context) ([]string, error) { return authorizedNodeIDs, nil }, logging.NewNoopLogger())
 
 	grpcServer := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(serverTLS)),

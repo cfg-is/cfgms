@@ -9,9 +9,11 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -34,7 +36,7 @@ import (
 func TestProvisionCertificate_NeverMintsAControllerPeerIdentity(t *testing.T) {
 	server, _, _ := setupProvisionTestServer(t)
 	const nodeID = "ctrl-node-1"
-	server.deliveryPeerNodeIDs = func() []string { return []string{nodeID} }
+	server.deliveryPeerNodeIDs = nodesOf(nodeID)
 
 	callers := []struct {
 		name string
@@ -89,12 +91,65 @@ func TestProvisionCertificate_NeverMintsAControllerPeerIdentity(t *testing.T) {
 
 			// Even an authorizer that lists the leaf's own CommonName as a cluster
 			// node refuses it: the steward Organization is what keeps it out.
-			authorizer := internaldelivery.NewPeerAuthorizer(func() []string { return []string{leaf.Subject.CommonName} }, nil)
+			authorizer := internaldelivery.NewPeerAuthorizer(nodesOf(leaf.Subject.CommonName), nil)
 			peerCtx := peer.NewContext(context.Background(), &peer.Peer{AuthInfo: credentials.TLSInfo{
 				State: tls.ConnectionState{VerifiedChains: [][]*x509.Certificate{{leaf}}},
 			}})
 			assert.Error(t, authorizer.Authorize(peerCtx), "a provisioned steward certificate must never pass the peer authorizer")
 		})
+	}
+}
+
+// No route that issues a certificate for an operator uses the ID of a cluster node as its
+// name. Without the cluster membership none of them issues a certificate.
+func TestOperatorCertificates_NeverNameAClusterNode(t *testing.T) {
+	const tenant, nodeID = "node-name-tenant", "ctrl-node-1"
+	named := nodesOf("ctrl-node-0", nodeID)
+	unknown := func(context.Context) ([]string, error) { return []string{"ctrl-node-0"}, errors.New("store down") }
+
+	issue := map[string]func(t *testing.T, server *Server, source internaldelivery.NodeIDSource) *httptest.ResponseRecorder{
+		"collect": func(t *testing.T, server *Server, source internaldelivery.NodeIDSource) *httptest.ResponseRecorder {
+			fx := lodgeAndApprove(t, server, tenant, nodeID, ApproveCredentialRequestBody{})
+			server.deliveryPeerNodeIDs = source
+			rec := collectCredentialRequest(t, server, fx.requestID, fx.collectSecret)
+			if rec.Code != http.StatusOK {
+				stored, err := server.getPendingCredentialRequestByID(t.Context(), fx.requestID)
+				require.NoError(t, err)
+				assert.Equal(t, credentialRequestStatusApproved, stored.Status, "a refusal does not use up the request")
+			}
+			return rec
+		},
+		"renewal": func(t *testing.T, server *Server, source internaldelivery.NodeIDSource) *httptest.ResponseRecorder {
+			fx := issueRenewableCredential(t, server, tenant, nodeID, ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
+			server.deliveryPeerNodeIDs = source
+			rec, _ := renewCredential(t, server, withNotAfter(fx.oldCert, time.Now().Add(time.Hour)))
+			return rec
+		},
+		"payload signing": func(t *testing.T, server *Server, source internaldelivery.NodeIDSource) *httptest.ResponseRecorder {
+			server.deliveryPeerNodeIDs = source
+			rec := httptest.NewRecorder()
+			if _, ok := server.signingCredentialCommonName(t.Context(), rec, &Principal{ID: "acct-1", Name: nodeID, AccountBound: true}); !ok {
+				return rec
+			}
+			rec.Code = http.StatusOK
+			return rec
+		},
+	}
+	for route, ask := range issue {
+		for name, tc := range map[string]struct {
+			source internaldelivery.NodeIDSource
+			want   int
+		}{
+			"name of a node":      {named, http.StatusForbidden},
+			"membership unknown":  {unknown, http.StatusServiceUnavailable},
+			"name of nobody else": {nodesOf("ctrl-node-0"), http.StatusOK},
+			"no cluster":          {nil, http.StatusOK},
+		} {
+			t.Run(route+"/"+name, func(t *testing.T) {
+				rec := ask(t, setupRenewalTestServer(t), tc.source)
+				assert.Equal(t, tc.want, rec.Code, rec.Body.String())
+			})
+		}
 	}
 }
 

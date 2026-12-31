@@ -338,7 +338,7 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 		assert.Equal(t, d.DeviceID == "l-ok" || d.DeviceID == "l-part", d.ObservedAt != nil, d.DeviceID)
 		assert.Equal(t, d.DeviceID == "l-ok", d.Reason == "", d.DeviceID)
 		if d.DeviceID == "l-off" {
-			assert.Equal(t, "the device has no connection for live questions to this controller", d.Reason)
+			assert.Equal(t, "no connection of the device for live questions was found", d.Reason)
 		}
 	}
 	mu.Lock()
