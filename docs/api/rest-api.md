@@ -1505,7 +1505,7 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 | `answered` | The whole result; there may be no rows |
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device |
 | `not_reached` | Live kind: the device has no open query stream on this node |
-| `not_available` | Live kind: the platform has no query for the kind, or is not known |
+| `not_available` | Live kind: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
 | `no_data` | Stored kind: the controller holds no such fact. A device without custom properties is `answered` with no rows |
 | `failed` | Any other end; `reason` says which. The work on the devices ends 12 seconds after the request started |
 | `refused` | The query sets do not allow the kind in the tenant of the device |
