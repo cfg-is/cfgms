@@ -43,7 +43,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only flags that the osquery of the platform knows. `osquery-release bundle` refuses a binary that does not hold the name of each
   flag the module passes.
 - In these cases a device has the outcome `not_available` with a reason, and no rows, because it
-  cannot tell the live fact (Epic #6542): `firewall_state` where Windows Security Center or macOS gives
+  cannot tell the live fact (Epic #6542): `firewall_state` where macOS gives
   no state, `security_products` where Windows Security Center names no product (it does not exist on
   Windows Server), `disk_encryption` where Windows names no BitLocker volume, and on Linux `software`
   without a dpkg or rpm package and `services` without a systemd service. A volume whose encryption
@@ -132,6 +132,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the controller holds, without contacting them. Linux and macOS devices are asked live. The
   Windows list holds the programs installed for the whole machine; store apps and programs
   installed for one user only are not included, and the answer says so in `notes`.
+- The fact kind `firewall_state` is answered for Windows devices, servers and clients alike, from
+  the DNA that the controller holds (Epic #6542): one row for each of the profiles domain, private
+  and public with the state `on`, `off` or `unknown`. No Windows device is contacted. macOS devices
+  are asked live.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.

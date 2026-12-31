@@ -1450,8 +1450,13 @@ name there in a raw query.
 | Kind | Source | Linux and macOS | Windows |
 |------|--------|-----------------|---------|
 | `software` | `mixed` | Asked of the device | Answered from the DNA that the controller holds. No Windows device is contacted |
+| `firewall_state` | `mixed` | macOS: asked of the device. Linux: `not_available` | Answered from the DNA that the controller holds. No Windows device is contacted |
 
-For Windows the list holds the programs installed for the whole machine. Store apps and
+For Windows `firewall_state` has one row for each of the profiles `domain`, `private` and
+`public`. The `state` is `on` or `off`, the state in force also when group policy sets it, or
+`unknown` when the device could not read it. A device with an `unknown` profile is `partial`.
+
+For Windows the `software` list holds the programs installed for the whole machine. Store apps and
 programs installed for one user only are not included. A device whose platform is not known is
 treated as a live one and is `not_available`.
 
@@ -1557,7 +1562,7 @@ came. For stored facts it is the time of the DNA collection that gave the facts,
 | Outcome | Meaning |
 |---------|---------|
 | `answered` | The whole result; there may be no rows. For a live kind, rows that are the same in every column come once |
-| `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list |
+| `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list, and for stored `firewall_state` which profiles the device could not read |
 | `not_reached` | Device that is asked: no open query stream of the device was found, on this node or, in a cluster, on the node to which the controller has the device connected. That node is asked when [`internal_delivery_listen_addr`](../reference/config-schema.md) is set on every node |
 | `not_available` | Device that is asked: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
 | `no_data` | Stored facts: the controller holds no such fact. A device without custom properties is `answered` with no rows |

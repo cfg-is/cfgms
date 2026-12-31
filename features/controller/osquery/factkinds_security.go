@@ -3,6 +3,8 @@
 
 package osquery
 
+const firewallKind = "firewall_state"
+
 var securityFactKinds = []FactKind{
 	live("certificates", "Certificates in the certificate stores.", columns(
 		"common_name", "subject common name",
@@ -28,16 +30,13 @@ var securityFactKinds = []FactKind{
 			query("SELECT type, name, state, signatures_up_to_date "+
 				fromOrNull+"windows_security_products ON one = 1", "windows_security_products")),
 	}),
-	live("firewall_state", "State of the host firewall.", columns(
-		"name", "firewall the state is from",
-		"state", "state as the platform reports it",
+	storedOn(live(firewallKind, "State of the host firewall. On Windows it is read from stored facts, with one "+
+		"row for each of the profiles domain, private and public.", columns(
+		"name", "firewall the state is from, on Windows the profile",
+		"state", "on, off, or unknown when the device could not read it",
 	), map[string]LiveQuery{
 		"darwin": orUnable("ifnull(global_state IN (0, 1, 2), 0)", "macOS gives no state of the application firewall on this device",
 			query("SELECT 'application_firewall' AS name, CASE global_state WHEN 0 THEN 'off' ELSE 'on' END AS state "+
 				fromOrNull+"alf ON one = 1", "alf")),
-		// The word Error stands for a Security Center service that gave no answer.
-		"windows": orUnable("firewall <> 'Error'", "Windows Security Center gives no answer on this device, so the state of its firewall is not known",
-			query("SELECT 'windows_security_center' AS name, firewall AS state "+
-				"FROM windows_security_center", "windows_security_center")),
-	}),
+	}), "windows"),
 }

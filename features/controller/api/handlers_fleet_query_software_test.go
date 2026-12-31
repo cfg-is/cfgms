@@ -26,15 +26,31 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
+// fqFragmentServer is a server with a person who may ask kinds, and a real DNA store
+// that holds one fragment for each of the devices named in fragments.
+func fqFragmentServer(t *testing.T, name string, kinds []string, fragments map[string]*common.Fragment, devices ...fleet.StewardData) (*Server, *Principal) {
+	t.Helper()
+	server := askerServer(t)
+	server.fleetQuery = seededFleetQuery(devices...)
+	askingKinds(t, server, asMSPA, "fq-"+name, 200, kinds...)
+	person := fqPerson(t, server, "fq-"+name+"-person", asMSPA, "fq-"+name)
+	storage := fqStored(t, server, nil, nil)
+	for id, fragment := range fragments {
+		require.NoError(t, storage.Store(context.Background(), id, &common.DNA{
+			Id: id, Fragments: []*common.Fragment{fragment},
+			Envelopes: map[string]*common.FragmentEnvelope{
+				fragment.GetFragmentId(): {ObservedAt: timestamppb.New(time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC))},
+			},
+		}, nil))
+	}
+	return server, person
+}
+
 // fqSoftwareServer is a server with a person who may ask software and os, and a real
 // DNA store that holds the programs of the devices named in programs.
 func fqSoftwareServer(t *testing.T, name string, programs map[string][]string, devices ...fleet.StewardData) (*Server, *Principal) {
 	t.Helper()
-	server := askerServer(t)
-	server.fleetQuery = seededFleetQuery(devices...)
-	askingKinds(t, server, asMSPA, "fq-"+name, 200, "software", "os")
-	person := fqPerson(t, server, "fq-"+name+"-person", asMSPA, "fq-"+name)
-	storage := fqStored(t, server, nil, nil)
+	fragments := map[string]*common.Fragment{}
 	for id, names := range programs {
 		inventory := pkgdna.SoftwareInventory{Total: len(names), Complete: true}
 		for _, program := range names {
@@ -42,14 +58,9 @@ func fqSoftwareServer(t *testing.T, name string, programs map[string][]string, d
 		}
 		fragment, err := pkgdna.NewFragment(pkgdna.SoftwareFragmentKind, "gatherer", inventory.State())
 		require.NoError(t, err)
-		require.NoError(t, storage.Store(context.Background(), id, &common.DNA{
-			Id: id, Fragments: []*common.Fragment{fragment},
-			Envelopes: map[string]*common.FragmentEnvelope{
-				pkgdna.SoftwareFragmentKind: {ObservedAt: timestamppb.New(time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC))},
-			},
-		}, nil))
+		fragments[id] = fragment
 	}
-	return server, person
+	return fqFragmentServer(t, name, []string{"software", "os"}, fragments, devices...)
 }
 
 func softwareAnswer(*transportpb.OsqueryQueryRequest) *transportpb.OsqueryQueryResponse {
