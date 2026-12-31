@@ -43,7 +43,7 @@ import "slices"
 //   - NoRead: columns that make osquery open a path a local user chooses. It does
 //     so only when a query reads one of them, so a query may neither name them nor
 //     use a *.
-//   - Number: columns that hold a number and that osquery puts into a path as text. A
+//   - Number: columns that hold a number and that osquery uses as text. A
 //     query may not compare them with a text.
 //   - Accepted: steering columns a query may name. In a safe table each one only
 //     picks rows the table lists anyway, or is an id that is checked: by the

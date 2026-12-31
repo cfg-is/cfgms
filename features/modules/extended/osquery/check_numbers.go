@@ -3,8 +3,8 @@
 
 package osquery
 
-// This file is the rule for the columns that osquery puts into a path as text, although
-// they hold a number (TableReview.Number). SQLite hands osquery the other side of every
+// This file is the rule for the columns that osquery uses as text, although they hold
+// a number (TableReview.Number). SQLite hands osquery the other side of every
 // equality with such a column, also one from around a subquery. So the bare column may be
 // shown, sorted, ordered by size and used in a calculation, but it may be equal only to
 // a whole number that stands in the query or to a column of the same name.
@@ -131,13 +131,18 @@ func (c *numberCheck) allowedAfter(i int, after token) bool {
 	case after.isWord("in"):
 		return c.numberList(i + 2)
 	case after.isWord("is"):
-		return c.at(i+2).isWord("null") || (c.at(i+2).isWord("not") && c.at(i+3).isWord("null"))
+		return c.null(i + 2)
 	case after.isWord("as"):
 		return c.at(c.start(i) - 2).isWord("cast")
 	case oneOf(after, orderSigns):
 		return true
 	}
 	return after.kind == tokenWord && (afterExpression[after.lower] || afterNumberColumn[after.lower])
+}
+
+// null reports whether NULL or NOT NULL starts at i.
+func (c *numberCheck) null(i int) bool {
+	return c.at(i).isWord("null") || (c.at(i).isWord("not") && c.at(i+1).isWord("null"))
 }
 
 // endsList reports whether the token after the column at i ends an item or the query.
