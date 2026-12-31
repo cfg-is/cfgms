@@ -256,6 +256,9 @@ table.tbl {
   border-radius: var(--radius-sm);
   cursor: pointer;
 }
+a.wf-btn-secondary {
+  text-decoration: none;
+}
 .wf-btn-secondary:disabled {
   opacity: 0.5;
   cursor: default;

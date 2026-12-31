@@ -17,6 +17,7 @@ import (
 	"time"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // FleetFilter defines the filter criteria for querying steward DNA records.
@@ -84,66 +85,89 @@ func (m *Manager) QueryFleet(ctx context.Context, filter *FleetFilter) (*FleetQu
 	}
 }
 
-// QueryFleet executes the fleet query against the SQLite backend.
-func (b *SQLiteBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (*FleetQueryResult, error) {
-	b.mutex.RLock()
-	defer b.mutex.RUnlock()
-
-	// Build WHERE clause from filter fields (parameterized to prevent SQL injection)
-	var conditions []string
+// fleetQuerySQL builds the query of the latest record of each device that matches
+// filter, ordered by device ID, and its arguments. placeholder gives the numbered
+// parameter n of the backend. When the filter names devices, the search for the latest
+// versions reads only their rows. Their IDs are the first parameters and both
+// conditions use the same ones, so the query takes one parameter for each ID.
+//
+// Every value is bound through a placeholder; the query text holds no caller input.
+func fleetQuerySQL(filter *FleetFilter, placeholder func(n int) string) (string, []interface{}) {
 	var args []interface{}
+	bind := func(value string) string {
+		args = append(args, value)
+		return placeholder(len(args))
+	}
+
+	var named string
+	if len(filter.DeviceIDs) > 0 {
+		params := make([]string, len(filter.DeviceIDs))
+		for i, id := range filter.DeviceIDs {
+			params[i] = bind(id)
+		}
+		named = "device_id IN (" + strings.Join(params, ",") + ")"
+	}
+
+	var conditions []string
+	latestWhere := ""
+	if named != "" {
+		latestWhere = " WHERE " + named
+		conditions = append(conditions, "h."+named)
+	}
+	for _, field := range []struct{ column, value string }{
+		{"h.tenant_id", filter.TenantID},
+		{"h.os", filter.OS},
+		{"h.architecture", filter.Architecture},
+		{"h.status", filter.Status},
+	} {
+		if field.value != "" {
+			conditions = append(conditions, field.column+" = "+bind(field.value))
+		}
+	}
 
 	// Subquery: keep only the latest version per device
-	baseQuery := `
+	query := `
 		WITH latest AS (
 			SELECT device_id, MAX(version) AS max_version
-			FROM dna_history
+			FROM dna_history` + latestWhere + `
 			GROUP BY device_id
 		)
 		SELECT h.device_id, h.tenant_id, h.os, h.architecture, h.hostname,
 		       h.status, h.version, h.timestamp, h.dna_json
 		FROM dna_history h
 		INNER JOIN latest l ON h.device_id = l.device_id AND h.version = l.max_version
-	`
-
-	if filter.TenantID != "" {
-		conditions = append(conditions, "h.tenant_id = ?")
-		args = append(args, filter.TenantID)
-	}
-	if filter.OS != "" {
-		conditions = append(conditions, "h.os = ?")
-		args = append(args, filter.OS)
-	}
-	if filter.Architecture != "" {
-		conditions = append(conditions, "h.architecture = ?")
-		args = append(args, filter.Architecture)
-	}
-	if filter.Status != "" {
-		conditions = append(conditions, "h.status = ?")
-		args = append(args, filter.Status)
-	}
-	if len(filter.DeviceIDs) > 0 {
-		sqlParams := make([]string, len(filter.DeviceIDs))
-		for i, id := range filter.DeviceIDs {
-			sqlParams[i] = "?"
-			args = append(args, id)
-		}
-		conditions = append(conditions, "h.device_id IN ("+strings.Join(sqlParams, ",")+")")
-	}
-
-	query := baseQuery
+	` // #nosec G202 -- latestWhere holds static text and placeholders only
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
-	query += " ORDER BY h.device_id"
+	return query + " ORDER BY h.device_id", args
+}
 
-	// Count query for pagination metadata
-	countQuery := `SELECT COUNT(*) FROM (` + query + `) sub`
+// paginated reports whether the filter limits the records returned, so that the number
+// of matching records must be counted by a query of its own.
+func (f *FleetFilter) paginated() bool { return f.Limit > 0 || f.Offset > 0 }
+
+// QueryFleet executes the fleet query against the SQLite backend.
+func (b *SQLiteBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (*FleetQueryResult, error) {
+	b.mutex.RLock()
+	defer b.mutex.RUnlock()
+
+	return runFleetQuery(ctx, b.db, b.logger, "?%d", filter)
+}
+
+// runFleetQuery is QueryFleet of both backends. numbered is the format of a numbered
+// parameter of the backend. The caller holds the lock its backend needs.
+func runFleetQuery(ctx context.Context, db *sql.DB, logger logging.Logger, numbered string, filter *FleetFilter) (*FleetQueryResult, error) {
+	query, args := fleetQuerySQL(filter, func(n int) string { return fmt.Sprintf(numbered, n) })
+
+	// Count query for pagination metadata. Without pagination the records returned
+	// are all that match, and are counted below.
 	var totalCount int64
-	countArgs := make([]interface{}, len(args))
-	copy(countArgs, args)
-	if err := b.db.QueryRowContext(ctx, countQuery, countArgs...).Scan(&totalCount); err != nil {
-		return nil, fmt.Errorf("failed to count fleet query results: %w", err)
+	if filter.paginated() {
+		countQuery := `SELECT COUNT(*) FROM (` + query + `) sub`
+		if err := db.QueryRowContext(ctx, countQuery, args...).Scan(&totalCount); err != nil {
+			return nil, fmt.Errorf("failed to count fleet query results: %w", err)
+		}
 	}
 
 	// Apply pagination. LIMIT/OFFSET are formatted as integers (%d) which is
@@ -155,12 +179,30 @@ func (b *SQLiteBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (*F
 		query += fmt.Sprintf(" OFFSET %d", filter.Offset)
 	}
 
-	rows, err := b.db.QueryContext(ctx, query, args...)
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to execute fleet query: %w", err)
 	}
 	defer rows.Close() //nolint:errcheck // rows.Close() error is non-actionable after row iteration completes
 
+	records, err := scanFleetRecords(rows, logger)
+	if err != nil {
+		return nil, err
+	}
+	if !filter.paginated() {
+		totalCount = int64(len(records))
+	}
+
+	return &FleetQueryResult{
+		Records:    records,
+		TotalCount: totalCount,
+		Filter:     filter,
+	}, nil
+}
+
+// scanFleetRecords reads the rows of a fleet query. A record whose DNA cannot be
+// decoded is returned without DNA.
+func scanFleetRecords(rows *sql.Rows, logger logging.Logger) ([]*FleetRecord, error) {
 	var records []*FleetRecord
 	for rows.Next() {
 		var rec FleetRecord
@@ -185,8 +227,9 @@ func (b *SQLiteBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (*F
 		// Deserialize DNA from JSON
 		var dna commonpb.DNA
 		if err := json.Unmarshal([]byte(dnaJSON), &dna); err != nil {
-			b.logger.Warn("Failed to unmarshal DNA JSON for fleet record",
-				"device_id", rec.DeviceID, "error", err)
+			logger.Warn("Failed to unmarshal DNA JSON for fleet record",
+				"device_id", logging.SanitizeLogValue(rec.DeviceID),
+				"error", logging.SanitizeLogValue(err.Error()))
 		} else {
 			rec.DNA = &dna
 		}
@@ -197,12 +240,7 @@ func (b *SQLiteBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (*F
 	if err := rows.Err(); err != nil {
 		return nil, fmt.Errorf("fleet query row iteration error: %w", err)
 	}
-
-	return &FleetQueryResult{
-		Records:    records,
-		TotalCount: totalCount,
-		Filter:     filter,
-	}, nil
+	return records, nil
 }
 
 // ListAllDeviceIDs returns the device IDs of all stewards in storage.

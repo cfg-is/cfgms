@@ -193,6 +193,11 @@ func (f *controlCharFleetQuery) Search(_ context.Context, _ fleet.Filter) ([]fle
 	return nil, f.err
 }
 
+func (f *controlCharFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := f.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
+}
+
 func (f *controlCharFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error) {
 	return 0, f.err
 }

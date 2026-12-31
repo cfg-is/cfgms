@@ -48,12 +48,7 @@ func (e *RingHealthNodeExecutor) ExecuteRingHealthStep(ctx context.Context, step
 		return failedRingHealthResult(startTime, fmt.Errorf("query_ring_health step %q: %w", step.Name, err)), err
 	}
 
-	if cfg.Ring == "" {
-		err = fmt.Errorf("query_ring_health step %q: ring must not be empty", step.Name)
-		return failedRingHealthResult(startTime, err), err
-	}
-	if cfg.DesiredVersion == "" {
-		err = fmt.Errorf("query_ring_health step %q: desired_version must not be empty", step.Name)
+	if err := cfg.requireRingAndVersion(step.Name); err != nil {
 		return failedRingHealthResult(startTime, err), err
 	}
 
@@ -71,9 +66,8 @@ func (e *RingHealthNodeExecutor) ExecuteRingHealthStep(ctx context.Context, step
 		TenantID:      tenantID,
 		DNAAttributes: map[string]string{"deployment_ring": cfg.Ring},
 	}
-	stewards, err := e.fleetQuery.Search(ctx, filter)
+	stewards, err := e.ringStewards(ctx, step.Name, filter)
 	if err != nil {
-		err = fmt.Errorf("query_ring_health step %q: fleet query failed: %w", step.Name, err)
 		return failedRingHealthResult(startTime, err), err
 	}
 
@@ -118,6 +112,28 @@ func (e *RingHealthNodeExecutor) ExecuteRingHealthStep(ctx context.Context, step
 	execution.SetVariable(step.Name+"_pending_count", pending)
 
 	return result, nil
+}
+
+// requireRingAndVersion refuses a step config without a ring or a desired version.
+func (c ringHealthConfig) requireRingAndVersion(stepName string) error {
+	if c.Ring == "" {
+		return fmt.Errorf("query_ring_health step %q: ring must not be empty", stepName)
+	}
+	if c.DesiredVersion == "" {
+		return fmt.Errorf("query_ring_health step %q: desired_version must not be empty", stepName)
+	}
+	return nil
+}
+
+// ringStewards returns the stewards of the ring filter of the step, and warns about the
+// ones left out because their stored DNA cannot be read.
+func (e *RingHealthNodeExecutor) ringStewards(ctx context.Context, stepName string, filter fleet.Filter) ([]fleet.StewardResult, error) {
+	selection, err := e.fleetQuery.Resolve(ctx, filter)
+	if err != nil {
+		return nil, fmt.Errorf("query_ring_health step %q: fleet query failed: %w", stepName, err)
+	}
+	warnUndecidedDevices(stepName, undecidedDeviceIDs(selection.Undecided))
+	return selection.Stewards, nil
 }
 
 // latestUpgradeStatus returns the status of the most recent upgrade record for

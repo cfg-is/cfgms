@@ -24,6 +24,7 @@ import AlertCenter from './AlertCenter.tsx'
 import UserMenu from './UserMenu.tsx'
 import ControllerChip from './ControllerChip.tsx'
 import ElevationBanner from './ElevationBanner.tsx'
+import StewardsUndecidedNotice from './StewardsUndecidedNotice.tsx'
 import { useActiveCrossings } from './useActiveCrossings.ts'
 import { useAuth, type Principal } from '../auth/AuthContext.tsx'
 import { probeDirectoryAccess } from '../directory/directoryApi.ts'
@@ -210,6 +211,7 @@ function AppShellContent({ principal }: { principal: Principal }) {
           </div>
 
           <ElevationBanner crossings={crossings} root={isRoot} onChanged={refresh} />
+          <StewardsUndecidedNotice />
 
           <div className="content">
             <Outlet context={{ search, onSearchChange: setSearch } satisfies AppShellContext} />

@@ -8379,6 +8379,12 @@ components:
           type: object
           additionalProperties: true
           nullable: true
+        dna_unreadable:
+          type: boolean
+          description: |
+            Present and true in the steward lists for a steward whose stored DNA cannot
+            be read. A selector on DNA cannot decide such a steward; the
+            `X-Stewards-Undecided` response header names it.
         hidden:
           type: boolean
         tags:

@@ -148,7 +148,7 @@ func (s *Server) handleOsqueryQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release() // after the response is written: until then its rows are in memory
 
-	stewards, err := s.fleetQuery.Search(r.Context(), filter)
+	stewards, err := s.searchFleetForAction(w, r, filter, "POST /api/v1/osquery/query")
 	if err != nil {
 		s.logger.Error("Fleet query failed during osquery dispatch",
 			"error", logging.SanitizeLogValue(err.Error()))
@@ -1086,7 +1086,7 @@ func (s *Server) fleetQueryDevices(w http.ResponseWriter, r *http.Request, req f
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
 		return nil, 0, false
 	}
-	devices, err := s.fleetQuery.Search(r.Context(), filter)
+	devices, err := s.searchFleetForAction(w, r, filter, fleetQueryRoute)
 	if err != nil {
 		s.logger.Error("Fleet query failed for a question",
 			"error", logging.SanitizeLogValue(err.Error()))

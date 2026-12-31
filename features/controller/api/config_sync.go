@@ -4,11 +4,11 @@ package api
 
 import (
 	"context"
-	"time"
+	"slices"
 
 	"github.com/google/uuid"
 
-	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -28,21 +28,21 @@ func (s *Server) syncStewardConfig(ctx context.Context, stewardID, tenantID, iss
 		return
 	}
 
-	rec := &business.CommandRecord{
-		ID:             "cfg-effective-" + stewardID + "-" + uuid.NewString(),
-		Type:           string(controlplaneTypes.CommandSyncConfig),
-		StewardID:      stewardID,
-		TenantID:       tenantID,
-		IssuedAt:       time.Now().UTC(),
-		IssuedBy:       issuedBy,
-		DeliveryStatus: business.DeliveryStatusPending,
-	}
+	rec := newEffectiveSyncRecord(issuedBy, stewardID, tenantID)
 	if err := store.CreateCommandRecord(ctx, rec); err != nil {
 		s.logger.Warn("Failed to durably record effective-config sync",
 			"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
 	s.deliverConfigUpdate(ctx, rec, stewardID, logging.SanitizeLogValue(stewardID))
+}
+
+// newEffectiveSyncRecord is newConfigUpdateRecord for an edit that is no write of the
+// steward's own configuration (a tag or role change). Its ID says so.
+func newEffectiveSyncRecord(issuedBy, stewardID, tenantID string) *business.CommandRecord {
+	rec := newConfigUpdateRecord(issuedBy, stewardID, tenantID)
+	rec.ID = "cfg-effective-" + stewardID + "-" + uuid.NewString()
+	return rec
 }
 
 // SyncStewardConfigForWorkflow is syncStewardConfig for a workflow step that changed
@@ -57,10 +57,16 @@ func (s *Server) SyncStewardConfigForWorkflow(ctx context.Context, tenantID, ste
 	s.syncStewardConfig(ctx, stewardID, tenantID, "workflow")
 }
 
-// syncStewardsMatchingRoleSelectors syncs every steward in tenantID whose selector
-// match changes with a role edit: it matches any of the given selectors (the new
-// selector and/or the replaced or deleted one). Matches are evaluated first via the
-// controller's role-selector evaluator, and only matching stewards are published to.
+// syncStewardsMatchingRoleSelectors syncs every steward in tenantID whose configuration
+// can change with a role edit: it matches any of the given selectors (the new selector
+// and/or the replaced or deleted one; an empty one is none). The stewards are those of the
+// whole fleet, also the ones attached to another controller node: the command publisher
+// forwards their command to that node. A steward that can never act on a command again
+// (fleet.Reachable) gets none. The records are written before it returns and the commands
+// are sent in the background (deliverConfigRecords).
+//
+// A steward whose match cannot be decided is logged and gets no sync. It gets the role edit
+// at a later scheduled configuration check, when its configuration can be resolved.
 func (s *Server) syncStewardsMatchingRoleSelectors(ctx context.Context, tenantID, issuedBy string, selectors ...string) {
 	if s.controllerService == nil {
 		return
@@ -71,26 +77,42 @@ func (s *Server) syncStewardsMatchingRoleSelectors(ctx context.Context, tenantID
 	if !hasStore || s.commandPublisher == nil {
 		return
 	}
+	// The stewards are chosen even if the client has gone: the edit is stored.
+	ctx = context.WithoutCancel(ctx)
+	var records []*business.CommandRecord
+	for _, stewardID := range s.stewardsMatchingRoleSelectors(ctx, tenantID, selectors) {
+		records = append(records, newEffectiveSyncRecord(issuedBy, stewardID, tenantID))
+	}
+	s.deliverConfigRecords(ctx, tenantID, records)
+}
+
+// stewardsMatchingRoleSelectors returns the stewards syncStewardsMatchingRoleSelectors
+// syncs. It logs one WARN for all the stewards whose match cannot be decided.
+func (s *Server) stewardsMatchingRoleSelectors(ctx context.Context, tenantID string, selectors []string) []string {
+	selectors = slices.DeleteFunc(slices.Clone(selectors), func(expr string) bool { return expr == "" })
+	var matching, undecided []string
+	var undecidedErr error
 	// Unscoped, system-internal read: the tenant filter below is the authoritative
 	// scope (role fragments only apply within the role's own tenant).
 	for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
-		if st.TenantID != tenantID {
+		if st.TenantID != tenantID || !fleet.Reachable(st.Status) {
 			continue
 		}
-		for _, expr := range selectors {
-			if expr == "" {
-				continue
-			}
-			matched, err := s.controllerService.StewardMatchesSelector(ctx, st.ID, expr)
-			if err != nil {
-				s.logger.Warn("Skipping role selector that could not be evaluated during effective-config sync",
-					"error", logging.SanitizeLogValue(err.Error()))
-				continue
-			}
-			if matched {
-				s.syncStewardConfig(ctx, st.ID, tenantID, issuedBy)
-				break
-			}
+		matched, err := s.controllerService.StewardMatchesSelector(ctx, tenantID, st.ID, selectors...)
+		if err != nil {
+			undecided, undecidedErr = append(undecided, st.ID), err
+			s.logger.Debug("Role selector could not be evaluated for a steward",
+				"steward_id", logging.SanitizeLogValue(st.ID), "error", logging.SanitizeLogValue(err.Error()))
+		}
+		if matched {
+			matching = append(matching, st.ID)
 		}
 	}
+	if len(undecided) > 0 {
+		s.logger.Warn("A role edit sent no config sync to stewards for which its selector could not be evaluated",
+			"tenant_id", logging.SanitizeLogValue(tenantID), "stewards", len(undecided),
+			"example_steward_id", logging.SanitizeLogValue(undecided[len(undecided)-1]),
+			"example_error", logging.SanitizeLogValue(undecidedErr.Error()))
+	}
+	return matching
 }

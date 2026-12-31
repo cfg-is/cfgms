@@ -98,6 +98,8 @@ type APIClient struct {
 	onSessionCookieRotated  func(newValue string) error
 	beforeWebSessionRequest func()
 	webSessionRecovery      []func(code string) bool
+	// undecidedWarned holds the undecided-stewards warnings already printed.
+	undecidedWarned sync.Map
 	// recoveryMu serialises every step that may replace the session the client holds:
 	// the read before a request and the recovery steps after a 401.
 	recoveryMu   sync.Mutex
@@ -799,6 +801,7 @@ func (c *APIClient) sendHeld(ctx context.Context, r apiRequest, presenceToken st
 		_ = c.onTokenRenewed(newToken) // best-effort; never fail the request
 	}
 	c.noteSessionCookieRotation(resp, sentCookie, sentCSRF)
+	c.warnUndecidedStewards(resp)
 	return resp, sentCookie, nil
 }
 

@@ -1123,11 +1123,11 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 		return nil, "", fmt.Errorf("certificate manager not initialized")
 	}
 
-	clientCert, validityDays, err := s.signRefreshCertificate(ctx, record.ID, csrPEM)
+	clientCert, serial, err := s.issueRefreshCertificate(ctx, record.ID, csrPEM)
 	if err != nil {
-		return nil, "", err
+		return nil, serial, err
 	}
-	serial := clientCert.SerialNumber
+	validityDays := s.clientCertValidityDays()
 
 	caCert, err := s.certManager.GetCACertificate()
 	if err != nil || len(caCert) == 0 {
@@ -1173,14 +1173,7 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 		resp.TransportAddress = transportAddr
 	}
 
-	leafPEM, bundlePEM, sigErr := s.currentSigningCertBundle()
-	resp.SigningCert = string(bundlePEM)
-	resp.ServerCert = string(leafPEM) // matches initial registration response field name
-	if sigErr != nil {
-		s.logger.Warn("Refresh response lacks the signing certificate or its issuer chain",
-			"steward_id", logging.SanitizeLogValue(record.ID),
-			"error", logging.SanitizeLogValue(sigErr.Error()))
-	}
+	s.attachRefreshSigningCert(resp)
 
 	if err := s.restoreRegisteredStatusAfterRefresh(ctx, record); err != nil {
 		return nil, serial, withSignedSerial(err, serial)
@@ -1193,32 +1186,49 @@ func (s *Server) buildRefreshClaimResponse(ctx context.Context, record *business
 	return resp, serial, nil
 }
 
-// signRefreshCertificate signs the public key of csrPEM into a client certificate for
-// stewardID and returns it with its validity in days. The steward's durable record is
-// read directly before the signature (checkStoredStatus).
-func (s *Server) signRefreshCertificate(ctx context.Context, stewardID, csrPEM string) (*cert.Certificate, int, error) {
-	validityDays := 365
-	if s.cfg.Certificate != nil && s.cfg.Certificate.ClientCertValidityDays > 0 {
-		validityDays = s.cfg.Certificate.ClientCertValidityDays
+// attachRefreshSigningCert puts the current signing certificate and its issuer chain into resp.
+func (s *Server) attachRefreshSigningCert(resp *RefreshCompleteResponse) {
+	leafPEM, bundlePEM, err := s.currentSigningCertBundle()
+	resp.SigningCert = string(bundlePEM)
+	resp.ServerCert = string(leafPEM) // matches initial registration response field name
+	if err != nil {
+		s.logger.Warn("Refresh response lacks the signing certificate or its issuer chain",
+			"steward_id", logging.SanitizeLogValue(resp.StewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
+}
 
+// issueRefreshCertificate signs csrPEM for stewardID and records the certificate. The serial is
+// set whenever the signature succeeded, also when the certificate could not be recorded.
+func (s *Server) issueRefreshCertificate(ctx context.Context, stewardID, csrPEM string) (*cert.Certificate, string, error) {
+	clientCert, err := s.signRefreshCertificate(ctx, stewardID, csrPEM)
+	if err != nil {
+		return nil, "", err
+	}
+	return clientCert, clientCert.SerialNumber, s.recordIssuedStewardCertificate(ctx, stewardCertificateOf(clientCert))
+}
+
+// signRefreshCertificate signs the public key of csrPEM into a client certificate for
+// stewardID. The steward's durable record is read directly before the signature
+// (checkStoredStatus).
+func (s *Server) signRefreshCertificate(ctx context.Context, stewardID, csrPEM string) (*cert.Certificate, error) {
 	csr, err := parseAndVerifyCSR(csrPEM)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to parse refresh certificate signing request: %w", err)
+		return nil, fmt.Errorf("failed to parse refresh certificate signing request: %w", err)
 	}
 	if err := s.checkStoredStatus(ctx, stewardID); err != nil {
-		return nil, 0, err
+		return nil, err
 	}
 	clientCert, err := s.certManager.SignClientCertificateRequest(csr.PublicKey, &cert.ClientCertConfig{
 		CommonName:   stewardID,
 		Organization: "CFGMS Stewards",
 		ClientID:     stewardID,
-		ValidityDays: validityDays,
+		ValidityDays: s.clientCertValidityDays(),
 	})
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to sign client certificate: %w", err)
+		return nil, fmt.Errorf("failed to sign client certificate: %w", err)
 	}
-	return clientCert, validityDays, nil
+	return clientCert, nil
 }
 
 // currentSigningCertBundle returns the current signing certificate alone and
