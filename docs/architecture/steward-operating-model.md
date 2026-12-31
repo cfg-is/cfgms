@@ -1747,18 +1747,23 @@ steward derives one `connection.*` code
 ([list](../api/rest-api.md#never-connected)) and sends it, with the address it
 dialled, to `POST /api/v1/public/steward-connection-report` on the controller's
 HTTPS API. A stream that ends before anything was received counts as a failed
-attempt. The error text itself is not sent. The report uses the steward's client
-certificate, does not follow a redirect and never delays an attempt. Each
-connection client starts at most one report every 15 seconds, and when several
-failures wait only the latest is sent. After a `403` it waits an hour and after
-a `404` ten minutes. When the client disconnects, a report that is due gets up
-to 2 seconds to be sent. An unanswered port gives its first report after about
-20 seconds, the time limit of one attempt. A steward without an `https`
-controller URL logs once that it cannot report.
+attempt. The steward cannot tell whether the controller refused such a stream or
+admitted it and had nothing to send, so a connected steward can send a report
+too; once the controller has recorded a connection, it drops such a report. The
+error text itself is not sent. The report uses the steward's client certificate,
+does not follow a redirect and never delays an attempt. Each connection client
+starts at most one report every 15 seconds, and when several failures wait only
+the latest is sent. After a `403` it waits an hour and after a `404` ten
+minutes. When the client disconnects, a report that is due gets up to 2 seconds
+to be sent. An unanswered port gives its first report after about 20 seconds,
+the time limit of one attempt. A steward without an `https` controller URL logs
+once that it cannot report.
 
 The controller takes the steward from the certificate, never from the body, and
 refuses a revoked certificate, an operator's certificate and an unknown,
-deregistered, revoked, archived or dormant steward. It stores the code with its
+deregistered, revoked, archived or dormant steward with `403`. When a
+fault of its own keeps it from checking or recording a report, it answers with a
+`5xx` status, and the 15 second interval holds. It stores the code with its
 own time and its own sentence for that code; an unknown code becomes
 `connection.failed`, and an address that is longer than 128 bytes or has other
 characters than those of a host and port is left out. A report that follows the
