@@ -1345,8 +1345,8 @@ Result fields (one entry per matched steward):
 
 A question names one fact kind and filters on its columns. It never carries SQL. A `stored`
 kind is answered from what the controller holds, so no steward is contacted and offline
-devices answer too. A `live` kind is asked of the connected devices. The web page and `cfg`
-do not use these routes yet.
+devices answer too. A `live` kind is asked of the connected devices. The web page `/query`
+and `cfg query` use these routes.
 
 A person or an agent account asks, with the [query sets](#query-sets) and the
 [query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
@@ -1459,9 +1459,18 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 
 Before anything is read or asked, the controller stores a `fleet.question` record in the
 tenant of the account and one in each other tenant that has a device in the question. A
-record holds the account, the kind, its source, the filters, the number of devices of that
-tenant, at most 10 of their ids, and the address and user agent of the client. It does not
-hold the answer.
+record holds the account, the kind, its source, the filters, and the address and user agent
+of the client. The record in the tenant of the account also holds the first 1024 bytes of
+the `selector` when the request had one. A record does not hold the answer.
+
+`device_count` and `device_ids` are the devices of that tenant in the question for which the
+roles of the account allow it, also when a device is not connected or has no stored fact.
+`refused_count` and `refused_device_ids` are the other ones. The result is `denied` when all devices of the tenant are
+refused, else `success`. One record holds at most 1000 ids: a tenant with more devices has
+more records, numbered with `record` and `records`, and the counts in each are those of the
+whole tenant. A question that is refused as a whole has no record. When a record cannot be
+stored, the answer is 503 `AUDIT_UNAVAILABLE` and nothing is asked; records of the question
+that were stored before it stay.
 
 ### Steward Service and Process Actions
 

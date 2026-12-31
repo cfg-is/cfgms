@@ -61,7 +61,7 @@ func TestParseCIMBIOS(t *testing.T) {
 func TestParseCIMBaseboard(t *testing.T) {
 	csv := "\"Manufacturer\",\"Product\",\"SerialNumber\",\"Version\"\r\n\"HP\",\"8597\",\"PJEAP0DMVDH6K9\",\"KBC Version 08.09.22\"\r\n"
 	a := map[string]string{}
-	parseCIMBaseboard(csv, a)
+	setBaseboardAttributes(cimRecords(csv), a)
 	assert.Equal(t, "HP", a["motherboard_manufacturer"])
 	assert.Equal(t, "8597", a["motherboard_product"])
 	assert.Equal(t, "PJEAP0DMVDH6K9", a["motherboard_serial"])

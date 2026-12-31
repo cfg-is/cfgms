@@ -110,7 +110,7 @@ func FuzzHardwareFactParsers(f *testing.F) {
 		parseIORegPlatform(in, map[string]string{})
 		for _, records := range [][]map[string]string{wmicRecords(in), cimRecords(in)} {
 			for _, set := range []func([]map[string]string, map[string]string){
-				setComputerSystemAttributes, setCPUAttributes, setTotalMemory, setBIOSAttributes,
+				setComputerSystemAttributes, setCPUAttributes, setTotalMemory, setBIOSAttributes, setBaseboardAttributes,
 			} {
 				set(records, map[string]string{})
 			}
