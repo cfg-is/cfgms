@@ -31,8 +31,9 @@ background run, so `host:os` has no `os` until the first run has ended.
 channel that closes when the next one ends. A caller that remembers the number it saw last
 misses no end, and several callers can wait at the same time.
 
-`StartBackgroundRun(scheduled)` starts a run that is due, without a collection. `scheduled` is
-the time from which the next one is counted. A connected steward calls it at the end of each
+`StartBackgroundRun(scheduled)` starts a run that is due now, without a collection. The next one
+is counted from `scheduled` when this one was due then, and from its start otherwise. A connected
+steward calls it at the end of each
 convergence run with the time of that run's tick, waits for the end of the background run, at most
 5 minutes, and then calls `Collect`: so when the run ends in that time, the facts of both are in
 one message. See

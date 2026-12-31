@@ -487,22 +487,29 @@ func (c *Collector) Stop() {
 // maybeStartSlowCollection starts a slow collection goroutine when none is
 // running, the collector has not been stopped, and either none has been
 // attempted yet or the slow-collection interval has elapsed since the last
-// attempt started. at is the time of this attempt. It never blocks.
+// attempt started. It never blocks. scheduled is when the caller's schedule fired.
+// The attempt counts as started then when it was due then, and now when it became
+// due since.
 //
 // The goroutine's context is bounded by slowCollectionTimeout and derives from
 // the collector's stop context, not from the caller's, so the run outlives a
 // short-lived Collect context but ends when Stop is called.
-func (c *Collector) maybeStartSlowCollection(at time.Time) {
+func (c *Collector) maybeStartSlowCollection(scheduled time.Time) {
+	now := time.Now()
 	c.slowStateMu.Lock()
 	if c.slowRunning || c.stopCtx.Err() != nil ||
-		(c.slowAttempted && !c.dueEveryInterval(c.slowLastAttempt, at)) {
+		(c.slowAttempted && !c.dueEveryInterval(c.slowLastAttempt, now)) {
 		c.slowStateMu.Unlock()
 		return
 	}
 	first := !c.slowAttempted
 	c.slowRunning = true
 	c.slowAttempted = true
-	c.slowLastAttempt = at
+	if c.dueEveryInterval(c.slowLastAttempt, scheduled) {
+		c.slowLastAttempt = scheduled
+	} else {
+		c.slowLastAttempt = now
+	}
 	c.slowStateMu.Unlock()
 
 	bgCtx, bgCancel := context.WithTimeout(c.stopCtx, slowCollectionTimeout)
@@ -512,12 +519,13 @@ func (c *Collector) maybeStartSlowCollection(at time.Time) {
 	}()
 }
 
-// StartBackgroundRun starts a background run when one is due, and does not wait for
-// it. A caller that wants the facts of a due run in its next Collect calls this
-// first and waits on BackgroundRuns. scheduled is when the caller's own schedule
-// fired. The run counts as started then, so work of varying length before the call
-// does not make a caller with a fixed schedule skip a run. Before the first Collect
-// it does nothing: that one reads facts of its own before it starts the first run.
+// StartBackgroundRun starts a background run when one is due now, as Collect would,
+// and does not wait for it. A caller that wants the facts of a due run in its next
+// Collect calls this first and waits on BackgroundRuns. scheduled is when the
+// caller's own schedule fired. A run that was due then counts as started then, so
+// work of varying length before the call does not make a caller with a fixed schedule
+// skip a run. Before the first Collect it does nothing: that one reads facts of its
+// own before it starts the first run.
 func (c *Collector) StartBackgroundRun(scheduled time.Time) {
 	c.slowStateMu.Lock()
 	collected := c.slowAttempted

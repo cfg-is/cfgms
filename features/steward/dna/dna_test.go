@@ -1647,6 +1647,31 @@ func TestStartBackgroundRun_CountsFromTheScheduledTime(t *testing.T) {
 	})
 }
 
+func TestStartBackgroundRun_StartsARunThatBecameDueSinceTheScheduledTime(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newScheduleSources(t)
+		c := s.collector(t)
+		collectDNA(t, c)
+		synctest.Wait()
+
+		time.Sleep(28 * time.Minute)
+		scheduled := time.Now()
+		time.Sleep(3 * time.Minute) // the caller's own work
+		c.StartBackgroundRun(scheduled)
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 2, false)
+
+		collectDNA(t, c)
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 2, false)
+
+		time.Sleep(28 * time.Minute) // 28 minutes after the start, 31 after scheduled
+		c.StartBackgroundRun(time.Now())
+		synctest.Wait()
+		assertBackgroundRuns(t, c, 2, false)
+	})
+}
+
 func TestStartBackgroundRun_NeverRunsTwoAtOnce(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := newScheduleSources(t)

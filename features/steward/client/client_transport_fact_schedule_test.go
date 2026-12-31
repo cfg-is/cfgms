@@ -833,6 +833,28 @@ func TestFactSchedule_LongRunDoesNotCostTheNextOneItsBackgroundRead(t *testing.T
 	})
 }
 
+// The background read is not due at the tick of the run, and is due at its end.
+func TestFactSchedule_ReadThatBecomesDueDuringARunIsInItsMessage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		host := newHostDNA(t)
+		log := &slowRunLogger{CapturingLogger: logging.NewCapturingLogger()}
+		_, hc, tick := startHostRuns(t, host, func(c *TransportClient) {
+			c.logger = log
+			c.convergeInterval = 28 * time.Minute
+		})
+		log.takes.Store(int64(3 * time.Minute))
+
+		host.host.set("os_version", "next") // read at once
+		host.host.set("windows_feature.Telnet-Client", "enabled")
+		tick()
+		time.Sleep(3 * time.Minute)
+		synctest.Wait()
+		facts := factsOf(t, oneDNA(t, hc))
+		assert.Equal(t, "next", facts["os_version"])
+		assert.Equal(t, "enabled", facts["windows_feature.Telnet-Client"])
+	})
+}
+
 func TestFactSchedule_ReportOnlyBeforeTheConvergenceLoopStarts(t *testing.T) {
 	for name, inventoryRuns := range map[string]bool{
 		"no inventory loop yet":    false,

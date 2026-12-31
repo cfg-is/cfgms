@@ -99,9 +99,10 @@ type backgroundCollector interface {
 	// that ended with the collector is not counted.
 	BackgroundRuns() (ended uint64, running bool, next <-chan struct{})
 
-	// StartBackgroundRun starts a background run when one is due, and does not
-	// wait for it. scheduled is the time from which the next one is counted. The
-	// first run comes with the first collection, not from here.
+	// StartBackgroundRun starts a background run when one is due now, and does not
+	// wait for it. The next one is counted from scheduled when the run was due
+	// then, and from now otherwise. The first run comes with the first collection,
+	// not from here.
 	StartBackgroundRun(scheduled time.Time)
 }
 
