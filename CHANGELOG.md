@@ -622,6 +622,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
   later entries were not on disk. A start now uses one file of each log, where it could
   use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
+- A Windows device without `wmic` collects its logical drives under the names of a device with
+  `wmic` (`logical_drive_<letter>_*`), with the drive type and `logical_drive_count` (Issue #7424).
+  The names `ps_drive_<letter>_*`, which held the size as the file system, are gone. On a device with
+  `wmic`, a comma in a motherboard or disk text no longer moves parts of it into the next facts.
 - A workflow run with an approval step waits for its approval on a controller (Epic #6490). The run
   failed at the step with "checkpoint could not be stored", because the controller's secret store
   does not take the name the checkpoint had.
