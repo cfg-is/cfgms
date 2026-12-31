@@ -322,6 +322,7 @@ var osqueryFailures = []struct {
 	reason  string
 }{
 	{osquerymodule.ErrBusy, transportpb.OsqueryOutcome_OSQUERY_OUTCOME_BUSY, "another query is running on this device"},
+	{osquerymodule.ErrCheckFailed, transportpb.OsqueryOutcome_OSQUERY_OUTCOME_FAILED, "this device could not check the query"},
 	{osquerymodule.ErrStillRunning, transportpb.OsqueryOutcome_OSQUERY_OUTCOME_FAILED, "the query was stopped, but its process has not ended yet"},
 	{osquerymodule.ErrTimeLimit, transportpb.OsqueryOutcome_OSQUERY_OUTCOME_FAILED, "the query was stopped by the time limit"},
 	{osquerymodule.ErrMemoryLimit, transportpb.OsqueryOutcome_OSQUERY_OUTCOME_FAILED, "the query was stopped by the memory limit"},

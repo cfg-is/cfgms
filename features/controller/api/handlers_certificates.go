@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/gorilla/mux"
@@ -915,23 +916,31 @@ func (s *Server) certOwnerTenantForAudit(ctx context.Context, clientID string) s
 	return ""
 }
 
-// isClusterNodeIdentity reports whether id is a controller cluster node ID — an
-// identity the internal-delivery peer authorizer admits on CommonName — which no
-// provisioned certificate may carry (Issue #4665).
-func (s *Server) isClusterNodeIdentity(id string) bool {
-	if id == "" {
-		return false
-	}
+// refuseClusterNodeName refuses a certificate that would carry the ID of a controller
+// cluster node: only a node makes a certificate with its ID, for itself (Issue #4665).
+// The provisioning route and the routes that issue a certificate for an operator ask here
+// before they sign. When the cluster membership cannot be read, no certificate is issued.
+// On true the response has been written.
+func (s *Server) refuseClusterNodeName(ctx context.Context, w http.ResponseWriter, names ...string) bool {
 	s.mu.RLock()
-	nodeIDs := s.deliveryPeerNodeIDs
+	source := s.deliveryPeerNodeIDs
 	s.mu.RUnlock()
-	if nodeIDs == nil {
+	if source == nil {
 		return false
 	}
-	for _, nodeID := range nodeIDs() {
-		if nodeID != "" && nodeID == id {
+	nodeIDs, err := source(ctx)
+	for _, name := range names {
+		if name != "" && slices.Contains(nodeIDs, name) {
+			s.logger.Warn("Refused a certificate that names a cluster node", "name", logging.SanitizeLogValue(name))
+			s.writeErrorResponse(w, http.StatusForbidden, "a certificate may not name a cluster node", "FORBIDDEN")
 			return true
 		}
+	}
+	if err != nil {
+		s.logger.Error("Refused a certificate: the cluster membership could not be read",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, "The cluster membership could not be read, try again", "SERVICE_UNAVAILABLE")
+		return true
 	}
 	return false
 }
@@ -1042,11 +1051,7 @@ func (s *Server) handleProvisionCertificate(w http.ResponseWriter, r *http.Reque
 		stewardTenant = tenant
 	}
 
-	if provisionReq.CommonName == "" {
-		provisionReq.CommonName = provisionReq.StewardID // Default to steward ID
-	}
-
-	if !s.stampProvisionIdentity(w, &provisionReq) || s.refuseProvisionByStatus(w, r, provisionReq.StewardID, provisionReq.CommonName) {
+	if !s.stampProvisionIdentity(r.Context(), w, &provisionReq) || s.refuseProvisionByStatus(w, r, provisionReq.StewardID, provisionReq.CommonName) {
 		return
 	}
 
@@ -1166,19 +1171,19 @@ func (s *Server) provisionTarget(w http.ResponseWriter, r *http.Request, steward
 	return record, true
 }
 
-// stampProvisionIdentity sets the certificate's organization and refuses a request that
-// names another one or a cluster node. On false the response has been written.
+// stampProvisionIdentity sets the certificate's organization, and its common name when the
+// request has none, and refuses a request that names another organization or a cluster node. On false the response has been written.
 //
 // Every certificate this endpoint mints is a steward leaf, for every caller
-// (Issue #4665). The internal-delivery peer authorizer admits a controller-CA
-// leaf whose CommonName is a cluster node ID unless it carries the steward
-// Organization, so a caller-chosen Organization — or a CommonName naming a
-// cluster node — would hand back the private key of a controller peer
-// identity. The steward Organization is therefore always stamped, any other
-// requested Organization is refused, and no identity may name a cluster node.
-// The value is set rather than left empty, because the service's default organization
-// is deployment-configurable (SetCertificateDefaults).
-func (s *Server) stampProvisionIdentity(w http.ResponseWriter, provisionReq *CertificateProvisionRequest) bool {
+// (Issue #4665): the steward Organization, by which the internal-delivery peer
+// authorizer knows a steward, is always stamped, any other requested Organization is
+// refused, and no identity may name a cluster node. The value is set rather than left
+// empty, because the service's default organization is deployment-configurable
+// (SetCertificateDefaults).
+func (s *Server) stampProvisionIdentity(ctx context.Context, w http.ResponseWriter, provisionReq *CertificateProvisionRequest) bool {
+	if provisionReq.CommonName == "" {
+		provisionReq.CommonName = provisionReq.StewardID // Default to steward ID
+	}
 	if provisionReq.Organization != "" && provisionReq.Organization != internaldelivery.StewardCertOrganization {
 		s.logger.Warn("Denied provision with a non-steward organization",
 			"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
@@ -1188,15 +1193,7 @@ func (s *Server) stampProvisionIdentity(w http.ResponseWriter, provisionReq *Cer
 		return false
 	}
 	provisionReq.Organization = internaldelivery.StewardCertOrganization
-	if s.isClusterNodeIdentity(provisionReq.StewardID) || s.isClusterNodeIdentity(provisionReq.CommonName) {
-		s.logger.Warn("Denied provision naming a cluster node identity",
-			"steward_id", logging.SanitizeLogValue(provisionReq.StewardID),
-			"common_name", logging.SanitizeLogValue(provisionReq.CommonName))
-		s.writeErrorResponse(w, http.StatusForbidden,
-			"a steward certificate may not name a cluster node", "FORBIDDEN")
-		return false
-	}
-	return true
+	return !s.refuseClusterNodeName(ctx, w, provisionReq.StewardID, provisionReq.CommonName)
 }
 
 // refuseProvisionByStatus applies the status check to the identities of a provisioning
