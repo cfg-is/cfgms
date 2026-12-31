@@ -15,6 +15,7 @@ import (
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/ha"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Characterization tests for the HA, registration token, transport and control
@@ -140,6 +141,7 @@ func TestServernewhatransportChar_RegistrationTokenStore(t *testing.T) {
 		require.NotNil(t, srv.storageManager.GetRegistrationTokenStore())
 		_, err := srv.registrationTokenStore.GetToken(context.Background(), "dockertest_standalone")
 		assert.Error(t, err, "no token is seeded unless explicitly requested")
+		servernewhatransportCharNoIntegrationTenant(t, srv)
 	})
 
 	t.Run("a value other than 1 does not seed", func(t *testing.T) {
@@ -148,6 +150,7 @@ func TestServernewhatransportChar_RegistrationTokenStore(t *testing.T) {
 
 		_, err := srv.registrationTokenStore.GetToken(context.Background(), "dockertest_standalone")
 		assert.Error(t, err)
+		servernewhatransportCharNoIntegrationTenant(t, srv)
 	})
 
 	t.Run("CFGMS_SEED_TEST_TOKENS=1 seeds the test tokens and the fleet hierarchy", func(t *testing.T) {
@@ -189,7 +192,29 @@ func TestServernewhatransportChar_RegistrationTokenStore(t *testing.T) {
 			require.NoError(t, tenantErr, "fleet cascade tenant %s must be seeded", id)
 			assert.Equal(t, id, td.ID)
 		}
+
+		integration, err := srv.storageManager.GetTenantStore().GetTenant(ctx, "test-tenant-integration")
+		require.NoError(t, err, "the tenant of the integration tokens must be seeded")
+		assert.Equal(t, "fleet-root", integration.ParentID)
+
+		tenants, err := srv.storageManager.GetTenantStore().ListTenants(ctx, nil)
+		require.NoError(t, err)
+		var parentless []string
+		for _, td := range tenants {
+			if td.ParentID == "" {
+				parentless = append(parentless, td.ID)
+			}
+		}
+		assert.Equal(t, []string{"fleet-root"}, parentless, "a second tenant without a parent leaves no resolvable root")
 	})
+}
+
+// servernewhatransportCharNoIntegrationTenant asserts that the integration
+// test tenant was not seeded.
+func servernewhatransportCharNoIntegrationTenant(t *testing.T, srv *Server) {
+	t.Helper()
+	_, err := srv.storageManager.GetTenantStore().GetTenant(context.Background(), "test-tenant-integration")
+	assert.ErrorIs(t, err, business.ErrTenantDoesNotExist)
 }
 
 func TestServernewhatransportChar_RegistrationTokenReseed(t *testing.T) {

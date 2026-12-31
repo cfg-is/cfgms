@@ -59,7 +59,7 @@ const (
 	ReasonControllerLockedDown = controlplaneInterfaces.LockedDownReason
 
 	// ReasonTamperLocked is recorded when the controller sent TamperState{locked}.
-	ReasonTamperLocked = "tamper.locked"
+	ReasonTamperLocked = cpTypes.ReasonCodeTamperLocked
 )
 
 // Names of the components a report-only link may start.
@@ -202,14 +202,43 @@ func (c *TransportClient) installInboundHooks(cp controlplaneInterfaces.ControlP
 
 func (c *TransportClient) onTamperState(locked bool) {
 	if locked {
-		c.EnterReportOnly(ReasonTamperLocked, "controller reports this host locked")
+		c.EnterReportOnly(ReasonTamperLocked, tamperLockedMessage)
 	}
 	c.reportOnlyMu.Lock()
+	c.controllerLocked = c.controllerLocked || locked
+	c.refusalLifted = c.pullRefused && !c.controllerLocked
+	c.reportTheLockLocked()
 	fn := c.tamperHandler
 	c.reportOnlyMu.Unlock()
 	if fn != nil {
 		fn(locked)
 	}
+}
+
+// reportTheLockLocked makes the lock of the controller the reported reason, also when
+// a refused pull made the client report-only first. The caller holds reportOnlyMu.
+func (c *TransportClient) reportTheLockLocked() {
+	if c.controllerLocked {
+		c.SetHealthReason(ReportOnlyReasonComponent, ReasonTamperLocked, tamperLockedMessage)
+	}
+}
+
+// ControllerLocked reports whether the controller sent this client a
+// TamperState{locked: true}, whatever it sent later.
+func (c *TransportClient) ControllerLocked() bool {
+	c.reportOnlyMu.Lock()
+	defer c.reportOnlyMu.Unlock()
+	return c.controllerLocked
+}
+
+// RefusalLifted reports whether the controller said that this host is not locked
+// after a refused pull had made the client report-only (HandleLockedDown). The
+// client itself stays report-only: its owner replaces it with a new one. It is
+// false for a client that the controller locked with a TamperState.
+func (c *TransportClient) RefusalLifted() bool {
+	c.reportOnlyMu.Lock()
+	defer c.reportOnlyMu.Unlock()
+	return c.refusalLifted
 }
 
 func (c *TransportClient) onRepair(req cpTypes.RepairRequest) {
@@ -234,15 +263,20 @@ func (c *TransportClient) onLockedCommand(ctx context.Context, cmd *cpTypes.Sign
 	return fn(ctx, cmd, chain)
 }
 
+const tamperLockedMessage = "controller reports this host locked"
+
 // EnterReportOnly switches a running client to report-only: commands are
-// dropped from now on, no pull runs, module DNA stops leaving the host and the
-// offline queue becomes memory-only. code is the health reason reported on
-// every heartbeat. It is idempotent and one-way: leaving report-only takes a
-// restart.
+// dropped from now on, no pull runs, live queries end (a running one is killed),
+// module DNA stops leaving the host and the offline queue becomes memory-only.
+// It waits for the end of a killed query only after everything else is done. code
+// is the health reason reported on every heartbeat. It is idempotent and one-way:
+// leaving report-only takes a new client.
 func (c *TransportClient) EnterReportOnly(code, message string) {
 	if !c.reportOnly.CompareAndSwap(false, true) {
 		return
 	}
+	// The control connection stays open, so the live query stream must be ended.
+	queriesEnded := c.cancelOsqueryStream()
 	c.SetHealthReason(ReportOnlyReasonComponent, code, message)
 
 	c.mu.Lock()
@@ -271,6 +305,7 @@ func (c *TransportClient) EnterReportOnly(code, message string) {
 		}
 	}
 	c.logger.Warn("Entered report-only mode", "reason", logging.SanitizeLogValue(code))
+	<-queriesEnded
 }
 
 // HandleLockedDown enters report-only when err is the typed lockdown refusal
@@ -281,7 +316,13 @@ func (c *TransportClient) HandleLockedDown(err error) bool {
 	if !controlplaneInterfaces.IsLockedDown(err) {
 		return false
 	}
+	c.reportOnlyMu.Lock()
+	c.pullRefused = c.pullRefused || !c.reportOnly.Load()
+	c.reportOnlyMu.Unlock()
 	c.EnterReportOnly(ReasonControllerLockedDown, "controller refused a pull: this host is locked down")
+	c.reportOnlyMu.Lock()
+	c.reportTheLockLocked()
+	c.reportOnlyMu.Unlock()
 	return true
 }
 
@@ -400,14 +441,19 @@ func (c *TransportClient) announceReportOnlyLink(ctx context.Context) {
 }
 
 // StartDNAInventoryLoop is the out-only DNA loop: it publishes the host-fact
-// inventory now and on every refresh interval, and applies nothing it receives.
+// inventory now, again when the collector's first slow collection has ended if a
+// fragment differs by then (StartCompleteDNAPublish), and on every refresh
+// interval, and applies nothing it receives.
 // It returns a channel closed when the periodic loop has exited.
 func (c *TransportClient) StartDNAInventoryLoop(ctx context.Context) <-chan struct{} {
-	go c.guard(componentDNARefresh, func() {
-		if err := c.PublishCurrentDNA(ctx); err != nil {
-			c.logger.Warn("DNA inventory publish failed", "error", logging.SanitizeLogValue(err.Error()))
-		}
-	})
+	go func() {
+		c.guard(componentDNARefresh, func() {
+			if err := c.PublishCurrentDNA(ctx); err != nil {
+				c.logger.Warn("DNA inventory publish failed", "error", logging.SanitizeLogValue(err.Error()))
+			}
+		})
+		c.publishCompleteDNA(ctx)
+	}()
 	return c.StartDNARefreshLoop(ctx)
 }
 

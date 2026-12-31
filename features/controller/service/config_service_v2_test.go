@@ -7,7 +7,10 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -18,6 +21,7 @@ import (
 	controllerpb "github.com/cfgis/cfgms/api/proto/controller"
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/controller/tagstore"
+	"github.com/cfgis/cfgms/pkg/config"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -582,6 +586,440 @@ func TestGetEffectiveConfiguration_ResolvesOwningTenantNotCallerSupplied(t *test
 		"the steward's real tenant (not the wrong tenantID argument) must be used for the cascade lookup")
 }
 
+// tenantScopeCtx is the context the REST authentication builds for a caller confined to
+// tenantID.
+func tenantScopeCtx(tenantID string) context.Context {
+	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tenantID)
+	return context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewTenantScope(tenantID))
+}
+
+// newAncestorReadService builds a service over the tenants top > parent > child and
+// parent > sibling, where child has the steward "dev-child" and parent has "dev-parent". The
+// child's steward gets a resource from each of: its own document, a role of its tenant and
+// the policy document of the parent.
+func newAncestorReadService(t *testing.T) (*ConfigurationServiceV2, *interfaces.StorageManager) {
+	t.Helper()
+	ctx := ctxkeys.WithSystem(context.Background())
+	sm := pkgtesting.SetupTestStorage(t)
+	for _, td := range []*business.TenantData{
+		{ID: "top"},
+		{ID: "parent", ParentID: "top"},
+		{ID: "child", ParentID: "parent"},
+		{ID: "sibling", ParentID: "parent"},
+	} {
+		td.Name, td.Status = td.ID, business.TenantStatusActive
+		require.NoError(t, sm.GetTenantStore().CreateTenant(ctx, td))
+	}
+
+	controllerSvc := NewControllerService(logging.NewNoopLogger())
+	svc := NewConfigurationServiceV2(logging.NewNoopLogger(), sm, controllerSvc)
+	t.Cleanup(svc.Close)
+	fileConfig := func(name string) stewardtypes.StewardConfig {
+		return stewardtypes.StewardConfig{
+			Modules: map[string]string{"file": "file"},
+			Resources: []stewardtypes.ResourceConfig{
+				{Name: name, Module: "file", Config: map[string]interface{}{"path": "/tmp/" + name}},
+			},
+		}
+	}
+	for stewardID, tenantID := range map[string]string{"dev-child": "child", "dev-parent": "parent"} {
+		require.NoError(t, controllerSvc.RegisterStewardWithAttributes(stewardID, tenantID, "", "active", map[string]string{"os": "linux"}))
+		device := fileConfig(stewardID + "-device")
+		device.Steward.ID = stewardID
+		require.NoError(t, svc.SetConfiguration(ctx, tenantID, stewardID, &device))
+	}
+	storeRoleConfig(t, sm.GetConfigStore(), "child", "linux-role", "os:linux", fileConfig("child-role"))
+	policyKey, ok := config.TenantLevelConfigKey(config.LevelClient, "parent")
+	require.True(t, ok)
+	require.NoError(t, sm.GetConfigStore().StoreConfig(ctx, &cfgconfig.ConfigEntry{
+		Key: policyKey, Data: marshalStewardConfigYAML(t, fileConfig("parent-policy")), Format: cfgconfig.ConfigFormatYAML,
+	}))
+	return svc, sm
+}
+
+// assertConfigReadRefused asserts that both reads refuse the caller in ctx and return no
+// configuration.
+func assertConfigReadRefused(t *testing.T, svc *ConfigurationServiceV2, ctx context.Context, stewardID string) {
+	t.Helper()
+	resp, err := svc.GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: stewardID})
+	require.NoError(t, err)
+	assert.Equal(t, commonpb.Status_UNAUTHORIZED, resp.Status.Code)
+	assert.Nil(t, resp.Config)
+
+	eff, err := svc.GetEffectiveConfiguration(ctx, "child", stewardID)
+	require.ErrorContains(t, err, "cross-tenant access denied for steward")
+	assert.Nil(t, eff)
+}
+
+// TestConfigurationReads_AncestorTenantScope: a caller whose tenant scope is an ancestor of
+// the steward's tenant is served the same configuration as a caller of that tenant, and
+// nothing else widens the equality rule.
+func TestConfigurationReads_AncestorTenantScope(t *testing.T) {
+	svc, sm := newAncestorReadService(t)
+	want := []string{"parent-policy", "child-role", "dev-child-device"}
+
+	for _, tenantID := range []string{"child", "parent"} {
+		t.Run("served to "+tenantID, func(t *testing.T) {
+			resp, err := svc.GetConfiguration(tenantScopeCtx(tenantID), &controllerpb.ConfigRequest{StewardId: "dev-child"})
+			require.NoError(t, err)
+			require.Equal(t, commonpb.Status_OK, resp.Status.Code, resp.Status.Message)
+			assert.Equal(t, "v1", resp.Version)
+			served, err := stewardtypes.FromProto(resp.Config.Config)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, want, resourceNames(served.Resources))
+
+			eff, err := svc.GetEffectiveConfiguration(tenantScopeCtx(tenantID), tenantID, "dev-child")
+			require.NoError(t, err)
+			assert.Equal(t, "child", eff.TenantID)
+			assert.ElementsMatch(t, want, resourceNames(eff.Config.Resources))
+		})
+	}
+
+	for name, tc := range map[string]struct {
+		ctx       context.Context
+		stewardID string
+	}{
+		"bare tenant ID of the parent":                {context.WithValue(context.Background(), ctxkeys.TenantID, "parent"), "dev-child"},
+		"bare tenant ID of the parent, marked system": {context.WithValue(ctxkeys.WithSystem(context.Background()), ctxkeys.TenantID, "parent"), "dev-child"},
+		"parent scope locked to the parent":           {ctxkeys.WithExactTenantLock(tenantScopeCtx("parent"), "parent"), "dev-child"},
+		"scope of the root tenant":                    {tenantScopeCtx("top"), "dev-child"},
+		"scope of a sibling":                          {tenantScopeCtx("sibling"), "dev-child"},
+		"scope of the child on the parent's steward":  {tenantScopeCtx("child"), "dev-parent"},
+		"scope of a tenant with no record":            {tenantScopeCtx("ghost"), "dev-child"},
+		"scope with an empty path":                    {tenantScopeCtx(""), "dev-child"},
+	} {
+		t.Run("refused: "+name, func(t *testing.T) {
+			assertConfigReadRefused(t, svc, tc.ctx, tc.stewardID)
+		})
+	}
+
+	t.Run("refused: the caller's tenant record cannot be read", func(t *testing.T) {
+		faulty := newFaultInjectedService(t, sm, &faultTenantStore{TenantStore: sm.GetTenantStore(), err: fmt.Errorf("storage backend unavailable")}, nil)
+		faulty.controllerSvc = svc.controllerSvc
+		assertConfigReadRefused(t, faulty, tenantScopeCtx("parent"), "dev-child")
+	})
+}
+
+// TestGetEffectiveConfiguration_UnregisteredStewardJudgesTheGivenTenant: for a steward the
+// live registry does not know, the caller must be allowed to read the tenant it names.
+func TestGetEffectiveConfiguration_UnregisteredStewardJudgesTheGivenTenant(t *testing.T) {
+	svc, _ := newAncestorReadService(t)
+
+	eff, err := svc.GetEffectiveConfiguration(tenantScopeCtx("parent"), "child", "dev-elsewhere")
+	require.NoError(t, err)
+	assert.Equal(t, "child", eff.TenantID)
+	assert.Equal(t, []string{"parent-policy"}, resourceNames(eff.Config.Resources))
+
+	for name, ctx := range map[string]context.Context{
+		"scope of a sibling":           tenantScopeCtx("sibling"),
+		"scope of the root tenant":     tenantScopeCtx("top"),
+		"bare tenant ID of the parent": context.WithValue(context.Background(), ctxkeys.TenantID, "parent"),
+	} {
+		_, err := svc.GetEffectiveConfiguration(ctx, "child", "dev-elsewhere")
+		assert.ErrorContains(t, err, "cross-tenant access denied for steward", name)
+	}
+}
+
+// TestGetEffectiveConfiguration_TenantOnlyRead: with no steward ID, an ancestor's caller is
+// given the cascade of the target tenant as that tenant's own caller is, and no other
+// caller is.
+func TestGetEffectiveConfiguration_TenantOnlyRead(t *testing.T) {
+	svc, sm := newAncestorReadService(t)
+	svc.controllerSvc.SetStewardStore(sm.GetStewardStore()) // the flat-file store fails a read of an empty ID
+
+	for name, ctx := range map[string]context.Context{
+		"scope of the tenant":     tenantScopeCtx("child"),
+		"scope of the parent":     tenantScopeCtx("parent"),
+		"system-internal context": ctxkeys.WithSystem(context.Background()),
+	} {
+		eff, err := svc.GetEffectiveConfiguration(ctx, "child", "")
+		require.NoError(t, err, name)
+		assert.Equal(t, "child", eff.TenantID, name)
+		assert.Equal(t, []string{"parent-policy"}, resourceNames(eff.Config.Resources), name)
+	}
+	for name, ctx := range map[string]context.Context{
+		"scope of a sibling":           tenantScopeCtx("sibling"),
+		"scope of the root tenant":     tenantScopeCtx("top"),
+		"locked to the parent":         ctxkeys.WithExactTenantLock(tenantScopeCtx("parent"), "parent"),
+		"bare tenant ID of the parent": context.WithValue(context.Background(), ctxkeys.TenantID, "parent"),
+		"no caller":                    context.Background(),
+	} {
+		_, err := svc.GetEffectiveConfiguration(ctx, "child", "")
+		assert.ErrorContains(t, err, "cross-tenant access denied for tenant child", name)
+	}
+	_, err := svc.GetEffectiveConfiguration(tenantScopeCtx("child"), "parent", "")
+	assert.ErrorContains(t, err, "cross-tenant access denied for tenant parent", "a caller below the target")
+}
+
+// recordOnlyFixture is a controller node that has no registry entry for the steward
+// "dev-recorded" of the tenant child: a peer node registered it, stored its DNA and wrote its
+// record.
+type recordOnlyFixture struct {
+	svc     *ConfigurationServiceV2
+	records *recordReadGate
+	dataDir string
+}
+
+func newRecordOnlyFixture(t *testing.T) *recordOnlyFixture {
+	t.Helper()
+	ctx := ctxkeys.WithSystem(context.Background())
+	seeded, sm := newAncestorReadService(t)
+	dataDir := t.TempDir()
+	dnaStorage := openFleetStorageAt(t, dataDir)
+	t.Cleanup(func() { _ = dnaStorage.Close() })
+
+	peer := NewControllerServiceWithStorage(logging.NewNoopLogger(), dnaStorage)
+	require.NoError(t, peer.RegisterStewardWithAttributes("dev-recorded", "child", "", "active", map[string]string{"os": "linux"}))
+	require.NoError(t, sm.GetStewardStore().RegisterSteward(ctx, &business.StewardRecord{
+		ID: "dev-recorded", TenantID: "child", Status: business.StewardStatusActive,
+	}))
+	device := stewardtypes.StewardConfig{
+		Modules:   map[string]string{"file": "file"},
+		Resources: []stewardtypes.ResourceConfig{{Name: "recorded-device", Module: "file", Config: map[string]interface{}{"path": "/tmp/recorded"}}},
+	}
+	device.Steward.ID = "dev-recorded"
+	require.NoError(t, seeded.SetConfiguration(ctx, "child", "dev-recorded", &device))
+
+	records := &recordReadGate{StewardStore: sm.GetStewardStore()}
+	node := NewControllerServiceWithStorage(logging.NewNoopLogger(), dnaStorage)
+	node.SetStewardStore(records)
+	svc := NewConfigurationServiceV2(logging.NewNoopLogger(), sm, node)
+	t.Cleanup(svc.Close)
+	return &recordOnlyFixture{svc: svc, records: records, dataDir: dataDir}
+}
+
+// TestGetConfiguration_StewardWithoutEntryServedFromRecord: a node resolves the
+// configuration of a steward it knows only from the durable record as a node with an entry
+// does: the recorded tenant decides and the roles are included.
+func TestGetConfiguration_StewardWithoutEntryServedFromRecord(t *testing.T) {
+	f := newRecordOnlyFixture(t)
+	want := []string{"parent-policy", "child-role", "recorded-device"}
+
+	for name, ctx := range map[string]context.Context{
+		"caller of the tenant":        tenantScopeCtx("child"),
+		"caller of the parent":        tenantScopeCtx("parent"),
+		"the steward's own data sync": ctxkeys.WithSystem(context.Background()),
+	} {
+		t.Run("served: "+name, func(t *testing.T) {
+			resp, tenantID, err := f.svc.GetConfigurationWithTenant(ctx, &controllerpb.ConfigRequest{StewardId: "dev-recorded"})
+			require.NoError(t, err)
+			require.Equal(t, commonpb.Status_OK, resp.Status.Code, resp.Status.Message)
+			assert.Equal(t, "child", tenantID)
+			served, err := stewardtypes.FromProto(resp.Config.Config)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, want, resourceNames(served.Resources))
+
+			eff, err := f.svc.GetEffectiveConfiguration(ctx, "parent", "dev-recorded")
+			require.NoError(t, err)
+			assert.Equal(t, "child", eff.TenantID, "the recorded tenant decides, not the given one")
+			assert.ElementsMatch(t, want, resourceNames(eff.Config.Resources))
+		})
+	}
+	for _, caller := range []string{"sibling", "top"} {
+		t.Run("refused: caller of "+caller, func(t *testing.T) {
+			assertConfigReadRefused(t, f.svc, tenantScopeCtx(caller), "dev-recorded")
+		})
+	}
+	_, known := f.svc.controllerSvc.GetStewardInfo("dev-recorded")
+	assert.False(t, known, "a read adds no registry entry")
+}
+
+// assertConfigReadFails asserts that both reads of dev-recorded return an error, and no
+// configuration, to a caller of its tenant.
+func assertConfigReadFails(t *testing.T, svc *ConfigurationServiceV2) {
+	t.Helper()
+	ctx := tenantScopeCtx("child")
+	resp, err := svc.GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: "dev-recorded"})
+	assert.ErrorContains(t, err, errFleetSourcesUnreadable.Error())
+	assert.Nil(t, resp)
+	eff, err := svc.GetEffectiveConfiguration(ctx, "child", "dev-recorded")
+	assert.ErrorContains(t, err, errFleetSourcesUnreadable.Error())
+	assert.Nil(t, eff)
+}
+
+func TestGetConfiguration_StewardWithoutEntry_UnreadableRecordIsAnError(t *testing.T) {
+	f := newRecordOnlyFixture(t)
+	f.records.failReads()
+	assertConfigReadFails(t, f.svc)
+}
+
+// Without its DNA it is not known which roles select the steward. The cluster layer fails on
+// the same fault before the roles are resolved, so the role layer is also asked alone.
+func TestGetConfiguration_StewardWithoutEntry_UnreadableDNAIsAnError(t *testing.T) {
+	f := newRecordOnlyFixture(t)
+	roles := &roleConfigAdapter{controllerSvc: f.svc.controllerSvc, configStore: f.svc.GetConfigStore(), logger: logging.NewNoopLogger()}
+	ctx := tenantScopeCtx("child")
+	fragments, err := roles.MatchingRoleFragments(ctx, "dev-recorded")
+	require.NoError(t, err)
+	require.Len(t, fragments, 1, "precondition: a role selects the steward")
+
+	corruptStoredDNA(t, f.dataDir, "dev-recorded")
+	assertConfigReadFails(t, f.svc)
+	_, err = roles.MatchingRoleFragments(ctx, "dev-recorded")
+	assert.ErrorIs(t, err, errFleetSourcesUnreadable)
+}
+
+// The tags of a steward that a node knows only from its record are not known when the nodes
+// hold their own tags, or when the node has no tag store. A role that selects by tag then
+// fails the reads: the steward is neither served without the role nor told that it has no
+// configuration.
+func TestGetConfiguration_StewardWithoutEntry_UnknownTagsAreAnError(t *testing.T) {
+	for name, tc := range map[string]struct {
+		selector  string
+		tagStore  bool
+		nodeLocal bool
+		wantErr   bool
+	}{
+		"tag term, tags of this node only":      {selector: "tag:kiosk", tagStore: true, nodeLocal: true, wantErr: true},
+		"dna.tags term, tags of this node only": {selector: "dna.tags:kiosk", tagStore: true, nodeLocal: true, wantErr: true},
+		"tag term, no tag store":                {selector: "os:linux tag:kiosk", wantErr: true},
+		"tag term, tags of every node":          {selector: "tag:kiosk", tagStore: true},
+		"no tag term, tags of this node only":   {selector: "os:linux", tagStore: true, nodeLocal: true},
+		"tag term of a role for another os":     {selector: "os:windows tag:kiosk", tagStore: true, nodeLocal: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRecordOnlyFixture(t)
+			if tc.tagStore {
+				f.svc.controllerSvc.SetTagStore(newTestTagStore(t))
+			}
+			f.svc.controllerSvc.SetTagsNodeLocal(tc.nodeLocal)
+			storeRoleConfig(t, f.svc.GetConfigStore(), "child", "added-role", tc.selector, stewardtypes.StewardConfig{})
+
+			ctx := tenantScopeCtx("child")
+			resp, err := f.svc.GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: "dev-recorded"})
+			eff, effErr := f.svc.GetEffectiveConfiguration(ctx, "child", "dev-recorded")
+			if tc.wantErr {
+				assert.ErrorIs(t, err, errStewardTagsUnknown)
+				assert.Nil(t, resp)
+				assert.ErrorIs(t, effErr, errStewardTagsUnknown)
+				assert.Nil(t, eff)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, commonpb.Status_OK, resp.Status.Code)
+			require.NoError(t, effErr)
+			assert.NotNil(t, eff)
+		})
+	}
+}
+
+// A node that has the registry entry may hold DNA that was not stored. Without stored DNA a
+// node that has only the record knows neither the clusters of the steward nor the attributes
+// that roles select by: a configuration that depends on them is an error, never "no
+// configuration". One that does not depend on them is served.
+func TestGetConfiguration_StewardWithoutEntry_AbsentDNA(t *testing.T) {
+	layer := map[string]func(t *testing.T, cs cfgconfig.ConfigStore){
+		"no role and no cluster policy": func(*testing.T, cfgconfig.ConfigStore) {},
+		"an id role of the steward": func(t *testing.T, cs cfgconfig.ConfigStore) {
+			storeRoleConfig(t, cs, "tenant-n", "id-role", "id:dev-no-dna", stewardtypes.StewardConfig{})
+		},
+		"a role of another steward": func(t *testing.T, cs cfgconfig.ConfigStore) {
+			storeRoleConfig(t, cs, "tenant-n", "other-role", "id:dev-other os:linux", stewardtypes.StewardConfig{})
+		},
+		"a role": func(t *testing.T, cs cfgconfig.ConfigStore) {
+			storeRoleConfig(t, cs, "tenant-n", "linux-role", "os:linux", stewardtypes.StewardConfig{})
+		},
+		"a cluster policy": func(t *testing.T, cs cfgconfig.ConfigStore) {
+			require.NoError(t, cs.StoreConfig(ctxkeys.WithSystem(context.Background()), &cfgconfig.ConfigEntry{
+				Key:    &cfgconfig.ConfigKey{TenantID: "tenant-n", Namespace: "cluster-policies", Name: "some-cluster"},
+				Data:   marshalStewardConfigYAML(t, stewardtypes.StewardConfig{}),
+				Format: cfgconfig.ConfigFormatYAML,
+			}))
+		},
+	}
+	served := []string{"no role and no cluster policy", "an id role of the steward", "a role of another steward"}
+	for name, store := range layer {
+		for _, storage := range []string{"no stored DNA", "no DNA storage"} {
+			t.Run(name+", "+storage, func(t *testing.T) {
+				ctx := ctxkeys.WithSystem(context.Background())
+				sm := pkgtesting.SetupTestStorage(t)
+				require.NoError(t, sm.GetTenantStore().CreateTenant(ctx,
+					&business.TenantData{ID: "tenant-n", Name: "tenant-n", Status: business.TenantStatusActive}))
+				require.NoError(t, sm.GetStewardStore().RegisterSteward(ctx,
+					&business.StewardRecord{ID: "dev-no-dna", TenantID: "tenant-n", Status: business.StewardStatusActive}))
+				store(t, sm.GetConfigStore())
+				node := NewControllerService(logging.NewNoopLogger())
+				if storage == "no stored DNA" {
+					dnaStorage := openFleetStorageAt(t, t.TempDir())
+					t.Cleanup(func() { _ = dnaStorage.Close() })
+					node = NewControllerServiceWithStorage(logging.NewNoopLogger(), dnaStorage)
+				}
+				node.SetStewardStore(sm.GetStewardStore())
+				svc := NewConfigurationServiceV2(logging.NewNoopLogger(), sm, node)
+				t.Cleanup(svc.Close)
+
+				resp, err := svc.GetConfiguration(ctx, &controllerpb.ConfigRequest{StewardId: "dev-no-dna"})
+				_, effErr := svc.GetEffectiveConfiguration(ctx, "tenant-n", "dev-no-dna")
+				if slices.Contains(served, name) {
+					require.NoError(t, err)
+					assert.Equal(t, NoConfigurationMessage, resp.Status.Message)
+					assert.NoError(t, effErr)
+					return
+				}
+				assert.ErrorIs(t, err, errStewardDNAUnknown)
+				assert.Nil(t, resp)
+				assert.ErrorIs(t, effErr, errStewardDNAUnknown)
+			})
+		}
+	}
+}
+
+// noPolicyDirStore answers a list of cluster policies as the store of a git-sourced tenant
+// whose repository has no cluster-policies directory.
+type noPolicyDirStore struct{ cfgconfig.ConfigStore }
+
+func (s noPolicyDirStore) ListConfigs(ctx context.Context, filter *cfgconfig.ConfigFilter) ([]*cfgconfig.ConfigEntry, error) {
+	_, err := os.OpenRoot(filepath.Join(os.TempDir(), "cfgms-no-such-directory"))
+	return nil, fmt.Errorf("open config search root: %w", err)
+}
+
+func TestMemberClustersChecked_NoPolicyDirectoryIsNoPolicy(t *testing.T) {
+	ctx := ctxkeys.WithSystem(context.Background())
+	sm := pkgtesting.SetupTestStorage(t)
+	require.NoError(t, sm.GetStewardStore().RegisterSteward(ctx,
+		&business.StewardRecord{ID: "dev-no-dna", TenantID: "tenant-n", Status: business.StewardStatusActive}))
+	node := NewControllerService(logging.NewNoopLogger())
+	node.SetStewardStore(sm.GetStewardStore())
+	clusters, err := (&clusterRegistryAdapter{controllerSvc: node, configStore: noPolicyDirStore{sm.GetConfigStore()}}).MemberClustersChecked(ctx, "dev-no-dna")
+	require.NoError(t, err)
+	assert.Empty(t, clusters)
+}
+
+// A record that names no tenant does not say whose configuration the steward gets.
+func TestGetConfiguration_StewardWithoutEntry_RecordWithoutTenant(t *testing.T) {
+	f := newRecordOnlyFixture(t)
+	require.NoError(t, f.records.RegisterSteward(ctxkeys.WithSystem(context.Background()),
+		&business.StewardRecord{ID: "dev-no-tenant", Status: business.StewardStatusActive}))
+	resp, err := f.svc.GetConfiguration(ctxkeys.WithSystem(context.Background()), &controllerpb.ConfigRequest{StewardId: "dev-no-tenant"})
+	require.NoError(t, err)
+	assert.Equal(t, commonpb.Status_NOT_FOUND, resp.Status.Code)
+	_, known, err := f.svc.controllerSvc.configurationSteward(context.Background(), "dev-no-tenant")
+	require.NoError(t, err)
+	assert.False(t, known)
+}
+
+func TestGetConfiguration_StewardWithNeitherEntryNorRecord(t *testing.T) {
+	f := newRecordOnlyFixture(t)
+	resp, err := f.svc.GetConfiguration(tenantScopeCtx("child"), &controllerpb.ConfigRequest{StewardId: "dev-nowhere"})
+	require.NoError(t, err)
+	assert.Equal(t, commonpb.Status_NOT_FOUND, resp.Status.Code)
+	assert.Equal(t, "Steward not found", resp.Status.Message)
+}
+
+// TestConfigurationReadContext_ResolvesUnderTheStewardsTenant: an ancestor's read resolves
+// confined to the steward's tenant, not under an unrestricted context.
+func TestConfigurationReadContext_ResolvesUnderTheStewardsTenant(t *testing.T) {
+	svc, _ := newAncestorReadService(t)
+
+	readCtx, reqTenant, denied := svc.configurationReadContext(tenantScopeCtx("parent"), "child")
+	require.False(t, denied)
+	assert.Equal(t, "parent", reqTenant)
+	tenant, unrestricted, ok := ctxkeys.TenantRestriction(readCtx)
+	assert.True(t, ok)
+	assert.False(t, unrestricted)
+	assert.Equal(t, "child", tenant)
+}
+
 // TestFlattenDNAFragments_SelectorRelevantKeys verifies that the selector-relevant
 // keys used by MatchingRoleFragments (os, arch, runtime_os) are correctly extracted
 // from DNA fragments. This is the required AC test for the FlattenDNAFragments helper
@@ -783,4 +1221,125 @@ func TestGetConfiguration_CascadeFaultOnTenantRecord_FailsClosed(t *testing.T) {
 	require.NotNil(t, resp)
 	assert.Equal(t, commonpb.Status_NOT_FOUND, resp.Status.Code)
 	assert.Equal(t, NoConfigurationMessage, resp.Status.Message)
+}
+
+// TestStoredRoleSelector_RepeatedTerm: a stored role config whose selector repeats a
+// single-value term applies to no steward, not even one that matches every value of it,
+// and is logged; the other stored roles of the tenant still apply.
+func TestStoredRoleSelector_RepeatedTerm(t *testing.T) {
+	ctx := ctxkeys.WithSystem(context.Background())
+	logger := logging.NewNoopLogger()
+	sm := pkgtesting.SetupTestStorage(t)
+	require.NoError(t, sm.GetTenantStore().CreateTenant(ctx,
+		&business.TenantData{ID: "msp-a", Name: "MSP A", Status: business.TenantStatusActive}))
+	controllerSvc := NewControllerService(logger)
+	reg, err := controllerSvc.AcceptRegistration(context.WithValue(ctx, ctxkeys.TenantID, "msp-a"), &controllerpb.RegisterRequest{
+		InitialDna: makeTestDNA("web-01", map[string]string{"os": "linux", "hostname": "web-01"}),
+	})
+	require.NoError(t, err)
+
+	rec := &errorRecordingLogger{Logger: logger}
+	svc := NewConfigurationServiceV2(rec, sm, controllerSvc)
+	require.NoError(t, svc.SetConfiguration(ctx, "msp-a", reg.StewardId, &stewardtypes.StewardConfig{
+		Steward: stewardtypes.StewardSettings{ID: reg.StewardId},
+		Modules: map[string]string{"file": "file"},
+	}))
+	roles := []struct {
+		role, selector string
+		applies        bool
+	}{
+		{"a-single-os", "os:linux", true},
+		{"b-last-value", "os:windows os:linux", false},
+		{"c-equal-values", "name:web-01 name:web-01", false},
+		{"d-spaced-path", "msp-a / name:web-01", false},
+		{"e-single-name", "name:web-01", true},
+	}
+	for _, r := range roles {
+		storeRoleConfig(t, sm.GetConfigStore(), "msp-a", r.role, r.selector, stewardtypes.StewardConfig{
+			Resources: []stewardtypes.ResourceConfig{{Name: r.role + "-file", Module: "file"}},
+		})
+	}
+
+	eff, err := svc.GetEffectiveConfiguration(ctx, "msp-a", reg.StewardId)
+	require.NoError(t, err, "a role whose selector does not parse must not fail resolution")
+	resolved := make(map[string]bool)
+	for _, r := range eff.Config.Resources {
+		resolved[r.Name] = true
+	}
+	for _, r := range roles {
+		assert.Equal(t, r.applies, resolved[r.role+"-file"], "resolved configuration, selector %q", r.selector)
+		warned := slices.ContainsFunc(rec.lines, func(line string) bool {
+			return strings.Contains(line, "skipping role config with unparseable selector") && strings.Contains(line, r.role)
+		})
+		assert.Equal(t, !r.applies, warned, "skip warning for %q", r.role)
+		matches, err := controllerSvc.StewardMatchesSelector(ctx, reg.StewardId, r.selector)
+		assert.Equal(t, r.applies, matches, "StewardMatchesSelector, selector %q", r.selector)
+		assert.Equal(t, r.applies, err == nil, "StewardMatchesSelector error, selector %q: %v", r.selector, err)
+	}
+}
+
+// TestStoredRoleSelector_TenantPath: a stored role config whose selector names a tenant
+// other than the role's own applies to no steward, while a role without a path and a
+// role whose path ends in its own tenant still apply.
+func TestStoredRoleSelector_TenantPath(t *testing.T) {
+	ctx := ctxkeys.WithSystem(context.Background())
+	logger := logging.NewNoopLogger()
+	sm := pkgtesting.SetupTestStorage(t)
+
+	require.NoError(t, sm.GetTenantStore().CreateTenant(ctx,
+		&business.TenantData{ID: "msp-a", Name: "MSP A", Status: business.TenantStatusActive}))
+	require.NoError(t, sm.GetTenantStore().CreateTenant(ctx,
+		&business.TenantData{ID: "client-1", Name: "Client 1", ParentID: "msp-a", Status: business.TenantStatusActive}))
+
+	controllerSvc := NewControllerService(logger)
+	reg, err := controllerSvc.AcceptRegistration(context.WithValue(ctx, ctxkeys.TenantID, "msp-a"), &controllerpb.RegisterRequest{
+		InitialDna: makeTestDNA("web-01", map[string]string{"os": "linux", "hostname": "web-01"}),
+	})
+	require.NoError(t, err)
+	stewardID := reg.StewardId
+
+	cases := []struct {
+		role, selector string
+		applies        bool
+	}{
+		{"no-path", "os:linux", true},
+		{"own-tenant", "msp-a/os:linux", true},
+		{"own-tenant-deep", `root\msp-a\os:linux`, true},
+		{"child-slash", "msp-a/client-1/os:linux", false},
+		{"child-backslash", `msp-a\client-1\os:linux`, false},
+		{"other-tenant", "msp-b/os:linux", false},
+		{"suffix-of-own-tenant", "x-msp-a/os:linux", false},
+		{"empty-last-segment", "msp-a//os:linux", false},
+		{"child-unparseable-rest", "msp-a/client-1/nokey:x", false},
+	}
+
+	rec := &errorRecordingLogger{Logger: logger}
+	svc := NewConfigurationServiceV2(rec, sm, controllerSvc)
+	require.NoError(t, svc.SetConfiguration(ctx, "msp-a", stewardID, &stewardtypes.StewardConfig{
+		Steward: stewardtypes.StewardSettings{ID: stewardID},
+		Modules: map[string]string{"file": "file"},
+	}))
+	for _, tc := range cases {
+		storeRoleConfig(t, sm.GetConfigStore(), "msp-a", tc.role, tc.selector, stewardtypes.StewardConfig{
+			Resources: []stewardtypes.ResourceConfig{{Name: tc.role + "-file", Module: "file"}},
+		})
+	}
+
+	eff, err := svc.GetEffectiveConfiguration(ctx, "msp-a", stewardID)
+	require.NoError(t, err, "a role that names another tenant must not fail resolution")
+	resolved := make(map[string]bool)
+	for _, r := range eff.Config.Resources {
+		resolved[r.Name] = true
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.role, func(t *testing.T) {
+			assert.Equal(t, tc.applies, resolved[tc.role+"-file"], "resolved configuration, selector %q", tc.selector)
+			matches, err := controllerSvc.StewardMatchesSelector(ctx, stewardID, tc.selector)
+			require.NoError(t, err)
+			assert.Equal(t, tc.applies, matches, "StewardMatchesSelector, selector %q", tc.selector)
+			warning := "role adapter: skipping role config whose selector names another tenant" + "name" + tc.role
+			assert.Equal(t, !tc.applies, slices.Contains(rec.lines, warning), "skip warning for %q", tc.role)
+		})
+	}
 }

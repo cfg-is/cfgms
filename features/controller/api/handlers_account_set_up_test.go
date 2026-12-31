@@ -238,14 +238,19 @@ func roleRevokeFixture(t *testing.T) *setUpFixture {
 	f := newSetUpFixture(t)
 	createRoleForTenant(t, f.server, tsMSPA, "role-ops", "Ops")
 	ctx := rbac.WithSensitiveOperationJustification(context.Background(), "test: role for revoke-set-up")
+	// alice and bob were created through the API, so each has a user subject. Bob's is
+	// replaced by a service subject carrying his account id.
+	_, err := f.server.rbacService.DeleteSubject(ctx, &controller.DeleteSubjectRequest{SubjectId: f.bob.ID})
+	require.NoError(t, err)
 	for id, typ := range map[string]common.SubjectType{
-		f.alice.ID:               common.SubjectType_SUBJECT_TYPE_USER,
 		"subject-not-an-account": common.SubjectType_SUBJECT_TYPE_USER,
 		f.bob.ID:                 common.SubjectType_SUBJECT_TYPE_SERVICE,
 	} {
-		_, err := f.server.rbacService.CreateSubject(ctx, &controller.CreateSubjectRequest{
+		_, err = f.server.rbacService.CreateSubject(ctx, &controller.CreateSubjectRequest{
 			Subject: &common.Subject{Id: id, DisplayName: id, TenantId: tsMSPA, Type: typ}})
 		require.NoError(t, err)
+	}
+	for _, id := range []string{f.alice.ID, "subject-not-an-account", f.bob.ID} {
 		_, err = f.server.rbacService.AssignRole(ctx, &controller.AssignRoleRequest{
 			Assignment: &common.RoleAssignment{SubjectId: id, RoleId: "role-ops", TenantId: tsMSPA}})
 		require.NoError(t, err)

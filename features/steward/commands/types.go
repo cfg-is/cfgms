@@ -50,3 +50,32 @@ var (
 	// configured maxParamsBytes limit.
 	ErrParamsTooLarge = errors.New("command params too large")
 )
+
+// SignatureCheckError is returned when a command's signature verifies against no
+// certificate the handler trusts. It matches ErrUnauthenticatedCommand. No other
+// refusal has this type: a missing signature, a stamped v1 command and the script
+// and operator signature checks can never succeed against a newer certificate set.
+type SignatureCheckError struct {
+	cause       error
+	handler     *Handler
+	verifierGen uint64 // the generation of the verifier the check used
+}
+
+func (e *SignatureCheckError) Error() string {
+	return fmt.Sprintf("%v: %v", ErrUnauthenticatedCommand, e.cause)
+}
+
+// Unwrap returns ErrUnauthenticatedCommand and the verifier's own error.
+func (e *SignatureCheckError) Unwrap() []error {
+	return []error{ErrUnauthenticatedCommand, e.cause}
+}
+
+// SigningPush reports whether a second check can have another result: verifierChanged
+// is true when the handler's verifier was replaced after the failed check read it, and
+// inProgress is closed when the signing certificate pushes now being applied have
+// ended. inProgress is nil when there are none.
+func (e *SignatureCheckError) SigningPush() (inProgress <-chan struct{}, verifierChanged bool) {
+	e.handler.mu.RLock()
+	defer e.handler.mu.RUnlock()
+	return e.handler.signingPushesEnded, e.handler.verifierGen != e.verifierGen
+}

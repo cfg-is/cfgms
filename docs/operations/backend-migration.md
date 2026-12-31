@@ -115,6 +115,15 @@ The acknowledged kinds and their source counts appear in `MigrationReport.Skippe
 The default path (without the option) always fails when the destination cannot accept a
 kind — there is no way to reach a silent drop accidentally.
 
+### Records that need the secrets provider
+
+The configuration of a workflow trigger is copied as it is stored, encrypted with a key
+that the secrets provider holds (see
+[Trigger Configuration at Rest](../architecture/controller-operating-model.md#trigger-configuration-at-rest)).
+When the controller also changes its secrets provider, run
+`cfg migrate --provider secrets` in the same cutover, before the controller starts. Without
+that key the migrated triggers do not open and do not fire.
+
 ### Environment variables
 
 `cfg migrate --provider storage` and `cfg migrate --provider blob` read their

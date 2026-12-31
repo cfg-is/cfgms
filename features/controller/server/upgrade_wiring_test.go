@@ -49,7 +49,15 @@ type upgradeNoCreatorSQLite struct {
 }
 
 func (p upgradeNoCreatorSQLite) OpenBusinessStores(path string) (*interfaces.BusinessStoreBundle, error) {
-	return p.opener.OpenBusinessStores(path)
+	bundle, err := p.opener.OpenBusinessStores(path)
+	if err != nil {
+		return nil, err
+	}
+	// The real bundle carries the upgrade and batch job stores on its shared
+	// handle; a provider without them supplies neither (Issues #5977, #6568).
+	bundle.Upgrade = nil
+	bundle.BatchJob = nil
+	return bundle, nil
 }
 
 // installSQLiteWithoutOptionalStoreCreators swaps the registered sqlite provider

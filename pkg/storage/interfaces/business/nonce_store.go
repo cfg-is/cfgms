@@ -27,4 +27,21 @@ type NonceStore interface {
 	// no live entry exists, whether because none was ever stored, it expired,
 	// or it was already consumed.
 	GetAndConsumeNonce(ctx context.Context, key string) (entry []byte, found bool, err error)
+
+	// RemoveNoncesExpiredBefore deletes the entries that expired before the given
+	// time and returns how many it deleted. Entries that expired are never returned,
+	// but only this call removes those nobody asks for again. Any number of nodes may
+	// call it at the same time.
+	RemoveNoncesExpiredBefore(ctx context.Context, before time.Time) (removed int64, err error)
+}
+
+// SealedNonceStore is implemented by a NonceStore that nodes of an earlier version may
+// share, which do not read encrypted entries.
+type SealedNonceStore interface {
+	NonceStore
+
+	// SealedNoncesAllowed reports whether every live node reads encrypted entries.
+	// The answer can change back when an older node joins again; an entry it cannot
+	// read is then refused there.
+	SealedNoncesAllowed(ctx context.Context) (bool, error)
 }

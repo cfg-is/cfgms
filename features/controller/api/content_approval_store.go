@@ -224,48 +224,216 @@ func (s *ContentApprovalStore) SetMode(ctx context.Context, tenantID string, kin
 	return s.write(ctx, modeKey(tenantID, kind), data, actor, rec.SetAt, contentApprovalSource)
 }
 
-// PutApproval records an approval. The record is immutable: storing the same
-// (owner, kind, id, version, hash) again keeps the first record.
+// PutApproval records an approval when none is stored for its (owner, kind, id,
+// version, hash): a stored record is kept as it is. It is PlanApproval with every record
+// counting, then StoreApprovalIfUnchanged; nothing is audited.
 func (s *ContentApprovalStore) PutApproval(ctx context.Context, a ContentApproval) error {
-	switch {
-	case a.TenantID == "", a.ContentID == "", a.Version == "", a.ContentHash == "", a.ApprovedBy == "":
-		return errors.New("content approval store: tenant, content id, version, hash and approver are required")
-	case !a.Kind.Valid():
-		return fmt.Errorf("content approval store: unknown library kind %q", string(a.Kind))
-	case !a.Method.Valid():
-		return fmt.Errorf("content approval store: unknown approval method %q", string(a.Method))
+	plan, err := s.PlanApproval(ctx, a, func(context.Context, *ContentApproval) (bool, error) { return true, nil })
+	if err != nil || plan.Kept {
+		return err
 	}
-	key := approvalKey(a.TenantID, a.Kind, a.ContentID, a.Version, a.ContentHash)
-	if _, err := s.store.GetConfig(ctx, key); err == nil {
-		return nil
-	} else if !errors.Is(err, cfgconfig.ErrConfigNotFound) {
-		return fmt.Errorf("content approval store: read approval: %w", err)
+	if err := s.StoreApprovalIfUnchanged(ctx, plan); err != nil && !errors.Is(err, errApprovalChanged) {
+		return err
+	}
+	return nil
+}
+
+// ApprovalPlan is what an approve decided against what was stored when it read it
+// (PlanApproval). Stored is the record to store, or with Kept the stored record that
+// still counts and is kept (nothing to write). Replaced is the stored record Stored
+// replaces (nil when none). The version is the stored entry's version when it was read
+// (0 when none): StoreApprovalIfUnchanged writes only while it is still that.
+type ApprovalPlan struct {
+	Stored   *ContentApproval
+	Replaced *ContentApproval
+	Kept     bool
+	version  int64
+}
+
+// Refusals of PlanApproval. Nothing is written.
+var (
+	// errApprovalWouldNotCount: the new approval would not count (stands).
+	errApprovalWouldNotCount = errors.New("content approval store: the new approval would not count")
+	// errApprovalSameApprover: the stored approval no longer counts and the new one is
+	// by the same person; another person must renew it.
+	errApprovalSameApprover = errors.New("content approval store: an approval that no longer counts is renewed by another person")
+)
+
+// errApprovalChanged is StoreApprovalIfUnchanged's refusal: what is stored is no longer
+// what the plan was decided on. Nothing is written.
+var errApprovalChanged = errors.New("content approval store: the stored approval changed before the write")
+
+// PlanApproval decides an approve of a against what is stored for its (owner, kind, id,
+// version, hash), and writes nothing. An approval that would not count (stands) is
+// refused with errApprovalWouldNotCount before the stored approval is read. Then:
+//   - none stored: a is to be stored;
+//   - a stored record that stands is kept (Kept): a second approver never replaces an
+//     approval that still counts;
+//   - a stored record that no longer stands is to be replaced by a, unless a is by the
+//     same person (errApprovalSameApprover).
+//
+// a's ApprovedAt is the store's time when zero. The caller audits the plan and then
+// writes it with StoreApprovalIfUnchanged, which writes only while the stored record is
+// still the one the plan was decided on.
+func (s *ContentApprovalStore) PlanApproval(ctx context.Context, a ContentApproval,
+	stands func(context.Context, *ContentApproval) (bool, error)) (ApprovalPlan, error) {
+	if err := a.validate(); err != nil {
+		return ApprovalPlan{}, err
 	}
 	if a.ApprovedAt.IsZero() {
 		a.ApprovedAt = s.now()
 	}
+	if ok, err := stands(ctx, &a); err != nil {
+		return ApprovalPlan{}, fmt.Errorf("content approval store: decide the new approval: %w", err)
+	} else if !ok {
+		return ApprovalPlan{}, errApprovalWouldNotCount
+	}
+	prior, version, err := s.storedApproval(ctx, &a)
+	if err != nil {
+		return ApprovalPlan{}, err
+	}
+	plan := ApprovalPlan{Stored: &a, Replaced: prior, version: version}
+	if prior == nil {
+		return plan, nil
+	}
+	ok, err := stands(ctx, prior)
+	if err != nil {
+		return ApprovalPlan{}, fmt.Errorf("content approval store: decide the stored approval: %w", err)
+	}
+	if ok {
+		return ApprovalPlan{Stored: prior, Kept: true, version: plan.version}, nil
+	}
+	if prior.ApprovedBy == a.ApprovedBy {
+		return ApprovalPlan{}, errApprovalSameApprover
+	}
+	return plan, nil
+}
+
+// storedApproval is the record stored for a's (owner, kind, id, version, hash) (nil when
+// none) and its entry's version.
+func (s *ContentApprovalStore) storedApproval(ctx context.Context, a *ContentApproval) (*ContentApproval, int64, error) {
+	entry, err := s.store.GetConfig(ctx, approvalKey(a.TenantID, a.Kind, a.ContentID, a.Version, a.ContentHash))
+	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
+		entry, err = nil, nil
+	}
+	if err != nil {
+		return nil, 0, fmt.Errorf("content approval store: read approval: %w", err)
+	}
+	prior, err := a.lookup().storedRecord(entry)
+	if err != nil {
+		return nil, 0, err
+	}
+	return prior, entryVersion(entry), nil
+}
+
+// StoreApprovalIfUnchanged writes plan's record in one conditional write: only while the
+// entry stored is still the one plan was decided on (its version, and the record it
+// holds). Otherwise it is errApprovalChanged and nothing is written; the decision is
+// never made again here. On a compare-and-swap store a lost swap re-reads once more only
+// to find the entry changed. A kept plan writes nothing.
+func (s *ContentApprovalStore) StoreApprovalIfUnchanged(ctx context.Context, plan ApprovalPlan) error {
+	if plan.Kept || plan.Stored == nil {
+		return nil
+	}
+	a := plan.Stored
 	data, err := json.Marshal(a)
 	if err != nil {
 		return fmt.Errorf("content approval store: encode approval: %w", err)
 	}
-	return s.write(ctx, key, data, a.ApprovedBy, a.ApprovedAt, contentApprovalSource)
+	l := a.lookup()
+	key := approvalKey(a.TenantID, a.Kind, a.ContentID, a.Version, a.ContentHash)
+	return cfgconfig.AtomicUpdate(ctx, s.store, key, func(current *cfgconfig.ConfigEntry) (*cfgconfig.ConfigEntry, error) {
+		if entryVersion(current) != plan.version {
+			return nil, errApprovalChanged
+		}
+		rec, err := l.storedRecord(current)
+		if err != nil {
+			return nil, err
+		}
+		if !sameApproval(rec, plan.Replaced) {
+			return nil, errApprovalChanged
+		}
+		return storeEntry(key, data, a.ApprovedBy, a.ApprovedAt, contentApprovalSource), nil
+	})
+}
+
+// entryVersion is e's version, 0 for no entry.
+func entryVersion(e *cfgconfig.ConfigEntry) int64 {
+	if e == nil {
+		return 0
+	}
+	return e.Version
+}
+
+// sameApproval reports whether a and b are the same stored record.
+func sameApproval(a, b *ContentApproval) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.TenantID == b.TenantID && a.Kind == b.Kind && a.ContentID == b.ContentID && a.Version == b.Version &&
+		a.ContentHash == b.ContentHash && a.ApprovedBy == b.ApprovedBy && a.ApprovedAt.Equal(b.ApprovedAt) && a.Method == b.Method
+}
+
+// lookup is the tuple a is stored under.
+func (a *ContentApproval) lookup() approvalLookup {
+	return approvalLookup{tenant: a.TenantID, id: a.ContentID, version: a.Version, hash: a.ContentHash, kind: a.Kind}
+}
+
+// validate refuses an approval missing a part of its tuple or its approver, or with an
+// unknown kind or method.
+func (a *ContentApproval) validate() error {
+	switch {
+	case a.TenantID == "", a.ContentID == "", a.Version == "", a.ContentHash == "", a.ApprovedBy == "":
+		return errors.New("content approval store: tenant, content id, version, hash and approver are required")
+	case !a.Kind.Valid():
+		// The record holds the approver's principal ID; an error of it never quotes its
+		// fields, so it may be logged (approvalLogFields).
+		return errors.New("content approval store: unknown library kind")
+	case !a.Method.Valid():
+		return errors.New("content approval store: unknown approval method")
+	}
+	return nil
+}
+
+// storedRecord is the approval record entry holds for this tuple, read as GetApproval
+// reads it: nil for no entry, an entry another source wrote, or a record that does not
+// carry exactly this tuple.
+func (l approvalLookup) storedRecord(entry *cfgconfig.ConfigEntry) (*ContentApproval, error) {
+	if entry == nil || entry.Source != contentApprovalSource {
+		return nil, nil
+	}
+	a, err := decodeApproval(entry)
+	if err != nil || !l.matches(a) {
+		return nil, err
+	}
+	return a, nil
 }
 
 // DeleteApproval withdraws the approval for the owner tenant, kind, id, version
 // and approval hash. It reports whether a record existed; withdrawing an absent
-// approval changes nothing.
+// approval changes nothing. The read and the delete are one step under the same per-key
+// lock or compare-and-swap as the approval writes (cfgconfig.AtomicDelete), so a
+// withdrawal never interleaves with an approval write; one that lands after an approve
+// decided makes that approve's write fail (StoreApprovalIfUnchanged).
 func (s *ContentApprovalStore) DeleteApproval(ctx context.Context, ownerTenant string, kind LibraryKind, id, version, hash string) (bool, error) {
-	existing, err := s.GetApproval(ctx, ownerTenant, kind, id, version, hash)
-	if err != nil {
-		return false, err
-	}
-	if existing == nil {
+	l := approvalLookup{tenant: ownerTenant, id: id, version: version, hash: hash, kind: kind}
+	if !l.complete() {
 		return false, nil
 	}
-	if err := s.store.DeleteConfig(ctx, approvalKey(ownerTenant, kind, id, version, hash)); err != nil {
-		if errors.Is(err, cfgconfig.ErrConfigNotFound) {
-			return false, nil
+	err := cfgconfig.AtomicDelete(ctx, s.store, approvalKey(ownerTenant, kind, id, version, hash), func(current *cfgconfig.ConfigEntry) error {
+		rec, err := l.storedRecord(current)
+		if err != nil {
+			return err
 		}
+		if rec == nil {
+			return cfgconfig.ErrConfigNotFound
+		}
+		return nil
+	})
+	if errors.Is(err, cfgconfig.ErrConfigNotFound) {
+		return false, nil
+	}
+	if err != nil {
 		return false, fmt.Errorf("content approval store: delete approval: %w", err)
 	}
 	return true, nil
@@ -345,7 +513,12 @@ func decodeApproval(e *cfgconfig.ConfigEntry) (*ContentApproval, error) {
 }
 
 func (s *ContentApprovalStore) write(ctx context.Context, key *cfgconfig.ConfigKey, data []byte, actor string, at time.Time, source string) error {
-	return s.store.StoreConfig(ctx, &cfgconfig.ConfigEntry{
+	return s.store.StoreConfig(ctx, storeEntry(key, data, actor, at, source))
+}
+
+// storeEntry is the config entry the store writes data in under key.
+func storeEntry(key *cfgconfig.ConfigKey, data []byte, actor string, at time.Time, source string) *cfgconfig.ConfigEntry {
+	return &cfgconfig.ConfigEntry{
 		Key:       key,
 		Data:      data,
 		Format:    cfgconfig.ConfigFormatJSON,
@@ -353,7 +526,7 @@ func (s *ContentApprovalStore) write(ctx context.Context, key *cfgconfig.ConfigK
 		UpdatedAt: at,
 		UpdatedBy: actor,
 		Source:    source,
-	})
+	}
 }
 
 // ScriptPublication records that a person published one script version with a tap

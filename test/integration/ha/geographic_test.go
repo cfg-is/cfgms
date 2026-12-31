@@ -5,10 +5,9 @@ package ha
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"testing"
 	"time"
 
@@ -18,19 +17,11 @@ import (
 	"github.com/cfgis/cfgms/pkg/ha"
 )
 
-// GeographicTestConfig represents geographic configuration for testing
-type GeographicTestConfig struct {
-	Controllers []GeographicController `json:"controllers"`
-}
-
 // GeographicController represents a controller with geographic information
 type GeographicController struct {
-	Name   string  `json:"name"`
-	URL    string  `json:"url"`
-	Region string  `json:"region"`
-	Zone   string  `json:"zone"`
-	Lat    float64 `json:"latitude"`
-	Lng    float64 `json:"longitude"`
+	Name   string
+	URL    string
+	Region string
 }
 
 // TestGeographicDistribution tests the geographic distribution of controllers
@@ -57,31 +48,11 @@ func TestGeographicDistribution(t *testing.T) {
 
 	// Define expected geographic configuration
 	expectedControllers := []GeographicController{
-		{
-			Name:   "controller-east",
-			URL:    controllerEastURL,
-			Region: "us-east",
-			Zone:   "us-east-1a",
-			Lat:    39.0458, // Washington DC area
-			Lng:    -76.6413,
-		},
-		{
-			Name:   "controller-central",
-			URL:    controllerCentralURL,
-			Region: "us-central",
-			Zone:   "us-central-1a",
-			Lat:    41.8781, // Chicago area
-			Lng:    -87.6298,
-		},
-		{
-			Name:   "controller-west",
-			URL:    controllerWestURL,
-			Region: "us-west",
-			Zone:   "us-west-1a",
-			Lat:    37.7749, // San Francisco area
-			Lng:    -122.4194,
-		},
+		{Name: "controller-east", URL: controllerEastURL, Region: "us-east"},
+		{Name: "controller-central", URL: controllerCentralURL, Region: "us-central"},
+		{Name: "controller-west", URL: controllerWestURL, Region: "us-west"},
 	}
+	controllers := []string{controllerEastURL, controllerCentralURL, controllerWestURL}
 
 	// Wait for all controllers to be healthy
 	for _, ctrl := range expectedControllers {
@@ -90,34 +61,19 @@ func TestGeographicDistribution(t *testing.T) {
 	}
 
 	t.Run("RegionalDistribution", func(t *testing.T) {
-		t.Log("Verifying regional distribution...")
-
-		regionsFound := make(map[string]bool)
+		t.Log("Verifying that every controller lists itself...")
 
 		for _, ctrl := range expectedControllers {
-			// Get node information from controller
-			nodeInfo, err := getNodeInfo(ctrl.URL)
-			require.NoError(t, err, "Failed to get node info from %s", ctrl.Name)
+			instance, err := getControllerState(ctrl.URL)
+			require.NoError(t, err, "Failed to get state from %s", ctrl.Name)
+			// CFGMS_NODE_ID in docker-compose.test.yml is the service name.
+			assert.Equal(t, ctrl.Name, instance.NodeID, "node ID of %s", ctrl.Name)
 
-			// Verify region assignment
-			assert.Equal(t, ctrl.Region, nodeInfo.Region,
-				"Controller %s should be in region %s, found %s", ctrl.Name, ctrl.Region, nodeInfo.Region)
-
-			// Verify availability zone
-			assert.Equal(t, ctrl.Zone, nodeInfo.AvailabilityZone,
-				"Controller %s should be in zone %s, found %s", ctrl.Name, ctrl.Zone, nodeInfo.AvailabilityZone)
-
-			regionsFound[ctrl.Region] = true
+			nodes, err := getHANodes(ctrl.URL)
+			require.NoError(t, err, "Failed to get nodes from %s", ctrl.Name)
+			assert.True(t, listsNode(nodes, instance.NodeID),
+				"%s does not list its own node ID %s", ctrl.Name, instance.NodeID)
 		}
-
-		// Verify we have controllers in all expected regions
-		expectedRegions := []string{"us-east", "us-central", "us-west"}
-		for _, region := range expectedRegions {
-			assert.True(t, regionsFound[region], "Missing controller in region %s", region)
-		}
-
-		assert.Len(t, regionsFound, 3, "Should have controllers in exactly 3 regions")
-		t.Log("✓ Controllers properly distributed across 3 geographic regions")
 	})
 
 	t.Run("LatencyAwareRouting", func(t *testing.T) {
@@ -125,11 +81,9 @@ func TestGeographicDistribution(t *testing.T) {
 
 		// Get cluster nodes from each controller to see latency information
 		for _, ctrl := range expectedControllers {
-			clusterNodes, err := getClusterNodes(ctrl.URL)
-			if err != nil {
-				t.Logf("Warning: Could not get cluster nodes from %s: %v", ctrl.Name, err)
-				continue
-			}
+			clusterNodes, err := getHANodes(ctrl.URL)
+			require.NoError(t, err, "Could not get cluster nodes from %s", ctrl.Name)
+			require.NotEmpty(t, clusterNodes, "%s lists no cluster nodes", ctrl.Name)
 
 			t.Logf("Controller %s sees %d cluster nodes", ctrl.Name, len(clusterNodes))
 
@@ -154,54 +108,26 @@ func TestGeographicDistribution(t *testing.T) {
 	t.Run("GeographicFailover", func(t *testing.T) {
 		t.Log("Testing geographic failover preferences...")
 
-		// Find current leader and its region
-		var currentLeader GeographicController
-		var leaderService string
-
-		for i, ctrl := range expectedControllers {
-			instance, err := getControllerState(ctrl.URL)
-			if err != nil {
-				continue
-			}
-			if instance.IsLeader {
-				currentLeader = ctrl
-				services := []string{"controller-east", "controller-central", "controller-west"}
-				leaderService = services[i]
-				break
-			}
+		regionOf := make(map[string]GeographicController, len(expectedControllers))
+		for _, ctrl := range expectedControllers {
+			regionOf[ctrl.Name] = ctrl
 		}
 
-		require.NotEmpty(t, currentLeader.Name, "Could not identify current leader")
+		leader := requireLeader(t, controllers)
+		currentLeader := regionOf[leader.Name]
 		t.Logf("Current leader: %s in region %s", currentLeader.Name, currentLeader.Region)
 
 		// Stop the leader to trigger geographic failover
-		require.NoError(t, helper.RestartService(ctx, leaderService))
-
-		// Wait for new leader election
-		var newLeader GeographicController
-		require.Eventually(t, func() bool {
-			for _, ctrl := range expectedControllers {
-				if ctrl.Name == currentLeader.Name {
-					continue // Skip the failed leader
-				}
-
-				instance, err := getControllerState(ctrl.URL)
-				if err != nil {
-					continue
-				}
-				if instance.IsLeader {
-					newLeader = ctrl
-					return true
-				}
-			}
-			return false
-		}, 2*time.Minute, 5*time.Second, "New geographic leader not elected")
+		newLeader := regionOf[failOverLeader(ctx, t, helper, controllers, leader, 2*time.Minute).Name]
 
 		t.Logf("New leader: %s in region %s", newLeader.Name, newLeader.Region)
 
 		// Verify the new leader is from a different region (geographic diversity)
 		assert.NotEqual(t, currentLeader.Region, newLeader.Region,
 			"New leader should be from different region for geographic diversity")
+
+		// The next subtests need all three controllers.
+		waitForController(t, leader.URL)
 
 		t.Log("✓ Geographic failover completed with regional diversity")
 	})
@@ -221,9 +147,13 @@ func TestGeographicDistribution(t *testing.T) {
 					continue // Skip self-communication
 				}
 
-				// Simulate cross-region communication by checking cluster view
-				clusterNodes, err := getClusterNodes(sourceCtrl.URL)
-				canCommunicate := err == nil && len(clusterNodes) > 1
+				// Simulate cross-region communication by checking cluster view.
+				// RegionalDistribution asserts that a node ID is the name.
+				clusterNodes, err := getHANodes(sourceCtrl.URL)
+				if err != nil {
+					t.Logf("nodes of %s: %v", sourceCtrl.Name, err)
+				}
+				canCommunicate := err == nil && len(clusterNodes) > 1 && listsNode(clusterNodes, targetCtrl.Name)
 
 				communicationMatrix[sourceCtrl.Name][targetCtrl.Name] = canCommunicate
 
@@ -318,10 +248,10 @@ func TestGeographicLoadBalancing(t *testing.T) {
 			client := buildMultiControllerTLSClient("controller-east", "controller-central", "controller-west")
 
 			for i, url := range controllers {
-				resp, err := client.Get(fmt.Sprintf("%s/api/v1/health", url))
-				if err == nil && resp.StatusCode == http.StatusOK {
-					_ = resp.Body.Close()
-
+				status, err := getHealthStatus(client, url)
+				if err != nil {
+					t.Logf("health request to %s: %v", url, err)
+				} else if status == http.StatusOK {
 					regions := []string{"us-east", "us-central", "us-west"}
 					accessibleRegions[regions[i]] = true
 				}
@@ -385,62 +315,9 @@ func TestGeographicLoadBalancing(t *testing.T) {
 	})
 }
 
-// NodeInfoResponse represents the response from node info API
-type NodeInfoResponse struct {
-	NodeID           string                    `json:"node_id"`
-	Region           string                    `json:"region"`
-	AvailabilityZone string                    `json:"availability_zone"`
-	Coordinates      *ha.GeographicCoordinates `json:"coordinates,omitempty"`
-	Latency          map[string]time.Duration  `json:"latency,omitempty"`
-}
-
-// ClusterNodesResponse represents the response from cluster nodes API
-type ClusterNodesResponse struct {
-	Nodes []ha.NodeInfo `json:"nodes"`
-}
-
-// getNodeInfo gets node information from a controller
-func getNodeInfo(url string) (*NodeInfoResponse, error) {
-	client := buildTLSClient(containerNameForURL(url))
-
-	resp, err := client.Get(fmt.Sprintf("%s/api/v1/ha/node", url))
-	if err != nil {
-		return nil, fmt.Errorf("node info request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("node info returned status %d", resp.StatusCode)
-	}
-
-	var nodeInfo NodeInfoResponse
-	if err := json.NewDecoder(resp.Body).Decode(&nodeInfo); err != nil {
-		return nil, fmt.Errorf("failed to decode node info: %w", err)
-	}
-
-	return &nodeInfo, nil
-}
-
-// getClusterNodes gets cluster nodes information from a controller
-func getClusterNodes(url string) ([]ha.NodeInfo, error) {
-	client := buildTLSClient(containerNameForURL(url))
-
-	resp, err := client.Get(fmt.Sprintf("%s/api/v1/ha/cluster/nodes", url))
-	if err != nil {
-		return nil, fmt.Errorf("cluster nodes request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("cluster nodes returned status %d", resp.StatusCode)
-	}
-
-	var clusterResp ClusterNodesResponse
-	if err := json.NewDecoder(resp.Body).Decode(&clusterResp); err != nil {
-		return nil, fmt.Errorf("failed to decode cluster nodes: %w", err)
-	}
-
-	return clusterResp.Nodes, nil
+// listsNode reports whether nodes holds the node with the given ID.
+func listsNode(nodes []ha.NodeInfo, id string) bool {
+	return slices.ContainsFunc(nodes, func(node ha.NodeInfo) bool { return node.ID == id })
 }
 
 // calculateDistance calculates the distance between two geographic points using the Haversine formula

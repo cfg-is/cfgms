@@ -42,12 +42,19 @@ import (
 func setupCertTestServer(t *testing.T) (*Server, *cert.Manager) {
 	t.Helper()
 	setTestSecretsEnv(t)
+	certMgr := newTestCertManager(t)
+	return newCertTestServer(t, pkgtesting.SetupTestStorage(t), certMgr), certMgr
+}
 
+// newCertTestServer builds the server of setupCertTestServer on the given storage and
+// certificate manager. Servers built in one test share the secret store setTestSecretsEnv
+// names, as the nodes of a cluster do.
+func newCertTestServer(t *testing.T, storageManager *storageinterfaces.StorageManager, certMgr *cert.Manager) *Server {
+	t.Helper()
 	cfg := config.DefaultConfig()
 	cfg.Certificate.EnableCertManagement = false
 
 	logger := logging.NewNoopLogger()
-	storageManager := pkgtesting.SetupTestStorage(t)
 
 	rbacManager := rbac.NewManagerWithStorage(
 		storageManager.GetAuditStore(),
@@ -71,8 +78,6 @@ func setupCertTestServer(t *testing.T) (*Server, *cert.Manager) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = auditMgr.Stop(context.Background()) })
 
-	certMgr := newTestCertManager(t)
-
 	server, err := New(
 		cfg, logger, controllerService, configService,
 		nil, rbacService, certMgr, tenantManager, rbacManager,
@@ -93,7 +98,7 @@ func setupCertTestServer(t *testing.T) (*Server, *cert.Manager) {
 		}
 	})
 
-	return server, certMgr
+	return server
 }
 
 // TestHandleListCertificates_ReturnsRealData verifies the list endpoint returns
@@ -2867,4 +2872,107 @@ func TestRequireSigningAdmin_NoActor_Returns401(t *testing.T) {
 	rec, got, ok := gate(&Principal{ID: "signing-admin", Assurance: session.AssuranceStrong, CertSerial: "serial-1", GlobalScope: true})
 	require.True(t, ok, rec.Body.String())
 	assert.Equal(t, "signing-admin", got.ID)
+}
+
+// makeTenantRequest is makeAdminRequest for a caller scoped to one tenant.
+func makeTenantRequest(t *testing.T, tenantID, method, path, body string) *http.Request {
+	t.Helper()
+	req := makeAdminRequest(t, method, path, strings.NewReader(body))
+	principal, ok := req.Context().Value(principalContextKey).(*Principal)
+	require.True(t, ok, "makeAdminRequest must carry a principal")
+	principal.TenantID, principal.GlobalScope = tenantID, false
+	return req.WithContext(withCallerTenant(req.Context(), tenantID))
+}
+
+// provisionAs provisions through the router; an empty tenantID is a root caller.
+func provisionAs(t *testing.T, server *Server, tenantID, body string) *httptest.ResponseRecorder {
+	t.Helper()
+	const path = "/api/v1/certificates/provision"
+	req := makeAdminRequest(t, http.MethodPost, path, strings.NewReader(body))
+	if tenantID != "" {
+		req = makeTenantRequest(t, tenantID, http.MethodPost, path, body)
+	}
+	rec := httptest.NewRecorder()
+	server.router.ServeHTTP(rec, req)
+	return rec
+}
+
+func addCertSteward(t *testing.T, server *Server, id string, status business.StewardStatus) {
+	t.Helper()
+	require.NoError(t, server.stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
+		ID: id, TenantID: "client-1", Hostname: id, Platform: "linux", Arch: "amd64", Status: status,
+	}))
+}
+
+func TestHandleProvisionCertificate_StatusCheck(t *testing.T) {
+	const stewardID = "steward-status"
+	for _, change := range statusChanges {
+		for _, tc := range []struct {
+			name, caller, body string
+		}{
+			{"tenant caller", "client-1", `{"steward_id":"` + stewardID + `"}`},
+			{"root caller", "", `{"steward_id":"` + stewardID + `"}`},
+			{"root caller, common_name", "", `{"steward_id":"unused-steward","common_name":"` + stewardID + `"}`},
+		} {
+			t.Run(string(change.status)+"/"+tc.name, func(t *testing.T) {
+				server, _, _ := setupProvisionTestServer(t)
+				// A status that both routes accept.
+				addCertSteward(t, server, stewardID, business.StewardStatusTampered)
+				change.apply(t, server, stewardID)
+
+				rec := provisionAs(t, server, tc.caller, tc.body)
+
+				assert.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+				assert.Contains(t, rec.Body.String(), "STEWARD_NOT_ACTIVE")
+				assert.NotContains(t, rec.Body.String(), "PRIVATE KEY")
+				requireNoCertificate(t, rec)
+				assert.Empty(t, auditEntriesByAction(t, server, "certificate_provisioned"))
+			})
+		}
+	}
+}
+
+// TestHandleProvisionCertificate_OtherTenantSameAnswer: a caller of another tenant
+// gets one answer whatever the status of the steward is.
+func TestHandleProvisionCertificate_OtherTenantSameAnswer(t *testing.T) {
+	server, _, _ := setupProvisionTestServer(t)
+	addCertSteward(t, server, "steward-active", business.StewardStatusActive)
+	addCertSteward(t, server, "steward-gone", business.StewardStatusActive)
+	deleteSteward(t, server, "steward-gone")
+
+	answer := func(id string) (int, *APIError) {
+		rec := provisionAs(t, server, "client-2", `{"steward_id":"`+id+`"}`)
+		var resp ErrorResponse
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp), rec.Body.String())
+		return rec.Code, resp.Error
+	}
+	activeCode, activeBody := answer("steward-active")
+	goneCode, goneBody := answer("steward-gone")
+	assert.Equal(t, http.StatusForbidden, activeCode)
+	assert.Equal(t, activeCode, goneCode)
+	assert.Equal(t, activeBody, goneBody)
+}
+
+func TestHandleProvisionCertificate_RootProvisionsActiveSteward(t *testing.T) {
+	server, _, _ := setupProvisionTestServer(t)
+	addCertSteward(t, server, "steward-active", business.StewardStatusActive)
+
+	rec := provisionAs(t, server, "", `{"steward_id":"steward-active"}`)
+
+	assert.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
+}
+
+func TestHandleRevokeCertificate_AfterStatusChange(t *testing.T) {
+	server, certMgr, _ := setupProvisionTestServer(t)
+	addCertSteward(t, server, "steward-gone", business.StewardStatusActive)
+	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: "steward-gone", ValidityDays: 1})
+	require.NoError(t, err)
+	deleteSteward(t, server, "steward-gone")
+
+	rec := serveAdmin(t, server, http.MethodPost, "/api/v1/certificates/"+issued.SerialNumber+"/revoke", "")
+
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	revoked, err := certMgr.IsRevoked(issued.SerialNumber)
+	require.NoError(t, err)
+	assert.True(t, revoked)
 }

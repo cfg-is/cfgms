@@ -48,6 +48,7 @@ import (
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/tls"
+	"crypto/x509"
 	"encoding/hex"
 	"encoding/pem"
 	"errors"
@@ -311,6 +312,21 @@ func (m *Manager) GenerateClientCertificate(config *ClientCertConfig) (*Certific
 	}
 
 	return cert, nil
+}
+
+// GenerateUnstoredClientCertificate is GenerateClientCertificate for a certificate that
+// its caller makes again at each start: the certificate and its key are only returned,
+// and are not written to the certificate store.
+func (m *Manager) GenerateUnstoredClientCertificate(config *ClientCertConfig) (*Certificate, error) {
+	return m.ca.GenerateClientCertificate(config)
+}
+
+// IsSigningCA reports whether c is a certificate of the CA that signs what this Manager
+// issues. It compares the public key: with an imported intermediate that is the key of
+// the intermediate, not of the root that GetCACertificate returns. A nil Manager has no
+// signing CA.
+func (m *Manager) IsSigningCA(c *x509.Certificate) bool {
+	return m != nil && m.ca.IsSigningCA(c)
 }
 
 // SignClientCertificateRequest signs a caller-supplied public key into a client
@@ -1045,8 +1061,8 @@ func (m *Manager) ExportCertificate(serialNumber string, includePrivateKey, incl
 	}
 
 	certPEM = cert.CertificatePEM
-	if includeChain && len(cert.IssuerChainPEM) > 0 {
-		certPEM = append(append([]byte{}, certPEM...), cert.IssuerChainPEM...)
+	if includeChain {
+		certPEM = cert.ChainPEM()
 	}
 
 	if includePrivateKey && cert.PrivateKeyPEM != nil {

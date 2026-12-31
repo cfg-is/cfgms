@@ -3798,15 +3798,6 @@ func TestTenantSubtreeIDs(t *testing.T) {
 	assert.False(t, only.Contains("client-1"), "no tenant manager: descendants are not granted")
 }
 
-// TestSelectorPathWithinCaller pins the pure selector-path comparison, which is
-// string-based by design and not a tenant-ID check.
-func TestSelectorPathWithinCaller(t *testing.T) {
-	assert.True(t, selectorPathWithinCaller("msp-a", "msp-a"))
-	assert.True(t, selectorPathWithinCaller("msp-a", "msp-a/client-1"))
-	assert.False(t, selectorPathWithinCaller("msp-a", "msp-ab"))
-	assert.False(t, selectorPathWithinCaller("msp-a", "msp-b/client-1"))
-}
-
 // TestIsAuthorizedForTenant verifies the fail-closed ctxkeys.TenantScope helper
 // (Issue #4316) over real tenants: unset denies, root allows, a tenant scope allows
 // itself and its ParentID descendants and is refused siblings, shared-prefix

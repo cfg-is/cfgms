@@ -8,7 +8,9 @@ package file_test
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
+	"os/user"
 	"path/filepath"
 	"syscall"
 	"testing"
@@ -248,6 +250,93 @@ func TestSetFileWithoutPermissionsRefusesHardLinkedFile(t *testing.T) {
 		t.Fatalf("err = %v, want ErrHardLinkedLeaf", err)
 	}
 	requireOriginal(t, path, second)
+}
+
+// directoryState declares a directory; perm 0 means no permissions key.
+func directoryState(base string, perm int, extra map[string]interface{}) modules.ConfigState {
+	data := map[string]interface{}{"type": "directory", "state": "present", "allowed_base_path": base}
+	if perm != 0 {
+		data["permissions"] = perm
+	}
+	maps.Copy(data, extra)
+	return execution.NewConfigState(data)
+}
+
+func TestSetDirectoryModeOfExistingDirectory(t *testing.T) {
+	account, err := user.Current()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name     string
+		perm     int
+		extra    map[string]interface{}
+		want     os.FileMode
+		wantText string
+	}{
+		{"no mode", 0, nil, 0o700, "0700"},
+		{"no mode, recursive", 0, map[string]interface{}{"recursive": true}, 0o700, "0700"},
+		{"no mode, owner applied", 0, map[string]interface{}{"owner": account.Username}, 0o700, "0700"},
+		{"zero permissions", 0, map[string]interface{}{"permissions": 0}, 0o700, "0700"},
+		{"zero mode", 0, map[string]interface{}{"mode": "0000"}, 0o700, "0700"},
+		{"declared mode", 0o750, nil, 0o750, "0750"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setUmask(t, 0o022)
+			base := t.TempDir()
+			path := filepath.Join(base, "dir")
+			if err := os.Mkdir(path, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			m, logger := moduleWithLogger(t)
+			if err := m.Set(context.Background(), path, directoryState(base, tc.perm, tc.extra)); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+			requireMode(t, path, tc.want)
+			requireDirectoryCompletion(t, logger, tc.wantText)
+		})
+	}
+}
+
+func TestSetNewDirectoryIsNotReducedByUmask(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		perm     int
+		relative string
+		extra    map[string]interface{}
+		want     os.FileMode
+		wantText string
+	}{
+		{"no mode", 0, "dir", nil, 0o755, "0755"},
+		{"no mode, missing parent", 0, "parent/dir", map[string]interface{}{"recursive": true}, 0o755, "0755"},
+		{"declared mode", 0o775, "dir", nil, 0o775, "0775"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setUmask(t, 0o077)
+			base := t.TempDir()
+			path := filepath.Join(base, tc.relative)
+			m, logger := moduleWithLogger(t)
+			if err := m.Set(context.Background(), path, directoryState(base, tc.perm, tc.extra)); err != nil {
+				t.Fatalf("Set: %v", err)
+			}
+			requireMode(t, path, tc.want)
+			requireDirectoryCompletion(t, logger, tc.wantText)
+			if parent := filepath.Dir(path); parent != base {
+				requireMode(t, parent, 0o700)
+			}
+		})
+	}
+}
+
+func requireDirectoryCompletion(t *testing.T, logger *logging.CapturingLogger, permissions string) {
+	t.Helper()
+	done, ok := logger.FindInfo("Directory configuration completed successfully")
+	if !ok {
+		t.Fatal("completion line missing")
+	}
+	if done["permissions"] != permissions {
+		t.Fatalf("completion must report the mode on disk %s, got %v", permissions, done)
+	}
 }
 
 const completionMessage = "File configuration completed successfully"

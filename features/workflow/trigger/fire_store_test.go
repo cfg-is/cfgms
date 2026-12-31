@@ -114,7 +114,7 @@ func TestRecordTriggerFire_StopAdvancesUpdatedAt(t *testing.T) {
 	updater, ok := ts.(business.TriggerStateUpdater)
 	require.True(t, ok, "the SQLite trigger store updates conditionally")
 	future := time.Now().UTC().Add(time.Hour).Truncate(time.Microsecond)
-	moved, err := updater.UpdateTriggerState(ctx, "s-1", read.UpdatedAt, read.Status, read.ConfigPayload, future)
+	moved, err := updater.UpdateTriggerState(ctx, "s-1", business.TriggerVersion{UpdatedAt: read.UpdatedAt}, read.Status, read.ConfigPayload, future)
 	require.NoError(t, err)
 	require.True(t, moved)
 

@@ -79,7 +79,7 @@ describe('shareWorkflow / unshareWorkflow', () => {
   it.each([
     [409, 'WORKFLOW_VERSION_NOT_PUBLISHED', /Only a published version can be shared/],
     [409, 'WORKFLOW_PUBLICATION_NOT_VERIFIED', /no longer verifies/],
-    [409, 'WORKFLOW_NOT_SHAREABLE', /calls other workflows/],
+    [409, 'WORKFLOW_NOT_SHAREABLE', /publish it again to bind the workflows it calls/i],
     [409, 'WORKFLOW_SHARE_UNAVAILABLE', /root tenant cannot share/],
     [404, 'WORKFLOW_VERSION_NOT_FOUND', /not stored in your tenant/],
   ])('renders the %i %s refusal as a sentence', async (status, code, sentence) => {

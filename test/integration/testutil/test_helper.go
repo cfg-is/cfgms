@@ -18,7 +18,6 @@ import (
 	"github.com/cfgis/cfgms/features/controller/server"
 	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/pkg/cert"
-	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
 	"github.com/cfgis/cfgms/pkg/registration"
 	testpkg "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -316,13 +315,6 @@ func (e *TestEnv) Stop() {
 	if e.TransportClient != nil {
 		_ = e.TransportClient.Disconnect(e.ctx)
 		e.TransportClient = nil
-	}
-
-	// Stop global data plane provider to allow subsequent Connect() calls in the same process.
-	// The gRPC data plane provider is a process-level singleton; Disconnect() closes the session
-	// but leaves the provider in "started" state — Stop() resets it for re-use.
-	if dpProvider := dataplaneInterfaces.GetProvider("grpc"); dpProvider != nil {
-		_ = dpProvider.Stop(e.ctx)
 	}
 
 	// Only stop controller if it's in-process (not Docker)

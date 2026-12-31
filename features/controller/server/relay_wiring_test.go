@@ -5,6 +5,7 @@ package server
 
 import (
 	"context"
+	"errors"
 	"net"
 	"testing"
 	"time"
@@ -41,6 +42,7 @@ const (
 	relayWiringExecChain    = "exec-relay-wiring-chain"
 	relayWiringExecRestart  = "exec-relay-wiring-restart"
 	relayWiringExecTerm     = "exec-relay-wiring-term"
+	relayWiringExecLocked   = "exec-relay-wiring-locked"
 )
 
 // relayWiringConfig is the config of a startable controller with a transport,
@@ -197,6 +199,7 @@ func TestRelayWiring(t *testing.T) {
 
 	t.Run("StartedAndServesAGrant", func(t *testing.T) { relayWiringServesAGrant(t, srv) })
 	t.Run("RelayResponseCarriesTheCommandSignerChain", func(t *testing.T) { relayWiringCarriesSignerChain(t, srv) })
+	t.Run("ChecksTheStewardStateBeforeServing", func(t *testing.T) { relayWiringChecksStewardState(t, srv) })
 
 	stop()
 
@@ -315,7 +318,7 @@ func relayWiringCarriesSignerChain(t *testing.T, srv *Server) {
 	require.NoError(t, steward.SubscribeCommands(ctx, id, inbox.handle))
 
 	onMemory := &Server{controlPlane: cpServer, jobDispatcher: srv.jobDispatcher, httpServer: srv.httpServer,
-		relaySources: srv.relaySources, logger: logging.NewNoopLogger()}
+		relaySources: srv.relaySources, lockdown: srv.lockdown, logger: logging.NewNoopLogger()}
 	handler := onMemory.newRelayHandler(srv.runManager)
 	require.NotNil(t, handler)
 	require.NoError(t, handler.Start(ctx))
@@ -344,6 +347,29 @@ func relayWiringCarriesSignerChain(t *testing.T, srv *Server) {
 	assert.Equal(t, want, got.signed.SignerChainPEM, "the relay_response carries the command signer's chain")
 	assert.NoError(t, relayWiringStewardHandler(t, srv, id).HandleCommand(ctx, got.signed),
 		"the steward verifies the relay_response under the controller's command signing certificate")
+}
+
+// relayWiringChecksStewardState proves the relay handler New built reads the
+// steward's state from the real steward store: a relay_request from a steward
+// marked locked there ends the run's grant. The control plane sends a locked
+// steward no relay_response, so the grant is what the test observes.
+func relayWiringChecksStewardState(t *testing.T, srv *Server) {
+	id := capWiringRegister(t, srv)
+	st := capWiringConnect(t, srv, id, grpcCP.New(grpcCP.ModeClient, grpcCP.WithStewardCapabilities(grpcCP.LocalCapabilities(id))))
+	require.NoError(t, srv.runManager.CreateGrant(id, capWiringTenant, relayWiringExecLocked, []string{"steward:list"}, time.Hour, relayWiringOrigin(t, srv)))
+	require.NoError(t, srv.storageManager.GetStewardStore().UpdateStewardStatus(context.Background(), id, business.StewardStatusTampered))
+
+	require.NoError(t, st.provider.PublishEvent(context.Background(), &controlplaneTypes.Event{
+		ID: uuid.NewString(), Type: controlplaneTypes.EventRelayRequest, StewardID: id, Timestamp: time.Now(),
+		Details: map[string]interface{}{
+			"execution_id": relayWiringExecLocked, "sequence": 1, "method": "GET", "path": "/api/v1/stewards",
+			"headers": map[string]interface{}{}, "body": controlplaneTypes.EncodeRelayBody(nil),
+		},
+	}))
+	require.Eventually(t, func() bool {
+		_, err := srv.runManager.LookupGrant(id, relayWiringExecLocked)
+		return errors.Is(err, controllerrun.ErrGrantConsumed)
+	}, capWiringWait, capWiringTick, "the grant of a locked steward ends on its next relay call")
 }
 
 // relayWiringServesAfterRestart proves that a controller restarted on the same
@@ -386,8 +412,9 @@ func relayWiringTakesSharedTermSource(t *testing.T, srv2 *Server) {
 func TestRelayWiring_ClusterGrantCreatedOnOneNodeIsServedOnTheNodeWithTheStream(t *testing.T) {
 	smA := clusterStorageManagerOrSkip(t)
 	smB := clusterStorageManagerOrSkip(t)
-	nodeA := controllerrun.NewManager(controllerrun.NewSharedRunStore(smA.GetScriptRunStore()), nil)
-	nodeB := controllerrun.NewManager(controllerrun.NewSharedRunStore(smB.GetScriptRunStore()), nil)
+	nodeA := controllerrun.NewManager(controllerrun.NewSharedRunStore(smA.GetScriptRunStore(), nil, nil), nil)
+	nodeB := controllerrun.NewManager(controllerrun.NewSharedRunStore(smB.GetScriptRunStore(), nil, nil), nil)
+	t.Cleanup(func() { _, _ = nodeA.Close(), nodeB.Close() })
 
 	srv, _ := relayWiringStart(t, relayWiringConfig(t))
 	relayWiringTenant(t, srv)
@@ -411,6 +438,7 @@ func TestRelayWiring_ClusterGrantCreatedOnOneNodeIsServedOnTheNodeWithTheStream(
 	handler := api.NewRelayHandler(cpServer, nodeB, srv.httpServer.GetRouter(), nil, logging.NewNoopLogger())
 	handler.SetRunPermissionFilter(srv.httpServer)
 	handler.SetRunOriginChecker(srv.httpServer)
+	handler.SetLockdownChecker(srv.lockdown)
 	require.NoError(t, handler.Start(ctx))
 
 	require.NoError(t, steward.PublishEvent(ctx, &controlplaneTypes.Event{

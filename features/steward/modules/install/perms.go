@@ -34,9 +34,12 @@ func EnsureProtectedDir(path string) error {
 // of real directories and regular files (no symlinks or reparse points) that
 // only administrators can write: on Unix every entry is owned by root or the
 // process's effective uid and has no group or other write bit; on Windows no
-// allow entry grants write-class rights to any principal other than SYSTEM,
-// Administrators and TrustedInstaller. A violation returns ErrTreeNotProtected;
-// the error names no path.
+// allow entry that applies to the entry itself grants write-class rights to any
+// principal other than SYSTEM, Administrators and TrustedInstaller. An
+// inherit-only allow entry gives no right on the object that carries it and is
+// ignored, so a tree with the inherited permissions of Program Files passes;
+// what such an entry gives a child is checked on the child. A violation returns
+// ErrTreeNotProtected; the error names no path.
 func CheckProtectedTree(root string) error {
 	return checkProtectedTree(root)
 }
@@ -44,9 +47,12 @@ func CheckProtectedTree(root string) error {
 // The Windows DACL rule is parsed from the SDDL form of the descriptor. The
 // parser is platform-neutral so it is unit-tested on every platform.
 
-// writeRightTokens are the SDDL right tokens (and generic aliases) that allow
-// modifying a directory or file.
-var writeRightTokens = []string{"GA", "GW", "FA", "FW", "WD", "WO", "SD", "CC", "DC", "WP", "DT"}
+// readRightTokens are the SDDL right tokens that only read a file or directory:
+// generic and file read and execute, READ_CONTROL, FILE_READ_EA and
+// FILE_READ_ATTRIBUTES. Every other token counts as write.
+var readRightTokens = map[string]bool{
+	"GR": true, "GX": true, "FR": true, "FX": true, "RC": true, "SW": true, "LO": true,
+}
 
 // Access-mask bits that allow modification: FILE_WRITE_DATA/ADD_FILE,
 // FILE_APPEND_DATA/ADD_SUBDIRECTORY, FILE_WRITE_EA, FILE_DELETE_CHILD,
@@ -82,7 +88,7 @@ func checkSDDL(sddl string) error {
 		if len(fields) < 6 {
 			return ErrTreeNotProtected
 		}
-		aceType, rights, sid := fields[0], fields[2], fields[5]
+		aceType, flags, rights, sid := fields[0], fields[1], fields[2], fields[5]
 		switch aceType {
 		case "A", "OA", "XA", "ZA":
 			// allow-class entries are examined below
@@ -91,7 +97,7 @@ func checkSDDL(sddl string) error {
 		default:
 			return ErrTreeNotProtected // unknown ACE type: fail closed
 		}
-		if trustedPrincipals[sid] {
+		if trustedPrincipals[sid] || inheritOnly(flags) {
 			continue
 		}
 		if grantsWrite(rights) {
@@ -118,8 +124,23 @@ func splitACEs(dacl string) []string {
 	}
 }
 
+// inheritOnly reports whether an SDDL ACE flags field (two-letter tokens, such
+// as OICIIO) has the inherit-only token IO. A malformed field does not count.
+func inheritOnly(flags string) bool {
+	if len(flags)%2 != 0 {
+		return false
+	}
+	for k := 0; k < len(flags); k += 2 {
+		if flags[k:k+2] == "IO" {
+			return true
+		}
+	}
+	return false
+}
+
 // grantsWrite reports whether an SDDL rights field (hex mask or two-letter
-// tokens) includes a write-class right. An unparseable field counts as write.
+// tokens) includes a write-class right. An unparseable field, or a token that
+// is not known to be read-only, counts as write.
 func grantsWrite(rights string) bool {
 	if strings.HasPrefix(rights, "0x") || strings.HasPrefix(rights, "0X") {
 		mask, err := strconv.ParseUint(rights[2:], 16, 32)
@@ -132,11 +153,8 @@ func grantsWrite(rights string) bool {
 		return true
 	}
 	for k := 0; k < len(rights); k += 2 {
-		tok := rights[k : k+2]
-		for _, w := range writeRightTokens {
-			if tok == w {
-				return true
-			}
+		if !readRightTokens[rights[k:k+2]] {
+			return true
 		}
 	}
 	return false

@@ -103,9 +103,10 @@ func ToProto(config *StewardConfig) (*controller.StewardConfig, error) {
 	}
 
 	return &controller.StewardConfig{
-		Steward:   stewardSettings,
-		Resources: resources,
-		Modules:   config.Modules,
+		Steward:         stewardSettings,
+		Resources:       resources,
+		Modules:         config.Modules,
+		RequiredModules: stewardtypes.RequiredModulesToProto(config.RequiredModules),
 	}, nil
 }
 
@@ -134,7 +135,8 @@ func FromProto(proto *controller.StewardConfig) (*StewardConfig, error) {
 				AllowLauncherDowngrade: proto.Steward.AllowLauncherDowngrade,
 			},
 		},
-		Modules: proto.Modules,
+		Modules:         proto.Modules,
+		RequiredModules: stewardtypes.RequiredModulesFromProto(proto.RequiredModules),
 	}
 
 	config.Steward.DriftMode = DriftMode(proto.Steward.DriftMode)

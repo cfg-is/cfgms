@@ -40,8 +40,8 @@ func TestOsqueryQuery_InvalidParams_Returns400(t *testing.T) {
 	server.fleetQuery = fleetWithStewardIDs("steward-1")
 
 	rec := serveOsqueryQuery(t, server, osqueryQueryRequest{
-		CatalogID: "file_info",
-		Params:    map[string]string{"path": "/etc/x'; DROP TABLE users;--"},
+		CatalogID: "listening_ports",
+		Params:    map[string]string{"protocol_num": "6; DROP TABLE users;--"},
 		Selector:  "all",
 	})
 

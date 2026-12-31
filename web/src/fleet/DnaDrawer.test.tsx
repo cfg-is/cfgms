@@ -143,6 +143,48 @@ describe('DNA fetch and grouped rendering', () => {
     expect(screen.queryByText('Launcher change')).toBeNull()
   })
 
+  it('shows the launcher target for an ok and a failed placement', async () => {
+    mockDNA({
+      'steward.launcher.declared_version': 'v1.4.0',
+      'steward.launcher.placement_state': 'ok',
+    })
+    renderDrawer()
+    expect(await screen.findByText('Launcher target')).toBeTruthy()
+    expect(screen.getByText('v1.4.0')).toBeTruthy()
+    expect(screen.queryByText('Other attributes')).toBeNull()
+    cleanup()
+
+    mockDNA({
+      'steward.launcher.declared_version': 'v1.4.0',
+      'steward.launcher.placement_state': 'failed',
+      'steward.launcher.placement_error': 'disk full',
+    })
+    renderDrawer()
+    expect(await screen.findByText('v1.4.0 (placement failed: disk full)')).toBeTruthy()
+    expect(screen.getByText('Launcher target')).toBeTruthy()
+    expect(screen.queryByText('Other attributes')).toBeNull()
+  })
+
+  it('renders a placement failure reason as text, never as markup', async () => {
+    const reason = '<script>alert(1)</script> https://example.com'
+    mockDNA({
+      'steward.launcher.placement_state': 'failed',
+      'steward.launcher.placement_error': reason,
+    })
+    const { container } = renderDrawer()
+    expect(await screen.findByText(`placement failed: ${reason}`)).toBeTruthy()
+    expect(container.querySelector('script')).toBeNull()
+    expect(container.querySelector('a[href*="example.com"]')).toBeNull()
+  })
+
+  it('shows no launcher target row when nothing is declared', async () => {
+    mockDNA({ 'steward.launcher.placement_state': 'none' })
+    renderDrawer()
+    await screen.findByText('Ubuntu 24.04')
+    expect(screen.queryByText('Launcher target')).toBeNull()
+    expect(screen.queryByText('Other attributes')).toBeNull()
+  })
+
   it('shows no launcher row when none is reported', async () => {
     mockDNA({ primary_ip: '10.0.0.1' })
     renderDrawer()

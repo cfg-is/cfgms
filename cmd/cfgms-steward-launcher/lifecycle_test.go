@@ -47,6 +47,40 @@ func firedChan() <-chan time.Time {
 	return ch
 }
 
+// fakeStewardSwapFailed starts the line the fake steward writes to stderr when
+// its WriteCurrent fails.
+const fakeStewardSwapFailed = "fake steward: swap failed"
+
+// waitForSwap waits until the child's swap to want is in state.json. It fails at
+// once when the child reports a failed swap or Supervise returns, and says what
+// the child, the launcher and the last state read reported.
+func waitForSwap(t *testing.T, l Layout, want string, b *bgSupervise, stderr *hookWriter) {
+	t.Helper()
+	expire := time.Now().Add(15 * time.Second)
+	for {
+		ps, err := readStateShared(l)
+		if err == nil && ps.Current == want {
+			return
+		}
+		var why string
+		select {
+		case <-b.done:
+			why = fmt.Sprintf("Supervise returned %v", b.err)
+		default:
+			if strings.Contains(stderr.String(), fakeStewardSwapFailed) {
+				why = "the child reported a failed swap"
+			} else if time.Now().After(expire) {
+				why = "timed out"
+			}
+		}
+		if why != "" {
+			t.Fatalf("the child's swap to %s never landed: %s\nlast state read: %+v, err %v\nlauncher and child stderr:\n%s",
+				want, why, ps, err, stderr.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestHelperProcess is the canonical Go pattern for testing exec.Cmd-based
 // code without shipping separate fake binaries. The launcher test re-exec's
 // this same test binary with GO_WANT_HELPER_PROCESS=1 set; that env var
@@ -105,7 +139,10 @@ func TestHelperProcess(t *testing.T) {
 			StewardBinaryName: os.Getenv("FAKE_STEWARD_STAGE_BINARY"),
 		}
 		before, _ := wl.ReadCurrent()
-		_ = wl.WriteCurrent(sv)
+		if err := wl.WriteCurrent(sv); err != nil {
+			_, _ = fmt.Fprintf(os.Stderr, "%s to %q: %v\n", fakeStewardSwapFailed, sv, err)
+			os.Exit(3)
+		}
 		if os.Getenv("FAKE_STEWARD_EXIT_AFTER_STAGE") == "1" && before != sv {
 			os.Exit(0)
 		}
@@ -2351,25 +2388,20 @@ func TestSupervise_CommitSkipsWhenCurrentChanged(t *testing.T) {
 	skipped := make(chan struct{})
 	var once sync.Once
 	certStoreDir := t.TempDir()
+	stderr := &hookWriter{needle: "not committing", hook: func() { once.Do(func() { close(skipped) }) }}
 	s := &Supervisor{
 		Layout:        l,
 		StartupWindow: 50 * time.Millisecond,
 		CertStoreDir:  certStoreDir,
 		clock:         &scriptedClock{since: func() time.Duration { return time.Minute }, after: tick},
 		Stdout:        &bytes.Buffer{},
-		Stderr:        &hookWriter{needle: "not committing", hook: func() { once.Do(func() { close(skipped) }) }},
+		Stderr:        stderr,
 		ExtraArgs:     []string{"-test.run=TestHelperProcess"},
 	}
 	b := newBGSupervise(t)
 	b.start(s)
 
-	expire := time.Now().Add(15 * time.Second)
-	for readStateShared(l).Current != "v2" {
-		if time.Now().After(expire) {
-			t.Fatal("the child's swap to v2 never landed")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForSwap(t, l, "v2", b, stderr)
 	tick <- time.Now()
 	select {
 	case <-skipped:
@@ -2391,13 +2423,15 @@ func TestSupervise_CommitSkipsWhenCurrentChanged(t *testing.T) {
 }
 
 // readStateShared reads state.json with share flags, so polling it never makes a
-// child's rename over it fail on Windows. A read or parse error yields the zero state.
-func readStateShared(l Layout) pointerState {
+// child's rename over it fail on Windows.
+func readStateShared(l Layout) (pointerState, error) {
 	var ps pointerState
-	if raw, err := atomicfile.ReadFile(l.StatePath()); err == nil {
-		_ = json.Unmarshal(raw, &ps)
+	raw, err := atomicfile.ReadFile(l.StatePath())
+	if err != nil {
+		return ps, err
 	}
-	return ps
+	err = json.Unmarshal(raw, &ps)
+	return ps, err
 }
 
 func TestCommitVersion_StateLockTimeout_LogsAndWritesNothing(t *testing.T) {

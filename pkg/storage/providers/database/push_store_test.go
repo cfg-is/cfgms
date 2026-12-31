@@ -424,3 +424,72 @@ func TestDatabasePushStore_TargetStewardIDsRoundTrip(t *testing.T) {
 	require.Len(t, listed, 1)
 	assert.Equal(t, []string{"steward-a", "steward-b"}, listed[0].TargetStewardIDs)
 }
+
+// TestDatabasePushStore_CrossingBoundaryRoundTrip verifies the crossing-boundary state
+// survives CreatePush and CreatePushAndCommandRecords and is returned by
+// GetPendingPushes, GetPush and ListPushesByConfigID; a record that does not set it
+// reads back as unknown.
+func TestDatabasePushStore_CrossingBoundaryRoundTrip(t *testing.T) {
+	store := newTestPushStore(t)
+	ctx := context.Background()
+	require.NoError(t, NewDatabaseSchemas().CreateCommandRecordsTable(ctx, store.db))
+	require.NoError(t, NewDatabaseSchemas().CreateCommandTransitionsTable(ctx, store.db))
+	commandStore, err := NewDatabaseCommandStore(store.db, getTestConfig())
+	require.NoError(t, err)
+
+	want := map[string]business.PushCrossingBoundary{
+		"push-cb-subject": business.PushCrossingBoundarySubject,
+		"push-cb-exempt":  business.PushCrossingBoundaryExempt,
+		"push-cb-unset":   business.PushCrossingBoundaryUnknown,
+		"push-cb-tx":      business.PushCrossingBoundarySubject,
+	}
+	for id, boundary := range want {
+		rec := testPushRecord(id, "cfg-"+id, "tenant-cb")
+		rec.CrossingBoundary = boundary
+		if id == "push-cb-tx" {
+			require.NoError(t, commandStore.CreatePushAndCommandRecords(ctx, rec, nil))
+			continue
+		}
+		require.NoError(t, store.CreatePush(ctx, rec))
+	}
+
+	pending, err := store.GetPendingPushes(ctx)
+	require.NoError(t, err)
+	got := make(map[string]business.PushCrossingBoundary, len(pending))
+	for _, r := range pending {
+		got[r.ID] = r.CrossingBoundary
+	}
+	assert.Equal(t, want, got, "GetPendingPushes")
+
+	for id, boundary := range want {
+		one, err := store.GetPush(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, boundary, one.CrossingBoundary, "GetPush %s", id)
+		listed, err := store.ListPushesByConfigID(ctx, "cfg-"+id, "tenant-cb")
+		require.NoError(t, err)
+		require.Len(t, listed, 1)
+		assert.Equal(t, boundary, listed[0].CrossingBoundary, "ListPushesByConfigID %s", id)
+	}
+}
+
+// TestDatabasePushStore_UpgradeAddsCrossingBoundary verifies that a table created
+// before crossing_boundary existed gains the column, that its rows read as unknown,
+// and that applying the schema again is a no-op.
+func TestDatabasePushStore_UpgradeAddsCrossingBoundary(t *testing.T) {
+	store := newTestPushStore(t)
+	ctx := context.Background()
+	rec := testPushRecord("push-cb-old", "cfg-cb-old", "tenant-cb")
+	rec.TargetStewardIDs = []string{"steward-old"}
+	rec.CrossingBoundary = business.PushCrossingBoundarySubject
+	require.NoError(t, store.CreatePush(ctx, rec))
+	_, err := store.db.ExecContext(ctx, `ALTER TABLE cfgms_push_records DROP COLUMN crossing_boundary`)
+	require.NoError(t, err)
+
+	for i := 0; i < 2; i++ {
+		require.NoError(t, NewDatabaseSchemas().CreatePushRecordsTable(ctx, store.db))
+		got, err := store.GetPush(ctx, "push-cb-old")
+		require.NoError(t, err)
+		assert.Equal(t, business.PushCrossingBoundaryUnknown, got.CrossingBoundary)
+		assert.Equal(t, []string{"steward-old"}, got.TargetStewardIDs)
+	}
+}

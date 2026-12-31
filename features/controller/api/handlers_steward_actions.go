@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -375,39 +376,94 @@ func (s *Server) emitStewardActionAudit(ctx context.Context, tenantID, principal
 	}
 }
 
-// stewardActionBudgetRecord is the node-local fixed-window counter used when no
-// cluster-visible RateCounterStore is wired.
-type stewardActionBudgetRecord struct {
-	mu    sync.Mutex
-	start time.Time
-	count int
+// localRates holds the node-local fixed-window counters under the keys of the
+// rateCounterStore. The zero value is ready.
+type localRates struct {
+	mu     sync.Mutex
+	counts map[string]localRate
+	// swept is when the ended windows were last removed.
+	swept time.Time
+}
+
+// localRate is the count of one window.
+type localRate struct {
+	start, end time.Time
+	count      int
+}
+
+// localRatesSweep is the least time between two removals of the ended windows.
+const localRatesSweep = time.Minute
+
+// add adds amount to the count of key at now, and returns the count and the start of the
+// window. Ended windows are removed, those of other keys at most once in localRatesSweep.
+func (l *localRates) add(now time.Time, key string, window time.Duration, amount int) (int, time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.counts == nil {
+		l.counts = make(map[string]localRate)
+	}
+	if now.Sub(l.swept) >= localRatesSweep {
+		maps.DeleteFunc(l.counts, func(_ string, rate localRate) bool { return !now.Before(rate.end) })
+		l.swept = now
+	}
+	rate, ok := l.counts[key]
+	if !ok || !now.Before(rate.end) {
+		rate = localRate{start: now, end: now.Add(window)}
+	}
+	rate.count += min(amount, business.MaxRateCounterCount-rate.count)
+	l.counts[key] = rate
+	return rate.count, rate.start
 }
 
 // admitStewardAction counts one accepted action for principalID in the current fixed
-// window and reports whether it is within bound. With a cluster-visible
+// window and reports whether it is within bound.
+func (s *Server) admitStewardAction(ctx context.Context, principalID string, bound int) bool {
+	admitted, _ := s.admitInWindow(ctx, stewardActionBudgetKeyPrefix+principalID, stewardActionBudgetWindow, bound)
+	return admitted
+}
+
+// admitInWindow counts one event for key in the current fixed window. It reports whether
+// the count is within bound, and the time until the window ends. With a cluster-visible
 // s.rateCounterStore the count is shared across nodes; ErrRateCounterCapacityExhausted
 // denies (fail closed). Any other store error, or no store, falls back to a node-local
 // counter, as the sign throttle does, so the bound still holds on a single node.
-func (s *Server) admitStewardAction(ctx context.Context, principalID string, bound int) bool {
+func (s *Server) admitInWindow(ctx context.Context, key string, window time.Duration, bound int) (bool, time.Duration) {
 	if s.rateCounterStore != nil {
-		count, _, err := s.rateCounterStore.Increment(ctx, stewardActionBudgetKeyPrefix+principalID, stewardActionBudgetWindow)
+		count, remaining, err := s.rateCounterStore.Increment(ctx, key, window)
 		if err == nil {
-			return count <= bound
+			return count <= bound, remaining
 		}
 		if errors.Is(err, business.ErrRateCounterCapacityExhausted) {
-			return false
+			return false, remaining
 		}
-		s.logger.Warn("Steward action budget: shared counter unavailable; using node-local counter",
-			"error", logging.SanitizeLogValue(err.Error()))
+		s.logSharedCounterFailure(err)
 	}
-	raw, _ := s.stewardActionBudget.LoadOrStore(principalID, &stewardActionBudgetRecord{})
-	rec := raw.(*stewardActionBudgetRecord)
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	now := time.Now()
-	if rec.start.IsZero() || now.Sub(rec.start) >= stewardActionBudgetWindow {
-		rec.start, rec.count = now, 0
+	count, start := s.addLocalRate(key, window, 1)
+	return count <= bound, window - time.Since(start)
+}
+
+// addInWindow adds amount to the count of key in the current fixed window and returns
+// the count and the start of the window. It is admitInWindow for a count that refuses
+// nothing: every error of the shared store, also a full store, falls back to the
+// node-local counter.
+func (s *Server) addInWindow(ctx context.Context, key string, window time.Duration, amount int) (int, time.Time) {
+	if s.rateCounterStore != nil {
+		count, start, err := s.rateCounterStore.AddWindow(ctx, key, window, amount)
+		if err == nil {
+			return count, start
+		}
+		s.logSharedCounterFailure(err)
 	}
-	rec.count++
-	return rec.count <= bound
+	return s.addLocalRate(key, window, amount)
+}
+
+func (s *Server) logSharedCounterFailure(err error) {
+	s.logger.Warn("Request budget: shared counter unavailable; using node-local counter",
+		"error", logging.SanitizeLogValue(err.Error()))
+}
+
+// addLocalRate adds amount to the node-local count of key, and returns the count and the
+// start of the window.
+func (s *Server) addLocalRate(key string, window time.Duration, amount int) (int, time.Time) {
+	return s.localRateCounts.add(time.Now(), key, window, amount)
 }

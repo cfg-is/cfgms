@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"slices"
+	"sync/atomic"
 	"time"
 
 	"google.golang.org/protobuf/types/known/timestamppb"
@@ -156,11 +157,11 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 	defer cancel()
 
 	executor := script.NewExecutor(cfg)
-	if relay != nil {
-		// The relay serves only this run's process tree: the executor reports
-		// the script process to it as soon as the process has started.
-		executor.SetOnStart(relay.ScriptStarted)
-	}
+	// The executor reports the script's root process once it has started: the
+	// handler records that it started, and the relay, when there is one, serves
+	// only this run's process tree from then on.
+	var started atomic.Bool
+	executor.SetOnStart(scriptOnStart(relay, &started))
 	result, execErr := executor.Execute(timeoutCtx)
 
 	if execErr != nil {
@@ -168,11 +169,7 @@ func (h *Handler) handleExecuteScript(ctx context.Context, cmd *cpTypes.Command)
 			"command_id", logging.SanitizeLogValue(cmd.ID),
 			"execution_id", logging.SanitizeLogValue(executionID),
 			"error", logging.SanitizeLogValue(execErr.Error()))
-		h.sendScriptFailed(ctx, cmd, map[string]interface{}{
-			"execution_id":    executionID,
-			"error":           execErr.Error(),
-			"timeout_seconds": int(timeoutSecs),
-		})
+		h.sendScriptFailed(ctx, cmd, executorFailedDetails(executionID, execErr, int(timeoutSecs), started.Load()))
 		return nil
 	}
 
@@ -240,6 +237,35 @@ func (h *Handler) resolveScriptRunAs(ctx context.Context, cmd *cpTypes.Command, 
 	}
 	cfg.RunAs = runAs
 	return true
+}
+
+// scriptOnStart returns the executor's onStart callback: it records in started
+// that the script's root process has started and, when relay is not nil, reports
+// the process to the relay (scriptrelay.Relay.ScriptStarted).
+func scriptOnStart(relay *scriptrelay.Relay, started *atomic.Bool) func(script.StartedProcess) {
+	return func(p script.StartedProcess) {
+		started.Store(true)
+		if relay != nil {
+			relay.ScriptStarted(p)
+		}
+	}
+}
+
+// executorFailedDetails are the command_failed details of a run whose executor
+// returned execErr. When the script's process had started (for example a script
+// killed at its timeout), they carry script_started "true", so the controller
+// knows the script ran; event details travel as strings over gRPC. Otherwise the
+// key is absent.
+func executorFailedDetails(executionID string, execErr error, timeoutSecs int, started bool) map[string]interface{} {
+	details := map[string]interface{}{
+		"execution_id":    executionID,
+		"error":           execErr.Error(),
+		"timeout_seconds": timeoutSecs,
+	}
+	if started {
+		details["script_started"] = "true"
+	}
+	return details
 }
 
 // sendScriptFailed reports an execute_script run that did not complete as
@@ -364,11 +390,23 @@ func newEventID() string {
 	return fmt.Sprintf("evt_%d", time.Now().UnixNano())
 }
 
+// reservedEnvelopeShells maps each envelope Shell value that is not a script shell
+// to the purpose it is reserved for: a steward action (ActionShell), a terminal
+// session (TerminalShell) and a person's library-script run (LibraryRunShell,
+// which binds a library script's identity, hash and inputs, never inline content).
+var reservedEnvelopeShells = map[string]string{
+	operatorpayload.ActionShell:     "steward actions",
+	operatorpayload.TerminalShell:   "terminal sessions",
+	operatorpayload.LibraryRunShell: "library-script runs",
+}
+
 // preflightScriptSignature verifies the script signature of a CommandExecuteScript
 // command before goroutine dispatch. Returns ErrUnauthenticatedCommand on rejection.
 //
 // Library scripts (non-empty script_id): always verified against TrustedKeys; missing
-// or invalid signatures are always rejected regardless of require_signed_adhoc.
+// or invalid signatures are always rejected regardless of require_signed_adhoc. A
+// library command that also carries a person's run proof has it verified as well
+// (verifyLibraryScript, Epic #6900).
 //
 // Inline (ad-hoc) commands (Issue #3694): operator-signature verification is now
 // mandatory and unconditional — the prior "skip verification when require_signed_adhoc
@@ -383,22 +421,14 @@ func newEventID() string {
 // own replay window — see envelopeNonceCache).
 func (h *Handler) preflightScriptSignature(cmd *cpTypes.Command) error {
 	scriptID, _ := cmd.Params["script_id"].(string)
-	sigAlgorithm, _ := cmd.Params["signature_algorithm"].(string)
-	sigValue, _ := cmd.Params["signature_value"].(string)
-	sigPublicKey, _ := cmd.Params["signature_public_key"].(string)
 	shellStr, _ := cmd.Params["shell"].(string)
 	scriptContentB64, _ := cmd.Params["script_content"].(string)
 
-	// A steward action envelope is signed with Shell = ActionShell. That value is not
-	// a script shell: refuse it here, before any verification or execution, so a
-	// captured action envelope re-sent as EXECUTE_SCRIPT is never run as a script.
-	if shellStr == operatorpayload.ActionShell {
-		return fmt.Errorf("%w: shell %q is reserved for steward actions", ErrUnauthenticatedCommand, shellStr)
-	}
-
-	// Likewise a terminal-open envelope (Shell = TerminalShell) is never a script.
-	if shellStr == operatorpayload.TerminalShell {
-		return fmt.Errorf("%w: shell %q is reserved for terminal sessions", ErrUnauthenticatedCommand, shellStr)
+	// An envelope signed for another purpose carries a Shell that is not a script
+	// shell: refuse it here, before any verification or execution, so a captured
+	// envelope re-sent as EXECUTE_SCRIPT is never run as a script.
+	if purpose, reserved := reservedEnvelopeShells[shellStr]; reserved {
+		return fmt.Errorf("%w: shell %q is reserved for %s", ErrUnauthenticatedCommand, shellStr, purpose)
 	}
 
 	isLibraryScript := scriptID != ""
@@ -415,37 +445,65 @@ func (h *Handler) preflightScriptSignature(cmd *cpTypes.Command) error {
 		return nil
 	}
 
-	hasSig := sigAlgorithm != "" && sigValue != "" && sigPublicKey != ""
-
 	if isLibraryScript {
-		// Library scripts always require a valid CI signature via TrustedKeys mode.
-		// TrustModeAnyValid would accept any attacker key — explicitly use TrustedKeys.
-		if !hasSig {
-			return fmt.Errorf("%w: library script requires a script signature", ErrUnauthenticatedCommand)
-		}
-		// Thumbprint is computed from the actual public key material — never from params,
-		// which are attacker-controlled. Using sig.Thumbprint from params would let an
-		// attacker set thumbprint to a trusted value while signing with an untrusted key.
-		sig := &script.ScriptSignature{
-			Algorithm:  sigAlgorithm,
-			Signature:  sigValue,
-			PublicKey:  sigPublicKey,
-			Thumbprint: computeThumbprintFromPEM(sigPublicKey),
-		}
-		libraryCfg := script.ModuleSigningConfig{
-			TrustMode:   script.TrustModeTrustedKeys,
-			TrustedKeys: h.signingConfig.TrustedKeys,
-		}
-		if err := script.VerifyScriptSignature(contentBytes, sig, script.ShellType(shellStr), libraryCfg); err != nil {
-			return fmt.Errorf("%w: library script verification failed: %v", ErrUnauthenticatedCommand, err)
-		}
-		return nil
+		return h.verifyLibraryScript(cmd, contentBytes, shellStr)
 	}
 
 	// Inline ad-hoc command: operator-envelope verification is mandatory, over either
 	// credential type (Issue #3697 adds the WebAuthn branch alongside X.509). The
 	// shared routine owns the credential check, target binding, expiry and nonce.
 	return h.verifyOperatorEnvelope(cmd, contentBytes, shellStr)
+}
+
+// verifyLibraryScript verifies a library script on an unlocked steward. The
+// publisher signature over the script bytes must verify against TrustedKeys. When
+// the command also carries a person's run proof (any run_signature_* or webauthn_*
+// param), that proof must verify too, for this exact run (verifyPersonRun) and
+// within the action envelope ceiling, under the controller CA roots and
+// revocation verifier an inline script is verified with; a proof that is present
+// but fails for any reason refuses the command. Without a proof (a schedule, an
+// event, a grant) the publisher signature alone decides, as before.
+func (h *Handler) verifyLibraryScript(cmd *cpTypes.Command, contentBytes []byte, shellStr string) error {
+	if err := h.verifyPublisherSignature(cmd, contentBytes, shellStr); err != nil {
+		return err
+	}
+	if !hasPersonRunProof(cmd) {
+		return nil
+	}
+	if envelopeExceedsMaxTTL(cmd, operatorpayload.ActionEnvelopeMaxTTL) {
+		return fmt.Errorf("%w: person run envelope validity exceeds the maximum", ErrUnauthenticatedCommand)
+	}
+	return h.verifyPersonRun(cmd)
+}
+
+// verifyPublisherSignature verifies the publisher's (CI) signature of a library
+// script against TrustedKeys. A missing or invalid signature is refused.
+func (h *Handler) verifyPublisherSignature(cmd *cpTypes.Command, contentBytes []byte, shellStr string) error {
+	sigAlgorithm := stringParam(cmd, "signature_algorithm")
+	sigValue := stringParam(cmd, "signature_value")
+	sigPublicKey := stringParam(cmd, "signature_public_key")
+	// Library scripts always require a valid CI signature via TrustedKeys mode.
+	// TrustModeAnyValid would accept any attacker key — explicitly use TrustedKeys.
+	if sigAlgorithm == "" || sigValue == "" || sigPublicKey == "" {
+		return fmt.Errorf("%w: library script requires a script signature", ErrUnauthenticatedCommand)
+	}
+	// Thumbprint is computed from the actual public key material — never from params,
+	// which are attacker-controlled. Using sig.Thumbprint from params would let an
+	// attacker set thumbprint to a trusted value while signing with an untrusted key.
+	sig := &script.ScriptSignature{
+		Algorithm:  sigAlgorithm,
+		Signature:  sigValue,
+		PublicKey:  sigPublicKey,
+		Thumbprint: computeThumbprintFromPEM(sigPublicKey),
+	}
+	libraryCfg := script.ModuleSigningConfig{
+		TrustMode:   script.TrustModeTrustedKeys,
+		TrustedKeys: h.signingConfig.TrustedKeys,
+	}
+	if err := script.VerifyScriptSignature(contentBytes, sig, script.ShellType(shellStr), libraryCfg); err != nil {
+		return fmt.Errorf("%w: library script verification failed: %v", ErrUnauthenticatedCommand, err)
+	}
+	return nil
 }
 
 // verifyX509OperatorSignature performs the mTLS/CSR-credential inline verification

@@ -31,7 +31,9 @@ func (e *sessionKeyUnusableError) Unwrap() error { return errDeviceKeyUnusable }
 // with its device key: the token goes out as a DPoP-bound session, a renewed token and
 // a changed clock offset are written back to the record (the key fields survive both).
 func sessionClientConfig(rec *sessionRecord, key *deviceKey, tlsInsecure bool, serverName string) *APIClientConfig {
-	// Use the stored CA cert when non-empty; nil → system cert pool (public CA controllers).
+	// Use the stored controller CA certificate. A record without one leaves the client on
+	// the system cert pool, which verifies the controller only when this machine's trust
+	// store has the controller CA.
 	var caCertPEM []byte
 	if rec.CACertPEM != "" {
 		caCertPEM = []byte(rec.CACertPEM)

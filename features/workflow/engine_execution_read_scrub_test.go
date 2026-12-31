@@ -14,52 +14,42 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/pkg/logging"
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
-// A run that fails keeps its stack trace and variable state on the engine's own object
-// and in the engine's log, while every execution that leaves the engine for a reader
-// (GetExecution, ListExecutions) and every stored record carries neither.
+// A run that fails keeps its stack trace and variable state on the engine's own object,
+// while every execution that leaves the engine for a reader (GetExecution, ListExecutions)
+// and every stored record carries neither. The engine's log has the stack trace and the
+// names of the variables.
 //
 // Global logging state is process-wide: this test does not run in parallel and, like
 // TestDebugAPI_SanitizesActionInLogFile, restores it on cleanup.
 func TestEngineReads_ScrubErrorsButLogKeepsFullError(t *testing.T) {
-	if manager := logging.GetGlobalLoggingManager(); manager != nil {
-		_ = manager.Close()
-	}
-	logging.InitializeGlobalLoggerFactory("", "")
-	logDir := t.TempDir()
-	require.NoError(t, logging.InitializeGlobalLogging(&logging.LoggingConfig{
-		Provider:      "file",
-		Level:         "DEBUG",
-		ServiceName:   "test-service",
-		Component:     "workflow",
-		AsyncWrites:   false,
-		BatchSize:     1,
-		FlushInterval: time.Second,
-		Config: map[string]interface{}{
-			"directory": logDir, "file_prefix": "test", "max_file_size": 1024 * 1024,
-			"max_files": 5, "compress_rotated": false,
-		},
-	}))
-	logging.InitializeGlobalLoggerFactory("test-service", "workflow")
-	t.Cleanup(func() {
-		if manager := logging.GetGlobalLoggingManager(); manager != nil {
-			_ = manager.Close()
-		}
-		logging.InitializeGlobalLoggerFactory("", "")
-	})
+	logDir := pkgtesting.LogToFile(t)
 
 	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	e := NewEngine(NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithExecutionStore(store))
 	t.Cleanup(e.Shutdown)
 
+	shortDelay := Step{Name: "wait", Type: StepTypeDelay, Delay: &DelayConfig{Duration: time.Millisecond}}
 	exec, err := runEdited(e, execStoreCtx(executionTestTenant), Workflow{
 		Name:      "scrub-wf",
-		Variables: map[string]interface{}{"marker": "run-variable-value"},
-		Steps:     []Step{{Name: "boom", Type: StepTypeTask, Module: "no-such-module"}},
+		Variables: map[string]interface{}{"marker": "run-variable-value", "count": 48215577},
+		Steps: []Step{
+			{Name: "matched", Type: StepTypeSwitch, Switch: &SwitchConfig{Variable: "marker",
+				Cases: []SwitchCase{{Value: "run-variable-value", Steps: []Step{shortDelay}}}}},
+			{Name: "default", Type: StepTypeSwitch, Switch: &SwitchConfig{Expression: "${marker}", Default: []Step{shortDelay}}},
+			{Name: "none", Type: StepTypeSwitch, Switch: &SwitchConfig{Variable: "marker",
+				Cases: []SwitchCase{{Value: "another", Steps: []Step{shortDelay}}}}},
+			{Name: "loop", Type: StepTypeFor, Steps: []Step{shortDelay},
+				Loop: &LoopConfig{Type: LoopTypeFor, Variable: "i", Start: "${count}", End: "${count}"}},
+			{Name: "failing", Type: StepTypeFor, Loop: &LoopConfig{Type: LoopTypeFor, Variable: "i", Start: "${count}", End: "${count}"},
+				Steps: []Step{{Name: "boom", Type: StepTypeTask, Module: "no-such-module"}}},
+		},
 	}, nil)
 	require.NoError(t, err)
 	waitForWorkflowCompletion(t, exec, 10*time.Second)
+	assert.Contains(t, exec.GetError(), "for loop failed at iteration 1: ")
 	require.Equal(t, StatusFailed, exec.GetStatus())
 
 	// The engine's own object keeps both.
@@ -88,20 +78,25 @@ func TestEngineReads_ScrubErrorsButLogKeepsFullError(t *testing.T) {
 	assert.NotEmpty(t, exec.GetErrorDetails().StackTrace)
 	assert.NotEmpty(t, exec.GetErrorDetails().VariableState)
 
-	// The engine's log still receives the full error.
+	// The engine's log still receives the full error, with the names of the variables. No
+	// line of the run has the value of one.
 	require.NoError(t, logging.GetGlobalLoggingManager().Flush(context.Background()))
 	found := false
-	for _, entry := range readLogEntries(t, logDir) {
+	for _, entry := range pkgtesting.ReadLogEntries(t, logDir) {
+		line, err := json.Marshal(entry)
+		require.NoError(t, err)
+		assert.NotContains(t, string(line), "run-variable-value")
+		assert.NotContains(t, string(line), "48215577")
 		if entry["message"] != "Workflow execution failed" {
 			continue
 		}
 		fields, _ := entry["fields"].(map[string]interface{})
 		full, _ := fields["error"].(string)
-		if strings.Contains(full, "Stack Trace") && strings.Contains(full, ".go:") && strings.Contains(full, "run-variable-value") {
+		if strings.Contains(full, "Stack Trace") && strings.Contains(full, ".go:") && strings.Contains(full, "Variables: count, ") && strings.Contains(full, "marker") {
 			found = true
 		}
 	}
-	assert.True(t, found, "the failure log carries the stack trace and variable state")
+	assert.True(t, found, "the failure log carries the stack trace and the variable names")
 
 	// A restart over the same store reads the same error shape.
 	e2 := NewEngine(NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithExecutionStore(store))

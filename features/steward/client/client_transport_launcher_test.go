@@ -448,19 +448,22 @@ func TestNewTransportClient_LauncherUpdateOverrides(t *testing.T) {
 	assert.Equal(t, launcherupdate.DefaultPaths(), gotPaths)
 }
 
-// TestNewTransportClient_DataPlaneProviderOverride: Connect uses the data plane
-// provider a TransportConfig names; left unset, the registered gRPC provider.
-func TestNewTransportClient_DataPlaneProviderOverride(t *testing.T) {
+// A client uses the data plane provider its TransportConfig names. Left unset, it
+// gets one that it shares with no other client and not with the process registry.
+func TestNewTransportClient_DataPlaneProviderIsItsOwn(t *testing.T) {
+	newClient := func(configured dataplaneInterfaces.DataPlaneProvider) *TransportClient {
+		c, err := NewTransportClient(&TransportConfig{
+			ControllerURL:     "localhost:4433",
+			DataPlaneProvider: configured,
+			Logger:            newTestLogger(t),
+		})
+		require.NoError(t, err)
+		return c
+	}
 	own := dpgrpc.New()
-	c, err := NewTransportClient(&TransportConfig{
-		ControllerURL:     "localhost:4433",
-		DataPlaneProvider: own,
-		Logger:            newTestLogger(t),
-	})
-	require.NoError(t, err)
-	assert.Same(t, own, c.dataPlaneProvider())
+	assert.Same(t, own, newClient(own).dataPlane)
 
-	c, err = NewTransportClient(&TransportConfig{ControllerURL: "localhost:4433", Logger: newTestLogger(t)})
-	require.NoError(t, err)
-	assert.Same(t, dataplaneInterfaces.GetProvider("grpc"), c.dataPlaneProvider())
+	a, b := newClient(nil), newClient(nil)
+	assert.NotSame(t, a.dataPlane, b.dataPlane)
+	assert.NotSame(t, dataplaneInterfaces.GetProvider("grpc"), a.dataPlane)
 }

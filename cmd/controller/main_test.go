@@ -113,6 +113,49 @@ func TestApplyListenOverrides(t *testing.T) {
 		assert.Equal(t, "127.0.0.1:9100", cfg.MetricsListenAddr)
 	})
 
+	t.Run("port-only transport override keeps the configured host", func(t *testing.T) {
+		t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
+		for _, tc := range []struct{ configured, override, want string }{
+			{"192.168.1.10:4433", ":4434", "192.168.1.10:4434"},
+			{"[2001:db8::20]:4433", ":4434", "[2001:db8::20]:4434"},
+			{"ctrl.example:4433", ":4434", "ctrl.example:4434"},
+			{"192.168.1.10:4433", "192.168.1.11:4434", "192.168.1.11:4434"},
+		} {
+			cfg := config.DefaultConfig()
+			cfg.Transport.ListenAddr = tc.configured
+			applyListenOverrides(cfg, "", tc.override, "")
+			assert.Equal(t, tc.want, cfg.Transport.ListenAddr)
+
+			advertised, err := cfg.Transport.ResolveAdvertisedAddress()
+			require.NoError(t, err, "a side-port candidate of a controller with a specific bind needs no external address")
+			assert.Equal(t, tc.want, advertised)
+		}
+	})
+
+	t.Run("port-only transport override of a wildcard stays a wildcard", func(t *testing.T) {
+		t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
+		for configured, want := range map[string]string{
+			"0.0.0.0:4433": "0.0.0.0:4434",
+			"[::]:4433":    "[::]:4434",
+			":4433":        ":4434",
+			"":             ":4434",
+		} {
+			cfg := config.DefaultConfig()
+			cfg.Transport.ListenAddr = configured
+			applyListenOverrides(cfg, "", ":4434", "")
+			assert.Equal(t, want, cfg.Transport.ListenAddr)
+			_, err := cfg.Transport.ResolveAdvertisedAddress()
+			assert.ErrorContains(t, err, "no external address is configured")
+		}
+	})
+
+	t.Run("wildcard transport override replaces a specific host", func(t *testing.T) {
+		cfg := config.DefaultConfig()
+		cfg.Transport.ListenAddr = "192.168.1.10:4433"
+		applyListenOverrides(cfg, "", "0.0.0.0:4434", "")
+		assert.Equal(t, "0.0.0.0:4434", cfg.Transport.ListenAddr)
+	})
+
 	t.Run("nil Transport struct is materialised on override", func(t *testing.T) {
 		// A config loaded from a YAML file that omits the transport section
 		// has cfg.Transport == nil; applying the override must not panic and

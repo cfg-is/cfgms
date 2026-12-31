@@ -158,6 +158,25 @@ func TestTriggerScopeFire_TenantDeletedOrMoved(t *testing.T) {
 	assert.Nil(t, got.Stopped)
 }
 
+// TestTriggerScopeFire_ClientsWithNoClientIsNoTarget: a clients scope whose tenant has no
+// client left at fire refuses with no_target, never with an owner reason, and is not
+// stopped.
+func TestTriggerScopeFire_ClientsWithNoClientIsNoTarget(t *testing.T) {
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
+	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), setupTrigger("empty", "1.0.0", clientsScope())))
+
+	f.reparent(t, scClient1, tsMSPB)
+	f.reparent(t, scClient2, tsMSPB)
+	reason, got := f.fireScoped(t, alice, "empty", nil)
+	assert.Equal(t, trigger.FireReasonNoTarget, reason)
+	assert.Empty(t, got.LastFire.Targets)
+	assert.Empty(t, got.LastFire.Dropped)
+	assert.Nil(t, got.Stopped)
+	assert.Equal(t, trigger.TriggerStatusActive, got.Status)
+}
+
 // TestTriggerScopeFire_PayloadCannotWidenTheSet: tenants, scope and tenant_id keys in the
 // event data or the trigger's variables change nothing.
 func TestTriggerScopeFire_PayloadCannotWidenTheSet(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 	"time"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // StewardData is the minimal steward information needed for fleet queries.
@@ -19,6 +20,10 @@ type StewardData struct {
 	DNAAttributes map[string]string    // Flattened DNA attributes (hostname, os, arch, platform, tags, ...)
 	DNAFragments  []*commonpb.Fragment // ADR-017 fragments (cluster:* and host:* fragment-shaped state)
 	Hidden        bool                 // Operator-controlled fleet-view visibility flag (Issue #2944)
+
+	// Live reports that the steward counts as online (service.StewardInfo.Live). Only
+	// cluster reconciliation sets and reads it.
+	Live bool
 }
 
 // StewardProvider is the source of steward data for fleet queries.
@@ -41,7 +46,7 @@ type Filter struct {
 	Architecture     string            // Match DNA["arch"] (exact)
 	Tags             []string          // All tags must be present (DNA["tags"] is comma-separated)
 	DNAAttributes    map[string]string // All key-value pairs must match exactly
-	Status           string            // "online", "offline", or "any"/empty (any status)
+	Status           string            // Match the fleet status (exact, e.g. "active" or "lost"); "any"/empty matches every status
 	Hostname         string            // Substring/prefix-glob match on DNA["hostname"]; query-param path only — do not set from a selector-string parser
 	Name             string            // Glob match on DNA["hostname"] via path.Match (use name: selector key)
 	DeviceID         string            // Match by exact device ID (id: selector)
@@ -70,4 +75,35 @@ type StewardResult struct {
 type FleetQuery interface {
 	Search(ctx context.Context, filter Filter) ([]StewardResult, error)
 	Count(ctx context.Context, filter Filter) (int, error)
+}
+
+// Reachable reports whether a steward with this fleet status can still receive an
+// action or apply a declaration. The fleet keeps the records of a revoked steward
+// (permanently denied re-entry) and of a deregistered one (it comes back only as a new
+// registration, never as this record) for audit; neither is reached. Every other status
+// is reachable, because the steward can return and then acts on what waits for it: lost
+// (re-registers), archived and dormant (registration refresh) and tampered (an operator
+// restore ends it).
+//
+// A FleetQuery does not apply this rule: reads show retired stewards too. Whatever takes
+// its targets from a query to act on them applies it first (OnlyReachable).
+func Reachable(status string) bool {
+	switch business.StewardStatus(status) {
+	case business.StewardStatusDeregistered, business.StewardStatusRevoked:
+		return false
+	default:
+		return true
+	}
+}
+
+// OnlyReachable returns the stewards an action can target (Reachable), in order. The
+// given slice is not changed.
+func OnlyReachable(stewards []StewardResult) []StewardResult {
+	reached := make([]StewardResult, 0, len(stewards))
+	for _, st := range stewards {
+		if Reachable(st.Status) {
+			reached = append(reached, st)
+		}
+	}
+	return reached
 }

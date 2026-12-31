@@ -86,6 +86,17 @@ message StewardConfig {
   StewardSettings steward = 1;
   repeated ResourceConfig resources = 2;
   map<string, string> modules = 3;
+
+  // required_modules lists the module bundles the steward installs from the controller
+  // before it runs the resources. A new field of this message follows the numbering rule
+  // at the end of StewardSettings.
+  repeated RequiredModule required_modules = 4;
+}
+
+// RequiredModule names one module bundle at an exact version.
+message RequiredModule {
+  string name = 1;  // publisher/name
+  string version = 2;
 }
 
 // StewardSettings contains steward-specific configuration

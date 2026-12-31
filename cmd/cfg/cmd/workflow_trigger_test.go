@@ -477,6 +477,7 @@ func TestWorkflowTrigger_SizeCaps(t *testing.T) {
 	t.Run("an error body is cut and marked only past the cap", func(t *testing.T) {
 		assert.Equal(t, strings.Repeat("x", limit), readTriggerErrorBody(strings.NewReader(strings.Repeat("x", limit)), limit))
 		assert.Equal(t, strings.Repeat("x", limit)+" [truncated]", readTriggerErrorBody(strings.NewReader(strings.Repeat("x", limit+1)), limit))
+		assert.Equal(t, strings.Repeat("x", limit-1)+" [truncated]", readTriggerErrorBody(strings.NewReader(strings.Repeat("x", limit-1)+"é"), limit), "the cut splits no character")
 	})
 }
 

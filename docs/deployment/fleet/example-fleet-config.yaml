@@ -27,6 +27,8 @@ resources:
   - name: "app-config-dir"
     module: "directory"
     config:
+      type: directory
+      allowed_base_path: "/etc"
       path: "/etc/myapp"
       owner: "root"
       group: "myapp"
@@ -35,6 +37,8 @@ resources:
   - name: "app-data-dir"
     module: "directory"
     config:
+      type: directory
+      allowed_base_path: "/var/lib"
       path: "/var/lib/myapp"
       owner: "myapp"
       group: "myapp"
@@ -43,6 +47,8 @@ resources:
   - name: "app-log-dir"
     module: "directory"
     config:
+      type: directory
+      allowed_base_path: "/var/log"
       path: "/var/log/myapp"
       owner: "myapp"
       group: "myapp"
@@ -57,6 +63,7 @@ resources:
   - name: "app-main-config"
     module: "file"
     config:
+      allowed_base_path: "/etc/myapp"
       path: "/etc/myapp/config.yaml"
       owner: "root"
       group: "myapp"

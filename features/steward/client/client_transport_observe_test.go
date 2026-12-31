@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -95,6 +96,17 @@ func newInMemoryLoader(mods map[string]modules.Module) *inMemoryObserveModuleLoa
 		loadErr: make(map[string]error),
 	}
 }
+
+// StartUsedModule returns nil: the loader starts no process.
+func (l *inMemoryObserveModuleLoader) StartUsedModule(string) error { return nil }
+
+// ReplaceModule runs swap: the loader starts no process.
+func (l *inMemoryObserveModuleLoader) ReplaceModule(_ context.Context, _ string, swap func() error) error {
+	return swap()
+}
+
+// Close does nothing: the loader starts no process.
+func (l *inMemoryObserveModuleLoader) Close(context.Context) {}
 
 func (l *inMemoryObserveModuleLoader) LoadModule(name string) (modules.Module, error) {
 	l.mu.RLock()
@@ -591,25 +603,12 @@ func TestObserveSweepCadence_N1FiresEveryTick(t *testing.T) {
 	assert.Len(t, events, 3, "with N=1 every convergence tick must trigger a sweep")
 }
 
-// TestNewObserveSweepEventID_UniqueUnderIdenticalTimestamp reproduces the
-// Windows CI failure of TestObserveSweepCadence_N1FiresEveryTick: three
-// tight-loop calls to triggerObserveSweep landed within the same clock tick
-// (coarse timer resolution), so time.Now().UnixNano() alone produced three
-// identical event IDs. The offline queue de-duplicates by event ID (see
-// OfflineQueue.Add's seenIDs check), so only one of the three events survived
-// draining even though three sweeps fired. Fixing this requires uniqueness
-// that does not depend on clock resolution at all.
-func TestNewObserveSweepEventID_UniqueUnderIdenticalTimestamp(t *testing.T) {
-	const collidingTimestamp = int64(1234567890)
+// TestNewEventID_UniqueUnderIdenticalTimestamp covers two events that are made
+// within one tick of a coarse clock: their IDs differ without help of the clock.
+func TestNewEventID_UniqueUnderIdenticalTimestamp(t *testing.T) {
+	at := time.Unix(0, 1234567890)
 
-	seen := make(map[string]struct{})
-	for seq := int64(1); seq <= 3; seq++ {
-		id := newObserveSweepEventID(collidingTimestamp, seq)
-		_, dup := seen[id]
-		assert.False(t, dup, "event ID must be unique even when the timestamp component collides: %s", id)
-		seen[id] = struct{}{}
-	}
-	assert.Len(t, seen, 3, "all three IDs must be distinct despite the identical timestamp")
+	assert.NotEqual(t, newEventID("obs", at), newEventID("obs", at))
 }
 
 // TestTriggerObserveSweep_RapidSuccessionProducesDistinctEvents drives

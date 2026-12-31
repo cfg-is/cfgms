@@ -287,8 +287,10 @@ func (s *Server) rolloutBinaryTargets(ctx context.Context, tenantID string) ([]r
 }
 
 // approvalFleetStewards runs the fleet query an approval check reads its stewards
-// from. An unconfigured or failing query returns a fixed, caller-safe error: the
-// check fails closed.
+// from and returns the stewards a declaration reaches (fleet.Reachable): every
+// part of an approval check, the per-platform targets and the namespaces a
+// launcher must be approved in, counts only those. An unconfigured or failing
+// query returns a fixed, caller-safe error: the check fails closed.
 func (s *Server) approvalFleetStewards(ctx context.Context, filter fleet.Filter) ([]fleet.StewardResult, error) {
 	if s.fleetQuery == nil {
 		return nil, errRolloutFleetQueryNotConfigured
@@ -298,7 +300,7 @@ func (s *Server) approvalFleetStewards(ctx context.Context, filter fleet.Filter)
 		s.logger.Error("Fleet query failed during binary approval check", "error", logging.SanitizeLogValue(err.Error()))
 		return nil, errRolloutFleetQueryFailed
 	}
-	return stewards, nil
+	return fleet.OnlyReachable(stewards), nil
 }
 
 // binaryTargetsOf returns the distinct (blob tenant, platform, arch) targets of

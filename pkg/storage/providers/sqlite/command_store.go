@@ -8,9 +8,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"time"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // SQLiteCommandStore implements business.CommandStore using a SQLite database.
@@ -280,8 +283,8 @@ func (s *SQLiteCommandStore) UpdateDeliveryStatus(
 
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE commands SET delivery_status = ?, delivery_detail = ?
-		WHERE id = ? AND delivery_status <> ?`,
-		string(status), detail, id, string(business.DeliveryStatusRejected))
+		WHERE id = ? AND delivery_status NOT IN (?, ?)`,
+		string(status), detail, id, string(business.DeliveryStatusRejected), string(business.DeliveryStatusAcknowledged))
 	if err != nil {
 		return fmt.Errorf("sqlite: failed to update delivery status for %s: %w", id, err)
 	}
@@ -307,32 +310,32 @@ func (s *SQLiteCommandStore) UpdateDeliveryStatus(
 // DeliveryStatus is still pending (Issue #3757) — the set a steward drains on
 // reconnect.
 //
-// The query is scoped to stewardTenant and its ancestor tenants as well as to
-// steward_id. steward_id on its own is not a tenant boundary: a steward can be
-// moved between tenants (Issue #2341) while its older rows keep the tenant_id
+// The query is scoped to tenantChain, the steward's tenant and its ancestors, as
+// well as to steward_id. steward_id on its own is not a tenant boundary: a steward
+// can be moved between tenants (Issue #2341) while its older rows keep the tenant_id
 // they were written under, and SQLite has no row-level security to compensate.
-func (s *SQLiteCommandStore) ListPendingDeliveries(ctx context.Context, stewardID, stewardTenant string) ([]*business.CommandRecord, error) {
+func (s *SQLiteCommandStore) ListPendingDeliveries(ctx context.Context, stewardID string, tenantChain []string) ([]*business.CommandRecord, error) {
 	if stewardID == "" {
 		return nil, business.ErrCommandStewardIDRequired
 	}
-	if stewardTenant == "" {
+	if len(tenantChain) == 0 || slices.Contains(tenantChain, "") {
 		return nil, business.ErrCommandTenantIDRequired
 	}
 
-	// The tenant predicate is a fixed statement with bound parameters — no
-	// generated fragment, so nothing about the tenant path reaches the SQL text.
-	// It matches business.TenantPathChain exactly: the record's own tenant, or an
-	// ancestor of it, tested by prefix equality against the separator rather than
-	// LIKE (a tenant path containing % or _ would otherwise widen the match).
+	args := []interface{}{stewardID, string(business.DeliveryStatusPending)}
+	for _, tenantID := range tenantChain {
+		args = append(args, tenantID)
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(tenantChain)), ",")
+	// #nosec G202 -- placeholders is only "?" markers; all values are bound parameters.
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT id, type, steward_id, tenant_id, payload, status,
 		       issued_at, started_at, completed_at, result, error_message, issued_by,
 		       delivery_status, delivery_detail
 		FROM commands
 		WHERE steward_id = ? AND delivery_status = ?
-		  AND (tenant_id = ? OR substr(?, 1, length(tenant_id) + 1) = tenant_id || '/')
-		ORDER BY issued_at ASC`,
-		stewardID, string(business.DeliveryStatusPending), stewardTenant, stewardTenant)
+		  AND tenant_id IN (`+placeholders+`)
+		ORDER BY issued_at ASC`, args...)
 	if err != nil {
 		return nil, fmt.Errorf("sqlite: failed to list pending deliveries for %s: %w", stewardID, err)
 	}
@@ -465,16 +468,25 @@ func (s *SQLiteCommandStore) GetCommandAuditTrail(ctx context.Context, commandID
 // older than olderThan. Executing and pending records are never purged.
 // Returns the count of command records deleted.
 func (s *SQLiteCommandStore) PurgeExpiredRecords(ctx context.Context, olderThan time.Time) (int64, error) {
-	tx, err := s.db.BeginTx(ctx, nil)
+	var purged int64
+	err := retryOnBusy(ctx, func() error {
+		return sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
+			var err error
+			purged, err = purgeCommandsOnConn(ctx, conn, formatTime(olderThan))
+			return err
+		})
+	})
 	if err != nil {
-		return 0, fmt.Errorf("sqlite: failed to begin purge transaction: %w", err)
+		return 0, fmt.Errorf("sqlite: failed to purge commands: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	return purged, nil
+}
 
-	cutoff := formatTime(olderThan)
-
+// purgeCommandsOnConn deletes the finished commands issued before cutoff, and their
+// transitions, inside the caller's transaction, which holds the write lock.
+func purgeCommandsOnConn(ctx context.Context, conn *sql.Conn, cutoff string) (int64, error) {
 	// First collect IDs to purge so we can also remove their transitions.
-	rows, err := tx.QueryContext(ctx, `
+	rows, err := conn.QueryContext(ctx, `
 		SELECT id FROM commands
 		WHERE status IN ('completed', 'failed', 'cancelled')
 		  AND issued_at < ?`, cutoff)
@@ -496,18 +508,18 @@ func (s *SQLiteCommandStore) PurgeExpiredRecords(ctx context.Context, olderThan 
 	}
 
 	if len(ids) == 0 {
-		return 0, tx.Commit()
+		return 0, nil
 	}
 
 	// Delete transitions first (no FK constraint, but keep data consistent).
 	for _, id := range ids {
-		if _, err := tx.ExecContext(ctx, `DELETE FROM command_transitions WHERE command_id = ?`, id); err != nil {
+		if _, err := conn.ExecContext(ctx, `DELETE FROM command_transitions WHERE command_id = ?`, id); err != nil {
 			return 0, fmt.Errorf("sqlite: failed to delete transitions for %v: %w", id, err)
 		}
 	}
 
 	// Delete the command records.
-	res, err := tx.ExecContext(ctx, `
+	res, err := conn.ExecContext(ctx, `
 		DELETE FROM commands
 		WHERE status IN ('completed', 'failed', 'cancelled')
 		  AND issued_at < ?`, cutoff)
@@ -515,8 +527,7 @@ func (s *SQLiteCommandStore) PurgeExpiredRecords(ctx context.Context, olderThan 
 		return 0, fmt.Errorf("sqlite: failed to purge expired commands: %w", err)
 	}
 
-	n, _ := res.RowsAffected()
-	return n, tx.Commit()
+	return res.RowsAffected()
 }
 
 // HealthCheck verifies the store is operational.

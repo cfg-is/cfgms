@@ -33,6 +33,19 @@ func TestFileModule_Set_DanglingSymlinkRejected(t *testing.T) {
 	}
 }
 
+func TestModeNoFollow_RequiresADirectoryWhenAsked(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "f.txt")
+	if err := os.WriteFile(path, []byte("x"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if mode, err := modeNoFollow(path, false); err != nil || mode != 0600 {
+		t.Errorf("modeNoFollow = %#o, %v, want 0600", mode, err)
+	}
+	if _, err := modeNoFollow(path, true); err == nil {
+		t.Error("modeNoFollow must refuse a regular file where a directory is expected")
+	}
+}
+
 func TestNoFollowMetadataHelpers_RejectSymlinkLeaf(t *testing.T) {
 	base := t.TempDir()
 	outside := t.TempDir()
@@ -61,6 +74,9 @@ func TestNoFollowMetadataHelpers_RejectSymlinkLeaf(t *testing.T) {
 			}
 			if err := chownNoFollow(link, os.Getuid(), os.Getgid(), tc.isDir); err == nil {
 				t.Error("chownNoFollow must fail on a symlink leaf")
+			}
+			if _, err := modeNoFollow(link, tc.isDir); err == nil {
+				t.Error("modeNoFollow must fail on a symlink leaf")
 			}
 			if err := setOwnership(context.Background(), link, "root", "", logging.NewNoopLogger(), "r"); err == nil {
 				t.Error("setOwnership must fail on a symlink leaf")

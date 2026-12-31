@@ -257,11 +257,7 @@ func (s *Server) addLockedCopyEvidence(ctx context.Context, c *identityCloneQueu
 	c.CopyStewardID = p.StewardID
 	c.ClaimVerified = &unverified
 	if old, err := s.stewardStore.GetSteward(ctx, p.CloneOf); err == nil && old != nil {
-		seen := old.LastSeen
-		if old.LastHeartbeatAt.After(seen) {
-			seen = old.LastHeartbeatAt
-		}
-		if !seen.IsZero() {
+		if seen := recordLastSeen(old); !seen.IsZero() {
 			t := seen.UTC()
 			c.OldLastSeen = &t
 		}
@@ -437,7 +433,7 @@ func (s *Server) handleRotateCredentials(w http.ResponseWriter, r *http.Request)
 		ID:             record.ID,
 		Status:         string(business.StewardStatusArchived),
 		RevokedSerials: serials,
-		NextStep:       "The approved machine will re-admit with its device key; complete the rotation with `cfg refresh approve` after checking that machine.",
+		NextStep:       "The approved machine will re-admit with its device key; complete the rotation with `cfg steward refresh approve` after checking that machine.",
 	})
 }
 
@@ -446,7 +442,7 @@ type moveIdentityRequest struct {
 	PendingID string `json:"pending_id"`
 
 	// ConfirmLive acknowledges linking a locked copy to an old record that has
-	// heartbeated within linkLiveWindow: the machine holding it may be the
+	// heartbeated or connected within linkLiveWindow: the machine holding it may be the
 	// legitimate one.
 	ConfirmLive bool `json:"confirm_live,omitempty"`
 }
@@ -746,7 +742,7 @@ func (s *Server) linkLockedCopy(w http.ResponseWriter, r *http.Request, actorID 
 }
 
 // linkPreconditions checks that entry can be linked and, when the old record
-// heartbeated within linkLiveWindow, that the operator confirmed it. It returns
+// heartbeated or connected within linkLiveWindow, that the operator confirmed it. It returns
 // whether the old record is live. On false the response has been written.
 func (s *Server) linkPreconditions(w http.ResponseWriter, r *http.Request, actorID string, record *business.StewardRecord, entry *business.PendingRegistrationEntry,
 	lk lockedLink, supersedeOnly, confirmLive bool) (live bool, ok bool) {
@@ -763,7 +759,7 @@ func (s *Server) linkPreconditions(w http.ResponseWriter, r *http.Request, actor
 			"pending_id": entry.PendingID, "copy_steward_id": lk.copyID, "reason": "confirm_live_required",
 		})
 		s.writeErrorResponse(w, http.StatusConflict,
-			"The old record heartbeated within the last 10 minutes, so the machine holding it may be the legitimate one; repeat the request with confirm_live to link anyway",
+			"The old record heartbeated or connected within the last 10 minutes, so the machine holding it may be the legitimate one; repeat the request with confirm_live to link anyway",
 			"CONFIRM_LIVE_REQUIRED")
 		return false, false
 	}
@@ -853,7 +849,7 @@ func (l *linkRun) retireCopy() bool {
 				"steward_id", logging.SanitizeLogValue(l.lk.copyID), "error", logging.SanitizeLogValue(uErr.Error()))
 		}
 	}
-	l.s.evictStewardStream(l.lk.copyID)
+	l.s.evictStewardStream(l.lk.copyID, "steward deregistered")
 	l.step(linkStepRetireCopy, map[string]interface{}{"revoked_serials": copySerials})
 	return true
 }

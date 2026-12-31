@@ -2,6 +2,8 @@
 name: acceptance-checker
 description: Pre-PR acceptance-criteria verification for the story-complete review team. Reads the story body, extracts concrete code references, and verifies them against the working tree. Catches "AC names a stub function but the stub is still there" before the PR is created.
 model: sonnet
+experimental:
+  cacheTtl: 5m
 tools: Read, Grep, Glob, Bash
 ---
 

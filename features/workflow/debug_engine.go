@@ -341,9 +341,7 @@ func (de *DebugEngineImpl) UpdateVariable(sessionID string, variableName string,
 
 	de.logger.Info("Updated variable during debug",
 		"session_id", sessionID,
-		"variable_name", variableName,
-		"old_value", originalValue,
-		"new_value", value)
+		"variable_name", variableName)
 
 	return nil
 }
@@ -416,6 +414,17 @@ func (de *DebugEngineImpl) GetAPICallHistory(sessionID string) ([]APICallInfo, e
 	return history, nil
 }
 
+// firstHeaderValues returns the first value of each header.
+func firstHeaderValues(header http.Header) map[string]string {
+	values := make(map[string]string, len(header))
+	for k, v := range header {
+		if len(v) > 0 {
+			values[k] = v[0]
+		}
+	}
+	return values
+}
+
 // ReplayAPICall replays a previous API call by re-issuing the original HTTP request
 // and returning the actual response received from the server.
 func (de *DebugEngineImpl) ReplayAPICall(sessionID string, callID string) (*APICallInfo, error) {
@@ -484,7 +493,7 @@ func (de *DebugEngineImpl) ReplayAPICall(sessionID string, callID string) (*APIC
 		de.logger.Warn("Replay HTTP request failed",
 			"session_id", sessionID,
 			"call_id", callID,
-			"error", doErr)
+			"error", sanitizeOutboundError(doErr, original.URL))
 		return replayCall, nil
 	}
 	defer func() { _ = resp.Body.Close() }()
@@ -497,13 +506,7 @@ func (de *DebugEngineImpl) ReplayAPICall(sessionID string, callID string) (*APIC
 	}
 	replayCall.ResponseStatus = resp.StatusCode
 
-	responseHeaders := make(map[string]string, len(resp.Header))
-	for k, v := range resp.Header {
-		if len(v) > 0 {
-			responseHeaders[k] = v[0]
-		}
-	}
-	replayCall.ResponseHeaders = responseHeaders
+	replayCall.ResponseHeaders = firstHeaderValues(resp.Header)
 
 	var jsonBody interface{}
 	if json.Unmarshal(body, &jsonBody) == nil {

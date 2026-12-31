@@ -91,6 +91,8 @@ type journeyController struct {
 
 	mu   sync.Mutex
 	taps []journeyTap // every presence request the browser approved
+	// tapBodies holds, for each of taps, the request body digest its page showed.
+	tapBodies []string
 	// running is the test (or subtest) whose cfg run the browser is answering.
 	running testing.TB
 }
@@ -106,7 +108,7 @@ type journeyTap struct {
 // service do, issues the administrator's admin bundle and seeds its passkey.
 //
 //duplication:justified test/integration/controller/health_routes_test.go -- the integration controller start lives in _test.go files of another package, which cannot be imported
-func startJourneyController(t *testing.T) *journeyController {
+func startJourneyController(t *testing.T, configure ...func(*controllerConfig.Config)) *journeyController {
 	t.Helper()
 	testutil.SetupSecretsEnvForTest(t)
 	root := t.TempDir()
@@ -141,6 +143,10 @@ func startJourneyController(t *testing.T) *journeyController {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = metrics.Close() })
 	cfg.MetricsListenAddr = metrics.Addr().String()
+
+	for _, change := range configure {
+		change(cfg)
+	}
 
 	logger := logging.NewNoopLogger()
 	_, err = initialization.Run(cfg, logger)
@@ -267,7 +273,10 @@ func (c *journeyController) approve(confirmURL string) error {
 	}
 	id := u.Query().Get("request_id")
 
-	var shown journeyTap
+	var shown struct {
+		journeyTap
+		BodySHA256 string `json:"body_sha256"`
+	}
 	if err := c.browserCall(http.MethodGet, "/api/v1/cli-presence/"+url.PathEscape(id), nil, &shown); err != nil {
 		return err
 	}
@@ -290,7 +299,8 @@ func (c *journeyController) approve(confirmURL string) error {
 		return err
 	}
 	c.mu.Lock()
-	c.taps = append(c.taps, shown)
+	c.taps = append(c.taps, shown.journeyTap)
+	c.tapBodies = append(c.tapBodies, shown.BodySHA256)
 	c.mu.Unlock()
 	return nil
 }
@@ -331,6 +341,16 @@ func (c *journeyController) tapped() []journeyTap {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return append([]journeyTap(nil), c.taps...)
+}
+
+// lastTapBody returns the request body digest the page of the last approved request showed.
+func (c *journeyController) lastTapBody() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.tapBodies) == 0 {
+		return ""
+	}
+	return c.tapBodies[len(c.tapBodies)-1]
 }
 
 // adminCall is a setup request on cfg's own admin-bundle client; a presence-gated route
@@ -474,25 +494,32 @@ func (c *journeyController) accountDetail(t *testing.T, username string) map[str
 }
 
 // runWithAuthenticator runs `cfg --authenticator <name> <args...>` through the root
-// command with no bundle and an empty CFGMS_API_URL. It saves every global it changes
-// (bundlePath, noBundle, authenticatorSelection, workflowURL and the workflow verbs'
-// flags) and restores them when the run returns, so a later bundle run in the same test
-// does not carry --authenticator; the one t.Cleanup restores them should the run never
-// return (a fatal assertion inside it).
+// command with no bundle and an empty CFGMS_API_URL (hostAuthenticatorGlobals).
 func runWithAuthenticator(t *testing.T, name string, args ...string) (captured, error) {
 	t.Helper()
+	defer hostAuthenticatorGlobals(t)()
+	return runRoot(t, append([]string{"--authenticator", name}, args...)...)
+}
+
+// hostAuthenticatorGlobals sets cfg's globals to those of the agent host: no bundle, no
+// selection, no URL, an empty CFGMS_API_URL, flag variables reset. It saves every global
+// it changes (bundlePath, noBundle, authenticatorSelection, workflowURL and the workflow
+// verbs' flags) and returns the function that restores them, so a later bundle run in the
+// same test does not carry the authenticator; the one t.Cleanup restores them should the
+// caller never get there (a fatal assertion).
+func hostAuthenticatorGlobals(t *testing.T) (restore func()) {
+	t.Helper()
 	origBundle, origNoBundle, origSelection, origURL := bundlePath, noBundle, authenticatorSelection, workflowURL
-	restore := func() {
+	restore = func() {
 		resetWorkflowStoredFlags()
 		bundlePath, noBundle, authenticatorSelection, workflowURL = origBundle, origNoBundle, origSelection, origURL
 	}
 	t.Cleanup(restore)
-	defer restore()
 	t.Setenv("CFGMS_API_URL", "")
 	resetWorkflowStoredFlags()
 	resetJourneyAccountFlags()
 	bundlePath, noBundle, authenticatorSelection, workflowURL = "", false, "", ""
-	return runRoot(t, append([]string{"--authenticator", name}, args...)...)
+	return restore
 }
 
 // agentWorkflowList runs `cfg --authenticator <name> workflow list` on the agent host:

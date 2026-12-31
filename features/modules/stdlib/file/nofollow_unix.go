@@ -47,3 +47,18 @@ func chmodNoFollow(path string, mode os.FileMode, isDir bool) error {
 	defer func() { _ = f.Close() }()
 	return f.Chmod(mode)
 }
+
+// modeNoFollow returns the mode through a descriptor opened without following the
+// leaf. With isDir it fails when path is not a directory.
+func modeNoFollow(path string, isDir bool) (os.FileMode, error) {
+	f, err := openNoFollowMeta(path, isDir)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	return info.Mode().Perm(), nil
+}

@@ -618,3 +618,72 @@ func TestVerifyOperatorEnvelope_X509RosterFromUnverifiableManifestRejected(t *te
 	require.ErrorIs(t, err, ErrUnauthenticatedCommand)
 	assert.Contains(t, err.Error(), "no verified operator signer roster")
 }
+
+func TestHasX509OperatorProof(t *testing.T) {
+	proof := func(keys x509ProofKeys, more ...string) map[string]string {
+		p := map[string]string{keys.algorithm: "rsa-sha256", keys.value: "c2ln", keys.publicKey: "pem"}
+		for i := 0; i < len(more); i += 2 {
+			p[more[i]] = more[i+1]
+		}
+		return p
+	}
+	webauthn := map[string]string{
+		"webauthn_authenticator_data": "a", "webauthn_client_data_json": "b", "webauthn_signature": "c", "webauthn_credential_id": "d",
+	}
+	for name, tc := range map[string]struct {
+		typ    cpTypes.CommandType
+		params map[string]string
+		want   bool
+	}{
+		"inline script":                       {cpTypes.CommandExecuteScript, proof(inlineProofKeys), true},
+		"steward action":                      {cpTypes.CommandStewardAction, proof(inlineProofKeys), true},
+		"terminal":                            {cpTypes.CommandOpenTerminal, proof(inlineProofKeys), true},
+		"library script a person ran":         {cpTypes.CommandExecuteScript, proof(runProofKeys, "script_id", "42"), true},
+		"library script, publisher signature": {cpTypes.CommandExecuteScript, proof(inlineProofKeys, "script_id", "lib-1"), false},
+		"incomplete proof":                    {cpTypes.CommandExecuteScript, map[string]string{"signature_algorithm": "rsa-sha256"}, false},
+		"webauthn proof":                      {cpTypes.CommandExecuteScript, webauthn, false},
+		"command without an operator proof":   {cpTypes.CommandSyncConfig, proof(inlineProofKeys), false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The transport decode turns a value that parses as JSON into the decoded one.
+			decoded := map[string]interface{}{}
+			for k, v := range tc.params {
+				decoded[k] = v
+				var value interface{}
+				if json.Unmarshal([]byte(v), &value) == nil {
+					decoded[k] = value
+				}
+			}
+			assert.Equal(t, tc.want, HasX509OperatorProof(&cpTypes.SignedCommand{
+				Command: cpTypes.Command{Type: tc.typ, Params: decoded}, RawParams: tc.params,
+			}))
+		})
+	}
+}
+
+func TestPrecheckOrigin(t *testing.T) {
+	signer, verifier := newTestSignerVerifier(t)
+	otherSigner, _ := newTestSignerVerifier(t)
+	command := func(signer signature.Signer, stewardID string, sentAt time.Time) *cpTypes.SignedCommand {
+		sc := &cpTypes.SignedCommand{Command: cpTypes.Command{
+			ID: "precheck", Type: cpTypes.CommandSyncConfig, StewardID: stewardID, Timestamp: sentAt,
+		}}
+		data, err := cpTypes.CommandSigningBytes(&sc.Command, map[string]string{})
+		require.NoError(t, err)
+		sc.Signature, err = signer.Sign(data)
+		require.NoError(t, err)
+		return sc
+	}
+	h := newTestHandlerWithVerifier(t, nil, verifier)
+	now := time.Now()
+
+	var badSignature *SignatureCheckError
+	assert.ErrorAs(t, h.PrecheckOrigin(command(otherSigner, "steward-test", now)), &badSignature, "the caller can check again after a signing push")
+	assert.ErrorIs(t, h.PrecheckOrigin(command(signer, "another-steward", now)), ErrWrongSteward)
+	assert.ErrorIs(t, h.PrecheckOrigin(command(signer, "steward-test", now.Add(-time.Hour))), ErrCommandStale)
+	assert.ErrorIs(t, newTestHandlerWithVerifier(t, nil, nil).PrecheckOrigin(command(signer, "steward-test", now)), ErrUnauthenticatedCommand)
+
+	good := command(signer, "steward-test", now)
+	assert.NoError(t, h.PrecheckOrigin(good))
+	assert.NoError(t, h.admitCommand(&good.Command), "the precheck leaves the command ID unrecorded")
+}

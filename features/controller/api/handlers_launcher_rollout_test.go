@@ -594,9 +594,10 @@ func TestLauncherRollout_StewardWriteTriggersConfigDelivery(t *testing.T) {
 	assert.Len(t, recs, 2)
 }
 
-// A tenant-level write reaches every reachable steward in the tenant's subtree at once:
-// one sync_config delivery record per steward in the tenant or a descendant, none for a
-// steward outside it or in a terminal status.
+// A tenant-level write is delivered to every steward in the tenant's subtree: one
+// sync_config delivery record per steward in the tenant or a descendant, a lost one
+// included, none for a steward outside it or one that is deregistered, revoked,
+// quarantined or tampered. The records exist when the write answers.
 func TestLauncherRollout_TenantWriteDeliversToSubtreeStewards(t *testing.T) {
 	f := newLauncherRolloutFixture(t)
 	f.approveLauncherIn("default", lrVersion) // covers the child tenant's steward too
@@ -611,12 +612,17 @@ func TestLauncherRollout_TenantWriteDeliversToSubtreeStewards(t *testing.T) {
 	require.NoError(t, f.srv.controllerService.RegisterSteward(childSteward, childTenant, "localhost:7002", "online"))
 	require.NoError(t, f.srv.controllerService.RegisterSteward(lostSteward, approveTestTenant, "localhost:7003", "lost"))
 
+	skipped := []string{"deregistered", "revoked", "quarantined", "tampered"}
+	for _, status := range skipped {
+		require.NoError(t, f.srv.controllerService.RegisterSteward("lr-steward-"+status, approveTestTenant, "localhost:7004", status))
+	}
+
 	require.Equal(t, http.StatusOK, f.start(tenantBody(approveTestTenant, lrVersion)).Code)
 
 	delivered := f.deliveredTo
-	// The tenant fan-out runs in the background: wait, bounded, for both deliveries.
-	f.awaitDeliveries(map[string]int{lrSteward: 1, childSteward: 1})
-	for stewardID, tenantID := range map[string]string{lrSteward: approveTestTenant, childSteward: childTenant} {
+	for stewardID, tenantID := range map[string]string{
+		lrSteward: approveTestTenant, childSteward: childTenant, lostSteward: approveTestTenant,
+	} {
 		recs := delivered(stewardID)
 		require.Len(t, recs, 1, "steward %s gets one delivery", stewardID)
 		assert.Equal(t, "sync_config", recs[0].Type)
@@ -624,16 +630,32 @@ func TestLauncherRollout_TenantWriteDeliversToSubtreeStewards(t *testing.T) {
 		assert.Equal(t, "lr-admin", recs[0].IssuedBy)
 	}
 	assert.Empty(t, delivered(lrOtherSteward), "a steward outside the tenant gets nothing")
-	assert.Empty(t, delivered(lostSteward), "a steward in a terminal status gets nothing")
+	for _, status := range skipped {
+		assert.Empty(t, delivered("lr-steward-"+status), "a %s steward gets nothing", status)
+	}
 
 	// Halt delivers again; a halt that changes nothing delivers nothing.
 	require.Equal(t, http.StatusOK, f.halt(tenantBody(approveTestTenant, "")).Code)
 	require.Equal(t, http.StatusOK, f.halt(tenantBody(approveTestTenant, "")).Code)
-	f.awaitDeliveries(map[string]int{lrSteward: 2, childSteward: 2})
 	f.srv.configDeliveryWG.Wait()
 	assert.Len(t, delivered(lrSteward), 2)
 	assert.Len(t, delivered(childSteward), 2)
+	assert.Len(t, delivered(lostSteward), 2)
 	assert.Empty(t, delivered(lrOtherSteward))
+}
+
+// A shutdown that stops the background deliveries of a tenant-level write leaves every
+// steward's delivery pending, so each gets its config sync when it reconnects.
+func TestLauncherRollout_TenantWriteAtShutdownLeavesDeliveriesPending(t *testing.T) {
+	f := newLauncherRolloutFixture(t)
+	f.approveLauncherVersion(lrVersion)
+	f.srv.shutdownCancel()
+
+	require.Equal(t, http.StatusOK, f.start(tenantBody(approveTestTenant, lrVersion)).Code)
+	f.srv.configDeliveryWG.Wait()
+	recs := f.deliveredTo(lrSteward)
+	require.Len(t, recs, 1)
+	assert.Equal(t, business.DeliveryStatusPending, recs[0].DeliveryStatus)
 }
 
 // deliveredTo returns the config delivery records of stewardID.

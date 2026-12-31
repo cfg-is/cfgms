@@ -769,7 +769,7 @@ func (p *DatabaseProvider) sharedPool(config map[string]interface{}) (*sql.DB, e
 			return nil, err
 		}
 		logging.ForComponent("storage_database").Warn(
-			"database contract step not applied yet; it applies on a later node start once older nodes are gone",
+			"database contract step not applied yet; it applies on a later node start once older nodes are gone, or sooner when its store tries it again",
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
 

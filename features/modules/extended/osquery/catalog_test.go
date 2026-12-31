@@ -5,6 +5,9 @@ package osquery
 
 import (
 	"encoding/json"
+	"errors"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -82,45 +85,14 @@ func TestValidateParams_InvalidEnum(t *testing.T) {
 	}
 }
 
-// TestValidateParams_SQLMetacharactersRejectedForCharset rejects each of the
-// four SQL metacharacter patterns for a charset-typed parameter.
-func TestValidateParams_SQLMetacharactersRejectedForCharset(t *testing.T) {
-	entry, err := LookupCatalogEntry("file_info")
-	if err != nil {
-		t.Fatalf("LookupCatalogEntry: %v", err)
-	}
-
-	tests := []struct {
-		name  string
-		value string
-	}{
-		{"single_quote", "' OR 1=1"},
-		{"double_dash", "/etc/passwd--"},
-		{"semicolon", "/etc/passwd;id"},
-		{"UNION", "/etc/passwd UNION SELECT 1"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			err := ValidateParams(entry, map[string]string{"path": tt.value})
-			if err == nil {
-				t.Fatalf("SQL metacharacter %q in charset param must be rejected", tt.value)
-			}
-			if !strings.Contains(err.Error(), "SQL metacharacter") {
-				t.Errorf("error %q does not identify the SQL-metacharacter rejection", err.Error())
-			}
-		})
-	}
-}
-
 // TestValidateParams_MissingRequired rejects a request that omits a parameter
 // declared as required in the catalog entry's schema.
 func TestValidateParams_MissingRequired(t *testing.T) {
-	entry, err := LookupCatalogEntry("file_info")
+	entry, err := LookupCatalogEntry("process_list")
 	if err != nil {
 		t.Fatalf("LookupCatalogEntry: %v", err)
 	}
-	err = ValidateParams(entry, map[string]string{}) // "path" is required
+	err = ValidateParams(entry, map[string]string{}) // "name_prefix" is required
 	if err == nil {
 		t.Fatal("missing required parameter must be rejected")
 	}
@@ -142,18 +114,6 @@ func TestValidateParams_UndeclaredParam(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "not declared") {
 		t.Errorf("error %q does not identify the undeclared-param rejection", err.Error())
-	}
-}
-
-// TestValidateParams_ValidCharset verifies a safe absolute path passes the
-// charset validator.
-func TestValidateParams_ValidCharset(t *testing.T) {
-	entry, err := LookupCatalogEntry("file_info")
-	if err != nil {
-		t.Fatalf("LookupCatalogEntry: %v", err)
-	}
-	if err := ValidateParams(entry, map[string]string{"path": "/etc/os-release"}); err != nil {
-		t.Errorf("safe absolute path must pass charset validation: %v", err)
 	}
 }
 
@@ -209,26 +169,11 @@ func TestParamSchema_Enum_InvalidValue(t *testing.T) {
 	}
 }
 
-// TestParamSchema_Charset_SQLInjection rejects values containing each of the
-// four SQL metacharacter patterns defined in sqlMetacharacters.
-func TestParamSchema_Charset_SQLInjection(t *testing.T) {
-	s := ParamSchema{Type: ParamTypeCharset}
-
-	for _, bad := range []string{"'", "--", ";", "UNION"} {
-		if err := s.Validate("p", bad); err == nil {
-			t.Errorf("Validate must reject SQL metacharacter %q in charset param", bad)
-		}
-	}
-}
-
-// TestParamSchema_Charset_CaseInsensitiveSQLMeta verifies that UNION is rejected
-// regardless of case (union, Union, UNION).
-func TestParamSchema_Charset_CaseInsensitiveSQLMeta(t *testing.T) {
-	s := ParamSchema{Type: ParamTypeCharset}
-	for _, variant := range []string{"union", "Union", "UNION"} {
-		if err := s.Validate("p", variant); err == nil {
-			t.Errorf("Validate must reject case-variant SQL keyword %q", variant)
-		}
+// TestParamSchema_UnknownType proves that a new type without a rule accepts nothing.
+func TestParamSchema_UnknownType(t *testing.T) {
+	s := ParamSchema{Type: ParamTypeEnum + 1, AllowedValues: []string{"a"}}
+	if err := s.Validate("p", "a"); err == nil {
+		t.Error("Validate accepted a value of an unknown type")
 	}
 }
 
@@ -263,5 +208,84 @@ func TestListCatalog_OmitsQueryText(t *testing.T) {
 	}
 	if strings.Contains(strings.ToUpper(string(raw)), "SELECT") {
 		t.Error("JSON contains SQL")
+	}
+}
+
+// paramSets returns every combination of the allowed values of an entry.
+func paramSets(t *testing.T, entry *CatalogEntry) []map[string]string {
+	t.Helper()
+	sets := []map[string]string{{}}
+	for name, schema := range entry.Params {
+		if schema.Type != ParamTypeEnum {
+			t.Fatalf("%s: extend paramSets for the type of %s", entry.ID, name)
+		}
+		var next []map[string]string
+		for _, set := range sets {
+			for _, value := range schema.AllowedValues {
+				grown := maps.Clone(set)
+				grown[name] = value
+				next = append(next, grown)
+			}
+		}
+		sets = next
+	}
+	return sets
+}
+
+// TestCatalog_EveryEntryPassesTheCheck runs each entry with all its values on
+// each platform. An entry that a platform does not have is refused there with a
+// text that names its platforms.
+func TestCatalog_EveryEntryPassesTheCheck(t *testing.T) {
+	for id, entry := range catalogRegistry {
+		for _, platform := range []string{"linux", "darwin", "windows"} {
+			for _, params := range paramSets(t, entry) {
+				if err := ValidateParams(entry, params); err != nil {
+					t.Fatalf("%s: %v", id, err)
+				}
+				q, err := entry.Check(platform, params)
+				if !slices.Contains(entry.platforms(), platform) {
+					if !errors.Is(err, ErrQueryRefused) || !strings.Contains(err.Error(), "exists only for "+strings.Join(entry.platforms(), ", ")) {
+						t.Errorf("%s on %s = %v, want a refusal that names its platforms", id, platform, err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Errorf("%s %v on %s: %v", id, params, platform, err)
+					continue
+				}
+				// The steward gets the checked text and the names, and checks again.
+				if _, err := CheckQuery(platform, q.Tables(), q.SQL()); err != nil {
+					t.Errorf("%s on %s: the second check: %v", id, platform, err)
+				}
+			}
+		}
+	}
+}
+
+func TestCatalog_CheckRefusesUnknownPlatform(t *testing.T) {
+	entry, err := LookupCatalogEntry("host_info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, platform := range []string{"", "freebsd"} {
+		if _, err := entry.Check(platform, nil); !errors.Is(err, ErrQueryRefused) {
+			t.Errorf("Check(%q) = %v, want a refusal", platform, err)
+		}
+	}
+}
+
+// TestCatalog_Entries is the fixed list of entries. file_info is gone: it read
+// the table file, which the review blocks.
+func TestCatalog_Entries(t *testing.T) {
+	got := map[string][]string{}
+	for _, e := range ListCatalog() {
+		got[e.ID] = e.Platforms
+	}
+	all := []string{"darwin", "linux", "windows"}
+	want := map[string][]string{
+		"host_info": all, "process_list": all, "listening_ports": all, "installed_packages": {"linux"},
+	}
+	if !maps.EqualFunc(got, want, slices.Equal[[]string]) {
+		t.Errorf("catalog = %v, want %v", got, want)
 	}
 }

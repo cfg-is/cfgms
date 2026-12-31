@@ -48,7 +48,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 | `listen_addr` | string | `"127.0.0.1:8080"` | optional | REST API (HTTPS) listen address |
 | `metrics_listen_addr` | string | `""` | **required** | Dedicated HTTPS listener for product metrics. Deliberately has no default: must be an explicit loopback or private IP literal plus a fixed numeric port (`ValidatePrivateListenerAddress`). Startup fails when absent. |
 | `internal_listen_addr` | string | `""` | required for `ha.mode: cluster` | Private HTTPS listener for controller-to-controller Raft traffic. Same loopback-or-private rule as `metrics_listen_addr`; never Internet-published. Ignored outside cluster mode. |
-| `internal_delivery_listen_addr` | string | `""` | required for cross-node delivery in `ha.mode: cluster` | Private mTLS gRPC listener for the internal controller-to-controller delivery service (ADR-031 Decision 3). Separate port from `internal_listen_addr`, same loopback-or-private rule. Peers are dialled at their cluster address on this node's port, so the port must be identical on every node. Unset leaves the listener unstarted and the node delivers only to stewards connected to itself; the controller logs a startup warning in cluster mode. |
+| `internal_delivery_listen_addr` | string | `""` | required for cross-node delivery in `ha.mode: cluster` | Private mTLS gRPC listener for the internal controller-to-controller delivery service (ADR-031 Decision 3). Separate port from `internal_listen_addr`, same loopback-or-private rule. Peers are dialled at their cluster address on this node's port, so the port must be identical on every node. It also carries [live queries](../architecture/modules/osquery.md#a-query-in-a-cluster) between nodes. Unset leaves the listener unstarted, and commands and live queries reach only stewards connected to the node that has them; the controller logs a startup warning in cluster mode. |
 | `external_url` | string | `""` | **required** | Externally reachable HTTPS address used in admin bundles and upgrade URLs (e.g. `https://controller.acme-corp.example:8080`); admin bundle issuance fails if unset |
 | `cert_path` | string | `"certs/"` | optional | Legacy TLS certificate directory holding `server.crt` / `server.key` (superseded by the `certificate` block). **A relative value is resolved against the directory containing the config file, not the process working directory**, so the default `certs/` means `<config-file-dir>/certs`. An absolute value is used unchanged. See the note below for the `CFGMS_CERT_PATH` exception. |
 | `data_dir` | string | `"data/"` | optional | Data storage root directory |
@@ -139,8 +139,6 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 | `CFGMS_CERT_SERVER_COMMON_NAME` | `certificate.server.common_name` |
 | `CFGMS_CERT_SERVER_ORGANIZATION` | `certificate.server.organization` |
 | `CFGMS_CERT_PUBLIC_API_SOURCE` | `certificate.public_api.source` |
-| `CFGMS_CERT_PUBLIC_API_CERT_PATH` | `certificate.public_api.cert_path` |
-| `CFGMS_CERT_PUBLIC_API_KEY_PATH` | `certificate.public_api.key_path` |
 
 #### `certificate.server`
 
@@ -159,11 +157,7 @@ The controller decoder does not reject unknown keys: a misspelled key is silentl
 
 | YAML field | Type | Default | Req | Description |
 |---|---|---|---|---|
-| `source` | string | `"internal"` (via `GetPublicAPISource`) | optional | `internal` (CA-generated) or `external` (load from files) |
-| `cert_path` | string | `""` | cond | Certificate file path, required when `source: external` |
-| `key_path` | string | `""` | cond | Private key file path, required when `source: external` |
-| `common_name` | string | `""` | optional | CN for the public API certificate |
-| `dns_names` | list[string] | `[]` | optional | Subject Alternative Name DNS entries |
+| `source` | string | `"internal"` | optional | `internal`: the controller CA issues the certificate. Any other value fails startup (`ValidatePublicAPISource`). The names come from [`certificate.server`](#certificateserver). |
 
 #### `certificate.internal`
 
@@ -312,6 +306,20 @@ retention_days: 30
 compress_rotated: true
 ```
 
+The `file` provider begins a new file at every start and when the open file has reached
+`max_file_size`. That is a number of bytes; a value below 1 or a text leaves the default.
+A file name is the prefix and the time at which the file was opened, for example
+`cfgms-2026-01-02-03-04-05.log`.
+
+The entries that stewards send are in files of their own in the same directory, with the
+prefix `steward-events` whatever `file_prefix` is (`steward-events-stewards` when
+`file_prefix` is that name, in upper or lower case). `max_file_size`, `max_files` and
+`compress_rotated` hold for each of the two sets of files, so the directory needs space for
+twice `max_files` files. `GET /api/v1/stewards/{id}/logs` also reads the files with
+`file_prefix`, which can hold steward entries too. Give no other writer in the directory one
+of the two prefixes: the provider compresses the files named in this form that have not
+changed for an hour, and removes the oldest over `max_files`, except the one it has open.
+
 **Environment overrides for `logging`:**
 
 | Env var | Overrides field |
@@ -340,7 +348,7 @@ compress_rotated: true
 | YAML field | Type | Default | Req | Description |
 |---|---|---|---|---|
 | `listen_addr` | string | `"0.0.0.0:4433"` | **required** | gRPC-over-QUIC listen address (UDP); must not be empty |
-| `external_address` | string | `""` | cond | Hostname or IP advertised to stewards when `listen_addr` binds `0.0.0.0`. Required in that case unless `CFGMS_EXTERNAL_HOSTNAME` is set. Also merged into the transport certificate SANs (`features/controller/initialization/transport_sans.go`). Changing it reissues the transport certificate on the next controller start when the current certificate does not cover the new name; the superseded certificate stays in the certificate store. |
+| `external_address` | string | `""` | cond | Hostname or IP address, without a port, advertised to stewards when `listen_addr` is a wildcard bind: `0.0.0.0:4433`, `[::]:4433` or `:4433`. Required in that case unless `CFGMS_EXTERNAL_HOSTNAME` is set. In that case the controller refuses to start when the address is missing, is a wildcard itself, or is written with a port or as a URL. An IPv6 literal may be written with or without brackets and is advertised with them (`[2001:db8::10]:4433`). When `listen_addr` names a specific host or address, that address is advertised unchanged. Also merged into the transport certificate SANs (`features/controller/initialization/transport_sans.go`). Changing it reissues the transport certificate on the next controller start when the current certificate does not cover the new name; the superseded certificate stays in the certificate store. |
 | `use_cert_manager` | boolean | `true` | optional (required `true` in `public-beta`) | Use the controller's certificate manager for TLS |
 | `max_connections` | integer | `50000` | optional | Maximum number of concurrent steward connections; must be at least 1 |
 | `keepalive_period` | duration | `"30s"` | optional | Interval for keepalive probes to detect dead connections; must be at least `1s` |
@@ -355,7 +363,7 @@ compress_rotated: true
 | `CFGMS_TRANSPORT_MAX_CONNECTIONS` | `transport.max_connections` |
 | `CFGMS_TRANSPORT_KEEPALIVE_PERIOD` | `transport.keepalive_period` |
 | `CFGMS_TRANSPORT_IDLE_TIMEOUT` | `transport.idle_timeout` |
-| `CFGMS_EXTERNAL_HOSTNAME` | Read alongside `transport.external_address` (not an override; both are consulted, the env var first) |
+| `CFGMS_EXTERNAL_HOSTNAME` | Read alongside `transport.external_address` (not an override). The advertised address uses `transport.external_address` when it is set, else this variable; the transport certificate SANs include both |
 
 ---
 
@@ -537,7 +545,7 @@ acts on each key.
 | `steward` | object | see [`steward`](#steward-section) | **required** | steward | Steward identity and runtime settings |
 | `resources` | list[object] | `[]` | **required** | steward | Resources to manage (an empty list is valid for a controller-connected steward) |
 | `modules` | map[string]string | `{}` | optional | steward | Custom module paths: `module_name: /path/to/binary` |
-| `required_modules` | list[object] | `[]` | optional | controller | Module bundles that must be present and approved in the controller cache before this cfg can be deployed (`features/controller/modules/resolution/resolution.go` `ResolveCfgRequiredModules`). Each entry is a [`RequiredModule`](#required_modules-entries). |
+| `required_modules` | list[object] | `[]` | optional | controller, steward | Module bundles that must be present and approved in the controller cache before this cfg can be deployed (`features/controller/modules/resolution/resolution.go` `ResolveCfgRequiredModules`). The steward gets the list with its configuration and installs what it does not have. Each entry is a [`RequiredModule`](#required_modules-entries). |
 
 #### `required_modules[]` entries
 
@@ -794,6 +802,7 @@ Run inside `LoadWithPath` at startup, in this order:
 | `Config.ValidateDeploymentRings` | Ring names match `^[a-z][a-z0-9-]{0,31}$`, are unique, and `fallback_ring` names a declared ring |
 | `Config.ValidateExecutionSecurity` | `security_profile` is `development`, `test`, or `public-beta`. `public-beta` additionally requires `execution.require_signed_adhoc: true`, a `transport` block, `certificate.enable_cert_management: true`, and `transport.use_cert_manager: true`. |
 | `ValidateCAPath` | The final component of `certificate.ca_path` is `ca` |
+| `CertificateConfig.ValidatePublicAPISource` | `certificate.public_api.source` is `internal` or unset. Also runs at server start. |
 | `Config.ValidateWebAuthn` | `rp_origins` non-empty and all `https://` when `rp_id` is set; `rp_origins` without `rp_id` is rejected; no `allow_software_authenticators.tenants` entry is empty or padded with whitespace |
 | `Config.ValidateSessionKeyAlgorithms` | `session_key_algorithms`, when set, is non-empty and names only `ES384` or `ES256` |
 | `Config.ValidateStewardBinaryDownload` | A set `steward_binary_download.max_concurrent` is at least 1. A lower value fails load (`steward_binary_download.max_concurrent must be at least 1, got <n>`) and the controller does not start. |
@@ -802,6 +811,7 @@ Run later, at server start:
 
 | Validator | Constraint |
 |---|---|
+| `TransportConfig.ResolveAdvertisedAddress` | when `transport.listen_addr` is a wildcard bind (`0.0.0.0:4433`, `[::]:4433`, `:4433`): it has a port, and `transport.external_address` or `CFGMS_EXTERNAL_HOSTNAME` gives a host name or an IP address that has no port and is not a wildcard |
 | `TransportConfig.Validate` | `transport.listen_addr` not empty; `max_connections` at least 1; `keepalive_period` at least 1 second; a nil transport block fails |
 | `ValidatePrivateListenerAddress` (`features/controller/api/server.go` `Server.Start`) | `metrics_listen_addr` and, in cluster mode, `internal_listen_addr` are `host:port` with an IP literal that is loopback or private and a numeric port 1 to 65535 |
 | `CertificateConfig.ValidateCertificateArchitecture` | `certificate.architecture` is not `unified` |

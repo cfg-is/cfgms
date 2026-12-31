@@ -48,9 +48,13 @@
 // names the change it started with, so an install or uninstall can cancel a
 // change by removing pending.json.
 //
+// The OS mechanics of the registration (unit file, plist, scheduled task, the
+// trust checks on the directories and the executable) are in
+// features/steward/detachedjob; this package decides what runs and when.
+//
 // The launcher binary writes its commit marker through this package, so it
-// links everything the package imports: the standard library, golang.org/x/sys
-// and the pkg/ helpers atomicfile and version, and on Windows also
-// github.com/go-ole/go-ole, through which the guard spawner reads the guard
-// task's state from Task Scheduler (mechanism_windows.go).
+// links everything the package imports: the standard library, golang.org/x/sys,
+// features/steward/detachedjob and the pkg/ helpers atomicfile and version,
+// and on Windows also github.com/go-ole/go-ole, through which detachedjob
+// reads the guard task's state from Task Scheduler.
 package launcherupdate

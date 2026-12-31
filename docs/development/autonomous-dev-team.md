@@ -95,8 +95,9 @@ scope.
 sub-issues, when the host has room. The run sets the item to `In Progress`.
 The owner reads the issue, canon and the shared notes, plans slices, and
 builds each slice with helper sub agents. A question it cannot settle from
-the issue, canon or the code goes to a judge. A held question reaches the
-founder through Reeve.
+the issue, canon or the code goes to a judge. A held question goes to Reeve.
+Reeve answers it from canon when it can and asks the founder only for a
+missing principle.
 
 Each slice is one pull request on `feature/epic-<N>-slice-<n>`. The
 supervisor validates the slice in a clean container (`make

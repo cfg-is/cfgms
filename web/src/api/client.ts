@@ -103,6 +103,22 @@ export function onStepUpRequired(listener: StepUpRequiredListener | null): void 
   }
 }
 
+// Answers to a replay that followed a replay of the same request with no answer.
+const answersAfterLostReplay = new WeakSet<Response>()
+
+/** The step-up modal marks the answer it hands over after a replay that got none. */
+export function markAnswerAfterLostReplay(response: Response): void {
+  answersAfterLostReplay.add(response)
+}
+
+/**
+ * True when the same request was sent before this answer and got no answer, so a
+ * refusal here does not say that the request was never carried out.
+ */
+export function followsLostReplay(response: Response): boolean {
+  return answersAfterLostReplay.has(response)
+}
+
 /** Required token of the CFGMS-StepUp challenge that asks for a tenant crossing. */
 const tenantCrossingToken = 'tenant-crossing'
 
@@ -278,9 +294,25 @@ export async function apiFetch(
   return response
 }
 
+/**
+ * True when the controller refused the request because it is pausing changes
+ * (503 CHANGES_PAUSED): nothing was carried out, a session stays as it was, and
+ * the request can be sent again. Reads the body of a 503.
+ */
+async function changesPaused(response: Response): Promise<boolean> {
+  if (response.status !== 503) return false
+  try {
+    const body = (await response.json()) as { error?: { code?: unknown } } | null
+    return body?.error?.code === 'CHANGES_PAUSED'
+  } catch {
+    return false
+  }
+}
+
 export interface LoginResult {
   ok: boolean
   status: number
+  paused?: boolean // on a failure: refused because the controller is pausing changes
   username: string  // authenticated principal from the server (Issue #2993)
   tenantId: string  // Issue #2919: empty string means root scope
   rootScope: boolean // Issue #2919: true when tenantId is "" by explicit grant
@@ -324,6 +356,7 @@ export interface PasskeyLoginOptions {
 export interface PasskeyBeginResult {
   ok: boolean
   status: number
+  paused?: boolean // on a failure: refused because the controller is pausing changes
   options?: PasskeyLoginOptions
 }
 
@@ -354,7 +387,7 @@ export async function passkeyLoginBeginRequest(username?: string): Promise<Passk
     body: username ? JSON.stringify({ username }) : '{}',
   })
   if (!response.ok) {
-    return { ok: false, status: response.status }
+    return { ok: false, status: response.status, paused: await changesPaused(response) }
   }
   const options = unwrapEnvelope<PasskeyLoginOptions>(await response.json())
   return { ok: true, status: response.status, options }
@@ -374,7 +407,15 @@ export async function passkeyLoginFinishRequest(assertion: AssertionJSON): Promi
     body: JSON.stringify(assertion),
   })
   if (!response.ok) {
-    return { ok: false, status: response.status, username: '', tenantId: '', rootScope: false, expiresAt: null }
+    return {
+      ok: false,
+      status: response.status,
+      paused: await changesPaused(response),
+      username: '',
+      tenantId: '',
+      rootScope: false,
+      expiresAt: null,
+    }
   }
   const principal = await readWebPrincipal(response)
   return { ok: true, status: response.status, ...principal.value }
@@ -434,7 +475,15 @@ async function readWebPrincipal(
 export async function fetchWebSession(): Promise<LoginResult> {
   const response = await apiFetch('/api/v1/web/session')
   if (!response.ok) {
-    return { ok: false, status: response.status, username: '', tenantId: '', rootScope: false, expiresAt: null }
+    return {
+      ok: false,
+      status: response.status,
+      paused: await changesPaused(response),
+      username: '',
+      tenantId: '',
+      rootScope: false,
+      expiresAt: null,
+    }
   }
   const principal = await readWebPrincipal(response)
   if (!principal.complete) {
@@ -918,16 +967,21 @@ export async function denyCredentialRequest(id: string): Promise<DenyCredentialR
  * Server-side logout (CSRF-checked). A 401 means the session was already
  * gone — the caller returns to the signin state either way, so it is not
  * routed through the session-expired listener.
+ *
+ * Resolves false only when the controller refused the request because it is
+ * pausing changes: nothing was carried out, the session and its cookies are as
+ * they were, and the logout has to be sent again.
  */
-export async function logoutRequest(): Promise<void> {
+export async function logoutRequest(): Promise<boolean> {
   const headers = new Headers()
   const cookieValue = readCookie(csrfCookieSession)
   if (cookieValue !== null) {
     headers.set(csrfHeader, cookieValue)
   }
-  await fetch('/api/v1/web/logout', {
+  const response = await fetch('/api/v1/web/logout', {
     method: 'POST',
     headers,
     credentials: 'same-origin',
   })
+  return !(await changesPaused(response))
 }

@@ -5,27 +5,20 @@ package ha
 
 import (
 	"context"
-	"encoding/json"
-	"fmt"
-	"net/http"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/pkg/ha"
 )
 
-// TestNodeRestart_RebuildsMembershipAndLeader verifies the fix for Issue #3394:
-// a controller node that restarts into a live, healthy cluster must immediately
-// rebuild its own membership view and learn the current leader from its durable
-// store, not from log-entry replay that config.Applied blocks.
-//
-// Before the fix, a restarted node reported "count":1 (only itself) on
-// GET /api/v1/ha/nodes and "health":"no_leader" on GET /api/v1/ha/leader even
-// though the surviving nodes still held the correct 3-node view.
-//
-// The required post-restart recovery interval is ≤ 2 minutes from container
-// start, as documented in docs/architecture/controller-operating-model.md.
+// TestNodeRestart_RebuildsMembershipAndLeader checks that a controller which
+// restarts into a healthy cluster reports all members and the current leader.
+// It reads members from the shared node registry and the leader from the
+// leadership lease (pkg/ha). The recovery bound after container start is
+// 2 minutes (docs/architecture/controller-operating-model.md).
 func TestNodeRestart_RebuildsMembershipAndLeader(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
@@ -53,6 +46,7 @@ func TestNodeRestart_RebuildsMembershipAndLeader(t *testing.T) {
 		for _, url := range []string{controllerEastURL, controllerCentralURL, controllerWestURL} {
 			nodes, err := getHANodes(url)
 			if err != nil || len(nodes) != 3 {
+				pollLogf(t, "%s: %d members, error: %v", url, len(nodes), err)
 				return false
 			}
 		}
@@ -70,10 +64,13 @@ func TestNodeRestart_RebuildsMembershipAndLeader(t *testing.T) {
 	require.NoError(t, helper.RestartService(ctx, "controller-east"))
 
 	// After restart, controller-east must rebuild its own membership view from the
-	// durable store and report count=3, not count=1.
+	// shared node registry and report count=3, not count=1.
 	t.Log("Waiting for controller-east to rebuild membership after restart...")
 	require.Eventually(t, func() bool {
 		nodes, err := getHANodes(controllerEastURL)
+		if err != nil {
+			pollLogf(t, "members of controller-east: %v", err)
+		}
 		return err == nil && len(nodes) == 3
 	}, 2*time.Minute, 5*time.Second,
 		"restarted controller-east must report count=3 within the bounded 2-minute interval")
@@ -82,6 +79,9 @@ func TestNodeRestart_RebuildsMembershipAndLeader(t *testing.T) {
 	t.Log("Verifying controller-east reports the current leader...")
 	require.Eventually(t, func() bool {
 		id, err := getHALeaderID(controllerEastURL)
+		if err != nil {
+			pollLogf(t, "leader of controller-east: %v", err)
+		}
 		return err == nil && id != ""
 	}, 2*time.Minute, 5*time.Second,
 		"restarted controller-east must report a leader within the bounded 2-minute interval")
@@ -124,66 +124,26 @@ func TestNodeRestart_RebuildsMembershipAndLeader(t *testing.T) {
 	})
 }
 
-// getHANodes queries GET /api/v1/ha/nodes and returns the list of NodeInfo
-// objects the controller reports. Returns an error if the request fails or the
-// response cannot be decoded.
-func getHANodes(baseURL string) ([]map[string]interface{}, error) {
-	client := buildTLSClient(containerNameForURL(baseURL))
-
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/api/v1/ha/nodes", baseURL), nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("X-API-Key", getAPIKeyForURL(baseURL))
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("GET /api/v1/ha/nodes returned %d", resp.StatusCode)
-	}
-
+// getHANodes returns the nodes that GET /api/v1/ha/nodes of a controller lists.
+func getHANodes(baseURL string) ([]ha.NodeInfo, error) {
 	var body struct {
-		Nodes []map[string]interface{} `json:"nodes"`
-		Count int                      `json:"count"`
+		Nodes []ha.NodeInfo `json:"nodes"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return nil, fmt.Errorf("decode /api/v1/ha/nodes: %w", err)
+	if err := getControllerJSON(context.Background(), baseURL, "/api/v1/ha/nodes", &body); err != nil {
+		return nil, err
 	}
 	return body.Nodes, nil
 }
 
 // getHALeaderID queries GET /api/v1/ha/leader and returns the leader's node ID.
 // Returns ("", nil) when the endpoint is reachable but reports no_leader.
-// Returns a non-nil error only on transport or decode failure.
 func getHALeaderID(baseURL string) (string, error) {
-	client := buildTLSClient(containerNameForURL(baseURL))
-
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/api/v1/ha/leader", baseURL), nil)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("X-API-Key", getAPIKeyForURL(baseURL))
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("GET /api/v1/ha/leader returned %d", resp.StatusCode)
-	}
-
 	var body struct {
 		NodeID string `json:"node_id"`
 		Health string `json:"health"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return "", fmt.Errorf("decode /api/v1/ha/leader: %w", err)
+	if err := getControllerJSON(context.Background(), baseURL, "/api/v1/ha/leader", &body); err != nil {
+		return "", err
 	}
 	if body.Health == "no_leader" {
 		return "", nil

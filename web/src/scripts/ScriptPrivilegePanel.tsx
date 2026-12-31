@@ -35,11 +35,12 @@ interface BindingRow {
 
 export { parsePermissionIds } from '../permissions/VersionPermissionsSection.tsx'
 
-function PermissionsSection({ script }: { script: ScriptMetadata }) {
-  const load = useCallback((version: string) => getVersionPermissions(script.id, version), [script.id])
+/** The permission list editor of one script's versions, opened on `version`. */
+export function ScriptPermissionsSection({ scriptId, version }: { scriptId: string; version: string }) {
+  const load = useCallback((v: string) => getVersionPermissions(scriptId, v), [scriptId])
   const save = useCallback(
-    (version: string, body: SetVersionPermissionsBody) => setVersionPermissions(script.id, version, body),
-    [script.id],
+    (v: string, body: SetVersionPermissionsBody) => setVersionPermissions(scriptId, v, body),
+    [scriptId],
   )
   return (
     <>
@@ -50,7 +51,7 @@ function PermissionsSection({ script }: { script: ScriptMetadata }) {
       <VersionPermissionsSection
         title="Permissions for a version"
         versionLabel="Script version"
-        defaultVersion={formatScriptVersion(script.version) ?? ''}
+        defaultVersion={version}
         load={load}
         save={save}
       />
@@ -100,7 +101,12 @@ export default function ScriptPrivilegePanel({ script }: { script: ScriptMetadat
             Saving replaces the script&apos;s current platform bindings with the values below.
           </span>
         </div>
-        <PermissionsSection script={script} />
+        {/* Keyed by version, so the version input and the record agree after a new one is listed. */}
+        <ScriptPermissionsSection
+          key={formatScriptVersion(script.version) ?? ''}
+          scriptId={script.id}
+          version={formatScriptVersion(script.version) ?? ''}
+        />
 
         <div className="cfg-push-field">
           <span className="cfg-push-label">Platform bindings (parameter → platform)</span>

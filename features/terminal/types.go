@@ -70,6 +70,8 @@ type Session struct {
 	outputCh     chan []byte // buffered relay channel: steward → WebSocket client
 	logger       logging.Logger
 	mu           sync.RWMutex // Mutex for thread-safe access to session fields
+	// unrecordedLog limits the log line for a frame that was not recorded to one per session.
+	unrecordedLog sync.Once
 }
 
 // SessionMetadata contains metadata about a terminal session
@@ -139,14 +141,15 @@ type SessionManager interface {
 	// Stop closes every live session and the recorder, which finalizes each
 	// recording (its .meta sidecar carries the HMAC chain head). It is part of the
 	// contract because a manager that is never stopped leaves recordings without
-	// that sidecar, and an unsidecarred recording is discarded as unverifiable on
-	// the next start — losing the audit trail of the sessions that were live at
-	// shutdown. Stop is idempotent.
+	// that sidecar, and a recording without it cannot be verified. Stop is idempotent.
 	Stop(ctx context.Context) error
 }
 
 // Recorder interface defines session recording operations
 type Recorder interface {
+	// RecordData records one frame. It returns ErrNoActiveRecording for a session
+	// whose recording has ended or was never started; it never starts one. Any other
+	// error means that the recording can no longer be written, and the session must end.
 	RecordData(sessionID string, data []byte, direction DataDirection) error
 	// EndRecording finalizes the recording of exactly one session. Per-session
 	// teardown MUST use this and never Close: one recorder instance is shared by

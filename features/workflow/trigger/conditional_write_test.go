@@ -23,9 +23,14 @@ type hookedStore struct {
 	hook   func(call int)
 	after  func(call int) error
 	writes int
+	// beforeState, when set, runs before each conditional write of a trigger's state.
+	beforeState func()
 }
 
-func (h *hookedStore) UpdateTriggerState(ctx context.Context, id string, expected time.Time, status string, payload []byte, next time.Time) (bool, error) {
+func (h *hookedStore) UpdateTriggerState(ctx context.Context, id string, expected business.TriggerVersion, status string, payload []byte, next time.Time) (bool, error) {
+	if h.beforeState != nil {
+		h.beforeState()
+	}
 	return h.TriggerStore.(business.TriggerStateUpdater).UpdateTriggerState(ctx, id, expected, status, payload, next)
 }
 

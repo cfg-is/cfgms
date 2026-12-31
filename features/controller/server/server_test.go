@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/initialization"
+	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/cert"
@@ -1005,32 +1007,45 @@ func TestBuiltinWorkflowSeedingManualReview(t *testing.T) {
 	assert.Equal(t, "quarantine", decision, "manual-review workflow must set registration_decision=quarantine")
 }
 
-// TestServer_New_Fails_BindAll_NoExternalAddress verifies that server.New() returns
-// a non-nil error when transport.listen_addr binds 0.0.0.0 and neither
-// transport.external_address nor CFGMS_EXTERNAL_HOSTNAME is configured.
-func TestServer_New_Fails_BindAll_NoExternalAddress(t *testing.T) {
-	t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
+// TestServer_New_Fails_WildcardBind verifies that server.New() refuses every
+// wildcard form of transport.listen_addr when there is no external address a
+// steward can dial.
+func TestServer_New_Fails_WildcardBind(t *testing.T) {
+	for _, listen := range []string{"0.0.0.0:4433", "[::]:4433", ":4433"} {
+		for external, reason := range map[string]string{
+			"":                  "no external address is configured",
+			"[::]":              "is a wildcard",
+			"ctrl.example:4433": "without a port",
+		} {
+			t.Run(fmt.Sprintf("%s external %q", listen, external), func(t *testing.T) {
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
 
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-		Transport: &config.TransportConfig{
-			ListenAddr: "0.0.0.0:4433",
-		},
+				tempDir := t.TempDir()
+				cfg := &config.Config{
+					ListenAddr: "127.0.0.1:0",
+					Certificate: &config.CertificateConfig{
+						EnableCertManagement: false,
+					},
+					Storage: &config.StorageConfig{
+						FlatfileRoot: tempDir + "/flatfile",
+						SQLitePath:   tempDir + "/cfgms.db",
+					},
+					Transport: &config.TransportConfig{
+						ListenAddr:      listen,
+						ExternalAddress: external,
+					},
+				}
+
+				srv, err := New(cfg, logging.NewNoopLogger())
+				require.Error(t, err)
+				assert.Nil(t, srv)
+				assert.Contains(t, err.Error(), listen)
+				assert.Contains(t, err.Error(), reason)
+				assert.Contains(t, err.Error(), "transport.external_address")
+				assert.Contains(t, err.Error(), "CFGMS_EXTERNAL_HOSTNAME")
+			})
+		}
 	}
-
-	_, err := New(cfg, logging.NewNoopLogger())
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "transport.listen_addr binds 0.0.0.0 but no external address is configured")
-	assert.Contains(t, err.Error(), "transport.external_address")
-	assert.Contains(t, err.Error(), "CFGMS_EXTERNAL_HOSTNAME")
 }
 
 func TestServerNewPublicBetaRejectsUnsignedAdhocConfiguration(t *testing.T) {
@@ -1135,7 +1150,7 @@ func TestServerNewPublicBetaRejectsExpiredSigningRoots(t *testing.T) {
 }
 
 // TestServer_New_Succeeds_BindAll_WithExternalAddressConfig verifies that server.New()
-// succeeds when transport.listen_addr binds 0.0.0.0 and transport.external_address is set.
+// succeeds when transport.listen_addr is a wildcard bind and transport.external_address is set.
 func TestServer_New_Succeeds_BindAll_WithExternalAddressConfig(t *testing.T) {
 	t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
 
@@ -1390,7 +1405,7 @@ func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
 			require.NoError(t, tags.Set(ctx, "steward-durable", []string{"env-prod"}))
 			require.NoError(t, tags.Close())
 
-			runs := initializeRunManager(ctx, cfg, nil, nil, logging.NewNoopLogger())
+			runs := initializeRunManager(ctx, cfg, nil, nil, nil, controllerrun.CompactionHooks{}, logging.NewNoopLogger())
 			require.NotNil(t, runs, "the run manager must open the configured path")
 			t.Cleanup(func() { _ = runs.Close() })
 			origin := business.RunOrigin{Kind: business.RunOriginPerson, ID: "person-durable"}
@@ -1408,7 +1423,7 @@ func TestInitializeRunAndTagStores_ConfiguredPathIsDurable(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, []string{"env-prod"}, got, "a tag written before the reopen must survive it")
 
-			reopenedRuns := initializeRunManager(ctx, cfg, nil, nil, logging.NewNoopLogger())
+			reopenedRuns := initializeRunManager(ctx, cfg, nil, nil, nil, controllerrun.CompactionHooks{}, logging.NewNoopLogger())
 			require.NotNil(t, reopenedRuns)
 			t.Cleanup(func() { _ = reopenedRuns.Close() })
 			grant, err := reopenedRuns.LookupGrant("device-durable", "exec-durable")
@@ -1433,7 +1448,7 @@ func TestInitializeSessionStore_SQLitePath(t *testing.T) {
 		},
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store)
 
 	// A configured SQLite path must NOT yield the in-memory fallback.
@@ -1463,7 +1478,7 @@ func TestInitializeSessionStore_SQLitePath(t *testing.T) {
 	require.NoError(t, closer.Close(), "durable store must own and release its handle")
 
 	// Reopen on the same path and confirm the session persisted to disk.
-	reopened := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	reopened, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, reopened)
 	t.Cleanup(func() {
 		if c, isCloser := reopened.(io.Closer); isCloser {
@@ -1488,7 +1503,7 @@ func TestInitializeSessionStore_EmptyPath(t *testing.T) {
 		},
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store)
 
 	_, ok := store.(*session.MemStore)
@@ -1506,7 +1521,7 @@ func TestInitializeSessionStore_NilStorage(t *testing.T) {
 		Storage: nil,
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store)
 
 	_, ok := store.(*session.MemStore)
@@ -1528,7 +1543,7 @@ func TestInitializeSessionStore_BadPath(t *testing.T) {
 		},
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store, "fallback must not be nil even on SQLite open failure")
 
 	_, ok := store.(*session.MemStore)
@@ -1552,7 +1567,7 @@ func TestInitializeSessionStore_ClusterMode_NoDSN(t *testing.T) {
 		},
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store)
 
 	// Without a cluster DSN the function falls through to the single-node SQLite path.
@@ -1579,7 +1594,7 @@ func TestInitializeSessionStore_ClusterMode_BadDSN(t *testing.T) {
 		},
 	}
 
-	store := initializeSessionStore(context.Background(), cfg, logging.NewNoopLogger())
+	store, _ := initializeSessionStore(context.Background(), cfg, nil, logging.NewNoopLogger())
 	require.NotNil(t, store, "cluster-mode Postgres failure must not block startup")
 	if c, ok := store.(io.Closer); ok {
 		t.Cleanup(func() { _ = c.Close() })

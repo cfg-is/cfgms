@@ -4,8 +4,10 @@ package sqlite
 
 import (
 	"context"
+	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -215,9 +217,102 @@ func TestSQLiteStewardStore_LauncherChange_LegacyRowReadsEmpty(t *testing.T) {
 	assert.Empty(t, got.LauncherChangeState)
 	assert.Empty(t, got.LauncherChangeVersion)
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, "s-legacy-lc", "v1", "", "committed", "v2"))
+	require.NoError(t, store.SetLauncherIdentity(ctx, "s-legacy-lc", business.LauncherReport{
+		LauncherVersion: "v1", LauncherChangeState: "committed", LauncherChangeVersion: "v2",
+	}))
 	got, err = store.GetSteward(ctx, "s-legacy-lc")
 	require.NoError(t, err)
 	assert.Equal(t, "committed", got.LauncherChangeState)
 	assert.Equal(t, "v2", got.LauncherChangeVersion)
+}
+
+// TestSQLiteStewardStore_LauncherPlacement_LegacyRowReadsEmpty covers a
+// stewards table created before the declared launcher version and placement
+// columns existed: the columns are added with an empty default, the existing
+// row reads back with no placement report and the added columns are writable.
+func TestSQLiteStewardStore_LauncherPlacement_LegacyRowReadsEmpty(t *testing.T) {
+	store := newTestStewardStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.RegisterSteward(ctx, testStewardRec("s-legacy-lp")))
+
+	// test-only schema surgery: recreate the pre-placement shape.
+	for _, col := range []string{"launcher_declared_version", "launcher_placement_state", "launcher_placement_error"} {
+		_, err := store.db.ExecContext(ctx, `ALTER TABLE stewards DROP COLUMN `+col)
+		require.NoError(t, err)
+	}
+	require.NoError(t, backfillStewardColumns(ctx, store.db))
+
+	got, err := store.GetSteward(ctx, "s-legacy-lp")
+	require.NoError(t, err)
+	assert.Empty(t, got.LauncherDeclaredVersion)
+	assert.Empty(t, got.LauncherPlacementState)
+	assert.Empty(t, got.LauncherPlacementError)
+
+	require.NoError(t, store.SetLauncherIdentity(ctx, "s-legacy-lp", business.LauncherReport{
+		LauncherDeclaredVersion: "v1.4.0", LauncherPlacementState: "failed", LauncherPlacementError: "steward is not launcher-managed",
+	}))
+	got, err = store.GetSteward(ctx, "s-legacy-lp")
+	require.NoError(t, err)
+	assert.Equal(t, "v1.4.0", got.LauncherDeclaredVersion)
+	assert.Equal(t, "failed", got.LauncherPlacementState)
+	assert.Equal(t, "steward is not launcher-managed", got.LauncherPlacementError)
+}
+
+// TestSQLiteStewardStore_LastRun_LegacyRowReadsEmpty covers a stewards table
+// created before the last run column existed.
+func TestSQLiteStewardStore_LastRun_LegacyRowReadsEmpty(t *testing.T) {
+	store := newTestStewardStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.RegisterSteward(ctx, testStewardRec("s-legacy-run")))
+
+	// test-only schema surgery: recreate the pre-last-run shape.
+	_, err := store.db.ExecContext(ctx, `ALTER TABLE stewards DROP COLUMN last_run`)
+	require.NoError(t, err)
+	require.NoError(t, backfillStewardColumns(ctx, store.db))
+
+	got, err := store.GetSteward(ctx, "s-legacy-run")
+	require.NoError(t, err)
+	assert.Nil(t, got.LastRun)
+
+	applied, err := store.RecordRun(ctx, "s-legacy-run", business.StewardRunResult{Status: "ERROR"})
+	require.NoError(t, err)
+	assert.True(t, applied)
+	got, err = store.GetSteward(ctx, "s-legacy-run")
+	require.NoError(t, err)
+	require.NotNil(t, got.LastRun)
+	assert.Equal(t, "ERROR", got.LastRun.Status)
+}
+
+// TestSQLiteStewardStore_RecordRun_ConcurrentReports covers a steward that
+// drains its queue: reports are handled in parallel and the newest one wins.
+func TestSQLiteStewardStore_RecordRun_ConcurrentReports(t *testing.T) {
+	store := newTestStewardStore(t)
+	ctx := context.Background()
+	rec := testStewardRec("s-run-race")
+	rec.TenantID = "tenant-a"
+	require.NoError(t, store.RegisterSteward(ctx, rec))
+
+	const reports = 20
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	start := make(chan struct{})
+	errs := make(chan error, reports)
+	for i := range reports {
+		go func() {
+			<-start
+			_, err := store.RecordRun(ctx, "s-run-race", business.StewardRunResult{
+				ReportedAt: base.Add(time.Duration(i) * time.Second), ReceivedAt: base.Add(time.Hour),
+				ConfigVersion: strconv.Itoa(i), Status: "OK", ConfigID: business.StewardConfigID("tenant-a", "c1"),
+			})
+			errs <- err
+		}()
+	}
+	close(start)
+	for range reports {
+		require.NoError(t, <-errs)
+	}
+
+	got, err := store.GetSteward(ctx, "s-run-race")
+	require.NoError(t, err)
+	require.NotNil(t, got.LastRun)
+	assert.Equal(t, strconv.Itoa(reports-1), got.LastRun.ConfigVersion)
 }

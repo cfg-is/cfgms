@@ -17,6 +17,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -53,8 +54,9 @@ X-Justification. cfg refuses a missing or unusable justification before anything
 Assigning a role takes a presence tap: cfg shows where to approve it, as it does for
 'cfg account create'.
 
-The controller refuses a system role, a role outside the tenants you can reach, and a role
-whose permissions you do not hold yourself (privilege escalation prevention).
+A role is assigned to accounts of its own tenant. The controller refuses a system role, a
+role outside the tenants you can reach and a role of another tenant than the account's. A role
+grants an account no permission; those come from the account's permission list.
 
 Examples:
   cfg role assign 6f1c2d9e-role --account alice --justification "on-call rotation, ticket OPS-123"
@@ -99,7 +101,8 @@ Examples:
 var roleAssignedCmd = &cobra.Command{
 	Use:   "assigned",
 	Short: "List the RBAC roles assigned to an account",
-	Long: `List the RBAC roles assigned to the account --account: ID, NAME, TENANT and DESCRIPTION
+	Long: `List the RBAC roles assigned to the account --account: ID, NAME, TENANT, QUERY SET,
+LIMIT/MIN (questions one holder may ask in a minute) and DESCRIPTION
 (GET /api/v1/rbac/subjects/{account-id}/roles, which needs rbac:list-subject-roles). cfg
 first looks the account up by username (GET /api/v1/accounts/{username}), which needs
 account:get. The ID is what 'cfg role revoke' takes. --output json prints the controller's
@@ -134,6 +137,8 @@ type apiSubjectRole struct {
 	Description string   `json:"description"`
 	Permissions []string `json:"permissions"`
 	TenantID    string   `json:"tenant_id"`
+	QuerySetID  string   `json:"query_set_id"`
+	QueryLimit  int32    `json:"query_limit"`
 }
 
 // roleSubjectJustificationValue is --justification as it is sent: trimmed, within the
@@ -244,13 +249,16 @@ func roleSubjectError(resp *http.Response, action, roleID string) error {
 	case "JUSTIFICATION_REQUIRED":
 		return fmt.Errorf("%s: the controller requires a justification of 10 to 1000 characters (--justification)", action)
 	case "SUBJECT_NOT_FOUND":
-		return fmt.Errorf("%s: the controller holds no RBAC subject for this account in a tenant you can reach", action)
+		return fmt.Errorf("%s: no such account subject in a tenant you can reach", action)
 	case "ROLE_NOT_FOUND":
 		return fmt.Errorf("%s: role %q not found in a tenant you can reach", action, role)
 	case "SYSTEM_ROLE_IMMUTABLE":
 		return fmt.Errorf("%s: role %q is a system role, which cannot be assigned to an account this way", action, role)
+	case "ROLE_TENANT_MISMATCH":
+		return fmt.Errorf("%s: role %q belongs to another tenant than the account", action, role)
 	case "ESCALATION_BLOCKED":
-		return fmt.Errorf("%s: role %q holds permissions you do not hold yourself (privilege escalation prevention)", action, role)
+		return fmt.Errorf("%s: the privilege escalation prevention of the controller refused role %q; "+
+			"after many role changes in a short time, wait 10 minutes and try again", action, role)
 	case "REVOKE_SET_UP_NOT_PERMITTED":
 		return fmt.Errorf("%s: revoking what this account set up needs account:update and an account of the role's "+
 			"tenant within your scope; nothing was revoked, the role included", action)
@@ -433,9 +441,10 @@ func runRoleAssigned(cmd *cobra.Command, _ []string) error {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Account %s has no roles assigned.\n", triggerText(username))
 		return nil
 	}
-	rows := [][]string{{"ID", "NAME", "TENANT", "DESCRIPTION"}}
+	rows := [][]string{{"ID", "NAME", "TENANT", "QUERY SET", "LIMIT/MIN", "DESCRIPTION"}}
 	for _, r := range roles {
-		rows = append(rows, []string{triggerCell(r.ID), triggerCell(r.Name), triggerCell(r.TenantID), triggerCell(r.Description)})
+		rows = append(rows, []string{triggerCell(r.ID), triggerCell(r.Name), triggerCell(r.TenantID),
+			triggerCell(r.QuerySetID), strconv.FormatInt(int64(r.QueryLimit), 10), triggerCell(r.Description)})
 	}
 	return writeTriggerRows(cmd.OutOrStdout(), rows)
 }

@@ -31,8 +31,8 @@ Headless issue, branch and PR-fix work runs under the FSM supervisor (`.claude/t
    - `--dry-run` → set dry run flag (preview without side effects)
 
 3. **Check prerequisites** (skip in dry-run):
-   - Verify Docker is running: `docker info >/dev/null 2>&1`
-   - Verify agent image exists: `docker image inspect cfg-agent:latest >/dev/null 2>&1`
+   - Verify podman works: `podman info >/dev/null 2>&1`
+   - Verify agent image exists: `podman image exists cfg-agent:latest`
    - If image missing, tell user to run `/agent-setup` first
    - The headless launch path refuses a stale image: when `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this checkout's `.claude/tooling/devcontainer` tree, `po-act.sh` prints `IMAGE_STALE:<image>:<checkout>` and `…_REFUSED:<target>:image_stale` (exit 3) and never rebuilds the image itself. Tell the user to run `/agent-setup rebuild`.
    - **Check credential validity**:
@@ -69,7 +69,7 @@ For each issue number:
       ```bash
       ./.claude/tooling/scripts/po-act.sh dispatch <NUM>
       ```
-      The story must be `Ready` on the project board: otherwise `po-act.sh` prints `ERROR: story #<NUM> not found in project queue with Ready status` and exits 1. Before any side effect it applies the capacity gate, the image staleness gate, the Dependencies gate (any open `#NNN` in `## Dependencies` refuses with `DISPATCH_REFUSED:<NUM>:dependency_open …`, exit 3) the unfinished-run gate (`DISPATCH_SKIPPED:<NUM>:run_in_flight:…` or `:run_resumable:<run>`, exit 0; `DISPATCH_REFUSED:<NUM>:run_index_unreadable`, exit 3) and the duplicate-PR gate (`DISPATCH_REFUSED:<NUM>:open_pr_exists:<PR>` when an open PR on any branch already references the story, `:open_pr_check_failed` when the lookup fails; exit 3). It then acquires the `story-<item>` lease, claims the story (Ready → In Progress) and starts the supervisor run, which clones, works on and publishes `feature/story-<NUM>-agent` itself. No clone or container conflict check is needed: the unfinished-run gate and the lease replace it.
+      The story must be `Ready` on the project board: otherwise `po-act.sh` prints `ERROR: story #<NUM> not found in project queue with Ready status` and exits 1. Before any side effect it applies the capacity gate, the image staleness gate, the Dependencies gate (any open `#NNN` in `## Dependencies` refuses with `DISPATCH_REFUSED:<NUM>:dependency_open …`, exit 3) the unfinished-run gate (`DISPATCH_SKIPPED:<NUM>:run_in_flight:…` or `:run_resumable:<run>`, exit 0; `DISPATCH_REFUSED:<NUM>:run_index_unreadable`, exit 3) and the duplicate-PR gate (`DISPATCH_REFUSED:<NUM>:open_pr_exists:<PR>` when an open PR on any branch already references the story, `:open_pr_check_failed` when the lookup fails; exit 3). It then acquires the `story-x<hash>` lease (`<hash>` is 16 base32 characters of the SHA-256 of the item ID; the lease name never holds the item ID), claims the story (Ready → In Progress) and starts the supervisor run, which clones, works on and publishes `feature/story-<NUM>-agent` itself. No clone or container conflict check is needed: the unfinished-run gate and the lease replace it.
 
       On success it prints `FSM_RUN:<run>`, `FSM_LAUNCHED:<NUM>:<container>` (or `FSM_LAUNCH_PENDING:<NUM>:<status>`) and `DISPATCHED:<NUM>`. Every other output and exit code is listed under [Launch outputs](#launch-outputs) below; report the line to the user as printed.
 
@@ -91,6 +91,8 @@ For each branch name:
       ./.claude/tooling/scripts/po-act.sh dispatch --branch <BRANCH> [--issue <NUM>]
       ```
       Include `--issue <NUM>` only if auto-detected from branch name. When the branch has an open PR whose author is not trusted at its current head, `po-act.sh` refuses with `DISPATCH_REFUSED:<BRANCH>:external_author (…)` (exit 3). The run holds the `branch-<sanitized>` lease (`/` → `--`) and applies the capacity, image staleness and unfinished-run gates; there is no Dependencies gate, no duplicate-PR gate and no board claim. Branch mode passes no project item, so the agent's `spec.md` is empty: it works from the branch's existing commits. On success it prints `DISPATCHED_BRANCH:<BRANCH>`; other outputs are listed under [Launch outputs](#launch-outputs) below.
+
+A private draft (marker `<!-- private-security-draft -->`, no issue) starts with `po-act.sh dispatch --private <ITEM_ID>`, never with `dispatch <NUM>` or `dispatch --epic`. The run works on `feature/slice-<T>-<n>` and ships through plain public pull requests. The audit and the close of a private draft are by hand in this version: see "Private items" in `.claude/commands/orc.md`.
 
 ### 4c. PR-Fix Dispatch
 
@@ -154,8 +156,8 @@ The target determines how the clone is created; the launch is always the same (`
 
    d. **Tell the user**:
       "Interactive session starting. Connect at https://claude.ai/code — look for session named `<BRANCH>`."
-      "To view the session URL: `docker logs cfg-agent-interactive-<sanitized>`"
-      "To drop into a shell: `docker exec -it cfg-agent-interactive-<sanitized> bash`"
+      "To view the session URL: `podman logs cfg-agent-interactive-<sanitized>`"
+      "To drop into a shell: `podman exec -it cfg-agent-interactive-<sanitized> bash`"
       No label updates — interactive is user-driven.
 
 ### 4e. Acceptance-Review Dispatch
@@ -173,7 +175,7 @@ For each `acceptance-review <PR_NUM>`:
       Output is one of:
       - `REVIEW_DISPATCHED:<PR>:<STORY>:<container_id>` — running headless; check `/isoagents` for progress
       - `REVIEW_REFUSED:<PR>:<reason>: <hint>` — the reason line is self-explanatory; act on the trailing hint directly, no doc lookup needed (`resources` refusals come from the shared capacity gate and already embed their own reason). The full reason→hint table lives in `agent-dispatch.sh`'s `_review_refusal_hint()`, one place, so it can't drift from what the script actually does — don't duplicate it here.
-      - `LAUNCH_FAILED:<container_name>:<error>` — Docker error; the script auto-strips the in-flight label
+      - `LAUNCH_FAILED:<container_name>:<error>` — podman error; the script auto-strips the in-flight label
 
    d. **Tell the user**:
       "Acceptance Reviewer dispatched headless for PR #<NUM>. Container: cfg-agent-review-pr-<NUM>. The review comment will appear on the PR when it's done (~5-15 min). Use `/isoagents` to check progress."
@@ -210,7 +212,7 @@ Outputs of `dispatch`, `dispatch --branch`, `dispatch-fix` and `resolve-conflict
 | `FSM_LAUNCH_PENDING:<label>:<status>`, then the `DISPATCHED*` token | 0 | The run is still running but has not launched an agent within the wait window: `CFGMS_FSM_LAUNCH_WAIT_SECS` (120 s) once its gates passed (`<status>` = `GATES_OK`), otherwise up to `CFGMS_FSM_PREPARE_WAIT_SECS` (600 s). It owns the lease and finishes on its own; check it with `dispatch status`. |
 | `<P>_DEFERRED:<label>:resources (…)` or `<P>_DEFERRED:<label>:<reason>` | 0 | Capacity, or a resource deferral from the run (for example a lease held by another host). Dispatch it again later. |
 | `<P>_DEFERRED:<label>:creds` | 10 | No agent token and no credentials file. A `dispatch` claim is rolled back; fix credentials (`/agent-setup creds`) before the next dispatch. |
-| `IMAGE_STALE:<image>:<checkout>` + `<P>_REFUSED:<label>:image_stale (…)` | 3 | `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this checkout's `.claude/tooling/devcontainer` tree. The launch path never rebuilds the image: rebuild it (`/agent-setup rebuild`), then dispatch again. `image_unavailable` means docker was not found. |
+| `IMAGE_STALE:<image>:<checkout>` + `<P>_REFUSED:<label>:image_stale (…)` | 3 | `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this checkout's `.claude/tooling/devcontainer` tree. The launch path never rebuilds the image: rebuild it (`/agent-setup rebuild`), then dispatch again. `image_unavailable` means podman was not found. |
 | `DISPATCH_REFUSED:<STORY>:dependency_open #N(<state>),…` | 3 | An `#NNN` in the story's `## Dependencies` is still open, or its state could not be read (fails closed). `dispatch` only. Leave the story; it is dispatchable once the dependency closes. |
 | `<P>_REFUSED:<label>:open_pr_exists:<PR>` | 3 | Duplicate-PR gate: an open PR on any branch references the story (closing reference, or `#N` in its title). For `dispatch-fix` / `resolve-conflict` the PR being worked is excepted. Not applied to `dispatch --branch` or to an issueless draft before it is materialized. Work the existing PR instead (a WIP draft is resumed with `dispatch-fix`). |
 | `<P>_REFUSED:<label>:open_pr_check_failed` | 3 | The duplicate-PR lookup failed; the gate fails closed. Retry later. |
@@ -228,7 +230,7 @@ On every outcome that leaves no run working on the story, a claimed story goes b
 
 ## Error Handling
 
-- **Docker not running**: Tell user to start Docker and retry
+- **podman not working**: Tell user to fix podman and retry
 - **Image not found**: Tell user to run `/agent-setup`
 - **Issue/PR fetch fails**: Skip that target, continue with others
 - **Unfinished run (`run_in_flight`) or crashed run (`run_resumable:<run>`)**: Skip with warning; for a crashed run suggest `./.claude/tooling/scripts/po-act.sh dispatch resume <run>` (it abandons the run with `FSM_ABANDONED:…` instead when the work already finished)

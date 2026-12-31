@@ -1,6 +1,19 @@
 # Docker Compose configuration for CFGMS integration testing
 # Provides isolated, ephemeral test environments for storage provider validation
 
+# Host entries of the containers of the HA cluster, and of the test runner of
+# scripts/validator-docker-tier.sh (ha_host_args reads this list). The name
+# service of a rootless podman network can time out on a busy host. A controller
+# that cannot look up its database exits, and a healthy node looks unreachable.
+# TestHAHostEntriesMatchComposeAddresses compares the list with the addresses.
+x-ha-hosts: &ha-hosts
+  - "controller-east:172.20.0.11"
+  - "controller-central:172.20.0.12"
+  - "controller-west:172.20.0.13"
+  - "timescaledb-test:172.20.1.21"
+  - "s3-test:172.20.1.22"
+  - "openbao-test:172.20.1.23"
+
 services:
   # PostgreSQL database for database provider testing
   postgres-test:
@@ -61,7 +74,8 @@ services:
       retries: 5
       start_period: 30s  # Reduced from 60s for faster startup
     networks:
-      - cfgms-test
+      cfgms-test:
+        ipv4_address: 172.20.1.21
     profiles:
       - timescale  # Only start with --profile timescale
       - ha  # Also start with --profile ha
@@ -179,6 +193,7 @@ services:
         condition: service_healthy
       openbao-test:
         condition: service_healthy
+    extra_hosts: *ha-hosts
     networks:
       - cfgms-test
     profiles:
@@ -243,6 +258,8 @@ services:
       # assertClusterBackendsReady and the cluster storage manager fail closed
       # on each of these, so a cluster-mode node cannot start without them.
       CFGMS_STORAGE_CLUSTER_POSTGRES_DSN: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
+      # Keeps the DNA of the stewards across a restart of the node.
+      CFGMS_DNA_DATABASE_URL: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
       CFGMS_STORAGE_CLUSTER_SESSION_HMAC_KEY: "${HA_SESSION_HMAC_KEY}"
       CFGMS_S3_INSTALLER_BUCKET: "cfgms-installers-test"
       CFGMS_S3_INSTALLER_ENDPOINT_URL: "http://s3-test:9000"
@@ -308,6 +325,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    extra_hosts: *ha-hosts
     networks:
       cfgms-test:
         ipv4_address: 172.20.0.11
@@ -363,6 +381,7 @@ services:
       CFGMS_HA_INTERNAL_IP: "172.20.0.12"
       CFGMS_HA_CA_CERT_PATH: "/app/certs/ca/ca.crt"
       CFGMS_STORAGE_CLUSTER_POSTGRES_DSN: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
+      CFGMS_DNA_DATABASE_URL: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
       CFGMS_STORAGE_CLUSTER_SESSION_HMAC_KEY: "${HA_SESSION_HMAC_KEY}"
       CFGMS_S3_INSTALLER_BUCKET: "cfgms-installers-test"
       CFGMS_S3_INSTALLER_ENDPOINT_URL: "http://s3-test:9000"
@@ -420,6 +439,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    extra_hosts: *ha-hosts
     networks:
       cfgms-test:
         ipv4_address: 172.20.0.12
@@ -475,6 +495,7 @@ services:
       CFGMS_HA_INTERNAL_IP: "172.20.0.13"
       CFGMS_HA_CA_CERT_PATH: "/app/certs/ca/ca.crt"
       CFGMS_STORAGE_CLUSTER_POSTGRES_DSN: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
+      CFGMS_DNA_DATABASE_URL: "postgres://cfgms_test:${TIMESCALEDB_PASSWORD}@timescaledb-test:5432/cfgms_ha_test?sslmode=disable"
       CFGMS_STORAGE_CLUSTER_SESSION_HMAC_KEY: "${HA_SESSION_HMAC_KEY}"
       CFGMS_S3_INSTALLER_BUCKET: "cfgms-installers-test"
       CFGMS_S3_INSTALLER_ENDPOINT_URL: "http://s3-test:9000"
@@ -532,6 +553,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    extra_hosts: *ha-hosts
     networks:
       cfgms-test:
         ipv4_address: 172.20.0.13
@@ -581,6 +603,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    extra_hosts: *ha-hosts
     networks:
       - cfgms-test
     profiles:
@@ -634,6 +657,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    extra_hosts: *ha-hosts
     networks:
       - cfgms-test
     profiles:
@@ -683,6 +707,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    extra_hosts: *ha-hosts
     networks:
       - cfgms-test
     profiles:
@@ -719,6 +744,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    extra_hosts: *ha-hosts
     networks:
       - cfgms-test
     profiles:
@@ -1297,7 +1323,8 @@ services:
       retries: 5
       start_period: 10s
     networks:
-      - cfgms-test
+      cfgms-test:
+        ipv4_address: 172.20.1.23
     profiles:
       - openbao
       - ha
@@ -1328,7 +1355,8 @@ services:
       retries: 5
       start_period: 10s
     networks:
-      - cfgms-test
+      cfgms-test:
+        ipv4_address: 172.20.1.22
     profiles:
       - blob-migrate
       - ha

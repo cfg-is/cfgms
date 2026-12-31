@@ -297,6 +297,11 @@ func (r *ModuleRuntime) Start(
 // Stop sends the Shutdown RPC, waits for the module process to exit, and kills
 // the process if it has not exited within 10 seconds. Stop is idempotent.
 func (r *ModuleRuntime) Stop(h *ModuleHandle) error {
+	return r.StopContext(context.Background(), h)
+}
+
+// StopContext is Stop that kills the process as soon as ctx ends.
+func (r *ModuleRuntime) StopContext(ctx context.Context, h *ModuleHandle) error {
 	h.mu.Lock()
 	if h.state >= StateStopping {
 		h.mu.Unlock()
@@ -306,14 +311,16 @@ func (r *ModuleRuntime) Stop(h *ModuleHandle) error {
 	h.mu.Unlock()
 
 	// Send Shutdown RPC (best-effort: process may already have exited).
-	shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	_, _ = h.Client.Shutdown(shutCtx, &proto.ShutdownRequest{})
 	cancel()
 
 	// Wait for process exit with a 10-second deadline.
+	exitCtx, cancelExit := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelExit()
 	select {
 	case <-h.waitCh:
-	case <-time.After(10 * time.Second):
+	case <-exitCtx.Done():
 		_ = h.cmd.Process.Kill()
 		<-h.waitCh
 	}

@@ -84,6 +84,16 @@ func cachedPoolCount(p *DatabaseProvider) int {
 
 func newGateProvider(t *testing.T, r schemaRange) *DatabaseProvider {
 	t.Helper()
+	// A build at an older schema version lists no step above that version.
+	if r != (schemaRange{}) && r.SchemaVersion < SchemaVersion {
+		var steps []ContractStep
+		for _, step := range contractSteps {
+			if step.Version <= r.SchemaVersion {
+				steps = append(steps, step)
+			}
+		}
+		withContractSteps(t, steps)
+	}
 	p := &DatabaseProvider{schemaRange: r}
 	t.Cleanup(func() { _ = p.Close() })
 	return p

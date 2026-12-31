@@ -30,6 +30,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -140,14 +142,15 @@ func (r *ProviderRegistry) RegisterProvider(name string, provider APIProvider) e
 	return nil
 }
 
-// GetProvider returns a registered provider by name
+// GetProvider returns a registered provider by name. The error does not have the name, which
+// can be a value of a run.
 func (r *ProviderRegistry) GetProvider(name string) (APIProvider, error) {
 	r.mutex.RLock()
 	defer r.mutex.RUnlock()
 
 	provider, exists := r.providers[name]
 	if !exists {
-		return nil, fmt.Errorf("provider %s is not registered", name)
+		return nil, errors.New("the provider is not registered")
 	}
 
 	return provider, nil
@@ -171,7 +174,8 @@ func (r *ProviderRegistry) ListProviders() []ProviderInfo {
 	return providers
 }
 
-// ExecuteOperation executes an API operation using the specified provider
+// ExecuteOperation executes an API operation using the specified provider. The fields of
+// config can hold values of a run, so neither an error nor a log line has one.
 func (r *ProviderRegistry) ExecuteOperation(ctx context.Context, config *APIConfig) (*APIResponse, error) {
 	// Get the provider
 	provider, err := r.GetProvider(config.Provider)
@@ -189,7 +193,7 @@ func (r *ProviderRegistry) ExecuteOperation(ctx context.Context, config *APIConf
 		// The error text is deliberately not logged: RefreshToken operates on the
 		// credential-bearing APIConfig, and a provider's error could echo token
 		// material. Log a fixed category only.
-		r.logger.Warn("Failed to refresh token", "provider", logging.SanitizeLogValue(config.Provider), "reason", "refresh_failed")
+		r.logger.Warn("Failed to refresh token", "provider", provider.GetName(), "reason", "refresh_failed")
 		// Continue with existing token - some providers may not need refresh
 	}
 
@@ -198,12 +202,6 @@ func (r *ProviderRegistry) ExecuteOperation(ctx context.Context, config *APIConf
 	if err != nil {
 		return nil, fmt.Errorf("operation failed: %w", err)
 	}
-
-	r.logger.Info("API operation completed",
-		"provider", logging.SanitizeLogValue(config.Provider),
-		"service", logging.SanitizeLogValue(config.Service),
-		"operation", logging.SanitizeLogValue(config.Operation),
-		"success", response.Success)
 
 	return response, nil
 }
@@ -229,8 +227,29 @@ func (r *ProviderRegistry) registerBuiltinProviders(secrets secretsif.SecretStor
 	}
 }
 
+// requireService refuses a config whose service p does not have. The error names the services
+// of p and not the one of config, which can be a value of a run.
+func requireService(config *APIConfig, p APIProvider) error {
+	if config.Service == "" {
+		return errors.New("service is required")
+	}
+	if !slices.Contains(p.GetServices(), config.Service) {
+		return fmt.Errorf("unsupported service (want %s)", strings.Join(p.GetServices(), ", "))
+	}
+	return nil
+}
+
+// stubOperations is the part that every stub provider has in common: it runs no operation.
+type stubOperations struct{}
+
+func (stubOperations) ExecuteOperation(context.Context, *APIConfig) (*APIResponse, error) {
+	return nil, ErrProviderNotImplemented
+}
+
+func (stubOperations) RefreshToken(context.Context, *APIConfig) error { return nil }
+
 // MicrosoftProvider implements the APIProvider interface for Microsoft services
-type MicrosoftProvider struct{}
+type MicrosoftProvider struct{ stubOperations }
 
 func (p *MicrosoftProvider) GetName() string {
 	return "microsoft"
@@ -260,31 +279,11 @@ func (p *MicrosoftProvider) GetAuthenticationMethods() []AuthType {
 }
 
 func (p *MicrosoftProvider) ValidateConfig(config *APIConfig) error {
-	if config.Service == "" {
-		return fmt.Errorf("service is required")
-	}
-
-	validServices := p.GetServices()
-	for _, service := range validServices {
-		if config.Service == service {
-			return nil
-		}
-	}
-
-	return fmt.Errorf("unsupported service: %s", config.Service)
-}
-
-func (p *MicrosoftProvider) ExecuteOperation(_ context.Context, _ *APIConfig) (*APIResponse, error) {
-	return nil, ErrProviderNotImplemented
-}
-
-func (p *MicrosoftProvider) RefreshToken(ctx context.Context, config *APIConfig) error {
-	// Implement OAuth2 token refresh logic for Microsoft
-	return nil
+	return requireService(config, p)
 }
 
 // GoogleProvider implements the APIProvider interface for Google services
-type GoogleProvider struct{}
+type GoogleProvider struct{ stubOperations }
 
 func (p *GoogleProvider) GetName() string {
 	return "google"
@@ -310,31 +309,11 @@ func (p *GoogleProvider) GetAuthenticationMethods() []AuthType {
 }
 
 func (p *GoogleProvider) ValidateConfig(config *APIConfig) error {
-	if config.Service == "" {
-		return fmt.Errorf("service is required")
-	}
-
-	validServices := p.GetServices()
-	for _, service := range validServices {
-		if config.Service == service {
-			return nil
-		}
-	}
-
-	return fmt.Errorf("unsupported service: %s", config.Service)
-}
-
-func (p *GoogleProvider) ExecuteOperation(_ context.Context, _ *APIConfig) (*APIResponse, error) {
-	return nil, ErrProviderNotImplemented
-}
-
-func (p *GoogleProvider) RefreshToken(ctx context.Context, config *APIConfig) error {
-	// Implement OAuth2 token refresh logic for Google
-	return nil
+	return requireService(config, p)
 }
 
 // SalesforceProvider implements the APIProvider interface for Salesforce
-type SalesforceProvider struct{}
+type SalesforceProvider struct{ stubOperations }
 
 func (p *SalesforceProvider) GetName() string {
 	return "salesforce"
@@ -360,31 +339,11 @@ func (p *SalesforceProvider) GetAuthenticationMethods() []AuthType {
 }
 
 func (p *SalesforceProvider) ValidateConfig(config *APIConfig) error {
-	if config.Service == "" {
-		return fmt.Errorf("service is required")
-	}
-
-	validServices := p.GetServices()
-	for _, service := range validServices {
-		if config.Service == service {
-			return nil
-		}
-	}
-
-	return fmt.Errorf("unsupported service: %s", config.Service)
-}
-
-func (p *SalesforceProvider) ExecuteOperation(_ context.Context, _ *APIConfig) (*APIResponse, error) {
-	return nil, ErrProviderNotImplemented
-}
-
-func (p *SalesforceProvider) RefreshToken(ctx context.Context, config *APIConfig) error {
-	// Implement OAuth2 token refresh logic for Salesforce
-	return nil
+	return requireService(config, p)
 }
 
 // ConnectWiseProvider implements the APIProvider interface for ConnectWise
-type ConnectWiseProvider struct{}
+type ConnectWiseProvider struct{ stubOperations }
 
 func (p *ConnectWiseProvider) GetName() string {
 	return "connectwise"
@@ -412,25 +371,5 @@ func (p *ConnectWiseProvider) GetAuthenticationMethods() []AuthType {
 }
 
 func (p *ConnectWiseProvider) ValidateConfig(config *APIConfig) error {
-	if config.Service == "" {
-		return fmt.Errorf("service is required")
-	}
-
-	validServices := p.GetServices()
-	for _, service := range validServices {
-		if config.Service == service {
-			return nil
-		}
-	}
-
-	return fmt.Errorf("unsupported service: %s", config.Service)
-}
-
-func (p *ConnectWiseProvider) ExecuteOperation(_ context.Context, _ *APIConfig) (*APIResponse, error) {
-	return nil, ErrProviderNotImplemented
-}
-
-func (p *ConnectWiseProvider) RefreshToken(ctx context.Context, config *APIConfig) error {
-	// ConnectWise typically uses API keys, no token refresh needed
-	return nil
+	return requireService(config, p)
 }

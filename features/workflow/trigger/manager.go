@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,7 +72,14 @@ type TriggerManagerImpl struct {
 	siemIntegration SIEMIntegration
 	workflowTrigger WorkflowTrigger
 	triggers        map[string]*Trigger
-	mutex           sync.RWMutex
+	// fireSeen is what the reconcile last read of each trigger's stored fire record
+	// (refreshFireFieldsLocked); guarded by mutex.
+	fireSeen map[string]fireSeen
+	// storeReadAt is when this node last began to read all triggers from the store
+	// (armedSinceLocked); guarded by mutex.
+	storeReadAt time.Time
+	clock       func() time.Time // nil is time.Now; a test sets it
+	mutex       sync.RWMutex
 	// syncStop ends the periodic reconcile loop started by Start; syncInterval
 	// is how often it runs (triggerSyncInterval unless a test shortens it).
 	syncStop     chan struct{}
@@ -320,7 +328,7 @@ func (tm *TriggerManagerImpl) dropReplacedRefs(ctx context.Context, before, afte
 // of a secret name or a path: one containing a path separator or "..".
 func validateTriggerID(id string) error {
 	if strings.ContainsAny(id, "/\\") || strings.Contains(id, "..") {
-		return fmt.Errorf("invalid trigger id %q: must not contain '/', '\\' or '..'", id)
+		return invalidDefinition("invalid trigger id: must not contain '/', '\\' or '..': %q", id)
 	}
 	return nil
 }
@@ -360,6 +368,7 @@ func (tm *TriggerManagerImpl) SetPersistence(triggerStore business.TriggerStore,
 
 // CreateTrigger creates a new trigger
 func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigger) error {
+	bad := badExpressions(trigger)
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
 
@@ -389,8 +398,7 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	principal := extractPrincipalFromContext(ctx)
 	trigger.CreatedBy = principal
 	trigger.UpdatedBy = principal
-	trigger.Ownerless = false
-	trigger.Attention = nil
+	clearComputed(trigger)
 
 	// Set timestamps
 	now := time.Now()
@@ -405,8 +413,9 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 	// The fire record is server-set only, never taken from a request body.
 	trigger.LastFire = nil
 	trigger.RecentFires = nil
-	trigger.Stopped = nil
+	trigger.Stopped, trigger.ScheduleFailures = nil, nil
 	trigger.LastDisabledAt = time.Time{}
+	carryScheduledAt(trigger, &Trigger{})
 
 	// Set default status
 	if trigger.Status == "" {
@@ -419,10 +428,7 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 		"workflow_name", logging.SanitizeLogValue(trigger.WorkflowName))
 
 	// Validate trigger configuration
-	if err := tm.validateTrigger(ctx, trigger); err != nil {
-		logger.ErrorCtx(ctx, "Trigger validation failed",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"error", logging.SanitizeLogValue(err.Error()))
+	if err := validateTrigger(trigger, nil, bad); err != nil {
 		return fmt.Errorf("trigger validation failed: %w", err)
 	}
 
@@ -468,12 +474,13 @@ func (tm *TriggerManagerImpl) CreateTrigger(ctx context.Context, trigger *Trigge
 // record the update was decided on (writeExistingLocked); when it changed in between, the
 // update is decided again once on the fresh record.
 func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigger) error {
+	bad := badExpressions(trigger)
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
 	status, stopped := trigger.Status, trigger.Stopped
 	err := tm.retryOnChangeLocked(func() error {
 		trigger.Status, trigger.Stopped = status, stopped
-		return tm.updateTriggerLocked(ctx, trigger)
+		return tm.updateTriggerLocked(ctx, trigger, bad)
 	})
 	tm.recordLostCompare(ctx, SetupActionUpdate, trigger, err)
 	return err
@@ -481,8 +488,8 @@ func (tm *TriggerManagerImpl) UpdateTrigger(ctx context.Context, trigger *Trigge
 
 // updateTriggerLocked is one attempt of UpdateTrigger on this node's copy, reconciled
 // from the store first. Caller holds tm.mutex.
-func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *Trigger) error {
-	tm.reconcileFromStoreLocked(ctx)
+func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *Trigger, bad map[string]string) error {
+	_ = tm.reconcileFromStoreLocked(ctx) // logged there; this node's copy answers
 
 	tenantID := extractTenantFromContext(ctx)
 	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
@@ -515,8 +522,7 @@ func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *
 	trigger.CreatedBy = existingTrigger.CreatedBy
 	principal := extractPrincipalFromContext(ctx)
 	trigger.UpdatedBy = principal
-	trigger.Ownerless = false
-	trigger.Attention = nil
+	clearComputed(trigger)
 	// The owner is carried over, never taken from the body; the SetupAuthorizer
 	// refuses an update by anyone but the owner (ErrNotTriggerOwner).
 	trigger.Owner = existingTrigger.Owner
@@ -524,10 +530,17 @@ func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *
 	// update clears a stop.
 	trigger.LastFire = existingTrigger.LastFire
 	trigger.RecentFires = existingTrigger.RecentFires
+	trigger.ScheduleFailures = nil
+	// A body that names no status keeps the stored one, and so does one that sends back the
+	// error a read answered: stored, either would stop the trigger for good.
+	if trigger.Status == "" || trigger.Status == TriggerStatusError {
+		trigger.Status = existingTrigger.Status
+	}
 	// A revoked set-up stays revoked and inactive (only a claim resumes it); any other
 	// stop is cleared.
 	keepRevokedInactive(trigger, existingTrigger)
 	carryLastDisabled(trigger, existingTrigger)
+	carryScheduledAt(trigger, existingTrigger)
 	// The pinned content hash and the grant tenant are set by the set-up authorizer,
 	// never by the body.
 	trigger.WorkflowHash = ""
@@ -536,10 +549,7 @@ func (tm *TriggerManagerImpl) updateTriggerLocked(ctx context.Context, trigger *
 	trigger.AuthorizedAt = trigger.UpdatedAt
 
 	// Validate updated configuration
-	if err := tm.validateTrigger(ctx, trigger); err != nil {
-		logger.ErrorCtx(ctx, "Updated trigger validation failed",
-			"trigger_id", logging.SanitizeLogValue(trigger.ID),
-			"error", logging.SanitizeLogValue(err.Error()))
+	if err := validateTrigger(trigger, existingTrigger, bad); err != nil {
 		return fmt.Errorf("trigger validation failed: %w", err)
 	}
 
@@ -593,11 +603,18 @@ const setupTailTimeout = 30 * time.Second
 // success audit that fails undoes the write (undoOrReportLocked). Only an active trigger
 // is registered with its handler. The caller holds tm.mutex.
 func (tm *TriggerManagerImpl) replaceTriggerLocked(ctx context.Context, base writeBase, trigger *Trigger, w setupWrite) error {
-	tm.unregisterReplacedLocked(ctx, base, trigger.ID)
+	base.rearm = tm.keepArmedLocked(base)
+	armed := !base.fromStore && replacesArmed(base.t, trigger)
+	if !armed {
+		tm.unregisterReplacedLocked(ctx, base, trigger.ID)
+	}
 	applied, err := tm.writeExistingLocked(ctx, trigger, base.expected, w.rule, w.plan)
 	if err != nil {
 		tm.restoreUnwrittenLocked(ctx, base, trigger.ID, err)
 		return fmt.Errorf("failed to save trigger: %w", err)
+	}
+	if armed { // the write can have found a revocation, and stored the trigger inactive
+		tm.unregisterForLocked(ctx, base.t, trigger, "failed to unregister a revoked trigger")
 	}
 	tail, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupTailTimeout)
 	defer cancel()
@@ -619,6 +636,7 @@ func (tm *TriggerManagerImpl) restoreUnwrittenLocked(ctx context.Context, base w
 		tm.forgetCopyLocked(ctx, triggerID)
 	} else {
 		tm.registerIfActive(ctx, base.t, "Failed to re-register old trigger during rollback")
+		base.rearm()
 	}
 	tm.logger.WithTenant(logging.SanitizeLogValue(base.t.TenantID)).ErrorCtx(ctx, "Failed to save updated trigger to storage",
 		"trigger_id", logging.SanitizeLogValue(triggerID),
@@ -711,6 +729,7 @@ func (tm *TriggerManagerImpl) undoWriteLocked(ctx context.Context, base writeBas
 	}
 	tm.triggers[written.ID] = &rollback
 	tm.registerIfActive(ctx, &rollback, "Failed to re-register old trigger during rollback")
+	base.rearm()
 	return true
 }
 
@@ -739,7 +758,7 @@ func (tm *TriggerManagerImpl) registerIfActive(ctx context.Context, t *Trigger, 
 func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID string) error {
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
-	tm.reconcileFromStoreLocked(ctx)
+	_ = tm.reconcileFromStoreLocked(ctx) // logged there; this node's copy answers
 
 	tenantID := extractTenantFromContext(ctx)
 	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
@@ -750,7 +769,7 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 	// Check if trigger exists
 	trigger, exists := tm.triggers[triggerID]
 	if !exists {
-		return ErrTriggerNotFound
+		return tm.absentTrigger(ctx, triggerID, tenantID)
 	}
 
 	// Ensure tenant ID matches (security check)
@@ -789,9 +808,30 @@ func (tm *TriggerManagerImpl) DeleteTrigger(ctx context.Context, triggerID strin
 	return nil
 }
 
+// errTriggerUnreadable means that the trigger is stored and this node cannot decode it, so
+// it is not loaded here. Another node may still fire it.
+var errTriggerUnreadable = errors.New("the stored trigger cannot be read by this node; nothing was changed")
+
+// absentTrigger returns the error for a trigger of tenantID that is not loaded:
+// errTriggerUnreadable when its record is stored and does not decode, else
+// ErrTriggerNotFound, also for a trigger of another tenant.
+func (tm *TriggerManagerImpl) absentTrigger(ctx context.Context, triggerID, tenantID string) error {
+	if tm.triggerStore == nil {
+		return ErrTriggerNotFound
+	}
+	record, err := tm.triggerStore.GetTrigger(ctx, triggerID)
+	if err != nil || record.TenantID != tenantID {
+		return ErrTriggerNotFound
+	}
+	if _, err := triggerFromRecord(record); err != nil {
+		return errTriggerUnreadable
+	}
+	return ErrTriggerNotFound
+}
+
 // GetTrigger retrieves a trigger by ID
 func (tm *TriggerManagerImpl) GetTrigger(ctx context.Context, triggerID string) (*Trigger, error) {
-	tm.reconcileFromStore(ctx)
+	_ = tm.reconcileFromStore(ctx) // logged there; this node's copy answers
 	tm.mutex.RLock()
 	defer tm.mutex.RUnlock()
 
@@ -808,12 +848,14 @@ func (tm *TriggerManagerImpl) GetTrigger(ctx context.Context, triggerID string) 
 	}
 
 	// Return a copy to prevent external modification
-	return readCopy(trigger), nil
+	return tm.answeredCopy(trigger), nil
 }
 
 // ListTriggers lists triggers with optional filtering
 func (tm *TriggerManagerImpl) ListTriggers(ctx context.Context, filter *TriggerFilter) ([]*Trigger, error) {
-	tm.reconcileFromStore(ctx)
+	if err := tm.reconcileFromStore(ctx); err != nil && filter != nil && filter.RequireStore {
+		return nil, fmt.Errorf("failed to read the triggers from the store: %w", err)
+	}
 	tm.mutex.RLock()
 	defer tm.mutex.RUnlock()
 
@@ -840,7 +882,7 @@ func (tm *TriggerManagerImpl) ListTriggers(ctx context.Context, filter *TriggerF
 
 		// Create a copy to prevent external modification; the ownerless marker is
 		// set on the copy so stored state is never mutated.
-		triggers = append(triggers, readCopy(trigger))
+		triggers = append(triggers, tm.answeredCopy(trigger))
 	}
 
 	return paginateTriggers(triggers, filter), nil
@@ -895,7 +937,7 @@ func (tm *TriggerManagerImpl) WorkflowTrigger() WorkflowTrigger {
 
 // ExecuteTrigger manually executes a trigger
 func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID string, data map[string]interface{}) (*TriggerExecution, error) {
-	tm.reconcileFromStore(ctx)
+	_ = tm.reconcileFromStore(ctx) // logged there; this node's copy answers
 	tm.mutex.RLock()
 	stored, exists := tm.triggers[triggerID]
 	var trigger *Trigger
@@ -969,6 +1011,7 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 	if err != nil {
 		execution.Status = TriggerExecutionStatusFailed
 		execution.Error = err.Error()
+		execution.failureReason, _ = startFailureOf(err)
 		logger.ErrorCtx(ctx, "Manual trigger execution failed",
 			"trigger_id", logging.SanitizeLogValue(triggerID),
 			"execution_id", logging.SanitizeLogValue(execution.ID),
@@ -987,8 +1030,8 @@ func (tm *TriggerManagerImpl) ExecuteTrigger(ctx context.Context, triggerID stri
 
 // GetTriggerExecutions lists the trigger's recent fires, newest first, one entry per run
 // of each fire, at most limit (limit <= 0 lists the whole history, MaxRecentFires fires).
-// It reads the trigger fresh from the durable store, not this node's copy: a fire record
-// does not change updated_at, so another node's fires would not reach the copy. A
+// It reads the trigger fresh from the durable store, not this node's copy, and so needs
+// no reconcile of every trigger. A
 // manager whose store cannot update conditionally, or has none, reads its own copy. A trigger outside the caller's tenant is
 // not found.
 func (tm *TriggerManagerImpl) GetTriggerExecutions(ctx context.Context, triggerID string, limit int) ([]*TriggerExecution, error) {
@@ -1031,7 +1074,7 @@ func (tm *TriggerManagerImpl) loadForHistory(ctx context.Context, triggerID stri
 
 // executionsOfFires turns the trigger's fire history into trigger executions: a started
 // run is success with its workflow execution id and tenant, a target whose start failed
-// is failed with its error reason, a refused fire is skipped with its reason code. IDs
+// is failed with its error reason (and the refused run's id when the engine recorded one), a refused fire is skipped with its reason code. IDs
 // derive from the fire time and the run, so they are the same on every read.
 func executionsOfFires(trigger *Trigger, limit int) []*TriggerExecution {
 	out := make([]*TriggerExecution, 0)
@@ -1071,12 +1114,8 @@ func executionsOfFire(triggerID string, fire FireRecord) []*TriggerExecution {
 			id = fmt.Sprintf("fire-%s-%d", stamp, i)
 		}
 		e := base(id)
-		e.TenantID = run.Tenant
-		if run.ExecutionID != "" {
-			e.Status, e.WorkflowExecutionID = TriggerExecutionStatusSuccess, run.ExecutionID
-		} else {
-			e.Status, e.Error = TriggerExecutionStatusFailed, run.ErrorReason
-		}
+		e.TenantID, e.WorkflowExecutionID = run.Tenant, run.ExecutionID
+		e.Status, e.Error = runStatus(run), run.ErrorReason
 		out = append(out, e)
 	}
 	if len(out) == 0 { // a record without Runs (written before they existed)
@@ -1093,6 +1132,15 @@ func executionsOfFire(triggerID string, fire FireRecord) []*TriggerExecution {
 	return out
 }
 
+// runStatus is the status of one run of a fire. A start the engine refused has an
+// execution (the refused run) and a reason.
+func runStatus(run FireRun) TriggerExecutionStatus {
+	if run.ErrorReason != "" || run.ExecutionID == "" {
+		return TriggerExecutionStatusFailed
+	}
+	return TriggerExecutionStatusSuccess
+}
+
 // Helper methods
 
 func (tm *TriggerManagerImpl) generateTriggerID() string {
@@ -1103,78 +1151,131 @@ func (tm *TriggerManagerImpl) generateExecutionID() string {
 	return fmt.Sprintf("exec_%s", uuid.New().String())
 }
 
-func (tm *TriggerManagerImpl) validateTrigger(ctx context.Context, trigger *Trigger) error {
+// validateTrigger refuses a definition that is not valid, with a SetupError whose message
+// names the field and the reason. stored is the trigger an update replaces, nil for a create,
+// and bad is badExpressions(trigger).
+func validateTrigger(trigger, stored *Trigger, bad map[string]string) error {
 	if trigger.Name == "" {
-		return fmt.Errorf("trigger name is required")
+		return invalidDefinition("trigger name is required")
 	}
 
 	if trigger.WorkflowName == "" {
-		return fmt.Errorf("workflow name is required")
+		return invalidDefinition("workflow name is required")
 	}
 
 	if trigger.Type == "" {
-		return fmt.Errorf("trigger type is required")
+		return invalidDefinition("trigger type is required")
 	}
 
-	// Type-specific validation
+	if err := refuseErrorNotify(trigger.ErrorHandling); err != nil {
+		return err
+	}
+	if err := validateTypeConfig(trigger); err != nil {
+		return err
+	}
+	return refuseUnknownValues(trigger, stored, bad)
+}
+
+// validateTypeConfig is validateTrigger for the configuration block of the trigger's type.
+func validateTypeConfig(trigger *Trigger) error {
 	switch trigger.Type {
 	case TriggerTypeSchedule:
-		if trigger.Schedule == nil {
-			return fmt.Errorf("schedule configuration is required for schedule triggers")
-		}
-		return tm.validateScheduleConfig(trigger.Schedule)
+		return checkSchedule(trigger)
 
 	case TriggerTypeWebhook:
 		if trigger.Webhook == nil {
-			return fmt.Errorf("webhook configuration is required for webhook triggers")
+			return invalidDefinition("webhook configuration is required for webhook triggers")
 		}
-		return tm.validateWebhookConfig(trigger.Webhook)
+		return validateWebhookConfig(trigger.ID, trigger.Webhook)
 
 	case TriggerTypeSIEM:
 		if trigger.SIEM == nil {
-			return fmt.Errorf("SIEM configuration is required for SIEM triggers")
+			return invalidDefinition("SIEM configuration is required for SIEM triggers")
 		}
-		return tm.validateSIEMConfig(trigger.SIEM)
+		return validateSIEMDefinition(trigger.SIEM)
 
 	case TriggerTypeManual:
 		// Manual triggers don't require additional configuration
 		return nil
 
 	default:
-		return fmt.Errorf("unsupported trigger type: %s", trigger.Type)
+		return invalidDefinition("unsupported trigger type: %q", trigger.Type)
 	}
 }
 
-func (tm *TriggerManagerImpl) validateScheduleConfig(config *ScheduleConfig) error {
-	if config.CronExpression == "" {
-		return fmt.Errorf("cron expression is required")
+// refuseUnrunnable refuses status active for t when its schedule cannot run: it would show
+// active and never fire.
+func refuseUnrunnable(t *Trigger, status TriggerStatus) error {
+	if status != TriggerStatusActive {
+		return nil
 	}
-
-	// Basic cron validation - could be enhanced
-	if len(config.CronExpression) < 9 { // Minimum valid cron expression
-		return fmt.Errorf("invalid cron expression format")
-	}
-
-	return nil
+	return checkSchedule(t)
 }
 
-func (tm *TriggerManagerImpl) validateWebhookConfig(config *WebhookConfig) error {
+// checkSchedule refuses a schedule trigger whose schedule cannot run or is missing; nil for
+// a trigger of another type.
+func checkSchedule(t *Trigger) error {
+	if t.Type != TriggerTypeSchedule {
+		return nil
+	}
+	if t.Schedule == nil {
+		return scheduleRefusal("the trigger has no schedule")
+	}
+	_, _, err := new(CronScheduler).firstDue(t.Schedule, time.Now()) // reads no scheduler state
+	return err
+}
+
+// nodeTimezones are the names of the time zone of whichever node reads the schedule.
+var nodeTimezones = []string{"Local", "localtime", "posixrules"}
+
+// refuseNodeTimezone refuses a schedule in the time zone of the node. A schedule stored so
+// (nil for a new trigger) by an earlier release still runs, and a change of something else
+// keeps it.
+func refuseNodeTimezone(proposed, stored *Trigger) error {
+	if proposed.Type != TriggerTypeSchedule || proposed.Schedule == nil || !slices.Contains(nodeTimezones, proposed.Schedule.Timezone) {
+		return nil
+	}
+	if stored != nil && stored.Schedule != nil && stored.Schedule.Timezone == proposed.Schedule.Timezone {
+		return nil
+	}
+	return scheduleRefusal(fmt.Sprintf("time zone %q is that of a controller node: name one, for example \"Europe/Berlin\" or \"UTC\"", proposed.Schedule.Timezone))
+}
+
+func validateWebhookConfig(triggerID string, config *WebhookConfig) error {
 	if config.Path == "" {
-		return fmt.Errorf("webhook path is required")
+		return invalidDefinition("webhook path is required")
 	}
-
+	if config.Authentication.holdsCredential() {
+		return validateCredentialID(triggerID)
+	}
 	return nil
 }
 
-func (tm *TriggerManagerImpl) validateSIEMConfig(config *SIEMConfig) error {
+// maxCredentialIDBytes is the longest id of a trigger with a webhook credential: the name of
+// its secret (triggerCredentialRef) must fit in a file name on every secret store.
+const maxCredentialIDBytes = 190
+
+// validateCredentialID refuses the id of a trigger with a webhook credential when no secret
+// can be stored under a name that holds it.
+func validateCredentialID(id string) error {
+	if strings.ContainsAny(id, ":*?<>|\"\x00") {
+		return invalidDefinition("invalid trigger id: with a webhook credential it must not contain any of : * ? < > | \" or a null byte: %q", id)
+	}
+	if len(id) > maxCredentialIDBytes {
+		return invalidDefinition("invalid trigger id: with a webhook credential it must be at most %d bytes long: %q", maxCredentialIDBytes, id)
+	}
+	return nil
+}
+
+// validateSIEMDefinition checks a siem block with the rules its registration has, before
+// anything is stored.
+func validateSIEMDefinition(config *SIEMConfig) error {
 	if len(config.EventTypes) == 0 {
-		return fmt.Errorf("at least one event type is required")
+		return invalidDefinition("at least one event type is required (event_types)")
 	}
-
-	if config.WindowSize <= 0 {
-		return fmt.Errorf("window size must be greater than 0")
+	if err := validateSIEMConfig(config); err != nil {
+		return invalidDefinition("%s", err.Error())
 	}
-
 	return nil
 }
 
@@ -1184,7 +1285,7 @@ func (tm *TriggerManagerImpl) registerTriggerWithHandler(ctx context.Context, tr
 		if tm.scheduler == nil {
 			return fmt.Errorf("no scheduler to register trigger %s with", trigger.ID)
 		}
-		return tm.scheduler.ScheduleWorkflow(ctx, trigger)
+		return tm.scheduler.ScheduleWorkflow(ctx, trigger, tm.armedSinceLocked(trigger))
 
 	case TriggerTypeWebhook:
 		if tm.webhookHandler == nil {
@@ -1249,7 +1350,7 @@ func (tm *TriggerManagerImpl) setTriggerStatus(ctx context.Context, triggerID st
 // setTriggerStatusLocked is one attempt of setTriggerStatus on this node's copy,
 // reconciled from the store first. Caller holds tm.mutex.
 func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, triggerID string, status TriggerStatus) error {
-	tm.reconcileFromStoreLocked(ctx)
+	_ = tm.reconcileFromStoreLocked(ctx) // logged there; this node's copy answers
 
 	tenantID := extractTenantFromContext(ctx)
 	logger := tm.logger.WithTenant(logging.SanitizeLogValue(tenantID))
@@ -1266,7 +1367,7 @@ func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, trigge
 	if trigger.TenantID != tenantID {
 		return ErrTriggerNotFound
 	}
-	if err := tm.refuseRevokedEnable(ctx, trigger, status); err != nil {
+	if err := tm.refuseEnable(ctx, trigger, status); err != nil {
 		return err
 	}
 
@@ -1288,6 +1389,8 @@ func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, trigge
 	// revoked trigger is refused above): only a claim resumes it. The last fire is kept
 	// either way.
 	next.Stopped = revocationKeptBy(keptRevocation(trigger), status)
+	next.ScheduleFailures = nil
+	carryScheduledAt(&next, trigger)
 
 	// Update in storage, conditional on the record this was decided on.
 	rule := keepRevocation
@@ -1306,7 +1409,7 @@ func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, trigge
 		tm.forgetCopyLocked(ctx, triggerID)
 	} else {
 		tm.triggers[triggerID] = &next
-		tm.syncHandlerForStatus(ctx, trigger, oldStatus, status)
+		tm.syncHandlerForStatus(ctx, base.t, trigger)
 	}
 	if status == TriggerStatusActive {
 		tm.recordDone(ctx, "trigger.enable", trigger)
@@ -1322,23 +1425,33 @@ func (tm *TriggerManagerImpl) setTriggerStatusLocked(ctx context.Context, trigge
 	return nil
 }
 
-// refuseRevokedEnable refuses, and audits as a denied trigger.enable, an enable of a
-// trigger whose set-up was revoked with its owner's access: a person must claim it.
-func (tm *TriggerManagerImpl) refuseRevokedEnable(ctx context.Context, t *Trigger, status TriggerStatus) error {
-	if status != TriggerStatusActive || !t.Revoked() {
-		return nil
+// refuseEnable refuses, and audits as a denied trigger.enable, an enable of a trigger whose
+// set-up was revoked with its owner's access (a person must claim it) or whose schedule
+// cannot run.
+func (tm *TriggerManagerImpl) refuseEnable(ctx context.Context, t *Trigger, status TriggerStatus) error {
+	err := refuseUnrunnable(t, status)
+	if status == TriggerStatusActive && t.Revoked() {
+		err = errTriggerRevoked
 	}
-	tm.recordDenied(ctx, "trigger.enable", t, errTriggerRevoked)
-	return errTriggerRevoked
+	if err != nil {
+		tm.recordDenied(ctx, "trigger.enable", t, err)
+	}
+	return err
 }
 
 // syncHandlerForStatus registers or unregisters the trigger with its handler when a
-// status change activates or deactivates a handler-backed trigger. Handler failures
-// are logged and never fail the status update.
-func (tm *TriggerManagerImpl) syncHandlerForStatus(ctx context.Context, trigger *Trigger, oldStatus, status TriggerStatus) {
+// status change of old activates or deactivates a handler-backed trigger. A schedule that
+// error_handling stopped is armed anew: the due time it holds came while it was stopped.
+// Handler failures are logged and never fail the status update.
+func (tm *TriggerManagerImpl) syncHandlerForStatus(ctx context.Context, old, trigger *Trigger) {
+	oldStatus, status := old.Status, trigger.Status
+	if old.scheduleStopped() {
+		tm.unregisterActiveLocked(ctx, old, "failed to unregister a stopped schedule")
+		oldStatus = TriggerStatusInactive
+	}
 	logger := tm.logger.WithTenant(logging.SanitizeLogValue(trigger.TenantID))
 	// Handle handler registration/unregistration for every handler-backed trigger type
-	if trigger.Type == TriggerTypeSchedule || trigger.Type == TriggerTypeWebhook || trigger.Type == TriggerTypeSIEM {
+	if slices.Contains([]TriggerType{TriggerTypeSchedule, TriggerTypeWebhook, TriggerTypeSIEM}, trigger.Type) {
 		if status == TriggerStatusActive && oldStatus != TriggerStatusActive {
 			// Register with scheduler when activating
 			if err := tm.registerTriggerWithHandler(ctx, trigger); err != nil {
@@ -1407,6 +1520,7 @@ func (tm *TriggerManagerImpl) loadTriggersFromStorage(ctx context.Context) error
 	}
 
 	tenantID := extractTenantFromContext(ctx)
+	tm.storeReadAt = tm.now() // also when the read fails: this node starts now
 	records, err := tm.triggerStore.ListTriggers(ctx, business.TriggerStoreFilter{TenantID: tenantID})
 	if err != nil {
 		return fmt.Errorf("failed to list triggers from storage: %w", err)
@@ -1422,13 +1536,7 @@ func (tm *TriggerManagerImpl) loadTriggersFromStorage(ctx context.Context) error
 		// active trigger with its scheduler / webhook / SIEM handler (Issue
 		// #4641). One that cannot be registered is marked errored rather than
 		// shown as active while nothing would ever run it.
-		if trigger.Status == TriggerStatusActive {
-			if regErr := tm.registerTriggerWithHandler(ctx, trigger); regErr != nil {
-				tm.logger.WarnCtx(ctx, "failed to register restored trigger",
-					"trigger_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(regErr.Error()))
-				trigger.Status = TriggerStatusError
-			}
-		}
+		tm.registerRestoredLocked(ctx, trigger)
 		tm.triggers[record.ID] = trigger
 	}
 
@@ -1458,7 +1566,7 @@ func (tm *TriggerManagerImpl) startStoreSync() {
 			case <-stop:
 				return
 			case <-ticker.C:
-				tm.reconcileFromStore(context.Background())
+				_ = tm.reconcileFromStore(context.Background()) // logged there; this node's copy answers
 			}
 		}
 	}()
@@ -1466,13 +1574,13 @@ func (tm *TriggerManagerImpl) startStoreSync() {
 
 // reconcileFromStore brings this node's trigger registrations in line with the
 // shared trigger store (Issue #4660). See reconcileFromStoreLocked.
-func (tm *TriggerManagerImpl) reconcileFromStore(ctx context.Context) {
+func (tm *TriggerManagerImpl) reconcileFromStore(ctx context.Context) error {
 	if tm.triggerStore == nil {
-		return
+		return nil
 	}
 	tm.mutex.Lock()
 	defer tm.mutex.Unlock()
-	tm.reconcileFromStoreLocked(ctx)
+	return tm.reconcileFromStoreLocked(ctx)
 }
 
 // reconcileFromStoreLocked makes the durable trigger store the source of truth
@@ -1483,15 +1591,18 @@ func (tm *TriggerManagerImpl) reconcileFromStore(ctx context.Context) {
 // was created on never fired when another node held the scheduler lease, and a
 // webhook was reachable only through its creating node. Triggers new or changed
 // in the store are (re)registered, and triggers gone from it are unregistered
-// and dropped. Caller holds tm.mutex for writing.
-func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
+// and dropped. A trigger whose updated_at is unchanged only takes the stored fire
+// record (refreshFireFieldsLocked). A store that cannot be read is logged and returned,
+// and this node's copy stays as it was. Caller holds tm.mutex for writing.
+func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) error {
 	if tm.triggerStore == nil {
-		return
+		return nil
 	}
+	readAt := tm.now()
 	records, err := tm.triggerStore.ListTriggers(ctx, business.TriggerStoreFilter{})
 	if err != nil {
 		tm.logger.WarnCtx(ctx, "failed to reconcile triggers with the store", "error", logging.SanitizeLogValue(err.Error()))
-		return
+		return err
 	}
 
 	inStore := make(map[string]bool, len(records))
@@ -1503,6 +1614,7 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
 		// so "newer" would skip every edit made through a node whose clock is
 		// behind this one's.
 		if known && record.UpdatedAt.Equal(existing.UpdatedAt) {
+			tm.refreshFireFieldsLocked(ctx, existing, record)
 			continue
 		}
 		restored, restoreErr := tm.restoreTriggerFromRecord(ctx, record)
@@ -1514,24 +1626,52 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
 			if known {
 				tm.unregisterActiveLocked(ctx, existing, "failed to unregister trigger that could not be restored")
 				errored := *existing
-				errored.Status = TriggerStatusError
+				markNotSetUp(&errored, restoreErr)
 				tm.triggers[record.ID] = &errored
 			}
 			continue
 		}
 		if known {
-			tm.unregisterActiveLocked(ctx, existing, "failed to unregister changed trigger")
+			tm.unregisterForLocked(ctx, existing, restored, "failed to unregister changed trigger")
 		}
-		if restored.Status == TriggerStatusActive {
-			if regErr := tm.registerTriggerWithHandler(ctx, restored); regErr != nil {
-				tm.logger.WarnCtx(ctx, "failed to register trigger from the store",
-					"trigger_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(regErr.Error()))
-				restored.Status = TriggerStatusError
-			}
-		}
+		tm.registerRestoredLocked(ctx, restored)
 		tm.triggers[record.ID] = restored
 	}
+	tm.dropDeletedLocked(ctx, inStore)
+	tm.storeReadAt = readAt
+	return nil
+}
 
+// registerRestoredLocked arms restored, a trigger read from the store, when it is active,
+// and sets it in error when it cannot be registered. Caller holds tm.mutex for writing.
+func (tm *TriggerManagerImpl) registerRestoredLocked(ctx context.Context, restored *Trigger) {
+	if restored.Status != TriggerStatusActive {
+		return
+	}
+	if err := tm.registerTriggerWithHandler(ctx, restored); err != nil {
+		tm.logger.WarnCtx(ctx, "failed to register trigger from the store",
+			"trigger_id", logging.SanitizeLogValue(restored.ID), "error", logging.SanitizeLogValue(err.Error()))
+		markNotSetUp(restored, err)
+	}
+}
+
+// markNotSetUp sets t in error when err says it could not be set up to fire. Its reason is a
+// refusal's own sentence, else a general one, since any other error's text can name what a
+// caller must not see.
+func markNotSetUp(t *Trigger, err error) {
+	if err == nil {
+		return
+	}
+	t.Status, t.StatusReason = TriggerStatusError, "the controller could not set the trigger up; its log says why"
+	var refused *SetupError
+	if errors.As(err, &refused) {
+		t.StatusReason = refused.Message
+	}
+}
+
+// dropDeletedLocked unregisters and forgets the triggers that are not in the store.
+// Caller holds tm.mutex for writing.
+func (tm *TriggerManagerImpl) dropDeletedLocked(ctx context.Context, inStore map[string]bool) {
 	for id, trigger := range tm.triggers {
 		if inStore[id] {
 			continue
@@ -1539,6 +1679,7 @@ func (tm *TriggerManagerImpl) reconcileFromStoreLocked(ctx context.Context) {
 		tm.unregisterActiveLocked(ctx, trigger, "failed to unregister deleted trigger")
 		delete(tm.triggers, id)
 	}
+	tm.pruneFireSeenLocked(inStore)
 }
 
 // unregisterActiveLocked unregisters t from its handler when it is active and the
@@ -1690,7 +1831,7 @@ func (tm *TriggerManagerImpl) storeTriggerCredential(ctx context.Context, trigge
 
 // payloadWithStoredFires returns the copy of trigger whose config payload is written.
 // A fire is recorded by another node without changing updated_at, so this node's
-// copy of the fire fields can be stale. Every write of an existing trigger keeps the
+// copy of the fire fields can be stale until its next reconcile. Every write of an existing trigger keeps the
 // fire fields (LastFire, RecentFires) as the store holds them now. This is a read
 // just before the write, not an atomic update: a fire recorded between the two is
 // lost (the store's conditional update writes only status and payload, not the
@@ -1777,8 +1918,7 @@ type triggerConfigPayload struct {
 func marshalTriggerConfig(trigger *Trigger) ([]byte, error) {
 	clone := *trigger
 	// Computed on read, never persisted.
-	clone.Ownerless = false
-	clone.Attention = nil
+	clearComputed(&clone)
 	if clone.Webhook != nil {
 		webhook := *clone.Webhook
 		if webhook.Authentication != nil {
@@ -1815,6 +1955,10 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		trigger.Timeout = stored.Timeout
 		trigger.Concurrency = stored.Concurrency
 		trigger.Conditions = stored.Conditions
+		trigger.WorkflowPath = stored.WorkflowPath
+		trigger.ErrorHandling = loadedErrorHandling(stored.ErrorHandling)
+		trigger.Monitoring = stored.Monitoring
+		trigger.Tags = stored.Tags
 		// Owner record: not a record column, so it survives a restart only if copied
 		// back here.
 		trigger.CreatedBy = stored.CreatedBy
@@ -1832,8 +1976,10 @@ func applyTriggerConfig(trigger *Trigger, payload []byte) (*WebhookConfig, error
 		// Fire-time record (fire.go).
 		trigger.LastFire = stored.LastFire
 		trigger.RecentFires = stored.RecentFires
+		trigger.ScheduleFailures = stored.ScheduleFailures
 		trigger.Stopped = stored.Stopped
 		trigger.LastDisabledAt = stored.LastDisabledAt
+		trigger.ScheduledAt = stored.ScheduledAt
 		return stored.Webhook, nil
 	}
 	var webhook WebhookConfig
@@ -1910,14 +2056,20 @@ func credentialRefsOf(record *business.TriggerRecord) []credentialRef {
 }
 
 // triggerFromRecordColumns builds a Trigger from a record's identity, status and
-// timestamp columns, without its config payload or credentials.
+// timestamp columns, without its config payload or credentials. Status error is never
+// stored on purpose: a record with it, or with none (updates of an earlier release left
+// both), does not fire and is read as inactive, so it can be enabled.
 func triggerFromRecordColumns(record *business.TriggerRecord) *Trigger {
+	status := TriggerStatus(record.Status)
+	if status == "" || status == TriggerStatusError {
+		status = TriggerStatusInactive
+	}
 	return &Trigger{
 		ID:           record.ID,
 		TenantID:     record.TenantID,
 		Name:         record.Name,
 		Type:         TriggerType(record.Type),
-		Status:       TriggerStatus(record.Status),
+		Status:       status,
 		WorkflowName: record.WorkflowName,
 		CreatedAt:    record.CreatedAt,
 		UpdatedAt:    record.UpdatedAt,

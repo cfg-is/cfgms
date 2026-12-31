@@ -19,9 +19,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/cobra"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // ---------------------------------------------------------------------------
@@ -835,4 +838,57 @@ func TestScriptLibCmds_ServerNameFlagRegistered(t *testing.T) {
 			t.Errorf("--server-name flag must be registered on script %s", cmd.Name())
 		}
 	}
+}
+
+// useCountingScriptLib points the script library commands at a server that counts the
+// requests it gets and answers each with one script.
+func useCountingScriptLib(t *testing.T) (requests *atomic.Int32, paths chan string) {
+	t.Helper()
+	requests, paths = &atomic.Int32{}, make(chan string, 8)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		paths <- r.Method + " " + r.URL.EscapedPath()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{"metadata": map[string]any{"id": "ok-id"}}})
+	}))
+	t.Cleanup(server.Close)
+	origURL, origInsecure := scriptLibURL, scriptLibTLSInsecure
+	t.Cleanup(func() { scriptLibURL, scriptLibTLSInsecure = origURL, origInsecure })
+	scriptLibURL, scriptLibTLSInsecure = server.URL, true
+	return requests, paths
+}
+
+// script show and set-privilege check <id> in their Args, which cobra runs before RunE,
+// so no request is made for a value that is not a script id.
+func TestScriptIDCommands_BadIDRefusedBeforeAnyRequest(t *testing.T) {
+	ciReportOnFailure(t)
+	for _, sub := range []string{"show", "set-privilege"} {
+		for _, id := range []string{"../x", "..", "a\\b", "con.txt"} {
+			t.Run(sub+"/"+id, func(t *testing.T) {
+				ciReportOnFailure(t)
+				requests, _ := useCountingScriptLib(t)
+
+				err := executeScriptCommand(t, "script", sub, id)
+
+				assertRefusedNothingSent(t, err, "<id>", "must be a script id", id)
+				assert.Zero(t, requests.Load(), "nothing is sent")
+			})
+		}
+	}
+}
+
+// The Args check still takes exactly one <id>, and an id that passes it is sent.
+func TestScriptShow_ArgsTakeOneCheckedID(t *testing.T) {
+	ciReportOnFailure(t)
+	requests, paths := useCountingScriptLib(t)
+
+	err := executeScriptCommand(t, "script", "show")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "accepts 1 arg(s)")
+	require.Error(t, executeScriptCommand(t, "script", "show", "a", "b"))
+	assert.Zero(t, requests.Load())
+
+	require.NoError(t, executeScriptCommand(t, "script", "show", "a..b"))
+	assert.Equal(t, int32(1), requests.Load())
+	assert.Equal(t, "GET /api/v1/scripts/a..b", <-paths)
 }

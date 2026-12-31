@@ -221,6 +221,7 @@ func updateStoredIdentity(dir, what string, mutate func(cur *StewardIdentity) bo
 func persistSigningTrust(dir string, pems []string, at *time.Time) error {
 	return updateStoredIdentity(dir, "signing cert", func(cur *StewardIdentity) bool {
 		cur.SigningCertPEMs = pems
+		cur.SigningCertPEM = "" // the older single-certificate field; the set supersedes it
 		cur.OverlapExpiresAt = at
 		return true
 	})
@@ -341,10 +342,17 @@ type cloneMarker struct {
 	// identity discarded (broken-trust only). It is cleared once both are done,
 	// so a restart never mints a second device.
 	Rekey bool `json:"rekey,omitempty"`
+	// PinnedRoot is the fingerprint of the controller root the discarded identity
+	// was pinned to and TrustMode the mode it recorded. The new registration must
+	// name that root (controller_root.go). A marker may hold neither.
+	PinnedRoot string `json:"pinned_root,omitempty"`
+	TrustMode  string `json:"trust_mode,omitempty"`
 }
 
+// saveCloneMarker records an ordinary copy, with the root the stored identity is
+// pinned to.
 func saveCloneMarker(dir, cloneOf string) error {
-	return saveCloneMarkerDetail(dir, cloneMarker{CloneOf: cloneOf})
+	return saveCloneMarkerDetail(dir, withPinnedRoot(dir, cloneMarker{CloneOf: cloneOf}))
 }
 
 func saveCloneMarkerDetail(dir string, m cloneMarker) error {

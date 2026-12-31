@@ -307,3 +307,28 @@ func TestToProto_InvalidConvergeInterval(t *testing.T) {
 	assert.Nil(t, proto)
 	assert.Contains(t, err.Error(), "invalid converge_interval")
 }
+
+// TestToProtoFromProto_RequiredModules_WireRoundTrip: the steward installs the modules
+// that required_modules names, so the list must survive the wire, in its order.
+func TestToProtoFromProto_RequiredModules_WireRoundTrip(t *testing.T) {
+	required := []RequiredModule{
+		{Name: "vendor-a/widget", Version: "1.2.0"},
+		{Name: "cfgms/another", Version: "0.2.0"},
+	}
+	msg, err := ToProto(&StewardConfig{Steward: StewardSettings{ID: "s"}, RequiredModules: required})
+	require.NoError(t, err)
+	wire, err := protobuf.Marshal(msg)
+	require.NoError(t, err)
+	var received controller.StewardConfig
+	require.NoError(t, protobuf.Unmarshal(wire, &received))
+
+	restored, err := FromProto(&received)
+	require.NoError(t, err)
+	assert.Equal(t, required, restored.RequiredModules)
+
+	msg, err = ToProto(&StewardConfig{Steward: StewardSettings{ID: "s"}})
+	require.NoError(t, err)
+	restored, err = FromProto(msg)
+	require.NoError(t, err)
+	assert.Nil(t, restored.RequiredModules)
+}

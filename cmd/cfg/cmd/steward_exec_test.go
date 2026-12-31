@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,7 +33,8 @@ func saveExecGlobals(t *testing.T) {
 //
 //   - POST /api/v1/fleet/resolve  → resolveMatches wrapped in {"data": [...]}
 //   - POST /api/v1/runs/command   → {"data": {"run_id": runID}}
-//   - GET  /api/v1/runs/<runID>   → completed run status
+//   - GET  /api/v1/runs/<runID>   → run status derived from jobRecords: "completed"
+//     when every record is completed, otherwise "failed"
 //   - GET  /api/v1/runs/<runID>/jobs → jobRecords wrapped in {"data": [...]}
 //
 // If capturedTarget is non-nil, the "target" field from the command POST body
@@ -45,6 +47,32 @@ func newExecTestServer(
 	capturedTarget *string,
 ) *httptest.Server {
 	t.Helper()
+	return newExecTestServerWithRunStatus(t, runID, resolveMatches, jobRecords, capturedTarget, "")
+}
+
+// newExecTestServerWithRunStatus is newExecTestServer with the run's status set
+// by the caller; an empty runStatus derives it from jobRecords.
+func newExecTestServerWithRunStatus(
+	t *testing.T,
+	runID string,
+	resolveMatches []StewardInfo,
+	jobRecords []map[string]interface{},
+	capturedTarget *string,
+	runStatus string,
+) *httptest.Server {
+	t.Helper()
+	completed := 0
+	for _, j := range jobRecords {
+		if j["status"] == "completed" {
+			completed++
+		}
+	}
+	if runStatus == "" {
+		runStatus = "completed"
+		if completed < len(jobRecords) {
+			runStatus = "failed"
+		}
+	}
 	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/fleet/resolve":
@@ -65,10 +93,10 @@ func newExecTestServer(
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/runs/"+runID:
 			writeRunAPIResponse(w, map[string]interface{}{
 				"run_id":         runID,
-				"status":         "completed",
+				"status":         runStatus,
 				"job_count":      len(jobRecords),
-				"completed_jobs": len(jobRecords),
-				"failed_jobs":    0,
+				"completed_jobs": completed,
+				"failed_jobs":    len(jobRecords) - completed,
 			})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/runs/"+runID+"/jobs":
 			writeRunAPIResponse(w, jobRecords)
@@ -257,7 +285,7 @@ func TestExec_MultiMatch_JSONOutput_KeyedBySteward(t *testing.T) {
 
 // TestExec_MissingJobRecord_HumanMode verifies that when the API returns fewer
 // job records than resolved stewards, the human-mode output path prints a
-// warning to stderr and continues without panicking.
+// warning to stderr, prints the other blocks and then returns an error.
 func TestExec_MissingJobRecord_HumanMode(t *testing.T) {
 	dir := t.TempDir()
 	bundleFile := generateTestBundleWithRSA(t, dir)
@@ -284,10 +312,16 @@ func TestExec_MissingJobRecord_HumanMode(t *testing.T) {
 	runWaitPollInterval = time.Millisecond
 	stewardYes = true
 
-	output := captureStdout(t, func() {
-		err := runRunCommandSingle(stewardExecCmd, []string{"glob:host-*"})
-		require.NoError(t, err)
+	var output string
+	var err error
+	errOutput := captureStderr(t, func() {
+		output = captureStdout(t, func() {
+			err = runRunCommandSingle(stewardExecCmd, []string{"glob:host-*"})
+		})
 	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "host-two#s2")
+	assert.Contains(t, errOutput, "host-two#s2")
 
 	// s1 output must be present; s2 must not appear (no job record, only a stderr warning).
 	assert.Contains(t, output, "host-one#s1")
@@ -324,10 +358,15 @@ func TestExec_MissingJobRecord_JSONMode(t *testing.T) {
 	stewardExecJSONOutput = true
 	stewardYes = true
 
-	output := captureStdout(t, func() {
-		err := runRunCommandSingle(stewardExecCmd, []string{"glob:host-*"})
-		require.NoError(t, err)
+	var output string
+	var err error
+	_ = captureStderr(t, func() {
+		output = captureStdout(t, func() {
+			err = runRunCommandSingle(stewardExecCmd, []string{"glob:host-*"})
+		})
 	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "host-two#s2")
 
 	var entries []map[string]interface{}
 	require.NoError(t, json.Unmarshal([]byte(output), &entries), "output must be valid JSON")
@@ -483,4 +522,278 @@ func TestWaitForRun_Timeout_ReportsRunStillInProgress(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), runID)
 	assert.Contains(t, err.Error(), "still in progress")
+}
+
+// TestExec_DeduplicatedJobSaysWhy verifies that a host whose inline command the
+// controller ended itself (here de-duplicated) prints the controller's sentence,
+// as run-result does, in place of an exit code it never had, and that --json
+// carries its result_code and result_detail. A host that ran keeps its exit code.
+func TestExec_DeduplicatedJobSaysWhy(t *testing.T) {
+	const detail = "not run: the same script run was already queued for this device"
+	matches := []StewardInfo{
+		{ID: "s1", DNA: &StewardInfoDNA{Hostname: "host-one"}},
+		{ID: "s2", DNA: &StewardInfoDNA{Hostname: "host-two"}},
+		{ID: "s3", DNA: &StewardInfoDNA{Hostname: "host-three"}},
+	}
+	jobs := []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "completed", "output": "ran\n", "exit_code": 0},
+		{"job_id": "j2", "device_id": "s2", "status": "cancelled", "result_code": "deduplicated", "result_detail": detail + "\x1b[2J"},
+		{"job_id": "j3", "device_id": "s3", "status": "failed", "result_code": "refused", "exit_code": 1},
+	}
+
+	run := func(t *testing.T, jsonOut bool) string {
+		bundleFile := generateTestBundleWithRSA(t, t.TempDir())
+		srv := newExecTestServer(t, "dedup-run-id", matches, jobs, nil)
+		t.Cleanup(srv.Close)
+		saveExecGlobals(t)
+		stewardURL = srv.URL
+		stewardTLSInsecure = true
+		bundlePath = bundleFile
+		stewardExecCommand = "hostname"
+		stewardExecShell = "bash"
+		stewardExecTimeout = 30 * time.Second
+		runWaitPollInterval = time.Millisecond
+		stewardExecJSONOutput = jsonOut
+		stewardYes = true
+		return captureStdout(t, func() {
+			require.Error(t, runRunCommandSingle(stewardExecCmd, []string{"glob:host-*"}))
+		})
+	}
+
+	t.Run("human", func(t *testing.T) {
+		output := run(t, false)
+		blocks := strings.SplitN(output, "=== host-two#s2 ===", 2)
+		require.Len(t, blocks, 2, "host-two must have its own block")
+		assert.Contains(t, blocks[0], "Exit code: 0", "a host that ran keeps its exit code")
+		assert.Contains(t, blocks[1], "Result: "+detail)
+		assert.NotContains(t, blocks[1], "Exit code", "a job that never ran has no exit code")
+		assert.Contains(t, blocks[1], "=== host-three#s3 ===\nResult: refused: locked down\n",
+			"a code without a detail is worded as run-result words it")
+		assert.NotContains(t, output, "\x1b", "the controller's text reaches the terminal sanitized")
+	})
+
+	t.Run("json", func(t *testing.T) {
+		var entries []KeyedOutputEntry
+		require.NoError(t, json.Unmarshal([]byte(run(t, true)), &entries))
+		payloads := map[string]map[string]interface{}{}
+		for _, e := range entries {
+			var p map[string]interface{}
+			require.NoError(t, json.Unmarshal(e.Payload, &p))
+			payloads[e.Key] = p
+		}
+		assert.Equal(t, "deduplicated", payloads["host-two#s2"]["result_code"])
+		assert.Contains(t, payloads["host-two#s2"]["result_detail"], detail)
+		require.Contains(t, payloads["host-one#s1"], "result_code")
+		assert.Equal(t, "", payloads["host-one#s1"]["result_code"], "a job that ran has an empty result code")
+	})
+}
+
+// runExecAgainst runs `cfg steward exec` against a fake controller that resolves
+// matches and reports jobs, and returns what it wrote to stdout and stderr. An
+// empty runStatus derives the run's status from jobs.
+func runExecAgainst(
+	t *testing.T,
+	matches []StewardInfo,
+	jobs []map[string]interface{},
+	runStatus string,
+	jsonOut bool,
+) (stdout, stderr string, err error) {
+	t.Helper()
+	bundleFile := generateTestBundleWithRSA(t, t.TempDir())
+	srv := newExecTestServerWithRunStatus(t, "outcome-run-id", matches, jobs, nil, runStatus)
+	t.Cleanup(srv.Close)
+	saveExecGlobals(t)
+	stewardURL = srv.URL
+	stewardTLSInsecure = true
+	bundlePath = bundleFile
+	stewardExecCommand = "hostname"
+	stewardExecShell = "bash"
+	stewardExecTimeout = 30 * time.Second
+	runWaitPollInterval = time.Millisecond
+	stewardExecJSONOutput = jsonOut
+	stewardYes = true
+	stderr = captureStderr(t, func() {
+		stdout = captureStdout(t, func() {
+			err = runRunCommandSingle(stewardExecCmd, []string{"glob:host-*"})
+		})
+	})
+	return stdout, stderr, err
+}
+
+// execOneMatch and execTwoMatches are the stewards the exit-status tests resolve.
+func execOneMatch() []StewardInfo {
+	return []StewardInfo{{ID: "s1", DNA: &StewardInfoDNA{Hostname: "host-one"}}}
+}
+
+func execTwoMatches() []StewardInfo {
+	return append(execOneMatch(), StewardInfo{ID: "s2", DNA: &StewardInfoDNA{Hostname: "host-two"}})
+}
+
+// TestExec_FailedCommandPrintsStderrSanitizedAndErrors proves a failed command
+// exits non-zero and shows its stderr on cfg's stderr without control characters.
+func TestExec_FailedCommandPrintsStderrSanitizedAndErrors(t *testing.T) {
+	stdout, stderr, err := runExecAgainst(t, execOneMatch(), []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "failed", "exit_code": 7,
+			"output": "out\n", "stderr": "boom\x1b[31m\x07 \u202ebad\ttab\r\n"},
+	}, "", false)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "host-one#s1")
+	assert.Contains(t, stdout, "=== host-one#s1 ===\nExit code: 7\nout\n")
+	assert.Contains(t, stderr, "=== host-one#s1 stderr ===\nboom?[31m? ?bad\ttab\r\n")
+	assert.NotContains(t, stdout, "boom", "stderr text must not reach stdout")
+	assert.NotContains(t, stdout+stderr, "\x1b")
+	assert.NotContains(t, stdout+stderr, "\x07")
+}
+
+// TestExec_StderrOverCapIsTruncatedWithWarning proves stderr past the display cap
+// is cut to it and the cut is reported.
+func TestExec_StderrOverCapIsTruncatedWithWarning(t *testing.T) {
+	kept := strings.Repeat("e", execCLIOutputCap)
+	_, stderr, err := runExecAgainst(t, execOneMatch(), []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "completed", "exit_code": 0, "stderr": kept + "TAIL"},
+	}, "", false)
+
+	require.NoError(t, err)
+	assert.Contains(t, stderr, "warning: stderr for host-one#s1 truncated at 64 KB")
+	parts := strings.SplitN(stderr, "=== host-one#s1 stderr ===\n", 2)
+	require.Len(t, parts, 2)
+	assert.True(t, parts[1] == kept+"\n", "stderr must be exactly the first execCLIOutputCap bytes, got %d bytes", len(parts[1]))
+}
+
+// TestExec_CutSplitsNoCharacter proves the display cap never leaves half a character.
+func TestExec_CutSplitsNoCharacter(t *testing.T) {
+	kept := strings.Repeat("e", execCLIOutputCap-1)
+	stdout, stderr, err := runExecAgainst(t, execOneMatch(), []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "completed", "exit_code": 0, "output": kept + "é", "stderr": kept + "é"},
+	}, "", false)
+
+	require.NoError(t, err)
+	assert.True(t, strings.HasSuffix(stdout, "\n"+kept), "output ends before the character that does not fit")
+	assert.True(t, strings.HasSuffix(stderr, "\n"+kept+"\n"), "stderr ends before the character that does not fit")
+}
+
+// TestExec_RejectedJobSaysWhyOnceAndErrors proves a rejection reason that the
+// steward also sent as stderr is printed once, in place of an exit code.
+func TestExec_RejectedJobSaysWhyOnceAndErrors(t *testing.T) {
+	const detail = "rejected by steward: unauthenticated"
+	stdout, stderr, err := runExecAgainst(t, execOneMatch(), []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "failed", "exit_code": 1,
+			"result_code": "rejected", "result_detail": detail, "stderr": detail},
+	}, "", false)
+
+	require.Error(t, err)
+	assert.Equal(t, 1, strings.Count(stdout+stderr, detail))
+	assert.Contains(t, stdout, "Result: "+detail+"\n")
+	assert.NotContains(t, stdout, "Exit code:")
+}
+
+// TestExec_PartialFailurePrintsEveryBlockAndNamesTheFailedSteward proves one
+// failed steward fails the command without hiding the other's result.
+func TestExec_PartialFailurePrintsEveryBlockAndNamesTheFailedSteward(t *testing.T) {
+	stdout, _, err := runExecAgainst(t, execTwoMatches(), []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "failed", "exit_code": 7, "stderr": "boom\n"},
+		{"job_id": "j2", "device_id": "s2", "status": "completed", "exit_code": 0, "output": "fine\n"},
+	}, "", false)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "1 of 2 stewards: host-one#s1")
+	assert.NotContains(t, err.Error(), "host-two#s2")
+	assert.Contains(t, stdout, "=== host-one#s1 ===\nExit code: 7\n")
+	assert.Contains(t, stdout, "=== host-two#s2 ===\nExit code: 0\nfine\n")
+}
+
+// TestExec_AllJobsCompletedExitsZero proves a fully completed run is not an error.
+func TestExec_AllJobsCompletedExitsZero(t *testing.T) {
+	stdout, _, err := runExecAgainst(t, execTwoMatches(), []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "completed", "exit_code": 0, "output": "one\n"},
+		{"job_id": "j2", "device_id": "s2", "status": "completed", "exit_code": 0, "output": "two\n"},
+	}, "", false)
+
+	require.NoError(t, err)
+	assert.Contains(t, stdout, "=== host-one#s1 ===")
+	assert.Contains(t, stdout, "=== host-two#s2 ===")
+}
+
+// TestExec_JSONFailedJobCarriesRawStderrAndErrors proves --json prints the whole
+// payload, unaltered and with every key, before the non-zero exit.
+func TestExec_JSONFailedJobCarriesRawStderrAndErrors(t *testing.T) {
+	const raw = "boom\x1b[31m\x07 bad\ttab\r\n"
+	stdout, _, err := runExecAgainst(t, execOneMatch(), []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "failed", "exit_code": 7, "output": "out\n", "stderr": raw},
+	}, "", true)
+
+	require.Error(t, err)
+	var entries []KeyedOutputEntry
+	require.NoError(t, json.Unmarshal([]byte(stdout), &entries), "stdout must be the whole JSON")
+	require.Len(t, entries, 1)
+	assert.False(t, entries[0].Success)
+	var payload map[string]interface{}
+	require.NoError(t, json.Unmarshal(entries[0].Payload, &payload))
+	assert.Equal(t, map[string]interface{}{
+		"exit_code": float64(7), "output": "out\n", "stderr": raw, "status": "failed",
+		"result_code": "", "result_detail": "",
+	}, payload)
+}
+
+// TestExec_CancelledJobWithoutResultCodeSaysCancelled proves a cancelled job is
+// reported as cancelled rather than with an exit code it never had.
+func TestExec_CancelledJobWithoutResultCodeSaysCancelled(t *testing.T) {
+	stdout, _, err := runExecAgainst(t, execOneMatch(), []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "cancelled"},
+	}, "cancelled", false)
+
+	require.Error(t, err)
+	assert.Contains(t, stdout, "=== host-one#s1 ===\nResult: cancelled\n")
+	assert.NotContains(t, stdout, "Exit code:")
+}
+
+// TestExec_RunNotCompletedErrorsEvenWhenEveryJobCompleted proves the run's own
+// status decides the exit status too.
+func TestExec_RunNotCompletedErrorsEvenWhenEveryJobCompleted(t *testing.T) {
+	stdout, _, err := runExecAgainst(t, execOneMatch(), []map[string]interface{}{
+		{"job_id": "j1", "device_id": "s1", "status": "completed", "exit_code": 0, "output": "ok\n"},
+	}, "cancelled", false)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "ended cancelled")
+	assert.Contains(t, stdout, "=== host-one#s1 ===\nExit code: 0\nok\n")
+}
+
+// TestWaitForRun_TerminalFailedRunIsNotAnError proves waitForRun still returns nil
+// for any terminal run: cfg steward service and process read a waitForRun error
+// as a timeout, so the run's outcome is decided by the callers, not here.
+func TestWaitForRun_TerminalFailedRunIsNotAnError(t *testing.T) {
+	const runID = "run-failed-1"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/runs/"+runID {
+			writeRunAPIResponse(w, map[string]interface{}{
+				"run_id": runID, "status": "failed", "job_count": 1, "completed_jobs": 0, "failed_jobs": 1,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	saveExecGlobals(t)
+	stewardURL = srv.URL
+	stewardTLSInsecure = true
+	bundlePath = generateTestBundleWithRSA(t, t.TempDir())
+	runWaitPollInterval = time.Millisecond
+
+	client, err := getStewardClient()
+	require.NoError(t, err)
+
+	require.NoError(t, waitForRun(context.Background(), client, runID, time.Second, io.Discard))
+}
+
+// A job with a note keeps its exit code and shows the note, in both outputs.
+func TestExec_ShowsTheNoteOfAJob(t *testing.T) {
+	job := runJobRecord{DeviceID: "s1", Status: "completed", Note: "ran without cfg API access (steward locked)\x1b"}
+
+	assert.Equal(t, "Exit code: 0 (ran without cfg API access (steward locked)?)", execJobResultLine(job),
+		"the controller's text reaches the terminal sanitized")
+	assert.Equal(t, job.Note, execJobPayload(job)["note"])
+	assert.NotContains(t, execJobPayload(runJobRecord{Status: "completed"}), "note")
 }

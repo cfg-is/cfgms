@@ -115,3 +115,29 @@ func (s *FlatFileNonceStore) GetAndConsumeNonce(_ context.Context, key string) (
 	}
 	return nil, false, nil
 }
+
+// RemoveNoncesExpiredBefore implements business.NonceStore. The file is written only
+// when an entry is removed.
+func (s *FlatFileNonceStore) RemoveNoncesExpiredBefore(_ context.Context, before time.Time) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	entries, err := s.load()
+	if err != nil {
+		return 0, err
+	}
+	kept := make([]nonceEntryJSON, 0, len(entries))
+	for _, e := range entries {
+		if !e.ExpiresAt.Before(before) {
+			kept = append(kept, e)
+		}
+	}
+	removed := int64(len(entries) - len(kept))
+	if removed == 0 {
+		return 0, nil
+	}
+	if err := s.save(kept); err != nil {
+		return 0, err
+	}
+	return removed, nil
+}

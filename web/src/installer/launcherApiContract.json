@@ -1,0 +1,498 @@
+{
+  "about": "Launcher API contract (Epic #6896). The web launcher hooks send these requests and parse these responses. features/controller/api/web_launcher_contract_test.go replays every entry, in order, against the controller's real route registrations, handlers, stores and requirePermission (permission, assurance and passkey presence check), behind the same middleware chain setupRouter applies, except that the test injects the signed-in person in place of authenticationMiddleware and mints the passkey presence token in place of the WebAuthn ceremony. Each side fills the {placeholders}: path values URL-encoded, body and response values as they are. A response lists the keys the web reads; the controller may send more. exact names dotted paths whose value must match after filling.",
+  "entries": [
+    {
+      "name": "launcher.publish",
+      "method": "POST",
+      "path": "/api/v1/installer/launchers/{version}/{platform}/{arch}?signature={signature}",
+      "file": "cfgms contract binary bytes",
+      "content_type": "application/octet-stream",
+      "presence_permission": "installer:publish:steward",
+      "status": 200,
+      "response": {
+        "data": {},
+        "timestamp": "{timestamp}"
+      }
+    },
+    {
+      "name": "launcher.approve.hash_mismatch",
+      "method": "POST",
+      "path": "/api/v1/installer/launchers/{version}/{platform}/{arch}/approve",
+      "body": {
+        "sha256": "{other_sha256}"
+      },
+      "content_type": "application/json",
+      "presence_permission": "installer:approve:steward",
+      "status": 409,
+      "response": {
+        "error": {
+          "code": "HASH_MISMATCH",
+          "message": "{message}"
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "error.code"
+      ]
+    },
+    {
+      "name": "launcher.approve.not_published",
+      "method": "POST",
+      "path": "/api/v1/installer/launchers/{unpublished_version}/{platform}/{arch}/approve",
+      "body": {
+        "sha256": "{sha256}"
+      },
+      "content_type": "application/json",
+      "presence_permission": "installer:approve:steward",
+      "status": 404,
+      "response": {
+        "error": {
+          "code": "BINARY_NOT_FOUND",
+          "message": "{message}"
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "error.code"
+      ]
+    },
+    {
+      "name": "launcher.approve",
+      "method": "POST",
+      "path": "/api/v1/installer/launchers/{version}/{platform}/{arch}/approve",
+      "body": {
+        "sha256": "{sha256}"
+      },
+      "content_type": "application/json",
+      "presence_permission": "installer:approve:steward",
+      "status": 200,
+      "response": {
+        "data": {
+          "version": "{version}",
+          "platform": "{platform}",
+          "arch": "{arch}",
+          "sha256": "{sha256}",
+          "approved_by": "{approved_by}",
+          "approved_at": "{approved_at}",
+          "created": true
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.version",
+        "data.platform",
+        "data.arch",
+        "data.sha256",
+        "data.approved_by",
+        "data.created"
+      ]
+    },
+    {
+      "name": "launcher.approve.again",
+      "method": "POST",
+      "path": "/api/v1/installer/launchers/{version}/{platform}/{arch}/approve",
+      "body": {
+        "sha256": "{sha256}"
+      },
+      "content_type": "application/json",
+      "presence_permission": "installer:approve:steward",
+      "status": 200,
+      "response": {
+        "data": {
+          "version": "{version}",
+          "platform": "{platform}",
+          "arch": "{arch}",
+          "sha256": "{sha256}",
+          "approved_by": "{approved_by}",
+          "approved_at": "{approved_at}",
+          "created": false
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.version",
+        "data.platform",
+        "data.arch",
+        "data.sha256",
+        "data.approved_by",
+        "data.created"
+      ]
+    },
+    {
+      "name": "steward-binary.publish",
+      "method": "POST",
+      "path": "/api/v1/installer/steward-binaries/{version}/{platform}/{arch}?signature={signature}",
+      "file": "cfgms contract binary bytes",
+      "content_type": "application/octet-stream",
+      "presence_permission": "installer:publish:steward",
+      "status": 200,
+      "response": {
+        "data": {},
+        "timestamp": "{timestamp}"
+      }
+    },
+    {
+      "name": "steward-binary.approve.hash_mismatch",
+      "method": "POST",
+      "path": "/api/v1/installer/steward-binaries/{version}/{platform}/{arch}/approve",
+      "body": {
+        "sha256": "{other_sha256}"
+      },
+      "content_type": "application/json",
+      "presence_permission": "installer:approve:steward",
+      "status": 409,
+      "response": {
+        "error": {
+          "code": "HASH_MISMATCH",
+          "message": "{message}"
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "error.code"
+      ]
+    },
+    {
+      "name": "steward-binary.approve.not_published",
+      "method": "POST",
+      "path": "/api/v1/installer/steward-binaries/{unpublished_version}/{platform}/{arch}/approve",
+      "body": {
+        "sha256": "{sha256}"
+      },
+      "content_type": "application/json",
+      "presence_permission": "installer:approve:steward",
+      "status": 404,
+      "response": {
+        "error": {
+          "code": "BINARY_NOT_FOUND",
+          "message": "{message}"
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "error.code"
+      ]
+    },
+    {
+      "name": "steward-binary.approve",
+      "method": "POST",
+      "path": "/api/v1/installer/steward-binaries/{version}/{platform}/{arch}/approve",
+      "body": {
+        "sha256": "{sha256}"
+      },
+      "content_type": "application/json",
+      "presence_permission": "installer:approve:steward",
+      "status": 200,
+      "response": {
+        "data": {
+          "version": "{version}",
+          "platform": "{platform}",
+          "arch": "{arch}",
+          "sha256": "{sha256}",
+          "approved_by": "{approved_by}",
+          "approved_at": "{approved_at}",
+          "created": true
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.version",
+        "data.platform",
+        "data.arch",
+        "data.sha256",
+        "data.approved_by",
+        "data.created"
+      ]
+    },
+    {
+      "name": "rollout.get.steward.undeclared",
+      "method": "GET",
+      "path": "/api/v1/launcher-rollout?steward_id={steward_id}",
+      "status": 200,
+      "response": {
+        "data": {
+          "steward_id": "{steward_id}",
+          "version": "",
+          "allow_downgrade": false,
+          "declared": false
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.steward_id",
+        "data.version",
+        "data.allow_downgrade",
+        "data.declared"
+      ]
+    },
+    {
+      "name": "rollout.start.steward",
+      "method": "POST",
+      "path": "/api/v1/launcher-rollout",
+      "body": {
+        "steward_id": "{steward_id}",
+        "version": "{version}"
+      },
+      "content_type": "application/json",
+      "presence_permission": "installer:dispatch:steward",
+      "status": 200,
+      "response": {
+        "data": {
+          "steward_id": "{steward_id}",
+          "version": "{version}",
+          "allow_downgrade": false,
+          "declared": true
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.steward_id",
+        "data.version",
+        "data.allow_downgrade",
+        "data.declared"
+      ]
+    },
+    {
+      "name": "rollout.start.unapproved",
+      "method": "POST",
+      "path": "/api/v1/launcher-rollout",
+      "body": {
+        "steward_id": "{steward_id}",
+        "version": "{unpublished_version}"
+      },
+      "content_type": "application/json",
+      "presence_permission": "installer:dispatch:steward",
+      "status": 403,
+      "response": {
+        "error": {
+          "code": "NOT_APPROVED",
+          "message": "{message}"
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "error.code"
+      ]
+    },
+    {
+      "name": "rollout.get.steward.declared",
+      "method": "GET",
+      "path": "/api/v1/launcher-rollout?steward_id={steward_id}",
+      "status": 200,
+      "response": {
+        "data": {
+          "steward_id": "{steward_id}",
+          "version": "{version}",
+          "allow_downgrade": false,
+          "declared": true
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.steward_id",
+        "data.version",
+        "data.allow_downgrade",
+        "data.declared"
+      ]
+    },
+    {
+      "name": "rollout.rollback.not_older",
+      "method": "POST",
+      "path": "/api/v1/launcher-rollout/rollback",
+      "body": {
+        "steward_id": "{steward_id}",
+        "version": "{version}"
+      },
+      "content_type": "application/json",
+      "status": 409,
+      "response": {
+        "error": {
+          "code": "ROLLBACK_NOT_OLDER",
+          "message": "{message}"
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "error.code"
+      ]
+    },
+    {
+      "name": "rollout.rollback.steward",
+      "method": "POST",
+      "path": "/api/v1/launcher-rollout/rollback",
+      "body": {
+        "steward_id": "{steward_id}",
+        "version": "{older_version}"
+      },
+      "content_type": "application/json",
+      "status": 200,
+      "response": {
+        "data": {
+          "steward_id": "{steward_id}",
+          "version": "{older_version}",
+          "allow_downgrade": true,
+          "declared": true
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.steward_id",
+        "data.version",
+        "data.allow_downgrade",
+        "data.declared"
+      ]
+    },
+    {
+      "name": "rollout.get.steward.rolled_back",
+      "method": "GET",
+      "path": "/api/v1/launcher-rollout?steward_id={steward_id}",
+      "status": 200,
+      "response": {
+        "data": {
+          "steward_id": "{steward_id}",
+          "version": "{older_version}",
+          "allow_downgrade": true,
+          "declared": true
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.steward_id",
+        "data.version",
+        "data.allow_downgrade",
+        "data.declared"
+      ]
+    },
+    {
+      "name": "rollout.halt.steward",
+      "method": "POST",
+      "path": "/api/v1/launcher-rollout/halt",
+      "body": {
+        "steward_id": "{steward_id}"
+      },
+      "content_type": "application/json",
+      "status": 200,
+      "response": {
+        "data": {
+          "steward_id": "{steward_id}",
+          "version": "",
+          "allow_downgrade": false,
+          "declared": false
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.steward_id",
+        "data.version",
+        "data.allow_downgrade",
+        "data.declared"
+      ]
+    },
+    {
+      "name": "rollout.get.tenant.undeclared",
+      "method": "GET",
+      "path": "/api/v1/launcher-rollout?tenant_id={tenant_id}",
+      "status": 200,
+      "response": {
+        "data": {
+          "tenant_id": "{tenant_id}",
+          "version": "",
+          "allow_downgrade": false,
+          "declared": false
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.tenant_id",
+        "data.version",
+        "data.allow_downgrade",
+        "data.declared"
+      ]
+    },
+    {
+      "name": "rollout.start.tenant",
+      "method": "POST",
+      "path": "/api/v1/launcher-rollout",
+      "body": {
+        "tenant_id": "{tenant_id}",
+        "version": "{version}"
+      },
+      "content_type": "application/json",
+      "presence_permission": "installer:dispatch:steward",
+      "status": 200,
+      "response": {
+        "data": {
+          "tenant_id": "{tenant_id}",
+          "version": "{version}",
+          "allow_downgrade": false,
+          "declared": true
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.tenant_id",
+        "data.version",
+        "data.allow_downgrade",
+        "data.declared"
+      ]
+    },
+    {
+      "name": "rollout.halt.tenant",
+      "method": "POST",
+      "path": "/api/v1/launcher-rollout/halt",
+      "body": {
+        "tenant_id": "{tenant_id}"
+      },
+      "content_type": "application/json",
+      "status": 200,
+      "response": {
+        "data": {
+          "tenant_id": "{tenant_id}",
+          "version": "",
+          "allow_downgrade": false,
+          "declared": false
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.tenant_id",
+        "data.version",
+        "data.allow_downgrade",
+        "data.declared"
+      ]
+    },
+    {
+      "name": "stewards.list",
+      "method": "GET",
+      "path": "/api/v1/stewards?limit=50&offset=0",
+      "status": 200,
+      "response": {
+        "data": {
+          "stewards": [
+            {
+              "id": "{steward_id}",
+              "launcher_version": "{launcher_version}",
+              "launcher_sha256": "{launcher_sha256}",
+              "launcher_change_state": "rolled_back",
+              "launcher_change_version": "{launcher_change_version}"
+            }
+          ],
+          "total": 1,
+          "limit": 50,
+          "offset": 0
+        },
+        "timestamp": "{timestamp}"
+      },
+      "exact": [
+        "data.stewards.0.id",
+        "data.stewards.0.launcher_version",
+        "data.stewards.0.launcher_sha256",
+        "data.stewards.0.launcher_change_state",
+        "data.stewards.0.launcher_change_version",
+        "data.total",
+        "data.limit",
+        "data.offset"
+      ]
+    }
+  ]
+}

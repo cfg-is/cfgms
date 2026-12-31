@@ -637,7 +637,7 @@ func (p *Provider) handleCommand(handler pendingcmd.Handler, cmd *types.SignedCo
 	p.mu.RLock()
 	ctx := p.ctx
 	p.mu.RUnlock()
-	if err := handler(ctx, cmd); err != nil {
+	if err := pendingcmd.Deliver(ctx, handler, cmd); err != nil {
 		p.logger.Error("command handler error",
 			"command_id", logging.SanitizeLogValue(cmd.Command.ID),
 			"error", logging.SanitizeLogValue(err.Error()))
@@ -960,7 +960,8 @@ func (p *Provider) dispatchAsync(fn func()) {
 // --- Message copying ---
 
 // cloneSignedCommand returns a deep-enough copy of cmd that the receiver and
-// the sender share no mutable state. The signature is treated as immutable.
+// the sender share no mutable state. The signature is treated as immutable. Position
+// is not copied: the receiving client's queue sets it.
 func cloneSignedCommand(cmd *types.SignedCommand) *types.SignedCommand {
 	out := &types.SignedCommand{
 		Command:        cmd.Command,

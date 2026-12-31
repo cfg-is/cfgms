@@ -39,8 +39,10 @@
 #   sudo bash install.sh --regtoken-file /root/cfgms.token --controller-url https://ctrl.example.com
 #   (Displays the fingerprint from ca.fingerprint, prompts for confirmation)
 #
-# Compile-baked URL (default, binary rebuilt per controller):
-#   sudo bash install.sh --regtoken-file /root/cfgms.token
+# Compile-baked URL (default, binary rebuilt per controller). The build carries the
+# URL, not the controller CA certificate:
+#   sudo bash install.sh --regtoken-file /root/cfgms.token \
+#       --controller-ca ca.crt --fingerprint aabbcc1122...
 #
 # The token reaches `cfgms-steward install` through --regtoken-file, never on a
 # command line. There is no token-on-the-command-line form: a value on the command line is

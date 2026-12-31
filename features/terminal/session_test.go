@@ -4,7 +4,9 @@ package terminal
 
 import (
 	"context"
+	"fmt"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -251,6 +253,7 @@ func TestSessionRecordingIntegration(t *testing.T) {
 	require.NoError(t, err)
 
 	session.SetRecorder(recorder)
+	require.NoError(t, recorder.StartRecording(session.ID, session.GetMetadata()))
 
 	ctx := context.Background()
 
@@ -275,8 +278,12 @@ func TestSessionRecordingIntegration(t *testing.T) {
 // an isolated temp directory, with the recording already started.
 func newRecordedTestSession(t *testing.T) (*Session, *DefaultSessionRecorder) {
 	t.Helper()
+	return newRecordedTestSessionWithLogger(t, logging.NewNoopLogger())
+}
 
-	logger := logging.NewNoopLogger()
+func newRecordedTestSessionWithLogger(t *testing.T, logger logging.Logger) (*Session, *DefaultSessionRecorder) {
+	t.Helper()
+
 	session, err := NewSession(&SessionRequest{
 		StewardID: "test-steward-001",
 		UserID:    "test-user",
@@ -321,8 +328,8 @@ func TestSessionHandleOutput_FailsClosedWhenRecordingCannotBeWritten(t *testing.
 		t.Fatal("first output frame was not relayed")
 	}
 
-	// Finalize the recording out from under the still-live session. Any further
-	// frame auto-restarts recording, whose O_EXCL create fails on the existing file.
+	// Finalize the recording out from under the still-live session: the recorder
+	// refuses any further frame.
 	require.NoError(t, recorder.EndRecording(session.ID))
 
 	err := session.HandleOutput(ctx, []byte("SECRET-UNRECORDED\n"))
@@ -348,8 +355,8 @@ func TestSessionWriteData_FailsClosedWhenRecordingCannotBeWritten(t *testing.T) 
 	session, recorder := newRecordedTestSession(t)
 	ctx := context.Background()
 
-	// Finalize the recording underneath the live session: the next keystroke cannot
-	// be recorded because auto-restart hits the existing O_EXCL recording file.
+	// Finalize the recording underneath the live session: the recorder refuses the
+	// next keystroke.
 	require.NoError(t, recorder.EndRecording(session.ID))
 
 	err := session.WriteData(ctx, []byte("SECRET-COMMAND\n"))
@@ -395,8 +402,8 @@ func TestSessionRecordInput_FailsClosedWhenRecordingCannotBeWritten(t *testing.T
 	session, recorder := newRecordedTestSession(t)
 	ctx := context.Background()
 
-	// Finalize the recording underneath the live session: the next frame cannot be
-	// recorded because auto-restart hits the existing O_EXCL recording file.
+	// Finalize the recording underneath the live session: the recorder refuses the
+	// next frame.
 	require.NoError(t, recorder.EndRecording(session.ID))
 
 	err := session.RecordInput(ctx, []byte("SECRET-COMMAND\n"))
@@ -453,6 +460,110 @@ func TestSessionClose_DoesNotCloseSharedRecorder(t *testing.T) {
 	recordingB, err := recorder.GetRecording(sessionB.ID)
 	require.NoError(t, err)
 	assert.Contains(t, string(recordingB.Data), "still-recording")
+}
+
+// TestSessionRefusesFramesAfterCloseAndLogsOnce asserts that a closed session
+// refuses every frame of both legs and writes one log line for all of them,
+// including frames that passed the closed check before Close and reach the recorder
+// after it.
+func TestSessionRefusesFramesAfterCloseAndLogsOnce(t *testing.T) {
+	ctx := context.Background()
+	const frames = 20
+
+	sendLate := map[string]func(t *testing.T, session *Session, recorder *DefaultSessionRecorder){
+		"after the closed check": func(t *testing.T, session *Session, recorder *DefaultSessionRecorder) {
+			for i := 0; i < frames; i++ {
+				err := session.recordOrTerminate(ctx, recorder, []byte("late"), DataDirectionOutput)
+				require.ErrorIs(t, err, ErrNoActiveRecording)
+			}
+		},
+		"at the closed check": func(t *testing.T, session *Session, _ *DefaultSessionRecorder) {
+			for i := 0; i < frames; i++ {
+				require.Error(t, session.HandleOutput(ctx, []byte("late")))
+				require.Error(t, session.RecordInput(ctx, []byte("late")))
+			}
+		},
+	}
+
+	for name, send := range sendLate {
+		t.Run(name, func(t *testing.T) {
+			logger := &kvCapturingLogger{}
+			session, recorder := newRecordedTestSessionWithLogger(t, logger)
+			require.NoError(t, session.HandleOutput(ctx, []byte("in time")))
+			require.NoError(t, session.Close(ctx))
+			linesAtClose := len(logger.allEntries())
+
+			send(t, session, recorder)
+			// Whichever way the first late frame took, the other way adds no line.
+			for _, sendAgain := range sendLate {
+				sendAgain(t, session, recorder)
+			}
+
+			lines := logger.allEntries()[linesAtClose:]
+			require.Len(t, lines, 1, "one line per session, not one per frame")
+			assert.Contains(t, lines[0].msg, "refused")
+			assert.Contains(t, lines[0].kvs, logging.RedactedID(session.ID))
+
+			recording, err := recorder.GetRecording(session.ID)
+			require.NoError(t, err)
+			assert.Equal(t, "in time", string(recording.Data))
+		})
+	}
+}
+
+// TestSessionTerminatedByEndedRecordingLogsOnce ends the recording of an open
+// session while both legs are sending. The session is terminated and logs one line.
+func TestSessionTerminatedByEndedRecordingLogsOnce(t *testing.T) {
+	ctx := context.Background()
+	logger := &kvCapturingLogger{}
+	session, recorder := newRecordedTestSessionWithLogger(t, logger)
+	require.NoError(t, recorder.EndRecording(session.ID))
+	linesAtEnd := len(logger.allEntries())
+
+	var legs sync.WaitGroup
+	for _, send := range []func(context.Context, []byte) error{session.HandleOutput, session.RecordInput} {
+		legs.Add(1)
+		go func() {
+			defer legs.Done()
+			for i := 0; i < 20; i++ {
+				assert.Error(t, send(ctx, []byte("late")))
+			}
+		}()
+	}
+	legs.Wait()
+
+	assert.True(t, session.IsClosed())
+	lines := logger.allEntries()[linesAtEnd:]
+	require.Len(t, lines, 1)
+	assert.Contains(t, lines[0].msg, "terminating session")
+	assert.NotContains(t, fmt.Sprint(lines[0].kvs), session.ID, "the raw session ID must not be logged")
+}
+
+// TestSessionTerminatesAfterRecordingWriteError asserts that a session whose recording
+// can no longer be written serves no further output and forwards no further input.
+func TestSessionTerminatesAfterRecordingWriteError(t *testing.T) {
+	ctx := context.Background()
+	logger := &kvCapturingLogger{}
+	session, recorder := newRecordedTestSessionWithLogger(t, logger)
+	writer := recorder.activeWrites[session.ID]
+
+	require.NoError(t, writer.file.Close())
+	require.NoError(t, session.HandleOutput(ctx, []byte("write fails")))
+	<-session.OutputChan()
+	writer.flush()
+
+	linesBefore := len(logger.allEntries())
+	err := session.HandleOutput(ctx, []byte("unrecorded"))
+	require.ErrorIs(t, err, ErrRecordingWriteFailed)
+	assert.NotContains(t, err.Error(), session.ID, "the error reaches the steward and must not have the file name")
+	assert.NotContains(t, fmt.Sprint(logger.allEntries()[linesBefore].kvs), session.ID)
+	assert.True(t, session.IsClosed())
+	require.Error(t, session.RecordInput(ctx, []byte("unrecorded")))
+	select {
+	case data := <-session.OutputChan():
+		t.Fatalf("unrecorded output was relayed to the client: %q", data)
+	default:
+	}
 }
 
 // TestNewSession_RedactsSessionID verifies that NewSession never logs the raw

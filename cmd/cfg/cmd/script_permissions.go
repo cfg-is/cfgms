@@ -9,9 +9,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
+
+	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
 )
 
 // versionPermissions is the list state of one script or workflow version, as the
@@ -109,10 +113,91 @@ func scriptPermissionsPath(id string) (string, error) {
 	if scriptPermsVersion == "" {
 		return "", errors.New("--version is required")
 	}
+	if err := checkScriptRef("<id>", id, "--version", scriptPermsVersion); err != nil {
+		return "", err
+	}
 	return scriptVersionPath(id, scriptPermsVersion, "/permissions"), nil
 }
 
-// scriptVersionPath is the route of one script version with suffix, both segments escaped.
+// scriptIDMaxBytes is the longest script id cfg sends, the same bound validateWorkflowName
+// puts on a workflow name. It bounds the request path only; the library publish rule
+// and the derived script-run workflow name (workflow.ScriptRunWorkflowName) are narrower
+// and stay the controller's to enforce.
+const scriptIDMaxBytes = 128
+
+// scriptReservedDeviceNames are the Windows device names the config store refuses as
+// the base name (before the first ".") of a key segment, in any letter case.
+var scriptReservedDeviceNames = []string{
+	"CON", "PRN", "AUX", "NUL",
+	"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+	"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+}
+
+// checkScriptID refuses a value that cannot be a script id, so a request path is never
+// built from it: a dot segment or a separator would otherwise be cleaned out of the path
+// by the router, which then answers a redirect for a path the user did not mean. what
+// names the input in the message (a flag or an argument); the value is not echoed.
+//
+// The rule mirrors scriptRefNamesStoredObject and isReservedDeviceName
+// (features/controller/api/handlers_runs.go), the controller's restatement of the config
+// store's one-segment key rule, which cmd/cfg may not import; cfg also refuses the
+// empty id and one longer than scriptIDMaxBytes. "." and ".." are refused by the dot
+// rule, a backslash by the separator rule.
+func checkScriptID(what, id string) error {
+	base, _, _ := strings.Cut(id, ".")
+	ok := id != "" && len(id) <= scriptIDMaxBytes &&
+		!strings.ContainsRune(id, 0) && !strings.ContainsAny(id, `/\:*?<>|"`) &&
+		id == strings.TrimFunc(id, unicode.IsSpace) &&
+		!strings.HasPrefix(id, ".") && !strings.HasSuffix(id, ".") &&
+		!slices.ContainsFunc(scriptReservedDeviceNames, func(n string) bool { return strings.EqualFold(base, n) })
+	if !ok {
+		return fmt.Errorf(`%s must be a script id: 1-%d bytes, no leading or trailing dot or whitespace, none of `+
+			`/ \ : * ? < > | " or NUL, and not a Windows device name (CON, PRN, AUX, NUL, COM1-COM9, LPT1-LPT9) `+
+			`before the first dot`, what, scriptIDMaxBytes)
+	}
+	return nil
+}
+
+// checkScriptVersion refuses a value that is not one exact script version. It mirrors
+// isExactScriptVersion (features/controller/api/handlers_runs.go): the version parses,
+// has no build metadata and is written as the parser writes it back (no leading "v").
+// what names the input in the message; the value is not echoed.
+func checkScriptVersion(what, version string) error {
+	parsed, err := scriptmodule.ParseVersion(version)
+	if err != nil || parsed.BuildMeta != "" || parsed.String() != version {
+		return fmt.Errorf("%s must be an exact script version: MAJOR.MINOR.PATCH with an optional -prerelease, "+
+			"no leading 'v' and no +build", what)
+	}
+	return nil
+}
+
+// checkScriptRef checks a script id and version before a request path is built from
+// them; the error says nothing was sent.
+func checkScriptRef(idWhat, id, versionWhat, version string) error {
+	err := checkScriptID(idWhat, id)
+	if err == nil {
+		err = checkScriptVersion(versionWhat, version)
+	}
+	if err != nil {
+		return fmt.Errorf("%w; nothing was sent", err)
+	}
+	return nil
+}
+
+// scriptIDArgs takes exactly one positional <id> and checks it as a script id before
+// RunE runs, so no request is made for a value the controller cannot address.
+func scriptIDArgs(cmd *cobra.Command, args []string) error {
+	if err := cobra.ExactArgs(1)(cmd, args); err != nil {
+		return err
+	}
+	if err := checkScriptID("<id>", args[0]); err != nil {
+		return fmt.Errorf("%w; nothing was sent", err)
+	}
+	return nil
+}
+
+// scriptVersionPath is the route of one script version with suffix, both segments
+// escaped. Callers pass only an id and version that passed checkScriptRef.
 func scriptVersionPath(id, version, suffix string) string {
 	return "/api/v1/scripts/" + url.PathEscape(id) + "/versions/" + url.PathEscape(version) + suffix
 }

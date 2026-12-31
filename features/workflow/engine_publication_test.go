@@ -64,8 +64,15 @@ func (p *enginePublisher) publish(t *testing.T, vw *VersionedWorkflow) {
 // publishBound signs vw's envelope with bindings and stores them in the Publication.
 func (p *enginePublisher) publishBound(t *testing.T, vw *VersionedWorkflow, bindings []ScriptBinding) {
 	t.Helper()
+	p.publishCalling(t, vw, bindings, nil)
+}
+
+// publishCalling signs vw's envelope with script and workflow bindings and stores both
+// in the Publication.
+func (p *enginePublisher) publishCalling(t *testing.T, vw *VersionedWorkflow, bindings []ScriptBinding, workflows []WorkflowBinding) {
+	t.Helper()
 	expires := time.Now().Add(time.Hour).UTC()
-	env, hash, err := PublicationEnvelope(approvalTestTenant, vw, bindings, "nonce-1", expires)
+	env, hash, err := PublicationEnvelope(approvalTestTenant, vw, bindings, workflows, "nonce-1", expires)
 	require.NoError(t, err)
 	challenge, err := operatorpayload.ChallengeHash(env)
 	require.NoError(t, err)
@@ -74,7 +81,7 @@ func (p *enginePublisher) publishBound(t *testing.T, vw *VersionedWorkflow, bind
 	vw.Publication = &Publication{
 		ContentHash: hash, Nonce: "nonce-1", ExpiresAt: expires,
 		Signature: base64.RawURLEncoding.EncodeToString(sig), SignerAccountID: p.accountID, SignedAt: time.Now().UTC(),
-		ScriptBindings: bindings,
+		ScriptBindings: bindings, WorkflowBindings: workflows,
 	}
 }
 
@@ -313,7 +320,9 @@ func TestPublication_ScriptCaseRefusesUnlessRestrictedOrVerified(t *testing.T) {
 
 // [REQUIRED TEST] A published workflow whose step calls an unpublished workflow (by
 // name) that contains a script step is refused, in both the workflow and error_workflow
-// forms: a nested run never inherits the parent's Publication.
+// forms: a nested run never inherits the parent's Publication. The call resolves at the
+// version the parent binds, and that version must verify on its own: one without a
+// Publication of its own is refused before any of its steps runs.
 func TestPublication_NestedRunDoesNotInheritPublication(t *testing.T) {
 	calls := map[string]Step{
 		"workflow": {Name: "call", Type: StepTypeWorkflow, WorkflowCall: &WorkflowCallConfig{WorkflowName: "child"}},
@@ -328,17 +337,26 @@ func TestPublication_NestedRunDoesNotInheritPublication(t *testing.T) {
 	for name, call := range calls {
 		t.Run(name, func(t *testing.T) {
 			h := newPublicationHarness(t)
-			h.engine.RegisterWorkflow(Workflow{Name: "child", Steps: []Step{scriptStep("nested-script")}})
-			// The parent holds a script step of its own, so it is itself published and
-			// verified: the nested run still does not get to use that.
+			child := versionOf(Workflow{Name: "child", Steps: []Step{scriptStep("nested-script")}}, 1)
+			h.engine.SetWorkflowVersionResolver(func(_ context.Context, _, name, version string) (*VersionedWorkflow, error) {
+				if name != child.Name || version != child.SemanticVersion.String() {
+					return nil, errors.New("not stored")
+				}
+				return child, nil
+			})
+			// The parent holds a script step of its own, so it is itself published, with
+			// its call of child bound, and verified: the nested run still does not get
+			// to use that.
 			parent := versionOf(Workflow{Name: "parent", Steps: afterDelay(scriptStep("own"), call)}, 1)
-			h.publisher.publish(t, parent)
+			childHash, err := CanonicalWorkflowHash(child)
+			require.NoError(t, err)
+			h.publisher.publishCalling(t, parent, nil, []WorkflowBinding{{Name: "child", Version: "1.0.0", ContentHash: childHash}})
 
 			exec := h.run(t, parent)
 
 			assert.True(t, exec.PublicationVerified, "the parent run itself is verified")
 			assert.Equal(t, StatusFailed, exec.GetStatus(), "the nested run was refused")
-			assert.Contains(t, exec.GetError(), ErrScriptStepNotRestricted.Error())
+			assertCalledVersionRefused(t, exec.GetError())
 			assert.Equal(t, int32(1), h.scripts.runs.Load(), "only the parent's own script step ran")
 		})
 	}

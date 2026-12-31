@@ -41,30 +41,86 @@ CVE-2026-84445 until=2026-11-13
 
 # CVE-2026-119591 — modernc.org/sqlite (scanner database error, policy case 2)
 # Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
-# Reason           : The CVE affects SQLite before 3.54.0. modernc.org/sqlite v1.64.0
-#                    vendors SQLite 3.54.1: lib/sqlite.go:4564 is
-#                    `const SQLITE_VERSION_NUMBER = 3054001` (read from the module
-#                    cache 2026-12-12, after `go get modernc.org/sqlite@v1.64.0`).
-#                    The fix commits are sqlite eff50a067c55 and 6932c59ee5c2, taken
-#                    from the OSV record by earlier revisions of this entry (see the
-#                    file history); the OSV record was not read again 2026-12-12.
-#                    GitHub's compare <commit>...version-3.54.1 on the sqlite/sqlite
-#                    mirror, run 2026-12-12, reports status=ahead, ahead_by=76,
-#                    behind_by=0 for eff50a067c55 and status=ahead, ahead_by=37,
-#                    behind_by=0 for 6932c59ee5c2: the 3.54.1 tag contains both.
-#                    Clean for v1.64.0, measured 2026-12-12: Trivy v0.76.1 (vulnerability
-#                    DB updated 2026-12-12 07:06 UTC), `trivy fs --scanners vuln
-#                    --severity UNKNOWN,CRITICAL,HIGH,MEDIUM,LOW` on this go.mod and
-#                    go.sum, detects modernc.org/sqlite v1.64.0 and reports 0
-#                    vulnerabilities; and the GitHub advisory database: the advisory
-#                    for this CVE, GHSA-24xm-6g3f-6mqq, names no affected package, and
-#                    the query advisories?ecosystem=go&affects=modernc.org/sqlite@1.64.0
-#                    returns 0.
-#                    nancy-scan (Sonatype) still flags the module after the bump: with
-#                    this entry removed, nancy-scan failed on PR 6939 (go.mod at
-#                    v1.64.0, 2026-12-12 10:46 UTC), while the scheduled scan of
-#                    develop before the bump, with this entry, passed 2026-12-11
-#                    23:50 UTC.
-# Expiry           : 2026-12-27 — 15 days after the measurements of 2026-12-12, the
-#                    most the policy allows. If Sonatype still flags it then, re-check.
-CVE-2026-119591 until=2026-12-27
+# Reason           : The CVE affects SQLite before 3.54.0; the fix is in v1.64.0.
+#                    Measured 2026-12-23. modernc.org/sqlite v1.64.0 vendors SQLite
+#                    3.54.1: lib/sqlite.go:4564 in the module cache is
+#                    `const SQLITE_VERSION_NUMBER = 3054001`.
+#                    The OSV record of the CVE names two fix commits, sqlite
+#                    eff50a067c55 and 6932c59ee5c2. GitHub's compare
+#                    <commit>...version-3.54.1 on the sqlite/sqlite mirror reports
+#                    status=ahead, ahead_by=76, behind_by=0 for eff50a067c55 and
+#                    status=ahead, ahead_by=37, behind_by=0 for 6932c59ee5c2: the
+#                    3.54.1 tag contains both. This comparison is the proof.
+#                    Three databases report v1.64.0 clean, also 2026-12-23: OSV (a
+#                    query for Go, modernc.org/sqlite, 1.64.0 returns no
+#                    vulnerability); Trivy v0.77.0 (`--severity
+#                    UNKNOWN,CRITICAL,HIGH,MEDIUM`, job `trivy-scan (scan)` of run
+#                    51352848872: 0 vulnerabilities for go.mod); and the Go
+#                    vulnerability database, which govulncheck reads (index modified
+#                    2026-12-16: no entry for the module). They do not map SQLite
+#                    advisories onto the Go module, so their silence alone proves
+#                    nothing: they are also silent on the three CVEs below, which do
+#                    affect v1.64.0.
+#                    Sonatype still reports the CVE: nancy-scan in run 51352848872
+#                    counts 4 known vulnerabilities for the module, 1 of them ignored.
+# Expiry           : 2027-01-07 — 15 days after 2026-12-23, the most the policy
+#                    allows. If Sonatype still flags it then, re-check.
+CVE-2026-119591 until=2027-01-07
+
+# CVE-2026-156335 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 and does NOT contain the fix, sqlite commit
+#                    c490851f1c38: GitHub's compare c490851f1c38...version-3.54.1
+#                    reports status=behind, ahead_by=0. SQLite 3.55.0 is released, but
+#                    no modernc.org/sqlite release carries it: `go list -m -versions
+#                    modernc.org/sqlite` ends at v1.64.0, and the Go module proxy gives
+#                    v1.64.0 (2026-12-01) as @latest. The module is the SQLite driver
+#                    of CFGMS and cannot be removed without significant rework.
+#                    Measured 2026-12-23.
+#                    Exposure: only builds with SQLITE_ENABLE_HIDDEN_COLUMNS are
+#                    affected. That name occurs in no file under the module's lib/
+#                    directory, so no generated source is built with it.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
+# Expiry           : 2027-01-07 — 15 days after 2026-12-23, the most the policy allows.
+CVE-2026-156335 until=2027-01-07
+
+# CVE-2026-156328 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 and does NOT contain the fix, sqlite commit
+#                    7bc8f5b42295: GitHub's compare 7bc8f5b42295...version-3.54.1
+#                    reports status=behind, ahead_by=0. SQLite 3.55.0 is released, but
+#                    no modernc.org/sqlite release carries it: `go list -m -versions
+#                    modernc.org/sqlite` ends at v1.64.0, and the Go module proxy gives
+#                    v1.64.0 (2026-12-01) as @latest. The module is the SQLite driver
+#                    of CFGMS and cannot be removed without significant rework.
+#                    Measured 2026-12-23.
+#                    Exposure: R-Tree is compiled in (SQLITE_ENABLE_RTREE). The CVE
+#                    needs a crafted database file and a delete of R-Tree rows. No
+#                    tracked Go or SQL file creates a virtual table.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
+# Expiry           : 2027-01-07 — 15 days after 2026-12-23, the most the policy allows.
+CVE-2026-156328 until=2027-01-07
+
+# CVE-2026-156330 — modernc.org/sqlite (no fixed release, policy case 1)
+# Affected package : modernc.org/sqlite v1.64.0 (direct dependency)
+# Reason           : The CVE affects SQLite before 3.55.0. v1.64.0 vendors SQLite
+#                    3.54.1 and does NOT contain the fix, sqlite commit
+#                    8e878f8774f0: GitHub's compare 8e878f8774f0...version-3.54.1
+#                    reports status=behind, ahead_by=0. SQLite 3.55.0 is released, but
+#                    no modernc.org/sqlite release carries it: `go list -m -versions
+#                    modernc.org/sqlite` ends at v1.64.0, and the Go module proxy gives
+#                    v1.64.0 (2026-12-01) as @latest. The module is the SQLite driver
+#                    of CFGMS and cannot be removed without significant rework.
+#                    Measured 2026-12-23.
+#                    Exposure: FTS5 is compiled in (SQLITE_ENABLE_FTS5). The CVE is a
+#                    memory leak that needs an attacker who can execute SQL with a
+#                    MATCH expression. No tracked Go or SQL file creates a virtual
+#                    table or has a MATCH query.
+#                    Re-check: bump and remove this entry as soon as a
+#                    modernc.org/sqlite release with SQLite 3.55.0 or later exists.
+# Expiry           : 2027-01-07 — 15 days after 2026-12-23, the most the policy allows.
+CVE-2026-156330 until=2027-01-07

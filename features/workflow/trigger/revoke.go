@@ -36,8 +36,9 @@ const (
 	// kept changing).
 	RevokeOutcomeFailed = "failed"
 	// RevokeOutcomeUnreadable: a stored trigger record could not be decoded, so whether
-	// it is the owner's is not known and it is not revoked. Such a record cannot fire
-	// either, but the revocation is incomplete.
+	// it is the owner's is not known and it is not revoked. This node does not fire such
+	// a record either, but the revocation is incomplete: a node that can decode it, or
+	// this one once it can, still fires it.
 	RevokeOutcomeUnreadable = "unreadable"
 )
 

@@ -336,30 +336,41 @@ func TestSyncConfigNow_LauncherDownloadEndsWithTheClient(t *testing.T) {
 	f.assertNoLauncherChange(t)
 }
 
+// TestSyncConfigNow_HaltDuringTheLauncherDownloadPlacesNothing: a halt
+// applied while the launcher download the previous config apply started is
+// held by the controller ends that placement once the download completes:
+// nothing is placed, no guard starts, no failure is recorded and the
+// heartbeat reports the placement state "none".
+func TestSyncConfigNow_HaltDuringTheLauncherDownloadPlacesNothing(t *testing.T) {
+	f, release := heldLauncherFixture(t, launcherAuthenticatedRoute)
+	capLog := logging.NewCapturingLogger()
+	f.c.logger = capLog
+	f.deliverLauncherConfig(t, placeVersion, false)
+	require.NoError(t, f.c.syncConfigNow(context.Background(), "sync_config", nil))
+	waitForRequest(t, f, launcherAuthenticatedRoute)
+
+	f.deliverLauncherConfig(t, "", false)
+	require.NoError(t, f.c.syncConfigNow(context.Background(), "sync_config_halt", nil))
+	release()
+	f.waitLauncherConvergence(t)
+
+	f.assertNoLauncherChange(t)
+	assert.Equal(t, placementReport{"", "none", ""}, f.report())
+	_, changed := capLog.FindDebug("The launcher declaration changed during the download; launcher convergence left to the latest one")
+	assert.True(t, changed, "the ended placement is logged at debug level")
+	_, failed := capLog.FindWarn("Launcher convergence: placement failed; retrying on the next convergence tick")
+	assert.False(t, failed, "a changed declaration is not a placement failure")
+}
+
 // deliverLauncherConfig makes the fixture controller deliver a signed config
 // declaring launcher v (through the real signature check and FromProto).
 func (f launcherFixture) deliverLauncherConfig(t *testing.T, v string, allow bool) {
 	t.Helper()
-	_, signer, certPEM := newSigningCA(t)
-	data := marshalSignedConfig(t, signer, &controllerpb.StewardConfig{
-		Steward: &controllerpb.StewardSettings{
-			Id:                     f.c.stewardID,
-			DesiredLauncherVersion: v,
-			AllowLauncherDowngrade: allow,
-		},
+	deliverStewardSettings(t, f.c, &controllerpb.StewardSettings{
+		Id:                     f.c.stewardID,
+		DesiredLauncherVersion: v,
+		AllowLauncherDowngrade: allow,
 	})
-	sess := &configReturnSession{
-		testDataPlaneSession: *newTestSession(),
-		transfer:             buildSignedConfigTransfer(t, signer, data, "v-launcher-1"),
-	}
-	exec, err := execution.NewExecutor(&execution.ExecutorConfig{Logger: newTestLogger(t)})
-	require.NoError(t, err)
-	f.c.mu.Lock()
-	f.c.configExecutor = exec
-	f.c.controlPlane = newEventCapture()
-	f.c.dataPlaneSession = sess
-	f.c.signingCertPEMs = []string{certPEM}
-	f.c.mu.Unlock()
 }
 
 // waitLauncherConvergence waits, bounded, until every launcher convergence
@@ -379,6 +390,13 @@ func (f launcherFixture) waitLauncherConvergence(t *testing.T) {
 // request on heldRoute until the returned release func is called.
 func heldLauncherFixture(t *testing.T, heldRoute string) (launcherFixture, func()) {
 	t.Helper()
+	return heldLauncherFixtureWith(t, heldRoute, nil)
+}
+
+// heldLauncherFixtureWith is heldLauncherFixture whose controller answers the
+// routes of routeStatus with their status.
+func heldLauncherFixtureWith(t *testing.T, heldRoute string, routeStatus map[string]int) (launcherFixture, func()) {
+	t.Helper()
 	s := newLauncherSigner(t)
 	content := []byte("candidate launcher v1.1.0")
 	sig := s.signLauncher(t, computeSHA256(content), placeVersion, runtime.GOOS, runtime.GOARCH)
@@ -387,7 +405,8 @@ func heldLauncherFixture(t *testing.T, heldRoute string) (launcherFixture, func(
 	release := func() { once.Do(func() { close(hold) }) }
 	f := newLauncherFixture(t, selfFetchServerConfig{
 		content: content, signature: sig,
-		routeHold: map[string]chan struct{}{heldRoute: hold},
+		routeHold:   map[string]chan struct{}{heldRoute: hold},
+		routeStatus: routeStatus,
 	}, s.store)
 	// Runs before the server closes (cleanups run last-in first-out).
 	t.Cleanup(release)
@@ -888,4 +907,64 @@ func TestStewardBinaryUpgrade_UnreadablePendingDoesNotBlock(t *testing.T) {
 		}
 	}
 	assert.Equal(t, 1, warned, "the unreadable pending.json is warned about once")
+}
+
+// stoppingGuardSpawner fails the guard start the way the steward sees it when
+// the service restart the guard begins stops the steward: the convergence
+// context is cancelled and the start returns its error.
+type stoppingGuardSpawner struct{ cancel context.CancelFunc }
+
+func (s *stoppingGuardSpawner) Preflight(string) error { return nil }
+
+func (s *stoppingGuardSpawner) Spawn(ctx context.Context, _ string) error {
+	s.cancel()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// TestTriggerLauncherConvergence_InterruptedPlacementIsInfo: a placement whose
+// guard start ends with the steward stopping is logged at info level as an
+// interrupted placement and records no failure; a guard start that fails while
+// the steward runs is still a warning and a recorded failure.
+func TestTriggerLauncherConvergence_InterruptedPlacementIsInfo(t *testing.T) {
+	const interrupted = "Launcher convergence: placement interrupted because the steward is stopping; a placed change is left to its launcher guard"
+	const failed = "Launcher convergence: placement failed; retrying on the next convergence tick"
+
+	t.Run("steward stopping", func(t *testing.T) {
+		f := validLauncherFixture(t)
+		capLog := logging.NewCapturingLogger()
+		f.c.logger = capLog
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		f.c.mu.Lock()
+		f.c.launcherGuardSpawnerOverride = &stoppingGuardSpawner{cancel: cancel}
+		f.c.mu.Unlock()
+
+		f.c.triggerLauncherConvergence(ctx, placeVersion, false)
+
+		entry, ok := capLog.FindInfo(interrupted)
+		require.True(t, ok, "the interrupted placement is logged at info level")
+		assert.Equal(t, placeVersion, entry["desired_launcher_version"])
+		assert.Contains(t, entry["reason"], context.Canceled.Error())
+		_, warned := capLog.FindWarn(failed)
+		assert.False(t, warned, "an interrupted placement is not a placement failure")
+		declared, state, _ := f.c.launcherPlacement()
+		assert.Empty(t, declared+state, "no verdict is recorded for an interrupted placement")
+	})
+	t.Run("guard start fails", func(t *testing.T) {
+		f := validLauncherFixture(t)
+		capLog := logging.NewCapturingLogger()
+		f.c.logger = capLog
+		f.spawner.err = errors.New("guard registration refused")
+
+		f.c.triggerLauncherConvergence(context.Background(), placeVersion, false)
+
+		_, ok := capLog.FindWarn(failed)
+		assert.True(t, ok, "a real guard start failure stays a warning")
+		_, info := capLog.FindInfo(interrupted)
+		assert.False(t, info)
+		_, state, reason := f.c.launcherPlacement()
+		assert.Equal(t, cpTypes.LauncherPlacementFailed, state)
+		assert.NotEmpty(t, reason)
+	})
 }

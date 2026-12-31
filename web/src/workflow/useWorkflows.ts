@@ -25,7 +25,13 @@
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
-import { knownErrorSentence, readApiError, type TenantLabeler } from './workflowErrors.ts'
+import {
+  knownErrorSentence,
+  parsePublicationState,
+  readApiError,
+  type PublicationState,
+  type TenantLabeler,
+} from './workflowErrors.ts'
 
 // ── Primitive coercers ────────────────────────────────────────────────────────
 
@@ -182,6 +188,12 @@ export interface VersionedWorkflow {
   /* Set on the owner's own entry while it shares a version with the tenants below. */
   shared?: WorkflowShare
   /*
+   * Whether the entry's publication verifies now, its bound called versions
+   * included, and if not why (Issue #6490). Absent for an unpublished version and
+   * for an entry an ancestor shares.
+   */
+  publication_state?: PublicationState
+  /*
    * Verbatim workflow JSON as the controller sent it — same contract as
    * WorkflowStep.raw. Editors consult it to detect stored fields that
    * CreateWorkflowRequest cannot carry back (on_failure, error_workflows,
@@ -216,7 +228,8 @@ export interface TriggerItem {
   workflow_name?: string
   created_at?: string
   updated_at?: string
-  schedule?: { cron_expression: string }
+  /* next_execution is absent when the schedule is not due again (the trigger is not active, for example). */
+  schedule?: { cron_expression: string; next_execution?: string }
   webhook?: { path: string }
   /*
    * Ownership and pinning (Issue #6490). Every field is absent on a controller that
@@ -232,11 +245,25 @@ export interface TriggerItem {
   scope?: TriggerScope
   authorized_by?: string
   authorized_at?: string
-  /** Any of owner_unknown, not_pinned, stopped. */
+  /** Any of owner_unknown, not_pinned, stopped, cannot_run. */
   attention?: string[]
+  /** Why the controller could not set the trigger up to fire (status error), or stopped its schedule. */
+  status_reason?: string
   /** Set when the controller stopped the trigger; reason is a fire-time code. */
   stopped?: { reason: string; at: string; by?: string }
   last_fire?: TriggerLastFire
+  /** The publication state of an enabled trigger's pinned version (Issue #6490). */
+  pinned_publication?: PublicationState
+}
+
+/** One tenant of a fire: its execution, or why it did not start. */
+export interface TriggerFireRun {
+  tenant: string
+  /** The started run, or the refused one the controller recorded. */
+  execution_id?: string
+  error_reason?: string
+  /** The controller's sentence for a refused step or refused inputs. */
+  error_detail?: string
 }
 
 export interface TriggerLastFire {
@@ -249,8 +276,10 @@ export interface TriggerLastFire {
   /** Set when the fire started a run across tenants (GET /api/v1/workflows/fanouts/{id}). */
   fanout_id?: string
   since?: string
-  /** One entry per tenant of the fire: its execution, or why it was not started. */
-  runs?: { tenant: string; execution_id?: string; error_reason?: string }[]
+  /** One entry per tenant of the fire. */
+  runs?: TriggerFireRun[]
+  /** Why the pinned version did not verify and what to publish first, on a refused fire. */
+  publication?: PublicationState
 }
 
 export interface TriggerScope {
@@ -426,6 +455,7 @@ export function parseVersionedWorkflow(value: unknown): VersionedWorkflow | null
     shared_version: str(r.shared_version) !== '' ? str(r.shared_version) : undefined,
     read_only: r.read_only === true,
     shared: parseWorkflowShare(r.shared) ?? undefined,
+    publication_state: parsePublicationState(r.publication_state) ?? undefined,
     raw: { ...r },
   }
 }
@@ -506,12 +536,15 @@ function parseLastFire(value: unknown): TriggerLastFire | null {
     fire.runs = r.runs.flatMap((x) => {
       const e = obj(x)
       if (e === null || str(e.tenant) === '') return []
-      const run: { tenant: string; execution_id?: string; error_reason?: string } = { tenant: str(e.tenant) }
+      const run: TriggerFireRun = { tenant: str(e.tenant) }
       if (str(e.execution_id) !== '') run.execution_id = str(e.execution_id)
       if (str(e.error_reason) !== '') run.error_reason = str(e.error_reason)
+      if (str(e.error_detail) !== '') run.error_detail = str(e.error_detail)
       return [run]
     })
   }
+  const publication = parsePublicationState(r.publication)
+  if (publication !== null) fire.publication = publication
   return fire
 }
 
@@ -533,6 +566,7 @@ function addTriggerOwnership(t: TriggerItem, r: Record<string, unknown>): Trigge
   if (str(r.authorized_by) !== '') t.authorized_by = str(r.authorized_by)
   if (str(r.authorized_at) !== '') t.authorized_at = str(r.authorized_at)
   if (Array.isArray(r.attention)) t.attention = strings(r.attention)
+  if (str(r.status_reason) !== '') t.status_reason = str(r.status_reason)
   const stopped = obj(r.stopped)
   if (stopped !== null) {
     t.stopped = { reason: str(stopped.reason), at: str(stopped.at) }
@@ -540,7 +574,16 @@ function addTriggerOwnership(t: TriggerItem, r: Record<string, unknown>): Trigge
   }
   const lastFire = parseLastFire(r.last_fire)
   if (lastFire !== null) t.last_fire = lastFire
+  const pinned = parsePublicationState(r.pinned_publication)
+  if (pinned !== null) t.pinned_publication = pinned
   return t
+}
+
+function parseTriggerSchedule(value: unknown): TriggerItem['schedule'] {
+  const r = obj(value)
+  if (r === null) return undefined
+  const next = str(r.next_execution)
+  return { cron_expression: str(r.cron_expression), ...(next !== '' ? { next_execution: next } : {}) }
 }
 
 export function parseTriggerItem(value: unknown): TriggerItem | null {
@@ -562,10 +605,7 @@ export function parseTriggerItem(value: unknown): TriggerItem | null {
       r.created_at !== undefined ? str(r.created_at) : undefined,
     updated_at:
       r.updated_at !== undefined ? str(r.updated_at) : undefined,
-    schedule:
-      typeof r.schedule === 'object' && r.schedule !== null
-        ? { cron_expression: str((r.schedule as Record<string, unknown>).cron_expression) }
-        : undefined,
+    schedule: parseTriggerSchedule(r.schedule),
     webhook:
       typeof r.webhook === 'object' && r.webhook !== null
         ? { path: str((r.webhook as Record<string, unknown>).path) }

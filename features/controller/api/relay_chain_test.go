@@ -73,6 +73,7 @@ func newRelayChain(t *testing.T, execID string, terms RelayTermSource) *relayCha
 	t.Cleanup(func() { _ = client.Stop(context.Background()) })
 
 	handler := NewRelayHandler(server, env.runs, env.srv.GetRouter(), nil, logging.NewNoopLogger())
+	handler.SetLockdownChecker(env.state.lockdown)
 	handler.SetRunPermissionFilter(env.srv)
 	handler.SetRunOriginChecker(env.srv)
 	if terms != nil {
@@ -277,6 +278,7 @@ func TestRelayHandler_OversizedAnswerIs502(t *testing.T) {
 	cp := &recordingControlPlane{}
 	big := make([]byte, maxRelayResponseParamsBytes)
 	h := NewRelayHandler(cp, newRelayRunManager(t), newRelayTestHandler(), nil, logging.NewNoopLogger())
+	h.SetLockdownChecker(newRelayStewardState(t, "dev-1").lockdown)
 
 	require.NoError(t, h.sendRelayResponse(context.Background(), "dev-1", "exec-big", 1, http.StatusOK, nil, big))
 	cmds := cp.SentCommands()
@@ -300,6 +302,7 @@ func TestRelayHandler_OversizedAnswerIs502(t *testing.T) {
 func TestRelayHandler_BodyMustBeInRelayForm(t *testing.T) {
 	cp := &recordingControlPlane{}
 	h := NewRelayHandler(cp, newRelayRunManager(t), newRelayTestHandler(), nil, logging.NewNoopLogger())
+	h.SetLockdownChecker(newRelayStewardState(t, "dev-1").lockdown)
 	h.SetRunPermissionFilter(relayRuleServer())
 	require.NoError(t, h.Start(context.Background()))
 	ev := func(body interface{}) *cpTypes.Event {

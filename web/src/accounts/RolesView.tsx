@@ -65,16 +65,22 @@ function RolesEmpty() {
   )
 }
 
+/*
+ * `unlisted` holds the IDs a stored role has and the controller does not list. The
+ * controller refuses a save that sends one, so each is shown and can be unticked.
+ */
 function PermissionSelector({
   available,
+  unlisted = [],
   selected,
   onChange,
 }: {
   available: PermissionInfo[]
+  unlisted?: string[]
   selected: Set<string>
   onChange: (id: string, checked: boolean) => void
 }) {
-  if (available.length === 0) {
+  if (available.length === 0 && unlisted.length === 0) {
     return <span className="mut" style={{ fontSize: 13 }}>No permissions available</span>
   }
   return (
@@ -90,6 +96,23 @@ function PermissionSelector({
           {perm.description && (
             <span className="mut" style={{ fontSize: 12 }}>{perm.description}</span>
           )}
+        </label>
+      ))}
+      {unlisted.map((id) => (
+        <label
+          key={id}
+          data-testid="unlisted-permission"
+          style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}
+        >
+          <input
+            type="checkbox"
+            checked={selected.has(id)}
+            onChange={(e) => onChange(id, e.target.checked)}
+          />
+          <span className="mono2">{id}</span>
+          <span className="mut" style={{ fontSize: 12 }}>
+            The controller does not list this permission. Untick it to save the role.
+          </span>
         </label>
       ))}
     </div>
@@ -256,11 +279,15 @@ function EditRoleForm({
   onSaved: () => void
   onCancel: () => void
 }) {
-  const { permissions, loading: permLoading } = usePermissionList()
+  const { permissions, loading: permLoading, error: permError } = usePermissionList()
   const [name, setName] = useState(role.name)
   const [description, setDescription] = useState(role.description)
   const [justification, setJustification] = useState('')
   const [selectedPerms, setSelectedPerms] = useState<Set<string>>(new Set(role.permissions))
+  // Without the controller's list nothing can be called unlisted.
+  const unlisted = permError !== null
+    ? []
+    : [...new Set(role.permissions)].filter((id) => !permissions.some((p) => p.id === id))
   const [saving, setSaving] = useState(false)
   const [saveError, setSaveError] = useState<string | null>(null)
 
@@ -330,6 +357,7 @@ function EditRoleForm({
             ) : (
               <PermissionSelector
                 available={permissions}
+                unlisted={unlisted}
                 selected={selectedPerms}
                 onChange={togglePerm}
               />

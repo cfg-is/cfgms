@@ -51,6 +51,19 @@ func (s *inMemNonceStore) GetAndConsumeNonce(_ context.Context, key string) ([]b
 	return e.value, true, nil
 }
 
+func (s *inMemNonceStore) RemoveNoncesExpiredBefore(_ context.Context, before time.Time) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var removed int64
+	for key, e := range s.entries {
+		if e.expiresAt.Before(before) {
+			delete(s.entries, key)
+			removed++
+		}
+	}
+	return removed, nil
+}
+
 // Compile-time assertion: inMemNonceStore satisfies the interface.
 var _ business.NonceStore = (*inMemNonceStore)(nil)
 
@@ -99,6 +112,10 @@ func TestNonceStore_ExpiredNonceNotConsumable(t *testing.T) {
 	_, found, err := store.GetAndConsumeNonce(ctx, "refresh-nonce:dev-3")
 	require.NoError(t, err)
 	assert.False(t, found, "an expired nonce must not be consumable")
+}
+
+func TestNonceStore_ExpiredNoncesAreRemoved(t *testing.T) {
+	business.NonceStoreExpiryContract(t, newInMemNonceStore())
 }
 
 func TestNonceStore_PutOverwritesPriorEntry(t *testing.T) {

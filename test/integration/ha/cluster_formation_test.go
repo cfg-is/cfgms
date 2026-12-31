@@ -6,6 +6,7 @@ package ha
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -24,7 +25,6 @@ import (
 type ControllerInstance struct {
 	Name     string
 	URL      string
-	Region   string
 	NodeID   string
 	IsLeader bool
 	Health   string
@@ -60,23 +60,18 @@ func TestClusterFormation(t *testing.T) {
 	services := []string{"controller-east", "controller-central", "controller-west"}
 	require.NoError(t, helper.WaitForServices(ctx, 3*time.Minute, services...))
 
-	// Expected controller endpoints
-	controllers := []struct {
-		name   string
-		url    string
-		region string
-	}{
-		{"controller-east", controllerEastURL, "us-east"},
-		{"controller-central", controllerCentralURL, "us-central"},
-		{"controller-west", controllerWestURL, "us-west"},
+	controllers := []string{
+		controllerEastURL,
+		controllerCentralURL,
+		controllerWestURL,
 	}
 
 	// Wait for all controllers to be healthy
 	t.Log("Waiting for all controllers to be healthy...")
-	for _, ctrl := range controllers {
-		require.NoError(t, waitForHealthy(ctx, ctrl.url, 90*time.Second),
-			"Controller %s failed to become healthy", ctrl.name)
-		t.Logf("✓ Controller %s is healthy", ctrl.name)
+	for _, url := range controllers {
+		require.NoError(t, waitForHealthy(ctx, url, 90*time.Second),
+			"Controller %s failed to become healthy", containerNameForURL(url))
+		t.Logf("✓ Controller %s is healthy", containerNameForURL(url))
 	}
 
 	// Give time for cluster formation (reduced due to aggressive timing)
@@ -85,13 +80,11 @@ func TestClusterFormation(t *testing.T) {
 
 	// Collect cluster state from all controllers
 	var instances []ControllerInstance
-	for _, ctrl := range controllers {
-		instance, err := getControllerState(ctrl.url)
-		require.NoError(t, err, "Failed to get state from %s", ctrl.name)
-		instance.Name = ctrl.name
-		instance.Region = ctrl.region
+	for _, url := range controllers {
+		instance, err := getControllerState(url)
+		require.NoError(t, err, "Failed to get state from %s", containerNameForURL(url))
 		instances = append(instances, instance)
-		t.Logf("Controller %s: Leader=%v, NodeID=%s", ctrl.name, instance.IsLeader, instance.NodeID)
+		t.Logf("Controller %s: Leader=%v, NodeID=%s", instance.Name, instance.IsLeader, instance.NodeID)
 	}
 
 	// Verify cluster formation requirements
@@ -129,20 +122,6 @@ func TestClusterFormation(t *testing.T) {
 		}
 		assert.Len(t, nodeIDs, len(instances), "Expected unique node IDs for all controllers")
 		t.Log("✓ All node IDs are unique")
-	})
-
-	t.Run("GeographicDistribution", func(t *testing.T) {
-		regions := make(map[string]int)
-		for _, instance := range instances {
-			regions[instance.Region]++
-		}
-
-		// Should have one controller per region
-		assert.Len(t, regions, 3, "Expected controllers in 3 different regions")
-		assert.Equal(t, 1, regions["us-east"], "Expected 1 controller in us-east")
-		assert.Equal(t, 1, regions["us-central"], "Expected 1 controller in us-central")
-		assert.Equal(t, 1, regions["us-west"], "Expected 1 controller in us-west")
-		t.Log("✓ Controllers distributed across 3 geographic regions")
 	})
 }
 
@@ -225,6 +204,7 @@ func waitForHealthy(ctx context.Context, url string, timeout time.Duration) erro
 		return fmt.Errorf("invalid URL %s: %w", url, err)
 	}
 
+	var dialErr error
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		select {
@@ -234,8 +214,9 @@ func waitForHealthy(ctx context.Context, url string, timeout time.Duration) erro
 		}
 
 		// Try to connect to the gRPC port to verify server is running
-		conn, err := net.DialTimeout("tcp", u.Host, 2*time.Second)
-		if err == nil {
+		var conn net.Conn
+		conn, dialErr = net.DialTimeout("tcp", u.Host, 2*time.Second)
+		if dialErr == nil {
 			_ = conn.Close()
 			return nil
 		}
@@ -243,7 +224,7 @@ func waitForHealthy(ctx context.Context, url string, timeout time.Duration) erro
 		time.Sleep(2 * time.Second)
 	}
 
-	return fmt.Errorf("controller at %s did not become healthy within %v", url, timeout)
+	return fmt.Errorf("controller at %s did not become healthy within %v: %w", url, timeout, dialErr)
 }
 
 // getAPIKeyForURL returns the appropriate API key based on the controller URL
@@ -272,11 +253,36 @@ func containerNameForURL(url string) string {
 	}
 }
 
-// getControllerState gets the basic state of a controller
-func getControllerState(url string) (ControllerInstance, error) {
+// getControllerJSON reads path from the controller at url with its API key and
+// decodes a 200 answer into out. Any other status is an error.
+func getControllerJSON(ctx context.Context, url, path string, out any) error {
 	client := buildTLSClient(containerNameForURL(url))
 
-	// Use TCP health check since HTTP endpoint might not be available yet
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url+path, nil)
+	if err != nil {
+		return fmt.Errorf("build %s request: %w", path, err)
+	}
+	req.Header.Set("X-API-Key", getAPIKeyForURL(url))
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("GET %s: %w", path, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("GET %s returned status %d", path, resp.StatusCode)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
+		return fmt.Errorf("decode %s: %w", path, err)
+	}
+	return nil
+}
+
+// getControllerState gets the basic state of a controller. A request that is
+// refused or fails is an error, never a node without leadership.
+func getControllerState(url string) (ControllerInstance, error) {
+	// TCP health check, independent of the HTTP answer below.
 	health := "unhealthy"
 	u, err := netUrl.Parse(url)
 	if err == nil {
@@ -286,75 +292,155 @@ func getControllerState(url string) (ControllerInstance, error) {
 		}
 	}
 
-	// Get HA status (if available)
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/api/v1/ha/status", url), nil)
-	if err != nil {
-		return ControllerInstance{
-			URL:    url,
-			Health: health,
-		}, nil
-	}
-	req.Header.Set("X-API-Key", getAPIKeyForURL(url))
-	haResp, err := client.Do(req)
-	if err != nil {
-		// HA endpoint might not be available yet
-		return ControllerInstance{
-			URL:    url,
-			Health: health,
-		}, nil
-	}
-	defer func() { _ = haResp.Body.Close() }()
-
-	if haResp.StatusCode != http.StatusOK {
-		return ControllerInstance{
-			URL:    url,
-			Health: health,
-		}, nil
-	}
-
-	var haStatus struct {
+	var status struct {
 		NodeID   string `json:"node_id"`
 		IsLeader bool   `json:"is_leader"`
 	}
-
-	if err := json.NewDecoder(haResp.Body).Decode(&haStatus); err != nil {
-		return ControllerInstance{
-			URL:    url,
-			Health: health,
-		}, nil
+	const path = "/api/v1/ha/status"
+	if err := getControllerJSON(context.Background(), url, path, &status); err != nil {
+		return ControllerInstance{}, err
+	}
+	if status.NodeID == "" {
+		return ControllerInstance{}, fmt.Errorf("GET %s answered with an empty node_id", path)
 	}
 
 	return ControllerInstance{
+		Name:     containerNameForURL(url),
 		URL:      url,
-		NodeID:   haStatus.NodeID,
-		IsLeader: haStatus.IsLeader,
+		NodeID:   status.NodeID,
+		IsLeader: status.IsLeader,
 		Health:   health,
 	}, nil
 }
 
+// clusterObservation is what one sweep over controllers saw.
+type clusterObservation struct {
+	Healthy  int
+	Leaders  []ControllerInstance
+	Problems []error // why a controller was not reached or gave no state
+}
+
+// pollLogf is t.Logf for an Eventually condition. A condition that is still
+// running when Eventually gives up can end after the test, and t.Logf then
+// panics and ends the whole run.
+func pollLogf(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if t.Context().Err() == nil {
+		t.Logf(format, args...)
+	}
+}
+
+// observeCluster asks every healthy controller of urls for its state. It never
+// fails the test, so it may run inside an Eventually condition.
+func observeCluster(ctx context.Context, t *testing.T, healthTimeout time.Duration, urls []string) clusterObservation {
+	t.Helper()
+	var seen clusterObservation
+	for _, url := range urls {
+		if err := waitForHealthy(ctx, url, healthTimeout); err != nil {
+			seen.Problems = append(seen.Problems, err)
+			continue
+		}
+		seen.Healthy++
+
+		instance, err := getControllerState(url)
+		if err != nil {
+			pollLogf(t, "state of %s: %v", url, err)
+			seen.Problems = append(seen.Problems, fmt.Errorf("%s: %w", url, err))
+			continue
+		}
+		if instance.IsLeader {
+			seen.Leaders = append(seen.Leaders, instance)
+		}
+	}
+	return seen
+}
+
+// requireLeader returns a controller of urls that answers is_leader.
+func requireLeader(t *testing.T, urls []string) ControllerInstance {
+	t.Helper()
+	var errs []error
+	for _, url := range urls {
+		instance, err := getControllerState(url)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", url, err))
+			continue
+		}
+		if instance.IsLeader {
+			return instance
+		}
+	}
+	require.FailNow(t, "no controller answers is_leader", "errors: %v", errors.Join(errs...))
+	return ControllerInstance{}
+}
+
+// otherURLs returns urls without excluded.
+func otherURLs(urls []string, excluded string) []string {
+	others := make([]string, 0, len(urls))
+	for _, url := range urls {
+		if url != excluded {
+			others = append(others, url)
+		}
+	}
+	return others
+}
+
+// failOverLeader stops the leader, waits until all other controllers are
+// healthy and exactly one of them leads, then starts the old leader again and
+// returns the new one. A restart is not enough for this: it can finish before
+// the leadership lease expires, and the same node then keeps the lease.
+//
+// The calling test ends only when the old leader answers again, also when it
+// failed, so that the next subtest finds three controllers.
+func failOverLeader(ctx context.Context, t *testing.T, helper *DockerComposeHelper, urls []string, leader ControllerInstance, within time.Duration) ControllerInstance {
+	t.Helper()
+	t.Logf("Failing over from leader %s", leader.Name)
+	t.Cleanup(func() {
+		if err := helper.StartService(context.Background(), leader.Name); err != nil {
+			t.Errorf("start %s after the failover: %v", leader.Name, err)
+			return
+		}
+		waitForController(t, leader.URL)
+	})
+	require.NoError(t, helper.StopService(ctx, leader.Name))
+
+	others := otherURLs(urls, leader.URL)
+	var seen clusterObservation
+	for deadline := time.Now().Add(within); ; time.Sleep(time.Second) {
+		seen = observeCluster(ctx, t, 5*time.Second, others)
+		if time.Now().After(deadline) {
+			require.FailNow(t, "no other controller took over from "+leader.Name,
+				"within %v; last look: %d of %d healthy, %d leaders, problems: %v",
+				within, seen.Healthy, len(others), len(seen.Leaders), errors.Join(seen.Problems...))
+		}
+		if seen.Healthy == len(others) && len(seen.Leaders) == 1 {
+			break
+		}
+	}
+	newLeader := seen.Leaders[0]
+
+	require.NoError(t, helper.StartService(ctx, leader.Name))
+	t.Logf("New leader: %s", newLeader.Name)
+	return newLeader
+}
+
+// waitForController waits until the controller at url answers its HA status. It
+// polls in the calling goroutine, because it also runs in a test cleanup.
+func waitForController(t *testing.T, url string) {
+	t.Helper()
+	var err error
+	for deadline := time.Now().Add(2 * time.Minute); time.Now().Before(deadline); time.Sleep(2 * time.Second) {
+		if _, err = getControllerState(url); err == nil {
+			return
+		}
+	}
+	require.FailNow(t, "controller does not answer", "%s: %v", url, err)
+}
+
 // getClusterView gets the cluster view from a controller
 func getClusterView(url string) (ClusterView, error) {
-	client := buildTLSClient(containerNameForURL(url))
-
-	req, err := http.NewRequest("GET", fmt.Sprintf("%s/api/v1/ha/cluster", url), nil)
-	if err != nil {
-		return ClusterView{}, fmt.Errorf("cluster view request creation failed: %w", err)
-	}
-	req.Header.Set("X-API-Key", getAPIKeyForURL(url))
-	resp, err := client.Do(req)
-	if err != nil {
-		return ClusterView{}, fmt.Errorf("cluster view request failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		return ClusterView{}, fmt.Errorf("cluster view returned status %d", resp.StatusCode)
-	}
-
 	var view ClusterView
-	if err := json.NewDecoder(resp.Body).Decode(&view); err != nil {
-		return ClusterView{}, fmt.Errorf("failed to decode cluster view: %w", err)
+	if err := getControllerJSON(context.Background(), url, "/api/v1/ha/cluster", &view); err != nil {
+		return ClusterView{}, fmt.Errorf("cluster view: %w", err)
 	}
-
 	return view, nil
 }

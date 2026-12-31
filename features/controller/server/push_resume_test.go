@@ -201,6 +201,7 @@ func TestLeaderResumePendingPushes(t *testing.T) {
 		Status:           business.PushStatusInProgress,
 		Data:             data,
 		TargetStewardIDs: []string{stewardID},
+		CrossingBoundary: business.PushCrossingBoundaryExempt,
 		CreatedAt:        time.Now(),
 		UpdatedAt:        time.Now(),
 	}))
@@ -287,14 +288,15 @@ func TestLeaderResumePendingPushes_BadDataMarkedFailed(t *testing.T) {
 
 	pushID := "push-bad-data"
 	require.NoError(t, pushStore.CreatePush(ctx, &business.PushRecord{
-		ID:        pushID,
-		ConfigID:  "cfg-bad",
-		TenantID:  "tenant-bad",
-		Version:   "1.0.0",
-		Status:    business.PushStatusInProgress,
-		Data:      []byte("{not valid json"),
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
+		ID:               pushID,
+		ConfigID:         "cfg-bad",
+		TenantID:         "tenant-bad",
+		Version:          "1.0.0",
+		Status:           business.PushStatusInProgress,
+		Data:             []byte("{not valid json"),
+		CrossingBoundary: business.PushCrossingBoundaryExempt,
+		CreatedAt:        time.Now(),
+		UpdatedAt:        time.Now(),
 	}))
 
 	srv.resumePendingPushes(ctx)
@@ -371,6 +373,7 @@ func TestLeaderResumePendingPushes_DeliveryFailureMarkedFailed(t *testing.T) {
 		Status:           business.PushStatusInProgress,
 		Data:             data,
 		TargetStewardIDs: []string{failStewardID},
+		CrossingBoundary: business.PushCrossingBoundaryExempt,
 		CreatedAt:        time.Now(),
 		UpdatedAt:        time.Now(),
 	}))
@@ -437,6 +440,7 @@ func TestLeaderResumePendingPushes_DeliversOnlyToStoredTargets(t *testing.T) {
 		ID: "push-scope-1", ConfigID: cfg.ConfigID, TenantID: cfg.TenantID, Version: cfg.Version,
 		Status: business.PushStatusInProgress, Data: data,
 		TargetStewardIDs: []string{targetID},
+		CrossingBoundary: business.PushCrossingBoundaryExempt,
 		CreatedAt:        time.Now(), UpdatedAt: time.Now(),
 	}))
 
@@ -467,7 +471,8 @@ func TestLeaderResumePendingPushes_NoStoredTargetsMarkedFailed(t *testing.T) {
 	require.NoError(t, pushStore.CreatePush(ctx, &business.PushRecord{
 		ID: "push-notarget-1", ConfigID: cfg.ConfigID, TenantID: cfg.TenantID, Version: cfg.Version,
 		Status: business.PushStatusInProgress, Data: data,
-		CreatedAt: time.Now(), UpdatedAt: time.Now(),
+		CrossingBoundary: business.PushCrossingBoundaryExempt,
+		CreatedAt:        time.Now(), UpdatedAt: time.Now(),
 	}))
 
 	srv.resumePendingPushes(ctx)

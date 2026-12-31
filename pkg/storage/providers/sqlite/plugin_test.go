@@ -18,6 +18,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/providers/sqlite"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // TestInit verifies that a blank import registers the "sqlite" provider.
@@ -339,7 +340,7 @@ func TestOpenDB_BarePathQueryOpensTheFile(t *testing.T) {
 
 			var busyTimeout int
 			require.NoError(t, db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
-			assert.Equal(t, 15000, busyTimeout)
+			assert.Equal(t, int(sqlitefile.LockWait.Milliseconds()), busyTimeout)
 			var journalMode string
 			require.NoError(t, db.QueryRow("PRAGMA journal_mode").Scan(&journalMode))
 			assert.Equal(t, "wal", journalMode)
@@ -376,7 +377,7 @@ func TestOpenDB_BarePathQueryOpensTheFile(t *testing.T) {
 		require.NoError(t, db.QueryRow("PRAGMA synchronous").Scan(&synchronous))
 		assert.Equal(t, 0, synchronous, "the _pragma from the configured query is applied")
 		require.NoError(t, db.QueryRow("PRAGMA busy_timeout").Scan(&busyTimeout))
-		assert.Equal(t, 15000, busyTimeout)
+		assert.Equal(t, int(sqlitefile.LockWait.Milliseconds()), busyTimeout)
 
 		_, err = sqlite.OpenDB(filepath.Join(t.TempDir(), "txlock.db") + "?_txlock=bogus")
 		assert.Error(t, err, "an invalid driver param in the query still reaches the driver")

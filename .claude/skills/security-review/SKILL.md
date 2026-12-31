@@ -90,7 +90,7 @@ Which lanes run, and against which models, is controlled entirely by one environ
 `.env.local.example`:
 
 ```bash
-CFGMS_SECURITY_REVIEW_LANES=claude:claude-sonnet-5,codex:gpt-5.6-terra,opencode:qwen3-coder,opencode:glm-4.6,ollama:glm-5.3-flash:cloud
+CFGMS_SECURITY_REVIEW_LANES=claude:claude-sonnet-5,codex:gpt-5.6-terra,ollama:glm-5.3-flash:cloud
 ```
 
 A comma-separated list of `harness:model` pairs. Every entry runs at every step (fan-out, not a
@@ -101,6 +101,10 @@ malformed — there is no hardcoded lane set to fall back to. An `ollama` model 
 mandatory tag (`<name>:cloud`); the roster parser allows at most one extra `:` in the model half
 for exactly this shape.
 
+**Only two Ollama models are approved: `glm-5.3-flash:cloud` and `deepseek-v4.1-flash:cloud`.** Ollama
+bills by use. The tooling refuses every other model before a run starts; only the founder widens the
+list. No OpenCode Zen model is approved at present, so an `opencode` entry is refused too.
+
 Five harnesses are landed, each authenticating as that harness's own subscription session (a
 read-only credential mount, never an OS-keychain API key):
 
@@ -108,9 +112,9 @@ read-only credential mount, never an OS-keychain API key):
 |---|---|---|
 | `claude` | `claude-sonnet-5` (the full id; the short `sonnet-5` is not in the pinned CLI's catalog) | switchover cutover (#3933/#3934) |
 | `codex` | `gpt-5.6-terra` (list the account's ids with `codex debug models`; `gpt-5-codex` is rejected for a ChatGPT-account session) | Codex lane runner (#3935) |
-| `opencode` | `qwen3-coder`, `glm-4.6` (OpenCode Zen catalog) | OpenCode lane runner (#3936) |
-| `ollama` | `glm-5.3-flash:cloud` (Ollama Cloud only — never a local/GPU model) | Ollama Cloud lane runner (#3976) |
-| `opencode_agent` | `glm-5.3-flash:cloud` (same Ollama Cloud models as `ollama`) | OpenCode agentic finder lane (#4293) |
+| `opencode` | none approved at present (OpenCode Zen catalog) | OpenCode lane runner (#3936) |
+| `ollama` | `glm-5.3-flash:cloud`, `deepseek-v4.1-flash:cloud` (Ollama Cloud only — never a local/GPU model) | Ollama Cloud lane runner (#3976) |
+| `opencode_agent` | the same two Ollama Cloud models as `ollama` | OpenCode agentic finder lane (#4293) |
 
 **`opencode_agent` is the one lane that explores instead of reading a bundle.** Every other lane
 embeds the step's file bodies in its prompt; `opencode_agent` hands OpenCode the scope, hypotheses and
@@ -343,18 +347,15 @@ true when it is closed), write it with the Write tool to `.pipeline-scratch/tech
 `.md` name), and hand it to `techlead` (`.claude/agents/techlead.md`) with the kind `fix`; only
 `techlead` and Reeve create issues.
 
-**The one exception:** a finding that cannot be described without exploit-grade detail. The
-security review session makes it a private project draft itself
-(`pipeline-helper.sh create-story 0 <title> <body_file> --defer`), never a world-readable issue on
-a public repo. The body's first line is `<!-- private-security-draft -->`. The `/orc` Draft drain
-never hands a draft that has no issue and no `<!-- owner-followup -->` marker; it lists it once
-under `Needs a person` as a legacy private draft for Reeve or the founder. If `techlead` is ever
-handed such a body, it checks nothing, quotes nothing and rejects it as `private`. `techlead` itself
-never passes `--defer`; this session (or an interactive session on the founder's direction) files
-the private draft (ADR-015). The owner flow never builds a draft with
-`<!-- private-security-draft -->`, and this session never adds `<!-- owner-flow -->` to one: it is
-built when the founder releases it (`techlead` with `--release-private`) or in an interactive
-session.
+**The one exception:** a finding that cannot be described without exploit-grade detail. Write the
+fix body to `.pipeline-scratch/techlead/<slug>.md`; its first line is exactly
+`<!-- private-security-draft -->`. Hand it to `techlead` with the kind `fix`. `techlead` checks it
+and files it with `pipeline-helper.sh file-private-fix` (a private draft at `Draft`, no issue).
+Never use a public helper for it: the tooling refuses a marked body there. Its detail and title
+never go into a public issue, PR or comment. Never add `<!-- owner-flow -->` or
+`<!-- owner-followup -->`. Only the founder makes it public (`techlead --release-private`). A
+private fix is built by an owner (`po-act.sh dispatch --private <ITEM_ID>`) and ships through
+plain public PRs.
 
 ## Adversarial review of security-fix PRs
 
@@ -375,7 +376,7 @@ A story whose listed IDs are all missing from the triage files is an error, not 
   detail (entry point, call path, attacker, citations, intended fix) and the PR diff, with one
   hypothesis per original weakness plus a variant hunt and a regression check;
 - runs `CFGMS_SECURITY_REVIEW_ADVERSARIAL_RUNS` (default 3) independent `opencode_agent` runs of
-  `CFGMS_SECURITY_REVIEW_ADVERSARIAL_MODEL` (default `glm-5.3:cloud`), at most 3 at once, and
+  `CFGMS_SECURITY_REVIEW_ADVERSARIAL_MODEL` (default `deepseek-v4.1-flash:cloud`), at most 3 at once, and
   unions them. One run is not enough: two runs of the same prompt shared about 28% of their
   findings when measured;
 - prints `ADVERSARIAL_REVIEW:pass` only when every run completed with no blocking finding (see
