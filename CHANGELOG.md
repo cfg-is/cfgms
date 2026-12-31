@@ -34,6 +34,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The web Scripts view publishes a script version into your own tenant's library with one
   passkey tap: **Publish a script version**, or **Publish a new version of** a selected script.
   `cfg` is not needed.
+- Live questions work with the osquery of Windows (Epic #6542): the steward passes only flags that
+  this osquery knows. `osquery-release bundle` refuses a binary that does not hold the name of each
+  flag the module passes.
+- In these cases a device has the outcome `not_available` with a reason, and no rows, because it
+  cannot tell the live fact (Epic #6542): `firewall_state` where Windows Security Center or macOS gives
+  no state, `security_products` where Windows Security Center names no product (it does not exist on
+  Windows Server), `disk_encryption` where Windows names no BitLocker volume, and on Linux `software`
+  without a dpkg or rpm package and `services` without a systemd service. A volume whose encryption
+  Linux or macOS cannot tell has an empty `encrypted`. On Windows `network_interfaces` gives the name
+  of an adapter, not its index, `dns` gives the servers without the DNS suffixes, and `routes` gives
+  the gateway of an IPv4 route only for a default route.
 - The osquery module checks every query against a review of all 295 osquery tables and runs it
   inside hard limits (Epic #6542). A query is one `SELECT` over reviewed safe tables; a closed
   or risky table (97 tables, and more on one platform) or an unreviewed table is refused with the

@@ -9,8 +9,10 @@ var softwareFactKinds = []FactKind{
 		"version", "installed version",
 		"publisher", "publisher or maintainer, empty when the platform does not report one",
 	), map[string]LiveQuery{
-		"linux": query("SELECT name, version, maintainer AS publisher FROM deb_packages "+
-			"UNION ALL SELECT name, version, vendor AS publisher FROM rpm_packages", "deb_packages", "rpm_packages"),
+		"linux": orUnable("name IS NOT NULL", "this device has no package of dpkg or rpm, so its software is not known",
+			query("SELECT name, version, publisher "+fromOrNull+
+				"(SELECT name, version, maintainer AS publisher FROM deb_packages "+
+				"UNION ALL SELECT name, version, vendor AS publisher FROM rpm_packages) ON one = 1", "deb_packages", "rpm_packages")),
 		"darwin": query("SELECT name, bundle_short_version AS version, '' AS publisher FROM apps "+
 			"UNION ALL SELECT name, version, '' AS publisher FROM homebrew_packages", "apps", "homebrew_packages"),
 		// The programs table is closed on windows.
@@ -28,8 +30,10 @@ var softwareFactKinds = []FactKind{
 		"status", "running state, empty when the platform does not report one",
 		"start_type", "how the service starts",
 	), map[string]LiveQuery{
-		"linux": query("SELECT id AS name, description AS display_name, active_state AS status, "+
-			"unit_file_state AS start_type FROM systemd_units WHERE id LIKE '%.service'", "systemd_units"),
+		"linux": orUnable("id IS NOT NULL", "systemd names no service on this device, so its services are not known",
+			query("SELECT id AS name, description AS display_name, active_state AS status, "+
+				"unit_file_state AS start_type "+fromOrNull+
+				"systemd_units ON one = 1 AND id LIKE '%.service'", "systemd_units")),
 		"darwin": query("SELECT label AS name, name AS display_name, '' AS status, "+
 			"CASE run_at_load WHEN '1' THEN 'auto' ELSE 'manual' END AS start_type FROM launchd", "launchd"),
 		"windows": query("SELECT name, display_name, status, start_type FROM services", "services"),
