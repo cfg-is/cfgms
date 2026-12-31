@@ -604,10 +604,7 @@ func (s *Server) buildClaimResponse(ctx context.Context, entry *business.Pending
 		return nil, fmt.Errorf("failed to retrieve token for claim: %w", err)
 	}
 
-	validityDays := 365
-	if s.cfg.Certificate != nil && s.cfg.Certificate.ClientCertValidityDays > 0 {
-		validityDays = s.cfg.Certificate.ClientCertValidityDays
-	}
+	validityDays := s.clientCertValidityDays()
 
 	// Sign the exact CSR the steward submitted with the original registration POST
 	// (Issue #3780) — the controller never generates or sees a private key for
@@ -642,6 +639,9 @@ func (s *Server) buildClaimResponse(ctx context.Context, entry *business.Pending
 			"tenant_id":   entry.TenantID,
 			"cert_serial": clientCert.SerialNumber,
 		})
+	if err := s.recordIssuedStewardCertificate(ctx, stewardCertificateOf(clientCert)); err != nil {
+		return nil, err
+	}
 
 	caCert, err := s.certManager.GetCACertificate()
 	if err != nil || len(caCert) == 0 {
@@ -1444,8 +1444,8 @@ func (s *Server) persistPendingRegistration(w http.ResponseWriter, r *http.Reque
 	return false
 }
 
-// signRegisterCert signs the steward's CSR, releasing the token claim and writing
-// the 500 response when signing fails.
+// signRegisterCert signs the steward's CSR and records the certificate, releasing the
+// token claim and writing the 500 response when either fails.
 func (s *Server) signRegisterCert(w http.ResponseWriter, r *http.Request, adm *registerAdmission, validityDays int) (*cert.Certificate, bool) {
 	stewardID := adm.stewardID
 	clientCert, err := s.certManager.SignClientCertificateRequest(adm.csr.PublicKey, &cert.ClientCertConfig{
@@ -1454,6 +1454,9 @@ func (s *Server) signRegisterCert(w http.ResponseWriter, r *http.Request, adm *r
 		ClientID:     stewardID,
 		ValidityDays: validityDays,
 	})
+	if err == nil {
+		err = s.recordIssuedStewardCertificate(r.Context(), stewardCertificateOf(clientCert))
+	}
 	if err == nil {
 		return clientCert, true
 	}

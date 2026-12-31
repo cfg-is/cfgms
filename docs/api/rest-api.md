@@ -1867,6 +1867,11 @@ the certificate would name.
 deregistered steward is refused with `409 STEWARD_NOT_ACTIVE`. The certificates that such a
 steward already has can still be revoked.
 
+**Record of the certificate:** when `common_name` has the form of a steward ID and at most
+128 characters, the certificate is recorded for every node of the cluster before the
+response is sent. When the record cannot be written, the certificate is revoked and the
+request fails with `500 INTERNAL_ERROR`.
+
 **Certificate subject:** for a tenant-scoped caller, `common_name` is always the
 resolved steward's own ID and `organization` is always the steward certificate
 organization; an explicit value for either is accepted only when it already matches,
