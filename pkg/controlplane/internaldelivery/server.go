@@ -41,28 +41,64 @@ type Server struct {
 	controlPlane controlplaneInterfaces.ControlPlaneProvider
 	logger       logging.Logger
 
-	// authorizer re-verifies, inside the handler, that the caller is a cluster
-	// peer node before the operator-origin marker is restored (Issue #5665). The
-	// listener's interceptor already gates the RPC; this keeps the marker from
-	// depending on how the server happens to be mounted. Nil never restores it.
+	// authorizer says, inside the handler, who the caller is: RunLiveQuery and
+	// the operator-origin marker (Issue #5665) need a caller with the cluster
+	// node marker. The interceptor of the listener checks each RPC as well; the
+	// check here does not depend on how the server is mounted. Nil refuses.
 	authorizer *PeerAuthorizer
+
+	// liveQueries runs the live queries of peers on this node's own query streams.
+	liveQueries LiveQueryRunner
+	// liveQueryPlaces has an entry for each live query of a peer that runs.
+	liveQueryPlaces chan struct{}
+
+	// callerLog limits the log lines about the calls of one node, by callerLogKey.
+	callerLog *LogPause
 }
 
-// SetPeerAuthorizer binds the authorizer that decides whether a caller may supply
-// the operator-origin marker. Without one the marker is never restored, so every
-// forwarded command is treated as automated.
+// SetPeerAuthorizer binds the authorizer of RunLiveQuery, ReportCommandEvents and
+// the operator-origin marker. Without one the two calls are refused and the marker
+// is never restored, so every forwarded command is treated as automated.
 func (s *Server) SetPeerAuthorizer(a *PeerAuthorizer) { s.authorizer = a }
 
+// operatorOriginRequest is a request that can carry the operator-origin marker.
+type operatorOriginRequest interface {
+	GetOperatorOrigin() bool
+	GetOperatorPrincipal() string
+}
+
 // restoreOperatorOrigin returns ctx carrying the operator-origin marker when req
-// asks for it and the caller is an authenticated cluster peer node, and ctx
-// unchanged otherwise. A steward or admin certificate fails the authorizer, so a
-// caller that is not a peer cannot supply the marker; its command is then
-// delivered as automated (Issue #5665).
-func (s *Server) restoreOperatorOrigin(ctx context.Context, req *deliverypb.DeliverCommandRequest) context.Context {
-	if !req.GetOperatorOrigin() || s.authorizer == nil || s.authorizer.Authorize(ctx) != nil {
+// asks for it and the certificate of caller is marked (peerNode), and ctx unchanged
+// otherwise. The request of any other caller is then run as automated
+// (Issue #5665).
+func (s *Server) restoreOperatorOrigin(ctx context.Context, req operatorOriginRequest, caller peerNode) context.Context {
+	if !req.GetOperatorOrigin() {
+		return ctx
+	}
+	if !caller.marked {
+		if s.callerLog.First(callerLogKey("runs as automated", caller)) {
+			s.logger.Warn("internaldelivery: a forwarded request runs as automated: the certificate of the caller is not a marked one of the signing CA; more of them from this node in the next minute are not logged",
+				"peer_node_id", logging.SanitizeLogValue(caller.id))
+		}
 		return ctx
 	}
 	return controlplaneInterfaces.WithOperatorOrigin(ctx, req.GetOperatorPrincipal())
+}
+
+// callerLogKey is the key in callerLog for one kind of log line about caller.
+func callerLogKey(kind string, caller peerNode) string { return kind + "\n" + caller.id }
+
+// commandContext returns the context a forwarded command is sent with. Who the
+// caller is matters only for a command that asks for the operator-origin marker.
+func (s *Server) commandContext(ctx context.Context, req *deliverypb.DeliverCommandRequest) context.Context {
+	if !req.GetOperatorOrigin() {
+		return ctx
+	}
+	caller, err := s.authorizer.identify(ctx)
+	if err != nil {
+		return ctx
+	}
+	return s.restoreOperatorOrigin(ctx, req, caller)
 }
 
 // NewServer constructs the internal delivery gRPC service handler. reg and
@@ -73,7 +109,11 @@ func NewServer(reg registry.Registry, controlPlane controlplaneInterfaces.Contro
 	if logger == nil {
 		logger = logging.NewNoopLogger()
 	}
-	return &Server{registry: reg, controlPlane: controlPlane, logger: logger}
+	return &Server{
+		registry: reg, controlPlane: controlPlane, logger: logger,
+		liveQueryPlaces: make(chan struct{}, maxPeerLiveQueries),
+		callerLog:       NewLogPause(nil),
+	}
 }
 
 // DeliverCommand implements deliverypb.DeliveryServiceServer.DeliverCommand.
@@ -105,7 +145,7 @@ func (s *Server) DeliverCommand(ctx context.Context, req *deliverypb.DeliverComm
 		return nil, status.Error(codes.InvalidArgument, "command steward_id does not match request steward_id")
 	}
 
-	if err := s.controlPlane.SendCommand(s.restoreOperatorOrigin(ctx, req), cmd); err != nil {
+	if err := s.controlPlane.SendCommand(s.commandContext(ctx, req), cmd); err != nil {
 		if errors.Is(err, controlplaneInterfaces.ErrStewardLockedDown) {
 			// This node's own gate refused the command. It is reported as a
 			// refusal, never as "not connected", so the caller does not retry it

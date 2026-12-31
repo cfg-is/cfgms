@@ -4,6 +4,7 @@
 package osquery
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -123,7 +124,7 @@ func (q Question) LiveQuery(platform string) (*osquerymodule.CheckedQuery, error
 	// The value is the cause when the same filter passes with another value.
 	for _, filter := range q.Filters {
 		_, refusal := check([]Filter{filter})
-		if refusal == nil {
+		if !errors.Is(refusal, osquerymodule.ErrQueryRefused) {
 			continue
 		}
 		plain := filter
