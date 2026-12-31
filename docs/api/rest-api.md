@@ -272,6 +272,8 @@ Get information about a specific steward, including connection state and active 
 
 Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
 
+A steward with a requested removal of its agent carries [`removal`](#remote-removal-of-the-agent), here and in the list. A deregistered steward keeps it.
+
 #### GET /api/v1/stewards/{id}/dna
 
 Get DNA information for a specific steward. Every controller node answers with the DNA that was stored last for the steward, also a node the steward has never connected to.
@@ -994,13 +996,16 @@ The proof carries one credential block, never both:
   count, which `sign/finish` has already done.
 
 An envelope whose `expires_at` is past, or more than 5 minutes ahead, is refused, as is one
-whose signed `targets` are not exactly the addressed steward. A refused envelope returns
+whose signed `targets` are not exactly the addressed steward (a
+[removal from many stewards](#post-apiv1stewardsremovals) signs all of them). A refused envelope returns
 `invalid operator signature` with no further detail.
 
 The controller forwards the signed envelope to the steward unchanged and never re-signs or
 strips it. For a WebAuthn proof it also attaches `webauthn_manifest`, a CA-signed roster of
 the credentials authorized for that steward's tenant, so the steward can verify the
-assertion independently. Nonce single-use is enforced by the steward.
+assertion independently. Nonce single-use is enforced by the steward. For a
+[removal of the agent](#remote-removal-of-the-agent) the controller enforces it as well
+(`409 REMOVAL_SIGNATURE_NONCE_USED`).
 
 ### Steward Identity Clones
 
@@ -1384,12 +1389,186 @@ Result fields (one entry per matched steward):
 | 503 | `LIVE_QUERY_BUSY` | This node already answers 8 live queries; no steward was asked. Try again in a few seconds |
 | 503 | `SERVICE_UNAVAILABLE` | Query dispatch or the fleet query is not configured on this node, or the tenant hierarchy could not be read for the selector's tenant path |
 
+### Remote Removal of the Agent
+
+A person asks for the removal of the CFGMS agent from a device. The controller sends the signed
+command `steward.remove` only to a steward that declares the capability `remote_removal_v1`. The
+steward of this version does not declare it. For a steward without it the removal waits. Once the
+controller knows what the steward declares, `reason` says that the steward must be upgraded.
+
+#### POST /api/v1/stewards/{id}/removal
+
+**Required permission:** `steward:decommission`, at strong assurance.
+
+The request always carries a person's operator envelope over the action `steward.remove` for
+this steward (see [Signed Action Envelope](#signed-action-envelope)). The content to sign comes
+from `actions/prepare`, and the nonce, expiry and targets from
+`POST /api/v1/operator-payload/sign/begin` with selector `id:<steward id>`. The controller
+verifies the envelope before it writes anything.
+
+Body fields: `justification`, `nonce`, `expires_at`, `targets` and exactly one of `signature`
+or `webauthn`, with the rules of the [action routes](#post-apiv1stewardsidservicesnameactions).
+Another field is refused. The request counts against the same per-principal action budget.
+
+**One signature, one request.** The controller claims the envelope's `nonce` durably after it
+has verified the envelope and counted the request against the budget. A second request with the
+same nonce is `409 REMOVAL_SIGNATURE_NONCE_USED`, also when the first one failed after the claim:
+sign the removal again. The nonce records of removals and of run signatures are separate.
+
+The steward does not need to be connected. A request for a steward with an open removal joins it
+and starts its count of sends again, and one after a failed removal takes it up again under the
+same `id`. A request for a steward that may still connect and holds a `finished` removal starts no
+removal: it retires the steward's identity and returns that removal.
+
+Response `202`: `{"data": <removal>}`
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 400 | `INVALID_REQUEST`, `INVALID_TARGETS`, `MISSING_JUSTIFICATION`, `INVALID_JUSTIFICATION`, `MISSING_NONCE`, `INVALID_EXPIRES_AT`, `ENVELOPE_EXPIRED`, `ENVELOPE_TTL_EXCEEDED` | Malformed request |
+| 401 | | Below strong assurance (step-up challenge) or tenant-crossing challenge |
+| 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this removal |
+| 404 | `STEWARD_NOT_FOUND` | Steward unknown or outside the caller's tenant |
+| 409 | `STEWARD_RETIRED` | The steward's status admits no connection. When it was retired during the request and a command had gone out, the answer is `202` with the ended removal |
+| 409 | `REMOVAL_CONFLICT` | The stored removal kept changing, or the steward moved to another tenant during the request |
+| 409 | `REMOVAL_SIGNATURE_NONCE_USED` | The signature's nonce was used before |
+| 429 | `ACTION_BUDGET_EXCEEDED` | The action budget is used up |
+| 500 | `INTERNAL_ERROR` | The removal could not be recorded or read. It may be recorded: read the steward before the next request |
+| 503 | `SERVICE_UNAVAILABLE`, `MANIFEST_UNAVAILABLE` | No store or removal service, the nonce could not be checked, or no WebAuthn manifest for a locked steward. No removal is recorded |
+| 503 | `REMOVAL_RETIRE_FAILED` | The agent is removed, but its steward could not be retired. Request the removal again |
+
+#### POST /api/v1/stewards/removals
+
+**Required permission:** `steward:decommission`, at strong assurance.
+
+Asks for the removal of the agent of every steward the signed envelope names, with one tap or
+one signature. The body has the fields of the request for one steward. `targets` is the list from
+`sign/begin`, unchanged, and names each steward once. `POST /api/v1/stewards/removals/prepare`
+(same permission, no body) returns the `content` and `shell` to sign. The signature covers the
+whole list, so another list needs a new signature, and it is no signature for the route of one
+steward.
+
+- **The proof stays on the controller.** The controller verifies it and sends a steward that is
+  not locked the same command as after a request for one steward. A locked steward verifies a
+  person's signature over its own removal, so its removal is recorded as `waiting_signature`:
+  request it for that steward alone. A removal that is `started`, or whose signed command was
+  sent less than a minute ago, stays as it is.
+- **Limit.** The list may be as long as the smallest target bound of the caller's tenant and of
+  the tenants of the stewards it names. Once the proof has verified, every target counts against
+  the per-principal action budget, also one that is not found and also when the budget then
+  refuses the list.
+- **Refused whole.** A tenant that needs a crossing, a list over the limit, a proof that does not
+  verify and a list with no steward the caller may act on refuse the request, and no removal is
+  recorded.
+- **Otherwise each steward has its own result.** The nonce is claimed as for one steward. After
+  that the controller works through the list for up to 5 minutes, also when the caller closes the
+  connection. A steward it did not get to by then has the error `INTERNAL_ERROR`.
+
+Response `202`: `{"data": {"results": [{"steward_id": "...", "removal": <removal>}, {"steward_id": "...", "error": {"code": "...", "message": "..."}}]}}`,
+in the order of `targets`. A result has `removal` or `error`. The `error` codes are
+`STEWARD_NOT_FOUND`, `STEWARD_RETIRED`, `REMOVAL_CONFLICT`, `INTERNAL_ERROR` and
+`REMOVAL_RETIRE_FAILED`, with the meaning they have above.
+
+The whole request is refused with these answers, which mean what they mean above:
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 400 | the codes above | Malformed request; `INVALID_TARGETS` also for an empty list and a steward named twice |
+| 400 | `BLAST_RADIUS_EXCEEDED` | The list is longer than the limit |
+| 401 | | As above |
+| 403 | `OPERATOR_SIGNATURE_REQUIRED`, `INVALID_SIGNATURE` | No proof, or the proof does not verify for this list |
+| 404 | `STEWARD_NOT_FOUND` | The list holds no steward the caller may act on |
+| 409 | `REMOVAL_SIGNATURE_NONCE_USED` | As above |
+| 429 | `ACTION_BUDGET_EXCEEDED` | The list and what was counted before it in the same one minute window are over the limit |
+| 503 | `SERVICE_UNAVAILABLE` | As above |
+
+#### The `removal` object
+
+`id`, `state`, `requested_at`, `requested_by`, `updated_at`, `sent_at`, `started_at`,
+`ended_at`, `reason` and `left` (what stays on the device). Unset fields are omitted.
+
+| `state` | Meaning |
+|---------|---------|
+| `pending` | No command is known to have reached the steward. The controller sends one when the steward connects |
+| `waiting_signature` | The steward is locked. A person has to send a signed request while it is connected |
+| `sent` | The command is sent, or it is not known whether it was delivered |
+| `started` | The device started the removal job |
+| `finished` | The job reported that the agent is removed. The controller retires the steward's identity |
+| `failed` | The removal did not finish; `reason` says why. A later `finished` report of the same removal replaces this state, as long as the report route still accepts the steward's certificate (it does not once the steward is deregistered or banned) |
+| `cancelled` | The removal ended and takes no report |
+
+A removal in `pending`, `waiting_signature`, `sent` or `started` is open. These end an open
+removal without the device's report:
+
+- `DELETE /api/v1/stewards/{id}`, `POST /api/v1/stewards/{id}/credentials/rotate`, a tamper ban,
+  the retirement of a locked copy that is linked to its old identity, and a move to another tenant.
+  When the controller knows that no command for the removal was sent it becomes `cancelled`.
+  Otherwise it becomes `failed`, and `reason` says that what happened on the device is not known.
+- A change of the steward's device identity (`identity/move`, the link of a locked copy, a tamper
+  repair). The removal becomes `cancelled`, also after a send, so that a report cannot retire the
+  machine that now holds the identity. The same change also makes a `failed` removal `cancelled`
+  and drops a `finished` one. It stays so when the controller undoes the change because a later
+  step failed: request the removal again.
+
+A connect acts on an open removal as follows:
+
+- An unlocked steward gets a `sent` command again after 1 minute without an answer, and a
+  `started` one after 15 minutes without a report.
+- A locked steward does not get the command again. A `sent` removal becomes `waiting_signature`
+  after 1 minute without an answer; a `started` one stays `started`.
+- After 10 sends since the last request, a connect that finds the answer overdue ends the
+  removal as `failed`.
+- When the answer is not overdue yet, the controller node that holds the connection looks once more
+  when it is. It looks once more after 1 minute when it is not known whether the steward supports
+  the removal, or when the send failed for another reason than a missing connection.
+
+Only a locked steward receives the person's proof. When a signed request cannot reach a locked
+steward, `reason` says to sign again while the device is connected. A failed or refused answer to
+a command older than the last one sent changes nothing.
+
+A change of state writes one audit event: `steward.removal_requested`, `_waiting_signature`,
+`_sent`, `_started`, `_finished`, `_failed` or `_cancelled`. `_sent` is written only after a
+command went out or may have gone out; a send that leaves the state as it was writes nothing, and
+a send that did not happen writes no `_sent` event. The actor is the person who asked, decommissioned, banned or moved;
+the steward for its answer or report; and the controller (`system`) otherwise. The event of a
+removal that a tenant move ended is in the source tenant. Each accepted request is also audited as
+`steward_action.request` with the justification and the signing credential.
+
+#### POST /api/v1/public/steward-removal-report
+
+The removal job on the device posts its outcome here. The steward's client certificate
+authorizes the request, and its common name names the steward. Requests are limited per source
+address (240 per minute).
+
+Body, at most 16 KiB, no other fields: `execution_id`, `outcome` (`finished` or `failed`),
+`reason` (required for `failed`, absent for `finished`; at most 1000 bytes) and `left` (at most 20
+notes of at most 300 bytes each). Text is UTF-8 without control characters and without invisible
+format characters (Unicode category `Cf`, among them those that change the text direction).
+
+For `finished` the controller deregisters the steward when its status still admits a connection,
+expires its open refresh requests, closes its connection and writes `steward.decommissioned` under
+the person who asked for the removal. A banned or already retired steward keeps its status.
+
+Sending the same report again is of use after a `5xx` or `429` answer, and for a short time after a
+`401`, `403` or `404`, which a rollout or a proxy can cause. It does not change another `4xx`.
+
+| Status | Code | Meaning |
+|--------|------|---------|
+| 204 | | The outcome is recorded |
+| 400 | `INVALID_REPORT` | The body breaks the rules above |
+| 401 | `AUTHENTICATION_REQUIRED` | No client certificate |
+| 403 | `FORBIDDEN` | The certificate is revoked, or names no steward that may connect |
+| 409 | `UNKNOWN_REMOVAL` | `execution_id` is not the steward's removal, or that removal is `cancelled` |
+| 429 | | Over the per-source limit. The body is plain text, with a `Retry-After` header |
+| 503 | `SERVICE_UNAVAILABLE` | The report or the retirement could not be stored |
+
+Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior and authorization constraints above.
+
 ### Questions about the fleet
 
 A question names one fact kind and filters on its columns. It never carries SQL. A `stored`
 kind is answered from what the controller holds, so no steward is contacted and offline
-devices answer too. A `live` kind is asked of the connected devices. The web page and `cfg`
-do not use these routes yet.
+devices answer too. A `live` kind is asked of the connected devices. The web page `/query`
+and `cfg query` use these routes.
 
 A person or an agent account asks, with the [query sets](#query-sets) and the
 [query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
@@ -1502,9 +1681,44 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 
 Before anything is read or asked, the controller stores a `fleet.question` record in the
 tenant of the account and one in each other tenant that has a device in the question. A
-record holds the account, the kind, its source, the filters, the number of devices of that
-tenant, at most 10 of their ids, and the address and user agent of the client. It does not
-hold the answer.
+record holds the account, the kind, its source, the filters, and the address and user agent
+of the client. The record in the tenant of the account also holds the first 1024 bytes of
+the `selector` when the request had one. A record does not hold the answer.
+
+`device_count` and `device_ids` are the devices of that tenant in the question for which the
+roles of the account allow it, also when a device is not connected or has no stored fact.
+`refused_count` and `refused_device_ids` are the other ones. The result is `denied` when all devices of the tenant are
+refused, else `success`. One record holds at most 1000 ids: a tenant with more devices has
+more records, numbered with `record` and `records`, and the counts in each are those of the
+whole tenant. A question that is refused as a whole has no record. When a record cannot be
+stored, the answer is 503 `AUDIT_UNAVAILABLE` and nothing is asked; records of the question
+that were stored before it stay.
+
+##### Alarm
+
+An unusual number of questions, or of target devices, raises an alarm. The alarm refuses and
+stops nothing. It counts each account over a fixed window of 1 hour, on all controller nodes
+that share a rate counter store, else on each node by itself. When the shared counter cannot
+be used, the node counts by itself and logs a warning.
+
+| Measure | What is counted | The alarm is raised when the count passes |
+|---------|-----------------|--------------------------------------------|
+| `questions` | Each question that the [query limit](#query-limit) admits, also one that is refused later | 5 times the query limit |
+| `devices` | The devices that the questions target, also those that are refused | 1000 times the query limit |
+
+The query limit is the highest of the account's roles at the time of the question. The alarm
+is raised once in a window for each measure, by the first question that finds the count above
+the line. When the shared counter fails within a window, a node may raise it once more by its
+own count, or count too few questions to raise it.
+
+The controller logs a warning, sends one mail to the administrator contacts of the tenant of
+the account through the controller-wide sender, and stores a `fleet.question_alarm` record
+(security event, critical) in that tenant. The record holds `account_id`, `measure`, `count`,
+`line`, `query_limit`, `window`, `sender` and `notification`, which is the outcome of the
+mail: `sent`, `partial`, `failed`, `not_configured` or `no_contacts`. The mail names the
+account, the tenant, the measure, the count, the line, the query limit and the time. It holds
+no question text and no device name. What to do:
+[fleet question alarm](../operations/production-runbooks.md#fleet-question-alarm).
 
 ### Steward Service and Process Actions
 
@@ -1524,7 +1738,11 @@ re-implements canonicalization. The nonce, expiry and targets come from
 `POST /api/v1/operator-payload/sign/begin` with selector `id:<steward id>`, never from here.
 
 **Required permission:** `steward:service-control` for `target_kind` `service`,
-`steward:process-control` for `process`
+`steward:process-control` for `process`, `steward:decommission` for `steward`
+
+For `target_kind` `steward` the `action` is `remove` and `target_name` is the steward ID in the
+path ([Remote Removal of the Agent](#remote-removal-of-the-agent)). This kind also answers for a
+steward that is not connected.
 
 Response: `{"data": {"content": "<base64 canonical action content>", "shell": "steward-action"}}`
 
@@ -1559,7 +1777,8 @@ Response `202`: `{"data": {"run_id": "..."}}`
 
 The action budget is counted per principal in the cluster-visible rate counter store (a
 node-local counter when none is wired) and only for requests that pass verification; a refused
-request queues nothing. A queued action that is not delivered within 2 minutes ends `expired`.
+request queues nothing. A [removal from many stewards](#post-apiv1stewardsremovals) counts once
+for each steward it names. A queued action that is not delivered within 2 minutes ends `expired`.
 
 #### Run fields for actions
 
@@ -2365,7 +2584,8 @@ Every role has a query limit (`query_limit` in the role create, read, list and u
 and in `GET /api/v1/rbac/subjects/{id}/roles`): the number of questions one holder of the
 role may ask in a minute, 1 to 6000, 60 unless another is chosen.
 [`POST /api/v1/query`](#questions-about-the-fleet) counts the questions and enforces the
-limit. The older `POST /api/v1/osquery/query` does not count them.
+limit. The older `POST /api/v1/osquery/query` does not count them. The lines of the
+[alarm](#alarm) on unusual use are multiples of the limit, so they follow a change of it.
 
 **`PUT /api/v1/rbac/roles/{id}/query-limit`** changes the limit of a role and nothing else,
 with the body `{"query_limit": 120}`. It takes `rbac:update-role` with a presence tap, a

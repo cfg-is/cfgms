@@ -164,6 +164,7 @@ func (s *Server) writeStewardFromDurableRecord(w http.ResponseWriter, r *http.Re
 		KeyProtectionLevel: rec.KeyProtectionLevel,
 		KeyAlgorithm:       effectiveKeyAlgorithm(rec.KeyAlgorithm),
 		HealthReasons:      healthReasonsFromRecord(rec),
+		Removal:            agentRemovalViewOf(rec),
 	}
 	setLauncherView(&info, business.LauncherReportOf(rec))
 	s.attachTamperCodesTo(r.Context(), &info)
@@ -206,31 +207,32 @@ func healthReasonsFromRecord(rec *business.StewardRecord) []HealthReasonInfo {
 	return out
 }
 
-// attachHealthReasons fills HealthReasons on each already-tenant-scoped list row
-// from the durable store with one batch read. Rows outside the list are never
-// looked up, so a scoped caller sees reasons only for stewards it may read. A
-// missing or failing store leaves the rows without reasons rather than failing
-// the list.
-func (s *Server) attachHealthReasons(ctx context.Context, list []StewardInfo) {
+// attachRecordFacts fills HealthReasons and Removal on each already-tenant-scoped
+// list row from the durable store with one batch read. Rows outside the list are
+// never looked up, so a scoped caller sees them only for stewards it may read. A
+// missing or failing store leaves the rows without them rather than failing the
+// list.
+func (s *Server) attachRecordFacts(ctx context.Context, list []StewardInfo) {
 	store := s.stewardStore
 	if store == nil || len(list) == 0 {
 		return
 	}
 	records, err := store.ListStewards(ctx)
 	if err != nil {
-		s.logger.Warn("Failed to read steward health reasons for list",
+		s.logger.Warn("Failed to read steward records for list",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
 	byID := make(map[string]*business.StewardRecord, len(records))
 	for _, rec := range records {
-		if rec != nil && len(rec.HealthReasons) > 0 {
+		if rec != nil && (len(rec.HealthReasons) > 0 || rec.Removal != nil) {
 			byID[rec.ID] = rec
 		}
 	}
 	for i := range list {
 		if rec, ok := byID[list[i].ID]; ok {
 			list[i].HealthReasons = healthReasonsFromRecord(rec)
+			list[i].Removal = agentRemovalViewOf(rec)
 		}
 	}
 }

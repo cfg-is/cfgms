@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/cfgis/cfgms/pkg/cert/bundle"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -384,4 +386,22 @@ func findDefaultBundlePath() (string, error) {
 	}
 
 	return "", nil
+}
+
+// escapeControl renders control characters (C0, C1, DEL, including ESC, tab and
+// newline) as visible \xNN / \uNNNN escapes. Strings from a device are
+// untrusted, so they must not reach the terminal raw.
+func escapeControl(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		switch {
+		case r < 0x100 && unicode.IsControl(r):
+			fmt.Fprintf(&b, "\\x%02x", r)
+		case unicode.IsControl(r) || unicode.Is(unicode.Cf, r):
+			fmt.Fprintf(&b, "\\u%04x", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
 }

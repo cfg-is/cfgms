@@ -161,7 +161,7 @@ func TestCompositeOnConnectHook_RealRegistryHookFiresAfterEarlierError(t *testin
 // not sit ahead of a hook that does not sign, because the chain is sequential.
 func TestConnectHookOrder_NonSigningHooksPrecedeTheFirstSigningHook(t *testing.T) {
 	order := connectHookOrder()
-	require.Len(t, order, 9)
+	require.Len(t, order, 10)
 
 	firstSigning := -1
 	for i, slot := range order {
@@ -206,13 +206,13 @@ func TestNewOrderedCompositeOnConnectHook_RunsInConnectHookOrder(t *testing.T) {
 		return SlottedConnectHook{Slot: slot, Hook: &stubHook{calls: &calls, name: string(slot)}}
 	}
 	composite := NewOrderedCompositeOnConnectHook(logging.NewNoopLogger(),
-		mk(SlotTransportAddress), mk(SlotSigningRotation), mk("unknown"), mk(SlotRegistry),
+		mk(SlotAgentRemoval), mk(SlotTransportAddress), mk(SlotSigningRotation), mk("unknown"), mk(SlotRegistry),
 		SlottedConnectHook{Slot: SlotRouting}, mk(SlotDrain), mk(SlotLockdown), mk(SlotMigration), mk(SlotRepair),
 		mk(SlotCompletionReconcile))
 	require.NoError(t, composite.OnConnect(context.Background(), "dev-1"))
 
 	assert.Equal(t, []string{
 		"registry", "completion_reconciler", "lockdown", "repair",
-		"signing_rotation", "migration", "drain", "transport_address", "unknown",
+		"signing_rotation", "migration", "drain", "transport_address", "agent_removal", "unknown",
 	}, calls)
 }

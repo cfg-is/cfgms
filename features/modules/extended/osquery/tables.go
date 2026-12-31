@@ -379,13 +379,15 @@ const (
 	reasonUserPath    = "opens a path that a local user can choose; on Windows a network path makes the device sign in to another machine"
 	reasonNetworkPath = "the asker chooses a path, and a network path makes the device sign in to another machine"
 	reasonLinkedFile  = "returns lines of a file that a local user can swap for a link to any file"
-	reasonMetadata    = "sends a request to the metadata address of the cloud provider"
-	reasonEnvironment = "returns environment values, which often hold secrets"
-	reasonHardware    = "acts on the device or sends a command to hardware"
-	reasonKeychain    = "returns names and details of stored keys and passwords"
-	reasonLXD         = "asks the LXD service, which runs with all rights"
-	reasonSearch      = "text of the query goes into a request to the search service of the device, which covers the files of all users"
-	reasonLXDRequest  = "a name of the query goes into a request to the LXD service, which runs with all rights"
+	// reasonLinkedFileWindows adds what such a link can do on Windows.
+	reasonLinkedFileWindows = reasonLinkedFile + ", also a link to another machine, and the device then signs in there"
+	reasonMetadata          = "sends a request to the metadata address of the cloud provider"
+	reasonEnvironment       = "returns environment values, which often hold secrets"
+	reasonHardware          = "acts on the device or sends a command to hardware"
+	reasonKeychain          = "returns names and details of stored keys and passwords"
+	reasonLXD               = "asks the LXD service, which runs with all rights"
+	reasonSearch            = "text of the query goes into a request to the search service of the device, which covers the files of all users"
+	reasonLXDRequest        = "a name of the query goes into a request to the LXD service, which runs with all rights"
 )
 
 // platformReviews replaces the entry of a table on one platform. It can only be
@@ -404,6 +406,7 @@ var platformReviews = map[string]map[string]TableReview{
 		// osquery looks for the program file only when a query reads one of these.
 		"processes":         {Verdict: VerdictSafe, NoRead: []string{"path", "on_disk"}},
 		"python_packages":   {Verdict: VerdictRisky, Reason: reasonUserPath, NoName: []string{"directory"}},
+		"ssh_configs":       {Verdict: VerdictRisky, Reason: reasonLinkedFileWindows, Accepted: []string{"uid"}},
 		"startup_items":     {Verdict: VerdictRisky, Reason: reasonUserPath},
 		"user_ssh_keys":     {Verdict: VerdictRisky, Reason: reasonUserPath, Accepted: []string{"uid"}},
 		"vscode_extensions": {Verdict: VerdictRisky, Reason: reasonUserPath, Accepted: []string{"uid"}},

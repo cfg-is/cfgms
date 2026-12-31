@@ -14,6 +14,7 @@ import (
 
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/controller/agentremoval"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -423,6 +424,8 @@ func (s *Server) handleRotateCredentials(w http.ResponseWriter, r *http.Request)
 				"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
+	// Its certificate is revoked, so the device can neither get the command nor report.
+	s.endAgentRemoval(r.Context(), record.ID, removalEndedRotation, principal.ID)
 	s.emitIdentityOperatorAudit(r.Context(), principal.ID, auditActionCredentialsRotated, record, map[string]interface{}{
 		"revoked_serials": serials,
 		"previous_status": string(record.Status),
@@ -501,11 +504,19 @@ func (s *Server) handleMoveIdentity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	oldDeviceID, ok := s.rebindAndApproveMove(ctx, w, record, entry)
+	oldDeviceID, ok := s.rebindAndApproveMove(ctx, w, principal.ID, record, entry)
 	if !ok {
 		return
 	}
 
+	s.finishIdentityMove(w, r, principal.ID, record, entry, oldDeviceID)
+}
+
+// finishIdentityMove is what follows the rebind of an ordinary identity move: it
+// revokes the previous machine's certificates, audits the move and answers.
+func (s *Server) finishIdentityMove(w http.ResponseWriter, r *http.Request, actorID string,
+	record *business.StewardRecord, entry *business.PendingRegistrationEntry, oldDeviceID string) {
+	ctx := r.Context()
 	// (c) Revoke every serial issued so far. The queued machine's certificate is
 	// signed at claim, after this point, so it is not affected.
 	serials, err := revokeStewardSerials(s.certManager, record.ID)
@@ -516,7 +527,7 @@ func (s *Server) handleMoveIdentity(w http.ResponseWriter, r *http.Request) {
 			"Identity moved but old certificates could not all be revoked; run rotate-credentials to finish", "INTERNAL_ERROR")
 		return
 	}
-	s.emitIdentityOperatorAudit(ctx, principal.ID, auditActionIdentityMoved, record, map[string]interface{}{
+	s.emitIdentityOperatorAudit(ctx, actorID, auditActionIdentityMoved, record, map[string]interface{}{
 		"pending_id":      entry.PendingID,
 		"old_device_id":   oldDeviceID,
 		"new_device_id":   entry.DeviceID,
@@ -539,7 +550,7 @@ func (s *Server) handleMoveIdentity(w http.ResponseWriter, r *http.Request) {
 // nothing), then (b) point the queued entry at the original ID and approve it, putting
 // the record back when that fails so the original machine keeps its identity. It returns
 // the record's previous device ID; on false the response has been written.
-func (s *Server) rebindAndApproveMove(ctx context.Context, w http.ResponseWriter, record *business.StewardRecord, entry *business.PendingRegistrationEntry) (oldDeviceID string, ok bool) {
+func (s *Server) rebindAndApproveMove(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, entry *business.PendingRegistrationEntry) (oldDeviceID string, ok bool) {
 	oldDeviceID, oldKey, oldLevel, oldAlg := record.DeviceID, record.IdentityKeyPub, record.KeyProtectionLevel, record.KeyAlgorithm
 	if err := s.stewardStore.RebindStewardIdentity(ctx, record.ID, entry.DeviceID, entry.IdentityKeyPub, entry.KeyProtectionLevel, entry.KeyAlgorithm); err != nil {
 		if errors.Is(err, business.ErrStewardDeviceIDConflict) {
@@ -551,6 +562,8 @@ func (s *Server) rebindAndApproveMove(ctx context.Context, w http.ResponseWriter
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to move identity", "INTERNAL_ERROR")
 		return "", false
 	}
+	// The rebind ended an open agent removal, which stays ended when the rebind is undone.
+	s.auditRemovalEndedByStore(ctx, record, agentremoval.Person(actorID))
 
 	stepErr := s.pendingStore.ReassignPendingSteward(ctx, entry.PendingID, record.ID)
 	if stepErr == nil {
@@ -559,7 +572,8 @@ func (s *Server) rebindAndApproveMove(ctx context.Context, w http.ResponseWriter
 	if stepErr == nil {
 		return oldDeviceID, true
 	}
-	if rbErr := s.stewardStore.RebindStewardIdentity(ctx, record.ID, oldDeviceID, oldKey, oldLevel, oldAlg); rbErr != nil {
+	// A caller that hangs up must not stop the rollback.
+	if rbErr := s.stewardStore.RebindStewardIdentity(context.WithoutCancel(ctx), record.ID, oldDeviceID, oldKey, oldLevel, oldAlg); rbErr != nil {
 		s.logger.Error("move identity: rollback of rebind failed",
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(rbErr.Error()))
 	}
@@ -850,6 +864,7 @@ func (l *linkRun) retireCopy() bool {
 		}
 	}
 	l.s.evictStewardStream(l.lk.copyID, "steward deregistered")
+	l.s.endAgentRemoval(l.ctx, l.lk.copyID, removalEndedCopyRetired, l.actorID)
 	l.step(linkStepRetireCopy, map[string]interface{}{"revoked_serials": copySerials})
 	return true
 }
@@ -874,7 +889,8 @@ func (l *linkRun) deregisterCopy() bool {
 func (l *linkRun) rebindOld() (func(), bool) {
 	record, entry := l.record, l.entry
 	oldDeviceID, oldKey, oldLevel, oldAlg := record.DeviceID, record.IdentityKeyPub, record.KeyProtectionLevel, record.KeyAlgorithm
-	if record.DeviceID != entry.DeviceID || !bytes.Equal(record.IdentityKeyPub, entry.IdentityKeyPub) {
+	changed := record.DeviceID != entry.DeviceID || !bytes.Equal(record.IdentityKeyPub, entry.IdentityKeyPub)
+	if changed {
 		if err := l.s.stewardStore.RebindStewardIdentity(l.ctx, record.ID, entry.DeviceID, entry.IdentityKeyPub, entry.KeyProtectionLevel, entry.KeyAlgorithm); err != nil {
 			status, code := http.StatusInternalServerError, "LINK_STEP_FAILED"
 			if errors.Is(err, business.ErrStewardDeviceIDConflict) {
@@ -883,10 +899,14 @@ func (l *linkRun) rebindOld() (func(), bool) {
 			l.fail(status, code, linkStepRebindOld, err, nil)
 			return nil, false
 		}
+		l.s.auditRemovalEndedByStore(l.ctx, record, agentremoval.Person(l.actorID))
 	}
 	l.step(linkStepRebindOld, map[string]interface{}{"old_device_id": oldDeviceID, "new_device_id": entry.DeviceID})
 	return func() {
-		if rbErr := l.s.stewardStore.RebindStewardIdentity(l.ctx, record.ID, oldDeviceID, oldKey, oldLevel, oldAlg); rbErr != nil {
+		if !changed {
+			return
+		}
+		if rbErr := l.s.stewardStore.RebindStewardIdentity(context.WithoutCancel(l.ctx), record.ID, oldDeviceID, oldKey, oldLevel, oldAlg); rbErr != nil {
 			l.s.logger.Error("link locked copy: rollback of rebind failed",
 				"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(rbErr.Error()))
 		}
@@ -928,7 +948,7 @@ func (l *linkRun) undoReassign() {
 	if l.lk.copyID == "" {
 		return
 	}
-	if err := l.s.pendingStore.ReassignPendingSteward(l.ctx, l.entry.PendingID, l.lk.copyID); err != nil {
+	if err := l.s.pendingStore.ReassignPendingSteward(context.WithoutCancel(l.ctx), l.entry.PendingID, l.lk.copyID); err != nil {
 		l.s.logger.Error("link locked copy: rollback of reassignment failed",
 			"pending_id", logging.SanitizeLogValue(l.entry.PendingID), "error", logging.SanitizeLogValue(err.Error()))
 	}

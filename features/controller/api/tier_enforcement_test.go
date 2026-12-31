@@ -117,6 +117,9 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/stewards/test-steward-id/processes/4242/actions", "steward:process-control"},   // Issue #4628
 	{"POST", "/api/v1/reports/custom-templates", "report:manage"},                                    // Issue #5686: custom template writes
 	{"DELETE", "/api/v1/stewards/test-steward-id", "steward:decommission"},
+	{"POST", "/api/v1/stewards/test-steward-id/removal", "steward:decommission"},
+	{"POST", "/api/v1/stewards/removals", "steward:decommission"},
+	{"POST", "/api/v1/stewards/removals/prepare", "steward:decommission"},
 	{"POST", "/api/v1/accounts", "account:create"},
 	{"PUT", "/api/v1/accounts/test-user", "account:update"}, // Issue #3126: update permissions/disabled (Tier-3: can disable accounts)
 	{"DELETE", "/api/v1/accounts/test-user", "account:delete"},

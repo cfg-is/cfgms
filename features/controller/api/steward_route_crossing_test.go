@@ -59,6 +59,10 @@ var stewardCrossingTable = map[string]stewardCrossingRoute{
 		permission: "steward:decommission", path: stewardPath(""), body: noBody,
 		pastGateStatus: http.StatusOK, pastGateBody: "deregistered",
 	},
+	"POST /api/v1/stewards/{id}/removal": {
+		permission: "steward:decommission", path: stewardPath("/removal"), body: noBody,
+		pastGateStatus: http.StatusServiceUnavailable, pastGateBody: "Removal service not available",
+	},
 	"POST /api/v1/stewards/{id}/auth/refresh": {
 		permission: "steward:auth-refresh", path: stewardPath("/auth/refresh"), body: noBody,
 		pastGateStatus: http.StatusOK, pastGateBody: "refresh_requested",

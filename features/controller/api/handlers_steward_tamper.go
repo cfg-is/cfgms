@@ -316,6 +316,7 @@ func (s *Server) handleBanTamperedSteward(w http.ResponseWriter, r *http.Request
 		}
 	}
 	s.evictStewardStream(record.ID, "steward banned")
+	s.endAgentRemoval(ctx, record.ID, removalEndedBan, principal.ID)
 	s.emitIdentityOperatorAudit(ctx, principal.ID, auditActionTamperBanned, record, map[string]interface{}{
 		"previous_status": string(record.Status),
 		"revoked_serials": serials,

@@ -226,7 +226,7 @@ func (s *Server) handleResolveSelector(w http.ResponseWriter, r *http.Request) {
 		}
 		stewardList = append(stewardList, info)
 	}
-	s.attachHealthReasons(r.Context(), stewardList)
+	s.attachRecordFacts(r.Context(), stewardList)
 
 	s.logger.Info("Resolved selector",
 		"selector", logging.SanitizeLogValue(req.Selector), "count", len(stewardList))
