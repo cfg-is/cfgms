@@ -32,7 +32,8 @@ import (
 // Query sets: the shipped sets of features/controller/osquery and the custom
 // sets of a tenant. The set and the question limit of a role are stored here and in
 // handlers_rbac.go. queryAskerFor, queryGrant and admitQuestion decide what a caller may
-// ask with them, for POST /api/v1/query and GET /api/v1/query/kinds (handlers_osquery.go).
+// ask with them, for POST /api/v1/query, POST /api/v1/query/raw and
+// GET /api/v1/query/kinds (handlers_osquery.go).
 // POST /api/v1/osquery/query does not use them.
 
 const (

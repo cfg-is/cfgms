@@ -3,9 +3,9 @@
 
 package cmd
 
-// Questions about the fleet: cfg query kinds and cfg query <kind>. A question names a
-// fact kind and filters; the controller picks the source and answers with one entry for
-// each device.
+// Questions about the fleet: cfg query kinds, cfg query <kind> and cfg query raw. A
+// question names a fact kind and filters, or is a raw query in SQL; the controller picks
+// the source and answers with one entry for each device.
 
 import (
 	"bytes"
@@ -47,9 +47,10 @@ var queryCmd = &cobra.Command{
 	Use:   "query <kind>",
 	Short: "Ask a question about the fleet",
 	Long: `Ask a question about the fleet: a kind of fact with filters. 'cfg query kinds' lists the
-kinds your roles allow in your own tenant and their columns. The controller picks the source by the kind:
-stored facts come from the DNA and tags it holds, and no device is contacted; live facts
-are asked of the connected devices.
+kinds your roles allow in your own tenant and their columns. The controller picks the
+source by the kind: stored facts come from the DNA and tags it holds, and no device is
+contacted; live facts are asked of the connected devices. 'cfg query raw' asks a query in
+SQL.
 
 Name the devices with exactly one of:
 
@@ -67,17 +68,36 @@ answered in part or with no matching rows, and those that gave no facts.
 
 Examples:
   cfg query os --selector all --where "name contains linux"
-  cfg query services --selector tenant:acme --json > a.json
+  cfg query services --selector acme/all --json > a.json
   cfg query processes --within a.json --where "name equals sshd"`,
 	Args: cobra.ExactArgs(1),
 	RunE: runQuery,
 }
 
+var queryRawCmd = &cobra.Command{
+	Use:   "raw <sql>",
+	Short: "Ask a raw query in SQL about the fleet",
+	Long: `Ask the connected devices one SELECT over the tables that your roles allow in raw
+queries. 'cfg query kinds' lists those of your own tenant and their columns. - in place of the SQL reads
+it from standard input.
+
+Name the devices with exactly one of --selector, --device and --within, as for
+'cfg query <kind>'. A raw query takes no --where: write the condition in the SQL. The
+output is that of 'cfg query <kind>'.
+
+Examples:
+  cfg query raw "SELECT name, version FROM os_version" --selector all
+  cfg query raw - --within a.json < query.sql`,
+	Args: cobra.ExactArgs(1),
+	RunE: runQueryRaw,
+}
+
 var queryKindsCmd = &cobra.Command{
 	Use:   "kinds",
 	Short: "List the kinds of fact you may ask for",
-	Long: `List the kinds of fact your roles allow in your own tenant, with the source of each, the platforms of each
-live kind, its columns and the filter operators.
+	Long: `List the kinds of fact your roles allow in your own tenant, with the source of each, the
+platforms of each live kind, its columns and the filter operators. Then say whether raw
+queries are allowed there and, when they are, list their tables with platforms and columns.
 
 Example:
   cfg query kinds`,
@@ -86,18 +106,22 @@ Example:
 }
 
 func init() {
-	for _, c := range []*cobra.Command{queryCmd, queryKindsCmd} {
+	for _, c := range []*cobra.Command{queryCmd, queryRawCmd, queryKindsCmd} {
 		c.Flags().StringVar(&queryURL, "url", "", "Controller API URL (env: CFGMS_API_URL)")
 		c.Flags().BoolVar(&queryTLSInsecure, "tls-insecure", false, "Skip TLS verification (env: CFGMS_TLS_INSECURE)")
 		c.Flags().StringVar(&queryServerName, "server-name", "", "Override TLS server name for certificate verification")
 		c.Flags().BoolVar(&queryJSON, "json", false, "Print the answer of the controller as JSON")
 	}
-	queryCmd.Flags().StringVar(&querySelector, "selector", "", "Fleet selector choosing the devices")
-	queryCmd.Flags().StringArrayVar(&queryDevices, "device", nil, "Device id (repeatable)")
-	queryCmd.Flags().StringVar(&queryWithin, "within", "", "Ask the devices with rows of a saved answer; - reads standard input")
-	queryCmd.Flags().StringArrayVar(&queryWhere, "where", nil, "Filter as "+whereForm+" (repeatable)")
+	for _, c := range []*cobra.Command{queryCmd, queryRawCmd} {
+		c.Flags().StringVar(&querySelector, "selector", "", "Fleet selector choosing the devices")
+		c.Flags().StringArrayVar(&queryDevices, "device", nil, "Device id (repeatable)")
+		c.Flags().StringVar(&queryWithin, "within", "", "Ask the devices with rows of a saved answer; - reads standard input")
+		c.Flags().StringArrayVar(&queryWhere, "where", nil, "Filter as "+whereForm+" (repeatable)")
+	}
+	// A raw query takes --where only to say why it is refused.
+	_ = queryRawCmd.Flags().MarkHidden("where")
 
-	queryCmd.AddCommand(queryKindsCmd)
+	queryCmd.AddCommand(queryRawCmd, queryKindsCmd)
 	rootCmd.AddCommand(queryCmd)
 }
 
@@ -152,8 +176,26 @@ func printQueryKinds(out io.Writer, kinds *FleetKinds) error {
 			return err
 		}
 	}
-	_, err := fmt.Fprintf(out, "Operators: %s\n", escapeControl(strings.Join(kinds.Operators, ", ")))
-	return err
+	if _, err := fmt.Fprintf(out, "Operators: %s\n", escapeControl(strings.Join(kinds.Operators, ", "))); err != nil {
+		return err
+	}
+	return printRawTables(out, kinds)
+}
+
+// printRawTables says whether raw queries are allowed and lists their tables.
+func printRawTables(out io.Writer, kinds *FleetKinds) error {
+	if !kinds.Raw {
+		_, err := fmt.Fprintln(out, "Raw queries: not allowed")
+		return err
+	}
+	_, _ = fmt.Fprintln(out, "Raw queries: allowed")
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "TABLE\tPLATFORMS\tCOLUMNS")
+	for _, t := range kinds.RawTables {
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%s\n", escapeControl(t.Name),
+			escapeControl(strings.Join(t.Platforms, ", ")), escapeControl(strings.Join(t.Columns, ", ")))
+	}
+	return w.Flush()
 }
 
 // parseWhere splits "<column> <operator> <value>" at the first two runs of spaces. The
@@ -168,8 +210,8 @@ func parseWhere(expr string) (FleetFilter, error) {
 	return FleetFilter{Column: column, Op: op, Value: strings.TrimLeft(value, " ")}, nil
 }
 
-// readSavedAnswer reads the text of a saved answer from path, or from standard input for -.
-func readSavedAnswer(cmd *cobra.Command, path string) ([]byte, error) {
+// readInput reads the text of the file at path, or of standard input for -, as UTF-8.
+func readInput(cmd *cobra.Command, path string) ([]byte, error) {
 	var raw []byte
 	var err error
 	if path == "-" {
@@ -181,17 +223,14 @@ func readSavedAnswer(cmd *cobra.Command, path string) ([]byte, error) {
 		// Windows PowerShell 5.1 writes redirected output as UTF-16 with a byte order mark.
 		raw, _, err = transform.Bytes(xunicode.BOMOverride(transform.Nop), raw)
 	}
-	if err != nil {
-		return nil, fmt.Errorf("--within: cannot read the answer: %w", err)
-	}
-	return raw, nil
+	return raw, err
 }
 
 // devicesWithRows reads a saved answer and returns the ids of its devices with rows.
 func devicesWithRows(cmd *cobra.Command, path string) ([]string, error) {
-	raw, err := readSavedAnswer(cmd, path)
+	raw, err := readInput(cmd, path)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("--within: cannot read the answer: %w", err)
 	}
 	notAnAnswer := fmt.Errorf("--within %s: this is not an answer that 'cfg query <kind> --json' saved", escapeControl(path))
 	var answer FleetAnswer
@@ -213,9 +252,8 @@ func devicesWithRows(cmd *cobra.Command, path string) ([]string, error) {
 	return ids, nil
 }
 
-// queryRequest builds the question of the flags.
-func queryRequest(cmd *cobra.Command, kind string) (FleetQueryRequest, error) {
-	req := FleetQueryRequest{Kind: kind}
+// checkOneTarget refuses anything but exactly one target flag.
+func checkOneTarget(cmd *cobra.Command) error {
 	targets := 0
 	for _, name := range []string{"selector", "device", "within"} {
 		if cmd.Flags().Changed(name) {
@@ -223,7 +261,16 @@ func queryRequest(cmd *cobra.Command, kind string) (FleetQueryRequest, error) {
 		}
 	}
 	if targets != 1 {
-		return req, errors.New("name the devices with exactly one of --selector, --device and --within")
+		return errors.New("name the devices with exactly one of --selector, --device and --within")
+	}
+	return nil
+}
+
+// queryRequest builds the question of the flags.
+func queryRequest(cmd *cobra.Command, kind string) (FleetQueryRequest, error) {
+	req := FleetQueryRequest{Kind: kind}
+	if err := checkOneTarget(cmd); err != nil {
+		return req, err
 	}
 	for _, expr := range queryWhere {
 		filter, err := parseWhere(expr)
@@ -232,15 +279,40 @@ func queryRequest(cmd *cobra.Command, kind string) (FleetQueryRequest, error) {
 		}
 		req.Filters = append(req.Filters, filter)
 	}
-	return req, setQueryTarget(cmd, &req)
+	return req, setQueryTarget(cmd, &req.FleetTarget)
 }
 
-// setQueryTarget fills the devices or the selector of req from the one target flag given.
-func setQueryTarget(cmd *cobra.Command, req *FleetQueryRequest) error {
+// rawQueryRequest builds the raw query of text, which is the SQL or - for standard input.
+func rawQueryRequest(cmd *cobra.Command, text string) (FleetRawQueryRequest, error) {
+	req := FleetRawQueryRequest{SQL: text}
+	if cmd.Flags().Changed("where") {
+		return req, errors.New("--where does not apply to a raw query: write the condition in the WHERE clause of the SQL")
+	}
+	if err := checkOneTarget(cmd); err != nil {
+		return req, err
+	}
+	if text == "-" {
+		if queryWithin == "-" {
+			return req, errors.New("standard input is read once: give the SQL or the answer of --within in another way")
+		}
+		sql, err := readInput(cmd, text)
+		if err != nil {
+			return req, fmt.Errorf("cannot read the SQL: %w", err)
+		}
+		req.SQL = string(sql)
+	}
+	if strings.TrimSpace(req.SQL) == "" {
+		return req, errors.New("the SQL must not be empty")
+	}
+	return req, setQueryTarget(cmd, &req.FleetTarget)
+}
+
+// setQueryTarget fills the devices or the selector of target from the one target flag given.
+func setQueryTarget(cmd *cobra.Command, target *FleetTarget) error {
 	switch {
 	case cmd.Flags().Changed("within"):
 		ids, err := devicesWithRows(cmd, queryWithin)
-		req.Devices = ids
+		target.Devices = ids
 		return err
 	case cmd.Flags().Changed("device"):
 		for _, id := range queryDevices {
@@ -248,12 +320,12 @@ func setQueryTarget(cmd *cobra.Command, req *FleetQueryRequest) error {
 				return errors.New("--device must not be empty")
 			}
 		}
-		req.Devices = queryDevices
+		target.Devices = queryDevices
 	default:
 		if strings.TrimSpace(querySelector) == "" {
 			return errors.New("--selector must not be empty")
 		}
-		req.Selector = querySelector
+		target.Selector = querySelector
 	}
 	return nil
 }
@@ -263,11 +335,26 @@ func runQuery(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
+	return askFleet(cmd, req, (*APIClient).FleetQuery)
+}
+
+func runQueryRaw(cmd *cobra.Command, args []string) error {
+	req, err := rawQueryRequest(cmd, args[0])
+	if err != nil {
+		return err
+	}
+	return askFleet(cmd, req, (*APIClient).FleetRawQuery)
+}
+
+// askFleet sends one question with ask and prints the answer.
+func askFleet[Q any](cmd *cobra.Command, question Q,
+	ask func(*APIClient, context.Context, Q) (*FleetAnswer, json.RawMessage, error),
+) error {
 	client, err := getQueryClient()
 	if err != nil {
 		return err
 	}
-	answer, raw, err := client.FleetQuery(context.Background(), req)
+	answer, raw, err := ask(client, context.Background(), question)
 	if err != nil {
 		return err
 	}

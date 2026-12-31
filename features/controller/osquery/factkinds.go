@@ -131,7 +131,7 @@ func query(sql string, tables ...string) LiveQuery {
 
 // unableColumn is a column beside the ones of the kind: empty in a row of the fact, and
 // the reason in a row that says the device cannot tell it. SetLive takes it out.
-const unableColumn = "cannot_tell"
+const unableColumn = "cfgms_cannot_tell"
 
 // orUnable makes a query that starts with SELECT return its rows where the condition able
 // holds, and the reason unable in unableColumn where it does not. able is never NULL.

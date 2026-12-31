@@ -19,6 +19,7 @@ import (
 	"github.com/cfgis/cfgms/features/modules/stdlib/file"
 	"github.com/cfgis/cfgms/pkg/logging"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -55,6 +56,7 @@ func TestEveryStepKind_LogsAndStoresNoRunValue(t *testing.T) {
 	t.Cleanup(server.Close)
 	closed := httptest.NewServer(http.NotFoundHandler())
 	closed.Close() // nothing listens there any more
+	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	cases := stepRunValueCases(filepath.Join(t.TempDir(), "file.txt"), server.URL, closed.URL)
 
 	for kind := range stepRunners {
@@ -69,7 +71,7 @@ func TestEveryStepKind_LogsAndStoresNoRunValue(t *testing.T) {
 				if tc.step.Name == "" {
 					tc.step.Name = "checked"
 				}
-				assertStepShowsNoRunValue(t, tc, server.URL)
+				assertStepShowsNoRunValue(t, tc, server.URL, store)
 			})
 		}
 	}
@@ -141,19 +143,19 @@ func (fileModuleLoader) CreateModuleInstance(name string) (modules.Module, error
 
 // assertStepShowsNoRunValue runs the step of tc and looks for the values of the run in each
 // line of the log, in the error of the live execution and in the stored execution.
-func assertStepShowsNoRunValue(t *testing.T, tc stepRunValueCase, serverURL string) {
+// store holds the executions of every case: each case reads its own run.
+func assertStepShowsNoRunValue(t *testing.T, tc stepRunValueCase, serverURL string, store business.WorkflowExecutionStore) {
 	t.Helper()
 	logDir := pkgtesting.LogToFile(t)
 	ctx := execStoreCtx(executionTestTenant)
 	secrets := newEmptyTestSecretStore()
-	privateKey, _ := generateTestRSAKeyPEM(t)
+	privateKey, _ := testRSAKeyPEM(t)
 	for key, value := range map[string]string{
 		storeKeyGitHubAppID: "99", storeKeyGitHubInstallationID: "1001", storeKeyGitHubPrivateKeyPEM: string(privateKey),
 	} {
 		require.NoError(t, secrets.StoreSecret(ctx, &secretsif.SecretRequest{Key: key, Value: value}))
 	}
 	h := newApprovalHarness(t)
-	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	// The controller gives the engine the logger of its own component.
 	e := NewEngine(fileModuleLoader{}, logging.ForComponent("controller"), secrets, nil, nil, nil, nil,
 		WithExecutionStore(store), WithApprovalStore(h.store),

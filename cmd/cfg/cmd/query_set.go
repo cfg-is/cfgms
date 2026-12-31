@@ -8,7 +8,8 @@ package cmd
 // osquery tables a caller may ask for; the query limit of a role is the number of
 // questions one holder may ask in a minute. The controller stores and manages the
 // sets, and the set and limit of each role. POST /api/v1/query (cfg query) enforces the
-// fact kinds of the sets and the limit.
+// fact kinds of the sets, POST /api/v1/query/raw (cfg query raw) the tables of the sets
+// that allow raw queries, and both the limit.
 
 import (
 	"bytes"
@@ -91,7 +92,8 @@ has one set;
 'cfg role set-query-set' changes it. The sets minimal-technician, agent-default and all
 are shipped and read-only.
 
-'cfg query' (POST /api/v1/query) enforces the fact kinds of a set.
+'cfg query' (POST /api/v1/query) enforces the fact kinds of a set, and 'cfg query raw'
+(POST /api/v1/query/raw) its tables when it allows raw queries.
 
 Creating, changing and deleting a set takes a presence tap.`,
 }

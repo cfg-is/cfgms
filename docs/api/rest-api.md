@@ -246,7 +246,7 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 | `connection.unknown` | The steward has not reported a reason |
 | `connection.address_unusable` | The address has no valid host and port, or is a wildcard such as `0.0.0.0` |
 | `connection.name_lookup_failed` | The host name did not resolve |
-| `connection.no_answer` | The attempt timed out: a firewall drops the port, or nothing listens on it |
+| `connection.no_answer` | The attempt timed out: a firewall drops the port, or nothing listens on it. On Windows, an outbound rule of the device's own firewall usually gives this code and not `connection.blocked_on_device`, because Windows reports the send as successful |
 | `connection.refused` | The device's operating system reported a refusal. Rare: the transport uses UDP, where a closed port usually gives `connection.no_answer` |
 | `connection.network_unreachable` | The device has no route to the address |
 | `connection.blocked_on_device` | The device's own operating system did not permit the connection |
@@ -1342,7 +1342,7 @@ A parameter's `type` is `enum`: its value must be one of `allowed_values`.
 Runs one catalog query on every steward the `selector` matches, except a deregistered or
 revoked one (see [Targets of an action](#action-targets)), and waits for all of them before
 responding. A steward has 10 seconds to answer. In a cluster, a steward that is connected to another controller node is asked through that node (this needs [`internal_delivery_listen_addr`](../reference/config-schema.md) on every node).
-One node answers at most 8 of these requests at a time; one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
+One node answers at most 8 live requests at a time, with those of `POST /api/v1/query` and `POST /api/v1/query/raw`; one more of this route gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
 The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
 
@@ -1418,10 +1418,12 @@ Result fields (one entry per matched steward):
 
 ### Questions about the fleet
 
-A question names one fact kind and filters on its columns. It never carries SQL. A `stored`
+A question names one fact kind and filters on its columns. A `stored`
 kind is answered from what the controller holds, so no steward is contacted and offline
 devices answer too. A `live` kind is asked of the connected devices. The web page `/query`
-and `cfg query` use these routes.
+and `cfg query` ask fact kinds. A [raw query](#post-apiv1queryraw) is one SQL `SELECT` over
+the tables that the query sets of the caller allow. It is always live. The web page and
+`cfg query raw` send it too.
 
 A person or an agent account asks, with the [query sets](#query-sets) and the
 [query limit](#query-limit) of its roles. API keys, automation grants and scripts on devices
@@ -1429,7 +1431,8 @@ are refused. An assignment with conditions does not count.
 
 #### GET /api/v1/query/kinds
 
-The fact kinds the caller may ask of its own tenant now, and the operators.
+The fact kinds the caller may ask of its own tenant now, the operators, and the tables it may
+name there in a raw query.
 
 **Required permission:** `osquery:list-catalog`
 
@@ -1437,11 +1440,20 @@ The fact kinds the caller may ask of its own tenant now, and the operators.
 {"data": {"kinds": [{"name": "uptime", "description": "Time since the device started.", "source": "live",
                      "columns": [{"name": "days", "description": "whole days"}],
                      "platforms": ["darwin", "linux", "windows"]}],
-          "operators": ["equals", "not_equals", "contains", "starts_with", "greater", "less"]},
+          "operators": ["equals", "not_equals", "contains", "starts_with", "greater", "less"],
+          "raw": true,
+          "raw_tables": [{"name": "uptime", "platforms": ["darwin", "linux", "windows"],
+                          "columns": ["days", "hours", "minutes", "seconds", "total_seconds"]}]},
  "timestamp": "2026-12-30T14:03:05Z"}
 ```
 
-`platforms` is present for a live kind only.
+`platforms` of a kind is present for a live kind only.
+
+`raw` is `true` when a query set of the caller that allows raw queries has at least one table
+to read in its own tenant. A raw query also needs the permission `osquery:execute`.
+`raw_tables` are the tables of those sets, and `[]` when `raw` is `false`. `platforms` are
+those on which the table is safe; the query check refuses it on the others. `columns` are
+those that a query may name on at least one of these platforms.
 
 #### POST /api/v1/query
 
@@ -1486,17 +1498,18 @@ Each step refuses before the next one runs.
 5. The query sets, decided for each tenant of the devices: 403 `KIND_NOT_ALLOWED` when every
    device is refused, or when no device matched and the kind is not allowed in the tenant of
    the account. Otherwise the devices of a refused tenant have the outcome `refused`.
-6. Live kinds: a filter value that the query check refuses is 400 `INVALID_QUESTION`.
-7. 503 `QUERY_BUSY`: for a live kind when this node already runs 8 live requests, this route
-   and `POST /api/v1/osquery/query` together; for a stored kind when it already answers 8
-   questions over stored kinds.
+6. 503 `QUERY_BUSY`: for a live kind when this node already runs 8 live requests, this route,
+   `POST /api/v1/query/raw` and `POST /api/v1/osquery/query` together; for a stored kind when it already answers 8
+   questions over stored kinds. Raw queries hold only [some of the 8](#post-apiv1queryraw).
+7. Live kinds: a filter value that the query check refuses is 400 `INVALID_QUESTION`.
 8. The audit record: 503 `AUDIT_UNAVAILABLE`, and nothing is read or asked.
 
 When this node could not check the query of a platform, the devices of that platform are `failed`
 and the reason ends with "the query could not be checked, try again". It says nothing about the query.
 
 503 `SERVICE_UNAVAILABLE` means that the source of the kind or the fleet query is not
-configured on this node.
+configured on this node. 500 `INTERNAL_ERROR` can mean that the controller could not read which
+tenant each device belongs to. Nothing is asked then.
 
 ##### Answer
 
@@ -1527,32 +1540,83 @@ came. For a stored kind it is the time of the DNA collection that gave the facts
 |---------|---------|
 | `answered` | The whole result; there may be no rows |
 | `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device |
-| `not_reached` | Live kind: the device has no open query stream on this node |
+| `not_reached` | Live kind: no open query stream of the device was found, on this node or, in a cluster, on the node to which the controller has the device connected. That node is asked when [`internal_delivery_listen_addr`](../reference/config-schema.md) is set on every node |
 | `not_available` | Live kind: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
 | `no_data` | Stored kind: the controller holds no such fact. A device without custom properties is `answered` with no rows |
 | `failed` | Any other end; `reason` says which, for example that the controller node that holds the connection of the device could not be asked. The work on the devices ends 12 seconds after the request started |
-| `refused` | The query sets do not allow the kind in the tenant of the device |
+| `refused` | The query sets do not allow the kind, or a raw query, in the tenant of the device, or the query check refuses the raw query for the device |
 
-In a cluster with `internal_delivery_listen_addr` on every node, a device that is connected to
-another controller node is asked through that node, and `not_reached` means that no node was found
-that has an open query stream of the device.
+#### POST /api/v1/query/raw
+
+**Required permission:** `osquery:execute` (strong assurance with a presence tap)
+
+```json
+{"sql": "SELECT name, version FROM os_version", "selector": "all"}
+```
+
+| Field | Meaning |
+|-------|---------|
+| `sql` | One `SELECT` of 1 to 8192 bytes that passes the [query check](../architecture/modules/osquery.md#query-check) |
+| `selector`, `devices` | As for `POST /api/v1/query`: give either one |
+
+A person or an agent account that holds the permission may send a raw query when a query set of
+its roles has `allow_raw` and at least one table. The query may read the tables of the sets with `allow_raw` only; a table of
+another set is refused. This is decided for each tenant of the devices, and each device is
+checked with the tables that are allowed in its own tenant. The steward checks the query again
+before it runs it.
+
+The body rules, the order of the refusals, the query limit, the alarm, the 8 live places and
+the time limit are those of `POST /api/v1/query`. These steps differ:
+
+- Step 1: there is no `INVALID_QUESTION`. An empty or wrong `sql` is refused in step 7.
+- Step 5: 403 `RAW_NOT_ALLOWED` when no device is in a tenant where the sets allow raw queries,
+  or when no device matched and they allow none in the tenant of the account. Otherwise the
+  devices of such a tenant have the outcome `refused`.
+- Step 6: raw queries hold at most 4 of the 8 live places of a node, and those of one account
+  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. It keeps its place until
+  its answer is written.
+- Step 7: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
+  asked and no audit record is stored. When it passes for some devices, those for which it
+  does not pass have the outcome `refused` with the reason, and those for which this node could not
+  check it are `failed`. When it passes for no device and this node could not make one of the
+  checks, the answer is 503 `QUERY_NOT_CHECKED`: try again. When no device matched, or the platform of none is known,
+  the check must pass on one of Linux, macOS and Windows.
+
+The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
+`columns` holds the columns of all devices that have rows, each once, in the order of the
+devices. The rows of a device have the columns that this device returned, so a row can lack
+some of `columns`. Do not name a column `cfgms_cannot_tell`: the controller keeps that name for
+itself. A device whose platform is not known is `not_available`, unless its tenant is
+refused in step 5.
 
 ##### Audit
 
 Before anything is read or asked, the controller stores a `fleet.question` record in the
 tenant of the account and one in each other tenant that has a device in the question. A
-record holds the account, the kind, its source, the filters, and the address and user agent
+record holds the account, the kind, its source, the filters or the raw query, and the address and user agent
 of the client. The record in the tenant of the account also holds the first 1024 bytes of
-the `selector` when the request had one. A record does not hold the answer.
+the `selector` when the request had one. It also has `unknown_ids`, the number of ids in
+`devices` that named no device for this caller, when there are any. A record does not hold the
+answer. The filters, and the text of a raw query, are in the record of every tenant that has a device in the question,
+so its auditors can read them.
 
 `device_count` and `device_ids` are the devices of that tenant in the question for which the
 roles of the account allow it, also when a device is not connected or has no stored fact.
-`refused_count` and `refused_device_ids` are the other ones. The result is `denied` when all devices of the tenant are
+`refused_count` and `refused_device_ids` are the other ones; for a raw query also those for
+which the query check refuses it. The result is `denied` when all devices of the tenant are
 refused, else `success`. One record holds at most 1000 ids: a tenant with more devices has
 more records, numbered with `record` and `records`, and the counts in each are those of the
 whole tenant. A question that is refused as a whole has no record. When a record cannot be
 stored, the answer is 503 `AUDIT_UNAVAILABLE` and nothing is asked; records of the question
 that were stored before it stay.
+
+The record of a raw query has the resource type `raw_query` and no filters. `tables` lists the
+tables that the query reads. `query` is the text that the devices get, with one space between
+its parts. The record holds it as a list of pieces: put together they are the text, without what was redacted. In a
+string literal, what follows a word like `password` or `token` and an `=` or `:` is redacted, up to
+the next comma or line break, or to the end of a value in double quotes. The
+text outside of string literals is always whole. `query_redacted` is `true` when something was
+taken out of the text.
 
 ##### Alarm
 
@@ -1571,7 +1635,7 @@ is raised once in a window for each measure, by the first question that finds th
 the line. When the shared counter fails within a window, a node may raise it once more by its
 own count, or count too few questions to raise it.
 
-The controller logs a warning, sends one mail to the administrator contacts of the tenant of
+The controller logs a warning, sends at most one mail to the administrator contacts of the tenant of
 the account through the controller-wide sender, and stores a `fleet.question_alarm` record
 (security event, critical) in that tenant. The record holds `account_id`, `measure`, `count`,
 `line`, `query_limit`, `window`, `sender` and `notification`, which is the outcome of the
@@ -2371,8 +2435,9 @@ A query set names the fact kinds and osquery tables a caller may ask for, and wh
 allows raw queries (`allow_raw`). With a set that allows them, a person and an agent account
 alike may write a raw query; API keys and scripts may not. Every role has one set
 (`query_set_id` in the role create, read, list and update bodies).
-[`POST /api/v1/query`](#questions-about-the-fleet) enforces the fact kinds of the sets. No
-route takes a raw query, and the older `POST /api/v1/osquery/query` does not use the sets.
+[`POST /api/v1/query`](#questions-about-the-fleet) enforces the fact kinds of the sets, and
+[`POST /api/v1/query/raw`](#post-apiv1queryraw) the tables of the sets that allow raw queries.
+The older `POST /api/v1/osquery/query` does not use the sets.
 A set does not change who holds `osquery:execute`.
 
 | Route | Permission | Assurance |
@@ -2453,7 +2518,8 @@ With `cfg`: `cfg query-set list|show|kinds|create|update|delete`, and
 Every role has a query limit (`query_limit` in the role create, read, list and update bodies
 and in `GET /api/v1/rbac/subjects/{id}/roles`): the number of questions one holder of the
 role may ask in a minute, 1 to 6000, 60 unless another is chosen.
-[`POST /api/v1/query`](#questions-about-the-fleet) counts the questions and enforces the
+[`POST /api/v1/query`](#questions-about-the-fleet) and
+[`POST /api/v1/query/raw`](#post-apiv1queryraw) count the questions together and enforce the
 limit. The older `POST /api/v1/osquery/query` does not count them. The lines of the
 [alarm](#alarm) on unusual use are multiples of the limit, so they follow a change of it.
 
