@@ -212,7 +212,6 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
               <tr>
                 <th scope="col">Device</th>
                 <th scope="col">Age</th>
-                {mixed && <th scope="col">Source</th>}
                 {answer.columns.map((c) => (
                   <th scope="col" key={c}>
                     {c}
@@ -225,10 +224,10 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
                 <tr key={i}>
                   <td>
                     <Device device={device} showTenant={showTenant} />
+                    {mixed && <span className="pill neutral">{device.source || '—'}</span>}
                     {device.outcome === 'partial' && <span className="pill warn">partial</span>}
                   </td>
                   <td>{age(device.observedAt, answer.askedAt)}</td>
-                  {mixed && <td>{device.source || '—'}</td>}
                   {answer.columns.map((c) => (
                     <td key={c}>{row.get(c) || '—'}</td>
                   ))}
