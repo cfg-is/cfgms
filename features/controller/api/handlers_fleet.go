@@ -360,11 +360,12 @@ func (s *Server) healthReasonCodesByID(ctx context.Context) map[string]map[strin
 	}
 	out := make(map[string]map[string]struct{})
 	for _, rec := range records {
-		if rec == nil || len(rec.HealthReasons) == 0 {
+		reasons := healthReasonsFromRecord(rec)
+		if len(reasons) == 0 {
 			continue
 		}
-		codes := make(map[string]struct{}, len(rec.HealthReasons))
-		for _, r := range healthReasonsFromRecord(rec) {
+		codes := make(map[string]struct{}, len(reasons))
+		for _, r := range reasons {
 			codes[r.Code] = struct{}{}
 		}
 		out[rec.ID] = codes

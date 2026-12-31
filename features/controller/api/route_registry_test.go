@@ -367,6 +367,7 @@ var goldenRouteTable = []string{
 	"POST /api/v1/operator-payload/sign/begin",
 	"POST /api/v1/operator-payload/sign/finish",
 	"POST /api/v1/osquery/query",
+	"POST /api/v1/public/steward-connection-report",
 	"POST /api/v1/rbac/query-sets",
 	"POST /api/v1/rbac/roles",
 	"POST /api/v1/rbac/subjects/{id}/roles",

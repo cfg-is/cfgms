@@ -381,6 +381,82 @@ func TestStewardStoreContract_HealthReasons(t *testing.T) {
 	})
 }
 
+// assertRecordConnectionFailure is the RecordConnectionFailure contract: it replaces the
+// reason set of a registered steward with no heartbeat, At round trips, every other state
+// refuses it without a write, and an unknown steward reports ErrStewardNotFound.
+func assertRecordConnectionFailure(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	tenant := "tenant-cf-" + suffix
+	register := func(name string) string {
+		id := "steward-cf-" + name + "-" + suffix
+		require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, tenant, "dev-cf-"+name+"-"+suffix)))
+		return id
+	}
+	failure := func(code string, at time.Time) business.HealthReasonRecord {
+		return business.HealthReasonRecord{Component: "control_connection", Code: code, Message: "message of " + code, At: at}
+	}
+	first := failure("connection.no_answer", time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC))
+	second := failure("connection.refused", first.At.Add(time.Minute))
+
+	id := register("never")
+	require.NoError(t, store.SetHealthReasons(ctx, id, []business.HealthReasonRecord{{Component: "disk", Code: "disk.low"}}))
+	before, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+
+	for _, reason := range []business.HealthReasonRecord{first, second} {
+		applied, err := store.RecordConnectionFailure(ctx, id, reason)
+		require.NoError(t, err)
+		assert.True(t, applied)
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, []business.HealthReasonRecord{reason}, got.HealthReasons)
+		assert.Equal(t, before.Status, got.Status)
+		assert.Equal(t, before.LastSeen, got.LastSeen)
+		assert.True(t, got.LastHeartbeatAt.IsZero())
+	}
+
+	refused := map[string]string{}
+	heard := register("heard")
+	require.NoError(t, store.UpdateHeartbeat(ctx, heard, ""))
+	refused["heartbeat recorded"] = heard
+	for _, status := range []business.StewardStatus{
+		business.StewardStatusActive, business.StewardStatusLost,
+		business.StewardStatusTampered, business.StewardStatusDeregistered, business.StewardStatusRevoked,
+	} {
+		other := register(string(status))
+		require.NoError(t, store.UpdateStewardStatus(ctx, other, status))
+		refused[string(status)] = other
+	}
+	for name, refusedID := range refused {
+		was, err := store.GetSteward(ctx, refusedID)
+		require.NoError(t, err)
+		applied, err := store.RecordConnectionFailure(ctx, refusedID, first)
+		require.NoError(t, err, name)
+		assert.False(t, applied, name)
+		now, err := store.GetSteward(ctx, refusedID)
+		require.NoError(t, err)
+		assert.Equal(t, was.HealthReasons, now.HealthReasons, name)
+	}
+
+	applied, err := store.RecordConnectionFailure(ctx, "steward-cf-unknown-"+suffix, first)
+	assert.ErrorIs(t, err, business.ErrStewardNotFound)
+	assert.False(t, applied)
+}
+
+func TestStewardStoreContract_RecordConnectionFailure(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) {
+		assertRecordConnectionFailure(t, newContractFlatFileStewardStore(t))
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		assertRecordConnectionFailure(t, newContractSQLiteStewardStore(t))
+	})
+	t.Run("database", func(t *testing.T) {
+		assertRecordConnectionFailure(t, newContractDatabaseStewardStoreOrSkip(t))
+	})
+}
+
 // assertLauncherIdentityRoundTrip is the launcher identity contract:
 // SetLauncherIdentity is read back by GetSteward and by every list path, it
 // replaces the pair (an empty member clears that member), it leaves the
