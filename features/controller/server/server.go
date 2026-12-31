@@ -582,14 +582,23 @@ func (g *repairGuardRelay) allowRevoked(stewardID string, now time.Time) bool {
 }
 
 // ObserveAdmittedPeer implements grpcCP.PeerCredentialObserver. It looks at a
-// (steward, serial) pair once per node: only a repair issues a new serial, and
-// the audit event it may write is durable and visible to every node.
+// (steward, serial) pair once per node: the certificate record and the audit
+// event it may write are durable and visible to every node.
 func (g *repairGuardRelay) ObserveAdmittedPeer(ctx context.Context, stewardID, serial string) {
 	s := g.target.Load()
 	if s == nil || !g.firstAdmission(stewardID, serial) {
 		return
 	}
 	s.ObserveAdmittedPeer(ctx, stewardID, serial)
+}
+
+// ObserveAcceptedPeer implements grpcCP.PeerCredentialObserver. Every accepted connection is
+// passed on: a steward can go back to an earlier certificate, and the next connection repeats a
+// write that failed.
+func (g *repairGuardRelay) ObserveAcceptedPeer(ctx context.Context, stewardID, serial string) {
+	if s := g.target.Load(); s != nil {
+		s.ObserveAcceptedPeer(ctx, stewardID, serial)
+	}
 }
 
 func (g *repairGuardRelay) firstAdmission(stewardID, serial string) bool {

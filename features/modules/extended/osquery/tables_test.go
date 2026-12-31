@@ -204,6 +204,12 @@ func TestSets(t *testing.T) {
 	review.NoName[0] = "changed"
 	assert.Equal(t, []string{"include_remote"}, tableReviews["users"].NoName, "ReviewOf must return a copy")
 
+	review, ok = ReviewOf("linux", "processes")
+	require.True(t, ok)
+	require.Equal(t, []string{"pid"}, review.Number)
+	review.Number[0] = "changed"
+	assert.Equal(t, []string{"pid"}, tableReviews["processes"].Number, "ReviewOf must return a copy")
+
 	review, ok = ReviewOf("windows", "Startup_items")
 	require.True(t, ok)
 	assert.Equal(t, TableReview{Verdict: VerdictRisky, Reason: reasonUserPath}, review)
