@@ -766,6 +766,20 @@ steward-def456  connected  1.0.0    2026-05-19 00:00:31   steward-2
 
 Note the `ID` values for each steward — you'll need them in Phase 6.
 
+A steward joins in two steps: it registers over HTTPS (port 9080), then it opens its control
+connection (port 4433/UDP). When the first step worked and the second did not, the list says so,
+with the time of the registration and how long the steward has waited:
+
+```
+ID              STATUS                        REASONS             VERSION  LAST SEEN                                            HOSTNAME
+--              ------                        -------             -------  ---------                                            --------
+steward-abc123  registered (never connected)  connection.unknown           never, registered 2026-05-19 00:00:30, waiting 2h5m  steward-1
+```
+
+`cfg steward status <STEWARD_ID>` and the device's page in the web console show the same. The
+state goes away by itself when the steward connects. A new steward can show it for a few seconds
+while it opens its first connection.
+
 ### Inspect a specific steward
 
 ```bash
@@ -1109,6 +1123,7 @@ sudo sh -c 'tail -F /var/log/cfgms/*.log'
 | Steward registration fails: `x509: certificate signed by unknown authority` | The steward does not have the controller CA certificate | Install again with `--controller-ca` and `--fingerprint` (4c to 4e). For a steward that runs in the foreground, set `CFGMS_HTTP_CA_CERT_PATH` to a copy of the certificate. |
 | Steward registration fails: `token expired` or `token not found` | Token expired or already used | `cfg token create` to issue a new token |
 | Steward registration fails: `controller URL not set` | Neither `--controller-url` nor compile-baked URL set | Pass `--controller-url` to the install (4c to 4e). The MSI has no property for the URL: build it with `-ControllerURL` (4d). |
+| `cfg steward list` shows `registered (never connected)` | The steward registered over HTTPS and cannot open its control connection | Check that 4433/UDP is open from the steward to the controller, and that `transport.external_address` in `controller.cfg` is an address the steward can reach |
 | `Connected Stewards: 0` in controller metrics | Stewards registered but not connecting on 4433/UDP | Check firewall — port 4433 must be open for UDP |
 | `curl` REST API call returns `401` | No valid auth credentials | Extract cert/key from admin bundle; see Phase 5 |
 | Convergence not running | Managed identity, connection or convergence failed; explicit `--config` selects standalone mode | Inspect steward logs, stored-identity access and controller connectivity. A registered steward can start from its stored identity without a new token. |
