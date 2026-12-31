@@ -884,10 +884,22 @@ func (a *controllerServiceAdapter) GetAllStewards() []fleet.StewardData {
 	// System-internal (ctxkeys.WithSystem, Issue #4665): tenant scoping is applied
 	// downstream by MemoryQuery.Search via Filter.TenantSubtree/TenantID, not at
 	// the provider level, and a bare context would be refused.
-	infos := a.svc.ListFleetStewards(ctxkeys.WithSystem(context.Background()))
+	return stewardFleetData(a.svc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
+}
+
+// GetStewardsWithRecordedTenant implements fleet.RecordedTenantProvider.
+func (a *controllerServiceAdapter) GetStewardsWithRecordedTenant(ctx context.Context) ([]fleet.StewardData, error) {
+	infos, err := a.svc.ListFleetStewardsWithRecordedTenant(ctxkeys.WithSystem(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return stewardFleetData(infos), nil
+}
+
+func stewardFleetData(infos []*service.StewardInfo) []fleet.StewardData {
 	result := make([]fleet.StewardData, 0, len(infos))
 	for _, info := range infos {
-		// ListFleetStewards already copies Tags from the tag store.
+		// The fleet list already copies Tags from the tag store.
 		result = append(result, buildStewardFleetData(info, info.Tags))
 	}
 	return result
