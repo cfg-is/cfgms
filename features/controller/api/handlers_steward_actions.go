@@ -410,8 +410,9 @@ func (s *Server) admitInWindow(ctx context.Context, key string, window time.Dura
 }
 
 // addInWindow adds amount to the count of key in the current fixed window and returns
-// the count and the start of the window. It is admitInWindow for a count that refuses nothing: every error of the
-// shared store, also a full store, falls back to the node-local counter.
+// the count and the start of the window. It is admitInWindow for a count that refuses
+// nothing: every error of the shared store, also a full store, falls back to the
+// node-local counter.
 func (s *Server) addInWindow(ctx context.Context, key string, window time.Duration, amount int) (int, time.Time) {
 	if s.rateCounterStore != nil {
 		count, start, err := s.rateCounterStore.AddWindow(ctx, key, window, amount)
