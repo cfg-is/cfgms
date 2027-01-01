@@ -9,9 +9,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // TestServer_New_WiresNonceStoreIntoAPIServer is the composition-root wiring
@@ -27,39 +24,7 @@ import (
 // the same shape as TestServer_New_WiresCasesStoreIntoAPIServer (Issue #3605).
 func TestServer_New_WiresNonceStoreIntoAPIServer(t *testing.T) {
 	t.Parallel()
-	logger := logging.NewNoopLogger()
-
-	tempDir := t.TempDir()
-	caDir := tempDir + "/ca"
-	PreInitControllerForTest(t, tempDir, caDir)
-
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: true,
-			CAPath:               caDir,
-			Server: &config.ServerCertificateConfig{
-				CommonName:   "nonce-wiring-controller",
-				Organization: "Nonce Store Wiring Test",
-			},
-		},
-		Transport: &config.TransportConfig{
-			ListenAddr:     "127.0.0.1:0",
-			UseCertManager: true,
-			MaxConnections: 10,
-		},
-		// FlatfileRoot causes CreateOSSStorageManager to build the flatfile
-		// NonceStore (the OSS deployment sources nonces from flatfile, like
-		// IPTrustStore and AlertStore); SQLitePath is required for the rest of
-		// the composite. Without both, GetNonceStore returns nil and this test
-		// would be a false positive.
-		Storage: createTestStorageConfig(t, tempDir, "nonce-wiring"),
-	}
-
-	srv, err := New(cfg, logger)
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
+	srv, _ := sharedServer(t, transportShape)
 
 	require.NotNil(t, srv.httpServer, "API server must be initialized")
 

@@ -608,11 +608,10 @@ func TestRoleConfigChangeTriggersConfigSyncForMatchingStewards(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
 		server.router.ServeHTTP(rec, req)
+		server.configDeliveryWG.Wait() // the commands are sent in the background
 		return rec
 	}
 
-	// The handler path is synchronous, so receipts and durable records are
-	// asserted right after ServeHTTP returns.
 	rec := do(http.MethodPost, "/api/v1/roles", validRolePayload("e2e", "tag:e2e-role"))
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())
 	assert.Equal(t, []string{"s-tagged"}, cp.ReceivedIDs())

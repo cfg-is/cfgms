@@ -33,47 +33,15 @@ package server
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
-
-// newRateCounterWiringTestConfig builds a controller config New can start: the OSS
-// (node-local) storage tier, which supplies no RateCounterStore, matching a
-// single-node deployment.
-func newRateCounterWiringTestConfig(t *testing.T) *config.Config {
-	t.Helper()
-
-	tempDir := t.TempDir()
-	caDir := filepath.Join(tempDir, "ca")
-	PreInitControllerForTest(t, tempDir, caDir)
-
-	return &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: true,
-			CAPath:               caDir,
-			Server: &config.ServerCertificateConfig{
-				CommonName:   "rate-counter-wiring-controller",
-				Organization: "Rate Counter Wiring Test",
-			},
-		},
-		Transport: &config.TransportConfig{
-			ListenAddr:     "127.0.0.1:0",
-			UseCertManager: true,
-			MaxConnections: 10,
-		},
-		Storage: createTestStorageConfig(t, tempDir, "rate-counter-wiring"),
-	}
-}
 
 // TestWireClusterRateCounterStore_HandsStoreToAPIServer is layer 2: given a real
 // StorageManager carrying a real cluster-visible counter store, the wiring hands
@@ -81,15 +49,12 @@ func newRateCounterWiringTestConfig(t *testing.T) *config.Config {
 // own deployment-shape gate afterwards, which is asserted separately below.
 func TestWireClusterRateCounterStore_HandsStoreToAPIServer(t *testing.T) {
 	t.Parallel()
-	srv, err := New(newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
+	// A single-node API server keeps its in-memory counters, so wiring a store
+	// leaves the shared controller as it was.
+	srv, _ := sharedServer(t, transportShape)
 	require.NotNil(t, srv.httpServer, "API server must be initialized")
 
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "rate-counter-wiring.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	sm := interfaces.NewStorageManagerFromStores(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 
 	store := pkgtesting.SetupTestRateCounterStore()
 	sm.SetRateCounterStore(store)
@@ -114,14 +79,10 @@ func TestWireClusterRateCounterStore_HandsStoreToAPIServer(t *testing.T) {
 // server's limiters and sign throttle on their in-memory counters.
 func TestWireClusterRateCounterStore_NoStoreAvailableIsNoop(t *testing.T) {
 	t.Parallel()
-	srv, err := New(newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
+	srv, _ := sharedServer(t, transportShape)
 	require.NotNil(t, srv.httpServer)
 
-	unwired, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "rate-counter-unwired.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = unwired.Close() })
+	unwired := srv.storageManager
 	require.Nil(t, unwired.GetRateCounterStore(), "sanity: the OSS tier wires no rate counter store")
 
 	assert.Nil(t, wireClusterRateCounterStore(srv.httpServer, nil),
@@ -139,9 +100,7 @@ func TestWireClusterRateCounterStore_NoStoreAvailableIsNoop(t *testing.T) {
 // SetRateCounterStore declines outside ha.ClusterMode.
 func TestServer_New_SingleNodeKeepsInMemoryCounters(t *testing.T) {
 	t.Parallel()
-	srv, err := New(newRateCounterWiringTestConfig(t), logging.NewNoopLogger())
-	require.NoError(t, err)
-	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
+	srv, _ := sharedServer(t, transportShape)
 	require.NotNil(t, srv.httpServer)
 	require.NotNil(t, srv.storageManager)
 
@@ -150,9 +109,7 @@ func TestServer_New_SingleNodeKeepsInMemoryCounters(t *testing.T) {
 	assert.Nil(t, srv.httpServer.RateCounterStore(),
 		"a single-node controller must come out of New with its abuse budgets on the in-memory default")
 
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "rate-counter-single.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	sm := interfaces.NewStorageManagerFromStores(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	sm.SetRateCounterStore(pkgtesting.SetupTestRateCounterStore())
 
 	wireClusterRateCounterStore(srv.httpServer, sm)

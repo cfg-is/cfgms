@@ -17,7 +17,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/ha"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // addStewardSilentFor registers an active steward whose record holds a heartbeat that is
@@ -84,7 +83,8 @@ func TestServer_RunsTheLostSweep(t *testing.T) {
 
 // The sweep judges the server's own store and is gated on lease-backed authority.
 func TestServer_LostSweepConfig(t *testing.T) {
-	storageManager := pkgtesting.SetupTestStorage(t)
+	srv, _ := sharedServer(t, plainShape)
+	storageManager := srv.storageManager
 	single := (&Server{storageManager: storageManager}).lostSweepConfig()
 	assert.Same(t, storageManager.GetStewardStore(), single.Store)
 	assert.Nil(t, single.HasLeadership, "a single node without an HA manager always sweeps")

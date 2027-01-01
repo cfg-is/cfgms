@@ -32,7 +32,7 @@ func TestServer_New_DefaultAuditSinkLogsADRBound(t *testing.T) {
 	}
 
 	logger := logging.NewCapturingLogger()
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 	require.NoError(t, err, "an absent audit config section must not block startup")
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -56,6 +56,7 @@ func TestServer_New_DefaultAuditSinkLogsADRBound(t *testing.T) {
 // blob.CreateBlobStoreFromConfig rejects a missing bucket before any network
 // call is made.
 func TestServer_New_WormSinkRequiresBlobStoreConfig(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
@@ -65,7 +66,7 @@ func TestServer_New_WormSinkRequiresBlobStoreConfig(t *testing.T) {
 	}
 
 	logger := logging.NewCapturingLogger()
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 
 	require.Error(t, err, "the worm sink must fail startup cleanly when its blob store config is incomplete")
 	assert.Nil(t, srv)
@@ -78,6 +79,7 @@ func TestServer_New_WormSinkRequiresBlobStoreConfig(t *testing.T) {
 // sink switch: a typo'd or otherwise unrecognized sink name must fail startup
 // naming the valid values, not silently resolve to local or worm.
 func TestServer_New_UnknownAuditSinkFailsStartup(t *testing.T) {
+	t.Parallel()
 	tempDir := t.TempDir()
 	cfg := &config.Config{
 		ListenAddr:  "127.0.0.1:0",
@@ -86,7 +88,7 @@ func TestServer_New_UnknownAuditSinkFailsStartup(t *testing.T) {
 		Audit:       &config.AuditSinkConfig{Sink: "s3-glacier"},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 
 	require.Error(t, err, "an unrecognized audit sink name must fail startup")
 	assert.Nil(t, srv)
@@ -139,7 +141,7 @@ func TestServer_New_WormSinkMarkerStoreUnwritableFailsStartup(t *testing.T) {
 	}
 
 	logger := logging.NewCapturingLogger()
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 
 	require.Error(t, err, "an unwritable marker store must fail startup, never fall back to shipping without crash-safety")
 	assert.Nil(t, srv)
