@@ -83,9 +83,21 @@ func (api *APIHandler) listedTriggers(r *http.Request, triggers []*Trigger) []li
 	return out
 }
 
-// listMatching is the list answer r for filter. The cannot_run marker of a pinned version
-// that is not found is known only once the answer is made (listedTriggers), so a filter that this
-// marker can match is applied to the answer, and the page is cut after it.
+// matchesAttention reports whether t, as answered, matches the attention filter value want
+// (cannot_run or any). any matches a trigger with a marker or with a PinnedPublication that
+// does not verify, whatever its reason: cfg and the web's trigger table show both beside each
+// other, so the filter lists each trigger for which they show either.
+func (t listedTrigger) matchesAttention(want string) bool {
+	if want == AttentionAny {
+		return len(t.Attention) > 0 || t.PinnedPublication != nil && !t.PinnedPublication.Verifies
+	}
+	return slices.Contains(t.Attention, want)
+}
+
+// listMatching is the list answer r for filter. What the answer says about a pinned version
+// (the cannot_run marker of one that is not found, and the publication state) is known only
+// once the answer is made (listedTriggers), so a filter that this can match is applied to
+// the answer, and the page is cut after it.
 func (api *APIHandler) listMatching(r *http.Request, filter *TriggerFilter) ([]listedTrigger, error) {
 	if api.pinnedVersion == nil || filter.Attention != AttentionCannotRun && filter.Attention != AttentionAny {
 		triggers, err := api.triggerManager.ListTriggers(r.Context(), filter)
@@ -101,10 +113,7 @@ func (api *APIHandler) listMatching(r *http.Request, filter *TriggerFilter) ([]l
 		return nil, err
 	}
 	matching := slices.DeleteFunc(api.listedTriggers(r, triggers), func(t listedTrigger) bool {
-		if filter.Attention == AttentionAny {
-			return len(t.Attention) == 0
-		}
-		return !slices.Contains(t.Attention, filter.Attention)
+		return !t.matchesAttention(filter.Attention)
 	})
 	return paginate(matching, filter), nil
 }

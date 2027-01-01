@@ -5339,7 +5339,8 @@ List triggers with optional filtering, sorted by trigger ID.
 - `tags` — comma-separated list
 - `created_after` / `created_before` — RFC 3339 timestamps
 - `attention` — `owner_unknown` | `not_pinned` | `stopped` | `schedule_off` | `cannot_run` | `any` (a trigger
-  with at least one marker); any other value is `400`. `?attention=owner_unknown` lists the
+  with at least one marker, or with a `pinned_publication` whose `verifies` is false, also when it
+  could not be checked); any other value is `400`. `?attention=owner_unknown` lists the
   triggers an admin must claim or delete (`cfg workflow trigger claim` or
   `cfg workflow trigger delete`).
 - `limit` / `offset` — pagination (without `limit` every matching trigger is returned)
