@@ -1667,7 +1667,8 @@ asked, within one time limit and one 32 MiB budget for their rows.
 `notes` is a list of texts that say what the rows do not hold, and is left out when there is
 none. An answer with a Windows device whose software came from stored facts has the note
 `Windows: the list holds the programs installed for the whole machine. Store apps and programs
-installed for one user only are not included.`
+installed for one user only are not included.` The devices that a selector could not decide are in
+the header [`X-Stewards-Undecided`](#undecided-stewards), not in `notes`.
 
 Every device that matched has one entry, ordered by hostname and then id, and
 `answered + partial + not_reached + not_available + no_data + failed + refused` equals
@@ -1758,6 +1759,10 @@ whole tenant. A question that is refused as a whole has no record. When a record
 stored, the answer is 503 `AUDIT_UNAVAILABLE` and nothing is asked; records of the question
 that were stored before it stay.
 
+A [question of a workflow run](../architecture/modules/osquery.md#a-question-of-a-workflow-run)
+has such records too. They hold the workflow in place of the account, `run_id` and
+`query_set_id`, and no address and no user agent.
+
 The record of a raw query has the resource type `raw_query` and no filters. `tables` lists the
 tables that the query reads. `query` is the text that the devices get, with one space between
 its parts. The record holds it as a list of pieces: put together they are the text, without what was redacted. In a
@@ -1791,6 +1796,10 @@ mail: `sent`, `partial`, `failed`, `not_configured` or `no_contacts`. The mail n
 account, the tenant, the measure, the count, the line, the query limit and the time. It holds
 no question text and no device name. What to do:
 [fleet question alarm](../operations/production-runbooks.md#fleet-question-alarm).
+
+A workflow whose runs ask questions is counted in the same way, for each of its tenants by
+itself, with a limit of 600 questions in a minute that no role changes. Its record holds
+`workflow_id` in place of `account_id`, and its mail names the workflow.
 
 ### Steward Service and Process Actions
 
