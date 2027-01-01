@@ -209,15 +209,15 @@ this list and that test together.
 
 | Attribute Key | Expected value | Rationale |
 |---|---|---|
-| `timestamp` | RFC3339 string | Required for cache validity and delta freshness checks |
+| `timestamp` | RFC3339 string | Required for cache validity and delta freshness checks; not sent |
 | `runtime_os` | `linux`, `windows`, or `darwin` | Platform of the steward binary; not sent |
 | `runtime_arch` | `amd64` or `arm64` | Architecture of the steward binary; not sent |
 | `hostname` | non-empty string | Required for device display and log correlation |
-| `num_cpu` | integer string ≥ 1 | Core identity signal; used in system ID derivation |
-| `primary_mac` | MAC address string | Primary input to `generateSystemID()` — absence produces a time-varying ID |
+| `num_cpu` | integer string ≥ 1 | Core identity signal; used in system ID derivation; not sent |
+| `primary_mac` | MAC address string | Primary input to `generateSystemID()` — absence produces a time-varying ID; not sent |
 | `ip_addresses` | non-empty string | Network baseline; not sent |
-| `network_interface_count` | integer string ≥ 1 | Required for connectivity classification |
-| `default_gateway` | IP address string | Required for network topology classification |
+| `network_interface_count` | integer string ≥ 1 | Required for connectivity classification; not sent |
+| `default_gateway` | IP address string | Required for network topology classification; not sent |
 | `os` | non-empty string | Required for OS-level config targeting |
 
 ### Linux
@@ -227,11 +227,11 @@ this list and that test together.
 | `os_name` OR `os_pretty_name` | non-empty string | Required for distro-specific config targeting |
 | `kernel_version` | non-empty string | Required for kernel-version-based policy targeting |
 | `memory_total_gb` | decimal string | Required for resource capacity targeting |
-| `local_user_count` | integer string ≥ 1 | Security baseline assertion |
+| `local_user_count` | integer string ≥ 1 | Security baseline assertion; not sent |
 | `domain_joined` | `"true"` or `"false"` | Required for AD-based policy targeting |
-| `av_products_detected` | non-empty string | Security compliance baseline (value `"none"` is acceptable) |
-| `luks_encrypted_devices` | integer string ≥ 0 | Encryption baseline |
-| `ufw_firewall_state` OR `iptables_rule_count` OR `firewall_state` | non-empty string | At least one firewall signal must be present |
+| `av_products_detected` | non-empty string | Security compliance baseline (value `"none"` is acceptable); not sent |
+| `luks_encrypted_devices` | integer string ≥ 0 | Encryption baseline; not sent |
+| `ufw_firewall_state` OR `iptables_rule_count` OR `firewall_state` | non-empty string | At least one firewall signal must be present; not sent |
 
 ### Windows
 
@@ -240,10 +240,10 @@ this list and that test together.
 | `windows_caption` OR `windows_version` | non-empty string | Required for Windows version targeting |
 | `windows_build_number` | integer string | Required for patch-level targeting |
 | `memory_total_gb` | decimal string | Required for resource capacity targeting |
-| `local_user_count` | integer string ≥ 1 | Security baseline assertion |
+| `local_user_count` | integer string ≥ 1 | Security baseline assertion; not sent |
 | `domain_joined` | `"true"` or `"false"` | Required for AD-based policy targeting |
-| `av_products_detected` | non-empty string | Security compliance baseline (value `"none"` on Server SKU is acceptable) |
-| `bitlocker_enabled` | `"true"` or `"false"` | Encryption baseline |
+| `av_products_detected` | non-empty string | Security compliance baseline (value `"none"` on Server SKU is acceptable); not sent |
+| `bitlocker_enabled` | `"true"` or `"false"` | Encryption baseline; not sent |
 
 ### macOS
 
@@ -252,10 +252,10 @@ this list and that test together.
 | `macos_version` | version string (e.g., `14.5`) | Version baseline; not sent |
 | `hardware_model` | non-empty string (e.g., `MacBookPro18,3`) | Required for hardware-specific policy targeting |
 | `memory_total_gb` | decimal string | Required for resource capacity targeting |
-| `total_user_count` | integer string ≥ 1 | Security baseline assertion |
-| `sip_status` | `"enabled"`, `"disabled"`, or `"unknown"` | Security integrity baseline |
-| `gatekeeper_status` | non-empty string | Security integrity baseline |
-| `macos_firewall_state` | non-empty string | Firewall baseline |
+| `total_user_count` | integer string ≥ 1 | Security baseline assertion; not sent |
+| `sip_status` | `"enabled"`, `"disabled"`, or `"unknown"` | Security integrity baseline; not sent |
+| `gatekeeper_status` | non-empty string | Security integrity baseline; not sent |
+| `macos_firewall_state` | non-empty string | Firewall baseline; not sent |
 
 ## Verify a change
 

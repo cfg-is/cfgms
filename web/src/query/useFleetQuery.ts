@@ -28,6 +28,8 @@ export interface FactKind {
   description: string
   source: string
   columns: string[]
+  /** 'number' or 'version' by column name; a text column has no entry. */
+  orders: Map<string, string>
 }
 
 /** A table that a raw query may name. */
@@ -71,6 +73,8 @@ export interface DeviceAnswer {
   lastSeen: string
   reason: string
   rows: Map<string, string>[]
+  /** Rows left out because greater or less could not compare their value. */
+  notCompared: number
 }
 
 export interface Answer {
@@ -78,6 +82,8 @@ export interface Answer {
   columns: string[]
   askedAt: string
   unknownIds: number
+  /** The sum of notCompared over the devices. */
+  notCompared: number
   /** What the controller says the rows do not hold. */
   notes: string[]
   devices: DeviceAnswer[]
@@ -105,11 +111,15 @@ export function parseKinds(data: unknown): Kinds {
   if (!Array.isArray(payload.kinds)) throw new Error('unexpected response shape')
   const kinds = payload.kinds.map((item): FactKind => {
     const k = record(item)
+    const orders = list(k.columns).map(record)
     return {
       name: str(k.name),
       description: str(k.description),
       source: str(k.source),
       columns: strings(list(k.columns).map((c) => record(c).name)),
+      orders: new Map(
+        orders.filter((c) => c.order === 'number' || c.order === 'version').map((c) => [str(c.name), str(c.order)]),
+      ),
     }
   })
   const rawTables = list(payload.raw_tables).map((item): RawTable => {
@@ -122,6 +132,10 @@ export function parseKinds(data: unknown): Kinds {
     raw: payload.raw === true,
     rawTables: rawTables.filter((t) => t.name !== ''),
   }
+}
+
+function count(value: unknown): number {
+  return typeof value === 'number' && value > 0 ? value : 0
 }
 
 function parseDevice(item: unknown): DeviceAnswer {
@@ -138,18 +152,20 @@ function parseDevice(item: unknown): DeviceAnswer {
     lastSeen: str(d.last_seen),
     reason: outcome === undefined ? reason || 'the controller sent no outcome this page knows' : reason,
     rows: list(d.rows).map((row) => new Map(Object.entries(record(row)).map(([k, v]) => [k, str(v)]))),
+    notCompared: count(d.not_compared),
   }
 }
 
 export function parseAnswer(data: unknown): Answer {
   const payload = record(data)
   if (!Array.isArray(payload.devices)) throw new Error('unexpected response shape')
-  const unknown = record(payload.summary).unknown_ids
+  const summary = record(payload.summary)
   return {
     source: str(payload.source),
     columns: strings(payload.columns),
     askedAt: str(payload.asked_at),
-    unknownIds: typeof unknown === 'number' && unknown > 0 ? unknown : 0,
+    unknownIds: count(summary.unknown_ids),
+    notCompared: count(summary.not_compared),
     notes: strings(payload.notes),
     devices: payload.devices.map(parseDevice),
   }

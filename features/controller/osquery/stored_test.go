@@ -261,6 +261,10 @@ func TestStoredFactsWithQuestion(t *testing.T) {
 	require.NoError(t, err)
 	large := gathered(t, map[string]string{"memory_total_kb": "16777216"})
 	small := gathered(t, map[string]string{"memory_total_kb": "4194304"})
-	assert.True(t, question.Match(oneRow(t, "memory", large)))
-	assert.False(t, question.Match(oneRow(t, "memory", small)))
+	for dna, want := range map[*common.DNA]int{large: 1, small: 0} {
+		var entry osquery.DeviceAnswer
+		entry.SetStored(question, &osquery.StoredSource{DNA: dna}, question.NewBudget())
+		assert.Equal(t, osquery.DeviceAnswered, entry.Outcome, entry.Reason)
+		assert.Len(t, entry.Rows.Rows, want)
+	}
 }

@@ -108,6 +108,13 @@ text. An answer with more than 256 columns, an empty, repeated or longer than 12
 a row of another length than the columns, or more than the limits below is malformed: all of it is
 refused and the steward is `failed`.
 
+The query of a question with `greater` or `less` leaves out only the rows that fail for certain: a
+cell of digits that is out of the range, or a version whose first number is. The steward sends the other
+rows, and the controller compares them and counts those that are in no order
+(`features/controller/osquery/filters.go`). Versions with another character than digits and dots come last
+in the answer, so the limit on the rows cuts them first. Rows that the controller leaves out take nothing
+of the limits for one question and for one steward in it.
+
 | Limit | Value | What happens |
 |---|---|---|
 | Rows of an answer | 5000 | the steward cuts, `partial` |

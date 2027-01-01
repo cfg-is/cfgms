@@ -429,3 +429,69 @@ func TestQueryCommandShowsTheNotesOfAMixedAnswer(t *testing.T) {
 	assert.Equal(t, note, lines[1])
 	assert.NotContains(t, out.String(), "\x1b", "a note is escaped like all text of the controller")
 }
+
+func TestQueryAnswerSaysWhichRowsCouldNotBeCompared(t *testing.T) {
+	const data = `{"kind":"software","source":"stored","columns":["name"],"asked_at":"2026-12-30T12:00:00Z",
+"summary":{"devices":4,"with_rows":1,"answered":3,"partial":1,"not_compared":16},
+"notes":["a note"],
+"devices":[
+ {"device_id":"d-1","hostname":"web","outcome":"answered","rows":[{"name":"editor"}],"not_compared":1},
+ {"device_id":"d-2","hostname":"app","outcome":"answered","not_compared":12},
+ {"device_id":"d-3","hostname":"db","outcome":"partial","reason":"cut","not_compared":3},
+ {"device_id":"d-4","hostname":"old","outcome":"answered"}]}`
+	var bodies []map[string]any
+	srv := queryServer(t, data, &bodies)
+
+	out, err := runQueryCfg(t, srv.URL, "query", "software", "--selector", "all", "--where", "version greater 1.9")
+	require.NoError(t, err)
+	assert.Equal(t, `4 devices: 3 answered, 1 partial; 1 with rows. Source: stored. Asked at 2026-12-30T12:00:00Z.
+16 rows could not be compared, because their version or number is in no known order. They are not shown.
+a note
+
+DEVICE  ID   AGE           name
+web     d-1  time unknown  editor
+
+PARTIAL (1)
+  db  d-3  cut (facts: time unknown); 3 rows could not be compared
+
+ANSWERED, ROWS NOT COMPARED (1)
+  web  d-1  1 row could not be compared
+
+ANSWERED, NO MATCHING ROWS (2)
+  app  d-2  time unknown; no matching rows; 12 rows could not be compared
+  old  d-4  time unknown
+`, out)
+
+	out, err = runQueryCfg(t, srv.URL, "query", "software", "--selector", "all", "--json")
+	require.NoError(t, err)
+	assert.JSONEq(t, data, out)
+}
+
+func TestQueryAnswerSaysThatOneRowCouldNotBeCompared(t *testing.T) {
+	var out bytes.Buffer
+	require.NoError(t, printQueryAnswer(&out, &FleetAnswer{Source: "stored", Summary: FleetSummary{NotCompared: 1}}))
+	assert.Contains(t, out.String(),
+		"\n1 row could not be compared, because its version or number is in no known order. It is not shown.\n")
+}
+
+func TestQueryKindsCommandShowsTheOrderOfColumns(t *testing.T) {
+	const data = `{"kinds":[{"name":"software","source":"stored","columns":[{"name":"name"},
+{"name":"size","order":"number"},{"name":"version","order":"version\u001b"}]}],"operators":["greater"]}`
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"data":`+data+`}`)
+	}))
+	t.Cleanup(srv.Close)
+
+	out, err := runQueryCfg(t, srv.URL, "query", "kinds")
+	require.NoError(t, err)
+	assert.Contains(t, out, `name, size (number), version (version\x1b)`)
+
+	out, err = runQueryCfg(t, srv.URL, "query", "kinds", "--json")
+	require.NoError(t, err)
+	assert.JSONEq(t, data, out)
+}
+
+func TestQueryHelpSaysWhatGreaterAndLessTake(t *testing.T) {
+	assert.Contains(t, strings.Join(strings.Fields(queryCmd.Long), " "),
+		"greater and less take a column of numbers or versions, and compare versions part by part (1.10 is greater than 1.9).")
+}

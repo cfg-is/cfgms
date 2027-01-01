@@ -4,22 +4,26 @@
 package osquery
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
 
-// Each operator is defined twice with one meaning: condition gives the SQL that
-// a device runs, holds filters rows in the controller.
+// Each operator is defined twice: conditionSQL filters the rows on a device, judge in the
+// controller. For the operators on text the two have one meaning. For greater and less the
+// device leaves out only rows that fail for certain, and the controller judges the rest.
 
 // Operator compares the value of a column with the value of a filter. equals,
 // not_equals, contains and starts_with ignore the case of ASCII letters only;
 // every character of the value, % and _ included, stands for itself. greater
-// and less compare two numbers as 64-bit floating point. A number is an
+// and less compare two versions in a column that holds versions (versions.go), and two
+// numbers as 64-bit floating point in every other column. A number is an
 // optional minus sign and digits, with an optional decimal point between
-// digits. A row whose value is not a number matches neither greater nor less.
+// digits. greater and less cannot decide a row whose value is not of that form.
 // A missing or NULL value is the empty text.
 type Operator string
 
@@ -63,42 +67,92 @@ func (op Operator) known() bool { return op.numeric() || textConditions[op] != "
 // quoted returns the text as an SQL literal.
 func quoted(text string) string { return "'" + strings.ReplaceAll(text, "'", "''") + "'" }
 
-// condition returns the SQL condition of a validated filter.
-func (f Filter) condition() string {
-	if !f.Op.numeric() {
-		return fmt.Sprintf(textConditions[f.Op],
-			"lower(coalesce("+f.Column+", ''))", "lower("+quoted(f.Value)+")")
+// cellSQL is the value of the column, never NULL.
+func (f Filter) cellSQL() string { return "coalesce(" + f.Column + ", '')" }
+
+// conditionSQL returns the SQL condition of a validated filter on a column with the order.
+// It names the column a few times only, because the query check bounds the size of a query
+// in which each name stands for its whole expression.
+func (f Filter) conditionSQL(order ColumnOrder) string {
+	cell := f.cellSQL()
+	switch {
+	case !f.Op.numeric():
+		return fmt.Sprintf(textConditions[f.Op], "lower("+cell+")", "lower("+quoted(f.Value)+")")
+	case order == OrderVersion:
+		return versionSQL(cell, numberSigns[f.Op], f.Value)
 	}
-	// The GLOB terms accept exactly what isNumber accepts. A NULL cell passes
-	// none of them.
-	return fmt.Sprintf("(%[1]s GLOB '*[0-9]' AND (%[1]s GLOB '[0-9]*' OR %[1]s GLOB '-[0-9]*') "+
-		"AND substr(%[1]s, 2) NOT GLOB '*[^0-9.]*' AND %[1]s NOT GLOB '*.*.*' "+
-		"AND CAST(%[1]s AS REAL) %[2]s CAST(%[3]s AS REAL))", f.Column, numberSigns[f.Op], quoted(f.Value))
+	// An empty cell and one with another character than a digit stay in the answer.
+	return fmt.Sprintf("(%[1]s = '' OR %[1]s GLOB '*[^0-9]*' OR CAST(%[1]s AS REAL) %[2]s CAST(%[3]s AS REAL))",
+		cell, numberSigns[f.Op], quoted(f.Value))
 }
 
-// Match reports whether the row, keyed by column name, passes every filter. A
-// question that NewQuestion would refuse matches no row.
-func (q Question) Match(row map[string]string) bool {
-	if _, err := q.validate(); err != nil {
-		return false
-	}
+// A verdict says what filters decide about a row.
+type verdict int
+
+const (
+	passes verdict = iota
+	fails
+	undecided // no filter fails the row, and one cannot decide it
+)
+
+// judge returns what the filters of a valid question over kind decide about the row,
+// keyed by column name.
+func (q Question) judge(kind FactKind, row map[string]string) verdict {
+	result := passes
 	for _, filter := range q.Filters {
-		if !filter.holds(row[filter.Column]) {
-			return false
+		switch filter.judge(row[filter.Column], kind.order(filter.Column) == OrderVersion) {
+		case fails:
+			return fails
+		case undecided:
+			result = undecided
 		}
 	}
-	return true
+	return result
 }
 
-func (f Filter) holds(cell string) bool {
+// rowJudge returns what the filters of a question decide about a row with the columns.
+type rowJudge func(columns, row []string) verdict
+
+// rowJudge returns the judge of the live rows, or nil when the device has filtered them in
+// full: only greater and less leave rows to the controller.
+func (q Question) rowJudge() rowJudge {
+	kind, err := q.validate()
+	if err != nil || !slices.ContainsFunc(q.Filters, func(f Filter) bool { return f.Op.numeric() }) {
+		return nil
+	}
+	return func(columns, row []string) verdict {
+		cells := make(map[string]string, len(row))
+		for i, column := range columns {
+			cells[column] = row[i]
+		}
+		return q.judge(kind, cells)
+	}
+}
+
+func (f Filter) judge(cell string, version bool) verdict {
+	comparable := isNumber
+	if version {
+		comparable = isVersion
+	}
+	if f.Op.numeric() && !comparable(cell) {
+		return undecided
+	}
+	if f.holds(cell, version) {
+		return passes
+	}
+	return fails
+}
+
+// holds compares a cell that the filter can decide.
+func (f Filter) holds(cell string, version bool) bool {
 	if f.Op.numeric() {
-		if !isNumber(cell) {
-			return false
+		order := 0
+		if version {
+			order = compareVersions(cell, f.Value)
+		} else {
+			order = cmp.Compare(number(cell), number(f.Value))
 		}
-		if f.Op == OpGreater {
-			return number(cell) > number(f.Value)
-		}
-		return number(cell) < number(f.Value)
+		return f.Op == OpGreater && order > 0 || f.Op == OpLess && order < 0
 	}
 	cell, value := lowerASCII(cell), lowerASCII(f.Value)
 	switch f.Op {
@@ -139,7 +193,7 @@ func allDigits(text string) bool {
 func number(text string) float64 {
 	value, err := strconv.ParseFloat(text, 64)
 	if errors.Is(err, strconv.ErrSyntax) {
-		return math.NaN() // NaN is neither greater nor less than any number
+		return math.NaN()
 	}
 	return value // with a range error the value is infinite
 }

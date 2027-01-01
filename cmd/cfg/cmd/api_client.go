@@ -2640,6 +2640,8 @@ func (c *APIClient) WebAuthnRevokeCredential(ctx context.Context, username, cred
 type FleetKindColumn struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
+	// Order is "number" or "version", and empty for a column of text.
+	Order string `json:"order,omitempty"`
 }
 
 // FleetKind is one kind of fact that can be asked for.
@@ -2704,6 +2706,8 @@ type FleetDevice struct {
 	LastSeen   *time.Time          `json:"last_seen,omitempty"`
 	Reason     string              `json:"reason,omitempty"`
 	Rows       []map[string]string `json:"rows,omitempty"`
+	// NotCompared counts the rows that greater or less could not compare. They are not in Rows.
+	NotCompared int `json:"not_compared,omitempty"`
 }
 
 // FleetSummary counts the devices of an answer.
@@ -2718,6 +2722,7 @@ type FleetSummary struct {
 	Failed       int `json:"failed"`
 	Refused      int `json:"refused"`
 	UnknownIDs   int `json:"unknown_ids"`
+	NotCompared  int `json:"not_compared"`
 }
 
 // FleetAnswer is the answer to a question about the fleet.

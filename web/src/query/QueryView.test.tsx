@@ -566,3 +566,121 @@ describe('QueryView raw query', () => {
     expect(screen.queryByLabelText('Fact kind')).toBeNull()
   })
 })
+
+describe('QueryView greater and less', () => {
+  const column = (name: string, order?: string) => ({ name, description: name, ...(order ? { order } : {}) })
+  const ordered = {
+    ...kinds,
+    kinds: [
+      {
+        name: 'os',
+        description: 'Operating system.',
+        source: 'stored',
+        columns: [column('name'), column('version', 'version'), column('cores', 'number')],
+      },
+      { name: 'uptime', description: 'Time since start.', source: 'live', columns: [column('version')] },
+    ],
+  }
+  const orderedKinds = () => jsonResponse(200, envelope(ordered))
+  const options = () =>
+    Array.from((screen.getByLabelText('Filter 1 operator') as HTMLSelectElement).options).map((o) => o.value)
+  const hint = 'a version, such as 10.0.19045'
+  async function addFilter() {
+    serve(() => answer([]), orderedKinds)
+    renderView()
+    await screen.findByLabelText('Fact kind')
+    click('Add filter')
+  }
+
+  it('offers greater and less only for a column with an order', async () => {
+    await addFilter()
+    expect(options()).toEqual(['equals', 'not_equals', 'contains', 'starts_with'])
+    set('Filter 1 column', 'version')
+    expect(options()).toContain('greater')
+    expect(options()).toContain('less')
+    set('Filter 1 column', 'cores')
+    expect(options()).toContain('greater')
+  })
+
+  it.each(['greater', 'less'])('falls back from %s on a column without an order', async (op) => {
+    await addFilter()
+    set('Filter 1 column', 'version')
+    set('Filter 1 operator', op)
+    set('Filter 1 column', 'cores')
+    expect(screen.getByLabelText('Filter 1 operator')).toHaveValue(op)
+    set('Filter 1 column', 'name')
+    expect(screen.getByLabelText('Filter 1 operator')).toHaveValue('equals')
+    await ask()
+    await screen.findByText('No devices matched')
+    expect(bodyOf(0)).toMatchObject({ filters: [{ column: 'name', op: 'equals', value: '' }] })
+  })
+
+  it('falls back when the column of the new kind has no order', async () => {
+    await addFilter()
+    set('Filter 1 column', 'version')
+    set('Filter 1 operator', 'less')
+    set('Fact kind', 'uptime')
+    expect(screen.getByLabelText('Filter 1 operator')).toHaveValue('equals')
+  })
+
+  it('says what a version looks like for greater and less on a version column', async () => {
+    await addFilter()
+    set('Filter 1 column', 'version')
+    expect(screen.queryByText(hint)).toBeNull()
+    set('Filter 1 operator', 'greater')
+    expect(screen.getByLabelText('Filter 1 value')).toHaveAccessibleDescription(hint)
+    set('Filter 1 column', 'cores')
+    expect(screen.queryByText(hint)).toBeNull()
+  })
+})
+
+describe('QueryView rows not compared', () => {
+  const unordered = 'their version or number has no order that is known'
+
+  it('gives the sum, and the count of each device', async () => {
+    serve(() =>
+      answer(
+        [
+          device('a', 'answered', { rows: [row], not_compared: 3 }),
+          device('b', 'answered', { observed_at: '2026-12-30T13:00:00Z', not_compared: 12 }),
+          device('c', 'partial', { reason: 'cut', not_compared: 1 }),
+          device('d', 'failed', { reason: 'it broke', not_compared: 2 }),
+          device('e', 'answered'),
+        ],
+        { summary: { not_compared: 18 } },
+      ),
+    )
+    renderView()
+    await ask()
+    expect(
+      await screen.findByText(`18 rows could not be compared: ${unordered}. They are not shown.`),
+    ).toBeInTheDocument()
+    expect(screen.getByRole('table', { name: 'Rows' })).toHaveTextContent('3 rows could not be compared')
+    const none = group('Answered, no matching rows')
+    const [b, e] = within(none).getAllByRole('listitem')
+    expect(b).toHaveTextContent(/no matching rows; 12 rows could not be compared · facts: 1h ago/)
+    expect(e).not.toHaveTextContent('compared')
+    expect(group('Partial')).toHaveTextContent('0 rows · cut · 1 row could not be compared · facts:')
+    expect(group('Failed')).toHaveTextContent('it broke · 2 rows could not be compared')
+    // Narrowing takes the devices that have rows.
+    expect(screen.getByRole('button', { name: 'Ask only this device' })).toBeInTheDocument()
+  })
+
+  it('says one row in the singular', async () => {
+    serve(() => answer([device('a', 'answered', { not_compared: 1 })], { summary: { not_compared: 1 } }))
+    renderView()
+    await ask()
+    expect(
+      await screen.findByText(`1 row could not be compared: ${unordered}. It is not shown.`),
+    ).toBeInTheDocument()
+    expect(group('Answered, no matching rows')).toHaveTextContent('no matching rows; 1 row could not be compared')
+  })
+
+  it.each([{}, { summary: { not_compared: 0 } }])('says nothing for %o', async (extra) => {
+    serve(() => answer([device('a', 'answered', { rows: [row] })], extra))
+    renderView()
+    await ask()
+    await screen.findByRole('table', { name: 'Rows' })
+    expect(screen.queryByText(/compared/)).toBeNull()
+  })
+})

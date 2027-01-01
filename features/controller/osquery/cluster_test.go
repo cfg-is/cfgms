@@ -405,7 +405,7 @@ func TestCluster_APeerThatIsDown(t *testing.T) {
 	assert.Equal(t, "osquery: the controller node that holds the connection of the device could not be asked", err.Error())
 
 	var device osquery.DeviceAnswer
-	device.SetLive(nil, err, time.Now())
+	device.SetLive(osquery.Question{}, nil, err, time.Now())
 	assert.Equal(t, osquery.DeviceFailed, device.Outcome)
 	assert.Equal(t, err.Error(), device.Reason)
 }
@@ -420,7 +420,7 @@ func TestCluster_NoPlaceForAQueryOnAnotherNode(t *testing.T) {
 
 	require.ErrorIs(t, err, osquery.ErrTooManyForwarded)
 	var device osquery.DeviceAnswer
-	device.SetLive(nil, err, time.Now())
+	device.SetLive(osquery.Question{}, nil, err, time.Now())
 	assert.Equal(t, osquery.DeviceFailed, device.Outcome)
 	assert.Equal(t, "too many live questions to devices of other controller nodes are running", device.Reason)
 }
