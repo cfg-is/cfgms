@@ -362,6 +362,7 @@ resources:
 // configured keep the original bare "status": "stored" response shape rather
 // than claiming a trackable record that does not exist.
 func TestHandleUpdateStewardConfig_NoCommandStore_FallsBackToBareStatus(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t) // commandStore is nil here
 
 	body := []byte(`
@@ -490,6 +491,7 @@ func TestHandleUpdateStewardConfig_SameTenantSubtree_Returns200(t *testing.T) {
 // must still be refused — API keys can never satisfy AssuranceStrong (they cannot
 // step up), so this must be a plain 403, not a step-up challenge.
 func TestHandleUpdateStewardConfig_APIKeyRefusedInsufficientAssurance(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewEphemeralTestKey(t, server, []string{"steward:write-config"}, "test-tenant", 5*time.Minute)
 

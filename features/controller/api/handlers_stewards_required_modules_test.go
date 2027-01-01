@@ -126,6 +126,7 @@ func TestHandleUpdateStewardConfig_RequiredModules_PendingInCache_Returns422(t *
 // the resolution dependencies, seeds the cache with the module in approved state,
 // and asserts that the cfg push proceeds normally.
 func TestHandleUpdateStewardConfig_RequiredModules_ApprovedInCache_Returns200(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	c, err := cache.New(t.TempDir() + "/module-cache")

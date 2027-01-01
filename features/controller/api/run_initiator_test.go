@@ -95,6 +95,7 @@ func (f *manualRunFixture) relayRunner(t *testing.T, username string) (*Principa
 // A workflow a script starts through the relay is recorded as a relay start and
 // carries the origin of the run whose grant the script holds, StartedAt included.
 func TestRelayStartedWorkflow_RecordsTheRelayAndTheParentOrigin(t *testing.T) {
+	t.Parallel()
 	f := newManualRunFixture(t)
 	f.srv.SetPrivilegeStore(f.cs)
 	f.engine.SetRunOriginCheck(f.srv.RunOriginLive)
@@ -120,6 +121,7 @@ func TestRelayStartedWorkflow_RecordsTheRelayAndTheParentOrigin(t *testing.T) {
 // The parent run's origin is revoked while the child runs: its next step does not
 // run.
 func TestRelayStartedWorkflow_StopsWhenTheParentOriginIsRevoked(t *testing.T) {
+	t.Parallel()
 	f := newManualRunFixture(t)
 	f.srv.SetPrivilegeStore(f.cs)
 	f.engine.SetRunOriginCheck(f.srv.RunOriginLive)

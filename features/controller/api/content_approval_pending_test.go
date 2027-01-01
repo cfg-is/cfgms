@@ -178,6 +178,7 @@ func (f *pendingFixture) seedChanged(t *testing.T) (old, changed *script.Version
 // [AC] First evaluation of a changed hash creates exactly one record and one email,
 // however many times it is evaluated; the run stays refused.
 func TestRecordPending_ChangedHashOneRecordOneEmail(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	old, changed := f.seedChanged(t)
 
@@ -209,6 +210,7 @@ func TestRecordPending_ChangedHashOneRecordOneEmail(t *testing.T) {
 
 // A version with no earlier approval is a first approval, not a change.
 func TestRecordPending_NoPriorApprovalCreatesNothing(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	first := f.publish(t, "echo one\n")
 	f.record(t, first)
@@ -218,6 +220,7 @@ func TestRecordPending_NoPriorApprovalCreatesNothing(t *testing.T) {
 
 // A decision that is not an approve-logic pending, or does not match the version, is not recorded.
 func TestRecordPending_RejectsUnsuitableDecisions(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	_, changed := f.seedChanged(t)
 	ctx := context.Background()
@@ -260,6 +263,7 @@ func TestRecordPending_RejectsUnsuitableDecisions(t *testing.T) {
 // [REQUIRED TEST] After the #5839 approval of the new hash the evaluator returns
 // approved and the pending record is cleared.
 func TestApproveScript_ClearsPendingAndEvaluatorApproves(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	_, changed := f.seedChanged(t)
 	f.record(t, changed)
@@ -281,6 +285,7 @@ func TestApproveScript_ClearsPendingAndEvaluatorApproves(t *testing.T) {
 // [REQUIRED TEST] The previous approval does not carry over to changed content, and
 // approving the new hash does not carry over to the next change.
 func TestPending_PreviousApprovalDoesNotCarryOver(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	old, changed := f.seedChanged(t)
 
@@ -301,6 +306,7 @@ func TestPending_PreviousApprovalDoesNotCarryOver(t *testing.T) {
 
 // [AC] A delivery failure, or no notifier at all, leaves the record and the refusal.
 func TestRecordPending_DeliveryFailureStillRefusesAndRecords(t *testing.T) {
+	t.Parallel()
 	t.Run("recipient rejected", func(t *testing.T) {
 		f := newPendingFixture(t)
 		f.smtp.rejectRcpt = true
@@ -333,6 +339,7 @@ func TestRecordPending_DeliveryFailureStillRefusesAndRecords(t *testing.T) {
 
 // [AC] The owner tenant's admins are mailed, not the run tenant's.
 func TestRecordPending_MailsOwnerAdminsNotRunTenantAdmins(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	_, changed := f.seedChanged(t)
 	d := f.record(t, changed)
@@ -347,6 +354,7 @@ func TestRecordPending_MailsOwnerAdminsNotRunTenantAdmins(t *testing.T) {
 
 // [REQUIRED TEST] The composed email contains none of the script content.
 func TestRecordPending_EmailCarriesNoScriptContent(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	old := f.publish(t, "export TOKEN="+pendingCanary+"-old\necho one\n")
 	f.approveStored(t, old)
@@ -370,6 +378,7 @@ func TestRecordPending_EmailCarriesNoScriptContent(t *testing.T) {
 
 // [REQUIRED TEST] CRLF in a script id cannot inject a header or a body line break.
 func TestRecordPending_CRLFInIdentifiersCannotInjectHeader(t *testing.T) {
+	t.Parallel()
 	evil := "x\r\nBcc: attacker@evil.example\r\nX-Injected: 1"
 	f := newPendingFixture(t)
 	pc := &PendingChange{TenantID: f.owner, ScriptID: evil, Version: "1.0.0\r\nBcc: v@evil.example",
@@ -406,6 +415,7 @@ func TestRecordPending_CRLFInIdentifiersCannotInjectHeader(t *testing.T) {
 // [REQUIRED TEST] Many new hashes produce at most the capped number of records and
 // emails per window, then one summary notice; a later window starts afresh.
 func TestRecordPending_FloodIsBoundedAndSummarised(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	old := f.publish(t, "echo base\n")
 	f.approveStored(t, old)
@@ -443,6 +453,7 @@ func TestRecordPending_FloodIsBoundedAndSummarised(t *testing.T) {
 // [REQUIRED TEST] Two server instances on one store send exactly one email for one
 // new hash.
 func TestRecordPending_TwoServersOneStoreSendOneEmail(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	second := setupTestServer(t)
 	seedTenantTree(t, second)
@@ -477,6 +488,7 @@ func TestRecordPending_TwoServersOneStoreSendOneEmail(t *testing.T) {
 // [AC] The pending list returns only the caller tenant's records, and the diff only
 // to a caller of the owner tenant.
 func TestListPending_OwnerTenantOnlyWithDiff(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	_, changed := f.seedChanged(t)
 	f.record(t, changed)
@@ -498,6 +510,7 @@ func TestListPending_OwnerTenantOnlyWithDiff(t *testing.T) {
 
 // The diff is only given for previous content that still matches what was approved.
 func TestListPending_DiffWithheldWhenPreviousContentNoLongerMatchesApproval(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	_, changed := f.seedChanged(t)
 	f.record(t, changed)
@@ -520,6 +533,7 @@ func TestListPending_DiffWithheldWhenPreviousContentNoLongerMatchesApproval(t *t
 
 // The list hides a record whose hash has since been approved, even if clearing failed.
 func TestListPending_HidesAlreadyApprovedRecord(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	_, changed := f.seedChanged(t)
 	f.record(t, changed)
@@ -531,6 +545,7 @@ func TestListPending_HidesAlreadyApprovedRecord(t *testing.T) {
 // [REQUIRED TEST] Listing pending changes and evaluating a script never create a
 // record or send mail.
 func TestListPendingAndEvaluate_NeverRecordOrMail(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	_, changed := f.seedChanged(t)
 
@@ -550,6 +565,7 @@ func TestListPendingAndEvaluate_NeverRecordOrMail(t *testing.T) {
 }
 
 func TestListPendingRoute_RequiresReadPermission(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	rec := httptest.NewRecorder()
 	f.server.router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, pendingPath, nil))
@@ -564,6 +580,7 @@ func TestListPendingRoute_RequiresReadPermission(t *testing.T) {
 }
 
 func TestListPending_UnavailableWithoutStore(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	f.server.contentApprovalStore = nil
 	req := withPrincipal(httptest.NewRequest(http.MethodGet, pendingPath, nil),
@@ -623,6 +640,7 @@ func TestUnifiedDiff_HugeInputStillProducesBoundedDiff(t *testing.T) {
 // A script whose header does not request pre-approval is pending for another
 // reason; it is not an approval awaiting a tap and records nothing.
 func TestRecordPending_ScriptNotRequestingPreapprovalRecordsNothing(t *testing.T) {
+	t.Parallel()
 	f := newPendingFixture(t)
 	old := f.publish(t, "echo one\n")
 	f.approveStored(t, old)

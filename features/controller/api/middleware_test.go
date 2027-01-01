@@ -466,6 +466,7 @@ func TestAuditAuthorizationDecision_SanitizesUserInput(t *testing.T) {
 // SanitizeFieldsRecursive is applied to ConditionalVars, recursing into nested
 // maps and slices to neutralise injected control characters.
 func TestAuditAuthorizationDecision_SanitizesNestedConditionalVars(t *testing.T) {
+	t.Parallel()
 	capLog := &auditCapturingLogger{}
 	server := setupTestServerWithLogger(t, capLog)
 
@@ -725,6 +726,7 @@ func TestMTLSAuth_NoMarker_FallsThrough(t *testing.T) {
 // TestMTLSAuth_ConflictingCredentials_Rejected verifies that presenting an admin cert AND
 // an API-key header together returns 400 CONFLICTING_CREDENTIALS (H2/L5).
 func TestMTLSAuth_ConflictingCredentials_Rejected(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	adminCert := makeSelfSignedAdminCert(t, server)
 	apiKeyStr := NewTestKey(t, server, []string{"steward:read"})
@@ -745,6 +747,7 @@ func TestMTLSAuth_ConflictingCredentials_Rejected(t *testing.T) {
 // TestMTLSAuth_ConflictingCredentials_BearerToken verifies that admin cert + Bearer token
 // also returns 400 CONFLICTING_CREDENTIALS.
 func TestMTLSAuth_ConflictingCredentials_BearerToken(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	adminCert := makeSelfSignedAdminCert(t, server)
 	apiKeyStr := NewTestKey(t, server, []string{"steward:read"})
@@ -895,6 +898,7 @@ func TestHasPermission_WildcardStringRejected(t *testing.T) {
 // TestMTLSAuth_AuditFields_CertAuth verifies that audit log entries from cert-auth
 // requests carry auth_method=cert and cert detail fields (H3).
 func TestMTLSAuth_AuditFields_CertAuth(t *testing.T) {
+	t.Parallel()
 	capLog := &auditCapturingLogger{}
 	server := setupTestServerWithLogger(t, capLog)
 	adminCert := makeSelfSignedAdminCert(t, server)
@@ -972,13 +976,7 @@ func setupTestServerWithCertMgr(t *testing.T, certManager *cert.Manager) *Server
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Close(closeCtx); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
-	})
+	closeServerWithTest(t, server)
 	return server
 }
 
@@ -1122,6 +1120,7 @@ func TestAuthMiddleware_SetsRootScope_CertAuth(t *testing.T) {
 // receives root scope (Issue #4316) — NewRootScope is reserved for a verified mTLS
 // admin certificate, which an API key is not, even for a key with no tenant set.
 func TestAuthMiddleware_APIKeyNeverRootScoped(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	apiKeyStr := NewTestKey(t, server, []string{"steward:read"})
 
@@ -1181,13 +1180,7 @@ func setupTestServerWithIsolationEngine(t *testing.T) *Server {
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Close(closeCtx); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
-	})
+	closeServerWithTest(t, server)
 
 	// Wire a real TenantIsolationEngine using the same audit manager.
 	// The engine uses default isolation rules (cross-tenant access denied by default).
@@ -1776,6 +1769,7 @@ func TestWebSessionCookie_Revoked_Returns401(t *testing.T) {
 // valid cfgms_session cookie, the header/mTLS credential wins and the cookie is
 // ignored entirely — not validated, not renewed, no Set-Cookie emitted.
 func TestWebSessionCookie_CoexistenceMatrix(t *testing.T) {
+	t.Parallel()
 	srv, mgr, _ := setupTestServerWithWebSession(t, time.Now)
 
 	webCookie := issueWebSession(t, srv, mgr, "alice", "tenant-a")
@@ -3182,6 +3176,7 @@ func (w *failingResponseWriter) Write([]byte) (int, error) { return 0, w.writeEr
 // so a truncated rejection response left no trace at all. They now share
 // encodeJSONBody with the success path, which logs at Error level.
 func TestResponseEncodeFailuresAreLogged(t *testing.T) {
+	t.Parallel()
 	writeErr := errors.New("client disconnected mid-response")
 
 	t.Run("writeErrorResponse", func(t *testing.T) {
@@ -3277,6 +3272,7 @@ func makeAdminCertWithAttrs(t *testing.T, serial int64, cn string, withRootScope
 // for a bound (non-disabled) account. Asserts that GlobalScope, RootScoped, TenantID, and
 // Permissions match the resolution rule in ADR-025 Amendment 3.
 func TestExtractAdminPrincipal_BoundAccount_CrossProduct(t *testing.T) {
+	t.Parallel()
 	type tc struct {
 		name               string
 		accountRootScope   bool
@@ -3478,6 +3474,7 @@ func TestUnboundAdminCert_PermissionGateNamesRecoveryPath(t *testing.T) {
 // deleting or disabling the bound account makes its certificate inert (ADR-025 Amendment
 // 3): the certificate is still chain-valid and unrevoked, yet it stops authorizing.
 func TestBoundAdminCert_DeletedOrDisabledAccountRendersCertInert(t *testing.T) {
+	t.Parallel()
 	createTenant := func(t *testing.T, server *Server, peer *x509.Certificate, id string) *httptest.ResponseRecorder {
 		t.Helper()
 		body, err := json.Marshal(map[string]string{"id": id, "parent_id": testRootTenantID})
@@ -3837,6 +3834,7 @@ func TestIsAuthorizedForTenant(t *testing.T) {
 // resolve to a principal at all. The cascade returns 500 (cert revoke failed) in that scenario, leaving
 // the account disabled-but-not-deleted — still fail-closed.
 func TestExtractAdminPrincipal_DeprovisioningCannotWidenBoundCert(t *testing.T) {
+	t.Parallel()
 	server, _ := setupCertBindingServer(t)
 
 	rec := postAccount(t, server, strongPrincipal(), AccountRequest{
@@ -3896,6 +3894,7 @@ func TestExtractAdminPrincipal_DeprovisioningCannotWidenBoundCert(t *testing.T) 
 // tenant-scoped admin holding account:create could then POST their own username and have
 // their own unrevoked certificate stop resolving to the account on the very next request.
 func TestExtractAdminPrincipal_AccountResetCannotWidenBoundCert(t *testing.T) {
+	t.Parallel()
 	server, _ := setupCertBindingServer(t)
 
 	rec := postAccount(t, server, strongPrincipal(), AccountRequest{
@@ -4034,6 +4033,7 @@ func TestRecordCertBindingUse_CoalescesRepeatedAuth(t *testing.T) {
 // principal — a revoked serial, an unbound serial, and a disabled
 // account — never trigger a durable store write. Asserted by counting StoreSecret calls.
 func TestRecordCertBindingUse_RejectedOrUnboundAuthProducesZeroWrites(t *testing.T) {
+	t.Parallel()
 	// assertZeroWrites gives any (incorrectly) spawned last-used-recording goroutine a
 	// brief window to run, then asserts — by count, not by the wait itself — that it
 	// produced no write. The wait only guards against a regression that schedules the
@@ -4500,6 +4500,7 @@ func TestWebSessionPhishingResistantRootScope_MayGrantCertificateExtension(t *te
 // byte-identical: a root-scope-marked certificate, an unmarked admin certificate, and a
 // revoked certificate all behave exactly as before.
 func TestCertificateAuthPath_UnchangedByAmendment4(t *testing.T) {
+	t.Parallel()
 	t.Run("root-scope-marked certificate", func(t *testing.T) {
 		server := setupTestServer(t)
 		peerCert := makeRootScopedAdminTestCert(t)
@@ -4776,6 +4777,7 @@ func newTenantRaisedPolicyStore(t *testing.T) *testAssurancePolicyStore {
 // reading the tenant's assurance policy must not drop a presence requirement raised only
 // through a policy override.
 func TestRequirePermission_AssurancePolicyReadError_FailsClosed(t *testing.T) {
+	t.Parallel()
 	require.NotContains(t, permissionAssurance, "test:tenant-raised")
 	server := setupTestServer(t)
 	server.tenantStore = newTestTenantStoreWithPath(map[string][]string{"root/child": {"root", "root/child"}})

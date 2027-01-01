@@ -255,6 +255,7 @@ func TestOsqueryCompleteness_SentinelMatchedByIdentityNotText(t *testing.T) {
 }
 
 func TestOsqueryCompleteness_LastSeenOnlyOnNotConnected(t *testing.T) {
+	t.Parallel()
 	hb := time.Date(2026, 11, 20, 8, 30, 0, 0, time.UTC)
 	otherHB := time.Date(2026, 11, 22, 9, 0, 0, 0, time.UTC)
 	disp := newRoutedOsqueryDispatcher([]string{"s-offline"},
@@ -501,6 +502,7 @@ func TestOsqueryCompleteness_RefusedTargetGetsNoCompletenessData(t *testing.T) {
 // A device that is out of reach stays in the answer: only deregistered and revoked
 // stewards leave the selection (Issue #7322).
 func TestOsqueryCompleteness_DevicesOutOfReachAreNotConnected(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	server.SetOsqueryDispatcher(stewardosquery.NewOsqueryHandler(nil))
 	seedTenantTree(t, server)

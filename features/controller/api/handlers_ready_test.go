@@ -38,6 +38,7 @@ func TestReadyEndpoint_503WhenNoStorage(t *testing.T) {
 // TestReadyEndpoint_200WhenStorageReady: with a storage-backed controller
 // service whose durable round-trip succeeds, /api/v1/ready returns 200 "ready".
 func TestReadyEndpoint_200WhenStorageReady(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	cfg := fleetStorage.DefaultConfig()

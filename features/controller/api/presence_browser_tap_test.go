@@ -59,6 +59,7 @@ func presenceGatedIDs(t *testing.T) []string {
 // cfg relay, provided the token is bound to the exact request. The test iterates
 // permissionAssurance, so a new presence-gated permission is covered automatically.
 func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *testing.T) {
+	t.Parallel()
 	const path = "/api/v1/test/presence-action"
 	adminCert := makeAdminTestCert(t, true)
 

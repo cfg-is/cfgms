@@ -127,6 +127,7 @@ func TestSecurityArchitectureDoc_PresenceTableNamesExemptRoutes(t *testing.T) {
 }
 
 func TestSecurityArchitectureDoc_PresenceTableNamesTapRoutes(t *testing.T) {
+	t.Parallel()
 	rows := presenceTableRows(t)
 	tapped := probePresenceTapRoutes(t)
 

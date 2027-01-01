@@ -84,6 +84,7 @@ func TestServer_SetReportsHandler_RegistersRoutes_PostConstruction(t *testing.T)
 // routes are live when SetRollbackManager is called after New() — the production wiring
 // order.  An unauthenticated request must return 401, not 404.
 func TestServer_SetRollbackManager_RegistersRoutes_PostConstruction(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	// Route must be absent before SetRollbackManager.
@@ -108,6 +109,7 @@ func TestServer_SetRollbackManager_RegistersRoutes_PostConstruction(t *testing.T
 // permission gate is applied to rollback routes when they are lazily registered.
 // A caller with a valid API key but without config:rollback permission must receive 403.
 func TestServer_SetRollbackManager_EnforcesPermissionGate(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	server.SetRollbackManager(newRollbackStack(t).manager)
 
@@ -202,6 +204,7 @@ func TestServer_SetTelemetryHandler_RegistersRBACGatedRoute(t *testing.T) {
 //	(2) After SetTerminalHandler wires a handler, the same authorized request reaches
 //	    the wired handler (sentinel returns 101 Switching Protocols).
 func TestServer_SetTerminalHandler_RegistersRBACGatedRoute(t *testing.T) {
+	t.Parallel()
 	const stewardID = "terminal-steward"
 	server := setupTestServer(t)
 

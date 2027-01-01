@@ -240,6 +240,7 @@ func versionStep(version string) workflow.Step { return delayStep("v"+version, t
 // with its origin, runs it in its own tenant at the pinned version, can neither edit it
 // nor its share, and cannot run it outside its scope.
 func TestWorkflowShare_ClientRunsSharedVersionButCannotEditOrLeaveScope(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.publishAndShare(t, mrMSP, "patch", "1.0.0", versionStep("1.0.0"))
 	f.store(t, mrMSP, "patch", "1.1.0", versionStep("1.1.0"))
@@ -348,6 +349,7 @@ func TestWorkflowShare_ClientRunsSharedVersionButCannotEditOrLeaveScope(t *testi
 // runs; only a published version can be shared; sharing again moves the pin. The owner
 // sees its share on its own entry.
 func TestWorkflowShare_PinnedVersionAndRepin(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.publishAndShare(t, mrMSP, "patch", "1.0.0", versionStep("1.0.0"))
 	f.store(t, mrMSP, "patch", "2.0.0", versionStep("2.0.0"))
@@ -406,6 +408,7 @@ func TestWorkflowShare_PinnedVersionAndRepin(t *testing.T) {
 // version, is refused with SHARED_VERSION_NOT_VERIFIED and a denied workflow.run, and
 // nothing starts.
 func TestWorkflowShare_RunRefusedWhenSharedVersionNoLongerVerifies(t *testing.T) {
+	t.Parallel()
 	cases := map[string]func(t *testing.T, f *shareFixture){
 		"signer's set-up revoked": func(t *testing.T, f *shareFixture) {
 			revokeSetUpOf(t, f.srv, f.publisher(t, mrMSP).username)
@@ -454,6 +457,7 @@ func TestWorkflowShare_RunRefusedWhenSharedVersionNoLongerVerifies(t *testing.T)
 // not share the name, a sibling or an unknown tenant answers like an unknown workflow; the
 // root tenant cannot share, so MSPs and clients see nothing of the root tenant.
 func TestWorkflowShare_IsolationMatrix(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.store(t, mrMSP, "unshared", "1.0.0")
 	f.publish(t, mrMSP, "unshared", "1.0.0")
@@ -540,6 +544,7 @@ func TestWorkflowShare_IsolationMatrix(t *testing.T) {
 // two sharing ancestors are ambiguous without origin (the body names both), and each is
 // runnable by origin.
 func TestWorkflowShare_OwnAndSharedSameNameAndTwoSharingAncestors(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.publishAndShare(t, mrMSP, "patch", "1.0.0", delayStep("msp-copy", time.Millisecond))
 	f.store(t, mrClient1, "patch", "5.0.0", delayStep("client-copy", time.Millisecond))
@@ -587,6 +592,7 @@ func TestWorkflowShare_OwnAndSharedSameNameAndTwoSharingAncestors(t *testing.T) 
 // resolves to. A lone sharing ancestor is used only when nobody from the target up to the
 // caller holds the name; origin names it otherwise.
 func TestWorkflowShare_TargetedRequestSeesSharesAboveTheCaller(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.publishAndShare(t, mrMSP, "root-wf", "1.0.0", delayStep("root-copy", time.Millisecond))
 	op := shareAdmin("client-operator", mrClient1)
@@ -624,6 +630,7 @@ func TestWorkflowShare_TargetedRequestSeesSharesAboveTheCaller(t *testing.T) {
 // A shared version's published script steps read and pin their scripts from the owner's
 // library while the devices stay in the run tenant.
 func TestWorkflowShare_SharedVersionReadsFromTheOwner(t *testing.T) {
+	t.Parallel()
 	t.Run("script steps", func(t *testing.T) {
 		f := newPublishedRunFixtureIn(t, publishClientTenant)
 		ctx := context.Background()
@@ -678,6 +685,7 @@ func TestWorkflowShare_SharedVersionReadsFromTheOwner(t *testing.T) {
 // to the client's own requests while no other holder takes the name (or with ?origin=
 // naming the former owner).
 func TestWorkflowShare_ExecutionVisibilityAndUnshare(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.publishAndShare(t, mrMSP, "slow", "1.0.0", delayStep("wait", 30*time.Second))
 	client := shareClient("client-user", mrClient1)
@@ -780,6 +788,7 @@ func (f *shareFixture) shareAudit(t *testing.T, tenantID string) []*business.Aud
 // workflow.share and workflow.unshare are recorded under the owner tenant with the actor,
 // workflow and version. A share or unshare that cannot be recorded changes nothing.
 func TestWorkflowShare_Audit(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.publishAndShare(t, mrMSP, "patch", "1.0.0")
 	require.Equal(t, http.StatusOK, f.do(t, http.MethodDelete, "/workflows/patch/share", shareAdmin("unsharer", mrMSP), nil).Code)
@@ -828,6 +837,7 @@ func TestWorkflowShare_Audit(t *testing.T) {
 // alone cannot share; unsharing needs no tap; an automation-grant credential reaches
 // neither route.
 func TestWorkflowShare_Permissions(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	f.publish(t, mrMSP, "patch", "1.0.0")
@@ -884,6 +894,7 @@ func TestWorkflowShare_AncestorsNearestFirst(t *testing.T) {
 // a share record of one cannot be run: a run calls each workflow at the version its
 // publication binds, and this one binds none.
 func TestWorkflowShare_VersionCallingOtherWorkflowsIsRefused(t *testing.T) {
+	t.Parallel()
 	cases := map[string]workflow.Workflow{
 		"workflow step": {Steps: []workflow.Step{{Name: "call", Type: workflow.StepTypeWorkflow,
 			WorkflowCall: &workflow.WorkflowCallConfig{WorkflowName: "child"}}}},
@@ -938,6 +949,7 @@ func TestWorkflowShare_VersionCallingOtherWorkflowsIsRefused(t *testing.T) {
 // An overwrite of the pinned version that is not exactly what was shared (saved again
 // without a Publication) is not shown or run as the shared version.
 func TestWorkflowShare_OverwrittenPinnedVersionIsNotShared(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.publishAndShare(t, mrMSP, "patch", "1.0.0", versionStep("1.0.0"))
 	rec := f.do(t, http.MethodPut, "/workflows/patch", shareAdmin("msp-writer", mrMSP), mustMarshal(CreateWorkflowRequest{
@@ -957,6 +969,7 @@ func TestWorkflowShare_OverwrittenPinnedVersionIsNotShared(t *testing.T) {
 // publication, signature or changelog, and nowhere the publisher's account ID. The
 // owner's own view keeps the publication.
 func TestWorkflowShare_DescendantViewCarriesNoOwnerRecords(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.publishAndShare(t, mrMSP, "patch", "1.0.0")
 	publisherID := f.publisher(t, mrMSP).accountID

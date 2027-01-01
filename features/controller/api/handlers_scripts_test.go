@@ -144,6 +144,7 @@ func TestHandleGetScriptLibraryItem_Found(t *testing.T) {
 
 // TestHandleGetScriptLibraryItem_NotFound verifies 404 for an unknown script ID.
 func TestHandleGetScriptLibraryItem_NotFound(t *testing.T) {
+	t.Parallel()
 	server, _ := setupScriptLibraryServer(t)
 	principal := runPrincipal("admin-caller", []string{"script:admin"}, "test-tenant")
 
@@ -197,6 +198,7 @@ func TestHandleGetScriptLibraryItem_LibraryReadFails_ServiceUnavailable(t *testi
 // library's 503 with no stored content or error text in the body; a script the same
 // library does not hold is a 404.
 func TestHandleGetScriptLibraryItem_DamagedRecordIs503_MissingIs404(t *testing.T) {
+	t.Parallel()
 	server, repo, store := setupTenantScriptLibraryServer(t)
 	principal := runPrincipal("admin-caller", []string{"script:admin"}, "tenant-a")
 	seedTenantLibraryScript(t, repo, "tenant-a", "deploy", "Deploy")
@@ -426,6 +428,7 @@ func scriptIDs(t *testing.T, rec *httptest.ResponseRecorder) []string {
 }
 
 func TestScriptLibrary_TenantScoped_ListAndGet(t *testing.T) {
+	t.Parallel()
 	server, repo, _ := setupTenantScriptLibraryServer(t)
 	seedTenantLibraryScript(t, repo, "tenant-a", "a-only", "A Only")
 	principalA := runPrincipal("admin-a", []string{"script:admin"}, "tenant-a")

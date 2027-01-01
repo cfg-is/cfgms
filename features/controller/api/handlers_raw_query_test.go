@@ -168,6 +168,7 @@ func TestRawQuery_AnswersOverRealStreams(t *testing.T) {
 const rawUptimeSent = "SELECT days , hours FROM uptime | uptime"
 
 func TestRawQuery_ATableOutsideTheSetIsRefused(t *testing.T) {
+	t.Parallel()
 	server, person := rawServer(t, "rq-outside", []string{"uptime"}, fqDevice("r-a", asMSPA, "linux"),
 		fqDevice("r-w", qaClient, "windows"), fqDevice("r-unknown", asMSPA, ""))
 	for name, c := range map[string]struct{ sql, reason string }{
@@ -507,6 +508,7 @@ func TestRawQuery_BadBodies(t *testing.T) {
 }
 
 func TestRawQuery_CountsForTheLimitAndTheAlarm(t *testing.T) {
+	t.Parallel()
 	server := askerServer(t)
 	server.fleetQuery = seededFleetQuery(fqDevice("r-a", asMSPA, "linux"), fqDevice("r-b", asMSPA, "linux"))
 	server.SetOsqueryDispatcher(silentDispatcher{t})
@@ -533,6 +535,7 @@ func TestRawQuery_CountsForTheLimitAndTheAlarm(t *testing.T) {
 }
 
 func TestRawQuery_KindsListTheRawTables(t *testing.T) {
+	t.Parallel()
 	server, person := rawServer(t, "rq-kinds", []string{"uptime", "npm_packages"})
 	askingRole(t, server, asMSPA, "rq-kinds-noraw", 200, false, "users")
 	both := fqPerson(t, server, "rq-kinds-both", asMSPA, "role-rq-kinds", "rq-kinds-noraw")

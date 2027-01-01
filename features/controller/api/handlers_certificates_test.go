@@ -90,13 +90,7 @@ func newCertTestServer(t *testing.T, storageManager *storageinterfaces.StorageMa
 	)
 	require.NoError(t, err)
 	server.SetStewardStore(storageManager.GetStewardStore())
-	t.Cleanup(func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Close(closeCtx); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
-	})
+	closeServerWithTest(t, server)
 
 	return server
 }
@@ -104,6 +98,7 @@ func newCertTestServer(t *testing.T, storageManager *storageinterfaces.StorageMa
 // TestHandleListCertificates_ReturnsRealData verifies the list endpoint returns
 // actual certificate data from the cert manager after a client cert has been issued.
 func TestHandleListCertificates_ReturnsRealData(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"certificate:list"})
 
@@ -181,6 +176,7 @@ func TestHandleListCertificates_EmptyStore_ReturnsEmptyList(t *testing.T) {
 // TestHandleListCertificates_WithStewardFilter_ReturnsStewardCert verifies the
 // ?steward_id= filter returns only certs matching that common name.
 func TestHandleListCertificates_WithStewardFilter_ReturnsStewardCert(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"certificate:list"})
 
@@ -238,6 +234,7 @@ func TestHandleListCertificates_WithStewardFilter_NoMatch_ReturnsEmpty(t *testin
 // TestHandleListCertificates_MultipleCerts_AllReturned verifies that all issued
 // non-CA certificates appear in the list response.
 func TestHandleListCertificates_MultipleCerts_AllReturned(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"certificate:list"})
 
@@ -362,13 +359,7 @@ func setupCertTestServerWithStewardStoreRoot(t *testing.T) (*Server, *cert.Manag
 	stewardStore := storageManager.GetStewardStore()
 	server.SetStewardStore(stewardStore)
 
-	t.Cleanup(func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Close(closeCtx); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
-	})
+	closeServerWithTest(t, server)
 
 	return server, certMgr, stewardStore, flatfileRoot
 }
@@ -377,6 +368,7 @@ func setupCertTestServerWithStewardStoreRoot(t *testing.T) (*Server, *cert.Manag
 // caller scoped to client-1 never sees a certificate belonging to a steward in
 // sibling tenant client-2.
 func TestHandleListCertificates_TenantScope_ExcludesSiblingTenant(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	// Register two stewards in sibling tenants.
@@ -445,6 +437,7 @@ func TestHandleListCertificates_TenantScope_ExcludesSiblingTenant(t *testing.T) 
 // scope decision has to resolve the certificate's recorded owner, not the caller's
 // query param.
 func TestHandleListCertificates_StewardFilter_TenantScope_ExcludesSiblingTenantByCommonName(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	require.NoError(t, stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -489,6 +482,7 @@ func TestHandleListCertificates_StewardFilter_TenantScope_ExcludesSiblingTenantB
 // own certificate when the common name diverges from the owning steward ID, and must
 // label it with the authoritative owner (ClientID) rather than the query param.
 func TestHandleListCertificates_StewardFilter_TenantScope_IncludesOwnTenantByCommonName(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	require.NoError(t, stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -530,6 +524,7 @@ func TestHandleListCertificates_StewardFilter_TenantScope_IncludesOwnTenantByCom
 // ClientID as StewardID. Without this, filterCertsByTenantScope would evaluate a
 // caller-supplied string.
 func TestHandleListCertificates_StewardFilter_TenantScope_DivergentCNNotOwnerLabelled(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"certificate:list"})
 
@@ -559,6 +554,7 @@ func TestHandleListCertificates_StewardFilter_TenantScope_DivergentCNNotOwnerLab
 // controller-internal certificate with no ClientID still appears in every caller's
 // list regardless of tenant scope.
 func TestHandleListCertificates_TenantScope_InternalCertVisibleToAll(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	// Generate a signing cert (no ClientID — controller-internal).
@@ -648,6 +644,7 @@ func TestHandleListCertificates_TenantScope_StewardNotInStore_CertKept(t *testin
 // verifies that unattributable certs also remain visible to an unscoped admin
 // (mTLS admin cert → TenantID ""), which never filters at all.
 func TestHandleListCertificates_TenantScope_StewardNotInStore_VisibleToUnscopedAdmin(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupCertTestServerWithStewardStore(t)
 
 	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
@@ -693,6 +690,7 @@ func TestHandleListCertificates_TenantScope_StewardNotInStore_VisibleToUnscopedA
 // request instead of degrading to no filtering at all. During a store outage the
 // endpoint must never fall back to returning every tenant's certificates.
 func TestHandleListCertificates_TenantScope_StoreFault_Returns500(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore, flatfileRoot := setupCertTestServerWithStewardStoreRoot(t)
 
 	// steward-client1 is in the caller's tenant; steward-client2 is in a sibling tenant.
@@ -757,6 +755,7 @@ func TestHandleListCertificates_TenantScope_StoreFault_Returns500(t *testing.T) 
 // store only when the storage provider supplies one, and a provider answering
 // CreateStewardStore with business.ErrNotSupported leaves it nil.
 func TestHandleListCertificates_TenantScope_NilStewardStore_Returns503(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	// Two stewards in sibling tenants, both with issued certs.
@@ -811,6 +810,7 @@ func TestHandleListCertificates_TenantScope_NilStewardStore_Returns503(t *testin
 // unscoped admin (mTLS admin cert → TenantID "") has no subtree to restrict to and
 // still receives the full list when no steward store is wired.
 func TestHandleListCertificates_TenantScope_NilStewardStore_UnscopedAdminStillListed(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupCertTestServerWithStewardStore(t)
 
 	issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
@@ -901,13 +901,7 @@ func setupRotationTestServerWith(t *testing.T, certMgr *cert.Manager) (*Server, 
 	)
 	require.NoError(t, err)
 	server.SetSigningRotationService(rotationSvc)
-	t.Cleanup(func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Close(closeCtx); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
-	})
+	closeServerWithTest(t, server)
 
 	return server, rotationSvc, auditMgr
 }
@@ -956,13 +950,7 @@ func TestHandleRotateSigningCertRequiresAdminCert(t *testing.T) {
 		)
 		require.NoError(t, err)
 		nilRBACServer.SetSigningRotationService(service.NewSigningRotationService(nil, logger))
-		t.Cleanup(func() {
-			closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			defer cancel()
-			if closeErr := nilRBACServer.Close(closeCtx); closeErr != nil {
-				t.Errorf("nilRBACServer.Close: %v", closeErr)
-			}
-		})
+		closeServerWithTest(t, nilRBACServer)
 
 		// A valid credential cannot compensate for a missing authorization service.
 		apiKey := NewTestKey(t, nilRBACServer, []string{"certificate:rotate"})
@@ -977,6 +965,7 @@ func TestHandleRotateSigningCertRequiresAdminCert(t *testing.T) {
 // TestHandleRotateSigningCert_AdminSuccess verifies that a valid mTLS admin principal
 // receives 200 with a RotationResult payload.
 func TestHandleRotateSigningCert_AdminSuccess(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupRotationTestServer(t)
 
 	issuedCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
@@ -1014,6 +1003,7 @@ func TestHandleRotateSigningCert_AdminSuccess(t *testing.T) {
 // overlap_days=0 in the request body is preserved (not defaulted to 7) and that
 // overlap_expires_at is empty for zero-day rotations.
 func TestHandleRotateSigningCert_ZeroOverlapPreserved(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupRotationTestServer(t)
 
 	issuedCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
@@ -1049,6 +1039,7 @@ func TestHandleRotateSigningCert_ZeroOverlapPreserved(t *testing.T) {
 // shifts the first's serial into RotatingSerial; the third without force is
 // then blocked by the in-progress guard; the fourth with force succeeds.
 func TestHandleRotateSigningCert_ForceBypassesInProgress(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupRotationTestServer(t)
 
 	issuedCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
@@ -1098,6 +1089,7 @@ func TestHandleRotateSigningCert_ForceBypassesInProgress(t *testing.T) {
 // TestHandleRotateSigningCert_NegativeOverlapRejected verifies that a negative
 // overlap_days value is rejected with a 400.
 func TestHandleRotateSigningCert_NegativeOverlapRejected(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupRotationTestServer(t)
 
 	issuedCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
@@ -1224,13 +1216,7 @@ func setupProvisionTestServer(t *testing.T) (*Server, *cert.Manager, string) {
 	// so the handler's new tenant check short-circuits on IsRoot() and never touches
 	// this store — attaching it changes nothing for them.
 	server.SetStewardStore(storageManager.GetStewardStore())
-	t.Cleanup(func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if closeErr := server.Close(closeCtx); closeErr != nil {
-			t.Errorf("server.Close: %v", closeErr)
-		}
-	})
+	closeServerWithTest(t, server)
 
 	return server, certMgr, certStoragePath
 }
@@ -1286,6 +1272,7 @@ func postProvision(server *Server, peer *x509.Certificate, body string) *httptes
 // TestHandleProvisionCertificate_NilService_Returns503 verifies the handler reports the
 // provisioning service as unavailable rather than panicking when it is not wired.
 func TestHandleProvisionCertificate_NilService_Returns503(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertTestServer(t) // certProvisioningService == nil
 	peer := newAdminPeerCert(t, server, certMgr)
 
@@ -1321,6 +1308,7 @@ func TestHandleProvisionCertificate_InvalidJSON_Returns400(t *testing.T) {
 // TestHandleProvisionCertificate_MissingStewardID_Returns400 verifies the required-field
 // check: a syntactically valid body with no steward_id is rejected with MISSING_STEWARD_ID.
 func TestHandleProvisionCertificate_MissingStewardID_Returns400(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupProvisionTestServer(t)
 	peer := newAdminPeerCert(t, server, certMgr)
 
@@ -1336,6 +1324,7 @@ func TestHandleProvisionCertificate_MissingStewardID_Returns400(t *testing.T) {
 // usable certificate/key/CA triple, and the issued cert recorded in the cert manager.
 // common_name is omitted so the steward_id default is exercised.
 func TestHandleProvisionCertificate_Success_Returns201(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupProvisionTestServer(t)
 	peer := newAdminPeerCert(t, server, certMgr)
 
@@ -1378,6 +1367,7 @@ func TestHandleProvisionCertificate_Success_Returns201(t *testing.T) {
 // required test for Issue #4346: a validity_days request above the ceiling is
 // refused with 400, not silently clamped down to the maximum.
 func TestHandleProvisionCertificate_ValidityDaysExceedsMaximum_Returns400(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupProvisionTestServer(t)
 	peer := newAdminPeerCert(t, server, certMgr)
 
@@ -1395,6 +1385,7 @@ func TestHandleProvisionCertificate_ValidityDaysExceedsMaximum_Returns400(t *tes
 // common_name is used instead of the steward_id default, while the organization is
 // always the steward certificate organization (Issue #4665).
 func TestHandleProvisionCertificate_ExplicitCommonName_Returns201(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupProvisionTestServer(t)
 	peer := newAdminPeerCert(t, server, certMgr)
 
@@ -1423,6 +1414,7 @@ func TestHandleProvisionCertificate_ExplicitCommonName_Returns201(t *testing.T) 
 // the same fault also makes the revocation list unreadable on some platforms, which
 // stops a routed request at authentication; that behaviour has its own test below.
 func TestHandleProvisionCertificate_ProvisioningFailure_Returns500(t *testing.T) {
+	t.Parallel()
 	server, _, certStoragePath := setupProvisionTestServer(t)
 
 	require.NoError(t, os.RemoveAll(certStoragePath))
@@ -1453,6 +1445,7 @@ func TestHandleProvisionCertificate_ProvisioningFailure_Returns500(t *testing.T)
 // fault is a directory in place of revocation.json: reading it fails on Linux, macOS
 // and Windows alike, whereas a missing path is treated as an empty list on Windows.
 func TestHandleProvisionCertificate_UnreadableRevocationList_Returns401(t *testing.T) {
+	t.Parallel()
 	server, certMgr, certStoragePath := setupProvisionTestServer(t)
 	peer := newAdminPeerCert(t, server, certMgr)
 
@@ -1500,6 +1493,7 @@ func TestHandleProvisionCertificate_TenantScope_SiblingTenant_Returns403(t *test
 // scoped to client-1 CAN provision a certificate for a steward registered under its
 // own tenant.
 func TestHandleProvisionCertificate_TenantScope_OwnTenant_Succeeds(t *testing.T) {
+	t.Parallel()
 	server, _, _ := setupProvisionTestServer(t)
 	require.NoError(t, server.stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
 		ID:       "steward-client1",
@@ -1546,6 +1540,7 @@ func TestHandleProvisionCertificate_TenantScope_UnknownSteward_Returns403(t *tes
 // that denying the unattributable case for tenant-scoped callers leaves new-device
 // onboarding available to a root/unscoped caller.
 func TestHandleProvisionCertificate_TenantScope_RootOnboardsNewSteward_Succeeds(t *testing.T) {
+	t.Parallel()
 	server, _, _ := setupProvisionTestServer(t)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/provision",
@@ -1616,6 +1611,7 @@ func TestHandleProvisionCertificate_TenantScope_SpoofedOrganization_Returns403(t
 // steward issues a certificate whose CommonName is the steward's own ID and whose
 // Organization is the steward marker the internal-delivery authorizer rejects.
 func TestHandleProvisionCertificate_TenantScope_SubjectComesFromRecord(t *testing.T) {
+	t.Parallel()
 	server, _, _ := setupProvisionTestServer(t)
 	require.NoError(t, server.stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
 		ID: "steward-client1-subject", TenantID: "client-1", Hostname: "h1", Platform: "linux", Arch: "amd64",
@@ -1716,6 +1712,7 @@ func TestProvisionFailureDetail_CoversEveryFailureCondition(t *testing.T) {
 // TestHandleGetCertificate_ReturnsRealData verifies the GET-one endpoint returns
 // CertificateInfo with the correct fields for a known serial number.
 func TestHandleGetCertificate_ReturnsRealData(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"certificate:get"})
 
@@ -1795,6 +1792,7 @@ func TestHandleGetCertificate_RequiresAuth(t *testing.T) {
 // TestHandleGetCertificate_TenantScope_OwnTenant_Visible verifies that a caller
 // scoped to client-1 can GET their own tenant's certificate.
 func TestHandleGetCertificate_TenantScope_OwnTenant_Visible(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	require.NoError(t, stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -1832,6 +1830,7 @@ func TestHandleGetCertificate_TenantScope_OwnTenant_Visible(t *testing.T) {
 // to client-2 — the endpoint must return 404 (not 200 or 403) to avoid disclosing
 // cross-tenant certificate existence.
 func TestHandleGetCertificate_TenantScope_SiblingTenant_Returns404(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	require.NoError(t, stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -1870,6 +1869,7 @@ func TestHandleGetCertificate_TenantScope_SiblingTenant_Returns404(t *testing.T)
 // ClientID must get 503 rather than the certificate. Returning it would disclose a
 // possibly cross-tenant serial, common name and expiry.
 func TestHandleGetCertificate_TenantScope_NilStewardStore_Returns503(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	require.NoError(t, stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -1916,6 +1916,7 @@ func TestHandleGetCertificate_TenantScope_NilStewardStore_Returns503(t *testing.
 // scope evaluation must fail the request closed instead of falling through to
 // returning the certificate.
 func TestHandleGetCertificate_TenantScope_StoreFault_Returns500(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore, flatfileRoot := setupCertTestServerWithStewardStoreRoot(t)
 
 	require.NoError(t, stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -1971,6 +1972,7 @@ func TestHandleGetCertificate_TenantScope_StoreFault_Returns500(t *testing.T) {
 // revocation: the response carries IsRevoked=true and the cert manager confirms
 // revocation via IsRevoked.
 func TestHandleRevokeCertificate_Success(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 
 	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
@@ -2019,6 +2021,7 @@ func TestHandleRevokeCertificate_Success(t *testing.T) {
 // returns true (Issue #3129 AC: "appears correctly in ListCertificates/
 // GetCertificateByCommonName output").
 func TestHandleRevokeCertificate_RevokedCertReportsCorrectly(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 
 	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
@@ -2079,6 +2082,7 @@ func TestHandleRevokeCertificate_RevokedCertReportsCorrectly(t *testing.T) {
 // revoking an unknown serial must return 404, not a 500 or silent success.
 // Uses a digit-only serial to pass path-parameter charset validation.
 func TestHandleRevokeCertificate_UnknownSerial_Returns404(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertTestServer(t)
 
 	adminCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
@@ -2105,6 +2109,7 @@ func TestHandleRevokeCertificate_UnknownSerial_Returns404(t *testing.T) {
 // TestHandleRevokeCertificate_NilCertManager_Returns503 verifies 503 when no cert
 // manager is configured. Uses a digit-only serial to pass path-parameter charset validation.
 func TestHandleRevokeCertificate_NilCertManager_Returns503(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertTestServer(t) // certMgr needed for admin cert only
 
 	// Replace server's cert manager with nil to trigger the guard.
@@ -2187,6 +2192,7 @@ func TestHandleRevokeCertificate_TenantScope_SiblingTenant_Returns404_AndDoesNot
 // to a steward in client-1. Calls the handler directly (same rationale as the
 // sibling-tenant test above).
 func TestHandleRevokeCertificate_TenantScope_OwnTenant_Succeeds(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	require.NoError(t, stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -2314,6 +2320,7 @@ func TestHandleRevokeCertificate_InternalCert_UnscopedAdminSucceeds(t *testing.T
 // belong to any tenant; allowing it would let one tenant silently kill another
 // tenant's steward.
 func TestHandleRevokeCertificate_TenantScope_StewardNotInStore_Returns404_AndDoesNotRevoke(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupCertTestServerWithStewardStore(t)
 
 	// Issue a cert for a steward that is NOT registered in the stewardStore.
@@ -2345,6 +2352,7 @@ func TestHandleRevokeCertificate_TenantScope_StewardNotInStore_Returns404_AndDoe
 // unscoped admin can still revoke a certificate whose steward has no durable
 // record — orphaned certs remain administratively revocable.
 func TestHandleRevokeCertificate_StewardNotInStore_UnscopedAdminSucceeds(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupCertTestServerWithStewardStore(t)
 
 	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
@@ -2375,6 +2383,7 @@ func TestHandleRevokeCertificate_StewardNotInStore_UnscopedAdminSucceeds(t *test
 // stays valid. The composition is reachable: server.go wires the store only when
 // the storage provider supplies one.
 func TestHandleRevokeCertificate_TenantScope_NilStewardStore_Returns503(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	require.NoError(t, stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -2539,6 +2548,7 @@ func TestCertificateHandlers_SucceedOnNonAuthoritativeNode(t *testing.T) {
 // certificate-lifecycle logic. Removing the gate must not have broken the
 // authoritative path either.
 func TestCertificateHandlers_SucceedOnAuthoritativeNode(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupRotationTestServer(t)
 	server.haManager = newAuthoritativeHAManager(t)
 
@@ -2556,6 +2566,7 @@ func TestCertificateHandlers_SucceedOnAuthoritativeNode(t *testing.T) {
 // issued_at, on both the unfiltered and ?steward_id= branches, and that a cert
 // whose steward has no record omits tenant_id.
 func TestHandleListCertificates_TenantAndIssuedAt_BothBranches(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 
 	require.NoError(t, stewardStore.RegisterSteward(context.Background(), &business.StewardRecord{
@@ -2632,6 +2643,7 @@ func TestHandleListCertificates_TenantAndIssuedAt_BothBranches(t *testing.T) {
 // provision writes one high-severity security audit entry naming the principal and
 // serial, with no private key or PEM.
 func TestHandleProvisionCertificate_RecordsAuditEvent(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupProvisionTestServer(t)
 	peer := newAdminPeerCert(t, server, certMgr)
 
@@ -2659,6 +2671,7 @@ func TestHandleProvisionCertificate_RecordsAuditEvent(t *testing.T) {
 // TestHandleProvisionCertificate_Failure_RecordsNoAuditEvent: a refused provision
 // writes no audit entry.
 func TestHandleProvisionCertificate_Failure_RecordsNoAuditEvent(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupProvisionTestServer(t)
 	peer := newAdminPeerCert(t, server, certMgr)
 
@@ -2671,6 +2684,7 @@ func TestHandleProvisionCertificate_Failure_RecordsNoAuditEvent(t *testing.T) {
 // one audit entry under the owning steward's tenant naming the principal and serial;
 // a revoke denied by tenant scope writes none.
 func TestHandleRevokeCertificate_RecordsAuditEvent(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 	ctx := context.Background()
 	for id, tenantID := range map[string]string{"steward-audit-c1": "client-1", "steward-audit-c2": "client-2"} {
@@ -2717,6 +2731,7 @@ func TestHandleRevokeCertificate_RecordsAuditEvent(t *testing.T) {
 // certificate store is unchanged and nothing is audited. The same request from a
 // principal with an ID issues a certificate and audits it under that principal.
 func TestHandleProvisionCertificate_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupProvisionTestServer(t)
 	before, err := certMgr.ListCertificates()
 	require.NoError(t, err)
@@ -2757,6 +2772,7 @@ func TestHandleProvisionCertificate_NoActor_Returns401(t *testing.T) {
 // made without a record of who made it. The same request from a principal with an ID
 // revokes the certificate and audits it.
 func TestHandleRevokeCertificate_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	server, certMgr, stewardStore := setupCertTestServerWithStewardStore(t)
 	ctx := context.Background()
 	require.NoError(t, stewardStore.RegisterSteward(ctx, &business.StewardRecord{
@@ -2857,6 +2873,7 @@ func addCertSteward(t *testing.T, server *Server, id string, status business.Ste
 }
 
 func TestHandleProvisionCertificate_StatusCheck(t *testing.T) {
+	t.Parallel()
 	const stewardID = "steward-status"
 	for _, change := range statusChanges {
 		for _, tc := range []struct {
@@ -2907,6 +2924,7 @@ func TestHandleProvisionCertificate_OtherTenantSameAnswer(t *testing.T) {
 }
 
 func TestHandleProvisionCertificate_RootProvisionsActiveSteward(t *testing.T) {
+	t.Parallel()
 	server, _, _ := setupProvisionTestServer(t)
 	addCertSteward(t, server, "steward-active", business.StewardStatusActive)
 
@@ -2916,6 +2934,7 @@ func TestHandleProvisionCertificate_RootProvisionsActiveSteward(t *testing.T) {
 }
 
 func TestHandleRevokeCertificate_AfterStatusChange(t *testing.T) {
+	t.Parallel()
 	server, certMgr, _ := setupProvisionTestServer(t)
 	addCertSteward(t, server, "steward-gone", business.StewardStatusActive)
 	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{CommonName: "steward-gone", ValidityDays: 1})

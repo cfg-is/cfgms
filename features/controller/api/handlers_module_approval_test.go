@@ -81,6 +81,7 @@ func moduleTestStrongPrincipal() *Principal {
 
 // TestHandleListModuleApprovals_ReturnsPending verifies that only pending bundles are returned.
 func TestHandleListModuleApprovals_ReturnsPending(t *testing.T) {
+	t.Parallel()
 	server, mc, _ := setupModuleApprovalServer(t)
 
 	// Store one pending and one approved bundle.
@@ -116,6 +117,7 @@ func TestHandleListModuleApprovals_ReturnsPending(t *testing.T) {
 
 // TestHandleListModuleApprovals_EmptyCache returns an empty pending list.
 func TestHandleListModuleApprovals_EmptyCache(t *testing.T) {
+	t.Parallel()
 	server, _, _ := setupModuleApprovalServer(t)
 
 	listKey := NewTestKey(t, server, []string{"module:list-approvals"})
@@ -193,6 +195,7 @@ func makeRejectRequest(t *testing.T, s *Server, addressParam string, principal *
 // TestHandleApproveModuleBundle_Success verifies that approving a pending bundle
 // transitions it to approved.
 func TestHandleApproveModuleBundle_Success(t *testing.T) {
+	t.Parallel()
 	server, mc, _ := setupModuleApprovalServer(t)
 
 	addr := makePendingBundle(t, mc, "cfgms", "hyperv", "0.2.1")
@@ -219,6 +222,7 @@ func TestHandleApproveModuleBundle_Success(t *testing.T) {
 // test fails (200 OK, bundle approved) against the pre-#4336 code, which had no
 // scope check at all beyond the module:approve permission grant.
 func TestHandleApproveModuleBundle_TenantScopedPrincipal_Refused(t *testing.T) {
+	t.Parallel()
 	server, mc, _ := setupModuleApprovalServer(t)
 
 	addr := makePendingBundle(t, mc, "cfgms", "hyperv", "0.2.1")
@@ -248,6 +252,7 @@ func TestHandleApproveModuleBundle_TenantScopedPrincipal_Refused(t *testing.T) {
 // TestHandleRejectModuleBundle_TenantScopedPrincipal_Refused mirrors
 // TestHandleApproveModuleBundle_TenantScopedPrincipal_Refused for the reject path.
 func TestHandleRejectModuleBundle_TenantScopedPrincipal_Refused(t *testing.T) {
+	t.Parallel()
 	server, mc, _ := setupModuleApprovalServer(t)
 
 	addr := makePendingBundle(t, mc, "cfgms", "hyperv", "0.2.1")
@@ -277,6 +282,7 @@ func TestHandleRejectModuleBundle_TenantScopedPrincipal_Refused(t *testing.T) {
 // TestHandleRejectModuleBundle_Success verifies that rejecting a pending bundle
 // transitions it to rejected.
 func TestHandleRejectModuleBundle_Success(t *testing.T) {
+	t.Parallel()
 	server, mc, _ := setupModuleApprovalServer(t)
 
 	addr := makePendingBundle(t, mc, "cfgms", "hyperv", "0.2.1")
@@ -298,6 +304,7 @@ func TestHandleRejectModuleBundle_Success(t *testing.T) {
 // TestHandleRejectModuleBundle_NonPending verifies that rejecting a non-pending
 // bundle returns an error, not a silent no-op.
 func TestHandleRejectModuleBundle_NonPending(t *testing.T) {
+	t.Parallel()
 	server, mc, _ := setupModuleApprovalServer(t)
 
 	// Store a bundle and approve it first.
@@ -644,6 +651,7 @@ func TestModuleBundleApprovalHandlers_BlockedOnNonAuthoritativeNodeWithoutShared
 // a real, deliberately authoritative *ha.Manager (SingleServerMode, the shape
 // every OSS single-controller install runs) must still reach the reviewer.
 func TestModuleBundleApprovalHandlers_SucceedOnAuthoritativeNode(t *testing.T) {
+	t.Parallel()
 	server, mc, _ := setupModuleApprovalServer(t)
 	server.haManager = newAuthoritativeHAManager(t)
 
@@ -714,6 +722,7 @@ func trustStoreFor(t *testing.T, name string, pub []byte) trust.TrustStore {
 }
 
 func TestHandleListModuleApprovals_SignatureValid(t *testing.T) {
+	t.Parallel()
 	sb := testutil.NewSignedBundle(t, testutil.BundleOptions{Publisher: "acme-corp", Name: "tool", Platforms: []string{"linux-amd64"}})
 	sigs := listApprovalSignatures(t, sb.Bundle, trustStoreFor(t, "acme-corp", sb.PublicKey))
 
@@ -726,6 +735,7 @@ func TestHandleListModuleApprovals_SignatureValid(t *testing.T) {
 }
 
 func TestHandleListModuleApprovals_SignatureInvalid(t *testing.T) {
+	t.Parallel()
 	sb := testutil.NewSignedBundle(t, testutil.BundleOptions{Publisher: "acme-corp", Name: "tool", Platforms: []string{"linux-amd64"}})
 	store := trustStoreFor(t, "acme-corp", sb.PublicKey)
 	bad := *sb.Bundle
@@ -742,6 +752,7 @@ func TestHandleListModuleApprovals_SignatureInvalid(t *testing.T) {
 }
 
 func TestHandleListModuleApprovals_SignatureUnverifiable(t *testing.T) {
+	t.Parallel()
 	sb := testutil.NewSignedBundle(t, testutil.BundleOptions{Publisher: "acme-corp", Name: "tool", Platforms: []string{"linux-amd64"}})
 	other := testutil.NewSignedBundle(t, testutil.BundleOptions{Publisher: "other-corp", Platforms: []string{"linux-amd64"}})
 
@@ -756,6 +767,7 @@ func TestHandleListModuleApprovals_SignatureUnverifiable(t *testing.T) {
 // [REQUIRED TEST] REST approve of a zero-signature entry returns a named error
 // and the status is unchanged.
 func TestHandleApproveModuleBundle_ZeroSignatures_NamedErrorStatusUnchanged(t *testing.T) {
+	t.Parallel()
 	server, mc, _ := setupModuleApprovalServer(t)
 	b := testutil.NewSignedBundle(t, testutil.BundleOptions{Publisher: "acme-corp", Name: "tool", Platforms: []string{"linux-amd64"}}).Bundle
 	b.Signatures = nil
@@ -781,6 +793,7 @@ func TestHandleApproveModuleBundle_ZeroSignatures_NamedErrorStatusUnchanged(t *t
 // scope-refusal body of approve and reject (Issue #5797), so the two handlers can share
 // one body without a behaviour change.
 func TestModuleBundleDecision_Characterization(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name       string
 		perm       string

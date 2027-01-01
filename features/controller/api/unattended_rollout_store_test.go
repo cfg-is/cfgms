@@ -110,6 +110,7 @@ func TestUnattendedRolloutUnreadableSettingIsErrorNotDefault(t *testing.T) {
 // unattended rollout namespace: unattended_rollout_store.go is the only one, and
 // no registered route addresses it.
 func TestUnattendedRolloutNamespaceOnlyStoreWrites(t *testing.T) {
+	t.Parallel()
 	srv := setupTestServer(t)
 	var routes []string
 	require.NoError(t, srv.router.Walk(func(r *mux.Route, _ *mux.Router, _ []*mux.Route) error {

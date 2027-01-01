@@ -24,6 +24,7 @@ import (
 // workflows gets the reason without names. The stored record keeps the names, and no
 // answer carries the fire history.
 func TestTriggerAnswers_OneRuleForCalledWorkflowNames(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
 	legacy := newSharePublisher(t, f.server, tsMSPA, "ts-legacy-publisher")
@@ -101,6 +102,7 @@ func TestTriggerAnswers_OneRuleForCalledWorkflowNames(t *testing.T) {
 // the list and the read carry it only for a caller that may be named the called
 // workflows. The reason stays, and the stored record keeps the detail.
 func TestTriggerAnswers_ErrorDetailFollowsTheNameRule(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	vw := publishTestWorkflow("1.0.0")
 	vw.Steps = []workflow.Step{{Name: "tell-payroll", Type: workflow.StepTypeNotify}}

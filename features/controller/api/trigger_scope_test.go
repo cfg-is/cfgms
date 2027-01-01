@@ -52,6 +52,7 @@ func setupReasonOf(t *testing.T, err error) string {
 // TestTriggerScope_SetupMatrix: who may set up which scope, and that every unavailable
 // tenant gets the same answer.
 func TestTriggerScope_SetupMatrix(t *testing.T) {
+	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.addSuspendedClient3(t)
 	f.publish(t, "1.0.0", false)
@@ -112,6 +113,7 @@ func TestTriggerScope_SetupMatrix(t *testing.T) {
 // TestTriggerScope_TenantIDMustMatchExactly: a case, space or path variant of a tenant id
 // gets the same answer as an unknown tenant.
 func TestTriggerScope_TenantIDMustMatchExactly(t *testing.T) {
+	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)

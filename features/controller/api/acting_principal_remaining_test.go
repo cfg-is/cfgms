@@ -147,6 +147,7 @@ func TestHandleMintEnrolmentToken_NoActor_Returns401(t *testing.T) {
 // ---- handleApproveCredentialRequest --------------------------------------------------
 
 func TestHandleApproveCredentialRequest_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	const tenantID = "approve-tenant"
 	lodged := lodgeTestCredentialRequest(t, server, tenantID)

@@ -48,6 +48,7 @@ func assertNoMarker(t *testing.T, certificatePEM string) {
 
 // The certificate that a route signs for a request holds no marker of the request.
 func TestSignedRequests_TakeNoMarkerFromTheRequest(t *testing.T) {
+	t.Parallel()
 	t.Run("registration of a steward", func(t *testing.T) {
 		tokens := newTestRegistrationStore(t)
 		server, _ := newHandleRegisterServer(t, tokens, newTestCertManager(t))

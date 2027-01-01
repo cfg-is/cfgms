@@ -182,6 +182,7 @@ func certifiedRootScopeApprover(id string) *Principal {
 // ---- happy path ---------------------------------------------------------------------
 
 func TestRenewCredential_Success(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-tenant", "renew-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 
@@ -220,6 +221,7 @@ func TestRenewCredential_Success(t *testing.T) {
 // handshake, proving the check is real rather than vacuously always-true. This must
 // succeed (renew the credential) before the fix and be refused after.
 func TestRenewCredential_TenantScope_MismatchRejected(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-tenant", "renew-mismatch-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 	presented := withNotAfter(fx.oldCert, time.Now().UTC().Add(10*24*time.Hour))
@@ -258,6 +260,7 @@ func TestRenewCredential_TenantScope_MismatchRejected(t *testing.T) {
 // #4316): a request reaching the handler with no TenantScope ever established is
 // refused, never treated as unrestricted root access.
 func TestRenewCredential_UnsetScope_Returns403(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-tenant", "renew-unset-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 	presented := withNotAfter(fx.oldCert, time.Now().UTC().Add(10*24*time.Hour))
@@ -286,6 +289,7 @@ func TestRenewCredential_UnsetScope_Returns403(t *testing.T) {
 // ---- renewal window -----------------------------------------------------------------
 
 func TestRenewCredential_RefusedOutsideRenewalWindow(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-window-tenant", "renew-window-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 
@@ -302,6 +306,7 @@ func TestRenewCredential_RefusedOutsideRenewalWindow(t *testing.T) {
 }
 
 func TestRenewCredential_RefusedForAlreadyExpiredCertificate(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-expired-tenant", "renew-expired-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 
@@ -323,6 +328,7 @@ func TestRenewCredential_RefusedForAlreadyExpiredCertificate(t *testing.T) {
 // constructing a Principal (middleware.go) — so the whole request is rejected as
 // unauthenticated, never reaching the renewal handler's own logic.
 func TestRenewCredential_RefusedForRevokedSerial(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-revoked-tenant", "renew-revoked-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 
@@ -342,6 +348,7 @@ func TestRenewCredential_RefusedForRevokedSerial(t *testing.T) {
 // "admin absent" combinations are asserted as outright authentication failures: no
 // certificate is ever minted for them, which is the strongest form of "never widened".
 func TestRenewCredential_MarkerSetNeverWidened(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name           string
 		slug           string
@@ -403,6 +410,7 @@ func TestRenewCredential_MarkerSetNeverWidened(t *testing.T) {
 // at decode time (DisallowUnknownFields), and the account the renewal actually binds
 // to is always exactly the presented certificate's own bound account.
 func TestRenewCredential_RequestNamingAccountIsRefused(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fxA := issueRenewableCredential(t, server, "renew-named-a", "renew-named-owner-a", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 	_ = issueRenewableCredential(t, server, "renew-named-b", "renew-named-owner-b", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
@@ -457,6 +465,7 @@ func TestRenewCredential_NoAccountBindingRefused(t *testing.T) {
 // ---- [REQUIRED TEST] old serial revoked+unbound; failure mid-sequence keeps a working credential --
 
 func TestRenewCredential_OldSerialRevokedAndUnbound_ExactlyOneLiveCertificate(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-cleanup-tenant", "renew-cleanup-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 
@@ -481,6 +490,7 @@ func TestRenewCredential_OldSerialRevokedAndUnbound_ExactlyOneLiveCertificate(t 
 // newly-signed certificate fails. The host must still hold a working credential
 // afterward — its old, still-valid certificate — never zero.
 func TestRenewCredential_BindFailureLeavesOldCredentialWorking(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-bindfail-tenant", "renew-bindfail-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 
@@ -528,6 +538,7 @@ func TestRenewCredential_BindFailureLeavesOldCredentialWorking(t *testing.T) {
 // ---- [REQUIRED TEST] disabling the bound account blocks renewal and authentication --
 
 func TestRenewCredential_DisablingAccountBlocksRenewalAndAuthentication(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-disable-tenant", "renew-disable-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 
@@ -551,6 +562,7 @@ func TestRenewCredential_DisablingAccountBlocksRenewalAndAuthentication(t *testi
 // ---- [REQUIRED TEST] fresh keypair required; reusing the old public key refused ----
 
 func TestRenewCredential_ReusingOldPublicKeyIsRefused(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-reuse-tenant", "renew-reuse-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 
@@ -578,6 +590,7 @@ func TestRenewCredential_ReusingOldPublicKeyIsRefused(t *testing.T) {
 // ---- human-approval date survives renewal ------------------------------------------
 
 func TestRenewCredential_HumanApprovedAtSurvivesRenewal(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-approved-at-tenant", "renew-approved-at-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 
@@ -601,6 +614,7 @@ func TestRenewCredential_HumanApprovedAtSurvivesRenewal(t *testing.T) {
 // ---- authentication must be the certificate itself, never API key or session ------
 
 func TestRenewCredential_APIKeyCannotAuthenticate(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	_ = issueRenewableCredential(t, server, "renew-apikey-tenant", "renew-apikey-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 
@@ -649,6 +663,7 @@ func TestRenewCredential_SucceedsOnNonAuthoritativeNode(t *testing.T) {
 // TestRenewCredential_SucceedsOnAuthoritativeNode is the mirror case: the always-
 // authoritative single-server deployment must reach the same renewal logic unchanged.
 func TestRenewCredential_SucceedsOnAuthoritativeNode(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-authoritative-tenant", "renew-authoritative-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 	presented := withNotAfter(fx.oldCert, time.Now().UTC().Add(10*24*time.Hour))
@@ -663,6 +678,7 @@ func TestRenewCredential_SucceedsOnAuthoritativeNode(t *testing.T) {
 // ---- audit --------------------------------------------------------------------------
 
 func TestRenewCredential_AuditEvent(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	fx := issueRenewableCredential(t, server, "renew-audit-tenant", "renew-audit-owner", ApproveCredentialRequestBody{GrantAdminMarker: true}, nil)
 	presented := withNotAfter(fx.oldCert, time.Now().UTC().Add(10*24*time.Hour))
@@ -691,6 +707,7 @@ func TestRenewCredential_AuditEvent(t *testing.T) {
 // account renews its certificate: the new serial is bound to the same account, the old
 // serial is revoked and the new certificate carries exactly the presented one's markers.
 func TestRenewCredential_FlaggedRootAgentKeepsItsMarkers(t *testing.T) {
+	t.Parallel()
 	server := setupRenewalTestServer(t)
 	agent := storeRootAccount(t, server, "renew-root-agent", true)
 	fx := issueRenewableCredentialOnto(t, server, testRootTenantID, agent.ID, agent.Username,

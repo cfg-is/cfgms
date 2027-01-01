@@ -36,6 +36,7 @@ func rotateCertReq(t *testing.T, server *Server, principal *Principal, username,
 // TestHandleCertRotation_FullSuccess verifies the happy path: bind new cert, revoke old cert,
 // remove old binding — exactly one live certificate remains.
 func TestHandleCertRotation_FullSuccess(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 
@@ -73,6 +74,7 @@ func TestHandleCertRotation_FullSuccess(t *testing.T) {
 // After the simulated interrupt, both certificates are live. A repeated call to
 // handleRotateCert must converge to exactly one live certificate without error.
 func TestHandleCertRotation_InterruptedThenResumed(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 
@@ -127,6 +129,7 @@ func TestHandleCertRotation_InterruptedThenResumed(t *testing.T) {
 // TestHandleCertRotation_IdempotentRetry verifies that repeating a fully-completed rotation
 // returns 200 OK with no error, no duplicate binding, and no re-revocation side-effects.
 func TestHandleCertRotation_IdempotentRetry(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 
@@ -173,6 +176,7 @@ func TestHandleCertRotation_IdempotentRetry(t *testing.T) {
 // TestHandleCertRotation_OldBindingNotFound verifies that rotating a serial that is
 // not bound to the account (and new serial also not bound) returns 404.
 func TestHandleCertRotation_OldBindingNotFound(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 
@@ -187,6 +191,7 @@ func TestHandleCertRotation_OldBindingNotFound(t *testing.T) {
 
 // TestHandleCertRotation_SameSerialRejected verifies that rotating to the same serial is rejected.
 func TestHandleCertRotation_SameSerialRejected(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 
@@ -203,6 +208,7 @@ func TestHandleCertRotation_SameSerialRejected(t *testing.T) {
 // TestHandleCertRotation_NewSerialCrossAccountConflict verifies that rotating to a new
 // serial that is already bound to a different account returns 409.
 func TestHandleCertRotation_NewSerialCrossAccountConflict(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	createTestAccount(t, server, "bob")
@@ -266,6 +272,7 @@ func TestHandleCertRotation_SucceedsOnNonAuthoritativeNode(t *testing.T) {
 
 // TestHandleCertRotation_AccountNotFound verifies 404 when the account does not exist.
 func TestHandleCertRotation_AccountNotFound(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 
 	oldSerial := provisionTestClientCert(t, certMgr, "ghost-old")

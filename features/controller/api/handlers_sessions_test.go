@@ -431,6 +431,7 @@ func TestHandleSessionRevoke_CrossTenantDenied(t *testing.T) {
 // TestHandleSessionRevoke_InTenantSucceeds verifies that a scoped admin can revoke
 // a session in their own tenant (positive path for tenant-scoped revoke).
 func TestHandleSessionRevoke_InTenantSucceeds(t *testing.T) {
+	t.Parallel()
 	srv, mgr, _ := setupTestServerWithSession(t)
 	ctx := context.Background()
 
@@ -994,6 +995,7 @@ func TestCrossChannelValidation_InMemoryCachePath(t *testing.T) {
 // loads sessions from the durable store and rejects sessions from the other channel
 // (Issue #3310 REQUIRED TEST).
 func TestCrossChannelValidation_PostRestartStoreRehydrationPath(t *testing.T) {
+	t.Parallel()
 	cliCfg := session.Config{
 		IdleTimeout:     5 * time.Minute,
 		AbsoluteTimeout: 1 * time.Hour,

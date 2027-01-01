@@ -106,6 +106,7 @@ func (e *mspSenderEnv) stored(t *testing.T, mspID string) (*MSPEmailSender, stri
 }
 
 func TestMSPEmailSender_PermissionGate(t *testing.T) {
+	t.Parallel()
 	env := newMSPSenderEnv(t)
 
 	t.Run("an implicit admin of the MSP reaches every route", func(t *testing.T) {
@@ -157,6 +158,7 @@ func TestMSPEmailSender_BelowStrongAssuranceRefused(t *testing.T) {
 }
 
 func TestMSPEmailSender_SetReadReplaceRemove(t *testing.T) {
+	t.Parallel()
 	env := newMSPSenderEnv(t)
 	admin := mspSenderAdmin("msp-a")
 
@@ -219,6 +221,7 @@ func TestMSPEmailSender_SetReadReplaceRemove(t *testing.T) {
 }
 
 func TestMSPEmailSender_TenantIsolation(t *testing.T) {
+	t.Parallel()
 	env := newMSPSenderEnv(t)
 	adminA := mspSenderAdmin("msp-a")
 	adminB := mspSenderAdmin("msp-b")
@@ -253,6 +256,7 @@ func TestMSPEmailSender_TenantIsolation(t *testing.T) {
 }
 
 func TestMSPEmailSender_RootScopedCaller(t *testing.T) {
+	t.Parallel()
 	env := newMSPSenderEnv(t)
 	ctx := context.Background()
 	root := rootScopedPrincipal("root-op-1")
@@ -297,6 +301,7 @@ func TestMSPEmailSender_RootScopedCaller(t *testing.T) {
 }
 
 func TestMSPEmailSender_InvalidBodiesStoreNothing(t *testing.T) {
+	t.Parallel()
 	env := newMSPSenderEnv(t)
 	admin := mspSenderAdmin("msp-a")
 
@@ -355,6 +360,7 @@ func TestMSPEmailSender_Unwired(t *testing.T) {
 }
 
 func TestMSPEmailSender_AuditAndLogsCarryNoSecret(t *testing.T) {
+	t.Parallel()
 	env := newMSPSenderEnv(t)
 	admin := mspSenderAdmin("msp-a")
 
@@ -396,6 +402,7 @@ func TestMSPEmailSender_AuditAndLogsCarryNoSecret(t *testing.T) {
 }
 
 func TestMSPEmailSender_ConcurrentWritesStayConsistent(t *testing.T) {
+	t.Parallel()
 	env := newMSPSenderEnv(t)
 	admin := mspSenderAdmin("msp-a")
 	var wg sync.WaitGroup
@@ -785,6 +792,7 @@ func TestMSPEmailSenderTest_AuditNamesPrincipalAndMSPOnly(t *testing.T) {
 // complete (the MSP's own scope, a valid body): the same request from an authenticated
 // principal stores the sender, and the stored password names that principal.
 func TestMSPEmailSender_PutNoActor_Returns401AndStoresNothing(t *testing.T) {
+	t.Parallel()
 	env := newMSPSenderEnv(t)
 
 	put := func(p *Principal) *httptest.ResponseRecorder {
@@ -832,6 +840,7 @@ func (e *mspSenderEnv) mspSenderDirect(handler http.HandlerFunc, method, path st
 // removing the MSP sender is refused with 401, the record and password stay stored and
 // nothing is audited. The same request from an authenticated principal removes it.
 func TestDeleteMSPEmailSender_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	env := newMSPSenderEnv(t)
 	admin := mspSenderAdmin("msp-a")
 	require.Equal(t, http.StatusOK, env.do(t, admin, http.MethodPut, "msp-a", mspSenderBody(nil)).Code)

@@ -67,6 +67,7 @@ func attention(v string) url.Values { return url.Values{"attention": {v}} }
 // and records why, the mark stays when error_handling then stops the schedule, and it goes
 // when the same version is back.
 func TestTriggerMissingVersion_IsMarkedUntilItIsBack(t *testing.T) {
+	t.Parallel()
 	for name, others := range map[string][]string{"the workflow is deleted": nil, "only the version is deleted": {"2.0.0"}} {
 		t.Run(name, func(t *testing.T) {
 			f := newTriggerFireFixture(t)
@@ -127,6 +128,7 @@ func TestTriggerMissingVersion_IsMarkedUntilItIsBack(t *testing.T) {
 
 // The page is cut after the filter, so a limit never hides a marked trigger behind others.
 func TestTriggerMissingVersion_PageIsCutAfterTheFilter(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	f.publishVersion(t, delayVersion("2.0.0", "v2-step"))
@@ -149,6 +151,7 @@ func TestTriggerMissingVersion_PageIsCutAfterTheFilter(t *testing.T) {
 // any lists each trigger that shows something to look at, also one whose pinned version is
 // stored and not published, which has no marker. The page is cut after the filter.
 func TestTriggerAttentionAny_ListsAPinnedVersionThatIsNotPublished(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	f.publishVersion(t, delayVersion("2.0.0", "v2-step"))
@@ -183,6 +186,7 @@ func TestTriggerAttentionAny_ListsAPinnedVersionThatIsNotPublished(t *testing.T)
 // A store that cannot be read says nothing about the version: the trigger is not marked, a
 // fire is refused because the check could not be made, and nothing is stopped.
 func TestTriggerMissingVersion_AFailedReadIsNotMissing(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -214,6 +218,7 @@ func TestTriggerMissingVersion_AFailedReadIsNotMissing(t *testing.T) {
 // trigger is not marked, each scheduled fire is refused because the check could not be made,
 // and the schedule is not stopped. Setting the trigger to another version ends it.
 func TestTriggerMissingVersion_ARecordThatDoesNotDecodeKeepsTheSchedule(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	f.publishVersion(t, delayVersion("2.0.0", "v2-step"))
@@ -257,6 +262,7 @@ func (s workflowReadFails) GetConfig(ctx context.Context, key *cfgconfig.ConfigK
 
 // A trigger of a library script is marked when the script version it pins is deleted.
 func TestTriggerMissingVersion_ScriptTrigger(t *testing.T) {
+	t.Parallel()
 	f := newRWTriggers(t)
 	tr := f.created(t, map[string]interface{}{
 		"name": "nightly-probe", "type": "schedule", "variables": storedInputs(),
@@ -286,6 +292,7 @@ func TestTriggerMissingVersion_ScriptTrigger(t *testing.T) {
 // A trigger of a library script says why it finds no version to run when a second library of
 // its tenant's chain holds the script id, and a library that cannot be read marks nothing.
 func TestTriggerMissingVersion_ScriptTriggerSaysWhy(t *testing.T) {
+	t.Parallel()
 	schedule := func(f *rwTriggers) *trigger.Trigger {
 		return f.created(t, map[string]interface{}{
 			"name": "nightly-probe", "type": "schedule", "variables": storedInputs(),
@@ -316,6 +323,7 @@ func TestTriggerMissingVersion_ScriptTriggerSaysWhy(t *testing.T) {
 // A set-up that pins a workflow name no store can hold is refused as not found, not answered
 // as a failure of the store.
 func TestTriggerMissingVersion_SetupWithANameNoStoreCanHold(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
 	for _, name := range []string{"a/b", "a:b", "wf.", "CON", "wf ", strings.Repeat("w", 300)} {
@@ -331,6 +339,7 @@ func TestTriggerMissingVersion_SetupWithANameNoStoreCanHold(t *testing.T) {
 // verifies: the fire is refused because the check could not be made, and error_handling does
 // not stop the schedule for it.
 func TestTriggerMissingVersion_ASignerThatCannotBeReadStopsNothing(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)

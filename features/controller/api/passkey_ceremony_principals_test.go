@@ -167,6 +167,7 @@ func pcpStewardCert(t *testing.T) *x509.Certificate {
 // built in-process by the relay handler and never authenticates on the REST router, so its
 // refusal is proven by the hasPermission table test.
 func TestPasskeyCeremonyPrincipals_MachinePrincipalsAreRefusedAtBegin(t *testing.T) {
+	t.Parallel()
 	type machine struct {
 		name       string
 		srv        *Server
@@ -248,6 +249,7 @@ func TestPasskeyCeremonyPrincipals_MachinePrincipalsAreRefusedAtBegin(t *testing
 // cannot give either ceremony ID to an API key, an account (create and update) or an
 // automation grant: each is refused and nothing is stored.
 func TestPasskeyCeremonyPrincipals_NoGrantPathForTheCeremonyIDs(t *testing.T) {
+	t.Parallel()
 	for _, id := range pcpCeremonyIDs {
 		t.Run("api key/"+id, func(t *testing.T) {
 			s := setupTestServer(t)
@@ -360,6 +362,7 @@ func pcpRouterTap(t *testing.T, f *enfFixture, bearerToken string) (begin, finis
 // token can be minted: the handler answers 409 NO_CREDENTIALS and the session resting on the
 // credential is itself revoked on its next request.
 func TestPasskeyCeremonyPrincipals_SoftwareAuthenticatorPolicyIsUnchanged(t *testing.T) {
+	t.Parallel()
 	t.Run("both switches on: tap succeeds and is marked", func(t *testing.T) {
 		f := newEnfFixture(t, true, false)
 		f.edit(t, func(a *account) { a.Permissions = nil })
@@ -446,6 +449,7 @@ func TestPasskeyCeremonyPrincipals_RootAgentKeepsItsFixedList(t *testing.T) {
 // answers 200 with a challenge; without one the handler is reached and answers 409
 // NO_CREDENTIALS. A 403 would mean the ceremony permission was refused to the principal.
 func TestPasskeyCeremonyPrincipals_BoundAdminCertificateReachesPresenceBegin(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	action, err := json.Marshal(agentModuleApproveAction)
 	require.NoError(t, err)

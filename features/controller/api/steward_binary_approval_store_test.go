@@ -194,6 +194,7 @@ func TestApprovalStoreFailsClosedWhenUnset(t *testing.T) {
 // approval namespace: steward_binary_approval_store.go is the only file that names
 // it, no registered route addresses it, and the store writes to it.
 func TestStewardBinaryApprovalNamespace_OnlyStoreWrites(t *testing.T) {
+	t.Parallel()
 	srv := setupTestServer(t)
 	var routes []string
 	require.NoError(t, srv.router.Walk(func(r *mux.Route, _ *mux.Router, _ []*mux.Route) error {

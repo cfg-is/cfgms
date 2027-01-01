@@ -430,6 +430,7 @@ func errorCodeFromResponse(t *testing.T, rec *httptest.ResponseRecorder) string 
 // client-supplied ID would let a caller reserve IDs in another tenant's naming space
 // (Issue #3140).
 func TestHandleCreateRole_IgnoresClientSuppliedID(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	body, err := json.Marshal(RoleInfo{ID: "client-2.squatted", Name: "My Role", TenantID: "client-1"})
@@ -699,6 +700,7 @@ func TestHandleGetPermission_UnknownID_Returns404(t *testing.T) {
 // TestHandleGetPermission_Success verifies a known default permission is returned with
 // all fields mapped onto the API representation.
 func TestHandleGetPermission_Success(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	rec := callHandleGetPermission(server, "steward.read", true)
@@ -769,6 +771,7 @@ func roleMutationRequest(method, roleID, contextTenantID string, body io.Reader)
 // TestHandleRoles_NilService_Returns503 verifies the guard on every role handler for a
 // controller started without an RBAC backend.
 func TestHandleRoles_NilService_Returns503(t *testing.T) {
+	t.Parallel()
 	body, err := json.Marshal(RoleInfo{Name: "Any Role", TenantID: "client-1"})
 	require.NoError(t, err)
 
@@ -882,6 +885,7 @@ func TestHandleCreateRole_RejectsInvalidFields(t *testing.T) {
 // TestHandleCreateRole_InvalidJSON_Returns400 verifies that a malformed body is rejected
 // before the request reaches the RBAC service.
 func TestHandleCreateRole_InvalidJSON_Returns400(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	rec := callHandleCreateRole(server, "client-1", []byte(`{"name": "Broken"`))
@@ -1061,6 +1065,7 @@ func assertNoForgedLogRecord(t *testing.T, captured string) {
 // for the not-found paths (error raised by the store) and the service-rejection paths
 // (error raised by the real rbac.Manager for a missing M-AUTH-2 justification).
 func TestRoleHandlers_LogInjectionSanitized(t *testing.T) {
+	t.Parallel()
 	updateBody, err := json.Marshal(RoleInfo{Name: "Renamed", TenantID: "client-1"})
 	require.NoError(t, err)
 
@@ -1313,6 +1318,7 @@ func assertLogFieldsSanitized(t *testing.T, capLog *errorCapturingLogger, fields
 // raw ID in its "role %s not found" error, so sanitizing only the role_id field
 // is insufficient — the error field must be sanitized too.
 func TestHandleGetRole_ErrorLogValueSanitized(t *testing.T) {
+	t.Parallel()
 	capLog := &errorCapturingLogger{}
 	server := setupTestServerWithLogger(t, capLog)
 

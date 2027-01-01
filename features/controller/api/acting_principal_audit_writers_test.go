@@ -255,6 +255,7 @@ func TestHandlePutTenantM365Connection_NoActor_Returns401(t *testing.T) {
 
 // emitIdentityOperatorAudit.
 func TestHandleRotateCredentials_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-rot-na", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	serials := env.issueClientCerts(t, "steward-rot-na", 1)
@@ -309,6 +310,7 @@ func TestHandleRestoreTamperedSteward_Refused_NoActor_Returns401(t *testing.T) {
 // handleBanTamperedSteward calls emitIdentityOperatorAudit after changing the status
 // and revoking serials, so the 401 has to come first.
 func TestHandleBanTamperedSteward_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-na-ban", cloneTenant, cloneDeviceA, time.Minute)
 	env.issueClientCerts(t, "s-na-ban", 1)
@@ -332,6 +334,7 @@ func TestHandleBanTamperedSteward_NoActor_Returns401(t *testing.T) {
 
 // handleRepairTamperedSteward feeds ApprovedBy and two audit entries from the actor.
 func TestHandleRepairTamperedSteward_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	env := newRepairEnv(t)
 	env.addTampered(t, "s-na-repair", cloneTenant, cloneDeviceA, time.Second)
 	vars := map[string]string{"id": "s-na-repair"}

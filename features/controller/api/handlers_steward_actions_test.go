@@ -203,6 +203,7 @@ func (n *actionNode) jobs(runID string, p *Principal) []map[string]interface{} {
 }
 
 func TestStewardAction_ServiceAndProcessReturn202AndRunReachesTerminalStatus(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	p := actionPrincipal("op-1")
 
@@ -231,6 +232,7 @@ func TestStewardAction_ServiceAndProcessReturn202AndRunReachesTerminalStatus(t *
 }
 
 func TestStewardAction_ProcessParametersReachQueueEntry(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	decodeRunID(t, n.postProcess(actionPrincipal("op-1"), "4242", n.processAction("suspend", "4242", "notepad.exe", actionOpts{})))
 	entries := n.queue.PeekForDevice(saSteward)
@@ -242,6 +244,7 @@ func TestStewardAction_ProcessParametersReachQueueEntry(t *testing.T) {
 }
 
 func TestStewardAction_RefusedEnvelopesQueueNothing(t *testing.T) {
+	t.Parallel()
 	other := operatorpayload.Action{Verb: "service.stop", TargetKind: "service", TargetName: "spooler"}
 	otherTarget := operatorpayload.Action{Verb: "service.restart", TargetKind: "service", TargetName: "dnscache"}
 	cases := []struct {
@@ -269,6 +272,7 @@ func TestStewardAction_RefusedEnvelopesQueueNothing(t *testing.T) {
 }
 
 func TestStewardAction_NoSignatureRefused(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	sa := n.serviceAction("restart", "spooler", actionOpts{})
 	delete(sa.body, "signature")
@@ -279,6 +283,7 @@ func TestStewardAction_NoSignatureRefused(t *testing.T) {
 }
 
 func TestStewardAction_JustificationAndActionValidated(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	p := actionPrincipal("op-1")
 
@@ -304,6 +309,7 @@ func TestStewardAction_JustificationAndActionValidated(t *testing.T) {
 }
 
 func TestStewardAction_ProofForwardedUnchangedAndCredentialAudited(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	sa := n.serviceAction("stop", "spooler", actionOpts{})
 	runID := decodeRunID(t, n.postService(actionPrincipal("op-1"), "spooler", sa))
@@ -331,6 +337,7 @@ func TestStewardAction_ProofForwardedUnchangedAndCredentialAudited(t *testing.T)
 }
 
 func TestStewardAction_RefusalIsAudited(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	other := operatorpayload.Action{Verb: "service.stop", TargetKind: "service", TargetName: "spooler"}
 	rec := n.postService(actionPrincipal("op-1"), "spooler", n.serviceAction("restart", "spooler", actionOpts{signAs: &other}))
@@ -384,6 +391,7 @@ func TestStewardAction_PrepareRejectsUnknownKind(t *testing.T) {
 }
 
 func TestStewardAction_RequiresStrongAssurance(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	basic := actionPrincipal("op-1")
 	basic.Assurance = session.AssuranceBasic
@@ -400,6 +408,7 @@ func TestStewardAction_RequiresStrongAssurance(t *testing.T) {
 }
 
 func TestStewardAction_PermissionRequired(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	p := actionPrincipal("op-1")
 	p.ImplicitAdmin = false
@@ -432,6 +441,7 @@ func TestStewardAction_OtherTenantGets404(t *testing.T) {
 }
 
 func TestStewardAction_RootCallerWithoutGrantGetsCrossingChallenge(t *testing.T) {
+	t.Parallel()
 	server, manager, queue := setupRunServer(t, nil)
 	wireCrossingStore(t, server)
 	seedRootTenant(t, server)
@@ -447,6 +457,7 @@ func TestStewardAction_RootCallerWithoutGrantGetsCrossingChallenge(t *testing.T)
 }
 
 func TestStewardAction_BudgetSharedAcrossNodesAndRefusalQueuesNothing(t *testing.T) {
+	t.Parallel()
 	a := newActionNode(t)
 	b := a.peer()
 	store := pkgtesting.SetupTestRateCounterStore()
@@ -474,6 +485,7 @@ func TestStewardAction_BudgetSharedAcrossNodesAndRefusalQueuesNothing(t *testing
 }
 
 func TestStewardAction_BudgetHoldsWithoutSharedStore(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	blast := newTestBlastRadiusPolicyStore()
 	require.NoError(t, blast.SetPolicy(context.Background(), &business.BlastRadiusPolicy{TenantID: saTenant, MaxTargets: ptrInt(1)}))
@@ -488,6 +500,7 @@ func TestStewardAction_BudgetHoldsWithoutSharedStore(t *testing.T) {
 }
 
 func TestStewardAction_BudgetFailsClosedAtCapacity(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	n.server.rateCounterStore = pkgtesting.SetupTestRateCounterStoreWithMaxKeys(1)
 	_, _, err := n.server.rateCounterStore.Increment(context.Background(), "occupied", time.Minute)
@@ -499,6 +512,7 @@ func TestStewardAction_BudgetFailsClosedAtCapacity(t *testing.T) {
 }
 
 func TestStewardAction_AcceptedOnOneNodePolledOnAnother(t *testing.T) {
+	t.Parallel()
 	a := newActionNode(t)
 	b := a.peer()
 	p := actionPrincipal("op-1")
@@ -511,6 +525,7 @@ func TestStewardAction_AcceptedOnOneNodePolledOnAnother(t *testing.T) {
 }
 
 func TestStewardAction_SelfProtectResultVisibleOnRunJobs(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	p := actionPrincipal("op-1")
 	runID := decodeRunID(t, n.postService(p, "steward-svc", n.serviceAction("stop", "steward-svc", actionOpts{})))
@@ -523,6 +538,7 @@ func TestStewardAction_SelfProtectResultVisibleOnRunJobs(t *testing.T) {
 }
 
 func TestStewardAction_ExpiredJobReadsBackAsExpiredNotRun(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	p := actionPrincipal("op-1")
 	runID := decodeRunID(t, n.postService(p, "spooler", n.serviceAction("restart", "spooler", actionOpts{})))
@@ -538,6 +554,7 @@ func TestStewardAction_ExpiredJobReadsBackAsExpiredNotRun(t *testing.T) {
 }
 
 func TestStewardAction_WebAuthnProofCarriesManifest(t *testing.T) {
+	t.Parallel()
 	f := newWebAuthnActionFixture(t)
 	server := f.server
 	manager := newTestRunManager(t)
@@ -579,6 +596,7 @@ func TestStewardAction_WebAuthnProofCarriesManifest(t *testing.T) {
 // bound to principal A is refused with the generic error and a denied audit record naming B and
 // the certificate serial; authenticated as A it is accepted.
 func TestStewardAction_CertificateBoundToAnotherPrincipalRefused(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	seedOperatorAccount(t, n.server, "op-b", true)
 	sa := n.serviceAction("restart", "spooler", actionOpts{account: "op-a"})
@@ -603,6 +621,7 @@ func TestStewardAction_CertificateBoundToAnotherPrincipalRefused(t *testing.T) {
 
 // The successful audit record carries both the dispatching principal and the signing serial.
 func TestStewardAction_SuccessAuditNamesPrincipalAndSerial(t *testing.T) {
+	t.Parallel()
 	n := newActionNode(t)
 	sa := n.serviceAction("restart", "spooler", actionOpts{})
 	decodeRunID(t, n.postService(actionPrincipal(testSignerAccountID), "spooler", sa))

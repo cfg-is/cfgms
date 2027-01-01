@@ -366,6 +366,7 @@ func TestRegistrationClaimThroughPeerNode(t *testing.T) {
 // and the steward-certificate routes decide on the durable record, whatever status the
 // registry entry of the node holds.
 func TestStewardManifestAccess_FollowsTheRecordOnEveryNode(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		record  business.StewardStatus
 		accepts bool

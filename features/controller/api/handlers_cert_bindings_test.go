@@ -78,13 +78,7 @@ func setupCertBindingServer(t *testing.T) (*Server, *cert.Manager) {
 		nil, // Issue #4208: health trace manager
 	)
 	require.NoError(t, err)
-	t.Cleanup(func() {
-		closeCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := server.Close(closeCtx); err != nil {
-			t.Errorf("server.Close: %v", err)
-		}
-	})
+	closeServerWithTest(t, server)
 
 	return server, certMgr
 }
@@ -161,6 +155,7 @@ func createTestAccount(t *testing.T, server *Server, username string) {
 // TestHandleCertBinding_BindSuccess verifies the happy path: bind a certificate serial
 // to an account returns 201 Created with the binding metadata.
 func TestHandleCertBinding_BindSuccess(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	serial := provisionTestClientCert(t, certMgr, "alice-laptop")
@@ -184,6 +179,7 @@ func TestHandleCertBinding_BindSuccess(t *testing.T) {
 
 // TestHandleCertBinding_ListSuccess verifies that bound certificates appear in the list response.
 func TestHandleCertBinding_ListSuccess(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	serial := provisionTestClientCert(t, certMgr, "alice-laptop")
@@ -211,6 +207,7 @@ func TestHandleCertBinding_ListSuccess(t *testing.T) {
 // never authenticated renders as an explicit never-used value (LastUsedAt is nil / the
 // last_used_at key is absent from the JSON body), not a zero-value date (Issue #3715).
 func TestHandleCertBinding_ListNeverUsedOmitsLastUsedAt(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	serial := provisionTestClientCert(t, certMgr, "alice-laptop")
@@ -239,6 +236,7 @@ func TestHandleCertBinding_ListNeverUsedOmitsLastUsedAt(t *testing.T) {
 // last-used timestamp has been recorded (the middleware.go recording path, exercised here
 // directly against the internal helper it calls), the listing handler surfaces it.
 func TestHandleCertBinding_ListReflectsRecordedLastUsedAt(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	serial := provisionTestClientCert(t, certMgr, "alice-laptop")
@@ -282,6 +280,7 @@ func TestHandleCertBinding_ListEmpty(t *testing.T) {
 // TestHandleCertBinding_RevokeActuallyRevokes verifies that handleRevokeCertBinding removes
 // the binding AND calls certManager.Revoke — asserting IsRevoked(serial) is true afterward.
 func TestHandleCertBinding_RevokeActuallyRevokes(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	serial := provisionTestClientCert(t, certMgr, "alice-laptop")
@@ -319,6 +318,7 @@ func TestHandleCertBinding_RevokeActuallyRevokes(t *testing.T) {
 // TestHandleCertBinding_CrossAccountConflict verifies that binding a serial that is already
 // bound to account A to account B returns 409 CONFLICT.
 func TestHandleCertBinding_CrossAccountConflict(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	createTestAccount(t, server, "bob")
@@ -352,6 +352,7 @@ func TestHandleCertBinding_RevokeNonexistent(t *testing.T) {
 // TestHandleCertBinding_DuplicateSerialOnSameAccount verifies that binding the same serial
 // to the same account twice returns 409.
 func TestHandleCertBinding_DuplicateSerialOnSameAccount(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	serial := provisionTestClientCert(t, certMgr, "alice-laptop")
@@ -368,6 +369,7 @@ func TestHandleCertBinding_DuplicateSerialOnSameAccount(t *testing.T) {
 // result in exactly one success (201) and one conflict (409). No interleaving should leave
 // the serial bound to both accounts simultaneously.
 func TestHandleCertBinding_ConcurrentBindSameSerial(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	createTestAccount(t, server, "bob")
@@ -448,6 +450,7 @@ func containsSerial(bindings []CertBindingInfo, serial string) bool {
 // TestHandleCertBinding_AccountNotFound verifies that operating on a nonexistent account
 // returns 404 for all three endpoints.
 func TestHandleCertBinding_AccountNotFound(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	serial := provisionTestClientCert(t, certMgr, "ghost-cert")
 
@@ -464,6 +467,7 @@ func TestHandleCertBinding_AccountNotFound(t *testing.T) {
 // TestHandleCertBinding_LabelSanitized verifies that CR/LF characters in Label are stripped
 // (go/log-injection CWE-117 defence) and the sanitized value is persisted.
 func TestHandleCertBinding_LabelSanitized(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	serial := provisionTestClientCert(t, certMgr, "alice-laptop2")
@@ -512,6 +516,7 @@ func TestHandleCertBinding_InvalidSerialRejected(t *testing.T) {
 // TestHandleCertBinding_BindCapEnforced verifies that binding more than
 // maxCertBindingsPerAccount certificates to a single account is rejected.
 func TestHandleCertBinding_BindCapEnforced(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 
@@ -531,6 +536,7 @@ func TestHandleCertBinding_BindCapEnforced(t *testing.T) {
 // TestHandleCertBinding_TenantIsolation verifies that handlers deny access to accounts
 // outside the caller's tenant subtree.
 func TestHandleCertBinding_TenantIsolation(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 
 	// Create an account in the "default" tenant (done by createTestAccount).
@@ -587,6 +593,7 @@ func TestHandleCertBinding_TenantIsolation(t *testing.T) {
 // TestHandleCertBinding_PersistedAcrossReload verifies that a bound certificate survives
 // a cache flush and store reload (the binding is durably persisted via persistAccount).
 func TestHandleCertBinding_PersistedAcrossReload(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupCertBindingServer(t)
 	createTestAccount(t, server, "alice")
 	serial := provisionTestClientCert(t, certMgr, "alice-persist")

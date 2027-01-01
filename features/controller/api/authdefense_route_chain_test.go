@@ -46,6 +46,7 @@ func TestWebLogout_RefusedRequestCountsOnce(t *testing.T) {
 }
 
 func TestBaseRouterWebRoutes_PassAuthDefenseOnce(t *testing.T) {
+	t.Parallel()
 	routes := []struct {
 		method string
 		path   string

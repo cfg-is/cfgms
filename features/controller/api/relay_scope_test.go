@@ -195,6 +195,7 @@ func relayRunGrantableKnownPermissions(t *testing.T, srv *Server, tenantID strin
 // served whatever its assurance floor or presence requirement, and a permission
 // outside the list is 403.
 func TestRelayPrincipal_ServesExactlyTheGrantScope(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	require.True(t, permissionAssurance["api-key:create"].RequireUserPresence, "precondition: a presence-gated permission")
 	env.grant(t, "dev-a", "msp-a", "exec-listed", []string{"api-key:create", "steward:list"})
@@ -218,6 +219,7 @@ func TestRelayPrincipal_ServesExactlyTheGrantScope(t *testing.T) {
 }
 
 func TestRelayPrincipal_OnlyRefusedPermissionsGivesEmptyNonNilList(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	env.grant(t, "dev-a", "msp-a", "exec-refused", []string{"*", "nonexistent:perm", ""})
 
@@ -238,6 +240,7 @@ func TestRelayPrincipal_OnlyRefusedPermissionsGivesEmptyNonNilList(t *testing.T)
 }
 
 func TestRelayHandler_NoPermissionRuleRefusesEveryCall(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	env.handler.SetRunPermissionFilter(nil)
 	env.grant(t, "dev-a", "msp-a", "exec-norule", []string{"steward:list"})
@@ -250,6 +253,7 @@ func TestRelayHandler_NoPermissionRuleRefusesEveryCall(t *testing.T) {
 // A tenant policy that cannot be read still fails the relay request closed: the
 // route's permission gate cannot resolve its requirement.
 func TestRelayHandler_PolicyReadErrorAnswers503(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	env.srv.SetTenantStore(newTestTenantStoreWithPath(map[string][]string{"msp-a": {testRootTenantID, "msp-a"}}))
 	env.srv.SetAssurancePolicyStore(errorAssurancePolicyStore{})
@@ -263,6 +267,7 @@ func TestRelayHandler_PolicyReadErrorAnswers503(t *testing.T) {
 // permission from a run: the person who set the list was checked when they set it
 // (Epic #6900).
 func TestRelayHandler_TenantPresenceOverrideDoesNotRefuseAListedPermission(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	policies := newTestAssurancePolicyStore()
 	env.srv.SetTenantStore(newTestTenantStoreWithPath(map[string][]string{"msp-a": {testRootTenantID, "msp-a"}}))
@@ -280,6 +285,7 @@ func TestRelayHandler_TenantPresenceOverrideDoesNotRefuseAListedPermission(t *te
 }
 
 func TestRelayRouteGuard_UngatedRoutesRefused(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	env.grant(t, "dev-a", "msp-a", "exec-guard", relayRunGrantableKnownPermissions(t, env.srv, "msp-a"))
 
@@ -306,6 +312,7 @@ func TestRelayRouteGuard_UngatedRoutesRefused(t *testing.T) {
 }
 
 func TestRelayHandler_RefusesBeforeRouting(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	env.grant(t, "dev-a", "msp-a", "exec-pre", []string{"steward:list"})
 
@@ -332,6 +339,7 @@ func TestRelayHandler_RefusesBeforeRouting(t *testing.T) {
 // Every relay call of one device must not share an auth-defense bucket with the
 // relay calls of every other device.
 func TestRelayHandler_AuthDefenseBucketPerDevice(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	env.grant(t, "dev-a", "msp-a", "exec-ad-a", []string{"steward:list"})
 	env.grant(t, "dev-b", "msp-a", "exec-ad-b", []string{"steward:list"})
@@ -361,6 +369,7 @@ func TestRelayHandler_AuthDefenseBucketPerDevice(t *testing.T) {
 // authenticationMiddleware, so a relay principal reaching a gate has passed the
 // relay authentication path (its tenant lock included).
 func TestRelayRouteGuard_EveryGatedRouteIsAuthenticated(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	underAPI := map[*mux.Route]bool{}
 	var outside []string
@@ -413,6 +422,7 @@ func strPtr(s string) *string { return &s }
 // The package's subtree decisions, called directly with the tenant manager honouring
 // the lock: with the lock only the locked tenant is in reach, without it the subtree is.
 func TestExactTenantLock_SubtreeDecisions(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	s := env.srv
 	open := context.Background()
@@ -456,6 +466,7 @@ func TestExactTenantLock_SubtreeDecisions(t *testing.T) {
 // policy routes name the tenant in {tenant_path}. Another tenant's policy answers
 // exactly like a missing tenant's.
 func TestRelayRouteGuard_TenantPathVariablesAnswerAsMissing(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	env.grant(t, "dev-a", "msp-a", "exec-tp", relayRunGrantableKnownPermissions(t, env.srv, "msp-a"))
 
@@ -484,6 +495,7 @@ func bytesIndexTimestamp(b []byte) int {
 // A body the guard cannot inspect within its peek limit is answered 413 with its
 // own code, not as a tenant refusal.
 func TestRelayRouteGuard_OversizedBodyAnswers413(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	env.grant(t, "dev-a", "msp-a", "exec-big", []string{"steward:validate-config"})
 
@@ -498,6 +510,7 @@ func TestRelayRouteGuard_OversizedBodyAnswers413(t *testing.T) {
 // them through the tenant manager, which honours the relay's exact-tenant lock: a
 // relay principal whose list names their permissions sees no child of its tenant.
 func TestRelayChildListingSeesNoChildren(t *testing.T) {
+	t.Parallel()
 	env := newRelayScopeEnv(t)
 	ctx := context.Background()
 	active, inactive, err := env.srv.directChildren(ctx, "msp-a")

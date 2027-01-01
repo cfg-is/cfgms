@@ -120,6 +120,7 @@ func TestSoftwareAuthenticatorFlagRouteIsLive(t *testing.T) {
 }
 
 func TestSoftwareAuthenticatorFlag_TapMachineAndTenantRefusals(t *testing.T) {
+	t.Parallel()
 	f := newFlagFixture(t)
 	f.createAccount(flagUser, "client-1")
 
@@ -159,6 +160,7 @@ func TestSoftwareAuthenticatorFlag_TapMachineAndTenantRefusals(t *testing.T) {
 }
 
 func TestSoftwareAuthenticatorFlag_RootEnablesAndClearsWithAudit(t *testing.T) {
+	t.Parallel()
 	f := newFlagFixture(t)
 	f.createAccount(flagUser, "msp-a")
 	root := rootCaller()
@@ -223,6 +225,7 @@ func TestSoftwareAuthenticatorFlag_TenantCallerCanOnlyClear(t *testing.T) {
 }
 
 func TestSoftwareAuthenticatorFlag_EnableRefusedForRootShapes(t *testing.T) {
+	t.Parallel()
 	f := newFlagFixture(t)
 	root := rootCaller()
 
@@ -277,6 +280,7 @@ func TestSoftwareAuthenticatorFlag_EnableFailsClosedWithoutRootTenant(t *testing
 }
 
 func TestSoftwareAuthenticatorFlag_AuditUnavailableLeavesFlagUnchanged(t *testing.T) {
+	t.Parallel()
 	f := newFlagFixture(t)
 	f.createAccount(flagUser, "msp-a")
 	root := rootCaller()
@@ -362,6 +366,7 @@ func putAccountFlagBody(t *testing.T, srv *Server, p *Principal, username, body 
 // The ordinary account write paths cannot set the flag, whoever calls them, and an
 // unknown allow_software_authenticator body field is ignored.
 func TestSoftwareAuthenticatorFlag_OrdinaryWritePathsCannotSet(t *testing.T) {
+	t.Parallel()
 	callers := map[string]*Principal{
 		"root caller":   testAdminPrincipal(),
 		"tenant caller": {ID: "msp-admin", Assurance: session.AssuranceStrong, TenantID: "msp-a", Permissions: []string{"account:create", "account:update"}},
@@ -398,6 +403,7 @@ func TestSoftwareAuthenticatorFlag_OrdinaryWritePathsCannotSet(t *testing.T) {
 // an enrollment request, so its reset carries one (a reset without is refused, see
 // TestAccounts_ResetWithoutRequestRefusedForAgentAccounts).
 func TestSoftwareAuthenticatorFlag_OrdinaryWritePathsLeaveItUnlessReset(t *testing.T) {
+	t.Parallel()
 	admin := testAdminPrincipal()
 
 	t.Run("upsert and update leave it enabled", func(t *testing.T) {
@@ -507,6 +513,7 @@ func TestSoftwareAuthenticatorFlag_RootAgentShapesRefusedWhileTheSettingIsOn(t *
 }
 
 func TestSoftwareAuthenticatorFlag_EligibleRootAccountEnablesWithAudit(t *testing.T) {
+	t.Parallel()
 	f := newFlagFixture(t)
 	f.srv.SetSoftwareAuthenticatorRootAgentAccounts(true)
 	f.createRootAccount("agent-root")
@@ -572,6 +579,7 @@ func (f *flagFixture) storedAccount(username, tenantID string) *account {
 // revokes the link the account still holds in the same write, and the flag audit event
 // says so. Clearing the flag, or enabling it with no link outstanding, revokes nothing.
 func TestSoftwareAuthenticatorFlag_EnableRevokesEnrollmentLink(t *testing.T) {
+	t.Parallel()
 	f := newFlagFixture(t)
 	f.createAccount(flagUser, "msp-a")
 	before := f.storedAccount(flagUser, "msp-a")
@@ -610,6 +618,7 @@ func TestSoftwareAuthenticatorFlag_EnableRevokesEnrollmentLink(t *testing.T) {
 // "stale cache" case serves finish's first lookup from a cached pre-flag record, as a
 // node that has not seen the flag write would, so only the fresh-record check stops it.
 func TestSoftwareAuthenticatorFlag_BegunLinkCeremonyCannotFinishAfterEnable(t *testing.T) {
+	t.Parallel()
 	for _, staleCache := range []bool{false, true} {
 		name := "fresh cache"
 		if staleCache {

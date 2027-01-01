@@ -190,6 +190,7 @@ func TestAPISignalsRecordedByRouteClass(t *testing.T) {
 // the middleware sits outside of, and router-level 404 and 405, which skip Use()
 // middleware and are recorded by their handlers.
 func TestAPISignalsCountUnauthorizedAndNotFound(t *testing.T) {
+	t.Parallel()
 	collector := newSignalsTestCollector(t)
 	s := setupTestServer(t)
 	s.healthCollector = collector
@@ -313,6 +314,7 @@ func TestResponseWriterHijackErrorIsNotRecorded(t *testing.T) {
 // TestSignalsMiddlewareNilCollector checks that a server without a health
 // collector serves requests unchanged, with the writer unwrapped.
 func TestSignalsMiddlewareNilCollector(t *testing.T) {
+	t.Parallel()
 	s := setupTestServer(t)
 	require.Nil(t, s.healthCollector)
 

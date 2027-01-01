@@ -312,6 +312,7 @@ func getRoutePaths(t *testing.T) []string {
 // no one classified cannot reach root unnoticed, and an entry for a route that no
 // longer exists is removed.
 func TestEveryGETRouteHasRootReadClassification(t *testing.T) {
+	t.Parallel()
 	paths := getRoutePaths(t)
 	require.NotEmpty(t, paths)
 

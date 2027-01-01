@@ -115,6 +115,7 @@ func deleteHypervProfileReq(t *testing.T, s *Server, principal *Principal, name 
 // ConfigBackedProfileStore (via a real config store double, mirroring
 // profile_store_test.go).
 func TestHandleHypervProfile_CRUD_RoundTrip(t *testing.T) {
+	t.Parallel()
 	server := setupHypervProfileServer(t)
 	principal := hypervProfileStrongPrincipal("admin-1", "tenant-x")
 
@@ -223,6 +224,7 @@ func TestHandleCreateHypervProfile_InvalidProfile(t *testing.T) {
 // TestHandleCreateHypervProfile_RejectsOversizedProfile verifies the size cap is
 // enforced at the handler layer, not just the store layer.
 func TestHandleCreateHypervProfile_RejectsOversizedProfile(t *testing.T) {
+	t.Parallel()
 	server := setupHypervProfileServer(t)
 	principal := hypervProfileStrongPrincipal("admin-1", "tenant-x")
 

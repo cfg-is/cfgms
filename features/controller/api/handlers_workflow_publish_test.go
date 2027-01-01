@@ -190,6 +190,7 @@ func (f *publishFixture) mutateAccount(t *testing.T, fn func(*account)) {
 }
 
 func TestWorkflowPublish_BeginFinishStoresPublicationOnExactVersion(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	f.seed(t, "1.0.0")
 	f.seed(t, "1.0.1")
@@ -216,6 +217,7 @@ func TestWorkflowPublish_BeginFinishStoresPublicationOnExactVersion(t *testing.T
 }
 
 func TestWorkflowPublish_AssertionDoesNotVerifyForOtherVersionOrEditedDefinition(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	published := f.publishedVersion(t, "1.0.0")
 
@@ -229,6 +231,7 @@ func TestWorkflowPublish_AssertionDoesNotVerifyForOtherVersionOrEditedDefinition
 }
 
 func TestWorkflowPublish_FinishReplayFailsAndSignCountMustAdvance(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	f.seed(t, "1.0.0")
 
@@ -250,6 +253,7 @@ func TestWorkflowPublish_FinishReplayFailsAndSignCountMustAdvance(t *testing.T) 
 }
 
 func TestWorkflowPublish_UsesOnlyTheRegisteredPublicKey(t *testing.T) {
+	t.Parallel()
 	src, err := os.ReadFile("handlers_workflow_publish.go")
 	require.NoError(t, err)
 	for _, banned := range []string{"PrivateKey", "GenerateKey", "ecdsa.Sign", "ed25519.Sign", "rsa.Sign"} {
@@ -269,6 +273,7 @@ func TestWorkflowPublish_UsesOnlyTheRegisteredPublicKey(t *testing.T) {
 }
 
 func TestWorkflowPublish_SelfGeneratedKeyNotRegisteredIsDenied(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	f.seed(t, "1.0.0")
 	rogue, _ := generateSyntheticCredential(t)
@@ -303,6 +308,7 @@ func signWithKey(t *testing.T, key *ecdsa.PrivateKey, f *publishFixture, vw *wor
 // disabled, losing workflow:publish or being deleted does not stop it
 // (TestPublication_SignerAccessChangeKeepsVerifying, TestPublication_DeletedSigner).
 func TestWorkflowPublish_DeniedAfterSignerLosesCredentialOrAccount(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name   string
 		revoke func(t *testing.T, f *publishFixture)
@@ -334,6 +340,7 @@ func TestWorkflowPublish_DeniedAfterSignerLosesCredentialOrAccount(t *testing.T)
 }
 
 func TestWorkflowPublish_RefusesUserVerificationUnsetAndWrongOrigin(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	f.seed(t, "1.0.0")
 
@@ -351,6 +358,7 @@ func TestWorkflowPublish_RefusesUserVerificationUnsetAndWrongOrigin(t *testing.T
 }
 
 func TestWorkflowPublish_EditBetweenBeginAndFinishIsRefused(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	vw := f.seed(t, "1.0.0")
 
@@ -364,6 +372,7 @@ func TestWorkflowPublish_EditBetweenBeginAndFinishIsRefused(t *testing.T) {
 }
 
 func TestWorkflowPublish_CreateAndUpdateNeverStoreAPublication(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	published := f.publishedVersion(t, "1.0.0")
 	router := newWorkflowRouter(f.handler)
@@ -398,6 +407,7 @@ func TestWorkflowPublish_CallerOutsideTenantGets404(t *testing.T) {
 }
 
 func TestWorkflowPublish_PublishedVersionCopiedToAnotherTenantIsDenied(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	published := f.publishedVersion(t, "1.0.0")
 	require.NoError(t, f.verify(t, published))
@@ -408,6 +418,7 @@ func TestWorkflowPublish_PublishedVersionCopiedToAnotherTenantIsDenied(t *testin
 }
 
 func TestWorkflowPublish_AuditFailureFailsThePublish(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	f.seed(t, "1.0.0")
 	f.server.auditManager = nil
@@ -418,6 +429,7 @@ func TestWorkflowPublish_AuditFailureFailsThePublish(t *testing.T) {
 }
 
 func TestWorkflowPublish_SignerWithoutPermissionCannotBegin(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	f.seed(t, "1.0.0")
 	f.mutateAccount(t, func(a *account) { a.Permissions = nil })
@@ -460,6 +472,7 @@ func publishErrorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 }
 
 func TestWorkflowPublish_UnresolvedScriptReferenceRefused(t *testing.T) {
+	t.Parallel()
 	cases := map[string]workflow.Step{
 		"script version not in library": publishScriptStep("run", "ghost", "1.0.0"),
 		"empty script version":          publishScriptStep("run", "ghost", ""),
@@ -486,6 +499,7 @@ func TestWorkflowPublish_UnresolvedScriptReferenceRefused(t *testing.T) {
 }
 
 func TestWorkflowPublish_RecordsScriptBindings(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	f.libraryScript(t, "alpha", "1.0.0", "#!/bin/bash\necho alpha\n")
 	f.libraryScript(t, "beta", "2.3.0", "#!/bin/bash\necho beta\n")
@@ -538,6 +552,7 @@ func TestWorkflowPublish_RecordsScriptBindings(t *testing.T) {
 }
 
 func TestWorkflowPublish_BeginReturnsEmptyBindingsForNoScriptSteps(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	f.seed(t, "1.0.0")
 	rec := f.call(t, "begin", "1.0.0", "plain-sess", publishTenant, nil)
@@ -546,6 +561,7 @@ func TestWorkflowPublish_BeginReturnsEmptyBindingsForNoScriptSteps(t *testing.T)
 }
 
 func TestWorkflowPublish_LibraryChangeBetweenBeginAndFinishRefused(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	f.libraryScript(t, "alpha", "1.0.0", "#!/bin/bash\necho original\n")
 	f.seedSteps(t, "1.0.0", publishScriptStep("a", "alpha", "1.0.0"))
@@ -564,6 +580,7 @@ func TestWorkflowPublish_LibraryChangeBetweenBeginAndFinishRefused(t *testing.T)
 }
 
 func TestWorkflowPublish_LibraryScriptRemovedBetweenBeginAndFinishRefused(t *testing.T) {
+	t.Parallel()
 	f := newPublishFixture(t)
 	f.libraryScript(t, "alpha", "1.0.0", "#!/bin/bash\necho original\n")
 	f.seedSteps(t, "1.0.0", publishScriptStep("a", "alpha", "1.0.0"))
@@ -597,6 +614,7 @@ func templatedOutboundSteps() map[string]workflow.Step {
 }
 
 func TestWorkflowPublish_StoredVersionWithTemplatedOutboundHostRefused(t *testing.T) {
+	t.Parallel()
 	for kind, step := range templatedOutboundSteps() {
 		t.Run(kind, func(t *testing.T) {
 			f := newPublishFixture(t)
@@ -614,6 +632,7 @@ func TestWorkflowPublish_StoredVersionWithTemplatedOutboundHostRefused(t *testin
 // A version rewritten between begin and finish to template its destination is refused
 // by the finish-time rebuild with the rule, and nothing is published.
 func TestWorkflowPublish_TemplatedOutboundHostWrittenBetweenBeginAndFinishRefused(t *testing.T) {
+	t.Parallel()
 	for kind, step := range templatedOutboundSteps() {
 		t.Run(kind, func(t *testing.T) {
 			f := newPublishFixture(t)

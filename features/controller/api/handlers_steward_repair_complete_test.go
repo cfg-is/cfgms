@@ -222,6 +222,7 @@ func TestRepairComplete_EndToEnd(t *testing.T) {
 }
 
 func TestRepairComplete_Race_ExactlyOneWins(t *testing.T) {
+	t.Parallel()
 	env := newRepairEnv(t)
 	rs := newRepairSteward(t, env, repairTestID, "file")
 	thief := newDeviceKey(t)
@@ -270,6 +271,7 @@ func TestRepairComplete_Race_ExactlyOneWins(t *testing.T) {
 }
 
 func TestRepairComplete_GarbageProofsDoNotConsumeTheNonce(t *testing.T) {
+	t.Parallel()
 	env := newRepairEnv(t)
 	rs := newRepairSteward(t, env, repairTestID, "file")
 
@@ -289,6 +291,7 @@ func TestRepairComplete_GarbageProofsDoNotConsumeTheNonce(t *testing.T) {
 }
 
 func TestRepairComplete_RefusalsChangeNothing(t *testing.T) {
+	t.Parallel()
 	stranger := newDeviceKey(t)
 	_, _, err := stranger.GenerateOrLoad(context.Background())
 	require.NoError(t, err)
@@ -388,6 +391,7 @@ func (c *countingPoP) Verify(alg KeyAlgorithm, pub crypto.PublicKey, digest, sig
 }
 
 func TestRepairComplete_RevokedStewardRefusedBeforeAnyProof(t *testing.T) {
+	t.Parallel()
 	env := newRepairEnv(t)
 	rs := newRepairSteward(t, env, repairTestID, "file")
 	pop := &countingPoP{}
@@ -401,6 +405,7 @@ func TestRepairComplete_RevokedStewardRefusedBeforeAnyProof(t *testing.T) {
 }
 
 func TestRepairComplete_RevokeFailureLeavesOldKeyAndTampered(t *testing.T) {
+	t.Parallel()
 	env := newRepairEnv(t)
 	rs := newRepairSteward(t, env, repairTestID, "file")
 
@@ -423,6 +428,7 @@ func TestRepairComplete_RevokeFailureLeavesOldKeyAndTampered(t *testing.T) {
 }
 
 func TestRepairComplete_RetryOfLostResponse(t *testing.T) {
+	t.Parallel()
 	env := newRepairEnv(t)
 	rs := newRepairSteward(t, env, repairTestID, "file")
 
@@ -459,6 +465,7 @@ func TestRepairComplete_RetryOfLostResponse(t *testing.T) {
 }
 
 func TestRepairComplete_RetryIsRefusedForRevokedSteward(t *testing.T) {
+	t.Parallel()
 	env := newRepairEnv(t)
 	rs := newRepairSteward(t, env, repairTestID, "file")
 	require.Equal(t, http.StatusOK, rs.complete(rs.request(t, rs.newKS, nil)).Code)
@@ -468,6 +475,7 @@ func TestRepairComplete_RetryIsRefusedForRevokedSteward(t *testing.T) {
 }
 
 func TestRepairComplete_HardwareKeyMayStayHardware(t *testing.T) {
+	t.Parallel()
 	env := newRepairEnv(t)
 	rs := newRepairSteward(t, env, repairTestID, "tpm")
 	rec := rs.complete(rs.request(t, rs.newKS, func(r *RefreshCompleteRequest) {

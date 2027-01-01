@@ -232,6 +232,7 @@ func TestRepairGuard_HonestRepair_NeverContestedAndReturnsAfterQuietWindow(t *te
 }
 
 func TestRepairGuard_RevokedSerialArmedOnlyAfterNewSerialSeen(t *testing.T) {
+	t.Parallel()
 	t.Run("before the first new-serial connection: not contested", func(t *testing.T) {
 		env := newGuardEnv(t)
 		c := env.completeRepair(t, "s-before")
@@ -272,6 +273,7 @@ func TestRepairGuard_RevokedSerialArmedOnlyAfterNewSerialSeen(t *testing.T) {
 }
 
 func TestRepairGuard_PrunedCompletionIsInsideTheWindow(t *testing.T) {
+	t.Parallel()
 	// The completion event is gone, but the first new-serial connection and the
 	// retired-device tombstone are not: the steward is treated as inside the window.
 	t.Run("another repair event shows a completion", func(t *testing.T) {
@@ -329,6 +331,7 @@ func TestRepairGuard_PrunedCompletionIsInsideTheWindow(t *testing.T) {
 }
 
 func TestRepairGuard_HooksContestInsideTheWindowOnly(t *testing.T) {
+	t.Parallel()
 	type hook struct {
 		name   string
 		source string
@@ -377,6 +380,7 @@ func TestRepairGuard_HooksContestInsideTheWindowOnly(t *testing.T) {
 }
 
 func TestRepairGuard_HeartbeatRules(t *testing.T) {
+	t.Parallel()
 	env := newGuardEnv(t)
 	c := env.completeRepair(t, "s-hb")
 	ctx := context.Background()
@@ -412,6 +416,7 @@ func TestRepairGuard_HeartbeatRules(t *testing.T) {
 }
 
 func TestRepairGuard_ContestedStewardNeverReturnsToTrusted(t *testing.T) {
+	t.Parallel()
 	env := newGuardEnv(t)
 	c := env.completeRepair(t, "s-contested")
 	ctx := context.Background()
@@ -458,6 +463,7 @@ func (e *guardEnv) useTiedRepairEvents(t *testing.T, stewardID, newSerial string
 // A completion and the first new-serial connection that share one timestamp are
 // folded in write order, so a revoked-serial use afterwards is contested.
 func TestRepairGuard_TiedTimestampsFoldInSequenceOrder(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	t.Run("new serial seen: revoked serial is contested", func(t *testing.T) {
 		env := newGuardEnv(t)
@@ -507,6 +513,7 @@ func TestFormatRepairEvents(t *testing.T) {
 }
 
 func TestRepairGuard_RepeatedSignalsAreAuditedOnce(t *testing.T) {
+	t.Parallel()
 	env := newGuardEnv(t)
 	c := env.completeRepair(t, "s-flood")
 	ctx := context.Background()
@@ -518,6 +525,7 @@ func TestRepairGuard_RepeatedSignalsAreAuditedOnce(t *testing.T) {
 }
 
 func TestRepairGuard_BannedStewardIsLeftBanned(t *testing.T) {
+	t.Parallel()
 	env := newGuardEnv(t)
 	c := env.completeRepair(t, "s-banned")
 	ctx := context.Background()
@@ -531,6 +539,7 @@ func TestRepairGuard_BannedStewardIsLeftBanned(t *testing.T) {
 }
 
 func TestRepairGuard_IdentityConflictWhilePendingCancelsTheRepair(t *testing.T) {
+	t.Parallel()
 	env := newGuardEnv(t)
 	rs := newRepairSteward(t, env.repairEnv, "s-conflict", "file")
 	require.True(t, env.nonceLive(t, rs.id, rs.repairID))
@@ -559,6 +568,7 @@ func TestRepairGuard_IdentityConflictWithoutRepairDoesNothing(t *testing.T) {
 // orders. The first valid completion wins and holds the new key; the other one is
 // refused, and the steward ends tampered with repair.contested, never active.
 func TestRepairGuard_Race(t *testing.T) {
+	t.Parallel()
 	for _, order := range []string{"party-a-first", "party-b-first"} {
 		t.Run(order, func(t *testing.T) {
 			env := newGuardEnv(t)
@@ -622,6 +632,7 @@ func retiredDeviceRefresh(t *testing.T, env *guardEnv, deviceID string, signer *
 // ID but do not hold the retired key: each is refused and audited, and the
 // repaired steward stays trusted with no contested event and no admin notice.
 func TestRepairGuard_RetiredDeviceWithoutProofNeverContests(t *testing.T) {
+	t.Parallel()
 	attempts := []struct {
 		name string
 		fire func(t *testing.T, env *guardEnv, c *completedRepair) int

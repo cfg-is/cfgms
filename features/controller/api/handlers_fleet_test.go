@@ -129,6 +129,7 @@ func TestHandleFleetHealth_TenantIsolation(t *testing.T) {
 // TestHandleFleetHealth_SubtreeIncludesDescendants verifies that a caller scoped
 // to an ancestor tenant also sees stewards in descendant tenants.
 func TestHandleFleetHealth_SubtreeIncludesDescendants(t *testing.T) {
+	t.Parallel()
 	now := time.Now()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
@@ -229,6 +230,7 @@ func TestHandleFleetHealth_FleetQueryError_SanitizesErrorLog(t *testing.T) {
 // fleet health counts and a selector all show it lost, and active again after contact.
 // The real service and steward store are read through the server's own fleet query.
 func TestSilentSteward_LostInEveryFleetView(t *testing.T) {
+	t.Parallel()
 	contacts := map[string]func(server *Server, id string){
 		"heartbeat": func(server *Server, id string) {
 			require.True(t, server.controllerService.RecordHeartbeat(id, "v1.0", time.Now()))
@@ -384,6 +386,7 @@ func (p *peerServedSteward) recordHeartbeatAge(t *testing.T, age time.Duration) 
 // the fleet health buckets, the list, the detail and the fleet query that osquery results
 // and selectors read.
 func TestPeerServedSteward_HeartbeatTimeFromRecord(t *testing.T) {
+	t.Parallel()
 	for name, loaded := range map[string]bool{"no entry": false, "old entry": true} {
 		t.Run(name, func(t *testing.T) {
 			p := newPeerServedSteward(t, loaded)
@@ -604,6 +607,7 @@ func TestHandleResolveSelector_All_ReturnsAllStewards(t *testing.T) {
 }
 
 func TestHandleResolveSelector_NameGlob_ExactMatch(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	server.fleetQuery = seededFleetQuery(
 		makeSeedSteward("s1", "es-hv01", "linux", "amd64", "prod"),
@@ -811,6 +815,7 @@ func TestHandleResolveSelector_IDSelector_MultiValue(t *testing.T) {
 // TestHandleResolveSelector_IDSelector_AND_WithOS verifies AND semantics when
 // id: is combined with another key — the steward must satisfy both.
 func TestHandleResolveSelector_IDSelector_AND_WithOS(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	server.fleetQuery = seededFleetQuery(
 		makeSeedSteward("steward-linux", "host-a", "linux", "amd64", "prod"),
@@ -1017,6 +1022,7 @@ func TestHandleResolveSelector_SubtreeBoundary_AdminUnrestricted(t *testing.T) {
 // TestHandleResolveSelector_SubtreeBoundary_ExplicitOwnTenantAllowed verifies
 // that a caller may explicitly name their own tenant as the selector prefix.
 func TestHandleResolveSelector_SubtreeBoundary_ExplicitOwnTenantAllowed(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	seedSelectorFleetTree(t, server)
 	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: multiTenantFleet()})
@@ -1176,6 +1182,7 @@ func TestHandleFleetHealth_HiddenCountNonSuppressible(t *testing.T) {
 // TestHandleResolveSelector_ShowsRetiredStewards: the read still returns the
 // deregistered and revoked stewards that action routes leave out.
 func TestHandleResolveSelector_ShowsRetiredStewards(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
 

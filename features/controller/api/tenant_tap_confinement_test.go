@@ -164,6 +164,7 @@ var ttcBroadPerms = []string{"account:create", "api-key:create"}
 // account gains no credential. The same caller still registers on an account whose
 // breadth it holds, and a root caller still registers on a broad account.
 func TestTenantTapConfinement_PasskeyRegisterOnBroaderAccountRefused(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	attacker := f.ttcBearer(t, f.tptAdd(t, "ttc-reg", tptTenantA, "webauthn:register"))
 	f.ttcAccount(t, "ttc-reg-broad", tptTenantA, ttcBroadPerms...)
@@ -192,6 +193,7 @@ func TestTenantTapConfinement_PasskeyRegisterOnBroaderAccountRefused(t *testing.
 // holding rollout-automation:read still reads it (the value is not a secret: every
 // tenant's rollout credential is refused or admitted by it).
 func TestTenantTapConfinement_UnattendedRolloutSettingIsRootOnly(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	st, _ := newUnattendedRolloutStore(t)
 	f.srv.SetUnattendedRolloutStore(st)
@@ -222,6 +224,7 @@ func TestTenantTapConfinement_UnattendedRolloutSettingIsRootOnly(t *testing.T) {
 // a tenant caller and for a root caller, and nothing is stored; an override on any other
 // permission is still accepted.
 func TestTenantTapConfinement_AssurancePolicyRefusesCeremonyOverride(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	apStore := pkgtesting.SetupTestStorage(t).GetAssurancePolicyStore()
 	require.NotNil(t, apStore)
@@ -261,6 +264,7 @@ func TestTenantTapConfinement_AssurancePolicyRefusesCeremonyOverride(t *testing.
 // begin, and its guarded request into an MSP tenant stays at the presence challenge, as
 // before tenant accounts could tap. An MSP account in the same server still taps.
 func TestTenantTapConfinement_RootTenantMemberCannotTap(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	member := f.tptAdd(t, "ttc-root-member", testRootTenantID, "account:create")
 	stored := f.tptStored(t, "ttc-root-member")
@@ -292,6 +296,7 @@ func TestTenantTapConfinement_RootTenantMemberCannotTap(t *testing.T) {
 // refused them is ignored when a requirement is resolved: the tenant account in that
 // tenant still completes the tap, and the guarded request with its token succeeds.
 func TestTenantTapConfinement_StoredCeremonyOverrideIsIgnored(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	sm := pkgtesting.SetupTestStorage(t)
 	apStore := sm.GetAssurancePolicyStore()
@@ -381,6 +386,7 @@ func (f *tptServer) ttcRequestStatus(t *testing.T, id string) string {
 // grant_root_scope_marker: it is refused 403 MARKER_NOT_GRANTABLE and the request stays
 // pending. A root-scope account with a root-scope-marker certificate still grants it.
 func TestTenantTapConfinement_RootScopeMarkerNeedsRootScopeAccount(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	tenantAcct := f.tptAdd(t, "ttc-approver", tptTenantA, "credential-request:approve")
 	tenant := ttcMTLS(tenantAcct, f.ttcBindCert(t, "ttc-approver", 76001, true))
@@ -408,6 +414,7 @@ func TestTenantTapConfinement_RootScopeMarkerNeedsRootScopeAccount(t *testing.T)
 // stays pending. Binding to an account within its breadth is still approved, and a root
 // caller still binds to a broad account.
 func TestTenantTapConfinement_CredentialRequestBindingHasCeiling(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	tenant := ttcCookie(f.tptAdd(t, "ttc-binder", tptTenantA, "credential-request:approve"))
 	broad := createApprovalTestAccount(t, f.srv, "ttc-bind-broad", tptTenantA)
@@ -464,6 +471,7 @@ func (f *tptServer) ttcBindings(t *testing.T, username string) []string {
 // Binding to an account within its breadth still succeeds, as does a root caller binding
 // to a broad account.
 func TestTenantTapConfinement_CertBindingHasCeiling(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	tenant := ttcCookie(f.tptAdd(t, "ttc-certs", tptTenantA, "cert-binding:bind", "cert-binding:rotate"))
 	f.ttcAccount(t, "ttc-certs-broad", tptTenantA, ttcBroadPerms...)

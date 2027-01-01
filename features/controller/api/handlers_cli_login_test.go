@@ -477,6 +477,7 @@ func TestApproveCliLoginRequest_UnknownID_NotFound(t *testing.T) {
 // double-approve case is the security-relevant one — a second approval must not mint a
 // second session against the same request.
 func TestApproveCliLoginRequest_NotPending_Conflict(t *testing.T) {
+	t.Parallel()
 	t.Run("double approve", func(t *testing.T) {
 		server, mgr := setupCliLoginTestServer(t)
 		principal := browserPrincipalAfterPasskeyLogin("browser-op-13", false)
@@ -869,6 +870,7 @@ func TestApproveCliLoginRequest_OrdinaryPrincipal_SessionHasNoMarker(t *testing.
 // boundary — reaching a strict descendant tenant with no active grant is refused,
 // asserted through the catch-all boundary gate (handleGetTenant).
 func TestCliLoginSession_RootScoped_SubjectToTenantBoundary(t *testing.T) {
+	t.Parallel()
 	server, mgr := setupCliLoginTestServer(t)
 	sm := pkgtesting.SetupTestStorage(t)
 	tcs := sm.GetTenantCrossingStore()
@@ -1011,6 +1013,7 @@ func TestCliLogin_SucceedsOnNonAuthoritativeNode(t *testing.T) {
 // remain a live credential once its request expires. Mirrors
 // TestSweepExpiredCredentialRequestsAndTokens (Issue #3717).
 func TestSweepExpiredCliLoginRequests(t *testing.T) {
+	t.Parallel()
 	server, mgr := setupCliLoginTestServer(t)
 	ctx := context.Background()
 
@@ -1094,6 +1097,7 @@ func TestSweepExpiredCliLoginRequests(t *testing.T) {
 // operator's live credential, independent of the request's own expiry. A denied request
 // is likewise left for its storage TTL to reap.
 func TestSweepExpiredCliLoginRequests_TerminalRequestsUntouched(t *testing.T) {
+	t.Parallel()
 	server, mgr := setupCliLoginTestServer(t)
 	ctx := context.Background()
 
@@ -1262,6 +1266,7 @@ func cliBindRequest(t *testing.T, srv *Server, token string) *httptest.ResponseR
 }
 
 func TestCliLoginBinding_RevokingApprovingPasskeyEndsCliSession(t *testing.T) {
+	t.Parallel()
 	srv, username, acct := cliBindServer(t)
 	token := cliBindApprove(t, srv, acct, cliBindCredX)
 	require.Equal(t, http.StatusOK, cliBindRequest(t, srv, token).Code, "precondition: CLI session works")
@@ -1274,6 +1279,7 @@ func TestCliLoginBinding_RevokingApprovingPasskeyEndsCliSession(t *testing.T) {
 }
 
 func TestCliLoginBinding_UnrelatedPasskeyRevocationKeepsSession(t *testing.T) {
+	t.Parallel()
 	srv, username, acct := cliBindServer(t)
 	token := cliBindApprove(t, srv, acct, cliBindCredX)
 
@@ -1283,6 +1289,7 @@ func TestCliLoginBinding_UnrelatedPasskeyRevocationKeepsSession(t *testing.T) {
 }
 
 func TestCliLoginBinding_RevokedStepUpPasskeyEndsCliSession(t *testing.T) {
+	t.Parallel()
 	srv, username, acct := cliBindServer(t)
 	token := cliBindApprove(t, srv, acct, cliBindCredX, cliBindCredY)
 	require.Equal(t, http.StatusOK, cliBindRequest(t, srv, token).Code)
@@ -1293,6 +1300,7 @@ func TestCliLoginBinding_RevokedStepUpPasskeyEndsCliSession(t *testing.T) {
 }
 
 func TestCliLoginBinding_LegacyUnboundCliSessionRefused(t *testing.T) {
+	t.Parallel()
 	srv, _, acct := cliBindServer(t)
 	_, token, err := srv.sessionManager.Issue(context.Background(), acct.ID, cliLoginConnectionName, acct.TenantID)
 	require.NoError(t, err)
@@ -1303,6 +1311,7 @@ func TestCliLoginBinding_LegacyUnboundCliSessionRefused(t *testing.T) {
 }
 
 func TestCliLoginBinding_OtherConnectionNamesUnaffected(t *testing.T) {
+	t.Parallel()
 	srv, _, acct := cliBindServer(t)
 	_, token, err := srv.sessionManager.Issue(context.Background(), acct.ID, "cfg-cli", acct.TenantID)
 	require.NoError(t, err)
@@ -1311,6 +1320,7 @@ func TestCliLoginBinding_OtherConnectionNamesUnaffected(t *testing.T) {
 }
 
 func TestCliLoginBinding_AccountLookupErrorIs503AndGrantsNothing(t *testing.T) {
+	t.Parallel()
 	srv, _, acct := cliBindServer(t)
 	token := cliBindApprove(t, srv, acct, cliBindCredX)
 
@@ -1326,6 +1336,7 @@ func TestCliLoginBinding_AccountLookupErrorIs503AndGrantsNothing(t *testing.T) {
 }
 
 func TestCliLoginBinding_MissingAccountRefused(t *testing.T) {
+	t.Parallel()
 	srv, _, _ := cliBindServer(t)
 	_, token, err := srv.sessionManager.IssueBound(context.Background(), "no-such-account", cliLoginConnectionName,
 		"tenant-a", false, cliBindCredX, nil)
@@ -1335,6 +1346,7 @@ func TestCliLoginBinding_MissingAccountRefused(t *testing.T) {
 }
 
 func TestCliLoginBinding_ApprovalRefusedWithoutPasskeySession(t *testing.T) {
+	t.Parallel()
 	srv, _, acct := cliBindServer(t)
 	ctx := context.Background()
 	principal := browserPrincipalAfterPasskeyLogin(acct.ID, false)
@@ -1369,6 +1381,7 @@ func TestCliLoginBinding_ApprovalRefusedWithoutPasskeySession(t *testing.T) {
 }
 
 func TestCliLoginBinding_SessionReadErrorIs503(t *testing.T) {
+	t.Parallel()
 	srv, _, acct := cliBindServer(t)
 	_, hash := newTestVerifier(t)
 	lodged := decodeLodgeCliLoginResponse(t, lodgeCliLogin(t, srv, hash))

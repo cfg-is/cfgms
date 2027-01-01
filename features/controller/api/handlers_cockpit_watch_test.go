@@ -356,6 +356,7 @@ func TestHandleCockpitWatch_NoStore_Returns503(t *testing.T) {
 }
 
 func TestHandleCockpitWatch_NoWatchProvider_Returns503(t *testing.T) {
+	t.Parallel()
 	srv := setupTestServer(t)
 	sm := pkgtesting.SetupTestStorage(t)
 	srv.SetCasesStore(sm.GetCaseStore())
@@ -374,6 +375,7 @@ func TestHandleCockpitWatch_NoWatchProvider_Returns503(t *testing.T) {
 // ── Case not found / cross-tenant 404 ──────────────────────────────────────
 
 func TestHandleCockpitWatch_CaseNotFound_Returns404(t *testing.T) {
+	t.Parallel()
 	srv := setupCockpitWatchServer(t, newWatchProbe(t))
 	apiKey := NewEphemeralTestKey(t, srv, []string{"case:read"}, "test-tenant", 5*time.Minute)
 
@@ -393,6 +395,7 @@ func TestHandleCockpitWatch_CaseNotFound_Returns404(t *testing.T) {
 }
 
 func TestHandleCockpitWatch_CrossTenant_Returns404(t *testing.T) {
+	t.Parallel()
 	srv := setupCockpitWatchServer(t, newWatchProbe(t))
 	cs := srv.CasesStore()
 
@@ -445,6 +448,7 @@ func wsTLSDialer(ts *httptest.Server) *websocket.Dialer {
 // TestHandleCockpitWatch_OriginScheme (Issue #5023) proves the origin guard
 // requires https: the same host over http is refused, over https is accepted.
 func TestHandleCockpitWatch_OriginScheme(t *testing.T) {
+	t.Parallel()
 	probe := newWatchProbe(t)
 	srv := setupCockpitWatchServer(t, probe)
 	c, _ := seedWatchCase(t, srv.CasesStore(), "test-tenant")
@@ -471,6 +475,7 @@ func TestHandleCockpitWatch_OriginScheme(t *testing.T) {
 }
 
 func TestHandleCockpitWatch_RejectsDisallowedOrigin(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		origin string // "" means the Origin header is omitted entirely
@@ -629,6 +634,7 @@ func TestHandleCockpitWatch_FiltersOutOfSubscriptionEvents(t *testing.T) {
 // thing standing between the feed and the browser — which is precisely the
 // provider-bypass condition the handler filter exists for.
 func TestHandleCockpitWatch_PinlessCaseForwardsNothing(t *testing.T) {
+	t.Parallel()
 	probe := newWatchProbe(t)
 	probe.bypassFilters = true
 
@@ -682,6 +688,7 @@ func TestHandleCockpitWatch_ForwardsInSubscriptionEvent(t *testing.T) {
 // the subtree — loadCallerCase stays the authorisation step, WatchFilter stays the
 // scope of the feed.
 func TestHandleCockpitWatch_SubscriptionScopedToCaseTenant(t *testing.T) {
+	t.Parallel()
 	probe := newWatchProbe(t)
 	srv := setupCockpitWatchServer(t, probe)
 	createTestTenant(t, srv, "watch-msp", "")
@@ -869,6 +876,7 @@ func TestWatchKeepalive_DefaultsAndOverride(t *testing.T) {
 // ── SetEntityGraphWatchProvider wiring round-trip ──────────────────────────
 
 func TestSetEntityGraphWatchProvider_RoundTrip(t *testing.T) {
+	t.Parallel()
 	srv := setupTestServer(t)
 	assert.Nil(t, srv.EntityGraphWatchProvider())
 

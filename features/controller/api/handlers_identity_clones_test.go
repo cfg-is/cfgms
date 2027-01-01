@@ -210,6 +210,7 @@ func TestListIdentityClones_QueuedCopyWithoutEvidence(t *testing.T) {
 
 // The literal list segment must not be taken by the /stewards/{id} wildcard.
 func TestIdentityCloneRoutes_ListNotShadowedByStewardID(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	apiKey := NewTestKey(t, env.server, []string{"steward:read"})
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/stewards/identity-clones", nil)
@@ -221,6 +222,7 @@ func TestIdentityCloneRoutes_ListNotShadowedByStewardID(t *testing.T) {
 }
 
 func TestRotateCredentials_RevokesSerialsAndArchives(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-rot", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	serials := env.issueClientCerts(t, "steward-rot", 2)
@@ -254,6 +256,7 @@ func TestRotateCredentials_RevokesSerialsAndArchives(t *testing.T) {
 }
 
 func TestRotateCredentials_OtherTenantAndUnknownRefused(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-rot-x", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	serials := env.issueClientCerts(t, "steward-rot-x", 1)
@@ -280,6 +283,7 @@ func TestRotateCredentials_RevokedStewardConflict(t *testing.T) {
 }
 
 func TestMoveIdentity_RebindsRecordAndClaimsUnderOriginalID(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-mv", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	oldSerials := env.issueClientCerts(t, "steward-mv", 2)
@@ -374,6 +378,7 @@ func TestMoveIdentity_RejectsPendingFromOtherTenantOrWithoutCloneOf(t *testing.T
 }
 
 func TestMoveIdentity_DeviceConflictChangesNothing(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-mv-c1", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	env.addSteward(t, "steward-mv-c2", cloneTenant, cloneDeviceB, business.StewardStatusActive)
@@ -395,6 +400,7 @@ func TestMoveIdentity_DeviceConflictChangesNothing(t *testing.T) {
 // Approving, denying and claiming a queued copy leaves the original untouched,
 // and RebindStewardIdentity has exactly one caller outside the storage layer.
 func TestMoveIdentity_NotAutomatic(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-auto", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	approve := env.addPending(t, "pending-auto-approve", cloneTenant, "steward-auto", cloneDeviceB)
@@ -482,6 +488,7 @@ func (e *cloneEnv) liveSerials(t *testing.T, cn string) []string {
 }
 
 func TestLinkLockedCopy_RetiresCopyRebindsOldAndSupersedesEntry(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-old-lk", cloneTenant, cloneDeviceA, business.StewardStatusTampered)
 	oldSerials := env.issueClientCerts(t, "steward-old-lk", 2)
@@ -526,6 +533,7 @@ func TestLinkLockedCopy_RetiresCopyRebindsOldAndSupersedesEntry(t *testing.T) {
 }
 
 func TestLinkLockedCopy_OldRecordKeepsActiveStatus(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-old-act", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	env.issueClientCerts(t, "steward-old-act", 1)
@@ -543,6 +551,7 @@ func TestLinkLockedCopy_RequiresStrongAssurance(t *testing.T) {
 }
 
 func TestLinkLockedCopy_LiveOldRecordNeedsConfirmation(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-old-live", cloneTenant, cloneDeviceA, business.StewardStatusTampered)
 	env.issueClientCerts(t, "steward-old-live", 1)
@@ -603,6 +612,7 @@ func (f *failingApproveStore) UpdateStatus(ctx context.Context, id, status strin
 }
 
 func TestLinkLockedCopy_RebindFailureLeavesOldRecordUntouchedAndRetryCompletes(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-old-rb", cloneTenant, cloneDeviceA, business.StewardStatusTampered)
 	env.issueClientCerts(t, "steward-old-rb", 1)
@@ -634,6 +644,7 @@ func TestLinkLockedCopy_RebindFailureLeavesOldRecordUntouchedAndRetryCompletes(t
 }
 
 func TestLinkLockedCopy_ApproveFailureNeverLeavesTwoLiveCredentials(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-old-ap", cloneTenant, cloneDeviceA, business.StewardStatusTampered)
 	env.issueClientCerts(t, "steward-old-ap", 1)
@@ -660,6 +671,7 @@ func TestLinkLockedCopy_ApproveFailureNeverLeavesTwoLiveCredentials(t *testing.T
 }
 
 func TestListIdentityClones_ShowsLockedCopyWithUnverifiedEvidence(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-old-ls", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	require.NoError(t, env.tokenSt.SaveToken(context.Background(), &registration.Token{
@@ -705,6 +717,7 @@ func TestListIdentityClones_ShowsLockedCopyWithUnverifiedEvidence(t *testing.T) 
 }
 
 func TestRestoreLockedCopyNamingOldIDIsRefused(t *testing.T) {
+	t.Parallel()
 	env := newTamperEnv(t)
 	env.addSteward(t, "steward-old-rs", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	copyID, _ := env.admitLocked(t, "steward-old-rs")
@@ -726,6 +739,7 @@ func TestMoveIdentity_OrdinaryMoveStillRefusesTamperedSource(t *testing.T) {
 // An ordinary move leaves an approved entry on the old ID; repeating the request
 // must not be taken for a stopped link and supersede the legitimate claim.
 func TestMoveIdentity_RepeatedOrdinaryMoveDoesNotSupersede(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-mv-rep", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	env.issueClientCerts(t, "steward-mv-rep", 1)
@@ -741,6 +755,7 @@ func TestMoveIdentity_RepeatedOrdinaryMoveDoesNotSupersede(t *testing.T) {
 // TestMoveIdentity_StatusChangesBeforeClaim changes the status of the steward between the
 // move and the poll of the queued machine.
 func TestMoveIdentity_StatusChangesBeforeClaim(t *testing.T) {
+	t.Parallel()
 	env := newCloneEnv(t)
 	env.addSteward(t, "steward-mv-gone", cloneTenant, cloneDeviceA, business.StewardStatusActive)
 	env.issueClientCerts(t, "steward-mv-gone", 1)

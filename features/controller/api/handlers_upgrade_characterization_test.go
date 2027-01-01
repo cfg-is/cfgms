@@ -131,6 +131,7 @@ func TestHandlersUpgradeChar_Dispatch_ConcurrentOnSecondStewardRejectsAll(t *tes
 }
 
 func TestHandlersUpgradeChar_Dispatch_AdminDefaultNamespace(t *testing.T) {
+	t.Parallel()
 	server, store := handlersupgradeCharServer(t)
 	// Binary only under tenant-a: admin (default namespace) must not find it.
 	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
@@ -183,6 +184,7 @@ func TestHandlersUpgradeChar_Rollback_InvalidBodyAndVersion(t *testing.T) {
 }
 
 func TestHandlersUpgradeChar_Rollback_ChecksumRecomputedAndRecordShape(t *testing.T) {
+	t.Parallel()
 	server, store := handlersupgradeCharServer(t)
 	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
 	content := []byte("rollback-content")

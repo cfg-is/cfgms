@@ -351,6 +351,7 @@ func TestRunList_TenantParameter(t *testing.T) {
 // client, once for each caller: a root-scoped operator, and an API key and an account
 // bound to the root tenant. A read that needs no grant records none.
 func TestRunList_TenantParameterRecordsGrantUse(t *testing.T) {
+	t.Parallel()
 	f := setupOpsReadFixture(t)
 	ctx := context.Background()
 	inRootTenant := func(p *Principal) opsCaller {

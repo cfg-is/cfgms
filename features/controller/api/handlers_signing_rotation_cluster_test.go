@@ -73,6 +73,7 @@ func adminCertRequest(t *testing.T, server *Server, m *cert.Manager) *http.Reque
 }
 
 func TestHandleRotateSigningCert_ClusterAuditsRotation(t *testing.T) {
+	t.Parallel()
 	m := newClusterRotationManager(t, true)
 	server, _, auditMgr := setupRotationTestServerWith(t, m)
 
@@ -103,6 +104,7 @@ func TestHandleRotateSigningCert_ClusterAuditsRotation(t *testing.T) {
 }
 
 func TestHandleRotateSigningCert_LegacyLocalReturns409MigrationPending(t *testing.T) {
+	t.Parallel()
 	m := newClusterRotationManager(t, false)
 	server, _, auditMgr := setupRotationTestServerWith(t, m)
 
@@ -122,6 +124,7 @@ func TestHandleRotateSigningCert_LegacyLocalReturns409MigrationPending(t *testin
 }
 
 func TestHandleRotateSigningCert_ClusterModeStillDeniesWeakPrincipals(t *testing.T) {
+	t.Parallel()
 	m := newClusterRotationManager(t, true)
 	server, _, _ := setupRotationTestServerWith(t, m)
 	before, err := m.GetSigningCursorState()

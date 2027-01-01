@@ -22,6 +22,7 @@ import (
 // (wire type from features/steward/registration, key from a real FileKeyStore) to the
 // real handler and checks key_algorithm and key_protection_level are stored.
 func TestHandleRegister_StewardFileKeyRequest(t *testing.T) {
+	t.Parallel()
 	ks, err := identity.NewFileKeyStoreForTesting(t.TempDir())
 	require.NoError(t, err)
 	pub, alg, err := ks.GenerateOrLoad(context.Background())

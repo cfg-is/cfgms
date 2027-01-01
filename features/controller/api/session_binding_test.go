@@ -188,6 +188,7 @@ func TestBoundSession_RenewalKeepsTheKey(t *testing.T) {
 // the proof, a request without a proof gets an unbound session in this slice, and an
 // unusable proof gets the refusal and creates nothing.
 func TestBoundSession_CreateWithProofBindsTheKey(t *testing.T) {
+	t.Parallel()
 	for _, curve := range []elliptic.Curve{elliptic.P256(), elliptic.P384()} {
 		t.Run(curve.Params().Name, func(t *testing.T) {
 			e := newBindingEnv(t)
@@ -279,6 +280,7 @@ func requireProofRefusal(t *testing.T, rec *httptest.ResponseRecorder, wantChall
 // TestBoundSession_AlgorithmAllowlist: removing an algorithm from the allowlist
 // refuses every session bound with it, on a node that shares the store.
 func TestBoundSession_AlgorithmAllowlist(t *testing.T) {
+	t.Parallel()
 	cfg := session.DefaultConfig()
 	store := session.NewMemStore(cfg, time.Now)
 	t.Cleanup(store.Close)
@@ -351,6 +353,7 @@ func TestBoundSession_AlgorithmAllowlist(t *testing.T) {
 // sessions. A cfg session with no device key is no longer one of them: it is refused on
 // production wiring (TestGoLive_UnboundCliSessionIsRefused).
 func TestBoundSession_NoDriftForOtherCredentials(t *testing.T) {
+	t.Parallel()
 	e := newBindingEnv(t)
 
 	t.Run("API key in the Bearer header still authenticates", func(t *testing.T) {

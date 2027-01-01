@@ -547,6 +547,7 @@ func TestHandleDeleteAPIKey_SecretStoreFailure_LogsNoKeyOrHash(t *testing.T) {
 // writes one high-severity security audit entry naming the principal and key ID, and
 // the entry holds neither the key secret nor its hash.
 func TestHandleCreateAPIKey_RecordsAuditEvent(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	rec := callHandleCreateAPIKey(server, []byte(`{"name":"audited-key","permissions":["steward:read"]}`), "audit-tenant-a")
@@ -837,7 +838,7 @@ func TestHandleCreateAPIKey_RoleID_DoesNotTouchRBAC(t *testing.T) {
 
 	_, warned := capLog.FindWarn("Failed to record RBAC role assignment for API key")
 	assert.False(t, warned, "no RBAC assignment warning is logged")
-	assert.Empty(t, capLog.WarnMessages, "key creation logs no warning at all")
+	assert.Zero(t, capLog.WarnCount(), "key creation logs no warning at all")
 }
 
 // TestHandleCreateAPIKey_NoActor_Returns401AndWritesNothing: with no principal, or a

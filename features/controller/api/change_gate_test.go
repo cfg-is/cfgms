@@ -51,6 +51,7 @@ func askGate(t *testing.T, url, method, path string, set func(*http.Request)) ga
 // its response would be lost, and what only reads goes on. A session is neither checked nor
 // renewed then, so it is good after the pause.
 func TestPauseChanges_RefusesWhatCanWrite(t *testing.T) {
+	t.Parallel()
 	srv, mgr, _ := setupTestServerWithWebSession(t, time.Now)
 	cookie := issueWebSession(t, srv, mgr, "gate-user", "default")
 	key, err := srv.generateEphemeralKey("gate", []string{"steward:list"}, time.Hour, "default")
@@ -147,6 +148,7 @@ func slowRequest(t *testing.T, server *httptest.Server, contentType string) net.
 // A caller without a credential cannot hold a pause up by sending a body slowly, whatever
 // type it gives it: the request counts once the body is there.
 func TestPauseChanges_DoesNotWaitForTheBodyOfAStranger(t *testing.T) {
+	t.Parallel()
 	srv := setupTestServer(t)
 	arrived := make(chan struct{}, 2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -174,6 +176,7 @@ func TestPauseChanges_DoesNotWaitForTheBodyOfAStranger(t *testing.T) {
 // The refusal reaches a client whose body took so long that the server's time to answer is
 // over when the wait ends.
 func TestPauseChanges_RefusalAfterALateBodyArrives(t *testing.T) {
+	t.Parallel()
 	srv := setupTestServer(t)
 	server := httptest.NewUnstartedServer(srv.GetRouter())
 	server.Config.WriteTimeout = changePauseWait

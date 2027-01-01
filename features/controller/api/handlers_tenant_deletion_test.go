@@ -614,6 +614,7 @@ func TestHandleApproveTenantDeletion_MissingPermission403(t *testing.T) {
 // enumeration oracle. The target has a live pending deletion so every handler reaches
 // its scope guard with real state behind it, and none of them may mutate that state.
 func TestTenantDeletionHandlers_CrossTenantReturns404(t *testing.T) {
+	t.Parallel()
 	handlers := []struct {
 		name   string
 		method string

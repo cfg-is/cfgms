@@ -141,6 +141,7 @@ func strongRootPrincipal() *Principal {
 }
 
 func TestHandleRevokeSigningCert_DeniesUnderprivilegedCallers(t *testing.T) {
+	t.Parallel()
 	f := newRevokeFixture(t)
 	body := `{"serial":"` + f.rotated.SerialNumber + `","reason":"x"}`
 
@@ -166,6 +167,7 @@ func TestHandleRevokeSigningCert_DeniesUnderprivilegedCallers(t *testing.T) {
 }
 
 func TestHandleRevokeSigningCert_RejectsCurrentSerialAndMalformedSerial(t *testing.T) {
+	t.Parallel()
 	f := newRevokeFixture(t)
 
 	rec := httptest.NewRecorder()
@@ -200,6 +202,7 @@ func TestHandleRevokeSigningCert_RejectsCurrentSerialAndMalformedSerial(t *testi
 // serial that is not a signing certificate (400) and record nothing for it, so
 // it cannot bypass the certificate:revoke route and its crossing boundary.
 func TestHandleRevokeSigningCert_RefusesAdminAndClientCertificateSerials(t *testing.T) {
+	t.Parallel()
 	f := newRevokeFixture(t)
 	admin := issueTestClientCert(t, f.mgrA, &cert.ClientCertConfig{
 		CommonName: "operator-admin", Organization: "CFGMS", ValidityDays: 1, TemplateModifier: cert.SetAdminMarker,
@@ -311,6 +314,7 @@ func TestHandleRevokeSigningCert_RecordsRetiresFansOutAndAudits(t *testing.T) {
 }
 
 func TestHandleRevokeSigningCert_RoutedThroughAdminCertificate(t *testing.T) {
+	t.Parallel()
 	f := newRevokeFixture(t)
 	issued := issueTestClientCert(t, f.mgrA, &cert.ClientCertConfig{
 		CommonName: "operator-admin", Organization: "CFGMS", ValidityDays: 1, TemplateModifier: cert.SetAdminMarker,

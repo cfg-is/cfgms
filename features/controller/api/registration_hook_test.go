@@ -318,6 +318,7 @@ func TestWorkflowApprovalHook_NoWorkflowConfigured_Approves(t *testing.T) {
 // --- WorkflowApprovalHook: policy: accept shorthand ---
 
 func TestWorkflowApprovalHook_PolicyAccept_ApprovesWithoutRunningEngine(t *testing.T) {
+	t.Parallel()
 	hook, configStore := newTestApprovalHook(t)
 	storeApprovalWorkflow(t, configStore, map[string]interface{}{
 		"policy": "accept",
@@ -758,6 +759,7 @@ func TestManualReviewApprovalHookStoreRequirements_DeclarationShape(t *testing.T
 // that a controller composed with the OSS (flatfile+SQLite) storage manager satisfies
 // ManualReviewApprovalHookStoreRequirements — the OSS clean-start acceptance criterion.
 func TestManualReviewApprovalHookStoreRequirements_OSSCompositionPassesValidation(t *testing.T) {
+	t.Parallel()
 	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "test.db"))
 	require.NoError(t, err)
 	defer func() { _ = sm.Close() }()

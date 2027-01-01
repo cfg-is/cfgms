@@ -108,6 +108,7 @@ func assertNeverConnectedOnEveryRoute(t *testing.T, server *Server, st business.
 }
 
 func TestStewardNeverConnected_ShownOnEveryRoute(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
 	st := wireSharedStewardStore(t, server)
@@ -118,6 +119,7 @@ func TestStewardNeverConnected_ShownOnEveryRoute(t *testing.T) {
 
 // A steward that is not in this node's registry has its durable record only.
 func TestStewardNeverConnected_PeerNode(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
 	st := wireSharedStewardStore(t, server)
@@ -129,6 +131,7 @@ func TestStewardNeverConnected_PeerNode(t *testing.T) {
 }
 
 func TestStewardNeverConnected_NotShownForOtherStates(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
 	st := wireSharedStewardStore(t, server)
@@ -170,6 +173,7 @@ func TestStewardNeverConnected_NotShownForOtherStates(t *testing.T) {
 }
 
 func TestStewardNeverConnected_ClearsOnAuthenticatedConnect(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
 	st := wireSharedStewardStore(t, server)
@@ -189,6 +193,7 @@ func TestStewardNeverConnected_ClearsOnAuthenticatedConnect(t *testing.T) {
 }
 
 func TestStewardNeverConnected_OtherTenantSeesNothing(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
 	st := wireSharedStewardStore(t, server)

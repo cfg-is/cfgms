@@ -107,6 +107,7 @@ func sessEndRevoke(t *testing.T, srv *Server, username string, cred []byte) {
 }
 
 func TestSessionEnd_RevokingLoginPasskeyEndsSession(t *testing.T) {
+	t.Parallel()
 	srv, username, acct := sessEndServer(t)
 	cookie := sessEndLogin(t, srv.webSessionManager, acct, sessEndCredX)
 
@@ -121,6 +122,7 @@ func TestSessionEnd_RevokingLoginPasskeyEndsSession(t *testing.T) {
 }
 
 func TestSessionEnd_SteppedUpSession(t *testing.T) {
+	t.Parallel()
 	t.Run("revoking the login passkey X ends a session stepped up with Y", func(t *testing.T) {
 		srv, username, acct := sessEndServer(t)
 		cookie := sessEndLogin(t, srv.webSessionManager, acct, sessEndCredX, sessEndCredY)
@@ -152,6 +154,7 @@ func TestSessionEnd_SteppedUpSession(t *testing.T) {
 }
 
 func TestSessionEnd_UnprovenSessionsAreRefused(t *testing.T) {
+	t.Parallel()
 	t.Run("a session with an empty LoginCredentialID is refused", func(t *testing.T) {
 		srv, _, acct := sessEndServer(t)
 		sess, tok, err := srv.webSessionManager.Issue(context.Background(), acct.ID, "web-login", acct.TenantID)

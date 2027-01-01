@@ -79,6 +79,7 @@ func TestWorkflow_FilesystemReference_Refused(t *testing.T) {
 // nested workflow step that names a child runs the child stored in the executing
 // tenant, and a tenant without that child cannot reach another tenant's copy.
 func TestWorkflow_NestedByName_ResolvesFromExecutionTenantStore(t *testing.T) {
+	t.Parallel()
 	h, configStore := newTestWorkflowHandler(t)
 	h.engine.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(configStore))
 	router := newWorkflowRouter(h)

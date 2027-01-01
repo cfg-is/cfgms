@@ -43,6 +43,7 @@ func (f *workflowRunFixture) relayStartRun(t *testing.T, name string, p *Princip
 }
 
 func TestRelayStart_GrantOriginStartsOnlyContentApprovedForAutomation(t *testing.T) {
+	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	require.NoError(t, f.approvals.SetMode(context.Background(), runClient1, LibraryKindWorkflow, ApprovalModeApprove, "admin"))
 	approved := versionedWorkflow(t, "approved-wf", "1.0.0", nil, delayStep("only", time.Millisecond))
@@ -83,6 +84,7 @@ func TestRelayStart_GrantOriginStartsOnlyContentApprovedForAutomation(t *testing
 }
 
 func TestRelayStart_PersonOriginStartsUnapprovedContentAsBefore(t *testing.T) {
+	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	require.NoError(t, f.approvals.SetMode(context.Background(), runClient1, LibraryKindWorkflow, ApprovalModeApprove, "admin"))
 	unapproved := versionedWorkflow(t, "unapproved-wf", "1.0.0", nil, delayStep("only", time.Millisecond))
@@ -98,6 +100,7 @@ func TestRelayStart_PersonOriginStartsUnapprovedContentAsBefore(t *testing.T) {
 // starts only content approved for automation. A script of a run of a trigger of a
 // person's authority starts only a published version, approved for automation or not.
 func TestRelayStart_TriggerUnderGrantStartsOnlyApprovedContent(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
@@ -140,6 +143,7 @@ func TestRelayStart_TriggerUnderGrantStartsOnlyApprovedContent(t *testing.T) {
 // the trigger's pinned version must be approved for automation. A script of a person's
 // run may run it now as before.
 func TestRelayStart_RunNowByAGrantRunNeedsApprovedContent(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -164,6 +168,7 @@ func TestRelayStart_RunNowByAGrantRunNeedsApprovedContent(t *testing.T) {
 // A definite refusal of a start a script of a grant's run asks through the relay has its
 // own status and code; 503 is only for a check that could not be made (Epic #6900).
 func TestRelayStart_GrantRunRefusalsAnswerTheirReason(t *testing.T) {
+	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	require.NoError(t, f.approvals.SetMode(context.Background(), runClient1, LibraryKindWorkflow, ApprovalModeApprove, "admin"))
 	f.putWorkflow(t, runClient1, versionedWorkflow(t, "pending-wf", "1.0.0", nil, delayStep("only", time.Millisecond)))
@@ -235,6 +240,7 @@ func TestManualStartRefusal_OnlyAnUnmadeCheckIs503(t *testing.T) {
 // stays under the grant: it starts only content approved for automation, and nothing
 // once the grant is revoked.
 func TestRelayStart_RunNowByAGrantRunKeepsTheGrantRule(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
@@ -288,6 +294,7 @@ func TestRelayStart_RunNowByAGrantRunKeepsTheGrantRule(t *testing.T) {
 // only where both grants reach, only while both are usable, and only content approved
 // for automation.
 func TestRelayStart_StartPassesEveryGrantThatApplies(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
@@ -338,6 +345,7 @@ func TestRelayStart_StartPassesEveryGrantThatApplies(t *testing.T) {
 // check of its caller: every tenant the trigger runs in must lie in the reach of each,
 // and a refusal is the caller's, never stored on the trigger it runs now.
 func TestRelayStart_RunNowPassesEveryGrantThatApplies(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, approvedVersion("1.0.0"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, grantPerms...)
@@ -418,6 +426,7 @@ func namedVersion(name string, steps ...workflow.Step) *workflow.VersionedWorkfl
 // binds its call starts and calls the bound version. A script of a person's run starts
 // the unpublished version as before.
 func TestRelayStart_TriggerRunStartsOnlyAPublishedVersionThatBindsItsCalls(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
 	f.publish(t, "1.0.0", false)

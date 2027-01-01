@@ -194,6 +194,7 @@ func doLogout(t *testing.T, srv *Server, sessionTok, csrfTok string) *httptest.R
 // --- tests ---
 
 func TestWebSessionEnforcesAccountPermissionsAndTenantScope(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	acct, err := srv.getAccount(context.Background(), username)
 	require.NoError(t, err)
@@ -234,6 +235,7 @@ func TestWebSessionEnforcesAccountPermissionsAndTenantScope(t *testing.T) {
 // (security A5.5), the ceremony and pre-CSRF cookies are cleared, and the session
 // is immediately AssuranceStrong (ADR-021 Decision 3).
 func TestPasskeyLogin_SuccessSetsBothCookies(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	rec := doPasskeyLogin(t, srv, username, "")
 	require.Equal(t, http.StatusOK, rec.Code, "login body: %s", rec.Body.String())
@@ -285,6 +287,7 @@ func TestPasskeyLogin_SuccessSetsBothCookies(t *testing.T) {
 // TestPasskeyLogin_ResponseCarriesExpiresAt verifies the finish response
 // exposes a future expires_at equal to the issued session's absolute expiry.
 func TestPasskeyLogin_ResponseCarriesExpiresAt(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	rec := doPasskeyLogin(t, srv, username, "")
 	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
@@ -316,6 +319,7 @@ func TestPasskeyLogin_ResponseCarriesExpiresAt(t *testing.T) {
 // body exposes tenant_id and root_scope. Both the tenant-scoped and root-scoped
 // shapes are asserted (Issue #2919).
 func TestPasskeyLogin_ResponseCarriesTenantScope(t *testing.T) {
+	t.Parallel()
 	decodeScope := func(t *testing.T, rec *httptest.ResponseRecorder) (string, bool) {
 		t.Helper()
 		var env struct {
@@ -418,6 +422,7 @@ func TestPasskeyLogin_PreSessionCSRFRequired(t *testing.T) {
 // (a) Two successful logins produce distinct session tokens.
 // (b) A cfgms_session cookie from before a new login is revoked (session-fixation defence).
 func TestPasskeyLogin_SessionFixation(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 
 	rec1 := doPasskeyLogin(t, srv, username, "")
@@ -597,6 +602,7 @@ func TestPasskeyLogin_IPThrottled_429(t *testing.T) {
 // Decision 3: the session issued at passkey login carries AssuranceStrong immediately
 // (Issue + Elevate in the same handler).
 func TestPasskeyLogin_AssuranceStrongAfterLogin(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	rec := doPasskeyLogin(t, srv, username, "")
 	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
@@ -618,6 +624,7 @@ func TestPasskeyLogin_AssuranceStrongAfterLogin(t *testing.T) {
 // server-side session (subsequent use returns an error), and both session and CSRF
 // cookies are cleared in the response.
 func TestWebLogout_RevokesSessionAndClearsCookies(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 
 	loginRec := doPasskeyLogin(t, srv, username, "")
@@ -678,6 +685,7 @@ func (d *deleteErrSessionStore) Delete(ctx context.Context, id string) error {
 // audit) and leaves the session live, and that a retried logout with the same cookie
 // and CSRF token deletes the record and answers 200 (Issue #6759).
 func TestWebLogout_RevokeFailureAnswers503AndRetryEndsTheSession(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	webCfg := session.Config{
 		IdleTimeout:     60 * time.Minute,
@@ -771,6 +779,7 @@ func TestWebLogout_CSRFRequired(t *testing.T) {
 // api subrouter: GET is exempt; cookie-auth POST without CSRF header → 403;
 // cookie-auth POST with correct CSRF header → passes; API-key POST is never checked.
 func TestCSRFMiddleware_SessionBound(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 
 	// Issue a session directly and inject a CSRF token (no need for passkey ceremony here).
@@ -848,6 +857,7 @@ func TestCSRFMiddleware_SessionBound(t *testing.T) {
 // TestWebEndpoints_PublicBaseRouterRegistrations asserts that the passkey login
 // endpoints and the legacy non-passkey endpoints are registered as expected.
 func TestWebEndpoints_PublicBaseRouterRegistrations(t *testing.T) {
+	t.Parallel()
 	srv, _ := setupPasskeySessionServer(t)
 
 	t.Run("GET /api/v1/web/csrf is accessible", func(t *testing.T) {
@@ -895,6 +905,7 @@ func TestWebEndpoints_PublicBaseRouterRegistrations(t *testing.T) {
 // the passkey login begin endpoint are eventually rate-limited (429) by
 // authDefense.Middleware.
 func TestPasskeyLogin_RateLimited(t *testing.T) {
+	t.Parallel()
 	srv, _ := setupPasskeySessionServer(t)
 
 	var got429 bool
@@ -922,6 +933,7 @@ func TestPasskeyLogin_RateLimited(t *testing.T) {
 // TestPasskeyLogin_AuditEvents verifies that a successful passkey login and a
 // subsequent logout each emit the expected authentication audit entry.
 func TestPasskeyLogin_AuditEvents(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 
 	loginRec := doPasskeyLogin(t, srv, username, "")
@@ -991,6 +1003,7 @@ func TestPasskeyLogin_AuditEvents(t *testing.T) {
 // Since begin always returns a discoverable challenge regardless of account state, the
 // response shape is uniform for all callers (Issue #2993 AC: no account-enumeration oracle).
 func TestPasskeyLoginBegin_NamedFlow(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 
 	// verifyChallengeResponse asserts that the response is a well-formed WebAuthn
@@ -1069,6 +1082,7 @@ func TestPasskeyLoginBegin_NamedFlow(t *testing.T) {
 // of handlePasskeyLoginFinish. An injected discoverable session with an invalid assertion
 // body triggers FinishDiscoverableLogin to fail, exercising the WEBAUTHN_VERIFY_ERROR path.
 func TestPasskeyLoginFinish_DiscoverableFlow_VerifyError(t *testing.T) {
+	t.Parallel()
 	srv, _ := setupPasskeySessionServer(t)
 
 	const ceremonyID = "discoverable-ceremony-id"
@@ -1098,6 +1112,7 @@ func TestPasskeyLoginFinish_DiscoverableFlow_VerifyError(t *testing.T) {
 // includes userHandle so FinishDiscoverableLogin can resolve the account, and the sign count
 // check then fires after successful cryptographic verification.
 func TestPasskeyLoginFinish_SignCountClone_400(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 
 	credIDBytes, err := hex.DecodeString(svAuthCredentialIDHex)
@@ -1190,6 +1205,7 @@ func webSessionServerWithAccount(t *testing.T, req AccountRequest) (*Server, *ac
 // principal, restored after a page reload, with no permission list and no session or
 // CSRF identifier.
 func TestWebSessionEndpoint(t *testing.T) {
+	t.Parallel()
 	decode := func(t *testing.T, rec *httptest.ResponseRecorder) PasskeyLoginFinishResponse {
 		t.Helper()
 		require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())

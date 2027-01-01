@@ -487,6 +487,7 @@ func TestAPIKey_CreatedOnPeer_AuthenticatesAfterIndexRefresh(t *testing.T) {
 // for a child tenant ("tenant-a-child", a child of tenant-a) is deleted by a caller scoped to the parent,
 // its durable record is gone, and a second node rejects it.
 func TestAPIKey_NestedTenant_DeleteRevokesOnPeer(t *testing.T) {
+	t.Parallel()
 	serverA, serverB := setupPeerServers(t)
 	clockB := &steppingClock{now: time.Now()}
 	serverB.apiKeyClock = clockB.Now

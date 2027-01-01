@@ -31,6 +31,7 @@ func TestJSONBodyRules_RaisesTheCapOnlyForThePublishPaths(t *testing.T) {
 // validation middleware: a JSON string above the default 64 KiB cap passes only
 // on the two script publish paths, and those paths still have a cap.
 func TestValidationMiddleware_JSONStringCapPerPath(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	reached := false
 	handler := server.validationMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

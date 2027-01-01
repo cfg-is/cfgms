@@ -199,6 +199,7 @@ func TestAccountSubject_ANewAccountsSubjectIsMarked(t *testing.T) {
 }
 
 func TestAccountSubject_CreateAssignListRevoke(t *testing.T) {
+	t.Parallel()
 	server := accountSubjectServer(t)
 	createRoleForTenant(t, server, asMSPA, "as-role-a", "Role A")
 	createRoleForTenant(t, server, testRootTenantID, "as-role-root", "Role Root")
@@ -245,6 +246,7 @@ func TestAccountSubject_CreateAssignListRevoke(t *testing.T) {
 }
 
 func TestAccountSubject_ApproveNewAccount(t *testing.T) {
+	t.Parallel()
 	server := accountSubjectServer(t)
 	lodged := lodgeTestCredentialRequest(t, server, asMSPA)
 	rec := approveCredentialRequest(t, server, implicitAdminPrincipal("as-approver"), lodged.RequestID,
@@ -274,6 +276,7 @@ func TestAccountSubject_SiblingTenantIsRefused(t *testing.T) {
 }
 
 func TestAccountSubject_ResetFollowsTheAccountTenant(t *testing.T) {
+	t.Parallel()
 	server := accountSubjectServer(t)
 	createRoleForTenant(t, server, asMSPA, "as-role-a", "Role A")
 	createRoleForTenant(t, server, asMSPB, "as-role-b", "Role B")
@@ -294,6 +297,7 @@ func TestAccountSubject_ResetFollowsTheAccountTenant(t *testing.T) {
 }
 
 func TestAccountSubject_DeleteRemovesSubjectAndAssignments(t *testing.T) {
+	t.Parallel()
 	server := accountSubjectServer(t)
 	createRoleForTenant(t, server, asMSPA, "as-role-a", "Role A")
 	acct := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-del", TenantID: asMSPA})
@@ -315,6 +319,7 @@ func TestAccountSubject_DeleteRemovesSubjectAndAssignments(t *testing.T) {
 }
 
 func TestAccountSubject_DeleteReportsAFailedRemovalInTheAudit(t *testing.T) {
+	t.Parallel()
 	server := accountSubjectServer(t)
 	createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-del-fail", TenantID: asMSPA})
 	require.NoError(t, server.rbacManager.GetRBACStore().Close())
@@ -337,6 +342,7 @@ func storedAccountWithoutSubject(t *testing.T, server *Server, id, tenantID stri
 }
 
 func TestAccountSubject_StartStepCreatesMissingSubjects(t *testing.T) {
+	t.Parallel()
 	server := accountSubjectServer(t)
 	storedAccountWithoutSubject(t, server, "as-old-tenant", asMSPA, false, false)
 	storedAccountWithoutSubject(t, server, "as-old-disabled", asMSPB, false, true)
@@ -363,6 +369,7 @@ func TestAccountSubject_StartStepCreatesMissingSubjects(t *testing.T) {
 // Without a root tenant a root-scope account cannot have a subject. That one failure
 // must not stop the others.
 func TestAccountSubject_StartStepContinuesAfterOneFailure(t *testing.T) {
+	t.Parallel()
 	server := setupTestServerWithoutRootTenant(t)
 	storedAccountWithoutSubject(t, server, "as-fail-root", "", true, false)
 	for _, id := range []string{"as-ok-1", "as-ok-2"} {
@@ -377,6 +384,7 @@ func TestAccountSubject_StartStepContinuesAfterOneFailure(t *testing.T) {
 }
 
 func TestAccountSubject_AccountWrittenByALocalToolGetsItsSubjectWhenAddressed(t *testing.T) {
+	t.Parallel()
 	server := accountSubjectServer(t)
 	storedAccountWithoutSubject(t, server, "as-tool", asMSPA, false, false)
 	assert.Empty(t, rolesVia(t, server, asRootCaller(), "as-tool"))
@@ -384,6 +392,7 @@ func TestAccountSubject_AccountWrittenByALocalToolGetsItsSubjectWhenAddressed(t 
 }
 
 func TestAccountSubject_TwoNodesSeeEachOthersWrites(t *testing.T) {
+	t.Parallel()
 	nodeA := accountSubjectServer(t)
 	nodeB := secondNode(t, nodeA)
 	// Both the account and the role are made after node B loaded its memory.
@@ -454,6 +463,7 @@ func subjectsNamed(t *testing.T, server *Server, name string) []*common.Subject 
 }
 
 func TestAccountSubject_LostAccountWriteLeavesNoSubject(t *testing.T) {
+	t.Parallel()
 	t.Run("create", func(t *testing.T) {
 		server, race := casRaceServer(t)
 		race.arm("as-race", func() { createCASAccount(t, server, "as-race", nil) })
@@ -503,6 +513,7 @@ func misplaceSubject(t *testing.T, server *Server, accountID, tenantID, roleID s
 }
 
 func TestAccountSubject_TheAccountTenantDecides(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct{ account, subject string }{
 		"subject moved and the account write never landed": {asMSPA, asMSPB},
 		"subject recreated in the tenant the account left": {asMSPB, asMSPA},
@@ -552,6 +563,7 @@ func TestAccountSubject_AssigningAHeldRoleIsNoEvent(t *testing.T) {
 }
 
 func TestAccountSubject_StartStepRemovesADeletedAccountsSubject(t *testing.T) {
+	t.Parallel()
 	server := accountSubjectServer(t)
 	createRoleForTenant(t, server, asMSPA, "as-role-a", "Role A")
 	acct := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-left", TenantID: asMSPA})
@@ -598,6 +610,7 @@ func TestAccountSubject_RootTenantAccountCannotReachARootScopeAccount(t *testing
 // A role assigned to an account gives it no permission in the RBAC manager. A subject
 // stored without the account mark gets it at controller start.
 func TestAccountSubject_ARoleGivesTheAccountNoPermission(t *testing.T) {
+	t.Parallel()
 	server := accountSubjectServer(t)
 	createRoleCarryingPermissions(t, server, asMSPA, "as-role-perm", "Role with a permission", []string{"steward.read"})
 	made := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-perm", TenantID: asMSPA})
@@ -663,6 +676,7 @@ func trippedNode(t *testing.T, first *Server) (*Server, *sql.DB) {
 }
 
 func TestAccountSubject_AHalfDoneMoveIsAudited(t *testing.T) {
+	t.Parallel()
 	server, db := trippedNode(t, accountSubjectServer(t))
 	createRoleForTenant(t, server, asMSPB, "as-role-b", "B")
 	acct := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-half", TenantID: asMSPA})
@@ -679,6 +693,7 @@ func TestAccountSubject_AHalfDoneMoveIsAudited(t *testing.T) {
 }
 
 func TestAccountSubject_ARequestNeverRemovesADeletedAccountsSubject(t *testing.T) {
+	t.Parallel()
 	server := accountSubjectServer(t)
 	acct := createAccountViaAPI(t, server, asRootCaller(), AccountRequest{Username: "as-ghost", TenantID: asMSPA})
 	rec := routeCall(t, server, asRootCaller(), http.MethodDelete, "/api/v1/accounts/as-ghost", nil, "")
@@ -700,6 +715,7 @@ func secondUsernameLookup(race *raceSecretStore, username string, hook func()) {
 }
 
 func TestAccountSubject_AResetRacingAReadIsFollowed(t *testing.T) {
+	t.Parallel()
 	server, race := casRaceServer(t)
 	createCASAccount(t, server, "as-retry", nil)
 	id := casStoredAccount(t, server, "as-retry").ID
@@ -718,6 +734,7 @@ func TestAccountSubject_AResetRacingAReadIsFollowed(t *testing.T) {
 }
 
 func TestAccountSubject_ADeleteRacingAReadLeavesNoSubject(t *testing.T) {
+	t.Parallel()
 	server, race := casRaceServer(t)
 	createCASAccount(t, server, "as-vanish", nil)
 	id := casStoredAccount(t, server, "as-vanish").ID

@@ -86,6 +86,7 @@ func storeSet(t *testing.T, server *Server, tenantID, id string, kinds ...string
 }
 
 func TestRunQuestion_TheSameAnswerAsForAPerson(t *testing.T) {
+	t.Parallel()
 	streams := newOsqueryStreams(t)
 	server, person := fqServer(t, fqDevice("same-a", asMSPA, "linux"), fqDevice("same-off", asMSPA, "linux"))
 	server.SetOsqueryDispatcher(streams.handler)
@@ -110,6 +111,7 @@ func TestRunQuestion_TheSameAnswerAsForAPerson(t *testing.T) {
 // A device whose stored DNA cannot be read may match the selector: the answer says that it
 // is left out, also when no other device matches.
 func TestRunQuestion_SaysWhichDevicesTheSelectorCouldNotDecide(t *testing.T) {
+	t.Parallel()
 	node, peer, dataDir := setupSelectionPeerNodes(t)
 	server, _ := fqServer(t)
 	createTestTenant(t, server, "client-1", asMSPA)
@@ -131,6 +133,7 @@ func TestRunQuestion_SaysWhichDevicesTheSelectorCouldNotDecide(t *testing.T) {
 
 // A device whose tags cannot be read has a note of its own, which names the tags.
 func TestRunQuestion_SaysThatTheTagsOfADeviceCannotBeRead(t *testing.T) {
+	t.Parallel()
 	server, _ := fqServer(t)
 	createTestTenant(t, server, "client-1", asMSPA)
 	server.fleetQuery = setupUnreadTagsNode(t).fleetQuery
@@ -146,6 +149,7 @@ func TestRunQuestion_SaysThatTheTagsOfADeviceCannotBeRead(t *testing.T) {
 }
 
 func TestRunQuestion_EachShippedSetWorks(t *testing.T) {
+	t.Parallel()
 	server, _ := fqServer(t, fqDevice("ship-a", asMSPA, "linux"))
 	fqStored(t, server, map[string]map[string]string{"ship-a": {"os": "linux"}}, nil)
 	for _, set := range stewardosquery.ShippedQuerySets() {
@@ -198,6 +202,7 @@ func TestRunQuestion_WhatIsNotAQuestion(t *testing.T) {
 }
 
 func TestRunQuestion_TheSetMustBeOneARoleOfTheTenantCouldName(t *testing.T) {
+	t.Parallel()
 	server, _ := fqServer(t, fqDevice("set-own", asMSPA, "linux"), fqDevice("set-client", qaClient, "linux"))
 	fqStored(t, server, nil, nil)
 	storeSet(t, server, asMSPB, "run-set-sibling", "os")
@@ -216,6 +221,7 @@ func TestRunQuestion_TheSetMustBeOneARoleOfTheTenantCouldName(t *testing.T) {
 }
 
 func TestRunQuestion_ASetChangedOnAnotherNodeCountsAtOnce(t *testing.T) {
+	t.Parallel()
 	nodeA := askerServer(t)
 	nodeB := secondNode(t, nodeA)
 	nodeB.fleetQuery = seededFleetQuery(fqDevice("ha-a", asMSPA, "linux"))
@@ -235,6 +241,7 @@ func TestRunQuestion_ASetChangedOnAnotherNodeCountsAtOnce(t *testing.T) {
 }
 
 func TestRunQuestion_StaysInItsOneTenant(t *testing.T) {
+	t.Parallel()
 	server, _ := fqServer(t, fqDevice("one-own", asMSPA, "linux"), fqDevice("one-client", qaClient, "linux"),
 		fqDevice("one-sibling", asMSPB, "linux"), fqDevice("one-root", testRootTenantID, "linux"))
 	fqStored(t, server, nil, nil)
@@ -267,6 +274,7 @@ func TestRunQuestion_StaysInItsOneTenant(t *testing.T) {
 }
 
 func TestRunQuestion_TheLimitOfAWorkflow(t *testing.T) {
+	t.Parallel()
 	server, person := fqServer(t)
 	fqStored(t, server, nil, nil)
 	counters := pkgtesting.SetupTestRateCounterStore()
@@ -297,6 +305,7 @@ func TestRunQuestion_TheLimitOfAWorkflow(t *testing.T) {
 }
 
 func TestRunQuestion_TheAlarmNamesAWorkflow(t *testing.T) {
+	t.Parallel()
 	server, _ := fqServer(t)
 	fqStored(t, server, nil, nil)
 	smtp := newEmailTestSMTPServer(t)
@@ -331,6 +340,7 @@ func TestRunQuestion_TheAlarmNamesAWorkflow(t *testing.T) {
 }
 
 func TestRunQuestion_TheAuditRecord(t *testing.T) {
+	t.Parallel()
 	server, _ := fqServer(t, fqDevice("aud-a", asMSPA, "linux"))
 	fqStored(t, server, nil, nil)
 	run := runOf("wf-audit", "os")
@@ -369,6 +379,7 @@ func TestRunQuestion_NothingIsAskedWithoutAPlaceOrTheAuditRecord(t *testing.T) {
 }
 
 func TestRunQuestion_ACancelledContextEndsTheQuestion(t *testing.T) {
+	t.Parallel()
 	streams := newOsqueryStreams(t)
 	server, _ := fqServer(t, fqDevice("cancel-a", asMSPA, "linux"))
 	asked := make(chan struct{})

@@ -228,6 +228,7 @@ func TestApproveScript_StandingApprovalIsKeptAndNamed(t *testing.T) {
 // Approvals by several people at the same time end in one stored record that counts: one
 // answer stores it, every other answer names it as already approved.
 func TestApproveScript_ConcurrentApprovalsLeaveOneStandingRecord(t *testing.T) {
+	t.Parallel()
 	f := newSRGFixture(t)
 	hash := srgRenewalVersion(t, f)
 	const n = 6
@@ -306,6 +307,7 @@ func listScriptApprovalAs(t *testing.T, srv *Server, p *Principal, version strin
 // the list shows it counting, with the new approver. A version with no approval carries
 // no counts field.
 func TestListScriptApprovals_SaysWhenAnApprovalNoLongerCounts(t *testing.T) {
+	t.Parallel()
 	f := newSRGFixture(t)
 	hash := srgRenewalVersion(t, f)
 	alice := approverAccount(t, f.srv, "list-alice", publishTenant)
