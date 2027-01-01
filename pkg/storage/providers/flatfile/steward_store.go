@@ -161,9 +161,10 @@ func (s *FlatFileStewardStore) createSteward(record *business.StewardRecord) err
 // checkDeviceIDConflict applies tenant-scoped device_id uniqueness: a non-empty
 // device_id must not already be held by a different steward in the same tenant.
 // Empty device_id is exempt (optional field on stewards registered before
-// ADR-010 was implemented). The caller holds s.mutex.
+// ADR-010 was implemented). A deregistered record reserves no device_id, so it
+// conflicts with none (Issue #4534). The caller holds s.mutex.
 func (s *FlatFileStewardStore) checkDeviceIDConflict(record *business.StewardRecord) error {
-	if record.DeviceID == "" {
+	if record.DeviceID == "" || record.Status == business.StewardStatusDeregistered {
 		return nil
 	}
 	all, err := s.readAllStewards()
@@ -171,7 +172,6 @@ func (s *FlatFileStewardStore) checkDeviceIDConflict(record *business.StewardRec
 		return fmt.Errorf("flatfile: failed to scan for device_id conflict: %w", err)
 	}
 	for _, r := range all {
-		// A deregistered record no longer reserves its device_id (Issue #4534).
 		if r.TenantID == record.TenantID && r.DeviceID == record.DeviceID && r.ID != record.ID &&
 			r.Status != business.StewardStatusDeregistered {
 			return business.ErrStewardDeviceIDConflict
