@@ -182,7 +182,7 @@ The operator decides which machine is the original; each action leaves the stewa
 |--------|---------|-------------------|
 | Split | `cfg registration approve <pending-id>` | Original unchanged; the copy is a new steward with its own ID. |
 | Removal | `cfg registration deny <pending-id>` (plus `cfg steward rotate-credentials` if the original's credentials may be stolen) | Original unchanged; after rotate it is `archived` and every certificate for the ID is revoked. |
-| Move | `cfg steward move-identity <steward-id> --to <pending-id>` | Same ID, `DeviceID`/`IdentityKeyPub`/`KeyProtectionLevel` of the queued machine, provenance baseline cleared; old certificates revoked. |
+| Move | `cfg steward move-identity <steward-id> --to <pending-id>` | Same ID, `DeviceID`/`IdentityKeyPub`/`KeyProtectionLevel` of the queued machine, provenance baseline cleared; old certificates revoked. What a failed step means is in the [runbook](../runbooks/steward-identity-clone.md#move). |
 
 After a rotate the approved machine finds its stored certificate refused, runs the re-admission handshake with its device key (ADR-011 Amendment 1) and waits for `cfg steward refresh approve`. The approval also replaces the steward's signing certificates with the controller's current one (not when a scheduled renewal of an expired certificate collects it), so the same steps recover a steward that missed two or more signing certificate rotations ([Offline Steward Recovery](../security/certificate-rotation.md#offline-steward-recovery)). With a file-backed device key a copy holding the key can also file a request, so approve only after checking the machine; hardware-backed keys remove that case.
 
