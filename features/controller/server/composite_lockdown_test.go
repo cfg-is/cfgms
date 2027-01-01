@@ -207,6 +207,7 @@ var (
 )
 
 func TestCompositeLockdown_PerRPCClassificationForTamperedSteward(t *testing.T) {
+	t.Parallel()
 	e := newLockdownEnv(t)
 	ctx := stewardEventPeerContext(t, "tampered-1")
 	base := streamBase{ctx: ctx}

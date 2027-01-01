@@ -220,6 +220,7 @@ func capWiringCapabilities(srv *Server, id string) *business.StewardCapabilityRe
 // SigningVersions does not (a declared steward is v2 either way), which the
 // silent-steward test below covers.
 func TestCapabilityWiring_DeclaringStewardIsSignedV2(t *testing.T) {
+	t.Parallel()
 	srv := capWiringStart(t)
 	id := capWiringRegister(t, srv)
 	st := capWiringConnect(t, srv, id, grpcCP.New(grpcCP.ModeClient, grpcCP.WithStewardCapabilities(grpcCP.LocalCapabilities(id))))
@@ -261,6 +262,7 @@ func TestCapabilityWiring_DeclaringStewardIsSignedV2(t *testing.T) {
 // replay assertions. SetFloorSentTracker cannot be proven here: the replay writes
 // the same DeliveryDetailSigningFormRefusedReissue outcome first.
 func TestCapabilityWiring_SilentStewardFloorAndLateDeclaration(t *testing.T) {
+	t.Parallel()
 	srv := capWiringStart(t)
 	id := capWiringRegister(t, srv)
 	ctx := context.Background()
