@@ -3,7 +3,10 @@
 
 package osquery
 
-import "sync"
+import (
+	"errors"
+	"sync"
+)
 
 const (
 	// MaxRawPlaces bounds the raw queries that run at the same time on a controller node.
@@ -14,6 +17,13 @@ const (
 	MaxRawPlacesOfAccount = 2
 )
 
+var (
+	// ErrRawPlacesTaken says that all places for raw queries are taken.
+	ErrRawPlacesTaken = errors.New("osquery: all places for raw queries are taken")
+	// ErrRawPlacesOfAccountTaken says that the account itself holds all places it may have.
+	ErrRawPlacesOfAccountTaken = errors.New("osquery: the account holds all its places for raw queries")
+)
+
 // RawPlaces counts the raw queries that run now. The zero value is ready for use.
 type RawPlaces struct {
 	mu        sync.Mutex
@@ -21,21 +31,25 @@ type RawPlaces struct {
 	byAccount map[string]int
 }
 
-// Take takes a place for a raw query of the account. ok is false when all places, or
-// those of the account, are taken. The caller gives the place back with release; a
-// second call of release does nothing.
-func (p *RawPlaces) Take(accountID string) (release func(), ok bool) {
+// Take takes a place for a raw query of the account. The error is
+// ErrRawPlacesOfAccountTaken when the account has all of its own places, whatever the
+// others have, else ErrRawPlacesTaken when no place is free. The caller gives the place
+// back with release; a second call of release does nothing.
+func (p *RawPlaces) Take(accountID string) (release func(), err error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.taken >= MaxRawPlaces || p.byAccount[accountID] >= MaxRawPlacesOfAccount {
-		return nil, false
+	switch {
+	case p.byAccount[accountID] >= MaxRawPlacesOfAccount:
+		return nil, ErrRawPlacesOfAccountTaken
+	case p.taken >= MaxRawPlaces:
+		return nil, ErrRawPlacesTaken
 	}
 	if p.byAccount == nil {
 		p.byAccount = map[string]int{}
 	}
 	p.taken++
 	p.byAccount[accountID]++
-	return sync.OnceFunc(func() { p.giveBack(accountID) }), true
+	return sync.OnceFunc(func() { p.giveBack(accountID) }), nil
 }
 
 func (p *RawPlaces) giveBack(accountID string) {

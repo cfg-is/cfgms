@@ -166,6 +166,7 @@ func TestResolveWorkflowBindings_ChoosesHighestVersionThatVerifies(t *testing.T)
 }
 
 func TestResolveWorkflowBindings_Refusals(t *testing.T) {
+	t.Parallel()
 	cases := map[string]Workflow{
 		"never published": {Name: "caller", Steps: []Step{callWorkflow("call", "unpublished")}},
 		"no such workflow": {Name: "caller", Steps: []Step{

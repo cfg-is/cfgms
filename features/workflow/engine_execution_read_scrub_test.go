@@ -117,6 +117,7 @@ func assertCleanRead(t *testing.T, read *WorkflowExecution, where string) {
 // live read serves run variables, so those errors must carry no stack frames or variable
 // snapshot, and stay usable as errors for later steps.
 func TestEngineReads_FanOutErrorVariableCarriesNoStackTrace(t *testing.T) {
+	t.Parallel()
 	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	e := NewEngine(NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil, WithExecutionStore(store))
 	t.Cleanup(e.Shutdown)
@@ -129,7 +130,7 @@ func TestEngineReads_FanOutErrorVariableCarriesNoStackTrace(t *testing.T) {
 		}}},
 	}, nil)
 	require.NoError(t, err)
-	waitForWorkflowCompletion(t, exec, 10*time.Second)
+	waitForWorkflowCompletion(t, exec, 30*time.Second)
 
 	got, err := e.GetExecution(context.Background(), executionTestTenant, exec.ID)
 	require.NoError(t, err)

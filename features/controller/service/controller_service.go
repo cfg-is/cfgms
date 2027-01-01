@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // ErrStewardNotInRegistry reports that a steward has no entry in the live
@@ -1117,6 +1118,12 @@ type DNASyncResult struct {
 // takes other locks (heartbeat.Service.mu via SetExpectedDNAHash) and may read the registry.
 func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*DNASyncResult, error) {
 	s.logger.Debug("DNA sync request received", "steward_id", logging.SanitizeLogValue(dna.Id))
+
+	// A full snapshot carries no time. It gets the time it arrived, which a later store of
+	// the same record (a status change, a reconnect) keeps.
+	if dna.GetLastUpdated().GetSeconds() <= 0 {
+		dna.LastUpdated = timestamppb.Now()
+	}
 
 	// An unreadable record was logged where it was read; the entry's tenant is used then.
 	tenant, _, _ := s.readStewardTenant(ctx, dna.Id)

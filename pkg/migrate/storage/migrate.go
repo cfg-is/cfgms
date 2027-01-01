@@ -1024,14 +1024,7 @@ func importSession(ctx context.Context, mgr *interfaces.StorageManager, rec migr
 func importSteward(ctx context.Context, mgr *interfaces.StorageManager, rec migrate.Record) error {
 	store := mgr.GetStewardStore()
 	return importDecoded(ctx, store, "steward store not available", "steward", "steward", rec, func(s *business.StewardRecord) error {
-		if err := store.RegisterSteward(ctx, s); err != nil {
-			if errors.Is(err, business.ErrStewardAlreadyExists) {
-				// Re-sync the status field on idempotent re-run.
-				return store.UpdateStewardStatus(ctx, s.ID, s.Status)
-			}
-			return err
-		}
-		return nil
+		return store.ImportSteward(ctx, s)
 	})
 }
 

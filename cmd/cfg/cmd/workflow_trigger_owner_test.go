@@ -92,7 +92,9 @@ func TestWorkflowTriggerList_OwnershipColumnsAndAttention(t *testing.T) {
 	assert.Regexp(t, `1\.2\.0\s+alice\s+2 tenants\s+grant grant-7\s+stopped$`, rowWith(t, out, "trg-grant"))
 	assert.Regexp(t, `2\.0\.0\s+carol\s+clients\s+owner\s+-$`, rowWith(t, out, "trg-own"))
 
-	for _, v := range []string{"owner_unknown", "not_pinned", "stopped"} {
+	flagHelp := workflowTriggerListCmd.Flags().Lookup("attention").Usage
+	for _, v := range []string{"owner_unknown", "not_pinned", "stopped", "schedule_off", "cannot_run", "any"} {
+		assert.Contains(t, flagHelp, v, "the help of the flag names every value it takes")
 		ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, map[string]any{"triggers": []any{}}))
 		_, err := runTriggerCmd(t, "workflow", "trigger", "list", "--attention", v, "--url", ts.URL)
 		require.NoError(t, err)
