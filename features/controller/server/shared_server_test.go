@@ -23,8 +23,10 @@ import (
 // its own.
 //
 // The first call for a shape builds its controller in the environment of that
-// moment. sharedServer refuses a variable that would change the controller, so a
-// test calls it before it sets one that the shape does not name.
+// moment. That call fails the test when one of the five variables in the map in
+// sharedServer does not have the value the shape needs. No other variable that
+// New reads is checked, and a later call checks none, so a test calls
+// sharedServer before it sets any. Only seedTokensShape needs one set first.
 
 // sharedShape names a configuration that sharedServer can build.
 type sharedShape string
