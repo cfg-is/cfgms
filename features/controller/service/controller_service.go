@@ -384,7 +384,15 @@ type StewardInfo struct {
 	// Populated only by ListFleetStewards; never by GetStewardInfo, so
 	// existing callers of the latter see nil.
 	Tags []string
+
+	// tagsUnread is set by ListFleetStewards when the tag store cannot give the tags of
+	// the steward. Tags is then empty, which does not say that the steward has none.
+	tagsUnread bool
 }
+
+// TagsUnread reports that the controller-side tags of a steward of ListFleetStewards could
+// not be read.
+func (i *StewardInfo) TagsUnread() bool { return i.tagsUnread }
 
 // DNAUnread reports that the stored DNA of the steward was not read, because it cannot be
 // or because the source of this entry reads none, so DNA is an empty stub and no fact of
@@ -1356,7 +1364,8 @@ func (s *ControllerService) GetStewardCount() int {
 // The tenant is the recorded one, read from the durable stores on every call
 // (stewardTenant), so a move made through a peer node is seen at once. When it
 // cannot be read, the fault is logged and the tenant is the one of this node's
-// entry, which the steward may have left; stewardInfoChecked reports the fault.
+// entry, which the steward may have left; stewardInfoChecked and TenantForDeviceChecked
+// report the fault.
 //
 // The returned value is a copy-on-read: the DNA pointer is deep-cloned and
 // the Metrics map is shallow-copied under the read lock, so callers can
@@ -1454,21 +1463,29 @@ func (s *ControllerService) recordedSteward(ctx context.Context, stewardID strin
 // treat unknown devices as out of scope rather than unowned. This satisfies the
 // reports API's DeviceTenantResolver.
 func (s *ControllerService) TenantForDevice(deviceID string) (tenantID string, known bool) {
-	if s == nil {
-		return "", false
-	}
 	// An unreadable record was logged where it was read.
-	tenant, known, _ := s.readStewardTenant(context.Background(), deviceID)
+	tenantID, known, _ = s.TenantForDeviceChecked(context.Background(), deviceID)
+	return tenantID, known
+}
+
+// TenantForDeviceChecked is TenantForDevice for a caller that must not act on a tenant the
+// steward may have left: when the recorded tenant cannot be read it also returns an error.
+// The tenant of this node's entry is returned in that case too. A nil service knows no device.
+func (s *ControllerService) TenantForDeviceChecked(ctx context.Context, deviceID string) (tenantID string, known bool, err error) {
+	if s == nil {
+		return "", false, nil
+	}
+	tenant, known, readErr := s.readStewardTenant(ctx, deviceID)
 	if !known {
-		return "", false
+		return "", false, nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	info, exists := s.stewards[deviceID]
 	if !exists {
-		return "", false
+		return "", false, nil
 	}
-	return tenant.of(info), true
+	return tenant.of(info), true, readErr
 }
 
 // stewardTenantReadTimeout bounds the read of one steward's tenant, which callers of
@@ -1575,13 +1592,16 @@ var _ rollback.TargetTenantResolver = (*ControllerService)(nil)
 // report unknown: a root-scoped caller may still roll them back, a tenant-scoped
 // caller is refused rather than served unchecked. Give one of those target kinds
 // an authority and it resolves here, in the single place target ownership is
-// decided.
-func (s *ControllerService) TenantForTarget(_ context.Context, targetType rollback.TargetType, targetID string) (string, bool) {
+// decided. A recorded tenant that cannot be read is an error (TenantForDeviceChecked).
+func (s *ControllerService) TenantForTarget(ctx context.Context, targetType rollback.TargetType, targetID string) (tenantID string, known bool, err error) {
 	switch targetType {
 	case rollback.TargetTypeDevice, rollback.TargetTypeSteward:
-		return s.TenantForDevice(targetID)
+		if tenantID, known, err = s.TenantForDeviceChecked(ctx, targetID); err != nil {
+			return "", false, err
+		}
+		return tenantID, known, nil
 	default:
-		return "", false
+		return "", false, nil
 	}
 }
 
@@ -3036,7 +3056,7 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) (stewards []*
 	liveSnap := s.liveStewardsSnapshot(needsStored)
 	src := s.loadFleetSources(ctx)
 	allDevices := src.deviceUnion(liveSnap)
-	src.tags = s.fleetTags(ctx, allDevices)
+	src.tags, src.tagsUnread = s.fleetTags(ctx, allDevices)
 
 	list := fleetList{service: s, src: src, callerTenant: callerTenant,
 		waiting: make(map[string]*StewardInfo), result: make([]*StewardInfo, 0, len(allDevices))}
@@ -3062,7 +3082,7 @@ func (s *ControllerService) liveFleetEntry(ctx context.Context, src fleetSources
 		return nil
 	}
 	rec := src.stewardByID[live.ID]
-	entry.Tags = src.tagsCopy(live.ID, entry.Tags)
+	src.setTags(&entry)
 	entry.Status = FleetStatus(live.Status, live.LastContact, rec)
 	entry.UseRecordedHeartbeat(rec)
 	return &entry
@@ -3105,7 +3125,7 @@ func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSour
 	entry := facts.stewardInfo(deviceID, stored.DNA)
 	entry.dnaUnread = !readOK
 	entry.UseRecordedHeartbeat(src.stewardByID[deviceID])
-	entry.Tags = src.tagsCopy(deviceID, entry.Tags)
+	src.setTags(entry)
 	return entry
 }
 
@@ -3122,6 +3142,8 @@ type fleetSources struct {
 	recordsUnread     bool
 	// tags are the controller-side tag entries of the listed devices (fleetTags).
 	tags map[string]tagstore.Tagged
+	// tagsUnread says that the tags of no device could be read.
+	tagsUnread bool
 }
 
 // recordedTenant returns the tenant of deviceID by the shared rule (stewardTenant).
@@ -3194,26 +3216,28 @@ func (s *ControllerService) loadFleetSources(ctx context.Context) fleetSources {
 	return src
 }
 
-// fleetTags reads the controller-side tags of devices in one call. Without a tag store,
-// or when it cannot be read, no device has tags; a failed read is not a fleet fault.
-func (s *ControllerService) fleetTags(ctx context.Context, devices map[string]struct{}) map[string]tagstore.Tagged {
+// fleetTags reads the controller-side tags of devices in one call. unread is true when the
+// tag store could not be read; that is not a fleet fault. Without a tag store no device has
+// tags.
+func (s *ControllerService) fleetTags(ctx context.Context, devices map[string]struct{}) (tags map[string]tagstore.Tagged, unread bool) {
+	if s.TagStore() == nil {
+		return nil, false
+	}
 	tags, err := s.StoredTagsOf(ctx, slices.Collect(maps.Keys(devices)))
 	if err != nil {
 		s.logger.Warn("ListFleetStewards: failed to read steward tags",
 			"error", logging.SanitizeLogValue(err.Error()))
-		return nil
+		return nil, true
 	}
-	return tags
+	return tags, false
 }
 
-// tagsCopy returns a copy of the controller-side tags of deviceID, or current unchanged
-// when no tags of the device could be read or it has none.
-func (src fleetSources) tagsCopy(deviceID string, current []string) []string {
-	tags := src.tags[deviceID].Tags
-	if len(tags) == 0 {
-		return current
-	}
-	return slices.Clone(tags)
+// setTags gives entry, a copy that the list returns, the controller-side tags of its steward,
+// or marks them unread.
+func (src fleetSources) setTags(entry *StewardInfo) {
+	tagged := src.tags[entry.ID]
+	entry.Tags = slices.Clone(tagged.Tags)
+	entry.tagsUnread = src.tagsUnread || tagged.TagsUnknown()
 }
 
 // registryFacts are the facts a registry entry built from storage takes from

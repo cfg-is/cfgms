@@ -7,6 +7,7 @@ package dna
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"runtime"
@@ -27,16 +28,16 @@ func (d *DarwinSoftwareCollector) CollectOS(ctx context.Context, attributes map[
 	attributes["runtime_compiler"] = runtime.Compiler
 
 	// macOS-specific OS information
-	if version, err := darwinRunCmd(ctx, darwinSwCmdTimeout, "sw_vers", "-productVersion"); err == nil {
-		attributes["macos_version"] = strings.TrimSpace(string(version))
-	}
-
-	if build, err := darwinRunCmd(ctx, darwinSwCmdTimeout, "sw_vers", "-buildVersion"); err == nil {
-		attributes["macos_build"] = strings.TrimSpace(string(build))
-	}
-
-	if name, err := darwinRunCmd(ctx, darwinSwCmdTimeout, "sw_vers", "-productName"); err == nil {
-		attributes["macos_product_name"] = strings.TrimSpace(string(name))
+	// The os_* keys are those of CollectOSVersion, whose values win while it succeeds.
+	for _, read := range []struct{ flag, macKey, osKey string }{
+		{"-productVersion", "macos_version", "os_version"},
+		{"-buildVersion", "macos_build", "os_build"},
+		{"-productName", "macos_product_name", "os_name"},
+	} {
+		if output, err := darwinRunCmd(ctx, darwinSwCmdTimeout, "sw_vers", read.flag); err == nil {
+			value := strings.TrimSpace(string(output))
+			attributes[read.macKey], attributes[read.osKey] = value, value
+		}
 	}
 
 	// Kernel information
@@ -54,6 +55,29 @@ func (d *DarwinSoftwareCollector) CollectOS(ctx context.Context, attributes map[
 	}
 
 	return nil
+}
+
+// CollectOSVersion reads the macOS version from sw_vers and the kernel release
+// from uname.
+func (d *DarwinSoftwareCollector) CollectOSVersion(ctx context.Context, attributes map[string]string) error {
+	var errs []error
+	for _, read := range []struct {
+		key  string
+		argv []string
+	}{
+		{"os_version", []string{"sw_vers", "-productVersion"}},
+		{"os_build", []string{"sw_vers", "-buildVersion"}},
+		{"os_name", []string{"sw_vers", "-productName"}},
+		{"kernel_version", []string{"uname", "-r"}},
+	} {
+		output, err := darwinRunCmd(ctx, darwinSwCmdTimeout, read.argv[0], read.argv[1:]...)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("read %s: %w", read.key, err))
+			continue
+		}
+		attributes[read.key] = strings.TrimSpace(string(output))
+	}
+	return errors.Join(errs...)
 }
 
 // CollectPackages gathers installed packages/applications on macOS

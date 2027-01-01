@@ -139,10 +139,19 @@ type FleetAnswer struct {
 const windowsSoftwareNote = "Windows: the list holds the programs installed for the whole machine. " +
 	"Store apps and programs installed for one user only are not included."
 
-// UndecidedNote is the note of an answer whose selector could not decide count devices.
-func UndecidedNote(count int) string {
-	return fmt.Sprintf("Devices left out because the controller cannot read their stored DNA, "+
-		"so it cannot tell whether the selector matches them: %d.", count)
+// UndecidedNotes returns the notes of an answer whose selector could not decide withoutDNA
+// devices for their stored DNA and withoutTags devices for their tags.
+func UndecidedNotes(withoutDNA, withoutTags int) []string {
+	const text = "Devices left out because the controller cannot read their %s, " +
+		"so it cannot tell whether the selector matches them: %d."
+	var notes []string
+	if withoutDNA > 0 {
+		notes = append(notes, fmt.Sprintf(text, "stored DNA", withoutDNA))
+	}
+	if withoutTags > 0 {
+		notes = append(notes, fmt.Sprintf(text, "tags", withoutTags))
+	}
+	return notes
 }
 
 // Notes returns the notes of an answer over kind with these entries.
@@ -261,19 +270,11 @@ func (d *DeviceAnswer) SetLive(q Question, answer *Answer, err error, at time.Ti
 	switch {
 	case err == nil:
 		table := Table{Columns: answer.Columns, Rows: answer.Rows}
-		notCompared := 0
-		if q.Kind != "" { // a raw query names its own columns
-			if notCompared, err = takeNotCompared(&table); err != nil {
-				d.SetFailed(err)
-				return
-			}
-		}
 		if reason := takeUnable(&table); reason != "" {
 			d.Outcome, d.Reason = DeviceNotAvailable, reason
 			return
 		}
-		notCompared += keepPassing(q, &table)
-		d.NotCompared = min(notCompared, maxNotCompared)
+		d.NotCompared = keepPassing(q, &table)
 		at = at.UTC()
 		d.ObservedAt = &at
 		d.Rows = table

@@ -108,11 +108,12 @@ text. An answer with more than 256 columns, an empty, repeated or longer than 12
 a row of another length than the columns, or more than the limits below is malformed: all of it is
 refused and the steward is `failed`.
 
-The query of a question with `greater` or `less` names its columns `cfgms_<column>` and has one column
-more, `cfgms_not_compared`. In one row without other values this column holds the number of rows that
-could not be compared; it is 0 in every other row. The query leaves a version that writes a number with
-a zero in front, such as `26.06`, to the controller, which compares the rows of a question over versions
-again (`features/controller/osquery/versions.go`). The API returns neither these names nor that row.
+The query of a question with `greater` or `less` leaves out only the rows that fail for certain: a
+cell of digits that is out of the range, or a version whose first number is. The steward sends the other
+rows, and the controller compares them and counts those that are in no order
+(`features/controller/osquery/filters.go`). Versions with another character than digits and dots come last
+in the answer, so the limit on the rows cuts them first. Rows that the controller leaves out take nothing
+of the limits for one question and for one steward in it.
 
 | Limit | Value | What happens |
 |---|---|---|
@@ -150,9 +151,11 @@ come from the input of the workflow. A run asks fact kinds only: there is no fie
   run's tenant could name; a set that is not shipped is read from the store for each question.
 - Only the devices of the run's own tenant are asked, never those of a tenant below it. A selector
   that names another tenant is refused, and a device id of another tenant counts as unknown.
-- When the controller cannot read the stored DNA of a device, it cannot tell whether a selector
-  matches it. The answer then has a note with the number of these devices. A person gets their ids
-  in the header [`X-Stewards-Undecided`](../../api/rest-api.md#undecided-stewards).
+- When the controller cannot read the stored DNA of a device, or the tags it keeps for a device, a
+  selector that needs them cannot tell whether it matches. The answer then has a note with the
+  number of these devices, one note for each of the two causes that occurs. A person gets at most 50
+  ids for each cause in the headers
+  [`X-Stewards-Undecided` and `X-Stewards-Undecided-Tags`](../../api/rest-api.md#undecided-stewards).
 - Each workflow may ask 600 questions a minute in a tenant, the limit that the shipped role for
   agent accounts starts with. A changed role does not change it. It is counted apart from accounts,
   on all controller nodes that share a rate counter store, else on each node by itself. The alarm on

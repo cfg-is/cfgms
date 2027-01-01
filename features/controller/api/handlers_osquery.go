@@ -879,7 +879,7 @@ func (s *Server) takeQuestionPlaces(live, stored bool) (release func(), ok bool)
 // part come first.
 func (s *Server) runQuestion(ctx context.Context, prepared *preparedQuestion,
 	question stewardosquery.Question, kind stewardosquery.FactKind) []stewardosquery.DeviceAnswer {
-	budget := stewardosquery.NewBudget()
+	budget := question.NewBudget()
 	var read []stewardosquery.DeviceAnswer
 	if prepared.reads {
 		read = s.readStoredQuestion(ctx, prepared.stored, question, kind, budget)
@@ -1481,9 +1481,8 @@ func (s *Server) AskForRun(ctx context.Context, run stewardosquery.RunQuestion) 
 		return nil, nil, runRefusal(err)
 	}
 	// A person gets these devices in a header (reportUndecided); a run has no response.
-	if undecided := len(found.Undecided); undecided > 0 {
-		answer.Notes = append(answer.Notes, stewardosquery.UndecidedNote(undecided))
-	}
+	withoutDNA, withoutTags := undecidedByReason(found.Undecided)
+	answer.Notes = append(answer.Notes, stewardosquery.UndecidedNotes(len(withoutDNA), len(withoutTags))...)
 	return answer, release, nil
 }
 

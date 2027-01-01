@@ -396,6 +396,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The configuration and reboot-window routes of a steward, the launcher rollout writes that name a
+  steward and the rollback routes answer `500` when the recorded tenant of the steward cannot be
+  read (Issue #7477). A write then stores, deletes and sends nothing.
 - The `cfg steward` commands that rotate credentials, move an identity and ban a steward say which
   certificates they revoked, which were revoked before, and whether the steward's current certificate is revoked.
 - The controller refuses an installer upload for any tenant but the root tenant with
@@ -728,6 +731,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   steward list has `dna_unreadable`, and a workflow script step lists it as `undecided_devices`.
   A library script with a DNA-bound parameter is then refused for such a device, unless the run
   gives the value. It does not run with the default of the parameter.
+- A selector on tags (`tag:` or `dna.tags:`) reports the stewards it could not decide because the
+  controller cannot read their tags (Issue #7477). Such a steward counted as one without tags of the
+  controller, so a `tag:` selector could leave it out and no answer said so. Unread tags pick no
+  steward, and a `dna.tags:` term no longer matches such a steward by the tags of its DNA alone. When
+  the steward does not match, but matches every term that is not on tags, the response names it in the
+  header `X-Stewards-Undecided-Tags`, `cfg` prints a warning, the web UI shows a notice, a workflow
+  script step lists it in `undecided_devices`, and the answer to a question of a run has a note.
 - A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
   A steward that the node of the edit knew only from its durable record, for example because it is
   attached to another node, got the change only when it next fetched its configuration. A deregistered

@@ -313,6 +313,12 @@ var ephemeralKeyExact = map[string]bool{
 	"last_updated": true,
 }
 
+// fragmentStableKeys names, per fragment ID, the keys that match an ephemeral
+// pattern but hold a fact of that fragment that does not change between runs.
+var fragmentStableKeys = map[string]map[string]bool{
+	"host:os": {"boot_time": true},
+}
+
 // CanonicalizeFragment produces a deterministic, collision-resistant byte encoding
 // of fragment state for use as Fragment.canonical_bytes (ADR-017 §S2).
 //
@@ -330,23 +336,24 @@ var ephemeralKeyExact = map[string]bool{
 //
 // Ephemeral keys (timestamp-like suffixes or exact names in ephemeralKeyExact)
 // are stripped before encoding as a belt-and-suspenders defensive measure;
-// ConfigState.AsMap() must already exclude them per ADR-016 clause 4.
+// ConfigState.AsMap() must already exclude them per ADR-016 clause 4. The one
+// exception is a key that fragmentStableKeys names for this fragment ID.
 //
-// The fragmentID and authority parameters are currently accepted for future use
-// by S3 (hash chaining) but are not included in the byte output — canonical_bytes
-// represents state only, not provenance metadata (provenance lives in
-// FragmentEnvelope per ADR-017 A1.1).
-func CanonicalizeFragment(_, _ string, state modules.ConfigState) ([]byte, error) {
-	return encodeTopLevel(state.AsMap())
+// The fragmentID selects those kept keys. Neither it nor authority is included
+// in the byte output — canonical_bytes represents state only, not provenance
+// metadata (provenance lives in FragmentEnvelope per ADR-017 A1.1).
+func CanonicalizeFragment(fragmentID, _ string, state modules.ConfigState) ([]byte, error) {
+	return encodeTopLevel(state.AsMap(), fragmentStableKeys[fragmentID])
 }
 
 // encodeTopLevel encodes the top-level map from ConfigState.AsMap(), stripping
-// ephemeral keys before producing the sorted length-prefix byte stream.
-func encodeTopLevel(m map[string]interface{}) ([]byte, error) {
+// ephemeral keys, other than those in keep, before producing the sorted
+// length-prefix byte stream.
+func encodeTopLevel(m map[string]interface{}, keep map[string]bool) ([]byte, error) {
 	// Filter ephemeral keys first so the field count reflects only stable fields.
 	stable := make(map[string]interface{}, len(m))
 	for k, v := range m {
-		if !isEphemeralKey(k) {
+		if keep[k] || !isEphemeralKey(k) {
 			stable[k] = v
 		}
 	}

@@ -43,13 +43,13 @@ var networkFactKinds = []FactKind{
 		"windows": query("SELECT 'nameserver' AS type, servers AS address FROM (SELECT "+dnsServersWindows+
 			" AS servers FROM interface_details) WHERE servers <> ''", "interface_details"),
 	}),
-	live("routes", "Routing table.", columns(
+	live("routes", "Routing table.", ordered("netmask", OrderNumber, columns(
 		"destination", "destination address",
 		"netmask", "prefix length",
 		"gateway", "gateway address, empty on Windows for an IPv4 route that is not a default route",
 		"interface", "outgoing interface",
 		"metric", "route metric",
-	), map[string]LiveQuery{
+	)), map[string]LiveQuery{
 		"linux":  routesUnix,
 		"darwin": routesUnix,
 		// There osquery gives an IPv4 route the gateway of its adapter, except on the loopback interface.

@@ -310,7 +310,7 @@ func (n *ScriptNode) SetTenantID(tenantID string) {
 }
 
 // Execute implements workflow.Node interface. When the targets left out devices whose
-// stored DNA cannot be read, the output data lists them (outputUndecidedDevices).
+// stored DNA or tags cannot be read, the output data lists them (outputUndecidedDevices).
 func (n *ScriptNode) Execute(ctx context.Context, input workflow.NodeInput) (workflow.NodeOutput, error) {
 	var undecided []string
 	output, err := n.execute(context.WithValue(ctx, undecidedCollectorKey{}, &undecided), input)
