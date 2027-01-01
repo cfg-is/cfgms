@@ -1226,6 +1226,29 @@ func (b *AuditEventBuilder) Severity(severity business.AuditSeverity) *AuditEven
 	return b
 }
 
+// addressTextDetail is the detail with the text of a client address that is no IP address or
+// has a zone.
+const addressTextDetail = "ip_address_text"
+
+// hasChanges reports whether changes hold a value. Changes without one are stored as none.
+func hasChanges(changes *business.AuditChanges) bool {
+	return changes != nil && len(changes.Before)+len(changes.After)+len(changes.Fields) > 0
+}
+
+// setAddress gives the entry the client address. Not every store can keep another text in the
+// address field, so that text goes to the details, which must be set before.
+func (b *AuditEventBuilder) setAddress(entry *business.AuditEntry) {
+	address, ok := business.AuditAddress(b.ipAddress)
+	entry.IPAddress = address
+	if b.ipAddress == "" || ok && !strings.Contains(b.ipAddress, "%") {
+		return
+	}
+	if entry.Details == nil {
+		entry.Details = map[string]interface{}{}
+	}
+	entry.Details[addressTextDetail] = logging.SanitizeLogValue(b.ipAddress)
+}
+
 // build applies the builder configuration to an audit entry
 func (b *AuditEventBuilder) build(entry *business.AuditEntry) {
 	entry.TenantID = b.tenantID
@@ -1240,12 +1263,12 @@ func (b *AuditEventBuilder) build(entry *business.AuditEntry) {
 	entry.Result = b.result
 	entry.ErrorCode = logging.SanitizeLogValue(b.errorCode)
 	entry.RequestID = logging.SanitizeLogValue(b.requestID)
-	entry.IPAddress = logging.SanitizeLogValue(b.ipAddress)
 	entry.UserAgent = logging.SanitizeLogValue(b.userAgent)
 	entry.Method = logging.SanitizeLogValue(b.method)
 	entry.Path = logging.SanitizeLogValue(b.path)
 	entry.Details = redactMap(b.details)
-	if b.changes != nil {
+	b.setAddress(entry)
+	if hasChanges(b.changes) {
 		entry.Changes = &business.AuditChanges{
 			Before: redactMap(b.changes.Before),
 			After:  redactMap(b.changes.After),

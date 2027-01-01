@@ -312,8 +312,8 @@ func TestStewardCertificateRecords_IssueFailsWhenARecordCannotBeWritten(t *testi
 // generateClient puts a client certificate into n's directory without a record.
 func generateClient(t *testing.T, n signingCertNode, commonName string, validityDays int, modify func(*x509.Certificate)) string {
 	t.Helper()
-	issued, err := n.certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: commonName, ValidityDays: validityDays, KeySize: 2048, ClientID: commonName,
+	issued := issueTestOperatorCert(t, n.certMgr, &cert.ClientCertConfig{
+		CommonName: commonName, ValidityDays: validityDays, ClientID: commonName,
 		TemplateModifier: func(template *x509.Certificate) {
 			if validityDays < 0 {
 				template.NotBefore = template.NotAfter.Add(-time.Hour)
@@ -323,7 +323,6 @@ func generateClient(t *testing.T, n signingCertNode, commonName string, validity
 			}
 		},
 	})
-	require.NoError(t, err)
 	return issued.SerialNumber
 }
 
@@ -451,10 +450,9 @@ func TestStewardCertificateRecords_AreNoSigningCertificates(t *testing.T) {
 // stewardID, and that certificate.
 func connectionContext(t *testing.T, n signingCertNode, stewardID string) (context.Context, *x509.Certificate) {
 	t.Helper()
-	issued, err := n.certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: stewardID, ValidityDays: 1, KeySize: 2048,
+	issued := issueTestClientCert(t, n.certMgr, &cert.ClientCertConfig{
+		CommonName: stewardID, ValidityDays: 1,
 	})
-	require.NoError(t, err)
 	require.NoError(t, n.certMgr.DeleteCertificate(issued.SerialNumber))
 	leaf, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)

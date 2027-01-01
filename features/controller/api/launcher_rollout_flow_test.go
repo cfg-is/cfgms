@@ -62,7 +62,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/modules/trust"
 	"github.com/cfgis/cfgms/pkg/registration"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	"github.com/cfgis/cfgms/pkg/testutil"
 	"github.com/cfgis/cfgms/pkg/version"
 )
 
@@ -108,14 +107,20 @@ func startFlowControllerLogged(t *testing.T, logger logging.Logger, httpAddr str
 	if _, port, err := net.SplitHostPort(httpAddr); err == nil && port != "0" {
 		externalURL = "https://" + httpAddr
 	}
-	testutil.SetupSecretsEnvForTest(t)
 	// On Windows the controller keeps its CA, certificates and admin bundle inside
 	// the fixed base directory %ProgramData%\cfgms and refuses any other location
-	// (initialization.AdoptControllerDataTree), so the base directory is moved under
-	// a temp dir, as TestBootstrapBundle_BoundCertAuthenticatesAfterRestart does.
-	t.Setenv("ProgramData", t.TempDir())
-	root := initialization.ControllerBaseDir()
-	require.NoError(t, os.MkdirAll(root, 0o700))
+	// (initialization.AdoptControllerDataTree). TestMain moves ProgramData under a
+	// temp dir, and each controller gets a directory of its own inside the base
+	// directory.
+	base := initialization.ControllerBaseDir()
+	require.NoError(t, os.MkdirAll(base, 0o700))
+	root, err := os.MkdirTemp(base, "flow-")
+	require.NoError(t, err)
+	// On Windows a file of the stopped controller can stay open for a moment.
+	t.Cleanup(func() {
+		assert.Eventually(t, func() bool { return os.RemoveAll(root) == nil }, 30*time.Second, 50*time.Millisecond,
+			"remove the controller's directory")
+	})
 	certPath := filepath.Join(root, "certs")
 	require.NoError(t, os.MkdirAll(certPath, 0o700))
 	cfg := &controllerConfig.Config{

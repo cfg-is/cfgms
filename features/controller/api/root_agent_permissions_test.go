@@ -256,6 +256,7 @@ func TestRootAgentPermissions_AdminCertPrincipalIsLimited(t *testing.T) {
 	root := initialization.ControllerBaseDir()
 	require.NoError(t, os.MkdirAll(root, 0o700))
 	cfg := bootstrapTestConfig(t, root)
+	cfg.DataDir = server.cfg.DataDir
 	logger := logging.NewNoopLogger()
 	_, err := initialization.Run(cfg, logger)
 	require.NoError(t, err, "first boot")

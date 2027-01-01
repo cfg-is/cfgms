@@ -469,8 +469,7 @@ func newLivePKI(t *testing.T, mgr *cert.Manager) *livePKI {
 
 func (p *livePKI) clientTLS(t *testing.T, id string) *tls.Config {
 	t.Helper()
-	cc, err := p.certMgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: id, ValidityDays: 1})
-	require.NoError(t, err)
+	cc := issueTestClientCert(t, p.certMgr, &cert.ClientCertConfig{CommonName: id, ValidityDays: 1})
 	cfg, err := cert.CreateClientTLSConfig(cc.CertificatePEM, cc.PrivateKeyPEM, p.caPEM, "localhost", tls.VersionTLS13)
 	require.NoError(t, err)
 	cfg.NextProtos = []string{quictransport.ALPNProtocol}

@@ -1643,9 +1643,8 @@ func (s *Server) payloadAuditDetails(ctx context.Context, tenantID string, paylo
 }
 
 // emitOperatorPayloadDispatchAudit records an operator payload dispatch attempt —
-// accepted or rejected, either credential path — via audit.NewEventBuilder, mirroring
-// emitOsqueryAudit's field shape (handlers_osquery.go). It is a no-op when auditManager
-// is nil.
+// accepted or rejected, either credential path — via audit.NewEventBuilder. It is a no-op
+// when auditManager is nil.
 //
 // The payload is recorded as a digest keyed with a controller secret, never as literal
 // text (payloadAuditDetails). An operator payload is arbitrary operator-authored script

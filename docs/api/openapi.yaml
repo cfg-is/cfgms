@@ -2788,7 +2788,7 @@ paths:
                                 properties:
                                   name: {type: string}
                                   description: {type: string}
-                                  order: {type: string, enum: [number, version], description: How greater and less compare the values. Absent for a column of texts.}
+                                  order: {type: string, enum: [number, version, release], description: How greater and less compare the values. Absent for a column of texts.}
                             platforms:
                               type: array
                               description: Present for a live and a mixed kind.

@@ -92,7 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fit is left out and those devices are `partial`. A controller node answers at most 8 live questions
   at a time and refuses one more with 503 `QUERY_BUSY`. A device whose certificate is revoked
   loses its query stream, and a device in report-only mode has none. The path was run with the real
-  osquery on Linux; Windows and macOS are built and unit-tested only.
+  osquery on Linux, and live fact kinds also on a Windows Server host; macOS is built and unit-tested only.
 - Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
   whether it allows raw queries: with such a set a person and an agent account alike may write
   one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
@@ -527,6 +527,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Epic #7423). At the end of each run the steward reads what can change on the device and sends
   its facts in one message when one changed; before, with the default intervals, a change could wait up
   to 90 minutes for a separate DNA refresh.
+  A change that a module monitor reports is normally sent within seconds. These sends and the
+  sends of scheduled runs are together at most one a minute and 20 an hour; a run whose last send is 30
+  minutes old is not held back.
   Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
   steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
   `cpu_count` is the number of processors of the system, no longer of the steward's process.
@@ -719,6 +722,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
   later entries were not on disk. A start now uses one file of each log, where it could
   use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
+- A controller on PostgreSQL stores an audit entry that holds a client address (Epic #6542), so it
+  answers questions to the fleet; it refused them with `503` and `AUDIT_UNAVAILABLE`. An entry without
+  changes that is read from PostgreSQL passes the integrity check. The address of an entry is stored
+  in one spelling: that of RFC 5952, IPv4 for an IPv4-mapped address, and without a zone. A text that
+  is no address, or has a zone, is in the details as `ip_address_text`.
+  A text that is no address or has another spelling is in the new PostgreSQL column
+  `audit_entries.ip_address_text`, so an entry that `cfg migrate --provider storage` copies there keeps
+  the address that its checksum covers.
 - A Windows device without `wmic` collects its logical drives under the names of a device with
   `wmic` (`logical_drive_<letter>_*`), with the drive type and `logical_drive_count` (Issue #7424).
   The names `ps_drive_<letter>_*`, which held the size as the file system, are gone. On a device with
@@ -749,6 +760,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the steward does not match, but matches every term that is not on tags, the response names it in the
   header `X-Stewards-Undecided-Tags`, `cfg` prints a warning, the web UI shows a notice, a workflow
   script step lists it in `undecided_devices`, and the answer to a question of a run has a note.
+  A script step with a parameter that takes its value from the DNA path `tags` is refused when one of
+  its devices has unread tags, and nothing is queued, unless the run gives the value. It does not run
+  with the default of the parameter or with the tags of the DNA alone.
 - A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
   A steward that the node of the edit knew only from its durable record, for example because it is
   attached to another node, got the change only when it next fetched its configuration. A deregistered
@@ -987,7 +1001,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `greater` and `less` in a question about the fleet compare versions part by part (Epic #6542): 1.10
   is greater than 1.9, and 159.0.4402.78 is less than 160. They take only columns of numbers or
   versions. The answer, `cfg query` and the web page say for each device how many rows could not be
-  compared, for example a package version with letters.
+  compared, for example a package version with letters. In the kind `os` they also compare a version
+  with more text after its numbers, when the numbers decide: `13 (trixie)` is greater than `12`, and the
+  kernel `6.1.0-18-amd64` is less than `6.6`. A Windows version without the update revision, such as
+  `10.0.26200`, is not compared with a revision of the same build.
 - The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
   the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
