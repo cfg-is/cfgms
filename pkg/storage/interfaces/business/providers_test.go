@@ -1352,3 +1352,46 @@ func TestStewardStoreContract_ImportKeepsTimes(t *testing.T) {
 	t.Run("sqlite", func(t *testing.T) { assertImportKeepsTimes(t, newContractSQLiteStewardStore(t)) })
 	t.Run("database", func(t *testing.T) { assertImportKeepsTimes(t, newContractDatabaseStewardStoreOrSkip(t)) })
 }
+
+// assertImportDeviceIDPair checks that ImportSteward takes a deregistered and a live steward
+// with one tenant and device ID, whichever comes first, and refuses a second live one.
+func assertImportDeviceIDPair(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	for _, order := range [][]business.StewardStatus{
+		{business.StewardStatusDeregistered, business.StewardStatusActive},
+		{business.StewardStatusActive, business.StewardStatusDeregistered},
+	} {
+		t.Run(string(order[0])+" first", func(t *testing.T) {
+			suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+			tenant, device := "tenant-pair-"+suffix, "dev-pair-"+suffix
+			rec := func(name string, status business.StewardStatus) *business.StewardRecord {
+				r := contractStewardRec("steward-"+name+"-"+suffix, tenant, device)
+				r.Status = status
+				return r
+			}
+			for _, status := range order {
+				require.NoError(t, store.ImportSteward(ctx, rec(string(status), status)), "import the %s steward", status)
+			}
+			for _, status := range order {
+				got, err := store.GetSteward(ctx, rec(string(status), status).ID)
+				require.NoError(t, err)
+				assert.Equal(t, status, got.Status)
+				assert.Equal(t, device, got.DeviceID)
+			}
+			got, err := store.GetStewardByDeviceIDForTenant(ctx, device, tenant)
+			require.NoError(t, err)
+			assert.Equal(t, business.StewardStatusActive, got.Status, "the device lookup returns the live record")
+
+			second := rec("second", business.StewardStatusRegistered)
+			assert.ErrorIs(t, store.ImportSteward(ctx, second), business.ErrStewardDeviceIDConflict)
+		})
+	}
+}
+
+// TestStewardStoreContract_ImportDeviceIDPair runs assertImportDeviceIDPair on every provider.
+func TestStewardStoreContract_ImportDeviceIDPair(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertImportDeviceIDPair(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertImportDeviceIDPair(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertImportDeviceIDPair(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
