@@ -1042,7 +1042,9 @@ Replaces the list of one version.
 request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="script:admin"` in the challenge.
+`permission="script:admin"` in the challenge. `GET /api/v1/scripts`,
+`GET /api/v1/scripts/{id}` and `GET /api/v1/scripts/{id}/versions/{version}/permissions`
+share the permission but take no tap.
 
 ```json
 {"items": ["steward:read-scripts"], "approval_hash": "<hash>", "revision": 3}
@@ -3826,7 +3828,8 @@ Create a role config in the target tenant (`tenant` query parameter). A create o
 request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="role:write"` in the challenge.
+`permission="role:write"` in the challenge. `DELETE /api/v1/roles/{name}` shares the
+permission but takes no tap.
 
 **Request Body:** `name`, `selector` and `fragment` (a partial steward configuration).
 
@@ -4231,7 +4234,8 @@ Make one published version of the caller's own workflow available to every desce
 request. An API key is refused with `403` even when it holds the permission.
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="workflow:share"` in the challenge.
+`permission="workflow:share"` in the challenge. `DELETE /api/v1/workflows/{id}/share`
+shares the permission but takes no tap.
 
 **Request Body:** `{"version": "1.2.0"}`. Unknown fields, a second JSON value and an invalid version are `400`.
 
@@ -4288,6 +4292,8 @@ and no Strong session.
 with `permission="workflow:execute"` in the challenge. A person's run
 now of a library script (`script-run-<id>`) carries the person's signature over the run in place of
 the tap ([A person's run signature](#a-persons-run-signature)).
+`DELETE /api/v1/runs/{run_id}`, `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}` and
+`GET /api/v1/scripts/{id}/versions/{version}/run-workflow` share the permission but take no tap.
 
 A run that a trigger's schedule starts needs no tap. The steps of a running workflow take no per-step tap. A `script` step runs only from a version published with a tap; see [Workflow publication](#workflow-publication) and [Script step](#script-step).
 
@@ -4405,6 +4411,8 @@ and no Strong session.
 
 **Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
 with `permission="workflow:execute"` in the challenge.
+`DELETE /api/v1/runs/{run_id}`, `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}` and
+`GET /api/v1/scripts/{id}/versions/{version}/run-workflow` share the permission but take no tap.
 
 **Workflow:** the caller's own tenant's workflow `{id}` at its latest version. A name the caller's tenant does not hold answers `404` `{"error":"workflow \"<id>\" not found"}`, as an unknown workflow does; a workflow a descendant holds, or an ancestor shares, is not a fan-out source.
 
@@ -4781,7 +4789,11 @@ every trigger route needs a Strong session. Five routes also take a presence tap
 six take no tap:
 `GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`,
 `DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable` and
-`GET /api/v1/triggers/{id}/executions`. A scoped API key that holds `trigger:manage` needs
+`GET /api/v1/triggers/{id}/executions`. Two reads outside this section share
+`trigger:manage` and take no tap either:
+[`GET /api/v1/accounts/{username}/set-up`](#get-apiv1accountsusernameset-up) and
+[`GET /api/v1/deleted-accounts/{id}/set-up`](#get-apiv1deleted-accountsidset-up).
+A scoped API key that holds `trigger:manage` needs
 no tap and no Strong session on the `trigger:manage` routes. An API key is refused with
 `403` on create, update and claim even when it holds `trigger:create`, `trigger:update`
 and `workflow:execute`: only a person with a tap creates, changes or claims a trigger.
@@ -5339,7 +5351,8 @@ List triggers with optional filtering, sorted by trigger ID.
 - `tags` — comma-separated list
 - `created_after` / `created_before` — RFC 3339 timestamps
 - `attention` — `owner_unknown` | `not_pinned` | `stopped` | `schedule_off` | `cannot_run` | `any` (a trigger
-  with at least one marker); any other value is `400`. `?attention=owner_unknown` lists the
+  with at least one marker, or with a `pinned_publication` whose `verifies` is false, also when it
+  could not be checked); any other value is `400`. `?attention=owner_unknown` lists the
   triggers an admin must claim or delete (`cfg workflow trigger claim` or
   `cfg workflow trigger delete`).
 - `limit` / `offset` — pagination (without `limit` every matching trigger is returned)
@@ -5464,7 +5477,9 @@ with code `schedule_invalid` and the reason (audited the same way).
 `X-Presence-Token` for each request. A scoped API key needs no tap.
 
 **Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
-with `permission="trigger:manage"` in the challenge.
+with `permission="trigger:manage"` in the challenge. The introduction of
+[Workflow Triggers](#workflow-triggers) names the routes that share the permission but
+take no tap.
 
 **Parameters:**
 
@@ -5514,7 +5529,9 @@ bound grant): the run record names the trigger (`started_by.kind` `trigger`) and
 `X-Presence-Token` for each request. A scoped API key needs no tap.
 
 **Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
-with `permission="trigger:manage"` in the challenge.
+with `permission="trigger:manage"` in the challenge. The introduction of
+[Workflow Triggers](#workflow-triggers) names the routes that share the permission but
+take no tap.
 
 **Parameters:**
 
@@ -5865,6 +5882,8 @@ permission needs no tap and no Strong session. Halt and rollback take no tap.
 
 **Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
 with `permission="installer:dispatch:steward"` in the challenge.
+`POST /api/v1/rollout/{rollout_id}/halt` and
+`POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` also share the permission but take no tap.
 
 The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id": "<tenant>"}`, plus `"version"` for start and rollback; unknown fields are refused. Every route answers `200` with the declaration stored at that level after the request, never the value a steward inherits:
 

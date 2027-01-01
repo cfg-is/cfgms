@@ -146,6 +146,40 @@ func TestTriggerMissingVersion_PageIsCutAfterTheFilter(t *testing.T) {
 	assert.Empty(t, f.listMarked(t, alice, query))
 }
 
+// any lists each trigger that shows something to look at, also one whose pinned version is
+// stored and not published, which has no marker. The page is cut after the filter.
+func TestTriggerAttentionAny_ListsAPinnedVersionThatIsNotPublished(t *testing.T) {
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
+	f.publishVersion(t, delayVersion("2.0.0", "v2-step"))
+	f.publishVersion(t, delayVersion("3.0.0", "v3-step"))
+	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
+	ctxA := ctxFor(alice, tsMSPA)
+	for id, version := range map[string]string{"a-fine": "2.0.0", "b-open": "1.0.0", "c-fine": "2.0.0", "d-gone": "3.0.0", "e-open": "1.0.0", "f-off": "1.0.0"} {
+		require.NoError(t, f.mgr.CreateTrigger(ctxA, setupTrigger(id, version, nil)))
+	}
+	require.NoError(t, f.mgr.DisableTrigger(ctxA, "f-off"))
+	f.seedUnpublished(t, "1.0.0")
+	require.NoError(t, f.pub.store.DeleteWorkflow(context.Background(), tsWF, workflow.SemanticVersion{Major: 3}))
+
+	ids := func(query url.Values) []string {
+		out := []string{}
+		for _, tr := range f.listMarked(t, alice, query) {
+			out = append(out, tr.ID)
+		}
+		return out
+	}
+	assert.Equal(t, []string{"b-open", "d-gone", "e-open"}, ids(attention(trigger.AttentionAny)))
+	assert.Equal(t, []string{"d-gone"}, ids(attention(trigger.AttentionCannotRun)))
+	assert.Empty(t, f.readMarked(t, alice, "b-open").Attention)
+	for offset, want := range map[string][]string{"0": {"b-open", "d-gone"}, "2": {"e-open"}, "3": {}} {
+		query := attention(trigger.AttentionAny)
+		query.Set("limit", "2")
+		query.Set("offset", offset)
+		assert.Equal(t, want, ids(query), "offset %s", offset)
+	}
+}
+
 // A store that cannot be read says nothing about the version: the trigger is not marked, a
 // fire is refused because the check could not be made, and nothing is stopped.
 func TestTriggerMissingVersion_AFailedReadIsNotMissing(t *testing.T) {
@@ -310,6 +344,7 @@ func TestTriggerMissingVersion_ASignerThatCannotBeReadStopsNothing(t *testing.T)
 	assert.Equal(t, trigger.FireReasonAuthorizationUnavailable, reason)
 	assert.Nil(t, fired.ScheduleFailures)
 	assert.Empty(t, f.readMarked(t, alice, "kept").Attention)
+	assert.Len(t, f.listMarked(t, alice, attention(trigger.AttentionAny)), 1, "the list says that it could not be checked")
 	rec := f.doTrigger(t, alice, http.MethodPost, "/api/v1/triggers", setupTrigger("new", "1.0.0", nil))
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
 }
