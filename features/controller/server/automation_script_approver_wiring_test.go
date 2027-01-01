@@ -50,7 +50,12 @@ type approverWiringFixture struct {
 // execution queue a script step queues through is built.
 func approverWiringConfig(t *testing.T) *config.Config {
 	t.Helper()
-	tempDir := t.TempDir()
+	return approverWiringConfigIn(t, t.TempDir())
+}
+
+// approverWiringConfigIn is approverWiringConfig below tempDir.
+func approverWiringConfigIn(t *testing.T, tempDir string) *config.Config {
+	t.Helper()
 	caDir := tempDir + "/ca"
 	PreInitControllerForTest(t, tempDir, caDir)
 	return &config.Config{

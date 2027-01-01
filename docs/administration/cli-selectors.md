@@ -63,7 +63,7 @@ can never receive it:
 
 | Command | Deregistered and revoked stewards |
 |---------|-----------------------------------|
-| `cfg steward exec`, `run-command`, `run-script`, `upgrade`, `service`, `process`; `cfg job submit`; `cfg osquery query`; `cfg workflow promote-hv-role` | Never a target. They are not in the confirmation, the signed target list or the counts |
+| `cfg steward exec`, `run-command`, `run-script`, `upgrade`, `service`, `process`; `cfg job submit`; `cfg query`; `cfg workflow promote-hv-role` | Never a target. They are not in the confirmation, the signed target list or the counts |
 | `cfg steward list`, `status`, `dna`, `logs`, `modules`, `move`, `decommission` | Matched like any other steward. `move` accepts a deregistered steward and refuses a revoked one |
 
 A selector that matches only deregistered or revoked stewards, `id:<steward id>`
@@ -77,6 +77,25 @@ connects or the entry expires.
 The controller applies the same rule to the API routes, a config push and a script
 step of a workflow included; see
 [Targets of an action](../api/rest-api.md#action-targets).
+
+A selector on DNA, such as `os:linux`, cannot decide a steward whose stored DNA the
+controller needs and cannot read. Such a steward is left out. When the answer of the
+controller reports that, `cfg` prints a warning to stderr:
+
+```
+Warning: 2 stewards were left out because their stored DNA cannot be read: steward-a, steward-b
+```
+
+When the controller cannot read the tags it keeps for a steward, a `tag:` term matches the steward
+only by a tag in its DNA, and a `dna.tags:` term does not match it. A steward that does not match,
+but matches every term that is not on tags, has a warning of its own:
+
+```
+Warning: 1 steward was left out because its tags cannot be read: steward-c
+```
+
+`cfg steward list` shows `(DNA unreadable)` in the HOSTNAME column of a steward with unread DNA. See
+[Stewards a selector could not decide](../api/rest-api.md#undecided-stewards).
 
 ---
 
@@ -494,8 +513,8 @@ that tenant. `--skip-offline` is not available for a library script. With `--jso
 each entry's payload carries the `run_id` and the workflow `execution_id`.
 
 Publish the version first with `cfg script publish <file> --id <id> --version <version>
---shell <shell> --platform <platform>`; `run-script` names that command when the version is
-not published. A steward that is not locked runs the version only with a detached signature
+--shell <shell> --platform <platform>`, or with **Publish a script version** on the web
+Scripts page; `run-script` names the command when the version is not published. A steward that is not locked runs the version only with a detached signature
 from a key it trusts, made with `rsa-sha256`, `rsa-sha512`, `ecdsa-sha256` or
 `ecdsa-sha384`. A PowerShell file signed only with Authenticode counts as unsigned. See
 [Publishing a script version](workflows.md#publishing-a-script-version).

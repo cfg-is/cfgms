@@ -17,7 +17,7 @@
  * read back are untrusted input and are shape-validated before use.
  */
 
-import type { HealthReason } from './health.ts'
+import type { HealthReason, NeverConnected } from './health.ts'
 
 export interface StewardDNA {
   hostname?: string
@@ -40,9 +40,12 @@ export interface Steward {
   launcher_placement_state?: string
   launcher_placement_error?: string
   dna?: StewardDNA | null
+  /** The controller cannot read the stored DNA, so dna holds no fact. */
+  dna_unreadable?: boolean
   hidden?: boolean
   tags?: string[]
   health_reasons?: HealthReason[]
+  never_connected?: NeverConnected
 }
 
 export interface StewardPage {
@@ -184,7 +187,7 @@ export const COLUMNS: readonly ColumnDef[] = [
     defaultVisible: true,
     locked: true,
     kind: 'name',
-    value: (s) => s.dna?.hostname || s.id,
+    value: (s) => (s.dna_unreadable ? `${s.id} (DNA unreadable)` : s.dna?.hostname || s.id),
   },
   {
     key: 'company',

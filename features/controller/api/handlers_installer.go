@@ -191,7 +191,8 @@ type installerArtifactInfo struct {
 // Namespace "installers", Name "<platform>-<arch>". Returns 200 with the
 // computed size and SHA-256 checksum on success. The request must carry a
 // publisher signature (?signature=, URL-safe base64) over the installer message;
-// unsigned or wrongly signed bodies are refused, audited and never stored.
+// unsigned or wrongly signed bodies are refused, audited and never stored. So is an
+// upload whose resolved tenant (installerTenant) is not the root tenant.
 func (s *Server) handleUploadInstallerArtifact(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireActingPrincipal(w, r)
 	if !ok {
@@ -228,7 +229,7 @@ func (s *Server) handleUploadInstallerArtifact(w http.ResponseWriter, r *http.Re
 		s.writeErrorResponse(w, ref.status, ref.message, ref.code)
 	}
 
-	canonVersion, sigBytes, ref := parseInstallerUploadQuery(r.URL.Query())
+	canonVersion, sigBytes, ref := s.admitInstallerUpload(r, tenantID)
 	if ref != nil {
 		refuse(ref)
 		return
@@ -315,6 +316,22 @@ func (s *Server) validInstallerTarget(w http.ResponseWriter, platform, arch stri
 		return false
 	}
 	return true
+}
+
+// admitInstallerUpload judges an upload for tenantID before the handler reads its body. It
+// refuses every tenant but the root tenant, the only one whose artifacts
+// buildInstallPackage serves, and every upload while no root tenant resolves. Otherwise it
+// returns what parseInstallerUploadQuery reads from the query.
+func (s *Server) admitInstallerUpload(r *http.Request, tenantID string) (string, []byte, *installerRefusal) {
+	switch s.rootTenantID(r.Context()) {
+	case "":
+		return "", nil, &installerRefusal{http.StatusServiceUnavailable, "root tenant unavailable", "ROOT_TENANT_UNAVAILABLE"}
+	case tenantID:
+		return parseInstallerUploadQuery(r.URL.Query())
+	default:
+		return "", nil, &installerRefusal{http.StatusForbidden,
+			"Only the provider's root tenant publishes installers", "INSTALLER_UPLOAD_ROOT_ONLY"}
+	}
 }
 
 // parseInstallerUploadQuery reads the signature and version query params of an
@@ -622,9 +639,12 @@ func installerDownloadCacheKey(platform, arch string) string {
 	return "installer/" + platform + "/" + arch
 }
 
-// caIsPrivate reports whether the controller is using a private (self-signed) CA.
-// When the cert manager is unavailable or the CA cannot be verified, it logs a warning
-// and returns false — a controller that cannot determine its CA type must not assert "private."
+// caIsPrivate reports whether the root certificate of the controller CA is available and
+// self-signed. The cert manager returns the root also when the CA itself is an imported
+// intermediate. The controller CA issues the controller's certificate in every
+// deployment, so false never means that endpoints trust the controller already: it
+// means that the root certificate cannot be read. An install package built then has no
+// CA files.
 func (s *Server) caIsPrivate() bool {
 	if s.certManager == nil {
 		s.logger.Warn("cert manager not available; skipping CA bundle in install package")
@@ -645,16 +665,16 @@ func (s *Server) caIsPrivate() bool {
 		s.logger.Warn("failed to parse CA certificate; skipping CA bundle", "error", logging.SanitizeLogValue(err.Error()))
 		return false
 	}
-	// A self-signed CA has identical raw issuer and subject bytes, indicating a private
-	// CA controlled by this controller. Publicly-trusted CAs are signed by a root authority
-	// with different issuer and subject fields.
+	// A self-signed certificate has identical raw issuer and subject bytes.
 	return bytes.Equal(caCert.RawIssuer, caCert.RawSubject)
 }
 
 // handleDownloadInstallPackage handles GET /api/v1/installer/download/{platform}/{arch}.
-// Assembles a tar.gz containing the installer artifact and, when the controller uses a
-// private CA, the CA certificate and SHA-256 fingerprint. No authentication required —
-// the download URL is the distribution mechanism (Issue #1704).
+// Assembles a tar.gz with the uploaded steward binary, a README and, when caIsPrivate
+// reports true, the controller CA certificate and its SHA-256 fingerprint. The package
+// is not a complete install bundle: it has no launcher, which "cfgms-steward install"
+// needs beside the steward binary, and no stdlib modules. The README says so. No
+// authentication required — the download URL is the distribution mechanism (Issue #1704).
 func (s *Server) handleDownloadInstallPackage(w http.ResponseWriter, r *http.Request) {
 	if s.blobStore == nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Installer storage not available", "SERVICE_UNAVAILABLE")
@@ -699,24 +719,66 @@ func (s *Server) handleDownloadInstallPackage(w http.ResponseWriter, r *http.Req
 // missing or does not verify; the download path refuses to serve it.
 var errInstallerUnverified = errors.New("installer artifact signature not verified")
 
+// packageFile is one file of the install package.
+type packageFile struct {
+	path string
+	data []byte
+}
+
+// buildInstallPackage assembles the install package of one platform and arch.
 func (s *Server) buildInstallPackage(
 	r *http.Request,
 	platform, arch, archiveName string,
 ) (*publicDownloadAsset, error) {
+	artifactBytes, labels, err := s.readRootInstaller(r.Context(), platform, arch)
+	if err != nil {
+		return nil, err
+	}
+
+	// Fail closed: re-verify the publisher signature over the bytes about to be
+	// served, so an artifact altered or re-labelled at rest is never distributed.
+	if verifyErr := s.verifyStoredInstaller(artifactBytes, labels, platform, arch); verifyErr != nil {
+		return nil, verifyErr
+	}
+
+	caFiles, err := s.installPackageCAFiles()
+	if err != nil {
+		return nil, err
+	}
+
+	files := []packageFile{{"installer/" + platform + "-" + arch + "/" + installerFilename(platform, arch), artifactBytes}}
+	files = append(files, caFiles...)
+	files = append(files, packageFile{"installer/README.txt", []byte(readmeText(platform, arch, len(caFiles) > 0))})
+
+	archive, err := tarGzFiles(files)
+	if err != nil {
+		return nil, err
+	}
+	return newPublicDownloadAsset(
+		archive,
+		"application/gzip",
+		fmt.Sprintf(`attachment; filename="%s"`, archiveName),
+		"public, max-age=300, must-revalidate",
+	), nil
+}
+
+// readRootInstaller reads the root tenant's stored installer for platform and arch and
+// returns its bytes and labels.
+func (s *Server) readRootInstaller(ctx context.Context, platform, arch string) ([]byte, map[string]string, error) {
 	// Public downloads serve the root tenant's artifacts, resolved by position
 	// (Issue #4634), not a tenant literally named "root". No root, no package.
-	rootTenantID := s.rootTenantID(r.Context())
+	rootTenantID := s.rootTenantID(ctx)
 	if rootTenantID == "" {
-		return nil, blob.ErrBlobNotFound
+		return nil, nil, blob.ErrBlobNotFound
 	}
 	key := blob.BlobKey{
 		TenantID:  rootTenantID,
 		Namespace: "installers",
 		Name:      platform + "-" + arch,
 	}
-	rc, meta, err := s.blobStore.GetBlob(r.Context(), key)
+	rc, meta, err := s.blobStore.GetBlob(ctx, key)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer func() {
 		if cerr := rc.Close(); cerr != nil {
@@ -724,63 +786,46 @@ func (s *Server) buildInstallPackage(
 		}
 	}()
 	if meta.Size > maxBinaryRequestBodyBytes {
-		return nil, errPublicDownloadTooLarge
+		return nil, nil, errPublicDownloadTooLarge
 	}
 	artifactBytes, err := io.ReadAll(io.LimitReader(rc, maxBinaryRequestBodyBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("read installer artifact: %w", err)
+		return nil, nil, fmt.Errorf("read installer artifact: %w", err)
 	}
 	if int64(len(artifactBytes)) > maxBinaryRequestBodyBytes {
-		return nil, errPublicDownloadTooLarge
+		return nil, nil, errPublicDownloadTooLarge
 	}
+	return artifactBytes, meta.Labels, nil
+}
 
-	// Fail closed: re-verify the publisher signature over the bytes about to be
-	// served, so an artifact altered or re-labelled at rest is never distributed.
-	if verifyErr := s.verifyStoredInstaller(artifactBytes, meta.Labels, platform, arch); verifyErr != nil {
-		return nil, verifyErr
+// installPackageCAFiles returns the controller CA certificate and its fingerprint as
+// package files, or none when caIsPrivate reports false.
+func (s *Server) installPackageCAFiles() ([]packageFile, error) {
+	if !s.caIsPrivate() {
+		return nil, nil
 	}
-
-	var caCertPEM []byte
-	var caFingerprint string
-	if s.caIsPrivate() {
-		caCertPEM, err = s.certManager.GetCACertificate()
-		if err != nil {
-			return nil, fmt.Errorf("read private CA: %w", err)
-		}
-		if s.cfg.Certificate == nil || s.cfg.Certificate.CAPath == "" {
-			return nil, errors.New("private CA path is not configured")
-		}
-		marker, markerErr := initialization.ReadInitMarker(s.cfg.Certificate.CAPath)
-		if markerErr != nil {
-			return nil, fmt.Errorf("read CA fingerprint: %w", markerErr)
-		}
-		caFingerprint = marker.CAFingerprint
+	caCertPEM, err := s.certManager.GetCACertificate()
+	if err != nil {
+		return nil, fmt.Errorf("read private CA: %w", err)
 	}
+	if s.cfg.Certificate == nil || s.cfg.Certificate.CAPath == "" {
+		return nil, errors.New("private CA path is not configured")
+	}
+	marker, err := initialization.ReadInitMarker(s.cfg.Certificate.CAPath)
+	if err != nil {
+		return nil, fmt.Errorf("read CA fingerprint: %w", err)
+	}
+	return []packageFile{
+		{"installer/ca.crt", caCertPEM},
+		{"installer/ca.fingerprint", []byte(marker.CAFingerprint)},
+	}, nil
+}
 
+// tarGzFiles returns a gzip-compressed tar archive of files, in the given order.
+func tarGzFiles(files []packageFile) ([]byte, error) {
 	var buf bytes.Buffer
 	gzWriter := gzip.NewWriter(&buf)
 	tw := tar.NewWriter(gzWriter)
-	artifactPath := "installer/" + platform + "-" + arch + "/" + installerFilename(platform, arch)
-	files := []struct {
-		path string
-		data []byte
-	}{{artifactPath, artifactBytes}}
-	if caCertPEM != nil {
-		files = append(files,
-			struct {
-				path string
-				data []byte
-			}{"installer/ca.crt", caCertPEM},
-			struct {
-				path string
-				data []byte
-			}{"installer/ca.fingerprint", []byte(caFingerprint)},
-		)
-	}
-	files = append(files, struct {
-		path string
-		data []byte
-	}{"installer/README.txt", []byte(readmeText(platform, arch))})
 	for _, file := range files {
 		if err := addTarFile(tw, file.path, file.data); err != nil {
 			return nil, fmt.Errorf("write %s to installer archive: %w", file.path, err)
@@ -792,13 +837,7 @@ func (s *Server) buildInstallPackage(
 	if err := gzWriter.Close(); err != nil {
 		return nil, fmt.Errorf("close installer gzip: %w", err)
 	}
-
-	return newPublicDownloadAsset(
-		buf.Bytes(),
-		"application/gzip",
-		fmt.Sprintf(`attachment; filename="%s"`, archiveName),
-		"public, max-age=300, must-revalidate",
-	), nil
+	return buf.Bytes(), nil
 }
 
 // verifyStoredInstaller re-verifies the publisher signature recorded in a stored
@@ -837,16 +876,99 @@ func installerFilename(platform, arch string) string {
 	return "cfgms-steward-" + arch
 }
 
-// readmeText returns a one-line platform-specific install instruction.
-func readmeText(platform, arch string) string {
-	switch platform {
-	case "windows":
-		return "Run cfgms-steward-" + arch + ".exe as Administrator to install the CFGMS steward agent."
-	case "darwin":
-		return "Run: sudo ./cfgms-steward-" + arch + " to install the CFGMS steward agent."
-	default:
-		return "Run: sudo ./cfgms-steward-" + arch + " to install the CFGMS steward agent."
+// launcherFilename returns the file name of the launcher that "cfgms-steward install"
+// looks for in the directory of the steward binary.
+func launcherFilename(platform string) string {
+	if platform == "windows" {
+		return "cfgms-steward-launcher.exe"
 	}
+	return "cfgms-steward-launcher"
+}
+
+// readmeText returns the README of the install package: what the package holds, what it
+// does not hold, and the steps of an install. hasCA says whether the package carries the
+// controller CA files. The download is public, so the text names no host and no token.
+func readmeText(platform, arch string, hasCA bool) string {
+	binary := installerFilename(platform, arch)
+	launcher := launcherFilename(platform)
+
+	caFiles := "  ca.crt, ca.fingerprint\n" +
+		"      the controller CA certificate and its SHA-256 fingerprint\n"
+	caMissing := ""
+	if !hasCA {
+		caFiles = ""
+		caMissing = "  - the controller CA certificate and its SHA-256 fingerprint. Get both from the\n" +
+			"    administrator of the controller and save them beside this file as ca.crt and\n" +
+			"    ca.fingerprint.\n"
+	}
+
+	return "CFGMS steward install package (" + platform + "/" + arch + ")\n" +
+		"\n" +
+		"This package holds:\n" +
+		"  " + platform + "-" + arch + "/" + binary + "\n" +
+		"      the steward binary\n" +
+		caFiles +
+		"\n" +
+		"This package does not hold:\n" +
+		"  - the launcher, " + launcher + ". The install stops without it. It is\n" +
+		"    built from cmd/cfgms-steward-launcher in the CFGMS source. The archives that\n" +
+		"    scripts/release/build-reproducible.sh writes hold it.\n" +
+		"  - the module bundles (modules/), which are in the same archives.\n" +
+		caMissing +
+		"\n" +
+		"To install:\n" +
+		readmeSteps(platform, arch, binary, launcher)
+}
+
+// readmeSteps returns the numbered install steps of readmeText.
+func readmeSteps(platform, arch, binary, launcher string) string {
+	if platform == "windows" {
+		return "1. Extract this package into a directory that only administrators can write.\n" +
+			"2. Put " + launcher + " into " + platform + "-" + arch + "\\, beside\n" +
+			"   " + binary + ".\n" +
+			"3. Write the registration token to a file that SYSTEM or Administrators own and\n" +
+			"   that grants access to those two only.\n" +
+			readmeFingerprintStep +
+			"5. In an elevated PowerShell, in " + platform + "-" + arch + "\\, run:\n" +
+			"   $fp = Get-Content ..\\ca.fingerprint\n" +
+			"   if ($fp) {\n" +
+			"     .\\" + binary + " install --regtoken-file <token-file> `\n" +
+			"       --controller-url https://<controller>:9080 `\n" +
+			"       --controller-ca ..\\ca.crt --fingerprint \"$fp\"\n" +
+			"   } else { Write-Error \"Nothing was installed: ca.fingerprint is missing or empty.\" }\n" +
+			"6. Delete the token file.\n" +
+			readmeModules(`C:\Program Files\CFGMS\modules`)
+	}
+
+	serviceUser := ""
+	if platform == "linux" {
+		serviceUser = "   Create the OS user of the steward log directory, if the host does not have it:\n" +
+			"   sudo useradd --system --no-create-home --shell /usr/sbin/nologin cfgms\n"
+	}
+	return "1. Extract this package into a directory that no other user can write.\n" +
+		"2. Put " + launcher + " into " + platform + "-" + arch + "/, beside " + binary + ",\n" +
+		"   and make both executable: chmod +x " + binary + " " + launcher + "\n" +
+		serviceUser +
+		"3. Write the registration token to a file that root owns, with mode 0600.\n" +
+		readmeFingerprintStep +
+		"5. In " + platform + "-" + arch + "/, run:\n" +
+		"   FP=$(grep . ../ca.fingerprint) && sudo ./" + binary + " install \\\n" +
+		"     --regtoken-file <token-file> --controller-url https://<controller>:9080 \\\n" +
+		"     --controller-ca ../ca.crt --fingerprint \"$FP\"\n" +
+		"6. Delete the token file.\n" +
+		readmeModules("/usr/local/lib/cfgms/modules")
+}
+
+// readmeFingerprintStep is the same on every platform. The two CA files come from one
+// download, so only a value from elsewhere shows that the certificate is the right one.
+const readmeFingerprintStep = "4. Compare ca.fingerprint with the CA fingerprint that the administrator of the\n" +
+	"   controller gives you. Do not install when they differ.\n"
+
+// readmeModules says where the module bundles go: "cfgms-steward install" does not copy
+// them, and the steward refuses a tree that others can write (CheckProtectedTree).
+func readmeModules(dir string) string {
+	return "\nThe install does not copy the module bundles. To use them, copy the directories in\n" +
+		"modules/ to " + dir + ", which only administrators may write.\n"
 }
 
 // addTarFile writes a single file entry to a tar archive.

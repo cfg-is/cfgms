@@ -127,7 +127,7 @@ func TestWindowsCollectDomainMembership(t *testing.T) {
 	col := &WindowsSecurityCollector{}
 	attrs := make(map[string]string)
 
-	col.collectDomainMembership(attrs)
+	require.NoError(t, col.collectDomainMembership(attrs))
 
 	djVal, ok := attrs["domain_joined"]
 	require.True(t, ok, "domain_joined must be set")
@@ -367,4 +367,18 @@ func TestDefaultDNAStagingBase(t *testing.T) {
 	assert.Equal(t, `D:\PD\cfgms\dna-staging`, defaultDNAStagingBase())
 	t.Setenv("ProgramData", "")
 	assert.Equal(t, `C:\ProgramData\cfgms\dna-staging`, defaultDNAStagingBase())
+}
+
+func TestWindowsCollectDomain(t *testing.T) {
+	col := &WindowsSecurityCollector{}
+	attrs := make(map[string]string)
+	require.NoError(t, col.CollectDomain(context.Background(), attrs))
+	assert.Contains(t, []string{"true", "false"}, attrs["domain_joined"])
+	assert.Equal(t, attrs["domain_joined"] == "true", attrs["domain_name"] != "")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	attrs = make(map[string]string)
+	assert.Error(t, col.CollectDomain(ctx, attrs))
+	assert.Empty(t, attrs)
 }

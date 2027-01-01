@@ -27,11 +27,11 @@ import (
 // peer node holding the connection and forwards the command to that peer's
 // internal delivery RPC.
 //
-// Every other method delegates unchanged to the wrapped local provider —
-// ClusterAwareSender only ever changes command delivery, never event
-// subscription, heartbeats, or lifecycle.
+// The other provider methods delegate unchanged to the wrapped local provider.
+// Apart from command delivery it forwards a live query (ForwardLiveQuery); event
+// subscription, heartbeats and lifecycle are those of the local provider.
 //
-// Forwarding is a best-effort fast path, never a hard requirement: any
+// Forwarding of a command is a best-effort fast path, never a hard requirement: any
 // failure to resolve or reach a peer returns the ORIGINAL local
 // "not connected" error, so the caller (commands.Publisher /
 // dispatcher.Dispatcher) falls back to its normal durable-outbox retry path
@@ -51,6 +51,14 @@ type ClusterAwareSender struct {
 	closed bool                        // set by Close so a late caller cannot create a connection nobody closes
 
 	relay eventRelay
+
+	// liveQueryPlaces has an entry for each live query that runs on another node.
+	liveQueryPlaces chan struct{}
+	// nodeQueryPlaces has the same for each node, by node ID. mu guards the map.
+	nodeQueryPlaces map[string]chan struct{}
+
+	// unreachable limits the log lines about a node that cannot be asked a live query.
+	unreachable *LogPause
 }
 
 // Compile-time assertion.
@@ -80,6 +88,10 @@ func NewClusterAwareSender(
 		tlsConfig:    tlsConfig,
 		logger:       logger,
 		conns:        make(map[string]*grpc.ClientConn),
+
+		liveQueryPlaces: make(chan struct{}, maxForwardedLiveQueries),
+		nodeQueryPlaces: make(map[string]chan struct{}),
+		unreachable:     NewLogPause(nil),
 	}
 }
 
@@ -151,7 +163,7 @@ func (c *ClusterAwareSender) forwardToPeer(ctx context.Context, cmd *types.Signe
 		return err
 	}
 
-	addr, ok := c.resolver.ResolveDeliveryAddr(nodeID)
+	addr, ok := c.resolver.ResolveDeliveryAddr(ctx, nodeID)
 	if !ok {
 		return fmt.Errorf("internaldelivery: no delivery address for node %s", nodeID)
 	}
@@ -177,6 +189,9 @@ func (c *ClusterAwareSender) forwardToPeer(ctx context.Context, cmd *types.Signe
 	return nil
 }
 
+// errNoPeerRoute means the routing table names no other node for the steward.
+var errNoPeerRoute = errors.New("internaldelivery: no peer node for the steward")
+
 // lookupPeerNode returns the peer node the shared routing table names for
 // stewardID. It is an error when the lookup fails, there is no entry, or the
 // entry points back to this node.
@@ -186,13 +201,13 @@ func (c *ClusterAwareSender) lookupPeerNode(ctx context.Context, stewardID strin
 		return "", fmt.Errorf("internaldelivery: routing lookup failed: %w", err)
 	}
 	if !ok {
-		return "", fmt.Errorf("internaldelivery: no routing entry for steward %s", stewardID)
+		return "", fmt.Errorf("%w: no routing entry for steward %s", errNoPeerRoute, stewardID)
 	}
 	if nodeID == c.localNodeID {
 		// The routing table says we hold this steward, but the local provider
 		// just told us otherwise (disconnect race). Forwarding to ourselves
 		// would recurse into the same failure.
-		return "", fmt.Errorf("internaldelivery: routing table points back to local node")
+		return "", fmt.Errorf("%w: routing table points back to local node", errNoPeerRoute)
 	}
 	return nodeID, nil
 }
@@ -226,7 +241,7 @@ func (c *ClusterAwareSender) dial(addr string) (*grpc.ClientConn, error) {
 		return conn, nil
 	}
 
-	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(c.tlsConfig)))
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(credentials.NewTLS(c.tlsConfig)), clientKeepalive())
 	if err != nil {
 		return nil, err
 	}

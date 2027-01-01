@@ -483,12 +483,17 @@ func (m *Manager) GetLocalNode() *NodeInfo {
 // implement business.NodeRegistryStoreCreator fall back to reporting only the
 // nodes known locally — in practice, just this node.
 func (m *Manager) GetClusterNodes() ([]*NodeInfo, error) {
+	return m.GetClusterNodesContext(context.Background())
+}
+
+// GetClusterNodesContext is GetClusterNodes with a context for the read of the registry.
+func (m *Manager) GetClusterNodesContext(ctx context.Context) ([]*NodeInfo, error) {
 	m.mu.RLock()
 	nodeRegistryStore := m.nodeRegistryStore
 	m.mu.RUnlock()
 
 	if nodeRegistryStore != nil {
-		records, err := nodeRegistryStore.ListNodes(context.Background())
+		records, err := nodeRegistryStore.ListNodes(ctx)
 		if err != nil {
 			return nil, fmt.Errorf("failed to list cluster nodes: %w", err)
 		}

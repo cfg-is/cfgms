@@ -271,11 +271,12 @@ func (n *ScriptNode) searchDevices(ctx context.Context) ([]fleet.StewardResult, 
 			return nil, fmt.Errorf("device_filter tenant_id %q does not match the execution's authenticated tenant", filter.TenantID)
 		}
 		filter.TenantID = n.tenantID
-		results, err := n.fleetQuery.Search(ctx, filter)
+		selection, err := n.fleetQuery.Resolve(ctx, filter)
 		if err != nil {
 			return nil, fmt.Errorf("fleet query failed: %w", err)
 		}
-		return fleet.OnlyReachable(results), nil
+		reportUndecidedDevices(ctx, n.Name, selection.Undecided)
+		return fleet.OnlyReachable(selection.Stewards), nil
 
 	default:
 		return nil, fmt.Errorf("no devices or device_filter configured; refusing to execute with no resolvable target")
@@ -308,8 +309,22 @@ func (n *ScriptNode) SetTenantID(tenantID string) {
 	n.tenantID = tenantID
 }
 
-// Execute implements workflow.Node interface
+// Execute implements workflow.Node interface. When the targets left out devices whose
+// stored DNA or tags cannot be read, the output data lists them (outputUndecidedDevices).
 func (n *ScriptNode) Execute(ctx context.Context, input workflow.NodeInput) (workflow.NodeOutput, error) {
+	var undecided []string
+	output, err := n.execute(context.WithValue(ctx, undecidedCollectorKey{}, &undecided), input)
+	if len(undecided) > 0 {
+		if output.Data == nil {
+			output.Data = make(map[string]interface{}, 1)
+		}
+		output.Data[outputUndecidedDevices] = undecided
+	}
+	return output, err
+}
+
+// execute runs the step in the form its configuration asks for.
+func (n *ScriptNode) execute(ctx context.Context, input workflow.NodeInput) (workflow.NodeOutput, error) {
 	if n.restricted != nil {
 		return n.executeRestricted(ctx, input)
 	}
@@ -433,7 +448,8 @@ func (n *ScriptNode) queueStep(deviceID string, qe *script.QueuedExecution) erro
 // admin binding, then the parameter's own dna_path (both read from the device's
 // DNA attributes), then its default. A step naming no library script carries its
 // literals unchanged. A parameter that is required and has no value from any
-// source, or a failed binding lookup, is an error: the caller queues nothing.
+// source, a failed binding lookup, or a parameter with a DNA source for a device
+// whose stored DNA cannot be read, is an error: the caller queues nothing.
 // Values are never logged.
 func (n *ScriptNode) resolveDeviceParams(ctx context.Context, vs *script.VersionedScript, devices []fleet.StewardResult) (map[string]map[string]string, error) {
 	var meta *script.ScriptMetadata
@@ -446,7 +462,7 @@ func (n *ScriptNode) resolveDeviceParams(ctx context.Context, vs *script.Version
 	}
 	out := make(map[string]map[string]string, len(devices))
 	for _, d := range devices {
-		resolved, err := script.ResolveParams(meta, bindings, n.config.Parameters, d.DNAAttributes)
+		resolved, err := script.ResolveDeviceParams(meta, bindings, n.config.Parameters, d.DNAAttributes, d.DNAUnread)
 		if err != nil {
 			return nil, fmt.Errorf("device %q: %w; nothing was queued", d.ID, err)
 		}

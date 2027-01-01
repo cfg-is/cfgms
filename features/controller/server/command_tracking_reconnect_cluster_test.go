@@ -90,7 +90,7 @@ func (m *trackingMesh) addNode(t *testing.T, id string, window time.Duration) *m
 	})
 	conns := registry.NewRegistry()
 
-	authorizer := internaldelivery.NewPeerAuthorizer(func() []string { return m.nodeIDs }, logging.NewNoopLogger())
+	authorizer := internaldelivery.NewPeerAuthorizer(nodesOf(m.nodeIDs...), logging.NewNoopLogger())
 	deliveryServer := internaldelivery.NewServer(conns, node.local, logging.NewNoopLogger())
 	deliveryServer.SetPeerAuthorizer(authorizer)
 	m.resolver[id] = node.listenDelivery(t, deliveryServer, m.serverTL, grpc.UnaryInterceptor(authorizer.UnaryInterceptor))

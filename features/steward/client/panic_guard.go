@@ -16,15 +16,16 @@ const healthReasonCodePanic = "panic"
 
 // Component names under which a recovered panic is recorded as a health reason.
 const (
-	componentHeartbeat     = "heartbeat"
-	componentConvergence   = "convergence"
-	componentDNARefresh    = "dna_refresh"
-	componentConfigRefetch = "config_refetch"
-	componentOnConnectSync = "on_connect_sync"
-	componentCommandHandle = "command_handler"
-	componentEventEmitter  = "event_emitter"
-	componentTelemetry     = "telemetry_stream"
-	componentOsqueryStream = "osquery_stream"
+	componentHeartbeat      = "heartbeat"
+	componentConvergence    = "convergence"
+	componentDNARefresh     = "dna_refresh"
+	componentConfigRefetch  = "config_refetch"
+	componentOnConnectSync  = "on_connect_sync"
+	componentCommandHandle  = "command_handler"
+	componentEventEmitter   = "event_emitter"
+	componentTelemetry      = "telemetry_stream"
+	componentOsqueryStream  = "osquery_stream"
+	componentRetireExecutor = "retire_executor"
 )
 
 // errPanicRecovered is returned by recoverToError when fn panicked. It is a

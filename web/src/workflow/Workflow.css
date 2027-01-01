@@ -142,6 +142,38 @@ table.tbl {
   padding: 0;
 }
 
+/* A table wider than its panel scrolls sideways in this container, so that every column can
+   be reached: .panel cuts what is outside it. */
+.wf-table-scroll {
+  overflow-x: auto;
+  container-type: inline-size;
+}
+/* The column that names the row stays in view while the rest scrolls. Its background hides what
+   passes under it; the row hover rule of .tbl replaces it. A long name is cut, so that a column
+   of sentences still fits beside it in the drawer. A control that gets the focus is scrolled out
+   from under the column. Narrower than this, .tbl folds its rows into cards, where names wrap. */
+.wf-col-name .nm {
+  overflow-wrap: anywhere;
+}
+@media (min-width: 720px) {
+  .wf-table-scroll {
+    scroll-padding-left: min(290px, 40%);
+  }
+  .tbl .wf-col-name {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background: var(--bg-sunk);
+    box-shadow: inset -1px 0 0 var(--border);
+  }
+  .tbl .wf-col-name .nm {
+    display: block;
+    max-width: min(260px, 28cqi);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
 /* ── Loading skeleton ──────────────────────────────────────────── */
 .skel {
   background: linear-gradient(
@@ -255,6 +287,9 @@ table.tbl {
   padding: 6px 12px;
   border-radius: var(--radius-sm);
   cursor: pointer;
+}
+a.wf-btn-secondary {
+  text-decoration: none;
 }
 .wf-btn-secondary:disabled {
   opacity: 0.5;
@@ -655,8 +690,11 @@ table.tbl {
 .wf-trigger-attention .pill {
   white-space: normal;
 }
+/* These two cells hold sentences: they wrap, and the other columns keep their width. */
+.tbl td.wf-trigger-status,
 .tbl td.wf-trigger-fire {
   white-space: normal;
+  min-width: 240px;
 }
 .wf-trigger-runs {
   margin: 4px 0;

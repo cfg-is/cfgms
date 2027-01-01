@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -64,14 +65,57 @@ func (s *DatabaseStewardStore) RegisterSteward(ctx context.Context, record *busi
 	if record == nil {
 		return fmt.Errorf("database: steward record cannot be nil")
 	}
-	if record.ID == "" {
-		return fmt.Errorf("database: steward ID cannot be empty")
+	now := time.Now().UTC()
+	r := *record
+	r.RegisteredAt = now
+	r.LastSeen = now
+	r.LastHeartbeatAt = time.Time{} // none until the first heartbeat
+	return s.createSteward(ctx, &r)
+}
+
+// ImportSteward writes a steward record with the status and times of the given record. Of a
+// record that exists, only these are replaced, and a stored heartbeat time is never cleared.
+func (s *DatabaseStewardStore) ImportSteward(ctx context.Context, record *business.StewardRecord) error {
+	if record == nil {
+		return fmt.Errorf("database: steward record cannot be nil")
+	}
+	err := s.createSteward(ctx, record)
+	if !errors.Is(err, business.ErrStewardAlreadyExists) {
+		return err
 	}
 
-	now := time.Now().UTC()
-	status := record.Status
-	if status == "" {
-		status = business.StewardStatusRegistered
+	tenantID, err := s.fetchStewardTenant(ctx, record.ID)
+	if err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("database: failed to begin import steward tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := setTenantLocal(ctx, tx, tenantID); err != nil {
+		return fmt.Errorf("database: failed to set tenant context: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE steward_records SET status = $2, registered_at = $3, last_seen = $4,
+			last_heartbeat_at = COALESCE($5, last_heartbeat_at)
+		WHERE id = $1`,
+		record.ID, string(record.StatusOrRegistered()), record.RegisteredAt.UTC(), record.LastSeen.UTC(),
+		heartbeatColumn(record.LastHeartbeatAt)); err != nil {
+		return fmt.Errorf("database: failed to import steward %s: %w", record.ID, err)
+	}
+	return tx.Commit()
+}
+
+// heartbeatColumn returns the column value of a heartbeat time: NULL until the first heartbeat.
+func heartbeatColumn(t time.Time) sql.NullTime {
+	return sql.NullTime{Time: t.UTC(), Valid: !t.IsZero()}
+}
+
+// createSteward inserts a new record with the times it holds.
+func (s *DatabaseStewardStore) createSteward(ctx context.Context, record *business.StewardRecord) error {
+	if record.ID == "" {
+		return fmt.Errorf("database: steward ID cannot be empty")
 	}
 
 	keyPub := record.IdentityKeyPub
@@ -106,7 +150,7 @@ func (s *DatabaseStewardStore) RegisterSteward(ctx context.Context, record *busi
 			 device_id, identity_key_pub, key_protection_level, key_algorithm, last_provenance_json, hidden, health_reasons, capabilities,
 			 launcher_version, launcher_sha256, launcher_change_state, launcher_change_version,
 			 launcher_declared_version, launcher_placement_state, launcher_placement_error, last_run)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,NULL,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)`,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26,$27)`,
 		record.ID,
 		record.TenantID,
 		record.Hostname,
@@ -114,9 +158,10 @@ func (s *DatabaseStewardStore) RegisterSteward(ctx context.Context, record *busi
 		record.Arch,
 		record.Version,
 		record.IPAddress,
-		string(status),
-		now,
-		now,
+		string(record.StatusOrRegistered()),
+		record.RegisteredAt.UTC(),
+		record.LastSeen.UTC(),
+		heartbeatColumn(record.LastHeartbeatAt),
 		record.DeviceID,
 		keyPub,
 		record.KeyProtectionLevel,
@@ -424,6 +469,38 @@ func (s *DatabaseStewardStore) SetHealthReasons(ctx context.Context, stewardID s
 		return business.ErrStewardNotFound
 	}
 	return tx.Commit()
+}
+
+// RecordConnectionFailure replaces the reason set of a steward that never connected.
+// The condition is part of the UPDATE, so it cannot go stale.
+func (s *DatabaseStewardStore) RecordConnectionFailure(ctx context.Context, stewardID string, reason business.HealthReasonRecord) (bool, error) {
+	tenantID, err := s.fetchStewardTenant(ctx, stewardID)
+	if err != nil {
+		return false, err
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, fmt.Errorf("database: failed to begin record connection failure tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if err := setTenantLocal(ctx, tx, tenantID); err != nil {
+		return false, fmt.Errorf("database: failed to set tenant context: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE steward_records SET health_reasons = $2
+		WHERE id = $1 AND status = $3 AND last_heartbeat_at IS NULL`,
+		stewardID, encodeHealthReasons([]business.HealthReasonRecord{reason}), string(business.StewardStatusRegistered))
+	if err != nil {
+		return false, fmt.Errorf("database: failed to record connection failure for steward %s: %w", stewardID, err)
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return false, fmt.Errorf("database: failed to commit connection failure: %w", err)
+	}
+	return n > 0, nil
 }
 
 // SetLauncherIdentity replaces the launcher report (version, hash, change

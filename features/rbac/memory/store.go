@@ -142,6 +142,7 @@ func (s *Store) LoadRoles(roles []*common.Role) {
 			InheritanceType: role.InheritanceType,
 			IsSystemRole:    role.IsSystemRole,
 			QuerySetId:      s.loadedQuerySetID(role),
+			QueryLimit:      s.loadedQueryLimit(role),
 			CreatedAt:       now,
 			UpdatedAt:       now,
 		}
@@ -166,6 +167,11 @@ func (s *Store) LoadRoles(roles []*common.Role) {
 // replace a chosen one. The caller holds s.mu.
 func (s *Store) loadedQuerySetID(role *common.Role) string {
 	return cmp.Or(s.roles[role.Id].GetQuerySetId(), role.QuerySetId, business.DefaultQuerySetID)
+}
+
+// loadedQueryLimit is loadedQuerySetID for the query limit. The caller holds s.mu.
+func (s *Store) loadedQueryLimit(role *common.Role) int32 {
+	return cmp.Or(s.roles[role.Id].GetQueryLimit(), role.QueryLimit, business.DefaultQueryLimit)
 }
 
 // Permission Store Implementation
@@ -245,7 +251,11 @@ func (s *Store) CreateRole(ctx context.Context, role *common.Role) error {
 	now := time.Now().Unix()
 	role.CreatedAt = now
 	role.UpdatedAt = now
+	if err := business.CheckNamedQueryLimit(role.QueryLimit); err != nil {
+		return err
+	}
 	role.QuerySetId = cmp.Or(role.QuerySetId, business.DefaultQuerySetID)
+	role.QueryLimit = cmp.Or(role.QueryLimit, business.DefaultQueryLimit)
 	s.roles[role.Id] = role
 	return nil
 }
@@ -288,6 +298,9 @@ func (s *Store) CheckRoleUpdate(role *common.Role) error {
 
 // updatableRole returns the loaded role that role may replace. s.mu must be held.
 func (s *Store) updatableRole(role *common.Role) (*common.Role, error) {
+	if err := business.CheckNamedQueryLimit(role.QueryLimit); err != nil {
+		return nil, err
+	}
 	existing, exists := s.roles[role.Id]
 	if !exists {
 		return nil, fmt.Errorf("role %s not found", role.Id)
@@ -322,11 +335,12 @@ func (s *Store) UpdateRole(ctx context.Context, role *common.Role) error {
 	}
 
 	role.UpdatedAt = time.Now().Unix()
-	// A role that names no set keeps the current one.
+	// A role that names no set or no limit keeps the current one.
 	stored := role
-	if role.QuerySetId == "" {
+	if role.QuerySetId == "" || role.QueryLimit == 0 {
 		stored = proto.Clone(role).(*common.Role)
-		stored.QuerySetId = existing.QuerySetId
+		stored.QuerySetId = cmp.Or(role.QuerySetId, existing.QuerySetId)
+		stored.QueryLimit = cmp.Or(role.QueryLimit, existing.QueryLimit)
 	}
 	s.roles[role.Id] = stored
 	return nil

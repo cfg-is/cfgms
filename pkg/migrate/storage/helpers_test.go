@@ -389,6 +389,7 @@ func seedOSSManager(t *testing.T, mgr *interfaces.StorageManager) {
 		Description:   "Seed role for migration tests",
 		PermissionIds: []string{"perm-seed-1"},
 		QuerySetId:    "query-set-seed-1",
+		QueryLimit:    90,
 	}))
 	// Version 3: the import has to reach a version above the one a store creates.
 	for _, version := range []int64{1, 3} {

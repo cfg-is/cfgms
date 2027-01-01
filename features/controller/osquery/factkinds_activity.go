@@ -43,7 +43,7 @@ var activityFactKinds = []FactKind{
 		"group_id", "group ID",
 		"name", "group name",
 	), map[string]LiveQuery{
-		// The groups table is blocked on linux.
+		// The groups table is risky on linux.
 		"darwin":  localGroups,
 		"windows": localGroups,
 	}),

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -1231,9 +1232,11 @@ type TransportConfig struct {
 	// ListenAddr is the address for the unified transport server (e.g., "0.0.0.0:4433")
 	ListenAddr string `yaml:"listen_addr"`
 
-	// ExternalAddress is the hostname or IP address advertised to stewards when
-	// ListenAddr binds 0.0.0.0. Required when ListenAddr starts with "0.0.0.0" and
-	// CFGMS_EXTERNAL_HOSTNAME env var is not set. Example: "controller.example.com"
+	// ExternalAddress is the hostname or IP address, without a port, advertised to
+	// stewards when ListenAddr is a wildcard bind ("0.0.0.0:4433", "[::]:4433" or
+	// ":4433"). Required in that case when the CFGMS_EXTERNAL_HOSTNAME env var is
+	// not set. A wildcard address, or one with a port, is refused in that case. An
+	// IPv6 literal may be written with or without brackets. Example: "controller.example.com"
 	ExternalAddress string `yaml:"external_address,omitempty"`
 
 	// UseCertManager enables the controller's certificate manager for TLS.
@@ -1253,12 +1256,14 @@ type TransportConfig struct {
 }
 
 // ResolveAdvertisedAddress returns the transport address a steward should dial.
-// It is the single source for registration responses and the on-connect
-// advertisement, so both always carry the same value. A nil receiver, or an empty
-// ListenAddr, yields "localhost:4433". The external address (ExternalAddress,
-// else the CFGMS_EXTERNAL_HOSTNAME env var) replaces a 0.0.0.0 bind; any other
-// ListenAddr is returned unchanged. It returns an error when ListenAddr binds
-// 0.0.0.0 and no external address is configured.
+// It is the single source for registration responses, the on-connect
+// advertisement and the controller start check, so all three agree. A nil
+// receiver, or an empty ListenAddr, yields "localhost:4433". The external address
+// (ExternalAddress, else the CFGMS_EXTERNAL_HOSTNAME env var) replaces the host of
+// a wildcard bind ("0.0.0.0:4433", "[::]:4433" or ":4433"); any other ListenAddr
+// is returned unchanged. It returns an error when ListenAddr is a wildcard bind
+// and has no port, or the external address is missing, a wildcard itself, or
+// written with a port or as a URL.
 func (t *TransportConfig) ResolveAdvertisedAddress() (string, error) {
 	addr := "localhost:4433"
 	externalAddress := ""
@@ -1266,25 +1271,67 @@ func (t *TransportConfig) ResolveAdvertisedAddress() (string, error) {
 		if t.ListenAddr != "" {
 			addr = t.ListenAddr
 		}
-		externalAddress = t.ExternalAddress
+		externalAddress = NormalizeExternalAddress(t.ExternalAddress)
 	}
 	if externalAddress == "" {
-		externalAddress = os.Getenv("CFGMS_EXTERNAL_HOSTNAME")
+		externalAddress = NormalizeExternalAddress(os.Getenv("CFGMS_EXTERNAL_HOSTNAME"))
 	}
 	return replaceBindAddress(addr, externalAddress)
 }
 
-// replaceBindAddress substitutes the 0.0.0.0 wildcard with the resolved external address.
-// Returns an error when addr starts with "0.0.0.0:" and externalAddress is empty.
+// NormalizeExternalAddress returns a configured external address as a bare host:
+// surrounding white space is removed, and so are the brackets around an IP
+// literal ("[2001:db8::10]" becomes "2001:db8::10"). The advertised address and
+// the transport certificate SANs both start from it.
+func NormalizeExternalAddress(addr string) string {
+	addr = strings.TrimSpace(addr)
+	if inner, ok := strings.CutPrefix(addr, "["); ok {
+		if inner, ok = strings.CutSuffix(inner, "]"); ok {
+			if _, err := netip.ParseAddr(inner); err == nil {
+				return inner
+			}
+		}
+	}
+	return addr
+}
+
+// isWildcardHost reports whether host, written without brackets, binds every
+// interface: it is empty or an unspecified IP literal ("0.0.0.0", "::", or a
+// longer spelling of either).
+func isWildcardHost(host string) bool {
+	if host == "" {
+		return true
+	}
+	ip, err := netip.ParseAddr(host)
+	return err == nil && ip.Unmap().WithZone("").IsUnspecified()
+}
+
+// replaceBindAddress returns addr with a wildcard host replaced by
+// externalAddress, a host as NormalizeExternalAddress returns it. An addr with a
+// specific host is returned unchanged. It returns an error when addr is a
+// wildcard and has no port, or externalAddress is empty, a wildcard, or holds a
+// port or a URL.
 func replaceBindAddress(addr, externalAddress string) (string, error) {
-	if !strings.HasPrefix(addr, "0.0.0.0:") {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		host = NormalizeExternalAddress(addr) // a host without a port
+	}
+	if !isWildcardHost(host) {
 		return addr, nil
 	}
-	if externalAddress == "" {
-		return "", fmt.Errorf("transport.listen_addr binds 0.0.0.0 but no external address is configured; set transport.external_address in controller.cfg or CFGMS_EXTERNAL_HOSTNAME env var")
+	if port == "" {
+		return "", fmt.Errorf("transport.listen_addr %q binds every interface but has no port", addr)
 	}
-	port := strings.TrimPrefix(addr, "0.0.0.0:")
-	return externalAddress + ":" + port, nil
+	if externalAddress == "" {
+		return "", fmt.Errorf("transport.listen_addr %q binds every interface but no external address is configured; set transport.external_address in controller.cfg or CFGMS_EXTERNAL_HOSTNAME env var", addr)
+	}
+	if isWildcardHost(externalAddress) {
+		return "", fmt.Errorf("transport.listen_addr %q binds every interface but the external address %q is a wildcard that a steward cannot dial; set transport.external_address in controller.cfg or CFGMS_EXTERNAL_HOSTNAME env var to a host name or a specific IP address", addr, externalAddress)
+	}
+	if _, err := netip.ParseAddr(externalAddress); err != nil && strings.Contains(externalAddress, ":") {
+		return "", fmt.Errorf("transport.listen_addr %q binds every interface but the external address %q is not a host name or an IP address without a port; correct transport.external_address in controller.cfg or CFGMS_EXTERNAL_HOSTNAME env var", addr, externalAddress)
+	}
+	return net.JoinHostPort(externalAddress, port), nil
 }
 
 // Validate checks the TransportConfig for invalid values.

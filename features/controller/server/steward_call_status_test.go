@@ -32,7 +32,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/cert/bundle"
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
-	dataplaneGRPC "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
@@ -238,9 +237,12 @@ func startSecondNode(t *testing.T, first *Server, interval time.Duration) *Serve
 	transport := *first.cfg.Transport
 	cfg.Transport = &transport
 	cfg.MetricsListenAddr = metricsListener.Addr().String()
+	// The nodes share the secrets of the first one: its signing key belongs to the
+	// shared certificate directory.
+	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(first.cfg.DataDir, secretsDirName))
 	cfg.DataDir = filepath.Join(filepath.Dir(first.cfg.DataDir), "data-second-node")
 
-	srv, err := New(&cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, &cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	srv.httpServer.SetMetricsListener(metricsListener)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
@@ -248,9 +250,7 @@ func startSecondNode(t *testing.T, first *Server, interval time.Duration) *Serve
 	require.True(t, ok)
 	// Production wiring keeps the 30s default; the option is applied before Start.
 	grpcCP.WithRevocationRecheckInterval(interval)(provider)
-	// The registered data plane provider is one per process: building this node has
-	// initialized the one the first node started. This node starts its own.
-	srv.dataPlaneProvider = dataplaneGRPC.New()
+	useOwnDataPlaneProvider(srv)
 	require.NoError(t, srv.Start())
 	return srv
 }
@@ -270,6 +270,7 @@ func connectRejectable(t *testing.T, srv *Server, id string) <-chan error {
 }
 
 func TestStewardCalls_StatusCheckWithRouteChange(t *testing.T) {
+	t.Parallel()
 	srv := capWiringStart(t)
 	id := capWiringRegister(t, srv)
 	client, _ := dialStewardData(t, srv, id)
@@ -282,6 +283,7 @@ func TestStewardCalls_StatusCheckWithRouteChange(t *testing.T) {
 
 // The status is written to the record only.
 func TestStewardCalls_StatusCheckWithRecordChange(t *testing.T) {
+	t.Parallel()
 	srv := capWiringStart(t)
 	id := capWiringRegister(t, srv)
 	client, serial := dialStewardData(t, srv, id)
@@ -299,6 +301,7 @@ func TestStewardCalls_StatusCheckWithRecordChange(t *testing.T) {
 // Open streams with a repeated status check. The streams send nothing, so that each
 // handler waits in Recv.
 func TestStewardCalls_StatusCheckOnOpenStreams(t *testing.T) {
+	t.Parallel()
 	const recheck = 100 * time.Millisecond
 	srv := serverstartCharBuild(t, logging.NewNoopLogger(), true)
 	srv.streamRevocationRecheckInterval = recheck
@@ -362,6 +365,7 @@ func TestStewardCalls_StatusCheckOnOpenStreams(t *testing.T) {
 
 // A stream handler that runs on after its call has ended. Stop returns after it.
 func TestStewardCalls_StopWaitsForStreamHandlers(t *testing.T) {
+	t.Parallel()
 	srv := capWiringStart(t)
 	id := capWiringRegister(t, srv)
 	issued, err := srv.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
@@ -434,6 +438,7 @@ func TestStewardCalls_StopWaitsForStreamHandlers(t *testing.T) {
 
 // The wait is shorter than the 30s re-check, and the message is the one of the route.
 func TestStewardCalls_ControlChannelOnRouteChange(t *testing.T) {
+	t.Parallel()
 	srv := capWiringStart(t)
 	id := capWiringRegister(t, srv)
 	rejected := connectRejectable(t, srv, id)

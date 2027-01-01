@@ -150,8 +150,8 @@ type StewardRecord struct {
 	LastSeen time.Time `json:"last_seen"`
 
 	// LastHeartbeatAt is the time of the last heartbeat or authenticated connect that a
-	// controller node recorded (UpdateHeartbeat). A connect of a tampered steward is not
-	// recorded.
+	// controller node recorded (UpdateHeartbeat). A connect of a tampered steward is
+	// recorded only while no time is held.
 	// Distinct from LastSeen: a steward may be visible (last_seen recent) without sending heartbeats.
 	LastHeartbeatAt time.Time `json:"last_heartbeat_at"`
 
@@ -222,6 +222,56 @@ type StewardRecord struct {
 	// LastRun is the result of the latest configuration run the steward
 	// reported, or nil when none was recorded. Written only by RecordRun.
 	LastRun *StewardRunResult `json:"last_run,omitempty"`
+}
+
+// NeverConnected reports whether the steward registered and has had no connection recorded
+// since: the record is registered and holds no LastHeartbeatAt. The first
+// connection writes LastHeartbeatAt, and a re-admitted steward keeps it. False for a nil
+// record.
+func (r *StewardRecord) NeverConnected() bool {
+	return r != nil && r.Status == StewardStatusRegistered && r.LastHeartbeatAt.IsZero()
+}
+
+// StatusOrRegistered returns the status to store for a new record: Status, or registered
+// when it is empty.
+func (r *StewardRecord) StatusOrRegistered() StewardStatus {
+	if r.Status == "" {
+		return StewardStatusRegistered
+	}
+	return r.Status
+}
+
+// ConnectionFailure returns the reported connection failure of a steward that has never
+// connected (NeverConnected). ok is false when there is none.
+func (r *StewardRecord) ConnectionFailure() (failure HealthReasonRecord, ok bool) {
+	if !r.NeverConnected() {
+		return HealthReasonRecord{}, false
+	}
+	for _, reason := range r.HealthReasons {
+		if !reason.At.IsZero() {
+			return reason, true
+		}
+	}
+	return HealthReasonRecord{}, false
+}
+
+// ShownHealthReasons returns the reasons to show for the record: HealthReasons, without a
+// connection failure once the steward is no longer NeverConnected. Such a failure stays
+// stored until the steward's next heartbeat replaces the set.
+func (r *StewardRecord) ShownHealthReasons() []HealthReasonRecord {
+	if r == nil {
+		return nil
+	}
+	if r.NeverConnected() {
+		return r.HealthReasons
+	}
+	var out []HealthReasonRecord
+	for _, reason := range r.HealthReasons {
+		if reason.At.IsZero() {
+			out = append(out, reason)
+		}
+	}
+	return out
 }
 
 // LauncherReport is the launcher report SetLauncherIdentity writes onto a
@@ -592,6 +642,9 @@ type HealthReasonRecord struct {
 	Component string `json:"component"`
 	Code      string `json:"code"`
 	Message   string `json:"message,omitempty"`
+	// At is the time the controller received the report. It is set only for a
+	// connection failure (RecordConnectionFailure).
+	At time.Time `json:"at,omitzero"`
 }
 
 // StewardFilter defines criteria for filtering steward queries.
@@ -609,9 +662,19 @@ type StewardFilter struct {
 // Ephemeral per-process metrics (task latency, config errors, recovery counters)
 // belong in HealthMetrics and must NOT be stored here.
 type StewardStore interface {
-	// RegisterSteward creates a new steward record. Returns ErrStewardAlreadyExists
-	// if a record with the same ID already exists.
+	// RegisterSteward creates a new steward record. The store sets RegisteredAt and
+	// LastSeen to the current time, whatever the record holds. Returns
+	// ErrStewardAlreadyExists if a record with the same ID already exists.
 	RegisterSteward(ctx context.Context, record *StewardRecord) error
+
+	// ImportSteward writes a steward record copied from another store: RegisteredAt,
+	// LastSeen and LastHeartbeatAt are stored as the record holds them, to the precision
+	// of the store. When a record with the same ID exists, only its Status and these
+	// three times are replaced, and a record without a heartbeat time leaves the stored
+	// one. An empty Status is stored as registered. Returns ErrStewardDeviceIDConflict
+	// for a new record when RegisterSteward would. It is for storage migration; a steward
+	// that registers goes through RegisterSteward.
+	ImportSteward(ctx context.Context, record *StewardRecord) error
 
 	// UpdateHeartbeat records a heartbeat for the given steward, updating both
 	// last_heartbeat_at and last_seen to the current time. A non-empty version
@@ -688,6 +751,13 @@ type StewardStore interface {
 	// empty clears it). It touches only that field, so the heartbeat path never
 	// rewrites the whole record. Returns ErrStewardNotFound if no record exists.
 	SetHealthReasons(ctx context.Context, stewardID string, reasons []HealthReasonRecord) error
+
+	// RecordConnectionFailure replaces the steward's health reason set with reason,
+	// only while the stored status is registered and no last heartbeat is recorded,
+	// evaluated atomically with the write. It returns true when the write was applied
+	// and false (with a nil error) when the record is not in that state. It touches no
+	// other field. Returns ErrStewardNotFound if no record exists.
+	RecordConnectionFailure(ctx context.Context, stewardID string, reason HealthReasonRecord) (bool, error)
 
 	// SetLauncherIdentity replaces the launcher report on the steward's record
 	// with r (any value may be empty): the launcher version and hash, the state

@@ -86,7 +86,7 @@ type DeliverCommandRequest struct {
 	Command   *transport.Command     `protobuf:"bytes,2,opt,name=command,proto3" json:"command,omitempty"`
 	// operator_origin is true when the sending node's caller marked the command
 	// as started by an authenticated operator. The receiving node restores the
-	// marker only for a caller that passed the peer-node authorization.
+	// marker only for a caller whose certificate carries the cluster node marker.
 	OperatorOrigin bool `protobuf:"varint,3,opt,name=operator_origin,json=operatorOrigin,proto3" json:"operator_origin,omitempty"`
 	// operator_principal names the operator when operator_origin is true.
 	OperatorPrincipal string `protobuf:"bytes,4,opt,name=operator_principal,json=operatorPrincipal,proto3" json:"operator_principal,omitempty"`
@@ -375,11 +375,156 @@ func (x *ReportCommandEventsResponse) GetResolved() []bool {
 	return nil
 }
 
+// RunLiveQueryRequest carries one checked query for one steward.
+type RunLiveQueryRequest struct {
+	state     protoimpl.MessageState `protogen:"open.v1"`
+	StewardId string                 `protobuf:"bytes,1,opt,name=steward_id,json=stewardId,proto3" json:"steward_id,omitempty"`
+	// platform is the GOOS value of the device.
+	Platform string `protobuf:"bytes,2,opt,name=platform,proto3" json:"platform,omitempty"`
+	// sql is one SELECT statement.
+	Sql string `protobuf:"bytes,3,opt,name=sql,proto3" json:"sql,omitempty"`
+	// tables names the tables the query may read.
+	Tables []string `protobuf:"bytes,4,rep,name=tables,proto3" json:"tables,omitempty"`
+	// operator_origin and operator_principal are those of DeliverCommandRequest.
+	OperatorOrigin    bool   `protobuf:"varint,5,opt,name=operator_origin,json=operatorOrigin,proto3" json:"operator_origin,omitempty"`
+	OperatorPrincipal string `protobuf:"bytes,6,opt,name=operator_principal,json=operatorPrincipal,proto3" json:"operator_principal,omitempty"`
+	unknownFields     protoimpl.UnknownFields
+	sizeCache         protoimpl.SizeCache
+}
+
+func (x *RunLiveQueryRequest) Reset() {
+	*x = RunLiveQueryRequest{}
+	mi := &file_clusterdelivery_delivery_proto_msgTypes[5]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RunLiveQueryRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RunLiveQueryRequest) ProtoMessage() {}
+
+func (x *RunLiveQueryRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_clusterdelivery_delivery_proto_msgTypes[5]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RunLiveQueryRequest.ProtoReflect.Descriptor instead.
+func (*RunLiveQueryRequest) Descriptor() ([]byte, []int) {
+	return file_clusterdelivery_delivery_proto_rawDescGZIP(), []int{5}
+}
+
+func (x *RunLiveQueryRequest) GetStewardId() string {
+	if x != nil {
+		return x.StewardId
+	}
+	return ""
+}
+
+func (x *RunLiveQueryRequest) GetPlatform() string {
+	if x != nil {
+		return x.Platform
+	}
+	return ""
+}
+
+func (x *RunLiveQueryRequest) GetSql() string {
+	if x != nil {
+		return x.Sql
+	}
+	return ""
+}
+
+func (x *RunLiveQueryRequest) GetTables() []string {
+	if x != nil {
+		return x.Tables
+	}
+	return nil
+}
+
+func (x *RunLiveQueryRequest) GetOperatorOrigin() bool {
+	if x != nil {
+		return x.OperatorOrigin
+	}
+	return false
+}
+
+func (x *RunLiveQueryRequest) GetOperatorPrincipal() string {
+	if x != nil {
+		return x.OperatorPrincipal
+	}
+	return ""
+}
+
+// RunLiveQueryResponse is the steward's answer, or says that the receiving node
+// has no query stream of the steward.
+type RunLiveQueryResponse struct {
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	NotConnected bool                   `protobuf:"varint,1,opt,name=not_connected,json=notConnected,proto3" json:"not_connected,omitempty"`
+	// answer is the message of the steward as it came. It is unset when
+	// not_connected is true.
+	Answer        *transport.OsqueryQueryResponse `protobuf:"bytes,2,opt,name=answer,proto3" json:"answer,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *RunLiveQueryResponse) Reset() {
+	*x = RunLiveQueryResponse{}
+	mi := &file_clusterdelivery_delivery_proto_msgTypes[6]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *RunLiveQueryResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*RunLiveQueryResponse) ProtoMessage() {}
+
+func (x *RunLiveQueryResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_clusterdelivery_delivery_proto_msgTypes[6]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use RunLiveQueryResponse.ProtoReflect.Descriptor instead.
+func (*RunLiveQueryResponse) Descriptor() ([]byte, []int) {
+	return file_clusterdelivery_delivery_proto_rawDescGZIP(), []int{6}
+}
+
+func (x *RunLiveQueryResponse) GetNotConnected() bool {
+	if x != nil {
+		return x.NotConnected
+	}
+	return false
+}
+
+func (x *RunLiveQueryResponse) GetAnswer() *transport.OsqueryQueryResponse {
+	if x != nil {
+		return x.Answer
+	}
+	return nil
+}
+
 var File_clusterdelivery_delivery_proto protoreflect.FileDescriptor
 
 const file_clusterdelivery_delivery_proto_rawDesc = "" +
 	"\n" +
-	"\x1eclusterdelivery/delivery.proto\x12\x15cfgms.clusterdelivery\x1a\x17transport/control.proto\"\xc2\x01\n" +
+	"\x1eclusterdelivery/delivery.proto\x12\x15cfgms.clusterdelivery\x1a\x17transport/control.proto\x1a\x14transport/data.proto\"\xc2\x01\n" +
 	"\x15DeliverCommandRequest\x12\x1d\n" +
 	"\n" +
 	"steward_id\x18\x01 \x01(\tR\tstewardId\x122\n" +
@@ -400,14 +545,26 @@ const file_clusterdelivery_delivery_proto_rawDesc = "" +
 	"\x1aReportCommandEventsRequest\x12A\n" +
 	"\x06events\x18\x01 \x03(\v2).cfgms.clusterdelivery.CommandEventReportR\x06events\"9\n" +
 	"\x1bReportCommandEventsResponse\x12\x1a\n" +
-	"\bresolved\x18\x01 \x03(\bR\bresolved*w\n" +
+	"\bresolved\x18\x01 \x03(\bR\bresolved\"\xd2\x01\n" +
+	"\x13RunLiveQueryRequest\x12\x1d\n" +
+	"\n" +
+	"steward_id\x18\x01 \x01(\tR\tstewardId\x12\x1a\n" +
+	"\bplatform\x18\x02 \x01(\tR\bplatform\x12\x10\n" +
+	"\x03sql\x18\x03 \x01(\tR\x03sql\x12\x16\n" +
+	"\x06tables\x18\x04 \x03(\tR\x06tables\x12'\n" +
+	"\x0foperator_origin\x18\x05 \x01(\bR\x0eoperatorOrigin\x12-\n" +
+	"\x12operator_principal\x18\x06 \x01(\tR\x11operatorPrincipal\"z\n" +
+	"\x14RunLiveQueryResponse\x12#\n" +
+	"\rnot_connected\x18\x01 \x01(\bR\fnotConnected\x12=\n" +
+	"\x06answer\x18\x02 \x01(\v2%.cfgms.transport.OsqueryQueryResponseR\x06answer*w\n" +
 	"\x10CommandEventType\x12\"\n" +
 	"\x1eCOMMAND_EVENT_TYPE_UNSPECIFIED\x10\x00\x12 \n" +
 	"\x1cCOMMAND_EVENT_TYPE_COMPLETED\x10\x01\x12\x1d\n" +
-	"\x19COMMAND_EVENT_TYPE_FAILED\x10\x022\xfe\x01\n" +
+	"\x19COMMAND_EVENT_TYPE_FAILED\x10\x022\xe7\x02\n" +
 	"\x0fDeliveryService\x12m\n" +
 	"\x0eDeliverCommand\x12,.cfgms.clusterdelivery.DeliverCommandRequest\x1a-.cfgms.clusterdelivery.DeliverCommandResponse\x12|\n" +
-	"\x13ReportCommandEvents\x121.cfgms.clusterdelivery.ReportCommandEventsRequest\x1a2.cfgms.clusterdelivery.ReportCommandEventsResponseB2Z0github.com/cfgis/cfgms/api/proto/clusterdeliveryb\x06proto3"
+	"\x13ReportCommandEvents\x121.cfgms.clusterdelivery.ReportCommandEventsRequest\x1a2.cfgms.clusterdelivery.ReportCommandEventsResponse\x12g\n" +
+	"\fRunLiveQuery\x12*.cfgms.clusterdelivery.RunLiveQueryRequest\x1a+.cfgms.clusterdelivery.RunLiveQueryResponseB2Z0github.com/cfgis/cfgms/api/proto/clusterdeliveryb\x06proto3"
 
 var (
 	file_clusterdelivery_delivery_proto_rawDescOnce sync.Once
@@ -422,29 +579,35 @@ func file_clusterdelivery_delivery_proto_rawDescGZIP() []byte {
 }
 
 var file_clusterdelivery_delivery_proto_enumTypes = make([]protoimpl.EnumInfo, 1)
-var file_clusterdelivery_delivery_proto_msgTypes = make([]protoimpl.MessageInfo, 5)
+var file_clusterdelivery_delivery_proto_msgTypes = make([]protoimpl.MessageInfo, 7)
 var file_clusterdelivery_delivery_proto_goTypes = []any{
-	(CommandEventType)(0),               // 0: cfgms.clusterdelivery.CommandEventType
-	(*DeliverCommandRequest)(nil),       // 1: cfgms.clusterdelivery.DeliverCommandRequest
-	(*DeliverCommandResponse)(nil),      // 2: cfgms.clusterdelivery.DeliverCommandResponse
-	(*CommandEventReport)(nil),          // 3: cfgms.clusterdelivery.CommandEventReport
-	(*ReportCommandEventsRequest)(nil),  // 4: cfgms.clusterdelivery.ReportCommandEventsRequest
-	(*ReportCommandEventsResponse)(nil), // 5: cfgms.clusterdelivery.ReportCommandEventsResponse
-	(*transport.Command)(nil),           // 6: cfgms.transport.Command
+	(CommandEventType)(0),                  // 0: cfgms.clusterdelivery.CommandEventType
+	(*DeliverCommandRequest)(nil),          // 1: cfgms.clusterdelivery.DeliverCommandRequest
+	(*DeliverCommandResponse)(nil),         // 2: cfgms.clusterdelivery.DeliverCommandResponse
+	(*CommandEventReport)(nil),             // 3: cfgms.clusterdelivery.CommandEventReport
+	(*ReportCommandEventsRequest)(nil),     // 4: cfgms.clusterdelivery.ReportCommandEventsRequest
+	(*ReportCommandEventsResponse)(nil),    // 5: cfgms.clusterdelivery.ReportCommandEventsResponse
+	(*RunLiveQueryRequest)(nil),            // 6: cfgms.clusterdelivery.RunLiveQueryRequest
+	(*RunLiveQueryResponse)(nil),           // 7: cfgms.clusterdelivery.RunLiveQueryResponse
+	(*transport.Command)(nil),              // 8: cfgms.transport.Command
+	(*transport.OsqueryQueryResponse)(nil), // 9: cfgms.transport.OsqueryQueryResponse
 }
 var file_clusterdelivery_delivery_proto_depIdxs = []int32{
-	6, // 0: cfgms.clusterdelivery.DeliverCommandRequest.command:type_name -> cfgms.transport.Command
+	8, // 0: cfgms.clusterdelivery.DeliverCommandRequest.command:type_name -> cfgms.transport.Command
 	0, // 1: cfgms.clusterdelivery.CommandEventReport.event_type:type_name -> cfgms.clusterdelivery.CommandEventType
 	3, // 2: cfgms.clusterdelivery.ReportCommandEventsRequest.events:type_name -> cfgms.clusterdelivery.CommandEventReport
-	1, // 3: cfgms.clusterdelivery.DeliveryService.DeliverCommand:input_type -> cfgms.clusterdelivery.DeliverCommandRequest
-	4, // 4: cfgms.clusterdelivery.DeliveryService.ReportCommandEvents:input_type -> cfgms.clusterdelivery.ReportCommandEventsRequest
-	2, // 5: cfgms.clusterdelivery.DeliveryService.DeliverCommand:output_type -> cfgms.clusterdelivery.DeliverCommandResponse
-	5, // 6: cfgms.clusterdelivery.DeliveryService.ReportCommandEvents:output_type -> cfgms.clusterdelivery.ReportCommandEventsResponse
-	5, // [5:7] is the sub-list for method output_type
-	3, // [3:5] is the sub-list for method input_type
-	3, // [3:3] is the sub-list for extension type_name
-	3, // [3:3] is the sub-list for extension extendee
-	0, // [0:3] is the sub-list for field type_name
+	9, // 3: cfgms.clusterdelivery.RunLiveQueryResponse.answer:type_name -> cfgms.transport.OsqueryQueryResponse
+	1, // 4: cfgms.clusterdelivery.DeliveryService.DeliverCommand:input_type -> cfgms.clusterdelivery.DeliverCommandRequest
+	4, // 5: cfgms.clusterdelivery.DeliveryService.ReportCommandEvents:input_type -> cfgms.clusterdelivery.ReportCommandEventsRequest
+	6, // 6: cfgms.clusterdelivery.DeliveryService.RunLiveQuery:input_type -> cfgms.clusterdelivery.RunLiveQueryRequest
+	2, // 7: cfgms.clusterdelivery.DeliveryService.DeliverCommand:output_type -> cfgms.clusterdelivery.DeliverCommandResponse
+	5, // 8: cfgms.clusterdelivery.DeliveryService.ReportCommandEvents:output_type -> cfgms.clusterdelivery.ReportCommandEventsResponse
+	7, // 9: cfgms.clusterdelivery.DeliveryService.RunLiveQuery:output_type -> cfgms.clusterdelivery.RunLiveQueryResponse
+	7, // [7:10] is the sub-list for method output_type
+	4, // [4:7] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_clusterdelivery_delivery_proto_init() }
@@ -458,7 +621,7 @@ func file_clusterdelivery_delivery_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_clusterdelivery_delivery_proto_rawDesc), len(file_clusterdelivery_delivery_proto_rawDesc)),
 			NumEnums:      1,
-			NumMessages:   5,
+			NumMessages:   7,
 			NumExtensions: 0,
 			NumServices:   1,
 		},

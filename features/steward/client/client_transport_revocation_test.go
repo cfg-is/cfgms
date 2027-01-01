@@ -42,7 +42,7 @@ type wireSignedManifest struct {
 // test (Issue #4400 AC): after setupCommandHandler runs — the real function Connect
 // calls during normal steward startup — the resulting handler's RevocationVerifier has
 // already fetched and verified a manifest from the fake controller, entirely through
-// production wiring (BuildManifestURL, buildHTTPClientForUpgrade,
+// production wiring (BuildManifestURL, buildControllerHTTPClient,
 // RunPeriodicRefresh), with no test code calling FetchAndVerify directly.
 func TestSetupCommandHandler_RevocationManifestFetchedOnStartup(t *testing.T) {
 	const revokedSerial = "999888777"

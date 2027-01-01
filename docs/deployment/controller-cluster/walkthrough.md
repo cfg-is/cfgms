@@ -71,12 +71,12 @@ server time1.example.com iburst
 server time2.example.com iburst
 ```
 
-### Cross-node command delivery
+### Cross-node delivery of commands and live queries
 
 Set `internal_delivery_listen_addr` on every node (`ha-cluster-node-bootstrap.sh` renders
 it, `--delivery-port`, default `9444`). It is the private mTLS listener that lets a node
-hand a command to the node holding the target steward's session (ADR-031 Decision 3).
-Peers are dialled on this node's port, so the port must be the same on every node.
+hand a command or a live query to the node holding the target steward's session (ADR-031
+Decision 3). Peers are dialled on this node's port, so the port must be the same on every node.
 Without it a node reaches only the stewards connected to itself, and logs a startup
 warning saying so.
 

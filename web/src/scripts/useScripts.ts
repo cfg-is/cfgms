@@ -96,6 +96,8 @@ export interface ScriptMetadata {
   created_at: string
   updated_at: string
   idempotent: boolean
+  /** Maximum execution time in nanoseconds (a Go time.Duration); 0 when the answer has none. */
+  timeout: number
   /**
    * True when the controller answered the run-pick view (a caller with workflow:execute and not
    * script:admin): only what a run needs, so the administrator's fields above are empty and the
@@ -247,6 +249,7 @@ export function parseScriptMetadata(value: unknown): ScriptMetadata | null {
     created_at: str(r.created_at),
     updated_at: str(r.updated_at),
     idempotent: bool(r.idempotent),
+    timeout: num(r.timeout),
     run_pick: bool(r.run_pick),
   }
 }
@@ -418,6 +421,8 @@ interface FetchOutcome<T> {
   data?: T
   error?: string
   fetchedAtMs: number
+  /** Why reading the data again failed; the data shown is from the read before. */
+  refreshError?: string
 }
 
 // ── useScriptList ─────────────────────────────────────────────────────────────
@@ -425,15 +430,22 @@ interface FetchOutcome<T> {
 export interface UseScriptListResult {
   scripts: ScriptMetadata[]
   loading: boolean
+  /** Why there is no list to show. */
   error: string | null
+  /** Why reading a shown list again failed; null after a read that succeeded. */
+  refreshError: string | null
   fetchedAtMs: number
   retry: () => void
+  /** Re-reads the list while keeping the rows on screen. */
+  refresh: () => void
 }
 
 export function useScriptList(): UseScriptListResult {
   const [attempt, setAttempt] = useState(0)
   const [outcome, setOutcome] = useState<FetchOutcome<ScriptMetadata[]> | null>(null)
+  const [refreshes, setRefreshes] = useState(0)
   const retry = useCallback(() => setAttempt((n) => n + 1), [])
+  const refresh = useCallback(() => setRefreshes((n) => n + 1), [])
   const key = `scripts:${attempt}`
 
   useEffect(() => {
@@ -448,27 +460,29 @@ export function useScriptList(): UseScriptListResult {
       })
       .catch((cause: unknown) => {
         if (cancelled) return
-        setOutcome({
-          key,
-          error:
-            cause instanceof Error && cause.message
-              ? cause.message
-              : 'GET /api/v1/scripts — request failed',
-          fetchedAtMs: Date.now(),
-        })
+        const message =
+          cause instanceof Error && cause.message ? cause.message : 'GET /api/v1/scripts — request failed'
+        // A failed re-read keeps the list that was read before.
+        setOutcome((prev) =>
+          prev?.key === key && prev.data !== undefined
+            ? { ...prev, refreshError: message }
+            : { key, error: message, fetchedAtMs: Date.now() },
+        )
       })
     return () => {
       cancelled = true
     }
-  }, [key, attempt])
+  }, [key, attempt, refreshes])
 
   const current = outcome?.key === key ? outcome : null
   return {
     scripts: current?.data ?? [],
     loading: current === null,
     error: current?.error ?? null,
+    refreshError: current?.refreshError ?? null,
     fetchedAtMs: current?.fetchedAtMs ?? 0,
     retry,
+    refresh,
   }
 }
 

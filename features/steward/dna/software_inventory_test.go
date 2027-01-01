@@ -91,6 +91,7 @@ type listedSoftware struct {
 	err    error
 }
 
+func (listedSoftware) CollectOSVersion(context.Context, map[string]string) error { return nil }
 func (listedSoftware) CollectOS(context.Context, map[string]string) error        { return nil }
 func (listedSoftware) CollectPackages(context.Context, map[string]string) error  { return nil }
 func (listedSoftware) CollectServices(context.Context, map[string]string) error  { return nil }

@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"net/http"
 	"os"
@@ -116,6 +117,7 @@ import (
 	dbprovider "github.com/cfgis/cfgms/pkg/storage/providers/database"    // Postgres-backed stores; used by initializeSessionStore in cluster mode (Issue #2775)
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/flatfile"             // register flatfile provider for OSS composite manager
 	sqliteprovider "github.com/cfgis/cfgms/pkg/storage/providers/sqlite"  // register sqlite provider
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 	"github.com/cfgis/cfgms/pkg/version"
@@ -221,6 +223,7 @@ type Server struct {
 	controlPlane                    controlplaneInterfaces.ControlPlaneProvider // Story #363 / #514
 	connRegistry                    registry.Registry                           // Issue #1572: shared steward connection registry (CP provider + API server)
 	clusterAwareSender              *internaldelivery.ClusterAwareSender        // ADR-031 Decision 3, Issue #3764: dispatch-path cluster fallback; nil outside cluster mode
+	deliveryServer                  *internaldelivery.Server                    // runs what peer nodes send; nil without a transport
 	admissionQueues                 *ingestAdmissionQueues                      // Issue #3759: per-tenant ingest admission gates, split by bucket-key trust level
 	heartbeatService                *heartbeat.Service
 	lostSweep                       *heartbeat.LostSweep // marks silent steward records lost; built when the heartbeat service starts
@@ -256,7 +259,7 @@ type Server struct {
 	relaySources            relaySources                             // signer, signing versions and term source the relay handler shares with the dispatcher
 	relayHandler            *api.RelayHandler                        // serves script API relay requests on the node holding the steward's session; nil without transport or run manager
 	runManager              *controllerrun.Manager                   // Issue #1673: run/job tracking (must be closed on Stop to release SQLite handle)
-	tagStore                *tagstore.Store                          // Issue #2542: durable tag store (must be closed on Stop to release SQLite handle)
+	tagStore                *tagstore.Store                          // Issue #2542: durable tag store (closed on Stop to release the SQLite handle of a single node)
 	sessionStore            session.Store                            // Issue #2774: durable session token store (must be closed on Stop to release SQLite handle)
 	sessionStoreShared      bool                                     // Issue #6672: sessionStore is a view over the storage manager's handle; the manager closes it, Server must not
 	ipTrustExpiryJob        *controllerRegistration.IPTrustExpiryJob // Issue #1697: 30-day dark-window expiry
@@ -581,14 +584,23 @@ func (g *repairGuardRelay) allowRevoked(stewardID string, now time.Time) bool {
 }
 
 // ObserveAdmittedPeer implements grpcCP.PeerCredentialObserver. It looks at a
-// (steward, serial) pair once per node: only a repair issues a new serial, and
-// the audit event it may write is durable and visible to every node.
+// (steward, serial) pair once per node: the certificate record and the audit
+// event it may write are durable and visible to every node.
 func (g *repairGuardRelay) ObserveAdmittedPeer(ctx context.Context, stewardID, serial string) {
 	s := g.target.Load()
 	if s == nil || !g.firstAdmission(stewardID, serial) {
 		return
 	}
 	s.ObserveAdmittedPeer(ctx, stewardID, serial)
+}
+
+// ObserveAcceptedPeer implements grpcCP.PeerCredentialObserver. Every accepted connection is
+// passed on: a steward can go back to an earlier certificate, and the next connection repeats a
+// write that failed.
+func (g *repairGuardRelay) ObserveAcceptedPeer(ctx context.Context, stewardID, serial string) {
+	if s := g.target.Load(); s != nil {
+		s.ObserveAcceptedPeer(ctx, stewardID, serial)
+	}
 }
 
 func (g *repairGuardRelay) firstAdmission(stewardID, serial string) bool {
@@ -1105,6 +1117,20 @@ func startWORMAuditSink(cfg *config.Config, logger logging.Logger, storageManage
 	return wormAuditStore, nil
 }
 
+// newAccessManagers builds the RBAC and audit managers, and the tenant manager that
+// needs both.
+func newAccessManagers(cfg *config.Config, logger logging.Logger, storageManager *interfaces.StorageManager) (*rbac.Manager, *audit.Manager, *tenant.Manager, error) {
+	rbacManager, auditManager, err := newRBACAndAuditManagers(cfg, logger, storageManager)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tenantManager, err := newTenantManager(cfg, storageManager, rbacManager, auditManager)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return rbacManager, auditManager, tenantManager, nil
+}
+
 // newRBACAndAuditManagers builds the RBAC manager and the unified audit manager
 // over the pluggable stores, then seeds the default permissions and roles.
 func newRBACAndAuditManagers(cfg *config.Config, logger logging.Logger, storageManager *interfaces.StorageManager) (*rbac.Manager, *audit.Manager, error) {
@@ -1207,8 +1233,9 @@ func newDNAStorageManager(cfg *config.Config, logger logging.Logger, isClusterMo
 // newControllerService creates the controller service and the durable tag store
 // wired into it. With durable DNA storage its in-memory steward registry is
 // warm-loaded from a previous run on startup, so a controller restart does not
-// lose track of connected stewards. (Issue #1572) The tag store is nil when
-// SQLite is not configured.
+// lose track of connected stewards. (Issue #1572) The tag store of a single node is
+// nil when SQLite is not available; a cluster node without its tag store is an error
+// (initializeTagStore).
 func newControllerService(cfg *config.Config, logger logging.Logger, storageManager *interfaces.StorageManager, tenantManager *tenant.Manager, dnaStorageManager *dnaStorage.Manager, opened *openedStoreList) (*service.ControllerService, *tagstore.Store, error) {
 	var controllerService *service.ControllerService
 	if dnaStorageManager != nil {
@@ -1242,9 +1269,12 @@ func newControllerService(cfg *config.Config, logger logging.Logger, storageMana
 	}
 	controllerService.SetRingConfig(cfg.EffectiveRings())
 
-	// Issue #2542: Wire durable SQLite-backed tag store. Nil when SQLite is not
-	// configured (tags API degrades gracefully; SetTagStore is a no-op on nil).
-	tagStoreInstance := initializeTagStore(context.Background(), cfg, logger)
+	// Issue #2542: Wire the durable tag store. Nil when a single node has no SQLite
+	// configured (the tags API answers 503).
+	tagStoreInstance, err := initializeTagStore(context.Background(), cfg, storageManager, logger)
+	if err != nil {
+		return nil, nil, err
+	}
 	if tagStoreInstance != nil {
 		opened.add(tagStoreInstance.Close)
 		controllerService.SetTagStore(tagStoreInstance)
@@ -1514,20 +1544,13 @@ func validateNewConfig(cfg *config.Config) error {
 	return validateTransportExternalAddress(cfg)
 }
 
-// validateTransportExternalAddress refuses to start when the transport binds
-// 0.0.0.0 without an external address to advertise.
+// validateTransportExternalAddress refuses to start when the transport binds a
+// wildcard address and has no port, or the external address is missing, a
+// wildcard itself, or written with a port. ResolveAdvertisedAddress decides, so
+// the check cannot differ from what stewards are told.
 func validateTransportExternalAddress(cfg *config.Config) error {
-	if cfg.Transport == nil || !strings.HasPrefix(cfg.Transport.ListenAddr, "0.0.0.0") {
-		return nil
-	}
-	externalAddr := cfg.Transport.ExternalAddress
-	if externalAddr == "" {
-		externalAddr = os.Getenv("CFGMS_EXTERNAL_HOSTNAME")
-	}
-	if externalAddr == "" {
-		return fmt.Errorf("transport.listen_addr binds 0.0.0.0 but no external address is configured; set transport.external_address in controller.cfg or CFGMS_EXTERNAL_HOSTNAME env var")
-	}
-	return nil
+	_, err := cfg.Transport.ResolveAdvertisedAddress()
+	return err
 }
 
 // New creates a new server instance
@@ -1568,14 +1591,9 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		return nil, auditSinkErr
 	}
 
-	rbacManager, auditManager, rbacAuditErr := newRBACAndAuditManagers(cfg, logger, storageManager)
-	if rbacAuditErr != nil {
-		return nil, rbacAuditErr
-	}
-
-	tenantManager, tenantErr := newTenantManager(cfg, storageManager, rbacManager, auditManager)
-	if tenantErr != nil {
-		return nil, tenantErr
+	rbacManager, auditManager, tenantManager, accessErr := newAccessManagers(cfg, logger, storageManager)
+	if accessErr != nil {
+		return nil, accessErr
 	}
 
 	// Detect HA cluster mode from cfg.HA (populated by LoadWithPath from ha.mode YAML
@@ -1669,6 +1687,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// RPC service handler and the dispatch-path cluster fallback it backs. Both
 	// stay nil outside cluster mode (see the wiring block below).
 	var deliveryServer *internaldelivery.Server
+	members := newClusterMembership(haManager, logger) // the one reader for the sender and the delivery server
 	var clusterAwareSender *internaldelivery.ClusterAwareSender
 	// hoistedSigner is the static signing cert captured at boot. It is kept for
 	// the config handler's nil-certManager fallback path. The command publisher and
@@ -1753,10 +1772,10 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		commandTracker := commands.NewTracker(commands.TrackerConfig{Logger: logger})
 		trackedLocal, sender, dispatchControlPlane := trackCommandDelivery(commandTracker, controlPlane,
 			func(local controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
-				return newClusterDispatchSender(cfg, logger, certManager, haManager, routingStore, local)
+				return newClusterDispatchSender(cfg, logger, certManager, haManager, members, routingStore, local)
 			})
 		clusterAwareSender = sender
-		deliveryServer = newInternalDeliveryServer(cfg, connRegistry, trackedLocal, haManager, logger)
+		deliveryServer = newInternalDeliveryServer(cfg, connRegistry, trackedLocal, members, certManager, logger)
 		registerRoutingDisconnectCleanup(connRegistry, routingStore, routingHook.localNodeID, logger)
 
 		// Every controller-signed command (publisher, dispatcher, relay) picks its
@@ -1944,6 +1963,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 			lockdown:                lockdown,
 			routingStore:            routingStore,
 			deliveryServer:          deliveryServer,
+			clusterMembers:          members,
 			signingRotationSvc:      signingRotationSvc,
 			scriptMonitor:           scriptMonitor,
 			scriptLibrary:           scriptLibrary,
@@ -1981,6 +2001,7 @@ type apiWiringInputs struct {
 	lockdown                *controllerFleet.Lockdown
 	routingStore            business.RoutingStore
 	deliveryServer          *internaldelivery.Server
+	clusterMembers          *clusterMembership
 	signingRotationSvc      *service.SigningRotationService
 	scriptMonitor           *scriptmodule.ExecutionMonitor
 	scriptLibrary           *scriptmodule.TenantScriptRepository
@@ -2250,7 +2271,7 @@ func (w *apiWiring) bindAPIServerHooks() error {
 	// {id}/tags`, handlers_tags.go) read the API server's OWN tagStore field —
 	// without this call it stays nil and every tag REST request returns 503
 	// TAG_STORE_UNAVAILABLE even though tags resolve fine internally. Nil when
-	// SQLite is unconfigured (SetTagStore stores nil, leaving the field unset;
+	// a single node has no SQLite (SetTagStore stores nil, leaving the field unset;
 	// endpoints degrade to 503 by design in that case).
 	httpServer.SetTagStore(s.tagStore)
 
@@ -2502,7 +2523,8 @@ func (w *apiWiring) wireRoutingAndDelivery() {
 	// CommonName is their cluster node ID, exactly as pkg/ha's Raft transport
 	// requires on the sibling internal listener. Outside cluster mode it returns
 	// no IDs, so the endpoint (which is itself unstarted there) denies everything.
-	httpServer.SetDeliveryHandler(w.deliveryServer, s.cfg.InternalDeliveryListenAddr, clusterPeerNodeIDs(s.haManager))
+	s.deliveryServer = w.deliveryServer // wireOsqueryHandler binds its live queries at Start
+	httpServer.SetDeliveryHandler(w.deliveryServer, s.cfg.InternalDeliveryListenAddr, clusterPeerNodeIDs(w.clusterMembers))
 }
 
 // wireSigningRotation wires the signing rotation and retirement services into
@@ -3917,9 +3939,17 @@ func (s *Server) wireTerminalHandler(composite *compositeTransportServer) error 
 
 // wireOsqueryHandler wires osquery ad-hoc fleet query dispatch (Issue #3569).
 // The handler holds the streams of the stewards and sends queries over them; the
-// controller never runs osquery itself.
+// controller never runs osquery itself. In a cluster it asks the node that holds
+// a stream this node does not have, and runs the queries of peer nodes on its own
+// streams. It is called before the delivery listener starts.
 func (s *Server) wireOsqueryHandler(composite *compositeTransportServer) {
 	osqueryHandler := stewardosquery.NewOsqueryHandler(s.logger).WithLockdown(s.lockdown)
+	if s.clusterAwareSender != nil {
+		osqueryHandler.WithForwarder(s.clusterAwareSender)
+	}
+	if s.deliveryServer != nil {
+		s.deliveryServer.SetLiveQueryRunner(osqueryHandler)
+	}
 	composite.SetOsqueryHandler(osqueryHandler)
 	if s.httpServer != nil {
 		s.httpServer.SetOsqueryDispatcher(osqueryHandler)
@@ -4486,11 +4516,11 @@ func (s *Server) closeLocalStores() {
 		}
 	}
 
-	// Close tag store — releases the SQLite connection so temp-directory cleanup
-	// succeeds on Windows (Issue #2542).
+	// Close tag store — releases the SQLite connection of a single node so
+	// temp-directory cleanup succeeds on Windows (Issue #2542).
 	if s.tagStore != nil {
 		if err := s.tagStore.Close(); err != nil {
-			s.logger.Warn("Failed to close tag store", "error", err)
+			s.logger.Warn("Failed to close tag store", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
 }
@@ -5686,7 +5716,7 @@ func loadConfigSigner(cfg *config.Config, logger logging.Logger, certManager *ce
 // a single-node deployment dispatches on the node-local controlPlane exactly as
 // before. Every reason the fallback cannot be built is logged and leaves the
 // node-local path in place.
-func newClusterDispatchSender(cfg *config.Config, logger logging.Logger, certManager *cert.Manager, haManager *ha.Manager, routingStore business.RoutingStore, controlPlane controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
+func newClusterDispatchSender(cfg *config.Config, logger logging.Logger, certManager *cert.Manager, haManager *ha.Manager, members *clusterMembership, routingStore business.RoutingStore, controlPlane controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
 	if haManager == nil || !cfg.HA.IsClusterMode() || routingStore == nil || certManager == nil || cfg.InternalDeliveryListenAddr == "" {
 		return nil
 	}
@@ -5695,7 +5725,7 @@ func newClusterDispatchSender(cfg *config.Config, logger logging.Logger, certMan
 	if deliveryClientTLS == nil {
 		return nil
 	}
-	resolver, resErr := newHAClusterNodeResolver(haManager, cfg.InternalDeliveryListenAddr, logger)
+	resolver, resErr := newHAClusterNodeResolver(members, cfg.InternalDeliveryListenAddr)
 	if resErr != nil {
 		logger.Warn("internaldelivery: invalid InternalDeliveryListenAddr, cluster dispatch fallback disabled", "error", resErr)
 		return nil
@@ -5726,11 +5756,17 @@ func selectDispatchControlPlane(local controlplaneInterfaces.ControlPlaneProvide
 // ExtKeyUsage ServerAuth only, so a peer's RequireAndVerifyClientCert handshake
 // rejects it outright; and its CommonName is the fixed "cfgms-internal", which
 // cannot identify which node is calling. The CommonName here is the local
-// cluster node ID, which is what the receiving node's PeerAuthorizer allowlists.
+// cluster node ID, which is what the receiving node's PeerAuthorizer allowlists,
+// and the certificate carries the cluster node marker, which that authorizer
+// requires for a live query and for the operator origin of a command. No other
+// certificate gets the marker. The certificate is made at each start and its key is
+// in memory only. It is sent with its issuer chain: a peer trusts the root of the
+// cluster CA, which can be an imported intermediate.
 func newDeliveryClientTLSConfig(logger logging.Logger, certManager *cert.Manager, localNodeID string) *tls.Config {
-	deliveryClientCert, dErr := certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName:   localNodeID,
-		ValidityDays: 365,
+	deliveryClientCert, dErr := certManager.GenerateUnstoredClientCertificate(&cert.ClientCertConfig{
+		CommonName:       localNodeID,
+		ValidityDays:     365,
+		TemplateModifier: cert.SetClusterNodeMarker,
 	})
 	if dErr != nil {
 		logger.Warn("internaldelivery: peer client certificate unavailable, cluster dispatch fallback disabled", "error", dErr)
@@ -5742,7 +5778,7 @@ func newDeliveryClientTLSConfig(logger logging.Logger, certManager *cert.Manager
 		return nil
 	}
 	deliveryClientTLS, tlsErr := cert.CreateClientTLSConfig(
-		deliveryClientCert.CertificatePEM, deliveryClientCert.PrivateKeyPEM, caCertPEM, "", tls.VersionTLS13)
+		deliveryClientCert.ChainPEM(), deliveryClientCert.PrivateKeyPEM, caCertPEM, "", tls.VersionTLS13)
 	if tlsErr != nil {
 		logger.Warn("internaldelivery: failed to build client TLS config, cluster dispatch fallback disabled", "error", tlsErr)
 		return nil
@@ -5939,9 +5975,11 @@ func expectedDNAHash(dna *common.DNA) (string, error) {
 	return dnaStorage.ContentHash(dna)
 }
 
-// wirePostDNASyncExpectedHash makes each successful full sync update the
-// expected hash in the heartbeat service, suppressing repeated mismatch
-// triggers once the steward's DNA is in sync (Issue #2524).
+// wirePostDNASyncExpectedHash makes each accepted SyncDNA call update the expected
+// hash in the heartbeat service, suppressing repeated mismatch triggers once the
+// steward's DNA is in sync (Issue #2524). When the durable write of the snapshot
+// failed, the heartbeat service forgets the expected hash instead, so that the
+// full sync is requested again.
 func wirePostDNASyncExpectedHash(logger logging.Logger, controllerService *service.ControllerService, heartbeatService *heartbeat.Service) {
 	if controllerService == nil || heartbeatService == nil {
 		return
@@ -5954,6 +5992,9 @@ func wirePostDNASyncExpectedHash(logger logging.Logger, controllerService *servi
 			return
 		}
 		heartbeatService.SetExpectedDNAHash(stewardID, hash)
+	})
+	controllerService.SetDNAStoreFailedHook(func(stewardID string, _ *common.DNA) {
+		heartbeatService.ForgetExpectedDNAHash(stewardID)
 	})
 	logger.Info("Post-DNA-sync hook wired (Issue #2524)")
 }
@@ -6111,23 +6152,33 @@ func (s *Server) handleDNAEvent(ctx context.Context, event *controlplaneTypes.Ev
 		}
 	}
 
-	// Update DNA in controller service
-	status, err := s.controllerService.SyncDNA(ctx, dna)
+	return s.syncEventDNA(ctx, event.StewardID, dna)
+}
+
+// syncEventDNA gives the DNA of a change event to the controller service and logs what
+// became of it.
+func (s *Server) syncEventDNA(ctx context.Context, stewardID string, dna *common.DNA) error {
+	safeStewardID := logging.SanitizeLogValue(stewardID)
+	result, err := s.controllerService.SyncDNA(ctx, dna)
 	if err != nil {
 		s.logger.Error("Failed to sync DNA",
-			"steward_id", logging.SanitizeLogValue(event.StewardID),
+			"steward_id", safeStewardID,
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to sync DNA: %w", err)
 	}
 
-	if status.Code != common.Status_OK {
+	switch {
+	case result.Code != common.Status_OK:
 		s.logger.Warn("DNA sync returned non-OK status",
-			"steward_id", logging.SanitizeLogValue(event.StewardID),
-			"status_code", status.Code,
-			"message", status.Message)
-	} else {
-		s.logger.Info("DNA synced successfully",
-			"steward_id", logging.SanitizeLogValue(event.StewardID))
+			"steward_id", safeStewardID,
+			"status_code", result.Code,
+			"message", logging.SanitizeLogValue(result.Message))
+	case result.Outcome == service.DNAStored:
+		s.logger.Info("DNA synced successfully", "steward_id", safeStewardID)
+	case result.Outcome == service.DNARefused:
+		s.logger.Warn("DNA sync refused; the stored record is unchanged", "steward_id", safeStewardID)
+	default:
+		s.logger.Warn("DNA sync accepted but not written to storage", "steward_id", safeStewardID)
 	}
 
 	return nil
@@ -6841,15 +6892,80 @@ func initializeRunManager(
 	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger, compaction), executionQueue)
 }
 
-// initializeTagStore opens a SQLite-backed tag store at cfg.Storage.SQLitePath,
-// initializes its schema, and returns it. Returns nil (logging a warning) when
-// SQLitePath is empty or either open/Initialize fails — controller startup is
-// never blocked on tag store availability.
+// initializeTagStore returns the tag store of the controller.
+//
+// In cluster mode it is the store all nodes share, with the tags of this node's SQLite
+// file carried over into it. A failure to read or store them is an error: a node that starts without its tags
+// would deliver configurations without the roles they select.
+//
+// A single node uses the SQLite file at cfg.Storage.SQLitePath. It returns nil (logging a
+// warning) when SQLitePath is empty or either open or Initialize fails; controller startup
+// is not blocked on the tag store.
 func initializeTagStore(
 	ctx context.Context,
 	cfg *config.Config,
+	storageManager *interfaces.StorageManager,
 	logger logging.Logger,
-) *tagstore.Store {
+) (*tagstore.Store, error) {
+	if cfg.HA.IsClusterMode() {
+		return initializeSharedTagStore(ctx, cfg, storageManager, logger)
+	}
+	return initializeLocalTagStore(ctx, cfg, logger), nil
+}
+
+func initializeSharedTagStore(
+	ctx context.Context,
+	cfg *config.Config,
+	storageManager *interfaces.StorageManager,
+	logger logging.Logger,
+) (*tagstore.Store, error) {
+	shared := storageManager.GetStewardTagStore()
+	if shared == nil {
+		return nil, errors.New("cluster mode needs a storage provider with a shared steward tag store")
+	}
+	store := tagstore.NewShared(shared, logger)
+	if err := carryOverLocalTags(ctx, cfg, store, logger); err != nil {
+		return nil, err
+	}
+	logger.Info("Tag store initialized with the shared storage of the cluster")
+	return store, nil
+}
+
+// carryOverLocalTags carries the tags of the SQLite file of this node over into shared.
+// A node without such a file has nothing to carry over, and none is created.
+func carryOverLocalTags(ctx context.Context, cfg *config.Config, shared *tagstore.Store, logger logging.Logger) error {
+	if cfg.Storage == nil || cfg.Storage.SQLitePath == "" || sqlitefile.IsMemoryDSN(cfg.Storage.SQLitePath) {
+		return nil
+	}
+	// The errors name the file, never the configured DSN.
+	file := sqlitefile.FilePath(cfg.Storage.SQLitePath)
+	if _, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) {
+		logger.Info("Tag store: this node has no local tag file to carry over", "file", logging.SanitizeLogValue(file))
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("tag store: cannot read the local tag file %s: %w", file, err)
+	}
+	local, err := tagstore.NewFromDSN(cfg.Storage.SQLitePath, logger)
+	if err != nil {
+		// The outer error of NewFromDSN names the configured DSN; its cause does not.
+		return fmt.Errorf("tag store: cannot open the local tag file %s: %w", file, errors.Unwrap(err))
+	}
+	defer func() {
+		if err := local.Close(); err != nil {
+			logger.Warn("Tag store: failed to close the local tag file",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+	}()
+	if err := local.Initialize(ctx); err != nil {
+		return fmt.Errorf("tag store: cannot read the local tag file %s: %w", file, err)
+	}
+	if err := shared.CarryOverFrom(ctx, local); err != nil {
+		return fmt.Errorf("tag store: cannot carry over the tags of the local file %s: %w", file, err)
+	}
+	return nil
+}
+
+func initializeLocalTagStore(ctx context.Context, cfg *config.Config, logger logging.Logger) *tagstore.Store {
 	if cfg.Storage == nil || cfg.Storage.SQLitePath == "" {
 		logger.Warn("Tag store: SQLite path not configured, tag persistence disabled")
 		return nil
@@ -6859,16 +6975,19 @@ func initializeTagStore(
 	// initializeRunManager).
 	store, err := tagstore.NewFromDSN(cfg.Storage.SQLitePath, logger)
 	if err != nil {
-		logger.Warn("Tag store: failed to open SQLite, tag persistence disabled", "error", err)
+		logger.Warn("Tag store: failed to open SQLite, tag persistence disabled",
+			"error", logging.SanitizeLogValue(err.Error()))
 		return nil
 	}
 	if err := store.Initialize(ctx); err != nil {
-		logger.Warn("Tag store: failed to initialize schema, tag persistence disabled", "error", err)
+		logger.Warn("Tag store: failed to initialize schema, tag persistence disabled",
+			"error", logging.SanitizeLogValue(err.Error()))
 		_ = store.Close()
 		return nil
 	}
 
-	logger.Info("Tag store initialized with SQLite backend (Issue #2542)", "sqlite_path", cfg.Storage.SQLitePath)
+	logger.Info("Tag store initialized with SQLite backend (Issue #2542)",
+		"sqlite_path", logging.SanitizeLogValue(cfg.Storage.SQLitePath))
 	return store
 }
 
@@ -7222,7 +7341,7 @@ func (a *serverBatchjobFleetQuery) Lookup(_ context.Context, ids []string) ([]ba
 	metas := make([]batchjob.StewardMeta, 0, len(ids))
 	for _, sd := range (&serverFleetStewardProvider{svc: a.svc}).GetAllStewards() {
 		if _, ok := want[sd.ID]; ok {
-			metas = append(metas, batchjob.StewardMeta{ID: sd.ID, DNAAttributes: sd.DNAAttributes})
+			metas = append(metas, batchjob.StewardMeta{ID: sd.ID, DNAAttributes: sd.DNAAttributes, DNAUnread: sd.DNAUnread})
 		}
 	}
 	return metas, nil
@@ -7261,6 +7380,8 @@ func (p *serverFleetStewardProvider) GetAllStewards() []controllerFleet.StewardD
 			DNAAttributes: attrs,
 			DNAFragments:  frags,
 			Hidden:        info.Hidden,
+			DNAUnread:     info.DNAUnread(),
+			TagsUnread:    info.TagsUnread(),
 		})
 	}
 	return result

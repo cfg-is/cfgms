@@ -6,6 +6,7 @@
 package service
 
 import (
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -264,4 +265,32 @@ func TestDarwinLauncherChangePaths(t *testing.T) {
 	assert.Equal(t, "/opt/cfgms/launchers/previous/cfgms-steward-launcher", p.PreviousPath(),
 		"a cancel restores the previous launcher file, not the launchers/previous directory")
 	assert.Equal(t, launcherupdate.DefaultPaths(), p, "install uses the paths the steward places launchers with")
+}
+
+// TestDarwinServiceStatus_ControllerURL reads the address back from the plist that
+// install generates.
+func TestDarwinServiceStatus_ControllerURL(t *testing.T) {
+	statusOf := func(path string) *ServiceStatus { return darwinServiceStatus(path, true) }
+	direct := "<array><string>" + darwinInstallPath + "</string><string>--controller-url</string><string>" +
+		statusTestURL + "</string></array>"
+	checkDefinitionStatus(t, statusOf, generateLaunchdPlist, direct)
+}
+
+// TestDarwinServiceStatus_RunningUnknownWithoutRoot: launchctl list does not show a
+// system daemon to another user, so a daemon it does not find is not called stopped.
+func TestDarwinServiceStatus_RunningUnknownWithoutRoot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "p.plist")
+	elevated := darwinServiceStatus(path, true)
+	if elevated.Running {
+		t.Skip("the steward daemon runs on this host")
+	}
+	assert.NoError(t, elevated.RunningErr)
+	assert.ErrorIs(t, darwinServiceStatus(path, false).RunningErr, fs.ErrPermission)
+}
+
+func TestDarwinManagerStartRequiresElevation(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("skipping elevation check — running as root")
+	}
+	assert.ErrorContains(t, New("/usr/local/bin/cfgms-steward").Start(), "root")
 }

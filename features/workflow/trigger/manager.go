@@ -885,18 +885,20 @@ func (tm *TriggerManagerImpl) ListTriggers(ctx context.Context, filter *TriggerF
 		triggers = append(triggers, tm.answeredCopy(trigger))
 	}
 
-	return paginateTriggers(triggers, filter), nil
+	// One order for every read, so that pages neither repeat nor skip a trigger.
+	slices.SortFunc(triggers, func(a, b *Trigger) int { return strings.Compare(a.ID, b.ID) })
+	return paginate(triggers, filter), nil
 }
 
-// paginateTriggers applies the filter's offset and limit to an already filtered list.
-func paginateTriggers(triggers []*Trigger, filter *TriggerFilter) []*Trigger {
+// paginate applies the filter's offset and limit to an already filtered list.
+func paginate[T any](triggers []T, filter *TriggerFilter) []T {
 	if filter == nil {
 		return triggers
 	}
 	if filter.Offset > 0 && filter.Offset < len(triggers) {
 		triggers = triggers[filter.Offset:]
 	} else if filter.Offset >= len(triggers) {
-		triggers = []*Trigger{}
+		triggers = []T{}
 	}
 	if filter.Limit > 0 && filter.Limit < len(triggers) {
 		triggers = triggers[:filter.Limit]

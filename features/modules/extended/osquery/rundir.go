@@ -42,7 +42,7 @@ func (r *Runner) verifiedBinPath(install Installation) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", ErrBinaryRefused, err)
 	}
-	if err := checkTree(install.CheckTree, install.Root); err != nil {
+	if err := checkTree(install.CheckTree, install.Root, ErrBinaryRefused); err != nil {
 		return "", err
 	}
 	if err := checkFolder(install.Bundle, install.Root, filepath.Dir(binPath)); err != nil {
@@ -54,12 +54,12 @@ func (r *Runner) verifiedBinPath(install Installation) (string, error) {
 	return binPath, nil
 }
 
-func checkTree(check func(string) error, root string) error {
+func checkTree(check func(string) error, root string, refused error) error {
 	if check == nil {
-		return fmt.Errorf("%w: no check of the folder rights is configured", ErrBinaryRefused)
+		return fmt.Errorf("%w: no check of the folder rights is configured", refused)
 	}
 	if err := check(root); err != nil {
-		return fmt.Errorf("%w: %w", ErrBinaryRefused, err)
+		return fmt.Errorf("%w: %w", refused, err)
 	}
 	return nil
 }
@@ -132,8 +132,8 @@ func checkWorkPlace(install Installation) error {
 	if !info.IsDir() || info.Mode()&(os.ModeSymlink|os.ModeIrregular) != 0 {
 		return fmt.Errorf("%w: it is a link or no folder", ErrWorkFolder)
 	}
-	if err := checkTree(install.CheckParents, install.WorkRoot); err != nil {
-		return fmt.Errorf("%w: a folder above it: %w", ErrWorkFolder, err)
+	if err := checkTree(install.CheckParents, install.WorkRoot, ErrWorkFolder); err != nil {
+		return err
 	}
 	return nil
 }
@@ -144,8 +144,8 @@ func checkWorkRoot(install Installation) error {
 	if err := checkWorkPlace(install); err != nil {
 		return err
 	}
-	if err := checkTree(install.CheckTree, install.WorkRoot); err != nil {
-		return fmt.Errorf("%w: %w", ErrWorkFolder, err)
+	if err := checkTree(install.CheckTree, install.WorkRoot, ErrWorkFolder); err != nil {
+		return err
 	}
 	return nil
 }
@@ -171,7 +171,7 @@ func newRunDir(install Installation) (runDir, error) {
 	d := runDir{path: path}
 	err = d.fill()
 	if err == nil {
-		err = checkTree(install.CheckTree, d.path)
+		err = checkTree(install.CheckTree, d.path, ErrWorkFolder)
 	}
 	if err != nil {
 		return runDir{}, errors.Join(err, d.remove())
@@ -197,8 +197,8 @@ func RemoveLeftRuns(install Installation) error {
 	if err := checkWorkPlace(install); err != nil {
 		return err
 	}
-	if err := checkTree(install.CheckParents, filepath.Join(install.WorkRoot, runDirPrefix)); err != nil {
-		return fmt.Errorf("%w: %w", ErrWorkFolder, err)
+	if err := checkTree(install.CheckParents, filepath.Join(install.WorkRoot, runDirPrefix), ErrWorkFolder); err != nil {
+		return err
 	}
 	entries, err := os.ReadDir(install.WorkRoot)
 	if err != nil {
@@ -242,12 +242,13 @@ func (d runDir) remove() error {
 	return fmt.Errorf("%w: remove the private folder: %w", ErrWorkFolder, err)
 }
 
-// args returns the whole argument list. Only the tables of the query are
+// args returns the whole argument list for the osquery of a platform (a GOOS value).
+// osquery ends with an error at a flag it does not know. Only the tables of the query are
 // switched on. Sources of flags, configuration, extensions and state are all
 // pointed at the private folder, so files of an osquery that is installed on the
 // host have no effect.
-func (d runDir) args(tables []string) []string {
-	return []string{
+func (d runDir) args(goos string, tables []string) []string {
+	args := []string{
 		"-S",
 		"--json",
 		"--flagfile=" + d.flagFile(),
@@ -257,7 +258,6 @@ func (d runDir) args(tables []string) []string {
 		"--extensions_autoload=" + d.extensionsFile(),
 		"--extensions_socket=" + d.join("osquery.em"),
 		"--disable_events",
-		"--disable_audit",
 		"--disable_carver",
 		"--carver_disable_function",
 		"--disable_distributed",
@@ -270,6 +270,23 @@ func (d runDir) args(tables []string) []string {
 		"--disable_watchdog",
 		"--enable_tables=" + strings.Join(tables, ","),
 	}
+	if goos != "windows" { // osquery has no audit publisher and no such flag there
+		args = append(args, "--disable_audit")
+	}
+	return args
+}
+
+// FlagNames returns the names of the long flags the Runner passes to osquery on a
+// platform (a GOOS value).
+func FlagNames(goos string) []string {
+	var names []string
+	for _, arg := range (runDir{}).args(goos, nil) {
+		if name, long := strings.CutPrefix(arg, "--"); long {
+			name, _, _ = strings.Cut(name, "=")
+			names = append(names, name)
+		}
+	}
+	return names
 }
 
 // env returns the whole environment. It is built from nothing: the environment

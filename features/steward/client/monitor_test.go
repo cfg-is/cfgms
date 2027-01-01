@@ -158,7 +158,7 @@ func TestTransportClient_GetConfigExecutor_ReturnsExecutorAfterInitialize(t *tes
 		tenantID:        "test-tenant",
 		heartbeatStop:   make(chan struct{}),
 		convergenceStop: make(chan struct{}),
-		dnaRefreshStop:  make(chan struct{}),
+		factSenderStop:  make(chan struct{}),
 		offlineQueue:    q,
 		logger:          logging.NewLogger("debug"),
 	}
@@ -204,7 +204,7 @@ func TestTransportClient_InitializeConfigExecutor_StopsOutgoingExecutorMonitors(
 		tenantID:        "test-tenant",
 		heartbeatStop:   make(chan struct{}),
 		convergenceStop: make(chan struct{}),
-		dnaRefreshStop:  make(chan struct{}),
+		factSenderStop:  make(chan struct{}),
 		offlineQueue:    q,
 		logger:          logging.NewLogger("debug"),
 	}

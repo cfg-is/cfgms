@@ -16,6 +16,7 @@
  * codes); it crosses into the DOM as text only.
  */
 import { apiFetch, unwrapEnvelope } from '../api/client.ts'
+import { CERTIFICATES_NOT_FOUND_CODE, envelopeError, readBody } from '../api/errorEnvelope.ts'
 import type { HealthReason } from './health.ts'
 
 export type TamperOutcome<T> =
@@ -24,6 +25,11 @@ export type TamperOutcome<T> =
   | { kind: 'fault_still_reported'; codes: string[]; message: string }
   /** 409 loss_approval_required: the approval did not match; lossCodes is the current set. */
   | { kind: 'loss_approval_required'; lossCodes: string[]; message: string }
+  /**
+   * 409 STEWARD_CERTIFICATES_NOT_FOUND: the action did not finish because the steward's
+   * current certificate is not known. message says what is in force and what to do next.
+   */
+  | { kind: 'certificates_unknown'; message: string }
   /** Any other 409: someone else already changed the steward. */
   | { kind: 'conflict'; message: string }
   | { kind: 'not_found' }
@@ -88,28 +94,6 @@ function stringList(value: unknown): string[] {
   return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : []
 }
 
-async function readBody(resp: Response): Promise<Record<string, unknown>> {
-  try {
-    const body: unknown = await resp.json()
-    return typeof body === 'object' && body !== null ? (body as Record<string, unknown>) : {}
-  } catch {
-    return {}
-  }
-}
-
-/** The message of a standard ErrorResponse (`{ error: { code, message } }`), or ''. */
-function envelopeError(body: Record<string, unknown>): { code: string; message: string } {
-  const e = body.error
-  if (typeof e === 'object' && e !== null) {
-    const r = e as Record<string, unknown>
-    return {
-      code: typeof r.code === 'string' ? r.code : '',
-      message: typeof r.message === 'string' ? r.message : '',
-    }
-  }
-  return { code: '', message: '' }
-}
-
 /**
  * Maps a non-success response. The two machine-readable 409s carry `error` as a
  * string; every other error uses the standard envelope.
@@ -131,9 +115,15 @@ async function mapFailure<T>(resp: Response): Promise<TamperOutcome<T>> {
     if (body.error === 'loss_approval_required') {
       return { kind: 'loss_approval_required', lossCodes: stringList(body.loss_codes), message }
     }
+    if (envelopeError(body).code === CERTIFICATES_NOT_FOUND_CODE) {
+      return {
+        kind: 'certificates_unknown',
+        message: message || "The action did not finish: the steward's current certificate is not known.",
+      }
+    }
     return { kind: 'conflict', message: message || 'Someone else already changed this steward.' }
   }
-  return { kind: 'error', message: `The request failed (${resp.status}).` }
+  return { kind: 'error', message: envelopeError(body).message || `The request failed (${resp.status}).` }
 }
 
 async function post<T>(
@@ -147,7 +137,10 @@ async function post<T>(
     const data = unwrapEnvelope<Record<string, unknown> | null>(await readBody(resp))
     return { kind: 'ok', value: parse(data ?? {}) }
   } catch {
-    return { kind: 'error', message: 'The request could not be sent.' }
+    return {
+      kind: 'error',
+      message: 'The controller did not answer, and the action can have run. Check the steward before you try again.',
+    }
   }
 }
 

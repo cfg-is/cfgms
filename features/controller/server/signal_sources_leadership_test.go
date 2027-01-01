@@ -14,7 +14,6 @@ import (
 	"github.com/cfgis/cfgms/features/controller/health"
 	"github.com/cfgis/cfgms/pkg/ha"
 	"github.com/cfgis/cfgms/pkg/logging"
-	teststorage "github.com/cfgis/cfgms/pkg/testing/storage"
 )
 
 func newLeadershipTestSignals(t *testing.T) (*health.SignalRegistry, *health.Gauge, *health.Counter) {
@@ -124,12 +123,13 @@ func TestLeadershipRegistrationFailure(t *testing.T) {
 
 // TestLeadershipWithRealHAManager binds the source to a real ha.Manager.
 func TestLeadershipWithRealHAManager(t *testing.T) {
-	storageManager, err := teststorage.CreateTestStorageManager()
-	require.NoError(t, err)
+	// The manager is not started and writes nothing to the shared controller's
+	// stores.
+	shared, _ := sharedServer(t, plainShape)
 	cfg := ha.DefaultConfig()
 	cfg.Mode = ha.SingleServerMode
 	cfg.Node.ID = "leadership-node-0001"
-	manager, err := ha.NewManager(cfg, logging.NewNoopLogger(), storageManager)
+	manager, err := ha.NewManager(cfg, logging.NewNoopLogger(), shared.storageManager)
 	require.NoError(t, err)
 
 	srv := newSignalSourceTestServer(t)

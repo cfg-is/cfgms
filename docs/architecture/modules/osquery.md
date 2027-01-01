@@ -5,14 +5,20 @@ device with the official osquery binary of one pinned release. This page describ
 rules that every query passes, how a query reaches a device and where each part lives in the
 code.
 
-**What works today.** A steward opens the live query stream and answers the queries of the
-catalog, when the signed osquery bundle is installed in its module cache. `POST
-/api/v1/osquery/query`, `cfg osquery query` and the web page give the rows. The path was run with
+**What works today.** A steward opens the live query stream and answers live questions,
+when the signed osquery bundle is installed in its module cache: those over the live fact kinds, which
+`cfg query` and the web page `/query` ask, the raw queries of
+`POST /api/v1/query/raw` (`cfg query raw` and the same page), and the catalog queries of
+`POST /api/v1/osquery/query`. The path of a catalog query was run with
 the real osquery binary on Linux only; the fleet suite in the merge queue
-(`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
-is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
-itself for a query. Every role has a query set, but nothing enforces it yet. Free queries and the
-use of osquery for DNA are not implemented.
+(`make test-e2e-fleet`) runs these live tests with the pinned release. The live fact kinds were
+also asked of a Windows Server host. The macOS code is built and unit-tested; it was not run on a
+live host, and neither was a Windows client. A steward does not fetch the bundle by
+itself for a query; an operator [gives it to the devices](../../administration/operator-credentials.md#devices-need-the-osquery-module-for-live-questions). `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
+asks fact kinds and enforces the fact kinds of the query sets. Its kinds `software` and
+`firewall_state` answer for Windows devices from their DNA, without contacting them, and ask the others when the kind has a query for the platform. `POST /api/v1/query/raw` takes a raw
+query over the tables of the sets that allow one. `POST /api/v1/osquery/query` does not
+use the sets. The use of osquery for DNA is not implemented.
 
 ## The rules do not trust the controller
 
@@ -23,7 +29,10 @@ can then read what the safe tables show, and nothing else, through this path.
 
 ## The way of a query
 
-1. The controller takes a catalog id and parameters (`catalog.go`), never SQL. Before it asks a
+1. `POST /api/v1/osquery/query` takes a catalog id and parameters (`catalog.go`), never SQL, and
+   `POST /api/v1/query` a fact kind and filters. Only `POST /api/v1/query/raw` takes SQL, and checks
+   it once for each distinct pair of operating system and allowed tables among the targets
+   (`CheckRaw` in `features/controller/osquery`). For a catalog query, before the controller asks a
    steward it fills the entry with the parameters and runs `Check` once for each operating system
    in the fleet records of the targets. A steward without a known operating system gets no query and
    is `failed`. An entry can exist for some platforms only: `installed_packages` exists only for
@@ -37,6 +46,52 @@ can then read what the safe tables show, and nothing else, through this path.
    gives exactly one answer for each request. When the stream ends first, the query is stopped and
    there is no answer; the controller reports a disconnected steward.
 
+### A query in a cluster
+
+A steward holds its query stream with one controller node. When another node is asked and has no
+stream of the steward, it finds the holding node in the steward-routing table and calls
+`RunLiveQuery` of the internal delivery service there
+([controller operating model](../controller-operating-model.md#cluster-command-delivery--routing-table--internal-rpc--outbox-adr-031-decision-3-issue-3764)).
+Every node needs `internal_delivery_listen_addr` for this.
+
+The holding node accepts the call only with the client certificate a controller node makes for
+itself: its name is the ID of a cluster node, it carries the cluster node marker, and the signing
+CA of the cluster issued it
+([client certificates](../../security/certificate-architecture.md#client-purposeclient--certificatetypeclient-type2)).
+The holding node trusts the asking node for who may ask (tenant, roles, query set), and itself
+checks the marker, the membership, the lockdown and the query. It runs `CheckQuery` again, sends
+the query on its own stream and never asks a third node. A query that passes and a refusal are kept
+for one minute, so the same platform, tables and SQL are checked once and not for each device. A
+check that could not be made, such as one over its time limit, is made again for the next request;
+the query is `failed` with "the query could not be checked, try again".
+
+The holding node returns the answer of the steward without decoding the rows. The asked node checks
+the answer as it checks one of its own stream, with the limits below. The 10 seconds run on the
+asked node, and a caller that goes away ends the query on both nodes.
+
+A node uses a read of the cluster membership again for 2 seconds, so a node that joins or leaves
+is seen after that time at the latest. One read takes at most 2 seconds. When it fails, the node
+finds no other node and refuses their calls until a read works.
+
+When no node is found, or the holding node has no stream, the device is not connected for the
+query. When the holding node cannot be asked or does not reply, the query is `failed` and the text
+says so. A silent device has another text, "no answer in time": the holding node ends its wait
+500 ms before the time of the request ends, so that this reply arrives.
+
+The holding node logs one line at Info for each query it runs for another node: the ID of that
+node, the steward and the operator, not the SQL. A node that cannot be asked, a refused caller, a
+refused query, a query that failed for another reason and a failed membership read are logged at
+most once a minute each.
+
+A node has at most 256 queries open on other nodes at a time, over all questions, and at most 128
+of them on one node, so one node that does not reply leaves half of the places for the others. One
+more waits for a place, and is `failed` with "too many live questions to devices of other controller
+nodes are running" when less than 1 of its 10 seconds is left. Devices that do not answer hold their
+places until their time ends, so other devices of the same node can end with this text. A holding
+node runs at most 1024 queries of other nodes at a time, 128 from each of 8 nodes, and refuses one
+more at once; the asked node reports it with the same text. The asked node pings a connection that
+is silent for 10 seconds during a call and closes it when no reply comes in 5 seconds.
+
 | Outcome of the steward | Meaning | Result in the API |
 |---|---|---|
 | `COMPLETE` | all rows | `answered` |
@@ -47,10 +102,18 @@ can then read what the safe tables show, and nothing else, through this path.
 | `FAILED` | the query did not run to its end | `failed` |
 
 The rows travel as one JSON text, `{"columns":[...],"rows":[[...],...]}`, so that the column names
-are sent once (`EncodeTable` and `DecodeTable` in `rows.go`). The controller does not trust that
+are sent once (`EncodeTable` and `DecodeTable` in `rows.go`). The columns are sorted by name; they
+do not keep the order of the `SELECT`. The controller does not trust that
 text. An answer with more than 256 columns, an empty, repeated or longer than 128 bytes column name,
 a row of another length than the columns, or more than the limits below is malformed: all of it is
 refused and the steward is `failed`.
+
+The query of a question with `greater` or `less` leaves out only the rows that fail for certain: a
+cell of digits that is out of the range, or a version whose first number is. The steward sends the other
+rows, and the controller compares them and counts those that are in no order
+(`features/controller/osquery/filters.go`). Versions with another character than digits and dots come last
+in the answer, so the limit on the rows cuts them first. Rows that the controller leaves out take nothing
+of the limits for one question and for one steward in it.
 
 | Limit | Value | What happens |
 |---|---|---|
@@ -58,7 +121,7 @@ refused and the steward is `failed`.
 | Size of an answer | 4 MiB as sent | the steward cuts, `partial` |
 | Rows of all stewards for one question | 32 MiB as the API returns them | the controller keeps the rows that fit, `partial`; the reason names the whole question |
 | Rows of one steward in it | 8 MiB of the 32 | same; so one device cannot take the place of all others |
-| Questions at the same time | 8 for each controller node | one more gets 503 `LIVE_QUERY_BUSY` and reaches no steward |
+| Questions at the same time | 8 for each controller node | one more gets 503 (`LIVE_QUERY_BUSY` or `QUERY_BUSY`, by the route) and reaches no steward. [Raw queries](../../api/rest-api.md#post-apiv1queryraw) hold only some of the 8 |
 | Queries of one steward | one at a time, 30 in a minute | one more gets `BUSY` |
 | Requests to one steward | 120 in a minute, refused ones too | one more ends the stream; the steward opens it again at its slowest pace |
 
@@ -76,33 +139,90 @@ When the certificate of a steward is revoked, the controller ends its open strea
 (every 30 seconds). When a steward goes into report-only mode it closes the stream itself, so no
 operator can query a locked host this way.
 
+## A question of a workflow run
+
+`AskForRun` (`osquery.RunAsker` in `features/controller/osquery`, implemented by the controller's
+API server) answers a question for a workflow run or an agent run as `POST /api/v1/query` answers a
+person. It has no HTTP route, and no workflow step calls it. Controller code that starts or carries
+the run fills in the run, workflow, tenant and query set ids; only the question and its targets may
+come from the input of the workflow. A run asks fact kinds only: there is no field for raw SQL.
+
+- The query set is named by the run, with no default. It is a shipped set or one that a role of the
+  run's tenant could name; a set that is not shipped is read from the store for each question.
+- Only the devices of the run's own tenant are asked, never those of a tenant below it. A selector
+  that names another tenant is refused, and a device id of another tenant counts as unknown.
+- When the controller cannot read the stored DNA of a device, or the tags it keeps for a device, a
+  selector that needs them cannot tell whether it matches. The answer then has a note with the
+  number of these devices, one note for each of the two causes that occurs. A person gets at most 50
+  ids for each cause in the headers
+  [`X-Stewards-Undecided` and `X-Stewards-Undecided-Tags`](../../api/rest-api.md#undecided-stewards).
+- Each workflow may ask 600 questions a minute in a tenant, the limit that the shipped role for
+  agent accounts starts with. A changed role does not change it. It is counted apart from accounts,
+  on all controller nodes that share a rate counter store, else on each node by itself. The alarm on
+  unusual use names it as a workflow.
+- The audit record, stored in the run's tenant before anything is asked, names the workflow, the run
+  and the query set.
+- A refusal is one of the errors of `runs.go`, told apart with `errors.Is`.
+
 ## Safe-table review
 
-`tables.go` holds one entry for each table of the pinned release. An entry says that the
-table is safe, or that it is blocked and why. A table with no entry is refused.
+`tables.go` holds one entry for each table of the pinned release. An entry gives one of three
+verdicts, from the strictest to the most open. A table with no entry is refused.
 
-A table is blocked when it sends a request, needs a path or an address that the caller
-chooses, returns secrets or free file content, opens a path that a file of a local user names,
-reads raw disk or process memory, acts on the device, passes caller text into another query
-language, or is filled only by event collection. 97 of the 295 tables are blocked everywhere. A
-second list, `platformReviews`, is stricter on one platform:
+| Verdict | What happens |
+|---|---|
+| Closed | every query is refused, with the reason |
+| Risky | every query is refused; the reason names what the table returns or does, and the catalog of the query sets lists it |
+| Safe | a query of a caller whose set holds the table may use it |
 
-- **Windows:** `npm_packages`, `python_packages`, `startup_items`, `user_ssh_keys`, `certificates`,
-  `firefox_addons`, `vscode_extensions`, `jetbrains_plugins` and `ai_agent_skills`. They open a path from the
-  registry of a user, or files in the folder of a user. On Windows such a path or a link can name another
-  machine, and the device would sign in there. `ie_extensions`, `autoexec` and `recent_files`,
-  which exist only on Windows, are blocked for the same reason. `programs` is blocked as well: the
-  DNA of a Windows device holds its installed software, so no query is needed. `processes` stays open, but a query may not
-  read its columns `path` and `on_disk`, by name or with `SELECT *`: osquery looks for the program file
-  only when a query reads one of them.
-- **Linux:** `groups` and `user_groups`. Without a condition they can ask the directory server for every
-  account.
+A table is closed when it says nothing about the device here (event tables, which need event
+collection; tables about the query tool, except `osquery_info`; `chocolatey_packages` and
+`prometheus_metrics`, which lack their input here; `example`, which is no real table), when it sends a
+request to a place or with text that the asker chooses (`curl`, `curl_certificate`,
+`windows_eventlog`, `shadow`, `lxd_instance_config`, `lxd_instance_devices`, and `mdfind` and
+`windows_search`, which pass the text to the search service of the device), or when it makes the device
+write files or run code (`carves`; `windows_crashes`, which downloads debug symbols into a folder).
+On Windows a path that the asker chooses can be a network path, and
+the device would sign in to that machine, so `authenticode` and `ntfs_acl_permissions` are closed.
+`programs` is closed as well: the DNA of a Windows device holds its installed software, so no query
+is needed.
 
-No safe table contacts an address, or passes on a text, that the caller chooses. The operating
-system may ask the directory of a joined device for the name of an account; on Windows osquery
-does this at every start. A question with a user or group number, for example over `user_groups` or
-`user_ssh_keys`, can make the device ask its directory for that number too. `shadow` would pass on a
-user name and is blocked.
+A table is risky when it returns secrets or free file content, reads a path that the asker chooses
+on Linux or macOS, reads raw disk or process memory, acts on the device, asks the LXD service, the
+metadata address of a cloud provider or a directory for all accounts, can search the network for
+printers, or opens a path that a browser profile or, on Windows, any file or setting of a local user
+names.
+
+The entry of a table in `tables.go` applies to every platform that has it. A second list,
+`platformReviews`, is stricter on one platform:
+
+- **Windows, closed:** `file`, `hash`, `device_file`, `device_hash`, `device_partitions`,
+  `yara_file` and `yara_process`, because the asker chooses the path or the files to read.
+- **Windows, risky:** `npm_packages`, `python_packages`, `startup_items`, `user_ssh_keys`,
+  `certificates`, `firefox_addons`, `vscode_extensions`, `jetbrains_plugins` and `ai_agent_skills`.
+  They open a path from the registry of a user, or files in the folder of a user. On Windows such a
+  path or a link can name another machine, and the device would sign in there. `ssh_configs` is
+  risky on every platform and has this reason on Windows too. `ie_extensions`,
+  `autoexec` and `recent_files`, which exist only on Windows, are risky in the general list.
+  `processes` stays safe, but a query may not read its columns `path` and `on_disk`, by name or with
+  `SELECT *`: osquery looks for the program file only when a query reads one of them.
+- **Linux, risky:** `groups` and `user_groups`. Without a condition they can ask the directory
+  server for every account.
+
+The general list has 295 tables: 198 safe, 53 risky and 44 closed. 64 tables are risky on at least
+one platform; 11 of them are safe on another one. Counted over the tables that each platform has:
+
+| Platform | Safe | Risky | Closed |
+|---|---|---|---|
+| Linux | 102 | 38 | 27 |
+| macOS | 132 | 39 | 22 |
+| Windows | 69 | 24 | 30 |
+
+No safe table lets text of the asker choose a place on the network that the device contacts. The
+operating system may ask the directory of a joined device for the name of an account; on Windows
+osquery does this at every start. A question with a user or group number, for example over
+`user_groups` or `user_ssh_keys`, can make the device ask its directory for that number too.
+`shadow` passes on a user name and is closed.
 
 An entry is `Private` when the table shows what a person did or keeps, or text in which people put
 secrets, such as command lines, script text and URLs. `processes`, `launchd` and `services` show
@@ -110,9 +230,20 @@ command lines too and are not private, because basic facts need them.
 
 Some columns steer what a table reads: a condition on `path`, for example, makes osquery read
 that path. The review lists such columns as `NoName` (a query may not name them) or
-`Accepted` (they only pick rows that the table lists anyway). A test compares the review with
+`Accepted` (in a safe table they only pick rows that the table lists anyway; in a risky table the
+reason of the table covers what they do). A test compares the review with
 the table definitions of the release and fails when a table, or a column that the release marks as steering, has no entry. A column
 that may not even be read is `NoRead`: a query may not name it, and may not use `*` over its table.
+A column that holds a number, but that osquery uses as text, is `Number`: `pid` in `processes`,
+`process_open_files`, `process_open_sockets`, `process_memory_map` and `process_namespaces`. A query
+may name it only as a whole function argument, alone as a column of the result or of a subquery in `FROM`,
+in `GROUP BY`, `ORDER BY` and `USING`, and in a comparison that stands where a condition starts, for example after `WHERE`, `ON`, `AND` or `(`: `=`, `<>`, `<` and the like with 1 to 18 digits
+or another `pid`, `IN` with a list of such numbers, `IS NULL`, `IS NOT NULL`, and `GLOB` with a text. In a query with
+`UNION`, `EXCEPT` or `INTERSECT` it may not be a column of the result, stand in `USING` or be compared with
+another `pid`, and `*` is not allowed. `CAST(pid AS INTEGER)` is allowed wherever a value is.
+
+A query set holds tables without a platform. It can hold a table that is safe on one platform and
+risky or closed on another; the query check of the platform refuses it there.
 
 ## Query check
 
@@ -124,7 +255,8 @@ accepts only a `CheckedQuery`. The rules are closed by default:
    functions. Keywords and functions come from fixed lists. At most 8 `SELECT`s in all
    (`maxSelects`) and 4 inside each other (`maxSelectDepth`), counted before SQLite sees the
    query: SQLite can compile a subquery twice for each level around it, and nothing can stop it.
-2. Every table is reviewed as safe, exists on the platform and is in the caller's set.
+2. Every table is reviewed as safe, exists on the platform and is in the caller's set. A risky
+   table and a closed one are refused in every case.
 3. No `NoName` column is named, not as an alias or as a text of the same spelling either.
 4. SQLite compiles the query, without running it, against empty tables that have the real
    columns. The compiled program may open at most four tables and nothing else.
@@ -175,4 +307,7 @@ answer to give.
 ## A new osquery release
 
 `scripts/osquery-release` builds the signed bundle from the official release files and writes
-the table schema from the source archive. The steps are in its package comment.
+the table schema from the source archive. The steps are in its package comment. `bundle` looks for
+the name of each flag that the runner passes (`FlagNames`) in the binary of each platform and
+refuses a binary without one: osquery ends with an error at a flag it does not know, and the
+flags differ per platform.

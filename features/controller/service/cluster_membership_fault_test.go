@@ -53,25 +53,45 @@ func clusterMemberService(t *testing.T) (*ControllerService, *fleetStorage.Manag
 	return svc, storage
 }
 
-// TestListFleetStewardsCheckedFor_ReadFaultIsAnError: with the durable fleet
-// store unreadable, ListFleetStewardsCheckedFor fails while ListFleetStewards
-// keeps answering from what it can read (the live registry).
-func TestListFleetStewardsCheckedFor_ReadFaultIsAnError(t *testing.T) {
+// TestMemberClustersChecked_ReadFaultIsAnError: with the durable fleet store
+// unreadable, the membership read fails while ListFleetStewards keeps answering from
+// what it can read (the live registry).
+func TestMemberClustersChecked_ReadFaultIsAnError(t *testing.T) {
 	ctx := ctxkeys.WithSystem(context.Background())
 	svc, storage := clusterMemberService(t)
 
-	stewards, err := svc.ListFleetStewardsCheckedFor(ctx, "cluster-member")
+	clusters, err := checkedMembership(svc, "cluster-member")
 	require.NoError(t, err)
-	require.Len(t, stewards, 1)
+	assert.Equal(t, []string{"cm-cluster"}, clusters)
 
 	require.NoError(t, storage.Close())
 
-	stewards, err = svc.ListFleetStewardsCheckedFor(ctx, "cluster-member")
+	clusters, err = checkedMembership(svc, "cluster-member")
 	require.Error(t, err, "an unreadable fleet store is reported")
-	assert.Nil(t, stewards)
+	assert.Nil(t, clusters)
 	live := svc.ListFleetStewards(ctx)
 	require.Len(t, live, 1, "ListFleetStewards still lists the live steward")
 	assert.Equal(t, "cluster-member", live[0].ID)
+}
+
+// The stored DNA of another steward that cannot be read does not fail the membership
+// read of a steward.
+func TestMemberClustersChecked_OtherStewardsReadFaultDoesNotMatter(t *testing.T) {
+	dataDir := t.TempDir()
+	storage := openFleetStorageAt(t, dataDir)
+	t.Cleanup(func() { _ = storage.Close() })
+	svc := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+	for _, id := range []string{"cluster-member", "broken"} {
+		require.NoError(t, svc.RegisterSteward(id, "tenant-cm", "addr", "active"))
+		syncDNAThrough(t, svc, clusterMemberDNA(t, id))
+	}
+	corruptStoredDNA(t, dataDir, "broken")
+
+	clusters, err := checkedMembership(svc, "cluster-member")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"cm-cluster"}, clusters)
+	_, err = checkedMembership(svc, "broken")
+	assert.ErrorIs(t, err, errFleetSourcesUnreadable)
 }
 
 // clusterConfigService returns a configuration service in which the only configuration of
@@ -184,6 +204,6 @@ func TestGetConfiguration_TagReadFault_FailsClosed(t *testing.T) {
 	resp, err = svc.GetConfiguration(ctx, req)
 	require.Error(t, err, "a tag read fault fails the request")
 	assert.Nil(t, resp, "no \"no configuration\" answer on a read fault")
-	_, err = controllerSvc.StewardMatchesSelector(ctx, reg.StewardId, "tag:web")
+	_, err = controllerSvc.StewardMatchesSelector(ctx, "tenant-tag", reg.StewardId, "tag:web")
 	assert.Error(t, err, "a selector match that needs the tags fails")
 }

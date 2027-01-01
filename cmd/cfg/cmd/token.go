@@ -228,6 +228,26 @@ func getAPIClient() (*APIClient, error) {
 	return requireSessionOrBundleClient(apiURL, tlsInsecure, serverName)
 }
 
+// tokenDeploymentExamples follows the token details in the output of `cfg token create`.
+// The controller URL of the examples is the REST API, where a steward registers; the
+// controller URL of the token is the transport address, so it cannot fill the example.
+const tokenDeploymentExamples = `
+Deployment Examples:
+
+Store the printed token in a file that root (on Windows: Administrators) owns and that
+nobody else can access. Delete the file after install.
+Give every install the controller CA certificate (ca.crt) and its SHA-256 fingerprint.
+
+Windows MSI (built by build/windows/build-msi.ps1 with -ControllerURL):
+  msiexec /i cfgms-steward-windows-amd64.msi /quiet REGTOKEN_FILE="<path-to-token-file>" CA_CERT_PATH="<path-to-ca.crt>" CA_FINGERPRINT="<sha256-hex>"
+
+Linux/macOS (cfgms-steward-launcher in the same directory as cfgms-steward; on Linux the OS user cfgms exists):
+  sudo ./cfgms-steward install --regtoken-file <token-file> --controller-url https://<controller>:9080 --controller-ca <ca.crt> --fingerprint <sha256-hex>
+
+Direct execution (Linux/macOS, in the foreground, not installed as a service):
+  sudo CFGMS_HTTP_CA_CERT_PATH=<ca.crt> ./cfgms-steward --regtoken-file <token-file> --controller-url https://<controller>:9080
+`
+
 func runTokenCreate(cmd *cobra.Command, args []string) error {
 	client, err := getAPIClient()
 	if err != nil {
@@ -264,19 +284,7 @@ func runTokenCreate(cmd *cobra.Command, args []string) error {
 		fmt.Printf("  Expires:        Never\n")
 	}
 
-	fmt.Println()
-	fmt.Println("Deployment Examples:")
-	fmt.Println()
-	fmt.Println("Store the printed token in a root- or administrator-only file and delete it after install.")
-	fmt.Println()
-	fmt.Println("Windows MSI:")
-	fmt.Println("  msiexec /i cfgms-steward.msi /quiet REGTOKEN_FILE=\"<path-to-token-file>\"")
-	fmt.Println()
-	fmt.Println("Linux/macOS:")
-	fmt.Println("  sudo ./cfgms-steward install --regtoken-file <token-file>")
-	fmt.Println()
-	fmt.Println("Direct execution:")
-	fmt.Println("  cfgms-steward --regtoken-file <token-file>")
+	fmt.Print(tokenDeploymentExamples)
 
 	return nil
 }

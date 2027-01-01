@@ -14,10 +14,11 @@ import (
 
 // A query set names the fact kinds and osquery tables a caller may ask for, and
 // whether it allows raw queries: a person and an agent account alike may write one
-// with such a set, API keys and scripts may not. The query workspace that follows
-// enforces the sets. The shipped sets are computed here from the safe-table review
-// and the fact-kind registry, so a table that a later version blocks leaves them at
-// once. They are never stored.
+// with such a set, API keys and scripts may not. POST /api/v1/query enforces the
+// fact kinds of the sets and POST /api/v1/query/raw their tables. The older
+// POST /api/v1/osquery/query does not use the sets. The shipped sets are computed here from the safe-table review
+// and the fact-kind registry, so a table that the review of a build does not mark
+// as safe is not in them. They are never stored.
 
 // IDs of the shipped sets. A shipped set's name is its ID.
 const (
@@ -119,9 +120,10 @@ func shown(name string) string { return name[:min(len(name), maxShownName)] }
 // ValidateQuerySet checks a custom set before it is saved, and sorts its lists
 // and removes repeats. It refuses, with a *QuerySetContentError, a shipped ID, a
 // name that is or imitates a shipped one or has other characters than
-// business.QuerySetNameRule allows, an unknown fact kind, a table that was not reviewed or is blocked, a
-// fact kind whose tables are not all in the set, and lists longer than the
-// registry and the safe-table list.
+// business.QuerySetNameRule allows, an unknown fact kind, a table that was not
+// reviewed or is safe on no platform (risky or closed), a fact kind whose tables
+// are not all in the set, and lists longer than the registry and the safe-table
+// list.
 func ValidateQuerySet(set *business.QuerySet) error {
 	if !business.ValidQuerySetName(set.Name) {
 		return contentError("%s", business.QuerySetNameRule)
@@ -167,8 +169,10 @@ func checkSetTable(table string) error {
 	switch {
 	case !reviewed || table != strings.ToLower(table):
 		return contentError("table %q was not reviewed", shown(table))
+	case review.Verdict == osquerymodule.VerdictRisky:
+		return contentError("table %s is risky: %s", table, review.Reason)
 	case review.Verdict != osquerymodule.VerdictSafe:
-		return contentError("table %s is blocked: %s", table, review.Reason)
+		return contentError("table %s is closed: %s", table, review.Reason)
 	}
 	return nil
 }

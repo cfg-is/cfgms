@@ -42,8 +42,7 @@ var regcodeCmd = &cobra.Command{
 	Long: `Generate or decode registration codes for steward deployment.
 
 Registration codes encode tenant information, controller URL, and optional group
-into a base64-encoded JSON string that can be passed as a command-line parameter
-to the steward installer.
+into a base64-encoded JSON string.
 
 Examples:
   # Generate a registration code
@@ -107,14 +106,6 @@ func generateRegistrationCode() error {
 
 	// Output results
 	fmt.Printf("Registration Code: %s\n\n", encoded)
-	fmt.Println("Deployment Examples:")
-	fmt.Println()
-	fmt.Println("Windows MSI:")
-	fmt.Printf("  msiexec /i cfgms-steward.msi /quiet REGCODE=\"%s\"\n", encoded)
-	fmt.Println()
-	fmt.Println("Linux/macOS:")
-	fmt.Printf("  ./cfgms-steward-install --regcode=\"%s\"\n", encoded)
-	fmt.Println()
 	fmt.Println("Decoded JSON:")
 	prettyJSON, _ := json.MarshalIndent(regCode, "  ", "  ")
 	fmt.Printf("  %s\n", string(prettyJSON))

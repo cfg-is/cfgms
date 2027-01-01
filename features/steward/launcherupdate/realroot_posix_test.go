@@ -9,6 +9,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 )
 
 // realMechanismRoot returns a launcher root for the tests that hand a guard
@@ -27,8 +29,8 @@ func realMechanismRoot(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !guardExeChars(resolved) {
-		t.Fatalf("real-mechanism root %q has a character a guard path may not hold", resolved)
+	if err := detachedjob.ValidatePOSIXExe(filepath.Dir(resolved), resolved); err != nil {
+		t.Fatalf("real-mechanism root %q has a character a guard path may not hold: %v", resolved, err)
 	}
 	return resolved
 }

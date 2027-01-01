@@ -124,6 +124,18 @@ When the controller also changes its secrets provider, run
 `cfg migrate --provider secrets` in the same cutover, before the controller starts. Without
 that key the migrated triggers do not open and do not fire.
 
+### Steward times
+
+`cfg migrate --provider storage` writes each steward with the registration, last-seen and
+last-heartbeat time of the source. A steward that registered and never connected shows the same
+registration time after the cutover and keeps counting its waiting time from it. When the
+destination already holds a steward, the run replaces only its status and these three times; a
+steward with no heartbeat time in the source keeps the one in the destination.
+
+When a device was deregistered and enrolled again as a new steward, both stewards have the same
+device ID. The run writes both, also when the destination still holds the first one as live from
+an earlier run.
+
 ### Environment variables
 
 `cfg migrate --provider storage` and `cfg migrate --provider blob` read their

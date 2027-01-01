@@ -35,9 +35,10 @@
 param(
     # Controller URL baked into the steward binary at build time.
     # The binary only connects to the controller it was built for (trust assertion).
-    # When omitted, the binary is built without a URL override (same as the cross-platform
-    # release binaries) — suitable for CI release artifacts that operators re-package
-    # with their own controller URL via the controller's install-package generator.
+    # When omitted, the binary is built without a URL (same as the cross-platform release
+    # binaries). The MSI has no property for the controller URL, so a steward from such an
+    # MSI has no controller to register with: always pass it for an MSI that you deploy.
+    # It has no effect on a binary that -BinaryPath supplies.
     [Parameter(Mandatory = $false)]
     [string]$ControllerURL = "",
 
@@ -557,12 +558,13 @@ Write-Host "=== Build Complete ===" -ForegroundColor Green
 Write-Host "MSI: $OutputMsi"
 $MsiLeaf = Split-Path $OutputMsi -Leaf
 Write-Host ""
-Write-Host "Write the registration token to a file readable only by SYSTEM and Administrators,"
+Write-Host "Write the registration token to a file that SYSTEM or Administrators own and only they can access,"
 Write-Host "pass its path as REGTOKEN_FILE, and delete the file once the install has finished."
 Write-Host ""
-Write-Host "Deploy with RMM (controller CA certificate at a path you choose):"
+Write-Host "Deploy with RMM. Copy the controller CA certificate to the endpoint first and give its path:"
 Write-Host "  msiexec /qn /i `"$MsiLeaf`" REGTOKEN_FILE=`"C:\path\token.txt`" CA_FINGERPRINT=`"<hex>`" CA_CERT_PATH=`"C:\path\to\ca.crt`""
-Write-Host ""
-Write-Host "Deploy with install package (ca.crt alongside MSI):"
-Write-Host "  # Extract the install package tar.gz; ca.crt is auto-detected from the same directory."
-Write-Host "  msiexec /qn /i `"$MsiLeaf`" REGTOKEN_FILE=`"C:\path\token.txt`" CA_FINGERPRINT=`"<hex>`""
+if ($ControllerURL -eq "") {
+    Write-Host ""
+    Write-Host "-ControllerURL was not given. The MSI has no property for the controller URL, so a"
+    Write-Host "steward binary without a built-in URL has no controller to register with."
+}

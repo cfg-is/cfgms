@@ -69,10 +69,14 @@ const (
 	// AttentionStopped marks a trigger that was stopped (Stopped is set), or whose schedule
 	// error_handling stopped (StatusReason says so).
 	AttentionStopped = "stopped"
-	// AttentionCannotRun marks a trigger that could not be set up to fire (StatusReason
-	// says why).
+	// AttentionScheduleOff marks an active trigger whose schedule is off (Schedule.Enabled is
+	// false), so that no run starts at its times.
+	AttentionScheduleOff = "schedule_off"
+	// AttentionCannotRun marks a trigger that could not be set up to fire, or whose pinned
+	// version a fire does not find (markVersionNotFound); StatusReason says why.
 	AttentionCannotRun = "cannot_run"
-	// AttentionAny is the list filter value matching a trigger with any marker.
+	// AttentionAny is the list filter value matching a trigger with any marker; the REST list
+	// also matches one whose pinned publication does not verify (listedTrigger.matchesAttention).
 	AttentionAny = "any"
 )
 
@@ -235,10 +239,32 @@ func attentionMarkers(t *Trigger) []string {
 	if t.Stopped != nil || t.scheduleStopped() {
 		out = append(out, AttentionStopped)
 	}
+	if t.scheduleOff() {
+		out = append(out, AttentionScheduleOff)
+	}
 	if t.StatusReason != "" {
 		out = append(out, AttentionCannotRun)
 	}
 	return out
+}
+
+// scheduleOff reports whether t is an active schedule trigger whose schedule is off: the
+// scheduler skips it until an update turns the schedule on.
+func (t *Trigger) scheduleOff() bool {
+	return t.Status == TriggerStatusActive && t.Type == TriggerTypeSchedule && t.Schedule != nil && !t.Schedule.Enabled
+}
+
+// markVersionNotFound marks t, an answered copy, as one that cannot run because a fire finds
+// no version to run, with why, after any reason t has: a schedule that error_handling stopped
+// would not run again when a person only starts it.
+func markVersionNotFound(t *Trigger, why string) {
+	if !slices.Contains(t.Attention, AttentionCannotRun) {
+		t.Attention = append(slices.Clone(t.Attention), AttentionCannotRun)
+	}
+	if t.StatusReason != "" {
+		why = t.StatusReason + ". Also, " + why
+	}
+	t.StatusReason = why
 }
 
 // clearComputed clears the fields of t that are computed on read, which a caller never
@@ -323,7 +349,7 @@ func matchesAttention(t *Trigger, want string) bool {
 
 // ValidAttentionFilter reports whether v is an accepted ?attention= value.
 func ValidAttentionFilter(v string) bool {
-	return v == AttentionOwnerUnknown || v == AttentionNotPinned || v == AttentionStopped || v == AttentionCannotRun || v == AttentionAny
+	return slices.Contains([]string{AttentionOwnerUnknown, AttentionNotPinned, AttentionStopped, AttentionScheduleOff, AttentionCannotRun, AttentionAny}, v)
 }
 
 // scopeTenantIDPattern is the path-safe form of a tenant id in a scope.

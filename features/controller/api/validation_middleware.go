@@ -194,12 +194,19 @@ const (
 	maxRolePermissions   = 100
 )
 
-// readsRBACID reports whether r reads one role or permission by its ID. A write does not
-// count: the IDs with a dot are those of the built-in roles, which stay as they are. The
-// server gives a custom role an ID without one.
-func readsRBACID(r *http.Request) bool {
-	return r.Method == http.MethodGet && (strings.HasPrefix(r.URL.Path, "/api/v1/rbac/roles/") ||
-		strings.HasPrefix(r.URL.Path, "/api/v1/rbac/permissions/"))
+// takesRBACID reports whether r reads one role or permission by its ID, or changes the
+// query limit of a role. No other write counts: the IDs with a dot are those of the
+// built-in roles. Of a default tenant role only the limit can change, of a system role
+// nothing. The server gives a custom role an ID without a dot.
+func takesRBACID(r *http.Request) bool {
+	role := strings.HasPrefix(r.URL.Path, "/api/v1/rbac/roles/")
+	switch r.Method {
+	case http.MethodGet:
+		return role || strings.HasPrefix(r.URL.Path, "/api/v1/rbac/permissions/")
+	case http.MethodPut:
+		return role && strings.HasSuffix(r.URL.Path, "/query-limit")
+	}
+	return false
 }
 
 // validateRBACID checks the form of a role or permission ID, the only IDs that hold dots.
@@ -213,7 +220,7 @@ func validateRBACID(validator *security.EnhancedValidator, result *security.Vali
 // /api/v1/workflows/ declares 128; the charset is unchanged. The max_length rule is
 // declared only: ValidateString does not enforce max_length:N, as for every other route.
 func validateIDPathParam(validator *security.EnhancedValidator, result *security.ValidationResult, r *http.Request, param, value string) {
-	if readsRBACID(r) {
+	if takesRBACID(r) {
 		validateRBACID(validator, result, "path."+param, value, maxRoleIDBytes)
 		return
 	}

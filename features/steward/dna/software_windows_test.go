@@ -451,6 +451,20 @@ func TestWindowsSoftwareCollector_InstalledPrograms(t *testing.T) {
 	assert.NotEmpty(t, inventory.Programs)
 }
 
+// A registry path that does not exist holds no programs and is not an error.
+func TestReadUninstall_MissingPath(t *testing.T) {
+	const missing = `SOFTWARE\CFGMS-test-path-that-does-not-exist`
+
+	found, unread, err := readUninstallKey(context.Background(), missing)
+	require.NoError(t, err)
+	assert.Empty(t, found)
+	assert.Zero(t, unread)
+
+	program, err := readUninstallEntry(missing)
+	require.NoError(t, err)
+	assert.Zero(t, program)
+}
+
 // TestParseWindowsFeaturesCSV feeds captured Win32_OptionalFeature
 // ConvertTo-Csv output through the parser and checks the windows_feature.* keys,
 // including no truncation beyond the old 10-name cap and the malformed-input
@@ -500,4 +514,28 @@ func TestParseWindowsFeaturesCSV(t *testing.T) {
 			assert.Empty(t, parseWindowsFeaturesCSV(in), name)
 		}
 	})
+}
+
+func TestWindowsCollectOSVersion(t *testing.T) {
+	col := &WindowsSoftwareCollector{}
+	attrs := make(map[string]string)
+	require.NoError(t, col.CollectOSVersion(context.Background(), attrs))
+	for _, key := range []string{"windows_caption", "windows_build_number", "windows_version"} {
+		assert.NotEmpty(t, attrs[key], key)
+	}
+	assert.Len(t, attrs, 3, "the light read gives only the version")
+
+	full := make(map[string]string)
+	col.collectOSVersion(full)
+	for key, value := range attrs {
+		assert.Equal(t, value, full[key], key)
+	}
+}
+
+func TestWindowsCollectCPU_CountsActiveProcessors(t *testing.T) {
+	attrs := make(map[string]string)
+	require.NoError(t, (&WindowsHardwareCollector{}).CollectCPU(context.Background(), attrs))
+	count, err := strconv.Atoi(attrs["cpu_count"])
+	require.NoError(t, err)
+	assert.Positive(t, count)
 }

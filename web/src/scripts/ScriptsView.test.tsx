@@ -96,6 +96,9 @@ describe('ScriptsView — data states', () => {
     await waitFor(() =>
       expect(screen.getByTestId('scripts-empty')).toBeInTheDocument(),
     )
+    expect(screen.getByTestId('scripts-empty')).toHaveTextContent(
+      'Add a script with “Publish a script version” on the Scripts page.',
+    )
   })
 
   it('shows the scripts table when scripts are returned', async () => {

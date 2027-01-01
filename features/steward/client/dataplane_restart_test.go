@@ -142,6 +142,8 @@ func TestDataPlane_FailedConnectLeavesNothingForTheNextClient(t *testing.T) {
 // A controller can be connected and not answer the log stream, as when its log store
 // stalls. The steward opens its next connection only after Disconnect has returned.
 func TestDisconnect_ControllerDoesNotAnswerTheLogStream_EndsAndClosesBothConnections(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	limitedTo := func(limit time.Duration) func() (context.Context, context.CancelFunc) {
 		return func() (context.Context, context.CancelFunc) { return context.WithTimeout(context.Background(), limit) }
 	}

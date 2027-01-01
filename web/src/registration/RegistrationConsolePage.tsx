@@ -11,12 +11,11 @@
  *   Enrolment tokens    — list, mint, revoke, revoke issued credentials (Story #5451)
  *   Orphaned            — list and revoke orphaned credentials (Story #5455)
  *
- * Tab pattern mirrors StewardAssetPage.tsx exactly: role="tablist", roving
- * tabindex, ArrowLeft/Right keyboard navigation, implicit aria-labelledby
- * association so inactive panels can be lazily rendered.
+ * The tabs are those of shell/TabStrip.tsx; only the active panel is rendered.
  */
-import { type ComponentType, useEffect, useRef, useState } from 'react'
+import { type ComponentType, useEffect, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
+import TabStrip, { tabPanelProps } from '../shell/TabStrip.tsx'
 import CredentialRequestsTab from './CredentialRequestsTab.tsx'
 import EnrolmentTokensTab from './EnrolmentTokensTab.tsx'
 import IPTrustTab from './IPTrustTab.tsx'
@@ -59,7 +58,6 @@ export const TABS: readonly TabSpec[] = [
 export default function RegistrationConsolePage() {
   const [activeTab, setActiveTab] = useState<TabKey>('pending')
   const [pendingCount, setPendingCount] = useState<number | null>(null)
-  const tabRefs = useRef<Map<TabKey, HTMLButtonElement>>(new Map())
 
   // Independent of tab selection so the badge is visible without navigating
   // into the Pending tab (Issue #3786). Uses the same registration:list-pending
@@ -83,23 +81,11 @@ export default function RegistrationConsolePage() {
   }, [])
 
   const activeSpec = (TABS.find((t) => t.key === activeTab) ?? TABS[0])!
-
-  function activateTab(key: TabKey) {
-    setActiveTab(key)
-    tabRefs.current.get(key)?.focus()
-  }
-
-  function onKeyDown(event: React.KeyboardEvent) {
-    const keys = TABS.map((t) => t.key)
-    const current = keys.indexOf(activeTab)
-    if (event.key === 'ArrowRight') {
-      activateTab(keys[(current + 1) % keys.length]!)
-      event.preventDefault()
-    } else if (event.key === 'ArrowLeft') {
-      activateTab(keys[(current - 1 + keys.length) % keys.length]!)
-      event.preventDefault()
-    }
-  }
+  const pendingBadge = pendingCount !== null && pendingCount > 0 && (
+    <span className="count-badge" data-testid="pending-count-badge">
+      {pendingCount}
+    </span>
+  )
 
   return (
     <div className="asset-page">
@@ -107,44 +93,15 @@ export default function RegistrationConsolePage() {
         <h1>Registration</h1>
       </div>
 
-      <div role="tablist" aria-label="Registration sections" onKeyDown={onKeyDown}>
-        {TABS.map((tab) => (
-          <button
-            key={tab.key}
-            role="tab"
-            id={`reg-tab-${tab.key}`}
-            type="button"
-            tabIndex={activeTab === tab.key ? 0 : -1}
-            aria-selected={activeTab === tab.key}
-            ref={(el) => {
-              if (el) tabRefs.current.set(tab.key, el)
-              else tabRefs.current.delete(tab.key)
-            }}
-            className={[
-              'asset-tab',
-              activeTab === tab.key ? 'active' : '',
-              tab.soon ? 'soon' : '',
-            ]
-              .filter(Boolean)
-              .join(' ')}
-            onClick={() => activateTab(tab.key)}
-          >
-            {tab.label}
-            {tab.soon && <span className="tag asset-tab-soon">soon</span>}
-            {tab.key === 'pending' && pendingCount !== null && pendingCount > 0 && (
-              <span className="count-badge" data-testid="pending-count-badge">
-                {pendingCount}
-              </span>
-            )}
-          </button>
-        ))}
-      </div>
+      <TabStrip
+        label="Registration sections"
+        idPrefix="reg"
+        tabs={TABS.map((tab) => (tab.key === 'pending' ? { ...tab, extra: pendingBadge } : tab))}
+        active={activeTab}
+        onActivate={setActiveTab}
+      />
 
-      <div
-        id={`reg-panel-${activeTab}`}
-        role="tabpanel"
-        aria-labelledby={`reg-tab-${activeTab}`}
-      >
+      <div {...tabPanelProps('reg', activeTab)}>
         <PanelContent spec={activeSpec} />
       </div>
     </div>

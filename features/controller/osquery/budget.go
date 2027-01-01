@@ -23,10 +23,16 @@ const (
 type Budget struct {
 	mu   sync.Mutex
 	left int64
+	// judge says which rows of a live answer the controller leaves out. They take nothing.
+	// Nil when it shows every row.
+	judge rowJudge
 }
 
-// NewBudget returns the budget of one question.
+// NewBudget returns the budget of a raw query, which shows every row.
 func NewBudget() *Budget { return &Budget{left: questionBytes} }
+
+// NewBudget returns the budget of the question.
+func (q Question) NewBudget() *Budget { return &Budget{left: questionBytes, judge: q.rowJudge()} }
 
 // take reserves n bytes, or nothing when less is left.
 func (b *Budget) take(n int64) bool {
@@ -45,6 +51,19 @@ func (b *Budget) giveBack(n int64) {
 	b.mu.Unlock()
 }
 
+// Fit reserves the rows of one device for rows that the controller holds itself.
+// It returns the rows that fit, the first ones, and which limit refused one, empty
+// when all fit.
+func (b *Budget) Fit(columns []string, rows [][]string) ([][]string, string) {
+	taken := &share{budget: b}
+	for i, row := range rows {
+		if !taken.keep(columns, row) {
+			return rows[:i], taken.full
+		}
+	}
+	return rows, ""
+}
+
 // share is what one answer takes from a Budget.
 type share struct {
 	budget *Budget
@@ -55,6 +74,9 @@ type share struct {
 
 // keep reports whether one more row fits.
 func (s *share) keep(columns, row []string) bool {
+	if s.budget.judge != nil && s.budget.judge(columns, row) != passes {
+		return true
+	}
 	size := rowBytes(columns, row)
 	switch {
 	case s.used+size > stewardBytes:

@@ -246,7 +246,7 @@ you: do what it names, then submit.
 A slice can merge in a newer round than the one in your workspace. Then the
 `MERGED` event names the files that differ. Look at them before the next
 submit: a merge of `origin/main` does not take out what the newer round had
-taken out. `slice-submit` refuses a new slice that would bring such lines back,
+taken out. `slice-submit` refuses a submit that would bring such lines back,
 uses no round and says what to run. Follow it, and keep your own changes in
 these files. When you moved that work to this slice on purpose, submit with
 `--brings-back "<why>"`. The answer names every file that comes back: read it,

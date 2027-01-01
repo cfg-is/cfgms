@@ -81,7 +81,9 @@ func TestValidateQuerySet(t *testing.T) {
 		"unknown kind":    {business.QuerySet{Name: "x", FactKinds: []string{"registry"}}, `unknown fact kind "registry"`},
 		"unreviewed":      {business.QuerySet{Name: "x", Tables: []string{"no_such_table"}}, `"no_such_table" was not reviewed`},
 		"upper case":      {business.QuerySet{Name: "x", Tables: []string{"Uptime"}}, `"Uptime" was not reviewed`},
-		"blocked":         {business.QuerySet{Name: "x", Tables: []string{"curl"}}, "table curl is blocked"},
+		"closed":          {business.QuerySet{Name: "x", Tables: []string{"curl"}}, "table curl is closed: sends a request"},
+		"risky":           {business.QuerySet{Name: "x", Tables: []string{"file"}}, "table file is risky: shows the facts of any file or folder the query names"},
+		"programs":        {business.QuerySet{Name: "x", Tables: []string{"programs"}}, "table programs is closed: the DNA of the device holds its installed software, so no query is needed"},
 		"missing table":   {business.QuerySet{Name: "x", FactKinds: []string{"listening_ports"}, Tables: []string{"listening_ports"}}, "not in the set: processes"},
 		"too many tables": {business.QuerySet{Name: "x", Tables: long(1000)}, "at most"},
 		"too many kinds":  {business.QuerySet{Name: "x", FactKinds: long(100)}, "at most"},
@@ -126,4 +128,18 @@ func TestShippedQuerySets_NoCommandTextWithoutRaw(t *testing.T) {
 	for _, name := range []string{"process_command_lines", "startup_items", "scheduled_tasks"} {
 		assert.Contains(t, shippedSet(t, "all").FactKinds, name)
 	}
+}
+
+func TestRiskyTables_NotInShippedOrEffectiveSets(t *testing.T) {
+	riskyOnly := slices.DeleteFunc(osquerymodule.RiskyTables(), func(name string) bool {
+		return slices.Contains(osquerymodule.SafeTables(), name)
+	})
+	require.NotEmpty(t, riskyOnly)
+	for _, set := range ShippedQuerySets() {
+		for _, table := range riskyOnly {
+			assert.NotContains(t, set.Tables, table, set.ID)
+		}
+	}
+	stored := &business.QuerySet{Tables: []string{"curl", "file", "startup_items", "uptime"}}
+	assert.Equal(t, []string{"startup_items", "uptime"}, Effective(stored).Tables)
 }

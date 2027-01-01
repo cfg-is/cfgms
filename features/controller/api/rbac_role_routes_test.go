@@ -280,6 +280,42 @@ func TestRoleRoutes_BuiltInRolesCannotBeWritten(t *testing.T) {
 	}
 }
 
+// The query limit is the one thing of a default tenant role that can change. A system role,
+// which every tenant shares, keeps its limit too.
+func TestRoleRoutes_TheLimitOfADefaultTenantRoleCanChange(t *testing.T) {
+	server := accountSubjectServer(t)
+	caller := roleCaller(asMSPA)
+	setLimit := func(id string) *httptest.ResponseRecorder {
+		return routeCall(t, server, caller, http.MethodPut, rolesPath+"/"+id+"/query-limit",
+			map[string]any{"query_limit": 120}, "rbac:update-role")
+	}
+
+	id := asMSPA + ".tenant.agent"
+	before := getVia[RoleInfo](t, server, caller, rolesPath+"/"+id)
+	rec := setLimit(id)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	want := before
+	want.QueryLimit = 120
+	want.UpdatedAt = getVia[RoleInfo](t, server, caller, rolesPath+"/"+id).UpdatedAt
+	assert.Equal(t, want, getVia[RoleInfo](t, server, caller, rolesPath+"/"+id))
+
+	rec = routeCall(t, server, caller, http.MethodPut, rolesPath+"/"+id+"/query-set",
+		map[string]any{"query_set_id": "minimal-technician"}, "rbac:update-role")
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "VALIDATION_ERROR", errorCode(t, rec))
+	assert.Equal(t, before.QuerySetID, getVia[RoleInfo](t, server, caller, rolesPath+"/"+id).QuerySetID)
+
+	system := getVia[RoleInfo](t, server, caller, rolesPath+"/steward.service")
+	rec = setLimit("steward.service")
+	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+	assert.Equal(t, "SYSTEM_ROLE_IMMUTABLE", errorCode(t, rec))
+	assert.Equal(t, system, getVia[RoleInfo](t, server, caller, rolesPath+"/steward.service"))
+
+	rec = setLimit("a:b")
+	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	assert.Equal(t, "VALIDATION_ERROR", errorCode(t, rec))
+}
+
 func TestRoleRoutes_PermissionLimitHoldsForAnyKeyCase(t *testing.T) {
 	server := roleRoutesServer(t)
 	many := make([]string, maxRolePermissions+1)
