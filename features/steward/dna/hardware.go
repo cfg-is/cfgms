@@ -4,8 +4,10 @@ package dna
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
+	"time"
 )
 
 // HardwareCollector defines the interface for platform-specific hardware collection
@@ -21,6 +23,9 @@ type HardwareCollector interface {
 
 	// CollectMotherboard gathers motherboard and system information
 	CollectMotherboard(ctx context.Context, attributes map[string]string) error
+
+	// CollectBootTime returns the boot instant that the kernel holds.
+	CollectBootTime(ctx context.Context) (time.Time, error)
 }
 
 // NewHardwareCollector creates a platform-specific hardware collector.
@@ -59,6 +64,11 @@ func (g *GenericHardwareCollector) CollectMotherboard(_ context.Context, attribu
 	// Generic motherboard collection - limited without platform-specific APIs
 	attributes["system_info"] = "generic_collector_limited"
 	return nil
+}
+
+// CollectBootTime fails: there is no portable source of the boot instant.
+func (g *GenericHardwareCollector) CollectBootTime(context.Context) (time.Time, error) {
+	return time.Time{}, errors.New("boot time is not available on this platform")
 }
 
 // Platform-specific collector types (implementations in separate files)

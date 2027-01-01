@@ -651,3 +651,33 @@ func TestDecodeCanonicalFragment_OversizedInputRejected(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "exceeds maximum")
 }
+
+// host:os keeps boot_time, which is a stored fact although its name matches an
+// ephemeral suffix. No other key and no other fragment is exempt.
+func TestCanonicalizeFragment_HostOSKeepsBootTime(t *testing.T) {
+	encode := func(fragmentID, bootTime string) []byte {
+		b, err := CanonicalizeFragment(fragmentID, "gatherer", MapState(map[string]interface{}{
+			"hostname":   "host-1",
+			"boot_time":  bootTime,
+			"Boot_Time":  bootTime,
+			"created_at": bootTime,
+			"login_time": bootTime,
+		}))
+		require.NoError(t, err)
+		return b
+	}
+	decode := func(b []byte) map[string]interface{} {
+		m, err := DecodeCanonicalFragment(b)
+		require.NoError(t, err)
+		return m
+	}
+
+	first := encode("host:os", "2026-03-01T10:00:00Z")
+	assert.Equal(t, map[string]interface{}{"hostname": "host-1", "boot_time": "2026-03-01T10:00:00Z"}, decode(first))
+	assert.NotEqual(t, first, encode("host:os", "2026-03-02T10:00:00Z"))
+
+	for _, fragmentID := range []string{"host:bios", "file:/etc/x", ""} {
+		other := encode(fragmentID, "2026-03-01T10:00:00Z")
+		assert.Equal(t, map[string]interface{}{"hostname": "host-1"}, decode(other), fragmentID)
+	}
+}
