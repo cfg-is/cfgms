@@ -100,7 +100,7 @@ const (
 func (q Question) judge(kind FactKind, row map[string]string) verdict {
 	result := passes
 	for _, filter := range q.Filters {
-		switch filter.judge(row[filter.Column], kind.order(filter.Column) == OrderVersion) {
+		switch filter.judge(row[filter.Column], kind.order(filter.Column)) {
 		case fails:
 			return fails
 		case undecided:
@@ -129,31 +129,40 @@ func (q Question) rowJudge() rowJudge {
 	}
 }
 
-func (f Filter) judge(cell string, version bool) verdict {
-	comparable := isNumber
-	if version {
-		comparable = isVersion
+func (f Filter) judge(cell string, order ColumnOrder) verdict {
+	holds, decided := false, true
+	if f.Op.numeric() {
+		var sign int
+		sign, decided = compareCells(cell, f.Value, order)
+		holds = f.Op == OpGreater && sign > 0 || f.Op == OpLess && sign < 0
+	} else {
+		holds = f.holdsText(cell)
 	}
-	if f.Op.numeric() && !comparable(cell) {
+	switch {
+	case !decided:
 		return undecided
-	}
-	if f.holds(cell, version) {
+	case holds:
 		return passes
 	}
 	return fails
 }
 
-// holds compares a cell that the filter can decide.
-func (f Filter) holds(cell string, version bool) bool {
-	if f.Op.numeric() {
-		order := 0
-		if version {
-			order = compareVersions(cell, f.Value)
-		} else {
-			order = cmp.Compare(number(cell), number(f.Value))
-		}
-		return f.Op == OpGreater && order > 0 || f.Op == OpLess && order < 0
+// compareCells returns -1, 0 or 1 for a cell and the value of a valid filter with greater
+// or less, and false when the order cannot decide.
+func compareCells(cell, value string, order ColumnOrder) (int, bool) {
+	switch {
+	case order == OrderVersion && isVersion(cell):
+		return compareVersions(cell, value), true
+	case order == OrderRelease && isRelease(cell):
+		return compareReleases(cell, value)
+	case order == OrderNumber && isNumber(cell):
+		return cmp.Compare(number(cell), number(value)), true
 	}
+	return 0, false
+}
+
+// holdsText compares a cell with one of the operators on text.
+func (f Filter) holdsText(cell string) bool {
 	cell, value := lowerASCII(cell), lowerASCII(f.Value)
 	switch f.Op {
 	case OpEquals:

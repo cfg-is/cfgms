@@ -28,7 +28,7 @@ export interface FactKind {
   description: string
   source: string
   columns: string[]
-  /** 'number' or 'version' by column name; a text column has no entry. */
+  /** 'number', 'version' or 'release' by column name; a text column has no entry. */
   orders: Map<string, string>
 }
 
@@ -118,7 +118,7 @@ export function parseKinds(data: unknown): Kinds {
       source: str(k.source),
       columns: strings(list(k.columns).map((c) => record(c).name)),
       orders: new Map(
-        orders.filter((c) => c.order === 'number' || c.order === 'version').map((c) => [str(c.name), str(c.order)]),
+        orders.filter((c) => ['number', 'version', 'release'].includes(str(c.order))).map((c) => [str(c.name), str(c.order)]),
       ),
     }
   })

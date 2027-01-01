@@ -13,7 +13,9 @@ import (
 	"github.com/stretchr/testify/require"
 
 	common "github.com/cfgis/cfgms/api/proto/common"
+	stewarddna "github.com/cfgis/cfgms/features/steward/dna"
 	pkgdna "github.com/cfgis/cfgms/pkg/dna"
+	"github.com/cfgis/cfgms/pkg/entitygraph/types"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
@@ -88,6 +90,99 @@ func TestVersions_LiveAndStoredCompareTheSame(t *testing.T) {
 				assert.Equal(t, []string{"name", "version", "publisher"}, answer.Rows.Columns, source)
 			}
 		})
+	}
+}
+
+// releaseCases are versions of operating systems and kernels, each compared with a value:
+// -1, 0 or 1, or uncertain.
+const uncertain = 2
+
+var releaseCases = []struct {
+	cell, value string
+	want        int
+}{
+	{"13 (trixie)", "12", 1},
+	{"13 (trixie)", "13", uncertain},
+	{"13 (trixie)", "13.1", uncertain},
+	{"13 (trixie)", "13 (trixie)", 0},
+	{"13 (trixie)", "14", -1},
+	{"24.04.1 LTS (Noble Numbat)", "22.04", 1},
+	{"24.04.1 LTS (Noble Numbat)", "24.04", 1},
+	{"24.04.1 LTS (Noble Numbat)", "24.04.1", uncertain},
+	{"24.04.1 LTS (Noble Numbat)", "24.04.2", -1},
+	{"24.04 LTS", "24.04.0", uncertain},
+	{"9.4 (Plow)", "9", 1},
+	{"9.4 (Plow)", "9.10", -1},
+	{"15-SP5", "15.3", uncertain},
+	{"15-SP5", "15.0", uncertain},
+	{"15-SP5", "12.5", 1},
+	{"6.1.0-18-amd64", "6.6", -1},
+	{"6.1.0-18-amd64", "6.1", uncertain},
+	{"6.18.58.1-microsoft-standard-WSL2", "6.6", 1},
+	{"6.18.58.1-microsoft-standard-WSL2", "6.18.59", -1},
+	{"5.14.0-427.el9", "5.14.0-503", uncertain},
+	{"5.14.0-427.el9", "5.15.0-100", -1},
+	{"5.14", "5.14.0-503", uncertain},
+	{"5.14", "5.14.1-503", -1},
+	{"5.4.0+", "5.3", 1},
+	{"6.6_custom", "7", -1},
+	{"10.0.19045", "10.0.22000", -1},
+	{"10.0.19045", "10.0.19045.0", 0},
+	{"10.0.19045", "10", 1},
+	{"2023", "2", 1},
+	{"1:2.3", "1", uncertain},
+	{"trixie/sid", "13", uncertain},
+	{"13rc1", "12", uncertain},
+	{"13.", "12", uncertain},
+	{"5.14.0.el9", "5", uncertain},
+	{" 13", "12", uncertain},
+	{"", "12", uncertain},
+	{strings.Repeat("9", 19) + " (x)", "12", uncertain},
+}
+
+// The stored version and kernel version of a device for both operators, in the answer with
+// their whole text.
+func TestReleases_StoredVersionsOfAnOperatingSystem(t *testing.T) {
+	for _, tc := range releaseCases {
+		for _, attribute := range []string{"os_version", "kernel_version"} {
+			fragments, _, err := stewarddna.PartitionHostFacts(
+				map[string]string{"os": "linux", "hostname": "host-1", attribute: tc.cell}, types.DefaultTaxonomy(), nil)
+			require.NoError(t, err)
+			source := &StoredSource{DNA: &common.DNA{Fragments: fragments}}
+			column := strings.TrimPrefix(attribute, "os_")
+			for op, holds := range map[Operator]bool{OpGreater: tc.want == 1, OpLess: tc.want == -1} {
+				question, err := NewQuestion("os", []Filter{{column, op, tc.value}})
+				require.NoError(t, err)
+				var device DeviceAnswer
+				device.SetStored(question, source, question.NewBudget())
+				name := strings.Join([]string{column, tc.cell, string(op), tc.value}, " ")
+				require.Equal(t, DeviceAnswered, device.Outcome, name)
+				if holds {
+					require.Len(t, device.Rows.Rows, 1, name)
+					assert.Contains(t, device.Rows.Rows[0], tc.cell, name)
+				} else {
+					assert.Empty(t, device.Rows.Rows, name)
+				}
+				assert.Equal(t, tc.want == uncertain, device.NotCompared == 1, name)
+			}
+		}
+	}
+}
+
+// The query of a live kind does not know the order of these versions.
+func TestReleases_NoLiveKindHasTheOrder(t *testing.T) {
+	for _, kind := range FactKinds() {
+		for _, column := range kind.Columns {
+			assert.False(t, column.Order == OrderRelease && kind.Source != FactStored, "%s.%s", kind.Name, column.Name)
+		}
+	}
+}
+
+func TestReleases_InAFilter(t *testing.T) {
+	for _, value := range []string{"", "1:2.3", "trixie", "13rc1", "13.", ".5", "-1", strings.Repeat("9", 19)} {
+		_, err := NewQuestion("os", []Filter{{"version", OpLess, value}})
+		var refused *QuestionError
+		require.ErrorAs(t, err, &refused, value)
 	}
 }
 

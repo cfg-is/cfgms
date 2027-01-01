@@ -986,7 +986,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `greater` and `less` in a question about the fleet compare versions part by part (Epic #6542): 1.10
   is greater than 1.9, and 159.0.4402.78 is less than 160. They take only columns of numbers or
   versions. The answer, `cfg query` and the web page say for each device how many rows could not be
-  compared, for example a package version with letters.
+  compared, for example a package version with letters. In the kind `os` they also compare a version
+  with more text after its numbers, when the numbers decide: `13 (trixie)` is greater than `12`, and the
+  kernel `6.1.0-18-amd64` is less than `6.6`.
 - The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
   the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
