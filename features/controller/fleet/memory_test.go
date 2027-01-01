@@ -549,6 +549,43 @@ func TestMemoryQuery_Resolve_StewardWithUnreadDNA(t *testing.T) {
 	}
 }
 
+// Issue #7477: a steward whose controller tags cannot be read is undecided when its tags decide
+// the filter: the other terms match, and the tags of its DNA do not match already.
+func TestMemoryQuery_Resolve_StewardWithUnreadTags(t *testing.T) {
+	unread := testSteward("unread", "client-1", "active", map[string]string{"os": "linux", "tags": "dna-tag"})
+	unread.TagsUnread = true
+	both := testSteward("both", "client-1", "active", nil)
+	both.DNAUnread, both.TagsUnread = true, true
+	q := newQuery(unread, both, testSteward("read", "client-1", "active", map[string]string{"os": "linux", "tags": "web"}))
+
+	for name, tc := range map[string]struct {
+		filter               Filter
+		selected, notDecided []string
+	}{
+		"no term on a tag":             {Filter{OS: "linux"}, []string{"unread", "read"}, []string{"both"}},
+		"a tag":                        {Filter{Tags: []string{"web"}}, []string{"read"}, []string{"unread", "both"}},
+		"a tag of the DNA":             {Filter{Tags: []string{"dna-tag"}}, []string{"unread"}, []string{"both"}},
+		"a tag of the DNA and another": {Filter{Tags: []string{"dna-tag", "web"}}, nil, []string{"unread", "both"}},
+		"the tags attribute":           {Filter{DNAAttributes: map[string]string{"tags": "dna-tag"}}, nil, []string{"unread", "both"}},
+		"another term does not match":  {Filter{OS: "windows", Tags: []string{"web"}}, nil, []string{"both"}},
+		"another attribute does not":   {Filter{DNAAttributes: map[string]string{"tags": "web", "site": "x"}}, nil, []string{"both"}},
+		"another tenant":               {Filter{TenantID: "client-2", Tags: []string{"web"}}, nil, nil},
+		"another ID":                   {Filter{IDs: []string{"read"}, Tags: []string{"web"}}, []string{"read"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := len(tc.filter.DNAAttributes)
+			selection, err := q.Resolve(context.Background(), tc.filter)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.selected, resultIDs(selection.Stewards))
+			assert.ElementsMatch(t, tc.notDecided, resultIDs(selection.Undecided))
+			for _, st := range selection.Undecided {
+				assert.True(t, st.TagsUnread)
+			}
+			assert.Len(t, tc.filter.DNAAttributes, before, "the filter of the caller is not changed")
+		})
+	}
+}
+
 // recordedProvider is a staticProvider that knows whether the records could be read.
 type recordedProvider struct {
 	staticProvider

@@ -120,6 +120,10 @@ type Tagged struct {
 	Unreadable bool
 }
 
+// TagsUnknown reports that the tags of the entry cannot be decoded. They are known when only
+// the time of the change cannot be.
+func (t Tagged) TagsUnknown() bool { return t.Unreadable && t.Tags == nil }
+
 // TaggedFor returns the tag entry of each of the stewards that has one. An entry
 // that cannot be decoded is marked Unreadable and does not hide the others.
 func (s *Store) TaggedFor(ctx context.Context, stewardIDs []string) (map[string]Tagged, error) {
