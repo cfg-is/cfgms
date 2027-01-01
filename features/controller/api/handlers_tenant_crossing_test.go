@@ -356,7 +356,7 @@ func TestEmptyCallerTenant_NoRootScopeMarker_RetainsUnscopedAccess(t *testing.T)
 func TestExtractAdminPrincipal_RootScopeMarker(t *testing.T) {
 	server := setupTestServer(t)
 
-	ordinaryAdminCert := makeSelfSignedAdminCert(t)
+	ordinaryAdminCert := makeSelfSignedAdminCert(t, server)
 	ordinaryReq := requestWithTLSCert(http.MethodGet, "/api/v1/tenants/x", ordinaryAdminCert)
 	ordinaryPrincipal := server.extractAdminPrincipal(ordinaryReq)
 	require.NotNil(t, ordinaryPrincipal)

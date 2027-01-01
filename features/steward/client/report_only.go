@@ -281,14 +281,18 @@ const tamperLockedMessage = "controller reports this host locked"
 // is the health reason reported on every heartbeat. It is idempotent and one-way:
 // leaving report-only takes a new client.
 func (c *TransportClient) EnterReportOnly(code, message string) {
-	if !c.reportOnly.CompareAndSwap(false, true) {
-		return
-	}
-	// The control connection stays open, so the live query stream must be ended.
-	queriesEnded := c.cancelOsqueryStream()
-	c.SetHealthReason(ReportOnlyReasonComponent, code, message)
+	// Stop persisting reports: the swap below puts in a memory-only queue.
+	memoryQueue, queueErr := NewOfflineQueue(OfflineQueueConfig{Logger: c.logger})
 
 	c.mu.Lock()
+	// In one step with the swap of the queue: a drain sees both or none.
+	if !c.reportOnly.CompareAndSwap(false, true) {
+		c.mu.Unlock()
+		return
+	}
+	if queueErr == nil {
+		c.offlineQueue = memoryQueue
+	}
 	cp := c.controlPlane
 	c.dnaCollector = hostFactsOnly(c.dnaCollector)
 	exec := c.configExecutor
@@ -296,12 +300,10 @@ func (c *TransportClient) EnterReportOnly(code, message string) {
 	c.dataPlaneSession = nil
 	c.mu.Unlock()
 
-	// Stop persisting reports: swap in a memory-only queue.
-	if q, err := NewOfflineQueue(OfflineQueueConfig{Logger: c.logger}); err == nil {
-		c.mu.Lock()
-		c.offlineQueue = q
-		c.mu.Unlock()
-	}
+	// The control connection stays open, so the live query stream must be ended.
+	queriesEnded := c.cancelOsqueryStream()
+	c.SetHealthReason(ReportOnlyReasonComponent, code, message)
+
 	if ic, ok := cp.(controlplaneInterfaces.InboundController); ok {
 		ic.SetReportOnly(true)
 	}

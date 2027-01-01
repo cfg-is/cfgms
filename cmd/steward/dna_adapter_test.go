@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -538,29 +539,33 @@ func TestDNACollectorAdapter_PassesBackgroundRunsOn(t *testing.T) {
 		"host facts only": func(a *dnaCollectorAdapter) client.DNACollector { return a.HostFactsOnly() },
 	} {
 		t.Run(name, func(t *testing.T) {
-			logger := logging.NewNoopLogger()
-			adapter := &dnaCollectorAdapter{logger: logger,
-				collector: newSnapshotDNACollector(t, logger, dna.WithSlowCollectionInterval(time.Nanosecond))}
-			t.Cleanup(adapter.stop)
-			runs, ok := narrow(adapter).(backgroundRuns)
-			require.True(t, ok, "the fact sender follows the background runs")
+			// The second run is due by the clock, and the real clock of Windows can
+			// stand still between two calls.
+			synctest.Test(t, func(t *testing.T) {
+				logger := logging.NewNoopLogger()
+				adapter := &dnaCollectorAdapter{logger: logger, collector: newSnapshotDNACollector(t, logger, dna.WithPDCEmulatorResolver(nil))}
+				t.Cleanup(adapter.stop)
+				runs, ok := narrow(adapter).(backgroundRuns)
+				require.True(t, ok, "the fact sender follows the background runs")
 
-			ended, running, next := runs.BackgroundRuns()
-			require.Zero(t, ended)
-			require.False(t, running)
-			runs.StartBackgroundRun(time.Now())
-			_, running, _ = runs.BackgroundRuns()
-			require.False(t, running, "no run before the first collection")
+				ended, running, next := runs.BackgroundRuns()
+				require.Zero(t, ended)
+				require.False(t, running)
+				runs.StartBackgroundRun(time.Now())
+				_, running, _ = runs.BackgroundRuns()
+				require.False(t, running, "no run before the first collection")
 
-			narrow(adapter).CollectFragments(context.Background())
-			awaitRun(t, next)
-			ended, _, next = runs.BackgroundRuns()
-			require.EqualValues(t, 1, ended)
+				narrow(adapter).CollectFragments(context.Background())
+				awaitRun(t, next)
+				ended, _, next = runs.BackgroundRuns()
+				require.EqualValues(t, 1, ended)
 
-			runs.StartBackgroundRun(time.Now())
-			awaitRun(t, next)
-			ended, _, _ = runs.BackgroundRuns()
-			assert.EqualValues(t, 2, ended)
+				time.Sleep(dna.DefaultSlowCollectionInterval)
+				runs.StartBackgroundRun(time.Now())
+				awaitRun(t, next)
+				ended, _, _ = runs.BackgroundRuns()
+				assert.EqualValues(t, 2, ended)
+			})
 		})
 	}
 }

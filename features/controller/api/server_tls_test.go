@@ -112,6 +112,7 @@ func TestSetupLegacyTLS_ConfigFileRelativeCertPath_CWDIndependent(t *testing.T) 
 
 	// Run from a directory that contains no config and no certs.
 	otherDir := t.TempDir()
+	requireSequential(t)
 	origWD, err := os.Getwd()
 	require.NoError(t, err)
 	require.NoError(t, os.Chdir(otherDir))
@@ -149,6 +150,7 @@ func TestSetupLegacyTLS_CWDIndependent(t *testing.T) {
 
 	// Move CWD to a directory that has no cert files.
 	otherDir := t.TempDir()
+	requireSequential(t)
 	origWD, err := os.Getwd()
 	require.NoError(t, err)
 	require.NoError(t, os.Chdir(otherDir))

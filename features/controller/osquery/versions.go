@@ -18,7 +18,8 @@ import (
 // A column with OrderRelease, the version of an operating system or a kernel, also takes a
 // version with text after it, such as "13 (trixie)" or 5.14.0-427.el9. Its numbers decide
 // where both texts have a number and the two differ. Where the numbers of a text end
-// before that, its text could decide, so the two are in no order.
+// before that, its text could decide, so the two are in no order. Nor is a Windows that
+// did not report its update revision in an order with a revision of the same build.
 
 // maxPartDigits bounds one number of a version, so that it fits 64 bits.
 const maxPartDigits = 18
@@ -60,14 +61,24 @@ func isRelease(text string) bool {
 	return ok
 }
 
-// compareReleases returns -1, 0 or 1 for two texts that isRelease accepts, and false when
-// they are in no order that is certain.
-func compareReleases(a, b string) (int, bool) {
-	if a == b {
+// lacksRevision reports that the text is a version of Windows that ends in the build, such
+// as 10.0.26200: the device could not read its update revision or has an older steward.
+func lacksRevision(text string) bool {
+	build, windows := strings.CutPrefix(text, "10.0.")
+	return windows && len(build) == 5 && allDigits(build)
+}
+
+// compareReleases returns -1, 0 or 1 for a cell and the value of a filter, two texts that
+// isRelease accepts, and false when they are in no order that is certain.
+func compareReleases(cell, value string) (int, bool) {
+	if cell == value {
 		return 0, true
 	}
-	left, leftMore, _ := splitRelease(a)
-	right, rightMore, _ := splitRelease(b)
+	if lacksRevision(cell) && strings.HasPrefix(value, cell+".") {
+		return 0, false
+	}
+	left, leftMore, _ := splitRelease(cell)
+	right, rightMore, _ := splitRelease(value)
 	order := 0
 	for order == 0 && left != "" && right != "" {
 		var x, y string
