@@ -193,6 +193,11 @@ func (f *controlCharFleetQuery) Search(_ context.Context, _ fleet.Filter) ([]fle
 	return nil, f.err
 }
 
+func (f *controlCharFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := f.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
+}
+
 func (f *controlCharFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error) {
 	return 0, f.err
 }
@@ -492,6 +497,10 @@ type fleetTestStewardProvider struct {
 
 func (p *fleetTestStewardProvider) GetAllStewards() []fleet.StewardData {
 	return p.stewards
+}
+
+func (p *fleetTestStewardProvider) GetStewardsWithRecordedTenant(context.Context) ([]fleet.StewardData, error) {
+	return p.stewards, nil
 }
 
 func makeSeedSteward(id, hostname, os, arch string, tags string) fleet.StewardData {

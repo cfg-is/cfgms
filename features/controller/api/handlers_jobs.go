@@ -181,7 +181,7 @@ func (s *Server) resolveJobTargets(w http.ResponseWriter, r *http.Request, rawSe
 		return nil, false
 	}
 
-	results, err := s.fleetQuery.Search(r.Context(), filter)
+	results, err := s.searchFleetForAction(w, r, filter, "POST /api/v1/jobs")
 	if err != nil {
 		s.logger.Error("Fleet query failed during job creation", "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")

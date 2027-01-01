@@ -312,7 +312,7 @@ func (s *Server) scopeDispatchSelector(w http.ResponseWriter, r *http.Request, e
 // stewards that can never receive an upgrade (fleet.Reachable) and applies the
 // per-steward tenant decision.
 func (s *Server) resolveDispatchStewards(w http.ResponseWriter, r *http.Request, filter fleet.Filter) ([]fleet.StewardResult, bool) {
-	stewards, err := s.fleetQuery.Search(r.Context(), filter)
+	stewards, err := s.searchFleetForAction(w, r, filter, "POST /api/v1/stewards/upgrade")
 	if err != nil {
 		s.logger.Error("Fleet query failed during upgrade dispatch", "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Fleet query failed", "FLEET_QUERY_ERROR")

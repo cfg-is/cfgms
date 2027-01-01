@@ -90,7 +90,7 @@ func (rs *repairSteward) complete(req RefreshCompleteRequest) *httptest.Response
 	r.RemoteAddr = "192.0.2.77:40001"
 	r = mux.SetURLVars(r, map[string]string{"device_id": rs.oldKS.DeviceID()})
 	rec := httptest.NewRecorder()
-	rs.env.server.handleRefreshComplete(rec, r)
+	rs.env.handler(rs.env.server.handleRefreshComplete)(rec, r)
 	return rec
 }
 

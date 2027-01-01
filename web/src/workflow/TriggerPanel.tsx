@@ -114,10 +114,15 @@ function attentionMarkers(t: TriggerItem): { key: string; text: string; tone: st
         break
       case 'stopped': {
         // No stopped record: error_handling stopped the schedule, and status_reason says so.
-        const why = t.stopped?.reason ? stoppedSentence(t.stopped) : t.status_reason
+        // When the trigger also cannot run, status_reason says both and shows once, there.
+        const reason = values.includes('cannot_run') ? undefined : t.status_reason
+        const why = t.stopped?.reason ? stoppedSentence(t.stopped) : reason
         markers.push({ key: a, text: why ? `Stopped: ${why}` : 'Stopped', tone: 'crit' })
         break
       }
+      case 'schedule_off':
+        markers.push({ key: a, text: 'Schedule is off: no run starts at its times. To turn it on, edit the trigger.', tone: 'warn' })
+        break
       case 'cannot_run':
         markers.push({ key: a, text: `Does not run: ${t.status_reason ?? 'the controller could not set it up'}`, tone: 'crit' })
         break
@@ -228,6 +233,7 @@ interface TriggerForm {
   description: string
   scheduleExpression: string
   scheduleTimezone: string
+  scheduleOn: boolean
   webhookPath: string
   workflowVersion: string
 }
@@ -240,6 +246,7 @@ function defaultForm(workflowName = ''): TriggerForm {
     description: '',
     scheduleExpression: '',
     scheduleTimezone: '',
+    scheduleOn: true,
     webhookPath: '',
     workflowVersion: '',
   }
@@ -258,6 +265,7 @@ export default function TriggerPanel({
     options: tenantOptions ?? [],
     available: tenantOptions !== undefined && tenantsError === null && !rootOnly,
     loading: tenantOptions !== undefined && tenantsError === null && !rootOnly && tenantsLoading,
+    failed: tenantsError !== null,
   }
   const [formSA, setFormSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
   const [claimSA, setClaimSA] = useState<ScopeAuthority>(DEFAULT_SCOPE_AUTHORITY)
@@ -418,14 +426,15 @@ export default function TriggerPanel({
       addScopeAndAuthority(body, sa.scope, sa.authority)
 
       // An update replaces the trigger: the stored schedule and webhook go back whole
-      // (authentication, allowed IPs, methods, validation, rate limit and enabled as stored),
-      // with only the expression, time zone or path the form edits; the stored inputs go back
-      // unchanged. Only a new schedule or webhook is enabled by default.
+      // (authentication, allowed IPs, methods, validation, rate limit and a webhook's enabled as
+      // stored), with only the fields the form edits; the stored inputs go back unchanged. A new
+      // webhook is enabled.
       if (form.type === 'schedule' && form.scheduleExpression.trim()) {
         const cron = form.scheduleExpression.trim()
         // An empty time zone is left out: the controller then reads the schedule in UTC.
         body.schedule = {
-          ...(stored.schedule ?? { enabled: true }),
+          ...stored.schedule,
+          enabled: form.scheduleOn,
           cron_expression: cron,
           timezone: form.scheduleTimezone.trim() || undefined,
         }
@@ -545,6 +554,7 @@ export default function TriggerPanel({
         description: String(trigger.description ?? ''),
         scheduleExpression: String(sched?.cron_expression ?? ''),
         scheduleTimezone: String(sched?.timezone ?? ''),
+        scheduleOn: sched?.enabled !== false,
         webhookPath: String(wh?.path ?? ''),
         workflowVersion:
           typeof trigger.workflow_version === 'string' ? trigger.workflow_version : '',
@@ -755,6 +765,17 @@ export default function TriggerPanel({
                     data-testid="trigger-schedule-timezone-input"
                   />
                 </div>
+                <div className="wf-form-field">
+                  <label>
+                    <input
+                      type="checkbox"
+                      checked={form.scheduleOn}
+                      onChange={(e) => setField('scheduleOn', e.target.checked)}
+                      data-testid="trigger-schedule-on"
+                    />{' '}
+                    Schedule is on (start a run at its times)
+                  </label>
+                </div>
               </>
             )}
             {form.type === 'webhook' && (
@@ -956,54 +977,56 @@ export default function TriggerPanel({
           )}
         </div>
       ) : (
-        <table className="tbl" data-testid="trigger-table">
-          <thead>
-            <tr>
-              <th>Name</th>
-              <th>Type</th>
-              <th>Workflow</th>
-              <th>Version</th>
-              <th>Owner</th>
-              <th>Runs in</th>
-              <th>Runs as</th>
-              <th>Status</th>
-              <th>Last fire</th>
-              <th>Actions</th>
-              <th className="c-spacer" aria-hidden="true" />
-            </tr>
-          </thead>
-          <tbody>
-            {triggers.map((t) => (
-              <TriggerRow
-                key={t.id}
-                trigger={t}
-                isToggling={togglingId === t.id}
-                isRunning={runningId !== null}
-                onClaim={() => openClaim(t)}
-                onOpenRuns={(id) => {
-                  setOpenRun(null)
-                  setFanout({ id, workflowName: t.workflow_name ?? '' })
-                }}
-                onRun={() => {
-                  setRunResult(null)
-                  setConfirmRun(t)
-                }}
-                onDelete={(id, name) => {
-                  setDeleteError(null)
-                  setDeletingId(id)
-                  setDeletingName(name)
-                }}
-                onEdit={(id) => {
-                  setFormError(null)
-                  void handleOpenEdit(id)
-                }}
-                onToggle={(id, enable) => {
-                  void handleToggle(id, enable)
-                }}
-              />
-            ))}
-          </tbody>
-        </table>
+        <div className="wf-table-scroll">
+          <table className="tbl" data-testid="trigger-table">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Type</th>
+                <th>Workflow</th>
+                <th>Version</th>
+                <th>Owner</th>
+                <th>Runs in</th>
+                <th>Runs as</th>
+                <th>Status</th>
+                <th>Last fire</th>
+                <th>Actions</th>
+                <th className="c-spacer" aria-hidden="true" />
+              </tr>
+            </thead>
+            <tbody>
+              {triggers.map((t) => (
+                <TriggerRow
+                  key={t.id}
+                  trigger={t}
+                  isToggling={togglingId === t.id}
+                  isRunning={runningId !== null}
+                  onClaim={() => openClaim(t)}
+                  onOpenRuns={(id) => {
+                    setOpenRun(null)
+                    setFanout({ id, workflowName: t.workflow_name ?? '' })
+                  }}
+                  onRun={() => {
+                    setRunResult(null)
+                    setConfirmRun(t)
+                  }}
+                  onDelete={(id, name) => {
+                    setDeleteError(null)
+                    setDeletingId(id)
+                    setDeletingName(name)
+                  }}
+                  onEdit={(id) => {
+                    setFormError(null)
+                    void handleOpenEdit(id)
+                  }}
+                  onToggle={(id, enable) => {
+                    void handleToggle(id, enable)
+                  }}
+                />
+              ))}
+            </tbody>
+          </table>
+        </div>
       )}
 
       {deletingId !== null && (
@@ -1320,7 +1343,7 @@ function TriggerRow({
           {authorityWords(trigger.authority)}
         </span>
       </td>
-      <td>
+      <td className="wf-trigger-status">
         <div className="wf-trigger-attention">
           <span className={`pill ${triggerStatusTone(trigger.status)}`}>
             <span className="dot" />

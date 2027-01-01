@@ -3,8 +3,9 @@
 package server
 
 import (
+	"context"
+	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -16,7 +17,9 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/initialization"
+	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/pkg/cert"
+	dataplaneGRPC "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces"
 )
@@ -29,12 +32,11 @@ import (
 // at test time by the real code (cert.NewManager, initialization.Run and the
 // signing-identity bootstrap of New), and every test gets its own copy of the
 // files: its own CA directory, certificate store, signing cursor and revocation
-// state. The template's config-signing key is copied into the secrets
-// repository the test uses (by default the binary-wide one TestMain provisions);
-// a test that rotates or revokes signing material makes a new serial or changes
-// its own copies, never the shared key. A test that must prove two controllers
-// hold different CA keys creates its own CA instead. No helper here changes the
-// environment, so tests that use them may run in parallel.
+// state. The template's config-signing key is copied into the secrets repository
+// below the controller's own data directory. A test that must prove two
+// controllers hold different CA keys creates its own CA instead. Only
+// provisionControllerBaseDir, which TestMain calls before any test, changes the
+// environment, so tests that use the other helpers may run in parallel.
 
 // controllerTemplateBase holds every template of this test binary. TestMain
 // removes it after the run.
@@ -51,11 +53,17 @@ func controllerTemplateBaseDir() (string, error) {
 	return controllerTemplateBase.dir, controllerTemplateBase.err
 }
 
-func controllerTemplateDir(t *testing.T) string {
-	t.Helper()
-	dir, err := controllerTemplateBaseDir()
-	require.NoError(t, err, "create controller template directory")
-	return dir
+// provisionControllerBaseDir points ProgramData below the template directory and
+// creates initialization.ControllerBaseDir() there. Called by TestMain only.
+func provisionControllerBaseDir() error {
+	base, err := controllerTemplateBaseDir()
+	if err != nil {
+		return err
+	}
+	if err := os.Setenv("ProgramData", filepath.Join(base, "programdata")); err != nil {
+		return err
+	}
+	return os.MkdirAll(initialization.ControllerBaseDir(), 0o700)
 }
 
 // removeControllerTemplates deletes the templates. Called by TestMain.
@@ -65,99 +73,23 @@ func removeControllerTemplates() {
 	}
 }
 
-// controllerTemplate is one generated controller state: the files under root
-// and the secrets repository that holds its config-signing key.
-type controllerTemplate struct {
-	root    string
-	secrets string
-
-	mu          sync.Mutex
-	installedIn map[string]bool // secrets repositories that already hold the key
-}
-
-// controllerTemplates caches the initializeControllerForTest templates by name.
-// Each is built on first use, inside the test that asks for it; the build sets
-// environment variables, so those tests cannot run in parallel.
+// controllerTemplates caches the initializeControllerForTest templates by name,
+// each the directory whose files make up the template. Each is built on first
+// use, inside the test that asks for it.
 var controllerTemplates = struct {
 	mu    sync.Mutex
-	built map[string]*controllerTemplate
-}{built: map[string]*controllerTemplate{}}
+	built map[string]string
+}{built: map[string]string{}}
 
-// controllerTemplateFor returns the initializeControllerForTest template called
-// name, building it with build the first time. build receives a fresh directory
-// of its own and returns the root whose files make up the template. It runs
-// while CFGMS_SECRETS_REPO_PATH names the template's secrets directory, so the
-// secrets it provisions land there. A failed build fails the test that asked for it; nothing half-built is
-// kept.
-func controllerTemplateFor(t *testing.T, name string, build func(t *testing.T, dir string) (root string)) *controllerTemplate {
-	t.Helper()
-	controllerTemplates.mu.Lock()
-	defer controllerTemplates.mu.Unlock()
-	if tmpl, ok := controllerTemplates.built[name]; ok {
-		return tmpl
-	}
-
-	dir, err := os.MkdirTemp(controllerTemplateDir(t), name+"-")
-	require.NoError(t, err)
-	secrets := filepath.Join(dir, "secrets")
-	require.NoError(t, os.MkdirAll(secrets, 0o700))
-
-	// The calling test gets its own value back as soon as the build is done.
-	testRepo := os.Getenv("CFGMS_SECRETS_REPO_PATH")
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", secrets)
-	failedBefore := t.Failed()
-	root := build(t, filepath.Join(dir, "build"))
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", testRepo)
-	if !failedBefore && t.Failed() {
-		t.FailNow()
-	}
-	tmpl := &controllerTemplate{root: root, secrets: secrets, installedIn: map[string]bool{}}
-	controllerTemplates.built[name] = tmpl
-	return tmpl
-}
-
-// install copies the template's files into root and its secrets into the
-// secrets repository CFGMS_SECRETS_REPO_PATH names, where New looks for the
-// signing key. A test that points CFGMS_SECRETS_REPO_PATH elsewhere must do so
-// before this call.
-func (tmpl *controllerTemplate) install(t *testing.T, root string) {
-	t.Helper()
-	require.NoError(t, copyTemplateTree(tmpl.root, root), "copy controller template")
-	repo := os.Getenv("CFGMS_SECRETS_REPO_PATH")
-	require.NotEmpty(t, repo, "controller template: CFGMS_SECRETS_REPO_PATH is empty, so the signing key has nowhere to go")
-	require.NoError(t, tmpl.installSecrets(repo), "copy controller template secrets")
-}
-
-// installSecrets copies the template's secrets into repo once per repository:
-// every copy of a template carries the same files. copyTemplateTree is not
-// atomic, so a repository that parallel tests read must get its copy before
-// they run, as TestMain does for the preinit template. TestMain installs the preinit
-// template into the binary-wide repository before any test runs, so parallel
-// tests only read that key.
-func (tmpl *controllerTemplate) installSecrets(repo string) error {
-	tmpl.mu.Lock()
-	defer tmpl.mu.Unlock()
-	if tmpl.installedIn[repo] {
-		return nil
-	}
-	if err := copyTemplateTree(tmpl.secrets, repo); err != nil {
-		return err
-	}
-	tmpl.installedIn[repo] = true
-	return nil
-}
+// secretsDirName is the directory below data_dir where a controller keeps its
+// secrets while CFGMS_SECRETS_REPO_PATH is not set. TestMain unsets the variable.
+const secretsDirName = "secrets"
 
 // provisionSigningIdentity runs the certificate steps of New against cfg: it
 // loads the CA and mints the transport certificate and the config-signing
-// identity, whose key goes to the secrets repository CFGMS_SECRETS_REPO_PATH
-// names. A New on a copy of the result adopts that identity instead of minting
-// one.
-func provisionSigningIdentity(t *testing.T, cfg *config.Config) {
-	t.Helper()
-	require.NoError(t, provisionSigningIdentityErr(cfg), "provision template certificates")
-}
-
-func provisionSigningIdentityErr(cfg *config.Config) (err error) {
+// identity, whose key goes to the secrets repository below cfg.DataDir. A New on
+// a copy of the result adopts that identity instead of minting one.
+func provisionSigningIdentity(cfg *config.Config) (err error) {
 	logger := logging.NewNoopLogger()
 	manager, err := loadExistingCertificateManager(cfg, nil, logger)
 	if err != nil {
@@ -203,16 +135,17 @@ func copyTemplateTree(src, dst string) error {
 	})
 }
 
-// preinitTemplate is the controller state PreInitControllerForTest installs.
-// TestMain builds it (buildPreinitTemplate) before any test runs, because the
-// build points CFGMS_SECRETS_REPO_PATH at the template for a moment and a test
-// that changes the environment cannot run in parallel.
-var preinitTemplate *controllerTemplate
+// preinitTemplate is the controller state PreInitControllerForTest and
+// provideDataDirForTest install: root holds the CA, the init marker and the
+// signing cursor, secrets the config-signing key.
+var preinitTemplate struct {
+	root, secrets string
+}
 
 // buildPreinitTemplate creates a CA with cert.NewManager, writes the init
 // marker, and provisions the config-signing identity through New's own
 // certificate steps. Called by TestMain only.
-func buildPreinitTemplate() (err error) {
+func buildPreinitTemplate() error {
 	base, err := controllerTemplateBaseDir()
 	if err != nil {
 		return fmt.Errorf("create controller template directory: %w", err)
@@ -221,29 +154,8 @@ func buildPreinitTemplate() (err error) {
 	if err != nil {
 		return err
 	}
-	secrets := filepath.Join(dir, "secrets")
-	if err := os.MkdirAll(secrets, 0o700); err != nil {
-		return err
-	}
 	root := filepath.Join(dir, "build")
 	caPath := filepath.Join(root, "ca")
-
-	previous, hadPrevious := os.LookupEnv("CFGMS_SECRETS_REPO_PATH")
-	if err := os.Setenv("CFGMS_SECRETS_REPO_PATH", secrets); err != nil {
-		return err
-	}
-	defer func() {
-		var restoreErr error
-		if hadPrevious {
-			restoreErr = os.Setenv("CFGMS_SECRETS_REPO_PATH", previous)
-		} else {
-			restoreErr = os.Unsetenv("CFGMS_SECRETS_REPO_PATH")
-		}
-		if err == nil {
-			err = restoreErr
-		}
-	}()
-
 	if _, err := cert.NewManager(&cert.ManagerConfig{
 		StoragePath: root,
 		CAConfig: &cert.CAConfig{
@@ -257,34 +169,54 @@ func buildPreinitTemplate() (err error) {
 	if err := initialization.CreateLegacyMarker(caPath); err != nil {
 		return fmt.Errorf("write init marker: %w", err)
 	}
-	if err := provisionSigningIdentityErr(&config.Config{
-		Storage:     &config.StorageConfig{Provider: "flatfile", FlatfileRoot: filepath.Join(root, "flatfile")},
+	if err := provisionSigningIdentity(&config.Config{
+		DataDir:     dir,
+		Storage:     &config.StorageConfig{Provider: "flatfile", FlatfileRoot: filepath.Join(dir, "flatfile")},
 		Certificate: &config.CertificateConfig{EnableCertManagement: true, CAPath: caPath},
 	}); err != nil {
 		return fmt.Errorf("provision signing identity: %w", err)
 	}
-	// The template's flatfile store only served the provisioning above.
-	if err := os.RemoveAll(filepath.Join(root, "flatfile")); err != nil {
-		return err
-	}
-	preinitTemplate = &controllerTemplate{root: root, secrets: secrets, installedIn: map[string]bool{}}
+	preinitTemplate.root, preinitTemplate.secrets = root, filepath.Join(dir, secretsDirName)
 	return nil
 }
 
 // PreInitControllerForTest gives certPath an initialized controller CA (the CA,
 // an init marker and a config-signing identity), satisfying the controller's
 // first-run init guard (Story #410). caPath must be certPath/ca, the directory
-// New derives from Certificate.CAPath. The signing key is copied into the
-// secrets repository CFGMS_SECRETS_REPO_PATH names, so a test that points it
-// elsewhere must do so before this call, or New finds a signing cursor whose key
-// it cannot resolve and fails. It does not change the environment, so a test
-// that calls it may run in parallel.
+// New derives from Certificate.CAPath. provideDataDirForTest, which
+// newOnSeededDatabases calls, adds the signing key to the controller's secrets.
 func PreInitControllerForTest(t *testing.T, certPath, caPath string) {
 	t.Helper()
 	require.Equal(t, filepath.Join(certPath, "ca"), filepath.Clean(caPath),
 		"PreInitControllerForTest: the CA directory must be certPath/ca")
-	require.NotNil(t, preinitTemplate, "PreInitControllerForTest: TestMain builds the template")
-	preinitTemplate.install(t, certPath)
+	require.NotEmpty(t, preinitTemplate.root, "PreInitControllerForTest: TestMain builds the template")
+	require.NoError(t, copyTemplateTree(preinitTemplate.root, certPath), "copy controller template")
+}
+
+// provideDataDirForTest gives cfg a data directory when it names none: the
+// directory of its database, or a temporary one without a database. A data
+// directory without secrets gets a secrets repository that holds the signing key
+// of PreInitControllerForTest. Controllers with different data directories so keep
+// their secrets apart.
+func provideDataDirForTest(t *testing.T, cfg *config.Config) {
+	t.Helper()
+	if cfg == nil {
+		return
+	}
+	if cfg.DataDir == "" {
+		if cfg.Storage != nil && cfg.Storage.SQLitePath != "" {
+			cfg.DataDir = filepath.Dir(cfg.Storage.SQLitePath)
+		} else {
+			cfg.DataDir = t.TempDir()
+		}
+	}
+	require.True(t, filepath.IsAbs(cfg.DataDir), "a test controller must not write below the source tree: %s", cfg.DataDir)
+	secrets := filepath.Join(cfg.DataDir, secretsDirName)
+	if _, err := os.Stat(secrets); err == nil {
+		return
+	}
+	require.NotEmpty(t, preinitTemplate.secrets, "TestMain builds the template")
+	require.NoError(t, copyTemplateTree(preinitTemplate.secrets, secrets), "copy controller template secrets")
 }
 
 // initializeControllerForTest leaves cfg's data root in the state `controller
@@ -292,41 +224,26 @@ func PreInitControllerForTest(t *testing.T, certPath, caPath string) {
 // would mint on first start. One real Run per name and test binary produces the
 // template; each test gets a copy. name must identify the shape of cfg: the
 // same name must always come with the same configuration apart from the data
-// root. Every path in cfg must lie under root, and root must be the controller
-// base directory (controllerDataRootForTest), because initialization.Run refuses
-// data directories outside it on Windows.
+// root. Every path in cfg must lie under root, which controllerDataRootForTest
+// returns, and cfg.DataDir must be set, so that the template holds its secrets.
 func initializeControllerForTest(t *testing.T, name, root string, cfg *config.Config) {
 	t.Helper()
-	tmpl := controllerTemplateFor(t, "init-"+name, func(t *testing.T, dir string) string {
-		// Run the template under a base directory of its own, then give the
-		// test its own base directory back.
-		testProgramData := os.Getenv("ProgramData")
-		t.Setenv("ProgramData", filepath.Join(dir, "programdata"))
-		defer t.Setenv("ProgramData", testProgramData)
-		templateRoot := initialization.ControllerBaseDir()
-		require.NoError(t, os.MkdirAll(templateRoot, 0o700))
-
-		templateCfg := rebaseControllerConfig(t, cfg, root, templateRoot)
-		_, err := initialization.Run(templateCfg, logging.NewNoopLogger())
+	require.NotEmpty(t, cfg.DataDir, "initializeControllerForTest: cfg needs a DataDir for its secrets")
+	controllerTemplates.mu.Lock()
+	defer controllerTemplates.mu.Unlock()
+	template, ok := controllerTemplates.built[name]
+	if !ok {
+		var err error
+		template, err = os.MkdirTemp(initialization.ControllerBaseDir(), "template-")
+		require.NoError(t, err)
+		templateCfg := rebaseControllerConfig(t, cfg, root, template)
+		_, err = initialization.Run(templateCfg, logging.NewNoopLogger())
 		require.NoError(t, err, "initialization.Run for template %s", name)
-		provisionSigningIdentity(t, templateCfg)
-		return templateRoot
-	})
-	// An initialized template's secrets also hold the admin account that
-	// initialization.Run binds to the template's admin certificate, under a
-	// fixed name. Copies of two templates in one repository would overwrite each
-	// other's account, so a test that still uses the binary-wide repository gets
-	// one of its own. These tests change the environment anyway (the template
-	// build above), so they never run in parallel.
-	if os.Getenv("CFGMS_SECRETS_REPO_PATH") == binaryWideSecretsRepo {
-		t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
+		require.NoError(t, provisionSigningIdentity(templateCfg), "provision template certificates")
+		controllerTemplates.built[name] = template
 	}
-	tmpl.install(t, root)
+	require.NoError(t, copyTemplateTree(template, root), "copy controller template")
 }
-
-// binaryWideSecretsRepo is the secrets repository TestMain provisions for the
-// whole test binary.
-var binaryWideSecretsRepo string
 
 // rebaseControllerConfig returns a copy of cfg whose data paths lie under
 // newRoot instead of oldRoot. It fails the test for a data path outside oldRoot,
@@ -361,54 +278,144 @@ func rebaseControllerConfig(t *testing.T, cfg *config.Config, oldRoot, newRoot s
 	return &out
 }
 
-// sqliteSchemaTemplate is a database file holding the schema the SQLite storage
-// provider creates on first open, and nothing else. It is built once per test
-// binary by the real provider. Creating that schema is most of what New spends
-// on storage under the race detector, and it is the same for every test.
-var sqliteSchemaTemplate struct {
-	mu   sync.Mutex
-	path string
+// controllerDatabases names the SQLite files a single-node controller opens: the
+// business database, which the tag store and the run store also use, the entity
+// graph and the DNA reports.
+type controllerDatabases struct {
+	business, entityGraph, dna string
 }
 
-func sqliteSchemaTemplatePath(t *testing.T) string {
-	t.Helper()
-	sqliteSchemaTemplate.mu.Lock()
-	defer sqliteSchemaTemplate.mu.Unlock()
-	if sqliteSchemaTemplate.path != "" {
-		return sqliteSchemaTemplate.path
+// controllerDatabasesOf returns where New opens its databases for cfg.
+func controllerDatabasesOf(cfg *config.Config) controllerDatabases {
+	return controllerDatabases{
+		business:    cfg.Storage.SQLitePath,
+		entityGraph: filepath.Join(filepath.Dir(cfg.Storage.SQLitePath), "entitygraph.db"),
+		dna:         filepath.Join(resolveDNADataRoot(cfg), "dna-reports", "dna.db"),
 	}
-
-	dir, err := os.MkdirTemp(controllerTemplateDir(t), "sqlite-schema-")
-	require.NoError(t, err)
-	path := filepath.Join(dir, "schema.db")
-	provider, err := interfaces.GetStorageProvider("sqlite")
-	require.NoError(t, err, "the sqlite storage provider is registered")
-	store, err := provider.CreateTenantStore(map[string]interface{}{"path": path})
-	require.NoError(t, err, "create the SQLite schema template")
-	closer, ok := store.(io.Closer)
-	require.True(t, ok, "the SQLite tenant store can be closed")
-	require.NoError(t, closer.Close())
-	// The last connection to close checkpoints the write-ahead log into the
-	// database file and removes it, so the file alone is the whole database.
-	_, err = os.Stat(path + "-wal")
-	require.True(t, os.IsNotExist(err), "the SQLite schema template still has a write-ahead log")
-
-	sqliteSchemaTemplate.path = path
-	return path
 }
 
-// seedSQLiteSchemaForTest gives a test's SQLite database path the provider's
-// schema before New first opens it, so New takes the path of a controller that
-// restarts on its database instead of creating every table. A path that already
-// exists is left as it is. Tests that are about creating the schema itself live
-// with the provider, in pkg/storage/providers/sqlite.
-func seedSQLiteSchemaForTest(t *testing.T, path string) {
+// databaseTemplate holds the databases of a controller with every table created
+// and no other content, so that a test does not pay for creating them. TestMain
+// builds it before any test runs, because some tests swap a registered storage
+// provider.
+var databaseTemplate controllerDatabases
+
+// buildDatabaseTemplate creates the template with the code New runs to open each
+// store. Called by TestMain only.
+func buildDatabaseTemplate() error {
+	base, err := controllerTemplateBaseDir()
+	if err != nil {
+		return err
+	}
+	dir, err := os.MkdirTemp(base, "databases-")
+	if err != nil {
+		return err
+	}
+	cfg := &config.Config{Storage: &config.StorageConfig{
+		Provider:     "flatfile",
+		FlatfileRoot: filepath.Join(dir, "flatfile"),
+		SQLitePath:   filepath.Join(dir, "cfgms.db"),
+	}}
+	files := controllerDatabasesOf(cfg)
+	if err := createControllerDatabases(cfg); err != nil {
+		return fmt.Errorf("create controller databases: %w", err)
+	}
+	for _, path := range []string{files.business, files.entityGraph, files.dna} {
+		// The last connection to close checkpoints the write-ahead log into the
+		// database file and removes it, so the file alone is the whole database.
+		if _, err := os.Stat(path); err != nil {
+			return err
+		}
+		if _, err := os.Stat(path + "-wal"); !os.IsNotExist(err) {
+			return fmt.Errorf("template %s still has a write-ahead log", path)
+		}
+	}
+	databaseTemplate = files
+	return nil
+}
+
+// createControllerDatabases opens and closes each store of cfg once.
+func createControllerDatabases(cfg *config.Config) error {
+	ctx, logger := context.Background(), logging.NewNoopLogger()
+	manager, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
+	if err != nil {
+		return err
+	}
+	if err := manager.Close(); err != nil {
+		return err
+	}
+	tags := initializeLocalTagStore(ctx, cfg, logger)
+	if tags == nil {
+		return errors.New("the tag store did not open")
+	}
+	if err := tags.Close(); err != nil {
+		return err
+	}
+	runs, err := controllerrun.NewRunStoreSQLFromDSN(cfg.Storage.SQLitePath)
+	if err != nil {
+		return err
+	}
+	if err := errors.Join(runs.Init(ctx), runs.Close()); err != nil {
+		return err
+	}
+	graph, err := initializeEntityGraphProvider(cfg, logger, nil)
+	if err != nil {
+		return err
+	}
+	if err := graph.Close(); err != nil {
+		return err
+	}
+	var opened openedStoreList
+	dna := newDNAStorageManager(cfg, logger, false, &opened)
+	if dna == nil {
+		return errors.New("the DNA storage did not open")
+	}
+	return dna.Close()
+}
+
+// seedDatabasesForTest gives the databases of a single-node controller their
+// tables before New first opens them, so New takes the path of a controller that
+// starts on existing databases instead of creating every table. A file that
+// already exists is left as it is. Tests that are about creating a schema live
+// with the store that owns it.
+func seedDatabasesForTest(t *testing.T, cfg *config.Config) {
 	t.Helper()
-	if _, err := os.Stat(path); err == nil {
+	if cfg == nil || cfg.Storage == nil || cfg.Storage.Provider != "flatfile" || cfg.Storage.SQLitePath == "" {
 		return
 	}
-	data, err := os.ReadFile(sqliteSchemaTemplatePath(t))
+	require.True(t, filepath.IsAbs(cfg.Storage.SQLitePath), "a test controller must not write below the source tree: %s", cfg.Storage.SQLitePath)
+	from, to := databaseTemplate, controllerDatabasesOf(cfg)
+	require.NotEmpty(t, from.business, "TestMain builds the database template")
+	copyDatabaseForTest(t, from.business, to.business)
+	copyDatabaseForTest(t, from.entityGraph, to.entityGraph)
+	copyDatabaseForTest(t, from.dna, to.dna)
+}
+
+// useOwnDataPlaneProvider gives srv a gRPC data plane provider of its own. The
+// registry New takes the provider from holds one for the process, because a
+// controller process runs one controller. A test that starts a controller with a
+// transport while another test runs one calls this before Start.
+func useOwnDataPlaneProvider(srv *Server) {
+	srv.dataPlaneProvider = dataplaneGRPC.New()
+}
+
+func copyDatabaseForTest(t *testing.T, from, to string) {
+	t.Helper()
+	if _, err := os.Stat(to); err == nil {
+		return
+	}
+	data, err := os.ReadFile(from)
 	require.NoError(t, err)
-	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o700))
-	require.NoError(t, os.WriteFile(path, data, 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Dir(to), 0o700))
+	require.NoError(t, os.WriteFile(to, data, 0o600))
+}
+
+// newOnSeededDatabases is New on databases that already hold their tables
+// (seedDatabasesForTest) and on a data directory of the test's own
+// (provideDataDirForTest).
+func newOnSeededDatabases(t *testing.T, cfg *config.Config, logger logging.Logger) (*Server, error) {
+	t.Helper()
+	provideDataDirForTest(t, cfg)
+	seedDatabasesForTest(t, cfg)
+	return New(cfg, logger)
 }

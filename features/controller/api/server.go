@@ -39,6 +39,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/health"
 	"github.com/cfgis/cfgms/features/controller/modules/resolution"
+	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 	"github.com/cfgis/cfgms/features/controller/push"
 	controllerrun "github.com/cfgis/cfgms/features/controller/run"
 	"github.com/cfgis/cfgms/features/controller/service"
@@ -247,6 +248,7 @@ type Server struct {
 	absentCapabilities              []interfaces.AbsentCapability            // Issue #3409: declared-optional capabilities absent in this deployment
 	osqueryDispatcher               stewardOsqueryDispatcher                 // Issue #3569: controller-side dispatch to steward OsqueryQuery streams
 	osqueryQuestions                atomic.Int32                             // live osquery requests on this node now, at most maxLiveOsqueryQuestions
+	rawQuestions                    stewardosquery.RawPlaces                 // raw queries on this node now, which also hold a place of osqueryQuestions
 	storedQuestions                 atomic.Int32                             // questions that read stored facts on this node now, at most maxStoredQuestions
 	enrolmentTokenMintLimiter       *sourceRateLimiter                       // Issue #3717: per-source rate limit on enrolment-token mint
 	credentialRequestLodgeLimiter   *sourceRateLimiter                       // Issue #3717: per-source rate limit on credential-request lodge
@@ -263,6 +265,7 @@ type Server struct {
 	crossingNotifyWG                sync.WaitGroup                           // Issue #4713: tracks in-flight break-glass announcement goroutines so Close() can wait for them before the audit manager stops
 	shutdownCtx                     context.Context                          // Issue #6326: parent of every detached store-touching goroutine (cert-binding persists, API-key index scans); cancelled at the start of teardown so Close() bounds them
 	shutdownCancel                  context.CancelFunc                       // Issue #6326: cancels shutdownCtx; nil on *Server literals built without New()
+	stewardCertificatesPending      atomic.Bool                              // true while recordLocalCertificates has not recorded every steward certificate of this node
 	stewardCertificatesWG           sync.WaitGroup                           // tracks recordLocalCertificates so Close() can wait for it before secretStore.Close()
 	certBindingLastUsedWG           sync.WaitGroup                           // Issue #3715: tracks in-flight recordCertBindingUse goroutines so Close() can wait for them before secretStore.Close()
 	grantRunEndWG                   sync.WaitGroup                           // tracks grant trigger run-end goroutines (grantFireStarter.StartRun) so Close() can wait for them
@@ -880,10 +883,22 @@ func (a *controllerServiceAdapter) GetAllStewards() []fleet.StewardData {
 	// System-internal (ctxkeys.WithSystem, Issue #4665): tenant scoping is applied
 	// downstream by MemoryQuery.Search via Filter.TenantSubtree/TenantID, not at
 	// the provider level, and a bare context would be refused.
-	infos := a.svc.ListFleetStewards(ctxkeys.WithSystem(context.Background()))
+	return stewardFleetData(a.svc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
+}
+
+// GetStewardsWithRecordedTenant implements fleet.RecordedTenantProvider.
+func (a *controllerServiceAdapter) GetStewardsWithRecordedTenant(ctx context.Context) ([]fleet.StewardData, error) {
+	infos, err := a.svc.ListFleetStewardsWithRecordedTenant(ctxkeys.WithSystem(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return stewardFleetData(infos), nil
+}
+
+func stewardFleetData(infos []*service.StewardInfo) []fleet.StewardData {
 	result := make([]fleet.StewardData, 0, len(infos))
 	for _, info := range infos {
-		// ListFleetStewards already copies Tags from the tag store.
+		// The fleet list already copies Tags from the tag store.
 		result = append(result, buildStewardFleetData(info, info.Tags))
 	}
 	return result
@@ -907,6 +922,7 @@ func buildStewardFleetData(info *service.StewardInfo, ctrlTags []string) fleet.S
 		DNAAttributes: attrs,
 		DNAFragments:  frags,
 		Hidden:        info.Hidden,
+		DNAUnread:     info.DNAUnread(),
 	}
 }
 

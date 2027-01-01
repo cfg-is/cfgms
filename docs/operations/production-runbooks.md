@@ -36,10 +36,14 @@ a generic incident checklist does not grant cross-tenant access.
 
 The mail "Fleet question alarm" and the `fleet.question_alarm` audit record say that an
 account passed the [alarm line](../api/rest-api.md#alarm) for questions or target devices
-within an hour. The account's questions are still answered.
+within an hour. The account's questions are still answered. When they name a workflow in
+place of an account, the questions came from its runs; their `fleet.question` records hold
+the `run_id`. Steps 2 and 3 are for accounts: a workflow has a fixed limit. If the use is not
+expected, disable the triggers that start the workflow (`POST /api/v1/triggers/{id}/disable`).
+No new run starts from them then; a run that is already running goes on.
 
 1. Read the `fleet.question` audit records of the account (`GET /api/v1/audit/entries`): the
-   kinds, filters, number of devices, and client address and user agent. A question that was
+   kinds, filters, raw queries, number of devices, and client address and user agent. A question that was
    refused counts and may have no record.
 2. If the use is not expected, disable the account
    (`cfg account update <username> --disabled=true`), which refuses its next requests. Its

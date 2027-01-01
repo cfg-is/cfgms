@@ -279,6 +279,7 @@ func TestRepair_PendingRequestIsNotSentAfterFailureCancelOrRestore(t *testing.T)
 
 	// A steward that is no longer tampered is sent nothing either.
 	env.addTampered(t, "s-rep-act", cloneTenant, cloneDeviceB, time.Second)
+	env.issueClientCerts(t, "s-rep-act", 1)
 	env.sender.setErr(errors.New("offline"))
 	env.requestRepair(t, "s-rep-act", nil)
 	env.sender.setErr(nil)
@@ -352,6 +353,7 @@ func TestRepair_RefusedForUnknownScopeAndStatus(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "STEWARD_NOT_TAMPERED")
 
 	env.addTampered(t, "s-banned", cloneTenant, "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc", time.Second)
+	env.issueClientCerts(t, "s-banned", 1)
 	require.Equal(t, http.StatusOK, env.post(env.server.handleBanTamperedSteward, "ban", "s-banned", cloneTenant, nil).Code)
 	rec = env.postRepair("s-banned", cloneTenant, nil)
 	assert.Equal(t, http.StatusConflict, rec.Code, "a banned steward is refused")

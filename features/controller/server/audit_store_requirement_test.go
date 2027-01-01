@@ -107,7 +107,7 @@ func TestServer_New_FailsWhenProviderDeclinesAuditStore(t *testing.T) {
 		Storage:     createTestStorageConfig(t, tempDir, "audit-declined"),
 	}
 
-	srv, newErr := New(cfg, logging.NewNoopLogger())
+	srv, newErr := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	if srv != nil {
 		t.Cleanup(func() { _ = srv.Stop() })
 	}
@@ -127,18 +127,9 @@ func TestServer_New_FailsWhenProviderDeclinesAuditStore(t *testing.T) {
 // the gate and the started controller holds a non-nil audit store.
 func TestServer_New_SucceedsWhenAuditStoreAvailable(t *testing.T) {
 	t.Parallel()
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr:  "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{EnableCertManagement: false},
-		Storage:     createTestStorageConfig(t, tempDir, "audit-available"),
-	}
-
-	srv, err := New(cfg, logging.NewNoopLogger())
-	require.NoError(t, err,
+	srv, _ := sharedServer(t, plainShape)
+	require.NotNil(t, srv,
 		"the audit requirement must not block an OSS controller whose backend supplies AuditStore")
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
 
 	require.NotNil(t, srv.storageManager)
 	assert.True(t, srv.storageManager.HasStore(interfaces.StoreNameAudit),

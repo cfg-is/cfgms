@@ -59,7 +59,6 @@ func TestRepairGuardRelay_TablesAreBounded(t *testing.T) {
 // Both accepted connections reach the API server: the entry is removed between them,
 // and the second one writes it again.
 func TestRepairGuardRelay_PassesOnEveryAcceptedConnection(t *testing.T) {
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
 	cfg := servernewCharConfig(t)
 	srv := servernewCharNewServer(t, cfg, logging.NewNoopLogger())
 	g := &repairGuardRelay{logger: logging.NewNoopLogger()}

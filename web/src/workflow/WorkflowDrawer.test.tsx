@@ -76,6 +76,18 @@ function createWorkflowApi(): WorkflowApi {
         jsonResponse(200, { triggers: api.triggers, count: api.triggers.length }),
       )
     }
+    if (/\/api\/v1\/triggers\/[^/]+$/.test(url)) {
+      const id = url.slice(url.lastIndexOf('/') + 1)
+      if (method === 'PUT') {
+        // A PUT replaces the trigger: what the body leaves out is not kept.
+        const body = JSON.parse(init?.body as string) as Record<string, unknown>
+        api.triggers = api.triggers.map((t) => (t.id === id ? { id, ...body } : t))
+      }
+      return Promise.resolve(jsonResponse(200, api.triggers.find((t) => t.id === id)))
+    }
+    if (method === 'GET' && url === '/api/v1/tenants') {
+      return Promise.resolve(jsonResponse(500, { error: 'tenant store unavailable' }))
+    }
     if (method === 'POST' && /\/api\/v1\/triggers\/[^/]+\/(enable|disable)$/.test(url)) {
       return Promise.resolve(jsonResponse(200, { status: 'ok' }))
     }
@@ -822,6 +834,7 @@ describe('WorkflowDrawer — Schedule tab (TriggerPanel)', () => {
     const rows = await screen.findAllByTestId('trigger-row')
     expect(rows).toHaveLength(1)
     expect(rows[0]).toHaveTextContent('mine')
+    expect(rows[0]!.closest('.wf-table-scroll')).not.toBeNull()
     expect(screen.queryByText('other')).toBeNull()
     expect(screen.queryByText(/coming in a later story/)).toBeNull()
 
@@ -845,6 +858,23 @@ describe('WorkflowDrawer — Schedule tab (TriggerPanel)', () => {
     fireEvent.click(screen.getByTestId('drawer-tab-schedule'))
     fireEvent.click(await screen.findByTestId('toggle-trigger-create-btn'))
     expect(screen.getByTestId('trigger-workflow-input')).toHaveValue('onboard-user')
+  })
+
+  it.each([
+    { mode: 'clients' },
+    { mode: 'tenants', tenants: ['client-1'] },
+  ])('says that the tenant list failed, and an edit keeps the scope $mode', async (scope) => {
+    api.triggers = [
+      { id: 'trig-1', name: 'mine', type: 'manual', status: 'active', workflow_name: 'onboard-user', workflow_version: '1.5.0', scope },
+    ]
+    renderDrawer()
+    fireEvent.click(screen.getByTestId('drawer-tab-schedule'))
+    expect(await screen.findByTestId('trigger-tenants-error')).toHaveTextContent('could not be listed')
+    fireEvent.click(await screen.findByTestId('trigger-edit-btn'))
+    expect(await screen.findByTestId('trigger-runs-in-readonly')).toBeInTheDocument()
+    fireEvent.change(screen.getByTestId('trigger-name-input'), { target: { value: 'renamed' } })
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(api.triggers[0]).toMatchObject({ name: 'renamed', scope }))
   })
 
   it('shows the error state when the triggers request fails', async () => {

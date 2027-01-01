@@ -176,9 +176,8 @@ func TestWireUpgradeStore_SQLiteProviderStoreIsWiredAndDurable(t *testing.T) {
 
 func TestWireUpgradeStore_NilArgumentsAreNoops(t *testing.T) {
 	t.Parallel()
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "upgrade-wiring-nil.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	srv, _ := sharedServer(t, plainShape)
+	sm := srv.storageManager
 
 	assert.NotPanics(t, func() { wireUpgradeStore(nil, sm, &config.Config{}, logging.NewNoopLogger()) })
 	assert.NotPanics(t, func() { wireUpgradeStore(newBareAPIServer(t), nil, &config.Config{}, logging.NewNoopLogger()) })

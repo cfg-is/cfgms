@@ -68,8 +68,8 @@ func assertConfigFailsUntilDNASync(t *testing.T, svc *ControllerService, storage
 	got, err := cfgSvc.GetConfiguration(ctx, req)
 	require.Error(t, err, "an unreadable stored DNA fails config resolution")
 	assert.Nil(t, got, "no \"no configuration\" answer while the DNA is unread")
-	_, err = svc.ListFleetStewardsCheckedFor(ctx, "cluster-member")
-	assert.Error(t, err, "the checked fleet list reports the unread DNA")
+	_, err = checkedMembership(svc, "cluster-member")
+	assert.Error(t, err, "the membership read reports the unread DNA")
 
 	partial := &commonpb.DNA{Id: "cluster-member", Fragments: []*commonpb.Fragment{
 		mustFragment("hostname", map[string]interface{}{"hostname": "cm-host"}),

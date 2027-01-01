@@ -600,13 +600,7 @@ func (s *Server) writeLauncherDeclaration(w http.ResponseWriter, r *http.Request
 const tenantDeliveryRecordTimeout = 5 * time.Second
 
 // deliverConfigToTenantSubtree delivers a tenant-level config change to every steward
-// tenantConfigRecipients returns. The delivery records are committed together before it
-// returns, so a steward that is lost or offline, or not reached before a shutdown, gets
-// its config sync when it reconnects: a steward does not pull its config on a reconnect
-// by itself. When they cannot be, each record is written with its delivery instead. The
-// deliveries run in one background goroutine, one steward after another, so the response
-// does not wait on them. The goroutine is bound to the server's lifecycle: it stops at
-// shutdown and Close waits for it.
+// tenantConfigRecipients returns, as deliverConfigRecords does.
 func (s *Server) deliverConfigToTenantSubtree(ctx context.Context, issuedBy, tenantID string) {
 	if s.controllerService == nil || s.commandStore == nil {
 		return
@@ -618,6 +612,18 @@ func (s *Server) deliverConfigToTenantSubtree(ctx context.Context, issuedBy, ten
 	for _, st := range recipients {
 		records = append(records, newConfigUpdateRecord(issuedBy, st.ID, st.TenantID))
 	}
+	s.deliverConfigRecords(ctx, tenantID, records)
+}
+
+// deliverConfigRecords delivers a stored change of tenantID to the stewards of records, one
+// pending sync_config record for each. The delivery records are committed together before it
+// returns, so a steward that is lost or offline, or not reached before a shutdown, gets
+// its config sync when it reconnects: a steward does not pull its config on a reconnect
+// by itself. When they cannot be, each record is written with its delivery instead. The
+// deliveries run in one background goroutine, one steward after another, so the response
+// does not wait on them. The goroutine is bound to the server's lifecycle: it stops at
+// shutdown and Close waits for it. ctx must not be one that the client can cancel.
+func (s *Server) deliverConfigRecords(ctx context.Context, tenantID string, records []*business.CommandRecord) {
 	if len(records) == 0 {
 		return
 	}
