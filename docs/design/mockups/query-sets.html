@@ -1,0 +1,436 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>CFGMS Query Sets — mockup</title>
+<!--
+  Query sets (Issue #6542), route /query-sets, nav entry "Query sets" beside
+  Accounts, whose Roles tab shows the set and question limit of each role. REST:
+  /api/v1/rbac/query-sets and /kinds, and PUT /api/v1/rbac/roles/{id}/query-set
+  and /query-limit. Every change takes a passkey presence tap (the shared
+  StepUpModal, not drawn here). URL params ?state=<name>&theme=light|dark
+  preselect a state.
+-->
+<style>
+/*
+ * CFGMS Web UI — Design Tokens
+ * ----------------------------------------------------------------------------
+ * Machine-readable token layer for the controller-served web app (Epic #2344).
+ * Values are lifted verbatim from the public brand style guide
+ * (https://cfg.is/style-guide) so the app and the marketing site share one
+ * source of truth for colour. See docs/design/web-ui-design-system.md for the
+ * rationale, usage rules, and open items.
+ *
+ * Identity in one line: a WARM TERMINAL — near-black / near-white grounds that
+ * hold a trace of warmth, STONE-NEUTRAL text, muted slate-blue accent,
+ * desaturated earth-tone semantics, and a palette of muted card tints. Ground
+ * and ink sit in different hue bands on purpose: when both were warm the whole
+ * surface read rust. State owns the colour budget; the accent is reserved for
+ * interaction; mono carries all machine data.
+ *
+ * Theme model: default tokens are light. `@media (prefers-color-scheme: dark)`
+ * supplies dark. `:root[data-theme="light"|"dark"]` overrides the media query
+ * in both directions (the app's own theme control stamps data-theme on :root).
+ * ==========================================================================*/
+
+:root {
+  /* --- Background & structure --- */
+  --bg-primary:   #f5f4f3;  /* app ground */
+  --bg-surface:   #ffffff;  /* panels, cards */
+  --bg-elevated:  #ececea;  /* raised / inset chrome */
+  --bg-sunk:      #ececea;  /* wells, code blocks */
+  --border:       #d0cfcd;
+
+  /* --- Text & accent --- */
+  --text-primary:   #5f5e58; /* stone (was warm taupe; see design-system §1) */
+  --text-secondary: #6e6d68;
+  --text-faint:     #82807a; /* micro-labels (contrast-tuned vs guide) */
+  --accent:         #4a6b7c; /* muted slate blue — INTERACTION ONLY */
+  --accent-ink:     #ffffff; /* text/icon on accent fill */
+
+  /* --- Semantic state (desaturated earth tones) --- */
+  --state-ok:        #507055;  --state-ok-bg:    #e8f0e9; /* converged / success */
+  --state-warn:      #7b5d1e;  --state-warn-bg:  #f2eadb; /* drift / warning (ochre) */
+  --state-crit:      #965044;  --state-crit-bg:  #f0e6e4; /* error (terracotta) */
+  --state-mauve:     #7a5f6e;                              /* alt error (guide) */
+  --state-neutral:   #605f5a;  --state-neutral-bg:#e2e1df; /* queued / inert */
+
+  /* --- Card tints (background only; meaning-encoding, not decoration) --- */
+  --tint-red:    #f0e6e4;  /* a problem / failing surface */
+  --tint-green:  #e8f0e9;  /* a fix / resolved surface */
+  --tint-orange: #f2eadb;  /* attention / dependency */
+  --tint-blue:   #e6eef2;  /* neutral context / timeline */
+  --tint-brown:  #e2e1df;  /* metadata / reference */
+  --tint-cream:  #f8f8f7;  /* summary / verdict */
+
+  /* --- Type --- */
+  --font-sans: 'Inter', ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, "SF Mono", "SFMono-Regular", Menlo, monospace;
+  --font-display: 'Ubuntu Mono', var(--font-mono); /* logo / terminal accent */
+
+  /* Type scale (1.20 minor-third, 13.5px base) */
+  --text-xs:   10px;   /* uppercase micro-labels */
+  --text-sm:   11.5px;
+  --text-base: 13.5px;
+  --text-md:   14px;
+  --text-lg:   16px;
+  --text-xl:   19px;
+  --text-2xl:  26px;   /* stat numerals */
+  --tracking-label: 0.09em; /* uppercase labels */
+
+  /* --- Spacing (4px base) --- */
+  --space-1: 4px;  --space-2: 8px;  --space-3: 12px;
+  --space-4: 16px; --space-5: 20px; --space-6: 24px;
+
+  /* --- Radii --- */
+  --radius-sm: 7px;   /* pills-in-buttons, chips */
+  --radius:    9px;   /* buttons, inputs */
+  --radius-lg: 13px;  /* cards */
+  --radius-pill: 20px;
+
+  /* --- Elevation --- */
+  --shadow: 0 18px 50px -22px rgba(42, 42, 40, 0.40);
+
+  /* --- Data-viz: sequential ramp (ordinal, magnitude, H≈234 slate) --- */
+  /* Validated: lightness monotone, adjacent ΔL≥0.06, contrast ≥2.0:1, spread 1° */
+  --ordinal-1: #96bad0;  /* lowest */
+  --ordinal-2: #659dbd;
+  --ordinal-3: #2e80a9;
+  --ordinal-4: #0a6388;
+  --ordinal-5: #054561;  /* highest */
+
+  /* --- Data-viz: categorical theme (identity, brand-anchored, 4 slots max) --- */
+  /* Validated: adjacent CVD ΔE 18.5, normal 19.7; all-pairs slots 1-3 CVD 18.5 */
+  --cat-1: #0171a3;  /* slate */
+  --cat-2: #4f9d60;  /* green */
+  --cat-3: #7e3e1b;  /* amber */
+  --cat-4: #c27fb0;  /* mauve — adjacent forms only, not all-pairs (3-slot validated set) */
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg-primary:  #1a1a1a;
+    --bg-surface:  #242426;
+    --bg-elevated: #323231;
+    --bg-sunk:     #101010;
+    --border:      #535352;
+
+    --text-primary:   #bcbbb5;
+    --text-secondary: #9c9b96;
+    --text-faint:     #8d8c86;
+    --accent:         #7b9fb0;
+    --accent-ink:     #16202a;
+
+    --state-ok:      #7fa985;  --state-ok-bg:     #1a2e1d;
+    --state-warn:    #bd9547;  --state-warn-bg:   #2f2718;
+    --state-crit:    #d0846f;  --state-crit-bg:   #2b201e;
+    --state-mauve:   #a58198;
+    --state-neutral: #9c9b96;  --state-neutral-bg:#262624;
+
+    --tint-red:    #2b201e;
+    --tint-green:  #1a2e1d;
+    --tint-orange: #2f2718;
+    --tint-blue:   #1e2528;
+    --tint-brown:  #262624;
+    --tint-cream:  #232323;
+
+    --shadow: 0 22px 60px -26px rgba(0, 0, 0, 0.80);
+
+    /* --- Data-viz: sequential ramp (dark mode) --- */
+    --ordinal-1: #095b7e;
+    --ordinal-2: #0475a1;
+    --ordinal-3: #378eba;
+    --ordinal-4: #62a8ce;
+    --ordinal-5: #93c0da;
+
+    /* --- Data-viz: categorical theme (dark mode) --- */
+    /* Validated: adjacent CVD ΔE 8.2, normal 18.4; all-pairs slots 1-3 CVD 8.2 */
+    --cat-1: #3674a5;  /* slate */
+    --cat-2: #5ba269;  /* green */
+    --cat-3: #d57018;  /* amber */
+    --cat-4: #a55e93;  /* mauve */
+  }
+}
+
+/* Explicit overrides — the app's theme control stamps data-theme on :root and
+   must win over the OS media query in BOTH directions. */
+:root[data-theme="light"] {
+  --bg-primary: #f5f4f3; --bg-surface: #ffffff; --bg-elevated: #ececea; --bg-sunk: #ececea; --border: #d0cfcd;
+  --text-primary: #5f5e58; --text-secondary: #6e6d68; --text-faint: #82807a; --accent: #4a6b7c; --accent-ink: #ffffff;
+  --state-ok: #507055; --state-ok-bg: #e8f0e9; --state-warn: #7b5d1e; --state-warn-bg: #f2eadb;
+  --state-crit: #965044; --state-crit-bg: #f0e6e4; --state-mauve: #7a5f6e; --state-neutral: #605f5a; --state-neutral-bg: #e2e1df;
+  --tint-red: #f0e6e4; --tint-green: #e8f0e9; --tint-orange: #f2eadb; --tint-blue: #e6eef2; --tint-brown: #e2e1df; --tint-cream: #f8f8f7;
+  --shadow: 0 18px 50px -22px rgba(42, 42, 40, 0.40);
+  --ordinal-1: #96bad0; --ordinal-2: #659dbd; --ordinal-3: #2e80a9; --ordinal-4: #0a6388; --ordinal-5: #054561;
+  --cat-1: #0171a3; --cat-2: #4f9d60; --cat-3: #7e3e1b; --cat-4: #c27fb0;
+}
+
+:root[data-theme="dark"] {
+  --bg-primary: #1a1a1a; --bg-surface: #242426; --bg-elevated: #323231; --bg-sunk: #101010; --border: #535352;
+  --text-primary: #bcbbb5; --text-secondary: #9c9b96; --text-faint: #8d8c86; --accent: #7b9fb0; --accent-ink: #16202a;
+  --state-ok: #7fa985; --state-ok-bg: #1a2e1d; --state-warn: #bd9547; --state-warn-bg: #2f2718;
+  --state-crit: #d0846f; --state-crit-bg: #2b201e; --state-mauve: #a58198; --state-neutral: #9c9b96; --state-neutral-bg: #262624;
+  --tint-red: #2b201e; --tint-green: #1a2e1d; --tint-orange: #2f2718; --tint-blue: #1e2528; --tint-brown: #262624; --tint-cream: #232323;
+  --shadow: 0 22px 60px -26px rgba(0, 0, 0, 0.80);
+  --ordinal-1: #095b7e; --ordinal-2: #0475a1; --ordinal-3: #378eba; --ordinal-4: #62a8ce; --ordinal-5: #93c0da;
+  --cat-1: #3674a5; --cat-2: #5ba269; --cat-3: #d57018; --cat-4: #a55e93;
+}
+/* ---- mockup base + app shell (mirrors web/src/shell/AppShell.css) ---- */
+*{box-sizing:border-box;}
+html,body{margin:0;}
+body{background:var(--bg-primary); color:var(--text-primary); font-family:var(--font-sans); font-size:var(--text-base);
+  line-height:1.45; -webkit-font-smoothing:antialiased; position:relative; min-height:100dvh;}
+.mono{font-family:var(--font-mono);}
+button{font:inherit;}
+[hidden]{display:none !important;}
+
+/* harness strip — review affordance, not product UI */
+.harness{display:flex; align-items:center; gap:10px; flex-wrap:wrap; padding:8px 16px; background:var(--bg-sunk);
+  border-bottom:1px dashed var(--border); font-size:var(--text-sm); color:var(--text-faint);}
+.harness .hl{font-family:var(--font-mono); letter-spacing:.04em; text-transform:uppercase; font-size:var(--text-xs);}
+.harness .grp{display:inline-flex; background:var(--bg-surface); border:1px solid var(--border); border-radius:var(--radius); padding:2px; flex-wrap:wrap;}
+.harness .grp button{appearance:none; border:0; background:transparent; color:var(--text-secondary); font-size:var(--text-sm);
+  font-weight:600; padding:5px 10px; border-radius:var(--radius-sm); cursor:pointer; white-space:nowrap;}
+.harness .grp button[aria-pressed="true"]{background:var(--accent); color:var(--accent-ink);}
+.harness .sp{flex:1;}
+
+.shell{display:grid; grid-template-columns:1fr; min-height:calc(100dvh - 44px); position:relative;}
+.side{display:none; flex-direction:column; background:var(--bg-surface); border-right:1px solid var(--border);}
+.side .logo{display:flex; align-items:baseline; gap:7px; padding:var(--space-4) var(--space-4) var(--space-3);}
+.side .logo b{font-size:var(--text-md); letter-spacing:.13em; text-transform:uppercase;}
+.side .logo i{font-style:normal; font-size:var(--text-xs); color:var(--text-faint); letter-spacing:.05em;}
+.side nav{display:flex; flex-direction:column; gap:2px; padding:6px var(--space-3);}
+.side nav a{display:flex; align-items:center; gap:11px; padding:9px 11px; border-radius:var(--radius-sm); color:var(--text-secondary);
+  text-decoration:none; font-weight:500; font-size:var(--text-base);}
+.side nav a.active{background:var(--tint-blue); color:var(--accent); font-weight:600;}
+.side nav a .new{margin-left:auto; font-size:9px; letter-spacing:.06em; text-transform:uppercase; color:var(--accent);
+  border:1px solid var(--accent); border-radius:var(--radius-pill); padding:0 6px;}
+.main{min-width:0; display:flex; flex-direction:column;}
+.appbar{display:flex; align-items:center; gap:var(--space-2); padding:var(--space-2) var(--space-3); background:var(--bg-primary);
+  border-bottom:1px solid var(--border);}
+.chipbtn{display:inline-flex; align-items:center; gap:7px; border:1px solid var(--border); background:var(--bg-surface); color:var(--text-secondary);
+  border-radius:var(--radius); padding:7px 11px; font-size:var(--text-sm); white-space:nowrap;}
+.chipbtn b{color:var(--text-primary); font-family:var(--font-mono); font-weight:600;}
+.searchbox{flex:1; max-width:420px; border:1px solid var(--border); background:var(--bg-surface); color:var(--text-faint);
+  border-radius:var(--radius); padding:7px 11px; font-size:var(--text-sm);}
+.abspacer{flex:1;}
+.avatar{width:32px; height:32px; border-radius:50%; background:var(--bg-elevated); border:1px solid var(--border); display:grid;
+  place-items:center; font-size:var(--text-sm); font-weight:700; color:var(--text-secondary); flex:none;}
+.content{padding:var(--space-4); display:flex; flex-direction:column; gap:var(--space-4); max-width:1180px; width:100%;}
+.htitle{display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap;}
+.htitle h1{margin:0; font-size:var(--text-xl); font-weight:700; letter-spacing:-.01em;}
+.htitle p{margin:3px 0 0; color:var(--text-secondary); max-width:640px;}
+
+.panel{background:var(--bg-surface); border:1px solid var(--border); border-radius:var(--radius-lg); overflow:hidden;}
+.phead{display:flex; align-items:center; gap:9px; padding:12px 16px; border-bottom:1px solid var(--border); flex-wrap:wrap;}
+.phead h2{margin:0; font-size:var(--text-md); font-weight:700;}
+.phead .sub{color:var(--text-faint); font-size:var(--text-sm);}
+.phead .cnt{margin-left:auto; font-size:var(--text-sm); color:var(--text-faint); font-variant-numeric:tabular-nums;}
+.pbody{padding:14px 16px;}
+
+table.tbl{width:100%; border-collapse:collapse; font-size:13px;}
+.tbl th{text-align:left; font-size:10.5px; letter-spacing:.05em; text-transform:uppercase; color:var(--text-faint); font-weight:600;
+  padding:9px 14px; border-bottom:1px solid var(--border); white-space:nowrap;}
+.tbl td{padding:10px 14px; border-bottom:1px solid var(--border); vertical-align:top;}
+.tbl tbody tr:last-child > td{border-bottom:0;}
+
+.pill{display:inline-flex; align-items:center; gap:5px; padding:3px 9px; border-radius:var(--radius-pill); font-size:11px; font-weight:700; white-space:nowrap;}
+.pill svg{flex:none;}
+.pill-ok{background:var(--state-ok-bg); color:var(--state-ok);}
+.pill-warn{background:var(--state-warn-bg); color:var(--state-warn);}
+.pill-crit{background:var(--state-crit-bg); color:var(--state-crit);}
+.pill-neutral{background:var(--state-neutral-bg); color:var(--state-neutral);}
+.pill-acc{background:var(--tint-blue); color:var(--accent);}
+
+.btn{appearance:none; border:1px solid var(--accent); background:var(--accent); color:var(--accent-ink); font-size:var(--text-sm);
+  font-weight:600; padding:7px 14px; border-radius:var(--radius); cursor:pointer; white-space:nowrap; display:inline-flex; align-items:center; gap:7px;}
+.btn:disabled{opacity:.45; cursor:not-allowed;}
+.btn-sec{appearance:none; border:1px solid var(--border); background:var(--bg-surface); color:var(--text-secondary); font-size:var(--text-sm);
+  font-weight:600; padding:7px 13px; border-radius:var(--radius); cursor:pointer; white-space:nowrap;}
+.btn-danger{appearance:none; border:1px solid var(--state-crit); background:var(--state-crit); color:var(--bg-surface); font-size:var(--text-sm);
+  font-weight:700; padding:7px 14px; border-radius:var(--radius); cursor:pointer; white-space:nowrap; display:inline-flex; align-items:center; gap:7px;}
+.btn-danger:disabled{opacity:.45; cursor:not-allowed;}
+.btn-danger-soft{appearance:none; border:1px solid var(--state-crit); background:var(--state-crit-bg); color:var(--state-crit); font-size:11px;
+  font-weight:600; padding:5px 11px; border-radius:var(--radius-sm); cursor:pointer; white-space:nowrap;}
+.btn-sm{font-size:11px; padding:5px 11px; border-radius:var(--radius-sm);}
+button:focus-visible, select:focus-visible, textarea:focus-visible, input:focus-visible{outline:2px solid var(--accent); outline-offset:2px;}
+
+.field{display:flex; flex-direction:column; gap:5px; min-width:0;}
+.field label, .lbl{font-size:var(--text-xs); letter-spacing:var(--tracking-label); text-transform:uppercase; color:var(--text-faint); font-weight:600;}
+.field .req{color:var(--state-crit);}
+select, textarea, input[type=text], input[type=email]{appearance:none; width:100%; background:var(--bg-surface); color:var(--text-primary);
+  border:1px solid var(--border); border-radius:var(--radius); padding:8px 11px; font:inherit; font-size:var(--text-base);}
+select{background-image:linear-gradient(45deg,transparent 50%,var(--text-faint) 50%),linear-gradient(135deg,var(--text-faint) 50%,transparent 50%);
+  background-position:calc(100% - 15px) 52%, calc(100% - 10px) 52%; background-size:5px 5px; background-repeat:no-repeat; padding-right:30px;}
+textarea{resize:vertical; min-height:92px; line-height:1.5;}
+.field.bad select, .field.bad textarea, .field.bad input{border-color:var(--state-crit);}
+.hint{font-size:var(--text-sm); color:var(--text-faint);}
+.hint b{color:var(--text-secondary); font-weight:600;}
+
+.msg{display:flex; align-items:flex-start; gap:8px; padding:9px 12px; border-radius:var(--radius); font-size:12.5px; line-height:1.45;}
+.msg svg{flex:none; margin-top:2px;}
+.msg-crit{background:var(--state-crit-bg); color:var(--state-crit); border:1px solid var(--state-crit);}
+.msg-warn{background:var(--state-warn-bg); color:var(--state-warn); border:1px solid var(--state-warn);}
+.msg-info{background:var(--tint-blue); color:var(--text-primary); border:1px solid var(--border);}
+.msg b{font-weight:700;}
+
+.spin{width:14px; height:14px; border:2px solid currentColor; border-right-color:transparent; border-radius:50%; animation:sp .7s linear infinite; flex:none; display:inline-block;}
+@keyframes sp{to{transform:rotate(360deg);}}
+@media (prefers-reduced-motion: reduce){.spin{animation:none;}}
+.skel{background:var(--bg-elevated); border-radius:6px; height:12px;}
+
+.toast{position:absolute; left:50%; top:80px; transform:translateX(-50%); background:var(--bg-elevated); border:1px solid var(--border);
+  color:var(--text-primary); padding:9px 16px; border-radius:var(--radius); font-size:12.5px; font-weight:600; box-shadow:var(--shadow);
+  z-index:300; max-width:88%; display:none;}
+.toast.show{display:block;}
+
+@media (min-width:1024px){
+  .shell{grid-template-columns:230px 1fr;}
+  .side{display:flex;}
+  .content{padding:var(--space-5) var(--space-6) 40px;}
+}
+@media (max-width:640px){
+  .searchbox{display:none;}
+  .harness{padding:8px 12px;}
+}
+
+/* ---- query sets page ---- */
+.form{display:flex; flex-direction:column; gap:14px;}
+.row{display:flex; flex-wrap:wrap; gap:8px 12px; align-items:center;}
+.box{display:flex; flex-direction:column; gap:8px; border:1px solid var(--border); border-radius:var(--radius); padding:12px; margin:0;}
+.list{list-style:none; margin:0; padding:0;}
+.list li{display:flex; flex-wrap:wrap; gap:4px 10px; align-items:center; padding:4px 0; font-size:12.5px;}
+.notice{padding:30px 16px; text-align:center;}
+[data-s]{display:none;}
+body.s-ready [data-s~="ready"],
+body.s-shipped [data-s~="shipped"],
+body.s-new [data-s~="new"],
+body.s-conflict [data-s~="conflict"],
+body.s-delete [data-s~="delete"],
+body.s-inuse [data-s~="inuse"],
+body.s-readonly [data-s~="readonly"],
+body.s-loading [data-s~="loading"],
+body.s-error [data-s~="error"],
+body.s-empty [data-s~="empty"],
+body.s-forbidden [data-s~="forbidden"],
+body.s-role [data-s~="role"]{display:block;}
+body.s-ready .flexs[data-s~="ready"],
+body.s-shipped .flexs[data-s~="shipped"],
+body.s-new .flexs[data-s~="new"],
+body.s-conflict .flexs[data-s~="conflict"],
+body.s-delete .flexs[data-s~="delete"],
+body.s-inuse .flexs[data-s~="inuse"],
+body.s-readonly .flexs[data-s~="readonly"],
+body.s-loading .flexs[data-s~="loading"],
+body.s-error .flexs[data-s~="error"],
+body.s-empty .flexs[data-s~="empty"],
+body.s-forbidden .flexs[data-s~="forbidden"],
+body.s-role .flexs[data-s~="role"]{display:flex;}
+</style>
+</head>
+<body class="s-ready">
+
+<div class="harness" role="group" aria-label="Mockup controls">
+  <span class="hl">Mockup · #6542 query sets</span>
+  <div class="grp" id="stateGrp"><button data-state="ready" aria-pressed="true">A tenant set</button><button data-state="shipped" aria-pressed="false">Shipped set</button><button data-state="new" aria-pressed="false">New set</button><button data-state="conflict" aria-pressed="false">Conflict</button><button data-state="delete" aria-pressed="false">Delete</button><button data-state="inuse" aria-pressed="false">In use</button><button data-state="readonly" aria-pressed="false">Read-only</button><button data-state="loading" aria-pressed="false">Loading</button><button data-state="error" aria-pressed="false">Error</button><button data-state="empty" aria-pressed="false">Empty</button><button data-state="forbidden" aria-pressed="false">No permission</button><button data-state="role" aria-pressed="false">Role change</button></div>
+  <span class="sp"></span>
+  <div class="grp" id="themeGrp">
+    <button data-theme-mode="auto" aria-pressed="true">Auto</button>
+    <button data-theme-mode="light" aria-pressed="false">Light</button>
+    <button data-theme-mode="dark" aria-pressed="false">Dark</button>
+  </div>
+</div>
+
+<div class="shell">
+  <aside class="side">
+    <div class="logo"><b>CFGMS</b><i>controller</i></div>
+    <nav><a>Fleet</a><a>Fleet query</a><a>Accounts</a><a class="active">Query sets</a><a>Certificates</a></nav>
+  </aside>
+  <div class="main">
+    <div class="appbar"><span class="chipbtn">Tenant <b>acme-corp</b></span><span class="searchbox">Search…</span><span class="abspacer"></span><span class="avatar">JR</span></div>
+    <div class="content">
+      <div class="htitle"><div><h1>Query sets</h1><p>A query set names what a role may ask the fleet for. Each role has one set.</p></div></div>
+
+      <section class="panel" data-s="ready shipped new conflict delete inuse readonly role loading error empty forbidden">
+        <div class="pbody row flexs" data-s="ready shipped new conflict delete inuse"><button class="btn-sec">+ New set</button><span class="hint">3 sets</span></div>
+        <div class="pbody" data-s="readonly"><span class="hint">Read-only: your account cannot change query sets.</span></div>
+        <div class="pbody" data-s="inuse"><div class="msg msg-crit">Query set is in use by 2 role(s) in your scope</div></div>
+        <div class="pbody" data-s="loading"><div class="skel" style="height:36px"></div></div>
+        <div class="notice" data-s="error"><h3>Couldn't load query sets</h3><p>Failed to list query sets</p><button class="btn-sec">Retry</button></div>
+        <div class="notice" data-s="forbidden"><h3>You may not read query sets</h3><p>Insufficient permissions</p><button class="btn-sec">Retry</button></div>
+        <div class="notice" data-s="empty"><h3>No query sets</h3><p>The controller lists no query set.</p></div>
+        <div data-s="ready shipped new conflict delete inuse readonly role"><table class="tbl" aria-label="Query sets"><thead><tr><th>Name</th><th>Owner</th><th>Fact kinds</th><th>Tables</th><th>Raw queries</th></tr></thead><tbody>
+          <tr><td>all</td><td>Shipped</td><td>12</td><td>60</td><td>yes</td></tr>
+          <tr><td>minimal-technician</td><td>Shipped</td><td>6</td><td>14</td><td>no</td></tr>
+          <tr><td>helpdesk</td><td>acme-corp</td><td>2</td><td>3</td><td>no</td></tr>
+        </tbody></table></div>
+      </section>
+
+      <section class="panel" data-s="new conflict" aria-label="Query set form">
+        <div class="pbody form">
+          <h2 data-s="new">New query set</h2><h2 data-s="conflict">Edit query set</h2>
+          <div class="field"><label for="name">Name *</label><input id="name" type="text" value="helpdesk"></div>
+          <div class="field"><label for="desc">Description</label><input id="desc" type="text"></div>
+          <div class="field" data-s="new"><label for="tenant">Tenant (empty: your own)</label><input id="tenant" type="text"></div>
+          <label><input type="checkbox"> Allow raw queries</label>
+          <span class="hint">An account whose role has this set may write raw queries over the tables of the set.</span>
+          <fieldset class="box"><legend class="lbl">Fact kinds</legend><span class="hint">Picking a fact kind also picks the tables it needs. Removing it removes them too, except a table that another picked kind needs or that was picked before without a kind.</span>
+            <ul class="list"><li><label><input type="checkbox" checked> uptime</label><span class="hint">Time since start.</span></li><li><label><input type="checkbox"> running_processes</label><span class="pill pill-warn">private</span></li></ul></fieldset>
+          <fieldset class="box"><legend class="lbl">Tables</legend><input type="text" aria-label="Filter tables" placeholder="Filter tables"><span class="hint">1 of 60 tables picked</span>
+            <ul class="list"><li><label><input type="checkbox" checked disabled> uptime</label><span class="hint">needed by uptime</span></li><li><label><input type="checkbox"> processes</label><span class="pill pill-warn">command lines</span></li><li><label><input type="checkbox"> shell_history</label><span class="pill pill-warn">private</span></li></ul></fieldset>
+          <section class="box" aria-label="Risky tables"><span class="lbl">Risky tables</span><span class="hint">These tables cannot be in a set.</span>
+            <ul class="list"><li><span class="mono">curl</span><span class="hint">linux, darwin, windows: &lt;reason of the catalog&gt;</span></li></ul></section>
+          <div class="msg msg-crit" data-s="conflict">Query set was changed; read it again. Load the set again before you save. What you typed is kept until you do.</div>
+          <div class="row"><button class="btn">Save set</button><span data-s="conflict"><button class="btn-sec">Load the set again (replaces what you typed)</button></span><button class="btn-sec">Cancel</button><span class="hint">You confirm with your passkey.</span></div>
+        </div>
+      </section>
+
+      <section class="panel" data-s="ready shipped delete inuse readonly" aria-label="Query set detail">
+        <div class="pbody form">
+          <h2 data-s="ready delete inuse readonly">helpdesk</h2><h2 data-s="shipped">all</h2>
+          <span class="hint" data-s="ready delete inuse readonly">acme-corp · raw queries: no</span><span class="hint" data-s="shipped">Shipped · read-only · raw queries: yes</span>
+          <div><span class="lbl">Fact kinds</span><ul class="list"><li><span class="mono">uptime</span></li></ul></div>
+          <div><span class="lbl">Tables</span><ul class="list"><li><span class="mono">processes</span><span class="pill pill-warn">command lines</span></li><li><span class="mono">uptime</span></li></ul></div>
+          <div class="row flexs" data-s="ready delete inuse"><button class="btn-sec">Edit</button><button class="btn-danger-soft">Delete</button></div>
+          <div data-s="shipped"><button class="btn-sec">Copy to a new set</button></div>
+        </div>
+      </section>
+
+      <section class="panel" data-s="delete" role="dialog" aria-label="Delete query set?">
+        <div class="pbody form"><h2>Delete query set?</h2><p>This will permanently delete the query set <b>helpdesk</b>. You confirm with your passkey.</p>
+          <div class="row"><button class="btn-sec">Cancel</button><button class="btn-danger">Delete set</button></div></div>
+      </section>
+
+      <section class="panel" data-s="role" aria-label="Role on the Roles tab">
+        <div class="pbody form"><h2>Accounts · Roles · desk</h2>
+          <span class="hint">Query set: helpdesk · Questions per minute: 60</span>
+          <div class="row"><button class="btn-sec">Change query set</button><button class="btn-sec">Change question limit</button></div>
+          <div class="field"><label for="rset">Query set</label><select id="rset"><option>helpdesk (acme-corp)</option><option>all (Shipped)</option></select></div>
+          <div class="field"><label for="why">Justification *</label><input id="why" type="text" placeholder="Why this change is needed"></div>
+          <div class="row"><button class="btn">Save</button><button class="btn-sec">Cancel</button></div>
+        </div>
+      </section>
+    </div>
+  </div>
+</div>
+
+<script>
+(function(){
+  var root = document.documentElement;
+  function press(grp, btn){ grp.querySelectorAll('button').forEach(function(b){ b.setAttribute('aria-pressed', b===btn ? 'true':'false'); }); }
+  var stateGrp = document.getElementById('stateGrp'), themeGrp = document.getElementById('themeGrp');
+  function setState(s){
+    document.body.className = 's-' + s;
+    var b = stateGrp.querySelector('[data-state="'+s+'"]'); if (b) press(stateGrp, b);
+  }
+  stateGrp.addEventListener('click', function(e){ var b = e.target.closest('button'); if (b) setState(b.dataset.state); });
+  themeGrp.addEventListener('click', function(e){ var b = e.target.closest('button'); if (!b) return; press(themeGrp, b);
+    if (b.dataset.themeMode === 'auto') root.removeAttribute('data-theme'); else root.setAttribute('data-theme', b.dataset.themeMode); });
+  var q = new URLSearchParams(location.search);
+  if (q.get('theme')) root.setAttribute('data-theme', q.get('theme'));
+  setState(q.get('state') || 'ready');
+})();
+</script>
+</body>
+</html>

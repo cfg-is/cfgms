@@ -38,6 +38,7 @@ func testFanout(origin string, n int, at time.Time) *RunFanout {
 
 // A fan-out record survives a new storage manager over the same files.
 func TestRunFanoutStore_DurableAcrossReopen(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	open := func() *interfaces.StorageManager {
 		sm, err := interfaces.CreateOSSStorageManager(filepath.Join(dir, "flatfile"), filepath.Join(dir, "cfgms.db"))
@@ -167,6 +168,7 @@ func TestRunFanoutStore_CorruptRecordIsSkipped(t *testing.T) {
 // written without it reads as no fan-out; the record this code writes decodes in the
 // previous shape, and a record of any other start writes no fan-out ID.
 func TestRunRecord_FanoutIDSchemaEvolution(t *testing.T) {
+	t.Parallel()
 	fanned := manualRunRecord
 	fanned.FanoutID = testFanoutID(7)
 	for name, open := range executionStoreProviders() {

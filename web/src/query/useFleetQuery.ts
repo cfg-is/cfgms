@@ -79,20 +79,20 @@ export interface Answer {
   devices: DeviceAnswer[]
 }
 
-function str(value: unknown): string {
+export function str(value: unknown): string {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   return typeof value === 'string' ? value : ''
 }
 
-function record(value: unknown): Record<string, unknown> {
+export function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
 }
 
-function list(value: unknown): unknown[] {
+export function list(value: unknown): unknown[] {
   return Array.isArray(value) ? value : []
 }
 
-function strings(value: unknown): string[] {
+export function strings(value: unknown): string[] {
   return list(value).filter((v): v is string => typeof v === 'string' && v !== '')
 }
 
@@ -150,7 +150,7 @@ export function parseAnswer(data: unknown): Answer {
 }
 
 /** The code and message of a refusal; empty when the body has none. */
-async function refusal(response: Response): Promise<{ code: string; message: string }> {
+export async function refusal(response: Response): Promise<{ code: string; message: string }> {
   const error = record(record(await response.json().catch(() => null)).error)
   return { code: str(error.code), message: str(error.message) }
 }
