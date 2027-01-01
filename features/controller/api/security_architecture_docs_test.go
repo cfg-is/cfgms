@@ -320,7 +320,7 @@ func (p *presenceProbe) send(t *testing.T, route string) presenceProbeAnswer {
 	p.srv.router.ServeHTTP(rec, req)
 
 	answer := readPresenceProbeAnswer(rec)
-	require.NotContains(t, []string{"VALIDATION_ERROR", "BODY_VALIDATION_ERROR", "AUTHENTICATION_REQUIRED", "INVALID_API_KEY"},
+	require.NotContains(t, []string{"VALIDATION_ERROR", "BODY_VALIDATION_ERROR", "AUTHENTICATION_REQUIRED", "INVALID_API_KEY", "MISSING_API_KEY"},
 		answer.code, "%s: the probe was stopped before the gate (%s)", route, rec.Body.String())
 	require.NotContains(t, []int{http.StatusTooManyRequests, http.StatusMethodNotAllowed},
 		answer.status, "%s: the probe was stopped before the gate (%s)", route, rec.Body.String())

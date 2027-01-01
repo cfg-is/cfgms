@@ -65,8 +65,9 @@ were retired end-to-end (no migration shim; pre-production clean break):
 
   A script run whose content permission list names `account:create` or
   `account:update` makes the request without a tap of its own, in the run's
-  tenant: the person who set the list held the permission and gave a tap then
-  (see [Auth-Tier Policy](#auth-tier-policy)).
+  tenant. A person who held the permission added it to the list and gave a tap
+  for that edit; a later editor may keep it there without holding it (see
+  [Auth-Tier Policy](#auth-tier-policy)).
 
   A root-scope identity creating an account in a client tenant also needs an
   active tenant crossing into that tenant. Who can give the tap is described in
@@ -88,11 +89,16 @@ were retired end-to-end (no migration shim; pre-production clean break):
   and per-source-IP with exponential backoff and no hard lockout (see
   Web Login below).
 
-**Threat notes:** outside a script run that a person gave the permission,
-creating or changing an account takes a Strong credential and a presence tap
-that is bound to the one request it approves, so a stolen API key
-cannot mint a web account or enroll a passkey for it, and a hijacked session
-cannot do so without a fresh gesture on the account holder's authenticator.
+**Threat notes:** a create (`account:create`), an update (`account:update`) and a
+passkey registration (`webauthn:register`) each take a Strong credential and a
+presence tap that is bound to the one request it approves, so a stolen API key
+that calls these routes cannot mint a web account or enroll a passkey for it,
+and a hijacked session cannot do so without a fresh gesture on the account
+holder's authenticator. The exception is a script run whose content permission
+list names the permission: the run needs neither, and an API key that holds
+`workflow:execute` can start a published script, so treat such a script as able to change
+accounts. Removing access takes no tap by default: revoking a passkey, a
+certificate binding or an enrollment link needs a Strong credential only.
 Deleting an account takes a Strong credential and, unless a tenant's assurance
 policy adds one, no tap. A compromised admin session's account changes are
 fully audited. Public-key-only
@@ -285,7 +291,7 @@ The controller REST API assigns every endpoint to one of three authentication ti
 
 A browser login is a passkey assertion, so the web session it issues starts at Strong (ADR-021 Amendment 1). A Strong session falls back to Basic when a request arrives from a source IP other than the one its last proof came from (ADR-021 Decision 5). The step-up — `POST /api/v1/webauthn/elevate/begin` and `/finish` (`webauthn:elevate`, callable at Basic) — raises a web session to Strong again with a fresh passkey assertion (ADR-021 Amendment 2). A session that `cfg` opens with a software authenticator (`--authenticator`) is a passkey login session of this kind. A cfg-CLI session is issued at Basic and stays there.
 
-Routes that require elevated assurance are declared in `permissionAssurance` (`features/controller/api/assurance.go`). The `requirePermission` middleware enforces the check after authentication: a Machine-assurance principal holding the matching permission receives `403 INSUFFICIENT_PERMISSIONS`; a Basic-assurance principal receives `401` with a `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="strong"` challenge. An entry with `AllowMachine: true` is the exception for automation that cannot tap a passkey: an API-key principal that holds the permission passes the assurance check and the presence check, while a human session keeps the full requirement. A script relay principal passes both checks for a permission on its own list only: the list is its run's content permission list, whose every item the person who set it held, with a presence tap, when they set it (Epic #6900). Anything not on the list is `403`. A relay principal exists only while its run's origin is live: before it is built, every relay call re-reads the origin the run's grant recorded (the person or API key, the trigger and the owner it fired for, or the automation grant) through the liveness part of the one start check, and a revoked origin is answered `403` and ends the grant, so a run that already fired loses its API access at its next call (see [When a run's access ends](../architecture/controller-operating-model.md#script-api-relay)). The registry holds the built-in requirements, and the tables below show those. A tenant's assurance policy (`assurance-policy:set`) can raise the level or add a presence tap for a permission in that tenant and its descendants, and can never lower either; a tap added this way also withdraws that permission's exempt routes.
+Routes that require elevated assurance are declared in `permissionAssurance` (`features/controller/api/assurance.go`). The `requirePermission` middleware enforces the check after authentication: a Machine-assurance principal holding the matching permission receives `403 INSUFFICIENT_PERMISSIONS`; a Basic-assurance principal receives `401` with a `WWW-Authenticate: CFGMS-StepUp realm="cfgms", required="strong"` challenge. An entry with `AllowMachine: true` is the exception for automation that cannot tap a passkey: an API-key principal that holds the permission passes the assurance check and the presence check, while a human session keeps the full requirement. A script relay principal passes both checks for a permission on its own list only: the list is its run's content permission list (Epic #6900). Each permission on it was added by a person who held it and gave a presence tap for that edit. An edit is checked for what it adds only, so a later editor may keep a permission without holding it, and the person recorded as the last to set the list need not hold all of it. Anything not on the list is `403`. A relay principal exists only while its run's origin is live: before it is built, every relay call re-reads the origin the run's grant recorded (the person or API key, the trigger and the owner it fired for, or the automation grant) through the liveness part of the one start check, and a revoked origin is answered `403` and ends the grant, so a run that already fired loses its API access at its next call (see [When a run's access ends](../architecture/controller-operating-model.md#script-api-relay)). The registry holds the built-in requirements, and the tables below show those. A tenant's assurance policy (`assurance-policy:set`) can raise the level or add a presence tap for a permission in that tenant and its descendants, and can never lower either; a tap added this way also withdraws that permission's exempt routes.
 
 **Strong-assurance endpoint surface** (`permissionAssurance` registry, `Min: AssuranceStrong`, no presence tap). The presence-gated permissions in the [next table](#presence-gated-permissions) require Strong as well and are listed only there.
 
@@ -431,7 +437,7 @@ The exempt routes are reads, and actions that stop or remove something (cancel a
 
 The read-only dry run for the CIDR match set — `GET /api/v1/registration/approve-by-cidr/preview` — is *not* in this set. It mutates nothing and is gated on `registration:list-pending` (Machine assurance), so an operator can inspect exactly which entries a call would approve before spending a presence gesture on the mutation.
 
-**Rationale:** Endpoints in the Strong set can issue credentials, modify trust anchors, or alter the authorization model itself. Requiring `AssuranceStrong` means a session with no current strong proof, or a stolen API key outside the `AllowMachine` entries, cannot reach them: the caller presents an mTLS admin certificate or makes a passkey assertion, at login or through the step-up. The presence-gated set adds a gesture for each request, so a hijacked Strong session cannot perform those actions on its own.
+**Rationale:** Endpoints in the Strong set can issue credentials, modify trust anchors, or alter the authorization model itself. Requiring `AssuranceStrong` means a session with no current strong proof cannot reach them: a person presents an mTLS admin certificate or makes a passkey assertion, at login or through the step-up. A stolen API key cannot reach them with a direct call, except the `AllowMachine` entries. A script run reaches the permissions on its content permission list without either proof, as described above. The routes in the tap column add a gesture for each request, so a hijacked Strong session cannot perform those actions on its own; a person's run now of a library script takes the person's signature in its place.
 
 #### Who can give a tap
 

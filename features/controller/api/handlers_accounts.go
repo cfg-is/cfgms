@@ -1184,7 +1184,7 @@ func (s *Server) refuseRootAgentAccountWrite(w http.ResponseWriter, r *http.Requ
 	return true
 }
 
-// --- account handlers (each route's assurance is in permissionAssurance) ---
+// --- account handlers (the assurance floors are in permissionAssurance) ---
 
 // decodeAccountCreateRequest reads and validates the create-account body, writing the 400
 // and returning false for a malformed body, an invalid username or scope, or an unknown
@@ -1674,8 +1674,7 @@ func (s *Server) listAccountSecrets(ctx context.Context) ([]*secretsif.SecretMet
 }
 
 // handleListAccounts handles GET /api/v1/accounts (requirePermission only:
-// account:list has no permissionAssurance entry, because reads are outside the
-// elevated surface). The response uses AccountInfo: no secret material is ever
+// account:list has no permissionAssurance entry). The response uses AccountInfo: no secret material is ever
 // included.
 //
 // Issue #3137: results are scoped to the caller's tenant subtree. For a root caller
