@@ -47,7 +47,7 @@ different keys can repeat.
 
 Every route and command that takes a selector refuses one that does not parse. The
 message names the repeated term, except where the route answers with a fixed text: the
-steward list with `?q=` (the web search box), an osquery query, the set-up of a
+steward list with `?q=` (the web search box), a question about the fleet, the set-up of a
 workflow trigger, and the step of a script run that reads its targets.
 
 ---
@@ -203,7 +203,7 @@ answer is `503`. No steward is matched and nothing runs.
 stewards the caller may not read, and a path that does not resolve matches no
 steward. A command that resolves its selector first therefore reports that it
 matched no stewards. An API request that acts on stewards (a batch job, an
-upgrade, an osquery query, an ad-hoc command, a config push, an operator-payload
+upgrade, a question about the fleet, an ad-hoc command, a config push, an operator-payload
 signature) needs an active crossing into the MSP the path names, or into a
 tenant below it that is the named tenant or above it. Without one, a root caller
 subject to the tenant-crossing boundary gets the crossing challenge for that
