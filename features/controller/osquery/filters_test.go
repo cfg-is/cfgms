@@ -4,6 +4,7 @@
 package osquery
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -109,11 +110,16 @@ func TestFilters_GoAndSQLiteAgree(t *testing.T) {
 			if q.Match(map[string]string{}) {
 				inGo = append(inGo, "NULL")
 			}
-			sql := filter.condition(false)
-			if comparable := filter.comparableSQL(false); comparable != "" {
-				sql = comparable + " AND " + sql
+			order := ColumnOrder("")
+			if filter.Op.numeric() {
+				order = OrderNumber
 			}
-			assert.Equal(t, inGo, selected(t, sql))
+			fromDevice := selected(t, filter.conditionSQL(order))
+			if order == "" {
+				assert.Equal(t, inGo, fromDevice)
+			} else {
+				requireOnlyCertainFailuresLeftOut(t, q, column, append(slices.Clone(filterCells), "NULL"), fromDevice)
+			}
 
 			if tc.want != nil {
 				want := append([]string{}, tc.want...)
@@ -126,6 +132,22 @@ func TestFilters_GoAndSQLiteAgree(t *testing.T) {
 				assert.ElementsMatch(t, want, got)
 			}
 		})
+	}
+}
+
+// requireOnlyCertainFailuresLeftOut checks the cells that a device sends for a question
+// with greater or less: each one that the filter does not fail, and of the others only
+// those with another character than a digit.
+func requireOnlyCertainFailuresLeftOut(t *testing.T, q Question, column string, cells, fromDevice []string) {
+	t.Helper()
+	kind, err := LookupFactKind(q.Kind)
+	require.NoError(t, err)
+	for _, cell := range cells {
+		value := strings.TrimPrefix(cell, "NULL")
+		failed := q.judge(kind, map[string]string{column: value}) == fails
+		if sent := slices.Contains(fromDevice, cell); !failed || allDigits(value) {
+			assert.Equal(t, !failed, sent, "cell %q", cell)
+		}
 	}
 }
 

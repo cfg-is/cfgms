@@ -1620,13 +1620,12 @@ does not report every column of the stored kinds.
 
 A version is whole numbers with one dot between two of them. The numbers are compared from the left,
 and a number that one version lacks is 0: `1.10` is greater than `1.9`, `159.0.4402.78` is less
-than `160`, and `1.0` is neither greater nor less than `1`. The `value` of a filter has 1 to 6
-numbers of at most 18 digits. A question has at most 2 such filters.
+than `160`, and `1.0` is neither greater nor less than `1`. Each number has at most 18 digits.
 
 `greater` and `less` put no other value in an order, for example the version `1:2.30-1ubuntu4`, a
 version with letters or an empty value. Such a row is not in `rows`. When no filter leaves it out, it
 counts in `not_compared` of the device, and `summary` has the sum. So a device with no rows and a
-`not_compared` above 0 can have a match.
+`not_compared` above 0 can have a match. For a `partial` device the number is that of the rows that arrived.
 
 To narrow an answer, send the `device_id` values of the devices that have rows as `devices`,
 with one more filter or another kind. The controller keeps nothing between the requests.

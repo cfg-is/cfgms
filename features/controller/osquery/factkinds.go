@@ -42,14 +42,16 @@ const (
 	OrderVersion ColumnOrder = "version"
 )
 
-// columnOrders holds the columns with an order, by the name they have in every kind.
+// columnOrders holds the columns with an order, by the name they have in every kind. A
+// column whose order differs between kinds is not here: see ordered.
 var columnOrders = func() map[string]ColumnOrder {
 	orders := map[string]ColumnOrder{}
 	for _, name := range []string{
 		"physical_cores", "logical_cores", "total_bytes", "module_count", "size_bytes", "memory_bytes",
 		"days", "hours", "minutes", "total_seconds", "percent_remaining", "cycle_count",
-		"pid", "parent_pid", "user_id", "group_id", "port", "local_port", "remote_port", "mtu", "metric",
+		"pid", "parent_pid", "user_id", "group_id", "port", "local_port", "remote_port", "protocol", "mtu", "metric",
 		"login_time", "not_valid_before", "not_valid_after",
+		"encrypted", "enabled", "self_signed", "signatures_up_to_date", // 1 or 0
 	} {
 		orders[name] = OrderNumber
 	}
@@ -157,6 +159,17 @@ func (k FactKind) clone() FactKind {
 		k.Live[platform] = query
 	}
 	return k
+}
+
+// ordered gives one column of the list the order, for a name that has another order, or
+// none, in another kind.
+func ordered(name string, order ColumnOrder, list []FactColumn) []FactColumn {
+	for i := range list {
+		if list[i].Name == name {
+			list[i].Order = order
+		}
+	}
+	return list
 }
 
 // columns builds a column list from name and description pairs.

@@ -200,7 +200,7 @@ this list and that test together.
 
 | Attribute Key | Expected value | Rationale |
 |---|---|---|
-| `timestamp` | RFC3339 string | Required for cache validity and delta freshness checks |
+| `timestamp` | RFC3339 string | Required for cache validity and delta freshness checks; not sent |
 | `runtime_os` | `linux`, `windows`, or `darwin` | Platform of the steward binary; not sent |
 | `runtime_arch` | `amd64` or `arm64` | Architecture of the steward binary; not sent |
 | `hostname` | non-empty string | Required for device display and log correlation |
