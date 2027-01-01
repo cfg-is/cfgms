@@ -4,6 +4,7 @@
 package osquery
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -49,22 +50,16 @@ func versionParts(text string) []int64 {
 	return parts
 }
 
-// compareVersions returns -1, 0 or 1 for two texts that isVersion accepts.
+// compareVersions returns -1, 0 or 1 for two texts that isVersion accepts. It keeps no
+// list of the numbers: a device can send a version with very many.
 func compareVersions(a, b string) int {
-	left, right := versionParts(a), versionParts(b)
-	for i := range max(len(left), len(right)) {
-		var l, r int64
-		if i < len(left) {
-			l = left[i]
-		}
-		if i < len(right) {
-			r = right[i]
-		}
-		if l != r {
-			if l < r {
-				return -1
-			}
-			return 1
+	for a != "" || b != "" {
+		var left, right string
+		left, a, _ = strings.Cut(a, ".")
+		right, b, _ = strings.Cut(b, ".")
+		left, right = strings.TrimLeft(left, "0"), strings.TrimLeft(right, "0")
+		if order := cmp.Or(cmp.Compare(len(left), len(right)), cmp.Compare(left, right)); order != 0 {
+			return order
 		}
 	}
 	return 0

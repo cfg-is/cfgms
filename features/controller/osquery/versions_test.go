@@ -13,6 +13,7 @@ import (
 
 	common "github.com/cfgis/cfgms/api/proto/common"
 	pkgdna "github.com/cfgis/cfgms/pkg/dna"
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // versionCells are the versions that a device reports, each of one program.
@@ -126,6 +127,28 @@ func TestNumbers_RowsThatAreNotCompared(t *testing.T) {
 	assert.Equal(t, 2, device.NotCompared)
 }
 
+// The row with the number comes first, so an answer that a limit cuts still has it.
+func TestNumbers_TheCountIsTheFirstRow(t *testing.T) {
+	q, err := NewQuestion("processes", []Filter{{"memory_bytes", OpGreater, "10"}})
+	require.NoError(t, err)
+	checked, err := q.LiveQuery("linux")
+	require.NoError(t, err)
+	db, err := sqlitefile.Open(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, db.Close()) })
+	db.SetMaxOpenConns(1)
+	for _, statement := range []string{
+		`CREATE TABLE processes (pid BIGINT, parent BIGINT, name TEXT, uid BIGINT, state TEXT, resident_size BIGINT)`,
+		`INSERT INTO processes VALUES (1, 0, 'a', 0, 'S', 11), (2, 0, 'b', 0, 'S', 12), (3, 0, 'c', 0, 'S', NULL)`,
+	} {
+		_, err = db.Exec(statement)
+		require.NoError(t, err)
+	}
+	var count int
+	require.NoError(t, db.QueryRow("SELECT cfgms_not_compared FROM ("+checked.SQL()+") LIMIT 1").Scan(&count))
+	assert.Equal(t, 1, count)
+}
+
 // A device can answer with any table. The number stays in its bounds, and a row that a
 // filter over versions leaves out is not shown.
 func TestSetLive_NotComparedOfADevice(t *testing.T) {
@@ -134,12 +157,25 @@ func TestSetLive_NotComparedOfADevice(t *testing.T) {
 	columns := []string{"cfgms_cfgms_cannot_tell", "cfgms_name", "cfgms_not_compared", "cfgms_publisher", "cfgms_version"}
 	var device DeviceAnswer
 	device.SetLive(q, &Answer{Columns: columns, Rows: [][]string{
-		{"", "a", "0", "", "3"}, {"", "b", "0", "", "1"}, {"", "c", "-5", "", "2.1"}, {"", "d", "many", "", "2rc1"},
-		{"", "", "99999999999", "", ""}, {"", "", "7", "", ""},
+		{"", "a", "0", "", "3"}, {"", "b", "0", "", "1"}, {"", "c", "-5", "", "2.1"}, {"", "d", "many", "", "9"},
+		{"", "e", "0", "", "2rc1"}, {"", "", "7", "", ""},
 	}}, nil, time.Now())
 	assert.Equal(t, DeviceAnswered, device.Outcome)
-	assert.Equal(t, Table{Columns: []string{"name", "publisher", "version"}, Rows: [][]string{{"a", "", "3"}, {"c", "", "2.1"}}}, device.Rows)
-	assert.Equal(t, maxNotCompared, device.NotCompared)
+	assert.Equal(t, Table{Columns: []string{"name", "publisher", "version"}, Rows: [][]string{{"a", "", "3"}}}, device.Rows)
+	assert.Equal(t, 8, device.NotCompared)
+
+	for _, count := range []string{"99999999999", strings.Repeat("9", 40)} {
+		var large DeviceAnswer
+		large.SetLive(q, &Answer{Columns: columns, Rows: [][]string{{"", "", count, "", ""}, {"", "", "5", "", ""}}}, nil, time.Now())
+		assert.Equal(t, maxNotCompared, large.NotCompared, count)
+		assert.Empty(t, large.Rows.Rows)
+	}
+	for _, name := range []string{"version", "cfgms_"} {
+		var wrong DeviceAnswer
+		wrong.SetLive(q, &Answer{Columns: []string{"cfgms_not_compared", "cfgms_version", name}, Rows: [][]string{{"0", "1", "9"}}}, nil, time.Now())
+		assert.Equal(t, DeviceFailed, wrong.Outcome, name)
+		assert.Empty(t, wrong.Rows.Rows, name)
+	}
 
 	var raw DeviceAnswer
 	raw.SetLive(Question{}, &Answer{Columns: []string{"cfgms_not_compared"}, Rows: [][]string{{"4"}}}, nil, time.Now())

@@ -98,12 +98,6 @@ func (q Question) versionFilters(kind FactKind) int {
 	return count
 }
 
-// comparesVersions reports whether the question is valid and a filter compares versions.
-func (q Question) comparesVersions() bool {
-	kind, err := q.validate()
-	return err == nil && q.versionFilters(kind) > 0
-}
-
 func (f Filter) validate(kind FactKind) error {
 	switch {
 	case !slices.ContainsFunc(kind.Columns, func(c FactColumn) bool { return c.Name == f.Column }):
@@ -195,7 +189,8 @@ func questionSQL(kind FactKind, live LiveQuery, filters []Filter) string {
 		return selected + from
 	}
 	// The rows that no filter fails and one cannot decide become one row, which has
-	// their number in notComparedColumn. The names of the outer SELECT differ from those
+	// their number in notComparedColumn and comes first, so that no limit on the rows
+	// cuts it. The names of the outer SELECT differ from those
 	// inside, because the query check counts an alias by its name.
 	shown, merged := make([]string, len(names)), make([]string, len(names))
 	for i, name := range names {
@@ -204,7 +199,8 @@ func questionSQL(kind FactKind, live LiveQuery, filters []Filter) string {
 	}
 	return "SELECT " + strings.Join(shown, ", ") + ", sum(" + undecidedFlag + ") AS " + notComparedColumn +
 		" FROM (" + selected + ", " + tells + "(" + undecidable + ") AS " + undecidedFlag + from + ")" +
-		" GROUP BY " + strings.Join(merged, ", ") + ", " + undecidedFlag
+		" GROUP BY " + strings.Join(merged, ", ") + ", " + undecidedFlag +
+		" ORDER BY " + undecidedFlag + " DESC"
 }
 
 // takeUnable takes unableColumn out of the table and returns the reason why the device
@@ -295,41 +291,55 @@ func undecidableSQL(kind FactKind, filters []Filter) string {
 	return strings.Join(slices.Compact(conditions), " OR ")
 }
 
+// errAnswerColumns is the error of an answer with column names that no query of a fact
+// kind has.
+var errAnswerColumns = errors.New("the device sent an answer with wrong column names")
+
 // takeNotCompared takes notComparedColumn and its one row out of the answer of a device,
 // gives the other columns their names, and returns the number in the row. A device can
 // send any number: it counts from 0 to maxNotCompared.
-func takeNotCompared(table *Table) int {
+func takeNotCompared(table *Table) (int, error) {
 	at := slices.Index(table.Columns, notComparedColumn)
 	if at < 0 {
-		return 0
+		return 0, nil
 	}
 	table.Columns = slices.Delete(slices.Clone(table.Columns), at, at+1)
+	seen := map[string]bool{"": true}
 	for i, column := range table.Columns {
-		table.Columns[i] = strings.TrimPrefix(column, mergedPrefix)
+		name := strings.TrimPrefix(column, mergedPrefix)
+		if seen[name] {
+			return 0, errAnswerColumns
+		}
+		seen[name], table.Columns[i] = true, name
 	}
 	total, kept := 0, table.Rows[:0]
 	for _, row := range table.Rows {
-		count, err := strconv.Atoi(row[at])
-		if err == nil && count > 0 {
-			total += min(count, maxNotCompared)
+		if row[at] == "0" {
+			kept = append(kept, slices.Delete(row, at, at+1))
 			continue
 		}
-		kept = append(kept, slices.Delete(row, at, at+1))
+		count, _ := strconv.Atoi(row[at]) // the largest number when it does not fit
+		total = min(total+max(0, min(count, maxNotCompared)), maxNotCompared)
 	}
 	table.Rows = kept
-	return min(total, maxNotCompared)
+	return total, nil
 }
 
 // keepPassing leaves the rows that pass the filters of q, and returns the number of
-// those that were not compared. The query of a device leaves some versions to it.
+// those that were not compared, when q compares versions: the query of a device leaves
+// some of them to the controller.
 func keepPassing(q Question, table *Table) int {
+	kind, err := q.validate()
+	if err != nil || q.versionFilters(kind) == 0 {
+		return 0
+	}
 	notCompared := 0
 	table.Rows = slices.DeleteFunc(table.Rows, func(cells []string) bool {
 		row := make(map[string]string, len(cells))
 		for i, column := range table.Columns {
 			row[column] = cells[i]
 		}
-		result := q.judge(row)
+		result := q.judge(kind, row)
 		if result == undecided {
 			notCompared++
 		}

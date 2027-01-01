@@ -102,13 +102,9 @@ const (
 	undecided // no filter fails the row, and one cannot decide it
 )
 
-// judge returns what the filters decide about the row, keyed by column name. A
-// question that NewQuestion would refuse fails every row.
-func (q Question) judge(row map[string]string) verdict {
-	kind, err := q.validate()
-	if err != nil {
-		return fails
-	}
+// judge returns what the filters of a valid question over kind decide about the row,
+// keyed by column name.
+func (q Question) judge(kind FactKind, row map[string]string) verdict {
 	result := passes
 	for _, filter := range q.Filters {
 		switch filter.judge(row[filter.Column], kind.isVersion(filter.Column)) {
@@ -121,8 +117,12 @@ func (q Question) judge(row map[string]string) verdict {
 	return result
 }
 
-// Match reports whether the row, keyed by column name, passes every filter.
-func (q Question) Match(row map[string]string) bool { return q.judge(row) == passes }
+// Match reports whether the row, keyed by column name, passes every filter. A question
+// that NewQuestion would refuse matches no row.
+func (q Question) Match(row map[string]string) bool {
+	kind, err := q.validate()
+	return err == nil && q.judge(kind, row) == passes
+}
 
 func (f Filter) judge(cell string, version bool) verdict {
 	comparable := isNumber

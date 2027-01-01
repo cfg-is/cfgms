@@ -233,7 +233,7 @@ func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budge
 func matching(q Question, kind FactKind, rows []map[string]string) (table Table, notCompared int) {
 	table.Columns = columnNames(kind)
 	for _, row := range rows {
-		switch q.judge(row) {
+		switch q.judge(kind, row) {
 		case undecided:
 			notCompared++
 			continue
@@ -263,15 +263,16 @@ func (d *DeviceAnswer) SetLive(q Question, answer *Answer, err error, at time.Ti
 		table := Table{Columns: answer.Columns, Rows: answer.Rows}
 		notCompared := 0
 		if q.Kind != "" { // a raw query names its own columns
-			notCompared = takeNotCompared(&table)
+			if notCompared, err = takeNotCompared(&table); err != nil {
+				d.SetFailed(err)
+				return
+			}
 		}
 		if reason := takeUnable(&table); reason != "" {
 			d.Outcome, d.Reason = DeviceNotAvailable, reason
 			return
 		}
-		if q.comparesVersions() {
-			notCompared += keepPassing(q, &table)
-		}
+		notCompared += keepPassing(q, &table)
 		d.NotCompared = min(notCompared, maxNotCompared)
 		at = at.UTC()
 		d.ObservedAt = &at
