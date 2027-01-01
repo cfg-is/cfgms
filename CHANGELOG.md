@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An active trigger whose schedule is off (`schedule.enabled` false) is marked `schedule_off` in the
   API, `cfg workflow trigger list` and `show`, and the web console (Epic #6490). The web console's
   trigger form ("Schedule is on") and `cfg workflow trigger set --schedule-enabled` turn it on.
+- `GET /api/v1/triggers?attention=any`, `cfg workflow trigger list --attention any` and the web
+  console's "Needs attention" also list an active trigger whose `pinned_publication` does not verify
+  (Epic #6490), for example one whose pinned version is stored and not published.
 - A scheduled start that is refused with `authorization_unavailable`, because a check could not be
   made, no longer counts as a failed start for a trigger's `error_handling` (Epic #6490), so a store
   that cannot be read when the trigger's owner or pinned version is read does not stop a schedule.

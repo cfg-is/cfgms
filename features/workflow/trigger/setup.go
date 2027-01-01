@@ -75,7 +75,8 @@ const (
 	// AttentionCannotRun marks a trigger that could not be set up to fire, or whose pinned
 	// version a fire does not find (markVersionNotFound); StatusReason says why.
 	AttentionCannotRun = "cannot_run"
-	// AttentionAny is the list filter value matching a trigger with any marker.
+	// AttentionAny is the list filter value matching a trigger with any marker; the REST list
+	// also matches one whose pinned publication does not verify (listedTrigger.matchesAttention).
 	AttentionAny = "any"
 )
 

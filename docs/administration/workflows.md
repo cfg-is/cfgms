@@ -332,7 +332,9 @@ workflow where there is one to name: one with no version that verifies, or a
 `script-run-*` name): a called workflow with no version that is not deprecated and whose
 publication verifies in your tenant, a call by `workflow_path`, a call that names no
 workflow, a `script-run-*` name, and a version that calls more than 64 distinct workflows. Publish the called workflow first, then the calling
-one. Finish is refused (`VERSION_CHANGED`) when, between begin and finish, a newer version
+one. When the publication of a called version that is newer than every one that verifies cannot be checked, the publish is
+refused too (`503` `WORKFLOW_REFERENCE_UNCHECKED`; the message names that version), and no older version is bound in its
+place: try again, or publish the called workflow again first. Finish is refused (`VERSION_CHANGED`) when, between begin and finish, a newer version
 of a called workflow was published or a called version was published again with other
 workflow bindings; publish again.
 
@@ -969,7 +971,7 @@ cfg workflow trigger delete <id> [--force] [--tenant <id>]
 
 **`create <name>`** sets up a schedule (`--cron`, read in `--timezone`, default UTC) or an event (`--webhook-path`, which must start with `/`; no inbound route delivers events to the trigger yet) trigger that pins `--version` of a published workflow; you become its owner. `--workflow` names the workflow and each `--input name=value` is a stored variable. `--script <id>` names the script version's one-step workflow `script-run-<id>` instead, stores `--target` as `targets` (required; a selector that names a tenant is refused, use `--tenant`; the same check applies to `--input targets=` of a `--workflow script-run-<id>`) and each `--param name=value` as `param_<name>` (see [On a schedule or on an event](#on-a-schedule-or-on-an-event)). `--scope`, `--tenants` and `--grant` are those of `claim`. Every value is checked before a request is sent, except the cron expression and the time zone: the controller refuses a schedule that cannot run and says why, for example `the schedule cannot run: it names a date that never comes` for `0 0 31 2 *`. A schedule names times on the clock of its time zone: a time that a clock change skips (02:30 on the day the clocks go forward) is skipped, not run late, and one that it repeats (01:30 on the day they go back) runs both times; a schedule in UTC meets neither. The controller looks for due schedules once a minute, so an expression with 6 fields (seconds first) does not run more often than that. `--timezone` takes an IANA name such as `Europe/Berlin`, not `Local`. The controller asks for a presence tap. The output names the trigger `id`, its `type`, the `workflow`, the pinned `version` and `content_hash` (the controller's `workflow_hash`), the cron expression and time zone or the webhook path, one `input` line per stored input, the `owner`, `runs_in`, `runs_as` and `status`; `--output json` prints the controller's answer. A refused set-up prints the reason sentence and code; for `inputs_invalid` it also prints the inputs the controller named.
 
-`--attention` lists only the triggers that need that attention (`any` lists every trigger that needs some); a value other than `owner_unknown`, `not_pinned`, `stopped`, `schedule_off`, `cannot_run` or `any` is refused before a request is sent.
+`--attention` lists only the triggers that need that attention (`any` lists every trigger that shows something under ATTENTION, also one whose pinned version only has to be published); a value other than `owner_unknown`, `not_pinned`, `stopped`, `schedule_off`, `cannot_run` or `any` is refused before a request is sent.
 
 ```bash
 cfg workflow trigger list --attention any
@@ -1115,7 +1117,7 @@ cfg workflow trigger claim <id> --version 1.2.0 --tenant client-1
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--attention` | — | Only triggers that need attention: `owner_unknown`, `not_pinned`, `stopped`, `schedule_off`, `cannot_run` or `any` (`list` only) |
+| `--attention` | — | Only triggers that need attention: `owner_unknown`, `not_pinned`, `stopped`, `schedule_off`, `cannot_run` or `any`, which is every trigger that shows something under ATTENTION (`list` only) |
 | `--limit` | 50 | Maximum number of executions to print (`executions` only; at least 1) |
 | `--version` | — | Workflow version to pin, `MAJOR.MINOR.PATCH` (`claim`, required; `set`) |
 | `--scope` | — | Where the trigger runs: `own` or `clients` (`claim`, `set`) |
@@ -1432,7 +1434,7 @@ In the web console the trigger form asks for the cron expression and the time zo
 
 ### Claiming a trigger
 
-An admin lists the triggers that need attention with `GET /api/v1/triggers?attention=owner_unknown` (no owner), `?attention=not_pinned`, `?attention=stopped` or `?attention=any`, and claims or deletes each one: `cfg workflow trigger list --attention owner_unknown`, then `cfg workflow trigger claim` or `cfg workflow trigger delete`, or the same in the web console. A claim (`POST /api/v1/triggers/{id}/claim`) is a full set-up: a presence tap, `trigger:update` and `workflow:execute` in the trigger's tenant, and the choice of a published version to pin (`{"workflow_version": "1.2.0"}`, always required). The claimant becomes the owner and inherits none of the previous owner's choices: the scope and authority go back to the trigger's own tenant and the owner unless the claim names them. A trigger whose schedule cannot run can be claimed, so that its new owner can repair it; the claim answers it in `error` with the reason. A claim of a trigger the fire-time check stopped, or whose set-up was revoked with its owner's access while it was active, makes it active again; a trigger an admin disabled (also one disabled before it was revoked) stays disabled until it is enabled.
+An admin lists the triggers that need attention with `GET /api/v1/triggers?attention=owner_unknown` (no owner), `?attention=not_pinned`, `?attention=stopped` or `?attention=any` (every trigger that the list marks, also one whose pinned version is not published), and claims or deletes each one: `cfg workflow trigger list --attention owner_unknown`, then `cfg workflow trigger claim` or `cfg workflow trigger delete`, or the same in the web console. A claim (`POST /api/v1/triggers/{id}/claim`) is a full set-up: a presence tap, `trigger:update` and `workflow:execute` in the trigger's tenant, and the choice of a published version to pin (`{"workflow_version": "1.2.0"}`, always required). The claimant becomes the owner and inherits none of the previous owner's choices: the scope and authority go back to the trigger's own tenant and the owner unless the claim names them. A trigger whose schedule cannot run can be claimed, so that its new owner can repair it; the claim answers it in `error` with the reason. A claim of a trigger the fire-time check stopped, or whose set-up was revoked with its owner's access while it was active, makes it active again; a trigger an admin disabled (also one disabled before it was revoked) stays disabled until it is enabled.
 
 > **Upgrade note:** triggers created before this change have no owner and no pinned version. They **do not fire** until a person claims them and pins a published version. A creator recorded in `created_by` is not taken as the owner. List them with `?attention=owner_unknown`.
 
