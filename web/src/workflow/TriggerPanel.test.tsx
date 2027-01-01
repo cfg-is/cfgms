@@ -2635,10 +2635,16 @@ describe('TriggerPanel — a table wider than the panel', () => {
     expect(text).toMatch(/text-overflow:\s*ellipsis/)
 
     // A control that gets the focus is scrolled to a place right of the column, so the padding
-    // is wider than the widest name.
-    const padding = (await rule('.wf-table-scroll')).match(/scroll-padding-left:\s*min\((\d+)px/)
-    const widestName = text.match(/max-width:\s*min\((\d+)px/)
-    expect(Number(padding?.[1])).toBeGreaterThan(Number(widestName?.[1]))
+    // holds the widest name and the cell padding on both sides of it, in a narrow and a wide scroll box.
+    const limits = (rules: string, pattern: RegExp) => (rules.match(pattern) ?? []).slice(1).map(Number)
+    const [paddingPx, paddingPercent] = limits(await rule('.wf-table-scroll'), /scroll-padding-left:\s*min\((\d+)px,\s*(\d+)%\)/)
+    const [namePx, nameCqi] = limits(text, /max-width:\s*min\((\d+)px,\s*(\d+)cqi\)/)
+    const [cellPx] = limits(await rule('.tbl td'), /padding:\s*\d+px\s+(\d+)px/)
+    for (let box = 300; box <= 1600; box += 10) {
+      const padding = Math.min(paddingPx!, (box * paddingPercent!) / 100)
+      const columnWidth = Math.min(namePx!, (box * nameCqi!) / 100) + 2 * cellPx!
+      expect(padding, `scroll box of ${box}px`).toBeGreaterThanOrEqual(columnWidth)
+    }
   })
 
   it('scrolls the table sideways, not the controls above it, and wraps the reason of a mark', async () => {
