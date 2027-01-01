@@ -101,7 +101,8 @@ func TestFactKinds_OrderOfAColumn(t *testing.T) {
 	}{
 		{"routes", "netmask", OrderNumber}, {"network_interfaces", "netmask", ""},
 		{"listening_ports", "protocol", OrderNumber}, {"open_connections", "protocol", OrderNumber},
-		{"certificates", "self_signed", OrderNumber}, {"software", "version", OrderVersion}, {"software", "name", ""},
+		{"certificates", "self_signed", OrderNumber}, {"software", "version", OrderVersion},
+		{"os", "version", OrderRelease}, {"os", "kernel_version", OrderRelease}, {"os", "build", OrderVersion}, {"software", "name", ""},
 	} {
 		kind, err := LookupFactKind(tc.kind)
 		require.NoError(t, err)

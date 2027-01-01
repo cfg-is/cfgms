@@ -431,7 +431,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of their own names, so give the new one a name that sorts beside the old one. Replace a term on
   `windows_version` by one on the build, `dna.windows_build_number:26200`: the upgrade does not change that
   value. Look for the two values in the other places that hold a selector too, such as the steps of workflows
-  and scripts that call `cfg`, and in the filters of saved questions on the kind `os`.
+  and scripts that call `cfg`, and in scripts that ask `cfg query os` with a filter on `name` or `version`.
 - `logging.config.max_file_size` of the controller counts (Epic #7443). As a number in YAML it was
   ignored and a log file grew to 100 MB. **Action:** check that the value is the number of bytes you
   want: `max_files` files of that size are kept. The example configurations have 10 MB.
@@ -543,6 +543,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Epic #7423). At the end of each run the steward reads what can change on the device and sends
   its facts in one message when one changed; before, with the default intervals, a change could wait up
   to 90 minutes for a separate DNA refresh.
+  A change that a module monitor reports is normally sent within seconds. These sends and the
+  sends of scheduled runs are together at most one a minute and 20 an hour; a run whose last send is 30
+  minutes old is not held back.
   Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
   steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
   `cpu_count` is the number of processors of the system, no longer of the steward's process.
@@ -737,6 +740,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes that is read from PostgreSQL passes the integrity check. The address of an entry is stored
   in one spelling: that of RFC 5952, IPv4 for an IPv4-mapped address, and without a zone. A text that
   is no address, or has a zone, is in the details as `ip_address_text`.
+  A text that is no address or has another spelling is in the new PostgreSQL column
+  `audit_entries.ip_address_text`, so an entry that `cfg migrate --provider storage` copies there keeps
+  the address that its checksum covers.
 - A Windows device without `wmic` collects its logical drives under the names of a device with
   `wmic` (`logical_drive_<letter>_*`), with the drive type and `logical_drive_count` (Issue #7424).
   The names `ps_drive_<letter>_*`, which held the size as the file system, are gone. On a device with
@@ -767,6 +773,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the steward does not match, but matches every term that is not on tags, the response names it in the
   header `X-Stewards-Undecided-Tags`, `cfg` prints a warning, the web UI shows a notice, a workflow
   script step lists it in `undecided_devices`, and the answer to a question of a run has a note.
+  A script step with a parameter that takes its value from the DNA path `tags` is refused when one of
+  its devices has unread tags, and nothing is queued, unless the run gives the value. It does not run
+  with the default of the parameter or with the tags of the DNA alone.
 - A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
   A steward that the node of the edit knew only from its durable record, for example because it is
   attached to another node, got the change only when it next fetched its configuration. A deregistered
@@ -1005,7 +1014,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `greater` and `less` in a question about the fleet compare versions part by part (Epic #6542): 1.10
   is greater than 1.9, and 159.0.4402.78 is less than 160. They take only columns of numbers or
   versions. The answer, `cfg query` and the web page say for each device how many rows could not be
-  compared, for example a package version with letters.
+  compared, for example a package version with letters. In the kind `os` they also compare a version
+  with more text after its numbers, when the numbers decide: `13 (trixie)` is greater than `12`, and the
+  kernel `6.1.0-18-amd64` is less than `6.6`. A Windows version without the update revision, such as
+  `10.0.26200`, is not compared with a revision of the same build.
 - The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
   the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - While the DNA of one steward is written to the durable store, a controller node goes on recording

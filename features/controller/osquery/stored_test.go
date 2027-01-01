@@ -4,8 +4,10 @@
 package osquery_test
 
 import (
+	"fmt"
 	"maps"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -143,6 +145,49 @@ func TestStoredFacts_OneNameAndVersionOfWindows(t *testing.T) {
 	delete(table, "version")
 	table["revision"] = "6584"
 	assert.Empty(t, oneRow(t, "os", queried(t, "host:os", table))["version"])
+}
+
+// A device whose update revision is not known is not one that lacks an update: it counts as
+// not compared when the build does not decide.
+func TestSetStored_WindowsWithoutARevision(t *testing.T) {
+	table := map[string]interface{}{"os": "Microsoft Windows 11 Pro", "platform": "windows", "version": "10.0.26200"}
+	sources := map[string]func(revision string) *common.DNA{
+		"gatherer": func(revision string) *common.DNA {
+			return gathered(t, map[string]string{"os": "windows", "windows_version": "10.0.26200" + revision})
+		},
+		"osquery": func(revision string) *common.DNA {
+			row := maps.Clone(table)
+			if revision != "" {
+				row["revision"] = strings.TrimPrefix(revision, ".")
+			}
+			return queried(t, "host:os", row)
+		},
+	}
+	for name, dna := range sources {
+		for _, tc := range []struct {
+			revision          string
+			op                osquery.Operator
+			value             string
+			rows, notCompared int
+		}{
+			{"", osquery.OpLess, "10.0.26200.6584", 0, 1},
+			{"", osquery.OpGreater, "10.0.26200.6584", 0, 1},
+			{"", osquery.OpLess, "10.0.26300.1", 1, 0},
+			{"", osquery.OpGreater, "10.0.26100.6584", 1, 0},
+			{".6000", osquery.OpLess, "10.0.26200.6584", 1, 0},
+			{".6584", osquery.OpLess, "10.0.26200.6584", 0, 0},
+			{".6901", osquery.OpGreater, "10.0.26200.6584", 1, 0},
+		} {
+			question, err := osquery.NewQuestion("os", []osquery.Filter{{"version", tc.op, tc.value}})
+			require.NoError(t, err)
+			var device osquery.DeviceAnswer
+			device.SetStored(question, &osquery.StoredSource{DNA: dna(tc.revision)}, question.NewBudget())
+			what := fmt.Sprint(name, " ", tc)
+			require.Equal(t, osquery.DeviceAnswered, device.Outcome, what)
+			assert.Len(t, device.Rows.Rows, tc.rows, what)
+			assert.Equal(t, tc.notCompared, device.NotCompared, what)
+		}
+	}
 }
 
 func TestStoredFactsFromOsquery(t *testing.T) {
