@@ -161,6 +161,7 @@ func TestMiddlewareAuthenticationChar_RelayPrincipal(t *testing.T) {
 // --- mTLS admin certificate ---
 
 func TestMiddlewareAuthenticationChar_AdminCert(t *testing.T) {
+	t.Parallel()
 	srv := setupTestServer(t)
 	adminCert := makeSelfSignedAdminCert(t, srv)
 
@@ -230,6 +231,7 @@ func TestMiddlewareAuthenticationChar_AdminCert(t *testing.T) {
 // --- Bearer session token ---
 
 func TestMiddlewareAuthenticationChar_BearerSession(t *testing.T) {
+	t.Parallel()
 	t.Run("valid 43-character token authenticates and publishes the renewed token", func(t *testing.T) {
 		srv := setupTestServer(t)
 		token, acct := newBearerSessionForAccount(t, srv, "bearer-ok", []string{"steward:read"})
@@ -466,6 +468,7 @@ func TestMiddlewareAuthenticationChar_BearerSession(t *testing.T) {
 // --- web session cookie ---
 
 func TestMiddlewareAuthenticationChar_WebCookie(t *testing.T) {
+	t.Parallel()
 	t.Run("valid cookie authenticates and is renewed with Set-Cookie", func(t *testing.T) {
 		srv, mgr, _ := setupTestServerWithWebSession(t, time.Now)
 		cookie := issueWebSession(t, srv, mgr, "cookie-ok", "tenant-a")

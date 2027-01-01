@@ -142,6 +142,7 @@ func TestRequestBodyLimitMiddleware_RejectsOversizedContentLengthBeforeHandler(t
 }
 
 func TestRequestBodyLimitMiddleware_RejectsOversizedChunkedBody(t *testing.T) {
+	t.Parallel()
 	s := &Server{}
 	called := false
 	handler := s.requestBodyLimitMiddleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
@@ -164,6 +165,7 @@ func TestRequestBodyLimitMiddleware_RejectsOversizedChunkedBody(t *testing.T) {
 }
 
 func TestRequestBodyLimitMiddleware_BoundsBinaryStreams(t *testing.T) {
+	t.Parallel()
 	s := &Server{}
 	handler := s.requestBodyLimitMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, err := io.ReadAll(r.Body)

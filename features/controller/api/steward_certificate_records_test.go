@@ -239,6 +239,7 @@ func requireRecorded(t *testing.T, n signingCertNode, stewardID string) {
 }
 
 func TestStewardCertificateRecords_EveryIssuePathIsKnownToTheOtherNode(t *testing.T) {
+	t.Parallel()
 	for _, path := range stewardIssuePaths() {
 		t.Run(path.name, func(t *testing.T) {
 			c := newStewardCertCluster(t)
@@ -251,6 +252,7 @@ func TestStewardCertificateRecords_EveryIssuePathIsKnownToTheOtherNode(t *testin
 }
 
 func TestStewardCertificateRecords_ProvisionIsFiledUnderTheCommonName(t *testing.T) {
+	t.Parallel()
 	tests := []struct{ name, stewardID, commonName, filedUnder string }{
 		{"default common name", "steward-default", "", "steward-default"},
 		{"common name of another steward ID", "steward-asked", "steward-named", "steward-named"},
@@ -289,6 +291,7 @@ func requireStewardCertificatesRevoked(t *testing.T, n signingCertNode) {
 }
 
 func TestStewardCertificateRecords_IssueFailsWhenARecordCannotBeWritten(t *testing.T) {
+	t.Parallel()
 	faults := []struct{ name, prefix string }{
 		{"record write", stewardCertificateKeyPrefix},
 		{"entry write", currentStewardCertificateKeyPrefix},
@@ -339,6 +342,7 @@ func allStewardRecords(t *testing.T, n signingCertNode) map[string]int {
 }
 
 func TestStewardCertificateRecords_UnrecordedCertificatesAreRecordedAtStart(t *testing.T) {
+	t.Parallel()
 	c := newStewardCertCluster(t)
 	current := generateClient(t, c.first, "steward-local", 1, nil)
 	expired := generateClient(t, c.first, "steward-local", -1, nil)
@@ -366,6 +370,7 @@ func TestStewardCertificateRecords_UnrecordedCertificatesAreRecordedAtStart(t *t
 }
 
 func TestStewardCertificateRecords_OwnPeerCertificateIsNotRecorded(t *testing.T) {
+	t.Parallel()
 	const nodeID = "node-a-0001"
 	c := newStewardCertCluster(t)
 	generateClient(t, c.first, nodeID, 1, nil)
@@ -379,6 +384,7 @@ func TestStewardCertificateRecords_OwnPeerCertificateIsNotRecorded(t *testing.T)
 }
 
 func TestStewardCertificateRecords_FailedStartStepIsRepeated(t *testing.T) {
+	t.Parallel()
 	c := newStewardCertCluster(t)
 	serial := generateClient(t, c.first, "steward-late", 1, nil)
 	c.first.failRecords().failures = 2
@@ -406,6 +412,7 @@ func TestStewardCertificateRecords_StartStepEndsWithTheServer(t *testing.T) {
 }
 
 func TestStewardCertificateRecords_AreWrittenWhenTheCallerGoesAway(t *testing.T) {
+	t.Parallel()
 	const stewardID = "steward-gone"
 	c := newStewardCertCluster(t)
 	c.first.failRecords().prefixes = []string{} // nothing fails but an ended context
@@ -421,6 +428,7 @@ func TestStewardCertificateRecords_AreWrittenWhenTheCallerGoesAway(t *testing.T)
 }
 
 func TestStewardCertificateRecords_WriteOfAnotherNodeInBetweenIsKept(t *testing.T) {
+	t.Parallel()
 	const stewardID = "steward-between"
 	c := newStewardCertCluster(t)
 	c.first.server.ObserveAcceptedPeer(context.Background(), stewardID, "501")
@@ -433,6 +441,7 @@ func TestStewardCertificateRecords_WriteOfAnotherNodeInBetweenIsKept(t *testing.
 }
 
 func TestStewardCertificateRecords_AreNoSigningCertificates(t *testing.T) {
+	t.Parallel()
 	c := newStewardCertCluster(t)
 	serial := provisionedSerial(t, c.first, "steward-no-signer")
 	restarted := c.restart(t, c.first)
@@ -462,6 +471,7 @@ func connectionContext(t *testing.T, n signingCertNode, stewardID string) (conte
 }
 
 func TestStewardCertificateRecords_ConnectionRecordsAnUnknownCertificate(t *testing.T) {
+	t.Parallel()
 	const stewardID = "steward-connecting"
 	tests := []struct {
 		name         string
@@ -495,6 +505,7 @@ func TestStewardCertificateRecords_ConnectionRecordsAnUnknownCertificate(t *test
 }
 
 func TestStewardCertificateRecords_LastAcceptedFollowsTheConnection(t *testing.T) {
+	t.Parallel()
 	const stewardID = "steward-returning"
 	c := newStewardCertCluster(t)
 	issued := provisionedSerial(t, c.first, stewardID)
@@ -506,6 +517,7 @@ func TestStewardCertificateRecords_LastAcceptedFollowsTheConnection(t *testing.T
 }
 
 func TestStewardCertificateRecords_FailedObservationIsTriedAgain(t *testing.T) {
+	t.Parallel()
 	const stewardID = "steward-retried"
 	c := newStewardCertCluster(t)
 	c.first.server.ObserveAcceptedPeer(context.Background(), stewardID, "201")
@@ -523,6 +535,7 @@ func TestStewardCertificateRecords_FailedObservationIsTriedAgain(t *testing.T) {
 }
 
 func TestStewardCertificateRecords_OtherNodeReadsTheNewEntry(t *testing.T) {
+	t.Parallel()
 	const stewardID = "steward-reissued"
 	c := newStewardCertCluster(t)
 	first := provisionedSerial(t, c.first, stewardID)
@@ -534,6 +547,7 @@ func TestStewardCertificateRecords_OtherNodeReadsTheNewEntry(t *testing.T) {
 }
 
 func TestStewardCertificateRecords_PrefixListsOneStewardOnly(t *testing.T) {
+	t.Parallel()
 	c := newStewardCertCluster(t)
 	short := provisionedSerial(t, c.first, "steward-1")
 	long := provisionedSerial(t, c.first, "steward-10")
@@ -546,6 +560,7 @@ func TestStewardCertificateRecords_PrefixListsOneStewardOnly(t *testing.T) {
 }
 
 func TestStewardCertificateRecords_ConcurrentWritesOfBothFieldsAreKept(t *testing.T) {
+	t.Parallel()
 	c := newStewardCertCluster(t)
 	for _, stewardID := range []string{"steward-both-a", "steward-both-b", "steward-both-c", "steward-both-d", "steward-both-e"} {
 		writes := []struct {

@@ -198,6 +198,7 @@ func TestAuthorizeRootScopedCaller_AllowedWithActiveGrant(t *testing.T) {
 // crossing boundary (not silently treated as unbounded, and not flatly denied) — the
 // same step-up-shaped challenge a high-assurance root-scoped caller gets.
 func TestAuthorizeAccountBoundCaller_LowAssuranceStillGatedByBoundary(t *testing.T) {
+	t.Parallel()
 	server := setupCrossingTestServer(t)
 	ctx := context.Background()
 
@@ -222,6 +223,7 @@ func TestAuthorizeAccountBoundCaller_LowAssuranceStillGatedByBoundary(t *testing
 // an active crossing grant, must be let through — Issue #4337's binding decision must
 // not turn into a blanket deny for every session that is not currently phishing-resistant.
 func TestAuthorizeAccountBoundCaller_LowAssuranceAllowedWithActiveGrant(t *testing.T) {
+	t.Parallel()
 	server := setupCrossingTestServer(t)
 	ctx := context.Background()
 
@@ -694,6 +696,7 @@ func TestHandleTenantBreakGlass_AccountBoundRootScope_Allowed(t *testing.T) {
 // held a break-glass crossing — turning a justified 30-minute crossing into a
 // self-issued grant of any duration.
 func TestHandleCreateTenantCrossingGrant_AccountBoundRootScope_Refused(t *testing.T) {
+	t.Parallel()
 	server := setupCrossingTestServer(t)
 	ctx := context.Background()
 	err := ensureTestRootTenant(ctx, server.tenantManager)
@@ -794,6 +797,7 @@ func TestHandleEndTenantCrossing_WrongTenantPath404(t *testing.T) {
 }
 
 func TestHandleEndTenantCrossing_RootScopedCannotEndGrant(t *testing.T) {
+	t.Parallel()
 	server := setupEndCrossingServer(t)
 	seedCrossing(t, server, "grant-1", "msp-a", "root-operator-1", "msp-a-admin", business.TenantCrossingKindGrant)
 
@@ -809,6 +813,7 @@ func TestHandleEndTenantCrossing_RootScopedCannotEndGrant(t *testing.T) {
 }
 
 func TestHandleEndTenantCrossing_BreakGlassWho(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	t.Run("non-invoking root principal refused", func(t *testing.T) {
@@ -906,6 +911,7 @@ func crossingErrorCode(t *testing.T, rec *httptest.ResponseRecorder) string {
 }
 
 func TestHandleTenantBreakGlass_ReasonCategory(t *testing.T) {
+	t.Parallel()
 	const just = "Customer P1 outage, ticket INC-4821, need config diff now"
 	for _, cat := range []business.TenantCrossingReasonCategory{
 		business.TenantCrossingReasonAccountRecovery,
@@ -934,6 +940,7 @@ func TestHandleTenantBreakGlass_ReasonCategory(t *testing.T) {
 }
 
 func TestHandleTenantBreakGlass_ReasonCategoryRejected(t *testing.T) {
+	t.Parallel()
 	const just = "Customer P1 outage, ticket INC-4821, need config diff now"
 	cases := []struct {
 		name, body, header, code string
@@ -956,6 +963,7 @@ func TestHandleTenantBreakGlass_ReasonCategoryRejected(t *testing.T) {
 }
 
 func TestHandleTenantBreakGlass_JustificationBounds(t *testing.T) {
+	t.Parallel()
 	long := strings.Repeat("x", 1001)
 	ok1000 := strings.Repeat("x", 1000)
 	for name, tc := range map[string]struct {
@@ -1178,6 +1186,7 @@ func TestBreakGlassSecondApprover_ExpiredPendingNotApprovable(t *testing.T) {
 // TestHandleCreateTenantCrossingGrant_PrincipalIDRefused: a grant body naming a
 // principal (even an empty string) is refused and nothing is stored.
 func TestHandleCreateTenantCrossingGrant_PrincipalIDRefused(t *testing.T) {
+	t.Parallel()
 	for name, pid := range map[string]string{"named": "root-operator-1", "empty": ""} {
 		t.Run(name, func(t *testing.T) {
 			server := breakGlassServer(t)
@@ -1199,6 +1208,7 @@ func TestHandleCreateTenantCrossingGrant_PrincipalIDRefused(t *testing.T) {
 // TestTenantCrossingResponses_SnakeCaseAndStatus covers the response shape of grant
 // create, break-glass create, list and end, and the derived status values.
 func TestTenantCrossingResponses_SnakeCaseAndStatus(t *testing.T) {
+	t.Parallel()
 	server := secondApproverServer(t, true)
 	ctx := context.Background()
 	mspAdmin := &Principal{ID: "msp-a-admin", TenantID: "msp-a", Assurance: session.AssuranceStrong}

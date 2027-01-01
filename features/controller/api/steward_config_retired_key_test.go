@@ -76,6 +76,7 @@ func requireRetiredLogged(t *testing.T, logger *logging.CapturingLogger, n int, 
 }
 
 func TestUploadWithRetiredKey_AcceptedAndNotStored(t *testing.T) {
+	t.Parallel()
 	const value = "whenever-it-suits"
 	name := stewardtypes.RetiredKeys()[0].Name
 	jsonBody := func(id, field string) string {
@@ -106,6 +107,7 @@ func TestUploadWithRetiredKey_AcceptedAndNotStored(t *testing.T) {
 }
 
 func TestUploadWithoutRetiredKey_NotNoted(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewCapturingLogger()
 	server := setupTestServerWithLogger(t, logger)
 
@@ -115,6 +117,7 @@ func TestUploadWithoutRetiredKey_NotNoted(t *testing.T) {
 }
 
 func TestRoleUploadWithRetiredKey_AcceptedAndNotStored(t *testing.T) {
+	t.Parallel()
 	logger := logging.NewCapturingLogger()
 	server := setupTestServerWithLogger(t, logger)
 	server.SetRoleConfigStore(server.configService.GetConfigStore())
@@ -204,6 +207,7 @@ func pullAsSteward(t *testing.T, s *Server, stewardID string) *controllerpb.Stew
 }
 
 func TestDocumentStoredWithRetiredKey_DeliveredWithItsOtherSettings(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	store := server.configService.GetConfigStore()
 	name := stewardtypes.RetiredKeys()[0].Name

@@ -154,6 +154,7 @@ func (n signingCertNode) listedRows(t *testing.T, query, serial string) []Certif
 }
 
 func TestSigningCertificateRecords_IssuedByRequestIsInEveryNodesRoster(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	serial := c.first.issueSigningCredential(t, "operator-request")
 
@@ -164,6 +165,7 @@ func TestSigningCertificateRecords_IssuedByRequestIsInEveryNodesRoster(t *testin
 }
 
 func TestSigningCertificateRecords_CollectedAndRenewedAreInEveryNodesRoster(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	collected := c.first.collectSigningCredential(t, "collect-operator")
 	assert.Contains(t, c.second.roster(t), collected.oldSerial)
@@ -174,6 +176,7 @@ func TestSigningCertificateRecords_CollectedAndRenewedAreInEveryNodesRoster(t *t
 }
 
 func TestSigningCertificateRecords_CollectedWithoutSigningMarkerIsNotRecorded(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	fx := issueRenewableCredential(t, c.first.server, testRootTenantID, "collect-admin-only",
 		ApproveCredentialRequestBody{GrantAdminMarker: true}, certifiedRootScopeApprover("approver-admin-only"))
@@ -183,6 +186,7 @@ func TestSigningCertificateRecords_CollectedWithoutSigningMarkerIsNotRecorded(t 
 }
 
 func TestSigningCertificateRecords_UnrecordedCertificatesAreRecordedAtStart(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	createManifestAccount(t, c.first.server, AccountRequest{
 		Username: "before-records", TenantID: "msp-a", Permissions: []string{OperatorPayloadSignGrant},
@@ -222,6 +226,7 @@ func issueExpiredRosterCert(t *testing.T, certMgr *cert.Manager, accountID strin
 }
 
 func TestSigningCertificateRecords_RosterFollowsAccountAuthorityOnEveryNode(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	serial := c.first.collectSigningCredential(t, "authority-operator").oldSerial
 	assertOnBoth := func(want []string, why string) {
@@ -248,6 +253,7 @@ func TestSigningCertificateRecords_RosterFollowsAccountAuthorityOnEveryNode(t *t
 }
 
 func TestSigningCertificateRecords_ListGetAndRevokeThroughAnotherNode(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	serial := c.first.issueSigningCredential(t, "operator-revoked")
 
@@ -453,6 +459,7 @@ func (n signingCertNode) unrevokedSigningSerials(t *testing.T) []string {
 }
 
 func TestSigningCertificateRecords_RequestFailsWhenRecordCannotBeWritten(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	c.first.failRecords()
 
@@ -468,6 +475,7 @@ func TestSigningCertificateRecords_RequestFailsWhenRecordCannotBeWritten(t *test
 // When the revocation cannot be written either, the certificate must not come back as an
 // authorized signer when the node starts again.
 func TestSigningCertificateRecords_FailedIssueIsNotRecordedAtNextStart(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	c.first.failRecords()
 	c.revocations.failing = true
@@ -481,6 +489,7 @@ func TestSigningCertificateRecords_FailedIssueIsNotRecordedAtNextStart(t *testin
 }
 
 func TestSigningCertificateRecords_CollectFailsWhenRecordCannotBeWritten(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	fx := lodgeAndApprove(t, c.first.server, testRootTenantID, "collect-unrecorded",
 		ApproveCredentialRequestBody{GrantPayloadSigningMarker: true})
@@ -495,6 +504,7 @@ func TestSigningCertificateRecords_CollectFailsWhenRecordCannotBeWritten(t *test
 }
 
 func TestSigningCertificateRecords_RenewalFailsWhenRecordCannotBeWritten(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	fx := c.first.collectSigningCredential(t, "renew-unrecorded")
 	c.first.failRecords()
@@ -511,6 +521,7 @@ func TestSigningCertificateRecords_RenewalFailsWhenRecordCannotBeWritten(t *test
 // The other node changes the same account between the bind and the failed record write. The binding
 // must be removed all the same, and the other node's change must stay.
 func TestSigningCertificateRecords_UnbindsAfterAnotherNodeChangedTheAccount(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	fx := lodgeAndApprove(t, c.first.server, testRootTenantID, "collect-changed",
 		ApproveCredentialRequestBody{GrantPayloadSigningMarker: true})
@@ -531,6 +542,7 @@ func TestSigningCertificateRecords_UnbindsAfterAnotherNodeChangedTheAccount(t *t
 }
 
 func TestSigningCertificateRecords_UnbindsAfterTheRequestWasCancelled(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	fx := lodgeAndApprove(t, c.first.server, testRootTenantID, "collect-cancelled",
 		ApproveCredentialRequestBody{GrantPayloadSigningMarker: true})
@@ -567,6 +579,7 @@ func (n signingCertNode) fillCertBindings(t *testing.T, username string) {
 // When a certificate cannot be bound and cannot be revoked either, no node may know it: every node
 // would list it, and authorize its signatures when the account may sign.
 func TestSigningCertificateRecords_FailedBindLeavesNoRecord(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		// run makes c.first sign a certificate that it cannot bind, and returns the response and
@@ -613,6 +626,7 @@ func TestSigningCertificateRecords_FailedBindLeavesNoRecord(t *testing.T) {
 
 // A read fault must not pass for "no such certificate" or for a complete list.
 func TestSigningCertificateRecords_ReadFaultFailsTheRequest(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	serial := c.first.issueSigningCredential(t, "operator-read-fault")
 	c.second.failRecords()
@@ -626,6 +640,7 @@ func TestSigningCertificateRecords_ReadFaultFailsTheRequest(t *testing.T) {
 
 // One damaged record must not hide the others.
 func TestSigningCertificateRecords_UnreadableRecordIsSkipped(t *testing.T) {
+	t.Parallel()
 	c := newSigningCertCluster(t)
 	serial := c.first.issueSigningCredential(t, "operator-beside-damaged")
 	require.NoError(t, c.first.server.secretStore.StoreSecret(context.Background(), &secretsif.SecretRequest{

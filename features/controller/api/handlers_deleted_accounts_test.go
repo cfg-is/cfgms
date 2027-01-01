@@ -114,6 +114,7 @@ func storeUndecodableDeletedAccount(t *testing.T, srv *Server, id string) {
 // record that does not decode is never named and is counted in skipped for a root
 // caller only; a live account is never listed.
 func TestDeletedAccounts_ListInCallerScope(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	ctx := context.Background()
 	rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-alice")
@@ -172,6 +173,7 @@ func deletedNames(m map[string]DeletedAccountInfo) []string {
 // audits account.set_up_revoked with deleted: true and the outcome under the person's
 // tenant.
 func TestDeletedAccounts_RevokeStopsWhatTheDeletedOwnerSetUp(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-alice")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -214,6 +216,7 @@ func TestDeletedAccounts_RevokeStopsWhatTheDeletedOwnerSetUp(t *testing.T) {
 // version keeps verifying at a trigger fire until the deleted publisher's set-up is
 // revoked through the route; the trigger (another person's) is not stopped.
 func TestDeletedAccounts_RevokeRefusesTheDeletedSignersPublication(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	publisherID := testAccountID(t, f.server, f.pub.username)
 	rec := deleteAccount(t, f.server, testAdminPrincipal(), f.pub.username)
@@ -235,6 +238,7 @@ func TestDeletedAccounts_RevokeRefusesTheDeletedSignersPublication(t *testing.T)
 // account (for a tenant administrator) answer the same 404 on the revoke and the set-up
 // list, and nothing is revoked, stored or audited.
 func TestDeletedAccounts_UnknownAndOutOfScopeAnswerTheSame404(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-alice")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -283,6 +287,7 @@ func TestDeletedAccounts_UnknownAndOutOfScopeAnswerTheSame404(t *testing.T) {
 // be stored the deleted owner's triggers are still revoked, publications_revoked is false
 // and the revocation is incomplete, in the response and in the audit.
 func TestDeletedAccounts_RevokeRecordWriteFailure(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-alice")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -322,6 +327,7 @@ func TestDeletedAccounts_RevokeRecordWriteFailure(t *testing.T) {
 // deleted person owns in tenants the caller may see, and needs account:get as well as
 // the route's trigger:manage gate.
 func TestDeletedAccounts_SetUpList(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-alice")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -346,6 +352,7 @@ func TestDeletedAccounts_SetUpList(t *testing.T) {
 // TestDeletedAccounts_InvalidRecordAnswers404: a deleted-account record that is not valid
 // is not acted on: the revoke answers the account 404 and stores nothing.
 func TestDeletedAccounts_InvalidRecordAnswers404(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	storeUndecodableDeletedAccount(t, f.server, "broken-record")
 	rec := revokeDeleted(t, f.server, "broken-record", testAdminPrincipal())
@@ -466,6 +473,7 @@ func assertRecordWithoutSignCredential(t *testing.T, f *publishFixture, id strin
 // disable. A passkey revoked on the live record after the disable, or after the record
 // was first written, is not in the record, and a publication signed with it is refused.
 func TestDeleteAccount_RecordTakenFromTheStoredAccount(t *testing.T) {
+	t.Parallel()
 	t.Run("revoked after the disable", func(t *testing.T) {
 		f := newPublishFixture(t)
 		published := f.publishedVersion(t, "1.0.0")
@@ -523,6 +531,7 @@ func TestDeleteAccount_RecordTakenFromTheStoredAccount(t *testing.T) {
 // certificate refuses its software credentials either way, and without one both are
 // permitted.
 func TestDeletedAccount_RecordKeepsCertBindingsForThePolicy(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	for name, bindings := range map[string][]CertBinding{
 		"with a bound certificate": {{Serial: "s-1", Fingerprint: "fp-1", BoundAt: time.Now().UTC()}},
@@ -556,6 +565,7 @@ func TestDeletedAccount_RecordKeepsCertBindingsForThePolicy(t *testing.T) {
 // live account (the plain account 404 to one who may not), acting on nothing; a store
 // failure reading the live account answers 500.
 func TestDeletedAccounts_LiveAccountIsNotDeleted(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	ctx := context.Background()
 	live, err := f.server.loadAccountByIDFresh(ctx, f.alice.ID)
@@ -620,6 +630,7 @@ func (s *liveAccountListFailingStore) ListSecrets(ctx context.Context, filter *s
 // administrator cannot reach the client's (both the plain 404), while the parent MSP's
 // administrator reaches the client's (200).
 func TestDeletedAccounts_ScopeMatrix(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-alice")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -657,6 +668,7 @@ func TestDeletedAccounts_ScopeMatrix(t *testing.T) {
 // TestDeletedAccounts_RevokeTwice: a second revoke of the same deleted account succeeds,
 // names no trigger already revoked and moves the recorded revocation time to itself.
 func TestDeletedAccounts_RevokeTwice(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	rec := deleteAccount(t, f.server, testAdminPrincipal(), "ts-alice")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -735,6 +747,7 @@ func failedDelete(t *testing.T, f *publishFixture, id string) {
 // the record too, so what it signed is refused once the account is gone. When the record
 // cannot be updated the revoke answers 500, and a retry completes it.
 func TestDeletedAccount_PasskeyRevokeNarrowsTheRecord(t *testing.T) {
+	t.Parallel()
 	credParam := func(f *publishFixture) string { return base64.RawURLEncoding.EncodeToString(f.credID) }
 	t.Run("after a failed delete", func(t *testing.T) {
 		f := newPublishFixture(t)
@@ -786,6 +799,7 @@ func TestDeletedAccount_PasskeyRevokeNarrowsTheRecord(t *testing.T) {
 // deleted-account record there, and answers a successful delete, running its revoke
 // choice; with the account record gone and no record, it answers ACCOUNT_DELETE_FAILED.
 func TestDeleteAccount_ConcurrentDeleteCompletes(t *testing.T) {
+	t.Parallel()
 	t.Run("the other delete completed", func(t *testing.T) {
 		f := newSetUpFixture(t)
 		hooks := &offboardingHookStore{SecretStore: f.server.secretStore}

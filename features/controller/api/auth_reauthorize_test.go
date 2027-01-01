@@ -79,6 +79,7 @@ func adminCertTLSRequest(c *x509.Certificate) *http.Request {
 }
 
 func TestAuthzRecheck_SessionPrincipal(t *testing.T) {
+	t.Parallel()
 	t.Run("unchanged principal passes repeatedly", func(t *testing.T) {
 		srv := setupTestServer(t)
 		token, acct := newBearerSessionForAccount(t, srv, "authz-session-ok", []string{"case:read"})
@@ -130,6 +131,7 @@ func TestAuthzRecheck_SessionPrincipal(t *testing.T) {
 }
 
 func TestAuthzRecheck_APIKeyPrincipal(t *testing.T) {
+	t.Parallel()
 	t.Run("unchanged key passes repeatedly", func(t *testing.T) {
 		srv := setupTestServer(t)
 		key := NewEphemeralTestKey(t, srv, []string{"case:read"}, "test-tenant", 5*time.Minute)
@@ -164,6 +166,7 @@ func TestAuthzRecheck_APIKeyPrincipal(t *testing.T) {
 }
 
 func TestAuthzRecheck_AdminCertPrincipal(t *testing.T) {
+	t.Parallel()
 	t.Run("bound root-scope certificate passes repeatedly", func(t *testing.T) {
 		srv := setupTestServer(t)
 		c := makeAdminCertWithAttrs(t, 51001, "authz-bootstrap-admin", false)

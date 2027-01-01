@@ -194,6 +194,7 @@ func (f *triggerSetupFixture) parkedWith(a *triggerSetupAuthorizer, ctx context.
 }
 
 func TestTriggerSetup_CallerRules(t *testing.T) {
+	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 
@@ -230,6 +231,7 @@ func TestTriggerSetup_CallerRules(t *testing.T) {
 }
 
 func TestTriggerSetup_VersionRules(t *testing.T) {
+	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	f.seedUnpublished(t, "1.1.0")
@@ -270,6 +272,7 @@ func TestTriggerSetup_VersionRules(t *testing.T) {
 // whose stored targets repeat a single-value term is refused at set-up and not stored;
 // the same trigger with the term given once is set up.
 func TestTriggerSetup_RepeatedTargetTermRefused(t *testing.T) {
+	t.Parallel()
 	f := newRWTriggers(t)
 	ctx := ctxFor(f.person, publishTenant)
 	withTargets := func(targets string) *trigger.Trigger {
@@ -294,6 +297,7 @@ func TestTriggerSetup_RepeatedTargetTermRefused(t *testing.T) {
 }
 
 func TestTriggerSetup_UpdateClaimAndRestart(t *testing.T) {
+	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -333,6 +337,7 @@ func TestTriggerSetup_UpdateClaimAndRestart(t *testing.T) {
 // TestTriggerSetup_ClaimOwnerlessResetsStoredScope: a claim does not inherit a stored
 // scope: the claimed trigger's scope is own unless the claim names one.
 func TestTriggerSetup_ClaimOwnerlessResetsStoredScope(t *testing.T) {
+	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	now := time.Now().UTC()
@@ -374,6 +379,7 @@ func (f *triggerSetupFixture) doTrigger(t *testing.T, p *Principal, method, path
 }
 
 func TestTriggerSetup_RESTStatusMapping(t *testing.T) {
+	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -433,6 +439,7 @@ func TestTriggerSetup_RESTStatusMapping(t *testing.T) {
 // with an invalid definition answer 400 with a code and the reason, and store nothing. A
 // taken id is not among them.
 func TestTriggerSetup_InvalidDefinitionSaysWhy(t *testing.T) {
+	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -506,6 +513,7 @@ func withoutTimestamp(t *testing.T, body string) string {
 }
 
 func TestTriggerSetup_AuditEvents(t *testing.T) {
+	t.Parallel()
 	f := newTriggerSetupFixture(t)
 	f.publish(t, "1.0.0", false)
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)

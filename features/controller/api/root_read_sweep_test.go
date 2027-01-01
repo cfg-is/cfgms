@@ -398,6 +398,7 @@ func sweepCrossingRoutes(t *testing.T, f *rootReadSweepFixture, token string) []
 // crossing-class route, and nothing in any response carries the client tenant's ID,
 // its name, or the ID of any record it owns.
 func TestRootReadSweep_NoLeakWithoutCrossing(t *testing.T) {
+	t.Parallel()
 	f := newRootReadSweepFixture(t)
 	token := f.rootSession(t, "sweep-root-none")
 
@@ -418,6 +419,7 @@ func TestRootReadSweep_NoLeakWithoutCrossing(t *testing.T) {
 // does. Without this, a sweep that never reaches the client tenant's data would pass
 // for the wrong reason.
 func TestRootReadSweep_GrantRevealsMarker(t *testing.T) {
+	t.Parallel()
 	f := newRootReadSweepFixture(t)
 	f.grantMSP(t)
 	token := f.rootSession(t, "sweep-root-granted")
@@ -436,6 +438,7 @@ func TestRootReadSweep_GrantRevealsMarker(t *testing.T) {
 // TestRootReadSweep_EveryCrossingRouteResolves proves each crossing-class route has
 // a fixture for every path variable it carries, so adding a route forces a fixture.
 func TestRootReadSweep_EveryCrossingRouteResolves(t *testing.T) {
+	t.Parallel()
 	f := newRootReadSweepFixture(t)
 	for _, route := range crossingClassRoutes(t) {
 		_, _, err := f.resolveSweepRoute(route)

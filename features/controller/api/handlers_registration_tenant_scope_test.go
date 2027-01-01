@@ -567,6 +567,7 @@ func bulkRequest(method, target, body, tenantID string) *http.Request {
 // TestPendingRegistrationSubtreeScope verifies the pending list and the bulk approval
 // verbs cover the caller's tenant subtree and nothing outside it.
 func TestPendingRegistrationSubtreeScope(t *testing.T) {
+	t.Parallel()
 	t.Run("msp caller lists its own tenant and descendants only, oldest first", func(t *testing.T) {
 		f := newSubtreeScopeFixture(t)
 		entries := f.listAs(t, "msp-a")

@@ -28,6 +28,7 @@ import (
 // crossing each is challenged (or, for a bulk route, skips the client tenant's
 // record); with an active grant on that tenant each succeeds.
 func TestRootSessionCrossingBoundary_EndToEnd(t *testing.T) {
+	t.Parallel()
 	server, _, _ := setupProvisionTestServer(t)
 	server = wireCrossingStore(t, server)
 	ctx := context.Background()

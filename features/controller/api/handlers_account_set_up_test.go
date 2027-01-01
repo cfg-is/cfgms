@@ -120,6 +120,7 @@ func disableBody(revoke bool) AccountUpdateRequest {
 // revoke choice leaves every trigger it owns running; the next fire starts a run and the
 // account change records the choice.
 func TestAccountSetUp_DisableKeepsTriggersRunning(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	rec := accountCall(t, f.server.handleUpdateAccount, http.MethodPut, "/api/v1/accounts/ts-alice", disableBody(false),
 		map[string]string{"username": "ts-alice"}, testAdminPrincipal())
@@ -142,6 +143,7 @@ func TestAccountSetUp_DisableKeepsTriggersRunning(t *testing.T) {
 // each trigger gets its own trigger.revoke under its tenant. A second revoke changes
 // nothing.
 func TestAccountSetUp_DisableWithRevoke(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	admin := testAdminPrincipal()
 	rec := accountCall(t, f.server.handleUpdateAccount, http.MethodPut, "/api/v1/accounts/ts-alice", disableBody(true),
@@ -187,6 +189,7 @@ func TestAccountSetUp_DisableWithRevoke(t *testing.T) {
 // (a permission the caller does not hold, or an account outside the caller's scope)
 // revokes nothing.
 func TestAccountSetUp_RefusedWriteRevokesNothing(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	mspAdmin := &Principal{ID: "msp-a-admin", Channel: AuthChannelMTLS, TenantID: tsMSPA, Permissions: []string{"account:update"}}
 	perms := []string{"workflow:execute"}
@@ -211,6 +214,7 @@ func TestAccountSetUp_RefusedWriteRevokesNothing(t *testing.T) {
 // account is deleted; without it the triggers keep their deleted owner and keep
 // running (the owner was not root-bound).
 func TestAccountSetUp_DeleteWithRevoke(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	admin := testAdminPrincipal()
 	rec := accountCall(t, f.server.handleDeleteAccount, http.MethodDelete, "/api/v1/accounts/ts-alice?revoke_set_up=true", nil,
@@ -273,6 +277,7 @@ func (f *setUpFixture) revokeRole(subject string, caller *Principal) *httptest.R
 // user subject, or the caller does not hold account:update; the role stays assigned and
 // nothing is revoked.
 func TestAccountSetUp_RoleRevokeRefusedWhole(t *testing.T) {
+	t.Parallel()
 	f := roleRevokeFixture(t)
 	roleOnly := &Principal{ID: "role-admin", Channel: AuthChannelMTLS, TenantID: tsMSPA, Permissions: []string{"rbac:revoke-role"}}
 	for name, c := range map[string]struct {
@@ -297,6 +302,7 @@ func TestAccountSetUp_RoleRevokeRefusedWhole(t *testing.T) {
 // TestAccountSetUp_RoleRevokeWithRevoke: revoking a role from an account subject with
 // ?revoke_set_up=true revokes what the account set up and records the choice.
 func TestAccountSetUp_RoleRevokeWithRevoke(t *testing.T) {
+	t.Parallel()
 	f := roleRevokeFixture(t)
 	admin := testAdminPrincipal()
 	rec := f.revokeRole(f.alice.ID, admin)
@@ -313,6 +319,7 @@ func TestAccountSetUp_RoleRevokeWithRevoke(t *testing.T) {
 // TestAccountSetUp_StandaloneRevoke: POST /accounts/{username}/revoke-set-up revokes
 // without changing the account and records the choice and each trigger.
 func TestAccountSetUp_StandaloneRevoke(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	mspAdmin := &Principal{ID: "msp-a-admin", Channel: AuthChannelMTLS, TenantID: tsMSPA, Permissions: []string{"account:update"}}
 	rec := accountCall(t, f.server.handleRevokeAccountSetUp, http.MethodPost, "/api/v1/accounts/ts-alice/revoke-set-up", nil,
@@ -335,6 +342,7 @@ func TestAccountSetUp_StandaloneRevoke(t *testing.T) {
 // unknown username get the same 404; a root caller without a crossing sees a root
 // account but not its trigger in an MSP tenant.
 func TestAccountSetUp_ListIsCallerScoped(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	get := func(username string, caller *Principal) *httptest.ResponseRecorder {
 		return accountCall(t, f.server.handleGetAccountSetUp, http.MethodGet, "/api/v1/accounts/"+username+"/set-up", nil,
@@ -388,6 +396,7 @@ func TestAccountSetUp_ListIsCallerScoped(t *testing.T) {
 // claimant; and after the manager is rebuilt over the same store a revoked trigger
 // stays revoked and a kept one still fires.
 func TestAccountSetUp_EnableRefusedUpdateKeepsClaimResumes(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	revokeSetUp(t, f.mgr, f.alice.ID)
 
@@ -446,6 +455,7 @@ func TestAccountSetUp_RoutesAreServed(t *testing.T) {
 // deleted, and revokes no trigger (the person's set-up revocation record, stored after
 // the disable, is covered by TestDeleteAccount_RevokeSetUpStoresTheRecordBeforeAnEarlyFailure).
 func TestAccountSetUp_DeleteStoreFailureRevokesNoTrigger(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	f.server.secretStore = &errDeleteSecretStore{SecretStore: f.server.secretStore}
 	rec := accountCall(t, f.server.handleDeleteAccount, http.MethodDelete, "/api/v1/accounts/ts-alice?revoke_set_up=true", nil,
@@ -466,6 +476,7 @@ func TestAccountSetUp_DeleteStoreFailureRevokesNoTrigger(t *testing.T) {
 // records the outcome: the total revoked (counted over every tenant, not only those the
 // response names), and that nothing was left unrevoked.
 func TestAccountSetUp_StandaloneAuditsOutcome(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	clientAdmin := &Principal{ID: "msp-a-admin", Channel: AuthChannelMTLS, TenantID: tsMSPA, Permissions: []string{"account:update"}}
 	rec := accountCall(t, f.server.handleRevokeAccountSetUp, http.MethodPost, "/api/v1/accounts/ts-alice/revoke-set-up", nil,

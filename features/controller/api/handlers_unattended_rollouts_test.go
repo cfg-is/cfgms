@@ -78,6 +78,7 @@ type unattendedResponse struct {
 }
 
 func TestPutUnattendedRolloutRequiresTapAndAudits(t *testing.T) {
+	t.Parallel()
 	f := newUnattendedRolloutFixture(t)
 	p := unattendedAdmin()
 
@@ -149,6 +150,7 @@ func TestPutUnattendedRolloutRejectsBadBodyAndMissingAudit(t *testing.T) {
 }
 
 func TestPutUnattendedRolloutRefusesMachinePrincipal(t *testing.T) {
+	t.Parallel()
 	f := newUnattendedRolloutFixture(t)
 
 	apiKey := &Principal{
@@ -167,6 +169,7 @@ func TestPutUnattendedRolloutRefusesMachinePrincipal(t *testing.T) {
 }
 
 func TestGetUnattendedRolloutRoute(t *testing.T) {
+	t.Parallel()
 	f := newUnattendedRolloutFixture(t)
 
 	reader := &Principal{ID: "reader", Assurance: session.AssuranceBasic, TenantID: unattendedTestTenant, Permissions: []string{"rollout-automation:read"}}

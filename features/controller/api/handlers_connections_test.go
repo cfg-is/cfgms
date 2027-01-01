@@ -350,6 +350,7 @@ func TestHandleListAllConnections_DisconnectedStewardNotIncluded(t *testing.T) {
 // of the response even though the caller's tenant owns it. ListFleetStewards reads durable
 // storage directly, so it is allowed through immediately, with no refresh step.
 func TestHandleListAllConnections_PeerAttachedSteward(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 
 	// Durable fleet DNA storage carrying a steward this node never registered.

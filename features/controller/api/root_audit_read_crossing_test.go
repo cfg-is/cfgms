@@ -163,6 +163,7 @@ func TestRootAuditEntries_Crossing_SubtreeInFullThenGoneAfterRevoke(t *testing.T
 }
 
 func TestRootAuditEntries_MergedOrderAndPagination(t *testing.T) {
+	t.Parallel()
 	f := newRAFixture(t)
 	// Interleave two sources: root scope and a carve-out MSP source.
 	var want []string

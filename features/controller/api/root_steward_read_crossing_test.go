@@ -109,6 +109,7 @@ func decodeData[T any](t *testing.T, rec *httptest.ResponseRecorder) T {
 }
 
 func TestRootStewardReads_ByIDCrossingBoundary(t *testing.T) {
+	t.Parallel()
 	f := newStewardReadFixture(t)
 	s := f.server
 
@@ -176,6 +177,7 @@ func TestRootStewardReads_ByIDCrossingBoundary(t *testing.T) {
 }
 
 func TestRootStewardReads_ListsOmitClientTenants(t *testing.T) {
+	t.Parallel()
 	f := newStewardReadFixture(t)
 	s := f.server
 
@@ -252,6 +254,7 @@ func TestRootStewardReads_ListsOmitClientTenants(t *testing.T) {
 }
 
 func TestRootStewardReads_ConnectionsAllAndResolve(t *testing.T) {
+	t.Parallel()
 	f := newStewardReadFixture(t)
 	s := f.server
 
@@ -299,6 +302,7 @@ func TestRootStewardReads_ConnectionsAllAndResolve(t *testing.T) {
 }
 
 func TestRootStewardReads_FleetHealthAnonymizesWalledOffTenants(t *testing.T) {
+	t.Parallel()
 	f := newStewardReadFixture(t)
 	s := f.server
 
@@ -343,6 +347,7 @@ func TestRootStewardReads_FleetHealthAnonymizesWalledOffTenants(t *testing.T) {
 }
 
 func TestRootStewardReads_ComplianceSummary(t *testing.T) {
+	t.Parallel()
 	f := newStewardReadFixture(t)
 	s := f.server
 
@@ -369,6 +374,7 @@ func TestRootStewardReads_ComplianceSummary(t *testing.T) {
 }
 
 func TestRootStewardReads_PendingRefreshes(t *testing.T) {
+	t.Parallel()
 	f := newStewardReadFixture(t)
 	s := f.server
 	ctx := context.Background()
@@ -408,6 +414,7 @@ func TestRootStewardReads_PendingRefreshes(t *testing.T) {
 }
 
 func TestRootStewardReads_TelemetryStream(t *testing.T) {
+	t.Parallel()
 	f := newStewardReadFixture(t)
 	s := f.server
 

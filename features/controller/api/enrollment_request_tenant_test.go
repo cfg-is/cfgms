@@ -65,6 +65,7 @@ func ekVersion1Request(t *testing.T, rpID, account string) string {
 }
 
 func TestEnrollmentRequestTenant_Create(t *testing.T) {
+	t.Parallel()
 	admin := testAdminPrincipal()
 
 	t.Run("request for the body's tenant is approved and audited with its tenant", func(t *testing.T) {
@@ -196,6 +197,7 @@ func TestEnrollmentRequestTenant_Upsert(t *testing.T) {
 }
 
 func TestEnrollmentRequestTenant_Put(t *testing.T) {
+	t.Parallel()
 	admin := testAdminPrincipal()
 	server := ekShapeServer(t)
 	ekPersonAccount(t, server, "agent-put") // in msp-a
@@ -268,6 +270,7 @@ func TestEnrollmentRequestTenant_OutOfScopeCallerGetsScopeRefusal(t *testing.T) 
 // The begin options of the approved-key route carry the account's tenant (or root
 // scope), so the agent can show where it registers and refuse another tenant.
 func TestEnrollKey_BeginCarriesAccountScope(t *testing.T) {
+	t.Parallel()
 	for name, tc := range map[string]struct {
 		spec enrollKeySpec
 		want string
@@ -299,6 +302,7 @@ func TestEnrollKey_BeginCarriesAccountScope(t *testing.T) {
 // a version 1 request before the tenant binding) or one naming another tenant
 // authorizes neither begin nor finish, and both answer as for no approval.
 func TestEnrollKey_ApprovalNamesTheAccountScope(t *testing.T) {
+	t.Parallel()
 	setScope := func(t *testing.T, env *enrollKeyEnv, tenantID string, rootScope bool) {
 		t.Helper()
 		acct := env.stored()

@@ -18,6 +18,7 @@ import (
 // returns every cache entry regardless of approval status (Issue #4270, AC1) —
 // unlike GET /api/v1/modules/approvals, which filters to pending only.
 func TestHandleListModules_ReturnsAllStatuses(t *testing.T) {
+	t.Parallel()
 	server, mc, _ := setupModuleApprovalServer(t)
 
 	pendingAddr := makePendingBundle(t, mc, "cfgms", "hyperv", "0.2.1")
@@ -63,6 +64,7 @@ func TestHandleListModules_ReturnsAllStatuses(t *testing.T) {
 // TestHandleListModules_StatusFilter verifies the ?status= query filter maps
 // 1:1 onto cache.ApprovalStatus (Issue #4270, AC1).
 func TestHandleListModules_StatusFilter(t *testing.T) {
+	t.Parallel()
 	server, mc, _ := setupModuleApprovalServer(t)
 
 	makePendingBundle(t, mc, "cfgms", "hyperv", "0.2.1")

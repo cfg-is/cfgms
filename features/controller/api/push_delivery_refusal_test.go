@@ -74,6 +74,7 @@ func tenantStoreOf(t *testing.T, server *Server) tenant.Store {
 // TestPushDeliveryRefusal_Decision covers both entry points of the later-delivery
 // decision: by push ID (reconnect drain) and by record (startup replay).
 func TestPushDeliveryRefusal_Decision(t *testing.T) {
+	t.Parallel()
 	const (
 		allowed       = ""
 		notActive     = "push_crossing_not_active"
@@ -166,6 +167,7 @@ func TestPushDeliveryRefusal_MissingRecordIsUnknownOrigin(t *testing.T) {
 // TestPushDeliveryRefusal_UndecidableIsAnError proves that a failed lookup is reported
 // as an error, never as a refusal that would end the delivery.
 func TestPushDeliveryRefusal_UndecidableIsAnError(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name string
 		// byIDOnly is set when the fault is in reading the push itself.
@@ -214,6 +216,7 @@ func TestPushDeliveryRefusal_UndecidableIsAnError(t *testing.T) {
 // TestHandleConfigPush_RecordsCrossingBoundary proves that an accepted push states
 // whether its caller was subject to the crossing boundary.
 func TestHandleConfigPush_RecordsCrossingBoundary(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name   string
 		tenant string

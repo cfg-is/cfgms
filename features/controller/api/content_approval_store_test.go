@@ -322,6 +322,7 @@ func protectedApprovalNamespaces() []string {
 // route and every sync entry point and names the writers of the approval, mode
 // and publication namespaces: content_approval_store.go is the only one.
 func TestContentApprovalNamespaces_OnlyStoreWrites(t *testing.T) {
+	t.Parallel()
 	protected := protectedApprovalNamespaces()
 
 	// 1. No registered route addresses a protected namespace.

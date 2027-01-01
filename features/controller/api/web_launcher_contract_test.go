@@ -258,6 +258,7 @@ func contractPrincipal() *Principal {
 // check), and the passkey presence token is minted by mintPresenceTokenFor in place of
 // a WebAuthn ceremony.
 func TestWebLauncherContract(t *testing.T) {
+	t.Parallel()
 	contract := loadWebLauncherContract(t)
 
 	f := newLauncherRolloutFixture(t)

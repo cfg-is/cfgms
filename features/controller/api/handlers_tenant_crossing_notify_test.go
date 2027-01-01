@@ -124,6 +124,7 @@ func notifiedOutcome(t *testing.T, server *Server) string {
 }
 
 func TestBreakGlassLoud_EveryCategory_AuditMetaLogAndFeed(t *testing.T) {
+	t.Parallel()
 	for _, cat := range []business.TenantCrossingReasonCategory{
 		business.TenantCrossingReasonAccountRecovery,
 		business.TenantCrossingReasonSecurityIncident,
@@ -165,6 +166,7 @@ func detailValues(e *business.AuditEntry) []string {
 }
 
 func TestBreakGlassLoud_EmailSent_NamesTenantCategoryExpiryNotJustification(t *testing.T) {
+	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := breakGlassServer(t)
 	attachEmail(t, server, smtp)
@@ -212,6 +214,7 @@ func TestBreakGlassLoud_EmailNotConfigured_OtherChannelsStillFire(t *testing.T) 
 }
 
 func TestBreakGlassLoud_NoContacts(t *testing.T) {
+	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := breakGlassServer(t)
 	attachEmail(t, server, smtp)
@@ -223,6 +226,7 @@ func TestBreakGlassLoud_NoContacts(t *testing.T) {
 }
 
 func TestBreakGlassLoud_SMTPRejects_Failed_RequestStill201(t *testing.T) {
+	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	smtp.rejectRcpt = true
 	server := breakGlassServer(t)
@@ -239,6 +243,7 @@ func TestBreakGlassLoud_SMTPRejects_Failed_RequestStill201(t *testing.T) {
 }
 
 func TestBreakGlassLoud_SecondApprover_PendingAnnouncesNothing_ApprovalOnce(t *testing.T) {
+	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := secondApproverServer(t, true)
 	attachEmail(t, server, smtp)
@@ -266,6 +271,7 @@ func TestBreakGlassLoud_SecondApprover_PendingAnnouncesNothing_ApprovalOnce(t *t
 }
 
 func TestBreakGlassLoud_StoreFailureAnnouncesNothing(t *testing.T) {
+	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := breakGlassServer(t)
 	attachEmail(t, server, smtp)
@@ -278,6 +284,7 @@ func TestBreakGlassLoud_StoreFailureAnnouncesNothing(t *testing.T) {
 }
 
 func TestActiveFeed_Visibility(t *testing.T) {
+	t.Parallel()
 	server := seedRootTenant(t, setupCrossingTestServer(t))
 	ctx := context.Background()
 	for _, spec := range []struct{ id, parent string }{
@@ -352,6 +359,7 @@ func TestActiveFeed_Visibility(t *testing.T) {
 }
 
 func TestGrantCreateAndEnd_WriteRootMetaLog_SendNoEmail(t *testing.T) {
+	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := breakGlassServer(t)
 	attachEmail(t, server, smtp)
@@ -380,6 +388,7 @@ func TestGrantCreateAndEnd_WriteRootMetaLog_SendNoEmail(t *testing.T) {
 }
 
 func TestServerClose_WaitsForInFlightBreakGlassNotification(t *testing.T) {
+	t.Parallel()
 	smtp := newEmailTestSMTPServer(t)
 	server := breakGlassServer(t)
 	attachEmail(t, server, smtp)

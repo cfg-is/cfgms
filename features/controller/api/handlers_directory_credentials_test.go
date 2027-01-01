@@ -132,6 +132,7 @@ func revealedPassword(t *testing.T, rec *httptest.ResponseRecorder) string {
 }
 
 func TestReveal_OnceOnly_SecondCallFails(t *testing.T) {
+	t.Parallel()
 	f := newCredFixture(t)
 	rec := f.put("tenant-a", "user-jdoe")
 	admin := credAdmin("admin-a", "tenant-a")
@@ -194,6 +195,7 @@ func TestReveal_ConcurrentOnlyOneWins(t *testing.T) {
 }
 
 func TestReveal_CrashWhileRevealing_RecoversOrReports410(t *testing.T) {
+	t.Parallel()
 	admin := credAdmin("admin-a", "tenant-a")
 
 	t.Run("secret present: in progress, then claimable after 60 seconds", func(t *testing.T) {
@@ -241,6 +243,7 @@ func TestReveal_CrashWhileRevealing_RecoversOrReports410(t *testing.T) {
 }
 
 func TestReveal_CrossTenantIsDenied(t *testing.T) {
+	t.Parallel()
 	f := newCredFixture(t)
 	recB := f.put("tenant-b", "user-in-b")
 	f.put("tenant-a", "user-in-a")

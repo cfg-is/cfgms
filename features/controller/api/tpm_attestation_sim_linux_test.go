@@ -282,6 +282,7 @@ func (f *tpmtFixture) requireRefused(rec *httptest.ResponseRecorder, wantStatus 
 }
 
 func TestRootAgentRegistration_TPMAttested(t *testing.T) {
+	t.Parallel()
 	for _, route := range tpmtRoutes {
 		t.Run(route.name, func(t *testing.T) {
 			f := newTPMTFixture(t, route)
@@ -356,6 +357,7 @@ func TestRootAgentRegistration_TPMAttested(t *testing.T) {
 }
 
 func TestRootAgentRegistration_Refused(t *testing.T) {
+	t.Parallel()
 	const (
 		denied      = registrationDeniedAction
 		beginDenied = registrationBeginDeniedAction
@@ -456,6 +458,7 @@ func TestRootAgentRegistration_Refused(t *testing.T) {
 // secret, is consumed by the first finish, so the second finds none. This holds after a
 // success and after a refusal.
 func TestRootAgentRegistration_AttestationIsSingleUse(t *testing.T) {
+	t.Parallel()
 	for _, route := range tpmtRoutes {
 		t.Run(route.name+"/after a success", func(t *testing.T) {
 			f := newTPMTFixture(t, route)
@@ -490,6 +493,7 @@ func TestRootAgentRegistration_AttestationIsSingleUse(t *testing.T) {
 // A root agent begin that the controller refuses starts no ceremony: nothing is pending,
 // so a finish finds no session.
 func TestRootAgentRegistration_RefusedBeginStartsNoCeremony(t *testing.T) {
+	t.Parallel()
 	for _, route := range tpmtRoutes {
 		t.Run(route.name, func(t *testing.T) {
 			f := newTPMTFixture(t, route)
@@ -630,6 +634,7 @@ func (a *tpmtApproved) requireApprovalKept() {
 // the TPM-held key the signed enrollment request names; the begin carries the TPM
 // material and the finish carries the attestation, as on the link route.
 func TestRootAgentRegistration_ApprovedKey(t *testing.T) {
+	t.Parallel()
 	a := newTPMTApproved(t)
 
 	// Without TPM material the begin is refused and starts no ceremony.
@@ -659,6 +664,7 @@ func TestRootAgentRegistration_ApprovedKey(t *testing.T) {
 // pending ceremony, and with it the activation secret, so the same attestation presented
 // again finds no ceremony. This holds after a success and after a refusal.
 func TestRootAgentRegistration_ApprovedKey_AttestationIsSingleUse(t *testing.T) {
+	t.Parallel()
 	t.Run("after a success", func(t *testing.T) {
 		a := newTPMTApproved(t)
 		body := a.answer(a.beginApproved(), a.blobs)
@@ -688,6 +694,7 @@ func TestRootAgentRegistration_ApprovedKey_AttestationIsSingleUse(t *testing.T) 
 // With the root_agent_accounts setting off, an attested registration of the approved TPM
 // key is refused by the registration policy and the approval stays.
 func TestRootAgentRegistration_ApprovedKey_SettingOff(t *testing.T) {
+	t.Parallel()
 	a := newTPMTApproved(t)
 	a.server.SetSoftwareAuthenticatorRootAgentAccounts(false)
 
@@ -701,6 +708,7 @@ func TestRootAgentRegistration_ApprovedKey_SettingOff(t *testing.T) {
 // credential ID, is refused and the approval stays: the TPM attestation proves where a
 // key is held, not that it is the key the administrator approved.
 func TestRootAgentRegistration_ApprovedKey_OtherTPMKey(t *testing.T) {
+	t.Parallel()
 	a := newTPMTApproved(t)
 	otherBlobs, _, err := tpmkey.Create(a.tpm)
 	require.NoError(t, err)
@@ -725,6 +733,7 @@ func TestRootAgentRegistration_ApprovedKey_OtherTPMKey(t *testing.T) {
 // answers 401, and a credential that appears between begin and finish gets 409
 // ALREADY_ENROLLED from the enrollment preconditions.
 func TestRootAgentRegistration_ApprovedKey_ExcludedShapes(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name   string
 		spec   rootAgentSpec

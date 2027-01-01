@@ -33,6 +33,7 @@ import (
 // ---- handleAssertEdge ----------------------------------------------------------------
 
 func TestHandleAssertEdge_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	p := newTestEntityGraphProvider(t)
 	server := newEntityRWTestServer(t, p)
 	const tenantID = "test-tenant"
@@ -86,6 +87,7 @@ func TestHandleAssertEdge_NoActor_Returns401(t *testing.T) {
 // ---- handleDeleteRoleConfig ----------------------------------------------------------
 
 func TestHandleDeleteRoleConfig_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	server := setupTagServer(t)
 	server.SetRoleConfigStore(pkgtesting.SetupTestStorage(t).GetConfigStore())
 	server.controllerService.SetTagStore(server.tagStore)
@@ -261,6 +263,7 @@ func TestHandlePutUnattendedRollout_NoActor_Returns401(t *testing.T) {
 // ---- handleAddStewardTags and handleDeleteStewardTags (syncStewardAfterTagChange) ----
 
 func TestHandleAddStewardTags_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	server := setupTagServer(t)
 	_, cmdStore := newSyncRecorder(t, server)
 	const tenantID = "tag-tenant"
@@ -294,6 +297,7 @@ func TestHandleAddStewardTags_NoActor_Returns401(t *testing.T) {
 }
 
 func TestHandleDeleteStewardTags_NoActor_Returns401(t *testing.T) {
+	t.Parallel()
 	server := setupTagServer(t)
 	_, cmdStore := newSyncRecorder(t, server)
 	const tenantID = "tag-tenant"

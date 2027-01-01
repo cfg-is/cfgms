@@ -21,6 +21,7 @@ import (
 // last_fire, lists a failed run that names the refused execution on the executions route
 // and gives each fan-out target the same reason.
 func TestTriggerFire_RefusedStartSaysWhyAndNamesTheRun(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	vw := publishTestWorkflow("2.0.0")

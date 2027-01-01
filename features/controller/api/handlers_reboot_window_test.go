@@ -66,6 +66,7 @@ func TestPutTenantRebootWindow_403_ConfigUpdateOnlyCallerDenied(t *testing.T) {
 // event with the correct tenant, resource type, and action.
 // [REQUIRED TEST] per Issue #2979 acceptance criteria.
 func TestPutTenantRebootWindow_AuditEvent(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	ctx := context.Background()
 
@@ -227,6 +228,7 @@ func TestGetStewardRebootWindow_UnrestrictedWhenNoWindowDeclared(t *testing.T) {
 // stores a schedule at the stewards namespace level, and the subsequent GET
 // reflects it as status=scheduled.
 func TestPutStewardRebootWindow_DeviceLevelOverride(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	ctx := context.Background()
 
@@ -814,6 +816,7 @@ func TestPutStewardRebootWindow_UnparsableStoredConfig_5xxNoWrite(t *testing.T) 
 // TestGetTenantRebootWindow_AncestorCallerGetsTenantAnswer: a caller of a tenant above the
 // target gets the target's own answer; the root tenant's access does not extend that far.
 func TestGetTenantRebootWindow_AncestorCallerGetsTenantAnswer(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server) // root > msp-a > client-1; root > msp-b
 	ctx := context.Background()

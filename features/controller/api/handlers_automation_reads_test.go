@@ -169,6 +169,7 @@ func TestAutomationReads_RouteTableIsTheClosedSet(t *testing.T) {
 
 // Each read returns the data of the underlying handler, for the run tenant only.
 func TestAutomationReads_ReturnRunTenantData(t *testing.T) {
+	t.Parallel()
 	f := newReadsFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 
@@ -211,6 +212,7 @@ func TestAutomationReads_ReturnRunTenantData(t *testing.T) {
 // for two tenants: a client-1 run cannot see a client-2 steward, and cannot see a
 // descendant (client-1/site-a) steward.
 func TestAutomationReads_OnlyRunTenantData(t *testing.T) {
+	t.Parallel()
 	f := newReadsFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 
@@ -259,6 +261,7 @@ func TestAutomationReads_OnlyRunTenantData(t *testing.T) {
 // [REQUIRED TEST] A client-1 run cannot read, target or filter-select a
 // client-1/site-a device through any route in the table.
 func TestAutomationReads_CannotReachDescendantDevice(t *testing.T) {
+	t.Parallel()
 	f := newReadsFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 
@@ -309,6 +312,7 @@ func jsonKeys(v any, into *[]string) {
 // [REQUIRED TEST] The response body of every route contains no credential or
 // secret-bearing field.
 func TestAutomationReads_NoSecretBearingFields(t *testing.T) {
+	t.Parallel()
 	f := newReadsFixture(t)
 	runID := f.beginOK(t, f.cred, runClient1, "ticket-1")
 	checked := 0
@@ -343,6 +347,7 @@ func TestAutomationReads_NoSecretBearingFields(t *testing.T) {
 }
 
 func TestAutomationReads_HandlersRefuseWithoutARunBinding(t *testing.T) {
+	t.Parallel()
 	f := newReadsFixture(t)
 	for name, h := range map[string]http.HandlerFunc{
 		"list": f.srv.handleAutomationListStewards,

@@ -94,6 +94,7 @@ func (f *stoppedCallersFixture) runStatus(t *testing.T, name string) int {
 }
 
 func TestWorkflowPublish_BeginNamesTheCallersThePublishStops(t *testing.T) {
+	t.Parallel()
 	f := newStoppedCallersFixture(t)
 	f.pinnedTrigger(t, mrMSP, "on-mid", "mid", "1.0.0", trigger.TriggerStatusActive)
 	f.pinnedTrigger(t, mrMSP, "on-side", "side", "1.0.0", trigger.TriggerStatusInactive)
@@ -147,6 +148,7 @@ func TestWorkflowPublish_StoppedCallerWithAnErroredOrRespelledPinIsMarked(t *tes
 // start: a caller binds the highest published version of each name, so every stopped
 // version of a name is published before any caller of that name.
 func TestWorkflowPublish_PublishingTheNamedCallersInOrderRestoresThem(t *testing.T) {
+	t.Parallel()
 	f := newStoppedCallersFixture(t)
 	f.store(t, mrMSP, "z-mid", "1.0.0", publishCallStep("child"))
 	f.publish(t, mrMSP, "z-mid", "1.0.0")
@@ -174,6 +176,7 @@ func TestWorkflowPublish_PublishingTheNamedCallersInOrderRestoresThem(t *testing
 
 // Out of time, the answer names nobody and says it could not check.
 func TestWorkflowPublish_StoppedCallersOutOfTimeAreUnavailable(t *testing.T) {
+	t.Parallel()
 	f := newStoppedCallersFixture(t)
 	f.publishNewerLeaf(t)
 	child := storedWorkflow(t, f.cs, mrMSP, "child", "1.0.0")
@@ -213,6 +216,7 @@ func (s *stalledListStore) ListConfigs(ctx context.Context, filter *cfgconfig.Co
 // A store that ignores the deadline does not hold the answer: it comes when the time is
 // up, while the store is still listing.
 func TestWorkflowPublish_AStalledStoreDoesNotHoldTheAnswer(t *testing.T) {
+	t.Parallel()
 	f := newStoppedCallersFixture(t)
 	f.publishNewerLeaf(t)
 	child := storedWorkflow(t, f.cs, mrMSP, "child", "1.0.0")
@@ -262,6 +266,7 @@ func (s *failingTriggerListStore) ListTriggers(ctx context.Context, filter busin
 // When the trigger store cannot be read, begin says so; it never marks the callers from
 // this node's copy, which another node's change may have outdated.
 func TestWorkflowPublish_BeginSaysWhenTheTriggerStoreCannotBeRead(t *testing.T) {
+	t.Parallel()
 	f := newStoppedCallersFixture(t)
 	store := &failingTriggerListStore{TriggerStore: pkgtesting.SetupTestStorage(t).GetTriggerStore()}
 	f.triggers.SetPersistence(store, f.srv.secretStore)
@@ -283,6 +288,7 @@ func TestWorkflowPublish_BeginSaysWhenTheTriggerStoreCannotBeRead(t *testing.T) 
 
 // The publish goes on when the triggers cannot be read, and begin says so.
 func TestWorkflowPublish_BeginSucceedsWhenTheTriggersCannotBeListed(t *testing.T) {
+	t.Parallel()
 	f := newStoppedCallersFixture(t)
 	f.publishNewerLeaf(t)
 	f.handler.triggerManager = nil

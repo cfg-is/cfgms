@@ -251,6 +251,7 @@ func (f *tptServer) tptStored(t *testing.T, username string) *account {
 // account in msp-a with the token. account:create is the only permission the create
 // route needs: the handler reads no other record through a permission check.
 func TestTenantPasskeyTap_AccountCreateWithTap(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	creator := f.tptAdd(t, "tpt-creator", tptTenantA, "account:create")
 	body := tptAccountBody("tpt-new-user", tptTenantA)
@@ -278,6 +279,7 @@ func TestTenantPasskeyTap_AccountCreateWithTap(t *testing.T) {
 // permission creates an automation grant in its own tenant with a tap. The grant's
 // tenant is the caller's own when the body names none.
 func TestTenantPasskeyTap_AutomationGrantCreateWithTap(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	creator := f.tptAdd(t, "tpt-grant-creator", tptTenantA, "automation-grant:create", "automation-grant:read")
 	body := `{"name":"tpt-grant"}`
@@ -311,6 +313,7 @@ func TestTenantPasskeyTap_AutomationGrantCreateWithTap(t *testing.T) {
 // since sign-in) completes the step-up begin and finish through the router and the
 // session is then Strong, in the response and in the session manager.
 func TestTenantPasskeyTap_StepUpElevatesTenantSession(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	user := f.tptAdd(t, "tpt-stepup", tptTenantA, "account:create")
 	const elsewhere = "198.51.100.9:4444"
@@ -343,6 +346,7 @@ func TestTenantPasskeyTap_StepUpElevatesTenantSession(t *testing.T) {
 // ceremony bound to POST /api/v1/accounts (the ceremony itself succeeds), and the request
 // with that valid token is refused 403 INSUFFICIENT_PERMISSIONS. Nothing is created.
 func TestTenantPasskeyTap_TapAddsNoPermission(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	user := f.tptAdd(t, "tpt-no-create", tptTenantA, "account:list")
 	body := tptAccountBody("tpt-forbidden", tptTenantA)
@@ -357,6 +361,7 @@ func TestTenantPasskeyTap_TapAddsNoPermission(t *testing.T) {
 // A presence token works once: the same request sent again with the same token is
 // refused 401 presence_token_invalid and no second account is created.
 func TestTenantPasskeyTap_TokenWorksOnce(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	creator := f.tptAdd(t, "tpt-once", tptTenantA, "account:create")
 	body := tptAccountBody("tpt-once-user", tptTenantA)
@@ -381,6 +386,7 @@ func TestTenantPasskeyTap_TokenWorksOnce(t *testing.T) {
 // A token bound to one request is refused for a different body and for a different
 // path (presence_token_action_mismatch), and nothing is created.
 func TestTenantPasskeyTap_TokenBoundToRequest(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	creator := f.tptAdd(t, "tpt-bound", tptTenantA, "account:create", "automation-grant:create")
 	body := tptAccountBody("tpt-bound-user", tptTenantA)
@@ -408,6 +414,7 @@ func TestTenantPasskeyTap_TokenBoundToRequest(t *testing.T) {
 // holds account:create (presence_token_principal_mismatch), and refused when sent by an
 // account of the other tenant. Nothing is created.
 func TestTenantPasskeyTap_TokenBoundToPrincipal(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	x := f.tptAdd(t, "tpt-x", tptTenantA, "account:create")
 	y := f.tptAdd(t, "tpt-y", tptTenantA, "account:create")
@@ -435,6 +442,7 @@ func TestTenantPasskeyTap_TokenBoundToPrincipal(t *testing.T) {
 // can complete the ceremony for a request that creates an account in the sibling tenant
 // msp-b, but the request is refused 403 and nothing is created there.
 func TestTenantPasskeyTap_CannotActOutsideOwnTenant(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	creator := f.tptAdd(t, "tpt-boundary", tptTenantA, "account:create")
 	body := tptAccountBody("tpt-foreign-user", tptTenantB)
@@ -451,6 +459,7 @@ func TestTenantPasskeyTap_CannotActOutsideOwnTenant(t *testing.T) {
 // (400 WEBAUTHN_VERIFY_ERROR), no token is minted, and the guarded request without a
 // token still gets the 401 presence challenge. Nothing is created.
 func TestTenantPasskeyTap_StolenSessionWithoutPasskeyCannotTap(t *testing.T) {
+	t.Parallel()
 	f := tptNewServer(t)
 	victim := f.tptAdd(t, "tpt-stolen-session", tptTenantA, "account:create")
 	body := tptAccountBody("tpt-stolen-session-user", tptTenantA)

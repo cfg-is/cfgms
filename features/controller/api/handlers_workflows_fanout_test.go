@@ -189,6 +189,7 @@ func (f *manualRunFixture) pendingApproval(t *testing.T, p *Principal, tenantID,
 // is approved and completes, the other is rejected and fails, and the follow route shows
 // both outcomes side by side.
 func TestFanout_MSPRunsOneWorkflowAcrossTwoClients(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0", gatedSteps()...)
 	// The approval gate runs only in a version the owner (the MSP) set a list on; that
@@ -326,6 +327,7 @@ func TestFanout_MSPRunsOneWorkflowAcrossTwoClients(t *testing.T) {
 // refused target list: an unknown tenant, the parent, a list of only one refused tenant
 // repeated. A malformed target list is a 400 and starts nothing either.
 func TestFanout_SiblingMSPTenantRefusesTheWholeRequest(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	want := f.unknownTenantBody(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
@@ -437,6 +439,7 @@ func TestFanout_SiblingMSPTenantRefusesTheWholeRequest(t *testing.T) {
 // sorts first leads the list, so the order is by ID, not by creation. A suspended client
 // named explicitly is run as a single ?tenant= run would be.
 func TestFanout_AllClientsIsTheActiveDirectChildren(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	ctx := context.Background()
 	for _, id := range []string{"a-suspended", "client-0"} {
@@ -470,6 +473,7 @@ func TestFanout_AllClientsIsTheActiveDirectChildren(t *testing.T) {
 // A client-scoped caller fans out over its own tenant and sites only; naming its sibling
 // or its MSP is refused as a whole.
 func TestFanout_ClientCallerStaysInItsSubtree(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	want := f.unknownTenantBody(t)
 	f.store(t, mrClient1, "patch", "1.0.0")
@@ -527,6 +531,7 @@ func TestFanout_RootCallersCannotFanOut(t *testing.T) {
 // nothing starts; an MSP caller needs no root lookup for named targets, and its
 // all_clients fan-out fails closed with 503 when the client tenants cannot be listed.
 func TestFanout_FailsClosedWhenTenantLookupsFail(t *testing.T) {
+	t.Parallel()
 	for name, wrap := range map[string]*failingTenantStore{
 		"tenant listing fails":       {failList: true},
 		"caller tenant lookup fails": {failGet: testRootTenantID},
@@ -558,6 +563,7 @@ func TestFanout_FailsClosedWhenTenantLookupsFail(t *testing.T) {
 // only a sharing ancestor holds, or nobody holds answers like an unknown workflow, and
 // starts nothing.
 func TestFanout_SourceIsTheCallersOwnWorkflow(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	f.store(t, mrMSP, "patch", "1.3.0")
@@ -602,6 +608,7 @@ func fanoutRequest(t *testing.T, name string, p *Principal, body []byte) *http.R
 // before anything starts. (The real-behaviour proof that one refused target does not stop
 // the others is TestFanout_TargetRemovedBeforeItsStartIsRefused.)
 func TestFanout_InjectedRefusedStartKeepsPartialAttemptBookkeeping(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	sv, err := workflow.ParseSemanticVersion("1.0.0")
 	require.NoError(t, err)
@@ -668,6 +675,7 @@ func TestFanout_InjectedRefusedStartKeepsPartialAttemptBookkeeping(t *testing.T)
 // controller stops while starting the second target, the record still lists the first as
 // started and the rest as pending. A new engine and handler over the same stores serve it.
 func TestFanout_RecordIsWrittenFirstAndSurvivesARestart(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	op := mrOperator("msp-operator", mrMSP)
@@ -724,6 +732,7 @@ func TestFanout_RecordIsWrittenFirstAndSurvivesARestart(t *testing.T) {
 // root-scoped caller, an unknown ID and a malformed ID all get the same 404. The list
 // shows the caller tenant's fan-outs only. The live status follows the run.
 func TestFanout_FollowRouteIsTheOwnerTenantsOnly(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "slow", "1.0.0", delayStep("wait", 30*time.Second))
 	op := mrOperator("msp-operator", mrMSP)
@@ -791,6 +800,7 @@ func TestFanout_FollowRouteIsTheOwnerTenantsOnly(t *testing.T) {
 // An API key starts a fan-out as it starts a run (workflow:execute's machine allowance),
 // and the run records and the fan-out record name it as an API key.
 func TestFanout_APIKeyIsRecordedAsAPIKey(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	key := mrAPIKey("msp-key", mrMSP)
@@ -810,6 +820,7 @@ func TestFanout_APIKeyIsRecordedAsAPIKey(t *testing.T) {
 // the client), a caller in the root tenant needs a crossing, and without the parameter
 // nothing changes.
 func TestFanout_ApprovalRoutesTargetOneTenant(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	want := f.unknownTenantBody(t)
 	f.store(t, mrMSP, "patch", "1.0.0", gatedSteps()...)
@@ -918,6 +929,7 @@ func TestFanout_RealRouteGate(t *testing.T) {
 // target again too: a target the caller can no longer act in shows its stored outcome but
 // no live execution data.
 func TestFanout_TargetRemovedBeforeItsStartIsRefused(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	op := mrOperator("msp-operator", mrMSP)
@@ -980,6 +992,7 @@ func numberOf(v interface{}) int {
 // [REVIEW] The request body is capped at 256 KiB: a larger one answers 413 and starts
 // nothing; inputs just under the cap are accepted.
 func TestFanout_BodyIsCappedAt256KiB(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	op := mrOperator("msp-operator", mrMSP)
@@ -998,6 +1011,7 @@ func TestFanout_BodyIsCappedAt256KiB(t *testing.T) {
 // audited as denied and starts nothing; another tenant's fan-out is not held up, and the
 // tenant can fan out again once the first has answered.
 func TestFanout_OneFanoutStartingPerTenant(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	f.store(t, mrClient1, "patch", "1.0.0")
@@ -1051,6 +1065,7 @@ func TestFanout_OneFanoutStartingPerTenant(t *testing.T) {
 // to one run is never the object another run holds, so runs that change their values at
 // the same time do not race (run with -race).
 func TestFanout_EachRunGetsItsOwnNestedValues(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	op := mrOperator("msp-operator", mrMSP)
@@ -1099,6 +1114,7 @@ func TestFanout_EachRunGetsItsOwnNestedValues(t *testing.T) {
 // the caller's tenant: a caller that cannot fan out (409 FANOUT_UNAVAILABLE; a root-scoped
 // caller's refusal is filed under the root tenant) and inputs invalid for every run (400).
 func TestFanout_UnavailableAndInvalidInputRefusalsAreAudited(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	sv, err := workflow.ParseSemanticVersion("1.0.0")
 	require.NoError(t, err)
@@ -1140,6 +1156,7 @@ func TestFanout_UnavailableAndInvalidInputRefusalsAreAudited(t *testing.T) {
 // than the server's write timeout still delivers its 202, where a handler that does not
 // move its deadline is cut.
 func TestFanout_ResponseOutlastsTheServerWriteTimeout(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	op := mrOperator("msp-operator", mrMSP)
@@ -1201,6 +1218,7 @@ func mergeContext(r *http.Request, template *http.Request) context.Context {
 // fan-outs and GET /workflows/fanouts/<x> (also /workflows/fanouts/executions) reads a
 // fan-out record, so neither reaches the workflow.
 func TestFanout_WorkflowNamedFanouts(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	op := mrOperator("msp-operator", mrMSP)
 
@@ -1246,6 +1264,7 @@ func (b *blockingWriter) Write(p []byte) (int, error) {
 // stored, before the response is written: a client that stalls on reading its 202 does not
 // hold its colleagues off with FANOUT_IN_PROGRESS.
 func TestFanout_GuardReleasedBeforeTheResponseIsWritten(t *testing.T) {
+	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	stalled := &blockingWriter{ResponseRecorder: httptest.NewRecorder(), writing: make(chan struct{}), release: make(chan struct{})}

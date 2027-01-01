@@ -127,6 +127,7 @@ func assertHaltHolds(t *testing.T, ctrl *flowController, driver *controllerapi.L
 }
 
 func TestLauncherRolloutFlow_HaltOfOnlyDeclarationStopsPlacement(t *testing.T) {
+	t.Parallel()
 	ctrl := startFlowController(t)
 	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
@@ -145,6 +146,7 @@ func TestLauncherRolloutFlow_HaltOfOnlyDeclarationStopsPlacement(t *testing.T) {
 }
 
 func TestLauncherRolloutFlow_HaltWhileDisconnectedAppliesOnReconnect(t *testing.T) {
+	t.Parallel()
 	ctrl := startFlowController(t)
 	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
@@ -218,6 +220,7 @@ func (s *flowSteward) waitConfigRemoved(t *testing.T, driver *controllerapi.Laun
 }
 
 func TestConfigRemovalFlow_DeletedConfigurationIsNoLongerEnforced(t *testing.T) {
+	t.Parallel()
 	ctrl := startFlowController(t)
 	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())

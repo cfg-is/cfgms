@@ -178,6 +178,7 @@ func TestCredentialRequests_SucceedOnNonAuthoritativeNode(t *testing.T) {
 // ---- mint / revoke ------------------------------------------------------------------
 
 func TestMintAndRevokeEnrolmentToken(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	t.Run("mint success returns the raw token exactly once", func(t *testing.T) {
@@ -363,6 +364,7 @@ func TestLodgeCredentialRequest_RejectsPrivateKeyAndBadSignature(t *testing.T) {
 // token, with an expired token, or with an already-spent token returns unauthorized
 // and creates no pending record — assert on the store, not only the response code.
 func TestLodgeCredentialRequest_UnauthorizedVariantsCreateNoRecord(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	csr := generateTestCSR(t, "variant-device")
 
@@ -434,6 +436,7 @@ func TestLodgeCredentialRequest_UnauthorizedVariantsCreateNoRecord(t *testing.T)
 // [REQUIRED TEST] lodging is rate limited per source address and the
 // outstanding-request cap refuses new lodges without evicting existing ones.
 func TestLodgeCredentialRequest_RateLimitAndOutstandingCap(t *testing.T) {
+	t.Parallel()
 	t.Run("rate limited per source", func(t *testing.T) {
 		server := setupTestServer(t)
 		// Mutate the limiter already bound into the route's handler chain in place —
@@ -486,6 +489,7 @@ func TestLodgeCredentialRequest_RateLimitAndOutstandingCap(t *testing.T) {
 // ---- list / deny --------------------------------------------------------------------
 
 func TestListAndDenyCredentialRequests(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	minted := mintTestEnrolmentToken(t, server, "list-tenant")
 	lodgeRec := lodgeCredentialRequest(t, server, minted.Token, LodgeCredentialRequestBody{
@@ -674,6 +678,7 @@ func TestLodgeCredentialRequest_UnresolvedBearerTokenIsNeverLogged(t *testing.T)
 // ---- audit ----------------------------------------------------------------------------
 
 func TestCredentialRequests_AuditEvents(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	ctx := context.Background()
 
@@ -728,6 +733,7 @@ func TestCredentialRequests_AuditEvents(t *testing.T) {
 // ---- expiry sweep -----------------------------------------------------------------------
 
 func TestSweepExpiredCredentialRequestsAndTokens(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	ctx := context.Background()
 
@@ -896,6 +902,7 @@ func countAuditEntries(t *testing.T, server *Server, tenantID, action, resourceI
 // bindings is the crash window, and the certificate must be revoked so a certificate
 // that is bound to nothing does not stay valid at the CA.
 func TestSweepOrphanedCollectedCertificates_RevokesUnboundCertificate(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	ctx := context.Background()
 	fx := collectThenOrphan(t, server, "sweep-orphan-tenant", "sweep-orphan-owner", ApproveCredentialRequestBody{
@@ -939,6 +946,7 @@ func TestSweepOrphanedCollectedCertificates_RevokesUnboundCertificate(t *testing
 // must never touch it — revoking here would destroy every legitimately issued credential
 // on the next tick.
 func TestSweepOrphanedCollectedCertificates_LeavesBoundCertificateAlone(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	ctx := context.Background()
 	fx := lodgeAndApprove(t, server, "sweep-bound-tenant", "sweep-bound-owner", ApproveCredentialRequestBody{
@@ -982,6 +990,7 @@ func TestSweepOrphanedCollectedCertificates_LeavesBoundCertificateAlone(t *testi
 // have revoked the certificate already (or a previous sweep tick did), and a later tick
 // must not re-revoke or emit a second event for the same request.
 func TestSweepOrphanedCollectedCertificates_AlreadyRevokedIsSkipped(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	ctx := context.Background()
 	fx := collectThenOrphan(t, server, "sweep-revoked-tenant", "sweep-revoked-owner", ApproveCredentialRequestBody{})
@@ -1007,6 +1016,7 @@ func TestSweepOrphanedCollectedCertificates_AlreadyRevokedIsSkipped(t *testing.T
 // account-lookup-error path: a store outage must never be read as "no binding exists".
 // The certificate is left alone, and the next sweep after the store recovers revokes it.
 func TestSweepOrphanedCollectedCertificates_AccountLookupErrorDefersToNextSweep(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	ctx := context.Background()
 	fx := collectThenOrphan(t, server, "sweep-lookup-err-tenant", "sweep-lookup-err-owner", ApproveCredentialRequestBody{})
@@ -1137,6 +1147,7 @@ func TestPendingCredentialRequest_ApprovalFieldsRoundTrip(t *testing.T) {
 // pending (never-approved) record round-trips with every approval field at its zero
 // value — approval must never leave residue on a request that was denied instead.
 func TestPendingCredentialRequest_UnapprovedRecordHasNoApprovalFields(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	ctx := context.Background()
 	minted := mintTestEnrolmentToken(t, server, "unapproved-tenant")

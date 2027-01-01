@@ -50,6 +50,7 @@ func setupUnreadTagsNode(t *testing.T) *Server {
 }
 
 func TestFleetSelection_UnreadTagsAreReportedWhenTheyDecide(t *testing.T) {
+	t.Parallel()
 	node := setupUnreadTagsNode(t)
 
 	for _, test := range []struct {
@@ -76,6 +77,7 @@ func TestFleetSelection_UnreadTagsAreReportedWhenTheyDecide(t *testing.T) {
 
 // An action does not reach the steward, and its response names it.
 func TestFleetSelection_ConfigPushNamesTheStewardWithUnreadTags(t *testing.T) {
+	t.Parallel()
 	node := setupUnreadTagsNode(t)
 	payload := validPushPayload()
 	payload.Selector, payload.TenantID = "tag:env-prod", "client-1"
@@ -92,6 +94,7 @@ func TestFleetSelection_ConfigPushNamesTheStewardWithUnreadTags(t *testing.T) {
 
 // A steward of which neither the DNA nor the tags can be read is named once, for its DNA.
 func TestFleetSelection_UnreadDNAAndTagsAreOneReport(t *testing.T) {
+	t.Parallel()
 	_, node, dataDir := setupSelectionPeerNodes(t)
 	require.NoError(t, taggedSelectionSteward(t, node).Close())
 	breakStoredDNA(t, dataDir, selectionSteward)

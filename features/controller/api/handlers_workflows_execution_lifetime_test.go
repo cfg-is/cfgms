@@ -24,6 +24,7 @@ import (
 // cancels the request context when the handler returns; the execution used to
 // inherit that cancellation and end "cancelled" almost immediately.
 func TestWorkflowExecute_OutlivesRequest(t *testing.T) {
+	t.Parallel()
 	h, _ := newTestWorkflowHandler(t)
 	router := newWorkflowRouter(h)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

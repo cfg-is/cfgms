@@ -60,6 +60,7 @@ func legacyChainFixture(t *testing.T) *shareFixture {
 // "error" is that sentence. A run an MSP operator targets at a client tenant gets the
 // reason without names. The audit records version_not_verified as before.
 func TestPublicationReason_ManualRunOfAnOldFormatCaller(t *testing.T) {
+	t.Parallel()
 	f := legacyChainFixture(t)
 
 	rec := f.do(t, http.MethodPost, "/workflows/report/execute", shareClient("tech", mrMSP), []byte("{}"))
@@ -92,6 +93,7 @@ func TestPublicationReason_ManualRunOfAnOldFormatCaller(t *testing.T) {
 // version to publish, and a client running it through the share gets
 // SHARED_VERSION_NOT_VERIFIED with no publication state and no name.
 func TestPublicationReason_SharedRunNamesNothing(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.store(t, mrMSP, "child", "1.0.0", delayStep("child-step", time.Millisecond))
 	f.publish(t, mrMSP, "child", "1.0.0")
@@ -123,6 +125,7 @@ func TestPublicationReason_SharedRunNamesNothing(t *testing.T) {
 // unpublished entry has none. A targeted list of a client tenant shows the MSP's entries
 // without names.
 func TestPublicationReason_WorkflowListShowsEveryAffectedVersion(t *testing.T) {
+	t.Parallel()
 	f := legacyChainFixture(t)
 	f.store(t, mrMSP, "draft", "1.0.0", delayStep("draft-step", time.Millisecond))
 
@@ -162,6 +165,7 @@ func TestPublicationReason_WorkflowListShowsEveryAffectedVersion(t *testing.T) {
 // through the ceremony (a version already published is published again) makes both
 // verify: the list says so and a run is no longer refused for its publication.
 func TestPublicationReason_PublishedAgainVerifies(t *testing.T) {
+	t.Parallel()
 	f := legacyChainFixture(t)
 	f.publish(t, mrMSP, "middle", "1.0.0")
 	f.publish(t, mrMSP, "report", "1.0.0")
@@ -179,6 +183,7 @@ func TestPublicationReason_PublishedAgainVerifies(t *testing.T) {
 // run-now answer and the trigger list each say why and name child (no version of it
 // verifies) as the workflow to publish first. The audit records the reason as before.
 func TestPublicationReason_TriggerFireOfAnOldFormatCaller(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
 	legacy := newSharePublisher(t, f.server, tsMSPA, "ts-legacy-publisher")
@@ -257,6 +262,7 @@ func TestPublicationReason_TriggerFireOfAnOldFormatCaller(t *testing.T) {
 // TestPublicationReason_TriggerListOfAVerifyingPin: an enabled trigger pinned to a
 // version that verifies says so in the list.
 func TestPublicationReason_TriggerListOfAVerifyingPin(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -273,6 +279,7 @@ func TestPublicationReason_TriggerListOfAVerifyingPin(t *testing.T) {
 // workflows there; for a grant whose creator may not, and in a client tenant, they name
 // nothing.
 func TestPublicationReason_GrantRouteNamesOnlyInTheOwnersTenant(t *testing.T) {
+	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	composeAsTheController(f.engine, f.srv, f.srv.workflowHandler)
 	wa, err := NewWebAuthnFromConfig(tvRPID, tvRPID, []string{tvOrigin})
@@ -371,6 +378,7 @@ func TestPublicationAnswer_Visibility(t *testing.T) {
 // its caller as verifying there; a start of the caller is refused all the same, because
 // the start check verifies again and never reads the kept state.
 func TestPublicationReason_ListStateIsNotAStartDecision(t *testing.T) {
+	t.Parallel()
 	f := newShareFixture(t)
 	f.store(t, mrMSP, "child", "1.0.0", delayStep("child-step", time.Millisecond))
 	f.publish(t, mrMSP, "child", "1.0.0")

@@ -44,6 +44,7 @@ func (f *triggerFireFixture) scheduledFire(t *testing.T, id string) (string, *tr
 // workflow:execute keeps a scheduled fire of their trigger running in every tenant of
 // its scope; nothing is dropped or stopped and the owner stays the owner.
 func TestTriggerOwnerAccess_ChangeKeepsTriggersRunning(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -71,6 +72,7 @@ func TestTriggerOwnerAccess_ChangeKeepsTriggersRunning(t *testing.T) {
 // stopped, however long the owner has been gone (the root-bound and unknown cases are
 // in trigger_deleted_owner_test.go).
 func TestTriggerOwnerAccess_OwnerDeletedKeepsRunning(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	dan := f.person(t, "ts-dan", tsMSPA, false, setupPerms...)
@@ -93,6 +95,7 @@ func TestTriggerOwnerAccess_OwnerDeletedKeepsRunning(t *testing.T) {
 // an MSP tenant runs; once the crossing ends the tenant is dropped (owner_lost_access),
 // at fire and for a run already running.
 func TestTriggerOwnerAccess_RootRuleUnchanged(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	wireCrossingStore(t, f.server)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
@@ -140,6 +143,7 @@ func (f *triggerFireFixture) hookedOriginCheck(hook func()) {
 // runs to completion; a run fired before its owner's set-up is revoked ends before its
 // next step.
 func TestTriggerOwnerAccess_RunningRunAndRevoke(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, twoStepVersion("2.0.0"))
 
@@ -175,6 +179,7 @@ func TestTriggerOwnerAccess_RunningRunAndRevoke(t *testing.T) {
 // a disabled account is refused at set-up and at claim, and so is a person without
 // workflow:execute at claim.
 func TestTriggerOwnerAccess_SetUpAndClaimStillCheckThePerson(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	carol := f.person(t, "ts-carol", tsMSPA, false, setupPerms...)
 	f.mutatePerson(t, "ts-carol", func(a *account) { a.Disabled = true })

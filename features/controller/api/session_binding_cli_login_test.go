@@ -160,6 +160,7 @@ func TestCliLogin_TokenIsUsedWithAProof(t *testing.T) {
 }
 
 func TestCliLogin_LodgeRefusesAnInvalidProofAndPersistsNothing(t *testing.T) {
+	t.Parallel()
 	srv, _ := setupCliLoginTestServer(t)
 	key := sbNewKey(t)
 	_, hash := newTestVerifier(t)
@@ -185,6 +186,7 @@ func TestCliLogin_LodgeRefusesAnInvalidProofAndPersistsNothing(t *testing.T) {
 }
 
 func TestCliLogin_LodgeWithoutAProofWorksAsBefore(t *testing.T) {
+	t.Parallel()
 	srv, mgr := setupCliLoginTestServer(t)
 	id, verifier := lodgeAndApproveCliLogin(t, srv, browserPrincipalAfterPasskeyLogin("alice", false))
 

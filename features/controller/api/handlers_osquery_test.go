@@ -189,6 +189,7 @@ func dispatchedStewardIDs(d *stubOsqueryDispatcher) map[string]bool {
 // tenant path and fleet.Filter{TenantSubtree: ""} fans the query out fleet-wide,
 // leaking process lists and steward IDs across tenants.
 func TestHandleOsqueryQuery_CrossTenantSelectorRejected(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	seedTenantTree(t, server)
 	disp := &stubOsqueryDispatcher{}
@@ -486,6 +487,7 @@ func TestHandleOsqueryQuery_PartialFailure(t *testing.T) {
 
 // TestHandleOsqueryQuery_EmptySelector verifies that an empty selector returns 400.
 func TestHandleOsqueryQuery_EmptySelector(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	server.SetOsqueryDispatcher(&stubOsqueryDispatcher{})
 
@@ -629,6 +631,7 @@ func (d *endRequestOsqueryDispatcher) QuerySteward(context.Context, string, *osq
 // below fails on that code with probability 1/2 and the loop makes a pass by
 // luck practically impossible.
 func TestHandleOsqueryQuery_AuditRecordedWhenRequestEndsDuringFanOut(t *testing.T) {
+	t.Parallel()
 	const rounds = 64
 	server := setupTestServer(t)
 	server.fleetQuery = fleetWithStewardIDs("steward-a", "steward-b")
@@ -690,6 +693,7 @@ func TestHandleOsqueryQuery_RefusedRequestWritesNoDispatchRecord(t *testing.T) {
 // TestHandleOsqueryQuery_LeavesOutRetiredStewards: a query is neither counted for nor
 // sent to a deregistered or revoked steward.
 func TestHandleOsqueryQuery_LeavesOutRetiredStewards(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
 

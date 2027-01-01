@@ -139,6 +139,7 @@ func TestHandlersregistrationChar_InvalidCSRWritesNothing(t *testing.T) {
 }
 
 func TestHandlersregistrationChar_DuplicateDeviceIDScopedToTenant(t *testing.T) {
+	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	server, _ := newHandleRegisterServerWithStewardStore(t, tokenStore, newTestCertManager(t))
 	server.SetApprovalHook(&AlwaysApproveHook{})
@@ -173,6 +174,7 @@ func TestHandlersregistrationChar_HookFailureQuarantines(t *testing.T) {
 }
 
 func TestHandlersregistrationChar_QuarantineWithoutPendingStore(t *testing.T) {
+	t.Parallel()
 	tokenStore := newTestRegistrationStore(t)
 	server, _ := newHandleRegisterServer(t, tokenStore, nil)
 	server.SetApprovalHook(&quarantineHookForTest{})

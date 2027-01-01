@@ -89,6 +89,7 @@ func resolveOn(t *testing.T, server *Server, tenantID, selector string) (*httpte
 const selectionStewardReport = `{"count":1,"reason":"dna_unreadable","steward_ids":["` + selectionSteward + `"]}`
 
 func TestFleetSelection_PeerNodeDecidesByTheDNAStoredLast(t *testing.T) {
+	t.Parallel()
 	nodeA, nodeB, _ := setupSelectionPeerNodes(t)
 	syncStewardDNA(t, nodeA, selectionSteward, "new-host", "config-hash-2")
 
@@ -102,6 +103,7 @@ func TestFleetSelection_PeerNodeDecidesByTheDNAStoredLast(t *testing.T) {
 }
 
 func TestFleetSelection_UnreadableDNAIsNamedToTheCallerThatMayReadIt(t *testing.T) {
+	t.Parallel()
 	_, nodeB, dataDir := setupSelectionPeerNodes(t)
 	breakStoredDNA(t, dataDir, selectionSteward)
 
@@ -127,6 +129,7 @@ func TestFleetSelection_UnreadableDNAIsNamedToTheCallerThatMayReadIt(t *testing.
 
 // An action leaves the undecided steward out and says so, also when nothing matched.
 func TestFleetSelection_ConfigPushNamesTheStewardItLeftOut(t *testing.T) {
+	t.Parallel()
 	_, nodeB, dataDir := setupSelectionPeerNodes(t)
 	breakStoredDNA(t, dataDir, selectionSteward)
 
@@ -153,6 +156,7 @@ type unreadRoute struct {
 }
 
 func TestFleetSelection_EveryRouteNamesTheStewardWithUnreadDNA(t *testing.T) {
+	t.Parallel()
 	_, nodeB, dataDir := setupSelectionPeerNodes(t)
 	breakStoredDNA(t, dataDir, selectionSteward)
 
@@ -180,6 +184,7 @@ func TestFleetSelection_EveryRouteNamesTheStewardWithUnreadDNA(t *testing.T) {
 // Issue #7477: a root caller that may read a client tenant only with a tenant crossing is
 // told nothing about the stewards of that tenant.
 func TestFleetSelection_UndecidedStewardsOfAWalledOffTenantAreNotNamed(t *testing.T) {
+	t.Parallel()
 	_, nodeB, dataDir := setupSelectionPeerNodes(t)
 	wireCrossingStore(t, nodeB)
 	breakStoredDNA(t, dataDir, selectionSteward)

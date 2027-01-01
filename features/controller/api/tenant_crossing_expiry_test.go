@@ -104,6 +104,7 @@ func TestSweepExpiredTenantCrossings_Idempotent(t *testing.T) {
 }
 
 func TestSweepExpiredTenantCrossings_TwoServersSameStore(t *testing.T) {
+	t.Parallel()
 	server := expirySweepServer(t)
 	other := setupTestServer(t)
 	other.tenantCrossingStore = server.tenantCrossingStore
@@ -141,6 +142,7 @@ func TestSweepExpiredTenantCrossings_TwoServersSameStore(t *testing.T) {
 }
 
 func TestSweepExpiredTenantCrossings_SkipsRevokedAndUnexpired(t *testing.T) {
+	t.Parallel()
 	server := expirySweepServer(t)
 	seedExpiryCrossing(t, server, "live", business.TenantCrossingKindGrant, time.Hour, nil)
 	revoked := seedExpiryCrossing(t, server, "revoked", business.TenantCrossingKindGrant, -time.Minute, nil)

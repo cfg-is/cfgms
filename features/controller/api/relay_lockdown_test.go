@@ -105,6 +105,7 @@ func (e *relayStateEnv) call(t *testing.T) float64 {
 }
 
 func TestRelayHandler_LockedStewardIsRefusedAndTheGrantEnds(t *testing.T) {
+	t.Parallel()
 	e := newRelayStateEnv(t)
 	state := newRelayStewardState(t, "device-1")
 	state.setStatus(t, "device-1", business.StewardStatusTampered)
@@ -120,6 +121,7 @@ func TestRelayHandler_LockedStewardIsRefusedAndTheGrantEnds(t *testing.T) {
 }
 
 func TestRelayHandler_StewardLockedBetweenCallsIsRefused(t *testing.T) {
+	t.Parallel()
 	e := newRelayStateEnv(t)
 	state := newRelayStewardState(t, "device-1")
 	e.handler.SetLockdownChecker(state.lockdown)
@@ -152,6 +154,7 @@ func TestRelayHandler_UnreadableStewardStateIsRefusedAndTheGrantKept(t *testing.
 // A call on a valid grant from a steward that has no record is answered 503 and
 // does not reach the REST handler, even while another steward is registered.
 func TestRelayHandler_ValidGrantFromStewardWithNoRecordIsRefused(t *testing.T) {
+	t.Parallel()
 	e := newRelayStateEnv(t)
 	state := newRelayStewardState(t, "device-other")
 	e.handler.SetLockdownChecker(state.lockdown)
@@ -166,6 +169,7 @@ func TestRelayHandler_ValidGrantFromStewardWithNoRecordIsRefused(t *testing.T) {
 // the grant. The store is the SQLite steward store, whose Close ends its
 // connection, so every read after it fails.
 func TestRelayHandler_ClosedStewardStoreIsRefusedAndTheGrantKept(t *testing.T) {
+	t.Parallel()
 	e := newRelayStateEnv(t)
 	provider, err := interfaces.GetStorageProvider("sqlite")
 	require.NoError(t, err)

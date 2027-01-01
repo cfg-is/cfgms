@@ -86,6 +86,7 @@ func TestWorkflow_ScriptAPIKey_CreateRefused(t *testing.T) {
 }
 
 func TestWorkflow_ScriptAPIKey_UpdateRefused(t *testing.T) {
+	t.Parallel()
 	const tenant = "tenant-a"
 	for name, tc := range scriptAPIKeyRefusedDefinitions() {
 		t.Run(name, func(t *testing.T) {

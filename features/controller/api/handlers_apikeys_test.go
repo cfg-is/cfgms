@@ -547,6 +547,7 @@ func TestHandleDeleteAPIKey_SecretStoreFailure_LogsNoKeyOrHash(t *testing.T) {
 // writes one high-severity security audit entry naming the principal and key ID, and
 // the entry holds neither the key secret nor its hash.
 func TestHandleCreateAPIKey_RecordsAuditEvent(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	rec := callHandleCreateAPIKey(server, []byte(`{"name":"audited-key","permissions":["steward:read"]}`), "audit-tenant-a")

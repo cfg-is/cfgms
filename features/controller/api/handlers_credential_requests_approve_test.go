@@ -92,6 +92,7 @@ func implicitAdminPrincipal(id string) *Principal {
 // ---- happy path ---------------------------------------------------------------------
 
 func TestApproveCredentialRequest_SelectsExistingAccount(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	lodged := lodgeTestCredentialRequest(t, server, "approve-tenant")
 	acct := createApprovalTestAccount(t, server, "device-owner", "approve-tenant")
@@ -123,6 +124,7 @@ func TestApproveCredentialRequest_SelectsExistingAccount(t *testing.T) {
 }
 
 func TestApproveCredentialRequest_AcceptsShortFingerprintForm(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	lodged := lodgeTestCredentialRequest(t, server, "approve-tenant-short")
 	acct := createApprovalTestAccount(t, server, "device-owner-2", "approve-tenant-short")
@@ -264,6 +266,7 @@ func TestApproveCredentialRequest_OutOfTenantScope_NotFound(t *testing.T) {
 // ---- self-approval --------------------------------------------------------------------
 
 func TestApproveCredentialRequest_SelfApproval(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	lodged := lodgeTestCredentialRequest(t, server, "self-approve-tenant")
 	acct := createApprovalTestAccount(t, server, "self-approver", "self-approve-tenant")
@@ -308,6 +311,7 @@ func TestApproveCredentialRequest_SelfApproval(t *testing.T) {
 // for every non-empty combination of them, and the request stays pending (no partial
 // grant leaks through).
 func TestApproveCredentialRequest_MarkerCombinations_WeakPrincipalRefusedForAny(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	weak := &Principal{
@@ -361,6 +365,7 @@ func TestApproveCredentialRequest_MarkerCombinations_WeakPrincipalRefusedForAny(
 // certificate carrying the payload-signing marker; an approver who holds it (at
 // AssuranceStrong) can.
 func TestApproveCredentialRequest_PayloadSigningMarker_RequiresPermission(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	t.Run("without signing-credential:request permission, refused", func(t *testing.T) {
@@ -418,6 +423,7 @@ func TestApproveCredentialRequest_PayloadSigningMarker_RequiresPermission(t *tes
 // the root-scope marker — including an ordinary ImplicitAdmin principal, for which a
 // bare permission-string check would incorrectly succeed.
 func TestApproveCredentialRequest_RootScopeMarker_RequiresCertifiedRootScope(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 
 	t.Run("ordinary admin-marked principal (ImplicitAdmin, not root-scoped) refused", func(t *testing.T) {
@@ -481,6 +487,7 @@ func TestApproveCredentialRequest_RootScopeMarker_RequiresCertifiedRootScope(t *
 // requirePermission chain. The root scope must come from the account and a
 // phishing-resistant assertion, never from ImplicitAdmin.
 func TestApproveCredentialRequest_RootScopeMarker_WebSession(t *testing.T) {
+	t.Parallel()
 	srv, mgr, _ := setupTestServerWithWebSession(t, time.Now)
 	require.NoError(t, ensureTestRootTenant(context.Background(), srv.tenantManager))
 
@@ -631,6 +638,7 @@ func TestPrincipalHasCertifiedRootScope_RootScopedSessionRefused(t *testing.T) {
 // ordinary configuration (the server accepts a client cert the handshake did not
 // require, tls.VerifyClientCertIfGiven), not a corner case.
 func TestPrincipalHasCertifiedRootScope_RevokedCertFallsBackToOrdinarySession(t *testing.T) {
+	t.Parallel()
 	srv, mgr, _ := setupTestServerWithWebSession(t, time.Now)
 
 	certManager := newSharedTestCertManager(t)

@@ -252,6 +252,7 @@ func TestLauncherGet_ServesStoredBytes(t *testing.T) {
 }
 
 func TestLauncherAuthenticatedDownload_ApprovedOnly(t *testing.T) {
+	t.Parallel()
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	st := newTestSteward(t, server, "steward-launcher-dl", "client-1")
 	content := []byte("launcher download bytes")
@@ -292,6 +293,7 @@ func TestLauncherAuthenticatedDownload_ApprovedOnly(t *testing.T) {
 }
 
 func TestLauncherPublish_RolloutCredentialAutoApproves(t *testing.T) {
+	t.Parallel()
 	f := newAutoApproveFixture(t)
 	key := f.rolloutKey()
 	credentialID := f.principalFor(key).ID
@@ -433,6 +435,7 @@ func TestLauncherApprove_ErrorPaths(t *testing.T) {
 // check cannot be made, because the store is unwired or its record is unreadable,
 // answers 503 APPROVAL_UNAVAILABLE naming the launcher, not the steward binary.
 func TestLauncherDownload_ApprovalOutageNamesLauncher(t *testing.T) {
+	t.Parallel()
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	st := newTestSteward(t, server, "steward-launcher-outage", "client-1")
 	content := []byte("launcher outage bytes")

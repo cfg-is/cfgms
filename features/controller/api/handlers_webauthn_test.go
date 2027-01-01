@@ -200,6 +200,7 @@ func TestWebAuthnNotConfigured(t *testing.T) {
 // A separate server is created only for the RPID-mismatch case which needs a different
 // RPID configuration.
 func TestWebAuthnRegistration(t *testing.T) {
+	t.Parallel()
 	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
 
 	// Fetch account ID once; all subtests that need it reference this variable.
@@ -588,6 +589,7 @@ func TestWebAuthnAdminPath_TenantScope_OwnTenantSucceeds(t *testing.T) {
 // (Issue #4316): a request reaching resolveAccountForCredentials' admin path with no
 // TenantScope ever established is refused, never treated as unrestricted root access.
 func TestWebAuthnAdminPath_UnsetScope_Returns404(t *testing.T) {
+	t.Parallel()
 	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
 
 	req := httptest.NewRequest(http.MethodGet,
@@ -604,6 +606,7 @@ func TestWebAuthnAdminPath_UnsetScope_Returns404(t *testing.T) {
 
 // TestWebAuthnRevokeCredential verifies handleWebAuthnRevokeCredential (Issue #2783).
 func TestWebAuthnRevokeCredential(t *testing.T) {
+	t.Parallel()
 	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
 
 	credID := []byte("revokable-credential-id")
@@ -924,6 +927,7 @@ func injectPresenceSession(s *Server, principalID string, sd webauthn.SessionDat
 // verification happens in FinishLogin (exercised in TestWebAuthnPresenceFinish). The
 // happy path is therefore fully testable here with a synthetic injected credential.
 func TestWebAuthnPresenceBegin(t *testing.T) {
+	t.Parallel()
 	t.Run("Success_200_IssuesChallengeAndStoresSession", func(t *testing.T) {
 		server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
 
@@ -998,6 +1002,7 @@ func TestWebAuthnPresenceBegin(t *testing.T) {
 // The success path (assertion verified + presence token minted) requires a real
 // authenticator ceremony and is covered by the integration test suite.
 func TestWebAuthnPresenceFinish(t *testing.T) {
+	t.Parallel()
 	t.Run("Not_Configured_503", func(t *testing.T) {
 		server := setupTestServer(t)
 		rec := doPresenceFinish(t, server, testAdminPrincipal())
@@ -1107,6 +1112,7 @@ func TestWebAuthnPresenceFinish_CliRelay_AccountMismatch_403(t *testing.T) {
 // wa.FinishLogin exactly as production does, mints an action-bound presence token and
 // hands it to the durable cli-presence request record for the CLI's collect poll.
 func TestWebAuthnPresenceFinish_CliRelay_Success(t *testing.T) {
+	t.Parallel()
 	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
 	priv, pubKey := generateSyntheticCredential(t)
 	credID := []byte("cli-presence-cred-1")
@@ -1249,6 +1255,7 @@ func lodgeModuleApprove(t *testing.T, server *Server, principal *Principal) stri
 // relay started. Each mismatch is refused with REQUEST_CEREMONY_MISMATCH and no token
 // is minted.
 func TestWebAuthnPresenceFinish_RelayRequestCeremonyMismatch_403(t *testing.T) {
+	t.Parallel()
 	cases := []struct {
 		name     string
 		beginID  func(a, b string) string
@@ -1401,6 +1408,7 @@ func injectEnrollSession(s *Server, rawToken string, sess webauthn.SessionData, 
 
 // TestPasskeyEnrollBegin tests the begin handler error paths and the happy path.
 func TestPasskeyEnrollBegin(t *testing.T) {
+	t.Parallel()
 	const username = "enroll-begin-user"
 	server, _, rawToken := setupEnrollServer(t, tvRPID, []string{tvOrigin}, username)
 
@@ -1474,6 +1482,7 @@ func TestPasskeyEnrollBegin(t *testing.T) {
 
 // TestPasskeyEnrollFinish tests the finish handler error paths and the happy path.
 func TestPasskeyEnrollFinish(t *testing.T) {
+	t.Parallel()
 	// --- W3C Level 3 §16.2 NoneES256 spec test vector (same as Finish_Success above) ---
 	const (
 		svRPID          = "example.org"
@@ -1809,6 +1818,7 @@ func TestEnrollmentConfinement(t *testing.T) {
 // or compared in plaintext — the implementation must use hashEnrollmentToken (SHA-256)
 // and constant-time compare (via verifyEnrollmentToken).
 func TestPasskeyEnroll_TokenHashing(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	wa, err := NewWebAuthnFromConfig(tvRPID, tvRPID, []string{tvOrigin})
 	require.NoError(t, err)
@@ -1965,6 +1975,7 @@ func TestNewWebAuthnFromConfig_AcceptsValidHTTPSConfig(t *testing.T) {
 // performs at startup — POST /api/v1/web/passkey/login/begin must answer with
 // something other than 503 WEBAUTHN_NOT_CONFIGURED.
 func TestHandlePasskeyLoginBegin_AnswersWithWiredWebAuthn(t *testing.T) {
+	t.Parallel()
 	server, _ := setupWebAuthnServer(t, "cfgms.example.com", []string{"https://cfgms.example.com"})
 	server.SetWebSessionManager(session.NewManager(
 		session.Config{IdleTimeout: 60 * time.Minute, AbsoluteTimeout: 12 * time.Hour, GraceWindow: 30 * time.Second},
@@ -2011,6 +2022,7 @@ func TestHandlePasskeyLoginBegin_AnswersWithWiredWebAuthn(t *testing.T) {
 // Each subtest builds its own server: the matching case persists a credential, and
 // sharing one server would let that registration change what the later subtests see.
 func TestWebAuthnRegistration_RejectsRawIDMismatch(t *testing.T) {
+	t.Parallel()
 	const (
 		svRPID   = "example.org"
 		svOrigin = "https://example.org"
@@ -2178,6 +2190,7 @@ func listCredentialInfos(t *testing.T, rec *httptest.ResponseRecorder) map[strin
 }
 
 func TestWebAuthnRenameCredential(t *testing.T) {
+	t.Parallel()
 	server, username := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})
 	credID := []byte("rename-cred")
 	param := base64.RawURLEncoding.EncodeToString(credID)
@@ -2442,6 +2455,7 @@ func storeOnlyWrite(t *testing.T, server *Server, username string, mutate func(a
 }
 
 func TestWebAuthnRegisterFinish_ReloadsAccountFromStore(t *testing.T) {
+	t.Parallel()
 	credX := []byte("credential-x-removed-by-admin")
 
 	t.Run("removed credential is not restored", func(t *testing.T) {
@@ -2493,6 +2507,7 @@ func TestWebAuthnRegisterFinish_ReloadsAccountFromStore(t *testing.T) {
 // credentials survive, or the finish reports 409 ACCOUNT_MODIFIED and the other
 // credential survives; a silent loss is the failure.
 func TestWebAuthnRegisterFinish_ConcurrentWriterNeverLosesCredential(t *testing.T) {
+	t.Parallel()
 	for i := 0; i < 20; i++ {
 		server, username := setupWebAuthnServer(t, rfRPID, []string{rfOrigin})
 		body, newID := rfPrepareFinish(t, server, username)
@@ -2820,6 +2835,7 @@ func TestWebAuthnRegister_RecordsNonCFGMSAAGUID(t *testing.T) {
 }
 
 func TestWebAuthnRegister_SoftwareAAGUIDAuditViaAdminRoute(t *testing.T) {
+	t.Parallel()
 	// A software authenticator needs a permitted account (Issue #6140).
 	server, _ := newPolicyServer(t, []string{"msp-a"}, policyAccountSpec{tenantID: "msp-a", flag: true})
 	registerViaAdminRoute(t, server, policyUser, newSoftAuthenticator(t, nil))
@@ -3157,6 +3173,7 @@ func (p publicKeyOnlySigner) Sign(r io.Reader, digest []byte, opts crypto.Signer
 }
 
 func TestEnrollKey_HappyPath_ThroughRouter(t *testing.T) {
+	t.Parallel()
 	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
 	nonce := enrollKeyNonce(t)
 
@@ -3331,6 +3348,7 @@ func TestEnrollKey_NonCFGMSAAGUIDIsRefused(t *testing.T) {
 // The approved key and credential ID are public, so the registration must prove the
 // caller holds the private key.
 func TestEnrollKey_ProofOfPossessionRequired(t *testing.T) {
+	t.Parallel()
 	refused := func(t *testing.T, env *enrollKeyEnv, rec *httptest.ResponseRecorder, wantReason string) {
 		t.Helper()
 		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
@@ -3454,6 +3472,7 @@ func TestNewStoredCredential_SelfAttested(t *testing.T) {
 }
 
 func TestEnrollKey_NotApproved(t *testing.T) {
+	t.Parallel()
 	notApproved := func(t *testing.T, rec *httptest.ResponseRecorder) {
 		t.Helper()
 		assert.Equal(t, http.StatusUnauthorized, rec.Code, rec.Body.String())
@@ -3610,6 +3629,7 @@ func TestEnrollKey_SecondBeginWithOtherNonceKeepsFirstCeremony(t *testing.T) {
 // ceremony reaches the policy without a TPM; the root-agent setting decides it before
 // the flag or the tenant list is read.
 func TestEnrollKey_PolicyGates(t *testing.T) {
+	t.Parallel()
 	refused := []struct {
 		name   string
 		spec   enrollKeySpec
@@ -3663,6 +3683,7 @@ func TestEnrollKey_PolicyGates(t *testing.T) {
 // TestRootAgentRegistration_ApprovedKey_SettingOff and
 // TestRootAgentRegistration_ApprovedKey_OtherTPMKey (refused, approval kept).
 func TestEnrollKey_RootAgentAccount(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		setting    bool
@@ -3750,6 +3771,7 @@ func (e *enrollKeyEnv) verifiedCredential() (*account, *WebAuthnCredential) {
 // route; the non-software-credential shape is refused before the policy step, as on the
 // link route, because an approval only authorizes an account with no credential.
 func TestEnrollKey_ExcludedRootAgentShapes(t *testing.T) {
+	t.Parallel()
 	rootAgent := func(mutate func(*enrollKeySpec)) enrollKeySpec {
 		spec := enrollKeySpec{rootScope: true, flag: true, rootAgent: true}
 		mutate(&spec)
@@ -3960,6 +3982,7 @@ func TestEnrollKey_ParallelFinishes(t *testing.T) {
 // A credential added by another route withdraws the approval, so revoking that
 // credential later cannot bring the approval back to life.
 func TestEnrollKey_CredentialAddedElsewhereWithdrawsApproval(t *testing.T) {
+	t.Parallel()
 	other := [16]byte{0x0a, 0x0b, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}
 
 	t.Run("admin register route", func(t *testing.T) {
@@ -4006,6 +4029,7 @@ func TestEnrollKey_CredentialAddedElsewhereWithdrawsApproval(t *testing.T) {
 // account still begins. A finish, the expiry sweep and a replacing begin give the
 // account's slot back.
 func TestEnrollKey_PerAccountCeremonyCap(t *testing.T) {
+	t.Parallel()
 	env := newEnrollKeyEnv(t, permittedEnrollKeySpec())
 	env.addAccount("approved-agent-two", permittedEnrollKeySpec())
 	accountID := env.stored().ID
@@ -4063,6 +4087,7 @@ func TestEnrollKey_PerAccountCeremonyCap(t *testing.T) {
 // the per-account cap is refused before its TPM material is read, and a begin that fails
 // after the reservation gives the slot back.
 func TestEnrollKey_PerAccountCap_ReservedBeforeBegin(t *testing.T) {
+	t.Parallel()
 	env := newEnrollKeyEnv(t, enrollKeySpec{rootScope: true, flag: true, rootAgent: true})
 	accountID := env.stored().ID
 
@@ -4124,6 +4149,7 @@ func TestEnrollKey_PerAccountCeremonyCap_Cluster(t *testing.T) {
 // An approval expires like an enrollment link: an expired one, or one stored without an
 // expiry, authorizes neither begin nor finish, and both answer as for no approval.
 func TestEnrollKey_ApprovalExpiry(t *testing.T) {
+	t.Parallel()
 	setExpiry := func(t *testing.T, env *enrollKeyEnv, at time.Time) {
 		t.Helper()
 		acct := env.stored()
@@ -4176,6 +4202,7 @@ func TestEnrollKey_ApprovalExpiry(t *testing.T) {
 // a root-scope account (stored under the system tenant) resolves, and an approval
 // withdrawn in the store is honoured even though this node's cache still holds it.
 func TestEnrollKey_BeginReadsTheDurableStore(t *testing.T) {
+	t.Parallel()
 	t.Run("root-scope account resolves", func(t *testing.T) {
 		env := newEnrollKeyEnv(t, enrollKeySpec{rootScope: true, flag: true, rootAgent: true})
 		rec := env.begin(enrollKeyNonce(t))
@@ -4310,6 +4337,7 @@ func (e *enrollKeyEnv) forgedTPMStatement(authData, clientDataHash []byte) map[s
 }
 
 func TestEnrollKey_ForgedAttestation_ThroughRouter(t *testing.T) {
+	t.Parallel()
 	refusedProof := func(t *testing.T, env *enrollKeyEnv, rec *httptest.ResponseRecorder) {
 		t.Helper()
 		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())

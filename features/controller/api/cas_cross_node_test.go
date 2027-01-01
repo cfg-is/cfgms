@@ -86,6 +86,7 @@ func clientCertConfigForTest(_ *testing.T, acct *account) cert.ClientCertConfig 
 // ---- 1. handleWebAuthnRevokeCredential (formerly credentialMu) ----------------------
 
 func TestCrossNode_WebAuthnRevoke_ConcurrentTransition(t *testing.T) {
+	t.Parallel()
 	nodeA, nodeB := setupTwoNodeSharedStoreServers(t)
 
 	rec := postAccount(t, nodeA, testAdminPrincipal(), AccountRequest{Username: "cross-node-webauthn"})
@@ -165,6 +166,7 @@ func TestCrossNode_WebAuthnRevoke_ConcurrentTransition(t *testing.T) {
 // ---- 2. enrolment-token spend-then-lodge (formerly credentialRequestMu) ------------
 
 func TestCrossNode_EnrolmentTokenSpend_ConcurrentTransition(t *testing.T) {
+	t.Parallel()
 	nodeA, nodeB := setupTwoNodeSharedStoreServers(t)
 
 	rawToken := "cross-node-raw-token-0123456789abcdef0123456789abcdef"
@@ -219,6 +221,7 @@ func TestCrossNode_EnrolmentTokenSpend_ConcurrentTransition(t *testing.T) {
 // ---- 3. credential-request approved->collected (formerly credentialRequestCollectMu) --
 
 func TestCrossNode_CredentialRequestCollect_ConcurrentTransition(t *testing.T) {
+	t.Parallel()
 	nodeA, nodeB := setupTwoNodeSharedStoreServers(t)
 	nodeA.certManager = newTestCertManager(t)
 	nodeB.certManager = newTestCertManager(t)
@@ -323,6 +326,7 @@ func TestCrossNode_CliLoginCollect_ConcurrentTransition(t *testing.T) {
 // ---- 5. credential issue-and-rebind (formerly credentialRenewalMu) -----------------
 
 func TestCrossNode_CredentialRenewal_ConcurrentTransition(t *testing.T) {
+	t.Parallel()
 	nodeA, nodeB := setupTwoNodeSharedStoreServers(t)
 	certMgrA := newTestCertManager(t)
 	certMgrB := newTestCertManager(t)
@@ -430,6 +434,7 @@ func TestCrossNode_CredentialRenewal_ConcurrentTransition(t *testing.T) {
 // renewBoundCertificate re-resolves the account under the claim instead of before it
 // (Issue #3775).
 func TestCrossNode_CredentialRenewal_SecondAttemptAfterWinnerReleases(t *testing.T) {
+	t.Parallel()
 	nodeA, nodeB := setupTwoNodeSharedStoreServers(t)
 	nodeA.certManager = newTestCertManager(t)
 	nodeB.certManager = newTestCertManager(t)
@@ -582,6 +587,7 @@ func TestCrossNode_CredentialRenewal_AbandonedClaimIsRecoverable(t *testing.T) {
 // ---- 6. credential-request pending->approved (previously unprotected) -------------
 
 func TestCrossNode_CredentialRequestApprove_ConcurrentTransition(t *testing.T) {
+	t.Parallel()
 	nodeA, nodeB := setupTwoNodeSharedStoreServers(t)
 
 	lodged := lodgeTestCredentialRequest(t, nodeA, "cross-node-approve-tenant")

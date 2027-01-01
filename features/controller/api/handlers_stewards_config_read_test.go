@@ -112,6 +112,7 @@ func resourceNamesOf(cfg *stewardtypes.StewardConfig) []string {
 // child tenant's steward serve a caller of the parent tenant what they serve a caller of the
 // child tenant.
 func TestStewardConfigReads_ParentTenantReadsChildSteward(t *testing.T) {
+	t.Parallel()
 	server := newStewardConfigReadServer(t)
 	want := []string{configReadChildSteward + "-file"}
 
@@ -142,6 +143,7 @@ func TestStewardConfigReads_ParentTenantReadsChildSteward(t *testing.T) {
 // steward this node holds no entry for (it is attached to another node) is served to the
 // parent tenant as it is to the steward's own tenant, and to no other tenant.
 func TestStewardConfigReads_StewardKnownOnlyFromItsRecord(t *testing.T) {
+	t.Parallel()
 	const id = "s-config-read-record"
 	server := newStewardConfigReadServer(t)
 	seedSteward(t, server.stewardStore, &business.StewardRecord{ID: id, TenantID: "client-1", Status: business.StewardStatusActive})
@@ -161,6 +163,7 @@ func TestStewardConfigReads_StewardKnownOnlyFromItsRecord(t *testing.T) {
 // TestStewardConfigReads_OutsideTheSubtreeStayHidden: a caller whose tenant is not the
 // steward's tenant or an ancestor of it is told that the steward does not exist.
 func TestStewardConfigReads_OutsideTheSubtreeStayHidden(t *testing.T) {
+	t.Parallel()
 	server := newStewardConfigReadServer(t)
 
 	for _, tc := range []struct{ name, tenantID, stewardID string }{
@@ -177,6 +180,7 @@ func TestStewardConfigReads_OutsideTheSubtreeStayHidden(t *testing.T) {
 // TestStewardConfigReads_FormerAncestorAfterMove: a move out of the parent's subtree ends
 // the reads of the former tenant and of its parent.
 func TestStewardConfigReads_FormerAncestorAfterMove(t *testing.T) {
+	t.Parallel()
 	server := newStewardConfigReadServer(t)
 	moved := postMoveSteward(server, configReadChildSteward, "msp-b")
 	require.Equal(t, http.StatusOK, moved.Code, moved.Body.String())
@@ -189,6 +193,7 @@ func TestStewardConfigReads_FormerAncestorAfterMove(t *testing.T) {
 // TestStewardConfigReads_RootTenantScopedCallerStaysRefused: a caller confined to the root
 // tenant (not a root-scoped caller) gets no configuration of a steward of another tenant.
 func TestStewardConfigReads_RootTenantScopedCallerStaysRefused(t *testing.T) {
+	t.Parallel()
 	server := newStewardConfigReadServer(t)
 	rootTenantKey, ownKey := configReadKey(t, server, testRootTenantID), configReadKey(t, server, "client-1")
 

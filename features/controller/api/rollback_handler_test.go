@@ -492,6 +492,7 @@ func withRootScope(req *http.Request) *http.Request {
 }
 
 func TestConfigRollback_RejectsCrossTenantVersion(t *testing.T) {
+	t.Parallel()
 	// Principal scoped to "msp-a" must not reach stewards in "msp-b".
 	stack := newRollbackStack(t)
 	stack.ownSteward(t, "steward-msp-b", "msp-b")
@@ -507,6 +508,7 @@ func TestConfigRollback_RejectsCrossTenantVersion(t *testing.T) {
 }
 
 func TestConfigRollback_BlocksSiblingTenant(t *testing.T) {
+	t.Parallel()
 	// "msp-ab" is a sibling, not a child of "msp-a" — prefix matching
 	// without a segment boundary would incorrectly allow this.
 	stack := newRollbackStack(t)
@@ -523,6 +525,7 @@ func TestConfigRollback_BlocksSiblingTenant(t *testing.T) {
 }
 
 func TestConfigRollback_AllowsSameTenant(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	stack.ownSteward(t, "steward-x", "msp-a")
 	stack.seedLiveOperation(t, rollback.TargetTypeSteward, "steward-x")
@@ -537,6 +540,7 @@ func TestConfigRollback_AllowsSameTenant(t *testing.T) {
 }
 
 func TestConfigRollback_AllowsChildTenant(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	stack.ownSteward(t, "steward-client-1", "client-1")
 	stack.seedLiveOperation(t, rollback.TargetTypeSteward, "steward-client-1")
@@ -552,6 +556,7 @@ func TestConfigRollback_AllowsChildTenant(t *testing.T) {
 }
 
 func TestConfigRollback_AdminPrincipalSkipsTenantCheck(t *testing.T) {
+	t.Parallel()
 	// Full admin (Assurance >= AssuranceBasic, TenantID="") can access any tenant.
 	stack := newRollbackStack(t)
 	stack.seedLiveOperation(t, rollback.TargetTypeSteward, "steward-any")
@@ -566,6 +571,7 @@ func TestConfigRollback_AdminPrincipalSkipsTenantCheck(t *testing.T) {
 }
 
 func TestConfigRollback_NoTenantPathSkipsCheck(t *testing.T) {
+	t.Parallel()
 	// When steward_tenant_path is omitted, the early-rejection check is skipped.
 	// The rollback manager remains the authoritative access check, and it admits the
 	// request because the registry owns this steward in the caller's own tenant.
@@ -583,6 +589,7 @@ func TestConfigRollback_NoTenantPathSkipsCheck(t *testing.T) {
 }
 
 func TestConfigRollback_UnauthenticatedRequestIsRejectedByManager(t *testing.T) {
+	t.Parallel()
 	// No user identity in the request context: the production manager refuses to execute
 	// (DefaultRollbackManager.getCurrentUser) and nothing is recorded for the target.
 	stack := newRollbackStack(t)
@@ -600,6 +607,7 @@ func TestConfigRollback_UnauthenticatedRequestIsRejectedByManager(t *testing.T) 
 }
 
 func TestConfigRollback_ApprovalRequired(t *testing.T) {
+	t.Parallel()
 	// A client-wide rollback exceeds the production approval threshold
 	// (DefaultRollbackManager.requiresApproval: an estimated 500 affected users against a
 	// threshold of 100), so the real manager refuses a request carrying no approval ID and
@@ -620,6 +628,7 @@ func TestConfigRollback_ApprovalRequired(t *testing.T) {
 }
 
 func TestConfigRollback_ValidationFailed(t *testing.T) {
+	t.Parallel()
 	// A partial rollback that names no configurations fails the production validator
 	// (DefaultRollbackValidator.validateRollbackType), so the handler answers 422.
 	stack := newRollbackStack(t)
@@ -638,6 +647,7 @@ func TestConfigRollback_ValidationFailed(t *testing.T) {
 }
 
 func TestConfigRollback_PermissionDenied(t *testing.T) {
+	t.Parallel()
 	// An emergency rollback requires the "rollback.emergency" permission. The production
 	// validator asks the real RBAC manager, which holds no such grant for this caller, so
 	// the rollback is denied and the handler answers 403 rather than the generic 422.
@@ -657,6 +667,7 @@ func TestConfigRollback_PermissionDenied(t *testing.T) {
 }
 
 func TestConfigRollback_InvalidBody(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), nil, nil, stack.subtree)
 
@@ -668,6 +679,7 @@ func TestConfigRollback_InvalidBody(t *testing.T) {
 }
 
 func TestConfigRollback_ServerSideTenantLookup(t *testing.T) {
+	t.Parallel()
 	// When stewardTenantLookup returns a different tenant from the principal's scope,
 	// the handler must reject the request even if steward_tenant_path is absent or
 	// matches the correct tenant — the server-side check is authoritative.
@@ -753,6 +765,7 @@ func TestConfigRollback_ServerSideTenantLookup(t *testing.T) {
 // caller to roll back any tenant's steward. After the fix, only principal.TenantID governs
 // the cross-tenant check.
 func TestConfigRollback_SessionPrincipal_CrossTenantBlocked(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	stack.ownSteward(t, "steward-msp-b", "msp-b")
 	stack.seedLiveOperation(t, rollback.TargetTypeSteward, "steward-msp-b")
@@ -769,6 +782,7 @@ func TestConfigRollback_SessionPrincipal_CrossTenantBlocked(t *testing.T) {
 }
 
 func TestConfigRollback_ListRollbackPointsRequiresTarget(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), nil, nil, stack.subtree)
 
@@ -780,6 +794,7 @@ func TestConfigRollback_ListRollbackPointsRequiresTarget(t *testing.T) {
 }
 
 func TestConfigRollback_GetRollbackStatus(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), nil, nil, stack.subtree)
 
@@ -812,6 +827,7 @@ func TestConfigRollback_GetRollbackStatus(t *testing.T) {
 }
 
 func TestConfigRollback_CancelRollback(t *testing.T) {
+	t.Parallel()
 	t.Run("cancellable operation is cancelled in the store", func(t *testing.T) {
 		stack := newRollbackStack(t)
 		handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), nil, nil, stack.subtree)
@@ -872,6 +888,7 @@ func TestConfigRollback_CancelRollback(t *testing.T) {
 // belongs to tenant-b, and gets the same 404 as an unknown rollback ID — not a
 // distinguishable error — so the endpoint cannot be used to probe existence.
 func TestConfigRollback_CancelRollback_CrossTenant_NotFound(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	lookup := func(context.Context, string) (string, error) { return "tenant-b", nil }
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
@@ -917,6 +934,7 @@ func scopedRollbackRequest(method, url, body string, scope ctxkeys.TenantScope, 
 // request proves the empty list is the authorization guard's work and not an empty
 // repository.
 func TestConfigRollback_ListRollbackPoints_CrossTenant_EmptyList(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	// A device target is used because the production manager only derives repository IDs
 	// for device/group/client/msp targets (getRepositoryID); the tenant guard under test
@@ -961,6 +979,7 @@ func TestConfigRollback_ListRollbackPoints_CrossTenant_EmptyList(t *testing.T) {
 // used to read a cross-tenant diff. The root-scoped control proves the rejection comes
 // from the guard rather than from the preview failing for unrelated reasons.
 func TestConfigRollback_PreviewRollback_CrossTenant_Rejected(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	// Device target, for the same getRepositoryID reason as the rollback-points test above.
 	baseline := stack.seedRepository(t, rollback.TargetTypeDevice, "device-tenant-b")
@@ -1004,6 +1023,7 @@ func TestConfigRollback_PreviewRollback_CrossTenant_Rejected(t *testing.T) {
 // child) passes the handler guard, and one in msp-b or the shared-prefix sibling
 // msp-ab is refused with CROSS_TENANT_ROLLBACK.
 func TestConfigRollback_SubtreeGuard_ThroughInjectedAncestry(t *testing.T) {
+	t.Parallel()
 	scope := ctxkeys.NewTenantScope("msp-a")
 	for _, tc := range []struct {
 		tenant   string
@@ -1045,6 +1065,7 @@ func TestConfigRollback_SubtreeGuard_ThroughInjectedAncestry(t *testing.T) {
 // tenant returns the same 404 as an unknown rollback ID. The root-scoped control proves
 // the operation is readable when the caller is in scope.
 func TestConfigRollback_GetRollbackStatus_CrossTenant_NotFound(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	lookup := func(context.Context, string) (string, error) { return "tenant-b", nil }
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
@@ -1084,6 +1105,7 @@ func TestConfigRollback_GetRollbackStatus_CrossTenant_NotFound(t *testing.T) {
 // history of another tenant's steward reads as empty rather than 403, so the endpoint
 // cannot be used to probe cross-tenant existence.
 func TestConfigRollback_ListRollbackHistory_CrossTenant_EmptyList(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	lookup := func(context.Context, string) (string, error) { return "tenant-b", nil }
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
@@ -1121,6 +1143,7 @@ func TestConfigRollback_ListRollbackHistory_CrossTenant_EmptyList(t *testing.T) 
 }
 
 func TestConfigRollback_ListRollbackHistory(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), nil, nil, stack.subtree)
 
@@ -1156,6 +1179,7 @@ func TestConfigRollback_ListRollbackHistory(t *testing.T) {
 // it is ever read back from Git history instead.
 
 func TestConfigRollback_ListRollbackPoints_TenantBoundary(t *testing.T) {
+	t.Parallel()
 	t.Run("scoped caller cannot enumerate another tenant's rollback points", func(t *testing.T) {
 		stack := newRollbackStack(t)
 		stack.seedRepository(t, rollback.TargetTypeDevice, "device-msp-b")
@@ -1234,6 +1258,7 @@ func TestConfigRollback_ListRollbackPoints_TenantBoundary(t *testing.T) {
 }
 
 func TestConfigRollback_StatusCancelAndHistory_TenantBoundary(t *testing.T) {
+	t.Parallel()
 	// One rollback operation belonging to msp-b, reached by a caller scoped to
 	// msp-a through each of the three endpoints that take a rollback or target
 	// ID: status, cancel and history.
@@ -1297,6 +1322,7 @@ func TestConfigRollback_StatusCancelAndHistory_TenantBoundary(t *testing.T) {
 // tenant filter and response shape that ListRollbackPoints and ListRollbackHistory
 // share (Issue #5797), so the two handlers can share one body without a behaviour change.
 func TestConfigRollback_ListHandlers_Characterization(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	stack.seedRepository(t, rollback.TargetTypeDevice, "device-tenant-b")
 	stack.seedOperation(t, rollback.TargetTypeDevice, "device-tenant-b", rollback.RollbackStatusCompleted)
@@ -1391,6 +1417,7 @@ func (s *rollbackStack) requireOperations(t *testing.T, targetID string, want ..
 // node with an entry for the steward and on one without, and no operation is started or
 // cancelled. The routes are the ones of the server, with its own lookup of the tenant.
 func TestConfigRollback_RecordedTenantOfTheTargetCannotBeRead(t *testing.T) {
+	t.Parallel()
 	const withEntry, withoutEntry = "device-with-entry", "device-without-entry"
 	stack := newRollbackStack(t)
 	server := setupTestServer(t)
@@ -1424,6 +1451,7 @@ func TestConfigRollback_RecordedTenantOfTheTargetCannotBeRead(t *testing.T) {
 // one, also when the tenant of its target cannot be read: an answer of 500 would tell the
 // caller that the operation exists.
 func TestConfigRollback_OperationOutsideTheSubtreeWithUnreadableTarget(t *testing.T) {
+	t.Parallel()
 	const device = "device-1"
 	stack := newRollbackStack(t)
 	server := setupTestServer(t)
@@ -1460,6 +1488,7 @@ func TestConfigRollback_OperationOutsideTheSubtreeWithUnreadableTarget(t *testin
 // that read fails the answer is 500 for a root caller as well, and no operation is started: it
 // would be recorded for a tenant that was not read.
 func TestConfigRollback_ManagerCannotReadTheRecordedTenant(t *testing.T) {
+	t.Parallel()
 	const device = "device-1"
 	stack := newRollbackStack(t)
 	stack.ownSteward(t, device, "tenant-a")
@@ -1491,6 +1520,7 @@ func TestConfigRollback_ManagerCannotReadTheRecordedTenant(t *testing.T) {
 
 // A request that names no target is refused as one on an unknown target: no steward is read.
 func TestConfigRollback_EmptyTargetIsUnknown(t *testing.T) {
+	t.Parallel()
 	stack := newRollbackStack(t)
 	server := setupTestServer(t)
 	server.controllerService = stack.registry

@@ -78,6 +78,7 @@ func (a fqAnswer) sources() map[string]string {
 }
 
 func TestFleetQuery_SoftwareOfWindowsAndLinux(t *testing.T) {
+	t.Parallel()
 	streams := newOsqueryStreams(t)
 	server, person := fqSoftwareServer(t, "sw-mixed", map[string][]string{"w-1": {"editor", "viewer"}},
 		fqDevice("w-1", asMSPA, "windows"), fqDevice("w-none", asMSPA, "windows"), fqDevice("x-1", asMSPA, "linux"),
@@ -105,6 +106,7 @@ func TestFleetQuery_SoftwareOfWindowsAndLinux(t *testing.T) {
 }
 
 func TestFleetQuery_SoftwareOfWindowsOnlyNeedsNoDispatcher(t *testing.T) {
+	t.Parallel()
 	server, person := fqSoftwareServer(t, "sw-windows", map[string][]string{"w-1": {"editor"}},
 		fqDevice("w-1", asMSPA, "windows"))
 	server.osqueryDispatcher = nil
@@ -127,6 +129,7 @@ func TestFleetQuery_SoftwareOfWindowsOnlyNeedsNoDispatcher(t *testing.T) {
 }
 
 func TestFleetQuery_SoftwareOfLinuxOnlyNeedsNoStore(t *testing.T) {
+	t.Parallel()
 	streams := newOsqueryStreams(t)
 	server, person := fqSoftwareServer(t, "sw-linux", nil, fqDevice("x-1", asMSPA, "linux"))
 	server.SetOsqueryDispatcher(streams.handler)
@@ -145,6 +148,7 @@ func TestFleetQuery_SoftwareOfLinuxOnlyNeedsNoStore(t *testing.T) {
 }
 
 func TestFleetQuery_SoftwareNeedsBothPlacesOrTakesNone(t *testing.T) {
+	t.Parallel()
 	server, person := fqSoftwareServer(t, "sw-places", map[string][]string{"w-1": {"editor"}},
 		fqDevice("w-1", asMSPA, "windows"), fqDevice("x-1", asMSPA, "linux"))
 	server.SetOsqueryDispatcher(silentDispatcher{t})
@@ -222,6 +226,7 @@ func TestFleetQuery_SoftwareStoredAndLivePartShareOneRowBudget(t *testing.T) {
 }
 
 func TestFleetQuery_SoftwareStoredPartIsReadBeforeASlowLivePart(t *testing.T) {
+	t.Parallel()
 	streams := newOsqueryStreams(t)
 	server, person := fqSoftwareServer(t, "sw-slow", map[string][]string{"w-1": {"editor"}})
 	server.SetOsqueryDispatcher(streams.handler)
@@ -245,6 +250,7 @@ func TestFleetQuery_SoftwareStoredPartIsReadBeforeASlowLivePart(t *testing.T) {
 }
 
 func TestFleetQuery_SoftwareOfARefusedTenantKeepsItsSource(t *testing.T) {
+	t.Parallel()
 	server, person := fqSoftwareServer(t, "sw-refused", map[string][]string{"w-1": {"editor"}})
 	question, err := stewardosquery.NewQuestion("software", nil)
 	require.NoError(t, err)
@@ -264,6 +270,7 @@ func TestFleetQuery_SoftwareOfARefusedTenantKeepsItsSource(t *testing.T) {
 }
 
 func TestFleetQuery_KindsListTheSoftwarePlatforms(t *testing.T) {
+	t.Parallel()
 	server, person := fqSoftwareServer(t, "sw-kinds", nil)
 	kinds := fleetKindsOf(t, server, person)
 	assert.Equal(t, "mixed", kinds["software"].Source)

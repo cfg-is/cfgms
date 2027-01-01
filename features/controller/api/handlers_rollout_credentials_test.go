@@ -247,6 +247,7 @@ func TestRolloutCredentialAuditsCreation(t *testing.T) {
 }
 
 func TestKindSurvivesRestartAndStoreReload(t *testing.T) {
+	t.Parallel()
 	f := newRolloutCredFixture(t)
 	resp := f.mint()
 	key := resp.Data.Key
@@ -310,6 +311,7 @@ func TestGenericAPIKeyRouteCannotSetKind(t *testing.T) {
 // the constant that carries it is used as a key to write a value (a composite-literal
 // key or an index assignment) in that file only.
 func TestCredentialKindWrittenOnlyByRolloutCredentialRoute(t *testing.T) {
+	t.Parallel()
 	root := filepath.Join("..", "..", "..")
 	literal := map[string]bool{}
 	constWrites := map[string]bool{}

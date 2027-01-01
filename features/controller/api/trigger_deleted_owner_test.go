@@ -101,6 +101,7 @@ func (f *triggerFireFixture) deleteBeforeSecondStep(t *testing.T, triggerID, use
 // deleted-account record holding the account's identity, scope and credentials; no
 // account list, lookup by username or ID, GET or passkey login sees it.
 func TestDeletedAccount_DeleteKeepsARecordNoAccountPathReads(t *testing.T) {
+	t.Parallel()
 	srv, username := setupPasskeySessionServer(t)
 	ctx := context.Background()
 	mutateStoredAccount(t, srv, username, func(a *account) { a.RevokedCredentialIDs = [][]byte{[]byte("old-cred")} })
@@ -155,6 +156,7 @@ func TestDeletedAccount_DeleteKeepsARecordNoAccountPathReads(t *testing.T) {
 // (another node, or this one restarted) finds the record; a recreated username gets a
 // new ID and a record of its own.
 func TestDeletedAccount_RecordSurvivesRestart(t *testing.T) {
+	t.Parallel()
 	nodeA, nodeB := setupTwoNodeSharedStoreServers(t)
 	admin := testAdminPrincipal()
 	ctx := context.Background()
@@ -190,6 +192,7 @@ func TestDeletedAccount_RecordSurvivesRestart(t *testing.T) {
 // TestDeletedAccount_RecordWriteFailureDeletesNothing: when the deleted-account record
 // cannot be written the delete fails and the account record stays (disabled).
 func TestDeletedAccount_RecordWriteFailureDeletesNothing(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	admin := testAdminPrincipal()
 	ctx := context.Background()
@@ -217,6 +220,7 @@ func TestDeletedAccount_RecordWriteFailureDeletesNothing(t *testing.T) {
 // with no stop however long they are gone; a run fired before the delete stays live and
 // a run running through the delete completes.
 func TestDeletedOwner_NonRootOwnerKeepsRunning(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	f.publishVersion(t, twoStepVersion("2.0.0"))
@@ -288,6 +292,7 @@ func TestDeletedOwner_NonRootOwnerKeepsRunning(t *testing.T) {
 // what the person set up; without it their trigger keeps running. The username revoke
 // route answers 404 for a deleted username; the deleted-account route revokes it.
 func TestDeletedOwner_RevokeChoiceStillRevokes(t *testing.T) {
+	t.Parallel()
 	f := newSetUpFixture(t)
 	admin := testAdminPrincipal()
 	rec := accountCall(t, f.server.handleDeleteAccount, http.MethodDelete, "/api/v1/accounts/ts-alice?revoke_set_up=true", nil,
@@ -320,6 +325,7 @@ func TestDeletedOwner_RevokeChoiceStillRevokes(t *testing.T) {
 // active (owner_deleted, stopped after five minutes missing, and a running run there
 // ends); their triggers in the root tenant keep running.
 func TestDeletedOwner_RootBoundOwnerFailsClosedOutsideRoot(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	wireCrossingStore(t, f.server)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
@@ -389,6 +395,7 @@ func TestDeletedOwner_RootBoundOwnerFailsClosedOutsideRoot(t *testing.T) {
 // not root-bound: refused below the root tenant and stopped after five minutes missing;
 // a trigger of the root tenant runs.
 func TestDeletedOwner_NoRecordFailsClosedOutsideRoot(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	f.rootPublisher(t).publish(t, delayVersion("1.0.0", "root-step"))
@@ -442,6 +449,7 @@ func TestDeletedOwner_NoRecordFailsClosedOutsideRoot(t *testing.T) {
 // a root tenant that cannot be resolved, refuses with authorization_unavailable and
 // never stops the trigger.
 func TestDeletedOwner_UndecidableRefusesWithoutStop(t *testing.T) {
+	t.Parallel()
 	t.Run("deleted-account read fails", func(t *testing.T) {
 		f := newTriggerFireFixture(t)
 		f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
@@ -494,6 +502,7 @@ func deletedRecordCount(t *testing.T, server *Server, id string) int {
 // is then reset to root scope (same ID) and deleted again. One record of the ID remains,
 // the root-bound one, so the owner's MSP trigger is refused.
 func TestDeletedAccount_ReDeleteAfterResetToRootReplacesTheRecord(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -532,6 +541,7 @@ func TestDeletedAccount_ReDeleteAfterResetToRootReplacesTheRecord(t *testing.T) 
 // does not decode or is not a consistent record of the owner's ID refuses the fire with
 // authorization_unavailable and never stops the trigger.
 func TestDeletedOwner_InvalidRecordRefusesWithoutStop(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -576,6 +586,7 @@ func TestDeletedOwner_InvalidRecordRefusesWithoutStop(t *testing.T) {
 // before account IDs existed) still deletes, and no deleted-account record is written
 // for it: no trigger can name an empty owner.
 func TestDeletedAccount_AccountWithoutIDDeletes(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	legacy := &account{Username: "legacy-user", TenantID: "tenant-a", Permissions: []string{"steward:list"}, CreatedAt: time.Now()}
 	require.NoError(t, server.persistAccount(context.Background(), legacy, "test-legacy"))

@@ -121,6 +121,7 @@ func TestPresenceCredentialActions_GatedRoutes(t *testing.T) {
 // The registered routes themselves carry the gate: through the real router, a Strong
 // session without a tap is challenged for the permission before any handler runs.
 func TestPresenceCredentialActions_RouterChallengesWithoutATap(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	for _, c := range tappedRoutes {
 		t.Run(c.method+" "+c.path, func(t *testing.T) {
@@ -138,6 +139,7 @@ func TestPresenceCredentialActions_RouterChallengesWithoutATap(t *testing.T) {
 // [REQUIRED TEST] A Strong session with no presence token succeeds on every tap-free
 // action, and on DELETE /roles/{name}, which role:write exempts.
 func TestPresenceCredentialActions_AccessReductionsStayTapFree(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	for _, c := range tapFreeRoutes {
 		resource, action := splitPermission(c.permission)
@@ -230,6 +232,7 @@ func TestPresenceCredentialActions_EnrollmentRedemptionNeedsNoTap(t *testing.T) 
 // actions with presence tokens its software authenticator minted for the exact request,
 // following the presenceFinish pattern of the enforcement tests.
 func TestPresenceCredentialActions_SoftwareAuthenticatorTaps(t *testing.T) {
+	t.Parallel()
 	f := newEnfFixture(t, true, false)
 	f.edit(t, func(a *account) {
 		a.Permissions = append(a.Permissions, "account:create", "account:update", "tenant:crossing-break-glass")

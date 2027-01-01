@@ -483,6 +483,7 @@ func TestMiddlewareRequirePermissionChar_AssuranceResolutionFailsClosed(t *testi
 }
 
 func TestMiddlewareRequirePermissionChar_TenantOverrideRaisesRequirement(t *testing.T) {
+	t.Parallel()
 	srv := setupTestServer(t)
 	apStore := newTestAssurancePolicyStore()
 	strong := int(session.AssuranceStrong)

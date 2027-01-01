@@ -110,6 +110,7 @@ func TestScriptVersionPermissions_LostRaceAfterAcceptedEventIsRecorded(t *testin
 // Concurrent edits from the same revision: one wins, the other is refused, and an
 // editor who adds an item it does not hold never wins whichever runs first.
 func TestScriptVersionPermissions_ConcurrentEdits(t *testing.T) {
+	t.Parallel()
 	f := newPermsFixture(t)
 	vs := f.publish(t, permsMSP, "s1", "1.0.0")
 	hash := script.ScriptApprovalHash(permsMSP, vs)
@@ -164,6 +165,7 @@ func (f *permsFixture) plantPermsEntry(t *testing.T, key *cfgconfig.ConfigKey, s
 // from public data): another Source, or a key that is not exactly the version's
 // (a flat-file name "s1@1.0.0" lands on the same file as name s1, scope 1.0.0).
 func TestScriptVersionPermissions_ForeignEntryIsNotAList(t *testing.T) {
+	t.Parallel()
 	for name, c := range map[string]struct {
 		key    *cfgconfig.ConfigKey
 		source string

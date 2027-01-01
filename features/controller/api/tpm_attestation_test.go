@@ -324,6 +324,7 @@ func TestParseAttestationKey(t *testing.T) {
 // public key. The name is the SHA-256 name algorithm identifier followed by the digest
 // of the marshalled public area.
 func TestActivationChallenge(t *testing.T) {
+	t.Parallel()
 	ak, _, err := parseAttestationKey(tpmtAKPublic(t, &tpmtECKey(t).PublicKey, nil))
 	require.NoError(t, err)
 
@@ -656,6 +657,7 @@ func TestSetRootAgentTPMRoots(t *testing.T) {
 // credential list is stored in the account record, so the new field must survive the
 // encode and decode in handlers_accounts.go.
 func TestTPMAttestationRecord_PersistsThroughTheAccountStore(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: "tpm-persist", RootScope: true})
 	require.Equal(t, http.StatusCreated, rec.Code, rec.Body.String())

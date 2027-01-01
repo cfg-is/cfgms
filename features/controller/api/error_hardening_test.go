@@ -51,6 +51,7 @@ func TestAuthorizationErrorBodyIsTrimmed(t *testing.T) {
 }
 
 func TestPublicHealthProbesDiscloseOnlyStatus(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	for _, path := range []string{"/api/v1/health", "/api/v1/ready"} {
 		rec := httptest.NewRecorder()

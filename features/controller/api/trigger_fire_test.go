@@ -198,6 +198,7 @@ func waitDone(t *testing.T, engine *workflow.Engine, id string) *workflow.Workfl
 // TestTriggerFire_Matrix drives every outcome of the fire-time check through the real
 // authorizer, accounts, tenant tree, workflow store, engine and trigger store.
 func TestTriggerFire_Matrix(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	f.publishVersion(t, delayVersion("3.0.0", "v3-step"))
@@ -340,6 +341,7 @@ func TestTriggerFire_Matrix(t *testing.T) {
 // TestTriggerFire_PublisherDisabledVersionStillVerified: a disabled publisher's version
 // still verifies, so a trigger pinned to it still fires.
 func TestTriggerFire_PublisherDisabledVersionStillVerified(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -354,6 +356,7 @@ func TestTriggerFire_PublisherDisabledVersionStillVerified(t *testing.T) {
 // read (an unreadable record in the account store), the fire is refused with
 // authorization_unavailable and the trigger is not stopped.
 func TestTriggerFire_AccountLookupErrorIsUnavailable(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -387,6 +390,7 @@ func TestTriggerFire_AccountLookupErrorIsUnavailable(t *testing.T) {
 // TestTriggerFire_UnpublishedEditDoesNotChangeWhatRuns: pinned 1.0.0 keeps running
 // 1.0.0's steps after a newer, unpublished 1.1.0 with other steps is stored.
 func TestTriggerFire_UnpublishedEditDoesNotChangeWhatRuns(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "published-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -405,6 +409,7 @@ func TestTriggerFire_UnpublishedEditDoesNotChangeWhatRuns(t *testing.T) {
 // ?attention=owner_unknown and is refused; after a claim by a person with the
 // permission and a published version it fires.
 func TestTriggerFire_LegacyPayloadRestartClaimAndFire(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -445,6 +450,7 @@ func TestTriggerFire_LegacyPayloadRestartClaimAndFire(t *testing.T) {
 // TestTriggerFire_RunNowOwnerlessIs409AndStartsNothing: the run-now route answers 409
 // with the code for an ownerless trigger and starts no execution.
 func TestTriggerFire_RunNowOwnerlessIs409AndStartsNothing(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
@@ -463,6 +469,7 @@ func TestTriggerFire_RunNowOwnerlessIs409AndStartsNothing(t *testing.T) {
 // success with the run's fields and a refusal as DENIED with the reason and stopped;
 // a trigger-fired run is audited as workflow.run.finished.
 func TestTriggerFire_Audit(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
 	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)

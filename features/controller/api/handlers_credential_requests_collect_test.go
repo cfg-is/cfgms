@@ -118,6 +118,7 @@ func lodgeAndApprove(t *testing.T, server *Server, tenantID, username string, gr
 // ---- happy path ---------------------------------------------------------------------
 
 func TestCollectCredentialRequest_Success(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "collect-tenant", "collect-owner", ApproveCredentialRequestBody{})
 
@@ -151,6 +152,7 @@ func TestCollectCredentialRequest_Success(t *testing.T) {
 }
 
 func TestCollectCredentialRequest_GrantedMarkersAreSignedIntoCertificate(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "collect-marker-tenant", "collect-marker-owner", ApproveCredentialRequestBody{
 		GrantAdminMarker: true,
@@ -179,6 +181,7 @@ func parseCertPEM(t *testing.T, pemStr string) *x509.Certificate {
 // ---- [REQUIRED TEST] wrong secret / unknown ID are indistinguishable ----------------
 
 func TestCollectCredentialRequest_WrongSecret_NotFoundIndistinguishableFromUnknownID(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "collect-wrong-secret", "collect-wrong-owner", ApproveCredentialRequestBody{})
 
@@ -208,6 +211,7 @@ func TestCollectCredentialRequest_WrongSecret_NotFoundIndistinguishableFromUnkno
 // ---- [REQUIRED TEST] machine A cannot collect machine B's certificate --------------
 
 func TestCollectCredentialRequest_CrossRequestSecretsAreNotInterchangeable(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fxA := lodgeAndApprove(t, server, "collect-cross-a", "collect-cross-owner-a", ApproveCredentialRequestBody{})
 	fxB := lodgeAndApprove(t, server, "collect-cross-b", "collect-cross-owner-b", ApproveCredentialRequestBody{})
@@ -231,6 +235,7 @@ func TestCollectCredentialRequest_CrossRequestSecretsAreNotInterchangeable(t *te
 // ---- [REQUIRED TEST] conditional transition before minting; restart yields no second cert --
 
 func TestCollectCredentialRequest_SecondAttemptAfterCollectionIsGone(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "collect-second-attempt", "collect-second-owner", ApproveCredentialRequestBody{})
 
@@ -254,6 +259,7 @@ func TestCollectCredentialRequest_SecondAttemptAfterCollectionIsGone(t *testing.
 // original caller retrying after losing the response — finds it already collected and
 // never signs a certificate.
 func TestCollectCredentialRequest_TransitionCommittedBeforeMinting(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "collect-restart", "collect-restart-owner", ApproveCredentialRequestBody{})
 
@@ -278,6 +284,7 @@ func TestCollectCredentialRequest_TransitionCommittedBeforeMinting(t *testing.T)
 // one approved request, all holding the correct secret, must yield exactly one 200
 // with a certificate and every other call 410 Gone.
 func TestCollectCredentialRequest_ConcurrentRaceYieldsExactlyOneCertificate(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "collect-race", "collect-race-owner", ApproveCredentialRequestBody{})
 
@@ -316,6 +323,7 @@ func TestCollectCredentialRequest_ConcurrentRaceYieldsExactlyOneCertificate(t *t
 // ---- [REQUIRED TEST] constant-time compare; secret never logged or returned --------
 
 func TestCollectCredentialRequest_SecretNeverLoggedOrReturned(t *testing.T) {
+	t.Parallel()
 	capLogger := &captureAllLogger{}
 	server := setupTestServerWithLogger(t, capLogger)
 	server.certManager = newTestCertManager(t)
@@ -396,6 +404,7 @@ func TestCollectCredentialRequest_DeniedIsDistinguishable(t *testing.T) {
 }
 
 func TestCollectCredentialRequest_ExpiredIsDistinguishable(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "collect-expired-tenant", "collect-expired-owner", ApproveCredentialRequestBody{})
 
@@ -449,6 +458,7 @@ func TestCollectCredentialRequest_SucceedsOnNonAuthoritativeNode(t *testing.T) {
 // the gate must not have disturbed the path a single-server (always authoritative)
 // controller takes.
 func TestCollectCredentialRequest_SucceedsOnAuthoritativeNode(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "collect-authoritative", "collect-authoritative-owner", ApproveCredentialRequestBody{})
 
@@ -467,6 +477,7 @@ func TestCollectCredentialRequest_SucceedsOnAuthoritativeNode(t *testing.T) {
 // and — because extractAdminPrincipal checks IsRevoked before it resolves any account — a
 // revoked certificate carrying the admin marker never authenticates at all.
 func TestCollectCredentialRequest_BindFailureRevokesCertificateAndDeniesAuthentication(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "collect-bind-fail", "collect-bind-fail-owner", ApproveCredentialRequestBody{
 		GrantAdminMarker: true,
@@ -537,6 +548,7 @@ func TestCollectCredentialRequest_BindFailureRevokesCertificateAndDeniesAuthenti
 // markers — the marker set comes only from what was recorded at approval, never
 // recomputed or widened from the bound account's own fields.
 func TestCollectCredentialRequest_MarkersAreVerbatimNeverDerivedFromAccount(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	lodged := lodgeTestCredentialRequest(t, server, "collect-verbatim-tenant")
 
@@ -575,6 +587,7 @@ func TestCollectCredentialRequest_MarkersAreVerbatimNeverDerivedFromAccount(t *t
 // ---- audit --------------------------------------------------------------------------
 
 func TestCollectCredentialRequest_AuditEvent(t *testing.T) {
+	t.Parallel()
 	server := setupCollectTestServer(t)
 	fx := lodgeAndApprove(t, server, "collect-audit-tenant", "collect-audit-owner", ApproveCredentialRequestBody{
 		GrantAdminMarker: true,

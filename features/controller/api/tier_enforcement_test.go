@@ -302,6 +302,7 @@ func allStrongAssurancePermissions() []string {
 //	(e) Each route accepts a Strong-assurance caller and reaches the handler —
 //	    verifying the assurance gate does not over-block legitimate mTLS admins.
 func TestF2_AssuranceGate_ParityWithPermissionRegistry(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	// The workflow routes only exist once a workflow handler is wired (Issue #4610).
 	server.SetWorkflowHandler(NewWorkflowHandler(nil, nil, trigger.NewControllerTriggerManager(nil, nil), logging.NewNoopLogger()))
@@ -617,6 +618,7 @@ func TestAssuranceGate_RelayPrincipal_Gets403(t *testing.T) {
 // to strong-assurance routes did not accidentally elevate routes that should remain
 // accessible to Machine-assurance API-key principals (e.g. GET /api/v1/stewards).
 func TestNonStrongRoute_RemainsReachableByAPIKey(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewTestKey(t, server, []string{"steward:list"})
 

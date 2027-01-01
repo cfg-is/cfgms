@@ -192,6 +192,7 @@ func collectStewardRoutes(t *testing.T, router *mux.Router) []string {
 // that is not added to stewardCrossingTable fails here; each table row is then
 // driven through a real bearer session.
 func TestStewardRoutes_CrossingBoundaryTable(t *testing.T) {
+	t.Parallel()
 	server, _, _ := setupProvisionTestServer(t)
 	server = wireCrossingStore(t, server)
 	ctx := context.Background()

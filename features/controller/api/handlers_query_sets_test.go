@@ -254,6 +254,7 @@ func TestSetRoleQuerySetAPI_ChangesTheSetAloneAndIsAudited(t *testing.T) {
 // A set deleted while a role is given it leaves the role naming no set, which
 // grants nothing. The role still reads and can be changed.
 func TestRoleNamingADeletedQuerySet(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	createTestTenant(t, server, "tenant-a", "")
 	rec := createRoleNaming(t, server, "tenant-a", "")
@@ -365,6 +366,7 @@ func TestQuerySetAPI_NothingChangesWithoutTheAuditRecord(t *testing.T) {
 }
 
 func TestQuerySetAPI_CatalogListsKindsAndTables(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	rec := serve(server.handleListQueryFactKinds, querySetRequestAs(http.MethodGet, "", "tenant-a", nil))
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -527,6 +529,7 @@ func (s *otherLimitStore) GetRole(ctx context.Context, id string) (*common.Role,
 }
 
 func TestSetRoleQueryLimitAPI_SecondWriterIsRefused(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	createTestTenant(t, server, "tenant-a", "")
 	storage, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/rbac.db")
@@ -623,6 +626,7 @@ func (s *changedRoleStore) ListRoles(ctx context.Context, tenantID string) ([]*c
 }
 
 func TestGetSubjectRolesAPI_RoleThatCannotBeRead(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	createTestTenant(t, server, "tenant-a", "")
 	storage, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/rbac.db")

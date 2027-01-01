@@ -92,6 +92,7 @@ func permissionDetail(t *testing.T, rec *httptest.ResponseRecorder) string {
 // workflow action and every one of the ten trigger routes, on a fresh fixture, so the state a
 // permitted action changes (enable, disable, delete) cannot colour another principal's result.
 func TestTriggerPermissions_IndependenceMatrix(t *testing.T) {
+	t.Parallel()
 	const (
 		forbidden = http.StatusForbidden
 		refused   = "INSUFFICIENT_PERMISSIONS"
@@ -183,6 +184,7 @@ func TestTriggerPermissions_IndependenceMatrix(t *testing.T) {
 // A human without a fresh tap is challenged on create and update before the
 // workflow:execute check, whether or not it holds workflow:execute.
 func TestTriggerPermissions_NoTapGetsStepUpChallenge(t *testing.T) {
+	t.Parallel()
 	f := newPermissionIndependenceFixture(t)
 	for _, perms := range [][]string{
 		{"trigger:create", "trigger:update"},
@@ -213,6 +215,7 @@ func TestTriggerPermissions_ManageDoesNotImplyCreateOrUpdate(t *testing.T) {
 
 // An automation-grant principal is refused on every trigger route by the closed route table.
 func TestTriggerPermissions_AutomationGrantRefusedOnEveryTriggerRoute(t *testing.T) {
+	t.Parallel()
 	f := newRunFixture(t)
 	engine := workflow.NewEngine(workflow.NewWorkflowModuleFactory(nil, nil), logging.NewNoopLogger(), nil, nil, nil, nil, nil)
 	f.srv.SetWorkflowHandler(NewWorkflowHandler(engine, nil, trigger.NewControllerTriggerManager(nil, nil), logging.NewNoopLogger()))

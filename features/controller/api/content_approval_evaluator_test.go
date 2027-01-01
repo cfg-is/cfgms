@@ -175,6 +175,7 @@ func (e *evalEnv) eval(run string, vs *script.VersionedScript, owner string) Dec
 }
 
 func TestContentApprovalEvaluator_ModeTable(t *testing.T) {
+	t.Parallel()
 	signer := newEvalSigner(t)
 	other := newEvalSigner(t)
 
@@ -257,6 +258,7 @@ func TestContentApprovalEvaluator_PresentButUnverifiableSignatureIsDenied(t *tes
 }
 
 func TestContentApprovalEvaluator_NeverApprovesWithoutHeaderRequest(t *testing.T) {
+	t.Parallel()
 	signer := newEvalSigner(t)
 	for _, mode := range []ApprovalMode{ApprovalModeSigned, ApprovalModeApprove, ApprovalModeComment} {
 		t.Run(string(mode), func(t *testing.T) {
@@ -278,6 +280,7 @@ func TestContentApprovalEvaluator_MalformedHeaderIsDenied(t *testing.T) {
 }
 
 func TestContentApprovalEvaluator_EvaluateWritesAndSendsNothing(t *testing.T) {
+	t.Parallel()
 	signer := newEvalSigner(t)
 	for _, mode := range []ApprovalMode{ApprovalModeSigned, ApprovalModeApprove, ApprovalModeComment} {
 		env := newEvalEnv(t)
@@ -314,6 +317,7 @@ func TestContentApprovalEvaluator_ContentChangedAfterApprovalIsPending(t *testin
 }
 
 func TestContentApprovalEvaluator_ExecutionSettingsChangeAfterApprovalIsPending(t *testing.T) {
+	t.Parallel()
 	mutations := map[string]func(*script.VersionedScript){
 		"shell":          func(v *script.VersionedScript) { v.Metadata.Shell = script.ShellSh },
 		"timeout":        func(v *script.VersionedScript) { v.Metadata.Timeout = 2 * time.Hour },
@@ -349,6 +353,7 @@ func TestContentApprovalEvaluator_HashMismatchIsDenied(t *testing.T) {
 }
 
 func TestContentApprovalEvaluator_FailsClosed(t *testing.T) {
+	t.Parallel()
 	signer := newEvalSigner(t)
 	ctx := context.Background()
 
@@ -435,6 +440,7 @@ func TestContentApprovalEvaluator_FailsClosed(t *testing.T) {
 }
 
 func TestContentApprovalEvaluator_ShadowingCopyGetsNoApprovalFromParent(t *testing.T) {
+	t.Parallel()
 	env := newEvalEnv(t)
 	env.setMode(evalMSP, ApprovalModeApprove)
 	env.setMode(evalClient, ApprovalModeApprove)
@@ -450,6 +456,7 @@ func TestContentApprovalEvaluator_ShadowingCopyGetsNoApprovalFromParent(t *testi
 }
 
 func TestContentApprovalEvaluator_ModeAndKeysAreTheOwners(t *testing.T) {
+	t.Parallel()
 	signer := newEvalSigner(t)
 	env := newEvalEnv(t)
 	env.setMode(evalMSP, ApprovalModeApprove)
@@ -468,6 +475,7 @@ func TestContentApprovalEvaluator_ModeAndKeysAreTheOwners(t *testing.T) {
 }
 
 func TestContentApprovalEvaluator_SignedNeedsOwnerAndRunTenantKeys(t *testing.T) {
+	t.Parallel()
 	a, b := newEvalSigner(t), newEvalSigner(t)
 	cases := []struct {
 		name         string
@@ -501,6 +509,7 @@ func TestContentApprovalEvaluator_SignedNeedsOwnerAndRunTenantKeys(t *testing.T)
 // version with a list is evaluated like a received one in every mode. What its run
 // may do through the API is its list, decided at dispatch (Epic #6900).
 func TestContentApprovalEvaluator_VersionPermissionListDoesNotDecide(t *testing.T) {
+	t.Parallel()
 	for _, mode := range []ApprovalMode{ApprovalModeSigned, ApprovalModeApprove, ApprovalModeComment} {
 		env := newEvalEnv(t)
 		env.setMode(evalMSP, mode)

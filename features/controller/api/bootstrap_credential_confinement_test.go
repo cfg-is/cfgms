@@ -53,6 +53,7 @@ func bootstrapFallbackPrincipal(cn string) *Principal {
 // so getAccount(ctx, principal.ID) always misses and the ceremony cannot start — for
 // the reserved system-bundle CN and for an arbitrary operator name alike.
 func TestBootstrapCredential_CannotBeginPresenceCeremony(t *testing.T) {
+	t.Parallel()
 	for _, cn := range []string{"cfgms-admin", "alice", "root-operator"} {
 		t.Run(cn, func(t *testing.T) {
 			server, _ := setupWebAuthnServer(t, tvRPID, []string{tvOrigin})

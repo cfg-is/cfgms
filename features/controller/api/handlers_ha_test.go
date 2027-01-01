@@ -106,6 +106,7 @@ func newLeaseLeaderHAManager(t *testing.T) *ha.Manager {
 // is_leader=true. Only a handler that never reports leadership (the actual bug
 // this test guards against) can still exhaust the Eventually budget.
 func TestHAStatus_Leader_IsLeaderTrue(t *testing.T) {
+	t.Parallel()
 	server := setupTestServer(t)
 	apiKey := NewEphemeralTestKey(t, server, []string{"ha:read-status"}, "test-tenant", 5*time.Minute)
 

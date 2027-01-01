@@ -117,6 +117,7 @@ func (f *boundTriggerFixture) publishChild(t *testing.T, version, step string) {
 // bound child's publisher's set-up is revoked, a set-up of it is refused
 // version_not_verified and nothing is stored.
 func TestCalledWorkflow_TriggerSetUpOfABoundCallingVersion(t *testing.T) {
+	t.Parallel()
 	f := newBoundTriggerFixture(t)
 	f.publish(t, "2.0.0", true)
 	ctx := ctxFor(f.alice, tsMSPA)
@@ -152,6 +153,7 @@ func TestCalledWorkflow_TriggerSetUpOfABoundCallingVersion(t *testing.T) {
 // publisher's set-up is revoked the fire is refused version_not_verified, audited, and
 // nothing of either workflow runs.
 func TestCalledWorkflow_TriggerFireRunsTheBoundVersion(t *testing.T) {
+	t.Parallel()
 	f := newBoundTriggerFixture(t)
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(f.alice, tsMSPA), setupTrigger("bound", "1.0.0", nil)))
 
@@ -184,6 +186,7 @@ func TestCalledWorkflow_TriggerFireRunsTheBoundVersion(t *testing.T) {
 // child calls a bound grandchild runs every level; once the grandchild's publisher's
 // set-up is revoked, the fire is refused version_not_verified before anything runs.
 func TestCalledWorkflow_TriggerFireRefusesARevokedGrandchild(t *testing.T) {
+	t.Parallel()
 	f := newTriggerFireFixture(t)
 	composeAsTheController(f.engine, f.server, f.server.workflowHandler)
 	cs := f.server.workflowHandler.configStore
@@ -215,6 +218,7 @@ func TestCalledWorkflow_TriggerFireRefusesARevokedGrandchild(t *testing.T) {
 // authorization_unavailable (the check could not be made), not version_not_verified, and
 // the trigger is not stopped; nothing runs.
 func TestCalledWorkflow_TriggerFireWhoseBoundVersionCannotBeReadIsUnavailable(t *testing.T) {
+	t.Parallel()
 	f := newBoundTriggerFixture(t)
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(f.alice, tsMSPA), setupTrigger("bound", "1.0.0", nil)))
 	breakBoundRecord(t, f.server.workflowHandler.configStore, tsMSPA, "child", "1.0.0")
@@ -232,6 +236,7 @@ func TestCalledWorkflow_TriggerFireWhoseBoundVersionCannotBeReadIsUnavailable(t 
 // stop the schedule, a set-up answers 503 and a publication of a caller binds no other
 // version of the child.
 func TestCalledWorkflow_ASignerThatCannotBeReadIsUnavailable(t *testing.T) {
+	t.Parallel()
 	f := newBoundTriggerFixture(t)
 	require.NoError(t, f.mgr.CreateTrigger(ctxFor(f.alice, tsMSPA), stoppingSchedule("bound", "1.0.0")))
 	writeRawSetUpRevocation(t, f.server, f.callee.accountID, revocationMetadata(f.callee.accountID, "not a time"))
@@ -269,6 +274,7 @@ func breakBoundRecord(t *testing.T, cs cfgconfig.ConfigStore, tenantID, name, ve
 // authorization_unavailable (the check could not be made), never a 500, and stores
 // nothing.
 func TestCalledWorkflow_TriggerSetUpWhoseBoundVersionCannotBeReadIsUnavailable(t *testing.T) {
+	t.Parallel()
 	f := newBoundTriggerFixture(t)
 	breakBoundRecord(t, f.server.workflowHandler.configStore, tsMSPA, "child", "1.0.0")
 
@@ -283,6 +289,7 @@ func TestCalledWorkflow_TriggerSetUpWhoseBoundVersionCannotBeReadIsUnavailable(t
 // caller whose bound child cannot be read answers 503, not 409
 // WORKFLOW_PUBLICATION_NOT_VERIFIED: nothing was found wrong with the version.
 func TestCalledWorkflow_ShareWhoseBoundVersionCannotBeReadIsUnavailable(t *testing.T) {
+	t.Parallel()
 	f := newBoundShareFixture(t)
 	breakBoundRecord(t, f.cs, mrMSP, "child", "1.0.0")
 
@@ -294,6 +301,7 @@ func TestCalledWorkflow_ShareWhoseBoundVersionCannotBeReadIsUnavailable(t *testi
 // revocation record of a version's publisher cannot be read, sharing it, a person's run of
 // it and a run through its share answer 503, not that it no longer verifies.
 func TestCalledWorkflow_RunsOfAPublicationThatCannotBeCheckedAreUnavailable(t *testing.T) {
+	t.Parallel()
 	f := newBoundShareFixture(t)
 	require.Equal(t, http.StatusOK, f.share(t, mrMSP, "report", "1.0.0").Code)
 	signer := storedWorkflow(t, f.cs, mrMSP, "report", "1.0.0").Publication.SignerAccountID
@@ -314,6 +322,7 @@ func TestCalledWorkflow_RunsOfAPublicationThatCannotBeCheckedAreUnavailable(t *t
 // authority pinned to a bound caller approved for automation runs, in the grant run, the
 // child at its bound version; the child is not approved for automation on its own.
 func TestCalledWorkflow_TriggerUnderGrantRunsTheBoundVersion(t *testing.T) {
+	t.Parallel()
 	f := newBoundTriggerFixture(t)
 	grantID := f.newGrant(t, tsMSPA, nil)
 	f.storeRaw(t, "bound", fmt.Sprintf(`,"owner":%q,"workflow_version":"1.0.0","workflow_hash":%q,"scope":{"mode":"tenants","tenants":[%q]},"authority":{"kind":"grant","grant_id":%q,"grant_tenant":%q}`,
@@ -332,6 +341,7 @@ func TestCalledWorkflow_TriggerUnderGrantRunsTheBoundVersion(t *testing.T) {
 // version; the child is not approved for automation on its own, and a newer published
 // child changes nothing.
 func TestCalledWorkflow_GrantRouteRunsTheBoundVersion(t *testing.T) {
+	t.Parallel()
 	f := newWorkflowRunFixture(t)
 	composeAsTheController(f.engine, f.srv, f.srv.workflowHandler)
 	wa, err := NewWebAuthnFromConfig(tvRPID, tvRPID, []string{tvOrigin})
@@ -412,6 +422,7 @@ func newBoundShareFixture(t *testing.T) *boundShareFixture {
 // WORKFLOW_PUBLICATION_NOT_VERIFIED, as a start of a version whose own publication does
 // not verify is, and nothing starts.
 func TestCalledWorkflow_PersonsRunOfABoundCaller(t *testing.T) {
+	t.Parallel()
 	for runName, rc := range manualRunCases() {
 		t.Run(runName, func(t *testing.T) {
 			f := newBoundShareFixture(t)
@@ -443,6 +454,7 @@ func TestCalledWorkflow_PersonsRunOfABoundCaller(t *testing.T) {
 // child's publisher's set-up is revoked, each target's start is refused and no child
 // runs.
 func TestCalledWorkflow_PersonsFanoutOfABoundCaller(t *testing.T) {
+	t.Parallel()
 	f := newBoundShareFixture(t)
 	op := mrOperator("op", mrMSP)
 	got := fanoutAccepted(t, f.do(t, http.MethodPost, "/workflows/report/fanout", op, fanoutBody(t, mrClient1, mrClient2)))
@@ -469,6 +481,7 @@ func TestCalledWorkflow_PersonsFanoutOfABoundCaller(t *testing.T) {
 // SHARED_VERSION_NOT_VERIFIED and sharing the version again is refused 409
 // WORKFLOW_PUBLICATION_NOT_VERIFIED; nothing starts.
 func TestCalledWorkflow_SharedRunOfABoundCaller(t *testing.T) {
+	t.Parallel()
 	f := newBoundShareFixture(t)
 	rec := f.share(t, mrMSP, "report", "1.0.0")
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -500,6 +513,7 @@ func TestCalledWorkflow_SharedRunOfABoundCaller(t *testing.T) {
 // back to calling the child at its latest version (child@2.0.0, published), and no child
 // runs.
 func TestCalledWorkflow_CallerStoppingToVerifyAfterTheStartCheckIsRefused(t *testing.T) {
+	t.Parallel()
 	revokeAtAdmission := func(t *testing.T, f *boundShareFixture) {
 		hook := func() { revokeSetUpOf(t, f.srv, f.publisher(t, mrMSP).username) }
 		f.beforeEngineVerify.Store(&hook)
@@ -591,6 +605,7 @@ func publishNewerGrandchild(t *testing.T, srv *Server, cs cfgconfig.ConfigStore,
 // nothing of the caller, the child or either grandchild runs. Once the caller is
 // published again, a trigger of it runs the child and grandchild@2.0.0.
 func TestCalledWorkflow_TriggerFireAfterTheChildBindsANewerGrandchild(t *testing.T) {
+	t.Parallel()
 	for name, rebind := range childRebinds() {
 		t.Run(name, func(t *testing.T) {
 			f := newTriggerFireFixture(t)
@@ -631,6 +646,7 @@ func TestCalledWorkflow_TriggerFireAfterTheChildBindsANewerGrandchild(t *testing
 // binds holds a publication that binds a newer grandchild; nothing starts. Once the
 // caller is published again, the run calls the child and grandchild@2.0.0.
 func TestCalledWorkflow_PersonsRunAfterTheChildBindsANewerGrandchild(t *testing.T) {
+	t.Parallel()
 	for name, rebind := range childRebinds() {
 		for runName, rc := range manualRunCases() {
 			t.Run(name+"/"+runName, func(t *testing.T) {

@@ -85,6 +85,7 @@ func TestPasskeyLoginAudit_AccountThrottleKeepsHintAndRecordsReason(t *testing.T
 }
 
 func TestPasskeyLoginAudit_UsernamelessUnknownCredentialRecordsUnauthenticatedFailure(t *testing.T) {
+	t.Parallel()
 	cases := map[string]string{
 		"unknown user handle": "no-such-account-id",
 		"blank user handle":   "",

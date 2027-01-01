@@ -62,6 +62,7 @@ func (p peerNodes) registerOnNodeA(t *testing.T, id string, status business.Stew
 }
 
 func TestStewardBinaryAuthenticated_PeerNodeServesStewardRegisteredElsewhere(t *testing.T) {
+	t.Parallel()
 	p := setupPeerNodes(t)
 	steward := p.registerOnNodeA(t, "steward-peer-accepted", business.StewardStatusActive)
 
@@ -71,6 +72,7 @@ func TestStewardBinaryAuthenticated_PeerNodeServesStewardRegisteredElsewhere(t *
 }
 
 func TestStewardBinaryAuthenticated_PeerNodeRefusals(t *testing.T) {
+	t.Parallel()
 	p := setupPeerNodes(t)
 
 	unregistered := newUnregisteredTestSteward(t, p.nodeA, "steward-peer-unregistered")
@@ -100,6 +102,7 @@ func TestStewardBinaryAuthenticated_PeerNodeRefusals(t *testing.T) {
 }
 
 func TestStewardRevocationManifest_PeerNodeServesStewardRegisteredElsewhere(t *testing.T) {
+	t.Parallel()
 	server, certMgr := setupManifestServerWithoutAccount(t)
 	st := wireSharedStewardStore(t, server)
 
@@ -121,6 +124,7 @@ func TestStewardRevocationManifest_PeerNodeServesStewardRegisteredElsewhere(t *t
 // TestStewardCertificateRoutes_EntryOnNodeAndRecord: a steward with an active entry on the
 // node is served or refused by its durable record, and by the entry when no record exists.
 func TestStewardCertificateRoutes_EntryOnNodeAndRecord(t *testing.T) {
+	t.Parallel()
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	ensureSharedSigningCertificate(t, server.certManager)
 	store := wireSharedStewardStore(t, server)
