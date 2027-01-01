@@ -232,6 +232,15 @@ func (r *StewardRecord) NeverConnected() bool {
 	return r != nil && r.Status == StewardStatusRegistered && r.LastHeartbeatAt.IsZero()
 }
 
+// StatusOrRegistered returns the status to store for a new record: Status, or registered
+// when it is empty.
+func (r *StewardRecord) StatusOrRegistered() StewardStatus {
+	if r.Status == "" {
+		return StewardStatusRegistered
+	}
+	return r.Status
+}
+
 // ConnectionFailure returns the reported connection failure of a steward that has never
 // connected (NeverConnected). ok is false when there is none.
 func (r *StewardRecord) ConnectionFailure() (failure HealthReasonRecord, ok bool) {
@@ -653,9 +662,19 @@ type StewardFilter struct {
 // Ephemeral per-process metrics (task latency, config errors, recovery counters)
 // belong in HealthMetrics and must NOT be stored here.
 type StewardStore interface {
-	// RegisterSteward creates a new steward record. Returns ErrStewardAlreadyExists
-	// if a record with the same ID already exists.
+	// RegisterSteward creates a new steward record. The store sets RegisteredAt and
+	// LastSeen to the current time, whatever the record holds. Returns
+	// ErrStewardAlreadyExists if a record with the same ID already exists.
 	RegisterSteward(ctx context.Context, record *StewardRecord) error
+
+	// ImportSteward writes a steward record copied from another store: RegisteredAt,
+	// LastSeen and LastHeartbeatAt are stored as the record holds them, to the precision
+	// of the store. When a record with the same ID exists, only its Status and these
+	// three times are replaced, and a record without a heartbeat time leaves the stored
+	// one. An empty Status is stored as registered. Returns ErrStewardDeviceIDConflict
+	// for a new record when RegisterSteward would. It is for storage migration; a steward
+	// that registers goes through RegisterSteward.
+	ImportSteward(ctx context.Context, record *StewardRecord) error
 
 	// UpdateHeartbeat records a heartbeat for the given steward, updating both
 	// last_heartbeat_at and last_seen to the current time. A non-empty version
