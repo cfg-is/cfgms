@@ -28,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the time it registered and how long it has waited. While HTTPS reaches the controller, the
   steward reports why its control connection fails, for example a port that does not answer, and
   that reason shows with the time of the last attempt. State and reason go away when it connects.
+  `cfg migrate --provider storage` keeps the registration, last-seen and last-heartbeat times of a
+  steward.
 - `cfgms-steward uninstall --purge --all` removes the agent completely (Epic #7516): program and
   module folders, certificates, device keys, secrets, the controller CA file, logs, the `cfgms`
   account on Linux, and the installer registration on Windows and macOS. The device's identity goes
