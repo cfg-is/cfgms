@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -80,7 +81,27 @@ func (q Question) validate() (FactKind, error) {
 			return FactKind{}, err
 		}
 	}
+	if q.versionFilters(kind) > maxVersionFilters {
+		return FactKind{}, questionError("a question compares versions with greater and less at most %d times", maxVersionFilters)
+	}
 	return kind, nil
+}
+
+// versionFilters returns how many filters compare versions.
+func (q Question) versionFilters(kind FactKind) int {
+	count := 0
+	for _, filter := range q.Filters {
+		if filter.Op.numeric() && kind.isVersion(filter.Column) {
+			count++
+		}
+	}
+	return count
+}
+
+// comparesVersions reports whether the question is valid and a filter compares versions.
+func (q Question) comparesVersions() bool {
+	kind, err := q.validate()
+	return err == nil && q.versionFilters(kind) > 0
 }
 
 func (f Filter) validate(kind FactKind) error {
@@ -95,6 +116,11 @@ func (f Filter) validate(kind FactKind) error {
 		return questionError("the value of column %s is not valid UTF-8", f.Column)
 	case strings.ContainsFunc(f.Value, unicode.IsControl):
 		return questionError("the value of column %s holds a control character", f.Column)
+	case f.Op.numeric() && kind.isVersion(f.Column):
+		if !isVersion(f.Value) || strings.Count(f.Value, ".") >= maxVersionParts {
+			return questionError("the operator %s needs a version of 1 to %d whole numbers with dots between them, such as 10.0.19045, "+
+				"for the column %s", f.Op, maxVersionParts, f.Column)
+		}
 	case f.Op.numeric() && !isNumber(f.Value):
 		return questionError("the operator %s needs a number", f.Op)
 	}
@@ -141,18 +167,35 @@ func (q Question) LiveQuery(platform string) (*osquerymodule.CheckedQuery, error
 // all columns come once: osquery can have a row for each of several things that no column
 // tells apart, such as a socket in two network namespaces.
 func questionSQL(kind FactKind, live LiveQuery, filters []Filter) string {
-	names, condition := columnNames(kind), conditionsSQL(filters)
+	names, condition := columnNames(kind), conditionsSQL(kind, filters)
+	tells := "" // the condition that the row is not one of a device that cannot tell the fact
 	if live.Unable != "" {
 		names = append([]string{unableColumn}, names...)
+		tells = unableColumn + " = '' AND "
 		if condition != "" {
 			condition = unableColumn + " <> '' OR (" + condition + ")"
 		}
 	}
-	selected := "SELECT DISTINCT " + strings.Join(names, ", ") + " FROM (" + live.SQL + ")"
+	selected, from := "SELECT DISTINCT "+strings.Join(names, ", "), " FROM ("+live.SQL+")"
 	if condition == "" {
-		return selected
+		return selected + from
 	}
-	return selected + " WHERE " + condition
+	from += " WHERE " + condition
+	undecidable := undecidableSQL(kind, filters)
+	if undecidable == "" {
+		return selected + from
+	}
+	// The rows that no filter fails and one cannot decide become one row, which has
+	// their number in notComparedColumn. The names of the outer SELECT differ from those
+	// inside, because the query check counts an alias by its name.
+	shown, merged := make([]string, len(names)), make([]string, len(names))
+	for i, name := range names {
+		merged[i] = mergedPrefix + name
+		shown[i] = "iif(" + undecidedFlag + ", '', " + name + ") AS " + merged[i]
+	}
+	return "SELECT " + strings.Join(shown, ", ") + ", sum(" + undecidedFlag + ") AS " + notComparedColumn +
+		" FROM (" + selected + ", " + tells + "(" + undecidable + ") AS " + undecidedFlag + from + ")" +
+		" GROUP BY " + strings.Join(merged, ", ") + ", " + undecidedFlag
 }
 
 // takeUnable takes unableColumn out of the table and returns the reason why the device
@@ -171,6 +214,11 @@ func takeUnable(table *Table) string {
 		table.Rows[i] = slices.Delete(row, at, at+1)
 	}
 	return reason
+}
+
+// isVersion reports whether the column of the kind holds versions.
+func (k FactKind) isVersion(column string) bool {
+	return slices.ContainsFunc(k.Columns, func(c FactColumn) bool { return c.Name == column && c.Version })
 }
 
 // unableReasons holds the Unable texts of all kinds.
@@ -194,11 +242,84 @@ func columnNames(kind FactKind) []string {
 	return names
 }
 
-// conditionsSQL returns the condition that all filters hold, or "" without a filter.
-func conditionsSQL(filters []Filter) string {
+// The names of an answer to a question with a filter that can meet rows that it cannot
+// decide. notComparedColumn is 0 in a row that no filter leaves out, and in one more row,
+// empty otherwise, the number of rows that were not compared. mergedPrefix stands before
+// every other column. SetLive takes all this out.
+const (
+	notComparedColumn = "cfgms_not_compared"
+	undecidedFlag     = "cfgms_undecided"
+	mergedPrefix      = "cfgms_"
+)
+
+// conditionsSQL returns the condition that no filter fails the row, or "" without a filter.
+func conditionsSQL(kind FactKind, filters []Filter) string {
 	conditions := make([]string, len(filters))
 	for i, filter := range filters {
-		conditions[i] = filter.condition()
+		version := kind.isVersion(filter.Column)
+		conditions[i] = filter.condition(version)
+		if comparable := filter.comparableSQL(version); comparable != "" {
+			conditions[i] = "(NOT " + comparable + " OR " + conditions[i] + ")"
+		}
 	}
 	return strings.Join(conditions, " AND ")
 }
+
+// undecidableSQL returns the condition that a filter cannot decide the row, or "" when
+// every filter decides every row.
+func undecidableSQL(kind FactKind, filters []Filter) string {
+	var conditions []string
+	for _, filter := range filters {
+		if comparable := filter.comparableSQL(kind.isVersion(filter.Column)); comparable != "" {
+			conditions = append(conditions, "NOT "+comparable)
+		}
+	}
+	slices.Sort(conditions)
+	return strings.Join(slices.Compact(conditions), " OR ")
+}
+
+// takeNotCompared takes notComparedColumn and its one row out of the answer of a device,
+// gives the other columns their names, and returns the number in the row. A device can
+// send any number: it counts from 0 to maxNotCompared.
+func takeNotCompared(table *Table) int {
+	at := slices.Index(table.Columns, notComparedColumn)
+	if at < 0 {
+		return 0
+	}
+	table.Columns = slices.Delete(slices.Clone(table.Columns), at, at+1)
+	for i, column := range table.Columns {
+		table.Columns[i] = strings.TrimPrefix(column, mergedPrefix)
+	}
+	total, kept := 0, table.Rows[:0]
+	for _, row := range table.Rows {
+		count, err := strconv.Atoi(row[at])
+		if err == nil && count > 0 {
+			total = min(total+min(count, maxNotCompared), maxNotCompared)
+			continue
+		}
+		kept = append(kept, slices.Delete(row, at, at+1))
+	}
+	table.Rows = kept
+	return total
+}
+
+// keepPassing leaves the rows that pass the filters of q, and returns the number of
+// those that were not compared. The query of a device leaves some versions to it.
+func keepPassing(q Question, table *Table) int {
+	notCompared := 0
+	table.Rows = slices.DeleteFunc(table.Rows, func(cells []string) bool {
+		row := make(map[string]string, len(cells))
+		for i, column := range table.Columns {
+			row[column] = cells[i]
+		}
+		result := q.judge(row)
+		if result == undecided {
+			notCompared++
+		}
+		return result != passes
+	})
+	return notCompared
+}
+
+// maxNotCompared is the largest number of rows that an answer says were not compared.
+const maxNotCompared = 1_000_000

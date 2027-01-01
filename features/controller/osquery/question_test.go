@@ -4,6 +4,7 @@
 package osquery
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -26,6 +27,9 @@ func TestLiveQuery_EveryKindPlatformColumnAndOperatorPassesTheCheck(t *testing.T
 						value := "it's 50%_ done"
 						if numericOperator(op) {
 							value = "-10.5"
+							if column.Version {
+								value = "10.5"
+							}
 						}
 						q, err := NewQuestion(kind.Name, []Filter{{column.Name, op, value}})
 						require.NoError(t, err)
@@ -34,7 +38,14 @@ func TestLiveQuery_EveryKindPlatformColumnAndOperatorPassesTheCheck(t *testing.T
 						assert.ElementsMatch(t, live.Tables, checked.Tables())
 						got, err := osquerymodule.ResultColumns(platform, checked)
 						require.NoError(t, err)
-						assert.Equal(t, queryColumns(kind, live), got)
+						want := queryColumns(kind, live)
+						if numericOperator(op) {
+							for i, name := range want {
+								want[i] = mergedPrefix + name
+							}
+							want = append(want, notComparedColumn)
+						}
+						assert.Equal(t, want, got)
 					}
 				}
 			})
@@ -48,12 +59,13 @@ func TestLiveQuery_LargestQuestionsPassTheCheck(t *testing.T) {
 		for platform := range kind.Live {
 			for _, column := range kind.Columns {
 				for _, filter := range []Filter{
-					{column.Name, OpGreater, strings.Repeat("9", maxValueBytes)},
+					{column.Name, OpGreater, longest(column)},
 					{column.Name, OpContains, strings.Repeat("'", maxValueBytes)},
 				} {
-					filters := make([]Filter, maxFilters)
-					for i := range filters {
-						filters[i] = filter
+					filters := slices.Repeat([]Filter{filter}, maxFilters)
+					if column.Version && filter.Op == OpGreater {
+						other := Filter{column.Name, OpContains, filters[0].Value}
+						filters = append(filters[:maxVersionFilters], slices.Repeat([]Filter{other}, maxFilters-maxVersionFilters)...)
 					}
 					q, err := NewQuestion(kind.Name, filters)
 					require.NoError(t, err)
@@ -63,6 +75,15 @@ func TestLiveQuery_LargestQuestionsPassTheCheck(t *testing.T) {
 			}
 		}
 	}
+}
+
+// longest is the longest value of greater for the column.
+func longest(column FactColumn) string {
+	if !column.Version {
+		return strings.Repeat("9", maxValueBytes)
+	}
+	part := strings.Repeat("9", maxPartDigits)
+	return strings.Join(slices.Repeat([]string{part}, maxVersionParts), ".")
 }
 
 func TestLiveQuery_WithoutFilters(t *testing.T) {

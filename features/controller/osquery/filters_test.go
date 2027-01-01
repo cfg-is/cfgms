@@ -105,7 +105,11 @@ func TestFilters_GoAndSQLiteAgree(t *testing.T) {
 			if q.Match(map[string]string{}) {
 				inGo = append(inGo, "NULL")
 			}
-			assert.Equal(t, inGo, selected(t, filter.condition()))
+			sql := filter.condition(false)
+			if comparable := filter.comparableSQL(false); comparable != "" {
+				sql = comparable + " AND " + sql
+			}
+			assert.Equal(t, inGo, selected(t, sql))
 
 			if tc.want != nil {
 				want := append([]string{}, tc.want...)

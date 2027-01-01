@@ -36,6 +36,9 @@ const (
 type FactColumn struct {
 	Name        string
 	Description string
+	// Version marks a column that holds versions: greater and less compare them part by
+	// part, where they compare two numbers on every other column.
+	Version bool
 }
 
 // LiveQuery is the SELECT of a live kind on one platform, with the tables it
@@ -138,6 +141,14 @@ func columns(pairs ...string) []FactColumn {
 	return list
 }
 
+// versions marks the named columns as versions.
+func versions(cols []FactColumn, names ...string) []FactColumn {
+	for i := range cols {
+		cols[i].Version = slices.Contains(names, cols[i].Name)
+	}
+	return cols
+}
+
 func stored(name, description string, cols []FactColumn) FactKind {
 	return FactKind{Name: name, Description: description, Source: FactStored, Columns: cols}
 }
@@ -196,7 +207,7 @@ var factKinds = slices.Concat(storedFactKinds, hardwareFactKinds, networkFactKin
 	softwareFactKinds, activityFactKinds, securityFactKinds)
 
 var storedFactKinds = []FactKind{
-	stored("os", "Operating system of the device (fragment host:os).", columns(
+	stored("os", "Operating system of the device (fragment host:os).", versions(columns(
 		"os", "operating system family",
 		"name", "operating system name",
 		"version", "operating system version",
@@ -204,15 +215,15 @@ var storedFactKinds = []FactKind{
 		"build", "operating system build",
 		"hostname", "observed hostname",
 		"domain_name", "directory domain the device is joined to",
-	)),
-	stored("hardware", "System, board and firmware identity (fragment host:bios).", columns(
+	), "version", "kernel_version", "build")),
+	stored("hardware", "System, board and firmware identity (fragment host:bios).", versions(columns(
 		"manufacturer", "system manufacturer",
 		"model", "system model",
 		"serial_number", "system serial number",
 		"bios_vendor", "firmware vendor",
 		"bios_version", "firmware version",
 		"virtualization_type", "virtualization platform, if any",
-	)),
+	), "bios_version")),
 	stored("cpu", "Processor of the device (fragment host:cpu).", columns(
 		"model", "processor model",
 		"vendor", "processor vendor",

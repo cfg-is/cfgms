@@ -314,6 +314,8 @@ type queryFactKindInfo struct {
 type queryColumnInfo struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
+	// Version marks a column that holds versions, which greater and less compare part by part.
+	Version bool `json:"version,omitempty"`
 }
 
 type queryTableInfo struct {
