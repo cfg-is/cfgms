@@ -944,6 +944,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`system_manufacturer`). `system_serial_number` is left out when it holds only
   zeros or one of eight known placeholder texts of firmware, such as "To Be Filled By O.E.M.".
 
+- The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
+  the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
   heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry
   read of the node waited for that write. The DNA syncs of one steward still run one after the
@@ -1028,8 +1030,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   documents (Epic #6542). It read a path that the caller chose, which the review of the osquery
   tables blocks. It never gave an answer, because no steward opened the query stream.
 
-- The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
-  the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - **Breaking:** the external public API certificate source is removed (Issue #7294). Stewards and
   `cfg` trust only the controller CA, so they could not use a listener with a certificate from
   another CA. The controller now refuses to start when `certificate.public_api.source` or
