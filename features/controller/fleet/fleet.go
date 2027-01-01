@@ -4,6 +4,7 @@ package fleet
 
 import (
 	"context"
+	"maps"
 	"time"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
@@ -25,6 +26,10 @@ type StewardData struct {
 	// then hold only what does not come from the DNA (controller tags, the version and
 	// launcher identity of the record).
 	DNAUnread bool
+
+	// TagsUnread reports that the tags the controller keeps for the steward could not be
+	// read. The tags in DNAAttributes are then only those of the DNA.
+	TagsUnread bool
 
 	// Live reports that the steward counts as online (service.StewardInfo.Live). Only
 	// cluster reconciliation sets and reads it.
@@ -70,6 +75,20 @@ type Filter struct {
 	RecordedTenants bool
 }
 
+// WithoutTagTerms returns f without its terms on the tags of a steward: Tags, and the "tags"
+// attribute, which is compared with the same merged list. hasTagTerms is false when f has
+// none.
+func (f Filter) WithoutTagTerms() (others Filter, hasTagTerms bool) {
+	_, byAttribute := f.DNAAttributes["tags"]
+	if !byAttribute && len(f.Tags) == 0 {
+		return f, false
+	}
+	f.Tags = nil
+	f.DNAAttributes = maps.Clone(f.DNAAttributes)
+	delete(f.DNAAttributes, "tags")
+	return f, true
+}
+
 // StewardResult is a device record returned by a fleet query.
 // Contains enough information for targeting decisions without a full DNA dump.
 type StewardResult struct {
@@ -85,6 +104,7 @@ type StewardResult struct {
 	RunningVersion string               // populated from the steward.version DNA attribute (Issue #2260)
 	Hidden         bool                 // operator-controlled fleet-view visibility flag (Issue #2918)
 	DNAUnread      bool                 // the stored DNA could not be read (StewardData.DNAUnread)
+	TagsUnread     bool                 // the controller's tags could not be read (StewardData.TagsUnread)
 }
 
 // Selection is the answer of a fleet query with the stewards it could not decide.
@@ -92,8 +112,9 @@ type Selection struct {
 	// Stewards match the filter.
 	Stewards []StewardResult
 	// Undecided stewards are in the IDs, the tenant scope and the status of the filter, but
-	// do not match it by what is known of them without their DNA, which could not be read
-	// (DNAUnread).
+	// do not match it by what is known of them: their DNA could not be read (DNAUnread), or
+	// they match every term of the filter but those on the tags, and their tags could not be
+	// read (TagsUnread).
 	Undecided []StewardResult
 }
 
@@ -104,7 +125,7 @@ type FleetQuery interface {
 	// Search returns the stewards that match the filter.
 	Search(ctx context.Context, filter Filter) ([]StewardResult, error)
 	// Resolve is Search for a caller that reports the stewards left out because their DNA
-	// could not be read.
+	// or their tags could not be read.
 	Resolve(ctx context.Context, filter Filter) (Selection, error)
 	Count(ctx context.Context, filter Filter) (int, error)
 }
