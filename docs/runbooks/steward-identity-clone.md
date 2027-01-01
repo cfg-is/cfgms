@@ -99,25 +99,28 @@ revoking. When the command reports `STEWARD_CERTIFICATES_NOT_FOUND`, wait first 
 machine has connected again. The rotation also archives the record, so approve its refresh afterwards.
 
 If step 2 or the approval fails, the controller binds the record to the previous machine
-again, and the identity is not moved unless that fails too. A failed step 2 revokes nothing.
-After a failed approval, certificates that were revoked stay revoked: the previous machine
-is refused and asks for a new one with its device key. Approve that request with
-`cfg steward refresh approve` when the refresh policy of the tenant queues it; for the policy
-`reject`, see [Rotate and revoke](#rotate-and-revoke). The message says whether the identity
-was moved back, whether the revocation ran and succeeded, and what could not be undone.
+again, and the identity is not moved unless that fails too. The message says what could not
+be undone. A failed step 2 revokes nothing. After a failed approval, certificates that were
+revoked stay revoked.
 
-Then look at the queued copy with `cfg steward clones list`:
+Look for `<pending-id>` in `cfg registration pending`. When it is listed with a steward ID
+of its own, repeat the move. When it is not listed, or is listed with `<steward-id>`, do not
+repeat the move, and bring the steward ID back to one machine:
 
-- It is listed: repeat the move. Do not repeat it when the message says that the queued
-  entry still names this steward, because the controller would take the repeat as a link,
-  and the queued machine could not claim the entry. Remove the entry instead, as below.
-- The message says that the queued entry still names this steward: remove the entry at once
-  with `cfg registration deny <pending-id>` and register that machine again. Another request
-  can have approved the entry. It is then not listed, a repeated move is refused, and the
-  deny still works until the machine claims the entry.
-- It is not listed, or the deny is refused because the entry was modified: another request
-  has decided on the entry, and the queued machine may have received a certificate for this
-  steward ID. Run `cfg steward rotate-credentials <steward-id>`, which revokes it.
+1. Run `cfg registration deny <pending-id>`. When it is refused, another request has decided
+   on the entry, or the entry has expired; go on with the next step.
+2. Run `cfg steward rotate-credentials <steward-id>`. When it succeeds, every certificate of
+   this steward ID is revoked, whichever machine holds it. When it reports
+   `STEWARD_CERTIFICATES_NOT_FOUND`, follow [Rotate and revoke](#rotate-and-revoke) before
+   you go on. The rotation does not reach a machine whose entry was approved under a steward
+   ID of its own: that machine is a separate steward.
+3. Only the machine that the record is bound to can now ask for a new certificate, with its
+   device key, and the request waits for your decision. Run `cfg steward refresh approve`
+   only when that machine is the one that should have the steward ID. Otherwise run
+   `cfg steward refresh reject`.
+4. Register the other machine with a new registration token when you want to manage it. When
+   it is the one that should have the steward ID and it is queued as a copy of this steward,
+   move the identity to its new entry.
 
 ## Permissions
 
