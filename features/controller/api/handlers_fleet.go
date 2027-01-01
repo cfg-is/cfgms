@@ -195,7 +195,7 @@ func (s *Server) handleResolveSelector(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	results, err := s.fleetQuery.Search(r.Context(), filter)
+	results, err := s.searchFleet(w, r, filter, "POST /api/v1/fleet/resolve")
 	if err != nil {
 		s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
@@ -213,6 +213,8 @@ func (s *Server) handleResolveSelector(w http.ResponseWriter, r *http.Request) {
 			TenantID: res.TenantID,
 			Status:   res.Status,
 			LastSeen: res.LastHeartbeat,
+
+			DNAUnreadable: res.DNAUnread,
 		}
 		applyLauncherIdentity(&info, res.DNAAttributes)
 		if len(res.DNAAttributes) > 0 {

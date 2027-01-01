@@ -125,6 +125,53 @@ up to 5 seconds and are then answered with `503`, the code `CHANGES_PAUSED` and
 `Retry-After` in seconds. Such a request was not carried out and can be sent again. A
 session stays valid; a logout that is answered this way has not ended it.
 
+<a id="undecided-stewards"></a>
+### Stewards a selector could not decide
+
+A fleet selector or filter such as `os:linux` is decided by the DNA of each steward. When
+the stored DNA of a steward cannot be read, and the steward does not match by what the
+controller knows of it without the DNA, it is left out of the result: it may or may not
+match. The response then has the header `X-Stewards-Undecided` with a JSON value:
+
+```
+X-Stewards-Undecided: {"count":2,"reason":"dna_unreadable","steward_ids":["steward-a","steward-b"]}
+```
+
+| Field | Meaning |
+|---|---|
+| `count` | Number of all the stewards left out for this reason that the caller may read |
+| `reason` | `dna_unreadable` |
+| `steward_ids` | Their IDs in sorted order, at most 50. The value is ASCII: other characters are JSON `\u` escapes |
+
+The header is absent when there is no such steward. It names only stewards the caller may
+read. A route that acts on the stewards does not name a `deregistered` or `revoked` one
+(see [Targets of an action](#action-targets)). The header can be there on a refusal too, for
+example when nothing matched. A steward in [`GET /api/v1/stewards`](#get-apiv1stewards)
+whose DNA cannot be read has `dna_unreadable: true`, so the list shows all of them, not only
+the 50 the header lists. A list without `q` or a filter parameter leaves some stewards out
+[by default](#steward-list-defaults).
+
+These routes send it: `GET /api/v1/stewards` with `q` or a filter parameter,
+`POST /api/v1/fleet/resolve`, `POST /api/v1/config/push`, `POST /api/v1/jobs`,
+`POST /api/v1/stewards/upgrade`, `POST /api/v1/runs/command`, `POST /api/v1/osquery/query`,
+`POST /api/v1/query`, `POST /api/v1/query/raw`, `POST /api/v1/operator-payload/sign/begin`,
+`POST /api/v1/operator-payload/library-run/envelope`, `POST /api/v1/rollout` and
+`GET /api/v1/rollout/{rollout_id}` of a rollout in progress.
+
+A script step and a `query_ring_health` step of a workflow send no header. They list the
+devices left out in their output as `undecided_devices`.
+
+What follows from unread DNA when a steward is targeted anyway, for example by its ID:
+
+- A library script with a parameter that takes its value from the DNA of the device
+  (a `dna_path` or an admin DNA binding) is refused for all devices of the step, and nothing
+  is queued, unless the run gives a value for that parameter.
+- A rolling batch job puts the steward in a batch of its own, because it can be in any
+  cluster.
+- The health counts of a rollout ring, and those of `query_ring_health`, count a steward
+  whose ring cannot be read when its latest upgrade to the version failed: as failed, or as
+  on-version when it reports that version now. They leave any other such steward out.
+
 ## Endpoints
 
 This is an integration/behavior guide, not a second exhaustive schema catalog.
@@ -222,6 +269,8 @@ List registered stewards. The returned set depends on the session's tenant scope
 
 - **Root-scoped session** (web account with `root_scope: true`, or mTLS admin bundle with empty tenant): a session subject to the tenant-crossing boundary (ADR-025) returns the root tenant's own stewards plus the stewards of every tenant covered by an active grant or break-glass crossing; stewards of other tenants are silently omitted, and `total` under pagination counts only the returned set. This applies to the `?q=` selector and filter parameters too. A root session not subject to the boundary (an unbound bootstrap certificate) returns stewards from all tenants.
 - **Tenant-scoped session** (web account with a `tenant_id`): returns only stewards in the session tenant's subtree — path-prefix inclusive, not exact-match. For example, a session scoped to `root/msp-a` sees stewards under `root/msp-a`, `root/msp-a/client-1`, etc.
+
+With `?q=` or a filter parameter, the response reports the stewards whose unread DNA left them out: see [Stewards a selector could not decide](#undecided-stewards).
 
 Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or `?q=name:web-01`). The selector grammar is defined in `features/controller/fleet/selector`; the forms a tenant path may take and how it is refused are in [Tenant-path scoping](../administration/cli-selectors.md#tenant-path-scoping).
 
@@ -709,6 +758,8 @@ Serialized request/response fields: [OpenAPI](openapi.yaml). Apply the behavior 
 
 Trigger an immediate fan-out of a configuration version to the stewards matched by `selector` within the configuration's tenant. Returns `202 Accepted` once the controller has tried to notify the matched stewards; it means that the push was accepted, not that every steward received it. Any controller node accepts the request.
 
+The response reports the stewards whose unread DNA left them out: see [Stewards a selector could not decide](#undecided-stewards).
+
 A `selector` field is **required** — there is no implicit "all" default. Use the literal string `"all"` to target every steward in `tenant_id`'s fleet; a deregistered or revoked steward is never a target and gets no delivery record (see [Targets of an action](#action-targets)). The fan-out is always scoped to `tenant_id` and the tenants below it: an admin pushing a tenant-A-labelled config with `"all"` reaches only stewards in tenant A's subtree, never other tenants'.
 
 A root caller subject to the tenant-crossing boundary also needs an active crossing for the tenant of each matched steward, whatever `tenant_id` the configuration carries (see [Tenant Scope](#tenant-scope)). When one matched steward needs a crossing the caller does not have, the whole push is refused with the tenant-crossing challenge: nothing is recorded and nothing is sent to any steward.
@@ -1092,6 +1143,8 @@ A library script runs only as a step of a workflow run: run it now or on a sched
 - When every matched steward is offline, the request is refused with `400` `NO_CONNECTED_TARGETS`; no run, job or queue entry is created.
 - `skip_offline` is not part of the signed envelope. `targets` still lists every steward the signature authorizes, the offline ones included, and the caller must be allowed to act on every matched steward, also one that is left out. The `operator_payload.dispatch` audit event names the signed targets and, when stewards were left out, how many in `skipped_offline_count`.
 
+**Unread DNA on `POST /api/v1/runs/command`.** The response reports the stewards whose unread DNA left them out: see [Stewards a selector could not decide](#undecided-stewards).
+
 #### GET /api/v1/runs
 
 Permission `steward:read-scripts`. Returns an array of runs, newest first. `limit` (default 50, clamped to 1-500; a value below 0 or above 1000 is refused with `400`) and `offset` (default 0) select the page; a page shorter than `limit` is the last one.
@@ -1151,6 +1204,8 @@ Every run now of a library script by a person carries that person's signature ov
   - `POST /api/v1/operator-payload/library-run/envelope` (operator certificate, no WebAuthn ceremony): `200` `{"data": {"envelope": {"content", "shell", "targets", "nonce", "expires_at"}}}`, the envelope the server would build, for a client that signs `operatorpayload.CanonicalBytes` of it locally with the person's operator X.509 signing certificate, as `cfg steward exec` signs an inline command. It needs `operator-payload:sign` and `workflow:execute` (checked as the execute's gate checks it: the permission and its assurance with the tenant's assurance policy; no tap) and stores nothing; the nonce is claimed once when the signature is used. A body that is not JSON is `400` `INVALID_JSON`.
 
   The script version resolves exactly as the execute resolves it, with the same refusals; `parameters` names only parameters the version declares, with literal values (`400` `INVALID_LIBRARY_RUN` otherwise, also for a `library_run` sent with `content` or `shell`, and on the envelope route for a body with no `library_run`); `execution_context` must be empty (`400` `INVALID_EXECUTION_CONTEXT`: a run now delivers none); a `library_run` needs `workflow:execute` (`403` `INSUFFICIENT_PERMISSIONS`); `503` `BINDINGS_UNAVAILABLE` when the admin DNA bindings cannot be read. The selector resolves into the signed `targets` among the devices of the run tenant only, as the run's step selects them: a person of a parent tenant who runs in a child (`?tenant=`) with `all` signs the child's devices, not the parent's. A selector that names a tenant is `400` `INVALID_SELECTOR`; one that matches no steward of the run tenant, or names with `id:` a device the run tenant does not hold, is `400` `NO_TARGETS_MATCHED`; the caller's tenant decision and the run tenant's target bound apply (`400` `BLAST_RADIUS_EXCEEDED`), and the server sets the nonce and an expiry 5 minutes ahead. A `sign/begin` that sends `shell` `library-script-run` itself is refused with `400` `RESERVED_SHELL`.
+
+  Both envelope routes report the stewards whose unread DNA left them out of the signed `targets`: see [Stewards a selector could not decide](#undecided-stewards).
 - **What the execute checks.** Before anything starts, the controller rebuilds the envelope from the run it is about to start (the resolved script version, the request's parameter inputs and the run tenant's admin DNA bindings now, with the request's `targets`, `nonce` and `expires_at`) and verifies the proof as the caller's: an X.509 certificate bound to the caller's account with the chain, payload-signing marker and revocation checks of the Signed Action Envelope, or a passkey registered to the caller's account; either way the account holds `operator-payload:sign`. The signed `targets` are held to the run tenant's maximum target count, the bound `POST /api/v1/runs` applies to its signed targets, for either proof (`400` `BLAST_RADIUS_EXCEEDED`, audited as a denied `operator_payload.dispatch`), and each must be a device of the run tenant the caller may act in (`400` `INVALID_RUN_SIGNATURE` otherwise, a device of another tenant or an unknown one). The nonce is single-use, claimed in the controller's durable configuration store.
 - **Refusals.** `400` `RUN_SIGNATURE_REQUIRED` (a person's request without one); `400` `INVALID_RUN_SIGNATURE` (malformed: `expires_at` not RFC3339, no `targets` or `nonce`, a non-empty `execution_context`, not exactly one proof; or a signed target that is not a device of the run tenant); `400` `RUN_SIGNATURE_EXPIRED` (expired, or valid for more than 5 minutes from now); `400` `RUN_SIGNATURE_NOT_VERIFIED` (the proof is not the caller's signature over this run: another person's credential, or a changed script version, parameter value, admin DNA binding, target list, nonce or expiry); `400` `BLAST_RADIUS_EXCEEDED` (more signed targets than the run tenant allows); `403` `RUN_SIGNATURE_NOT_ALLOWED` (see above); `409` `RUN_SIGNATURE_NONCE_USED` (the nonce was already used); `503` `BINDINGS_UNAVAILABLE` when the bindings cannot be read, and `503` `SERVICE_UNAVAILABLE` when the nonce claim, the signed targets' check or the verification cannot be made. Every answer is `{"error", "code"}`, and nothing starts on a refusal.
 
@@ -1266,6 +1321,8 @@ The response is `202` with the ID the job is polled under:
 
 The job runs after the response is sent; read its progress with `GET /api/v1/jobs/{id}`. A deregistered or revoked steward is never a target and is not in `target_count` (see [Targets of an action](#action-targets)). Every other matched steward must be in a tenant the caller may write to; a request that matches a steward outside that scope is refused whole.
 
+The response reports the stewards whose unread DNA left them out: see [Stewards a selector could not decide](#undecided-stewards).
+
 | Status | Code | Meaning |
 |--------|------|---------|
 | 401 | `AUTHENTICATION_REQUIRED` | No authenticated principal, or a machine credential with no tenant |
@@ -1332,7 +1389,7 @@ What an action does:
 
 <a id="action-targets"></a>**Targets of an action.** A fleet selector matches stewards of every status. A route that acts on the matched stewards leaves out the `deregistered` and the `revoked` ones, because neither can ever receive the action: they are not authorized, counted, signed, recorded or sent to. This applies to `POST /api/v1/operator-payload/sign/begin`, `POST /api/v1/runs/command`, `POST /api/v1/jobs`, `POST /api/v1/osquery/query`, `POST /api/v1/config/push`, `POST /api/v1/stewards/upgrade` and to a script step of a workflow. A steward in any other status, `lost` included, stays a target. A selector that matches only deregistered or revoked stewards, also `id:<steward id>`, gets the answer the route gives for a selector that matches no steward. A script step that names a deregistered or revoked device by ID in its run input `targets`, or in the `devices` of a published or restricted step, is refused whole and queues nothing.
 
-`POST /api/v1/fleet/resolve` is a read: it returns the deregistered and revoked stewards too, each with its `status`. A client that uses it to preview an action leaves them out itself.
+`POST /api/v1/fleet/resolve` is a read: it returns the deregistered and revoked stewards too, each with its `status`. A client that uses it to preview an action leaves them out itself. The response reports the stewards whose unread DNA left them out: see [Stewards a selector could not decide](#undecided-stewards).
 
 #### GET /api/v1/osquery/catalog
 
@@ -1361,6 +1418,7 @@ responding. A steward has 10 seconds to answer. In a cluster, a steward that is 
 One node answers at most 8 live requests at a time, with those of `POST /api/v1/query` and `POST /api/v1/query/raw`; one more of this route gets 503 `LIVE_QUERY_BUSY` and reaches no steward.
 The number of stewards in one request has no limit, but the rows of all of them together have one: 32 MiB, and 8 MiB for one steward.
 After dispatch the controller records an audit event with the catalog id and the targeted stewards.
+The response reports the stewards whose unread DNA left them out: see [Stewards a selector could not decide](#undecided-stewards).
 
 **Required permission:** `osquery:execute`  
 **Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
@@ -1495,7 +1553,7 @@ request
 | `selector` | Fleet selector, scoped to tenants as for `POST /api/v1/osquery/query` |
 | `devices` | Steward ids, at most 10000. Give either `selector` or `devices` |
 
-The body has at most 1 MiB and no other field. Deregistered and revoked stewards are left out.
+The body has at most 1 MiB and no other field. Deregistered and revoked stewards are left out. With `selector`, the response reports the stewards whose unread DNA left them out: see [Stewards a selector could not decide](#undecided-stewards).
 
 | Operator | A row passes when |
 |----------|-------------------|
@@ -5662,6 +5720,8 @@ While the setting is off, a rollout credential is refused on `POST /api/v1/rollo
 #### Start a rollout
 
 `POST /api/v1/rollout` with `{ "target_version": "v1.2.3", "tenant_id": "acme-corp" }` starts a ring-by-ring rollout and returns `202` with `{ "rollout_id": "...", "status": "in_progress" }`. A steward belongs to a ring through its `deployment_ring` DNA attribute.
+
+The response reports the stewards whose unread DNA left them out: see [Stewards a selector could not decide](#undecided-stewards).
 
 `target_version` is required: a missing or empty value is refused with `400` `MISSING_FIELDS`. It must match `^v\d+\.\d+\.\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$`, for example `v1.2.3` or `v1.2.3-rc1`; any other value, including one without the leading `v`, is refused with `400` `INVALID_VERSION`.
 

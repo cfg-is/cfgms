@@ -190,7 +190,7 @@ func (s *Server) respondConfigPushSelectorError(w http.ResponseWriter, rerr *sel
 // failure and returns ok=false when the search fails or one steward is refused: the
 // push is refused as a whole, never narrowed to the stewards the caller may reach.
 func (s *Server) resolveConfigPushTargets(w http.ResponseWriter, r *http.Request, filter fleet.Filter, safeSelector string) ([]*service.StewardInfo, bool) {
-	results, err := s.fleetQuery.Search(r.Context(), filter)
+	results, err := s.searchFleetForAction(w, r, filter, "POST /api/v1/config/push")
 	if err != nil {
 		s.logger.Error("Fleet query failed during config push", "error", logging.SanitizeLogValue(err.Error()), "selector", safeSelector)
 		s.respondError(w, http.StatusInternalServerError, "fleet query failed")

@@ -58,6 +58,11 @@ func (f ringHealthFailingFleet) Search(ctx context.Context, filter fleet.Filter)
 	return f.FleetQuery.Search(ctx, filter)
 }
 
+func (f ringHealthFailingFleet) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := f.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
+}
+
 // runAuditedRollout starts a rollout as tenantID's principal and waits for its terminal
 // state, returning the rollout id.
 func runAuditedRollout(t *testing.T, server *Server, store *testRolloutStore, tenantID string) string {

@@ -160,7 +160,7 @@ func (s *Server) handleListStewards(w http.ResponseWriter, r *http.Request) {
 	// A filtered list returns every status and ignores the include_* params.
 	if !isEmptyFilter(filter) {
 		s.scopeFilterToTenantSubtree(r.Context(), &filter, tenantID)
-		results, err := s.fleetQuery.Search(r.Context(), filter)
+		results, err := s.searchFleet(w, r, filter, "GET /api/v1/stewards")
 		if err != nil {
 			s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(err.Error()))
 			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
@@ -191,9 +191,9 @@ func (s *Server) listStewardsBySelector(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	results, searchErr := s.fleetQuery.Search(r.Context(), selectorFilter)
+	results, searchErr := s.searchFleet(w, r, selectorFilter, "GET /api/v1/stewards")
 	if searchErr != nil {
-		s.logger.Error("Fleet query failed", "error", searchErr)
+		s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(searchErr.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
 		return
 	}
@@ -266,6 +266,8 @@ func fleetResultInfo(res fleet.StewardResult) StewardInfo {
 		Status:   res.Status,
 		LastSeen: res.LastHeartbeat,
 		Version:  res.DNAAttributes["steward.version"],
+
+		DNAUnreadable: res.DNAUnread,
 	}
 	applyLauncherIdentity(&info, res.DNAAttributes)
 	if len(res.DNAAttributes) > 0 {
@@ -404,6 +406,7 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 		ConnectedAt:     steward.LastHeartbeat,
 		Metrics:         steward.Metrics,
 		Hidden:          steward.Hidden,
+		DNAUnreadable:   steward.DNAUnread(),
 		LauncherVersion: steward.LauncherVersion,
 		LauncherSHA256:  steward.LauncherSHA256,
 
