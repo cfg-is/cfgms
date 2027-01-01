@@ -15,6 +15,8 @@ import (
 // An apply goes on when its client is disconnected. The client that replaces it on
 // the same host waits for that apply; the client of another steward does not.
 func TestConfigApply_NextClientOfTheHostWaitsForTheApplyInProgress(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	newClient := func(dir string) *TransportClient {
 		c, err := NewTransportClient(&TransportConfig{
 			ControllerURL: "127.0.0.1:1", CertStoreDir: dir, Logger: logging.NewNoopLogger(),
