@@ -5986,10 +5986,11 @@ Workflow publication is a passkey ceremony over a web session. `cfg workflow pub
 
 Read-only view of the Hyper-V cluster topology derived on demand from steward DNA
 fragments. **This API is eventually consistent**: it reflects whatever `cluster:<name>`
-DNA fragments were last published by each steward's `DNARefreshLoop` ticker (default
-30 minutes, configurable via `DNARefreshInterval`). A cluster topology change — a new
-member node, a role ownership transfer — can take up to one refresh interval to appear
-in these endpoints. This is acceptable because no safety-critical behavior (no-duplicate-VM
+DNA fragments each steward last sent. A steward reads them with each convergence run
+(`steward.converge_interval`, default 30 minutes) and sends them at the end of the run when
+they changed. A cluster topology change — a new member node, a role ownership transfer —
+can take one convergence interval, plus the run and the reads after it, to appear in these
+endpoints. No safety decision may depend on them. This is acceptable because no safety-critical behavior (no-duplicate-VM
 enforcement, owner-gated lifecycle actions) depends on this registry; those operations gate
 off live PowerShell queries on every convergence tick, not off this read API.
 
