@@ -142,7 +142,7 @@ func TestPublicationStateOf_NestedCalledNotVerified(t *testing.T) {
 // A called version whose publication could not be checked (its signer's revocation
 // record could not be read) is unavailable, not called_not_verified, both in the bound
 // walk and among the called workflows of a version that does not bind them; the walk
-// still refuses as before.
+// still refuses, and a publication binds no older version in its place.
 func TestPublicationStateOf_CalledCheckUnavailable(t *testing.T) {
 	w := newBindingWorld(t)
 	w.put(t, "leaf", "1.0.0", "leaf-signer")
@@ -168,13 +168,28 @@ func TestPublicationStateOf_CalledCheckUnavailable(t *testing.T) {
 	assert.Empty(t, got.PublishFirst)
 	err := VerifyBoundWorkflows(context.Background(), approvalTestTenant, top, lookup)
 	assert.ErrorIs(t, err, ErrBoundWorkflowNotVerified, "the walk still refuses with the sentinel callers match")
-	assert.NotErrorIs(t, err, ErrBoundWorkflowsUnavailable)
+	assert.ErrorIs(t, err, ErrBoundWorkflowsUnavailable, "and says that the check could not be made")
 
 	got = PublicationStateOf(context.Background(), approvalTestTenant, legacy, lookup)
 	require.NotNil(t, got)
 	assert.Equal(t, PublicationReasonUnavailable, got.Reason, "whether leaf has a version that verifies is not known")
 	_, err = UnpublishedCalls(context.Background(), approvalTestTenant, legacy, lookup)
 	assert.ErrorIs(t, err, ErrBoundWorkflowsUnavailable)
+
+	w.put(t, "leaf", "2.0.0", "leaf-signer")
+	unchecked := lookup.Verify
+	lookup.Verify = func(ctx context.Context, tenantID string, vw *VersionedWorkflow) error {
+		if vw.Name == "leaf" && vw.Version == "1.0.0" {
+			return w.verify(ctx, tenantID, vw)
+		}
+		return unchecked(ctx, tenantID, vw)
+	}
+	_, err = ResolveWorkflowBindings(context.Background(), approvalTestTenant, top, lookup)
+	var notChecked *UncheckedVersionError
+	require.ErrorAs(t, err, &notChecked)
+	assert.Equal(t, "leaf 2.0.0", notChecked.Name+" "+notChecked.Version)
+	assert.ErrorIs(t, err, ErrPublicationCheckUnavailable, "1.0.0 verifies, but whether 2.0.0 does is not known")
+	assert.NotErrorIs(t, err, ErrWorkflowReferenceUnresolved)
 }
 
 func TestPublicationStateOf_RevokedAndNotVerified(t *testing.T) {
