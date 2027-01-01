@@ -184,6 +184,11 @@ What follows from unread DNA when a steward is targeted anyway, for example by i
   whose ring cannot be read when its latest upgrade to the version failed: as failed, or as
   on-version when it reports that version now. They leave any other such steward out.
 
+What follows from unread tags when a steward is targeted anyway: a library script with a
+parameter whose value depends on the DNA path `tags` is also refused for all devices of the
+step, and nothing is queued, unless the run gives a value for that parameter. See
+[Library script parameters](../modules/script-module.md#library-script-parameters).
+
 ## Endpoints
 
 This is an integration/behavior guide, not a second exhaustive schema catalog.

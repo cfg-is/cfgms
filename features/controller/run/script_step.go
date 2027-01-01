@@ -226,7 +226,8 @@ func (s *ScriptStep) personRunFor(deviceID string) *scriptmodule.PersonRunSignat
 func resolveDeviceParams(devices []fleet.StewardResult, scriptMeta *scriptmodule.ScriptMetadata, paramPlatformBindings, runtimeParams map[string]string) (map[string]map[string]string, error) {
 	resolvedByDevice := make(map[string]map[string]string, len(devices))
 	for _, device := range devices {
-		resolved, err := scriptmodule.ResolveDeviceParams(scriptMeta, paramPlatformBindings, runtimeParams, device.DNAAttributes, device.DNAUnread)
+		resolved, err := scriptmodule.ResolveDeviceParams(scriptMeta, paramPlatformBindings, runtimeParams,
+			scriptmodule.DeviceDNA{Attributes: device.DNAAttributes, Unread: device.DNAUnread, TagsUnread: device.TagsUnread})
 		if err != nil {
 			return nil, fmt.Errorf("synthesize script run: resolve params for device %s: %w", device.ID, err)
 		}
