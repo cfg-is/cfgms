@@ -60,7 +60,7 @@ func presenceGatedIDs(t *testing.T) []string {
 // permissionAssurance, so a new presence-gated permission is covered automatically.
 func TestRequirePermission_PresenceBrowserTap_EveryPresenceGatedPermission(t *testing.T) {
 	const path = "/api/v1/test/presence-action"
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeAdminTestCert(t, true)
 
 	for _, id := range presenceGatedIDs(t) {
 		parts := strings.SplitN(id, ":", 2)
@@ -158,7 +158,7 @@ func ioNopCloser(s string) io.ReadCloser { return io.NopCloser(bytes.NewReader([
 func TestRequirePermission_PresenceTap_EscapedPathSegment(t *testing.T) {
 	const base = "/api/v1/test/presence-action/"
 	withPresencePermission(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeAdminTestCert(t, true)
 
 	present := func(s *Server, resource, action, token, target string) *httptest.ResponseRecorder {
 		req := requestWithTLSCert(http.MethodPost, target, adminCert)

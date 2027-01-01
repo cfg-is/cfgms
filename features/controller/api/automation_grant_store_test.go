@@ -19,11 +19,10 @@ import (
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
-// newGrantSecretStore opens a real SOPS secret store on the paths in the
-// environment; calling it twice yields two independent instances over one store.
-func newGrantSecretStore(t *testing.T) secretsif.SecretStore {
+// newGrantSecretStore opens a real SOPS secret store below cfg.DataDir; calling it
+// twice with one cfg yields two independent instances over one store.
+func newGrantSecretStore(t *testing.T, cfg *config.Config) secretsif.SecretStore {
 	t.Helper()
-	cfg := config.DefaultConfig()
 	cfg.ExternalURL = "https://localhost:8080"
 	s, err := NewSecretStore(cfg)
 	require.NoError(t, err)
@@ -34,13 +33,14 @@ func newGrantSecretStore(t *testing.T) secretsif.SecretStore {
 // newGrantStores returns two stores over the same durable config and secret storage.
 func newGrantStores(t *testing.T) (*AutomationGrantStore, *AutomationGrantStore, string) {
 	t.Helper()
-	setTestSecretsEnv(t)
+	cfg := testConfig(t)
+	cfg.ExternalURL = "https://localhost:8080"
 	sm := pkgtesting.SetupTestStorage(t)
-	a, err := NewAutomationGrantStore(sm.GetConfigStore(), newGrantSecretStore(t))
+	a, err := NewAutomationGrantStore(sm.GetConfigStore(), newGrantSecretStore(t, cfg))
 	require.NoError(t, err)
-	b, err := NewAutomationGrantStore(sm.GetConfigStore(), newGrantSecretStore(t))
+	b, err := NewAutomationGrantStore(sm.GetConfigStore(), newGrantSecretStore(t, cfg))
 	require.NoError(t, err)
-	return a, b, os.Getenv("CFGMS_SECRETS_REPO_PATH")
+	return a, b, filepath.Join(cfg.DataDir, "secrets")
 }
 
 func TestAutomationGrant_CreateGetAndCredential(t *testing.T) {

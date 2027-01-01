@@ -59,15 +59,14 @@ func newClusterRotationManager(t *testing.T, shared bool) *cert.Manager {
 	return build(true)
 }
 
-func adminCertRequest(t *testing.T, m *cert.Manager) *http.Request {
+func adminCertRequest(t *testing.T, server *Server, m *cert.Manager) *http.Request {
 	t.Helper()
-	issued, err := m.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, m, &cert.ClientCertConfig{
 		CommonName: "operator-admin", Organization: "CFGMS", ValidityDays: 1, TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, server, x509Cert)
 	req := httptest.NewRequest("POST", "/api/v1/certificates/signing/rotate", nil)
 	req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{x509Cert}}
 	return req
@@ -77,7 +76,7 @@ func TestHandleRotateSigningCert_ClusterAuditsRotation(t *testing.T) {
 	m := newClusterRotationManager(t, true)
 	server, _, auditMgr := setupRotationTestServerWith(t, m)
 
-	req := adminCertRequest(t, m)
+	req := adminCertRequest(t, server, m)
 	rec := httptest.NewRecorder()
 	server.router.ServeHTTP(rec, req)
 	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
@@ -108,7 +107,7 @@ func TestHandleRotateSigningCert_LegacyLocalReturns409MigrationPending(t *testin
 	server, _, auditMgr := setupRotationTestServerWith(t, m)
 
 	rec := httptest.NewRecorder()
-	server.router.ServeHTTP(rec, adminCertRequest(t, m))
+	server.router.ServeHTTP(rec, adminCertRequest(t, server, m))
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
 	var errResp ErrorResponse
 	require.NoError(t, json.NewDecoder(rec.Body).Decode(&errResp))
