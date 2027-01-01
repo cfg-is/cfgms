@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -247,12 +248,10 @@ func TestFleetQuery_SoftwareOfARefusedTenantKeepsItsSource(t *testing.T) {
 	require.NoError(t, err)
 	release()
 	assert.Equal(t, stewardosquery.FactMixed, answer.Source, "all devices of the question count")
-	for _, d := range answer.Devices {
-		if d.DeviceID == "x-gone" {
-			assert.Equal(t, stewardosquery.DeviceRefused, d.Outcome)
-			assert.Equal(t, stewardosquery.FactLive, d.Source)
-		}
-	}
+	at := slices.IndexFunc(answer.Devices, func(d stewardosquery.DeviceAnswer) bool { return d.DeviceID == "x-gone" })
+	require.GreaterOrEqual(t, at, 0, "a refused device has an entry")
+	assert.Equal(t, stewardosquery.DeviceRefused, answer.Devices[at].Outcome)
+	assert.Equal(t, stewardosquery.FactLive, answer.Devices[at].Source)
 }
 
 func TestFleetQuery_KindsListTheSoftwarePlatforms(t *testing.T) {

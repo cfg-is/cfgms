@@ -18,8 +18,10 @@ import (
 // every config-store consumer starts unwired.
 func newBareAPIServer(t *testing.T) *api.Server {
 	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.DataDir = t.TempDir() // the default is a relative path
 	srv, err := api.New(
-		config.DefaultConfig(),
+		cfg,
 		logging.NewNoopLogger(),
 		nil, nil, nil, nil, nil, nil, nil, nil, nil, nil,
 		"",
@@ -40,6 +42,7 @@ func newBareAPIServer(t *testing.T) *api.Server {
 // config store into the API server's role-config, privilege, hyperv profile
 // (Issue #3785) and script approval (Issue #5839) consumers.
 func TestWireConfigStoreConsumers(t *testing.T) {
+	t.Parallel()
 	t.Run("nil store wires nothing", func(t *testing.T) {
 		srv := newBareAPIServer(t)
 
@@ -54,8 +57,10 @@ func TestWireConfigStoreConsumers(t *testing.T) {
 	})
 
 	t.Run("durable store wires all four consumers", func(t *testing.T) {
+		shared, _ := sharedServer(t, plainShape)
 		srv := newBareAPIServer(t)
-		cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
+		// Wiring only hands the store on, so the shared controller's serves.
+		cs := shared.storageManager.GetConfigStore()
 		require.NotNil(t, cs)
 
 		require.NoError(t, wireHTTPConfigNamespaceStores(srv, cs))

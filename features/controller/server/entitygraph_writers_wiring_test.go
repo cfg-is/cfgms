@@ -75,7 +75,7 @@ func newWiredEntityGraphTestServer(t *testing.T, logger logging.Logger) *Server 
 		Storage: createTestStorageConfig(t, tempDir, "eg-writers-wiring"),
 	}
 
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
@@ -124,7 +124,7 @@ func newStartableWiredEntityGraphTestServer(t *testing.T, logger logging.Logger)
 	// enabled, matching test/integration/controller/health_routes_test.go.
 	initializeControllerForTest(t, "eg-writers-startable-wiring", root, cfg)
 
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	require.NotNil(t, srv.httpServer, "New must build the API server")
@@ -176,8 +176,7 @@ func reportWiringEntity(t *testing.T, p eginterfaces.EntityGraphProvider, subjec
 // standalone-invokable-only.
 func TestServer_New_ConstructsTenantSyncAndCorrelatorWriters(t *testing.T) {
 	t.Parallel()
-	srv := newWiredEntityGraphTestServer(t, logging.NewNoopLogger())
-
+	srv, _ := sharedServer(t, transportShape)
 	require.NotNil(t, srv.egTenantSyncWriter, "tenantsync writer must be constructed at startup (Issue #4413)")
 	require.NotNil(t, srv.egCorrelatorWriter, "correlator writer must be constructed at startup (Issue #4413)")
 }
@@ -382,8 +381,7 @@ func TestEntityGraphPeriodicSweeper_StopExitsGoroutine(t *testing.T) {
 // database.
 func TestServer_New_BuildsClusterSingletonLeasesForBothSweeps(t *testing.T) {
 	t.Parallel()
-	srv := newWiredEntityGraphTestServer(t, logging.NewNoopLogger())
-
+	srv, _ := sharedServer(t, transportShape)
 	assert.Equal(t, "entitygraph-tenantsync", srv.egTenantSyncLeaseJob.Name,
 		"the tenant-sync sweep must contend under its own lease name")
 	assert.Equal(t, "entitygraph-correlator", srv.egCorrelatorLeaseJob.Name,
@@ -396,6 +394,7 @@ func TestServer_New_BuildsClusterSingletonLeasesForBothSweeps(t *testing.T) {
 // actually the one the running sweeper gates on — not dropped on the floor
 // between New() and Start().
 func TestServer_Start_SweepersCarryTheirLeaseJob(t *testing.T) {
+	t.Parallel()
 	srv := newStartableWiredEntityGraphTestServer(t, logging.NewNoopLogger())
 	require.NoError(t, srv.Start())
 

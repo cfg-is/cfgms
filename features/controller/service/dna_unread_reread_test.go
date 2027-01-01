@@ -35,12 +35,12 @@ func TestDNAUnread_TransientReadFaultEndsWithoutADNASync(t *testing.T) {
 
 	_, err := cfgSvc.GetConfiguration(ctx, req)
 	require.Error(t, err, "the stored DNA cannot be read yet")
-	_, err = svc.StewardMatchesSelector(ctx, "cluster-member", "platform:linux")
+	_, err = svc.StewardMatchesSelector(ctx, "tenant-cm", "cluster-member", "platform:linux")
 	require.Error(t, err, "role selection fails while the stored DNA cannot be read")
 
 	restore()
 
-	matches, err := svc.StewardMatchesSelector(ctx, "cluster-member", "platform:linux")
+	matches, err := svc.StewardMatchesSelector(ctx, "tenant-cm", "cluster-member", "platform:linux")
 	require.NoError(t, err, "role selection reads the stored DNA again")
 	assert.True(t, matches, "the selector sees the stored DNA")
 	got, err := cfgSvc.GetConfiguration(ctx, req)
