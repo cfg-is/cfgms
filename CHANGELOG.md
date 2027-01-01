@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Triggers page of the web console (Epic #6490), `/workflows/triggers`, lists every trigger of
+  your tenant, also those of library scripts, with the actions of a workflow's Schedule tab: claim,
+  edit, enable, disable, run and delete.
+- An active trigger whose pinned workflow or script version was deleted is marked `cannot_run`
+  before it fires (Epic #6490), in `cfg workflow trigger list`, the web console and the API;
+  `cfg workflow trigger show`, the web console and the API say why. `?attention=cannot_run` and `any`
+  list it. A pinned version that cannot be read is not marked, and a fire then says
+  `authorization_unavailable`, not `version_not_found`.
+- An active trigger whose schedule is off (`schedule.enabled` false) is marked `schedule_off` in the
+  API, `cfg workflow trigger list` and `show`, and the web console (Epic #6490). The web console's
+  trigger form ("Schedule is on") and `cfg workflow trigger set --schedule-enabled` turn it on.
+- A scheduled start that is refused with `authorization_unavailable`, because a check could not be
+  made, no longer counts as a failed start for a trigger's `error_handling` (Epic #6490), so a store
+  that cannot be read when the trigger's owner or pinned version is read does not stop a schedule.
 - A steward that registered but never opened its control connection says so (Epic #7531):
   `cfg steward list`, `cfg steward status`, the web console and the API show it as never connected,
   with the time it registered and how long it has waited. While HTTPS reaches the controller, the
