@@ -33,10 +33,11 @@ import (
 // The run manager of a single-node controller encrypts the command text of a run
 // with a key from the secret store the server passes it, and reads it back.
 func TestInitializeRunManager_SingleNodeEncryptsTheCommandText(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "business.db")
-	cfg := &config.Config{Storage: &config.StorageConfig{
+	cfg := &config.Config{DataDir: dir, Storage: &config.StorageConfig{
 		Provider: "flatfile", SQLitePath: path, FlatfileRoot: filepath.Join(dir, "flatfile"),
 	}}
 	// How New builds the secret store it hands to the run manager.
@@ -98,8 +99,8 @@ func createGoldenRun(t *testing.T, dsn string) {
 // A started single-node controller opens an encrypted command text through the run
 // manager New builds.
 func TestServer_RunManagerOpensAnEncryptedCommandText(t *testing.T) {
+	t.Parallel()
 	ctx := context.Background()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	cfg := relayWiringConfig(t)
 	srv, _ := relayWiringStart(t, cfg)
 	createGoldenKey(t, srv.routerSecretStore)
@@ -118,7 +119,6 @@ const goldenTriggerConfig = `{"cfgms_sealed_trigger_config":{"v":1,"kid":"3287bd
 // manager New builds.
 func TestServer_TriggerManagerOpensAnEncryptedConfiguration(t *testing.T) {
 	ctx := context.Background()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	srv, _ := relayWiringStart(t, relayWiringConfig(t))
 	createGoldenKey(t, srv.routerSecretStore)
 	require.NoError(t, srv.storageManager.GetTriggerStore().StoreTrigger(ctx, &business.TriggerRecord{
@@ -163,7 +163,6 @@ func steadyConversionLoops() int {
 // background conversion.
 func TestServer_TriggerConfigurationIsStoredEncrypted(t *testing.T) {
 	const value = "trigger-store-wiring-value"
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	loops := steadyConversionLoops()
 	cfg := relayWiringConfig(t)
 	record := func(id string) *business.TriggerRecord {
@@ -217,9 +216,8 @@ func TestServer_TriggerConfigurationIsStoredEncrypted(t *testing.T) {
 // construction fails.
 func TestServer_TriggerConversionEndsWithoutAStart(t *testing.T) {
 	useFileLog(t, t.TempDir(), t.TempDir())
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	loops := steadyConversionLoops()
-	srv, err := New(relayWiringConfig(t), logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, relayWiringConfig(t), logging.NewNoopLogger())
 	require.NoError(t, err)
 	stopped := false
 	t.Cleanup(func() {
@@ -258,7 +256,6 @@ func TestServer_TriggerConversionEndsWithoutAStart(t *testing.T) {
 func TestServer_StoredExecutionLosesTheRunSignature(t *testing.T) {
 	const value = "execution-cleanup-wiring-value"
 	ctx := context.Background()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	loops := steadyConversionLoops()
 	cfg := relayWiringConfig(t)
 	before, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
@@ -294,7 +291,6 @@ func TestServer_StoredExecutionLosesTheRunSignature(t *testing.T) {
 func TestServer_PendingSignatureRecordFollowsTheAtRestRule(t *testing.T) {
 	const value = "pending-record-wiring-value"
 	ctx := context.Background()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	loops := steadyConversionLoops()
 	cfg := relayWiringConfig(t)
 	before, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
@@ -331,11 +327,10 @@ func TestInitializeRunManager_OpensAnEncryptedCommandText(t *testing.T) {
 	ctx := context.Background()
 	newConfig := func(t *testing.T) (*config.Config, secretsif.SecretStore) {
 		dir := t.TempDir()
-		cfg := &config.Config{Storage: &config.StorageConfig{
+		// A data directory of its own holds the secret store: this test fixes the sealing key.
+		cfg := &config.Config{DataDir: dir, Storage: &config.StorageConfig{
 			Provider: "flatfile", SQLitePath: filepath.Join(dir, "business.db"), FlatfileRoot: filepath.Join(dir, "flatfile"),
 		}}
-		// A secret store of its own: this test fixes the sealing key.
-		t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(dir, "secrets"))
 		// How New builds the secret store it hands to the run manager.
 		secrets, err := api.NewSecretStore(cfg)
 		require.NoError(t, err)

@@ -432,7 +432,7 @@ Example:
 
 func init() {
 	workflowTriggerListCmd.Flags().StringVar(&workflowTriggerAttention, "attention", "",
-		"Only triggers that need attention: owner_unknown, not_pinned, stopped, cannot_run or any")
+		"Only triggers that need attention: owner_unknown, not_pinned, stopped, schedule_off, cannot_run or any")
 	for _, c := range []*cobra.Command{workflowTriggerClaimCmd, workflowTriggerSetCmd, workflowTriggerRunCmd} {
 		addWorkflowTriggerConnectionFlags(c)
 		addWorkflowTriggerTenantFlag(c)

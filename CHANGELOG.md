@@ -100,6 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a justification, and automation can do none of them. The question route below enforces the fact
   kinds of a set. `cfg query-set kinds` and
   `GET /api/v1/rbac/query-sets/kinds` also list the risky tables with their reasons.
+  The web console manages the sets on the page `/query-sets`, and the Roles tab of Accounts shows
+  and changes the set and question limit of a role.
 - Query limits. A role has a limit on the questions one holder may ask in a minute
   (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
   `PUT /api/v1/rbac/roles/{id}/query-limit` or `cfg role set-query-limit`: a presence tap, a

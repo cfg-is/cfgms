@@ -745,8 +745,16 @@ func TestSoftwareAuthenticatorEnforcement_PublicationWhileTheRootIsUnresolved(t 
 	assert.ErrorIs(t, err, workflow.ErrPublicationInvalid)
 	assert.ErrorIs(t, err, workflow.ErrPublicationCheckUnavailable)
 	_, err = f.server.publishedContentHash(context.Background(), enfTenant, soft)
-	assert.ErrorIs(t, err, errPinnedVersionUnreadable, "a trigger's fire says the check could not be made")
+	assert.ErrorIs(t, err, errPinnedVersionUnreadable, "which a trigger's fire refuses as authorization_unavailable")
 	assert.NoError(t, verify(hw))
+	changed := *hw.Publication
+	changed.Signature = soft.Publication.Signature
+	hw.Publication = &changed
+	assert.NotErrorIs(t, verify(hw), workflow.ErrPublicationCheckUnavailable, "a wrong signature of another credential is a finding")
+	assert.ErrorIs(t, verify(hw), workflow.ErrPublicationInvalid)
+	enfFlagCleared.off(t, f)
+	assert.NotErrorIs(t, verify(soft), workflow.ErrPublicationCheckUnavailable, "whatever the root is, the account may not use it")
+	assert.ErrorIs(t, verify(soft), workflow.ErrPublicationInvalid)
 
 	g := newEnfFixture(t, true, true)
 	soft, ok = g.publish(t, true, "1.0.0")

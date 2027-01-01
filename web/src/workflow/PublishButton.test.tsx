@@ -256,6 +256,15 @@ describe('PublishButton', () => {
     expect(onPublished).not.toHaveBeenCalled()
   })
 
+  it('says that a called workflow could not be checked, and never prompts', async () => {
+    beginStatus = 503
+    beginCode = 'WORKFLOW_REFERENCE_UNCHECKED'
+    view()
+    fireEvent.click(screen.getByTestId('builder-publish'))
+    expect(await screen.findByTestId('publish-error')).toHaveTextContent(/could not check the publication of a workflow this one calls\. Try again shortly/i)
+    expect(credentialsGet).not.toHaveBeenCalled()
+  })
+
   it('shows no chip for an unpublished version', () => {
     view()
     expect(screen.queryByTestId('publish-chip')).toBeNull()

@@ -31,6 +31,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
@@ -200,10 +201,11 @@ func (s *Server) rootScopeReach(ctx context.Context, acct *account, tenantID str
 // publicationSigner adapts the signer's account record to workflow.PublicationSigner.
 type publicationSigner struct {
 	s    *Server
-	acct *account
-	// unread is why credentials of the account were left out of acct although the policy may
-	// permit them (permittedAccountView: the root tenant could not be resolved); nil else.
-	unread error
+	acct *account // permittedAccountView of held
+	held *account // the account as stored
+	// undecided is why it could not be decided whether held's software credentials are
+	// permitted, so that acct lacks them (the root tenant could not be resolved); nil else.
+	undecided error
 }
 
 func (p publicationSigner) VerifyAssertion(envelope operatorpayload.Envelope, pub *workflow.Publication) error {
@@ -211,10 +213,23 @@ func (p publicationSigner) VerifyAssertion(envelope operatorpayload.Envelope, pu
 	if err != nil {
 		return err
 	}
-	if _, err = p.s.VerifyAssertion(p.acct, envelope, proof); err != nil && p.unread != nil {
-		return fmt.Errorf("%w: %w: %w", workflow.ErrPublicationCheckUnavailable, p.unread, err)
+	if _, err = p.s.VerifyAssertion(p.acct, envelope, proof); err != nil && p.credentialUndecided(proof.CredentialID) {
+		return fmt.Errorf("%w: %w: %w", workflow.ErrPublicationCheckUnavailable, p.undecided, err)
 	}
 	return err
+}
+
+// credentialUndecided reports whether the assertion failed for a credential that acct lacks
+// only because the root tenant could not be resolved: the credential id of held is a software
+// one, which held's flag and its tenant's listing permit. For any other credential, and for
+// one those two already refuse, the failure is a finding.
+func (p publicationSigner) credentialUndecided(id []byte) bool {
+	if p.undecided == nil || !p.held.AllowSoftwareAuthenticator || !p.s.SoftwareAuthenticatorTenantListed(p.held.TenantID) {
+		return false
+	}
+	return slices.ContainsFunc(p.held.Credentials, func(c WebAuthnCredential) bool {
+		return c.isSoftwareAuthenticator() && bytes.Equal(c.ID, id)
+	})
 }
 
 // proofFromPublication decodes the stored assertion fields.
@@ -264,7 +279,7 @@ func (s *Server) publicationSignerByID(ctx context.Context, accountID string) (w
 		return nil, err
 	}
 	permitted, err := s.permittedAccountView(ctx, acct)
-	return publicationSigner{s: s, acct: permitted, unread: err}, nil
+	return publicationSigner{s: s, acct: permitted, held: acct, undecided: err}, nil
 }
 
 // ceremonyAccount loads the calling account for a publish ceremony call. It writes the
@@ -395,7 +410,9 @@ func (s *Server) resolvePublishBindings(ctx context.Context, w http.ResponseWrit
 // publishWorkflowBindings binds every workflow vw calls to the highest version tenantID's
 // workflow store holds of it whose publication verifies now (VerifyWorkflowPublication).
 // It writes a 409 WORKFLOW_REFERENCE_UNRESOLVED saying why the calls cannot be bound,
-// naming the called workflow where there is one to name (or a 500) and returns false when they cannot all be bound.
+// naming the called workflow where there is one to name, a 503
+// WORKFLOW_REFERENCE_UNCHECKED naming the called version whose publication could not be
+// checked, or a 500, and returns false when they cannot all be bound.
 func (s *Server) publishWorkflowBindings(ctx context.Context, w http.ResponseWriter, tenantID string, vw *workflow.VersionedWorkflow) ([]workflow.WorkflowBinding, bool) {
 	s.mu.RLock()
 	h := s.workflowHandler
@@ -414,6 +431,15 @@ func (s *Server) publishWorkflowBindings(ctx context.Context, w http.ResponseWri
 				fmt.Sprintf("; call each workflow by name, at most %d distinct workflows, publish each one first, then publish this version",
 					workflow.MaxBoundWorkflowCalls),
 			"WORKFLOW_REFERENCE_UNRESOLVED")
+		return nil, false
+	}
+	var unchecked *workflow.UncheckedVersionError
+	if errors.As(err, &unchecked) {
+		s.logger.Error("Workflow publish: the publication of a called workflow could not be checked",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, fmt.Sprintf(
+			"Not published: the publication of called workflow %q version %s could not be checked; try again shortly, or publish that workflow again first",
+			logging.SanitizeLogValue(unchecked.Name), unchecked.Version), "WORKFLOW_REFERENCE_UNCHECKED")
 		return nil, false
 	}
 	if err != nil {

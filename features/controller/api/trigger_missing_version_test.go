@@ -176,6 +176,41 @@ func TestTriggerMissingVersion_AFailedReadIsNotMissing(t *testing.T) {
 	assert.Empty(t, reason)
 }
 
+// A stored version that does not decode is not a missing one: for as long as it stays so the
+// trigger is not marked, each scheduled fire is refused because the check could not be made,
+// and the schedule is not stopped. Setting the trigger to another version ends it.
+func TestTriggerMissingVersion_ARecordThatDoesNotDecodeKeepsTheSchedule(t *testing.T) {
+	f := newTriggerFireFixture(t)
+	f.publishVersion(t, delayVersion("1.0.0", "v1-step"))
+	f.publishVersion(t, delayVersion("2.0.0", "v2-step"))
+	alice := f.person(t, "ts-alice", tsMSPA, false, setupPerms...)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(alice, tsMSPA), stoppingSchedule("kept", "1.0.0")))
+	store := f.server.workflowHandler.configStore
+	entry, err := store.GetConfig(context.Background(), &cfgconfig.ConfigKey{
+		TenantID: tsMSPA, Namespace: workflow.WorkflowNamespace, Name: tsWF, Scope: "1.0.0",
+	})
+	require.NoError(t, err)
+	entry.Data = []byte("name: [")
+	require.NoError(t, store.StoreConfig(context.Background(), entry))
+
+	for i := 0; i < 3; i++ {
+		reason, fired := f.scheduledFire(t, "kept")
+		assert.Equal(t, trigger.FireReasonAuthorizationUnavailable, reason)
+		assert.Nil(t, fired.ScheduleFailures)
+		assert.Equal(t, trigger.TriggerStatusActive, fired.Status)
+		require.NotNil(t, fired.LastFire)
+		assert.Equal(t, trigger.FireReasonAuthorizationUnavailable, fired.LastFire.Reason)
+		one := f.readMarked(t, alice, "kept")
+		assert.Empty(t, one.Attention)
+		assert.Empty(t, one.StatusReason)
+	}
+
+	rec := f.doTrigger(t, alice, http.MethodPut, "/api/v1/triggers/kept", stoppingSchedule("kept", "2.0.0"))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	reason, _ := f.scheduledFire(t, "kept")
+	assert.Empty(t, reason)
+}
+
 // workflowReadFails is a real config store whose reads of workflow versions fail.
 type workflowReadFails struct{ cfgconfig.ConfigStore }
 
