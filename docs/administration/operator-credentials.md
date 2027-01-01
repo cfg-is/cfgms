@@ -1625,7 +1625,7 @@ columns.
 `cfg query raw "<sql>"` sends one `SELECT` to the connected devices. It needs a query set with
 `allow_raw`, and it may read only the tables of such sets. It takes the same `--selector`,
 `--device`, `--within` and `--json` as `cfg query <kind>`, and prints and exits in the same way.
-The columns come back sorted by name, not in the order of the `SELECT`. An account can run 2 raw
+The columns of a device come back sorted by name, not in the order of the `SELECT`. An account can run 2 raw
 queries at the same time on one controller node; the message of one more says so.
 It does not take `--where`: write the condition in the SQL. `-` in place of the SQL reads it from
 standard input; `--within -` cannot be used with it. When the controller refuses the query, `cfg`

@@ -1592,10 +1592,10 @@ Every device that matched has one entry, ordered by hostname and then id, and
 `answered + partial + not_reached + not_available + no_data + failed + refused` equals
 `devices`. `with_rows` counts the entries with at least one row. `unknown_ids` counts the ids
 in `devices` that named no device for this caller. `observed_at` is the time a live answer
-came. For stored facts it is the time of the last DNA update that the controller holds; a connected
-device sends one when a fact changed or a fetched configuration was applied, so an older time does not
-mean that the device is offline. For `custom_properties` it is the
-time the tags were last changed. `last_seen` is present when a heartbeat is on record.
+came. For stored facts it is the time of the last DNA update that the controller stored, or the
+time the record was written when it holds no time. A connected device sends an update when a fact
+changed or a fetched configuration was applied, so an older time does not mean that the device is
+offline. For `custom_properties` it is the time the tags were last changed. `last_seen` is present when a heartbeat is on record.
 
 | Outcome | Meaning |
 |---------|---------|
@@ -2570,7 +2570,7 @@ of a role, whatever its permission list says.
 
 **Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
 `role.query_set_change` are stored before the change, with the result `success`. When the
-change is then refused or fails (for example `409 QUERY_SET_NAME_TAKEN`), a second record of
+store then refuses the change (for example `409 QUERY_SET_NAME_TAKEN`), a second record of
 the same action follows with the result `failure`: a `failure` record after a `success` record
 of the same change means that nothing was changed. The first record stays as it was stored.
 A set's record lists its fact kinds and tables, and for an update also

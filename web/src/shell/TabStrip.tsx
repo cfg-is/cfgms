@@ -3,9 +3,9 @@
 
 /*
  * The tab strip of a page with panels: one tab stop, ArrowLeft and ArrowRight go to the
- * tab beside the active one and open it. The styles are .asset-tab in FleetOverview.css,
- * which needs an .asset-page around the strip. The page renders the panel, with
- * tabPanelProps.
+ * tab beside the active one and open it. A tab has the class asset-tab; the style of the
+ * strip itself in FleetOverview.css needs an .asset-page around it. The page renders the
+ * panel, with tabPanelProps.
  */
 import { useRef, type KeyboardEvent, type ReactNode } from 'react'
 

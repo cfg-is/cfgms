@@ -944,6 +944,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`system_manufacturer`). `system_serial_number` is left out when it holds only
   zeros or one of eight known placeholder texts of firmware, such as "To Be Filled By O.E.M.".
 
+- The time of a stored fact (`observed_at` of `POST /api/v1/query`) and `collected_at` of a device's
+  DNA are right after a full DNA sync (Epic #6542): the time the sync arrived, which a reconnect or a
+  status change does not move. `collected_at` was missing then. A record stored before the upgrade
+  gets its time with the next DNA update of the device.
 - The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
   the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
