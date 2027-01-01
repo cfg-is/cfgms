@@ -2338,7 +2338,7 @@ func connectPersistedRegistration(
 	// after InitializeConfigExecutor creates it (Issue #2435).
 	dnaAdapter := newDNACollectorAdapter(logger, nil)
 
-	transportClient, err := client.NewTransportClient(&client.TransportConfig{
+	transportClient, err := newTransportClient(&client.TransportConfig{
 		ControllerURL:                   reg.TransportAddress,
 		ControllerHTTPSBaseURL:          resolveControllerHTTPSBaseURL(controllerURL, logger),
 		RegistrationToken:               token,
@@ -2721,7 +2721,7 @@ type storedIdentityDialer struct {
 func (d storedIdentityDialer) connect(ctx context.Context, id *StewardIdentity, addr string) (*client.TransportClient, error) {
 	cfg := d.baseConfig(id, addr)
 	d.applyRuntimeConfig(cfg, id)
-	transportClient, err := client.NewTransportClient(cfg)
+	transportClient, err := newTransportClient(cfg)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create transport client: %w", err)
 	}
