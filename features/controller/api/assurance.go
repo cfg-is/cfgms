@@ -206,10 +206,10 @@ var permissionAssurance = map[string]Requirement{
 	"alert:silence":   {Min: session.AssuranceStrong},
 	"alert:unsilence": {Min: session.AssuranceStrong},
 
-	// OSquery ad-hoc fleet query dispatch (Issue #3569): gates POST /api/v1/osquery/query
-	// and POST /api/v1/query and POST /api/v1/query/raw (Issue #6542).
-	// RequireUserPresence: true mirrors module:approve/module:reject — catalog templates
-	// may reach sensitive host state, so a fresh hardware-backed assertion is required.
+	// Fleet queries (Issue #3569, #6542): gates POST /api/v1/query and
+	// POST /api/v1/query/raw.
+	// RequireUserPresence: true mirrors module:approve/module:reject — a query may reach
+	// sensitive host state, so a fresh hardware-backed assertion is required.
 	"osquery:execute": {Min: session.AssuranceStrong, RequireUserPresence: true},
 
 	// Strong-credential floor for script execution and CSR/WebAuthn permission

@@ -34,7 +34,6 @@ import (
 // handlers_rbac.go. queryAskerFor, queryGrant and admitQuestion decide what a caller may
 // ask with them, for POST /api/v1/query, POST /api/v1/query/raw and
 // GET /api/v1/query/kinds (handlers_osquery.go).
-// POST /api/v1/osquery/query does not use them.
 
 const (
 	querySetMaxBody = 64 << 10
