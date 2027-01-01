@@ -66,7 +66,7 @@ func (f *scriptApprovalFixture) body(approvalHash string) string {
 
 func (f *scriptApprovalFixture) adminRequest(t *testing.T, method, target, body string) *http.Request {
 	t.Helper()
-	req := requestWithTLSCert(method, target, makeSelfSignedAdminCert(t))
+	req := requestWithTLSCert(method, target, makeSelfSignedAdminCert(t, f.server))
 	if body != "" {
 		req.Body = ioNopCloser(body)
 		req.ContentLength = int64(len(body))

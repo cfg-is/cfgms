@@ -422,6 +422,7 @@ func TestRequirePermission_PresenceOverride_HTTPChallengeAndSiblingAdmission(t *
 //
 // [REQUIRED TEST] per acceptance criterion.
 func TestHandleSetAssurancePolicy_ChildInheritsParentAndCanTighten(t *testing.T) {
+	requireSequential(t)
 	const testPerm = "test-child-inherit"
 	// Global floor for testPerm is AssuranceBasic.
 	permissionAssurance[testPerm] = Requirement{Min: session.AssuranceBasic}

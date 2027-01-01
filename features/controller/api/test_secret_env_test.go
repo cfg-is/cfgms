@@ -10,26 +10,28 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/features/controller/config"
 )
 
-// setTestSecretsEnv provisions an ephemeral external encryption key separately
-// from the test's secret-data root. Tests exercise the same fail-closed,
-// encrypted-at-rest path as production.
-func setTestSecretsEnv(t *testing.T) {
+// testConfig returns the default controller configuration with a data directory of
+// its own. The default data directory is relative to the working directory, and a
+// server keeps its secrets below its data directory.
+func testConfig(t *testing.T) *config.Config {
 	t.Helper()
+	cfg := config.DefaultConfig()
+	cfg.DataDir = t.TempDir()
+	return cfg
+}
 
-	base := t.TempDir()
+// writeTestSecretsKey writes a new external encryption key and returns its path.
+func writeTestSecretsKey(t *testing.T) string {
+	t.Helper()
 	key := make([]byte, 32)
 	_, err := rand.Read(key)
 	require.NoError(t, err)
 
-	keyPath := filepath.Join(base, "controller-secrets.key")
-	err = os.WriteFile(keyPath, []byte(base64.StdEncoding.EncodeToString(key)), 0o600)
-	require.NoError(t, err)
-
-	t.Setenv("CFGMS_SECRETS_KEY_FILE", keyPath)
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(base, "data"))
-	// Tests use t.TempDir() which is under os.TempDir(); allow ephemeral storage
-	// so the guard does not reject the test path.
-	t.Setenv("CFGMS_ALLOW_EPHEMERAL_SECRETS", "true")
+	keyPath := filepath.Join(t.TempDir(), "controller-secrets.key")
+	require.NoError(t, os.WriteFile(keyPath, []byte(base64.StdEncoding.EncodeToString(key)), 0o600))
+	return keyPath
 }

@@ -85,12 +85,11 @@ func nodesOf(ids ...string) internaldelivery.NodeIDSource {
 func deliveryClientTLS(t *testing.T, certMgr *cert.Manager, commonName, organization string) *tls.Config {
 	t.Helper()
 
-	clientCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	clientCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   commonName,
 		Organization: organization,
 		ValidityDays: 1,
 	})
-	require.NoError(t, err)
 
 	caPEM, err := certMgr.GetCACertificate()
 	require.NoError(t, err)

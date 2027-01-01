@@ -20,7 +20,7 @@ import (
 // The Service Control Manager part of TestLiveStewardLauncherRollout. The paths
 // are the ones cmd/steward/service (manager_windows.go) and the steward's data
 // directory use; the data directory is under the machine's real %ProgramData%
-// (the env the test started with), not the one startFlowController moves.
+// (the env of the test process at its start), not a test's temporary one.
 
 const (
 	livePrivilege       = "an elevated Administrator"

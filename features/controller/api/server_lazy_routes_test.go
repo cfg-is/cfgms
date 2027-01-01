@@ -194,7 +194,7 @@ func TestServer_SetTelemetryHandler_RegistersRBACGatedRoute(t *testing.T) {
 // Unlike the telemetry route, terminal:create is AssuranceStrong-gated
 // (permissionAssurance), so an API key (AssuranceMachine) is rejected at the
 // requirePermission layer with 403 and never reaches the route closure. This test
-// therefore drives a Strong-assurance mTLS admin principal (makeSelfSignedAdminCert)
+// therefore drives a Strong-assurance mTLS admin principal (makeAdminTestCert)
 // through the full router so it clears requirePermission and exercises the closure:
 //
 //	(1) With terminalHandler nil, the authorized request reaches the closure and
@@ -208,7 +208,7 @@ func TestServer_SetTerminalHandler_RegistersRBACGatedRoute(t *testing.T) {
 	// mTLS admin cert yields a Strong-assurance principal that clears the
 	// terminal:create assurance gate. certManager is nil in setupTestServer, so
 	// extractAdminPrincipal skips revocation and admits the admin marker directly.
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeAdminTestCert(t, true)
 	bindTestAdminCertOn(t, server, adminCert)
 
 	// Register the target steward so the tenant-scoping wrapper resolves it, in the

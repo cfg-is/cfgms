@@ -43,13 +43,12 @@ func newConnectionReportFixture(t *testing.T) connectionReportFixture {
 // clientCertificate issues a steward's client certificate and returns it with its serial.
 func clientCertificate(t *testing.T, certMgr *cert.Manager, stewardID string) (*x509.Certificate, string) {
 	t.Helper()
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName:   stewardID,
 		Organization: "Test CFGMS",
 		ClientID:     stewardID,
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 	parsed, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)
 	return parsed, issued.SerialNumber
@@ -279,13 +278,13 @@ func TestStewardConnectionReport_HostileInputNeverShown(t *testing.T) {
 }
 
 func TestStewardConnectionReport_TooSoonOnEveryNode(t *testing.T) {
-	setTestSecretsEnv(t)
+	dataDir := t.TempDir()
 	certMgr := newTestCertManager(t)
 	storage := pkgtesting.SetupTestStorage(t)
-	first := newCertTestServer(t, storage, certMgr)
+	first := newCertTestServer(t, storage, certMgr, dataDir)
 	seedTenantTree(t, first)
 	st := wireSharedStewardStore(t, first)
-	second := newCertTestServer(t, storage, certMgr)
+	second := newCertTestServer(t, storage, certMgr, dataDir)
 	second.SetStewardStore(st)
 	second.controllerService.SetStewardStore(st)
 

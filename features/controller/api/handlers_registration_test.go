@@ -120,10 +120,7 @@ func newTestRegistrationStore(t *testing.T) registration.Store {
 func newHandleRegisterServer(t *testing.T, tokenStore registration.Store, certMgr *cert.Manager, loggers ...logging.Logger) (*Server, *audit.Manager) {
 	t.Helper()
 
-	// Isolate secrets storage per test to prevent shared-path contention on Windows CI.
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	// Default config binds 0.0.0.0:4433; set ExternalAddress so getTransportAddress() succeeds.
 	if cfg.Transport != nil {
@@ -4236,8 +4233,7 @@ func TestLockedAdmission_RequiresValidToken(t *testing.T) {
 
 func mustClientCertPEM(t *testing.T, mgr *cert.Manager, cn string) []byte {
 	t.Helper()
-	c, err := mgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: cn, ValidityDays: 1})
-	require.NoError(t, err)
+	c := issueTestClientCert(t, mgr, &cert.ClientCertConfig{CommonName: cn, ValidityDays: 1})
 	return c.CertificatePEM
 }
 

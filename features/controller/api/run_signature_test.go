@@ -74,11 +74,10 @@ func newRunSigFixture(t *testing.T) *runSigFixture {
 	require.NoError(t, srv.persistAccount(context.Background(), acct, "test"))
 	srv.cacheAccount(acct)
 
-	operator, err := srv.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "run-sig-operator", ValidityDays: 1, KeySize: 2048, ClientID: "run-sig-operator",
+	operator := issueTestOperatorCert(t, srv.certManager, &cert.ClientCertConfig{
+		CommonName: "run-sig-operator", ValidityDays: 1, ClientID: "run-sig-operator",
 		TemplateModifier: boundSigningMarker(f.tech.ID),
 	})
-	require.NoError(t, err)
 	signer, err := configsignature.NewSigner(&configsignature.SignerConfig{
 		PrivateKeyPEM: operator.PrivateKeyPEM, CertificatePEM: operator.CertificatePEM,
 	})
@@ -359,6 +358,7 @@ func TestSignedRunExemptForRequest(t *testing.T) {
 // Every signed-run route names a registered route once the workflow routes exist,
 // and a stale one is reported.
 func TestValidateSignedRunRoutes(t *testing.T) {
+	requireSequential(t)
 	srv := setupTestServer(t)
 	assert.Error(t, srv.validateSignedRunRoutes(), "the workflow routes are not registered yet")
 	srv.SetWorkflowHandler(NewWorkflowHandler(nil, nil, nil, logging.NewNoopLogger()))
@@ -380,10 +380,9 @@ func TestRunSignature_Refused(t *testing.T) {
 		code   string
 	}{
 		"another person's certificate": {func(t *testing.T, f *runSigFixture) (*Principal, string, *RunSignatureRequest) {
-			other, err := f.srv.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-				CommonName: "other", ValidityDays: 1, KeySize: 2048, ClientID: "other", TemplateModifier: boundSigningMarker("someone-else"),
+			other := issueTestOperatorCert(t, f.srv.certManager, &cert.ClientCertConfig{
+				CommonName: "other", ValidityDays: 1, ClientID: "other", TemplateModifier: boundSigningMarker("someone-else"),
 			})
-			require.NoError(t, err)
 			signer, err := configsignature.NewSigner(&configsignature.SignerConfig{PrivateKeyPEM: other.PrivateKeyPEM, CertificatePEM: other.CertificatePEM})
 			require.NoError(t, err)
 			env := f.envelope(f.signedContent(t, "1.0.0", "eu"))
