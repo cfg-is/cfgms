@@ -91,15 +91,6 @@ func hostFactsOnly(c DNACollector) DNACollector {
 	return c
 }
 
-// linkCollector returns collector as this client may read it now, and whether the
-// client is report-only.
-func (c *TransportClient) linkCollector(collector DNACollector) (DNACollector, bool) {
-	if c.reportOnly.Load() {
-		return hostFactsOnly(collector), true
-	}
-	return collector, false
-}
-
 // offlineQueueStorage returns the directory and secret store the offline queue
 // persists with. A report-only link writes nothing to disk: its queue is in
 // memory whatever the configuration says.
@@ -313,7 +304,6 @@ func (c *TransportClient) EnterReportOnly(code, message string) {
 			c.logger.Warn("Failed to close data plane session", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
-	c.setConvergeInterval(defaultConvergeInterval)
 	c.logger.Warn("Entered report-only mode", "reason", logging.SanitizeLogValue(code))
 	<-queriesEnded
 }
@@ -450,29 +440,21 @@ func (c *TransportClient) announceReportOnlyLink(ctx context.Context) {
 	})
 }
 
-// StartDNAInventoryLoop is the out-only DNA loop: it reads the host-fact inventory
-// now, after each background run of the collector, and on an interval of its own,
-// because a report-only link has no convergence run. It publishes when a fragment
-// differs from the last publish. It applies nothing it receives.
-// It returns a channel that is closed when the loop has ended.
+// StartDNAInventoryLoop is the out-only DNA loop: it publishes the host-fact
+// inventory now, again after each background run of the collector if a fragment
+// differs by then (StartBackgroundDNAPublish), and on every refresh interval, and
+// applies nothing it receives.
+// It returns a channel closed when the periodic loop has exited.
 func (c *TransportClient) StartDNAInventoryLoop(ctx context.Context) <-chan struct{} {
-	c.inventoryLoop.Store(true)
-	sender := c.newFactSender()
-	sender.every = sender.timing.reportOnlyInterval
-	done := make(chan struct{})
 	go func() {
-		defer close(done)
-		sender.guarded(ctx, sender.compare)
-		sender.run(ctx)
+		c.guard(componentDNARefresh, func() {
+			if err := c.PublishCurrentDNA(ctx); err != nil {
+				c.logger.Warn("DNA inventory publish failed", "error", logging.SanitizeLogValue(err.Error()))
+			}
+		})
+		c.publishAfterBackgroundRuns(ctx)
 	}()
-	return done
-}
-
-// ensureDNAInventoryLoop starts the inventory loop unless it was started before.
-func (c *TransportClient) ensureDNAInventoryLoop(ctx context.Context) {
-	if c.inventoryLoop.CompareAndSwap(false, true) {
-		c.StartDNAInventoryLoop(ctx)
-	}
+	return c.StartDNARefreshLoop(ctx)
 }
 
 // lockdownWatchingClient reports every error from FetchModuleBundle, including

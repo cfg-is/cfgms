@@ -121,6 +121,11 @@ func (q *staticRunFleetQuery) Search(_ context.Context, _ fleet.Filter) ([]fleet
 	return q.results, nil
 }
 
+func (q *staticRunFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := q.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
+}
+
 func (q *staticRunFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error) {
 	return len(q.results), nil
 }
@@ -1413,6 +1418,11 @@ func (errorRunFleetQuery) Search(_ context.Context, _ fleet.Filter) ([]fleet.Ste
 	return nil, errors.New("fleet store unavailable")
 }
 
+func (q errorRunFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := q.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
+}
+
 func (errorRunFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error) {
 	return 0, errors.New("fleet store unavailable")
 }
@@ -1507,6 +1517,11 @@ func (q deviceFilteringRunFleetQuery) Search(ctx context.Context, f fleet.Filter
 		}
 	}
 	return out, nil
+}
+
+func (q deviceFilteringRunFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := q.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
 }
 
 func (q deviceFilteringRunFleetQuery) Count(ctx context.Context, f fleet.Filter) (int, error) {
@@ -1942,6 +1957,11 @@ type countingFleetQuery struct {
 func (q *countingFleetQuery) Search(ctx context.Context, f fleet.Filter) ([]fleet.StewardResult, error) {
 	q.searches.Add(1)
 	return q.FleetQuery.Search(ctx, f)
+}
+
+func (q *countingFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := q.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
 }
 
 // setupCrossingRunServer is a run server over the real fleet.MemoryQuery with a

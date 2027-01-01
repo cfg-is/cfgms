@@ -254,29 +254,24 @@ func loadAndRecord(path string) (StewardConfig, error) {
 	if _, err := os.Stat(path); err == nil {
 		security.SetLoadedBootConfigPath(path)
 	}
-	config, dropped, err := loadFromPath(path)
-	recordDroppedKeys(path, dropped)
-	return config, err
+	return loadFromPath(path)
 }
 
-// loadFromPath loads configuration from a specific file path. It also returns
-// the retired keys it ignored, which are nil when loading fails.
-func loadFromPath(configPath string) (StewardConfig, []string, error) {
+// loadFromPath loads configuration from a specific file path
+func loadFromPath(configPath string) (StewardConfig, error) {
 	var config StewardConfig
 
 	data, err := os.ReadFile(configPath)
 	if err != nil {
-		return config, nil, fmt.Errorf("failed to read configuration file: %w", err)
+		return config, fmt.Errorf("failed to read configuration file: %w", err)
 	}
 
-	var local localConfig
-	content, blanked := blankRetiredReferences(string(data))
-	local.blanked = blanked
+	content := string(data)
 
 	// Validate that all referenced env vars (without defaults) are set
 	// This provides fail-safe behavior for missing env vars
 	if err := validateEnvVars(content); err != nil {
-		return config, nil, fmt.Errorf("configuration validation failed: %w", err)
+		return config, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
 	// Expand environment variables in the configuration content
@@ -285,15 +280,14 @@ func loadFromPath(configPath string) (StewardConfig, []string, error) {
 
 	dec := yaml.NewDecoder(strings.NewReader(expandedData))
 	dec.KnownFields(true)
-	if err := dec.Decode(&local); err != nil {
+	if err := dec.Decode(&config); err != nil {
 		// An empty (or whitespace-only) configuration file yields io.EOF from the
 		// streaming decoder. Treat it as an empty config: defaults are applied below
 		// and ID falls back to the hostname.
 		if !errors.Is(err, io.EOF) {
-			return config, nil, fmt.Errorf("failed to parse configuration: %w", err)
+			return config, fmt.Errorf("failed to parse configuration: %w", err)
 		}
 	}
-	config = local.config
 
 	// Security invariant: DriftMode must come from controller-delivered cfg only.
 	// Clear any local-file value so a tampered hostname.cfg cannot flip a
@@ -310,10 +304,10 @@ func loadFromPath(configPath string) (StewardConfig, []string, error) {
 
 	// Validate configuration
 	if err := ValidateConfiguration(config); err != nil {
-		return config, nil, fmt.Errorf("configuration validation failed: %w", err)
+		return config, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
-	return config, local.dropped, nil
+	return config, nil
 }
 
 // getConfigSearchPaths returns the prioritized list of configuration search
@@ -401,6 +395,11 @@ func applyDefaults(config *StewardConfig) {
 	// Default poll timeout for manual-review registration: 24h (Issue #1899).
 	if config.Steward.RegistrationPollTimeout == 0 {
 		config.Steward.RegistrationPollTimeout = 24 * time.Hour
+	}
+
+	// Default DNA refresh interval: 30m (Issue #1915).
+	if config.Steward.DNARefreshInterval == "" {
+		config.Steward.DNARefreshInterval = "30m"
 	}
 }
 

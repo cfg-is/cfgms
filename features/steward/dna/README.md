@@ -15,9 +15,10 @@ contract or desired-state comparison schema.
 | Facts | Read |
 |---|---|
 | host name, operating system version, kernel, domain membership, directory role | on each `Collect` and each `RawAttributes` |
-| software, services, processes, Windows features, security, network | network and the installed programs (Windows) in the first `Collect`, the rest in the background run that it starts; then again in each background run |
-| processor, memory, BIOS and system identity, boot time | in the first `Collect`; then in the first background run that starts 24 hours or more after the last attempt (`DefaultHardwareInterval`, `WithHardwareInterval`) |
-| disks | once, in the first `Collect`; they are in no stored fragment |
+| Windows firewall profiles | on each `Collect` |
+| software, services, processes, Windows features, security, network | network and the installed programs (Windows) at the first collection, the rest in the background run that it starts; then again in each background run |
+| processor, memory, BIOS and system identity, boot time | at the first collection; then in the first background run that starts 24 hours or more after the last attempt (`DefaultHardwareInterval`, `WithHardwareInterval`) |
+| disks | once, at the first collection; they are in no stored fragment |
 
 **Background runs.** `Collect` starts a background run when none is in progress and the
 last one started 30 minutes ago (`DefaultSlowCollectionInterval`,
@@ -31,29 +32,21 @@ background run, so `host:os` has no `os` until the first run has ended.
 channel that closes when the next one ends. A caller that remembers the number it saw last
 misses no end, and several callers can wait at the same time.
 
-`StartBackgroundRun(scheduled)` starts a run that is due now, without a collection. The next one
-is counted from `scheduled` when this one was due then, and from its start otherwise. A connected
-steward calls it at the end of each
-convergence run with the time of that run's tick, waits for the end of the background run, at most
-5 minutes, and then calls `Collect`: so when the run ends in that time, the facts of both are in
-one message. See
-[the clock of the stored facts](../../../docs/architecture/steward-operating-model.md#the-clock-of-the-stored-facts).
-
 **What a failed read keeps.**
 
 - Operating system version and domain: a successful read replaces the values as a whole, so
   a domain name goes when the device leaves the domain, and its values win over the ones in
   the background result. A failed read keeps the values that it did not give, for up to two
   background intervals after the last successful read (one hour by default). After that the
-  background result shows until a read succeeds. Each of the two reads has 10 seconds.
+  background result shows until a read succeeds. Each of the two reads has 10 seconds,
+  and a command gets a few seconds more to close its output.
 - Processor, memory, BIOS and system identity: a read that failed or gave no value for a
   fact keeps the last value. The virtualization facts are left out when their source did not
   answer; the first read then sets a default (`none`, `baremetal`, `false`), a later one keeps
   the last value. A later read has 2 minutes. One that runs out of them changes nothing, and
   the next one comes a hardware interval later.
-- Network: a later read without a primary MAC address, when the last one had one, changes nothing.
 - A background run that its 5-minute limit ends keeps the previous software and security
-  results, and the next one starts one interval later. The installed programs and the
+  results, and the next one starts one interval after its start. The installed programs and the
   network facts are kept as soon as they are read. The first run is kept with the facts it has.
 
 `cpu_count` is the number of processors that the operating system reports at each hardware
@@ -65,7 +58,7 @@ different value can only come from a clock correction: the held value stays unle
 one differs by 5 minutes or more.
 
 **Stop.** `Stop()` cancels a background run in progress, without waiting for it, and keeps any
-new run from starting; a stopped run keeps no partial software or security result, does not
+new run from starting; a stopped run keeps no software or security attributes, does not
 advance `SlowCollectedAt` and is not counted by `BackgroundRuns`, and a stopped first run
 still releases `WaitForBackground`. After `Stop`, `Collect` and `RawAttributes` still return
 facts. In the steward each full controller connection builds its own `Collector` and stops
@@ -100,6 +93,19 @@ bucket hashing and the fragment constructors (`CanonicalizeFragment`,
 `BulkRoot`, `NewFragment`, `FlattenFragments`, `MapState`) live in
 [`pkg/dna`](../../../pkg/dna), which the controller imports; this package keeps
 the collector, the assembler and the host-fact partitioning.
+
+## Windows firewall profiles (`host:firewall`)
+
+A Windows steward reports the state in force of the domain, private and public
+firewall profiles in the fragment `host:firewall`; Linux and macOS stewards send
+no such fragment. The reader (`firewall_windows.go`) enumerates
+`MSFT_NetFirewallProfile` of `root\StandardCimv2` in the `ActiveStore` over WMI,
+so a state that group policy sets is included. Each state is `on`, `off` or
+`unknown`. The fragment is the only place of the fact: no attribute holds it, and
+a selector cannot match on it. A failed read gives three times `unknown`; no
+earlier result is kept. A collection waits at most 10 seconds for the read, and
+while a read hangs no second one starts. The fragment shape is in
+[`pkg/dna/firewall.go`](../../../pkg/dna/firewall.go).
 
 ## Sensitivity and logs
 
@@ -182,9 +188,10 @@ real Windows host. Change the table and the code together.
 
 ## Must-Collect Attributes
 
-These attributes are the minimum set that a compliant steward binary must emit.
-An attribute is must-collect if its absence prevents device identity, controller
-targeting or drift detection from working.
+These attributes are the minimum set that a steward binary must collect. Of the
+attributes in these tables, the controller gets only those that a `host:*` fragment holds
+(the key lists in `fragments.go`), so only those can be used in a selector
+(`dna.<key>:<value>`). The others stay in the steward.
 [`test/integration/dna_snapshot_test.go`](../../../test/integration/dna_snapshot_test.go)
 asserts that each one is present and non-empty on the platforms it covers. Change
 this list and that test together.
@@ -194,12 +201,12 @@ this list and that test together.
 | Attribute Key | Expected value | Rationale |
 |---|---|---|
 | `timestamp` | RFC3339 string | Required for cache validity and delta freshness checks |
-| `runtime_os` | `linux`, `windows`, or `darwin` | Required for platform-specific config targeting |
-| `runtime_arch` | `amd64` or `arm64` | Required for binary delivery targeting |
+| `runtime_os` | `linux`, `windows`, or `darwin` | Platform of the steward binary; not sent |
+| `runtime_arch` | `amd64` or `arm64` | Architecture of the steward binary; not sent |
 | `hostname` | non-empty string | Required for device display and log correlation |
 | `num_cpu` | integer string ≥ 1 | Core identity signal; used in system ID derivation |
 | `primary_mac` | MAC address string | Primary input to `generateSystemID()` — absence produces a time-varying ID |
-| `ip_addresses` | non-empty string | Required for network reachability targeting |
+| `ip_addresses` | non-empty string | Network baseline; not sent |
 | `network_interface_count` | integer string ≥ 1 | Required for connectivity classification |
 | `default_gateway` | IP address string | Required for network topology classification |
 | `os` | non-empty string | Required for OS-level config targeting |
@@ -228,13 +235,12 @@ this list and that test together.
 | `domain_joined` | `"true"` or `"false"` | Required for AD-based policy targeting |
 | `av_products_detected` | non-empty string | Security compliance baseline (value `"none"` on Server SKU is acceptable) |
 | `bitlocker_enabled` | `"true"` or `"false"` | Encryption baseline |
-| `windows_firewall_domain_profile` | `"enabled"` or `"disabled"` | Firewall baseline |
 
 ### macOS
 
 | Attribute Key | Expected value | Rationale |
 |---|---|---|
-| `macos_version` | version string (e.g., `14.5`) | Required for macOS version targeting |
+| `macos_version` | version string (e.g., `14.5`) | Version baseline; not sent |
 | `hardware_model` | non-empty string (e.g., `MacBookPro18,3`) | Required for hardware-specific policy targeting |
 | `memory_total_gb` | decimal string | Required for resource capacity targeting |
 | `total_user_count` | integer string ≥ 1 | Security baseline assertion |

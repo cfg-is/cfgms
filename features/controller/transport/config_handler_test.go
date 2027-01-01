@@ -552,7 +552,7 @@ func TestHandleGRPC_UnknownTagsAreNotNotFound(t *testing.T) {
 	code, _ := pull()
 	require.Equal(t, codes.NotFound, code, "precondition: with its tags known, the steward has no configuration")
 
-	controllerSvc.SetTagsNodeLocal(true)
+	controllerSvc.SetTagStore(nil)
 	code, stream := pull()
 	assert.Equal(t, codes.Internal, code)
 	assert.Empty(t, stream.chunks)

@@ -28,7 +28,6 @@ type clientMonitorTestModule struct {
 	closeCalled   int
 	changesCh     chan modules.ChangeEvent
 	closed        bool
-	owner         string // when set, part of the state Get gives
 }
 
 func newClientMonitorTestModule() *clientMonitorTestModule {
@@ -36,23 +35,7 @@ func newClientMonitorTestModule() *clientMonitorTestModule {
 }
 
 func (m *clientMonitorTestModule) Get(_ context.Context, _ string) (modules.ConfigState, error) {
-	return execution.NewConfigState(m.state()), nil
-}
-
-func (m *clientMonitorTestModule) state() map[string]interface{} {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	state := map[string]interface{}{"state": "present"}
-	if m.owner != "" {
-		state["owner"] = m.owner
-	}
-	return state
-}
-
-func (m *clientMonitorTestModule) setOwner(owner string) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.owner = owner
+	return execution.NewConfigState(map[string]interface{}{"state": "present"}), nil
 }
 
 func (m *clientMonitorTestModule) Set(_ context.Context, _ string, _ modules.ConfigState) error {
@@ -175,7 +158,7 @@ func TestTransportClient_GetConfigExecutor_ReturnsExecutorAfterInitialize(t *tes
 		tenantID:        "test-tenant",
 		heartbeatStop:   make(chan struct{}),
 		convergenceStop: make(chan struct{}),
-		factSenderStop:  make(chan struct{}),
+		dnaRefreshStop:  make(chan struct{}),
 		offlineQueue:    q,
 		logger:          logging.NewLogger("debug"),
 	}
@@ -221,7 +204,7 @@ func TestTransportClient_InitializeConfigExecutor_StopsOutgoingExecutorMonitors(
 		tenantID:        "test-tenant",
 		heartbeatStop:   make(chan struct{}),
 		convergenceStop: make(chan struct{}),
-		factSenderStop:  make(chan struct{}),
+		dnaRefreshStop:  make(chan struct{}),
 		offlineQueue:    q,
 		logger:          logging.NewLogger("debug"),
 	}

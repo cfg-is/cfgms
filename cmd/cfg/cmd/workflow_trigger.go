@@ -113,11 +113,11 @@ var workflowTriggerListCmd = &cobra.Command{
 	Long: `Print a table of workflow triggers, sorted by name: id, name, type, status, workflow, the next
 execution time the controller reports for the trigger, the pinned version, the owner, where it runs
 (RUNS IN: own, clients or N tenants), who authorizes its start (RUNS AS: owner or grant <id>) and
-what needs attention (ATTENTION: owner_unknown, not_pinned, stopped, cannot_run). "-" marks a value the controller
+what needs attention (ATTENTION: owner_unknown, not_pinned, stopped, schedule_off, cannot_run). "-" marks a value the controller
 does not report.
 
---attention owner_unknown|not_pinned|stopped|cannot_run|any lists only the triggers that need that
-attention; a trigger with no owner or no pinned version does not fire until someone claims it, and
+--attention owner_unknown|not_pinned|stopped|schedule_off|cannot_run|any lists only the triggers that need that
+attention (any: every trigger that shows something under ATTENTION, also a pinned version to publish); a trigger with no owner or no pinned version does not fire until someone claims it, and
 'cfg workflow trigger show <id>' says why one marked cannot_run or stopped does not.
 
 Examples:
@@ -136,8 +136,8 @@ shows its cron expression, whether the schedule is enabled, and the last and nex
 times the controller reports ("-" when it reports none). Then its owner, pinned version, scope
 (with the tenant list), authority (with the grant's tenant), who authorized it and when, what needs
 attention (with, for an active trigger whose pinned version's publication does not verify,
-what to publish and why), why the controller could not set it up to fire (a schedule whose date
-never comes, for example) or stopped its schedule after failed starts, why the controller
+what to publish and why), why it cannot run (a schedule whose date never comes or a pinned version
+that was deleted, for example) or why its schedule was stopped after failed starts, why the controller
 stopped the trigger (for one revoked with its owner's access, who revoked it and when), and
 the last time it fired: the outcome and reason, the run in each tenant (for a run that did not start, why, and its execution id
 when one was recorded), the tenants dropped and the fan-out id.

@@ -4,13 +4,12 @@
 //
 // Tags are controller-owned: they are never steward-reported, survive controller
 // restarts, and are not clobbered when the controller replaces a steward's DNA
-// on each DNA update. This separation is the clobber-proof source of
+// on each DNARefreshLoop cycle. This separation is the clobber-proof source of
 // truth for operator-assigned steward metadata used by the selector engine (S1b).
 package tagstore
 
 import (
 	"context"
-	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,7 +18,6 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging"
-	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 )
 
 // tagRE validates tag values: lowercase alphanumeric start, then alphanumeric-or-hyphen,
@@ -29,46 +27,46 @@ var tagRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,63}$`)
 // ErrInvalidTag is returned when a tag value does not match ^[a-z0-9][a-z0-9-]{0,63}$.
 var ErrInvalidTag = errors.New("invalid tag: must match ^[a-z0-9][a-z0-9-]{0,63}$")
 
-// Store is a durable controller-side tag store backed by SQLite.
-// Tags are keyed by steward ID; each steward has an ordered, deduplicated list of tags.
-// The store survives controller restarts.
+// Store is the durable controller-side tag store. Tags are keyed by steward ID; each
+// steward has a list of tags without duplicates. The store survives controller restarts.
+// NewFromDSN keeps the tags in a SQLite file of this node, NewShared in a store that
+// every controller node uses.
 type Store struct {
-	db     *sql.DB
-	logger logging.Logger
+	backend backend
+	logger  logging.Logger
 }
 
-// NewFromDSN opens a SQLite database at dsn through sqlitefile.Open and returns a
-// Store: every pooled connection waits for a write lock, and an in-memory dsn is
-// a single connection. Call Initialize before any other method, and Close when done.
-func NewFromDSN(dsn string, logger logging.Logger) (*Store, error) {
-	db, err := sqlitefile.Open(dsn)
-	if err != nil {
-		return nil, fmt.Errorf("tagstore: open sqlite %s: %w", dsn, err)
-	}
-	return &Store{db: db, logger: logger}, nil
+// backend is where a Store keeps the entries. Set and Update of the Store validate the
+// tags; a backend keeps the lists as they are given. The methods have the semantics of the Store methods
+// of the same name.
+type backend interface {
+	initialize(ctx context.Context) error
+	close() error
+	set(ctx context.Context, stewardID string, tags []string) error
+	get(ctx context.Context, stewardID string) ([]string, error)
+	update(ctx context.Context, stewardID string, fn func([]string) ([]string, error)) ([]string, error)
+	delete(ctx context.Context, stewardID string) error
+	taggedFor(ctx context.Context, stewardIDs []string) (map[string]Tagged, error)
 }
 
-// Initialize creates the steward_tags table if it does not already exist.
-// Safe to call multiple times (idempotent).
-func (s *Store) Initialize(_ context.Context) error {
-	_, err := s.db.Exec(`
-CREATE TABLE IF NOT EXISTS steward_tags (
-    steward_id  TEXT NOT NULL PRIMARY KEY,
-    tags        TEXT NOT NULL DEFAULT '[]',
-    updated_at  TEXT NOT NULL
-)`)
-	if err != nil {
-		return fmt.Errorf("tagstore: create steward_tags table: %w", err)
-	}
-	return nil
+// Initialize prepares the store. For a SQLite store it creates the steward_tags table if
+// it does not already exist; for a shared store it does nothing. Safe to call multiple
+// times (idempotent).
+func (s *Store) Initialize(ctx context.Context) error {
+	return s.backend.initialize(ctx)
 }
 
-// Close releases the database connection.
+// Shared reports whether every controller node that uses the same storage has the tags of
+// this store.
+func (s *Store) Shared() bool {
+	_, shared := s.backend.(*sharedBackend)
+	return shared
+}
+
+// Close releases the database connection of a SQLite store. A shared store has nothing of
+// its own to close.
 func (s *Store) Close() error {
-	if s.db != nil {
-		return s.db.Close()
-	}
-	return nil
+	return s.backend.close()
 }
 
 // Set replaces the full tag list for stewardID. An empty slice clears all tags but
@@ -78,122 +76,38 @@ func (s *Store) Set(ctx context.Context, stewardID string, tags []string) error 
 	if err := validateTags(tags); err != nil {
 		return err
 	}
-	return s.setOn(ctx, s.db, stewardID, tags)
-}
-
-// sqlConn is what a read and a write use of the pool and of a connection in a
-// transaction.
-type sqlConn interface {
-	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
-	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
-}
-
-// setOn writes validated tags through db.
-func (s *Store) setOn(ctx context.Context, db sqlConn, stewardID string, tags []string) error {
-	encoded, err := marshalTags(tags)
-	if err != nil {
-		return fmt.Errorf("tagstore: marshal tags: %w", err)
-	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	_, err = db.ExecContext(ctx, `
-INSERT INTO steward_tags (steward_id, tags, updated_at)
-VALUES (?, ?, ?)
-ON CONFLICT(steward_id) DO UPDATE SET tags = excluded.tags, updated_at = excluded.updated_at`,
-		stewardID, encoded, now,
-	)
-	if err != nil {
-		return fmt.Errorf("tagstore: set tags for %s: %w", logging.SanitizeLogValue(stewardID), err)
-	}
-	s.logger.Debug("Tags updated",
-		"steward_id", logging.SanitizeLogValue(stewardID),
-		"count", len(tags))
-	return nil
+	return s.backend.set(ctx, stewardID, tags)
 }
 
 // Get returns the tag list for stewardID.
 // Returns an empty slice (not an error) when no entry exists for the steward.
 func (s *Store) Get(ctx context.Context, stewardID string) ([]string, error) {
-	return getOn(ctx, s.db, stewardID)
+	return s.backend.get(ctx, stewardID)
 }
 
-func getOn(ctx context.Context, db sqlConn, stewardID string) ([]string, error) {
-	row := db.QueryRowContext(ctx,
-		`SELECT tags FROM steward_tags WHERE steward_id = ?`, stewardID)
-	var encoded string
-	if err := row.Scan(&encoded); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return []string{}, nil
-		}
-		return nil, fmt.Errorf("tagstore: get tags for %s: %w", logging.SanitizeLogValue(stewardID), err)
-	}
-	return unmarshalTags(encoded)
-}
-
-// Update atomically reads the current tag list for stewardID, applies fn, and
-// writes the result back in one transaction that takes the write lock before it
-// reads, so that concurrent POST/DELETE requests for the same steward cannot
-// silently overwrite each other's changes. fn receives the current tag list
-// (never nil) and returns the desired new list; it must not use the store. If fn
-// returns an error the store is not modified. Returns the new tag list on success.
+// Update atomically reads the current tag list for stewardID, applies fn, and writes the
+// result back, so that concurrent POST/DELETE requests for the same steward, through any
+// node that uses the same store, cannot silently overwrite each other's changes. fn
+// receives the current tag list (never nil) and returns the desired new list; it must not
+// use the store. If fn returns an error or an invalid list the store is not modified.
+// Returns the new tag list on success.
 func (s *Store) Update(ctx context.Context, stewardID string, fn func([]string) ([]string, error)) ([]string, error) {
-	var updated []string
-	err := sqlitefile.InImmediateTx(ctx, s.db, func(conn *sql.Conn) error {
-		current, err := getOn(ctx, conn, stewardID)
+	return s.backend.update(ctx, stewardID, func(current []string) ([]string, error) {
+		next, err := fn(current)
 		if err != nil {
-			return fmt.Errorf("tagstore: update read for %s: %w", logging.SanitizeLogValue(stewardID), err)
+			return nil, err
 		}
-		if updated, err = fn(current); err != nil {
-			return err
+		if err := validateTags(next); err != nil {
+			return nil, err
 		}
-		if err := validateTags(updated); err != nil {
-			return err
-		}
-		return s.setOn(ctx, conn, stewardID, updated)
+		return next, nil
 	})
-	if err != nil {
-		return nil, err
-	}
-	return updated, nil
 }
 
 // Delete removes the tag entry for stewardID.
 // Returns nil (not an error) when no entry exists.
 func (s *Store) Delete(ctx context.Context, stewardID string) error {
-	_, err := s.db.ExecContext(ctx,
-		`DELETE FROM steward_tags WHERE steward_id = ?`, stewardID)
-	if err != nil {
-		return fmt.Errorf("tagstore: delete tags for %s: %w", logging.SanitizeLogValue(stewardID), err)
-	}
-	return nil
-}
-
-// GetAll returns all steward-to-tag-list mappings in the store, ordered by steward ID.
-// Returns an empty map (not an error) when the store is empty.
-func (s *Store) GetAll(ctx context.Context) (map[string][]string, error) {
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT steward_id, tags FROM steward_tags ORDER BY steward_id`)
-	if err != nil {
-		return nil, fmt.Errorf("tagstore: get all: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	result := make(map[string][]string)
-	for rows.Next() {
-		var stewardID, encoded string
-		if err := rows.Scan(&stewardID, &encoded); err != nil {
-			return nil, fmt.Errorf("tagstore: scan row: %w", err)
-		}
-		tags, err := unmarshalTags(encoded)
-		if err != nil {
-			return nil, fmt.Errorf("tagstore: unmarshal tags for %s: %w",
-				logging.SanitizeLogValue(stewardID), err)
-		}
-		result[stewardID] = tags
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("tagstore: iterate rows: %w", err)
-	}
-	return result, nil
+	return s.backend.delete(ctx, stewardID)
 }
 
 // Tagged is the tag entry of a steward.
@@ -201,66 +115,15 @@ type Tagged struct {
 	Tags []string
 	// ChangedAt is the time the tags were last written.
 	ChangedAt time.Time
-	// Unreadable says that the entry cannot be decoded; Tags and ChangedAt are
-	// then empty.
+	// Unreadable says that the entry cannot be decoded. ChangedAt is then empty, and Tags
+	// too unless only the time of the change cannot be decoded.
 	Unreadable bool
 }
 
 // TaggedFor returns the tag entry of each of the stewards that has one. An entry
 // that cannot be decoded is marked Unreadable and does not hide the others.
 func (s *Store) TaggedFor(ctx context.Context, stewardIDs []string) (map[string]Tagged, error) {
-	// The names go in one JSON parameter, so their number has no SQL limit.
-	names, err := json.Marshal(stewardIDs)
-	if err != nil {
-		return nil, fmt.Errorf("tagstore: marshal steward IDs: %w", err)
-	}
-	rows, err := s.db.QueryContext(ctx,
-		`SELECT steward_id, tags, updated_at FROM steward_tags
-		 WHERE steward_id IN (SELECT value FROM json_each(?))`, string(names))
-	if err != nil {
-		return nil, fmt.Errorf("tagstore: get tagged: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-
-	result := make(map[string]Tagged)
-	for rows.Next() {
-		var stewardID, encoded, updatedAt string
-		if err := rows.Scan(&stewardID, &encoded, &updatedAt); err != nil {
-			return nil, fmt.Errorf("tagstore: scan row: %w", err)
-		}
-		result[stewardID] = s.decodeTagged(stewardID, encoded, updatedAt)
-	}
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("tagstore: iterate rows: %w", err)
-	}
-	return result, nil
-}
-
-func (s *Store) decodeTagged(stewardID, encoded, updatedAt string) Tagged {
-	tags, tagsErr := unmarshalTags(encoded)
-	changedAt, timeErr := time.Parse(time.RFC3339Nano, updatedAt)
-	if err := errors.Join(tagsErr, timeErr); err != nil {
-		s.logger.Warn("TaggedFor: failed to decode a tag entry",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return Tagged{Unreadable: true}
-	}
-	return Tagged{Tags: tags, ChangedAt: changedAt}
-}
-
-// TagsFor returns the tag list for stewardID. It is a convenience accessor that
-// never returns an error — failures are logged and an empty slice is returned.
-// Intended for use by the selector engine (S1b) and role adapter (S4) where a
-// missing tag set should be treated as "no tags" rather than a fatal error.
-func (s *Store) TagsFor(stewardID string) []string {
-	tags, err := s.Get(context.Background(), stewardID)
-	if err != nil {
-		s.logger.Warn("TagsFor: failed to read tags",
-			"steward_id", logging.SanitizeLogValue(stewardID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return []string{}
-	}
-	return tags
+	return s.backend.taggedFor(ctx, stewardIDs)
 }
 
 // --- helpers -----------------------------------------------------------------

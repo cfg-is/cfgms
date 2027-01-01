@@ -525,7 +525,6 @@ func (a *tamperAlarm) run(ctx context.Context) (bool, error) {
 				return false, nil
 			}
 			a.reportQuarantined(tc)
-			reportRetiredConfigKeys(tc, a.logger)
 			a.repair.republish(tc)
 			// The reason is sent on the link that has just opened, not on the next
 			// wake: with the periodic re-check an hour apart, that wake can be a

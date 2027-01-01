@@ -196,6 +196,9 @@ approvals past their deadline (`ExpireDue`) and fails their runs, and resumes de
   recreated from the approval record so it does not disappear.
 - Pending approvals need no recovery work: they live in the store, and a later decision
   resumes them.
+- `(*Engine).Shutdown` waits for every run, resume and recovery sweep that is under way. Once it
+  has begun, the engine starts none of them: a run that is started then runs no step and is stored
+  as `cancelled`, and a decided approval stays unclaimed, so another node resumes its run.
 
 An approval step needs the engine to be built with `WithApprovalStore` and a secrets
 provider, and the run needs a tenant. Without them the run fails with a clear error.

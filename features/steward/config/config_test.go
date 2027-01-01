@@ -1586,22 +1586,3 @@ func TestLoadConfiguration_ReachableFileWinsOverUnreachableOne(t *testing.T) {
 	assert.Contains(t, logged[0].Fields["loaded_path"], security.BootConfigFileName)
 	assert.Contains(t, logged[0].Fields["error"], security.BootConfigFileNames()[0], "the Warn names the file that was passed over")
 }
-
-func TestLoadConfiguration_UnknownKeysStayRefusedBesideRetiredKeys(t *testing.T) {
-	for name, content := range map[string]string{
-		"another unknown key":       "steward:\n  id: s1\n  refresh_often: true\n",
-		"beside the retired key":    "steward:\n  id: s1\n  dna_refresh_interval: 30m\n  refresh_often: true\n",
-		"inside a merge":            "steward:\n  <<: {dna_refresh_interval: 30m, refresh_often: true}\n",
-		"retired name at top level": "steward:\n  id: s1\ndna_refresh_interval: 30m\n",
-		"retired name deeper":       "steward:\n  logging:\n    dna_refresh_interval: 30m\n",
-		"deeper beside the real":    "steward:\n  dna_refresh_interval: 30m\n  logging:\n    dna_refresh_interval: 30m\n",
-	} {
-		t.Run(name, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "steward.cfg")
-			require.NoError(t, os.WriteFile(path, []byte(content), 0o600))
-			_, err := LoadConfiguration(path)
-			require.Error(t, err)
-			assert.Contains(t, err.Error(), "not found in type")
-		})
-	}
-}

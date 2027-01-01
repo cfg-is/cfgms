@@ -17,7 +17,6 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
-	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -127,10 +126,15 @@ func (l *inMemoryObserveModuleLoader) LoadModule(name string) (modules.Module, e
 // ---------------------------------------------------------------------------
 
 // newObserveTestClient builds a minimal TransportClient with an in-memory
-// offline queue (for capturing published events) and a test logger.
+// offline queue (for capturing published events), a test logger, and an
+// observeSweepTick channel for cadence-test synchronisation.
 func newObserveTestClient(t *testing.T) (*TransportClient, *OfflineQueue) {
 	t.Helper()
-	return newClientWithOfflineQueue(t)
+	c, q := newClientWithOfflineQueue(t)
+	// Buffer large enough that batch cadence tests can call checkAndTriggerObserveSweep
+	// multiple times without blocking (sender never blocks, never drops for count ≤ 16).
+	c.observeSweepTick = make(chan struct{}, 16)
+	return c, q
 }
 
 // drainObserveSweepEvents drains all events from the offline queue and returns
@@ -522,40 +526,81 @@ func TestTriggerObserveSweep_NoopWhenNotRegistered(t *testing.T) {
 // AC5 — Cadence test: sweep fires only on Nth cycle
 // ---------------------------------------------------------------------------
 
-// TestObserveSweepCadence_FiresOnNthCycle runs the convergence loop and counts
-// the sweep requests after each tick.
+// TestObserveSweepCadence_FiresOnNthCycle verifies AC5: the whole-domain sweep
+// fires exactly once every N convergence ticks, not on every tick.
+//
+// checkAndTriggerObserveSweep is called directly to isolate the counter logic
+// from the wall-clock-based convergence ticker. The test drives N ticks,
+// verifies the sweep fires once, then drives N-1 more ticks and confirms no
+// second sweep fires prematurely.
 func TestObserveSweepCadence_FiresOnNthCycle(t *testing.T) {
-	assert.Equal(t, []int{0, 0, 1, 0, 0, 1}, sweepsPerTick(t, 3, 6))
+	const N = 3
+	c, q := newObserveTestClient(t)
+	c.stewardID = "steward-1"
+	c.tenantID = "tenant-1"
+	c.observeSweepN = N
+
+	// Set some baseline DNA so triggerObserveSweep has something to publish.
+	c.dnaMu.Lock()
+	c.currentDNAAttrs = map[string]string{"os": "linux"}
+	c.dnaMu.Unlock()
+
+	ctx := context.Background()
+
+	// Ticks 1 and 2: no sweep yet.
+	c.checkAndTriggerObserveSweep(ctx)
+	c.checkAndTriggerObserveSweep(ctx)
+	assert.Empty(t, drainObserveSweepEvents(q), "sweep must not fire before Nth cycle")
+
+	// Tick 3: sweep fires.
+	c.checkAndTriggerObserveSweep(ctx)
+	events := drainObserveSweepEvents(q)
+	require.Len(t, events, 1, "sweep must fire exactly once on the Nth cycle")
+	assert.Equal(t, cpTypes.EventObserveSweepRequest, events[0].Type)
+
+	// Ticks 4 and 5: no sweep yet (counter reset to 0 after tick 3).
+	c.checkAndTriggerObserveSweep(ctx)
+	c.checkAndTriggerObserveSweep(ctx)
+	assert.Empty(t, drainObserveSweepEvents(q), "sweep must not fire between Nth cycles")
 }
 
-// TestObserveSweepCadence_DisabledWhenZero verifies that ObserveSweepN=0
-// disables the Tier-2 sweep.
+// TestObserveSweepCadence_DisabledWhenZero verifies that setting ObserveSweepN=0
+// disables the Tier-2 sweep entirely. No events must be published regardless of
+// how many convergence ticks fire.
 func TestObserveSweepCadence_DisabledWhenZero(t *testing.T) {
-	assert.Equal(t, make([]int, 10), sweepsPerTick(t, 0, 10))
+	c, q := newObserveTestClient(t)
+	c.stewardID = "steward-1"
+	c.observeSweepN = 0 // disabled
+
+	c.dnaMu.Lock()
+	c.currentDNAAttrs = map[string]string{"os": "linux"}
+	c.dnaMu.Unlock()
+
+	ctx := context.Background()
+	for i := 0; i < 10; i++ {
+		c.checkAndTriggerObserveSweep(ctx)
+	}
+	assert.Empty(t, drainObserveSweepEvents(q), "sweep must never fire when ObserveSweepN=0")
 }
 
-// TestObserveSweepCadence_N1FiresEveryTick verifies that N=1 causes a sweep on
-// every convergence tick.
+// TestObserveSweepCadence_N1FiresEveryTick verifies that N=1 causes the sweep
+// to fire on every convergence tick.
 func TestObserveSweepCadence_N1FiresEveryTick(t *testing.T) {
-	assert.Equal(t, []int{1, 1, 1}, sweepsPerTick(t, 1, 3))
-}
+	c, q := newObserveTestClient(t)
+	c.stewardID = "steward-1"
+	c.tenantID = "tenant-1"
+	c.observeSweepN = 1
 
-// sweepsPerTick runs the convergence loop with ObserveSweepN n and returns the
-// number of sweep requests of each of the ticks.
-func sweepsPerTick(t *testing.T, n, ticks int) []int {
-	t.Helper()
-	got := make([]int, ticks)
-	synctest.Test(t, func(t *testing.T) {
-		c, q := newObserveTestClient(t)
-		c.observeSweepN = n
-		c.dnaCollector = &inMemoryDNACollector{attrs: map[string]string{"os": "linux"}}
-		tick := startConvergeTicks(t, c)
-		for i := range got {
-			tick()
-			got[i] = len(drainObserveSweepEvents(q))
-		}
-	})
-	return got
+	c.dnaMu.Lock()
+	c.currentDNAAttrs = map[string]string{"os": "linux"}
+	c.dnaMu.Unlock()
+
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		c.checkAndTriggerObserveSweep(ctx)
+	}
+	events := drainObserveSweepEvents(q)
+	assert.Len(t, events, 3, "with N=1 every convergence tick must trigger a sweep")
 }
 
 // TestNewEventID_UniqueUnderIdenticalTimestamp covers two events that are made
@@ -568,7 +613,7 @@ func TestNewEventID_UniqueUnderIdenticalTimestamp(t *testing.T) {
 
 // TestTriggerObserveSweep_RapidSuccessionProducesDistinctEvents drives
 // triggerObserveSweep in a tight loop (no wall-clock gaps between calls,
-// as the fact sender would on runs that follow each other at once)
+// mirroring how checkAndTriggerObserveSweep is exercised in cadence tests)
 // and confirms every call survives offline-queue de-duplication as a
 // separate event.
 func TestTriggerObserveSweep_RapidSuccessionProducesDistinctEvents(t *testing.T) {
@@ -584,6 +629,28 @@ func TestTriggerObserveSweep_RapidSuccessionProducesDistinctEvents(t *testing.T)
 
 	events := drainObserveSweepEvents(q)
 	assert.Len(t, events, iterations, "each triggerObserveSweep call must publish a distinct, undeduplicated event")
+}
+
+// ---------------------------------------------------------------------------
+// observeSweepTick synchronisation (mirrors dnaRefreshTick pattern)
+// ---------------------------------------------------------------------------
+
+// TestCheckAndTriggerObserveSweep_SignalsTick verifies that checkAndTriggerObserveSweep
+// always sends on observeSweepTick after completion, regardless of whether the
+// sweep fired. This allows tests to observe each tick deterministically.
+func TestCheckAndTriggerObserveSweep_SignalsTick(t *testing.T) {
+	c, _ := newObserveTestClient(t)
+	c.observeSweepN = 5 // won't fire within 3 calls
+	tick := make(chan struct{}, 3)
+	c.observeSweepTick = tick
+
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		c.checkAndTriggerObserveSweep(ctx)
+	}
+
+	assert.Equal(t, 3, len(tick),
+		"observeSweepTick must receive one value per checkAndTriggerObserveSweep call")
 }
 
 // ---------------------------------------------------------------------------

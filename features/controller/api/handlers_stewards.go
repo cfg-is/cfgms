@@ -160,7 +160,7 @@ func (s *Server) handleListStewards(w http.ResponseWriter, r *http.Request) {
 	// A filtered list returns every status and ignores the include_* params.
 	if !isEmptyFilter(filter) {
 		s.scopeFilterToTenantSubtree(r.Context(), &filter, tenantID)
-		results, err := s.fleetQuery.Search(r.Context(), filter)
+		results, err := s.searchFleet(w, r, filter, "GET /api/v1/stewards")
 		if err != nil {
 			s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(err.Error()))
 			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
@@ -191,9 +191,9 @@ func (s *Server) listStewardsBySelector(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	results, searchErr := s.fleetQuery.Search(r.Context(), selectorFilter)
+	results, searchErr := s.searchFleet(w, r, selectorFilter, "GET /api/v1/stewards")
 	if searchErr != nil {
-		s.logger.Error("Fleet query failed", "error", searchErr)
+		s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(searchErr.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
 		return
 	}
@@ -266,6 +266,8 @@ func fleetResultInfo(res fleet.StewardResult) StewardInfo {
 		Status:   res.Status,
 		LastSeen: res.LastHeartbeat,
 		Version:  res.DNAAttributes["steward.version"],
+
+		DNAUnreadable: res.DNAUnread,
 	}
 	applyLauncherIdentity(&info, res.DNAAttributes)
 	if len(res.DNAAttributes) > 0 {
@@ -404,6 +406,7 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 		ConnectedAt:     steward.LastHeartbeat,
 		Metrics:         steward.Metrics,
 		Hidden:          steward.Hidden,
+		DNAUnreadable:   steward.DNAUnread(),
 		LauncherVersion: steward.LauncherVersion,
 		LauncherSHA256:  steward.LauncherSHA256,
 
@@ -549,14 +552,18 @@ func (s *Server) attachStewardTags(ctx context.Context, list []StewardInfo) {
 	if ts == nil || len(list) == 0 {
 		return
 	}
-	all, err := ts.GetAll(ctx)
+	ids := make([]string, len(list))
+	for i := range list {
+		ids[i] = list[i].ID
+	}
+	tagged, err := ts.TaggedFor(ctx, ids)
 	if err != nil {
 		s.logger.Warn("Failed to read steward tags for list",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
 	for i := range list {
-		if tags := all[list[i].ID]; len(tags) > 0 {
+		if tags := tagged[list[i].ID].Tags; len(tags) > 0 {
 			list[i].Tags = tags
 		}
 	}
@@ -1213,7 +1220,6 @@ func (s *Server) decodeStewardConfigBody(w http.ResponseWriter, r *http.Request,
 			s.writeErrorResponse(w, http.StatusBadRequest, "Invalid YAML body", "INVALID_YAML")
 			return config, false
 		}
-		s.noteRetiredKeys(bodyBytes, yaml.Unmarshal, stewardIDForLog)
 		s.logger.Info("Received configuration in YAML format", "steward_id", stewardIDForLog, "resources", len(config.Resources))
 		return config, true
 	}
@@ -1223,37 +1229,8 @@ func (s *Server) decodeStewardConfigBody(w http.ResponseWriter, r *http.Request,
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_YAML")
 		return config, false
 	}
-	s.noteRetiredKeys(bodyBytes, json.Unmarshal, stewardIDForLog)
 	s.logger.Info("Received configuration in JSON format", "steward_id", stewardIDForLog, "resources", len(config.Resources))
 	return config, true
-}
-
-// uploadedSettings is the part of an uploaded configuration that can hold a
-// retired key.
-type uploadedSettings struct {
-	Steward map[string]any `yaml:"steward" json:"steward"`
-}
-
-// noteRetiredKeys logs the retired keys of an uploaded configuration document.
-// The typed decode has already left them out of what is stored. The document
-// has been decoded once, so a failure here only means there is nothing to note.
-func (s *Server) noteRetiredKeys(doc []byte, unmarshal func([]byte, any) error, stewardIDForLog string) {
-	var uploaded uploadedSettings
-	if unmarshal(doc, &uploaded) == nil {
-		s.logRetiredKeys(uploaded, stewardIDForLog)
-	}
-}
-
-// logRetiredKeys writes one line for each retired key of uploaded, without its
-// value.
-func (s *Server) logRetiredKeys(uploaded uploadedSettings, targetForLog string) {
-	for _, key := range stewardtypes.RetiredKeys() {
-		if _, ok := uploaded.Steward[key.Name]; ok {
-			s.logger.Info("Uploaded configuration has a retired setting; it is not stored",
-				"key", key.String(),
-				"target", targetForLog)
-		}
-	}
 }
 
 // validateConfigResourceNames validates resource names at the handler boundary

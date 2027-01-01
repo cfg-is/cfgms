@@ -7,14 +7,10 @@ package storage
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/lib/pq"
-
-	commonpb "github.com/cfgis/cfgms/api/proto/common"
 )
 
 // listAllDeviceIDs returns the distinct device IDs stored in the PostgreSQL dna_history table.
@@ -179,121 +175,9 @@ func (b *DatabaseBackend) QueryFleet(ctx context.Context, filter *FleetFilter) (
 		filter = &FleetFilter{}
 	}
 
-	// Subquery: keep only the latest version per device
-	baseQuery := `
-		WITH latest AS (
-			SELECT device_id, MAX(version) AS max_version
-			FROM dna_history
-			GROUP BY device_id
-		)
-		SELECT h.device_id, h.tenant_id, h.os, h.architecture, h.hostname,
-		       h.status, h.version, h.timestamp, h.dna_json
-		FROM dna_history h
-		INNER JOIN latest l ON h.device_id = l.device_id AND h.version = l.max_version
-	`
-
-	var conditions []string
-	var args []interface{}
-	argIdx := 1
-
-	if filter.TenantID != "" {
-		conditions = append(conditions, fmt.Sprintf("h.tenant_id = $%d", argIdx))
-		args = append(args, filter.TenantID)
-		argIdx++
-	}
-	if filter.OS != "" {
-		conditions = append(conditions, fmt.Sprintf("h.os = $%d", argIdx))
-		args = append(args, filter.OS)
-		argIdx++
-	}
-	if filter.Architecture != "" {
-		conditions = append(conditions, fmt.Sprintf("h.architecture = $%d", argIdx))
-		args = append(args, filter.Architecture)
-		argIdx++
-	}
-	if filter.Status != "" {
-		conditions = append(conditions, fmt.Sprintf("h.status = $%d", argIdx))
-		args = append(args, filter.Status)
-		argIdx++
-	}
-	if len(filter.DeviceIDs) > 0 {
-		placeholders := make([]string, len(filter.DeviceIDs))
-		for i, id := range filter.DeviceIDs {
-			placeholders[i] = fmt.Sprintf("$%d", argIdx)
-			args = append(args, id)
-			argIdx++
-		}
-		conditions = append(conditions, "h.device_id IN ("+strings.Join(placeholders, ",")+")")
-	}
-
-	query := baseQuery
-	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
-	}
-	query += " ORDER BY h.device_id"
-
-	// Count query for pagination metadata
-	countQuery := `SELECT COUNT(*) FROM (` + query + `) sub`
-	countArgs := make([]interface{}, len(args))
-	copy(countArgs, args)
-	var totalCount int64
-	if err := b.db.QueryRowContext(ctx, countQuery, countArgs...).Scan(&totalCount); err != nil {
-		return nil, fmt.Errorf("database: failed to count fleet query results: %w", err)
-	}
-
-	// Apply pagination using integer formatting (type-safe; prevents injection).
-	if filter.Limit > 0 {
-		query += fmt.Sprintf(" LIMIT %d", filter.Limit)
-	}
-	if filter.Offset > 0 {
-		query += fmt.Sprintf(" OFFSET %d", filter.Offset)
-	}
-
-	rows, err := b.db.QueryContext(ctx, query, args...)
+	result, err := runFleetQuery(ctx, b.db, b.logger, "$%d", filter)
 	if err != nil {
-		return nil, fmt.Errorf("database: failed to execute fleet query: %w", err)
+		return nil, fmt.Errorf("database: %w", err)
 	}
-	defer rows.Close() //nolint:errcheck // rows.Close() error is non-actionable after row iteration completes
-
-	var records []*FleetRecord
-	for rows.Next() {
-		var rec FleetRecord
-		var storedAt time.Time
-		var dnaJSON string
-
-		if err := rows.Scan(
-			&rec.DeviceID,
-			&rec.TenantID,
-			&rec.OS,
-			&rec.Architecture,
-			&rec.Hostname,
-			&rec.Status,
-			&rec.Version,
-			&storedAt,
-			&dnaJSON,
-		); err != nil {
-			return nil, fmt.Errorf("database: failed to scan fleet record: %w", err)
-		}
-		rec.StoredAt = storedAt
-
-		var dna commonpb.DNA
-		if err := json.Unmarshal([]byte(dnaJSON), &dna); err != nil {
-			b.logger.Warn("Failed to unmarshal DNA JSON for fleet record",
-				"device_id", rec.DeviceID, "error", err)
-		} else {
-			rec.DNA = &dna
-		}
-
-		records = append(records, &rec)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("database: fleet query row iteration error: %w", err)
-	}
-
-	return &FleetQueryResult{
-		Records:    records,
-		TotalCount: totalCount,
-		Filter:     filter,
-	}, nil
+	return result, nil
 }

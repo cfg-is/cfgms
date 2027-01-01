@@ -216,7 +216,7 @@ func (l *LinuxHardwareCollector) collectVirtualizationInfo(ctx context.Context, 
 }
 
 // linuxVirtualizationType returns the hypervisor, "none" on bare metal, or ""
-// when no source answered.
+// when no source tells.
 func linuxVirtualizationType(ctx context.Context) string {
 	// Preferred: systemd-detect-virt. It exits non-zero with stdout "none" on
 	// bare metal, so read stdout regardless of exit status.

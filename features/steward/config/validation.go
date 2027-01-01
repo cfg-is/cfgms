@@ -28,6 +28,11 @@ func GetConvergeInterval(cfg StewardConfig) time.Duration {
 	return stewardtypes.GetConvergeInterval(cfg)
 }
 
+// GetDNARefreshInterval delegates to the shared stewardtypes implementation.
+func GetDNARefreshInterval(cfg StewardConfig) time.Duration {
+	return stewardtypes.GetDNARefreshInterval(cfg)
+}
+
 // DefaultObserveSweepN re-exports the shared Tier-2 observe sweep cadence default.
 const DefaultObserveSweepN = stewardtypes.DefaultObserveSweepN
 

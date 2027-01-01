@@ -69,6 +69,11 @@ type StewardSettings struct {
 	// Default is 24h. Set to 0 to use the default.
 	RegistrationPollTimeout time.Duration `yaml:"registration_poll_timeout,omitempty" json:"registration_poll_timeout,omitempty"`
 
+	// DNARefreshInterval is how often the steward re-collects and publishes DNA
+	// attribute deltas while connected to the controller (Issue #1915).
+	// Accepts Go duration strings (e.g. "30m", "1h"). Default: 30m.
+	DNARefreshInterval string `yaml:"dna_refresh_interval,omitempty" json:"dna_refresh_interval,omitempty"`
+
 	// ObserveSweepN is the Tier-2 whole-domain observe sweep cadence: the sweep
 	// runs on every Nth convergence tick (Issue #3104, ADR-024 Amendment 1 §3).
 	// Unset (nil) applies DefaultObserveSweepN. 0 disables the sweep entirely;

@@ -102,7 +102,8 @@ func WithPDCEmulatorResolver(r PDCEmulatorResolver) CollectorOption {
 //
 // Facts are read on three schedules. The operating system version, the kernel
 // and the domain membership are light reads made on every Collect and
-// RawAttributes. Software, security and network facts are re-read at most once
+// RawAttributes; the Windows firewall profiles are read on every Collect.
+// Software, security and network facts are re-read about once
 // per slow-collection interval, and processor, memory, motherboard and boot time
 // once per hardware interval; both re-reads run in a background goroutine that
 // Collect starts, so no caller waits for them. Disks are read once.
@@ -217,7 +218,8 @@ const lightReadTimeout = 10 * time.Second
 const lightMaxAgeIntervals = 2
 
 // bootTimeTolerance is the smallest change of the boot instant that replaces the
-// held one. A smaller difference is a correction of the clock, not a new boot.
+// held one. A new boot ends the process, so any change is a correction of the
+// clock; a small one is ignored.
 const bootTimeTolerance = 5 * time.Minute
 
 // The attribute keys each light read owns.
@@ -353,9 +355,12 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 	// before it, so the first run does not repeat them.
 	c.firstHardwareRead()
 	c.firstNetworkRead()
-	c.maybeStartSlowCollection(time.Now())
+	c.maybeStartSlowCollection()
 
 	attributes := c.gatherAttributes(ctx)
+
+	// Read the firewall profiles; on Windows this waits up to 10 seconds for WMI
+	firewall := c.collectFirewallProfiles(ctx)
 
 	// Source-selection gate (ADR-017 Amendment 3, Issue #3565): a single
 	// deterministic per-cycle decision — osquery if active and healthy, gatherer
@@ -391,6 +396,9 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 	// supplied the other host facts.
 	c.firstSoftware.Do(func() { c.keepSoftware(c.collectInstalledSoftware(ctx)) })
 	hostFragments = c.appendSoftwareFragment(hostFragments, &hostEnvelopes)
+
+	// The firewall profiles too, as read in this collection.
+	hostFragments = c.appendFirewallFragment(hostFragments, &hostEnvelopes, firewall)
 
 	// Build the sorted manifest and compute the aggregate root for partial-sync.
 	var manifest []*commonpb.ManifestEntry
@@ -487,29 +495,22 @@ func (c *Collector) Stop() {
 // maybeStartSlowCollection starts a slow collection goroutine when none is
 // running, the collector has not been stopped, and either none has been
 // attempted yet or the slow-collection interval has elapsed since the last
-// attempt started. It never blocks. scheduled is when the caller's schedule fired.
-// The attempt counts as started then when it was due then, and now when it became
-// due since.
+// attempt started. It never blocks.
 //
 // The goroutine's context is bounded by slowCollectionTimeout and derives from
 // the collector's stop context, not from the caller's, so the run outlives a
 // short-lived Collect context but ends when Stop is called.
-func (c *Collector) maybeStartSlowCollection(scheduled time.Time) {
-	now := time.Now()
+func (c *Collector) maybeStartSlowCollection() {
 	c.slowStateMu.Lock()
 	if c.slowRunning || c.stopCtx.Err() != nil ||
-		(c.slowAttempted && !c.dueEveryInterval(c.slowLastAttempt, now)) {
+		(c.slowAttempted && !c.dueEveryInterval(c.slowLastAttempt)) {
 		c.slowStateMu.Unlock()
 		return
 	}
 	first := !c.slowAttempted
 	c.slowRunning = true
 	c.slowAttempted = true
-	if c.dueEveryInterval(c.slowLastAttempt, scheduled) {
-		c.slowLastAttempt = scheduled
-	} else {
-		c.slowLastAttempt = now
-	}
+	c.slowLastAttempt = time.Now()
 	c.slowStateMu.Unlock()
 
 	bgCtx, bgCancel := context.WithTimeout(c.stopCtx, slowCollectionTimeout)
@@ -519,27 +520,11 @@ func (c *Collector) maybeStartSlowCollection(scheduled time.Time) {
 	}()
 }
 
-// StartBackgroundRun starts a background run when one is due now, as Collect would,
-// and does not wait for it. A caller that wants the facts of a due run in its next
-// Collect calls this first and waits on BackgroundRuns. scheduled is when the
-// caller's own schedule fired. A run that was due then counts as started then, so
-// work of varying length before the call does not make a caller with a fixed schedule
-// skip a run. Before the first Collect it does nothing: that one reads facts of its
-// own before it starts the first run.
-func (c *Collector) StartBackgroundRun(scheduled time.Time) {
-	c.slowStateMu.Lock()
-	collected := c.slowAttempted
-	c.slowStateMu.Unlock()
-	if collected {
-		c.maybeStartSlowCollection(scheduled)
-	}
-}
-
-// dueEveryInterval reports whether a read last made at last is due again at now. It is
+// dueEveryInterval reports whether a read last made at last is due again. It is
 // due slightly before the slow-collection interval is over.
-func (c *Collector) dueEveryInterval(last, now time.Time) bool {
+func (c *Collector) dueEveryInterval(last time.Time) bool {
 	slack := min(maxScheduleSlack, c.slowInterval/30)
-	return now.Sub(last) >= c.slowInterval-slack
+	return time.Since(last) >= c.slowInterval-slack
 }
 
 // BackgroundRuns reports on the background runs, as one consistent snapshot.
@@ -927,7 +912,7 @@ func (c *Collector) refreshHardware(ctx context.Context) {
 		}
 	}
 	boot := c.readBootTime(readCtx, hw)
-	// Cancelled means Stop: the next run of another process reads anew.
+	// Cancelled means Stop: no later run uses this read.
 	if errors.Is(ctx.Err(), context.Canceled) {
 		return
 	}
@@ -1052,6 +1037,35 @@ func (c *Collector) appendSoftwareFragment(
 	return append(fragments, fragment)
 }
 
+// appendFirewallFragment adds the host:firewall fragment of obs, which is nil
+// when the platform has no firewall profiles.
+func (c *Collector) appendFirewallFragment(
+	fragments []*commonpb.Fragment, envelopes *map[string]*commonpb.FragmentEnvelope, obs *firewallObservation,
+) []*commonpb.Fragment {
+	if obs == nil {
+		return fragments
+	}
+	fragment, envelope, err := firewallFragment(*obs)
+	if err != nil {
+		c.logger.Error("Failed to build the firewall fragment",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return fragments
+	}
+	if *envelopes == nil {
+		*envelopes = make(map[string]*commonpb.FragmentEnvelope)
+	}
+	(*envelopes)[fragment.FragmentId] = envelope
+	return append(fragments, fragment)
+}
+
+// networkCollector returns the given network collector, or that of the platform.
+func (c *Collector) networkCollector() NetworkCollector {
+	if c.network != nil {
+		return c.network
+	}
+	return NewNetworkCollector()
+}
+
 // collectNetworkInfo copies the cached network facts into attributes, reading
 // them first if no caller has yet.
 func (c *Collector) collectNetworkInfo(_ context.Context, attributes map[string]string) {
@@ -1072,25 +1086,17 @@ func (c *Collector) firstNetworkRead() {
 }
 
 // refreshNetwork re-reads the network facts in a background run and replaces the
-// cached set as a whole, unless the read failed. The first run follows right after the first read, so it
+// cached set as a whole. The first run follows right after the first read, so it
 // does not read them again.
 func (c *Collector) refreshNetwork(ctx context.Context, first bool) {
 	if first {
 		return
 	}
 	read := c.readNetwork(ctx)
-	if ctx.Err() != nil || c.lostPrimaryMAC(read) {
+	if ctx.Err() != nil {
 		return
 	}
 	c.keepNetwork(read)
-}
-
-// lostPrimaryMAC reports whether read has no primary MAC address although the cached
-// facts have one. The interfaces were not read then, and the system ID needs it.
-func (c *Collector) lostPrimaryMAC(read map[string]string) bool {
-	c.netMu.RLock()
-	defer c.netMu.RUnlock()
-	return read["primary_mac"] == "" && c.netCache["primary_mac"] != ""
 }
 
 func (c *Collector) keepNetwork(read map[string]string) {
@@ -1102,10 +1108,7 @@ func (c *Collector) keepNetwork(read map[string]string) {
 // readNetwork collects network configuration information using platform-specific collectors.
 func (c *Collector) readNetwork(ctx context.Context) map[string]string {
 	attributes := make(map[string]string)
-	netCollector := c.network
-	if netCollector == nil {
-		netCollector = NewNetworkCollector()
-	}
+	netCollector := c.networkCollector()
 
 	for _, read := range []struct {
 		name    string
@@ -1122,6 +1125,22 @@ func (c *Collector) readNetwork(ctx context.Context) map[string]string {
 		}
 	}
 	return attributes
+}
+
+// collectFirewallProfiles reads the firewall profiles for the host:firewall
+// fragment. It returns nil when the network collector has no such profiles.
+func (c *Collector) collectFirewallProfiles(ctx context.Context) *firewallObservation {
+	source, ok := c.networkCollector().(firewallProfilesSource)
+	if !ok {
+		return nil
+	}
+	profiles, err := source.FirewallProfiles(ctx)
+	if err != nil {
+		c.logger.Error("Failed to read the firewall profiles",
+			"error", logging.SanitizeLogValue(err.Error()))
+		profiles = unknownFirewallProfiles()
+	}
+	return &firewallObservation{profiles: profiles, readAt: time.Now()}
 }
 
 // collectDirectoryRoleInfo collects ad_pdc_emulator on the baseline fast path, so

@@ -18,6 +18,7 @@ import (
 
 	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/service"
+	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/registration"
 	"github.com/cfgis/cfgms/pkg/session"
@@ -178,6 +179,8 @@ func (c *readmissionCluster) enrol(t *testing.T, n *readmissionNode) ed25519.Pri
 		Status: business.StewardStatusRegistered, IdentityKeyPub: []byte(pub),
 	})
 	require.NoError(t, n.server.controllerService.RegisterSteward(readmitSteward, readmitTenant, "", "registered"))
+	_, err := n.server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: readmitSteward, ValidityDays: 1})
+	require.NoError(t, err)
 	n.connect()
 	require.Equal(t, business.StewardStatusActive, c.recordStatus(t))
 	return priv

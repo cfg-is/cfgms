@@ -22,6 +22,17 @@ func TestDarwinCollectOSVersion(t *testing.T) {
 	assert.Len(t, attrs, 4)
 }
 
+// The background read gives the same version facts, for when the light read fails.
+func TestDarwinCollectOS_HasTheFactsOfTheLightRead(t *testing.T) {
+	light, background := make(map[string]string), make(map[string]string)
+	collector := &DarwinSoftwareCollector{}
+	require.NoError(t, collector.CollectOSVersion(context.Background(), light))
+	require.NoError(t, collector.CollectOS(context.Background(), background))
+	for key, value := range light {
+		assert.Equal(t, value, background[key], key)
+	}
+}
+
 func TestDarwinCollectDomain_SetsNothing(t *testing.T) {
 	attrs := make(map[string]string)
 	require.NoError(t, (&DarwinSecurityCollector{}).CollectDomain(context.Background(), attrs))

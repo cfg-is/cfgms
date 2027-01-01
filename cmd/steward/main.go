@@ -933,7 +933,6 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 		"operation", "registration_complete",
 		"steward_id", transportCl.GetStewardID(),
 		"tenant_id", transportCl.GetTenantID())
-	reportRetiredConfigKeys(transportCl, logger)
 
 	logger.Info("Running in gRPC controller-connected mode",
 		"operation", "steward_mode",
@@ -955,13 +954,18 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 	// publish here runs after config apply and would delta-clobber the module
 	// DNA (cluster:*, vm:*) the config-apply publish just sent (#2520).
 	if pubErr := transportCl.PublishCurrentDNA(runCtx); pubErr != nil {
-		// DNA subsystem stays degraded; the end of the next convergence run retries.
+		// DNA subsystem stays degraded; the refresh loop retries on each tick.
 		logger.Warn("Initial DNA publish failed; controller selectors may match no stewards until the next convergence-driven publish",
 			"error", logging.SanitizeLogValue(pubErr.Error()))
 	} else {
 		subsysState.markHealthy("dna")
 		logger.Info("Initial DNA snapshot published")
 	}
+	// The snapshot above can lack the facts of the slow collection, which the
+	// first collection starts in the background. Send the DNA again when it ends,
+	// and after each later background run.
+	transportCl.StartBackgroundDNAPublish(runCtx)
+
 	// Check for launcher-written upgrade flag files and emit lifecycle events.
 	// Must run before the heartbeat loop so the controller learns commit/rollback
 	// status on the first heartbeat after a restart. (Issue #1943)
@@ -972,10 +976,12 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 	// converge_interval from it and resets the ticker accordingly.
 	// sync_config commands from the controller also trigger immediate
 	// convergence as an out-of-band optimization on top of the schedule.
-	// With the loop starts the fact sender, which reads the facts of the device after
-	// each run, and when the background read ends that the publish above has started:
-	// the snapshot published there can lack its facts.
 	transportCl.StartConvergenceLoop(runCtx)
+
+	// Start periodic DNA refresh loop. Re-collects system attributes on
+	// the configured interval and publishes delta updates so the controller
+	// fleet view stays current without requiring a full reconnect. (Issue #1915)
+	transportCl.StartDNARefreshLoop(runCtx)
 
 	// Keep the client certificate current for as long as the process runs:
 	// renew inside the renewal window and re-dial on this same client.
@@ -2317,17 +2323,19 @@ func connectPersistedRegistration(
 	logger logging.Logger,
 ) (*client.TransportClient, error) {
 	// Optionally load the local steward config to apply custom replay window,
-	// params-size limits and upgrade policy.
+	// params-size limits, upgrade policy, and DNA refresh interval.
 	// If no config file is found (the common case when the steward is purely
 	// controller-managed), defaults apply.
 	var commandReplayWindow time.Duration
 	var commandMaxParamsBytes int
 	var scriptSigning stewardconfig.ScriptSigningConfig
 	var upgradeAllowDowngrade bool
+	var dnaRefreshInterval time.Duration
 	commandReplayWindow = runtimeCfg.Steward.SignedCommandReplayWindow
 	commandMaxParamsBytes = runtimeCfg.Steward.SignedCommandMaxParamsBytes
 	scriptSigning = runtimeCfg.Steward.ScriptSigning
 	upgradeAllowDowngrade = runtimeCfg.Steward.Upgrade.AllowDowngrade
+	dnaRefreshInterval = stewardconfig.GetDNARefreshInterval(runtimeCfg)
 	observeSweepN := stewardconfig.GetObserveSweepN(runtimeCfg)
 
 	// Build cert.Manager and SecretStore for on-demand TLS cert loading and
@@ -2359,6 +2367,7 @@ func connectPersistedRegistration(
 		HostAttributes:                  hostAttributes,
 		UpgradeAllowDowngrade:           upgradeAllowDowngrade,
 		UpgradePublisherTrustStore:      buildTestPublisherTrustStore(logger),
+		DNARefreshInterval:              dnaRefreshInterval,
 		DNACollector:                    dnaAdapter,
 		ObserveSweepN:                   observeSweepN,
 		ObserveModuleLoader: newObserveModuleLoader(
@@ -2787,6 +2796,7 @@ func (d storedIdentityDialer) applyRuntimeConfig(cfg *client.TransportConfig, id
 	cfg.ModuleTrustAdditionalPublishers = st.ModuleTrust.AdditionalPublishers
 	cfg.UpgradeAllowDowngrade = st.Upgrade.AllowDowngrade
 	cfg.UpgradePublisherTrustStore = buildTestPublisherTrustStore(d.logger)
+	cfg.DNARefreshInterval = stewardconfig.GetDNARefreshInterval(d.runtimeCfg)
 	cfg.ObserveSweepN = stewardconfig.GetObserveSweepN(d.runtimeCfg)
 	cfg.ObserveModuleLoader = newObserveModuleLoader(id.StewardID, d.secretStore, st.ModuleTrust.Mode, st.ModuleTrust.AdditionalPublishers, d.logger)
 }
@@ -3802,13 +3812,8 @@ func (a *dnaCollectorAdapter) BackgroundRuns() (ended uint64, running bool, next
 	return a.collector.BackgroundRuns()
 }
 
-// StartBackgroundRun starts a background run that is due (dna.Collector.StartBackgroundRun).
-func (a *dnaCollectorAdapter) StartBackgroundRun(scheduled time.Time) {
-	a.collector.StartBackgroundRun(scheduled)
-}
-
 // setModuleDNASource wires the module DNA producer after construction. Thread-safe:
-// the fact sender may be reading modules concurrently. Called once, right after
+// the DNA refresh loop may be reading modules concurrently. Called once, right after
 // InitializeConfigExecutor succeeds, at both registration and reconnect call sites
 // (Issue #2435).
 func (a *dnaCollectorAdapter) setModuleDNASource(src moduleDNASource) {

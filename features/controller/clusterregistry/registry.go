@@ -5,9 +5,8 @@
 // pure parse function over already-durable data; callers provide the steward slice
 // (usually from fleet.StewardProvider.GetAllStewards) and receive an immutable
 // Registry snapshot. The registry is eventually consistent: it reflects whatever
-// DNA fragments each steward last sent. A steward sends them at the end of a
-// convergence run (default every 30 min) when they changed, so a topology change
-// can take one interval, plus the run and the reads after it, to appear.
+// DNA fragments were last published by the steward's DNARefreshLoop ticker
+// (default 30 min); topology changes can take up to one interval to appear.
 package clusterregistry
 
 import (

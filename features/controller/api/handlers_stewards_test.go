@@ -608,6 +608,11 @@ func (f *failingFleetQuery) Search(_ context.Context, _ fleet.Filter) ([]fleet.S
 	return nil, errors.New("forced fleet query failure")
 }
 
+func (f *failingFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := f.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
+}
+
 func (f *failingFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error) {
 	return 0, errors.New("forced fleet query failure")
 }

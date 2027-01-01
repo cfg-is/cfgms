@@ -14,8 +14,8 @@ type SoftwareCollector interface {
 	// CollectOS gathers detailed operating system information
 	CollectOS(ctx context.Context, attributes map[string]string) error
 
-	// CollectOSVersion gathers only the operating system version and the kernel
-	// version. It is cheap enough to run on every collection and does not set
+	// CollectOSVersion gathers only the operating system version and, on Linux
+	// and macOS, the kernel version. It is cheap enough to run on every collection and does not set
 	// "os". An error means that not every one of its facts was read.
 	CollectOSVersion(ctx context.Context, attributes map[string]string) error
 

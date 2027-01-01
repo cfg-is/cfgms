@@ -125,8 +125,14 @@ func TestRun_RefusesWorkFolderBelowOthers(t *testing.T) {
 		t.Fatalf("without the check of the parents = %v; this test proves nothing", err)
 	}
 	r.install.CheckParents = CheckParents
-	if _, err := r.Run(context.Background(), standinQuery("rows3")); !errors.Is(err, ErrWorkFolder) {
-		t.Errorf("Run = %v, want ErrWorkFolder", err)
+	_, err := r.Run(context.Background(), standinQuery("rows3"))
+	if !errors.Is(err, ErrWorkFolder) {
+		t.Fatalf("Run = %v, want ErrWorkFolder", err)
+	}
+	// The log of the steward has this text: it names the folder to repair, once.
+	want := ErrWorkFolder.Error() + ": " + errParentNotProtected.Error() + ": " + filepath.Dir(r.install.WorkRoot)
+	if err.Error() != want {
+		t.Errorf("Run = %q, want %q", err, want)
 	}
 }
 

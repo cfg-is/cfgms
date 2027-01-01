@@ -399,14 +399,18 @@ func checkWorkflowEvaluationInput(runTenant string, vw *workflow.VersionedWorkfl
 }
 
 // checkPublication denies a version whose stored Publication does not verify for
-// the owner tenant. It reports whether d is now final.
+// the owner tenant; a check that could not be made (workflow.ErrPublicationCheckUnavailable)
+// denies with an error. It reports whether d is now final.
 func (e *ContentApprovalEvaluator) checkPublication(ctx context.Context, d *Decision, ownerTenant string, vw *workflow.VersionedWorkflow) (bool, error) {
 	if e.publication == nil {
 		var err error
 		*d, err = failClosed(*d, "workflow publication verifier is not available", errors.New("verifier is not wired"))
 		return true, err
 	}
-	if err := e.publication(ctx, ownerTenant, vw); err != nil {
+	if err := e.publication(ctx, ownerTenant, vw); errors.Is(err, workflow.ErrPublicationCheckUnavailable) {
+		*d, err = failClosed(*d, "workflow publication could not be checked", err)
+		return true, err
+	} else if err != nil {
 		d.Reason = "workflow publication does not verify"
 		return true, nil
 	}

@@ -88,6 +88,7 @@ function parseSteward(value: unknown): Steward | null {
   if (typeof record.launcher_placement_error === 'string')
     steward.launcher_placement_error = record.launcher_placement_error
   if (typeof record.hidden === 'boolean') steward.hidden = record.hidden
+  if (record.dna_unreadable === true) steward.dna_unreadable = true
   const healthReasons = parseHealthReasons(record.health_reasons)
   if (healthReasons.length > 0) steward.health_reasons = healthReasons
   const neverConnected = parseNeverConnected(record.never_connected)

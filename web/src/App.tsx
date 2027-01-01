@@ -37,6 +37,7 @@
  *   /directory/users, /directory/groups → AppShell layout → UsersPage / GroupsPage (Issue #5565)
  *   /directory/credentials → AppShell layout → CredentialsPage (Issue #5566)
  *   /query           → AppShell layout → QueryView (Issue #6542)
+ *   /query-sets      → AppShell layout → QuerySetsView (Issue #6542)
  *   /osquery         → redirect to /query
  *   /hyperv/profiles → AppShell layout → ProfilesView (Issue #5461)
  *   /cases           → AppShell layout → CaseListView (Story #3614)
@@ -75,6 +76,7 @@ import AuditView from './audit/AuditView.tsx'
 import ConfigListView from './config/ConfigListView.tsx'
 import WorkflowBuilder from './workflow/WorkflowBuilder.tsx'
 import WorkflowListView from './workflow/WorkflowListView.tsx'
+import TriggersView from './workflow/TriggersView.tsx'
 import ApprovalsView from './workflow/ApprovalsView.tsx'
 import AccountsView from './accounts/AccountsView.tsx'
 import CertificatesView from './certificates/CertificatesView.tsx'
@@ -98,6 +100,7 @@ import InstallerPage from './installer/InstallerPage.tsx'
 import ApiKeysView from './apikeys/ApiKeysView.tsx'
 import AutomationGrantsView from './automation/AutomationGrantsView.tsx'
 import QueryView from './query/QueryView.tsx'
+import QuerySetsView from './querysets/QuerySetsView.tsx'
 import ProfilesView from './hyperv/ProfilesView.tsx'
 import CockpitView from './cockpit/CockpitView.tsx'
 import CaseListView from './cockpit/CaseListView.tsx'
@@ -134,6 +137,7 @@ function App() {
                   <Route path="config" element={<ConfigListView />} />
                   <Route path="modules" element={<ModuleReviewQueue />} />
                   <Route path="workflows" element={<WorkflowListView />} />
+                  <Route path="workflows/triggers" element={<TriggersView />} />
                   <Route path="approvals" element={<ApprovalsView />} />
                   <Route path="accounts" element={<AccountsView />} />
                   <Route path="certificates" element={<CertificatesView />} />
@@ -157,6 +161,7 @@ function App() {
                   <Route path="directory/groups" element={<GroupsPage />} />
                   <Route path="directory/credentials" element={<CredentialsPage />} />
                   <Route path="query" element={<QueryView />} />
+                  <Route path="query-sets" element={<QuerySetsView />} />
                   <Route path="osquery" element={<Navigate to="/query" replace />} />
                   <Route path="hyperv/profiles" element={<ProfilesView />} />
                   <Route path="cases" element={<CaseListView />} />

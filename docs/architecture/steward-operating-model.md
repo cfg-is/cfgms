@@ -23,7 +23,7 @@ hold execution closed. See the actual entry-path guards in `cmd/steward/main.go`
 2. **Load cfg** — Find and parse the `hostname.cfg` file (local file, or last-known cfg from controller)
 3. **Discover modules** — Scan module paths and register available modules. Modules referenced in the cfg are loaded on-demand during convergence (not validated at startup)
 4. **Initial convergence** — Evaluate every resource in the cfg immediately (apply or monitor, depending on `drift_mode` received from the controller)
-5. **Start convergence schedule** — Begin the compliance re-check loop at the interval defined by `converge_interval` in the cfg (default: 30 minutes). A connected steward reads its DNA at the end of each convergence run and when it connects, and sends it when a fragment changed (see [the clock of the stored facts](#the-clock-of-the-stored-facts))
+5. **Start convergence schedule** — Begin the compliance re-check loop at the interval defined by `converge_interval` in the cfg (default: 30 minutes). DNA is collected as part of each convergence run (not a separate startup step)
 6. **Connect to controller** (if configured) — Attempt a gRPC-over-QUIC transport connection. If the network or controller is not yet reachable, the steward marks itself `degraded` and retries in the background with exponential backoff (5 s → 5 min). The process continues running during the retry period. No `depend=` / delayed-start service ordering is required or relied upon.
 
 #### Health states during startup
@@ -182,7 +182,7 @@ The operator decides which machine is the original; each action leaves the stewa
 |--------|---------|-------------------|
 | Split | `cfg registration approve <pending-id>` | Original unchanged; the copy is a new steward with its own ID. |
 | Removal | `cfg registration deny <pending-id>` (plus `cfg steward rotate-credentials` if the original's credentials may be stolen) | Original unchanged; after rotate it is `archived` and every certificate for the ID is revoked. |
-| Move | `cfg steward move-identity <steward-id> --to <pending-id>` | Same ID, `DeviceID`/`IdentityKeyPub`/`KeyProtectionLevel` of the queued machine, provenance baseline cleared; old certificates revoked. |
+| Move | `cfg steward move-identity <steward-id> --to <pending-id>` | Same ID, `DeviceID`/`IdentityKeyPub`/`KeyProtectionLevel` of the queued machine, provenance baseline cleared; old certificates revoked. What a failed step means is in the [runbook](../runbooks/steward-identity-clone.md#move). |
 
 After a rotate the approved machine finds its stored certificate refused, runs the re-admission handshake with its device key (ADR-011 Amendment 1) and waits for `cfg steward refresh approve`. The approval also replaces the steward's signing certificates with the controller's current one (not when a scheduled renewal of an expired certificate collects it), so the same steps recover a steward that missed two or more signing certificate rotations ([Offline Steward Recovery](../security/certificate-rotation.md#offline-steward-recovery)). With a file-backed device key a copy holding the key can also file a request, so approve only after checking the machine; hardware-backed keys remove that case.
 
@@ -260,7 +260,7 @@ Each convergence tick is classified as **Tier-1** or **Tier-2**. Both tiers enfo
 
 **Tier-2 observe sweep sequence:**
 
-1. After it has read the DNA of the run, and has sent it when a fragment changed, the steward reports its current baseline DNA to the controller as an `EventObserveSweepRequest`.
+1. The steward reports its current baseline DNA to the controller as an `EventObserveSweepRequest`.
 2. The controller resolves which observe modules apply to this device (matching `observe_when` predicates against the reported DNA) and responds with `CommandObserveModules` carrying the resolved `{name, kind}` specs.
 3. For each spec, the steward loads the module via the existing signed/trust-verified pull path, invokes its `Get()` read-only, and collects the resulting fragments.
 4. Observe-module fragments are merged into the existing DNA fragment set via `Assembler.Assemble`, then committed through `setCurrentDNAFragments` — **the same emission path used by declared-resource convergence** (ADR-024 Amendment 1 §2; no new channel). Module authority always preempts observe-only host-fact fragments for the same kind (ADR-016).
@@ -527,7 +527,7 @@ The Monitor consumer is hardened against event storms, slow modules, and concurr
 |----------|-----------|
 | **Debounce** | Duplicate events for the same `resourceID` within a 1.5 s window are coalesced into a single `ExecuteResource` call. The first event starts a timer; subsequent events within the window are dropped. |
 | **Bounded queue + shed-to-poll** | The fan-in channel has a fixed capacity of 64 events. When full, incoming events are dropped with a `Warn` log entry (`"Monitor event queue full, event shed to scheduled poll"`). The scheduled `convergenceLoop` continues at its normal interval and will correct any resources whose events were shed. |
-| **DNA after a targeted reconcile** | After a targeted reconcile that calls `Set` (i.e. `ChangesApplied = true`), the module DNA of the resource holds its state as read after `Set` (the read that verifies the change), not the state read before it. Every apply that calls `Set` (a targeted reconcile, a `sync_config` apply or a scheduled convergence pass) records that post-`Set` read as the resource's steady-state module DNA, also when verification finds remaining drift; if the verification read itself fails, the entry keeps the state read before `Set` until the resource is read again. Change-event details reported by a module's monitor overlay the same keys. They do so until a targeted reconcile that they led to has called `Set`, or until a later pass over the whole configuration has read the resource: then the state that was read shows, with the keys that only the event has. A targeted reconcile without a `Set` leaves the event's values, because a module can still report the state before the change so soon after the event. See [Monitored module resource state](#monitored-module-resource-state--flat-attributes-and-cluster-fragments). A connected steward sends the new state, and puts it in the DNA hash of the heartbeat, normally a few seconds after the event (see [monitor events between two runs](#the-clock-of-the-stored-facts)). A standalone steward collects its DNA again at once. |
+| **DNA refresh on change** | After a targeted reconcile that calls `Set` (i.e. `ChangesApplied = true`), the steward re-collects the DNA snapshot immediately. The module DNA in the refreshed snapshot carries the resource's state as read after `Set` (the read that verifies the change), not the state read before it. Every apply that calls `Set` (a targeted reconcile, a `sync_config` apply or a scheduled convergence pass) records that post-`Set` read as the resource's steady-state module DNA, also when verification finds remaining drift; if the verification read itself fails, the entry keeps the state read before `Set` until the resource is read again. Change-event details reported by a module's monitor overlay the same keys, as described under [Monitored module resource state](#monitored-module-resource-state--flat-attributes-and-cluster-fragments). The refreshed hash is available on the next heartbeat without waiting for the next scheduled convergence tick. |
 | **Clean shutdown** | `Stop()` closes the shutdown channel (stopping all pending debounce timers), waits for fan-in and event-loop goroutines to exit via `WaitGroup`, then calls `Close()` on each active monitor before unloading modules. No `Set` call can run after `Close()`. |
 | **Never create for declared-absent** (Issue #3876) | A targeted reconcile never dispatches at all for a resource whose retained desired state is literally `state: absent` — there is nothing to converge toward, and the create path is exactly what must never run for it. Deletion of such a resource is left to the next scheduled convergence pass, which reads current (non-stale) config. |
 | **Bounded reconcile retry** (Issue #3876) | A targeted reconcile that fails (`StatusFailed`, `StatusTimeout`, or `StatusRetryExhausted`) five times in a row for the same `resourceID` stops retrying and logs once explaining why — instead of retrying on every subsequent re-signal indefinitely. The count resets whenever `StartMonitors` rebuilds its resource set, so pushing a corrected config is a sufficient recovery; no steward service restart is needed. |
@@ -560,7 +560,7 @@ Measured end-to-end on a live Hyper-V host (Windows Server 2025) against the `hy
 
 ## Self-Awareness
 
-The steward knows about itself. What it reads after each convergence run, and what it reads at other times, is described below.
+The steward continuously knows about itself. This information is collected independently of the convergence loop.
 
 ### DNA (Digital Native Attributes)
 
@@ -581,61 +581,17 @@ Fragments are sourced by class:
 > Issue #3331; all controller consumers now project attributes from `DNA.Fragments` via
 > `service.FlattenDNAFragments`.
 
-**Prefix-allowlisted keys.** The partition step admits a `host:*` attribute either by exact key or, where a key family is dynamic, by a declared prefix (`fragmentSpec.prefixes`). Matching keys are selected in sorted order, so a fragment hash changes only when its keys or values change. `host:os` carries the prefix `windows_feature.`: every Windows steward reports each enabled optional feature as `windows_feature.<Name>` = `enabled`, where `<Name>` is the WMI `Name` of `Win32_OptionalFeature` with `InstallState` 1 (for example `windows_feature.Microsoft-Hyper-V`, `windows_feature.DirectoryServices-DomainController`, `windows_feature.DNS-Server-Full-Role`). On Server SKUs, roles such as AD DS, DNS and Hyper-V appear as optional features. The list is not truncated. If the query fails or times out (30 s limit), no `windows_feature.*` key is emitted until the next background read. A role selector matches one with `dna.windows_feature.Microsoft-Hyper-V:enabled`. The features are read in the background software read, not in each collection, and is absent on the osquery source path, which builds `host:os` from osquery state.
+**Prefix-allowlisted keys.** The partition step admits a `host:*` attribute either by exact key or, where a key family is dynamic, by a declared prefix (`fragmentSpec.prefixes`). Matching keys are selected in sorted order, so a fragment hash changes only when its keys or values change. `host:os` carries the prefix `windows_feature.`: every Windows steward reports each enabled optional feature as `windows_feature.<Name>` = `enabled` on every DNA collection, where `<Name>` is the WMI `Name` of `Win32_OptionalFeature` with `InstallState` 1 (for example `windows_feature.Microsoft-Hyper-V`, `windows_feature.DirectoryServices-DomainController`, `windows_feature.DNS-Server-Full-Role`). On Server SKUs, roles such as AD DS, DNS and Hyper-V appear as optional features. The list is not truncated. If the query fails or times out (30 s limit), no `windows_feature.*` key is emitted for that collection. A role selector matches one with `dna.windows_feature.Microsoft-Hyper-V:enabled`. Feature collection runs in the background software pass, not the baseline fast path, and is absent on the osquery source path, which builds `host:os` from osquery state.
 
-**Installed software (`host:software`).** A Windows steward reports the programs installed for the whole machine (name, version, publisher) as one fragment; store apps and programs installed for one user are not included. The fragment holds `programs` (a list of `name`, `version`, `publisher`), `total` and `complete`; the shape is defined in `pkg/dna/software.go`, and every reader decodes it with `DecodeSoftwareInventory`, which refuses a wrong shape. It is read at the first DNA collection and again in each background read (below). The list is de-duplicated and sorted, so the hash changes only when the software changes. It is bounded to 5000 entries, 512 KiB of canonical bytes and 512 bytes per value; a cut list has `complete: false` and `total` gives the number found. An entry that cannot be read counts in `total` and sets `complete: false`. When an uninstall key itself cannot be opened or listed, the last good list is kept with its own `observed_at` (the time the list was read), and no fragment is emitted before the first good read; a device with no programs has a fragment with an empty list. The list is not a flat attribute, so role selectors cannot match on it. It comes from the gatherer on both source paths. The list is sent with every DNA update that carries fragments, because such an update carries all host fragments the steward holds: when any of them changed, and after a fetched configuration was applied without error, also when none changed. A full `sync_dna` sends it too; a partial one only when the controller asks for `host:software`.
+**Installed software (`host:software`).** A Windows steward reports the programs installed for the whole machine (name, version, publisher) as one fragment; store apps and programs installed for one user are not included. The fragment holds `programs` (a list of `name`, `version`, `publisher`), `total` and `complete`; the shape is defined in `pkg/dna/software.go`, and every reader decodes it with `DecodeSoftwareInventory`, which refuses a wrong shape. It is read at the first DNA collection and again in each slow pass (below). The list is de-duplicated and sorted, so the hash changes only when the software changes. It is bounded to 5000 entries, 512 KiB of canonical bytes and 512 bytes per value; a cut list has `complete: false` and `total` gives the number found. An entry that cannot be read counts in `total` and sets `complete: false`. When an uninstall key itself cannot be opened or listed, the last good list is kept with its own `observed_at` (the time the list was read), and no fragment is emitted before the first good read; a device with no programs has a fragment with an empty list. The list is not a flat attribute, so role selectors cannot match on it. It comes from the gatherer on both source paths. The list is sent with every DNA update that carries fragments, because such an update carries all host fragments the steward holds: when any of them changed, and after a fetched configuration was applied without error, also when none changed. A full `sync_dna` sends it too; a partial one only when the controller asks for `host:software`.
 
-**When host facts are read.** The operating system version, the kernel, the domain membership and the host name are read at each DNA collection. Processor, memory, BIOS and system identity, and the boot time are read at the first collection and again once a day. Disk facts are read once and are in no fragment. Software, security and network facts are read in the background, as the next paragraph says; the first collection reads the network facts and the installed programs itself. A later read of the processor, memory and BIOS facts that fails, or gives no value for a fact, keeps the last value. A failed read of the operating system version or the domain keeps the last values for up to an hour after the last successful read. `boot_time` in `host:os` is the boot instant that the kernel holds, in UTC, cut to the whole minute; the held value stays unless a later read differs by 5 minutes or more, which is a clock correction. [The collector's README](../../features/steward/dna/README.md#sources-and-lifecycle) has the details.
+**Firewall profiles (`host:firewall`).** A Windows steward reports the state in force of the three Windows firewall profiles as one fragment, on servers and clients alike; Linux and macOS stewards send no such fragment. The fragment holds `profiles`, always `domain`, `private` and `public` in that order, each with a `name` and a `state` of `on`, `off` or `unknown`; the shape is defined in `pkg/dna/firewall.go`, and `DecodeFirewallProfiles` there refuses a wrong shape. The steward reads `MSFT_NetFirewallProfile` of `root\StandardCimv2` in the `ActiveStore` over WMI in process, so a state that group policy sets is included and the language of Windows has no effect. It is read at every DNA collection. The fragment holds no time, so its hash changes only when a state changes. A profile that cannot be read is `unknown`, and a failed read gives `unknown` for all three; no earlier result is kept. A collection waits at most 10 seconds for WMI, and while a read hangs no second one starts. The state is in this fragment only: no attribute holds it, so role selectors cannot match on it. It comes from the gatherer on both source paths.
 
-**Slow software/security read.** The background read (packages, services, processes, security and network facts, and once a day the processor, memory and BIOS facts) starts on the first DNA collection. After that the end of a convergence run, or a collection for another reason such as a config apply, starts it when the last one started 30 minutes ago (`dna.DefaultSlowCollectionInterval`; overridable in code with `dna.WithSlowCollectionInterval`, not configurable from steward config). A read that would be due within the next minute counts as due, and for a run the 30 minutes count from its tick and not from its end, so runs 30 minutes apart each start one, also when one of them takes long. A read that becomes due while a run is still going starts at the end of that run and counts from there. Only a read that a config apply started between two ticks makes the next run skip its own. Only one read runs at a time per collector. Each full controller connection builds its own collector, so no cached facts pass from one connection or steward identity to the next, and the connection's read is cancelled when that connection is disconnected (`Collector.Stop`): a cancelled read keeps no partial software or security result, and repeated full connects in one process never leave an earlier connection's read going. Report-only links share one collector for the life of the process. A collection never waits for the read: it merges the result of the last completed one. A read that its 5-minute limit ends keeps the previous software and security attributes, and the next one starts one interval later. The completion time of the last kept read is available through `Collector.SlowCollectedAt()`; it is not carried in the attributes or fragment payloads, so it does not alter fragment hashes.
+**When host facts are read.** The operating system version, the kernel, the domain membership, the host name and the Windows firewall profiles are read at each DNA collection. Processor, memory, BIOS and system identity, and the boot time are read at the first collection and again once a day. Disk facts are read once and are in no fragment. Software, security and network facts are read in the background, as the next paragraph says; the first collection reads the network facts and the installed programs itself. A later read of the processor, memory and BIOS facts that fails, or gives no value for a fact, keeps the last value. A failed read of the operating system version or the domain keeps the last values for up to an hour after the last successful read. `boot_time` in `host:os` is the boot instant that the kernel holds, in UTC, cut to the whole minute; while the steward runs, a different value can only come from a clock correction, and the held value stays unless it differs by 5 minutes or more. [The collector's README](../../features/steward/dna/README.md#sources-and-lifecycle) has the details.
 
-#### The clock of the stored facts
+**Slow software/security refresh.** The background pass (packages, services, processes, security and network facts, and once a day the processor, memory and BIOS facts) starts on the first DNA collection and is started again by a later collection when the last pass started 30 minutes ago (`dna.DefaultSlowCollectionInterval`; overridable in code with `dna.WithSlowCollectionInterval`, not configurable from steward config). A pass that would be due within the next minute counts as due, so collections 30 minutes apart each start one. Only one pass runs at a time per collector. Each full controller connection builds its own collector, so no cached facts pass from one connection or steward identity to the next, and the connection's pass is cancelled when that connection is disconnected (`Collector.Stop`): a cancelled pass keeps no software or security attributes, and repeated full connects in one process never leave an earlier connection's pass going. Report-only links share one collector for the life of the process. A DNA refresh or unmanaged-drift comparison never waits for the pass: it merges the result of the last completed one.
 
-What the controller stores about a connected steward follows the convergence run. One goroutine per connection, the fact sender (`features/steward/client/fact_sender.go`), reads the facts and sends all host fragments when one of them changed:
-
-- **After each convergence run**, whatever came of it: changes, no changes, drift only, an error, a contained panic, or no configuration to apply. The sender starts the background read when it is due and waits for its end, at most 5 minutes. Then it reads the facts that a collection reads at once, compares all host fragments with the last ones it sent, and sends one message when one differs. Runs that end in the meantime are covered by that message. The convergence loop does not wait for the sender. Only a run that applies a changed configuration collects and sends by itself.
-- **When a background read ends** that a start, a connect or a config apply had started. The first complete snapshot of a connection is sent this way.
-- **On a report-only link**, or for a client that became report-only, every 30 minutes. It converges nothing.
-
-**Monitor events between two runs.** When a monitor reported a change event with its new state, or a targeted reconcile has ended whatever its result, the sender waits 5 seconds from the first such signal and then sends the module state. The targeted reconcile starts 1.5 seconds after the event, so one change normally gives one message with its final state. Later signals do not extend the wait. This read takes the module fragments from the memory of the executor: it starts no process and reads no host fact. The host facts, the fragments of an observe sweep and the bulk lane stay as they are.
-
-**The send limit.** Sends for monitor events and sends of runs together keep these limits, per connection:
-
-- at least 60 seconds between two sends;
-- at most 20 sends in one hour;
-- but the send of a run always goes out when the last send of a run is 30 minutes old or older (before the first one, the start of the connection counts), so a storm of events cannot hold back the regular facts.
-
-Only a message counts, not a read that found no change. A change that the limit holds back is not lost: the facts are read when the limit allows the send, so the message has the newest state. Until then the fragment set and the aggregate root in the heartbeat stay those of the last send. The messages after a config apply, after a connect, and at the end of a background read that no run waited for are outside the limit. While the offline queue holds events, monitor events send nothing more: the module state goes out when the queue is empty, or with the next run.
-
-No other timer reads the host facts. `converge_interval` is their clock: a steward that converges every 2 hours reads every 2 hours. Without a configuration the interval is 30 minutes.
-
-| Facts | Read | Longest time from a change on the device to the store, with the default interval of 30 minutes |
-|---|---|---|
-| Managed state, for a change that a monitor reports | with each monitor event | seconds; about one minute when the 60-second gap holds it back, longer when the 20 sends of the hour are used up; never more than the next row |
-| Managed state (the resources of the configuration), host name, domain role, operating system version, kernel, domain membership | with each convergence run | one interval, plus the run and the reads after it (the background read gets at most 5 minutes) |
-| Windows features, installed software | with a convergence run, at most every 30 minutes | the same; one interval more when a config apply had started the last read |
-| Processor, memory, BIOS and system identity, boot time | after each start, and once a day | one day plus one interval and the reads; after a restart of the device or the service, when the first background read ends |
-
-With another `converge_interval`, that interval takes the place of the 30 minutes. With a shorter one, Windows features and software can be 30 minutes plus one interval old, because the background read does not start more often. The times hold while the steward is connected and the reads succeed.
-
-**After a start.** The connection first publishes what is collected by then, without waiting. Until the first background read has ended, `host:os` has no `os` and the controller keeps the record it has: a snapshot that lacks a required field such as `os` is refused for a steward whose record holds facts, and logged as refused. For a steward without such a record, the controller stores the first snapshot with the required fields it does have. The complete snapshot follows when the read ends, without a convergence run. A first read that hits its 5-minute limit is kept with the facts read so far and sent like a finished one. The start, the connection, commands and heartbeats do not wait for a background read.
-
-#### What the DNA hash proves
-
-The heartbeat carries the aggregate root over the steward's current host fragment set. When it differs from the root of the DNA that the controller stored, the controller requests a sync, again every 2 minutes while the difference lasts.
-
-- It proves that the controller has the facts that the steward **last read** and put in its fragment set.
-- It does **not** prove that the device did not change since that read. Monitor events and the read after each run close that gap.
-- While the send limit holds a change back, it confirms the facts of the last send, not yet the newest state.
-
-| Facts | In the hash |
-|---|---|
-| Host name, operating system, kernel, domain, Windows features, boot time | yes, `host:os` |
-| Processor, memory, BIOS and system identity | yes, `host:cpu`, `host:memory`, `host:bios` |
-| Installed software (Windows) | yes, `host:software` |
-| Managed state | yes, one fragment per resource. Above 512 of them the rest is left out, and so is a fragment above 512 KiB, with a log line; what is left out is neither stored nor in the hash. |
-| Objects of per-object modules (directory users) | yes, in their own hash, the [bulk root](#bulk-lane-per-object-fragments) |
-| Disk and network facts, package and user counts, encryption and antivirus state | no. They are in no fragment, so the controller does not store them. |
+When a pass ends, the connection collects and publishes once more (`StartBackgroundDNAPublish`), so its facts are sent when they are read and not at the next DNA refresh. Nothing is sent when no fragment differs from the last publish, or when the connection is closed before the pass ends. So the first complete snapshot of a connection is sent when the collector's first pass ends, or at the connect when a pass has already ended (a later report-only link): the connection first publishes what is collected by then, without waiting. The start, the connection, commands and heartbeats do not wait for a pass. Until the first pass has ended, `host:os` has no `os` and the controller keeps the record it has: a snapshot that lacks a required field such as `os` is refused for a steward whose record holds facts, and logged as refused. For a steward without such a record, the controller stores the first snapshot with the required fields it does have. A first pass that hits its 5-minute bound is kept with the facts read so far and published like a finished one. A later pass that hits its 5-minute bound keeps the previous software and security attributes, and the next one starts one interval after its start. The completion time of the last kept pass is available through `Collector.SlowCollectedAt()`; it is not carried in the attributes or fragment payloads, so it does not alter fragment hashes.
 
 Ephemeral runtime values (utilisation, PIDs, per-process metrics, health) are **not DNA** (ADR-017 clause 4) — see [Performance](#performance) below. DNA serves two purposes:
 1. **Device identity** — the typed entity ids the controller uses to identify and classify devices, and the shared join key for the topology graph and DEX
@@ -648,8 +604,8 @@ resource (last-write-wins, no history). Two output paths are derived from the
 same cache:
 
 **Flat attribute path (non-cluster resources):**  `Executor.CollectModuleDNAAttributes`
-merges flattened resource state with the hardware-fact attributes of the same
-collection — the same publish path, no separate channel.
+merges flattened resource state with the hardware-fact attributes on the same
+refresh tick — the same delta-compressed publish path, no separate channel.
 
 Flattening and namespacing convention:
 
@@ -678,7 +634,7 @@ A resource that leaves monitoring (module close, steward shutdown) is evicted
 from the cache, so its flat keys disappear from the next collected map and its
 fragment disappears from the next `CollectModuleFragments` call — the delta
 publish signals the removal. The snapshot is **eventually consistent** by
-design: it is sent a few seconds after a monitor event or at the end of a convergence run, and any safety-critical decision
+design: it rides the DNA refresh interval, and any safety-critical decision
 (e.g. cluster ownership gating) always uses live module queries, never this
 snapshot.
 
@@ -687,7 +643,7 @@ snapshot.
 DNA is a deterministic, hashable dataset with a **two-level (Merkle-style) hash**: a per-fragment hash over each fragment's canonical bytes, and an **aggregate root** over the sorted `(fragment_id, fragment_hash)` manifest. The steward includes the aggregate root in every heartbeat, keeping the controller aware of DNA currency with near-zero bandwidth.
 
 - **Heartbeats** carry the aggregate root (control plane, every heartbeat interval)
-- **Convergence run**: at the end of each run the steward reads its facts and publishes its host fragments in one message when a fragment differs from the last publish. It does the same after it connects, when a background read ends and, for the module fragments only, after a monitor event, within a send limit (see [the clock of the stored facts](#the-clock-of-the-stored-facts))
+- **Start and background pass**: each connection publishes its DNA after it connects, and again each time a slow software and security pass has ended if a fragment differs by then (see [slow software/security refresh](#dna-digital-native-attributes)), without waiting for the DNA refresh interval
 - **Config apply**: after a successful `sync_config` apply the steward re-collects its host and module fragments, stores them as its current fragment set (which updates the aggregate root), and publishes that set at once, so the controller's stored DNA shows the post-apply state and the next heartbeat carries the new root. When the connection is closed before that collection ends, the set is neither stored nor published
 - **Partial sync**: on a root mismatch the controller diffs manifests and requests only the changed/added/removed fragments' bytes (data plane), then recomputes the root to prove its copy is fully in sync — no whole-DNA re-transfer
 - **Full sync** is required only on initial registration. Its fragments are the stored host fragment set that the current heartbeat aggregate root covers, not a fresh collection, so the root the controller computes over a full sync equals the heartbeat root until the steward stores a new set
@@ -711,12 +667,12 @@ Wire format:
 Steward side of the bulk lane:
 
 - **Membership**: a fragment is a bulk fragment when its id starts with `<kind>:` for a kind that appeared with `per_object` in the latest sweep's specs. Membership is held in memory and rebuilt by the next sweep; nothing is persisted. A module that owns several kinds keeps all of them.
-- **Exclusions**: bulk fragments are held apart from the host fragments. They do not enter the host aggregate root (byte-identical to a steward without bulk fragments), the `Details["dna"]` payload of the control-plane DNA event, the event's skip-when-unchanged gate, or the full-sync snapshot. The read of the host facts does not clear them.
+- **Exclusions**: bulk fragments are held apart from the host fragments. They do not enter the host aggregate root (byte-identical to a steward without bulk fragments), the `Details["dna"]` payload of the control-plane DNA event, the event's skip-when-unchanged gate, or the full-sync snapshot. The periodic host DNA refresh does not clear them.
 - **Replies**: `bulk=buckets` answers with the 256 bucket roots; `bulk=manifest` answers with entries only for the requested buckets; `bulk=fragments` answers with `Delta=true, Bulk=true` carrying exactly the requested ids. An unknown id is skipped, never a fallback to full sync. A `bulk=fragments` reply over 8 MiB of canonical bytes is split into several transfers on object boundaries, each a valid delta.
 - **Bounds**: at most 256 buckets and at most 10,000 fragment ids per request. An over-bound or malformed request is rejected with a logged error and no reply. Logs carry counts, never fragment ids or contents.
 - **Retirement**: a sweep whose specs omit a per-object kind held from an earlier sweep retires that kind's fragments (the module is no longer active here, for example the PDC emulator role moved). A sweep with no specs omits every held kind. A module that fails to load or whose `Get` fails keeps its previous fragments; only omission retires.
 
-**Sweep cadence for per-object modules**: the convergence loop counts its ticks (`countObserveSweepTick`), and on every Nth one the steward raises `EventObserveSweepRequest` after it has read the DNA of that run, and has sent it when a fragment changed (tier-2 cadence). A report-only client raises none. The controller answers with `CommandObserveModules` for every approved manifest whose `observe_when` matches the baseline DNA, so a per-object module such as AD is observed every Nth convergence cycle on the matching domain controller.
+**Sweep cadence for per-object modules**: the steward raises `EventObserveSweepRequest` from `checkAndTriggerObserveSweep` on each convergence-loop tick (tier-2 cadence). The controller answers with `CommandObserveModules` for every approved manifest whose `observe_when` matches the baseline DNA, so a per-object module such as AD is observed every Nth convergence cycle on the matching domain controller.
 
 The controller stores DNA **versioned and append-only** (ADR-017 Amendment A1.3), not last-write-wins: each accepted delta produces a new fragment version, so per-entity state stays queryable over time. Because unchanged fragments dedupe by hash, history cost tracks change volume, not fleet-size × time.
 
@@ -771,7 +727,7 @@ When connected to a controller, the steward also reports upstream:
 | **Launcher identity** | With each heartbeat, when launcher-managed | Launcher version, launcher SHA-256, state and target version of the most recent launcher change (see [Launcher Placement](#launcher-placement-epic-6896-adr-013-amendment-1)) |
 | **Convergence result** | After each convergence run | Per-resource compliance status, changes made, errors |
 | **DNA hash** | With each heartbeat | Hash of current DNA (control plane) |
-| **DNA update** | After a convergence run, a monitor event or a background read, when a fragment changed; always after a successful `sync_config` apply | All host fragments (control plane) |
+| **DNA delta** | As changes detected | Changed attributes only (control plane) |
 | **DNA full sync** | On hash mismatch or initial registration | Complete DNA snapshot (data plane) |
 | **Performance metrics** | Periodic (e.g., hourly), on-demand, or real-time stream | CPU, memory, disk, network, process metrics |
 | **Events** | As they occur | Drift detected, module errors, threshold breaches |
@@ -1553,6 +1509,8 @@ The value is a free-form string — pick a name that identifies the redundancy d
 
 When a rolling batch job runs, the `DnaRoleQuorumChecker` partitions the fleet such that **no two stewards with the same non-empty `cluster_role` appear in the same batch wave**. A cluster with four Hyper-V nodes gets one node per wave regardless of the requested batch size — ensuring at least three nodes remain operational during any wave.
 
+A steward whose DNA the controller cannot read can be in any cluster, so it gets a wave of its own.
+
 Stewards without a `cluster_role` are placed freely into available slots alongside role-bearing stewards, filling up to the requested batch size.
 
 ### Live Query Stream
@@ -1788,9 +1746,43 @@ The controller derives the state on every read: the shown status and the status
 of the durable record are both `registered`, and the record holds no heartbeat.
 An admitted control connection records a heartbeat, so the state ends by itself
 on every controller node. A re-admission keeps the recorded heartbeat, so it
-does not bring the state back. A connection of a [tampered](#tamper-alarm-and-the-latch)
-steward is not recorded as a heartbeat: a steward that was restored before its
-first heartbeat shows the state until its next heartbeat or connection.
+does not bring the state back. The first connection of a
+[tampered](#tamper-alarm-and-the-latch) steward is recorded too, so a restore
+does not bring it back either.
+
+**The reason.** When an attempt to open the control connection fails, the
+steward derives one `connection.*` code
+([list](../api/rest-api.md#never-connected)) and sends it, with the address it
+dialled, to `POST /api/v1/public/steward-connection-report` on the controller's
+HTTPS API. A stream that ends before anything was received counts as a failed
+attempt. The steward cannot tell whether the controller refused such a stream or
+admitted it and had nothing to send, so a connected steward can send a report
+too; once the controller has recorded a connection, it drops such a report. The
+error text itself is not sent. The report uses the steward's client certificate,
+does not follow a redirect and never delays an attempt. Each connection client
+starts at most one report every 15 seconds, and when several failures wait only
+the latest is sent. After a `403` it waits an hour and after a `404` ten
+minutes. When the client disconnects, a report that is due gets up to 2 seconds
+to be sent. An unanswered port gives its first report after about 20 seconds,
+the time limit of one attempt. A steward without an `https` controller URL logs
+once that it cannot report.
+
+The controller takes the steward from the certificate, never from the body, and
+refuses a revoked certificate, an operator's certificate and an unknown,
+deregistered, revoked, archived or dormant steward with `403`. When a
+fault of its own keeps it from checking or recording a report, it answers with a
+`5xx` status, and the 15 second interval holds. It stores the code with its
+own time and its own sentence for that code; an unknown code becomes
+`connection.failed`, and an address that is longer than 128 bytes or has other
+characters than those of a host and port is left out. A report that follows the
+stored one within 10 seconds gets `429`. The reason is one entry in the
+steward's health reasons, so the REASONS column, `cfg steward status`, the web
+console and the API show it, with `connection.unknown` as long as none was
+reported. It is stored only while the steward has never connected: for any other
+steward whose report it accepts the controller answers `"recorded": false`, and
+that connection client waits an hour before it reports again. The reason is
+hidden as soon as the connection is recorded, and the steward's next heartbeat
+replaces it in the record.
 
 ### Approval Workflow
 

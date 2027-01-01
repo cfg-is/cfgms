@@ -26,6 +26,7 @@ func testShare(owner, name, version string) *WorkflowShare {
 
 // A share record survives a new storage manager over the same files.
 func TestWorkflowShareStore_DurableAcrossReopen(t *testing.T) {
+	t.Parallel()
 	dir := t.TempDir()
 	open := func() *interfaces.StorageManager {
 		sm, err := interfaces.CreateOSSStorageManager(filepath.Join(dir, "flatfile"), filepath.Join(dir, "cfgms.db"))

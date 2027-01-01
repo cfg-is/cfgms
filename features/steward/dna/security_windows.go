@@ -109,7 +109,7 @@ func (w *WindowsSecurityCollector) CollectUsers(ctx context.Context, attributes 
 
 	if err := w.collectDomainMembership(attributes); err != nil {
 		// The slow read reports "false" when the registry cannot be read;
-		// CollectDomain, which reports the doubt, wins over it.
+		// what CollectDomain last read for certain wins over it.
 		attributes["domain_joined"] = "false"
 	}
 	return nil
