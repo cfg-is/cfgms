@@ -24,6 +24,7 @@ import AlertCenter from './AlertCenter.tsx'
 import UserMenu from './UserMenu.tsx'
 import ControllerChip from './ControllerChip.tsx'
 import ElevationBanner from './ElevationBanner.tsx'
+import StewardsUndecidedNotice from './StewardsUndecidedNotice.tsx'
 import { useActiveCrossings } from './useActiveCrossings.ts'
 import { useAuth, type Principal } from '../auth/AuthContext.tsx'
 import { probeDirectoryAccess } from '../directory/directoryApi.ts'
@@ -51,6 +52,7 @@ const NAV_ITEMS = [
   { label: 'Billing', to: '/billing', soon: false },
   { label: 'Audit', to: '/audit', soon: false },
   { label: 'Accounts', to: '/accounts', soon: false },
+  { label: 'Query sets', to: '/query-sets', soon: false },
   { label: 'Certificates', to: '/certificates', soon: false },
   { label: 'Cluster nodes', to: '/cluster', soon: false },
   { label: 'Installer', to: '/installer', soon: false },
@@ -210,6 +212,7 @@ function AppShellContent({ principal }: { principal: Principal }) {
           </div>
 
           <ElevationBanner crossings={crossings} root={isRoot} onChanged={refresh} />
+          <StewardsUndecidedNotice />
 
           <div className="content">
             <Outlet context={{ search, onSearchChange: setSearch } satisfies AppShellContext} />

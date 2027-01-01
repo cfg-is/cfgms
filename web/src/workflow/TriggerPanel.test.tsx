@@ -439,6 +439,25 @@ describe('TriggerPanel — edit', () => {
     expect(body.schedule).toEqual({ cron_expression: '0 3 * * *', timezone: 'Europe/Berlin', enabled: false })
   })
 
+  it('says that a schedule is off, shows no next run, and turns it on with an edit', async () => {
+    const stored = makeTrigger({
+      type: 'schedule', status: 'active', owner: 'a', workflow_version: '1.0.0', attention: ['schedule_off'],
+      schedule: { cron_expression: '0 2 * * *', enabled: false, max_runs: 3 },
+    })
+    const sent = routeFetch(() => [stored], (_method, url) => (url.endsWith('/trig-1') ? json(200, stored) : undefined))
+    renderTriggerPanel()
+    expect(await screen.findByTestId('trigger-attention')).toHaveTextContent(/^Schedule is off: no run starts at its times\. To turn it on, edit the trigger\.$/)
+    expect(screen.queryByText(/Next run/)).toBeNull()
+    fireEvent.click(screen.getByTestId('trigger-edit-btn'))
+    const on = await screen.findByLabelText(/Schedule is on/)
+    expect(on).not.toBeChecked()
+    fireEvent.click(on)
+    fireEvent.click(screen.getByTestId('trigger-create-submit-btn'))
+    await waitFor(() => expect(screen.queryByTestId('trigger-create-form')).toBeNull())
+    const put = sent.find((r) => r.method === 'PUT')!
+    expect((put.body as Record<string, unknown>).schedule).toEqual({ cron_expression: '0 2 * * *', enabled: true, max_runs: 3 })
+  })
+
   it.each([
     { name: 'another time zone', typed: ' Europe/Berlin ', want: { cron_expression: '0 2 * * *', timezone: 'Europe/Berlin', enabled: true } },
     { name: 'no time zone (UTC)', typed: '', want: { cron_expression: '0 2 * * *', enabled: true } },
@@ -1444,6 +1463,23 @@ describe('TriggerPanel — Needs attention filter', () => {
   })
 })
 
+describe('TriggerPanel — a pinned version that is not published, under Needs attention', () => {
+  it('asks the controller for any, and shows what it lists, also a trigger with no marker', async () => {
+    const sent = routeFetch(() => [
+      makeTrigger({
+        name: 'to-publish', owner: 'a', workflow_version: '1.0.0', status: 'active',
+        pinned_publication: { verifies: false, reason: 'not_published', message: 'Version 1.0.0 is not published.' },
+      }),
+    ])
+    renderTriggerPanel()
+    fireEvent.click(screen.getByTestId('trigger-filter-attention'))
+    await waitFor(() => expect(sent.some((s) => s.url === '/api/v1/triggers?attention=any')).toBe(true))
+    const row = await screen.findByTestId('trigger-row')
+    expect(within(row).getByTestId('trigger-pinned-publication')).toHaveTextContent('Not published')
+    expect(within(row).queryByTestId('trigger-attention')).toBeNull()
+  })
+})
+
 describe('TriggerPanel — claim', () => {
   const legacy = () => makeTrigger({ owner: '', attention: ['owner_unknown', 'not_pinned'] })
   const claimed = () => makeTrigger({ owner: 'acct-me', workflow_version: '1.2.0', attention: [] })
@@ -2379,7 +2415,7 @@ describe('TriggerPanel — edit sends exactly what it shows', () => {
     const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'clients' } }), {})
     expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent('All client tenants')
     expect(screen.getByTestId('trigger-runs-in-readonly-help')).toHaveTextContent(
-      'Where this trigger runs is kept as it is. To change it, use the Triggers page (All triggers in the workflow list)',
+      'Where this trigger runs is kept as it is. To change it, use the Triggers page (All triggers in the workflow list).',
     )
     expect(screen.queryByTestId('trigger-runs-in-select')).toBeNull()
     expect(await save(sent)).toEqual(expectedPut({ scope: { mode: 'clients' } }))
@@ -2392,6 +2428,8 @@ describe('TriggerPanel — edit sends exactly what it shows', () => {
     const { sent } = await openEdit(makeTrigger({ ...base, scope }), { tenantOptions: [], tenantsError: 'GET /api/v1/tenants — 500' })
     expect(screen.getByTestId('trigger-tenants-error')).toHaveTextContent('could not be listed')
     expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent(scope.mode === 'clients' ? 'All client tenants' : '1 tenant: client-1')
+    expect(screen.getByTestId('trigger-runs-in-readonly-help')).toHaveTextContent('it could not be read')
+    expect(screen.getByTestId('trigger-runs-in-readonly-help')).not.toHaveTextContent('Triggers page')
     expect(screen.queryByTestId('trigger-tenants-missing')).toBeNull()
     expect(await save(sent)).toEqual(expectedPut({ scope }))
   })
@@ -2415,6 +2453,7 @@ describe('TriggerPanel — edit sends exactly what it shows', () => {
   it('shows a mode the console does not know as sent, read-only, and sends it unchanged', async () => {
     const { sent } = await openEdit(makeTrigger({ ...base, scope: { mode: 'regions' } }), { tenantOptions: OPTS })
     expect(screen.getByTestId('trigger-runs-in-readonly')).toHaveTextContent('regions')
+    expect(screen.getByTestId('trigger-runs-in-readonly-help')).toHaveTextContent(/^Where this trigger runs is kept as it is\.$/)
     expect(await save(sent)).toEqual(expectedPut({ scope: { mode: 'regions' } }))
   })
 
@@ -2557,5 +2596,86 @@ describe('TriggerPanel — no set-up grant', () => {
     expect(await screen.findByTestId('trigger-run-error')).toHaveTextContent(triggerReasonSentence('run_now_not_permitted'))
     expect(triggerReasonSentence('run_now_not_permitted')).toMatch(/workflow:execute/)
     expect(posts(sent, '/api/v1/triggers/trig-1/execute')).toHaveLength(1)
+  })
+})
+
+// ── Every action can be reached in a narrow window (Issue #6490) ─────────────
+
+describe('TriggerPanel — a table wider than the panel', () => {
+  const why = 'version 1.0.0 of workflow wf-1 was not found, so no run starts; set the trigger to a version that exists, or delete the trigger'
+
+  // jsdom does no layout: this reads the rules that let the table scroll and its sentences wrap.
+  async function rule(selector: string): Promise<string> {
+    const fs = await vi.importActual<{ readFileSync(path: string, enc: 'utf8'): string }>('node:fs')
+    const css = fs.readFileSync('src/workflow/Workflow.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
+    // The last two parts of a block are its selector and its rules, also inside @media.
+    const blocks = css.split('}').map((b) => b.split('{').slice(-2))
+    return blocks.filter(([selectors]) => selectors!.split(',').some((s) => s.trim() === selector)).map(([, rules]) => rules).join(';')
+  }
+
+  it('keeps the name in view while the table scrolls, and cuts a long one that its title holds', async () => {
+    const long = 'nightly-'.repeat(20)
+    routeFetch(() => [makeTrigger({ name: long, owner: 'a', workflow_version: '1.0.0', status: 'active' })])
+    renderTriggerPanel()
+    const row = await screen.findByTestId('trigger-row')
+    const name = within(row).getByText(long)
+    expect(name).toHaveAttribute('title', long)
+    expect(name.closest('td')).toBe(row.querySelector('td'))
+    expect(name.closest('td')).toHaveClass('wf-col-name')
+    expect(within(screen.getByTestId('trigger-table')).getByText('Name')).toHaveClass('wf-col-name')
+
+    const column = await rule('.tbl .wf-col-name')
+    expect(column).toMatch(/position:\s*sticky/)
+    expect(column).toMatch(/left:\s*0/)
+    expect(column).toMatch(/background:\s*var\(--bg-sunk\)/)
+    const text = await rule('.tbl .wf-col-name .nm')
+    expect(text).toMatch(/display:\s*block/)
+    expect(text).toMatch(/max-width:/)
+    expect(text).toMatch(/overflow:\s*hidden/)
+    expect(text).toMatch(/text-overflow:\s*ellipsis/)
+
+    // A control that gets the focus is scrolled to a place right of the column, so the padding
+    // is wider than the widest name.
+    const padding = (await rule('.wf-table-scroll')).match(/scroll-padding-left:\s*min\((\d+)px/)
+    const widestName = text.match(/max-width:\s*min\((\d+)px/)
+    expect(Number(padding?.[1])).toBeGreaterThan(Number(widestName?.[1]))
+  })
+
+  it('scrolls the table sideways, not the controls above it, and wraps the reason of a mark', async () => {
+    routeFetch(() => [
+      makeTrigger({
+        name: 'n'.repeat(120), owner: 'a', workflow_version: '1.0.0', status: 'active',
+        attention: ['cannot_run'], status_reason: why,
+      }),
+    ])
+    renderTriggerPanel()
+    const table = await screen.findByTestId('trigger-table')
+    const box = table.parentElement!
+    expect(box).toHaveClass('wf-table-scroll')
+    for (const id of ['trigger-edit-btn', 'trigger-run-btn', 'trigger-claim-btn', 'trigger-toggle-btn', 'trigger-delete-btn']) {
+      expect(box).toContainElement(screen.getByTestId(id))
+    }
+    expect(box).not.toContainElement(screen.getByTestId('trigger-filter-attention'))
+    expect(box).not.toContainElement(screen.getByTestId('toggle-trigger-create-btn'))
+    const mark = screen.getByTestId('trigger-attention')
+    expect(mark).toHaveTextContent(`Does not run: ${why}`)
+    expect(mark.closest('td')).toHaveClass('wf-trigger-status')
+
+    expect(await rule('.wf-table-scroll')).toMatch(/overflow-x:\s*auto/)
+    for (const cell of ['.tbl td.wf-trigger-status', '.tbl td.wf-trigger-fire']) {
+      expect(await rule(cell)).toMatch(/white-space:\s*normal/)
+      expect(await rule(cell)).toMatch(/min-width:\s*\d+px/)
+    }
+    expect(await rule('.wf-trigger-attention .pill')).toMatch(/white-space:\s*normal/)
+  })
+
+  it('shows the reason once when a stopped schedule also finds no version to run', async () => {
+    const both = `error_handling stopped the schedule at 2026-12-01T02:00:00Z after 1 failed start. Also, ${why}`
+    routeFetch(() => [
+      makeTrigger({ owner: 'a', workflow_version: '1.0.0', status: 'active', attention: ['stopped', 'cannot_run'], status_reason: both }),
+    ])
+    renderTriggerPanel()
+    await screen.findByTestId('trigger-table')
+    expect(screen.getAllByTestId('trigger-attention').map((m) => m.textContent)).toEqual(['Stopped', `Does not run: ${both}`])
   })
 })

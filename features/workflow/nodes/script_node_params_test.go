@@ -298,3 +298,27 @@ func TestScriptNode_QueuedStepBindingLookupErrorQueuesNothing(t *testing.T) {
 	assert.Zero(t, f.queued(), "a refused step leaves nothing queued")
 	assert.Empty(t, f.monitor.ListExecutions(""), "a refused step starts no execution")
 }
+
+// Issue #7477: a DNA-bound parameter of a device whose stored DNA cannot be read refuses
+// the step, although the parameter has a default.
+func TestScriptNode_DNABoundParameterOfADeviceWithUnreadDNAQueuesNothing(t *testing.T) {
+	f := newRestrictedFixture(t)
+	param := siteParam(false)
+	param.Default = "default-site"
+	f.put(t, rsRunTenant, "inventory", "echo ok\n", param)
+	cfg := &ScriptStepConfig{ScriptID: "inventory", ScriptVersion: "1.0.0", DeviceFilter: &fleet.Filter{Status: "online"}}
+	n := NewScriptNode("collect", "collect", cfg, f.repo, f.monitor)
+	n.SetExecutionQueue(f.queue)
+	n.SetFleetQuery(fleet.NewMemoryQuery(&testStewardProvider{stewards: []fleet.StewardData{
+		{ID: paramDeviceA, TenantID: rsRunTenant, Status: "online", LastHeartbeat: time.Now(), DNAAttributes: map[string]string{paramDNAKey: "site-a"}},
+		{ID: paramDeviceB, TenantID: rsRunTenant, Status: "online", LastHeartbeat: time.Now(), DNAUnread: true},
+	}}))
+	n.SetTenantID(rsRunTenant)
+
+	out, err := n.Execute(context.Background(), workflow.NodeInput{})
+
+	require.Error(t, err)
+	assert.False(t, out.Success)
+	assert.Contains(t, out.Error, "cannot be read")
+	assert.Zero(t, f.queued(), "a refused step leaves nothing queued")
+}

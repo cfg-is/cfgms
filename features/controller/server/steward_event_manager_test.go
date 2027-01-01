@@ -51,9 +51,7 @@ func (s *stewardEventTestStream) RecvMsg(interface{}) error                     
 
 func stewardEventPeerContext(t *testing.T, cn string) context.Context {
 	t.Helper()
-	ca, err := cfgcert.NewCA(&cfgcert.CAConfig{Organization: "CFGMS Steward Event Test", Country: "US", ValidityDays: 1, KeySize: 2048})
-	require.NoError(t, err)
-	require.NoError(t, ca.Initialize(nil))
+	ca := newWiringTestCA(t)
 	cert, err := ca.GenerateClientCertificate(&cfgcert.ClientCertConfig{CommonName: cn, ValidityDays: 1, KeySize: 2048})
 	require.NoError(t, err)
 	block, _ := pem.Decode(cert.CertificatePEM)
@@ -86,7 +84,7 @@ func stewardEventTestConfig(dir string) *config.Config {
 func TestNew_WiresSharedStewardEventManager(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	srv, err := New(stewardEventTestConfig(dir), logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, stewardEventTestConfig(dir), logging.NewNoopLogger())
 	require.NoError(t, err)
 	stopped := false
 	t.Cleanup(func() {
@@ -141,7 +139,7 @@ func TestNew_FailsWhenStewardEventManagerCannotBeBuilt(t *testing.T) {
 		Provider: "no-such-provider",
 		Config:   map[string]interface{}{"x": "y"},
 	}
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.Error(t, err)
 	assert.Nil(t, srv)
 	assert.Contains(t, err.Error(), "steward event")

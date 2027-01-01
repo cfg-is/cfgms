@@ -62,11 +62,10 @@ firewall profiles in the fragment `host:firewall`; Linux and macOS stewards send
 no such fragment. The reader (`firewall_windows.go`) enumerates
 `MSFT_NetFirewallProfile` of `root\StandardCimv2` in the `ActiveStore` over WMI,
 so a state that group policy sets is included. Each state is `on`, `off` or
-`unknown`. One read per collection gives both the fragment and the attributes
-`windows_firewall_<profile>_profile` (`enabled` or `disabled`; absent when
-unknown). A failed read gives three times `unknown`; no earlier result is kept.
-A collection waits at most 10 seconds for the read, and while a read hangs no
-second one starts. The fragment shape is in
+`unknown`. The fragment is the only place of the fact: no attribute holds it, and
+a selector cannot match on it. A failed read gives three times `unknown`; no
+earlier result is kept. A collection waits at most 10 seconds for the read, and
+while a read hangs no second one starts. The fragment shape is in
 [`pkg/dna/firewall.go`](../../../pkg/dna/firewall.go).
 
 ## Sensitivity and logs
@@ -150,9 +149,10 @@ real Windows host. Change the table and the code together.
 
 ## Must-Collect Attributes
 
-These attributes are the minimum set that a compliant steward binary must emit.
-An attribute is must-collect if its absence prevents device identity, controller
-targeting or drift detection from working.
+These attributes are the minimum set that a steward binary must collect. Of the
+attributes in these tables, the controller gets only those that a `host:*` fragment holds
+(the key lists in `fragments.go`), so only those can be used in a selector
+(`dna.<key>:<value>`). The others stay in the steward.
 [`test/integration/dna_snapshot_test.go`](../../../test/integration/dna_snapshot_test.go)
 asserts that each one is present and non-empty on the platforms it covers. Change
 this list and that test together.
@@ -162,12 +162,12 @@ this list and that test together.
 | Attribute Key | Expected value | Rationale |
 |---|---|---|
 | `timestamp` | RFC3339 string | Required for cache validity and delta freshness checks |
-| `runtime_os` | `linux`, `windows`, or `darwin` | Required for platform-specific config targeting |
-| `runtime_arch` | `amd64` or `arm64` | Required for binary delivery targeting |
+| `runtime_os` | `linux`, `windows`, or `darwin` | Platform of the steward binary; not sent |
+| `runtime_arch` | `amd64` or `arm64` | Architecture of the steward binary; not sent |
 | `hostname` | non-empty string | Required for device display and log correlation |
 | `num_cpu` | integer string ≥ 1 | Core identity signal; used in system ID derivation |
 | `primary_mac` | MAC address string | Primary input to `generateSystemID()` — absence produces a time-varying ID |
-| `ip_addresses` | non-empty string | Required for network reachability targeting |
+| `ip_addresses` | non-empty string | Network baseline; not sent |
 | `network_interface_count` | integer string ≥ 1 | Required for connectivity classification |
 | `default_gateway` | IP address string | Required for network topology classification |
 | `os` | non-empty string | Required for OS-level config targeting |
@@ -196,13 +196,12 @@ this list and that test together.
 | `domain_joined` | `"true"` or `"false"` | Required for AD-based policy targeting |
 | `av_products_detected` | non-empty string | Security compliance baseline (value `"none"` on Server SKU is acceptable) |
 | `bitlocker_enabled` | `"true"` or `"false"` | Encryption baseline |
-| `windows_firewall_domain_profile` | `"enabled"` or `"disabled"` | Firewall baseline |
 
 ### macOS
 
 | Attribute Key | Expected value | Rationale |
 |---|---|---|
-| `macos_version` | version string (e.g., `14.5`) | Required for macOS version targeting |
+| `macos_version` | version string (e.g., `14.5`) | Version baseline; not sent |
 | `hardware_model` | non-empty string (e.g., `MacBookPro18,3`) | Required for hardware-specific policy targeting |
 | `memory_total_gb` | decimal string | Required for resource capacity targeting |
 | `total_user_count` | integer string ≥ 1 | Security baseline assertion |

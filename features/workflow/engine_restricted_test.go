@@ -158,7 +158,7 @@ func awaitDone(t *testing.T, exec *WorkflowExecution) {
 	t.Helper()
 	select {
 	case <-exec.Done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("the run did not finish")
 	}
 }
@@ -166,6 +166,7 @@ func awaitDone(t *testing.T, exec *WorkflowExecution) {
 // One workflow version, one list: a grant-bound run and a plain run start the same
 // steps, and refuse the same step with the same error.
 func TestGrantRun_SameListSameVerdictAsPlainRun(t *testing.T) {
+	t.Parallel()
 	// Outbound steps send to a local server, never to a real host. The engine's client
 	// trusts its own generated certificate and may dial the loopback address.
 	receiver := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))

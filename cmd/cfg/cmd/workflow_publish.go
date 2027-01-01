@@ -61,6 +61,9 @@ tenant's library, or that names no version, is refused at begin
 (SCRIPT_REFERENCE_UNRESOLVED). Publishing refuses a call it cannot bind: a called
 workflow with no such version, a call by path, a call that names no workflow, a
 script's run workflow name, or more than 64 distinct called workflows is refused at begin (WORKFLOW_REFERENCE_UNRESOLVED): publish the called workflow first.
+When the controller cannot check the publication of a version of a called workflow that it
+would bind, it refuses at begin (WORKFLOW_REFERENCE_UNCHECKED, which names that version) and
+binds no older version instead: try again, or publish the called workflow again first.
 Publishing a called version again with other workflow bindings stops the published
 callers that bind it, directly or through other workflows, until each is published
 again. Before it signs, the command names them, in the order to publish them, and marks
@@ -70,7 +73,8 @@ A version edited, a referenced script version changed, a newer version of a call
 workflow published or a called version published again with other workflow bindings
 between begin and finish is refused by the controller
 (VERSION_CHANGED; a reference that no longer resolves at finish is
-SCRIPT_REFERENCE_UNRESOLVED or WORKFLOW_REFERENCE_UNRESOLVED) and nothing is published.
+SCRIPT_REFERENCE_UNRESOLVED or WORKFLOW_REFERENCE_UNRESOLVED, and a called workflow whose
+publication cannot be checked at finish is WORKFLOW_REFERENCE_UNCHECKED) and nothing is published.
 A calling version published before called workflow versions were signed must be
 published again before a person can run it. A run calls each workflow at the version its
 publication binds; triggers, automation grants and shares refuse a calling version until

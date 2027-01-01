@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -159,6 +161,7 @@ type fqAnswer struct {
 	AskedAt time.Time                   `json:"asked_at"`
 	Summary stewardosquery.FleetSummary `json:"summary"`
 	Devices []fqDeviceAnswer            `json:"devices"`
+	Notes   []string                    `json:"notes"`
 }
 
 func (a fqAnswer) ids() []string {
@@ -527,7 +530,7 @@ func TestFleetQuery_ATenantWhereTheKindIsNotGrantedIsRefused(t *testing.T) {
 	fqStored(t, server, nil, nil)
 	set, ok := stewardosquery.ShippedQuerySet(stewardosquery.AllSetID)
 	require.True(t, ok)
-	asker := &queryAsker{person.ID, asMSPA, stewardosquery.NewReach(asMSPA,
+	asker := &queryAsker{accountID: person.ID, tenantID: asMSPA, reach: stewardosquery.NewReach(asMSPA,
 		[]stewardosquery.RoleReach{{TenantID: qaClient, Set: set, QueryLimit: 1}})}
 	question, err := stewardosquery.NewQuestion("os", nil)
 	require.NoError(t, err)
@@ -621,6 +624,23 @@ func TestFleetQuery_TheLimitOfTheRole(t *testing.T) {
 	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
 }
 
+// fleetKindsOf returns the answer of GET /api/v1/query/kinds by name.
+func fleetKindsOf(t *testing.T, server *Server, person *Principal) map[string]fleetQueryKind {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	server.handleFleetQueryKinds(rec, withPrincipal(httptest.NewRequest(http.MethodGet, "/api/v1/query/kinds", nil), person))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var body struct {
+		Data fleetQueryKinds `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	kinds := map[string]fleetQueryKind{}
+	for _, kind := range body.Data.Kinds {
+		kinds[kind.Name] = kind
+	}
+	return kinds
+}
+
 func TestFleetQuery_KindsRoute(t *testing.T) {
 	server, person := fqServer(t)
 	rec := httptest.NewRecorder()
@@ -701,4 +721,40 @@ func TestTenantRecords_AskedAndRefusedShareARecord(t *testing.T) {
 	assert.Empty(t, records[1].asked)
 	assert.Len(t, records[1].refused, 2)
 	assert.Len(t, tenantRecords("t", nil, nil), 1)
+}
+
+// unlistedStewards is a steward store that cannot list its records.
+type unlistedStewards struct{ business.StewardStore }
+
+func (unlistedStewards) ListStewards(context.Context) ([]*business.StewardRecord, error) {
+	return nil, errors.New("forced steward list failure")
+}
+
+// TestFleetQuery_DecidesByTheRecordedTenant: a device is asked as one of the tenant that
+// its record names, and nothing is asked when the records cannot be read.
+func TestFleetQuery_DecidesByTheRecordedTenant(t *testing.T) {
+	server, person := fqServer(t)
+	svc := service.NewControllerService(logging.NewNoopLogger())
+	server.controllerService = svc
+	server.fleetQuery = fleet.NewMemoryQuery(&controllerServiceAdapter{svc: svc})
+	records := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	svc.SetStewardStore(records)
+	for id, recorded := range map[string]string{"stays": asMSPA, "moved": asMSPB} {
+		require.NoError(t, svc.RegisterSteward(id, asMSPA, "addr-"+id, "online"))
+		require.NoError(t, records.RegisterSteward(context.Background(),
+			&business.StewardRecord{ID: id, TenantID: recorded, Status: business.StewardStatusActive}))
+	}
+	ask := func() *httptest.ResponseRecorder {
+		return postFleetQuery(t, server, person, byIDs("os", []string{"stays", "moved", "never-seen"}))
+	}
+
+	answer := answered(t, ask())
+	assert.Equal(t, map[string]string{"stays": "no_data"}, answer.outcomes())
+	entries := auditEntriesByAction(t, server, fleetQuestionAction)
+	require.Len(t, entries, 1)
+	assert.EqualValues(t, 2, entries[0].Details["unknown_ids"])
+
+	svc.SetStewardStore(unlistedStewards{records})
+	refusedWith(t, ask(), http.StatusInternalServerError, "INTERNAL_ERROR")
+	assert.Len(t, auditEntriesByAction(t, server, fleetQuestionAction), 1)
 }

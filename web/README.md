@@ -367,7 +367,7 @@ values render an em-dash placeholder.
 
 | Column        | Source (payload field / `dna.attributes` key)                                           |
 |---------------|-----------------------------------------------------------------------------------------|
-| Name          | `dna.hostname`, fallback `id`                                                           |
+| Name          | `dna.hostname`, fallback `id`; `id` with `(DNA unreadable)` for `dna_unreadable`        |
 | Company       | `tenant` (tenant path; **not emitted by the controller yet** — renders `—` until it is) |
 | Last user     | `current_user`                                                                          |
 | IP            | `primary_ip`                                                                            |

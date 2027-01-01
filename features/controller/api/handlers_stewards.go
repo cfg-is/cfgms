@@ -160,7 +160,7 @@ func (s *Server) handleListStewards(w http.ResponseWriter, r *http.Request) {
 	// A filtered list returns every status and ignores the include_* params.
 	if !isEmptyFilter(filter) {
 		s.scopeFilterToTenantSubtree(r.Context(), &filter, tenantID)
-		results, err := s.fleetQuery.Search(r.Context(), filter)
+		results, err := s.searchFleet(w, r, filter, "GET /api/v1/stewards")
 		if err != nil {
 			s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(err.Error()))
 			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
@@ -191,9 +191,9 @@ func (s *Server) listStewardsBySelector(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
-	results, searchErr := s.fleetQuery.Search(r.Context(), selectorFilter)
+	results, searchErr := s.searchFleet(w, r, selectorFilter, "GET /api/v1/stewards")
 	if searchErr != nil {
-		s.logger.Error("Fleet query failed", "error", searchErr)
+		s.logger.Error("Fleet query failed", "error", logging.SanitizeLogValue(searchErr.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to query fleet", "INTERNAL_ERROR")
 		return
 	}
@@ -266,6 +266,8 @@ func fleetResultInfo(res fleet.StewardResult) StewardInfo {
 		Status:   res.Status,
 		LastSeen: res.LastHeartbeat,
 		Version:  res.DNAAttributes["steward.version"],
+
+		DNAUnreadable: res.DNAUnread,
 	}
 	applyLauncherIdentity(&info, res.DNAAttributes)
 	if len(res.DNAAttributes) > 0 {
@@ -404,6 +406,7 @@ func localStewardInfo(steward *service.StewardInfo, status string) StewardInfo {
 		ConnectedAt:     steward.LastHeartbeat,
 		Metrics:         steward.Metrics,
 		Hidden:          steward.Hidden,
+		DNAUnreadable:   steward.DNAUnread(),
 		LauncherVersion: steward.LauncherVersion,
 		LauncherSHA256:  steward.LauncherSHA256,
 
@@ -890,14 +893,46 @@ func (s *Server) authorizeStewardScopeTenant(w http.ResponseWriter, r *http.Requ
 		return "", false
 	}
 
+	return s.authorizeStewardOfTenant(w, r, stewardID, stewardTenant, route)
+}
+
+// authorizeStewardOfTenant decides the access of the caller to stewardID, a steward of
+// stewardTenant, and returns that tenant. On a refusal it writes the crossing challenge or 404
+// STEWARD_NOT_FOUND and returns false.
+func (s *Server) authorizeStewardOfTenant(w http.ResponseWriter, r *http.Request, stewardID, stewardTenant, route string) (string, bool) {
 	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if access := s.tenantAccessForScope(r.Context(), scope, stewardTenant, route); access != tenantAuthAllowed {
-		if !s.writeTenantCrossingIfNeeded(w, access, stewardTenant) {
-			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-		}
+	access := s.tenantAccessForScope(r.Context(), scope, stewardTenant, route)
+	if access == tenantAuthAllowed {
+		return stewardTenant, true
+	}
+	if !s.writeTenantCrossingIfNeeded(w, access, stewardTenant) {
+		s.logger.Info("Cross-tenant steward access refused",
+			"route", route,
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"steward_tenant", logging.SanitizeLogValue(stewardTenant))
+		s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+	}
+	return "", false
+}
+
+// authorizeStewardOfRecordedTenant is authorizeStewardScopeTenant for a handler that reads or
+// writes configuration stored under the tenant it returns: when the recorded tenant of the
+// steward cannot be read (stewardOwnerTenant) it writes 500 INTERNAL_ERROR, whoever asks.
+func (s *Server) authorizeStewardOfRecordedTenant(w http.ResponseWriter, r *http.Request, stewardID, route string) (string, bool) {
+	stewardTenant, known, err := s.stewardOwnerTenant(r.Context(), stewardID)
+	if err != nil {
+		s.writeStewardLookupError(w)
 		return "", false
 	}
-	return stewardTenant, true
+	if !known {
+		s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
+		return "", false
+	}
+	return s.authorizeStewardOfTenant(w, r, stewardID, stewardTenant, route)
+}
+
+func (s *Server) writeStewardLookupError(w http.ResponseWriter) {
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up steward", "INTERNAL_ERROR")
 }
 
 // authorizeStewardRead decides a by-ID read of a steward-keyed resource. It
@@ -949,12 +984,19 @@ func (s *Server) authorizeStewardReadTenant(w http.ResponseWriter, r *http.Reque
 // caller's own tenant and self-authorize. The durable store answers nothing for a
 // genuinely unregistered steward, so the intended leniency is preserved.
 //
+// When the recorded tenant of the steward cannot be read, the answer is 500 INTERNAL_ERROR,
+// whoever asks, also when this node has an entry for the steward.
+//
 // It returns the tenant it authorized — the tenant the steward's config is stored under.
 // A steward known nowhere resolves to the caller's own tenant (the root tenant for a
 // root caller, Issue #4665); a caller with no tenant at all is refused rather than
 // given a substitute tenant (Issue #4543).
 func (s *Server) authorizeStewardTenantLenient(w http.ResponseWriter, r *http.Request, stewardID, route string) (string, bool) {
-	tenantID, known := s.stewardOwnerTenant(r.Context(), stewardID)
+	tenantID, known, err := s.stewardOwnerTenant(r.Context(), stewardID)
+	if err != nil {
+		s.writeStewardLookupError(w)
+		return "", false
+	}
 	if !known {
 		own, ok := callerOwnTenant(r.Context())
 		if !ok {
@@ -963,31 +1005,21 @@ func (s *Server) authorizeStewardTenantLenient(w http.ResponseWriter, r *http.Re
 		}
 		tenantID = own
 	}
-
-	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if access := s.tenantAccessForScope(r.Context(), scope, tenantID, route); access != tenantAuthAllowed {
-		if !s.writeTenantCrossingIfNeeded(w, access, tenantID) {
-			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-		}
-		return "", false
-	}
-	return tenantID, true
+	return s.authorizeStewardOfTenant(w, r, stewardID, tenantID, route)
 }
 
 // stewardOwnerTenant is the tenant that owns stewardID, from the live registry
 // first and the durable store second (see authorizeStewardTenantLenient for why
-// both). ok is false for a steward known to neither, and for one whose durable record
-// cannot be read (stewardOwnerTenantChecked tells the two apart).
-func (s *Server) stewardOwnerTenant(ctx context.Context, stewardID string) (string, bool) {
-	tenantID, known, _ := s.stewardOwnerTenantChecked(ctx, stewardID)
-	return tenantID, known
-}
-
-// stewardOwnerTenantChecked is stewardOwnerTenant that returns an error, which
-// readStewardRecord has logged, when the durable record had to be read and could not be.
-func (s *Server) stewardOwnerTenantChecked(ctx context.Context, stewardID string) (tenantID string, known bool, err error) {
-	if info, ok := s.controllerService.GetStewardInfo(stewardID); ok && info.TenantID != "" {
-		return info.TenantID, true, nil
+// both). known is false for a steward known to neither. When the recorded tenant cannot be
+// read it returns an error, which was logged where it was read, and no tenant: the entry of
+// this node can name a tenant that the steward has left through another node.
+func (s *Server) stewardOwnerTenant(ctx context.Context, stewardID string) (tenantID string, known bool, err error) {
+	tenantID, known, err = s.controllerService.TenantForDeviceChecked(ctx, stewardID)
+	if err != nil {
+		return "", false, err
+	}
+	if known && tenantID != "" {
+		return tenantID, true, nil
 	}
 	rec, err := s.readStewardRecord(ctx, stewardID)
 	if err != nil || rec == nil || rec.TenantID == "" {
@@ -999,9 +1031,7 @@ func (s *Server) stewardOwnerTenantChecked(ctx context.Context, stewardID string
 // requireConfigOfTenant writes an error and returns false when a configuration was resolved
 // for another tenant than authorized, the one the caller's access was decided for. The
 // tenant is read twice, first by the access check and then by the configuration service.
-// The two differ when the steward was moved or registered in between, or when the first
-// read failed: stewardOwnerTenant then takes the steward for unknown, and access is
-// decided for the caller's own tenant.
+// The two differ when the steward was moved or registered in between.
 func (s *Server) requireConfigOfTenant(w http.ResponseWriter, stewardID, authorized, resolved string) bool {
 	if resolved == authorized {
 		return true

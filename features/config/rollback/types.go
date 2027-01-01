@@ -475,9 +475,10 @@ type RollbackManager interface {
 // known is false when the target is not present in the registry, or when the
 // target kind has no ownership authority (a group, client or MSP-wide target).
 // Callers treat an unknown target as outside every tenant — never as unowned —
-// so enforcement fails closed.
+// so enforcement fails closed. err says that the owner could not be read: it is then not
+// decided whether the target is known, and the request fails.
 type TargetTenantResolver interface {
-	TenantForTarget(ctx context.Context, targetType TargetType, targetID string) (tenantID string, known bool)
+	TenantForTarget(ctx context.Context, targetType TargetType, targetID string) (tenantID string, known bool, err error)
 }
 
 // RollbackValidator validates rollback safety
@@ -606,5 +607,13 @@ var (
 	ErrRollbackTenantUnverifiable = &RollbackError{
 		Code:    "ROLLBACK_TENANT_UNVERIFIABLE",
 		Message: "target tenant ownership cannot be verified",
+	}
+
+	// ErrRollbackTenantUnreadable is returned to every caller, root included, when the
+	// TargetTenantResolver cannot read which tenant owns the target: an operation records
+	// that tenant, and belongs to it from then on.
+	ErrRollbackTenantUnreadable = &RollbackError{
+		Code:    "ROLLBACK_TENANT_UNREADABLE",
+		Message: "the tenant of the target cannot be read",
 	}
 )

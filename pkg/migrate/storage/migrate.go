@@ -575,10 +575,19 @@ func exportSessions(ctx context.Context, mgr *interfaces.StorageManager) ([]migr
 		func(s *business.Session) string { return s.SessionID })
 }
 
+// exportStewards lists deregistered stewards first. A destination that still holds one of them
+// as live releases its device ID before a later steward with the same device ID is written.
 func exportStewards(ctx context.Context, mgr *interfaces.StorageManager) ([]migrate.Record, error) {
 	store := mgr.GetStewardStore()
 	return exportStore(ctx, store, kindSteward, "steward", "list stewards",
-		func() ([]*business.StewardRecord, error) { return store.ListStewards(ctx) },
+		func() ([]*business.StewardRecord, error) {
+			recs, err := store.ListStewards(ctx)
+			sort.SliceStable(recs, func(i, j int) bool {
+				return recs[i].Status == business.StewardStatusDeregistered &&
+					recs[j].Status != business.StewardStatusDeregistered
+			})
+			return recs, err
+		},
 		func(s *business.StewardRecord) string { return s.ID })
 }
 
@@ -1024,14 +1033,7 @@ func importSession(ctx context.Context, mgr *interfaces.StorageManager, rec migr
 func importSteward(ctx context.Context, mgr *interfaces.StorageManager, rec migrate.Record) error {
 	store := mgr.GetStewardStore()
 	return importDecoded(ctx, store, "steward store not available", "steward", "steward", rec, func(s *business.StewardRecord) error {
-		if err := store.RegisterSteward(ctx, s); err != nil {
-			if errors.Is(err, business.ErrStewardAlreadyExists) {
-				// Re-sync the status field on idempotent re-run.
-				return store.UpdateStewardStatus(ctx, s.ID, s.Status)
-			}
-			return err
-		}
-		return nil
+		return store.ImportSteward(ctx, s)
 	})
 }
 

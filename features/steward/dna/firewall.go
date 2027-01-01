@@ -90,20 +90,6 @@ func firewallRowIs(row firewallRow, profile string) bool {
 	return false
 }
 
-// setFirewallAttributes sets windows_firewall_<profile>_profile to "enabled" or
-// "disabled". An unknown profile has no attribute.
-func setFirewallAttributes(profiles pkgdna.FirewallProfiles, attributes map[string]string) {
-	for _, p := range profiles {
-		key := "windows_firewall_" + p.Name + "_profile"
-		switch p.State {
-		case pkgdna.FirewallOn:
-			attributes[key] = "enabled"
-		case pkgdna.FirewallOff:
-			attributes[key] = "disabled"
-		}
-	}
-}
-
 var errFirewallReadTimeout = errors.New("firewall profiles: the read did not end in time")
 
 // firewallReader runs a read that cannot be cancelled, such as a WMI call, on

@@ -8,7 +8,9 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -22,10 +24,10 @@ const (
 	DeviceAnswered     = "answered"      // the whole result (rows may be none)
 	DevicePartial      = "partial"       // rows, but not all of them
 	DeviceNotReached   = "not_reached"   // a live question, and the device is not connected
-	DeviceNotAvailable = "not_available" // its platform has no query for the kind, or the device cannot tell the fact
+	DeviceNotAvailable = "not_available" // its platform has no query for the kind or is not known, or the device cannot tell the fact
 	DeviceNoData       = "no_data"       // the controller has stored no such fact
 	DeviceFailed       = "failed"        // any other end without rows
-	DeviceRefused      = "refused"       // the asker may not ask the kind of this device
+	DeviceRefused      = "refused"       // the asker may not ask this of the device, or the query check refuses the raw query for it
 )
 
 var (
@@ -123,6 +125,32 @@ type FleetAnswer struct {
 	AskedAt time.Time      `json:"asked_at"`
 	Summary FleetSummary   `json:"summary"`
 	Devices []DeviceAnswer `json:"devices"`
+	// Notes say what the rows of the answer do not hold.
+	Notes []string `json:"notes,omitempty"`
+}
+
+// windowsSoftwareNote goes with rows that come from the host:software fragment.
+const windowsSoftwareNote = "Windows: the list holds the programs installed for the whole machine. " +
+	"Store apps and programs installed for one user only are not included."
+
+// UndecidedNote is the note of an answer whose selector could not decide count devices.
+func UndecidedNote(count int) string {
+	return fmt.Sprintf("Devices left out because the controller cannot read their stored DNA, "+
+		"so it cannot tell whether the selector matches them: %d.", count)
+}
+
+// Notes returns the notes of an answer over kind with these entries.
+func Notes(kind FactKind, devices []DeviceAnswer) []string {
+	if kind.Name != softwareKind {
+		return nil
+	}
+	read := func(d DeviceAnswer) bool {
+		return d.Source == FactStored && (d.Outcome == DeviceAnswered || d.Outcome == DevicePartial)
+	}
+	if !slices.ContainsFunc(devices, read) {
+		return nil
+	}
+	return []string{windowsSoftwareNote}
 }
 
 // SortDevices puts the entries in their order: by hostname, then by device id.
@@ -153,7 +181,7 @@ func Summarize(devices []DeviceAnswer, unknownIDs int) FleetSummary {
 }
 
 // SetStored fills the entry with what the stored facts of the device give to a
-// question over a stored kind. A nil source means that the controller holds
+// question over a kind that is stored for the device. A nil source means that the controller holds
 // nothing for the device. The rows count against the budget of the question.
 func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budget) {
 	if stored == nil {
@@ -163,8 +191,9 @@ func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budge
 	kind, err := q.validate()
 	var rows []map[string]string
 	var observed time.Time
+	var notAll string
 	if err == nil {
-		rows, observed, err = StoredFacts(kind, *stored)
+		rows, observed, notAll, err = storedFacts(kind, *stored)
 	}
 	switch {
 	case errors.Is(err, ErrNoStoredFact):
@@ -183,7 +212,10 @@ func (d *DeviceAnswer) SetStored(q Question, stored *StoredSource, budget *Budge
 	var full string
 	table.Rows, full = budget.Fit(table.Columns, table.Rows)
 	if full != "" {
-		d.Outcome, d.Reason = DevicePartial, "the controller cut the answer: "+full
+		full = "the controller cut the answer: " + full
+	}
+	if reasons := slices.DeleteFunc([]string{notAll, full}, func(r string) bool { return r == "" }); len(reasons) > 0 {
+		d.Outcome, d.Reason = DevicePartial, strings.Join(reasons, "; ")
 	}
 	d.Rows = table
 }

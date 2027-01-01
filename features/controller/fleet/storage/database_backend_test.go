@@ -290,6 +290,8 @@ func TestDatabaseBackend_QueryFleet(t *testing.T) {
 		assert.Equal(t, int64(1), result.TotalCount)
 		assert.Equal(t, "dev-windows-1", result.Records[0].DeviceID)
 	})
+
+	t.Run("NamedDevices", func(t *testing.T) { assertNamedDeviceQueries(t, mgr) })
 }
 
 // TestDatabaseBackend_GetNextVersion: the next version of a device comes from its

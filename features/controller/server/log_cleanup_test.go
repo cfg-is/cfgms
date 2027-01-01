@@ -56,7 +56,6 @@ func useFileLog(t *testing.T, dir, defaultDir string) {
 // one audit entry with the number of them, and ends that when it stops.
 func TestServer_CleansItsStoredLogEntries(t *testing.T) {
 	const value = "log-cleanup-wiring-value"
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
 	dir, defaultDir := t.TempDir(), t.TempDir()
 	useFileLog(t, dir, defaultDir)
 	paths := []string{filepath.Join(dir, "test-2026-11-02-10-00-00.log"), filepath.Join(defaultDir, "cfgms-2026-11-01-10-00-00.log")}

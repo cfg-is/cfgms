@@ -13,6 +13,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/timestamppb"
 
 	commonpb "github.com/cfgis/cfgms/api/proto/common"
 	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
@@ -108,6 +109,47 @@ func TestStoredDNAOf_BadRecords(t *testing.T) {
 			assert.Equal(t, "host-good-2", hostnameOf(found["good-2"]))
 		})
 	}
+}
+
+// A full snapshot without a time gets the time it arrived, and a reconnect, which stores the
+// record again, does not make it look newer. A snapshot with a time keeps it.
+func TestSyncDNA_TimeOfTheSnapshot(t *testing.T) {
+	storage := newTestFleetStorage(t)
+	ctx := context.Background()
+	service := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+	require.NoError(t, service.RegisterStewardWithAttributes("dev", "tenant-a", "addr", "active",
+		map[string]string{"hostname": "host", "os": "linux"}))
+	lastUpdated := func(s *ControllerService) time.Time {
+		found, err := s.StoredDNAOf(ctx, []string{"dev"})
+		require.NoError(t, err)
+		require.NotNil(t, found["dev"].DNA.GetLastUpdated())
+		return found["dev"].DNA.GetLastUpdated().AsTime()
+	}
+	sync := func(at *timestamppb.Timestamp) {
+		dna := makeTestDNA("dev", map[string]string{"hostname": "host", "os": "linux"})
+		dna.LastUpdated = at
+		result, err := service.SyncDNA(ctx, dna)
+		require.NoError(t, err)
+		require.Equal(t, DNAStored, result.Outcome)
+	}
+
+	before := time.Now()
+	sync(nil)
+	arrived := lastUpdated(service)
+	assert.WithinRange(t, arrived, before, time.Now())
+
+	first, err := storage.GetLatest(ctx, "dev")
+	require.NoError(t, err)
+	restarted := NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+	restarted.EnsureSteward("dev", "", "active")
+	again, err := storage.GetLatest(ctx, "dev")
+	require.NoError(t, err)
+	require.Greater(t, again.Version, first.Version, "the reconnect stored the record again")
+	assert.Equal(t, arrived, lastUpdated(restarted))
+
+	collected := time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC)
+	sync(timestamppb.New(collected))
+	assert.Equal(t, collected, lastUpdated(service))
 }
 
 // The answer is the record stored last, also when another node stored it, and
