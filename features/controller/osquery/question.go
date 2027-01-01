@@ -233,23 +233,22 @@ func columnNames(kind FactKind) []string {
 
 // keepPassing leaves the rows that pass the filters of q, and returns the number of those
 // that were not compared, when q has greater or less: the query of a device leaves rows to
-// the controller then.
+// the controller then. The table has a list of its own after that, so the rows that are
+// left out take no memory.
 func keepPassing(q Question, table *Table) int {
-	kind, err := q.validate()
-	if err != nil || !slices.ContainsFunc(q.Filters, func(f Filter) bool { return f.Op.numeric() }) {
+	judge := q.rowJudge()
+	if judge == nil {
 		return 0
 	}
-	notCompared := 0
-	table.Rows = slices.DeleteFunc(table.Rows, func(cells []string) bool {
-		row := make(map[string]string, len(cells))
-		for i, column := range table.Columns {
-			row[column] = cells[i]
-		}
-		result := q.judge(kind, row)
-		if result == undecided {
+	notCompared, passing := 0, [][]string{}
+	for _, row := range table.Rows {
+		switch judge(table.Columns, row) {
+		case passes:
+			passing = append(passing, row)
+		case undecided:
 			notCompared++
 		}
-		return result != passes
-	})
+	}
+	table.Rows = passing
 	return notCompared
 }

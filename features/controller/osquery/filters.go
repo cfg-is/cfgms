@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -109,11 +110,23 @@ func (q Question) judge(kind FactKind, row map[string]string) verdict {
 	return result
 }
 
-// Match reports whether the row, keyed by column name, passes every filter. A question
-// that NewQuestion would refuse matches no row.
-func (q Question) Match(row map[string]string) bool {
+// rowJudge returns what the filters of a question decide about a row with the columns.
+type rowJudge func(columns, row []string) verdict
+
+// rowJudge returns the judge of the live rows, or nil when the device has filtered them in
+// full: only greater and less leave rows to the controller.
+func (q Question) rowJudge() rowJudge {
 	kind, err := q.validate()
-	return err == nil && q.judge(kind, row) == passes
+	if err != nil || !slices.ContainsFunc(q.Filters, func(f Filter) bool { return f.Op.numeric() }) {
+		return nil
+	}
+	return func(columns, row []string) verdict {
+		cells := make(map[string]string, len(row))
+		for i, column := range columns {
+			cells[column] = row[i]
+		}
+		return q.judge(kind, cells)
+	}
 }
 
 func (f Filter) judge(cell string, version bool) verdict {

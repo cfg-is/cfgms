@@ -133,7 +133,7 @@ func TestNumbers_LiveAnswerIsWhatTheControllerDecides(t *testing.T) {
 		require.NoError(t, err)
 		want, notCompared := []string{}, 0
 		for _, cell := range filterCells {
-			if q.Match(map[string]string{"pid": cell}) {
+			if matches(t, q, map[string]string{"pid": cell}) {
 				want = append(want, cell)
 			} else if !isNumber(cell) {
 				notCompared++

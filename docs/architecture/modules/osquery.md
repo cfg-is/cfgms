@@ -112,7 +112,8 @@ The query of a question with `greater` or `less` leaves out only the rows that f
 cell of digits that is out of the range, or a version whose first number is. The steward sends the other
 rows, and the controller compares them and counts those that are in no order
 (`features/controller/osquery/filters.go`). Versions with another character than digits and dots come last
-in the answer, so the limit on the rows cuts them first.
+in the answer, so the limit on the rows cuts them first. Rows that the controller leaves out take nothing
+of the limits for one question and for one steward in it.
 
 | Limit | Value | What happens |
 |---|---|---|

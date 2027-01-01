@@ -151,7 +151,6 @@ func TestNewQuestion_Refusals(t *testing.T) {
 			// A Question written by hand is checked again before it is asked.
 			_, err = Question{Kind: tc.kind, Filters: tc.filters}.LiveQuery("linux")
 			require.ErrorAs(t, err, &refused)
-			assert.False(t, Question{Kind: tc.kind, Filters: tc.filters}.Match(map[string]string{"name": "x"}))
 		})
 	}
 }
@@ -161,7 +160,6 @@ func TestNewQuestion_UnknownKind(t *testing.T) {
 	var unknown *UnknownFactKindError
 	require.ErrorAs(t, err, &unknown)
 	assert.Less(t, len(err.Error()), 300)
-	assert.False(t, Question{Kind: "registry"}.Match(nil))
 }
 
 func TestNewQuestion_CopiesFilters(t *testing.T) {

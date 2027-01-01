@@ -102,12 +102,12 @@ func TestFilters_GoAndSQLiteAgree(t *testing.T) {
 
 			inGo := []string{}
 			for _, cell := range filterCells {
-				if q.Match(map[string]string{column: cell}) {
+				if matches(t, q, map[string]string{column: cell}) {
 					inGo = append(inGo, cell)
 				}
 			}
 			// The last row is NULL, which counts as the empty text.
-			if q.Match(map[string]string{}) {
+			if matches(t, q, map[string]string{}) {
 				inGo = append(inGo, "NULL")
 			}
 			order := ColumnOrder("")
@@ -135,6 +135,14 @@ func TestFilters_GoAndSQLiteAgree(t *testing.T) {
 	}
 }
 
+// matches reports whether the row passes every filter of the question.
+func matches(t *testing.T, q Question, row map[string]string) bool {
+	t.Helper()
+	kind, err := q.validate()
+	require.NoError(t, err)
+	return q.judge(kind, row) == passes
+}
+
 // requireOnlyCertainFailuresLeftOut checks the cells that a device sends for a question
 // with greater or less: each one that the filter does not fail, and of the others only
 // those with another character than a digit.
@@ -156,7 +164,7 @@ func TestMatch_AllFiltersMustHold(t *testing.T) {
 		{"name", OpStartsWith, "site-"}, {"name", OpContains, "ber"},
 	})
 	require.NoError(t, err)
-	assert.True(t, q.Match(map[string]string{"name": "Site-Berlin"}))
-	assert.False(t, q.Match(map[string]string{"name": "site-bonn"}))
-	assert.False(t, q.Match(map[string]string{"name": "role-berlin"}))
+	assert.True(t, matches(t, q, map[string]string{"name": "Site-Berlin"}))
+	assert.False(t, matches(t, q, map[string]string{"name": "site-bonn"}))
+	assert.False(t, matches(t, q, map[string]string{"name": "role-berlin"}))
 }
