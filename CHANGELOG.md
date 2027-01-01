@@ -963,6 +963,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DNA are right after a full DNA sync (Epic #6542): the time the sync arrived, which a reconnect or a
   status change does not move. `collected_at` was missing then. A record stored before the upgrade
   gets its time with the next DNA update of the device.
+- `greater` and `less` in a question about the fleet compare versions part by part (Epic #6542): 1.10
+  is greater than 1.9, and 159.0.4402.78 is less than 160. They take only columns of numbers or
+  versions. The answer, `cfg query` and the web page say for each device how many rows could not be
+  compared, for example a package version with letters.
 - The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
   the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - While the DNA of one steward is written to the durable store, a controller node goes on recording

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -225,6 +226,34 @@ func TestCalledWorkflow_TriggerFireWhoseBoundVersionCannotBeReadIsUnavailable(t 
 	assert.Empty(t, runsIn(t, f.engine, tsMSPA, tsWF), "nothing runs")
 }
 
+// TestCalledWorkflow_ASignerThatCannotBeReadIsUnavailable: when the revocation record of a
+// bound child's publisher cannot be read, whether the child's publication verifies is not
+// known. A scheduled fire is refused authorization_unavailable and error_handling does not
+// stop the schedule, a set-up answers 503 and a publication of a caller binds no other
+// version of the child.
+func TestCalledWorkflow_ASignerThatCannotBeReadIsUnavailable(t *testing.T) {
+	f := newBoundTriggerFixture(t)
+	require.NoError(t, f.mgr.CreateTrigger(ctxFor(f.alice, tsMSPA), stoppingSchedule("bound", "1.0.0")))
+	writeRawSetUpRevocation(t, f.server, f.callee.accountID, revocationMetadata(f.callee.accountID, "not a time"))
+
+	reason, got := f.scheduledFire(t, "bound")
+	assert.Equal(t, trigger.FireReasonAuthorizationUnavailable, reason)
+	assert.Nil(t, got.ScheduleFailures, "the schedule goes on")
+	rec := f.doTrigger(t, f.alice, http.MethodPost, "/api/v1/triggers", setupTrigger("new", "1.0.0", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+
+	caller := storedWorkflow(t, f.server.workflowHandler.configStore, tsMSPA, tsWF, "1.0.0")
+	_, err := workflow.ResolveWorkflowBindings(context.Background(), tsMSPA, caller, f.server.publicationLookup())
+	assert.ErrorIs(t, err, workflow.ErrPublicationCheckUnavailable)
+	w := httptest.NewRecorder()
+	_, ok := f.server.publishWorkflowBindings(context.Background(), w, tsMSPA, caller)
+	assert.False(t, ok)
+	assert.Equal(t, http.StatusServiceUnavailable, w.Code)
+	assert.Equal(t, "WORKFLOW_REFERENCE_UNCHECKED", codeOf(t, w))
+	assert.Contains(t, w.Body.String(), "version 3.0.0", "the version to publish again is named")
+	assert.NotContains(t, w.Body.String(), "revoked_at", "the cause goes to the log")
+}
+
 // breakBoundRecord stores an undecodable record at name@version in tenantID, so a read of
 // that bound version fails (the check cannot be made) rather than finding it absent.
 func breakBoundRecord(t *testing.T, cs cfgconfig.ConfigStore, tenantID, name, version string) {
@@ -259,6 +288,26 @@ func TestCalledWorkflow_ShareWhoseBoundVersionCannotBeReadIsUnavailable(t *testi
 
 	rec := f.share(t, mrMSP, "report", "1.0.0")
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+}
+
+// TestCalledWorkflow_RunsOfAPublicationThatCannotBeCheckedAreUnavailable: when the
+// revocation record of a version's publisher cannot be read, sharing it, a person's run of
+// it and a run through its share answer 503, not that it no longer verifies.
+func TestCalledWorkflow_RunsOfAPublicationThatCannotBeCheckedAreUnavailable(t *testing.T) {
+	f := newBoundShareFixture(t)
+	require.Equal(t, http.StatusOK, f.share(t, mrMSP, "report", "1.0.0").Code)
+	signer := storedWorkflow(t, f.cs, mrMSP, "report", "1.0.0").Publication.SignerAccountID
+	writeRawSetUpRevocation(t, f.srv, signer, revocationMetadata(signer, "not a time"))
+
+	rec := f.share(t, mrMSP, "report", "1.0.0")
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	runs := manualRunCases()
+	runs["through the share"] = manualRunCase{caller: shareClient("client-tech", mrClient1), path: "/workflows/report/execute"}
+	for name, rc := range runs {
+		rec := f.do(t, http.MethodPost, rc.path, rc.caller, []byte("{}"))
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code, "%s: %s", name, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "START_CHECK_UNAVAILABLE", name)
+	}
 }
 
 // TestCalledWorkflow_TriggerUnderGrantRunsTheBoundVersion: a trigger under grant

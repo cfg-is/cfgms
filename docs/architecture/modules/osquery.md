@@ -108,6 +108,12 @@ text. An answer with more than 256 columns, an empty, repeated or longer than 12
 a row of another length than the columns, or more than the limits below is malformed: all of it is
 refused and the steward is `failed`.
 
+The query of a question with `greater` or `less` names its columns `cfgms_<column>` and has one column
+more, `cfgms_not_compared`. In one row without other values this column holds the number of rows that
+could not be compared; it is 0 in every other row. The query leaves a version that writes a number with
+a zero in front, such as `26.06`, to the controller, which compares the rows of a question over versions
+again (`features/controller/osquery/versions.go`). The API returns neither these names nor that row.
+
 | Limit | Value | What happens |
 |---|---|---|
 | Rows of an answer | 5000 | the steward cuts, `partial` |
@@ -131,6 +137,29 @@ only how many bytes it was.
 When the certificate of a steward is revoked, the controller ends its open stream at the next check
 (every 30 seconds). When a steward goes into report-only mode it closes the stream itself, so no
 operator can query a locked host this way.
+
+## A question of a workflow run
+
+`AskForRun` (`osquery.RunAsker` in `features/controller/osquery`, implemented by the controller's
+API server) answers a question for a workflow run or an agent run as `POST /api/v1/query` answers a
+person. It has no HTTP route, and no workflow step calls it. Controller code that starts or carries
+the run fills in the run, workflow, tenant and query set ids; only the question and its targets may
+come from the input of the workflow. A run asks fact kinds only: there is no field for raw SQL.
+
+- The query set is named by the run, with no default. It is a shipped set or one that a role of the
+  run's tenant could name; a set that is not shipped is read from the store for each question.
+- Only the devices of the run's own tenant are asked, never those of a tenant below it. A selector
+  that names another tenant is refused, and a device id of another tenant counts as unknown.
+- When the controller cannot read the stored DNA of a device, it cannot tell whether a selector
+  matches it. The answer then has a note with the number of these devices. A person gets their ids
+  in the header [`X-Stewards-Undecided`](../../api/rest-api.md#undecided-stewards).
+- Each workflow may ask 600 questions a minute in a tenant, the limit that the shipped role for
+  agent accounts starts with. A changed role does not change it. It is counted apart from accounts,
+  on all controller nodes that share a rate counter store, else on each node by itself. The alarm on
+  unusual use names it as a workflow.
+- The audit record, stored in the run's tenant before anything is asked, names the workflow, the run
+  and the query set.
+- A refusal is one of the errors of `runs.go`, told apart with `errors.Is`.
 
 ## Safe-table review
 

@@ -314,6 +314,8 @@ type queryFactKindInfo struct {
 type queryColumnInfo struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
+	// Order is "number" or "version", and absent for a column that greater and less do not take.
+	Order osquery.ColumnOrder `json:"order,omitempty"`
 }
 
 type queryTableInfo struct {
@@ -857,12 +859,33 @@ func (s *Server) writeRoleWithQuerySet(w http.ResponseWriter, r *http.Request, t
 	return s.auditedChange(w, r, querySetAuditEvent{action, tenantID, "role", roleID, details}, write)
 }
 
-// queryAsker is an account that asks about the fleet, with what its roles let it ask.
+// queryAsker is an account that asks about the fleet, with what its roles let it ask, or
+// a run of a workflow, with what its query set lets it ask (AskForRun).
 type queryAsker struct {
+	// accountID is the id of the workflow for a run.
 	accountID string
 	// tenantID is the tenant of the account, the root tenant for a root-scope account.
 	tenantID string
 	reach    osquery.Reach
+	// workflow marks a run of a workflow.
+	workflow bool
+}
+
+// askerType names what an asker is, in logs and audit records.
+func askerType(workflow bool) string {
+	if workflow {
+		return "workflow"
+	}
+	return "account"
+}
+
+// counterID names the asker in the shared counters. A workflow is counted in its tenant,
+// apart from accounts; the length keeps two pairs of ids from giving one name.
+func (a *queryAsker) counterID() string {
+	if a.workflow {
+		return fmt.Sprintf("workflow:%d:%s:%s", len(a.tenantID), a.tenantID, a.accountID)
+	}
+	return a.accountID
 }
 
 // queryAskerFor returns the asker behind the request, or writes the refusal. Roles and
@@ -937,7 +960,7 @@ func (s *Server) loadQueryAsker(ctx context.Context, store business.RBACStore, p
 	if err != nil || len(roles) == 0 {
 		return nil, err
 	}
-	return &queryAsker{acct.ID, tenantID, osquery.NewReach(tenantID, roles)}, nil
+	return &queryAsker{accountID: acct.ID, tenantID: tenantID, reach: osquery.NewReach(tenantID, roles)}, nil
 }
 
 // queryRoles returns the reach of each role the account holds now. An expired assignment
@@ -997,12 +1020,21 @@ func (s *Server) queryGrant(ctx context.Context, asker *queryAsker, deviceTenant
 	})
 }
 
-// admitQuestion counts one question of the account, with the highest query limit of its
-// roles, or writes 429. An admitted question also counts towards the alarm.
-func (s *Server) admitQuestion(w http.ResponseWriter, r *http.Request, asker *queryAsker) bool {
-	admitted, wait := s.admitInWindow(r.Context(), questionKeyPrefix+asker.accountID, questionWindow, int(asker.reach.QueryLimit()))
+// countQuestion counts one question of the asker against its query limit. An admitted
+// question also counts towards the alarm. wait is the rest of the window.
+func (s *Server) countQuestion(ctx context.Context, asker *queryAsker) (admitted bool, wait time.Duration) {
+	admitted, wait = s.admitInWindow(ctx, questionKeyPrefix+asker.counterID(), questionWindow, int(asker.reach.QueryLimit()))
 	if admitted {
-		s.countForQuestionAlarm(r.Context(), asker, measureQuestions, 1)
+		s.countForQuestionAlarm(ctx, asker, measureQuestions, 1)
+	}
+	return admitted, wait
+}
+
+// admitQuestion counts one question of the account, with the highest query limit of its
+// roles, or writes 429.
+func (s *Server) admitQuestion(w http.ResponseWriter, r *http.Request, asker *queryAsker) bool {
+	admitted, wait := s.countQuestion(r.Context(), asker)
+	if admitted {
 		return true
 	}
 	seconds := max(1, int((wait+time.Second-1)/time.Second))
@@ -1011,16 +1043,23 @@ func (s *Server) admitQuestion(w http.ResponseWriter, r *http.Request, asker *qu
 	return false
 }
 
-// questionAlarmKey is the counter of one measure of one account.
-func questionAlarmKey(measure, accountID string) string {
-	return "fleet-alarm:" + measure + ":" + accountID
+// questionAlarmKey is the counter of one measure of one asker (queryAsker.counterID).
+func questionAlarmKey(measure, askerID string) string {
+	return "fleet-alarm:" + measure + ":" + askerID
 }
 
 // questionAlarm is one raised alarm.
 type questionAlarm struct {
+	// accountID is the id of the workflow when workflow is set.
 	accountID, tenantID, measure string
 	count, line                  int
 	limit                        int32
+	workflow                     bool
+}
+
+// subject is what the asker of the alarm is: the resource type of its audit record.
+func (a questionAlarm) subject() string {
+	return askerType(a.workflow)
 }
 
 // countForQuestionAlarm adds amount to a measure of the account and raises the alarm when
@@ -1039,7 +1078,7 @@ func (s *Server) countForQuestionAlarm(ctx context.Context, asker *queryAsker, m
 	line := factor * int(limit)
 	countCtx, cancel := detachedAuditContext(ctx)
 	defer cancel()
-	key := questionAlarmKey(measure, asker.accountID)
+	key := questionAlarmKey(measure, asker.counterID())
 	count, start := s.addInWindow(countCtx, key, questionAlarmWindow, amount)
 	if count <= line {
 		return
@@ -1047,7 +1086,7 @@ func (s *Server) countForQuestionAlarm(ctx context.Context, asker *queryAsker, m
 	raisedKey := fmt.Sprintf("%s:raised:%d", key, start.UnixMicro())
 	if raised, _ := s.addInWindow(countCtx, raisedKey, questionAlarmWindow, 1); raised == 1 {
 		alarm := questionAlarm{accountID: asker.accountID, tenantID: asker.tenantID,
-			measure: measure, count: count, line: line, limit: limit}
+			measure: measure, count: count, line: line, limit: limit, workflow: asker.workflow}
 		s.raiseQuestionAlarm(alarm)
 	}
 }
@@ -1057,7 +1096,7 @@ func (s *Server) countForQuestionAlarm(ctx context.Context, asker *queryAsker, m
 // controller's own, so its context carries nothing of the request.
 func (s *Server) raiseQuestionAlarm(alarm questionAlarm) {
 	s.logger.Warn("Unusual number of questions about the fleet",
-		"account_id", logging.SanitizeLogValue(alarm.accountID),
+		"asker_type", logging.SanitizeLogValue(alarm.subject()), "asker_id", logging.SanitizeLogValue(alarm.accountID),
 		"tenant_id", logging.SanitizeLogValue(alarm.tenantID),
 		"measure", logging.SanitizeLogValue(alarm.measure),
 		"count", alarm.count,
@@ -1071,7 +1110,7 @@ func (s *Server) raiseQuestionAlarm(alarm questionAlarm) {
 	}()
 }
 
-// announceQuestionAlarm mails the administrator contacts of the tenant of the account and
+// announceQuestionAlarm mails the administrator contacts of the tenant of the asker and
 // writes the audit record with the outcome of the mail. The record has its own time limit,
 // so a mail server that uses up the time of ctx does not cost the record.
 func (s *Server) announceQuestionAlarm(ctx context.Context, alarm questionAlarm) {
@@ -1089,29 +1128,26 @@ func (s *Server) announceQuestionAlarm(ctx context.Context, alarm questionAlarm)
 // composeQuestionAlarmEmail builds the notice. It holds no question text and no device
 // names.
 func (s *Server) composeQuestionAlarmEmail(ctx context.Context, alarm questionAlarm, at time.Time, contacts []string) notifif.Message {
-	account := alarm.accountID
-	if stored, err := s.loadAccountByIDFresh(ctx, alarm.accountID); err == nil && stored != nil && stored.Username != "" {
-		account = stored.Username + " (" + alarm.accountID + ")"
-	}
 	tenantName := s.mailTenantName(ctx, alarm.tenantID)
 
 	counted := "Questions asked"
 	if alarm.measure == measureDevices {
 		counted = "Target devices of the questions"
 	}
-	body := fmt.Sprintf(`An account has made unusual use of the questions about the fleet. Its questions are not stopped.
+	who := s.questionAlarmWording(ctx, alarm)
+	body := fmt.Sprintf(`%s has made unusual use of the questions about the fleet. Its questions are not stopped.
 
-Account: %s
+%s: %s
 Tenant: %s (%s)
 Measure: %s
 %s within one hour: %d
 Alarm line: %d
-Query limit of the account's roles: %d questions in a minute
+%s: %d questions in a minute
 Time: %s
 
-The fleet.question audit records of the account show what was asked; a question that was refused may have none. If this use is expected, the query limit of the role can be changed; the alarm line follows it.
-`, headerSafe(account), tenantName, headerSafe(alarm.tenantID), alarm.measure, counted, alarm.count,
-		alarm.line, alarm.limit, at.Format(time.RFC3339))
+The fleet.question audit records of the %s show what was asked; a question that was refused may have none. %s
+`, who.one, who.label, headerSafe(who.name), tenantName, headerSafe(alarm.tenantID), alarm.measure, counted, alarm.count,
+		alarm.line, who.limit, alarm.limit, at.Format(time.RFC3339), alarm.subject(), who.advice)
 
 	return notifif.Message{
 		To:      contacts,
@@ -1120,21 +1156,41 @@ The fleet.question audit records of the account show what was asked; a question 
 	}
 }
 
-// recordQuestionAlarmAudit writes the record of the alarm in the tenant of the account.
+// questionAlarmWords are the parts of the notice that depend on who asked.
+type questionAlarmWords struct{ one, label, name, limit, advice string }
+
+func (s *Server) questionAlarmWording(ctx context.Context, alarm questionAlarm) questionAlarmWords {
+	if alarm.workflow {
+		return questionAlarmWords{"A workflow", "Workflow", alarm.accountID, "Query limit of a workflow",
+			"The query limit of a workflow is fixed."}
+	}
+	account := alarm.accountID
+	if stored, err := s.loadAccountByIDFresh(ctx, alarm.accountID); err == nil && stored != nil && stored.Username != "" {
+		account = stored.Username + " (" + alarm.accountID + ")"
+	}
+	return questionAlarmWords{"An account", "Account", account, "Query limit of the account's roles",
+		"If this use is expected, the query limit of the role can be changed; the alarm line follows it."}
+}
+
+// recordQuestionAlarmAudit writes the record of the alarm in the tenant of the asker.
 // A failure is logged and goes no further.
 func (s *Server) recordQuestionAlarmAudit(ctx context.Context, alarm questionAlarm, outcome string, source emailSenderSource) {
 	if s.auditManager == nil {
 		return
 	}
+	actor := business.AuditUserTypeHuman
+	if alarm.workflow {
+		actor = business.AuditUserTypeWorkflow
+	}
 	event := audit.NewEventBuilder().
 		Tenant(alarm.tenantID).
 		Type(business.AuditEventSecurityEvent).
 		Action(questionAlarmAuditAction).
-		User(alarm.accountID, business.AuditUserTypeHuman).
-		Resource("account", alarm.accountID, "").
+		User(alarm.accountID, actor).
+		Resource(alarm.subject(), alarm.accountID, "").
 		Result(business.AuditResultSuccess).
 		Severity(business.AuditSeverityCritical).
-		Detail("account_id", alarm.accountID).
+		Detail(alarm.subject()+"_id", alarm.accountID).
 		Detail("measure", alarm.measure).
 		Detail("count", alarm.count).
 		Detail("line", alarm.line).
@@ -1144,7 +1200,7 @@ func (s *Server) recordQuestionAlarmAudit(ctx context.Context, alarm questionAla
 		Detail("sender", string(source))
 	if err := s.auditManager.RecordEvent(ctx, event); err != nil {
 		s.logger.Warn("Failed to record the fleet question alarm",
-			"account_id", logging.SanitizeLogValue(alarm.accountID),
+			"asker_type", logging.SanitizeLogValue(alarm.subject()), "asker_id", logging.SanitizeLogValue(alarm.accountID),
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }

@@ -345,7 +345,7 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Contains(t, sql, "CAST ( days AS REAL ) > CAST ( '2' AS REAL )")
+	assert.Contains(t, sql, "CAST ( coalesce ( days , '' ) AS REAL ) > CAST ( '2' AS REAL )")
 	assert.Equal(t, []int{2}, auditedFirst, "one record for the asker's tenant and one for the client")
 	assert.Zero(t, server.osqueryQuestions.Load())
 
@@ -530,7 +530,7 @@ func TestFleetQuery_ATenantWhereTheKindIsNotGrantedIsRefused(t *testing.T) {
 	fqStored(t, server, nil, nil)
 	set, ok := stewardosquery.ShippedQuerySet(stewardosquery.AllSetID)
 	require.True(t, ok)
-	asker := &queryAsker{person.ID, asMSPA, stewardosquery.NewReach(asMSPA,
+	asker := &queryAsker{accountID: person.ID, tenantID: asMSPA, reach: stewardosquery.NewReach(asMSPA,
 		[]stewardosquery.RoleReach{{TenantID: qaClient, Set: set, QueryLimit: 1}})}
 	question, err := stewardosquery.NewQuestion("os", nil)
 	require.NoError(t, err)

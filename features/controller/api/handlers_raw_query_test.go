@@ -263,7 +263,7 @@ func TestRawQuery_EachDeviceIsCheckedWithTheTablesOfItsTenant(t *testing.T) {
 		devices.connect(t, id, rawRow, nil)
 	}
 	rawSet := func(tables ...string) *business.QuerySet { return &business.QuerySet{Tables: tables, AllowRaw: true} }
-	asker := &queryAsker{person.ID, asMSPA, stewardosquery.NewReach(testRootTenantID, []stewardosquery.RoleReach{
+	asker := &queryAsker{accountID: person.ID, tenantID: asMSPA, reach: stewardosquery.NewReach(testRootTenantID, []stewardosquery.RoleReach{
 		{TenantID: asMSPA, Set: rawSet("uptime"), QueryLimit: 1},
 		{TenantID: qaClient, Set: rawSet("users"), QueryLimit: 1},
 		{TenantID: asMSPB, Set: &business.QuerySet{Tables: []string{"uptime", "users"}}, QueryLimit: 1},
@@ -337,7 +337,7 @@ func TestRawQuery_ACheckThatCouldNotBeMade(t *testing.T) {
 	assert.Equal(t, stewardosquery.DeviceRefused, prepared.refused[0].Outcome)
 	assert.Same(t, query, prepared.query)
 	var entry stewardosquery.DeviceAnswer
-	entry.SetLive(nil, checks[0].Err, time.Now())
+	entry.SetLive(stewardosquery.Question{}, nil, checks[0].Err, time.Now())
 	assert.Equal(t, stewardosquery.DeviceFailed, entry.Outcome)
 	assert.Equal(t, "the query could not be checked, try again", entry.Reason)
 
