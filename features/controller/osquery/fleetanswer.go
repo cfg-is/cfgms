@@ -261,7 +261,10 @@ func (d *DeviceAnswer) SetLive(q Question, answer *Answer, err error, at time.Ti
 	switch {
 	case err == nil:
 		table := Table{Columns: answer.Columns, Rows: answer.Rows}
-		notCompared := takeNotCompared(&table)
+		notCompared := 0
+		if q.Kind != "" { // a raw query names its own columns
+			notCompared = takeNotCompared(&table)
+		}
 		if reason := takeUnable(&table); reason != "" {
 			d.Outcome, d.Reason = DeviceNotAvailable, reason
 			return
@@ -269,7 +272,7 @@ func (d *DeviceAnswer) SetLive(q Question, answer *Answer, err error, at time.Ti
 		if q.comparesVersions() {
 			notCompared += keepPassing(q, &table)
 		}
-		d.NotCompared = notCompared
+		d.NotCompared = min(notCompared, maxNotCompared)
 		at = at.UTC()
 		d.ObservedAt = &at
 		d.Rows = table

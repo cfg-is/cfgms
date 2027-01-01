@@ -116,15 +116,22 @@ func (f Filter) validate(kind FactKind) error {
 		return questionError("the value of column %s is not valid UTF-8", f.Column)
 	case strings.ContainsFunc(f.Value, unicode.IsControl):
 		return questionError("the value of column %s holds a control character", f.Column)
-	case f.Op.numeric() && kind.order(f.Column) == "":
+	case f.Op.numeric():
+		return f.validateOrdered(kind.order(f.Column))
+	}
+	return nil
+}
+
+// validateOrdered checks a filter with greater or less on a column with the order.
+func (f Filter) validateOrdered(order ColumnOrder) error {
+	switch {
+	case order == "":
 		return questionError("the operators greater and less need a column of numbers or versions, and %s holds text", f.Column)
-	case f.Op.numeric() && kind.isVersion(f.Column):
-		if !isVersion(f.Value) || strings.Count(f.Value, ".") >= maxVersionParts {
-			return questionError("the operator %s needs a version of 1 to %d whole numbers with dots between them, such as 10.0.19045, "+
-				"for the column %s", f.Op, maxVersionParts, f.Column)
-		}
-	case f.Op.numeric() && !isNumber(f.Value):
+	case order == OrderNumber && !isNumber(f.Value):
 		return questionError("the operator %s needs a number", f.Op)
+	case order == OrderVersion && (!isVersion(f.Value) || strings.Count(f.Value, ".") >= maxVersionParts):
+		return questionError("the operator %s needs a version of 1 to %d whole numbers with dots between them, such as 10.0.19045, "+
+			"for the column %s", f.Op, maxVersionParts, f.Column)
 	}
 	return nil
 }
@@ -304,13 +311,13 @@ func takeNotCompared(table *Table) int {
 	for _, row := range table.Rows {
 		count, err := strconv.Atoi(row[at])
 		if err == nil && count > 0 {
-			total = min(total+min(count, maxNotCompared), maxNotCompared)
+			total += min(count, maxNotCompared)
 			continue
 		}
 		kept = append(kept, slices.Delete(row, at, at+1))
 	}
 	table.Rows = kept
-	return total
+	return min(total, maxNotCompared)
 }
 
 // keepPassing leaves the rows that pass the filters of q, and returns the number of

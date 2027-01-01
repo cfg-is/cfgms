@@ -6,6 +6,7 @@ package osquery
 import (
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -97,4 +98,56 @@ func TestQuestion_VersionsInAFilter(t *testing.T) {
 	require.NoError(t, err)
 	_, err = NewQuestion("software", []Filter{version, version, version})
 	assert.Error(t, err)
+}
+
+// A range over versions with another filter: a row counts as not compared only when no
+// filter leaves it out.
+func TestVersions_RangeWithATextFilter(t *testing.T) {
+	setup := []string{deb, rpm, `INSERT INTO deb_packages VALUES
+		('editor', '1.9', 'acme-corp'), ('editor', '1.10', 'acme-corp'), ('editor', '1.11rc1', 'acme-corp'),
+		('editor', '3.0', 'acme-corp'), ('viewer', '1.10', 'acme-corp'), ('viewer', '2.0~beta', 'acme-corp')`}
+	device := askTables(t, "linux", "software", []Filter{
+		{"name", OpEquals, "editor"}, {"version", OpGreater, "1.9"}, {"version", OpLess, "3"},
+	}, setup...)
+	assert.Equal(t, [][]string{{"editor", "1.10", "acme-corp"}}, device.Rows.Rows)
+	assert.Equal(t, 1, device.NotCompared)
+
+	device = askTables(t, "linux", "software", []Filter{{"version", OpGreater, "1"}}, deb, rpm)
+	assert.Equal(t, DeviceNotAvailable, device.Outcome, "a device without a package manager")
+	assert.Zero(t, device.NotCompared)
+}
+
+func TestNumbers_RowsThatAreNotCompared(t *testing.T) {
+	device := askTables(t, "linux", "processes", []Filter{{"memory_bytes", OpGreater, "10"}},
+		`CREATE TABLE processes (pid BIGINT, parent BIGINT, name TEXT, uid BIGINT, state TEXT, resident_size BIGINT)`,
+		`INSERT INTO processes VALUES (1, 0, 'a', 0, 'S', 9), (2, 0, 'b', 0, 'S', 11), (3, 0, 'c', 0, 'S', NULL), (4, 0, 'd', 0, 'S', '')`)
+	require.Len(t, device.Rows.Rows, 1)
+	assert.Equal(t, "2", device.Rows.Rows[0][0])
+	assert.Equal(t, 2, device.NotCompared)
+}
+
+// A device can answer with any table. The number stays in its bounds, and a row that a
+// filter over versions leaves out is not shown.
+func TestSetLive_NotComparedOfADevice(t *testing.T) {
+	q, err := NewQuestion("software", []Filter{{"version", OpGreater, "2"}})
+	require.NoError(t, err)
+	columns := []string{"cfgms_cfgms_cannot_tell", "cfgms_name", "cfgms_not_compared", "cfgms_publisher", "cfgms_version"}
+	var device DeviceAnswer
+	device.SetLive(q, &Answer{Columns: columns, Rows: [][]string{
+		{"", "a", "0", "", "3"}, {"", "b", "0", "", "1"}, {"", "c", "-5", "", "2.1"}, {"", "d", "many", "", "2rc1"},
+		{"", "", "99999999999", "", ""}, {"", "", "7", "", ""},
+	}}, nil, time.Now())
+	assert.Equal(t, DeviceAnswered, device.Outcome)
+	assert.Equal(t, Table{Columns: []string{"name", "publisher", "version"}, Rows: [][]string{{"a", "", "3"}, {"c", "", "2.1"}}}, device.Rows)
+	assert.Equal(t, maxNotCompared, device.NotCompared)
+
+	var raw DeviceAnswer
+	raw.SetLive(Question{}, &Answer{Columns: []string{"cfgms_not_compared"}, Rows: [][]string{{"4"}}}, nil, time.Now())
+	assert.Equal(t, [][]string{{"4"}}, raw.Rows.Rows, "a raw query names its own columns")
+	assert.Zero(t, raw.NotCompared)
+}
+
+func TestSummarize_AddsTheRowsThatWereNotCompared(t *testing.T) {
+	sum := Summarize([]DeviceAnswer{{Outcome: DeviceAnswered, NotCompared: 2}, {Outcome: DevicePartial, NotCompared: 3}}, 0)
+	assert.Equal(t, 5, sum.NotCompared)
 }

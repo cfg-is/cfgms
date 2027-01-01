@@ -1548,7 +1548,7 @@ name there in a raw query.
 
 ```json
 {"data": {"kinds": [{"name": "uptime", "description": "Time since the device started.", "source": "live",
-                     "columns": [{"name": "days", "description": "whole days"}],
+                     "columns": [{"name": "days", "description": "whole days", "order": "number"}],
                      "platforms": ["darwin", "linux", "windows"]}],
           "operators": ["equals", "not_equals", "contains", "starts_with", "greater", "less"],
           "raw": true,
@@ -1557,7 +1557,8 @@ name there in a raw query.
  "timestamp": "2026-12-30T14:03:05Z"}
 ```
 
-`platforms` of a kind is present for a live and a mixed kind.
+`platforms` of a kind is present for a live and a mixed kind. `order` of a column is `number` or
+`version`, and is absent for a column of texts, which the operators `greater` and `less` do not take.
 
 | Kind | Source | Linux and macOS | Windows |
 |------|--------|-----------------|---------|
@@ -1604,12 +1605,22 @@ The body has at most 1 MiB and no other field. Deregistered and revoked stewards
 |----------|-------------------|
 | `equals`, `not_equals` | The column is, or is not, the value |
 | `contains`, `starts_with` | The column contains, or starts with, the value |
-| `greater`, `less` | Both are numbers and compare so as 64-bit floating point |
+| `greater`, `less` | The column has the `order` `number` and both are numbers, compared as 64-bit floating point; or the `order` `version` and both are versions, compared part by part |
 
 Text operators ignore the case of ASCII letters only, and `%` and `_` stand for themselves. A
 number is an optional minus sign and digits with an optional decimal point between digits. A
 value that the device did not report is the empty text, which passes `not_equals`. A platform
 does not report every column of the stored kinds.
+
+A version is whole numbers with one dot between two of them. The numbers are compared from the left,
+and a number that one version lacks is 0: `1.10` is greater than `1.9`, `159.0.4402.78` is less
+than `160`, and `1.0` is neither greater nor less than `1`. The `value` of a filter has 1 to 6
+numbers of at most 18 digits. A question has at most 2 such filters.
+
+`greater` and `less` put no other value in an order, for example the version `1:2.30-1ubuntu4`, a
+version with letters or an empty value. Such a row is not in `rows`. When no filter leaves it out, it
+counts in `not_compared` of the device, and `summary` has the sum. So a device with no rows and a
+`not_compared` above 0 can have a match.
 
 To narrow an answer, send the `device_id` values of the devices that have rows as `devices`,
 with one more filter or another kind. The controller keeps nothing between the requests.
@@ -1648,7 +1659,8 @@ tenant each device belongs to. Nothing is asked then.
   "kind": "uptime", "source": "live", "columns": ["days", "hours", "minutes", "total_seconds"],
   "asked_at": "2026-12-30T14:03:05Z",
   "summary": {"devices": 2, "with_rows": 1, "answered": 1, "partial": 0, "not_reached": 1,
-              "not_available": 0, "no_data": 0, "failed": 0, "refused": 0, "unknown_ids": 0},
+              "not_available": 0, "no_data": 0, "failed": 0, "refused": 0, "unknown_ids": 0,
+              "not_compared": 0},
   "devices": [
     {"device_id": "s-1", "hostname": "h-1", "tenant_id": "acme-corp", "outcome": "answered", "source": "live",
      "observed_at": "2026-12-30T14:03:06Z", "last_seen": "2026-12-30T14:02:00Z",
