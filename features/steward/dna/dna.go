@@ -232,11 +232,13 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 	c.collectHardwareInfo(ctx, attributes)
 	c.logger.Debug("Hardware info collected", "duration", time.Since(hwStart))
 
-	// Collect network information; on Windows this waits up to
-	// 10 seconds for WMI
+	// Collect network information (fast on all platforms)
 	netStart := time.Now()
-	firewall := c.collectNetworkInfo(ctx, attributes)
+	c.collectNetworkInfo(ctx, attributes)
 	c.logger.Debug("Network info collected", "duration", time.Since(netStart))
+
+	// Read the firewall profiles; on Windows this waits up to 10 seconds for WMI
+	firewall := c.collectFirewallProfiles(ctx)
 
 	// Collect directory-role facts (not cached: the PDC-emulator role can move)
 	dirStart := time.Now()
@@ -747,14 +749,17 @@ func (c *Collector) appendFirewallFragment(
 	return append(fragments, fragment)
 }
 
-// collectNetworkInfo collects network configuration information using
-// platform-specific collectors. It returns the reading of the firewall profiles,
-// or nil when the collector has no such profiles.
-func (c *Collector) collectNetworkInfo(ctx context.Context, attributes map[string]string) *firewallObservation {
-	netCollector := c.network
-	if netCollector == nil {
-		netCollector = NewNetworkCollector()
+// networkCollector returns the given network collector, or that of the platform.
+func (c *Collector) networkCollector() NetworkCollector {
+	if c.network != nil {
+		return c.network
 	}
+	return NewNetworkCollector()
+}
+
+// collectNetworkInfo collects network configuration information using platform-specific collectors.
+func (c *Collector) collectNetworkInfo(ctx context.Context, attributes map[string]string) {
+	netCollector := c.networkCollector()
 
 	// Collect network interface information
 	if err := netCollector.CollectInterfaces(ctx, attributes); err != nil {
@@ -772,22 +777,25 @@ func (c *Collector) collectNetworkInfo(ctx context.Context, attributes map[strin
 	}
 
 	// Collect firewall configuration
-	source, ok := netCollector.(firewallProfilesSource)
+	if err := netCollector.CollectFirewall(ctx, attributes); err != nil {
+		c.logger.Error("Failed to collect firewall information",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// collectFirewallProfiles reads the firewall profiles for the host:firewall
+// fragment. It returns nil when the network collector has no such profiles.
+func (c *Collector) collectFirewallProfiles(ctx context.Context) *firewallObservation {
+	source, ok := c.networkCollector().(firewallProfilesSource)
 	if !ok {
-		if err := netCollector.CollectFirewall(ctx, attributes); err != nil {
-			c.logger.Error("Failed to collect firewall information",
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
 		return nil
 	}
-	// One reading gives the attributes and the fragment.
 	profiles, err := source.FirewallProfiles(ctx)
 	if err != nil {
 		c.logger.Error("Failed to read the firewall profiles",
 			"error", logging.SanitizeLogValue(err.Error()))
 		profiles = unknownFirewallProfiles()
 	}
-	setFirewallAttributes(profiles, attributes)
 	return &firewallObservation{profiles: profiles, readAt: time.Now()}
 }
 
