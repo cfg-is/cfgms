@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
 
-// Each operator is defined twice with one meaning: condition gives the SQL that
-// a device runs, holds filters rows in the controller.
+// Each operator is defined twice: conditionSQL filters the rows on a device, judge in the
+// controller. For the operators on text the two have one meaning. For greater and less the
+// device leaves out only rows that fail for certain, and the controller judges the rest.
 
 // Operator compares the value of a column with the value of a filter. equals,
 // not_equals, contains and starts_with ignore the case of ASCII letters only;
@@ -68,29 +70,20 @@ func quoted(text string) string { return "'" + strings.ReplaceAll(text, "'", "''
 // cellSQL is the value of the column, never NULL.
 func (f Filter) cellSQL() string { return "coalesce(" + f.Column + ", '')" }
 
-// comparableSQL is the SQL condition that the filter can decide the row. It is "" for
-// an operator that decides every row.
-func (f Filter) comparableSQL(version bool) string {
+// conditionSQL returns the SQL condition of a validated filter on a column with the order.
+// It names the column a few times only, because the query check bounds the size of a query
+// in which each name stands for its whole expression.
+func (f Filter) conditionSQL(order ColumnOrder) string {
+	cell := f.cellSQL()
 	switch {
 	case !f.Op.numeric():
-		return ""
-	case version:
-		return isVersionSQL(f.cellSQL())
+		return fmt.Sprintf(textConditions[f.Op], "lower("+cell+")", "lower("+quoted(f.Value)+")")
+	case order == OrderVersion:
+		return versionSQL(cell, numberSigns[f.Op], f.Value)
 	}
-	// The GLOB terms accept exactly what isNumber accepts.
-	return fmt.Sprintf("(%[1]s GLOB '*[0-9]' AND (%[1]s GLOB '[0-9]*' OR %[1]s GLOB '-[0-9]*') "+
-		"AND substr(%[1]s, 2) NOT GLOB '*[^0-9.]*' AND %[1]s NOT GLOB '*.*.*')", f.cellSQL())
-}
-
-// condition returns the SQL condition of a validated filter for a row that it can decide.
-func (f Filter) condition(version bool) string {
-	switch {
-	case !f.Op.numeric():
-		return fmt.Sprintf(textConditions[f.Op], "lower("+f.cellSQL()+")", "lower("+quoted(f.Value)+")")
-	case version:
-		return versionSQL(f.cellSQL(), numberSigns[f.Op], f.Value)
-	}
-	return fmt.Sprintf("CAST(%s AS REAL) %s CAST(%s AS REAL)", f.cellSQL(), numberSigns[f.Op], quoted(f.Value))
+	// An empty cell and one with another character than a digit stay in the answer.
+	return fmt.Sprintf("(%[1]s = '' OR %[1]s GLOB '*[^0-9]*' OR CAST(%[1]s AS REAL) %[2]s CAST(%[3]s AS REAL))",
+		cell, numberSigns[f.Op], quoted(f.Value))
 }
 
 // A verdict says what filters decide about a row.
@@ -107,7 +100,7 @@ const (
 func (q Question) judge(kind FactKind, row map[string]string) verdict {
 	result := passes
 	for _, filter := range q.Filters {
-		switch filter.judge(row[filter.Column], kind.isVersion(filter.Column)) {
+		switch filter.judge(row[filter.Column], kind.order(filter.Column) == OrderVersion) {
 		case fails:
 			return fails
 		case undecided:
@@ -117,11 +110,23 @@ func (q Question) judge(kind FactKind, row map[string]string) verdict {
 	return result
 }
 
-// Match reports whether the row, keyed by column name, passes every filter. A question
-// that NewQuestion would refuse matches no row.
-func (q Question) Match(row map[string]string) bool {
+// rowJudge returns what the filters of a question decide about a row with the columns.
+type rowJudge func(columns, row []string) verdict
+
+// rowJudge returns the judge of the live rows, or nil when the device has filtered them in
+// full: only greater and less leave rows to the controller.
+func (q Question) rowJudge() rowJudge {
 	kind, err := q.validate()
-	return err == nil && q.judge(kind, row) == passes
+	if err != nil || !slices.ContainsFunc(q.Filters, func(f Filter) bool { return f.Op.numeric() }) {
+		return nil
+	}
+	return func(columns, row []string) verdict {
+		cells := make(map[string]string, len(row))
+		for i, column := range columns {
+			cells[column] = row[i]
+		}
+		return q.judge(kind, cells)
+	}
 }
 
 func (f Filter) judge(cell string, version bool) verdict {

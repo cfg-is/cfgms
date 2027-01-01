@@ -5,6 +5,7 @@ package dnasnapshot
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -99,4 +100,33 @@ func TestSecurityCollector_ReplaysSnapshot(t *testing.T) {
 	for k, v := range snap.Security {
 		assert.Equal(t, v, attrs[k])
 	}
+}
+
+func TestLightReadsReplayOnlyTheirKeys(t *testing.T) {
+	ctx := context.Background()
+	captured := map[string]string{
+		"os_version": "1", "kernel_version": "6", "os": "linux",
+		"domain_joined": "false", "local_user_count": "3",
+	}
+
+	version := make(map[string]string)
+	require.NoError(t, NewSoftwareCollector(captured).CollectOSVersion(ctx, version))
+	assert.Equal(t, map[string]string{"os_version": "1", "kernel_version": "6"}, version)
+
+	domain := make(map[string]string)
+	require.NoError(t, NewSecurityCollector(captured).CollectDomain(ctx, domain))
+	assert.Equal(t, map[string]string{"domain_joined": "false"}, domain)
+}
+
+func TestHardwareCollector_BootTime(t *testing.T) {
+	hw := NewHardwareCollector(nil)
+	boot, err := hw.CollectBootTime(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, DefaultBootTime, boot)
+
+	hw.BootTime = DefaultBootTime.Add(time.Hour)
+	boot, err = hw.CollectBootTime(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, DefaultBootTime.Add(time.Hour), boot)
+	assert.Zero(t, hw.Calls())
 }

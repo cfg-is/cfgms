@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
@@ -75,43 +74,42 @@ func TestLiveLinux_CatalogOverTheStream(t *testing.T) {
 	}
 }
 
-// TestLiveLinux_VersionsAreComparedOnTheDevice asks for the software with a range of
-// versions. The rows, and the number of those that were not compared, are the ones that the
-// controller finds itself in the answer without a filter.
-func TestLiveLinux_VersionsAreComparedOnTheDevice(t *testing.T) {
+// TestLiveLinux_VersionsAreCompared asks for the software with a range of versions. The
+// rows, and the number of those that were not compared, are the ones that the controller
+// finds itself in the answer without a filter.
+func TestLiveLinux_VersionsAreCompared(t *testing.T) {
 	ctl := newLiveControllerWithOsquery(t)
-	ask := func(filters ...stewardosquery.Filter) (stewardosquery.Question, stewardosquery.DeviceAnswer) {
+	ask := func(filters ...stewardosquery.Filter) (stewardosquery.Question, *stewardosquery.Answer) {
 		question, err := stewardosquery.NewQuestion("software", filters)
 		require.NoError(t, err)
 		q, err := question.LiveQuery("linux")
 		require.NoError(t, err)
 		answer, err := ctl.askUntilAnswered("steward-1", q)
 		require.NoError(t, err)
+		return question, answer
+	}
+	judged := func(question stewardosquery.Question, answer *stewardosquery.Answer) stewardosquery.DeviceAnswer {
 		var device stewardosquery.DeviceAnswer
 		device.SetLive(question, answer, nil, time.Now())
-		return question, device
+		require.Equal(t, stewardosquery.DeviceAnswered, device.Outcome, device.Reason)
+		return device
 	}
 	_, all := ask()
-	require.Equal(t, stewardosquery.DeviceAnswered, all.Outcome, all.Reason)
-	require.NotEmpty(t, all.Rows.Rows)
+	require.NotEmpty(t, all.Rows)
 
 	for _, op := range []stewardosquery.Operator{stewardosquery.OpGreater, stewardosquery.OpLess} {
-		question, got := ask(stewardosquery.Filter{Column: "version", Op: op, Value: "2.10"})
-		require.Equal(t, stewardosquery.DeviceAnswered, got.Outcome, got.Reason)
-		version := slices.Index(all.Rows.Columns, "version")
-		want, notCompared := [][]string{}, 0
-		for _, cells := range all.Rows.Rows {
-			switch {
-			case question.Match(map[string]string{"version": cells[version]}):
-				want = append(want, cells)
-			case strings.Trim(cells[version], "0123456789.") != "" || cells[version] == "":
-				notCompared++
-			}
+		question, answer := ask(stewardosquery.Filter{Column: "version", Op: op, Value: "2.10"})
+		assert.LessOrEqual(t, len(answer.Rows), len(all.Rows))
+		got := judged(question, answer)
+		unfiltered := stewardosquery.Answer{Columns: slices.Clone(all.Columns), Rows: [][]string{}}
+		for _, row := range all.Rows {
+			unfiltered.Rows = append(unfiltered.Rows, slices.Clone(row)) // SetLive takes a column out
 		}
-		assert.Equal(t, all.Rows.Columns, got.Rows.Columns)
-		assert.ElementsMatch(t, want, got.Rows.Rows, op)
-		assert.Equal(t, notCompared, got.NotCompared, op)
-		t.Logf("%s: %d rows, %d not compared", op, len(got.Rows.Rows), got.NotCompared)
+		want := judged(question, &unfiltered)
+		assert.Equal(t, want.Rows.Columns, got.Rows.Columns)
+		assert.ElementsMatch(t, want.Rows.Rows, got.Rows.Rows, op)
+		assert.Equal(t, want.NotCompared, got.NotCompared, op)
+		t.Logf("%s: %d rows of %d, %d not compared", op, len(got.Rows.Rows), len(all.Rows), got.NotCompared)
 	}
 }
 

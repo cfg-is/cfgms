@@ -607,9 +607,12 @@ write configuration only for a steward within its own tenant subtree; an
 out-of-subtree steward is rejected with `404 STEWARD_NOT_FOUND` (not `403`, to
 avoid disclosing that the steward exists in another tenant). Root callers retain
 authority across tenants, subject to the tenant-crossing boundary (see
-[Tenant Scope](#tenant-scope)). `GET /api/v1/stewards/{id}/config/effective` and
-`DELETE /api/v1/stewards/{id}/config` resolve and authorize the steward's tenant
-the same way.
+[Tenant Scope](#tenant-scope)). `GET /api/v1/stewards/{id}/config/effective`,
+`DELETE /api/v1/stewards/{id}/config` and `POST /api/v1/stewards/{id}/config/validate`
+resolve and authorize the steward's tenant the same way. When the recorded tenant of the
+steward cannot be read, each of them answers `500 INTERNAL_ERROR` to every caller, and
+nothing is stored, deleted or sent. So do `GET /api/v1/stewards/{id}/config` and the
+`reboot-window` routes of a steward.
 
 **Parameters:**
 
@@ -744,9 +747,10 @@ Validate configuration for a steward without applying it.
 **Required permission:** `steward:validate-config`
 
 **Tenant scope:** a scoped caller may validate configuration only for a steward
-within its own tenant subtree. An out-of-subtree or unknown steward is rejected
-with `404 STEWARD_NOT_FOUND`. Root/unscoped callers may validate for any
-steward.
+within its own tenant subtree. An out-of-subtree steward is rejected with
+`404 STEWARD_NOT_FOUND`. A steward ID that the controller has no record of is
+validated for the caller's own tenant. Root callers may validate for any steward,
+subject to the tenant-crossing boundary (see [Tenant Scope](#tenant-scope)).
 
 **Parameters:**
 
@@ -1141,7 +1145,7 @@ Permission `steward:rotate-credentials`, **AssuranceStrong**. Revokes the certif
 
 Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending_id": "..."}`. The pending registration must be in the steward's tenant, have `clone_of` equal to `{id}`, and be `pending`; otherwise `404` (a pending ID from another tenant or without `clone_of` is indistinguishable from an unknown one) or `409` (not pending). The steward record is rebound to the queued machine's device identity (`409` `DEVICE_ID_CONFLICT` if another live steward in the tenant holds it; nothing changes), its provenance baseline is cleared, the queued entry is pointed at the original steward ID, the certificates of that ID are revoked ([below](#revoking-a-stewards-certificates)), and the entry is approved. The queued machine claims under the original steward ID. Returns `{"id", "pending_id", "status", "next_step"}` with the three certificate fields. Audit event `steward_identity_moved` (high). A [repair](../architecture/controller-operating-model.md#restore-repair-and-ban) is the only other way a steward's device identity changes.
 
-The entry is approved also when the revocation fails. With the entry approved, the identity is moved, and the answer reports the failed revocation: `409` `STEWARD_CERTIFICATES_NOT_FOUND` when the current certificate is not known, otherwise `500`. `credentials/rotate` then finishes the revocation; after the `409`, run it when the previous machine has connected again, because that connection records its certificate. When the queued entry cannot be pointed at the original steward ID or cannot be approved (`409` `PENDING_CONFLICT` or `500`), the controller binds the record to the previous device again, and the identity is not moved unless that fails too. In the first case no certificate is revoked; in the second, certificates that were revoked stay revoked. The message says whether the identity was moved back, whether the revocation ran and succeeded, and what could not be undone. Read the queued copies again, and repeat the move when the entry is still `pending`. When the message says that the queued entry still names this steward, deny the entry and register the machine again instead: a repeat would be taken as the link of a locked copy.
+The entry is approved also when the revocation fails. With the entry approved, the identity is moved, and the answer reports the failed revocation: `409` `STEWARD_CERTIFICATES_NOT_FOUND` when the current certificate is not known, otherwise `500`. `credentials/rotate` then finishes the revocation; after the `409`, run it when the previous machine has connected again, because that connection records its certificate. When the queued entry cannot be pointed at the original steward ID or cannot be approved (`409` `PENDING_CONFLICT` or `500`), the controller binds the record to the previous device again, and the identity is not moved unless that fails too. In the first case no certificate is revoked; in the second, certificates that were revoked stay revoked. The message says whether the identity was moved back, whether the revocation ran and succeeded, and what could not be undone. Read the queued copies again, and repeat the move when the entry is still `pending`. When the message says that the queued entry still names this steward, deny the entry at once and register the machine again instead. A repeat would be taken as the link of a locked copy while the entry is `pending`, and is refused with `409` `PENDING_NOT_PENDING` when another request has approved it. When the deny answers `409`, the machine may have claimed the entry and received a certificate: call `credentials/rotate`.
 
 **Link of a locked copy.** When the queued entry belongs to a copy that was admitted locked, the request links the copy back to `{id}`: it revokes the certificates of the copy and then those of `{id}`, and `status` is `linked`. The certificate fields of the answer are those of `{id}`. A failed revocation of either stops the link at that step, and the request can be repeated. When the current certificate of `{id}` is not known, the link stops before it changes the copy. A repeated request that has only its last step left revokes nothing; its answer has empty lists and no `current_certificate`.
 
@@ -1616,13 +1620,12 @@ does not report every column of the stored kinds.
 
 A version is whole numbers with one dot between two of them. The numbers are compared from the left,
 and a number that one version lacks is 0: `1.10` is greater than `1.9`, `159.0.4402.78` is less
-than `160`, and `1.0` is neither greater nor less than `1`. The `value` of a filter has 1 to 6
-numbers of at most 18 digits. A question has at most 2 such filters.
+than `160`, and `1.0` is neither greater nor less than `1`. Each number has at most 18 digits.
 
 `greater` and `less` put no other value in an order, for example the version `1:2.30-1ubuntu4`, a
 version with letters or an empty value. Such a row is not in `rows`. When no filter leaves it out, it
 counts in `not_compared` of the device, and `summary` has the sum. So a device with no rows and a
-`not_compared` above 0 can have a match.
+`not_compared` above 0 can have a match. For a `partial` device the number is that of the rows that arrived.
 
 To narrow an answer, send the `device_id` values of the devices that have rows as `devices`,
 with one more filter or another kind. The controller keeps nothing between the requests.
@@ -3848,7 +3851,7 @@ permission but takes no tap.
 
 Rollback endpoints are registered only when a `RollbackManager` is wired in (`SetRollbackManager()`). They are available in all deployments that include the rollback feature.
 
-Every rollback endpoint is bounded to the caller's tenant subtree by the rollback manager, which resolves the target's owning tenant from the steward registry — the same device→tenant authority the reports endpoints use. A tenant-scoped caller receives `403 Forbidden` for a target owned outside its subtree and for a target the registry does not own at all; the response names no target, so it neither confirms nor denies the existence of another tenant's steward. `GET /api/v1/rollback/history` filters instead of failing: it returns only the operations inside the caller's subtree. A manager wired without an ownership authority fails closed — a tenant-scoped caller receives `503 Service Unavailable`, never unauthorized data. Root-scoped admin certificates are unrestricted.
+Every rollback endpoint is bounded to the caller's tenant subtree by the rollback manager, which resolves the target's owning tenant from the steward registry — the same device→tenant authority the reports endpoints use. A tenant-scoped caller receives `403 Forbidden` for a target owned outside its subtree and for a target the registry does not own at all; the response names no target, so it neither confirms nor denies the existence of another tenant's steward. `GET /api/v1/rollback/history` filters instead of failing: it returns only the operations inside the caller's subtree. A manager wired without an ownership authority fails closed — a tenant-scoped caller receives `503 Service Unavailable`, never unauthorized data. Root-scoped admin certificates are unrestricted. When the recorded tenant of the target steward cannot be read, a rollback endpoint answers `500` and does nothing; an operation that is recorded for a tenant outside the caller's subtree is `404` then too.
 
 #### GET /api/v1/rollback/points
 
@@ -5920,6 +5923,7 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 | 404 | `TENANT_NOT_FOUND` | Unknown tenant, or (reads) one outside the caller's scope |
 | 409 | `NO_LAUNCHER_DECLARATION` | Rollback on a level that declares no launcher; use start |
 | 409 | `ROLLBACK_NOT_OLDER` | Rollback to a version that is not older than the declared one; use start |
+| 500 | `INTERNAL_ERROR` | A write with a `steward_id` while the recorded tenant of the steward cannot be read; nothing is stored or sent. Also: the stored document cannot be read, parsed or written |
 | 503 | `UNATTENDED_ROLLOUTS_UNAVAILABLE` | Start by the rollout credential while the setting cannot be read |
 | 503 | `BINARY_STORE_UNAVAILABLE`, `APPROVAL_UNAVAILABLE` | The approved-launcher check cannot be made (including when the tenant subtree a tenant-level write reaches cannot be read); it fails closed |
 | 503 | `FLEET_QUERY_UNAVAILABLE` | The stewards the write reaches cannot be read, so the controller cannot tell which platforms need an approved launcher |

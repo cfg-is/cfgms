@@ -879,7 +879,7 @@ func (s *Server) takeQuestionPlaces(live, stored bool) (release func(), ok bool)
 // part come first.
 func (s *Server) runQuestion(ctx context.Context, prepared *preparedQuestion,
 	question stewardosquery.Question, kind stewardosquery.FactKind) []stewardosquery.DeviceAnswer {
-	budget := stewardosquery.NewBudget()
+	budget := question.NewBudget()
 	var read []stewardosquery.DeviceAnswer
 	if prepared.reads {
 		read = s.readStoredQuestion(ctx, prepared.stored, question, kind, budget)

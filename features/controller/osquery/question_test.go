@@ -43,14 +43,7 @@ func TestLiveQuery_EveryKindPlatformColumnAndOperatorPassesTheCheck(t *testing.T
 						assert.ElementsMatch(t, live.Tables, checked.Tables())
 						got, err := osquerymodule.ResultColumns(platform, checked)
 						require.NoError(t, err)
-						want := queryColumns(kind, live)
-						if numericOperator(op) {
-							for i, name := range want {
-								want[i] = mergedPrefix + name
-							}
-							want = append(want, notComparedColumn)
-						}
-						assert.Equal(t, want, got)
+						assert.Equal(t, queryColumns(kind, live), got)
 					}
 				}
 			})
@@ -58,28 +51,34 @@ func TestLiveQuery_EveryKindPlatformColumnAndOperatorPassesTheCheck(t *testing.T
 	}
 }
 
-// The largest questions: the most filters, each with the longest value.
+// The largest questions: the most filters, each with the longest value, over one column and
+// over every two different ones, and over all columns of the kind.
 func TestLiveQuery_LargestQuestionsPassTheCheck(t *testing.T) {
 	for _, kind := range FactKinds() {
+		var largest []Filter
+		for _, column := range kind.Columns {
+			largest = append(largest, Filter{column.Name, OpContains, strings.Repeat("'", maxValueBytes)})
+			if column.Order != "" {
+				largest = append(largest, Filter{column.Name, OpGreater, longest(column)}, Filter{column.Name, OpLess, longest(column)})
+			}
+		}
+		ordered := slices.DeleteFunc(slices.Clone(largest), func(f Filter) bool { return !f.Op.numeric() })
+		questions := [][]Filter{largest, ordered}
+		for i, one := range largest {
+			for _, other := range largest[i:] {
+				questions = append(questions, []Filter{one, other})
+			}
+		}
 		for platform := range kind.Live {
-			for _, column := range kind.Columns {
-				for _, filter := range []Filter{
-					{column.Name, OpGreater, longest(column)},
-					{column.Name, OpContains, strings.Repeat("'", maxValueBytes)},
-				} {
-					filters := slices.Repeat([]Filter{filter}, maxFilters)
-					if filter.Op == OpGreater && column.Order == "" {
-						continue
-					}
-					if column.Order == OrderVersion && filter.Op == OpGreater {
-						other := Filter{column.Name, OpContains, filters[0].Value}
-						filters = append(filters[:maxVersionFilters], slices.Repeat([]Filter{other}, maxFilters-maxVersionFilters)...)
-					}
-					q, err := NewQuestion(kind.Name, filters)
-					require.NoError(t, err)
-					_, err = q.LiveQuery(platform)
-					require.NoError(t, err, "%s/%s %s %s", kind.Name, platform, column.Name, filter.Op)
+			for _, filters := range questions {
+				if len(filters) == 0 {
+					continue
 				}
+				filters = slices.Repeat(filters, maxFilters)[:maxFilters]
+				q, err := NewQuestion(kind.Name, filters)
+				require.NoError(t, err)
+				_, err = q.LiveQuery(platform)
+				require.NoError(t, err, "%s/%s %v", kind.Name, platform, filters)
 			}
 		}
 	}
@@ -90,8 +89,24 @@ func longest(column FactColumn) string {
 	if column.Order != OrderVersion {
 		return strings.Repeat("9", maxValueBytes)
 	}
-	part := strings.Repeat("9", maxPartDigits)
-	return strings.Join(slices.Repeat([]string{part}, maxVersionParts), ".")
+	return strings.Repeat(strings.Repeat("9", maxPartDigits)+".", maxValueBytes/(maxPartDigits+1)) + "9"
+}
+
+// The order of a column can differ between two kinds, and a column with the same meaning
+// takes greater and less in each of them.
+func TestFactKinds_OrderOfAColumn(t *testing.T) {
+	for _, tc := range []struct {
+		kind, column string
+		want         ColumnOrder
+	}{
+		{"routes", "netmask", OrderNumber}, {"network_interfaces", "netmask", ""},
+		{"listening_ports", "protocol", OrderNumber}, {"open_connections", "protocol", OrderNumber},
+		{"certificates", "self_signed", OrderNumber}, {"software", "version", OrderVersion}, {"software", "name", ""},
+	} {
+		kind, err := LookupFactKind(tc.kind)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, kind.order(tc.column), "%s %s", tc.kind, tc.column)
+	}
 }
 
 func TestLiveQuery_WithoutFilters(t *testing.T) {
@@ -136,7 +151,6 @@ func TestNewQuestion_Refusals(t *testing.T) {
 			// A Question written by hand is checked again before it is asked.
 			_, err = Question{Kind: tc.kind, Filters: tc.filters}.LiveQuery("linux")
 			require.ErrorAs(t, err, &refused)
-			assert.False(t, Question{Kind: tc.kind, Filters: tc.filters}.Match(map[string]string{"name": "x"}))
 		})
 	}
 }
@@ -146,7 +160,6 @@ func TestNewQuestion_UnknownKind(t *testing.T) {
 	var unknown *UnknownFactKindError
 	require.ErrorAs(t, err, &unknown)
 	assert.Less(t, len(err.Error()), 300)
-	assert.False(t, Question{Kind: "registry"}.Match(nil))
 }
 
 func TestNewQuestion_CopiesFilters(t *testing.T) {
