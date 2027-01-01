@@ -285,6 +285,7 @@ func TestTamperBan_RevokesSerialsAndStatus(t *testing.T) {
 func TestTamperBan_EvictsLiveStream(t *testing.T) {
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-live", cloneTenant, cloneDeviceA, 0)
+	env.issueClientCerts(t, "s-live", 1)
 	reg := registry.NewRegistry()
 	env.server.SetRegistry(reg)
 	evicted := make(chan error, 1)
@@ -328,6 +329,7 @@ func TestTamperBan_DoesNotBanLockedCopy(t *testing.T) {
 func TestTamperBan_StickyForRegistrationAndRefresh(t *testing.T) {
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-sticky", cloneTenant, cloneDeviceA, 0)
+	env.issueClientCerts(t, "s-sticky", 1)
 	require.Equal(t, http.StatusOK, env.post(env.server.handleBanTamperedSteward, "ban", "s-sticky", cloneTenant, nil).Code)
 
 	// A registration naming the banned ID as clone_of is refused outright.
