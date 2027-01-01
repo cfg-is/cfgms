@@ -870,6 +870,14 @@ type queryAsker struct {
 	workflow bool
 }
 
+// askerType names what an asker is, in logs and audit records.
+func askerType(workflow bool) string {
+	if workflow {
+		return "workflow"
+	}
+	return "account"
+}
+
 // counterID names the asker in the shared counters. A workflow is counted in its tenant,
 // apart from accounts; the length keeps two pairs of ids from giving one name.
 func (a *queryAsker) counterID() string {
@@ -1050,10 +1058,7 @@ type questionAlarm struct {
 
 // subject is what the asker of the alarm is: the resource type of its audit record.
 func (a questionAlarm) subject() string {
-	if a.workflow {
-		return "workflow"
-	}
-	return "account"
+	return askerType(a.workflow)
 }
 
 // countForQuestionAlarm adds amount to a measure of the account and raises the alarm when

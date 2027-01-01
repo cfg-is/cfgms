@@ -678,8 +678,8 @@ func (s *Server) tenantGrants(ctx context.Context, asker *queryAsker, devices []
 		}
 		grant, err := s.queryGrant(ctx, asker, device.TenantID)
 		if err != nil {
-			s.logger.Warn("Failed to decide what the account may ask of a tenant",
-				"account_id", logging.SanitizeLogValue(asker.accountID),
+			s.logger.Warn("Failed to decide what may be asked of a tenant",
+				"asker_type", askerType(asker.workflow), "asker_id", logging.SanitizeLogValue(asker.accountID),
 				"tenant_id", logging.SanitizeLogValue(device.TenantID),
 				"error", logging.SanitizeLogValue(err.Error()))
 			grant = stewardosquery.Grant{}
