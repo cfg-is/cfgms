@@ -20,7 +20,7 @@ func TestEncodeUndecidedStewards_CountsAllAndListsFiftySorted(t *testing.T) {
 	for i := range ids {
 		ids[i] = fmt.Sprintf("s-%02d", len(ids)-1-i)
 	}
-	value, err := encodeUndecidedStewards(ids)
+	value, err := encodeUndecidedStewards(undecidedDNAUnreadable, ids)
 	require.NoError(t, err)
 
 	var report undecidedStewardsReport
@@ -35,7 +35,7 @@ func TestEncodeUndecidedStewards_CountsAllAndListsFiftySorted(t *testing.T) {
 
 func TestEncodeUndecidedStewards_IsPrintableASCII(t *testing.T) {
 	id := "a\r\nSet-Cookie: x\x00\x7f\u00e9\u2028\U0001F600\"\\"
-	value, err := encodeUndecidedStewards([]string{id})
+	value, err := encodeUndecidedStewards(undecidedDNAUnreadable, []string{id})
 	require.NoError(t, err)
 
 	for _, b := range []byte(value) {
@@ -68,4 +68,23 @@ func TestSearchFleet_RetiredStewardsAreNamedByReadsOnly(t *testing.T) {
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"count":1,"reason":"dna_unreadable","steward_ids":["live"]}`,
 		action.Header().Get(stewardsUndecidedHeader))
+}
+
+// The stewards left out for unread DNA and for unread tags are in a header each.
+func TestSearchFleet_EachReasonHasItsHeader(t *testing.T) {
+	server := setupTestServer(t)
+	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: []fleet.StewardData{
+		{ID: "no-dna", TenantID: "client-1", Status: "active", DNAUnread: true},
+		{ID: "no-tags", TenantID: "client-1", Status: "active", TagsUnread: true},
+		{ID: "no-tags-retired", TenantID: "client-1", Status: "revoked", TagsUnread: true},
+	}})
+	req := withAdminPrincipal(httptest.NewRequest(http.MethodPost, "/api/v1/jobs", nil))
+
+	rec := httptest.NewRecorder()
+	matched, err := server.searchFleetForAction(rec, req, fleet.Filter{Tags: []string{"env-prod"}}, "POST /api/v1/jobs")
+
+	require.NoError(t, err)
+	assert.Empty(t, matched)
+	assert.JSONEq(t, `{"count":1,"reason":"dna_unreadable","steward_ids":["no-dna"]}`, rec.Header().Get(stewardsUndecidedHeader))
+	assert.JSONEq(t, `{"count":1,"reason":"tags_unreadable","steward_ids":["no-tags"]}`, rec.Header().Get(stewardsUndecidedByTagsHeader))
 }

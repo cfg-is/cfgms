@@ -45,11 +45,18 @@ func (q *MemoryQuery) Resolve(ctx context.Context, filter Filter) (Selection, er
 		switch {
 		case matchesAttributes(s, filter):
 			selection.Stewards = append(selection.Stewards, toStewardResult(s))
-		case s.DNAUnread:
+		case s.DNAUnread || tagsDecide(s, filter):
 			selection.Undecided = append(selection.Undecided, toStewardResult(s))
 		}
 	}
 	return selection, nil
+}
+
+// tagsDecide reports whether unread tags keep s, which does not match f, from being decided:
+// it matches f without the terms on tags.
+func tagsDecide(s StewardData, f Filter) bool {
+	others, _ := f.WithoutTagTerms()
+	return s.TagsUnread && matchesAttributes(s, others)
 }
 
 // Count returns the number of stewards matching the filter.
@@ -121,7 +128,7 @@ func matchesAttributes(s StewardData, f Filter) bool {
 		attrs = map[string]string{}
 	}
 	return matchesSystem(attrs, f) && matchesHostname(attrs, f) &&
-		matchesTagsAndValues(attrs, f, s.DNAUnread)
+		matchesTagsAndValues(attrs, f, s.DNAUnread, s.TagsUnread)
 }
 
 // matchesSystem checks the operating system, platform and architecture of the filter.
@@ -156,9 +163,9 @@ func matchesHostname(attrs map[string]string, f Filter) bool {
 	return true
 }
 
-// matchesTagsAndValues checks the tags and the attribute values of the filter. dnaUnread is
-// StewardData.DNAUnread.
-func matchesTagsAndValues(attrs map[string]string, f Filter, dnaUnread bool) bool {
+// matchesTagsAndValues checks the tags and the attribute values of the filter. dnaUnread and
+// tagsUnread are StewardData.DNAUnread and StewardData.TagsUnread.
+func matchesTagsAndValues(attrs map[string]string, f Filter, dnaUnread, tagsUnread bool) bool {
 	for _, tag := range f.Tags {
 		if !stewardHasTag(attrs, tag) {
 			return false
@@ -166,8 +173,9 @@ func matchesTagsAndValues(attrs map[string]string, f Filter, dnaUnread bool) boo
 	}
 	for k, v := range f.DNAAttributes {
 		// An absent attribute equals an empty value, but not when the DNA is unread. The
-		// tags are then only the ones the controller keeps.
-		if got, known := attrs[k]; got != v || (dnaUnread && (!known || k == "tags")) {
+		// list of tags is not complete when the DNA or the controller's tags are unread.
+		got, known := attrs[k]
+		if got != v || (dnaUnread && !known) || (k == "tags" && (dnaUnread || tagsUnread)) {
 			return false
 		}
 	}
@@ -210,5 +218,6 @@ func toStewardResult(s StewardData) StewardResult {
 		RunningVersion: attrs["steward.version"],
 		Hidden:         s.Hidden,
 		DNAUnread:      s.DNAUnread,
+		TagsUnread:     s.TagsUnread,
 	}
 }

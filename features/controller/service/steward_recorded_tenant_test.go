@@ -205,6 +205,19 @@ func TestSingleStewardReads_TenantIsTheRecordedOne(t *testing.T) {
 	})
 }
 
+// A nil service knows no device, through each of the lookups of a tenant.
+func TestTenantLookups_NilServiceKnowsNoDevice(t *testing.T) {
+	var svc *ControllerService
+	_, known := svc.TenantForDevice(movedSteward)
+	assert.False(t, known, "TenantForDevice")
+	_, known, err := svc.TenantForDeviceChecked(context.Background(), movedSteward)
+	require.NoError(t, err)
+	assert.False(t, known, "TenantForDeviceChecked")
+	_, known, err = svc.TenantForTarget(context.Background(), rollback.TargetTypeSteward, movedSteward)
+	require.NoError(t, err)
+	assert.False(t, known, "TenantForTarget")
+}
+
 // TestSingleStewardReads_TenantAfterContactWithPeer: contact of the moved steward with the
 // node that did not handle the move does not bring its former tenant back.
 func TestSingleStewardReads_TenantAfterContactWithPeer(t *testing.T) {
