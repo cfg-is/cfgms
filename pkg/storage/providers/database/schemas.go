@@ -175,6 +175,10 @@ func (s DatabaseSchemas) CreateAuditEntriesTable(ctx context.Context, db schemaE
 	if _, err := db.ExecContext(ctx, createTableQuery); err != nil {
 		return fmt.Errorf("failed to create audit_entries table: %w", err)
 	}
+	// Migration 026.
+	if _, err := db.ExecContext(ctx, `ALTER TABLE audit_entries ADD COLUMN IF NOT EXISTS ip_address_text TEXT`); err != nil {
+		return fmt.Errorf("failed to add audit_entries.ip_address_text: %w", err)
+	}
 
 	// Create indexes for efficient audit queries and tenant isolation
 	indexes := []string{
