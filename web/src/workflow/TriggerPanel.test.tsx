@@ -2639,8 +2639,11 @@ describe('TriggerPanel — a table wider than the panel', () => {
     const limits = (rules: string, pattern: RegExp) => (rules.match(pattern) ?? []).slice(1).map(Number)
     const [paddingPx, paddingPercent] = limits(await rule('.wf-table-scroll'), /scroll-padding-left:\s*min\((\d+)px,\s*(\d+)%\)/)
     const [namePx, nameCqi] = limits(text, /max-width:\s*min\((\d+)px,\s*(\d+)cqi\)/)
-    const [cellPx] = limits(await rule('.tbl td'), /padding:\s*\d+px\s+(\d+)px/)
-    for (let box = 300; box <= 1600; box += 10) {
+    const [cellPx] = limits(await rule('.tbl td'), /padding:\s*\d+px\s+(\d+)px;/)
+    // Each width is the smaller of a fixed one and a share of the box. Between two boxes where one
+    // of them changes over, both are straight lines, so these boxes stand for every box from 300px.
+    const boxes = [300, (paddingPx! * 100) / paddingPercent!, (namePx! * 100) / nameCqi!, Infinity]
+    for (const box of boxes.filter((b) => b >= 300)) {
       const padding = Math.min(paddingPx!, (box * paddingPercent!) / 100)
       const columnWidth = Math.min(namePx!, (box * nameCqi!) / 100) + 2 * cellPx!
       expect(padding, `scroll box of ${box}px`).toBeGreaterThanOrEqual(columnWidth)
