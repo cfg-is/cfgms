@@ -34,8 +34,9 @@ const (
 
 var (
 	presenceTablePermissionCell = regexp.MustCompile("^`([a-z0-9:-]+)`$")
-	// presenceTablePathSpan matches a code span that holds a path. In a route cell each
-	// one must be a full route (presenceTableRoute); the other words are prose.
+	// presenceTablePathSpan matches text between two backticks that holds a slash, also prose
+	// between two code spans. In a route cell each one must be a full route
+	// (presenceTableRoute); the other words are prose.
 	presenceTablePathSpan = regexp.MustCompile("`([^`]*/[^`]*)`")
 	presenceTableRoute    = regexp.MustCompile("^(?:GET|HEAD|POST|PUT|PATCH|DELETE) /api/v1/[^ ]+$")
 	// presenceChallengePermission reads the permission of a presence step-up challenge.

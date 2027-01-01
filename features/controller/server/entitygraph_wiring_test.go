@@ -28,39 +28,7 @@ import (
 // from the same egProvider instance.
 func TestServer_New_WiresEntityGraphProviderIntoAPIServer(t *testing.T) {
 	t.Parallel()
-	logger := logging.NewNoopLogger()
-
-	tempDir := t.TempDir()
-	// cert.NewManager with StoragePath=tempDir stores the CA at tempDir/ca/;
-	// CAPath is tempDir+"/ca" so loadExistingCertificateManager derives StoragePath=tempDir.
-	caDir := tempDir + "/ca"
-	PreInitControllerForTest(t, tempDir, caDir)
-
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: true,
-			CAPath:               caDir,
-			Server: &config.ServerCertificateConfig{
-				CommonName:   "eg-wiring-controller",
-				Organization: "EG Wiring Test",
-			},
-		},
-		Transport: &config.TransportConfig{
-			ListenAddr:     "127.0.0.1:0",
-			UseCertManager: true,
-			MaxConnections: 10,
-		},
-		// createTestStorageConfig sets FlatfileRoot and SQLitePath, putting the
-		// controller into OSS composite mode so initializeEntityGraphProvider
-		// opens a dedicated entitygraph.db alongside the main SQLite file.
-		Storage: createTestStorageConfig(t, tempDir, "eg-wiring"),
-	}
-
-	srv, err := New(cfg, logger)
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })
+	srv, _ := sharedServer(t, transportShape)
 
 	require.NotNil(t, srv.httpServer, "API server must be initialized")
 
@@ -118,7 +86,7 @@ func TestServer_New_WiresTenantResolverIntoEntityGraphProvider(t *testing.T) {
 		Storage: createTestStorageConfig(t, tempDir, "eg-tenant-resolver-wiring"),
 	}
 
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })

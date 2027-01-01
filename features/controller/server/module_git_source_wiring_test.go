@@ -45,7 +45,7 @@ func TestNew_WiresGitModuleSourceResolverWhenSourcesConfigured(t *testing.T) {
 		},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -62,23 +62,7 @@ func TestNew_WiresGitModuleSourceResolverWhenSourcesConfigured(t *testing.T) {
 // which controllers actually have git-backed module resolution available.
 func TestNew_NoGitModuleSourceResolverWhenSourcesAbsent(t *testing.T) {
 	t.Parallel()
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-	}
-
-	srv, err := New(cfg, logging.NewNoopLogger())
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	srv, _ := sharedServer(t, plainShape)
 
 	require.NotNil(t, srv.httpServer)
 	assert.Nil(t, srv.httpServer.ModuleBundleResolver(),

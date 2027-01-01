@@ -38,7 +38,7 @@ func TestUnattendedRolloutStoreWiredAtStartup(t *testing.T) {
 		},
 		Storage: createTestStorageConfig(t, tempDir, "unattended-wiring"),
 	}
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop() })
 

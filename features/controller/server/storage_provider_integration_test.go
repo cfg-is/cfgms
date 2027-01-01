@@ -45,7 +45,7 @@ func TestStorageProviderIntegration_WithDockerEnvironment(t *testing.T) {
 		dbConfig["port"] = 5433
 		dbConfig["password"] = os.Getenv("CFGMS_TEST_DB_PASSWORD")
 
-		serverInstance, err := New(cfg, logger)
+		serverInstance, err := newOnSeededDatabases(t, cfg, logger)
 		require.NoError(t, err, "Should create server with database storage")
 		require.NotNil(t, serverInstance, "Server should not be nil")
 
@@ -77,7 +77,7 @@ func TestStorageProviderIntegration_LocalFallback(t *testing.T) {
 		require.True(t, exists, "SQLite config should exist")
 		cfg.Storage.SQLitePath = sqliteConfig.Config["path"].(string)
 
-		serverInstance, err := New(cfg, logger)
+		serverInstance, err := newOnSeededDatabases(t, cfg, logger)
 		if err != nil {
 			t.Logf("Flatfile provider local initialization: %v", err)
 		} else {
