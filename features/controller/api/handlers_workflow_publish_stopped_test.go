@@ -216,7 +216,6 @@ func (s *stalledListStore) ListConfigs(ctx context.Context, filter *cfgconfig.Co
 // A store that ignores the deadline does not hold the answer: it comes when the time is
 // up, while the store is still listing.
 func TestWorkflowPublish_AStalledStoreDoesNotHoldTheAnswer(t *testing.T) {
-	t.Parallel()
 	f := newStoppedCallersFixture(t)
 	f.publishNewerLeaf(t)
 	child := storedWorkflow(t, f.cs, mrMSP, "child", "1.0.0")

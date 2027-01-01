@@ -284,7 +284,6 @@ func TestBreakGlassLoud_StoreFailureAnnouncesNothing(t *testing.T) {
 }
 
 func TestActiveFeed_Visibility(t *testing.T) {
-	t.Parallel()
 	server := seedRootTenant(t, setupCrossingTestServer(t))
 	ctx := context.Background()
 	for _, spec := range []struct{ id, parent string }{

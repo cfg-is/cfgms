@@ -225,7 +225,6 @@ func TestTriggerGrantFire_RunsRestrictedGrantRuns(t *testing.T) {
 // grant store is cleared while it is still running ends its binding on the run store
 // that opened it when the execution finishes, and does not panic on the cleared store.
 func TestTriggerGrantFire_RunEndsAfterGrantStoreCleared(t *testing.T) {
-	t.Parallel()
 	slow := approvedVersion("1.0.0")
 	// The run must still be in progress when the grant store is cleared: long enough for
 	// a fire on a loaded runner (500ms was not, on a Windows runner), inside waitDoneIn's bound.
@@ -263,7 +262,6 @@ func TestTriggerGrantFire_RunEndsAfterGrantStoreCleared(t *testing.T) {
 // to the run store: the binding stays open (it expires after MaxAutomationRunLifetime,
 // as when the process stops).
 func TestTriggerGrantFire_ServerCloseStopsRunEnd(t *testing.T) {
-	t.Parallel()
 	slow := approvedVersion("1.0.0")
 	// Longer than any plausible Close on a loaded runner, inside waitDoneIn's bound.
 	slow.Steps[0].Delay.Duration = 5 * time.Second
@@ -635,7 +633,6 @@ func TestTriggerGrantFire_AuditUserIsTheGrant(t *testing.T) {
 // TestTriggerGrantFire_TriggerTimeoutApplies: a grant-bound trigger's shorter timeout
 // bounds the restricted run, as for the owner start.
 func TestTriggerGrantFire_TriggerTimeoutApplies(t *testing.T) {
-	t.Parallel()
 	long := approvedVersion("1.0.0")
 	long.Steps[0].Delay.Duration = 5 * time.Second
 	f := newTriggerFireFixture(t)

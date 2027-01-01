@@ -2020,7 +2020,6 @@ func TestStewardBinaryAuthenticated_UpgradeClientTLS(t *testing.T) {
 }
 
 func TestStewardBinaryAuthenticated_OutlastsServerWriteTimeout(t *testing.T) {
-	t.Parallel()
 	const writeTimeout = time.Second
 	server, fix := setupStewardBinaryDownloadServer(t, nil)
 	content := make([]byte, 48*1024*1024)

@@ -838,7 +838,7 @@ func TestHandleCreateAPIKey_RoleID_DoesNotTouchRBAC(t *testing.T) {
 
 	_, warned := capLog.FindWarn("Failed to record RBAC role assignment for API key")
 	assert.False(t, warned, "no RBAC assignment warning is logged")
-	assert.Empty(t, capLog.WarnMessages, "key creation logs no warning at all")
+	assert.Zero(t, capLog.WarnCount(), "key creation logs no warning at all")
 }
 
 // TestHandleCreateAPIKey_NoActor_Returns401AndWritesNothing: with no principal, or a

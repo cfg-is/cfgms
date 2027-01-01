@@ -1156,7 +1156,6 @@ func TestFanout_UnavailableAndInvalidInputRefusalsAreAudited(t *testing.T) {
 // than the server's write timeout still delivers its 202, where a handler that does not
 // move its deadline is cut.
 func TestFanout_ResponseOutlastsTheServerWriteTimeout(t *testing.T) {
-	t.Parallel()
 	f := newFanoutFixture(t)
 	f.store(t, mrMSP, "patch", "1.0.0")
 	op := mrOperator("msp-operator", mrMSP)

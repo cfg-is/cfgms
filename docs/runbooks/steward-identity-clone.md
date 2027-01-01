@@ -119,7 +119,8 @@ every other case do not repeat the move, and bring the steward ID back to one ma
    succeeded: then every certificate that is known for this steward ID is revoked, whichever
    machine holds it. When it reports `STEWARD_CERTIFICATES_NOT_FOUND`, follow
    [Rotate and revoke](#rotate-and-revoke), and check the machine as in step 3 before you
-   approve any request there. After any other failure, certificates can still be valid: act
+   approve any request there. A locked steward refuses the rotation: do the steps for a
+   locked steward in step 3. After any other failure, certificates can still be valid: act
    on the message and run the rotation again. The rotation does not reach a certificate that
    the queued machine claimed under a steward ID of its own. That machine is then a separate
    steward, and steps 4 and 5 do not apply to it.
@@ -137,10 +138,33 @@ every other case do not repeat the move, and bring the steward ID back to one ma
    valid, its steward registers again, the controller answers `409`, and the steward files a
    refresh request with its device key.
 
-   Wait about an hour for the request of the machine that should have the steward ID. When
-   the steward is locked and the refresh policy of the tenant is `reject`, no request
-   appears: set the policy to `require_approval` and wait again. When the queued machine
-   should have the steward ID and its request does not appear,
+   Wait about an hour for the request of the machine that should have the steward ID. A
+   locked steward does not always show one: the policy `reject` refuses it, under
+   `auto_accept` a machine can get a certificate without your decision, and a machine that
+   knows that it is locked sends none. Open the page of the steward in the web UI: only for a
+   locked steward it shows the buttons **Restore**, **Repair and restore** and **Ban**. On the
+   command line, the `Status` line of `cfg steward status <steward-id>` then has the status
+   from which Restore starts in the table of
+   [Restore, Repair and Ban](../architecture/controller-operating-model.md#restore-repair-and-ban).
+   When the steward is locked, end the lock and rotate again:
+   - Leave the steward service of the locked machine running, because the machine learns over
+     its connection that the lock has ended. Stop the service only on a machine that you do
+     not trust.
+   - Have an operator restore the steward. When the restore is refused because a fault is
+     still reported, the same section says what to do. After a ban no machine can get the
+     steward ID: go on with step 5.
+   - Wait until `cfg steward status` lists no health reason about the lock. When the last-seen
+     time does not change for two minutes, no machine is connected: go on without waiting.
+   - Do step 2 again. Each request then waits for your decision, whatever the policy says.
+
+   A machine that was locked when its certificate was revoked does not learn that the lock has
+   ended. Remove the agent from it with `cfgms-steward uninstall --purge --all`, which also
+   removes its device key, and install it with a new registration token. On Windows, run the
+   command from a copy of `cfgms-steward.exe` outside `C:\Program Files\CFGMS`; see
+   [Remove the agent from a device by hand](../administration/steward-management.md#remove-the-agent-from-a-device-by-hand).
+   The machine then registers as a new device.
+
+   When the queued machine should have the steward ID and its request does not appear,
    [make it register again](#make-the-queued-machine-register-again).
 4. When you approved a request in step 3, that machine has the steward ID. When the machine
    that should have it did not ask, because the record is bound to the other device key, it
@@ -176,8 +200,11 @@ key only once, also when the entry is denied or has expired. On the queued machi
    and no other file. With this file the steward goes on asking for the result of its old
    entry, for up to 24 hours (the setting `registration_poll_timeout`).
 3. Reinstall the steward with the new token: `cfgms-steward install --regtoken-file PATH` and
-   the other options of the first installation. Do not uninstall it first. The installation
-   keeps the device key and starts the service.
+   the other options of the first installation. Use the `cfgms-steward` of an
+   [install bundle](../deployment/fleet/walkthrough.md#build-the-install-bundle), with the
+   launcher in the same directory. The version must be the installed one or a newer one: an
+   older one is refused. Do not uninstall the steward first. The installation keeps the
+   device key and starts the service.
 
 Do not run `prepare-image` on it: that removes the device key and the record that the machine
 is a copy.

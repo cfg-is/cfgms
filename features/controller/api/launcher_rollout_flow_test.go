@@ -86,9 +86,9 @@ type flowController struct {
 const flowAnyHTTPPort = "127.0.0.1:0"
 
 // flowControllerRuns is held while a flow controller runs. The gRPC data plane provider
-// is one object for the process (dataplane interfaces.GetProvider), so a second whole
-// controller does not start until the first has stopped. A test that starts two flow
-// controllers would wait for itself.
+// is one object for the process (dataplane interfaces.GetProvider), so a second flow
+// controller does not start until the first has stopped. A test that calls
+// startFlowControllerLogged twice waits for itself.
 var flowControllerRuns sync.Mutex
 
 // startFlowController starts a controller the way controller --init and the service do,

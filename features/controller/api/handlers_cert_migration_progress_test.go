@@ -174,7 +174,6 @@ func (migrationTestSender) SendMsg(interface{}) error { return nil }
 // signatures and that already trusts the shared serial, then reads the progress
 // report: the steward is counted as confirmed.
 func TestHandleGetSigningMigrationProgress_ReportsStewardConfirmedByTheMigration(t *testing.T) {
-	t.Parallel()
 	f, svc := newMigrationProgressFixture(t)
 	ctx := context.Background()
 	_, _, err := f.nodes[0].ElectSharedSigningSerial(ctx, f.serials[0])

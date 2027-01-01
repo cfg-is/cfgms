@@ -377,7 +377,6 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 }
 
 func TestFleetQuery_TheTimeLimitEndsTheLiveWork(t *testing.T) {
-	t.Parallel()
 	streams := newOsqueryStreams(t)
 	server, person := fqServer(t)
 	server.SetOsqueryDispatcher(streams.handler)

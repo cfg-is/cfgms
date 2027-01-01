@@ -7,7 +7,6 @@ import (
 	"crypto/tls"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -61,16 +60,18 @@ func storedDocument(t *testing.T, s *Server, namespace, name string) string {
 
 // requireRetiredLogged checks that exactly n uploads were noted, each with the
 // key name and without its value.
-func requireRetiredLogged(t *testing.T, logger *logging.CapturingLogger, n int, value string) {
+func requireRetiredLogged(t *testing.T, logger *captureAllLogger, n int, value string) {
 	t.Helper()
 	found := 0
-	for i, msg := range logger.InfoMessages {
-		if msg != retiredUploadMessage {
+	for _, line := range strings.Split(logger.captured(), "\n") {
+		if !strings.HasPrefix(line, retiredUploadMessage) {
 			continue
 		}
 		found++
-		assert.Equal(t, stewardtypes.RetiredKeys()[0].String(), logger.InfoEntries[i]["key"])
-		assert.NotContains(t, fmt.Sprint(logger.InfoEntries[i]), value)
+		assert.Contains(t, line+" ", " key "+stewardtypes.RetiredKeys()[0].String()+" ")
+		if value != "" {
+			assert.NotContains(t, line, value)
+		}
 	}
 	assert.Equal(t, n, found)
 }
@@ -91,7 +92,7 @@ func TestUploadWithRetiredKey_AcceptedAndNotStored(t *testing.T) {
 		"json a number": {"application/json", jsonBody("s-num", `"`+name+`":987654,`), "987654"},
 	} {
 		t.Run(label, func(t *testing.T) {
-			logger := logging.NewCapturingLogger()
+			logger := &captureAllLogger{}
 			server := setupTestServerWithLogger(t, logger)
 			id := "steward-" + strings.ReplaceAll(label, " ", "-")
 
@@ -108,7 +109,7 @@ func TestUploadWithRetiredKey_AcceptedAndNotStored(t *testing.T) {
 
 func TestUploadWithoutRetiredKey_NotNoted(t *testing.T) {
 	t.Parallel()
-	logger := logging.NewCapturingLogger()
+	logger := &captureAllLogger{}
 	server := setupTestServerWithLogger(t, logger)
 
 	rec := uploadAsAdmin(t, server, http.MethodPut, "/api/v1/stewards/steward-plain/config", "application/yaml", retiredYAML("steward-plain", ""))
@@ -118,7 +119,7 @@ func TestUploadWithoutRetiredKey_NotNoted(t *testing.T) {
 
 func TestRoleUploadWithRetiredKey_AcceptedAndNotStored(t *testing.T) {
 	t.Parallel()
-	logger := logging.NewCapturingLogger()
+	logger := &captureAllLogger{}
 	server := setupTestServerWithLogger(t, logger)
 	server.SetRoleConfigStore(server.configService.GetConfigStore())
 	name := stewardtypes.RetiredKeys()[0].Name

@@ -226,7 +226,6 @@ func TestFleetQuery_SoftwareStoredAndLivePartShareOneRowBudget(t *testing.T) {
 }
 
 func TestFleetQuery_SoftwareStoredPartIsReadBeforeASlowLivePart(t *testing.T) {
-	t.Parallel()
 	streams := newOsqueryStreams(t)
 	server, person := fqSoftwareServer(t, "sw-slow", map[string][]string{"w-1": {"editor"}})
 	server.SetOsqueryDispatcher(streams.handler)
