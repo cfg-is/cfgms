@@ -1101,8 +1101,8 @@ software-authenticator policy permits gives that proof, tenant-scoped accounts
 included: a root-scope operator with a passkey, the
 [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts), or a
 tenant-scoped account that holds `account:create`. The tap adds no permission. A
-tenant-scoped account creates accounts only in its own tenant and grants only
-permissions it holds itself. Without `account:create` the controller answers
+tenant-scoped account creates accounts in its own tenant and the tenants below it,
+and grants only permissions it holds itself. Without `account:create` the controller answers
 `403 INSUFFICIENT_PERMISSIONS`. [Presence-protected actions](#presence-protected-actions)
 describes the presence steps for a session opened with `--authenticator`.
 
