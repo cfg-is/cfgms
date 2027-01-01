@@ -94,3 +94,38 @@ func TestStorageMigrate_StewardKeepsTimes(t *testing.T) {
 	require.NoError(t, err)
 	assertStewardTimes(t, dst, want)
 }
+
+// TestStorageMigrate_ReenrolledDevice migrates a device that was deregistered and enrolled
+// again: into an empty destination, and into one that still holds the first steward as live.
+// The destination ends with both stewards, whichever ID the source lists first.
+func TestStorageMigrate_ReenrolledDevice(t *testing.T) {
+	for _, newID := range []string{"steward-a-new", "steward-z-new"} {
+		t.Run(newID, func(t *testing.T) {
+			ctx := context.Background()
+			src, earlier, empty := newOSSManager(t), newOSSManager(t), newOSSManager(t)
+			store := src.GetStewardStore()
+			registered := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Millisecond)
+			rec := func(id string, at time.Time) *business.StewardRecord {
+				return &business.StewardRecord{
+					ID: id, TenantID: "tenant-seed-1", DeviceID: "device-reenrolled",
+					Status: business.StewardStatusRegistered, RegisteredAt: at, LastSeen: at,
+				}
+			}
+			require.NoError(t, store.ImportSteward(ctx, rec("steward-m-old", registered)))
+			_, err := migratestorage.NewStorageMigrator(src, earlier).Run(ctx)
+			require.NoError(t, err)
+
+			require.NoError(t, store.DeregisterSteward(ctx, "steward-m-old"))
+			require.NoError(t, store.ImportSteward(ctx, rec(newID, registered.Add(time.Hour))))
+			want, err := store.ListStewards(ctx)
+			require.NoError(t, err)
+			require.Len(t, want, 2)
+
+			for _, dst := range []*interfaces.StorageManager{empty, earlier} {
+				_, err := migratestorage.NewStorageMigrator(src, dst).Run(ctx)
+				require.NoError(t, err)
+				assertStewardTimes(t, dst, want)
+			}
+		})
+	}
+}

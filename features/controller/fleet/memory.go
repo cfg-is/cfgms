@@ -52,8 +52,8 @@ func (q *MemoryQuery) Resolve(ctx context.Context, filter Filter) (Selection, er
 	return selection, nil
 }
 
-// tagsDecide reports whether s, which does not match f, could match it with its tags, which
-// could not be read: it matches f without the terms on tags.
+// tagsDecide reports whether unread tags keep s, which does not match f, from being decided:
+// it matches f without the terms on tags.
 func tagsDecide(s StewardData, f Filter) bool {
 	others, _ := f.WithoutTagTerms()
 	return s.TagsUnread && matchesAttributes(s, others)
