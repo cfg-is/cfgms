@@ -17,20 +17,22 @@ func TestRawPlaces_BoundsTheNodeAndEachAccount(t *testing.T) {
 	var places RawPlaces
 	take := func(account string) func() {
 		t.Helper()
-		release, ok := places.Take(account)
-		require.True(t, ok, account)
+		release, err := places.Take(account)
+		require.NoError(t, err, account)
 		return release
 	}
-	refused := func(account, why string) {
+	refused := func(account string, want error, why string) {
 		t.Helper()
-		release, ok := places.Take(account)
-		assert.False(t, ok, why)
+		release, err := places.Take(account)
+		assert.ErrorIs(t, err, want, why)
 		assert.Nil(t, release)
 	}
 	first, second := take("a"), take("a")
-	refused("a", "two places of one account")
+	refused("a", ErrRawPlacesOfAccountTaken, "two places of one account")
 	third, fourth := take("b"), take("c")
-	refused("d", "four places of the node")
+	refused("d", ErrRawPlacesTaken, "four places of the node")
+	refused("b", ErrRawPlacesTaken, "four places of the node, one its own")
+	refused("a", ErrRawPlacesOfAccountTaken, "its own places are full, whatever the node has")
 	assert.Equal(t, MaxRawPlaces, places.Taken())
 
 	first()
@@ -38,7 +40,7 @@ func TestRawPlaces_BoundsTheNodeAndEachAccount(t *testing.T) {
 	assert.Equal(t, 3, places.Taken(), "a place is given back once")
 	assert.Equal(t, map[string]int{"a": 1, "b": 1, "c": 1}, places.byAccount)
 	again := take("a")
-	refused("a", "the account has two again")
+	refused("a", ErrRawPlacesOfAccountTaken, "the account has two again")
 	for _, release := range []func(){second, third, fourth, again} {
 		release()
 	}
@@ -57,8 +59,8 @@ func TestRawPlaces_InParallel(t *testing.T) {
 			defer wg.Done()
 			account := i % len(accounts)
 			for range 200 {
-				release, ok := places.Take(fmt.Sprint(account))
-				if !ok {
+				release, err := places.Take(fmt.Sprint(account))
+				if err != nil {
 					continue
 				}
 				assert.LessOrEqual(t, node.Add(1), int32(MaxRawPlaces))

@@ -57,7 +57,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only flags that the osquery of the platform knows. `osquery-release bundle` refuses a binary that does not hold the name of each
   flag the module passes.
 - In these cases a device has the outcome `not_available` with a reason, and no rows, because it
-  cannot tell the live fact (Epic #6542): `firewall_state` where Windows Security Center or macOS gives
+  cannot tell the live fact (Epic #6542): `firewall_state` where macOS gives
   no state, `security_products` where Windows Security Center names no product (it does not exist on
   Windows Server), `disk_encryption` where Windows names no BitLocker volume, and on Linux `software`
   without a dpkg or rpm package and `services` without a systemd service. A volume whose encryption
@@ -148,6 +148,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the controller holds, without contacting them. Linux and macOS devices are asked live. The
   Windows list holds the programs installed for the whole machine; store apps and programs
   installed for one user only are not included, and the answer says so in `notes`.
+- The fact kind `firewall_state` is answered for Windows devices, servers and clients alike, from
+  the DNA that the controller holds (Epic #6542): one row for each of the profiles domain, private
+  and public with the state `on`, `off` or `unknown`. No Windows device is contacted. A device
+  whose steward does not report `host:firewall` has the outcome `no_data`. macOS devices are asked
+  live. The steward no longer collects the attributes `windows_firewall_domain_profile`,
+  `windows_firewall_private_profile` and `windows_firewall_public_profile`: they never reached the
+  controller, so no selector could use them.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -942,6 +949,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (`system_manufacturer`). `system_serial_number` is left out when it holds only
   zeros or one of eight known placeholder texts of firmware, such as "To Be Filled By O.E.M.".
 
+- The time of a stored fact (`observed_at` of `POST /api/v1/query`) and `collected_at` of a device's
+  DNA are right after a full DNA sync (Epic #6542): the time the sync arrived, which a reconnect or a
+  status change does not move. `collected_at` was missing then. A record stored before the upgrade
+  gets its time with the next DNA update of the device.
+- The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
+  the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - While the DNA of one steward is written to the durable store, a controller node goes on recording
   heartbeats and reading its steward registry (Issue #7494). Before, every heartbeat and registry
   read of the node waited for that write. The DNA syncs of one steward still run one after the

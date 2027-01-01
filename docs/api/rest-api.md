@@ -1481,8 +1481,13 @@ name there in a raw query.
 | Kind | Source | Linux and macOS | Windows |
 |------|--------|-----------------|---------|
 | `software` | `mixed` | Asked of the device | Answered from the DNA that the controller holds. No Windows device is contacted |
+| `firewall_state` | `mixed` | macOS: asked of the device. Linux: `not_available` | Answered from the DNA that the controller holds. No Windows device is contacted |
 
-For Windows the list holds the programs installed for the whole machine. Store apps and
+For Windows `firewall_state` has one row for each of the profiles `domain`, `private` and
+`public`. The `state` is `on` or `off`, the state in force also when group policy sets it, or
+`unknown` when the device could not read it. A device with an `unknown` profile is `partial`.
+
+For Windows the `software` list holds the programs installed for the whole machine. Store apps and
 programs installed for one user only are not included. A device whose platform is not known is
 treated as a live one and is `not_available`.
 
@@ -1587,13 +1592,15 @@ Every device that matched has one entry, ordered by hostname and then id, and
 `answered + partial + not_reached + not_available + no_data + failed + refused` equals
 `devices`. `with_rows` counts the entries with at least one row. `unknown_ids` counts the ids
 in `devices` that named no device for this caller. `observed_at` is the time a live answer
-came. For stored facts it is the time of the DNA collection that gave the facts, and for
-`custom_properties` the time the tags were last changed. `last_seen` is present when a heartbeat is on record.
+came. For stored facts it is the time of the last DNA update that the controller stored, or the
+time the record was written when it holds no time. A connected device sends an update when a fact
+changed or a fetched configuration was applied, so an older time does not mean that the device is
+offline. For `custom_properties` it is the time the tags were last changed. `last_seen` is present when a heartbeat is on record.
 
 | Outcome | Meaning |
 |---------|---------|
 | `answered` | The whole result; there may be no rows. For a live kind, rows that are the same in every column come once |
-| `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list |
+| `partial` | Not the whole answer; `reason` says why. For a cut list it names the limit: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list, and for stored `firewall_state` it names the profiles that the device could not read, whose `state` is `unknown` |
 | `not_reached` | Device that is asked: no open query stream of the device was found, on this node or, in a cluster, on the node to which the controller has the device connected. That node is asked when [`internal_delivery_listen_addr`](../reference/config-schema.md) is set on every node |
 | `not_available` | Device that is asked: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
 | `no_data` | Stored facts: the controller holds no such fact. A device without custom properties is `answered` with no rows |
@@ -1632,8 +1639,9 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
   or when no device matched and they allow none in the tenant of the account. Otherwise the
   devices of such a tenant have the outcome `refused`.
 - Step 6: raw queries hold at most 4 of the 8 live places of a node, and those of one account
-  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. It keeps its place until
-  its answer is written.
+  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. When the account itself has 2
+  running, the message says so: wait until one of them has ended. Else the
+  places of the node are taken: try again in a few seconds. A raw query keeps its place until its answer is written.
 - Step 7: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
   asked and no audit record is stored. When it passes for some devices, those for which it
   does not pass have the outcome `refused` with the reason, and those for which this node could not
@@ -1643,7 +1651,7 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
 
 The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
 `columns` holds the columns of all devices that have rows, each once, in the order of the
-devices. The rows of a device have the columns that this device returned, so a row can lack
+devices. The columns of one device are sorted by name, not in the order of the `SELECT`. The rows of a device have the columns that this device returned, so a row can lack
 some of `columns`. Do not name a column `cfgms_cannot_tell`: the controller keeps that name for
 itself. A device whose platform is not known is `not_available`, unless its tenant is
 refused in step 5.
@@ -2561,8 +2569,11 @@ scope does not hold the named ID gets the scope refusal instead.
 of a role, whatever its permission list says.
 
 **Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
-`role.query_set_change` are stored before the change, and a failure record follows when the
-change is not made. A set's record lists its fact kinds and tables, and for an update also
+`role.query_set_change` are stored before the change, with the result `success`. When the
+store then refuses the change (for example `409 QUERY_SET_NAME_TAKEN`), a second record of
+the same action follows with the result `failure`: a `failure` record after a `success` record
+of the same change means that nothing was changed. The first record stays as it was stored.
+A set's record lists its fact kinds and tables, and for an update also
 what was added and removed and the previous `allow_raw`. A role's record holds the previous
 set, the new set and the justification. When
 the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
@@ -2613,8 +2624,8 @@ request
 `permission="rbac:update-role"` in the challenge.
 
 **Audit:** `role.query_limit_change`, with the previous limit, the new limit and the
-justification, is stored before the change, and a failure record follows when the change is
-not made. When it cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE`. A
+justification, is stored before the change with the result `success`. As for a
+[query set](#query-sets), a `failure` record after it means that nothing was changed. When it cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE`. A
 role create with a limit other than 0 or 60 needs a person and is recorded the same way (previous
 limit 0); when it also names a query set, the one record is `role.query_set_change` and
 holds both.
