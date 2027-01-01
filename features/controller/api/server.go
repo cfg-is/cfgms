@@ -923,6 +923,7 @@ func buildStewardFleetData(info *service.StewardInfo, ctrlTags []string) fleet.S
 		DNAFragments:  frags,
 		Hidden:        info.Hidden,
 		DNAUnread:     info.DNAUnread(),
+		TagsUnread:    info.TagsUnread(),
 	}
 }
 

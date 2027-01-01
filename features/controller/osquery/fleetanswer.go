@@ -133,10 +133,19 @@ type FleetAnswer struct {
 const windowsSoftwareNote = "Windows: the list holds the programs installed for the whole machine. " +
 	"Store apps and programs installed for one user only are not included."
 
-// UndecidedNote is the note of an answer whose selector could not decide count devices.
-func UndecidedNote(count int) string {
-	return fmt.Sprintf("Devices left out because the controller cannot read their stored DNA, "+
-		"so it cannot tell whether the selector matches them: %d.", count)
+// UndecidedNotes returns the notes of an answer whose selector could not decide withoutDNA
+// devices for their stored DNA and withoutTags devices for their tags.
+func UndecidedNotes(withoutDNA, withoutTags int) []string {
+	const text = "Devices left out because the controller cannot read their %s, " +
+		"so it cannot tell whether the selector matches them: %d."
+	var notes []string
+	if withoutDNA > 0 {
+		notes = append(notes, fmt.Sprintf(text, "stored DNA", withoutDNA))
+	}
+	if withoutTags > 0 {
+		notes = append(notes, fmt.Sprintf(text, "tags", withoutTags))
+	}
+	return notes
 }
 
 // Notes returns the notes of an answer over kind with these entries.

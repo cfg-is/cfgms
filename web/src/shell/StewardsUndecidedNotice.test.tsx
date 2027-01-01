@@ -40,6 +40,33 @@ describe('StewardsUndecidedNotice', () => {
     )
   })
 
+  it('names the stewards whose tags cannot be read, next to those without DNA', async () => {
+    render(<StewardsUndecidedNotice />)
+    const tags = JSON.stringify({ count: 1, reason: 'tags_unreadable', steward_ids: ['c'] })
+    const send = async (headers: Record<string, string>, method = 'GET') => {
+      fetchMock.mockResolvedValueOnce(new Response('{}', { status: 200, headers }))
+      await act(async () => {
+        await apiFetch('/api/v1/fleet', { method })
+      })
+    }
+    await send({ 'X-Stewards-Undecided-Tags': tags })
+    expect(screen.getByRole('status')).toHaveTextContent('1 steward was left out because its tags cannot be read: c')
+    fireEvent.click(screen.getByTestId('undecided-dismiss-btn'))
+    await send({ 'X-Stewards-Undecided': report(1, ['a']), 'X-Stewards-Undecided-Tags': tags })
+    expect(screen.getByRole('status')).toHaveTextContent(
+      '1 steward was left out because its stored DNA cannot be read: a',
+    )
+    expect(screen.getByRole('status')).not.toHaveTextContent('tags cannot be read')
+    fireEvent.click(screen.getByTestId('undecided-dismiss-btn'))
+    await send({ 'X-Stewards-Undecided': report(1, ['a']), 'X-Stewards-Undecided-Tags': tags })
+    await send({ 'X-Stewards-Undecided': report(1, ['a']) })
+    expect(screen.queryByRole('status')).toBeNull()
+    await send({ 'X-Stewards-Undecided': report(1, ['a']), 'X-Stewards-Undecided-Tags': tags }, 'POST')
+    expect(screen.getByRole('status')).toHaveTextContent(
+      '1 steward was left out because its stored DNA cannot be read: a. 1 steward was left out because its tags cannot be read: c',
+    )
+  })
+
   it('shows a few IDs and counts the rest', async () => {
     render(<StewardsUndecidedNotice />)
     await answer(report(60, ['a', 'b', 'c', 'd', 'e', 'f', 'g']))
