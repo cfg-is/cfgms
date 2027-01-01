@@ -7,13 +7,16 @@ package dna
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"runtime"
 	"strconv"
 	"strings"
 	"time"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
 
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -123,13 +126,39 @@ var (
 
 // CollectCPU gathers detailed CPU information on Windows using WMI.
 func (w *WindowsHardwareCollector) CollectCPU(ctx context.Context, attributes map[string]string) error {
-	// Basic CPU count from runtime (always available)
-	attributes["cpu_count"] = fmt.Sprintf("%d", runtime.NumCPU())
+	// The processors the system has now; runtime.NumCPU is fixed at start.
+	if count := windows.GetActiveProcessorCount(windows.ALL_PROCESSOR_GROUPS); count > 0 {
+		attributes["cpu_count"] = strconv.FormatUint(uint64(count), 10)
+	}
 	attributes["cpu_arch"] = runtime.GOARCH
 
 	cpuRead.collect(commandsUntil(ctx), attributes)
 
 	return nil
+}
+
+// systemTimeOfDay is SYSTEM_TIMEOFDAY_INFORMATION; only BootTime is used.
+type systemTimeOfDay struct {
+	BootTime int64 // 100 ns intervals since 1601-01-01 UTC
+	_        [5]int64
+}
+
+// CollectBootTime returns the boot instant that the kernel holds.
+func (w *WindowsHardwareCollector) CollectBootTime(context.Context) (time.Time, error) {
+	var info systemTimeOfDay
+	err := windows.NtQuerySystemInformation(windows.SystemTimeOfDayInformation,
+		unsafe.Pointer(&info), uint32(unsafe.Sizeof(info)), nil) // #nosec G103 -- fixed-size kernel output buffer
+	if err != nil {
+		return time.Time{}, fmt.Errorf("read boot time: %w", err)
+	}
+	if info.BootTime <= 0 {
+		return time.Time{}, errors.New("read boot time: the system gave none")
+	}
+	filetime := windows.Filetime{
+		LowDateTime:  uint32(info.BootTime),       // #nosec G115 -- low half of the value
+		HighDateTime: uint32(info.BootTime >> 32), // #nosec G115 -- high half of the value
+	}
+	return time.Unix(0, filetime.Nanoseconds()), nil
 }
 
 // CollectMemory gathers detailed memory information on Windows.
@@ -162,9 +191,6 @@ func (w *WindowsHardwareCollector) CollectMotherboard(ctx context.Context, attri
 	baseboardRead.collect(commandsUntil(ctx), attributes)
 	systemUUIDRead.collect(commandsUntil(ctx), attributes)
 
-	// OS version for hardware context — native registry reads (no process spawn)
-	w.collectOSVersionFromRegistry(attributes)
-
 	w.collectHyperVInfo(ctx, attributes)
 
 	return nil
@@ -186,43 +212,16 @@ func (w *WindowsHardwareCollector) CollectMotherboard(ctx context.Context, attri
 // (#1950): VM presence/state is observed via the hyperv module Get()/Monitor
 // path, and VM names are tenant-sensitive and must never enter DNA.
 func (w *WindowsHardwareCollector) collectHyperVInfo(ctx context.Context, attributes map[string]string) {
-	// Hyper-V role installed: the vmms service key exists. Registry read only.
-	roleInstalled := false
-	if key, err := registry.OpenKey(registry.LOCAL_MACHINE,
-		`SYSTEM\CurrentControlSet\Services\vmms`, registry.QUERY_VALUE); err == nil {
-		_ = key.Close()
-		roleInstalled = true
-	}
-	attributes["hyperv_role_installed"] = strconv.FormatBool(roleInstalled)
-
-	// Guest detection from the BIOS system identity (registry, no elevation).
-	virtType := "none"
-	if key, err := registry.OpenKey(registry.LOCAL_MACHINE,
-		`HARDWARE\DESCRIPTION\System\BIOS`, registry.QUERY_VALUE); err == nil {
-		manufacturer, _, _ := key.GetStringValue("SystemManufacturer")
-		product, _, _ := key.GetStringValue("SystemProductName")
-		_ = key.Close()
-		combined := strings.ToLower(manufacturer + " " + product)
-		switch {
-		case strings.Contains(combined, "microsoft") && strings.Contains(combined, "virtual"):
-			virtType = "hyperv"
-		case strings.Contains(combined, "vmware"):
-			virtType = "vmware"
-		case strings.Contains(combined, "virtualbox"):
-			virtType = "virtualbox"
-		case strings.Contains(combined, "kvm"), strings.Contains(combined, "qemu"):
-			virtType = "kvm"
+	roleInstalled := windowsHypervRoleInstalled()
+	virtType := windowsVirtualizationType()
+	for key, value := range map[string]string{
+		"hyperv_role_installed": roleInstalled,
+		"virtualization_type":   virtType,
+		"virtualization_role":   virtualizationRole(virtType, roleInstalled),
+	} {
+		if value != "" {
+			attributes[key] = value
 		}
-	}
-	attributes["virtualization_type"] = virtType
-
-	switch {
-	case virtType != "none":
-		attributes["virtualization_role"] = "guest"
-	case roleInstalled:
-		attributes["virtualization_role"] = "host"
-	default:
-		attributes["virtualization_role"] = "baremetal"
 	}
 
 	// Hyper-V enabled: query the optional feature via DISM in argv form. Requires
@@ -247,6 +246,54 @@ func (w *WindowsHardwareCollector) collectHyperVInfo(ctx context.Context, attrib
 	_ = logging.Warn(ctx, "dna: DISM returned no State for Microsoft-Hyper-V-All; omitting hyperv_enabled", nil)
 }
 
+// windowsHypervRoleInstalled reports whether the vmms service key exists, or ""
+// when the registry could not be asked. Registry read only.
+func windowsHypervRoleInstalled() string {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`SYSTEM\CurrentControlSet\Services\vmms`, registry.QUERY_VALUE)
+	if errors.Is(err, registry.ErrNotExist) {
+		return "false"
+	}
+	if err != nil {
+		return ""
+	}
+	_ = key.Close()
+	return "true"
+}
+
+// windowsVirtualizationType detects a guest from the BIOS system identity
+// (registry, no elevation). It returns "" when the identity could not be read.
+func windowsVirtualizationType() string {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`HARDWARE\DESCRIPTION\System\BIOS`, registry.QUERY_VALUE)
+	if err != nil {
+		return ""
+	}
+	defer func() { _ = key.Close() }()
+
+	manufacturer, _, manufacturerErr := key.GetStringValue("SystemManufacturer")
+	product, _, productErr := key.GetStringValue("SystemProductName")
+	for _, err := range []error{manufacturerErr, productErr} {
+		if err != nil && !errors.Is(err, registry.ErrNotExist) {
+			return ""
+		}
+	}
+
+	combined := strings.ToLower(manufacturer + " " + product)
+	switch {
+	case strings.Contains(combined, "microsoft") && strings.Contains(combined, "virtual"):
+		return "hyperv"
+	case strings.Contains(combined, "vmware"):
+		return "vmware"
+	case strings.Contains(combined, "virtualbox"):
+		return "virtualbox"
+	case strings.Contains(combined, "kvm"), strings.Contains(combined, "qemu"):
+		return "kvm"
+	default:
+		return "none"
+	}
+}
+
 // parsePowerShellVirtualMemoryOutput parses PowerShell virtual memory output
 func (w *WindowsHardwareCollector) parsePowerShellVirtualMemoryOutput(output string, attributes map[string]string) {
 	lines := strings.Split(output, "\n")
@@ -269,32 +316,6 @@ func (w *WindowsHardwareCollector) parsePowerShellVirtualMemoryOutput(output str
 			}
 		}
 		break // Only process first pagefile
-	}
-}
-
-// collectOSVersionFromRegistry reads Windows version info directly from the
-// registry for the hardware cache fast path. No process spawn required.
-func (w *WindowsHardwareCollector) collectOSVersionFromRegistry(attributes map[string]string) {
-	key, err := registry.OpenKey(registry.LOCAL_MACHINE,
-		`SOFTWARE\Microsoft\Windows NT\CurrentVersion`, registry.QUERY_VALUE)
-	if err != nil {
-		return
-	}
-	defer func() { _ = key.Close() }()
-
-	if product, _, err := key.GetStringValue("ProductName"); err == nil {
-		attributes["windows_caption"] = product
-	}
-
-	if build, _, err := key.GetStringValue("CurrentBuildNumber"); err == nil {
-		attributes["windows_build_number"] = build
-	}
-
-	major, _, majorErr := key.GetIntegerValue("CurrentMajorVersionNumber")
-	minor, _, minorErr := key.GetIntegerValue("CurrentMinorVersionNumber")
-	buildStr, _, buildErr := key.GetStringValue("CurrentBuildNumber")
-	if majorErr == nil && minorErr == nil && buildErr == nil {
-		attributes["windows_version"] = fmt.Sprintf("%d.%d.%s", major, minor, buildStr)
 	}
 }
 

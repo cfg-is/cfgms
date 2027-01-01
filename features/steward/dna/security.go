@@ -17,6 +17,10 @@ type SecurityCollector interface {
 
 	// CollectCertificates gathers installed certificate information
 	CollectCertificates(ctx context.Context, attributes map[string]string) error
+
+	// CollectDomain gathers domain_joined and domain_name. It returns an error,
+	// and no "false", when the membership is not certain.
+	CollectDomain(ctx context.Context, attributes map[string]string) error
 }
 
 // NewSecurityCollector creates a platform-specific security collector
@@ -49,6 +53,11 @@ func (g *GenericSecurityCollector) CollectPermissions(_ context.Context, attribu
 func (g *GenericSecurityCollector) CollectCertificates(_ context.Context, attributes map[string]string) error {
 	// Generic certificate collection - limited without platform-specific APIs
 	attributes["certificate_info"] = "generic_collector_limited"
+	return nil
+}
+
+// CollectDomain sets nothing: there is no portable domain membership.
+func (g *GenericSecurityCollector) CollectDomain(context.Context, map[string]string) error {
 	return nil
 }
 
