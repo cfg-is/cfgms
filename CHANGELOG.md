@@ -532,6 +532,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A change that a module monitor reports is normally sent within seconds. These sends and the
   sends of scheduled runs are together at most one a minute and 20 an hour; a run whose last send is 30
   minutes old is not held back.
+  After an event of a Hyper-V virtual machine the steward reads the machine again 5, 20 and 45 seconds
+  later, so a state on the way, such as `starting`, normally does not stay stored until the next run.
   Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
   steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
   `cpu_count` is the number of processors of the system, no longer of the steward's process.
