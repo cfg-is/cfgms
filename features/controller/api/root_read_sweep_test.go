@@ -187,9 +187,8 @@ func newRootReadSweepFixture(t *testing.T) *rootReadSweepFixture {
 
 	// Certificate (owned through its steward), registration token and pending
 	// registration, RBAC role, API key, session and cluster.
-	clientCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	clientCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName: clientSteward, Organization: "Test CFGMS", ClientID: clientSteward, ValidityDays: 365})
-	require.NoError(t, err)
 	tokenStore := newTestRegistrationStore(t)
 	server.registrationTokenStore = tokenStore
 	tok, err := registration.CreateToken(&registration.TokenCreateRequest{

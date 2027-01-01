@@ -269,8 +269,7 @@ func TestStewardRoutes_CrossingBoundaryTable(t *testing.T) {
 			require.NoError(t, err)
 		}
 		if row.certificate {
-			_, err := server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
-			require.NoError(t, err)
+			issueTestClientCert(t, server.certManager, &cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
 		}
 		req := httptest.NewRequest(method, row.path(stewardID), bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")

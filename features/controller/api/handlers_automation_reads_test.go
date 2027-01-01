@@ -139,6 +139,7 @@ var automationReadTemplates = []string{
 
 // The route table lists the read templates plus begin and end, and nothing else.
 func TestAutomationReads_RouteTableIsTheClosedSet(t *testing.T) {
+	requireSequential(t)
 	f := newReadsFixture(t)
 	var got []string
 	for _, rt := range automationRouteTable() {

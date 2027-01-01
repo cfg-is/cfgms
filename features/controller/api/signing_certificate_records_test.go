@@ -36,6 +36,7 @@ type signingCertNode struct {
 
 type signingCertCluster struct {
 	storage     *storageinterfaces.StorageManager
+	dataDir     string
 	revocations *revocationFaultStore
 	first       signingCertNode
 	second      signingCertNode
@@ -43,12 +44,11 @@ type signingCertCluster struct {
 
 func newSigningCertCluster(t *testing.T) *signingCertCluster {
 	t.Helper()
-	setTestSecretsEnv(t)
 	fileStore, err := cert.NewFileRevocationStore(t.TempDir())
 	require.NoError(t, err)
 	revocations := &revocationFaultStore{RevocationStore: fileStore}
 
-	c := &signingCertCluster{storage: pkgtesting.SetupTestStorage(t), revocations: revocations}
+	c := &signingCertCluster{storage: pkgtesting.SetupTestStorage(t), dataDir: t.TempDir(), revocations: revocations}
 	c.first = c.startNode(t, clusterNodeCertManager(t, revocations))
 	c.second = c.startNode(t, clusterNodeCertManager(t, revocations))
 	seedTenantTree(t, c.first.server)
@@ -68,7 +68,7 @@ func clusterNodeCertManager(t *testing.T, revocations certinterfaces.RevocationS
 // certMgr, it is that node started again.
 func (c *signingCertCluster) startNode(t *testing.T, certMgr *cert.Manager) signingCertNode {
 	t.Helper()
-	return signingCertNode{server: newCertTestServer(t, c.storage, certMgr), certMgr: certMgr}
+	return signingCertNode{server: newCertTestServer(t, c.storage, certMgr, c.dataDir), certMgr: certMgr}
 }
 
 // roster returns the serials of authorized_x509_signers in the manifest n serves.
@@ -211,14 +211,13 @@ func TestSigningCertificateRecords_UnrecordedCertificatesAreRecordedAtStart(t *t
 
 func issueExpiredRosterCert(t *testing.T, certMgr *cert.Manager, accountID string) string {
 	t.Helper()
-	issued, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "roster-signer", ValidityDays: -1, KeySize: 2048, ClientID: accountID,
+	issued := issueTestOperatorCert(t, certMgr, &cert.ClientCertConfig{
+		CommonName: "roster-signer", ValidityDays: -1, ClientID: accountID,
 		TemplateModifier: func(template *x509.Certificate) {
 			template.NotBefore = template.NotAfter.Add(-time.Hour)
 			boundSigningMarker(accountID)(template)
 		},
 	})
-	require.NoError(t, err)
 	return issued.SerialNumber
 }
 

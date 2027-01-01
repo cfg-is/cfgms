@@ -494,16 +494,15 @@ func TestTerminalWS_APIKeyRecheckFollowsKeyRevocation(t *testing.T) {
 func TestTerminalWS_AdminCertRecheckFollowsRevocation(t *testing.T) {
 	n := newWSNode(t)
 	require.NotNil(t, n.server.certManager)
-	issued, err := n.server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "terminal-admin", ValidityDays: 1, KeySize: 2048, ClientID: "terminal-admin",
+	issued := issueTestClientCert(t, n.server.certManager, &cert.ClientCertConfig{
+		CommonName: "terminal-admin", ValidityDays: 1, ClientID: "terminal-admin",
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	block, _ := pem.Decode(issued.CertificatePEM)
 	require.NotNil(t, block)
 	peer, err := x509.ParseCertificate(block.Bytes)
 	require.NoError(t, err)
-	bindTestAdminCert(t, peer)
+	bindTestAdminCertOn(t, n.server, peer)
 	n.credRecheck = n.server.adminCertRecheck(peer)
 
 	tk := n.seed("op-1", ttSteward, "")
