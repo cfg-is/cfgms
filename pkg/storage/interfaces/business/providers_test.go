@@ -31,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/providers/database"
 	"github.com/cfgis/cfgms/pkg/storage/providers/flatfile"
@@ -1144,6 +1145,92 @@ func TestAuditStoreContract_AppendChainedEntry(t *testing.T) {
 	t.Run("database", func(t *testing.T) {
 		store := newContractDatabaseAuditStoreOrSkip(t)
 		assertAuditChainAppendGapFreeAndLinked(t, store)
+	})
+}
+
+// auditAddresses are the texts that a caller can give and what an entry holds then.
+var auditAddresses = []struct{ given, address, detail string }{
+	{"192.0.2.10", "192.0.2.10", ""},
+	{"::ffff:192.0.2.11", "192.0.2.11", ""},
+	{"2001:db8::1", "2001:db8::1", ""},
+	{"2001:0DB8:0000:0000:0000:0000:0000:0002", "2001:db8::2", ""},
+	{"2001:db8:0:1:1:1:1:1", "2001:db8:0:1:1:1:1:1", ""},
+	{"::192.0.2.12", "::c000:20c", ""},
+	{"", "", ""},
+	{"fe80::1%eth0", "fe80::1", "fe80::1%eth0"},
+	{"proxy.example.com", "", "proxy.example.com"},
+}
+
+// forEachAuditStore runs the test with every provider of an audit store.
+func forEachAuditStore(t *testing.T, test func(*testing.T, business.AuditStore)) {
+	t.Helper()
+	t.Run("flatfile", func(t *testing.T) { test(t, newContractFlatFileAuditStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { test(t, newContractSQLiteAuditStore(t)) })
+	t.Run("database", func(t *testing.T) { test(t, newContractDatabaseAuditStoreOrSkip(t)) })
+}
+
+// TestAuditStoreContract_Address writes an address on each write path and reads the same
+// text.
+func TestAuditStoreContract_Address(t *testing.T) {
+	forEachAuditStore(t, func(t *testing.T, store business.AuditStore) {
+		ctx := context.Background()
+		tenant := fmt.Sprintf("audit-address-%d", time.Now().UnixNano())
+		for path, write := range map[string]func(*business.AuditEntry) error{
+			"entry": func(e *business.AuditEntry) error { return store.StoreAuditEntry(ctx, e) },
+			"batch": func(e *business.AuditEntry) error {
+				return store.StoreAuditBatch(ctx, []*business.AuditEntry{e})
+			},
+			"chain": func(e *business.AuditEntry) error {
+				return store.AppendChainedEntry(ctx, tenant+"-chain", e, contractChecksum)
+			},
+		} {
+			for i, tc := range auditAddresses {
+				entry := contractAuditEntry(fmt.Sprintf("%s-%s-%d", tenant, path, i), "contract_address", "res")
+				entry.TenantID, entry.IPAddress = tenant+"-"+path, tc.address
+				if path != "chain" {
+					entry.SequenceNumber, entry.Checksum = uint64(i+1), contractChecksum(entry)
+				}
+				require.NoError(t, write(entry), "%s %q", path, tc.address)
+				got, err := store.GetAuditEntry(ctx, entry.ID)
+				require.NoError(t, err)
+				assert.Equal(t, tc.address, got.IPAddress, path)
+			}
+		}
+	})
+}
+
+// TestAuditManager_AddressKeepsTheChain records events with an address through the audit
+// manager, reads them back and checks the chain of their checksums.
+func TestAuditManager_AddressKeepsTheChain(t *testing.T) {
+	forEachAuditStore(t, func(t *testing.T, store business.AuditStore) {
+		ctx := context.Background()
+		tenant := fmt.Sprintf("audit-chain-%d", time.Now().UnixNano())
+		manager, err := audit.NewManager(store, "contract-test")
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, manager.Stop(ctx)) })
+		changes := []map[string]interface{}{nil, {}, {"name": "value"}}
+		for i, tc := range auditAddresses {
+			event := audit.AuthorizationEvent(
+				tenant, "contract-user", "resource", strconv.Itoa(i), "read", business.AuditResultSuccess,
+			).Request("", "GET", "/", tc.given, "agent").Detail("text", "<a> & é").
+				Detail("values", map[string]interface{}{"b": []string{"x"}, "a": 1.5, "none": nil})
+			if i > 0 { // the first entry has no changes at all
+				event = event.Changes(nil, changes[i%len(changes)], nil)
+			}
+			require.NoError(t, manager.RecordEventDurable(ctx, event), tc.given)
+		}
+
+		entries, err := manager.QueryEntries(ctx, &business.AuditFilter{TenantID: tenant})
+		require.NoError(t, err)
+		require.Len(t, entries, len(auditAddresses))
+		for _, entry := range entries {
+			i, err := strconv.Atoi(entry.ResourceID)
+			require.NoError(t, err)
+			assert.Equal(t, auditAddresses[i].address, entry.IPAddress)
+			detail, _ := entry.Details["ip_address_text"].(string)
+			assert.Equal(t, auditAddresses[i].detail, detail)
+		}
+		assert.Empty(t, manager.VerifyChain(entries))
 	})
 }
 

@@ -39,6 +39,7 @@ func attachMSPSender(t *testing.T, server *Server, mspID string, smtp *emailTest
 		require.NoError(t, err)
 		server.SetMSPEmailSenderStore(st)
 	}
+	requireSequential(t)
 	orig := mspEmailAllowedPorts
 	mspEmailAllowedPorts = []int{smtp.Port}
 	t.Cleanup(func() { mspEmailAllowedPorts = orig })

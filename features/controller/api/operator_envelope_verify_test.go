@@ -47,11 +47,10 @@ func actionEnvelope(t *testing.T, a operatorpayload.Action, targets []string, no
 // and signs the action envelope with it.
 func signActionX509(t *testing.T, server *Server, env operatorpayload.Envelope, marker func(*x509.Certificate)) (*OperatorProof, string) {
 	t.Helper()
-	operator, err := server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "test-operator", ValidityDays: 1, KeySize: 2048, ClientID: "test-operator",
+	operator := issueTestOperatorCert(t, server.certManager, &cert.ClientCertConfig{
+		CommonName: "test-operator", ValidityDays: 1, ClientID: "test-operator",
 		TemplateModifier: marker,
 	})
-	require.NoError(t, err)
 	canonical, err := operatorpayload.CanonicalBytes(env)
 	require.NoError(t, err)
 	signer, err := configsignature.NewSigner(&configsignature.SignerConfig{

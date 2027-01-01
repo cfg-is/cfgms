@@ -114,7 +114,7 @@ func middlewareauthenticationCharAPIKeyRequest(key string) *http.Request {
 
 func TestMiddlewareAuthenticationChar_RelayPrincipal(t *testing.T) {
 	srv := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, srv)
 
 	t.Run("scoped relay principal proceeds without any other credential", func(t *testing.T) {
 		relay := &Principal{ID: "relay-1", TenantID: "tenant-a"}
@@ -162,8 +162,7 @@ func TestMiddlewareAuthenticationChar_RelayPrincipal(t *testing.T) {
 
 func TestMiddlewareAuthenticationChar_AdminCert(t *testing.T) {
 	srv := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
-	bindTestAdminCertOn(t, srv, adminCert)
+	adminCert := makeSelfSignedAdminCert(t, srv)
 
 	t.Run("certificate plus API key header is rejected", func(t *testing.T) {
 		req := requestWithTLSCert(http.MethodGet, "/api/v1/stewards", adminCert)

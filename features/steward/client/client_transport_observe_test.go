@@ -422,7 +422,7 @@ func TestHandleObserveModules_NoSpecs(t *testing.T) {
 func TestHandleObserveModules_FullCycle(t *testing.T) {
 	c, _ := newObserveTestClient(t)
 
-	// Seed baseline DNA (as if the DNA refresh loop already ran once).
+	// Seed baseline DNA (as if one collection was already stored).
 	baselineDNA := map[string]string{
 		"os":              "windows",
 		"windows_feature": "Hyper-V",

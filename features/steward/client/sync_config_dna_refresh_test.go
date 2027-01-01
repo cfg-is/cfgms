@@ -6,8 +6,8 @@
 // Before the fix, syncConfigNow re-collected only the attribute map after a
 // successful apply, so the EventDNAChanged payload (Details["dna"]) and the
 // aggregate root reported by the next heartbeat still described the fragment
-// set from the last RefreshCurrentDNA / refresh tick rather than the state the
-// apply had just produced.
+// set from the last RefreshCurrentDNA rather than the state the apply had just
+// produced.
 package client
 
 import (

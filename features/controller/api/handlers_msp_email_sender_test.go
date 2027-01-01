@@ -430,6 +430,7 @@ func TestMSPEmailSender_RoundTripDeliversThroughResolver(t *testing.T) {
 	env := &mspSenderEnv{server: f.server, router: router}
 
 	// The test seams admit the in-process mail server (loopback, its port, its CA).
+	requireSequential(t)
 	orig := mspEmailAllowedPorts
 	mspEmailAllowedPorts = []int{f.msp.Port}
 	t.Cleanup(func() { mspEmailAllowedPorts = orig })
@@ -601,6 +602,7 @@ func TestMSPEmailSenderTest_GuardRefusesLoopbackAndPrivateHosts(t *testing.T) {
 	ctx := context.Background()
 	port, accepted := countingListener(t)
 
+	requireSequential(t)
 	orig := mspEmailAllowedPorts
 	mspEmailAllowedPorts = []int{port, 587}
 	t.Cleanup(func() { mspEmailAllowedPorts = orig })

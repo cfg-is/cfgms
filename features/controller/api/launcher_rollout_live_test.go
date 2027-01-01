@@ -147,9 +147,14 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 func setupLiveRollout(t *testing.T, httpAddr string, check func(*liveHost)) *liveRollout {
 	t.Helper()
 	fail := newLiveFail(t)
-	// The machine's environment before any t.Setenv: install and uninstall get it.
-	// startFlowController moves ProgramData (Windows) for the in-process
-	// controller, while the steward service runs with the real one.
+	// TestMain moves ProgramData (Windows) for the in-process controllers, while the
+	// steward service runs with the machine's: the checks, install and uninstall
+	// use that one.
+	programData, set := controllerapi.MachineProgramData()
+	t.Setenv("ProgramData", programData)
+	if !set {
+		require.NoError(t, os.Unsetenv("ProgramData"))
+	}
 	h := newLiveHost(os.Environ(), fail)
 	fail.enter("check host")
 	h.requirePrivileged(t)
@@ -164,6 +169,9 @@ func setupLiveRollout(t *testing.T, httpAddr string, check func(*liveHost)) *liv
 
 	fail.enter("setup controller")
 	ctrlLog := &liveControllerLog{Logger: logging.NewNoopLogger()}
+	// The controller keeps its tree, and the rest of the test runs, under a
+	// ProgramData of its own.
+	t.Setenv("ProgramData", t.TempDir())
 	ctrl := startFlowControllerLogged(t, ctrlLog, httpAddr)
 	ctrl.createTenant(t, controllerapi.LauncherFlowTenant)
 	driver := controllerapi.NewLauncherRolloutDriver(t, ctrl.ctrl.GetAPIServer())
