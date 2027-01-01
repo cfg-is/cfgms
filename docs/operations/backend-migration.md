@@ -132,6 +132,10 @@ registration time after the cutover and keeps counting its waiting time from it.
 destination already holds a steward, the run replaces only its status and these three times; a
 steward with no heartbeat time in the source keeps the one in the destination.
 
+When a device was deregistered and enrolled again as a new steward, both stewards have the same
+device ID. The run writes both, also when the destination still holds the first one as live from
+an earlier run.
+
 ### Environment variables
 
 `cfg migrate --provider storage` and `cfg migrate --provider blob` read their

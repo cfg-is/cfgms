@@ -11,6 +11,7 @@ import (
 	"encoding/pem"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -679,6 +680,34 @@ func TestQuerySteward_OneStewardCannotTakeTheWholeBudget(t *testing.T) {
 	assert.Contains(t, r.answer.Reason, "8 MiB for one device")
 	assert.NotEmpty(t, r.answer.Rows)
 	assert.GreaterOrEqual(t, budget.Left(), int64(osquery.QuestionBytes-osquery.StewardBytes))
+}
+
+// TestQuerySteward_RowsThatAreLeftOutTakeNoBudget has devices that send many versions in
+// no order, which the controller counts and does not show, and then one with a match.
+func TestQuerySteward_RowsThatAreLeftOutTakeNoBudget(t *testing.T) {
+	h := osquery.NewOsqueryHandler(logging.NewNoopLogger())
+	stream, stop := startStewardStream(t, h, "steward-1")
+	defer stop()
+	q, err := osquery.NewQuestion("software", []osquery.Filter{{Column: "version", Op: osquery.OpGreater, Value: "100"}})
+	require.NoError(t, err)
+	columns := []string{"name", "version"}
+	rows := slices.Repeat([][]string{{"package", "1:2.30-1ubuntu4"}, {"package", "100"}}, 1000)
+	budget := q.NewBudget()
+
+	r := answerWith(t, h, stream, budget, table(columns, rows))
+	require.NoError(t, r.err)
+	assert.False(t, r.answer.Partial)
+	assert.EqualValues(t, osquery.QuestionBytes, budget.Left())
+	var device osquery.DeviceAnswer
+	device.SetLive(q, r.answer, nil, time.Now())
+	assert.Empty(t, device.Rows.Rows)
+	assert.Equal(t, 1000, device.NotCompared)
+
+	match := []string{"package", "200.1"}
+	r = answerWith(t, h, stream, budget, table(columns, [][]string{match}))
+	require.NoError(t, r.err)
+	assert.Equal(t, [][]string{match}, r.answer.Rows)
+	assert.EqualValues(t, osquery.QuestionBytes-osquery.RowBytes(columns, match), budget.Left())
 }
 
 // TestRowBytes compares the size with the JSON of the same row.

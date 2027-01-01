@@ -31,6 +31,11 @@ func (d *DarwinSecurityCollector) CollectUsers(ctx context.Context, attributes m
 	return nil
 }
 
+// CollectDomain sets nothing: no domain facts are collected on macOS.
+func (d *DarwinSecurityCollector) CollectDomain(context.Context, map[string]string) error {
+	return nil
+}
+
 // CollectGroups gathers group information on macOS
 func (d *DarwinSecurityCollector) CollectGroups(ctx context.Context, attributes map[string]string) error {
 	// System groups using dscl

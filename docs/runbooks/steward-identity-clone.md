@@ -100,14 +100,24 @@ machine has connected again. The rotation also archives the record, so approve i
 
 If step 2 or the approval fails, the controller binds the record to the previous machine
 again, and the identity is not moved unless that fails too. A failed step 2 revokes nothing.
-After a failed approval, certificates that were revoked stay revoked. The message says
-whether the identity was moved back, whether the revocation ran and succeeded, and what
-could not be undone.
+After a failed approval, certificates that were revoked stay revoked: the previous machine
+is refused and asks for a new one with its device key. Approve that request with
+`cfg steward refresh approve` when the refresh policy of the tenant queues it; for the policy
+`reject`, see [Rotate and revoke](#rotate-and-revoke). The message says whether the identity
+was moved back, whether the revocation ran and succeeded, and what could not be undone.
 
-Look at the queued copy with `cfg steward clones list`, and repeat the move when it is still
-there. Do not repeat it when the message says that the queued entry still names this
-steward: a repeat would finish it as a link, and the queued machine could not claim it.
-Remove the entry with `cfg registration deny <pending-id>` and register that machine again.
+Then look at the queued copy with `cfg steward clones list`:
+
+- It is listed: repeat the move. Do not repeat it when the message says that the queued
+  entry still names this steward, because the controller would take the repeat as a link,
+  and the queued machine could not claim the entry. Remove the entry instead, as below.
+- The message says that the queued entry still names this steward: remove the entry at once
+  with `cfg registration deny <pending-id>` and register that machine again. Another request
+  can have approved the entry. It is then not listed, a repeated move is refused, and the
+  deny still works until the machine claims the entry.
+- It is not listed, or the deny is refused because the entry was modified: another request
+  has decided on the entry, and the queued machine may have received a certificate for this
+  steward ID. Run `cfg steward rotate-credentials <steward-id>`, which revokes it.
 
 ## Permissions
 

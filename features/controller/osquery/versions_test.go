@@ -4,6 +4,7 @@
 package osquery
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,8 @@ var versionCases = []struct {
 	{OpGreater, "9", []string{"159.0.4402.78", "160", "26.06.00.0", strings.Repeat("9", 18)}},
 	{OpGreater, "26.6", []string{"159.0.4402.78", "160", strings.Repeat("9", 18)}},
 	{OpLess, "26.6.0.1", []string{"1.9", "1.10", "1.10.0", "1.10.1", "26.06.00.0", "9", "007.1", "1.2.3.4.5.6.7", "0"}},
+	{OpLess, "0", nil},
+	{OpGreater, "1.2.3.4.5.6.6", []string{"1.9", "1.10", "1.10.0", "1.10.1", "159.0.4402.78", "160", "26.06.00.0", "9", "007.1", "1.2.3.4.5.6.7", strings.Repeat("9", 18)}},
 	{OpGreater, "1.2.3.4.5.6", []string{"1.9", "1.10", "1.10.0", "1.10.1", "159.0.4402.78", "160", "26.06.00.0", "9", "007.1", "1.2.3.4.5.6.7", strings.Repeat("9", 18)}},
 	{OpLess, "0.0.1", []string{"0"}},
 	{OpLess, strings.Repeat("9", 18), []string{"1.9", "1.10", "1.10.0", "1.10.1", "159.0.4402.78", "160", "26.06.00.0", "9", "007.1", "1.2.3.4.5.6.7", "0"}},
@@ -89,16 +92,11 @@ func TestVersions_LiveAndStoredCompareTheSame(t *testing.T) {
 }
 
 func TestQuestion_VersionsInAFilter(t *testing.T) {
-	for _, value := range []string{"", "1.2rc1", "1..2", "-1", "1.2.3.4.5.6.7", strings.Repeat("9", 19)} {
+	for _, value := range []string{"", "1.2rc1", "1..2", "-1", strings.Repeat("9", 19)} {
 		_, err := NewQuestion("software", []Filter{{"version", OpLess, value}})
 		var refused *QuestionError
 		require.ErrorAs(t, err, &refused, value)
 	}
-	version := Filter{"version", OpGreater, "1"}
-	_, err := NewQuestion("software", []Filter{version, version})
-	require.NoError(t, err)
-	_, err = NewQuestion("software", []Filter{version, version, version})
-	assert.Error(t, err)
 }
 
 // A range over versions with another filter: a row counts as not compared only when no
@@ -118,18 +116,59 @@ func TestVersions_RangeWithATextFilter(t *testing.T) {
 	assert.Zero(t, device.NotCompared)
 }
 
-func TestNumbers_RowsThatAreNotCompared(t *testing.T) {
-	device := askTables(t, "linux", "processes", []Filter{{"memory_bytes", OpGreater, "10"}},
-		`CREATE TABLE processes (pid BIGINT, parent BIGINT, name TEXT, uid BIGINT, state TEXT, resident_size BIGINT)`,
-		`INSERT INTO processes VALUES (1, 0, 'a', 0, 'S', 9), (2, 0, 'b', 0, 'S', 11), (3, 0, 'c', 0, 'S', NULL), (4, 0, 'd', 0, 'S', '')`)
-	require.Len(t, device.Rows.Rows, 1)
-	assert.Equal(t, "2", device.Rows.Rows[0][0])
+const processTable = `CREATE TABLE processes (pid TEXT, parent BIGINT, name TEXT, uid BIGINT, state TEXT, resident_size TEXT)`
+
+// Each cell of the filter cases in a column of numbers, over the live path.
+func TestNumbers_LiveAnswerIsWhatTheControllerDecides(t *testing.T) {
+	setup := []string{processTable}
+	for _, cell := range filterCells {
+		setup = append(setup, "INSERT INTO processes VALUES ("+quoted(cell)+", 0, '', 0, '', '')")
+	}
+	for _, tc := range filterCases {
+		if !tc.op.numeric() {
+			continue
+		}
+		filters := []Filter{{"pid", tc.op, tc.value}}
+		q, err := NewQuestion("processes", filters)
+		require.NoError(t, err)
+		want, notCompared := []string{}, 0
+		for _, cell := range filterCells {
+			if matches(t, q, map[string]string{"pid": cell}) {
+				want = append(want, cell)
+			} else if !isNumber(cell) {
+				notCompared++
+			}
+		}
+		device := askTables(t, "linux", "processes", filters, setup...)
+		got := []string{}
+		for _, row := range device.Rows.Rows {
+			got = append(got, row[0])
+		}
+		assert.ElementsMatch(t, want, got, "%s %s", tc.op, tc.value)
+		assert.Equal(t, notCompared, device.NotCompared, "%s %s", tc.op, tc.value)
+	}
+}
+
+// Filters over several columns of numbers: a row counts as not compared only when none of
+// them leaves it out.
+func TestNumbers_FiltersOnSeveralColumns(t *testing.T) {
+	device := askTables(t, "linux", "processes", []Filter{
+		{"memory_bytes", OpGreater, "10"}, {"pid", OpGreater, "1"}, {"parent_pid", OpLess, "9"}, {"user_id", OpLess, "5"},
+	}, processTable, `INSERT INTO processes VALUES
+		(1, 0, 'a', 0, 'S', 99), (2, 0, 'b', 0, 'S', 11), (3, 0, 'c', 0, 'S', NULL), (4, 0, 'd', 0, 'S', ''),
+		(5, 9, 'e', 0, 'S', ''), (6, 0, 'f', 0, 'S', 9), (7, 0, 'g', -1, 'S', 12), (8, 0, 'h', 6, 'S', 'x')`)
+	names := []string{}
+	for _, row := range device.Rows.Rows {
+		names = append(names, row[slices.Index(device.Rows.Columns, "name")])
+	}
+	assert.ElementsMatch(t, []string{"b", "g"}, names)
 	assert.Equal(t, 2, device.NotCompared)
 }
 
-// The row with the number comes first, so an answer that a limit cuts still has it.
-func TestNumbers_TheCountIsTheFirstRow(t *testing.T) {
-	q, err := NewQuestion("processes", []Filter{{"memory_bytes", OpGreater, "10"}})
+// Versions that are in no order come last in the answer of a device, so a limit on the
+// rows cuts them first.
+func TestVersions_RowsThatAreNotComparedComeLast(t *testing.T) {
+	q, err := NewQuestion("software", []Filter{{"version", OpGreater, "1"}})
 	require.NoError(t, err)
 	checked, err := q.LiveQuery("linux")
 	require.NoError(t, err)
@@ -137,50 +176,45 @@ func TestNumbers_TheCountIsTheFirstRow(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { assert.NoError(t, db.Close()) })
 	db.SetMaxOpenConns(1)
-	for _, statement := range []string{
-		`CREATE TABLE processes (pid BIGINT, parent BIGINT, name TEXT, uid BIGINT, state TEXT, resident_size BIGINT)`,
-		`INSERT INTO processes VALUES (1, 0, 'a', 0, 'S', 11), (2, 0, 'b', 0, 'S', 12), (3, 0, 'c', 0, 'S', NULL)`,
-	} {
+	for _, statement := range []string{deb, rpm, `INSERT INTO deb_packages VALUES
+		('a', '1:2-3', ''), ('b', '2.0', ''), ('c', '2rc1', ''), ('d', '3.1', '')`} {
 		_, err = db.Exec(statement)
 		require.NoError(t, err)
 	}
-	var count int
-	require.NoError(t, db.QueryRow("SELECT cfgms_not_compared FROM ("+checked.SQL()+") LIMIT 1").Scan(&count))
-	assert.Equal(t, 1, count)
+	rows, err := db.Query("SELECT version FROM (" + checked.SQL() + ")")
+	require.NoError(t, err)
+	defer func() { assert.NoError(t, rows.Close()) }()
+	var versions []string
+	for rows.Next() {
+		var version string
+		require.NoError(t, rows.Scan(&version))
+		versions = append(versions, version)
+	}
+	require.NoError(t, rows.Err())
+	require.Len(t, versions, 4)
+	assert.ElementsMatch(t, []string{"2.0", "3.1"}, versions[:2])
 }
 
-// A device can answer with any table. The number stays in its bounds, and a row that a
-// filter over versions leaves out is not shown.
-func TestSetLive_NotComparedOfADevice(t *testing.T) {
+// The controller judges each row of a device that a filter with greater or less is about.
+func TestSetLive_JudgesTheRowsOfADevice(t *testing.T) {
 	q, err := NewQuestion("software", []Filter{{"version", OpGreater, "2"}})
 	require.NoError(t, err)
-	columns := []string{"cfgms_cfgms_cannot_tell", "cfgms_name", "cfgms_not_compared", "cfgms_publisher", "cfgms_version"}
+	rows := func() [][]string {
+		return [][]string{{"", "a", "3"}, {"", "b", "1"}, {"", "c", "2rc1"}, {"", "d", ""}, {"", "e", "2.0.1"}}
+	}
+	columns := []string{unableColumn, "name", "version"}
 	var device DeviceAnswer
-	device.SetLive(q, &Answer{Columns: columns, Rows: [][]string{
-		{"", "a", "0", "", "3"}, {"", "b", "0", "", "1"}, {"", "c", "-5", "", "2.1"}, {"", "d", "many", "", "9"},
-		{"", "e", "0", "", "2rc1"}, {"", "", "7", "", ""},
-	}}, nil, time.Now())
+	device.SetLive(q, &Answer{Columns: columns, Rows: rows()}, nil, time.Now())
 	assert.Equal(t, DeviceAnswered, device.Outcome)
-	assert.Equal(t, Table{Columns: []string{"name", "publisher", "version"}, Rows: [][]string{{"a", "", "3"}}}, device.Rows)
-	assert.Equal(t, 8, device.NotCompared)
+	assert.Equal(t, Table{Columns: []string{"name", "version"}, Rows: [][]string{{"a", "3"}, {"e", "2.0.1"}}}, device.Rows)
+	assert.Equal(t, 2, device.NotCompared)
 
-	for _, count := range []string{"99999999999", strings.Repeat("9", 40)} {
-		var large DeviceAnswer
-		large.SetLive(q, &Answer{Columns: columns, Rows: [][]string{{"", "", count, "", ""}, {"", "", "5", "", ""}}}, nil, time.Now())
-		assert.Equal(t, maxNotCompared, large.NotCompared, count)
-		assert.Empty(t, large.Rows.Rows)
+	for _, other := range []Question{{}, {Kind: "software", Filters: []Filter{{"name", OpEquals, "a"}}}} {
+		var all DeviceAnswer
+		all.SetLive(other, &Answer{Columns: columns[1:], Rows: [][]string{{"a", "3"}, {"b", "1"}}}, nil, time.Now())
+		assert.Len(t, all.Rows.Rows, 2, "%v", other)
+		assert.Zero(t, all.NotCompared)
 	}
-	for _, name := range []string{"version", "cfgms_"} {
-		var wrong DeviceAnswer
-		wrong.SetLive(q, &Answer{Columns: []string{"cfgms_not_compared", "cfgms_version", name}, Rows: [][]string{{"0", "1", "9"}}}, nil, time.Now())
-		assert.Equal(t, DeviceFailed, wrong.Outcome, name)
-		assert.Empty(t, wrong.Rows.Rows, name)
-	}
-
-	var raw DeviceAnswer
-	raw.SetLive(Question{}, &Answer{Columns: []string{"cfgms_not_compared"}, Rows: [][]string{{"4"}}}, nil, time.Now())
-	assert.Equal(t, [][]string{{"4"}}, raw.Rows.Rows, "a raw query names its own columns")
-	assert.Zero(t, raw.NotCompared)
 }
 
 func TestSummarize_AddsTheRowsThatWereNotCompared(t *testing.T) {

@@ -325,7 +325,7 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 	})
 	streams.connect(t, "l-part", &transportpb.OsqueryQueryResponse{
 		Outcome: transportpb.OsqueryOutcome_OSQUERY_OUTCOME_PARTIAL, Reason: "row limit",
-		TableJson: []byte(`{"columns":["days"],"rows":[["1"]]}`),
+		TableJson: []byte(`{"columns":["days"],"rows":[["4"]]}`),
 	})
 	streams.connect(t, "l-busy", &transportpb.OsqueryQueryResponse{Outcome: transportpb.OsqueryOutcome_OSQUERY_OUTCOME_BUSY})
 
