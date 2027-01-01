@@ -130,6 +130,14 @@ every other case do not repeat the move, and bring the steward ID back to one ma
    the limit for file-backed keys in [Rotate and revoke](#rotate-and-revoke)). Verify the
    machine that sent the request. Run `cfg steward refresh approve` only when it is the one
    that should have the steward ID. Otherwise run `cfg steward refresh reject`.
+
+   When the move reported that the record could not be bound to its previous device again,
+   the record can be bound to the device key of the queued machine. Then that machine asks,
+   although it has no certificate yet: after the deny its steward registers again, the
+   controller answers `409`, and the steward files a refresh request with its device key.
+   This needs a registration token that is still valid, and the request can take about an
+   hour to appear. When this machine should have the steward ID and no request appears, use
+   the last paragraph of step 4.
 4. When you approved a request in step 3, that machine has the steward ID. When the machine
    that should have it did not ask, because the record is bound to the other device key, it
    can get the steward ID only through a new move:
@@ -140,6 +148,10 @@ every other case do not repeat the move, and bring the steward ID back to one ma
      move the identity to its entry.
    - A machine that is not queued as a copy of this steward can only become a steward of its
      own.
+
+   When no machine can get the steward ID in this way, or none should have it, run
+   `cfg steward decommission <steward-id>`. Then do step 5 for each machine that you want to
+   manage and that is not registered, or queued for an approval, as a steward of its own.
 5. To manage the other machine as a steward of its own, give it a new device key: run
    `cfgms-steward prepare-image` on it, which removes its stored identity and its device key,
    and start the service with a valid registration token. When the registration waits for an
