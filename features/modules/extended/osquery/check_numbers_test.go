@@ -9,6 +9,7 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"modernc.org/sqlite/vtab"
@@ -236,8 +237,6 @@ func TestNumberColumns(t *testing.T) {
 // Queries made at random from parts that compare pid in many ways: none that the check
 // accepts hands osquery a text for pid.
 func TestNumberColumns_NoAcceptedQueryHandsOverText(t *testing.T) {
-	db, handed := openProbes(t)
-	attachProbes(t, db)
 	r := rand.New(rand.NewPCG(1, 2)) // #nosec G404 -- the same queries in every run
 	pick := func(parts ...string) string { return parts[r.IntN(len(parts))] }
 	var operand, condition func(depth int) string
@@ -272,7 +271,8 @@ func TestNumberColumns_NoAcceptedQueryHandsOverText(t *testing.T) {
 	close := func(text string) string {
 		return text + strings.Repeat(")", strings.Count(text, "(")-strings.Count(text, ")"))
 	}
-	accepted := 0
+	var queries []string
+	made := map[string]bool{} // a query that is made again has the same answer
 	for range 40000 {
 		first := pick("process_open_files", "processes", "(SELECT pid, 1 AS parent, 'n' AS name FROM process_open_files)",
 			"(SELECT pid, parent, name FROM processes)", "(SELECT "+fill(1)+" AS "+pick("pid", "c", "parent")+", 'n' AS name FROM processes)",
@@ -285,7 +285,37 @@ func TestNumberColumns_NoAcceptedQueryHandsOverText(t *testing.T) {
 			"(SELECT 1 AS c UNION SELECT pid FROM processes)")
 		join := pick(" JOIN "+second+" b USING (pid)", " JOIN "+second+" b ON "+close(condition(0)), ", "+second+" b", "")
 		query := "SELECT 1 FROM " + first + " a" + join + pick("", " WHERE "+close(condition(2)))
+		if !made[query] {
+			made[query] = true
+			queries = append(queries, query)
+		}
+	}
+
+	// The queries are checked in parts that run at the same time, each on its own database.
+	const parts = 8
+	var accepted atomic.Int64
+	t.Run("parts", func(t *testing.T) {
+		for part := range parts {
+			t.Run(fmt.Sprintf("part_%d", part), func(t *testing.T) {
+				// The registration of the probes must not run while another part opens a database.
+				db, handed := openProbes(t)
+				attachProbes(t, db)
+				t.Parallel()
+				some := queries[part*len(queries)/parts : (part+1)*len(queries)/parts]
+				accepted.Add(acceptedQueriesHandOverNumbers(t, db, handed, some))
+			})
+		}
+	})
+	require.Greater(t, accepted.Load(), int64(100), "too few accepted queries reach a table with a pid")
+}
+
+// acceptedQueriesHandOverNumbers requires that no query that the check accepts hands over a
+// text for pid. It returns how many accepted queries reached a table with a pid.
+func acceptedQueriesHandOverNumbers(t *testing.T, db *sql.DB, handed *[]any, queries []string) (reached int64) {
+	t.Helper()
+	for _, query := range queries {
 		checked, err := CheckQuery("linux", probedTables, query)
+		require.NotErrorIs(t, err, ErrCheckFailed, query)
 		if err != nil {
 			continue
 		}
@@ -294,9 +324,9 @@ func TestNumberColumns_NoAcceptedQueryHandsOverText(t *testing.T) {
 			continue
 		}
 		if len(values) > 0 {
-			accepted++
+			reached++
 		}
 		require.True(t, onlyNumbers(values), "%s hands over %v", query, values)
 	}
-	require.Greater(t, accepted, 100, "too few accepted queries reach a table with a pid")
+	return reached
 }
