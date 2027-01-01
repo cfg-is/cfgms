@@ -2250,9 +2250,10 @@ type permissionRequest struct {
 	machineAllowed bool
 	// relayListed: a script relay principal whose permission list names the
 	// permission skips the Min floor and the presence check (Epic #6900). The list
-	// is its run's content permission list, and the person who set it held each
-	// item, with a presence tap, when they set it. RBAC (the list itself), the
-	// exact-tenant lock and tenant scoping still apply; anything not listed is 403.
+	// is its run's content permission list: the account that added an item held it
+	// and gave a presence tap for that edit, and a later editor may keep the item
+	// without holding it. RBAC (the list itself), the exact-tenant lock and tenant
+	// scoping still apply; anything not listed is 403.
 	relayListed bool
 }
 
