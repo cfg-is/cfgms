@@ -421,9 +421,10 @@ func TestRunQuestion_NeedsAnActiveTenant(t *testing.T) {
 // decided, here because the request has ended. The tenant grants nothing then.
 func TestTenantGrants_TheLogNamesTheAsker(t *testing.T) {
 	server, person := fqServer(t)
-	logger := pkgtesting.NewMockLogger(true)
-	server.logger = logger
 	reach := askerOf(t, server, person).reach
+	// The running server reads its logger, so the log is read on one that is not running.
+	logger := pkgtesting.NewMockLogger(true)
+	idle := &Server{logger: logger, tenantManager: server.tenantManager}
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	for asker, want := range map[*queryAsker]string{
@@ -431,7 +432,7 @@ func TestTenantGrants_TheLogNamesTheAsker(t *testing.T) {
 		{accountID: "account-log", tenantID: asMSPA, reach: reach}:            "account",
 	} {
 		logger.Reset()
-		grants := server.tenantGrants(ended, asker, []fleet.StewardResult{{TenantID: qaClient}})
+		grants := idle.tenantGrants(ended, asker, []fleet.StewardResult{{TenantID: qaClient}})
 		assert.Equal(t, stewardosquery.Grant{}, grants[qaClient])
 		warnings := logger.GetLogs("warn")
 		require.Len(t, warnings, 1, want)
