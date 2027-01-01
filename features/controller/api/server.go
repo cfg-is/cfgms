@@ -265,6 +265,7 @@ type Server struct {
 	crossingNotifyWG                sync.WaitGroup                           // Issue #4713: tracks in-flight break-glass announcement goroutines so Close() can wait for them before the audit manager stops
 	shutdownCtx                     context.Context                          // Issue #6326: parent of every detached store-touching goroutine (cert-binding persists, API-key index scans); cancelled at the start of teardown so Close() bounds them
 	shutdownCancel                  context.CancelFunc                       // Issue #6326: cancels shutdownCtx; nil on *Server literals built without New()
+	stewardCertificatesPending      atomic.Bool                              // true while recordLocalCertificates has not recorded every steward certificate of this node
 	stewardCertificatesWG           sync.WaitGroup                           // tracks recordLocalCertificates so Close() can wait for it before secretStore.Close()
 	certBindingLastUsedWG           sync.WaitGroup                           // Issue #3715: tracks in-flight recordCertBindingUse goroutines so Close() can wait for them before secretStore.Close()
 	grantRunEndWG                   sync.WaitGroup                           // tracks grant trigger run-end goroutines (grantFireStarter.StartRun) so Close() can wait for them
@@ -922,6 +923,7 @@ func buildStewardFleetData(info *service.StewardInfo, ctrlTags []string) fleet.S
 		DNAFragments:  frags,
 		Hidden:        info.Hidden,
 		DNAUnread:     info.DNAUnread(),
+		TagsUnread:    info.TagsUnread(),
 	}
 }
 

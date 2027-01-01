@@ -72,3 +72,23 @@ func TestScriptNode_Execute_ReportsUndecidedDevicesWhenNoneMatch(t *testing.T) {
 	assert.Equal(t, "fleet filter matched no devices", output.Data["warning"])
 	assert.Equal(t, []string{"unread-a"}, output.Data[outputUndecidedDevices])
 }
+
+// TestScriptNode_Execute_ReportsDevicesWithUnreadTags: a filter on tags does not select a
+// device whose tags cannot be read, and the output lists the device.
+func TestScriptNode_Execute_ReportsDevicesWithUnreadTags(t *testing.T) {
+	device := unreadSteward("unread-tags")
+	device.DNAUnread, device.TagsUnread = false, true
+
+	node := NewScriptNode("id", "name", &ScriptStepConfig{
+		InlineScript: "echo x",
+		Shell:        script.ShellBash,
+		DeviceFilter: &fleet.Filter{Tags: []string{"env-prod"}},
+	}, nil, nil)
+	node.SetFleetQuery(fleet.NewMemoryQuery(&testStewardProvider{stewards: []fleet.StewardData{device}}))
+	node.SetTenantID("tenant-owner")
+
+	output, err := node.Execute(context.Background(), workflow.NodeInput{})
+	require.NoError(t, err)
+	assert.Equal(t, "fleet filter matched no devices", output.Data["warning"])
+	assert.Equal(t, []string{"unread-tags"}, output.Data[outputUndecidedDevices])
+}

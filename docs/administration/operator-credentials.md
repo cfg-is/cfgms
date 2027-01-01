@@ -1601,7 +1601,10 @@ and [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up
 A question names a kind of fact and filters, or it is a raw query in SQL. The controller picks
 the source of a kind of fact:
 *stored* facts come from the DNA and tags it holds, and no device is contacted; *live* facts
-are asked of the connected devices. A question needs a role whose
+are asked of the connected devices. A *mixed* kind is live on some platforms and stored on
+others: `software` asks Linux and macOS devices and reads the DNA of Windows devices, without
+contacting them; `firewall_state` asks macOS devices and reads the DNA of Windows devices. The Windows software list holds the programs installed for the whole machine only; the
+answer says so in a note under the first line. A question needs a role whose
 [query set](#cfg-query-set--query-sets) holds the kind. See
 [Questions about the fleet](../api/rest-api.md#questions-about-the-fleet) for the rules.
 
@@ -1615,12 +1618,15 @@ cfg query raw - --selector acme/all < query.sql
 ```
 
 `cfg query kinds` lists the kinds your roles allow in your own tenant, with their source, the
-platforms of each live kind, their columns and the operators. Then it says whether raw queries
-are allowed there. When they are, it lists the raw tables with their platforms and columns.
+platforms of each live and mixed kind, their columns and the operators. Then it says whether raw
+queries are allowed there. When they are, it lists the raw tables with their platforms and
+columns.
 
 `cfg query raw "<sql>"` sends one `SELECT` to the connected devices. It needs a query set with
 `allow_raw`, and it may read only the tables of such sets. It takes the same `--selector`,
 `--device`, `--within` and `--json` as `cfg query <kind>`, and prints and exits in the same way.
+The columns of a device come back sorted by name, not in the order of the `SELECT`. An account can run 2 raw
+queries at the same time on one controller node; the message of one more says so.
 It does not take `--where`: write the condition in the SQL. `-` in place of the SQL reads it from
 standard input; `--within -` cannot be used with it. When the controller refuses the query, `cfg`
 prints the reason. The page `/query` offers the same choice, **By kind** or **Raw query**, to an
@@ -1642,7 +1648,10 @@ with `--within` in the same way.
 
 The first line of the text output counts the devices by outcome and names the source and the time
 of the question. One table holds the rows of all devices; `AGE` is the age of the facts of the
-device when the question was asked, or `time unknown`. Blocks after it list the devices that
+device when the question was asked, or `time unknown`. When the source of the answer is `mixed`,
+a `SOURCE` column after `AGE` says `live` or `stored` for the device of each row, and the lists
+of devices that answered in part or with no matching rows say it too. The page `/query` shows the
+same beside the name of the device, and in those two lists. Blocks after it list the devices that
 answered in part, answered with no matching rows, were not reached (with the time last seen and the reason),
 failed, have no data, cannot be asked on their platform, or that your roles do not allow you to
 ask. Every device of the answer is shown. When a role's question limit is reached, `cfg` says

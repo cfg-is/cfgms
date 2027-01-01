@@ -8,7 +8,10 @@
 // Accounts back the browser passkey login (ADR-018 addendum, ADR-021): the store holds
 // the account identity and registered WebAuthn credentials, persisted durably through the
 // central pkg/secrets seam — the same seam API keys use (handlers_apikeys.go) — with the
-// in-memory map as cache only. Provisioning is Tier-3 (admin mTLS only).
+// in-memory map as cache only. Provisioning needs AssuranceStrong, which an admin
+// certificate, a passkey login and a WebAuthn step-up all reach; creating and updating
+// an account also take a user-presence tap for each request (permissionAssurance). A
+// script relay principal whose run lists the permission passes both checks.
 package api
 
 import (
@@ -1181,7 +1184,7 @@ func (s *Server) refuseRootAgentAccountWrite(w http.ResponseWriter, r *http.Requ
 	return true
 }
 
-// --- handlers (Tier-3: admin mTLS only; wired in setupRouter) ---
+// --- account handlers (the assurance floors are in permissionAssurance) ---
 
 // decodeAccountCreateRequest reads and validates the create-account body, writing the 400
 // and returning false for a malformed body, an invalid username or scope, or an unknown
@@ -1225,7 +1228,7 @@ func (s *Server) decodeAccountCreateRequest(w http.ResponseWriter, r *http.Reque
 	return req, enrollReq, ok
 }
 
-// handleCreateAccount handles POST /api/v1/accounts (Tier-3). It creates a
+// handleCreateAccount handles POST /api/v1/accounts (account:create). It creates a
 // web-admin account, or resets an existing one (upsert): on reset, omitted
 // tenant_id/permissions are retained. Passkeys are registered separately via the
 // WebAuthn registration endpoints (Issue #2993).
@@ -1271,14 +1274,13 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 		// cannot set it (AccountRequest has no such field); it is granted only by
 		// PUT /accounts/{username}/software-authenticator.
 		// Issue #3578: a reset must never drop the account's mTLS certificate bindings.
-		// The bindings are what scope a bound certificate in extractAdminPrincipal; an
-		// account with no bindings sends every one of its still-valid certificates back
-		// to the unbound bootstrap-fallback path, which is unscoped root. persistAccount
-		// rebuilds the metadata from the record it is handed and writes cert_bindings only
-		// when the slice is non-empty, and cacheAccount replaces the in-memory copy, so
-		// omitting this carry-forward would erase the bindings from both the durable record
-		// and the cache that getAccountByCertSerial scans — turning a tenant-scoped admin's
-		// own reset of their own account into root over every tenant, in one request.
+		// The bindings are what resolve a certificate to its account in
+		// extractAdminPrincipal; a certificate with no binding authenticates and holds no
+		// permission. persistAccount rebuilds the metadata from the record it is handed and
+		// writes cert_bindings only when the slice is non-empty, and cacheAccount replaces
+		// the in-memory copy, so omitting this carry-forward would erase the bindings from
+		// both the durable record and the cache that getAccountByCertSerial scans — and lock
+		// every certificate of the account out, in one request.
 		//
 		// Carry-forward rather than a 409 refusal (the DELETE rule at handleDeleteAccount):
 		// a reset is the takeover-containment operation — it re-provisions to the
@@ -1671,13 +1673,13 @@ func (s *Server) listAccountSecrets(ctx context.Context) ([]*secretsif.SecretMet
 	})
 }
 
-// handleListAccounts handles GET /api/v1/accounts (requirePermission only,
-// no Tier-3 wrapper — reads are categorically outside the Tier-3 surface; see
-// Implementation Notes in Issue #2733). The response uses AccountInfo: no
-// secret material is ever included.
+// handleListAccounts handles GET /api/v1/accounts (requirePermission only:
+// account:list has no permissionAssurance entry). The response uses AccountInfo: no secret material is ever
+// included.
 //
-// Issue #3137: results are scoped to the caller's tenant subtree. An unscoped
-// mTLS admin (callerTenant == "") sees all accounts. Any other caller sees only
+// Issue #3137: results are scoped to the caller's tenant subtree. For a root caller
+// (callerTenant == "") the tenant read scope decides which client tenants' accounts
+// are listed (listedAccountTenant). Any other caller sees only
 // accounts whose storage TenantID equals callerTenant or is a descendant of it
 // (resolved once through the tenant manager's ParentID ancestry), which covers
 // the full subtree of child tenants without requiring an exact-match-only
@@ -2027,7 +2029,7 @@ func (s *Server) accountChangeAllowed(w http.ResponseWriter, r *http.Request, ac
 	return true
 }
 
-// handleUpdateAccount handles PUT /api/v1/accounts/{username} (Issue #3126, Tier-3).
+// handleUpdateAccount handles PUT /api/v1/accounts/{username} (Issue #3126, account:update).
 // All request fields are optional — omitted fields retain existing values.
 // A cross-tenant caller gets 404 to avoid disclosing account existence.
 func (s *Server) handleUpdateAccount(w http.ResponseWriter, r *http.Request) {
@@ -2355,7 +2357,7 @@ func (s *Server) emitAccountUpdateAudits(ctx context.Context, actingPrincipalID 
 	return actions
 }
 
-// handleDeleteAccount handles DELETE /api/v1/accounts/{username} (Tier-3).
+// handleDeleteAccount handles DELETE /api/v1/accounts/{username} (account:delete).
 // It executes the offboarding cascade: disable → (with ?revoke_set_up=true) store the
 // person's set-up revocation record → revoke certs → revoke sessions → write the
 // deleted-account record and delete → (with the revoke choice) revoke the person's

@@ -11,10 +11,12 @@ when the signed osquery bundle is installed in its module cache: those over the 
 `POST /api/v1/query/raw` (`cfg query raw` and the same page), and the catalog queries of
 `POST /api/v1/osquery/query`. The path of a catalog query was run with
 the real osquery binary on Linux only; the fleet suite in the merge queue
-(`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
-is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
+(`make test-e2e-fleet`) runs these live tests with the pinned release. The live fact kinds were
+also asked of a Windows Server host. The macOS code is built and unit-tested; it was not run on a
+live host, and neither was a Windows client. A steward does not fetch the bundle by
 itself for a query; an operator [gives it to the devices](../../administration/operator-credentials.md#devices-need-the-osquery-module-for-live-questions). `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
-asks fact kinds and enforces the fact kinds of the query sets. `POST /api/v1/query/raw` takes a raw
+asks fact kinds and enforces the fact kinds of the query sets. Its kinds `software` and
+`firewall_state` answer for Windows devices from their DNA, without contacting them, and ask the others when the kind has a query for the platform. `POST /api/v1/query/raw` takes a raw
 query over the tables of the sets that allow one. `POST /api/v1/osquery/query` does not
 use the sets. The use of osquery for DNA is not implemented.
 
@@ -100,7 +102,8 @@ is silent for 10 seconds during a call and closes it when no reply comes in 5 se
 | `FAILED` | the query did not run to its end | `failed` |
 
 The rows travel as one JSON text, `{"columns":[...],"rows":[[...],...]}`, so that the column names
-are sent once (`EncodeTable` and `DecodeTable` in `rows.go`). The controller does not trust that
+are sent once (`EncodeTable` and `DecodeTable` in `rows.go`). The columns are sorted by name; they
+do not keep the order of the `SELECT`. The controller does not trust that
 text. An answer with more than 256 columns, an empty, repeated or longer than 128 bytes column name,
 a row of another length than the columns, or more than the limits below is malformed: all of it is
 refused and the steward is `failed`.

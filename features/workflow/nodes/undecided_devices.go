@@ -13,7 +13,8 @@ import (
 )
 
 // outputUndecidedDevices is the output key of a script step or a ring health step that
-// lists the devices it left out because their stored DNA could not be read.
+// lists the devices it left out because their stored DNA, or the tags that decide the
+// selector, could not be read.
 const outputUndecidedDevices = "undecided_devices"
 
 // maxLoggedUndecidedDevices is the most device IDs the warning names.
@@ -39,7 +40,7 @@ func warnUndecidedDevices(node string, ids []string) {
 	if len(ids) == 0 {
 		return
 	}
-	scriptNodeLogger.Warn("devices left out of the targets: their stored DNA cannot be read",
+	scriptNodeLogger.Warn("devices left out of the targets: their stored DNA or their tags cannot be read",
 		"node", logging.SanitizeLogValue(node),
 		"count", len(ids),
 		"device_ids", logging.SanitizeLogValue(strings.Join(ids[:min(len(ids), maxLoggedUndecidedDevices)], ",")))

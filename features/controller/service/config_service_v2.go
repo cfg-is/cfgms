@@ -9,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"maps"
 	"reflect"
 	"slices"
 	"sort"
@@ -327,13 +326,11 @@ func dependsOnDNA(ctx context.Context, q *fleet.MemoryQuery, filter fleet.Filter
 // it has a tag: term, or a dna.tags: term, which is compared with the same merged tags
 // (MergeControllerTags), and its other terms match.
 func dependsOnTags(ctx context.Context, q *fleet.MemoryQuery, filter fleet.Filter) bool {
-	if _, dnaTags := filter.DNAAttributes["tags"]; !dnaTags && len(filter.Tags) == 0 {
+	others, hasTagTerms := filter.WithoutTagTerms()
+	if !hasTagTerms {
 		return false
 	}
-	filter.Tags = nil
-	filter.DNAAttributes = maps.Clone(filter.DNAAttributes)
-	delete(filter.DNAAttributes, "tags")
-	count, _ := q.Count(ctx, filter)
+	count, _ := q.Count(ctx, others)
 	return count > 0
 }
 

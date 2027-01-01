@@ -16,14 +16,19 @@ import (
 
 const (
 	// stewardsUndecidedHeader names, on the response of a fleet selection, the stewards
-	// that were left out because the selector could not decide them.
-	stewardsUndecidedHeader = "X-Stewards-Undecided"
+	// that were left out because the selector could not decide them without their stored
+	// DNA, and stewardsUndecidedByTagsHeader those it could not decide without their tags.
+	// Each has one undecidedStewardsReport. The second one is a header of its own, so that a
+	// client that knows only the first one still reads that.
+	stewardsUndecidedHeader       = "X-Stewards-Undecided"
+	stewardsUndecidedByTagsHeader = "X-Stewards-Undecided-Tags"
 	// maxUndecidedStewardIDs is the most steward IDs the header lists.
-	maxUndecidedStewardIDs = 50
-	undecidedDNAUnreadable = "dna_unreadable"
+	maxUndecidedStewardIDs  = 50
+	undecidedDNAUnreadable  = "dna_unreadable"
+	undecidedTagsUnreadable = "tags_unreadable"
 )
 
-// undecidedStewardsReport is the JSON value of stewardsUndecidedHeader.
+// undecidedStewardsReport is the JSON value of the two headers.
 type undecidedStewardsReport struct {
 	Count      int      `json:"count"`
 	Reason     string   `json:"reason"`
@@ -55,8 +60,8 @@ func (s *Server) searchFleetForAction(w http.ResponseWriter, r *http.Request, fi
 	return selection.Stewards, nil
 }
 
-// reportUndecided sets stewardsUndecidedHeader for the undecided stewards the caller may
-// read, and logs one warning. It does nothing when there are none.
+// reportUndecided sets the undecided-stewards headers for the undecided stewards the caller
+// may read, and logs one warning for each. It does nothing when there are none.
 func (s *Server) reportUndecided(w http.ResponseWriter, r *http.Request, undecided []fleet.StewardResult, route string) {
 	if len(undecided) == 0 {
 		return
@@ -65,30 +70,45 @@ func (s *Server) reportUndecided(w http.ResponseWriter, r *http.Request, undecid
 	if len(readable) == 0 {
 		return
 	}
-	ids := make([]string, len(readable))
-	for i, st := range readable {
-		ids[i] = st.ID
+	var withoutDNA, withoutTags []string
+	for _, st := range readable {
+		if st.DNAUnread {
+			withoutDNA = append(withoutDNA, st.ID)
+		} else {
+			withoutTags = append(withoutTags, st.ID)
+		}
 	}
-	value, err := encodeUndecidedStewards(ids)
+	s.reportUndecidedFor(w, route, stewardsUndecidedHeader, undecidedDNAUnreadable, withoutDNA)
+	s.reportUndecidedFor(w, route, stewardsUndecidedByTagsHeader, undecidedTagsUnreadable, withoutTags)
+}
+
+// reportUndecidedFor sets header for the stewards ids, which reason left out, and logs a
+// warning. It does nothing when there are none.
+func (s *Server) reportUndecidedFor(w http.ResponseWriter, route, header, reason string, ids []string) {
+	if len(ids) == 0 {
+		return
+	}
+	value, err := encodeUndecidedStewards(reason, ids)
 	if err != nil {
 		s.logger.Error("Could not encode the stewards left out of a fleet selection",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
-	w.Header().Set(stewardsUndecidedHeader, value)
-	s.logger.Warn("Stewards left out of a fleet selection: their stored DNA cannot be read",
+	w.Header().Set(header, value)
+	s.logger.Warn("Stewards left out of a fleet selection: a selector could not decide them",
+		"reason", reason,
 		"route", logging.SanitizeLogValue(route),
 		"count", len(ids))
 }
 
-// encodeUndecidedStewards returns the header value for ids: JSON in printable ASCII, with
+// encodeUndecidedStewards returns the header value for reason and ids: JSON in printable ASCII, with
 // the count of all of them and at most maxUndecidedStewardIDs IDs in sorted order. Every
 // other character is written as a JSON escape, so no ID can split the header.
-func encodeUndecidedStewards(ids []string) (string, error) {
+func encodeUndecidedStewards(reason string, ids []string) (string, error) {
 	sorted := slices.Sorted(slices.Values(ids))
 	raw, err := json.Marshal(undecidedStewardsReport{
 		Count:      len(sorted),
-		Reason:     undecidedDNAUnreadable,
+		Reason:     reason,
 		StewardIDs: sorted[:min(len(sorted), maxUndecidedStewardIDs)],
 	})
 	if err != nil {

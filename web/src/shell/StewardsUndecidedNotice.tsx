@@ -2,12 +2,13 @@
 // Copyright 2026 Jordan Ritz
 
 /*
- * Notice for stewards a fleet selection left out because their stored DNA cannot
- * be read (X-Stewards-Undecided). It shows a report until the operator dismisses
- * it. The report of an action is always shown, also when the same stewards were
- * dismissed before, and a read never takes its place. The report of a read (a list
- * that is read again and again) is not shown when it was dismissed before. Styled
- * as the elevation banner; every server string renders as a JSX text node.
+ * Notice for stewards a fleet selection left out because their stored DNA or their
+ * tags cannot be read (X-Stewards-Undecided, X-Stewards-Undecided-Tags). The report of
+ * an answer holds both, and is shown until the operator dismisses it. The report of an
+ * action is always shown, also when the same stewards were dismissed before, and a read
+ * never takes its place. The report of a read (a list that is read again and again) is
+ * not shown when it was dismissed before. Styled as the elevation banner; every server
+ * string renders as a JSX text node.
  */
 import { useEffect, useRef, useState } from 'react'
 import { onStewardsUndecided, type UndecidedStewards } from '../api/client.ts'
@@ -15,23 +16,24 @@ import './ElevationBanner.css'
 
 const maxShownIds = 5
 
-function noticeText({ count, stewardIds }: UndecidedStewards): string {
+function noticeText({ reason, count, stewardIds }: UndecidedStewards): string {
+  const unread = reason === 'tags_unreadable' ? 'tags' : 'stored DNA'
   const subject =
     count === 1
-      ? '1 steward was left out because its stored DNA cannot be read'
-      : `${count} stewards were left out because their stored DNA cannot be read`
+      ? `1 steward was left out because its ${unread} cannot be read`
+      : `${count} stewards were left out because their ${unread} cannot be read`
   const shown = stewardIds.slice(0, maxShownIds)
   if (shown.length === 0) return subject
   const more = count - shown.length
   return `${subject}: ${shown.join(', ')}${more > 0 ? ` and ${more} more` : ''}`
 }
 
-function reportKey({ count, stewardIds }: UndecidedStewards): string {
-  return JSON.stringify([count, stewardIds])
+function reportKey(report: UndecidedStewards[]): string {
+  return JSON.stringify(report.map(({ reason, count, stewardIds }) => [reason, count, stewardIds]))
 }
 
 export default function StewardsUndecidedNotice() {
-  const [shown, setShown] = useState<{ report: UndecidedStewards; isAction: boolean } | null>(null)
+  const [shown, setShown] = useState<{ report: UndecidedStewards[]; isAction: boolean } | null>(null)
   const dismissed = useRef(new Set<string>())
 
   useEffect(() => {
@@ -52,7 +54,7 @@ export default function StewardsUndecidedNotice() {
   return (
     <div className="elevbanner" role="status" data-testid="undecided-notice">
       <div className="elevbanner-row">
-        <span className="elevbanner-text">{noticeText(shown.report)}</span>
+        <span className="elevbanner-text">{shown.report.map(noticeText).join('. ')}</span>
         <button
           type="button"
           className="elevbanner-end"

@@ -607,6 +607,7 @@ var (
 	errRawNotAllowed          = errors.New("your roles do not allow raw queries for these devices")
 	errQuestionUnavailable    = errors.New("the source of this kind of fact is not available on this controller")
 	errQuestionBusy           = errors.New("too many questions are running")
+	errOwnRawQueriesRunning   = errors.New("the account runs all the raw queries it may run at one time")
 	errQuestionNotAudited     = errors.New("the audit record of the question could not be stored")
 )
 
@@ -638,6 +639,14 @@ func (q fleetQuestion) kind() (stewardosquery.FactKind, error) {
 	return stewardosquery.LookupFactKind(q.question.Kind)
 }
 
+// kindName is the name of the kind of the question: that of the registry, or RawKind.
+func (q fleetQuestion) kindName() string {
+	if q.raw != nil {
+		return stewardosquery.RawKind
+	}
+	return q.question.Kind
+}
+
 // allowedBy reports whether the grant for a tenant lets the asker ask its devices.
 func (q fleetQuestion) allowedBy(grant stewardosquery.Grant) bool {
 	if q.raw != nil {
@@ -655,10 +664,13 @@ func (q fleetQuestion) notAllowed() error {
 
 // preparedQuestion is a question that has all it needs before its audit record.
 type preparedQuestion struct {
-	// devices are those to ask or to read. checks has the query of each for a live
-	// question, in the same order.
+	// devices are those to ask. checks has the query of each, in the same order.
 	devices []fleet.StewardResult
 	checks  []stewardosquery.QueryCheck
+	// stored are those whose facts are read from the store.
+	stored []fleet.StewardResult
+	// asks and reads say whether the question has a live and a stored part.
+	asks, reads bool
 	// refused are the entries of the devices for which the check refuses a raw query.
 	refused []stewardosquery.DeviceAnswer
 	// query is the checked raw query, nil for a question over a fact kind.
@@ -679,8 +691,9 @@ func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (answ
 		return nil, nil, err
 	}
 	s.countForQuestionAlarm(ctx, q.asker, measureDevices, len(q.devices))
+	source := questionSource(kind, q.devices)
 	answer := &stewardosquery.FleetAnswer{
-		Kind: kind.Name, Source: kind.Source, AskedAt: q.started.UTC(),
+		Kind: kind.Name, Source: source, AskedAt: q.started.UTC(),
 		Devices: make([]stewardosquery.DeviceAnswer, 0, len(q.devices)),
 	}
 	for _, column := range kind.Columns {
@@ -707,7 +720,7 @@ func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (answ
 		}
 	}()
 
-	if err := s.auditFleetQuestion(ctx, q, kind, prepared.query, slices.Concat(refused, prepared.refused)); err != nil {
+	if err := s.auditFleetQuestion(ctx, q, source, prepared.query, slices.Concat(refused, prepared.refused)); err != nil {
 		s.logger.Error("Question refused: the audit record could not be stored",
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, nil, errQuestionNotAudited
@@ -715,12 +728,9 @@ func (s *Server) answerFleetQuestion(ctx context.Context, q fleetQuestion) (answ
 
 	work, cancel := context.WithDeadlineCause(ctx, q.started.Add(questionTime), stewardosquery.ErrQuestionTimeLimit)
 	defer cancel()
-	if kind.Source == stewardosquery.FactLive {
-		answer.Devices = append(answer.Devices, s.askLiveQuestion(work, prepared.devices, prepared.checks)...)
-	} else {
-		answer.Devices = append(answer.Devices, s.readStoredQuestion(work, prepared.devices, q.question, kind)...)
-	}
+	answer.Devices = append(answer.Devices, s.runQuestion(work, prepared, q.question, kind)...)
 	stewardosquery.SortDevices(answer.Devices)
+	answer.Notes = stewardosquery.Notes(kind, answer.Devices)
 	if q.raw != nil {
 		answer.Columns = stewardosquery.ColumnsOf(answer.Devices)
 	}
@@ -748,7 +758,8 @@ func (s *Server) allowedDevices(ctx context.Context, q fleetQuestion, kind stewa
 			allowed = append(allowed, device)
 			continue
 		}
-		refused = append(refused, newRefusedAnswer(device, kind.Source, q.notAllowed()))
+		platform, _ := stewardBinaryPlatform(device)
+		refused = append(refused, newRefusedAnswer(device, kind.SourceOn(platform), q.notAllowed()))
 	}
 	if len(allowed) == 0 {
 		return nil, nil, nil, q.notAllowed()
@@ -756,28 +767,53 @@ func (s *Server) allowedDevices(ctx context.Context, q fleetQuestion, kind stewa
 	return allowed, refused, grants, nil
 }
 
+// questionSource is where the answer to a question over the kind comes from: stored or
+// live when all its devices have that source, else mixed. Without a device it is the
+// source of the kind.
+func questionSource(kind stewardosquery.FactKind, devices []fleet.StewardResult) stewardosquery.FactSource {
+	source := kind.Source
+	for i, device := range devices {
+		platform, _ := stewardBinaryPlatform(device)
+		switch on := kind.SourceOn(platform); {
+		case i == 0:
+			source = on
+		case on != source:
+			return stewardosquery.FactMixed
+		}
+	}
+	return source
+}
+
+// partQuestion parts the devices of a question into those to ask and those whose facts
+// are read from the store. Without a device it has neither part.
+func partQuestion(kind stewardosquery.FactKind, devices []fleet.StewardResult) *preparedQuestion {
+	prepared := &preparedQuestion{}
+	for _, device := range devices {
+		platform, _ := stewardBinaryPlatform(device)
+		if kind.SourceOn(platform) == stewardosquery.FactStored {
+			prepared.stored = append(prepared.stored, device)
+		} else {
+			prepared.devices = append(prepared.devices, device)
+		}
+	}
+	prepared.reads = len(prepared.stored) > 0
+	prepared.asks = len(prepared.devices) > 0
+	return prepared
+}
+
 // prepareQuestion does what must be done for a question before its audit record: the
-// source of the kind is there, one of the places for live or for stored questions is
-// taken, for a raw query also one of those for raw queries, and for a live question the
-// query of each device is checked. On an error it holds no place.
+// source of each of its parts is there, a place for live and one for stored questions is
+// taken as the parts need them, for a raw query always a live one and one of those for raw queries, and
+// the query of each device to ask is checked. On an error it holds no place.
 func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 	devices []fleet.StewardResult, grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
-	available, counter, places := s.osqueryDispatcher != nil, &s.osqueryQuestions, int32(maxLiveOsqueryQuestions)
-	if kind.Source != stewardosquery.FactLive {
-		available, counter, places = s.controllerService != nil, &s.storedQuestions, maxStoredQuestions
-	}
-	if !available {
+	prepared := partQuestion(kind, devices)
+	if prepared.asks && s.osqueryDispatcher == nil || prepared.reads && s.controllerService == nil {
 		return nil, errQuestionUnavailable
 	}
-	var release func()
-	var ok bool
-	if q.raw != nil {
-		release, ok = s.takeRawPlaces(q.asker.accountID)
-	} else {
-		release, ok = takeQuestionPlace(counter, places)
-	}
-	if !ok {
-		return nil, errQuestionBusy
+	release, err := s.takePlaces(q, prepared)
+	if err != nil {
+		return nil, err
 	}
 	kept := false
 	defer func() {
@@ -785,7 +821,7 @@ func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 			release()
 		}
 	}()
-	prepared, err := checkQuestion(q, kind, devices, grants)
+	prepared, err = checkQuestion(q, prepared, devices, grants)
 	if err != nil {
 		return nil, err
 	}
@@ -793,37 +829,97 @@ func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 	return prepared, nil
 }
 
-// checkQuestion checks the queries of a live question. A stored one has none.
-func checkQuestion(q fleetQuestion, kind stewardosquery.FactKind,
+// checkQuestion checks the queries of the devices to ask. A raw query has a live part only.
+func checkQuestion(q fleetQuestion, parted *preparedQuestion,
 	devices []fleet.StewardResult, grants map[string]stewardosquery.Grant) (*preparedQuestion, error) {
 	if q.raw != nil {
-		return checkRawQuestion(q, devices, grants)
-	}
-	prepared := &preparedQuestion{devices: devices}
-	if kind.Source != stewardosquery.FactLive {
+		prepared, err := checkRawQuestion(q, devices, grants)
+		if err != nil {
+			return nil, err
+		}
+		prepared.asks = true
 		return prepared, nil
 	}
+	if !parted.asks {
+		return parted, nil
+	}
 	var err error
-	prepared.checks, err = checkKindQuestion(q.question, devices)
-	return prepared, err
+	parted.checks, err = checkKindQuestion(q.question, parted.devices)
+	return parted, err
+}
+
+// takeQuestionPlaces takes a live place, a stored place or both, all or none. release
+// gives them back.
+func (s *Server) takeQuestionPlaces(live, stored bool) (release func(), ok bool) {
+	releaseLive, releaseStored := func() {}, func() {}
+	if live {
+		if releaseLive, ok = takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions); !ok {
+			return nil, false
+		}
+	}
+	if stored {
+		if releaseStored, ok = takeQuestionPlace(&s.storedQuestions, maxStoredQuestions); !ok {
+			releaseLive()
+			return nil, false
+		}
+	}
+	return func() {
+		releaseStored()
+		releaseLive()
+	}, true
+}
+
+// runQuestion asks and reads the devices of a prepared question. The stored part, which
+// is short, is read first, and the live devices are asked with what it leaves. They share
+// one time limit, that of ctx, and one budget for their rows, so the rows that the budget
+// cuts from the stored part do not depend on the live devices. The entries of the live
+// part come first.
+func (s *Server) runQuestion(ctx context.Context, prepared *preparedQuestion,
+	question stewardosquery.Question, kind stewardosquery.FactKind) []stewardosquery.DeviceAnswer {
+	budget := stewardosquery.NewBudget()
+	var read []stewardosquery.DeviceAnswer
+	if prepared.reads {
+		read = s.readStoredQuestion(ctx, prepared.stored, question, kind, budget)
+	}
+	if !prepared.asks {
+		return read
+	}
+	return append(s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget), read...)
+}
+
+// takePlaces takes the places of a question, all or none. The error is
+// errOwnRawQueriesRunning when the account itself runs all the raw queries that it may, else
+// errQuestionBusy.
+func (s *Server) takePlaces(q fleetQuestion, prepared *preparedQuestion) (release func(), err error) {
+	if q.raw != nil {
+		return s.takeRawPlaces(q.asker.accountID)
+	}
+	release, ok := s.takeQuestionPlaces(prepared.asks, prepared.reads)
+	if !ok {
+		return nil, errQuestionBusy
+	}
+	return release, nil
 }
 
 // takeRawPlaces takes one of the few places for raw queries and one of the live places,
 // both or none. release gives both back.
-func (s *Server) takeRawPlaces(accountID string) (release func(), ok bool) {
-	releaseRaw, ok := s.rawQuestions.Take(accountID)
-	if !ok {
-		return nil, false
+func (s *Server) takeRawPlaces(accountID string) (release func(), err error) {
+	releaseRaw, err := s.rawQuestions.Take(accountID)
+	if errors.Is(err, stewardosquery.ErrRawPlacesOfAccountTaken) {
+		return nil, errOwnRawQueriesRunning
+	}
+	if err != nil {
+		return nil, errQuestionBusy
 	}
 	releaseLive, ok := takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions)
 	if !ok {
 		releaseRaw()
-		return nil, false
+		return nil, errQuestionBusy
 	}
 	return func() {
 		releaseLive()
 		releaseRaw()
-	}, true
+	}, nil
 }
 
 // checkKindQuestion checks the live query of a question over a fact kind for each device.
@@ -901,8 +997,8 @@ func (s *Server) tenantGrants(ctx context.Context, asker *queryAsker, devices []
 // questionDetails returns the details of an audit record that say what was asked. raw is
 // the checked raw query, nil for a question over a fact kind. Its text there is the one
 // that a device gets, so white space that the check drops takes no room in the record.
-func questionDetails(q fleetQuestion, kind stewardosquery.FactKind, raw *osquerymodule.CheckedQuery) (resource string, details map[string]any) {
-	details = map[string]any{"kind": kind.Name, "source": string(kind.Source)}
+func questionDetails(q fleetQuestion, source stewardosquery.FactSource, raw *osquerymodule.CheckedQuery) (resource string, details map[string]any) {
+	details = map[string]any{"kind": q.kindName(), "source": string(source)}
 	if raw != nil {
 		text := stewardosquery.AuditText(raw.SQL())
 		details["query"], details["query_redacted"] = text.Parts, text.Redacted
@@ -924,12 +1020,12 @@ func questionDetails(q fleetQuestion, kind stewardosquery.FactKind, raw *osquery
 // auditFleetQuestion stores the records of a question: in the tenant of the asker, and in
 // each other tenant that has a device in it. Together the records of a tenant name all its
 // devices, those in refused apart. It stops at the first record that is not stored.
-func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, kind stewardosquery.FactKind,
+func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, source stewardosquery.FactSource,
 	raw *osquerymodule.CheckedQuery, refused []stewardosquery.DeviceAnswer) error {
 	if s.auditManager == nil {
 		return errors.New("no audit manager")
 	}
-	resource, asked := questionDetails(q, kind, raw)
+	resource, asked := questionDetails(q, source, raw)
 	auditCtx, cancel := detachedAuditContext(ctx) // one time limit for all records
 	defer cancel()
 	for _, targets := range questionTargetsByTenant(q, refused) {
@@ -938,7 +1034,7 @@ func (s *Server) auditFleetQuestion(ctx context.Context, q fleetQuestion, kind s
 			Type(business.AuditEventSystemAccess).
 			Action(fleetQuestionAction).
 			User(q.asker.accountID, q.actorType).
-			Resource(resource, kind.Name, "").
+			Resource(resource, q.kindName(), "").
 			Result(targets.result()).
 			Severity(business.AuditSeverityHigh).
 			Details(asked).
@@ -1054,10 +1150,10 @@ func newRefusedAnswer(device fleet.StewardResult, source stewardosquery.FactSour
 
 // askLiveQuestion asks the devices and records the live-query metrics.
 func (s *Server) askLiveQuestion(ctx context.Context, devices []fleet.StewardResult,
-	checks []stewardosquery.QueryCheck) []stewardosquery.DeviceAnswer {
+	checks []stewardosquery.QueryCheck, budget *stewardosquery.Budget) []stewardosquery.DeviceAnswer {
 	entries := make([]stewardosquery.DeviceAnswer, len(devices))
 	dispatchStart := time.Now()
-	s.askStewards(ctx, devices, checks, stewardosquery.NewBudget(), func(i int, answer *stewardosquery.Answer, err error) {
+	s.askStewards(ctx, devices, checks, budget, func(i int, answer *stewardosquery.Answer, err error) {
 		entries[i] = newDeviceAnswer(devices[i], stewardosquery.FactLive)
 		entries[i].SetLive(answer, err, time.Now())
 	})
@@ -1075,8 +1171,7 @@ func (s *Server) askLiveQuestion(ctx context.Context, devices []fleet.StewardRes
 // after the other. It contacts no steward. The devices of a batch that is not read when
 // ctx ends have failed.
 func (s *Server) readStoredQuestion(ctx context.Context, devices []fleet.StewardResult,
-	question stewardosquery.Question, kind stewardosquery.FactKind) []stewardosquery.DeviceAnswer {
-	budget := stewardosquery.NewBudget()
+	question stewardosquery.Question, kind stewardosquery.FactKind, budget *stewardosquery.Budget) []stewardosquery.DeviceAnswer {
 	entries := make([]stewardosquery.DeviceAnswer, 0, len(devices))
 	for batch := range slices.Chunk(devices, storedReadBatch) {
 		sources, unreadable, err := s.storedSources(ctx, batch, kind)
@@ -1088,7 +1183,7 @@ func (s *Server) readStoredQuestion(ctx context.Context, devices []fleet.Steward
 			err = context.Cause(ctx)
 		}
 		for _, device := range batch {
-			entry := newDeviceAnswer(device, kind.Source)
+			entry := newDeviceAnswer(device, stewardosquery.FactStored)
 			switch {
 			case err != nil:
 				entry.SetFailed(err)
@@ -1209,6 +1304,10 @@ func (s *Server) writeFleetQueryError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errQuestionKindNotAllowed):
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"Your roles do not allow this kind of question for these devices", "KIND_NOT_ALLOWED")
+	case errors.Is(err, errOwnRawQueriesRunning):
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, fmt.Sprintf(
+			"You already have %d raw queries running on this controller, the most for one account; wait until one of them has ended, then try again",
+			stewardosquery.MaxRawPlacesOfAccount), "QUERY_BUSY")
 	case errors.Is(err, errQuestionBusy):
 		s.writeErrorResponse(w, http.StatusServiceUnavailable,
 			"Too many questions are running on this controller, try again in a few seconds", "QUERY_BUSY")
@@ -1361,7 +1460,7 @@ func (s *Server) handleFleetQueryKinds(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		kind := fleetQueryKind{Name: info.Name, Description: info.Description, Source: info.Source, Columns: info.Columns}
-		if info.Source == string(stewardosquery.FactLive) {
+		if info.Source != string(stewardosquery.FactStored) {
 			kind.Platforms = info.Platforms
 		}
 		result.Kinds = append(result.Kinds, kind)

@@ -36,6 +36,7 @@ import (
 	"google.golang.org/grpc/codes"
 	grpcstatus "google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 // ErrStewardNotInRegistry reports that a steward has no entry in the live
@@ -383,7 +384,15 @@ type StewardInfo struct {
 	// Populated only by ListFleetStewards; never by GetStewardInfo, so
 	// existing callers of the latter see nil.
 	Tags []string
+
+	// tagsUnread is set by ListFleetStewards when the tag store cannot give the tags of
+	// the steward. Tags is then empty, which does not say that the steward has none.
+	tagsUnread bool
 }
+
+// TagsUnread reports that the controller-side tags of a steward of ListFleetStewards could
+// not be read.
+func (i *StewardInfo) TagsUnread() bool { return i.tagsUnread }
 
 // DNAUnread reports that the stored DNA of the steward was not read, because it cannot be
 // or because the source of this entry reads none, so DNA is an empty stub and no fact of
@@ -1117,6 +1126,12 @@ type DNASyncResult struct {
 // takes other locks (heartbeat.Service.mu via SetExpectedDNAHash) and may read the registry.
 func (s *ControllerService) SyncDNA(ctx context.Context, dna *common.DNA) (*DNASyncResult, error) {
 	s.logger.Debug("DNA sync request received", "steward_id", logging.SanitizeLogValue(dna.Id))
+
+	// A full snapshot carries no time. It gets the time it arrived, which a later store of
+	// the same record (a status change, a reconnect) keeps.
+	if dna.GetLastUpdated().GetSeconds() <= 0 {
+		dna.LastUpdated = timestamppb.Now()
+	}
 
 	// An unreadable record was logged where it was read; the entry's tenant is used then.
 	tenant, _, _ := s.readStewardTenant(ctx, dna.Id)
@@ -3029,7 +3044,7 @@ func (s *ControllerService) listFleetStewards(ctx context.Context) (stewards []*
 	liveSnap := s.liveStewardsSnapshot(needsStored)
 	src := s.loadFleetSources(ctx)
 	allDevices := src.deviceUnion(liveSnap)
-	src.tags = s.fleetTags(ctx, allDevices)
+	src.tags, src.tagsUnread = s.fleetTags(ctx, allDevices)
 
 	list := fleetList{service: s, src: src, callerTenant: callerTenant,
 		waiting: make(map[string]*StewardInfo), result: make([]*StewardInfo, 0, len(allDevices))}
@@ -3055,7 +3070,7 @@ func (s *ControllerService) liveFleetEntry(ctx context.Context, src fleetSources
 		return nil
 	}
 	rec := src.stewardByID[live.ID]
-	entry.Tags = src.tagsCopy(live.ID, entry.Tags)
+	src.setTags(&entry)
 	entry.Status = FleetStatus(live.Status, live.LastContact, rec)
 	entry.UseRecordedHeartbeat(rec)
 	return &entry
@@ -3098,7 +3113,7 @@ func (s *ControllerService) durableFleetEntry(ctx context.Context, src fleetSour
 	entry := facts.stewardInfo(deviceID, stored.DNA)
 	entry.dnaUnread = !readOK
 	entry.UseRecordedHeartbeat(src.stewardByID[deviceID])
-	entry.Tags = src.tagsCopy(deviceID, entry.Tags)
+	src.setTags(entry)
 	return entry
 }
 
@@ -3115,6 +3130,8 @@ type fleetSources struct {
 	recordsUnread     bool
 	// tags are the controller-side tag entries of the listed devices (fleetTags).
 	tags map[string]tagstore.Tagged
+	// tagsUnread says that the tags of no device could be read.
+	tagsUnread bool
 }
 
 // recordedTenant returns the tenant of deviceID by the shared rule (stewardTenant).
@@ -3187,26 +3204,25 @@ func (s *ControllerService) loadFleetSources(ctx context.Context) fleetSources {
 	return src
 }
 
-// fleetTags reads the controller-side tags of devices in one call. Without a tag store,
-// or when it cannot be read, no device has tags; a failed read is not a fleet fault.
-func (s *ControllerService) fleetTags(ctx context.Context, devices map[string]struct{}) map[string]tagstore.Tagged {
+// fleetTags reads the controller-side tags of devices in one call. unread is true when the
+// tag store could not be read; that is not a fleet fault. Without a tag store no device has
+// tags.
+func (s *ControllerService) fleetTags(ctx context.Context, devices map[string]struct{}) (tags map[string]tagstore.Tagged, unread bool) {
 	tags, err := s.StoredTagsOf(ctx, slices.Collect(maps.Keys(devices)))
 	if err != nil {
 		s.logger.Warn("ListFleetStewards: failed to read steward tags",
 			"error", logging.SanitizeLogValue(err.Error()))
-		return nil
+		return nil, true
 	}
-	return tags
+	return tags, false
 }
 
-// tagsCopy returns a copy of the controller-side tags of deviceID, or current unchanged
-// when no tags of the device could be read or it has none.
-func (src fleetSources) tagsCopy(deviceID string, current []string) []string {
-	tags := src.tags[deviceID].Tags
-	if len(tags) == 0 {
-		return current
-	}
-	return slices.Clone(tags)
+// setTags gives entry, a copy that the list returns, the controller-side tags of its steward,
+// or marks them unread.
+func (src fleetSources) setTags(entry *StewardInfo) {
+	tagged := src.tags[entry.ID]
+	entry.Tags = slices.Clone(tagged.Tags)
+	entry.tagsUnread = src.tagsUnread || tagged.TagsUnknown()
 }
 
 // registryFacts are the facts a registry entry built from storage takes from

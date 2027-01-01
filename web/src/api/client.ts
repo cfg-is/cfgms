@@ -194,26 +194,32 @@ export function replayRequest(path: string, init: RequestInit): Promise<Response
 // (regardless of success/failure) so waiters can attempt one more retry.
 let stepUpCeremonyDone: Promise<void> | null = null
 
-/** Response header naming the stewards a fleet selection left out as undecided. */
-const stewardsUndecidedHeader = 'X-Stewards-Undecided'
+/** Response headers naming the stewards a fleet selection left out as undecided, one for each reason. */
+const stewardsUndecidedHeaders = ['X-Stewards-Undecided', 'X-Stewards-Undecided-Tags']
 
-/** Stewards a fleet selection left out because their stored DNA cannot be read. */
+/** What cannot be read of a steward that a fleet selection left out. */
+export type UndecidedReason = 'dna_unreadable' | 'tags_unreadable'
+
+/** Stewards a fleet selection left out because what decides the selector cannot be read. */
 export interface UndecidedStewards {
+  reason: UndecidedReason
   /** Number of all of them. */
   count: number
   /** The IDs the controller listed, which can be fewer than count. */
   stewardIds: string[]
 }
 
-/** Reads the header value; null when it is malformed or gives a reason not known here. */
-function parseUndecidedStewards(value: string): UndecidedStewards | null {
+/** Reads a header value; null when it is absent, malformed or gives a reason not known here. */
+function parseUndecidedStewards(value: string | null): UndecidedStewards | null {
+  if (value === null) return null
   try {
     const body = JSON.parse(value) as Record<string, unknown> | null
     const count = body?.count
     const ids = body?.steward_ids
-    if (body?.reason !== 'dna_unreadable' || !Array.isArray(ids)) return null
+    const reason = body?.reason
+    if ((reason !== 'dna_unreadable' && reason !== 'tags_unreadable') || !Array.isArray(ids)) return null
     if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count < ids.length) return null
-    return { count, stewardIds: ids.filter((id): id is string => typeof id === 'string') }
+    return { reason, count, stewardIds: ids.filter((id): id is string => typeof id === 'string') }
   } catch {
     return null
   }
@@ -223,7 +229,7 @@ function parseUndecidedStewards(value: string): UndecidedStewards | null {
  * isAction is true when the request had an unsafe method. That covers a fleet question and
  * a selector resolve too: both are sent for one answer that is then not complete.
  */
-type StewardsUndecidedListener = (undecided: UndecidedStewards, isAction: boolean) => void
+type StewardsUndecidedListener = (undecided: UndecidedStewards[], isAction: boolean) => void
 let stewardsUndecidedListener: StewardsUndecidedListener | null = null
 
 /** Register the central undecided-stewards listener (or clear it with null). The app shell owns this. */
@@ -236,11 +242,10 @@ export function onStewardsUndecided(listener: StewardsUndecidedListener | null):
  * answer. It is synchronous: apiFetch callers see the same timing with or without it.
  */
 function noteUndecidedStewards(response: Response, method: string): Response {
-  const header = response.headers?.get(stewardsUndecidedHeader) ?? null
-  if (header !== null) {
-    const undecided = parseUndecidedStewards(header)
-    if (undecided !== null) stewardsUndecidedListener?.(undecided, UNSAFE_METHODS.has(method))
-  }
+  const undecided = stewardsUndecidedHeaders
+    .map((header) => parseUndecidedStewards(response.headers?.get(header) ?? null))
+    .filter((report) => report !== null)
+  if (undecided.length > 0) stewardsUndecidedListener?.(undecided, UNSAFE_METHODS.has(method))
   return response
 }
 

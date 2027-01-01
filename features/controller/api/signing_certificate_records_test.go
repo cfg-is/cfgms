@@ -302,7 +302,7 @@ func (s *revocationFaultStore) Revoke(ctx context.Context, entry certinterfaces.
 
 // recordFaultStore is a real secret store that fails for certificate records only: the
 // payload-signing records, the steward records and the entries on stewards' current certificates.
-// A write whose context has ended fails, as it does on a database.
+// A call whose context has ended fails, as it does on a database.
 type recordFaultStore struct {
 	secretsif.SecretStore
 	// onStore, when set, runs before a payload-signing or steward record write fails.
@@ -315,6 +315,20 @@ type recordFaultStore struct {
 	failures int
 	// beforeSwap, when set, runs once, before the next compare-and-swap.
 	beforeSwap func()
+	// beforeStore and afterStore, when set, run once, before and after the next record write.
+	beforeStore, afterStore func()
+	// beforeList and afterList, when set, run once, before and after the next listing.
+	beforeList, afterList func()
+	// beforeEntryRead, when set, runs before each read of an entry on a current certificate.
+	beforeEntryRead func()
+}
+
+// runOnce clears a hook and runs it.
+func runOnce(hook *func()) {
+	if run := *hook; run != nil {
+		*hook = nil
+		run()
+	}
 }
 
 var errRecordFault = errors.New("record storage unavailable")
@@ -349,7 +363,10 @@ func (s *recordFaultStore) StoreSecret(ctx context.Context, req *secretsif.Secre
 		}
 		return errRecordFault
 	}
-	return s.SecretStore.StoreSecret(ctx, req)
+	runOnce(&s.beforeStore)
+	err := s.SecretStore.StoreSecret(ctx, req)
+	runOnce(&s.afterStore)
+	return err
 }
 
 func (s *recordFaultStore) CompareAndSwapSecret(ctx context.Context, key string, version int, req *secretsif.SecretRequest) (int, bool, error) {
@@ -359,10 +376,7 @@ func (s *recordFaultStore) CompareAndSwapSecret(ctx context.Context, key string,
 	if s.fails(req.Key) {
 		return 0, false, errRecordFault
 	}
-	if run := s.beforeSwap; run != nil {
-		s.beforeSwap = nil
-		run()
-	}
+	runOnce(&s.beforeSwap)
 	return s.SecretStore.CompareAndSwapSecret(ctx, key, version, req)
 }
 
@@ -374,6 +388,12 @@ func (s *recordFaultStore) GetSecret(ctx context.Context, key string) (*secretsi
 }
 
 func (s *recordFaultStore) GetTenantSecret(ctx context.Context, tenantID, key string) (*secretsif.Secret, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if s.beforeEntryRead != nil && strings.HasPrefix(key, currentStewardCertificateKeyPrefix) {
+		s.beforeEntryRead()
+	}
 	if s.failsRead(key) {
 		return nil, errRecordFault
 	}
@@ -393,10 +413,16 @@ func (s *recordFaultStore) DeleteTenantSecret(ctx context.Context, tenantID, key
 }
 
 func (s *recordFaultStore) ListSecrets(ctx context.Context, filter *secretsif.SecretFilter) ([]*secretsif.SecretMetadata, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	runOnce(&s.beforeList)
 	if s.failsRead(filter.KeyPrefix) {
 		return nil, errRecordFault
 	}
-	return s.SecretStore.ListSecrets(ctx, filter)
+	metas, err := s.SecretStore.ListSecrets(ctx, filter)
+	runOnce(&s.afterList)
+	return metas, err
 }
 
 // failRecords makes every read and write of a record fail on n.

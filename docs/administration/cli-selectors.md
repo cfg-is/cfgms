@@ -86,7 +86,15 @@ controller reports that, `cfg` prints a warning to stderr:
 Warning: 2 stewards were left out because their stored DNA cannot be read: steward-a, steward-b
 ```
 
-`cfg steward list` shows `(DNA unreadable)` in the HOSTNAME column of such a steward. See
+A term on tags, such as `tag:web-server`, cannot decide a steward whose tags the controller cannot
+read. Such a steward is left out too, and `cfg` prints a warning of its own when the other terms of
+the selector match the steward:
+
+```
+Warning: 1 steward was left out because its tags cannot be read: steward-c
+```
+
+`cfg steward list` shows `(DNA unreadable)` in the HOSTNAME column of a steward with unread DNA. See
 [Stewards a selector could not decide](../api/rest-api.md#undecided-stewards).
 
 ---
