@@ -504,6 +504,8 @@ func TestCORSHeaders(t *testing.T) {
 		assert.Equal(t, "https://app.example.com", rec.Header().Get("Access-Control-Allow-Origin"))
 		assert.Contains(t, rec.Header().Get("Access-Control-Allow-Methods"), "GET")
 		assert.Contains(t, rec.Header().Get("Access-Control-Allow-Headers"), "X-API-Key")
+		assert.Equal(t, "X-Total-Count, X-Stewards-Undecided, X-Stewards-Undecided-Tags",
+			rec.Header().Get("Access-Control-Expose-Headers"))
 	})
 
 	// H-AUTH-3: Test CORS with disallowed origin (security audit finding)

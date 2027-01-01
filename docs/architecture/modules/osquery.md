@@ -148,9 +148,11 @@ come from the input of the workflow. A run asks fact kinds only: there is no fie
   run's tenant could name; a set that is not shipped is read from the store for each question.
 - Only the devices of the run's own tenant are asked, never those of a tenant below it. A selector
   that names another tenant is refused, and a device id of another tenant counts as unknown.
-- When the controller cannot read the stored DNA of a device, it cannot tell whether a selector
-  matches it. The answer then has a note with the number of these devices. A person gets their ids
-  in the header [`X-Stewards-Undecided`](../../api/rest-api.md#undecided-stewards).
+- When the controller cannot read the stored DNA of a device, or the tags it keeps for a device, a
+  selector that needs them cannot tell whether it matches. The answer then has a note with the
+  number of these devices, one note for each of the two causes that occurs. A person gets at most 50
+  ids for each cause in the headers
+  [`X-Stewards-Undecided` and `X-Stewards-Undecided-Tags`](../../api/rest-api.md#undecided-stewards).
 - Each workflow may ask 600 questions a minute in a tenant, the limit that the shipped role for
   agent accounts starts with. A changed role does not change it. It is counted apart from accounts,
   on all controller nodes that share a rate counter store, else on each node by itself. The alarm on

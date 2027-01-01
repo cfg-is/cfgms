@@ -7381,6 +7381,7 @@ func (p *serverFleetStewardProvider) GetAllStewards() []controllerFleet.StewardD
 			DNAFragments:  frags,
 			Hidden:        info.Hidden,
 			DNAUnread:     info.DNAUnread(),
+			TagsUnread:    info.TagsUnread(),
 		})
 	}
 	return result

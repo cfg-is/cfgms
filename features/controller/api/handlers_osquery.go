@@ -1173,9 +1173,8 @@ func (s *Server) AskForRun(ctx context.Context, run stewardosquery.RunQuestion) 
 		return nil, nil, runRefusal(err)
 	}
 	// A person gets these devices in a header (reportUndecided); a run has no response.
-	if undecided := len(found.Undecided); undecided > 0 {
-		answer.Notes = append(answer.Notes, stewardosquery.UndecidedNote(undecided))
-	}
+	withoutDNA, withoutTags := undecidedByReason(found.Undecided)
+	answer.Notes = append(answer.Notes, stewardosquery.UndecidedNotes(len(withoutDNA), len(withoutTags))...)
 	return answer, release, nil
 }
 

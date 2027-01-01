@@ -623,7 +623,8 @@ export default function QueryView() {
             <>
               {state.answer.notCompared > 0 && (
                 <p className="fq-hint fq-note">
-                  {notCompared(state.answer.notCompared)}: their version or number has no order that is known.{' '}
+                  {notCompared(state.answer.notCompared)}: {state.answer.notCompared === 1 ? 'its' : 'their'}{' '}
+                  version or number has no order that is known.{' '}
                   {state.answer.notCompared === 1 ? 'It is' : 'They are'} not shown.
                 </p>
               )}
