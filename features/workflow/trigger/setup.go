@@ -162,6 +162,14 @@ type SetupAuditEvent struct {
 	// trigger.enable, trigger.disable or trigger.revoke.
 	Action  string
 	Trigger *Trigger
+	// Previous is the trigger an update or a claim replaced, nil for any other action. A
+	// tenant only its scope covers is affected too: the trigger no longer runs there.
+	Previous *Trigger
+	// Settled is set when no answer of the auditor changes the outcome, and the affected
+	// tenants must see it: a change that stays, or one recorded as done that was then not
+	// made. An auditor records what it can of it. Without Settled, a successful action that
+	// cannot be recorded in full is not made.
+	Settled bool
 	// Result is "success", "denied" or "failure".
 	Result string
 	// Reason is the refusal code of a denied event, the outcome of a failed one, and
@@ -178,9 +186,9 @@ const (
 	SetupAuditFailure = "failure"
 )
 
-// SetupAuditor records trigger set-up actions. For create, update and claim the
-// manager records the event before storing the change and refuses the change if it
-// cannot be recorded.
+// SetupAuditor records trigger set-up actions. The manager records a create before it
+// stores the trigger, and an update or a claim once its write applied; it refuses or undoes
+// the change when it cannot be recorded.
 type SetupAuditor interface {
 	RecordTriggerSetup(ctx context.Context, ev SetupAuditEvent) error
 }
@@ -498,7 +506,25 @@ func (tm *TriggerManagerImpl) checkSetup(ctx context.Context, action SetupAction
 	if err := tm.authorizeSetupAudited(ctx, action, proposed, stored); err != nil {
 		return err
 	}
-	return tm.recordSetupSuccess(ctx, action, proposed)
+	if err := tm.recordSetupSuccess(ctx, action, proposed, nil); err != nil {
+		tm.recordNotMade(ctx, action, proposed, nil, notMadeAuditFailed)
+		return err
+	}
+	return nil
+}
+
+// Reasons of a failure event of recordNotMade.
+const (
+	notMadeAuditFailed    = "audit_failed"
+	notMadeStoreFailed    = "store_failed"
+	notMadeRegisterFailed = "register_failed"
+)
+
+// recordNotMade records that a change was not made although its success was, or may have been,
+// recorded, under every tenant that success names.
+func (tm *TriggerManagerImpl) recordNotMade(ctx context.Context, action SetupAction, proposed, previous *Trigger, reason string) {
+	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: "trigger." + string(action), Trigger: proposed,
+		Previous: previous, Settled: true, Result: SetupAuditFailure, Reason: reason})
 }
 
 // authorizeSetupAudited is the set-up check without its success event: a refusal is
@@ -520,13 +546,14 @@ func (tm *TriggerManagerImpl) authorizeSetupAudited(ctx context.Context, action 
 
 // recordSetupSuccess records a set-up action as done. It fails closed: an audit that
 // cannot be recorded is ErrSetupAuditUnavailable, and the caller does not make (or
-// undoes) the change.
-func (tm *TriggerManagerImpl) recordSetupSuccess(ctx context.Context, action SetupAction, proposed *Trigger) error {
+// undoes) the change. previous is the trigger an update or a claim replaced, else nil.
+func (tm *TriggerManagerImpl) recordSetupSuccess(ctx context.Context, action SetupAction, proposed, previous *Trigger) error {
 	auditAction := "trigger." + string(action)
 	if tm.setupAuditor == nil {
 		return nil
 	}
-	if aerr := tm.setupAuditor.RecordTriggerSetup(ctx, SetupAuditEvent{Action: auditAction, Trigger: proposed, Result: SetupAuditSuccess}); aerr != nil {
+	ev := SetupAuditEvent{Action: auditAction, Trigger: proposed, Previous: previous, Result: SetupAuditSuccess}
+	if aerr := tm.setupAuditor.RecordTriggerSetup(ctx, ev); aerr != nil {
 		tm.logger.ErrorCtx(ctx, "Trigger set-up audit failed; change refused",
 			"trigger_id", logging.RedactedID(proposed.ID), "error", logging.SanitizeLogValue(aerr.Error()))
 		return NewSetupError(ErrSetupAuditUnavailable, "audit_failed", "the change could not be audited and was not made")
@@ -542,15 +569,18 @@ func (tm *TriggerManagerImpl) recordDenied(ctx context.Context, action string, t
 // recordDone records a completed delete, enable or disable. Failures are logged only:
 // these actions keep their existing behaviour.
 func (tm *TriggerManagerImpl) recordDone(ctx context.Context, action string, t *Trigger) {
-	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: action, Trigger: t, Result: SetupAuditSuccess})
+	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: action, Trigger: t, Settled: true, Result: SetupAuditSuccess})
 }
 
 // recordSetupEvent records ev through auditor, the manager's set-up auditor read by the
-// caller. Failures are logged only.
+// caller. It runs detached from the request (setupTailTimeout), so a client that goes away
+// does not lose the record. Failures are logged only.
 func (tm *TriggerManagerImpl) recordSetupEvent(ctx context.Context, auditor SetupAuditor, ev SetupAuditEvent) {
 	if auditor == nil || ev.Trigger == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupTailTimeout)
+	defer cancel()
 	if err := auditor.RecordTriggerSetup(ctx, ev); err != nil {
 		tm.logger.WarnCtx(ctx, "Trigger audit failed",
 			"trigger_id", logging.RedactedID(ev.Trigger.ID), "error", logging.SanitizeLogValue(err.Error()))
