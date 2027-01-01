@@ -13,7 +13,13 @@
  * the parent opens the asset-DNA drawer for the selected steward.
  */
 import { useEffect, useRef } from 'react'
-import { deriveHealth, formatHealthReasons, formatLastSeen } from './health.ts'
+import {
+  formatAbsoluteTime,
+  formatAge,
+  formatHealthReasons,
+  formatLastSeen,
+  stewardHealth,
+} from './health.ts'
 import type { ColumnDef, Steward } from './columns.ts'
 import { stewardDisplayName } from './columns.ts'
 import RowActionMenu from './RowActionMenu.tsx'
@@ -99,7 +105,7 @@ function Cell({
     )
   }
   if (column.kind === 'health') {
-    const health = deriveHealth(steward.status, steward.last_seen, nowMs)
+    const health = stewardHealth(steward, nowMs)
     const reasonText = formatHealthReasons(steward.health_reasons)
     const reasonCodes = (steward.health_reasons ?? []).map((r) => r.code).join(', ')
     return (
@@ -121,6 +127,16 @@ function Cell({
     )
   }
   if (column.kind === 'seen') {
+    const never = steward.never_connected
+    if (never) {
+      return (
+        <td className={`c-${column.key}`} onClick={onRowSelect}>
+          <span className="seen" title={`Registered ${formatAbsoluteTime(never.registered_at)}`}>
+            never, waiting {formatAge(never.waiting_seconds * 1000)}
+          </span>
+        </td>
+      )
+    }
     return (
       <td className={`c-${column.key}`} onClick={onRowSelect}>
         <span className="seen">{formatLastSeen(steward.last_seen, nowMs)}</span>

@@ -149,6 +149,22 @@ func TestTamperRestore_NeverHeartbeatedReturnsToRegistered(t *testing.T) {
 	assert.Equal(t, business.StewardStatusRegistered, env.status(t, "s-new"))
 }
 
+// A tampered steward that connected and has not sent a heartbeat yet is restored as one
+// that connected, so it is not shown as never connected.
+func TestTamperRestore_ConnectedBeforeFirstHeartbeatReturnsToActive(t *testing.T) {
+	env := newTamperEnv(t)
+	env.addTampered(t, "s-first", cloneTenant, cloneDeviceA, -1)
+	env.server.controllerService.SetStewardStore(env.steward)
+	env.server.controllerService.EnsureSteward("s-first", cloneTenant, "active")
+
+	rec := env.post(env.server.handleRestoreTamperedSteward, "restore", "s-first", cloneTenant, nil)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	assert.Equal(t, business.StewardStatusActive, env.status(t, "s-first"))
+	record, err := env.server.stewardStore.GetSteward(context.Background(), "s-first")
+	require.NoError(t, err)
+	assert.False(t, record.NeverConnected())
+}
+
 func TestTamperRestore_RefusedWhileFaultStillReported(t *testing.T) {
 	const code = types.ReasonCodeTamperDataDir
 	require.True(t, isTamperCodeForTest(code), "the fixture must use a real tamper code")
@@ -269,6 +285,7 @@ func TestTamperBan_RevokesSerialsAndStatus(t *testing.T) {
 func TestTamperBan_EvictsLiveStream(t *testing.T) {
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-live", cloneTenant, cloneDeviceA, 0)
+	env.issueClientCerts(t, "s-live", 1)
 	reg := registry.NewRegistry()
 	env.server.SetRegistry(reg)
 	evicted := make(chan error, 1)
@@ -312,6 +329,7 @@ func TestTamperBan_DoesNotBanLockedCopy(t *testing.T) {
 func TestTamperBan_StickyForRegistrationAndRefresh(t *testing.T) {
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-sticky", cloneTenant, cloneDeviceA, 0)
+	env.issueClientCerts(t, "s-sticky", 1)
 	require.Equal(t, http.StatusOK, env.post(env.server.handleBanTamperedSteward, "ban", "s-sticky", cloneTenant, nil).Code)
 
 	// A registration naming the banned ID as clone_of is refused outright.

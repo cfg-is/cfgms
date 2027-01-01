@@ -646,7 +646,7 @@ func TestHandleLockedDown_FetchModuleBundleRefusal_FromRealServer(t *testing.T) 
 	c.controlPlane = prov
 	c.mu.Unlock()
 
-	inst, ok := c.newModuleInstaller().(*install.Installer)
+	inst, ok := c.newModuleInstaller(nil).(*install.Installer)
 	require.True(t, ok)
 	stream, err := inst.Client.FetchModuleBundle(context.Background(), &transportpb.FetchModuleBundleRequest{})
 	if err == nil {

@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/steward/dna"
+	pkgdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/testing/dnasnapshot"
 )
@@ -26,17 +27,18 @@ const dnaSnapshotFixturePath = "../../features/steward/dna/testdata/dna_snapshot
 // collector run, instead of probing the live host on every test. This is the
 // multi-second-per-test cost Issue #4222 removes from tests that assert on
 // the adapter's forwarding and fragment-assembly behaviour.
-func newSnapshotDNACollector(t testing.TB, logger logging.Logger) *dna.Collector {
+func newSnapshotDNACollector(t testing.TB, logger logging.Logger, opts ...dna.CollectorOption) *dna.Collector {
 	t.Helper()
 	snap, err := dnasnapshot.Load(dnaSnapshotFixturePath)
 	require.NoError(t, err, "load DNA snapshot fixture")
 
-	return dna.NewCollector(logger,
+	base := []dna.CollectorOption{
 		dna.WithHardwareCollector(dnasnapshot.NewHardwareCollector(snap.Hardware)),
 		dna.WithSoftwareCollector(dnasnapshot.NewSoftwareCollector(snap.Software)),
 		dna.WithNetworkCollector(dnasnapshot.NewNetworkCollector(snap.Network)),
 		dna.WithSecurityCollector(dnasnapshot.NewSecurityCollector(snap.Security)),
-	)
+	}
+	return dna.NewCollector(logger, append(base, opts...)...)
 }
 
 // newSnapshotDNACollectorAdapter builds a dnaCollectorAdapter whose collector
@@ -51,20 +53,40 @@ func newSnapshotDNACollectorAdapter(t testing.TB, logger logging.Logger, modules
 
 // gatedHostCollectors replaces the host-fact collector every connect path builds
 // (newHostDNACollector) with a snapshot-backed one whose software collector holds
-// its slow run open until the test ends. The run ends only when the collector is
-// stopped (its context is cancelled): the gate is never opened, so a run that
-// ends did so because of Stop, not because it finished by itself.
+// its slow run open until the test ends or calls open. While the gate is closed
+// a run ends only when the collector is stopped (its context is cancelled). A run
+// the gate releases writes the snapshot's software facts, `os` among them.
 type gatedHostCollectors struct {
-	gate    chan struct{} // never closed or sent to
-	started chan struct{} // one value per CollectPackages call
-	ended   chan struct{} // one value per CollectPackages return
-	live    atomic.Int32
-	maxLive atomic.Int32
-	opened  atomic.Int32 // times the gate released a run
+	gate     chan struct{} // closed by open
+	openOnce sync.Once
+	software map[string]string // the snapshot's software facts
+	// programs, when set before a collector is built, is that collector's
+	// installed-program list.
+	programs installedProgramsReader
+	started  chan struct{} // one value per CollectPackages call
+	ended    chan struct{} // one value per CollectPackages return
+	live     atomic.Int32
+	maxLive  atomic.Int32
+	opened   atomic.Int32 // times the gate released a run
 
 	mu    sync.Mutex
 	built []*dna.Collector
 }
+
+// installedProgramsReader is the method by which a software collector lists the
+// installed programs.
+type installedProgramsReader interface {
+	InstalledPrograms(ctx context.Context) ([]pkgdna.SoftwareProgram, int, error)
+}
+
+// gatedProgramsCollector is a gatedSoftwareCollector that lists installed programs.
+type gatedProgramsCollector struct {
+	*gatedSoftwareCollector
+	installedProgramsReader
+}
+
+// open releases every held run and every later one.
+func (g *gatedHostCollectors) open() { g.openOnce.Do(func() { close(g.gate) }) }
 
 // installGatedHostDNACollector swaps newHostDNACollector for the test and
 // restores it on cleanup. cmd/steward tests do not use t.Parallel, and the swap
@@ -81,11 +103,16 @@ func installGatedHostDNACollector(t *testing.T) *gatedHostCollectors {
 	// may run on another goroutine, where a require failure cannot stop the test.
 	snap, err := dnasnapshot.Load(dnaSnapshotFixturePath)
 	require.NoError(t, err, "load DNA snapshot fixture")
+	g.software = snap.Software
 	prev := newHostDNACollector
 	newHostDNACollector = func(logger logging.Logger) *dna.Collector {
+		var software dna.SoftwareCollector = &gatedSoftwareCollector{g: g}
+		if g.programs != nil {
+			software = gatedProgramsCollector{&gatedSoftwareCollector{g: g}, g.programs}
+		}
 		c := dna.NewCollector(logger,
 			dna.WithHardwareCollector(dnasnapshot.NewHardwareCollector(snap.Hardware)),
-			dna.WithSoftwareCollector(&gatedSoftwareCollector{g: g}),
+			dna.WithSoftwareCollector(software),
 			dna.WithNetworkCollector(dnasnapshot.NewNetworkCollector(snap.Network)),
 			dna.WithSecurityCollector(dnasnapshot.NewSecurityCollector(snap.Security)),
 		)
@@ -107,10 +134,14 @@ func (g *gatedHostCollectors) collectors() []*dna.Collector {
 
 // gatedSoftwareCollector is a real dna.SoftwareCollector whose package
 // collection signals started, then blocks until the gate or its context ends.
-// The other collection methods write nothing.
+// Released by the gate, it writes the snapshot's software facts. CollectOSVersion
+// replays the snapshot's version; the other collection methods write nothing.
 type gatedSoftwareCollector struct{ g *gatedHostCollectors }
 
 func (*gatedSoftwareCollector) CollectOS(context.Context, map[string]string) error { return nil }
+func (c *gatedSoftwareCollector) CollectOSVersion(ctx context.Context, attributes map[string]string) error {
+	return dnasnapshot.NewSoftwareCollector(c.g.software).CollectOSVersion(ctx, attributes)
+}
 func (*gatedSoftwareCollector) CollectServices(context.Context, map[string]string) error {
 	return nil
 }
@@ -118,7 +149,7 @@ func (*gatedSoftwareCollector) CollectProcesses(context.Context, map[string]stri
 	return nil
 }
 
-func (s *gatedSoftwareCollector) CollectPackages(ctx context.Context, _ map[string]string) error {
+func (s *gatedSoftwareCollector) CollectPackages(ctx context.Context, attributes map[string]string) error {
 	g := s.g
 	n := g.live.Add(1)
 	for {
@@ -141,6 +172,9 @@ func (s *gatedSoftwareCollector) CollectPackages(ctx context.Context, _ map[stri
 	select {
 	case <-g.gate:
 		g.opened.Add(1)
+		for k, v := range g.software {
+			attributes[k] = v
+		}
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()

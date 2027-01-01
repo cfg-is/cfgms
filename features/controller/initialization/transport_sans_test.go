@@ -4,11 +4,14 @@
 package initialization
 
 import (
+	"net"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/controller/config"
+	"github.com/cfgis/cfgms/pkg/cert"
 )
 
 // TestTransportCertSANs_FleetControllerHostnameIncluded asserts that the
@@ -117,6 +120,48 @@ func TestTransportCertSANs_EnvVarAndConfigBothAdded(t *testing.T) {
 	dnsNames, _ := TransportCertSANs(cfg)
 	assert.Contains(t, dnsNames, "env-controller.example.com", "env var hostname must appear in DNS SANs")
 	assert.Contains(t, dnsNames, "cfg-controller.example.com", "config external_address hostname must appear in DNS SANs")
+}
+
+// TestTransportCertSANs_ExternalIPv6Literal issues a certificate from the
+// returned SANs and verifies it for the host a steward takes from the
+// advertised address.
+func TestTransportCertSANs_ExternalIPv6Literal(t *testing.T) {
+	for _, external := range []string{"2001:db8::10", "[2001:db8::10]"} {
+		for _, source := range []string{"config", "env"} {
+			t.Run(source+" "+external, func(t *testing.T) {
+				cfg := &config.Config{Transport: &config.TransportConfig{ListenAddr: "[::]:4433"}}
+				t.Setenv("CFGMS_EXTERNAL_HOSTNAME", "")
+				if source == "env" {
+					t.Setenv("CFGMS_EXTERNAL_HOSTNAME", external)
+				} else {
+					cfg.Transport.ExternalAddress = external
+				}
+
+				dnsNames, ipAddresses := TransportCertSANs(cfg)
+				assert.Contains(t, ipAddresses, "2001:db8::10")
+				assert.NotContains(t, dnsNames, external)
+
+				manager, err := cert.NewManager(&cert.ManagerConfig{
+					StoragePath: t.TempDir(),
+					CAConfig:    &cert.CAConfig{Organization: "Test Org", Country: "US", ValidityDays: 365},
+				})
+				require.NoError(t, err)
+				require.NoError(t, manager.EnsureInternalServerCertificate(&cert.ServerCertConfig{
+					CommonName: "cfgms-internal", DNSNames: dnsNames, IPAddresses: ipAddresses, ValidityDays: 365,
+				}))
+				issued, err := manager.GetCurrentCertForPurpose(cert.PurposeTransport)
+				require.NoError(t, err)
+				parsed, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
+				require.NoError(t, err)
+
+				advertised, err := cfg.Transport.ResolveAdvertisedAddress()
+				require.NoError(t, err)
+				host, _, err := net.SplitHostPort(advertised)
+				require.NoError(t, err)
+				assert.NoError(t, parsed.VerifyHostname(host))
+			})
+		}
+	}
 }
 
 func TestTransportCertSANs_NoDuplicatesWhenEnvAndConfigMatch(t *testing.T) {

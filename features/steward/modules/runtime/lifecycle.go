@@ -49,3 +49,13 @@ func (h *ModuleHandle) GetState() LifecycleState {
 	defer h.mu.Unlock()
 	return h.state
 }
+
+// Exited reports whether the module process has ended.
+func (h *ModuleHandle) Exited() bool {
+	select {
+	case <-h.waitCh:
+		return true
+	default:
+		return false
+	}
+}

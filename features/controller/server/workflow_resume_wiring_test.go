@@ -32,9 +32,9 @@ func engineHas(t *testing.T, e *workflow.Engine, name string) bool {
 // accept the tenant-prefixed checkpoint key the engine stores.
 func TestServer_New_EngineHasTheGrantResumeCollaborators(t *testing.T) {
 	t.Parallel()
-	f := newApproverWiringFixture(t)
-	assert.True(t, engineHas(t, f.srv.workflowEngine, "resumeGuardFn"), "the resume guard must be wired")
-	assert.True(t, engineHas(t, f.srv.workflowEngine, "endRunBinding"), "the run binding end must be wired")
+	srv, _ := sharedServer(t, transportShape)
+	assert.True(t, engineHas(t, srv.workflowEngine, "resumeGuardFn"), "the resume guard must be wired")
+	assert.True(t, engineHas(t, srv.workflowEngine, "endRunBinding"), "the run binding end must be wired")
 }
 
 // [REQUIRED TEST] The functions New hands the engine behave as a resumed tail needs: the

@@ -83,6 +83,8 @@ func TestClusterSigning_FreshClusterStewardWorksThroughEveryNode(t *testing.T) {
 // offline for a rotation performed through node 2 reconnects through node 3 and
 // accepts commands and configs after the on-connect push.
 func TestClusterSigning_OfflineRotationReconnectsThroughAnotherNode(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	c := newSigningCluster(t, clusterOpts{})
 	runOfflineRotation(t, c)
 }
@@ -128,6 +130,8 @@ func runOfflineRotation(t *testing.T, c *signingCluster) {
 // whose three nodes each hold a different local signer, with stewards trusting
 // different node keys, migrates to the elected shared certificate.
 func TestClusterSigning_MigrationMovesEveryStewardToTheElectedCertificate(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	ctx := context.Background()
 	c := newSigningCluster(t, clusterOpts{legacy: true})
 
@@ -208,6 +212,8 @@ func TestClusterSigning_MigrationMovesEveryStewardToTheElectedCertificate(t *tes
 // window ends the superseded certificate is removed from stewards — connected ones
 // by the sweep, a reconnecting one by its on-connect push.
 func TestClusterSigning_RetirementRemovesSupersededCertificate(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	ctx := context.Background()
 	c := newSigningCluster(t, clusterOpts{})
 	original := c.sharedSerial()
@@ -259,6 +265,8 @@ func TestClusterSigning_RetirementRemovesSupersededCertificate(t *testing.T) {
 // signing serial is withdrawn from stewards and never used for signing afterwards;
 // revoking the current serial is refused.
 func TestClusterSigning_EmergencyRevokeWithdrawsSerialAndNeverSignsAgain(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	c := newSigningCluster(t, clusterOpts{})
 	original := c.sharedSerial()
 
@@ -316,6 +324,8 @@ func TestClusterSigning_EmergencyRevokeWithdrawsSerialAndNeverSignsAgain(t *test
 // TestClusterSigning_ForeignCAPushRefusedAndRepeatedPushesDoNotGrowTrust: the
 // steward hardening holds in the cluster flow.
 func TestClusterSigning_ForeignCAPushRefusedAndRepeatedPushesDoNotGrowTrust(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	ctx := context.Background()
 	c := newSigningCluster(t, clusterOpts{})
 	original := c.sharedSerial()

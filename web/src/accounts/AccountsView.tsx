@@ -62,6 +62,7 @@ import {
   type WebAccountInfo,
   type RoleInfo,
 } from './useAccounts.ts'
+import TabStrip, { tabPanelProps } from '../shell/TabStrip.tsx'
 import RolesView, { JustificationField } from './RolesView.tsx'
 import CertBindingsSection from './CertBindingsSection.tsx'
 import ApprovedKeyPanel, { type ApprovedKeyOutcome } from './ApprovedKeyPanel.tsx'
@@ -1028,9 +1029,15 @@ function EditAccountPanel({
   )
 }
 
+const accountTabs = [
+  { key: 'accounts', label: 'Accounts' },
+  { key: 'deleted', label: 'Deleted accounts' },
+  { key: 'roles', label: 'Roles' },
+] as const
+
 export default function AccountsView() {
   const { accounts, loading, error, retry } = useWebAccountList()
-  const [tab, setTab] = useState<'accounts' | 'deleted' | 'roles'>('accounts')
+  const [tab, setTab] = useState<(typeof accountTabs)[number]['key']>('accounts')
   const [showCreate, setShowCreate] = useState(false)
   const [expandedAccountId, setExpandedAccountId] = useState<string | null>(null)
   const [deletingAccount, setDeletingAccount] = useState<WebAccountInfo | null>(null)
@@ -1302,254 +1309,227 @@ export default function AccountsView() {
         <p>Manage web admin accounts and view roles and their permissions.</p>
       </div>
 
-      <div className="wf-tabs" role="tablist">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'accounts'}
-          className={tab === 'accounts' ? 'wf-tab active' : 'wf-tab'}
-          onClick={() => setTab('accounts')}
-          data-testid="tab-accounts"
-        >
-          Accounts
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'deleted'}
-          className={tab === 'deleted' ? 'wf-tab active' : 'wf-tab'}
-          onClick={() => setTab('deleted')}
-          data-testid="tab-deleted"
-        >
-          Deleted accounts
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={tab === 'roles'}
-          className={tab === 'roles' ? 'wf-tab active' : 'wf-tab'}
-          onClick={() => setTab('roles')}
-          data-testid="tab-roles"
-        >
-          Roles
-        </button>
-      </div>
+      <div className="asset-page">
+        <TabStrip label="Account sections" idPrefix="acct" tabs={accountTabs} active={tab} onActivate={setTab} />
 
-      {tab === 'accounts' && (
-        <section className="panel">
-          <div className="ptool">
-            <button
-              type="button"
-              className={showCreate ? 'wf-btn' : 'wf-btn-secondary'}
-              onClick={() => {
-                setEditingAccount(null)
-                setKeyRevoked(null)
-                setShowCreate((v) => !v)
-              }}
-              data-testid="toggle-create-btn"
-            >
-              {showCreate ? 'Close' : '+ New account'}
-            </button>
-            {!loading && error === null && (
-              <span className="cnt" data-testid="account-count">
-                {accounts.length} account{accounts.length !== 1 ? 's' : ''}
-              </span>
-            )}
-          </div>
-
-          {showCreate && (
-            <CreateAccountPanel
-              onSaved={handleCreateSaved}
-              onMaybeCreated={retry}
-              onClose={() => setShowCreate(false)}
-            />
-          )}
-
-          {rekeyAccount !== null && (
-            <RekeyAccountDialog
-              key={rekeyAccount.id}
-              account={rekeyAccount}
-              onRekeyed={(fingerprint, submitted) => handleRekeyed(rekeyAccount, fingerprint, submitted)}
-              onMaybeRekeyed={(cause) => handleMaybeRekeyed(rekeyAccount, cause)}
-              onClose={() => setRekeyAccount(null)}
-            />
-          )}
-
-          {editingAccount !== null && (
-            <EditAccountPanel
-              key={editingAccount.id}
-              account={editingAccount}
-              onSaved={handleEditSaved}
-              onClose={() => setEditingAccount(null)}
-            />
-          )}
-
-          {approvedKey !== null && (
-            <ApprovedKeyPanel
-              username={approvedKey.username}
-              fingerprint={approvedKey.fingerprint}
-              requestedFingerprint={approvedKey.requestedFingerprint}
-              outcome={approvedKey.outcome}
-              revoking={revokingKey}
-              onRevoke={() => void handleRevokeKey(approvedKey.username)}
-              onDismiss={() => setApprovedKey(null)}
-            />
-          )}
-
-          {rekeyUncertain !== null && (
-            <RekeyUncertainNotice
-              key={rekeyUncertain.username}
-              username={rekeyUncertain.username}
-              error={rekeyUncertain.error}
-              onRevokeLink={() => handleRevokeLink(rekeyUncertain.username)}
-              onDismiss={() => setRekeyUncertain(null)}
-            />
-          )}
-
-          {keyRevoked !== null && (
-            <div className="wf-form-panel" role="status" data-testid="key-revoked-notice">
-              <div className="wf-form">
-                <p>
-                  The approved key for <b>{keyRevoked}</b> was revoked. The agent can no longer register with it.
-                </p>
-                <div className="wf-form-actions">
-                  <button
-                    type="button"
-                    className="wf-btn-secondary"
-                    onClick={() => setKeyRevoked(null)}
-                    data-testid="key-revoked-dismiss-btn"
-                  >
-                    Dismiss
-                  </button>
-                </div>
+        <div {...tabPanelProps('acct', tab)}>
+          {tab === 'accounts' && (
+            <section className="panel">
+              <div className="ptool">
+                <button
+                  type="button"
+                  className={showCreate ? 'wf-btn' : 'wf-btn-secondary'}
+                  onClick={() => {
+                    setEditingAccount(null)
+                    setKeyRevoked(null)
+                    setShowCreate((v) => !v)
+                  }}
+                  data-testid="toggle-create-btn"
+                >
+                  {showCreate ? 'Close' : '+ New account'}
+                </button>
+                {!loading && error === null && (
+                  <span className="cnt" data-testid="account-count">
+                    {accounts.length} account{accounts.length !== 1 ? 's' : ''}
+                  </span>
+                )}
               </div>
-            </div>
-          )}
 
-          {enrollmentLink !== null && (
-            <EnrollmentLinkPanel
-              username={enrollmentLink.username}
-              rawToken={enrollmentLink.token}
-              onDismiss={handleEnrollmentLinkDismiss}
-            />
-          )}
-
-          {setUpNotice !== null && (
-            <SetUpResultNotice
-              username={setUpNotice.username}
-              result={setUpNotice.result}
-              fromDelete={setUpNotice.deletedId !== undefined}
-              retrying={setUpRetrying}
-              retryError={setUpRetryError}
-              onRetry={() => void handleRetrySetUp()}
-              onDismiss={() => setSetUpNotice(null)}
-            />
-          )}
-
-          {deleteError && (
-            <div className="wf-form-error" style={{ padding: '8px 14px' }} data-testid="delete-error">
-              {deleteError}
-              {deletePublicationsRevoked !== undefined && (
-                <small style={{ display: 'block' }} data-testid="delete-error-publications">
-                  {deletePublicationsRevoked
-                    ? 'The workflow versions this person published were revoked before the delete stopped.'
-                    : 'The workflow versions this person published were not revoked.'}
-                </small>
+              {showCreate && (
+                <CreateAccountPanel
+                  onSaved={handleCreateSaved}
+                  onMaybeCreated={retry}
+                  onClose={() => setShowCreate(false)}
+                />
               )}
-            </div>
+
+              {rekeyAccount !== null && (
+                <RekeyAccountDialog
+                  key={rekeyAccount.id}
+                  account={rekeyAccount}
+                  onRekeyed={(fingerprint, submitted) => handleRekeyed(rekeyAccount, fingerprint, submitted)}
+                  onMaybeRekeyed={(cause) => handleMaybeRekeyed(rekeyAccount, cause)}
+                  onClose={() => setRekeyAccount(null)}
+                />
+              )}
+
+              {editingAccount !== null && (
+                <EditAccountPanel
+                  key={editingAccount.id}
+                  account={editingAccount}
+                  onSaved={handleEditSaved}
+                  onClose={() => setEditingAccount(null)}
+                />
+              )}
+
+              {approvedKey !== null && (
+                <ApprovedKeyPanel
+                  username={approvedKey.username}
+                  fingerprint={approvedKey.fingerprint}
+                  requestedFingerprint={approvedKey.requestedFingerprint}
+                  outcome={approvedKey.outcome}
+                  revoking={revokingKey}
+                  onRevoke={() => void handleRevokeKey(approvedKey.username)}
+                  onDismiss={() => setApprovedKey(null)}
+                />
+              )}
+
+              {rekeyUncertain !== null && (
+                <RekeyUncertainNotice
+                  key={rekeyUncertain.username}
+                  username={rekeyUncertain.username}
+                  error={rekeyUncertain.error}
+                  onRevokeLink={() => handleRevokeLink(rekeyUncertain.username)}
+                  onDismiss={() => setRekeyUncertain(null)}
+                />
+              )}
+
+              {keyRevoked !== null && (
+                <div className="wf-form-panel" role="status" data-testid="key-revoked-notice">
+                  <div className="wf-form">
+                    <p>
+                      The approved key for <b>{keyRevoked}</b> was revoked. The agent can no longer register with it.
+                    </p>
+                    <div className="wf-form-actions">
+                      <button
+                        type="button"
+                        className="wf-btn-secondary"
+                        onClick={() => setKeyRevoked(null)}
+                        data-testid="key-revoked-dismiss-btn"
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {enrollmentLink !== null && (
+                <EnrollmentLinkPanel
+                  username={enrollmentLink.username}
+                  rawToken={enrollmentLink.token}
+                  onDismiss={handleEnrollmentLinkDismiss}
+                />
+              )}
+
+              {setUpNotice !== null && (
+                <SetUpResultNotice
+                  username={setUpNotice.username}
+                  result={setUpNotice.result}
+                  fromDelete={setUpNotice.deletedId !== undefined}
+                  retrying={setUpRetrying}
+                  retryError={setUpRetryError}
+                  onRetry={() => void handleRetrySetUp()}
+                  onDismiss={() => setSetUpNotice(null)}
+                />
+              )}
+
+              {deleteError && (
+                <div className="wf-form-error" style={{ padding: '8px 14px' }} data-testid="delete-error">
+                  {deleteError}
+                  {deletePublicationsRevoked !== undefined && (
+                    <small style={{ display: 'block' }} data-testid="delete-error-publications">
+                      {deletePublicationsRevoked
+                        ? 'The workflow versions this person published were revoked before the delete stopped.'
+                        : 'The workflow versions this person published were not revoked.'}
+                    </small>
+                  )}
+                </div>
+              )}
+
+              {revokeError && (
+                <div className="wf-form-error" style={{ padding: '8px 14px' }} data-testid="revoke-error">
+                  {revokeError}
+                </div>
+              )}
+
+              {passwordResetError && (
+                <div className="wf-form-error" style={{ padding: '8px 14px' }} data-testid="password-reset-error">
+                  {passwordResetError}
+                </div>
+              )}
+
+              {disableError && (
+                <div className="wf-form-error" style={{ padding: '8px 14px' }} data-testid="disable-error">
+                  {disableError}
+                </div>
+              )}
+
+              {loading ? (
+                <LoadingRows />
+              ) : error !== null ? (
+                <ErrorNotice detail={error} onRetry={retry} />
+              ) : accounts.length === 0 ? (
+                <AccountEmpty />
+              ) : (
+                <table className="tbl" data-testid="accounts-table">
+                  <thead>
+                    <tr>
+                      <th>Username</th>
+                      <th>Tenant</th>
+                      <th>Permissions</th>
+                      <th>Roles</th>
+                      <th>Created</th>
+                      <th>Actions</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {accounts.map((account) => (
+                      <AccountRow
+                        key={account.id}
+                        account={account}
+                        selected={expandedAccountId === account.id}
+                        onDelete={() => {
+                          setKeyRevoked(null)
+                          setDeleteError(null)
+                          setDeleteRevokeSetUp(false)
+                          setDeletingAccount(account)
+                        }}
+                        onRevoke={() => void handleRevokeLink(account.username)}
+                        onRevokeKey={() => void handleRevokeKey(account.username)}
+                        revokingKey={revokingKey}
+                        onRekey={() => {
+                          setShowCreate(false)
+                          setKeyRevoked(null)
+                          setRekeyAccount(account)
+                        }}
+                        onFlagChanged={() => {
+                          setKeyRevoked(null)
+                          retry()
+                        }}
+                        onExpand={() => handleAccountExpand(account.id)}
+                        onEdit={() => handleEditAccount(account)}
+                        onResetPasskey={() => {
+                          setKeyRevoked(null)
+                          setResetNeedsRequest(null)
+                          setPasswordResetError(null)
+                          setPasswordResetAccount(account)
+                        }}
+                        onToggleDisable={() => {
+                          setKeyRevoked(null)
+                          setDisableError(null)
+                          setDisableRevokeSetUp(false)
+                          setToggleDisableAccount(account)
+                        }}
+                        onRevokeSetUp={() => {
+                          setKeyRevoked(null)
+                          setRevokeSetUpError(null)
+                          setRevokeSetUpAccount(account)
+                        }}
+                        onSetUpResult={showSetUpResult}
+                      />
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </section>
           )}
 
-          {revokeError && (
-            <div className="wf-form-error" style={{ padding: '8px 14px' }} data-testid="revoke-error">
-              {revokeError}
-            </div>
-          )}
+          {tab === 'deleted' && <DeletedAccountsSection />}
 
-          {passwordResetError && (
-            <div className="wf-form-error" style={{ padding: '8px 14px' }} data-testid="password-reset-error">
-              {passwordResetError}
-            </div>
-          )}
-
-          {disableError && (
-            <div className="wf-form-error" style={{ padding: '8px 14px' }} data-testid="disable-error">
-              {disableError}
-            </div>
-          )}
-
-          {loading ? (
-            <LoadingRows />
-          ) : error !== null ? (
-            <ErrorNotice detail={error} onRetry={retry} />
-          ) : accounts.length === 0 ? (
-            <AccountEmpty />
-          ) : (
-            <table className="tbl" data-testid="accounts-table">
-              <thead>
-                <tr>
-                  <th>Username</th>
-                  <th>Tenant</th>
-                  <th>Permissions</th>
-                  <th>Roles</th>
-                  <th>Created</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {accounts.map((account) => (
-                  <AccountRow
-                    key={account.id}
-                    account={account}
-                    selected={expandedAccountId === account.id}
-                    onDelete={() => {
-                      setKeyRevoked(null)
-                      setDeleteError(null)
-                      setDeleteRevokeSetUp(false)
-                      setDeletingAccount(account)
-                    }}
-                    onRevoke={() => void handleRevokeLink(account.username)}
-                    onRevokeKey={() => void handleRevokeKey(account.username)}
-                    revokingKey={revokingKey}
-                    onRekey={() => {
-                      setShowCreate(false)
-                      setKeyRevoked(null)
-                      setRekeyAccount(account)
-                    }}
-                    onFlagChanged={() => {
-                      setKeyRevoked(null)
-                      retry()
-                    }}
-                    onExpand={() => handleAccountExpand(account.id)}
-                    onEdit={() => handleEditAccount(account)}
-                    onResetPasskey={() => {
-                      setKeyRevoked(null)
-                      setResetNeedsRequest(null)
-                      setPasswordResetError(null)
-                      setPasswordResetAccount(account)
-                    }}
-                    onToggleDisable={() => {
-                      setKeyRevoked(null)
-                      setDisableError(null)
-                      setDisableRevokeSetUp(false)
-                      setToggleDisableAccount(account)
-                    }}
-                    onRevokeSetUp={() => {
-                      setKeyRevoked(null)
-                      setRevokeSetUpError(null)
-                      setRevokeSetUpAccount(account)
-                    }}
-                    onSetUpResult={showSetUpResult}
-                  />
-                ))}
-              </tbody>
-            </table>
-          )}
-        </section>
-      )}
-
-      {tab === 'deleted' && <DeletedAccountsSection />}
-
-      {tab === 'roles' && <RolesView />}
+          {tab === 'roles' && <RolesView />}
+        </div>
+      </div>
 
       {deletingAccount !== null && (
         <div

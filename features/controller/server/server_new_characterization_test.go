@@ -4,6 +4,7 @@
 package server
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
@@ -29,14 +30,17 @@ import (
 // package without name clashes.
 
 // servernewCharConfig returns a single-node OSS-composite config whose data
-// lives under t.TempDir(), with a SQLite file that already holds the schema
-// (seedSQLiteSchemaForTest).
+// lives under t.TempDir().
 func servernewCharConfig(t *testing.T) *config.Config {
 	t.Helper()
-	dir := t.TempDir()
-	seedSQLiteSchemaForTest(t, filepath.Join(dir, "cfgms.db"))
+	return servernewCharConfigIn(t.TempDir())
+}
+
+// servernewCharConfigIn is servernewCharConfig below dir.
+func servernewCharConfigIn(dir string) *config.Config {
 	return &config.Config{
 		ListenAddr:  "127.0.0.1:0",
+		DataDir:     dir,
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
 		Storage: &config.StorageConfig{
 			Provider:     "flatfile",
@@ -70,10 +74,11 @@ func servernewCharCertConfig(t *testing.T) *config.Config {
 	return cfg
 }
 
-// servernewCharNewServer builds a Server and stops it when the test ends.
+// servernewCharNewServer builds a Server on seeded databases and stops it when
+// the test ends.
 func servernewCharNewServer(t *testing.T, cfg *config.Config, logger logging.Logger) *Server {
 	t.Helper()
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -144,7 +149,9 @@ func TestServernewChar_StorageSelection(t *testing.T) {
 	t.Run("single node flatfile root selects the OSS composite backend", func(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, cfg, logger)
+		srv, err := New(cfg, logger) // a first start: it creates the storage files
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = srv.Stop() })
 
 		require.NotNil(t, srv.storageManager)
 		assert.NotNil(t, srv.storageManager.GetTenantStore())
@@ -154,6 +161,18 @@ func TestServernewChar_StorageSelection(t *testing.T) {
 		assert.False(t, logger.containsAny("Cluster storage backend initialized"))
 		assert.DirExists(t, cfg.Storage.FlatfileRoot)
 		assert.FileExists(t, cfg.Storage.SQLitePath)
+
+		// New created the tables of every store it opened: each can be read.
+		ctx := context.Background()
+		_, err = srv.storageManager.GetTenantStore().ListTenants(ctx, nil)
+		assert.NoError(t, err)
+		_, err = srv.runManager.ListRuns(ctx, "tenant-x", 1, 0)
+		assert.NoError(t, err)
+		_, err = srv.tagStore.Get(ctx, "steward-x")
+		assert.NoError(t, err)
+		_, err = srv.dnaStorageManager.ListAllDeviceIDs(ctx)
+		assert.NoError(t, err)
+		reportWiringEntity(t, srv.egProvider, "host:first-start", map[string]interface{}{"os": "linux"})
 	})
 
 	t.Run("cluster mode selects the cluster backend and fails without a reachable Postgres", func(t *testing.T) {
@@ -162,7 +181,7 @@ func TestServernewChar_StorageSelection(t *testing.T) {
 		cfg.Storage.Cluster = &config.ClusterStorageConfig{PostgresDSN: "", SessionHMACKey: "servernew-char-hmac-key"}
 		logger := &recordingLogger{}
 
-		srv, err := New(cfg, logger)
+		srv, err := newOnSeededDatabases(t, cfg, logger)
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize cluster storage")
@@ -175,7 +194,7 @@ func TestServernewChar_StorageSelection(t *testing.T) {
 		cfg.HA = &config.HAConfig{Mode: "cluster"}
 		cfg.Storage.Cluster = nil
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize cluster storage")
@@ -187,7 +206,7 @@ func TestServernewChar_StorageSelection(t *testing.T) {
 		cfg.Storage.Provider = "database"
 		cfg.Storage.Config = map[string]interface{}{}
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize database storage provider")
@@ -199,7 +218,7 @@ func TestServernewChar_StorageSelection(t *testing.T) {
 		cfg.Storage.FlatfileRoot = ""
 		cfg.Storage.Provider = "git"
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "storage.flatfile_root is required for OSS composite storage")
@@ -211,9 +230,7 @@ func TestServernewChar_StorageSelection(t *testing.T) {
 func TestServernewChar_AuditSink(t *testing.T) {
 	t.Parallel()
 	t.Run("default sink is local and installs no WORM store", func(t *testing.T) {
-		cfg := servernewCharConfig(t)
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, cfg, logger)
+		srv, logger := sharedServer(t, plainShape)
 
 		assert.Nil(t, srv.wormAuditStore)
 		assert.True(t, logger.containsAny("Audit sink selected"))
@@ -231,7 +248,7 @@ func TestServernewChar_AuditSink(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		cfg.Audit = &config.AuditSinkConfig{Sink: "carrier-pigeon"}
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `unknown audit sink "carrier-pigeon"`)
@@ -242,7 +259,7 @@ func TestServernewChar_AuditSink(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		cfg.Audit = &config.AuditSinkConfig{Sink: config.AuditSinkWORM, WORM: map[string]interface{}{}}
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize worm audit sink blob store")
@@ -268,7 +285,7 @@ func TestServernewChar_TenantAndServiceValidation(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		cfg.RealmID = "root/msp-a"
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "configured realm is not a valid realm identifier")
@@ -278,7 +295,7 @@ func TestServernewChar_TenantAndServiceValidation(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		cfg.DeploymentRings = &config.DeploymentRingConfig{Rings: []config.RingSpec{{Name: "Not A Ring"}}}
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid deployment_rings config:")
@@ -288,15 +305,14 @@ func TestServernewChar_TenantAndServiceValidation(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		cfg.ModuleTrust = &config.ModuleTrustConfig{Publishers: []config.ModuleTrustPublisher{{Name: ""}}}
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid module config:")
 	})
 
 	t.Run("services built by the region are wired into the Server", func(t *testing.T) {
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logging.NewNoopLogger())
-
+		srv, _ := sharedServer(t, plainShape)
 		assert.NotNil(t, srv.dnaStorageManager, "single-node DNA storage is durable")
 		assert.NotNil(t, srv.tagStore, "SQLite path is configured, so the tag store is opened")
 		assert.NotNil(t, srv.configSyncService)
@@ -308,7 +324,7 @@ func TestServernewChar_TenantAndServiceValidation(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		cfg.Storage.SQLitePath = ""
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize entity graph provider:")
@@ -320,9 +336,9 @@ func TestServernewChar_TenantAndServiceValidation(t *testing.T) {
 // disabled shape builds none of the three certificate services, the enabled
 // shape builds all of them, and the init guard refuses an uninitialized CA.
 func TestServernewChar_CertificateManager(t *testing.T) {
+	t.Parallel()
 	t.Run("disabled builds no certificate services", func(t *testing.T) {
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logging.NewNoopLogger())
-
+		srv, _ := sharedServer(t, plainShape)
 		assert.Nil(t, srv.certManager)
 		assert.Nil(t, srv.certProvisioningService)
 		assert.Nil(t, srv.signingMigrationSvc)
@@ -390,7 +406,7 @@ func TestServernewChar_CertificateManager(t *testing.T) {
 			CAPath:               filepath.Join(t.TempDir(), "never-initialized"),
 		}
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		assert.True(t, errors.Is(err, ErrNotInitialized), "got %v", err)
 	})
@@ -424,7 +440,7 @@ func TestServernewChar_FailureClosesOpenedStoresOnce(t *testing.T) {
 			CAPath:               filepath.Join(t.TempDir(), "never-initialized"),
 		}
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		assert.True(t, errors.Is(err, ErrNotInitialized), "got %v", err)
 
@@ -436,7 +452,7 @@ func TestServernewChar_FailureClosesOpenedStoresOnce(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		cfg.HA = &config.HAConfig{Mode: "not-a-real-mode"}
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize HA manager")
@@ -450,7 +466,7 @@ func TestServernewChar_FailureClosesOpenedStoresOnce(t *testing.T) {
 		cfg.Storage.FlatfileRoot = ""
 		cfg.Storage.Provider = "git"
 
-		_, err := New(cfg, logging.NewNoopLogger())
+		_, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		require.Error(t, err)
 
 		assert.Zero(t, counting.auditCloses)
@@ -458,7 +474,7 @@ func TestServernewChar_FailureClosesOpenedStoresOnce(t *testing.T) {
 
 	t.Run("a successful New leaves the stores open until Stop", func(t *testing.T) {
 		counting := servernewCharInstallCountingFlatfile(t)
-		srv, err := New(servernewCharConfig(t), logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, servernewCharConfig(t), logging.NewNoopLogger())
 		require.NoError(t, err)
 
 		assert.Zero(t, counting.auditCloses)
@@ -476,10 +492,10 @@ func TestServernewChar_RegionFailures(t *testing.T) {
 		cfg.Transport = &config.TransportConfig{ListenAddr: "0.0.0.0:4433"}
 		logger := &recordingLogger{}
 
-		srv, err := New(cfg, logger)
+		srv, err := newOnSeededDatabases(t, cfg, logger)
 		assert.Nil(t, srv)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "transport.listen_addr binds 0.0.0.0 but no external address is configured")
+		assert.Contains(t, err.Error(), `transport.listen_addr "0.0.0.0:4433" binds every interface but no external address is configured`)
 		assert.False(t, logger.containsAny("Config validated, proceeding with storage initialization"))
 	})
 
@@ -487,7 +503,7 @@ func TestServernewChar_RegionFailures(t *testing.T) {
 		cfg := servernewCharConfig(t)
 		cfg.SecurityProfile = "wide-open"
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "execution security validation failed:")
@@ -499,7 +515,7 @@ func TestServernewChar_RegionFailures(t *testing.T) {
 		require.NoError(t, os.WriteFile(blocker, []byte("not a directory"), 0o600))
 		cfg.Storage.FlatfileRoot = filepath.Join(blocker, "flatfile")
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize OSS composite storage:")
@@ -512,7 +528,7 @@ func TestServernewChar_RegionFailures(t *testing.T) {
 		require.NoError(t, os.MkdirAll(dataRoot, 0o750))
 		require.NoError(t, os.WriteFile(filepath.Join(dataRoot, "config-git-sources"), []byte("file"), 0o600))
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to create config git work directory:")
@@ -523,7 +539,7 @@ func TestServernewChar_RegionFailures(t *testing.T) {
 		cfg := servernewCharCertConfig(t)
 		cfg.Certificate.Architecture = "unified"
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), `certificate architecture "unified" is no longer supported`)
@@ -533,7 +549,7 @@ func TestServernewChar_RegionFailures(t *testing.T) {
 		cfg := servernewCharCertConfig(t)
 		cfg.Certificate.PublicAPI = &config.PublicAPICertConfig{Source: "external"}
 
-		srv, err := New(cfg, logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "certificate.public_api.source")

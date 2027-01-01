@@ -395,6 +395,9 @@ func (s DatabaseSchemas) CreateRBACTables(ctx context.Context, db schemaExecutor
 	if err := s.AddRBACRolesQuerySetColumn(ctx, db); err != nil {
 		return err
 	}
+	if err := s.AddRBACRolesQueryLimitColumn(ctx, db); err != nil {
+		return err
+	}
 
 	if err := s.CreateRBACQuerySetsTable(ctx, db); err != nil {
 		return err
@@ -619,6 +622,18 @@ func (s DatabaseSchemas) AddRBACRolesQuerySetColumn(ctx context.Context, db sche
 		`ALTER TABLE rbac_roles ADD COLUMN IF NOT EXISTS query_set_id VARCHAR(255) NOT NULL DEFAULT 'minimal-technician'`,
 	); err != nil {
 		return fmt.Errorf("failed to add rbac_roles.query_set_id: %w", err)
+	}
+	return nil
+}
+
+// AddRBACRolesQueryLimitColumn adds query_limit to new and existing rbac_roles
+// tables. Its default gives existing rows their limit and serves a node of the
+// previous version, which does not name the column (migration 024).
+func (s DatabaseSchemas) AddRBACRolesQueryLimitColumn(ctx context.Context, db schemaExecutor) error {
+	if _, err := lockSafe(db).ExecContext(ctx,
+		`ALTER TABLE rbac_roles ADD COLUMN IF NOT EXISTS query_limit INTEGER NOT NULL DEFAULT 60`,
+	); err != nil {
+		return fmt.Errorf("failed to add rbac_roles.query_limit: %w", err)
 	}
 	return nil
 }
@@ -1824,7 +1839,8 @@ func (s DatabaseSchemas) CreateRolloutRecordsTable(ctx context.Context, db schem
 
 // CreateUpgradeRecordsTable creates the cfgms_upgrade_records table with RLS
 // (Issue #5977): the durable state of steward upgrades and rollbacks, shared by
-// every controller node. Idempotent and additive only. Migration 016 documents
+// every controller node. Idempotent and additive only. previous_version is added
+// with a default to a table that lacks it. Migration 016 documents
 // this schema. The (steward_id, created_at) and (tenant_id, created_at) indexes
 // serve the per-steward and per-tenant listings, newest first.
 func (s DatabaseSchemas) CreateUpgradeRecordsTable(ctx context.Context, db schemaExecutor) error {
@@ -1849,8 +1865,10 @@ func (s DatabaseSchemas) CreateUpgradeRecordsTable(ctx context.Context, db schem
 			operation_nonce          BYTEA,
 			dispatched_at            TIMESTAMP WITH TIME ZONE NOT NULL,
 			completed_at             TIMESTAMP WITH TIME ZONE,
-			error_message            TEXT NOT NULL DEFAULT ''
+			error_message            TEXT NOT NULL DEFAULT '',
+			previous_version         TEXT NOT NULL DEFAULT ''
 		);`,
+		`ALTER TABLE cfgms_upgrade_records ADD COLUMN IF NOT EXISTS previous_version TEXT NOT NULL DEFAULT ''`,
 		"CREATE INDEX IF NOT EXISTS idx_upgrade_records_steward_created ON cfgms_upgrade_records(steward_id, created_at DESC);",
 		"CREATE INDEX IF NOT EXISTS idx_upgrade_records_tenant_created ON cfgms_upgrade_records(tenant_id, created_at DESC);",
 	}
@@ -2061,6 +2079,34 @@ func (s DatabaseSchemas) CreateSessionProofIDsTable(ctx context.Context, db sche
 	return nil
 }
 
+// CreateStewardTagTables creates the tables of business.StewardTagStore (Issue #7477):
+// cfgms_steward_tags, the operator-assigned tags of each steward, and
+// cfgms_steward_tag_carryovers, the sources already carried over. Neither has a tenant
+// column or row-level security: an entry is keyed by steward ID, and code that shows or
+// changes one for a user authorizes that user for the steward first. Each table has its primary key
+// and no secondary index. Migration 025 documents this schema.
+func (s DatabaseSchemas) CreateStewardTagTables(ctx context.Context, db schemaExecutor) error {
+	db = lockSafe(db)
+	stmts := []string{
+		`CREATE TABLE IF NOT EXISTS cfgms_steward_tags (
+			steward_id TEXT NOT NULL PRIMARY KEY,
+			tags       JSONB NOT NULL DEFAULT '[]',
+			changed_at TIMESTAMPTZ NOT NULL
+		);`,
+		`CREATE TABLE IF NOT EXISTS cfgms_steward_tag_carryovers (
+			source     TEXT NOT NULL PRIMARY KEY,
+			steward_id TEXT NOT NULL,
+			carried_at TIMESTAMPTZ NOT NULL
+		);`,
+	}
+	for _, stmt := range stmts {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			return fmt.Errorf("failed to create steward tag tables: %w", err)
+		}
+	}
+	return nil
+}
+
 // DropAllTables drops all tables (for testing or clean reinstall)
 func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) error {
 	// Drop in reverse dependency order (foreign keys need to be dropped first)
@@ -2106,6 +2152,8 @@ func (s DatabaseSchemas) DropAllTables(ctx context.Context, db schemaExecutor) e
 		"DROP TABLE IF EXISTS cfgms_workflow_approvals;",
 		"DROP TABLE IF EXISTS cfgms_report_templates;",
 		"DROP TABLE IF EXISTS cfgms_workflow_executions;",
+		"DROP TABLE IF EXISTS cfgms_steward_tags;",
+		"DROP TABLE IF EXISTS cfgms_steward_tag_carryovers;",
 		// Issue #3401: omitted here, so pending-registration rows survived
 		// setupTestDatabase and every re-run of the store's tests failed with
 		// "already exists" on the second and later runs.

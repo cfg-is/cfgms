@@ -70,6 +70,23 @@ func whenClosed(t *testing.T, change func() error) {
 	t.Fatal(err)
 }
 
+// replaceBinary puts content at path by a rename. A write into a program that has
+// run can fail with "text file busy". The new file is made in a folder of its own,
+// outside the bundle and on the same file system.
+func replaceBinary(t *testing.T, path string, content []byte) {
+	t.Helper()
+	folder := t.TempDir()
+	// A moved file keeps its rights on Windows: these are the ones of the bundle.
+	if err := install.EnsureProtectedDir(folder); err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(folder, binaryFileName())
+	if err := os.WriteFile(next, content, 0o700); err != nil { // #nosec G306 -- must stay executable
+		t.Fatal(err)
+	}
+	whenClosed(t, func() error { return os.Rename(next, path) })
+}
+
 // TestLocatedRunner_LooksBeforeEachRun covers an install after the start of the
 // steward, a changed binary and a removed bundle, all with one Runner.
 func TestLocatedRunner_LooksBeforeEachRun(t *testing.T) {
@@ -87,7 +104,7 @@ func TestLocatedRunner_LooksBeforeEachRun(t *testing.T) {
 	}
 	root := filepath.Join(modulesRoot, moduleName)
 	bin := filepath.Join(root, binaryFileName())
-	whenClosed(t, func() error { return os.WriteFile(bin, []byte("changed"), 0o700) }) // #nosec G302 G306 -- a binary
+	replaceBinary(t, bin, []byte("changed"))
 	if err := run(); !errors.Is(err, ErrBinaryRefused) {
 		t.Fatalf("with a changed binary = %v, want ErrBinaryRefused", err)
 	}

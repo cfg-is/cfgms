@@ -35,6 +35,8 @@ func TestDatabaseRBACStore_RoleOfAnotherTenantNeedsTheSystemContext(t *testing.T
 	assert.ErrorIs(t, store.SetRoleQuerySet(parent, role.Id, business.DefaultQuerySetID, "all"), ErrCrossTenantAccessDenied)
 	renamed := &common.Role{Id: role.Id, Name: "front desk", TenantId: "qs-child", QuerySetId: "agent-default"}
 	assert.ErrorIs(t, store.UpdateRoleAndQuerySet(parent, renamed, business.DefaultQuerySetID), ErrCrossTenantAccessDenied)
+	assert.ErrorIs(t, store.SetRoleQueryLimit(parent, role.Id, business.DefaultQueryLimit, 90), ErrCrossTenantAccessDenied)
+	require.NoError(t, store.SetRoleQueryLimit(system, role.Id, business.DefaultQueryLimit, 90))
 	require.NoError(t, store.SetRoleQuerySet(system, role.Id, business.DefaultQuerySetID, "all"))
 	require.NoError(t, store.UpdateRoleAndQuerySet(system, renamed, "all"))
 }
@@ -85,6 +87,14 @@ func TestCreateRBACTables_UpgradesRolesWithoutAQuerySet(t *testing.T) {
 		return value
 	}
 	assert.Equal(t, business.DefaultQuerySetID, set("old-role"))
+	limit := func(id string) int32 {
+		var value int32
+		require.NoError(t, db.QueryRowContext(ctx, `SELECT query_limit FROM rbac_roles WHERE id = $1`, id).Scan(&value))
+		return value
+	}
+	assert.Equal(t, business.DefaultQueryLimit, limit("old-role"))
+	_, err = db.ExecContext(ctx, `UPDATE rbac_roles SET query_limit = 90 WHERE id = 'old-role'`)
+	require.NoError(t, err)
 
 	// A node of the previous version keeps writing next to this one.
 	_, err = db.ExecContext(ctx, `UPDATE rbac_roles SET query_set_id = 'all' WHERE id = 'old-role'`)
@@ -95,6 +105,8 @@ func TestCreateRBACTables_UpgradesRolesWithoutAQuerySet(t *testing.T) {
 	_, err = db.ExecContext(ctx, legacyRoleUpsertPG, "new-old-role", "New")
 	require.NoError(t, err)
 	assert.Equal(t, business.DefaultQuerySetID, set("new-old-role"))
+	assert.Equal(t, int32(90), limit("old-role"), "an old write does not change the limit")
+	assert.Equal(t, business.DefaultQueryLimit, limit("new-old-role"))
 }
 
 // A name is unique in its tenant whatever its case, in a new table and in one that has a

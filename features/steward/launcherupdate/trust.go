@@ -4,9 +4,9 @@
 package launcherupdate
 
 import (
-	"fmt"
 	"path/filepath"
-	"strings"
+
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 )
 
 // trustedDirList is every directory checkTrustedDirs checks: the launcher
@@ -16,33 +16,36 @@ func trustedDirList(p Paths) []string {
 	return []string{p.Root, filepath.Join(p.Root, "versions"), p.Dir(), filepath.Dir(p.PreviousPath())}
 }
 
-// checkGuardExeTrusted refuses a guard executable another account could
-// replace: the OS starts it as root (Linux, macOS) or SYSTEM (Windows) from
-// its path, also at boot. Every directory from <root>/versions/ down to it
-// must pass checkTrustedDir and the executable checkTrustedFile (POSIX: no
-// symlink, owned by the effective uid, not writable by group or other;
-// Windows: no reparse point, owned by SYSTEM or Administrators, no write
-// grant to another principal); otherwise the error wraps ErrUntrustedDir.
-// stewardExe must have passed the OS's guard path rules (validateGuardExe,
-// validateWindowsGuardExe), which put it below <root>/versions/.
-func checkGuardExeTrusted(root, stewardExe string) error {
-	dir := filepath.Join(root, "versions")
-	rel, err := filepath.Rel(dir, filepath.Dir(stewardExe))
-	if err != nil {
-		return fmt.Errorf("%w: %s: %w", ErrUntrustedDir, stewardExe, err)
-	}
-	if err := checkTrustedDir(dir); err != nil {
-		return err
-	}
-	if rel != "." {
-		for _, part := range strings.Split(rel, string(filepath.Separator)) {
-			dir = filepath.Join(dir, part)
-			if err := checkTrustedDir(dir); err != nil {
-				return err
-			}
+// checkTrustedDirs refuses a launcher root whose directories another account
+// could change (trustedDirList, detachedjob.CheckTrustedDir). The guard checks
+// them before it acts, because it copies launchers/previous to the fixed path.
+//
+// launchers/ and launchers/previous are private (detachedjob.CheckPrivateDir):
+// on Windows they grant nothing, not even read, to anyone but SYSTEM,
+// Administrators and TrustedInstaller, so no standard user can open guard.lock
+// and block a guard. The root and versions/ may keep the Program Files read
+// grants.
+func checkTrustedDirs(p Paths) error {
+	for _, dir := range trustedDirList(p) {
+		check := detachedjob.CheckTrustedDir
+		if dir == p.Dir() || dir == filepath.Dir(p.PreviousPath()) {
+			check = detachedjob.CheckPrivateDir
+		}
+		if err := check(dir); err != nil {
+			return err
 		}
 	}
-	return checkTrustedFile(stewardExe)
+	return nil
+}
+
+// checkGuardExeTrusted refuses a guard executable another account could
+// replace: every directory from <root>/versions/ down to it and the executable
+// itself must pass detachedjob.CheckExeTrusted, otherwise the error wraps
+// ErrUntrustedDir. stewardExe must have passed the OS's guard path rules
+// (validateGuardExe, validateWindowsGuardExe), which put it below
+// <root>/versions/.
+func checkGuardExeTrusted(root, stewardExe string) error {
+	return detachedjob.CheckExeTrusted(filepath.Join(root, "versions"), stewardExe)
 }
 
 // guardPaths are the launcher change paths a spawner rooted at root checks

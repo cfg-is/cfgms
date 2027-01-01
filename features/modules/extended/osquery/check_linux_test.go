@@ -88,7 +88,7 @@ func TestLiveLinux_OrdinaryQueriesRun(t *testing.T) {
 }
 
 // TestLiveLinux_SchemaMatches compares the columns of every Linux table of the
-// embedded schema, blocked tables included, with those of the real binary.
+// embedded schema, tables that are not safe included, with those of the real binary.
 //
 // Of the steering flags the binary shows only that a column is hidden. An
 // additional column looks like an index column, and a required one like any

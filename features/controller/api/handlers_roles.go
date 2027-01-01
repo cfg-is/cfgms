@@ -3,11 +3,13 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -156,6 +158,16 @@ func (s *Server) refuseRoleFragment(w http.ResponseWriter, fragment *stewardtype
 	return false
 }
 
+// noteRetiredFragmentKeys is noteRetiredKeys for the fragment of a role upload.
+func (s *Server) noteRetiredFragmentKeys(body []byte, roleForLog string) {
+	var uploaded struct {
+		Fragment uploadedSettings `json:"fragment"`
+	}
+	if json.NewDecoder(bytes.NewReader(body)).Decode(&uploaded) == nil {
+		s.logRetiredKeys(uploaded.Fragment, roleForLog)
+	}
+}
+
 // refuseRoleSelector writes the refusal and returns true when expr may not be a role
 // selector: it carries a tenant path, or it does not parse. The tenant path is judged
 // first and its refusal is one fixed message, so the answer says nothing about whether
@@ -192,7 +204,8 @@ func (s *Server) handleCreateRoleConfig(w http.ResponseWriter, r *http.Request) 
 	}
 
 	var req createRoleConfigRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	var body bytes.Buffer
+	if err := json.NewDecoder(io.TeeReader(r.Body, &body)).Decode(&req); err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid request body", "INVALID_REQUEST")
 		return
 	}
@@ -209,6 +222,7 @@ func (s *Server) handleCreateRoleConfig(w http.ResponseWriter, r *http.Request) 
 	if s.refuseRoleFragment(w, &req.Fragment) {
 		return
 	}
+	s.noteRetiredFragmentKeys(body.Bytes(), logging.SanitizeLogValue(req.Name))
 
 	now := time.Now().UTC()
 	rc := &RoleConfig{

@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/x509"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -560,6 +561,10 @@ func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+// errNotRegisteredSteward says that a request carries no certificate of a registered,
+// non-terminal steward, or a revoked one.
+var errNotRegisteredSteward = errors.New("no certificate of a registered steward")
+
 // stewardTenantFromPeerCertificate resolves the tenant path of the steward whose mTLS
 // certificate authenticated this request (handleGetStewardRevocationManifest), the
 // non-admin counterpart to extractAdminPrincipal. By the time this runs, the TLS layer
@@ -599,14 +604,24 @@ func (s *Server) handleGetRevocationManifest(w http.ResponseWriter, r *http.Requ
 // unknown CommonName, or a known one in a terminal status is refused even though its
 // certificate chain is genuine — none of those has any legitimate call to see any part
 // of this manifest.
-func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID string, ok bool) {
+//
+// The error is errNotRegisteredSteward for a caller that is none, and another error when
+// the controller could not tell. Every caller refuses the request on both.
+func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID string, err error) {
 	if r.TLS == nil || len(r.TLS.PeerCertificates) == 0 {
-		return "", false
+		return "", errNotRegisteredSteward
 	}
 	peerCert := r.TLS.PeerCertificates[0]
 	stewardID := peerCert.Subject.CommonName
-	if stewardID == "" || s.controllerService == nil {
-		return "", false
+	if stewardID == "" {
+		return "", errNotRegisteredSteward
+	}
+	if s.controllerService == nil {
+		return "", errors.New("controller service not available")
+	}
+	// The CommonName of an operator certificate is an account name, never a steward ID.
+	if cert.HasAdminMarker(peerCert) || cert.HasPayloadSigningMarker(peerCert) {
+		return "", errNotRegisteredSteward
 	}
 	// certManager may be nil in deployments that have not initialised certificate
 	// management; the caller refuses such a request with 503 before serving anything,
@@ -619,13 +634,13 @@ func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID str
 				"cert_serial", logging.SanitizeLogValue(serial),
 				"steward_id", logging.SanitizeLogValue(stewardID),
 				"error", logging.SanitizeLogValue(err.Error()))
-			return "", false
+			return "", fmt.Errorf("check certificate revocation: %w", err)
 		}
 		if revoked {
 			s.logger.Warn("Refused request from a revoked steward certificate",
 				"cert_serial", logging.SanitizeLogValue(serial),
 				"steward_id", logging.SanitizeLogValue(stewardID))
-			return "", false
+			return "", errNotRegisteredSteward
 		}
 	}
 	return s.registeredStewardTenant(r.Context(), stewardID)
@@ -640,10 +655,10 @@ func (s *Server) stewardTenantFromPeerCertificate(r *http.Request) (tenantID str
 // connected through a peer node of a controller cluster is not in this node's live
 // registry; its record alone decides, the same fallback stewardOwnerTenant uses (Issue
 // #6806). Without a record, or with one that names no tenant, that steward is refused.
-func (s *Server) registeredStewardTenant(ctx context.Context, stewardID string) (string, bool) {
+func (s *Server) registeredStewardTenant(ctx context.Context, stewardID string) (string, error) {
 	rec, err := s.readStewardRecord(ctx, stewardID)
 	if err != nil {
-		return "", false
+		return "", fmt.Errorf("read steward record: %w", err)
 	}
 	var tenantID, status string
 	if info, known := s.controllerService.GetStewardInfo(stewardID); known {
@@ -651,12 +666,12 @@ func (s *Server) registeredStewardTenant(ctx context.Context, stewardID string) 
 	} else if rec != nil && rec.TenantID != "" {
 		tenantID, status = rec.TenantID, string(rec.Status)
 	} else {
-		return "", false
+		return "", errNotRegisteredSteward
 	}
 	if _, terminal := terminalStewardManifestStatuses[status]; terminal {
-		return "", false
+		return "", errNotRegisteredSteward
 	}
-	return tenantID, true
+	return tenantID, nil
 }
 
 // filterWebAuthnCredentialsForSteward narrows creds to the entries a requesting steward
@@ -765,8 +780,8 @@ func (s *Server) rosterEntryCoversSteward(ctx context.Context, rootScope bool, t
 // re-signed-by-a-relay payload would defeat the steward's own chain verification
 // (operatorroster.RevocationVerifier.VerifyManifest, strict mode).
 func (s *Server) handleGetStewardRevocationManifest(w http.ResponseWriter, r *http.Request) {
-	stewardTenant, ok := s.stewardTenantFromPeerCertificate(r)
-	if !ok {
+	stewardTenant, err := s.stewardTenantFromPeerCertificate(r)
+	if err != nil {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"A registered steward mTLS certificate is required", "FORBIDDEN")
 		return

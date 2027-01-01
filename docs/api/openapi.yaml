@@ -493,9 +493,11 @@ paths:
       description: >-
         Stores configuration for a steward and triggers delivery. Tenant
         scope: a scoped caller may write configuration only for a steward
-        within its own tenant subtree; an out-of-subtree or unknown steward
-        is rejected with 404 STEWARD_NOT_FOUND (not 403, to avoid disclosing
-        that the steward exists in another tenant). Root/unscoped callers
+        within its own tenant subtree; an out-of-subtree steward is rejected
+        with 404 STEWARD_NOT_FOUND (not 403, to avoid disclosing that the
+        steward exists in another tenant). The configuration of a steward that
+        the controller has no record of is stored under the caller's own
+        tenant. Root/unscoped callers
         retain authority across tenants, subject to the ADR-025 root/MSP
         tenant-crossing-boundary check for principals that are subject to it.
       operationId: updateStewardConfig
@@ -564,7 +566,9 @@ paths:
                   message: required module not approved
                 timestamp: "2025-07-27T16:00:00Z"
         '500':
-          description: Configuration could not be stored
+          description: >-
+            Configuration could not be stored (STORAGE_ERROR), or the recorded
+            tenant of the steward cannot be read (INTERNAL_ERROR)
           content:
             application/json:
               schema:
@@ -584,7 +588,8 @@ paths:
         scoped caller may read a steward of its own tenant or of a descendant
         of it; a steward outside that subtree returns 404. A scoped caller
         confined to the root tenant reads only that tenant's own stewards
-        (ADR-025); its request for a steward of a descendant is refused.
+        (ADR-025); its request for a steward of a descendant is refused. When
+        the recorded tenant of the steward cannot be read, the answer is 500.
       operationId: getEffectiveConfig
       tags:
         - Configuration
@@ -616,8 +621,11 @@ paths:
       description: >-
         Validates a configuration without applying it. Tenant scope: a
         scoped caller may validate only a steward within its own tenant
-        subtree; an out-of-subtree or unknown steward returns 404.
-        Root/unscoped callers may validate for any steward.
+        subtree; an out-of-subtree steward returns 404. A steward that the
+        controller has no record of is validated for the caller's own tenant.
+        Root callers may validate for any steward, subject to the
+        tenant-crossing boundary. When the recorded tenant of the steward
+        cannot be read, the answer is 500.
       operationId: validateConfig
       tags:
         - Configuration
@@ -2741,6 +2749,235 @@ paths:
         '409':
           description: Approval already decided or expired, or its run was cancelled or has ended and is not resumed, now or later
 
+  /query/kinds:
+    get:
+      summary: List the fact kinds the caller may ask about
+      description: >-
+        The fact kinds that the query sets of the caller's roles allow in its own tenant, and the
+        filter operators, and the tables it may name in a raw query there. People and agent
+        accounts only. Requires osquery:list-catalog.
+      operationId: listFleetQuestionKinds
+      tags:
+        - Fleet
+      responses:
+        '200':
+          description: Fact kinds, operators and tables for raw queries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      kinds:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            name: {type: string}
+                            description: {type: string}
+                            source:
+                              type: string
+                              enum: [stored, live, mixed]
+                              description: A mixed kind is live on some platforms and stored on others.
+                            columns:
+                              type: array
+                              items:
+                                type: object
+                                properties:
+                                  name: {type: string}
+                                  description: {type: string}
+                                  order: {type: string, enum: [number, version], description: How greater and less compare the values. Absent for a column of texts.}
+                            platforms:
+                              type: array
+                              description: Present for a live and a mixed kind.
+                              items: {type: string}
+                      operators:
+                        type: array
+                        items: {type: string, enum: [equals, not_equals, contains, starts_with, greater, less]}
+                      raw: {type: boolean, description: The query sets of the caller allow raw queries in its own tenant.}
+                      raw_tables:
+                        type: array
+                        description: Empty when raw is false.
+                        items:
+                          type: object
+                          properties:
+                            name: {type: string}
+                            platforms:
+                              type: array
+                              description: The platforms on which the table is safe.
+                              items: {type: string}
+                            columns:
+                              type: array
+                              description: The columns that a query may name on at least one of the platforms.
+                              items: {type: string}
+                  timestamp: {type: string, format: date-time}
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: SCRIPT_CANNOT_ASK, CALLER_CANNOT_ASK, NO_QUERY_ROLE or no permission
+
+  /query:
+    post:
+      summary: Answer a question about the fleet
+      description: >-
+        Takes a fact kind, filters and either a fleet selector or device ids, never SQL. Stored
+        kinds are answered without contacting a steward, and so are the kinds software and
+        firewall_state for Windows devices. The query sets and the query limit of the
+        caller's roles apply, and an audit record is stored before anything is read or asked.
+        Requires osquery:execute with a presence tap. See the REST API guide, "Questions about the
+        fleet".
+      operationId: askFleetQuestion
+      tags:
+        - Fleet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [kind]
+              properties:
+                kind: {type: string}
+                filters:
+                  type: array
+                  maxItems: 8
+                  items:
+                    type: object
+                    additionalProperties: false
+                    required: [column, op, value]
+                    properties:
+                      column: {type: string}
+                      op: {type: string, enum: [equals, not_equals, contains, starts_with, greater, less]}
+                      value: {type: string, maxLength: 256}
+                selector: {type: string, description: Give either selector or devices.}
+                devices:
+                  type: array
+                  maxItems: 10000
+                  items: {type: string}
+      responses:
+        '200':
+          description: One entry for each matched device
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      kind: {type: string}
+                      source:
+                        type: string
+                        enum: [stored, live, mixed]
+                        description: >-
+                          stored or live when all devices of the question have that source, else
+                          mixed. With no device, the source of the kind.
+                      notes:
+                        type: array
+                        description: What the rows do not hold. Left out when there is nothing to say.
+                        items: {type: string}
+                      columns: {type: array, items: {type: string}}
+                      asked_at: {type: string, format: date-time}
+                      summary:
+                        type: object
+                        properties:
+                          devices: {type: integer}
+                          with_rows: {type: integer}
+                          answered: {type: integer}
+                          partial: {type: integer}
+                          not_reached: {type: integer}
+                          not_available: {type: integer}
+                          no_data: {type: integer}
+                          failed: {type: integer}
+                          refused: {type: integer}
+                          unknown_ids: {type: integer, description: Ids of devices that named no device for this caller.}
+                          not_compared: {type: integer, description: Sum of not_compared of the devices.}
+                      devices:
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            device_id: {type: string}
+                            hostname: {type: string}
+                            tenant_id: {type: string}
+                            outcome:
+                              type: string
+                              enum: [answered, partial, not_reached, not_available, no_data, failed, refused]
+                            source: {type: string, enum: [stored, live]}
+                            observed_at: {type: string, format: date-time}
+                            last_seen: {type: string, format: date-time}
+                            reason: {type: string}
+                            not_compared: {type: integer, description: Rows left out because greater or less could not compare their value. Absent when 0.}
+                            rows:
+                              type: array
+                              items:
+                                type: object
+                                additionalProperties: {type: string}
+                  timestamp: {type: string, format: date-time}
+        '400':
+          description: INVALID_JSON, INVALID_TARGET, INVALID_QUESTION or INVALID_SELECTOR
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: SCRIPT_CANNOT_ASK, CALLER_CANNOT_ASK, NO_QUERY_ROLE, CROSS_TENANT or KIND_NOT_ALLOWED
+        '404':
+          description: A device is in a tenant the caller may not act on (STEWARD_NOT_FOUND)
+        '429':
+          description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
+        '500':
+          description: The roles of the account could not be read (STORE_ERROR), or the tenants of the devices could not be read or the question could not be answered (INTERNAL_ERROR)
+        '503':
+          description: AUDIT_UNAVAILABLE, QUERY_BUSY or SERVICE_UNAVAILABLE
+
+  /query/raw:
+    post:
+      summary: Answer a raw query about the fleet
+      description: >-
+        Takes one read-only SQL query and either a fleet selector or device ids. The query may
+        read the tables of the query sets of the caller's roles that allow raw queries, decided
+        for the tenant of each device. It is always live. People and agent accounts only. The
+        query limit of the caller's roles applies, and an audit record with the text is stored
+        before a device is asked. Requires osquery:execute with a presence tap. See the REST API
+        guide, "Questions about the fleet".
+      operationId: askFleetRawQuery
+      tags:
+        - Fleet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sql]
+              properties:
+                sql: {type: string, minLength: 1, maxLength: 8192, description: At most 8192 bytes of UTF-8.}
+                selector: {type: string, description: Give either selector or devices.}
+                devices:
+                  type: array
+                  maxItems: 10000
+                  items: {type: string}
+      responses:
+        '200':
+          $ref: '#/paths/~1query/post/responses/200'
+        '400':
+          description: INVALID_JSON, INVALID_TARGET, INVALID_SELECTOR or QUERY_REFUSED
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: SCRIPT_CANNOT_ASK, CALLER_CANNOT_ASK, NO_QUERY_ROLE, CROSS_TENANT or RAW_NOT_ALLOWED
+        '404':
+          description: A device is in a tenant the caller may not act on (STEWARD_NOT_FOUND)
+        '429':
+          description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
+        '500':
+          description: The roles of the account could not be read (STORE_ERROR), or the tenants of the devices could not be read or the question could not be answered (INTERNAL_ERROR)
+        '503':
+          description: AUDIT_UNAVAILABLE, QUERY_BUSY, QUERY_NOT_CHECKED or SERVICE_UNAVAILABLE
+
   /rbac/permissions:
     get:
       summary: List permissions
@@ -2884,6 +3121,77 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: The query set of the role was changed in between (VERSION_CONFLICT)
+        '503':
+          description: 'AUDIT_UNAVAILABLE: nothing was changed'
+
+  /rbac/roles/{id}/query-limit:
+    put:
+      summary: Set the query limit of a role
+      description: >-
+        Changes the query limit of a role and nothing else. Takes rbac:update-role with a
+        presence tap. Refused for automation callers.
+      operationId: setRoleQueryLimit
+      tags:
+        - RBAC
+      parameters:
+        - name: id
+          in: path
+          required: true
+          description: Role ID
+          schema:
+            type: string
+        - name: X-Justification
+          in: header
+          required: true
+          description: Why the change is made
+          schema:
+            type: string
+            minLength: 10
+            maxLength: 1000
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - query_limit
+              additionalProperties: false
+              properties:
+                query_limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 6000
+      responses:
+        '200':
+          description: The role has the limit
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                      query_limit:
+                        type: integer
+                  timestamp:
+                    type: string
+                    format: date-time
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          description: The query limit of the role was changed in between (QUERY_LIMIT_CONFLICT)
+        '503':
+          description: 'AUDIT_UNAVAILABLE: nothing was changed'
 
   /rbac/query-sets:
     get:
@@ -2945,7 +3253,7 @@ paths:
 
   /rbac/query-sets/kinds:
     get:
-      summary: List fact kinds and safe tables
+      summary: List fact kinds, safe tables and risky tables
       description: The catalogue from which a query set is built
       operationId: listQueryFactKinds
       tags:
@@ -2969,6 +3277,11 @@ paths:
                         type: array
                         items:
                           $ref: '#/components/schemas/QueryTable'
+                      risky_tables:
+                        type: array
+                        description: Risky tables. A query over one is refused on the platforms listed for it.
+                        items:
+                          $ref: '#/components/schemas/QueryRiskyTable'
                   timestamp:
                     type: string
                     format: date-time
@@ -5392,7 +5705,10 @@ paths:
             where there is one to name, a called workflow with no version that
             verifies or a script-run-* name; no ceremony is started)
         '503':
-          description: WEBAUTHN_NOT_CONFIGURED or the workflow engine is not available
+          description: >-
+            WEBAUTHN_NOT_CONFIGURED, WORKFLOW_REFERENCE_UNCHECKED (the publication of a called
+            version, which the message names, could not be checked; no ceremony is started) or
+            the workflow engine is not available
 
   /workflows/{id}/versions/{version}/publish/finish:
     post:
@@ -5470,6 +5786,10 @@ paths:
           description: VERSION_CHANGED, INVALID_ENVELOPE or WORKFLOW_REFERENCE_UNRESOLVED
         '429':
           description: THROTTLED
+        '503':
+          description: >-
+            WEBAUTHN_NOT_CONFIGURED, WORKFLOW_REFERENCE_UNCHECKED (as for begin) or the workflow
+            engine is not available
   /workflows/{id}/share:
     put:
       summary: Share a published workflow version with descendant tenants
@@ -5481,7 +5801,7 @@ paths:
         stored in the caller's tenant and its publication must verify there now. A
         version that calls other workflows must bind them in its publication, and each
         bound version must verify (409 WORKFLOW_NOT_SHAREABLE, 409
-        WORKFLOW_PUBLICATION_NOT_VERIFIED, or 503 when a bound version cannot be read): a
+        WORKFLOW_PUBLICATION_NOT_VERIFIED, or 503 when that could not be checked): a
         run calls each workflow at the version its publication binds, from the owner tenant.
         Audit action workflow.share under the owner tenant, recorded before the
         share record is written. A workflow named script-run-<id> is refused with 409
@@ -5841,8 +6161,8 @@ paths:
         '503':
           description: >-
             audit_failed (the change could not be audited; error says whether to reload the
-            trigger) or authorization_unavailable (the workflows the pinned version calls could
-            not be read). Also when tenant resolution or the permission check is not available.
+            trigger) or authorization_unavailable (the pinned version, or a workflow it calls,
+            could not be read). Also when tenant resolution or the permission check is not available.
           content:
             application/json:
               schema:
@@ -5873,8 +6193,10 @@ paths:
           schema: {type: string}
         - name: attention
           in: query
-          description: Only triggers with this marker; any matches a trigger with at least one
-          schema: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run, any]}
+          description: >-
+            Only triggers with this marker; any matches a trigger with at least one, and one with a
+            pinned_publication whose verifies is false
+          schema: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run, any]}
         - name: tags
           in: query
           description: Comma-separated list
@@ -6062,8 +6384,8 @@ paths:
         '503':
           description: >-
             audit_failed (the change could not be audited; error says whether to reload the
-            trigger) or authorization_unavailable (the workflows the pinned version calls could
-            not be read). Also when tenant resolution or the permission check is not available.
+            trigger) or authorization_unavailable (the pinned version, or a workflow it calls,
+            could not be read). Also when tenant resolution or the permission check is not available.
           content:
             application/json:
               schema:
@@ -6370,8 +6692,8 @@ paths:
         '503':
           description: >-
             audit_failed (the change could not be audited; error says whether to reload the
-            trigger) or authorization_unavailable (the workflows the pinned version calls could
-            not be read). Also when tenant resolution or the permission check is not available.
+            trigger) or authorization_unavailable (the pinned version, or a workflow it calls,
+            could not be read). Also when tenant resolution or the permission check is not available.
           content:
             application/json:
               schema:
@@ -7095,15 +7417,18 @@ components:
         attention:
           type: array
           readOnly: true
-          items: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run]}
-          description: What an administrator must look at; computed on read
+          items: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run]}
+          description: >-
+            What an administrator must look at; computed on read. A pinned version that cannot
+            be read, also one whose stored record no longer decodes, does not add cannot_run
         status_reason:
           type: string
           readOnly: true
           description: >-
             Computed on read. Why the trigger does not fire when status is error; on an active
             trigger, when and after how many failed starts error_handling stopped its schedule
-            (attention then has stopped)
+            (attention then has stopped), and, on the list and the read by ID, why a fire
+            finds no version to run (attention then has cannot_run); both when both hold
         last_fire:
           allOf:
             - $ref: '#/components/schemas/TriggerFireRecord'
@@ -7141,7 +7466,7 @@ components:
               readOnly: true
               description: >-
                 Publication state of the pinned version of an active trigger; absent for a
-                script's one-step workflow and a version that cannot be read
+                script's one-step workflow and a version that is not found or cannot be read
     TriggerFilter:
       type: object
       description: The filter the list applied, from its query parameters; an empty object when none
@@ -7154,7 +7479,7 @@ components:
           items: {type: string}
         created_after: {type: string, format: date-time}
         created_before: {type: string, format: date-time}
-        attention: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run, any]}
+        attention: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run, any]}
         limit: {type: integer}
         offset: {type: integer}
     TriggerScheduleConfig:
@@ -7347,7 +7672,8 @@ components:
           description: >-
             What the schedule does after a start that failed: pause and disable stop it on
             every node until the trigger is updated, claimed or enabled. Acts only on starts of
-            the schedule, not on webhook, SIEM and manual ones.
+            the schedule, not on webhook, SIEM and manual ones. A start refused with
+            authorization_unavailable does not stop it.
             notify is refused with notify_unsupported on every create and update; a trigger
             an earlier release stored with it is answered with continue, which is what it does.
             Empty in an answer when none was sent, which is the same as continue.
@@ -7362,7 +7688,8 @@ components:
           minimum: 0
           description: >-
             Failed starts of the schedule in a row that stop it, whatever on_error is; 0 or absent
-            sets no limit. Webhook, SIEM and manual starts do not count
+            sets no limit. Webhook, SIEM and manual starts, and starts refused with
+            authorization_unavailable, do not count
         current_consecutive_failures:
           type: integer
           readOnly: true
@@ -8146,6 +8473,8 @@ components:
         connected_at:
           type: string
           format: date-time
+          description: |
+            The zero time `0001-01-01T00:00:00Z` for a steward with `never_connected`.
         metrics:
           type: object
           additionalProperties: true
@@ -8153,6 +8482,14 @@ components:
           type: object
           additionalProperties: true
           nullable: true
+        dna_unreadable:
+          type: boolean
+          description: |
+            Present and true in the steward lists for a steward whose stored DNA the
+            answering node needs and cannot read. It needs it for a steward that is not
+            connected to it, or of which it holds no DNA. When only that DNA decides whether a selector matches the steward,
+            the steward is left out and reported in the `X-Stewards-Undecided` response
+            header, which lists at most 50 IDs.
         hidden:
           type: boolean
         tags:
@@ -8172,15 +8509,51 @@ components:
           type: string
         health_reasons:
           type: array
+          description: |
+            Why the steward is not healthy. A steward with `never_connected` has
+            one entry with the component `control_connection`: the reason it last
+            reported for its failed control connection, or `connection.unknown`
+            when it has reported none. The entry goes away with `never_connected`.
           items:
-            type: object
-            additionalProperties: true
+            $ref: '#/components/schemas/HealthReason'
+        never_connected:
+          $ref: '#/components/schemas/NeverConnected'
         tamper_codes:
           type: array
           items:
             type: string
         compliance:
           $ref: '#/components/schemas/StewardCompliance'
+    HealthReason:
+      type: object
+      properties:
+        component:
+          type: string
+        code:
+          type: string
+        message:
+          type: string
+    NeverConnected:
+      type: object
+      description: |
+        Present only for a steward that registered and has not opened its control
+        connection. It goes away when a controller node admits the connection.
+      required: [registered_at, waiting_seconds]
+      properties:
+        registered_at:
+          type: string
+          format: date-time
+        waiting_seconds:
+          type: integer
+          format: int64
+          minimum: 0
+          description: Seconds since `registered_at`, by the controller's clock.
+        last_attempt_at:
+          type: string
+          format: date-time
+          description: |
+            Time of the last recorded report of a failed connection attempt, by the
+            controller's clock. Absent when there is none.
     StewardCompliance:
       type: object
       description: |
@@ -8401,6 +8774,9 @@ components:
         query_set_id:
           type: string
           description: Query set of the role
+        query_limit:
+          type: integer
+          description: Questions one holder of the role may ask in a minute
 
     RoleRequest:
       type: object
@@ -8422,6 +8798,14 @@ components:
           description: >-
             Query set of the role. Omitted in a create it is minimal-technician;
             omitted in an update the set is kept.
+        query_limit:
+          type: integer
+          minimum: 0
+          maximum: 6000
+          description: >-
+            Questions one holder may ask in a minute. Omitted or 0 in a create it is 60.
+            An update does not change it: a value other than 0 or the stored one is refused
+            (INVALID_QUERY_LIMIT).
 
     QuerySet:
       type: object
@@ -8447,8 +8831,8 @@ components:
           type: boolean
           description: >-
             The set allows raw queries: a caller with the set may write one, a person or an
-            agent account alike. API keys and scripts may not. Stored now; the query
-            workspace that follows enforces it.
+            agent account alike. API keys and scripts may not. The value is stored; no
+            route uses it.
         version:
           type: integer
           format: int64
@@ -8508,6 +8892,7 @@ components:
           type: string
         source:
           type: string
+          enum: [stored, live, mixed]
         columns:
           type: array
           items:
@@ -8544,6 +8929,23 @@ components:
           type: array
           items:
             type: string
+
+    QueryRiskyTable:
+      type: object
+      properties:
+        name:
+          type: string
+        risks:
+          type: array
+          items:
+            type: object
+            properties:
+              platforms:
+                type: array
+                items:
+                  type: string
+              reason:
+                type: string
 
     PermissionCheckRequest:
       type: object

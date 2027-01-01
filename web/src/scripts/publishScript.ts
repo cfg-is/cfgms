@@ -11,7 +11,7 @@
  * validation and the hash: no hash and no tenant are sent. The checks here find a
  * missing value or a wrong file before anything is sent.
  */
-import { apiFetch } from '../api/client.ts'
+import { apiFetch, followsLostReplay } from '../api/client.ts'
 import { parseApiError } from '../workflow/workflowErrors.ts'
 import type { ScriptMetadata } from './useScripts.ts'
 
@@ -29,6 +29,8 @@ export const PUBLISH_CANCELLED_TEXT =
 export const PUBLISH_NO_ANSWER_TEXT =
   'No clear answer arrived, so whether the version was published is unknown. Publish the same version again to settle it.'
 export const PUBLISH_AGAIN_TEXT = 'Press Publish to publish the same version again.'
+export const PUBLISH_EARLIER_ATTEMPT_TEXT =
+  'An earlier attempt may have stored the version. Publish the same version again to settle it.'
 export const PUBLISH_OTHER_ACCOUNT_TEXT =
   'You are signed in with another account or tenant now. Reload the page and publish again. Nothing was sent.'
 
@@ -450,8 +452,6 @@ export interface PublishResult {
 
 export type PublishOutcome =
   | { kind: 'published'; result: PublishResult }
-  /** The tap was cancelled or failed: this request published nothing. */
-  | { kind: 'cancelled' }
   /** unsettled: the library may hold the version now; the same publish again settles it. */
   | { kind: 'failed'; message: string; unsettled: boolean }
 
@@ -477,8 +477,21 @@ function failed(message: string, unsettled = false): PublishOutcome {
   return { kind: 'failed', message, unsettled }
 }
 
-/** Sends the frozen body; apiFetch and the step-up modal take the passkey tap. */
-export async function sendPublish(publication: Publication): Promise<PublishOutcome> {
+/* This attempt published nothing; whether an earlier one of the same body did can still be open. */
+function refused(message: string, earlierUnsettled: boolean): PublishOutcome {
+  if (!earlierUnsettled) return failed(message)
+  return failed(`${endSentence(message)} ${PUBLISH_EARLIER_ATTEMPT_TEXT}`, true)
+}
+
+function endSentence(text: string): string {
+  return /[.!?]$/.test(text) ? text : `${text}.`
+}
+
+/**
+ * Sends the frozen body; apiFetch and the step-up modal take the passkey tap.
+ * earlierUnsettled: the last attempt with this body ended unsettled.
+ */
+export async function sendPublish(publication: Publication, earlierUnsettled = false): Promise<PublishOutcome> {
   const { input, body } = publication
   let response: Response
   try {
@@ -490,7 +503,7 @@ export async function sendPublish(publication: Publication): Promise<PublishOutc
   } catch {
     return failed(PUBLISH_NO_ANSWER_TEXT, true)
   }
-  if (response.status === 401) return { kind: 'cancelled' }
+  if (response.status === 401) return refused(PUBLISH_CANCELLED_TEXT, earlierUnsettled)
   const answer: unknown = await response.json().catch(() => null)
   if (response.ok) {
     const result = parseResult(answer, input.metadata)
@@ -499,10 +512,13 @@ export async function sendPublish(publication: Publication): Promise<PublishOutc
   const error = parseApiError(response.status, answer)
   if (error.code === 'PUBLISH_INCOMPLETE' || error.code === 'PUBLISH_OUTCOME_UNKNOWN') {
     const said = error.message === '' ? error.code : error.message
-    return failed(`${said}${/[.!?]$/.test(said) ? '' : '.'} ${PUBLISH_AGAIN_TEXT}`, true)
+    return failed(`${endSentence(said)} ${PUBLISH_AGAIN_TEXT}`, true)
   }
   if (response.status >= 500 && error.code === '') return failed(PUBLISH_NO_ANSWER_TEXT, true)
-  return failed(error.message === '' ? `Publish failed — ${response.status}` : error.message)
+  const said = error.message === '' ? `Publish failed — ${response.status}` : error.message
+  // The library that answered holds another version than this body, so no attempt with this body stored it there.
+  if (error.code === 'VERSION_EXISTS') return failed(said)
+  return refused(said, earlierUnsettled || followsLostReplay(response))
 }
 
 /*

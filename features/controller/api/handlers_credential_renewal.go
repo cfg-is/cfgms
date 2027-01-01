@@ -329,6 +329,45 @@ func (s *Server) issueRenewedCertificate(
 	return newCert, nil
 }
 
+// mayRenewForAccount reports whether the account that the presented certificate is bound to
+// may get a new one from this caller. On false the response has been written.
+func (s *Server) mayRenewForAccount(w http.ResponseWriter, r *http.Request, certSerial string) bool {
+	// The bound account is derived exclusively from the presented certificate's
+	// serial. No account is ever selectable or nameable in the request (enforced
+	// below by DisallowUnknownFields); this early check also refuses the
+	// bootstrap-fallback case — a certificate with no account binding — before any
+	// CSR parsing happens.
+	acct, err := s.getAccountByCertSerial(r.Context(), certSerial)
+	if err != nil {
+		s.logger.Error("Failed to look up account bound to presented certificate",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
+		return false
+	}
+	if acct == nil {
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"No account is bound to the presented certificate; renewal is not permitted", "NO_ACCOUNT_BINDING")
+		return false
+	}
+
+	// Issue #4334: renewal is scoped exclusively to the account resolved from the
+	// presented certificate's own serial — there is no separate caller-supplied
+	// target, so this is the fail-closed contract itself (Issue #4316): an unset
+	// scope, or a scope that somehow disagrees with the resolved account's own
+	// tenant, must be refused rather than silently treated as self-consistent.
+	// Reaching this handler at all (credential-renewal carries no requirePermission
+	// gate) does not by itself prove a valid caller scope was established.
+	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	if access := s.tenantAccessForScope(r.Context(), scope, acct.TenantID, "POST /api/v1/credential-renewal"); access != tenantAuthAllowed {
+		if !s.writeTenantCrossingIfNeeded(w, access, acct.TenantID) {
+			s.writeErrorResponse(w, http.StatusForbidden,
+				"No account is bound to the presented certificate; renewal is not permitted", "NO_ACCOUNT_BINDING")
+		}
+		return false
+	}
+	return !s.refuseClusterNodeName(r.Context(), w, acct.Username)
+}
+
 // handleRenewCredential handles POST /api/v1/credential-renewal. Registered on the
 // authenticated api subrouter (routes_credential_renewal.go): authenticationMiddleware
 // has already run, so a Principal in context means the caller authenticated somehow —
@@ -371,37 +410,7 @@ func (s *Server) handleRenewCredential(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The bound account is derived exclusively from the presented certificate's
-	// serial. No account is ever selectable or nameable in the request (enforced
-	// below by DisallowUnknownFields); this early check also refuses the
-	// bootstrap-fallback case — a certificate with no account binding — before any
-	// CSR parsing happens.
-	acct, err := s.getAccountByCertSerial(r.Context(), principal.CertSerial)
-	if err != nil {
-		s.logger.Error("Failed to look up account bound to presented certificate",
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
-		return
-	}
-	if acct == nil {
-		s.writeErrorResponse(w, http.StatusForbidden,
-			"No account is bound to the presented certificate; renewal is not permitted", "NO_ACCOUNT_BINDING")
-		return
-	}
-
-	// Issue #4334: renewal is scoped exclusively to the account resolved from the
-	// presented certificate's own serial — there is no separate caller-supplied
-	// target, so this is the fail-closed contract itself (Issue #4316): an unset
-	// scope, or a scope that somehow disagrees with the resolved account's own
-	// tenant, must be refused rather than silently treated as self-consistent.
-	// Reaching this handler at all (credential-renewal carries no requirePermission
-	// gate) does not by itself prove a valid caller scope was established.
-	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if access := s.tenantAccessForScope(r.Context(), scope, acct.TenantID, "POST /api/v1/credential-renewal"); access != tenantAuthAllowed {
-		if !s.writeTenantCrossingIfNeeded(w, access, acct.TenantID) {
-			s.writeErrorResponse(w, http.StatusForbidden,
-				"No account is bound to the presented certificate; renewal is not permitted", "NO_ACCOUNT_BINDING")
-		}
+	if !s.mayRenewForAccount(w, r, principal.CertSerial) {
 		return
 	}
 

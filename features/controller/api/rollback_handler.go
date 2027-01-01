@@ -24,6 +24,10 @@ import (
 // into handlers that are not *Server.
 type tenantSubtreeFunc func(ctx context.Context, callerTenant, resourceTenant string) bool
 
+// stewardTenantLookupFunc returns the tenant that owns a steward, "" when the steward is not
+// known, and an error when its tenant cannot be read.
+type stewardTenantLookupFunc func(ctx context.Context, stewardID string) (string, error)
+
 // tenantScopeDecision is the tenant decision for handlers that are not *Server
 // (RollbackHandler): it delegates to access — the server's tenantAccessForScope,
 // injected at construction — so the decision, ADR-025 crossing included, is the
@@ -67,26 +71,34 @@ func callerTenantScope(r *http.Request) ctxkeys.TenantScope {
 // for every tenant-scoped caller (Issue #4340) — except for a root caller subject
 // to the ADR-025 crossing boundary, which the manager would admit: with no owner
 // established no crossing can be evaluated, so that caller is refused here
-// (Issue #4665).
-func (h *RollbackHandler) targetTenantAccess(r *http.Request, targetID, route string) (tenantAuthDecision, string) {
+// (Issue #4665). A lookup that fails is an error, never an unknown target.
+func (h *RollbackHandler) targetTenantAccess(r *http.Request, targetID, route string) (tenantAuthDecision, string, error) {
 	if h.stewardTenantLookup == nil {
-		return tenantAuthAllowed, ""
+		return tenantAuthAllowed, "", nil
 	}
-	resolvedTenant := h.stewardTenantLookup(targetID)
+	resolvedTenant, err := h.stewardTenantLookup(r.Context(), targetID)
+	if err != nil {
+		return tenantAuthDenied, "", err
+	}
 	if resolvedTenant == "" {
 		if principal, _ := r.Context().Value(principalContextKey).(*Principal); subjectToTenantCrossingBoundary(principal) && callerTenantScope(r).IsRoot() { //architecture:allow-root-scope -- refuses, not grants: an unresolved target for a boundary-subject root
-			return tenantAuthDenied, ""
+			return tenantAuthDenied, "", nil
 		}
-		return tenantAuthAllowed, ""
+		return tenantAuthAllowed, "", nil
 	}
-	return tenantScopeDecision(r.Context(), h.tenantAccess, h.tenantSubtree, callerTenantScope(r), resolvedTenant, route), resolvedTenant
+	return tenantScopeDecision(r.Context(), h.tenantAccess, h.tenantSubtree, callerTenantScope(r), resolvedTenant, route), resolvedTenant, nil
 }
 
 // refuseTarget answers a refused targetTenantAccess decision: the ADR-025 crossing
-// challenge when only a crossing is missing, deny otherwise. It reports whether
-// the target was refused.
+// challenge when only a crossing is missing, deny otherwise. When the tenant of the
+// target cannot be read it answers 500, whoever asks. It reports whether the target was
+// refused.
 func (h *RollbackHandler) refuseTarget(w http.ResponseWriter, r *http.Request, targetID, route string, deny func()) bool {
-	decision, tenant := h.targetTenantAccess(r, targetID, route)
+	decision, tenant, err := h.targetTenantAccess(r, targetID, route)
+	if err != nil {
+		h.sendTargetLookupError(w)
+		return true
+	}
 	switch decision {
 	case tenantAuthAllowed:
 		return false
@@ -106,7 +118,7 @@ func (h *RollbackHandler) refuseTarget(w http.ResponseWriter, r *http.Request, t
 type RollbackHandler struct {
 	rollbackManager     rollback.RollbackManager
 	PrincipalExtractor  func(r *http.Request) *Principal
-	stewardTenantLookup func(stewardID string) string
+	stewardTenantLookup stewardTenantLookupFunc
 	// tenantAccess is the server's tenant decision (Server.tenantAccessForScope),
 	// set by the server when it wires the handler (Issue #4665).
 	tenantAccess tenantAccessFunc
@@ -146,7 +158,7 @@ type executeRollbackRequest struct {
 func NewRollbackHandler(
 	rollbackManager rollback.RollbackManager,
 	principalExtractor func(*http.Request) *Principal,
-	stewardTenantLookup func(stewardID string) string,
+	stewardTenantLookup stewardTenantLookupFunc,
 	auditManager *audit.Manager,
 	tenantSubtree tenantSubtreeFunc,
 ) *RollbackHandler {
@@ -223,6 +235,30 @@ func (h *RollbackHandler) PreviewRollback(w http.ResponseWriter, r *http.Request
 	})
 }
 
+// refuseExecuteOutside refuses an execute whose target belongs to a tenant outside scopeTenant
+// and its descendants. The tenant of the target is what the server looks up, else, for a
+// handler without that lookup, the one the caller named; an unknown one is left to the manager,
+// and one that cannot be read is answered with 500. It reports whether it refused.
+func (h *RollbackHandler) refuseExecuteOutside(w http.ResponseWriter, r *http.Request, req *executeRollbackRequest, scopeTenant string) bool {
+	tenant := req.StewardTenantPath
+	if h.stewardTenantLookup != nil {
+		var err error
+		if tenant, err = h.stewardTenantLookup(r.Context(), req.TargetID); err != nil {
+			h.sendTargetLookupError(w)
+			return true
+		}
+	}
+	if tenant == "" || tenant == scopeTenant ||
+		(h.tenantSubtree != nil && h.tenantSubtree(r.Context(), scopeTenant, tenant)) {
+		return false
+	}
+	h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{
+		"code":    "CROSS_TENANT_ROLLBACK",
+		"message": "target version belongs to a different tenant",
+	})
+	return true
+}
+
 // ExecuteRollback executes a rollback operation
 // POST /api/v1/rollback/execute
 func (h *RollbackHandler) ExecuteRollback(w http.ResponseWriter, r *http.Request) {
@@ -267,24 +303,8 @@ func (h *RollbackHandler) ExecuteRollback(w http.ResponseWriter, r *http.Request
 		}) {
 			return
 		}
-	} else {
-		var resolvedTenant string
-		if h.stewardTenantLookup != nil {
-			resolvedTenant = h.stewardTenantLookup(req.TargetID)
-		} else {
-			resolvedTenant = req.StewardTenantPath
-		}
-		if resolvedTenant != "" {
-			sameOrChild := resolvedTenant == scopeTenant ||
-				(h.tenantSubtree != nil && h.tenantSubtree(ctx, scopeTenant, resolvedTenant))
-			if !sameOrChild {
-				h.sendJSON(w, http.StatusBadRequest, map[string]interface{}{
-					"code":    "CROSS_TENANT_ROLLBACK",
-					"message": "target version belongs to a different tenant",
-				})
-				return
-			}
-		}
+	} else if h.refuseExecuteOutside(w, r, &req, scopeTenant) {
+		return
 	}
 
 	// Execute rollback
@@ -522,6 +542,10 @@ func (h *RollbackHandler) sendJSON(w http.ResponseWriter, status int, data inter
 	if err := json.NewEncoder(w).Encode(data); err != nil {
 		h.logger.Error("Failed to encode rollback response", "status", status, "error", err)
 	}
+}
+
+func (h *RollbackHandler) sendTargetLookupError(w http.ResponseWriter) {
+	h.sendError(w, http.StatusInternalServerError, rollback.ErrRollbackTenantUnreadable.Message)
 }
 
 func (h *RollbackHandler) sendError(w http.ResponseWriter, status int, message string) {

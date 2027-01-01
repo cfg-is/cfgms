@@ -933,6 +933,7 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 		"operation", "registration_complete",
 		"steward_id", transportCl.GetStewardID(),
 		"tenant_id", transportCl.GetTenantID())
+	reportRetiredConfigKeys(transportCl, logger)
 
 	logger.Info("Running in gRPC controller-connected mode",
 		"operation", "steward_mode",
@@ -954,14 +955,13 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 	// publish here runs after config apply and would delta-clobber the module
 	// DNA (cluster:*, vm:*) the config-apply publish just sent (#2520).
 	if pubErr := transportCl.PublishCurrentDNA(runCtx); pubErr != nil {
-		// DNA subsystem stays degraded; the refresh loop retries on each tick.
+		// DNA subsystem stays degraded; the end of the next convergence run retries.
 		logger.Warn("Initial DNA publish failed; controller selectors may match no stewards until the next convergence-driven publish",
 			"error", logging.SanitizeLogValue(pubErr.Error()))
 	} else {
 		subsysState.markHealthy("dna")
 		logger.Info("Initial DNA snapshot published")
 	}
-
 	// Check for launcher-written upgrade flag files and emit lifecycle events.
 	// Must run before the heartbeat loop so the controller learns commit/rollback
 	// status on the first heartbeat after a restart. (Issue #1943)
@@ -972,12 +972,10 @@ func runControllerConnected(ctx context.Context, regToken string, facts startupF
 	// converge_interval from it and resets the ticker accordingly.
 	// sync_config commands from the controller also trigger immediate
 	// convergence as an out-of-band optimization on top of the schedule.
+	// With the loop starts the fact sender, which reads the facts of the device after
+	// each run, and when the background read ends that the publish above has started:
+	// the snapshot published there can lack its facts.
 	transportCl.StartConvergenceLoop(runCtx)
-
-	// Start periodic DNA refresh loop. Re-collects system attributes on
-	// the configured interval and publishes delta updates so the controller
-	// fleet view stays current without requiring a full reconnect. (Issue #1915)
-	transportCl.StartDNARefreshLoop(runCtx)
 
 	// Keep the client certificate current for as long as the process runs:
 	// renew inside the renewal window and re-dial on this same client.
@@ -1279,7 +1277,7 @@ already be in this host's system trust store):
 
 // buildUninstallCommand builds the `cfgms-steward uninstall` subcommand.
 func buildUninstallCommand() *cobra.Command {
-	var purge bool
+	var purge, all bool
 
 	cmd := &cobra.Command{
 		Use:   "uninstall",
@@ -1289,13 +1287,21 @@ definition from the OS service manager. With --purge the installed binary and
 the registration token file are also deleted. A plain uninstall keeps the token
 file so a reinstall (for example after image preparation) can register again.
 
+With --purge --all the agent is removed completely: program and module folders, staging and temporary files,
+the certificates, device keys and secrets, the controller CA file, logs, the
+service account, the event log source and the installer registration. The device
+must enroll again to be managed. On a host that also runs a controller, only the
+steward's own files go. What modules configured on the device stays. The cfg CLI and its files are never touched. On Windows,
+run a copy of the binary from a folder outside the install folder.
+
 Requires elevated privileges (Administrator on Windows, root on Linux/macOS).`,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runUninstall(purge)
+			return runUninstall(purge, all)
 		},
 	}
 
 	cmd.Flags().BoolVar(&purge, "purge", false, "Also remove the installed binary and the registration token file")
+	cmd.Flags().BoolVar(&all, "all", false, "With --purge: remove everything, including the device identity (the device must enroll again)")
 
 	return cmd
 }
@@ -1355,7 +1361,10 @@ func installWithToken(regToken, controllerURL, caCertPath, fingerprint string) e
 }
 
 // runUninstall performs the uninstall operation for the current platform.
-func runUninstall(purge bool) error {
+func runUninstall(purge, all bool) error {
+	if all && !purge {
+		return fmt.Errorf("--all requires --purge")
+	}
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to determine executable path: %w", err)
@@ -1369,40 +1378,98 @@ func runUninstall(purge bool) error {
 			"  Linux/macOS: re-run with sudo")
 	}
 
+	if all {
+		return runFullRemoval(exe, mgr)
+	}
 	return mgr.Uninstall(purge)
 }
 
-// runStatus prints the current service state without requiring elevated privileges.
+// runStatus prints the current service state. It runs without elevated privileges
+// and names each value that needs them.
 func runStatus() error {
 	exe, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to determine executable path: %w", err)
 	}
 
-	mgr := service.New(exe)
-	status, err := mgr.Status()
+	status, err := service.New(exe).Status()
 	if err != nil {
 		return fmt.Errorf("failed to query service status: %w", err)
 	}
-
-	fmt.Printf("CFGMS Steward %s\n\n", version.Short())
-	fmt.Printf("  Service name:  %s\n", status.ServiceName)
-	fmt.Printf("  Install path:  %s\n", status.InstallPath)
-	fmt.Printf("  Controller:    %s\n", controllerURLOrUnknown())
-	fmt.Printf("  Root CA:       %s\n", bakedRootStatusLine())
-
-	if !status.Installed {
-		fmt.Printf("  Status:        not installed\n")
-		fmt.Printf("\n  To install: cfgms-steward install --regtoken-file PATH\n")
-		return nil
-	}
-
-	state := "stopped"
-	if status.Running {
-		state = "running"
-	}
-	fmt.Printf("  Status:        %s\n", state)
+	printStatus(os.Stdout, status, platformCACertPath())
 	return nil
+}
+
+// printStatus writes the status output for status and the controller CA file at
+// caPath to out.
+func printStatus(out io.Writer, status *service.ServiceStatus, caPath string) {
+	text := fmt.Sprintf("CFGMS Steward %s\n\n", version.Short()) +
+		fmt.Sprintf("  Service name:  %s\n", status.ServiceName) +
+		fmt.Sprintf("  Install path:  %s\n", status.InstallPath) +
+		fmt.Sprintf("  Controller:    %s\n", controllerStatusLine(status)) +
+		fmt.Sprintf("  Controller CA: %s\n", controllerCAStatusLine(caPath)) +
+		fmt.Sprintf("  Root CA:       %s\n", bakedRootStatusLine()) +
+		fmt.Sprintf("  Status:        %s\n", serviceStateLine(status))
+	if !status.Installed && status.InstalledErr == nil {
+		text += "\n  To install: cfgms-steward install --regtoken-file PATH\n"
+	}
+	_, _ = io.WriteString(out, text)
+}
+
+// controllerStatusLine renders the controller address with its source. The address
+// in the service definition wins over the built-in one, as in resolveTrustSource.
+func controllerStatusLine(status *service.ServiceStatus) string {
+	switch {
+	case status.ControllerURLErr != nil:
+		return cannotBeRead(status.ControllerURLErr)
+	case status.ControllerURL != "":
+		return status.ControllerURL + " (installed service)"
+	case ControllerURL != "":
+		return ControllerURL + " (built into the binary)"
+	default:
+		return "(not set: no --controller-url in an installed service, and no address built into the binary)"
+	}
+}
+
+// controllerCAStatusLine renders the path and SHA-256 fingerprint of the
+// controller CA certificate at path, or "none" when there is no file.
+func controllerCAStatusLine(path string) string {
+	data, err := os.ReadFile(path) //#nosec G304 -- the fixed controller CA path of this platform
+	if errors.Is(err, os.ErrNotExist) {
+		return "none"
+	}
+	if err != nil {
+		return cannotBeRead(err)
+	}
+	fingerprint, err := computeCAPEMFingerprint(string(data))
+	if err != nil {
+		return fmt.Sprintf("%s (not a usable CA certificate file: %v)", path, err)
+	}
+	return fmt.Sprintf("%s (SHA-256 %s)", path, fingerprint)
+}
+
+// serviceStateLine renders whether the service is installed and runs.
+func serviceStateLine(status *service.ServiceStatus) string {
+	switch {
+	case status.InstalledErr != nil:
+		return cannotBeRead(status.InstalledErr)
+	case !status.Installed:
+		return "not installed"
+	case status.RunningErr != nil:
+		return "installed; whether it runs " + cannotBeRead(status.RunningErr)
+	case status.Running:
+		return "running"
+	default:
+		return "stopped"
+	}
+}
+
+// cannotBeRead renders a value that exists or may exist but could not be read.
+func cannotBeRead(err error) string {
+	if errors.Is(err, os.ErrPermission) {
+		return fmt.Sprintf("cannot be read, root or Administrator is needed (%v)", err)
+	}
+	return fmt.Sprintf("cannot be read (%v)", err)
 }
 
 // controllerURLOrUnknown returns the compile-time controller URL or a
@@ -2250,19 +2317,17 @@ func connectPersistedRegistration(
 	logger logging.Logger,
 ) (*client.TransportClient, error) {
 	// Optionally load the local steward config to apply custom replay window,
-	// params-size limits, upgrade policy, and DNA refresh interval.
+	// params-size limits and upgrade policy.
 	// If no config file is found (the common case when the steward is purely
 	// controller-managed), defaults apply.
 	var commandReplayWindow time.Duration
 	var commandMaxParamsBytes int
 	var scriptSigning stewardconfig.ScriptSigningConfig
 	var upgradeAllowDowngrade bool
-	var dnaRefreshInterval time.Duration
 	commandReplayWindow = runtimeCfg.Steward.SignedCommandReplayWindow
 	commandMaxParamsBytes = runtimeCfg.Steward.SignedCommandMaxParamsBytes
 	scriptSigning = runtimeCfg.Steward.ScriptSigning
 	upgradeAllowDowngrade = runtimeCfg.Steward.Upgrade.AllowDowngrade
-	dnaRefreshInterval = stewardconfig.GetDNARefreshInterval(runtimeCfg)
 	observeSweepN := stewardconfig.GetObserveSweepN(runtimeCfg)
 
 	// Build cert.Manager and SecretStore for on-demand TLS cert loading and
@@ -2294,7 +2359,6 @@ func connectPersistedRegistration(
 		HostAttributes:                  hostAttributes,
 		UpgradeAllowDowngrade:           upgradeAllowDowngrade,
 		UpgradePublisherTrustStore:      buildTestPublisherTrustStore(logger),
-		DNARefreshInterval:              dnaRefreshInterval,
 		DNACollector:                    dnaAdapter,
 		ObserveSweepN:                   observeSweepN,
 		ObserveModuleLoader: newObserveModuleLoader(
@@ -2723,7 +2787,6 @@ func (d storedIdentityDialer) applyRuntimeConfig(cfg *client.TransportConfig, id
 	cfg.ModuleTrustAdditionalPublishers = st.ModuleTrust.AdditionalPublishers
 	cfg.UpgradeAllowDowngrade = st.Upgrade.AllowDowngrade
 	cfg.UpgradePublisherTrustStore = buildTestPublisherTrustStore(d.logger)
-	cfg.DNARefreshInterval = stewardconfig.GetDNARefreshInterval(d.runtimeCfg)
 	cfg.ObserveSweepN = stewardconfig.GetObserveSweepN(d.runtimeCfg)
 	cfg.ObserveModuleLoader = newObserveModuleLoader(id.StewardID, d.secretStore, st.ModuleTrust.Mode, st.ModuleTrust.AdditionalPublishers, d.logger)
 }
@@ -3734,8 +3797,18 @@ func (a *dnaCollectorAdapter) stop() {
 	a.collector.Stop()
 }
 
+// BackgroundRuns reports on the collector's background runs (dna.Collector.BackgroundRuns).
+func (a *dnaCollectorAdapter) BackgroundRuns() (ended uint64, running bool, next <-chan struct{}) {
+	return a.collector.BackgroundRuns()
+}
+
+// StartBackgroundRun starts a background run that is due (dna.Collector.StartBackgroundRun).
+func (a *dnaCollectorAdapter) StartBackgroundRun(scheduled time.Time) {
+	a.collector.StartBackgroundRun(scheduled)
+}
+
 // setModuleDNASource wires the module DNA producer after construction. Thread-safe:
-// the DNA refresh loop may be reading modules concurrently. Called once, right after
+// the fact sender may be reading modules concurrently. Called once, right after
 // InitializeConfigExecutor succeeds, at both registration and reconnect call sites
 // (Issue #2435).
 func (a *dnaCollectorAdapter) setModuleDNASource(src moduleDNASource) {

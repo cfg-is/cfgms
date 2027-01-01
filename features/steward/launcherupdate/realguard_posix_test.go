@@ -35,6 +35,16 @@ func init() {
 	}
 }
 
+// writeServiceFile writes a throwaway service's unit file or plist, mode 0644
+// whatever the umask, as the service managers require.
+func writeServiceFile(path string, data []byte) error {
+	// #nosec G306 -- the service manager needs a readable file.
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		return err
+	}
+	return os.Chmod(path, 0o644) // #nosec G302 -- see above
+}
+
 // logMechanismOnFailure logs the OS service manager's view of the unit or
 // label name (realMechanismReport) when the test failed. Unit and job
 // cleanups call it first, while the unit still exists.

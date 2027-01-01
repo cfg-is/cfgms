@@ -48,7 +48,8 @@ const (
 	// record kept, the content changed under it).
 	PublicationReasonNotVerified = "not_verified"
 	// PublicationReasonUnavailable: whether it verifies could not be checked now (a
-	// record or store read failed).
+	// record or store read failed, or it could not be decided whether the signing
+	// credential is permitted).
 	PublicationReasonUnavailable = "unavailable"
 	// PublicationReasonPinnedContentChanged: a trigger's pinned version verifies, but it
 	// is not the content the trigger pinned: it was changed and published again since.

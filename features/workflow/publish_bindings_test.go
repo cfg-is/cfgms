@@ -12,14 +12,13 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 const bindingsTenant = "tenant-a"
 
 func bindingsLibrary(t *testing.T) *script.TenantScriptRepository {
 	t.Helper()
-	repo, err := script.NewTenantScriptRepository(pkgtesting.SetupTestStorage(t).GetConfigStore())
+	repo, err := script.NewTenantScriptRepository(openTestConfigStore(t))
 	require.NoError(t, err)
 	return repo
 }
