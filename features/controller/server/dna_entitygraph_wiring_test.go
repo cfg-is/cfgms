@@ -59,20 +59,28 @@ import (
 
 // ─── test doubles: mTLS peer context ───────────────────────────────────────
 
-// newWiringTestCA creates a fresh CA backed by in-memory key material, using the
-// real pkg/cert provider (no mocking of certificate logic).
+// newWiringTestCA returns the CA behind the peer contexts that tests build without a
+// connection, made by the real pkg/cert provider. It is built once; tests only issue
+// client certificates from it.
 func newWiringTestCA(t *testing.T) *cfgcert.CA {
 	t.Helper()
+	ca, err := sharedWiringCA()
+	require.NoError(t, err)
+	return ca
+}
+
+var sharedWiringCA = sync.OnceValues(func() (*cfgcert.CA, error) {
 	ca, err := cfgcert.NewCA(&cfgcert.CAConfig{
 		Organization: "CFGMS DNA Wiring Test",
 		Country:      "US",
 		ValidityDays: 1,
 		KeySize:      2048,
 	})
-	require.NoError(t, err)
-	require.NoError(t, ca.Initialize(nil))
-	return ca
-}
+	if err != nil {
+		return nil, err
+	}
+	return ca, ca.Initialize(nil)
+})
 
 // wiringPeerContext generates a real client certificate from ca with cn as its
 // Common Name and returns a context carrying it as the gRPC mTLS peer, exactly
