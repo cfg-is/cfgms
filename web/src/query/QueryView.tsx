@@ -5,7 +5,7 @@
  * Fleet query page (Issue #6542) — the /query route, built to
  * docs/design/mockups/fleet-query.html. The person picks a fact kind, adds
  * filters, names the devices and asks. The controller answers from stored facts
- * or from the connected devices, by the kind. An account that may send raw
+ * or from the connected devices, by the kind and the platform. An account that may send raw
  * queries can write one in SQL in place of the kind and the filters. An answer can
  * be narrowed: the next question goes to the ids of its devices that have rows.
  *
@@ -47,6 +47,13 @@ const operatorLabels = new Map([
 const sourceLabels = new Map([
   ['stored', 'Stored facts'],
   ['live', 'Live'],
+  ['mixed', 'Live and stored facts'],
+])
+
+const sourceHints = new Map([
+  ['stored', 'Answered from stored facts.'],
+  ['live', 'Answered live by the connected devices.'],
+  ['mixed', 'Answered live or from stored facts, by platform.'],
 ])
 
 /** The devices listed under the table. An 'answered' one is listed when it has no rows. */
@@ -101,6 +108,7 @@ const queryStyles = `
 .fq-group li{display:flex;flex-wrap:wrap;gap:4px 14px;padding:6px 0;font-size:12.5px;color:var(--text-secondary);overflow-wrap:anywhere;}
 .fq-group li + li{border-top:1px solid var(--border);}
 .fq-pad{padding:10px 16px;}
+.fq-note{margin:0;padding:0 16px 10px;overflow-wrap:anywhere;}
 @media (max-width:780px){
   .fq-filter{grid-template-columns:1fr;}
   .fq-form .fq-kind{max-width:none;}
@@ -149,12 +157,13 @@ function detail(device: DeviceAnswer, askedAt: string): string {
 }
 
 /** One group of devices under the table, with a bounded number in the page at a time. */
-function Group({ title, tone, devices, askedAt, showTenant }: {
+function Group({ title, tone, devices, askedAt, showTenant, showSource }: {
   title: string
   tone: string
   devices: DeviceAnswer[]
   askedAt: string
   showTenant: boolean
+  showSource: boolean
 }) {
   const [limit, setLimit] = useState(rowStep)
   return (
@@ -168,6 +177,7 @@ function Group({ title, tone, devices, askedAt, showTenant }: {
         {devices.slice(0, limit).map((device, i) => (
           <li key={i}>
             <Device device={device} showTenant={showTenant} />
+            {showSource && <span>{device.source || '—'}</span>}
             <span>{detail(device, askedAt)}</span>
           </li>
         ))}
@@ -193,6 +203,7 @@ function ShowMore({ shown, total, what, more }: { shown: number; total: number; 
 
 function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolean }) {
   const [limit, setLimit] = useState(rowStep)
+  const mixed = answer.source === 'mixed'
   const rows = answer.devices.flatMap((device) => device.rows.map((row) => ({ device, row })))
 
   return (
@@ -216,6 +227,7 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
                 <tr key={i}>
                   <td>
                     <Device device={device} showTenant={showTenant} />
+                    {mixed && <span className="pill neutral">{device.source || '—'}</span>}
                     {device.outcome === 'partial' && <span className="pill warn">partial</span>}
                   </td>
                   <td className="fq-age">{age(device.observedAt, answer.askedAt)}</td>
@@ -242,6 +254,8 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
             devices={devices}
             askedAt={answer.askedAt}
             showTenant={showTenant}
+            // These groups have facts of a device, so a mixed answer says where they are from.
+            showSource={mixed && (outcome === 'answered' || outcome === 'partial')}
           />
         )
       })}
@@ -306,8 +320,7 @@ function KindFields({ kinds, kind, operators, filters, onKind, onFilters }: {
           ))}
         </select>
         <span className="fq-hint">
-          {kind.description}{' '}
-          {kind.source === 'live' ? 'Answered live by the connected devices.' : 'Answered from stored facts.'}
+          {kind.description} {sourceHints.get(kind.source)}
         </span>
       </div>
 
@@ -441,7 +454,7 @@ export default function QueryView() {
         <h1>Fleet query</h1>
         <p>
           Ask a question about the fleet. The controller answers from the facts it holds or asks the connected
-          devices, by the kind of fact. Each question needs your passkey and is audited.
+          devices, by the kind of fact and the platform of the device. Each question needs your passkey and is audited.
         </p>
       </div>
 
@@ -567,6 +580,11 @@ export default function QueryView() {
           </div>
           {state.phase === 'done' && (
             <>
+              {state.answer.notes.map((note, i) => (
+                <p className="fq-hint fq-note" key={i}>
+                  {note}
+                </p>
+              ))}
               {state.answer.devices.length === 0 && (
                 <div className="notice">
                   <h3>No devices matched</h3>

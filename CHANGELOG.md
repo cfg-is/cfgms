@@ -143,6 +143,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   When the other node cannot be asked, the device has the outcome `failed` with that reason.
   The reason text of `not_reached` is now "no connection of the device for live questions was
   found".
+- The fact kind `software` is answered for Windows devices (Issue #6542). `POST /api/v1/query`,
+  `cfg query software` and the web page `/query` read their installed programs from the DNA that
+  the controller holds, without contacting them. Linux and macOS devices are asked live. The
+  Windows list holds the programs installed for the whole machine; store apps and programs
+  installed for one user only are not included, and the answer says so in `notes`.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
