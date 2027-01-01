@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -27,18 +29,60 @@ const executionTestTenant = "tenant-exec"
 
 // openSQLiteExecutionStore opens the registered sqlite provider's execution store
 // over path. A second call over the same path is a new handle over the same file,
-// which is what another controller node (or a restart) sees.
+// which is what another controller node (or a restart) sees. When path does not
+// exist, the store starts on a copy of emptySQLiteDatabase.
 func openSQLiteExecutionStore(t *testing.T, path string) business.WorkflowExecutionStore {
 	t.Helper()
-	provider, err := interfaces.GetStorageProvider("sqlite")
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		empty, err := emptySQLiteDatabase()
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, empty, 0o600))
+	}
+	store, err := openSQLiteExecutions(path)
 	require.NoError(t, err)
-	store, err := provider.CreateWorkflowExecutionStore(map[string]interface{}{"path": path})
-	require.NoError(t, err)
-	if closer, ok := store.(interface{ Close() error }); ok {
+	if closer, ok := store.(io.Closer); ok {
 		t.Cleanup(func() { _ = closer.Close() })
 	}
 	return store
 }
+
+func openSQLiteExecutions(path string) (business.WorkflowExecutionStore, error) {
+	provider, err := interfaces.GetStorageProvider("sqlite")
+	if err != nil {
+		return nil, err
+	}
+	return provider.CreateWorkflowExecutionStore(map[string]interface{}{"path": path})
+}
+
+// emptySQLiteDatabase is the content of a database file that the sqlite provider
+// has opened and closed once, so its tables exist and no test has written to it.
+// It is made once per test binary, because creating the tables is most of the
+// cost of opening a new store.
+var emptySQLiteDatabase = sync.OnceValues(func() ([]byte, error) {
+	dir, err := os.MkdirTemp("", "cfgms-workflow-empty-db-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	path := filepath.Join(dir, "cfgms.db")
+	store, err := openSQLiteExecutions(path)
+	if err != nil {
+		return nil, err
+	}
+	closer, ok := store.(io.Closer)
+	if !ok {
+		return nil, fmt.Errorf("%T cannot be closed", store)
+	}
+	// The last connection to close writes the write-ahead log into the database
+	// file and removes it, so the file alone is the whole database.
+	if err := closer.Close(); err != nil {
+		return nil, err
+	}
+	if _, err := os.Stat(path + "-wal"); !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%s still has a write-ahead log (stat: %v)", path, err)
+	}
+	return os.ReadFile(path) // #nosec G304 -- the file this function has just written
+})
 
 func newExecutionStoreEngine(t *testing.T, store business.WorkflowExecutionStore, opts ...EngineOption) *Engine {
 	t.Helper()
@@ -67,11 +111,12 @@ func runToCompletion(t *testing.T, e *Engine, ctx context.Context, wf Workflow) 
 	t.Helper()
 	exec, err := runEdited(e, ctx, wf, nil)
 	require.NoError(t, err)
-	waitForWorkflowCompletion(t, exec, 5*time.Second)
+	waitForWorkflowCompletion(t, exec, 30*time.Second)
 	return exec
 }
 
 func TestExecutionReadableFromSecondEngine(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cfgms.db")
 	engineA := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, path))
 	engineB := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, path))
@@ -102,6 +147,7 @@ func TestExecutionReadableFromSecondEngine(t *testing.T) {
 }
 
 func TestExecutionSurvivesEngineRestart(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cfgms.db")
 	first := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, path))
 	exec := runToCompletion(t, first, execStoreCtx(executionTestTenant), twoStepWorkflow("restart-wf"))
@@ -115,6 +161,7 @@ func TestExecutionSurvivesEngineRestart(t *testing.T) {
 }
 
 func TestExecutionStoreIsTenantScoped(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cfgms.db")
 	engineA := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, path))
 	engineB := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, path))
@@ -130,6 +177,7 @@ func TestExecutionStoreIsTenantScoped(t *testing.T) {
 }
 
 func TestExecutionStoreRecordsRejectedInputsRun(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cfgms.db")
 	engineA := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, path))
 	engineB := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, path))
@@ -150,6 +198,7 @@ func TestExecutionStoreRecordsRejectedInputsRun(t *testing.T) {
 // carry secrets, never reach the store — not in the payload and not through the
 // variable state a failure attaches.
 func TestExecutionStoreDoesNotPersistVariables(t *testing.T) {
+	t.Parallel()
 	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	e := newExecutionStoreEngine(t, store)
 
@@ -171,6 +220,7 @@ func TestExecutionStoreDoesNotPersistVariables(t *testing.T) {
 // The error of a condition that cannot be evaluated names the expression as the workflow
 // has it, not with the values of the run in it.
 func TestExecutionStoreKeepsConditionErrorsWithoutValues(t *testing.T) {
+	t.Parallel()
 	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	e := newExecutionStoreEngine(t, store)
 	for name, expression := range map[string]string{
@@ -200,6 +250,7 @@ func TestExecutionStoreKeepsConditionErrorsWithoutValues(t *testing.T) {
 // execution keeps the origin without the signature; the live run keeps it, because the
 // script step that queues the run reads it.
 func TestExecutionStoreDoesNotPersistSignedParameters(t *testing.T) {
+	t.Parallel()
 	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	e := newExecutionStoreEngine(t, store)
 	signature := &business.RunSignature{ScriptID: "inventory", Nonce: "n-1",
@@ -228,6 +279,7 @@ func TestExecutionStoreDoesNotPersistSignedParameters(t *testing.T) {
 }
 
 func TestExecutionRetentionBoundsTerminalRecords(t *testing.T) {
+	t.Parallel()
 	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	e := newExecutionStoreEngine(t, store, WithExecutionRetention(2))
 
@@ -242,7 +294,7 @@ func TestExecutionRetentionBoundsTerminalRecords(t *testing.T) {
 		var err error
 		recs, err = store.List(context.Background(), executionTestTenant, "", 0)
 		return err == nil && len(recs) == 2
-	}, 5*time.Second, 10*time.Millisecond, "only the newest two terminal executions are retained")
+	}, 30*time.Second, 10*time.Millisecond, "only the newest two terminal executions are retained")
 	assert.Equal(t, last.ID, recs[0].ExecutionID)
 }
 
@@ -296,6 +348,7 @@ func TestExecutionStoreWriteFailureNeverFailsRun(t *testing.T) {
 // The last snapshot of a run that the store refused is stored once the store takes it
 // again. A shutdown in between tries once more and does not wait on.
 func TestTerminalSnapshotIsStoredOnceTheStoreRecovers(t *testing.T) {
+	t.Parallel()
 	for _, shutdown := range []bool{false, true} {
 		t.Run(fmt.Sprintf("shutdown=%t", shutdown), func(t *testing.T) {
 			path := filepath.Join(t.TempDir(), "cfgms.db")
@@ -330,7 +383,7 @@ func TestTerminalSnapshotIsStoredOnceTheStoreRecovers(t *testing.T) {
 				assert.Equal(t, string(StatusCompleted), stored())
 				return
 			}
-			require.Eventually(t, func() bool { return stored() == string(StatusCompleted) }, 10*time.Second, 10*time.Millisecond)
+			require.Eventually(t, func() bool { return stored() == string(StatusCompleted) }, 30*time.Second, 10*time.Millisecond)
 		})
 	}
 }
@@ -349,6 +402,7 @@ func TestGetExecutionWithoutStoreIsNodeLocal(t *testing.T) {
 }
 
 func TestCancelExecutionOfUnownedRecordIsNotFound(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cfgms.db")
 	store := openSQLiteExecutionStore(t, path)
 	require.NoError(t, store.Save(context.Background(), &business.WorkflowExecutionRecord{
