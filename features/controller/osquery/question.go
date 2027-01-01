@@ -116,6 +116,8 @@ func (f Filter) validate(kind FactKind) error {
 		return questionError("the value of column %s is not valid UTF-8", f.Column)
 	case strings.ContainsFunc(f.Value, unicode.IsControl):
 		return questionError("the value of column %s holds a control character", f.Column)
+	case f.Op.numeric() && kind.order(f.Column) == "":
+		return questionError("the operators greater and less need a column of numbers or versions, and %s holds text", f.Column)
 	case f.Op.numeric() && kind.isVersion(f.Column):
 		if !isVersion(f.Value) || strings.Count(f.Value, ".") >= maxVersionParts {
 			return questionError("the operator %s needs a version of 1 to %d whole numbers with dots between them, such as 10.0.19045, "+
@@ -217,8 +219,16 @@ func takeUnable(table *Table) string {
 }
 
 // isVersion reports whether the column of the kind holds versions.
-func (k FactKind) isVersion(column string) bool {
-	return slices.ContainsFunc(k.Columns, func(c FactColumn) bool { return c.Name == column && c.Version })
+func (k FactKind) isVersion(column string) bool { return k.order(column) == OrderVersion }
+
+// order returns the order of the column of the kind.
+func (k FactKind) order(column string) ColumnOrder {
+	for _, c := range k.Columns {
+		if c.Name == column {
+			return c.Order
+		}
+	}
+	return ""
 }
 
 // unableReasons holds the Unable texts of all kinds.

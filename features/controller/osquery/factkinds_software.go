@@ -7,11 +7,11 @@ const softwareKind = "software"
 
 var softwareFactKinds = []FactKind{
 	storedOn(live(softwareKind, "Installed software. On Windows it is read from stored facts and holds the "+
-		"programs installed for the whole machine only.", versions(columns(
+		"programs installed for the whole machine only.", columns(
 		"name", "package or application name",
 		"version", "installed version",
 		"publisher", "publisher or maintainer, empty when the platform does not report one",
-	), "version"), map[string]LiveQuery{
+	), map[string]LiveQuery{
 		"linux": orUnable("name IS NOT NULL", "this device has no package of dpkg or rpm, so its software is not known",
 			query("SELECT name, version, publisher "+fromOrNull+
 				"(SELECT name, version, maintainer AS publisher FROM deb_packages "+
@@ -41,12 +41,12 @@ var softwareFactKinds = []FactKind{
 			"CASE run_at_load WHEN '1' THEN 'auto' ELSE 'manual' END AS start_type FROM launchd", "launchd"),
 		"windows": query("SELECT name, display_name, status, start_type FROM services", "services"),
 	}),
-	live("drivers", "Drivers and kernel modules.", versions(columns(
+	live("drivers", "Drivers and kernel modules.", columns(
 		"name", "driver or module name",
 		"version", "version, empty when the platform does not report one",
 		"vendor", "provider, empty when the platform does not report one",
 		"status", "load status, empty when the platform does not report one",
-	), "version"), map[string]LiveQuery{
+	), map[string]LiveQuery{
 		"linux":  query("SELECT name, '' AS version, '' AS vendor, status FROM kernel_modules", "kernel_modules"),
 		"darwin": query("SELECT name, version, '' AS vendor, '' AS status FROM kernel_extensions", "kernel_extensions"),
 		"windows": query("SELECT device_name AS name, version, provider AS vendor, '' AS status FROM drivers",

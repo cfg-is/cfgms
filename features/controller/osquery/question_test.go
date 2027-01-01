@@ -24,10 +24,15 @@ func TestLiveQuery_EveryKindPlatformColumnAndOperatorPassesTheCheck(t *testing.T
 			t.Run(kind.Name+"/"+platform, func(t *testing.T) {
 				for _, column := range kind.Columns {
 					for _, op := range allOperators {
+						if numericOperator(op) && column.Order == "" {
+							_, err := NewQuestion(kind.Name, []Filter{{column.Name, op, "1"}})
+							assert.ErrorContains(t, err, "numbers or versions")
+							continue
+						}
 						value := "it's 50%_ done"
 						if numericOperator(op) {
 							value = "-10.5"
-							if column.Version {
+							if column.Order == OrderVersion {
 								value = "10.5"
 							}
 						}
@@ -63,7 +68,10 @@ func TestLiveQuery_LargestQuestionsPassTheCheck(t *testing.T) {
 					{column.Name, OpContains, strings.Repeat("'", maxValueBytes)},
 				} {
 					filters := slices.Repeat([]Filter{filter}, maxFilters)
-					if column.Version && filter.Op == OpGreater {
+					if filter.Op == OpGreater && column.Order == "" {
+						continue
+					}
+					if column.Order == OrderVersion && filter.Op == OpGreater {
 						other := Filter{column.Name, OpContains, filters[0].Value}
 						filters = append(filters[:maxVersionFilters], slices.Repeat([]Filter{other}, maxFilters-maxVersionFilters)...)
 					}
@@ -79,7 +87,7 @@ func TestLiveQuery_LargestQuestionsPassTheCheck(t *testing.T) {
 
 // longest is the longest value of greater for the column.
 func longest(column FactColumn) string {
-	if !column.Version {
+	if column.Order != OrderVersion {
 		return strings.Repeat("9", maxValueBytes)
 	}
 	part := strings.Repeat("9", maxPartDigits)
