@@ -263,7 +263,7 @@ func TestRawQuery_EachDeviceIsCheckedWithTheTablesOfItsTenant(t *testing.T) {
 		devices.connect(t, id, rawRow, nil)
 	}
 	rawSet := func(tables ...string) *business.QuerySet { return &business.QuerySet{Tables: tables, AllowRaw: true} }
-	asker := &queryAsker{person.ID, asMSPA, stewardosquery.NewReach(testRootTenantID, []stewardosquery.RoleReach{
+	asker := &queryAsker{accountID: person.ID, tenantID: asMSPA, reach: stewardosquery.NewReach(testRootTenantID, []stewardosquery.RoleReach{
 		{TenantID: asMSPA, Set: rawSet("uptime"), QueryLimit: 1},
 		{TenantID: qaClient, Set: rawSet("users"), QueryLimit: 1},
 		{TenantID: asMSPB, Set: &business.QuerySet{Tables: []string{"uptime", "users"}}, QueryLimit: 1},
