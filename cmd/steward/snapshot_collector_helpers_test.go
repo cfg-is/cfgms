@@ -133,11 +133,14 @@ func (g *gatedHostCollectors) collectors() []*dna.Collector {
 
 // gatedSoftwareCollector is a real dna.SoftwareCollector whose package
 // collection signals started, then blocks until the gate or its context ends.
-// Released by the gate, it writes the snapshot's software facts. The other
-// collection methods write nothing.
+// Released by the gate, it writes the snapshot's software facts. CollectOSVersion
+// replays the snapshot's version; the other collection methods write nothing.
 type gatedSoftwareCollector struct{ g *gatedHostCollectors }
 
 func (*gatedSoftwareCollector) CollectOS(context.Context, map[string]string) error { return nil }
+func (c *gatedSoftwareCollector) CollectOSVersion(ctx context.Context, attributes map[string]string) error {
+	return dnasnapshot.NewSoftwareCollector(c.g.software).CollectOSVersion(ctx, attributes)
+}
 func (*gatedSoftwareCollector) CollectServices(context.Context, map[string]string) error {
 	return nil
 }
