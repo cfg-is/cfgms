@@ -385,3 +385,23 @@ func TestCountScheduledStart(t *testing.T) {
 	assert.Contains(t, stopped.stopSentence(), "at 2026-01-02T03:04:05Z after 1 failed start;")
 	assert.Contains(t, (&ScheduleFailures{Count: 3, StoppedAt: at}).stopSentence(), "after 3 failed starts in a row;")
 }
+
+// A fire refused because a check could not be made neither adds to the failures in a row nor
+// ends them.
+func TestCountScheduledStart_ACheckThatCouldNotBeMadeDoesNotCount(t *testing.T) {
+	stored := scheduleTrigger("t1")
+	stored.Status = TriggerStatusActive
+	stored.ErrorHandling = &TriggerErrorHandling{OnError: TriggerErrorActionContinue, MaxConsecutiveFailures: 2}
+	fire := func(outcome, reason string) {
+		countScheduledStart(stored, FireRecord{At: time.Now(), Kind: string(TriggerTypeSchedule),
+			Outcome: outcome, Reason: reason, decidedOn: stored.UpdatedAt})
+	}
+	fire(FireOutcomeRefused, FireReasonAuthorizationUnavailable)
+	assert.Zero(t, stored.ScheduleFailures.inARow())
+	fire(FireOutcomeRefused, FireReasonVersionNotFound)
+	fire(FireOutcomeRefused, FireReasonAuthorizationUnavailable)
+	assert.Equal(t, 1, stored.ScheduleFailures.inARow())
+	assert.False(t, stored.scheduleStopped())
+	fire(FireOutcomeRefused, FireReasonVersionNotFound)
+	assert.True(t, stored.scheduleStopped())
+}

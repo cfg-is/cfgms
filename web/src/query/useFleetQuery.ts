@@ -65,6 +65,8 @@ export interface DeviceAnswer {
   hostname: string
   tenantId: string
   outcome: Outcome
+  /** 'live' or 'stored'. */
+  source: string
   observedAt: string
   lastSeen: string
   reason: string
@@ -76,6 +78,8 @@ export interface Answer {
   columns: string[]
   askedAt: string
   unknownIds: number
+  /** What the controller says the rows do not hold. */
+  notes: string[]
   devices: DeviceAnswer[]
 }
 
@@ -129,6 +133,7 @@ function parseDevice(item: unknown): DeviceAnswer {
     hostname: str(d.hostname),
     tenantId: str(d.tenant_id),
     outcome: outcome ?? 'failed',
+    source: str(d.source),
     observedAt: str(d.observed_at),
     lastSeen: str(d.last_seen),
     reason: outcome === undefined ? reason || 'the controller sent no outcome this page knows' : reason,
@@ -145,6 +150,7 @@ export function parseAnswer(data: unknown): Answer {
     columns: strings(payload.columns),
     askedAt: str(payload.asked_at),
     unknownIds: typeof unknown === 'number' && unknown > 0 ? unknown : 0,
+    notes: strings(payload.notes),
     devices: payload.devices.map(parseDevice),
   }
 }

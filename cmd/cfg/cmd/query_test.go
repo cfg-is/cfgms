@@ -3,6 +3,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -389,4 +390,42 @@ func TestQueryKindsCommandListsRawTables(t *testing.T) {
 		"TABLE       PLATFORMS       COLUMNS\n"+
 		"os_version  linux, windows  name, version\n"+
 		"uptime      darwin          days\n", out)
+}
+
+func TestQueryAnswerShowsTheSourceOfEachDeviceOfAMixedAnswer(t *testing.T) {
+	answer := FleetAnswer{
+		Kind: "software", Source: "mixed", Columns: []string{"name"},
+		Devices: []FleetDevice{
+			{DeviceID: "w-1", Hostname: "host-w", Outcome: "answered", Source: "stored",
+				Rows: []map[string]string{{"name": "editor"}}},
+			{DeviceID: "x-1", Hostname: "host-x", Outcome: "answered", Source: "live"},
+		},
+	}
+	var out bytes.Buffer
+	require.NoError(t, printQueryAnswer(&out, &answer))
+	assert.Regexp(t, `DEVICE +ID +AGE +SOURCE +name\nhost-w +w-1 +time unknown +stored +editor\n`, out.String())
+	assert.Regexp(t, `host-x +x-1 +live +time unknown`, out.String())
+
+	answer.Source = "stored"
+	out.Reset()
+	require.NoError(t, printQueryAnswer(&out, &answer))
+	assert.Regexp(t, `DEVICE +ID +AGE +name\nhost-w +w-1 +time unknown +editor\n`, out.String())
+	assert.Regexp(t, `host-x +x-1 +time unknown`, out.String())
+	assert.NotContains(t, out.String(), "live")
+}
+
+func TestQueryCommandShowsTheNotesOfAMixedAnswer(t *testing.T) {
+	const note = "Windows: the list holds the programs installed for the whole machine."
+	var out bytes.Buffer
+	require.NoError(t, printQueryAnswer(&out, &FleetAnswer{
+		Kind: "software", Source: "mixed", Columns: []string{"name"},
+		Summary: FleetSummary{Devices: 1, Answered: 1, WithRows: 1},
+		Notes:   []string{note, "second\x1b[31m note"},
+		Devices: []FleetDevice{{DeviceID: "w-1", Hostname: "host-w", Outcome: "answered",
+			Rows: []map[string]string{{"name": "editor"}}}},
+	}))
+	lines := strings.Split(out.String(), "\n")
+	assert.Equal(t, "1 device: 1 answered (1 with rows). Source: mixed. Asked at 0001-01-01T00:00:00Z.", lines[0])
+	assert.Equal(t, note, lines[1])
+	assert.NotContains(t, out.String(), "\x1b", "a note is escaped like all text of the controller")
 }

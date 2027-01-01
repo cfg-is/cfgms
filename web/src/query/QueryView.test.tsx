@@ -247,6 +247,51 @@ describe('QueryView answer', () => {
     expect(within(group('Failed')).queryByText('bad', { exact: true })).toBeNull()
   })
 
+  const twoSources = () => [
+    device('a', 'answered', { source: 'stored', rows: [row] }),
+    device('b', 'answered', { source: 'live' }),
+  ]
+
+  it('shows the source of each device of a mixed answer', async () => {
+    serve(() => answer(twoSources(), { source: 'mixed' }))
+    renderView()
+    await ask()
+    await screen.findByRole('table', { name: 'Rows' })
+    expect(within(screen.getByRole('table', { name: 'Rows' })).getByText('stored')).toBeInTheDocument()
+    expect(within(group('Answered, no matching rows')).getByText('live')).toBeInTheDocument()
+  })
+
+  it('shows no source per device when all have the same', async () => {
+    serve(() => answer(twoSources(), { source: 'stored' }))
+    renderView()
+    await ask()
+    await screen.findByRole('table', { name: 'Rows' })
+    expect(within(screen.getByRole('table', { name: 'Rows' })).queryByText('stored')).toBeNull()
+    expect(within(group('Answered, no matching rows')).queryByText('live')).toBeNull()
+  })
+
+  it('shows the source of a mixed answer and its notes', async () => {
+    const note = 'Windows: the list holds the programs installed for the whole machine. <b>not markup</b>'
+    serve(() => answer([device('a', 'answered', { source: 'stored', rows: [row] })], { source: 'mixed', notes: [note] }))
+    renderView()
+    await ask()
+    expect(await screen.findByText(/^Live and stored facts · asked/)).toBeInTheDocument()
+    expect(screen.getByText(note)).toBeInTheDocument()
+  })
+
+  it('says how a mixed kind is answered', async () => {
+    const software = { name: 'software', description: 'Installed software.', source: 'mixed', columns: columns('name') }
+    serve(
+      () => answer([]),
+      () => jsonResponse(200, envelope({ ...kinds, kinds: [software] })),
+    )
+    renderView()
+    await screen.findByLabelText('Fact kind')
+    expect(
+      screen.getByText(/Installed software\. Answered live or from stored facts, by platform\./),
+    ).toBeInTheDocument()
+  })
+
   it('renders 200 rows at a time', async () => {
     serve(() => answer([device('a', 'answered', { rows: Array.from({ length: 450 }, () => row) })]))
     renderView()
