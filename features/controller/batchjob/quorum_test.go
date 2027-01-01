@@ -194,3 +194,27 @@ func TestDnaRoleQuorumChecker_NoSharedRoleAcrossAllBatches(t *testing.T) {
 		assert.Equal(t, 1, all[s.ID], "steward %s must appear exactly once", s.ID)
 	}
 }
+
+// Issue #7477: a steward whose DNA cannot be read can be in any cluster, so it shares a
+// batch with no other steward.
+func TestDnaRoleQuorumChecker_UnreadDNAIsABatchOfItsOwn(t *testing.T) {
+	unread := batchjob.StewardMeta{ID: "unread", DNAUnread: true}
+	for name, others := range map[string][]batchjob.StewardMeta{
+		"with role-bearing and plain": {makeMeta("hv-1", "hyperv-cluster"), makeMeta("plain-1", ""), makeMeta("plain-2", "")},
+		"with plain only":             {makeMeta("plain-1", ""), makeMeta("plain-2", ""), makeMeta("plain-3", "")},
+		"with role-bearing only":      {makeMeta("hv-1", "hyperv-cluster"), makeMeta("sql-1", "sql-ag")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			stewards := append([]batchjob.StewardMeta{unread}, others...)
+
+			batches := batchjob.NewDnaRoleQuorumChecker().Partition(stewards, 10)
+
+			assert.Contains(t, batches, []string{"unread"})
+			var placed []string
+			for _, batch := range batches {
+				placed = append(placed, batch...)
+			}
+			assert.Len(t, placed, len(stewards), "each steward is in one batch")
+		})
+	}
+}

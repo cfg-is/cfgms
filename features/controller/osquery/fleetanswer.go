@@ -8,6 +8,7 @@ import (
 	"cmp"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -131,6 +132,12 @@ type FleetAnswer struct {
 // windowsSoftwareNote goes with rows that come from the host:software fragment.
 const windowsSoftwareNote = "Windows: the list holds the programs installed for the whole machine. " +
 	"Store apps and programs installed for one user only are not included."
+
+// UndecidedNote is the note of an answer whose selector could not decide count devices.
+func UndecidedNote(count int) string {
+	return fmt.Sprintf("Devices left out because the controller cannot read their stored DNA, "+
+		"so it cannot tell whether the selector matches them: %d.", count)
+}
 
 // Notes returns the notes of an answer over kind with these entries.
 func Notes(kind FactKind, devices []DeviceAnswer) []string {

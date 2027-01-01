@@ -384,6 +384,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The `cfg steward` commands that rotate credentials, move an identity and ban a steward say which
+  certificates they revoked, which were revoked before, and whether the steward's current certificate is revoked.
 - The controller refuses an installer upload for any tenant but the root tenant with
   `403 INSTALLER_UPLOAD_ROOT_ONLY` (Issue #7458). The public download serves only the root
   tenant's installers, so such an upload was stored and never served. Listing, reading and
@@ -706,6 +708,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot read them. See the
   [rolling upgrade runbook](docs/operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
   A single-node controller keeps its tags in its SQLite file.
+- In a cluster a selector picks stewards by the DNA stored last (Issue #7477). A node loads all
+  stewards when it starts and used the DNA of that time for a steward attached to another node, so a
+  config push, a job, an upgrade or a rollout could miss a steward or pick one that no longer
+  matched. When that stored DNA cannot be read, the steward is not picked by its DNA: the response reports it
+  in the header `X-Stewards-Undecided`, `cfg` prints a warning, the web UI shows a notice, the
+  steward list has `dna_unreadable`, and a workflow script step lists it as `undecided_devices`.
+  A library script with a DNA-bound parameter is then refused for such a device, unless the run
+  gives the value. It does not run with the default of the parameter.
 - A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
   A steward that the node of the edit knew only from its durable record, for example because it is
   attached to another node, got the change only when it next fetched its configuration. A deregistered

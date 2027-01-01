@@ -2918,6 +2918,8 @@ func TestHandleProvisionCertificate_StatusCheck(t *testing.T) {
 				server, _, _ := setupProvisionTestServer(t)
 				// A status that both routes accept.
 				addCertSteward(t, server, stewardID, business.StewardStatusTampered)
+				_, err := server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
+				require.NoError(t, err)
 				change.apply(t, server, stewardID)
 
 				rec := provisionAs(t, server, tc.caller, tc.body)

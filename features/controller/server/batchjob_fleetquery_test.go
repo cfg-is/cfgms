@@ -4,6 +4,7 @@ package server
 
 import (
 	"context"
+	"database/sql"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -13,6 +14,7 @@ import (
 
 	common "github.com/cfgis/cfgms/api/proto/common"
 	controllerFleet "github.com/cfgis/cfgms/features/controller/fleet"
+	fleetStorage "github.com/cfgis/cfgms/features/controller/fleet/storage"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/controller/tagstore"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
@@ -330,4 +332,36 @@ func splitTrimTags(raw string) []string {
 		}
 	}
 	return result
+}
+
+// Issue #7477: Lookup passes on that the stored DNA of a steward cannot be read, so that
+// the batches of a rolling job treat its cluster role as unknown.
+func TestServerBatchjobFleetQuery_Lookup_UnreadDNA(t *testing.T) {
+	cfg := fleetStorage.DefaultConfig()
+	cfg.DataDir = t.TempDir()
+	cfg.EnableDeduplication = false
+	storage, err := fleetStorage.NewManager(cfg, logging.NewNoopLogger())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = storage.Close() })
+	svc := service.NewControllerServiceWithStorage(logging.NewNoopLogger(), storage)
+	for _, id := range []string{"s-read", "s-unread"} {
+		require.NoError(t, svc.RegisterSteward(id, "tenant-a", "addr", "online"))
+		require.NoError(t, storage.Store(context.Background(), id, &common.DNA{Id: id, Fragments: []*common.Fragment{
+			mustFrag(t, "host:os", map[string]interface{}{"os": "linux"}),
+		}}, nil))
+	}
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(cfg.DataDir, "dna.db")+"?_pragma=busy_timeout(5000)")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, db.Close()) }()
+	_, err = db.Exec(`UPDATE dna_history SET dna_json = '{' WHERE device_id = 's-unread'`)
+	require.NoError(t, err)
+
+	metas, err := (&serverBatchjobFleetQuery{svc: svc}).Lookup(context.Background(), []string{"s-read", "s-unread"})
+
+	require.NoError(t, err)
+	unread := map[string]bool{}
+	for _, m := range metas {
+		unread[m.ID] = m.DNAUnread
+	}
+	assert.Equal(t, map[string]bool{"s-read": false, "s-unread": true}, unread)
 }

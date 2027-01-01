@@ -8460,6 +8460,14 @@ components:
           type: object
           additionalProperties: true
           nullable: true
+        dna_unreadable:
+          type: boolean
+          description: |
+            Present and true in the steward lists for a steward whose stored DNA the
+            answering node needs and cannot read. It needs it for a steward that is not
+            connected to it, or of which it holds no DNA. When only that DNA decides whether a selector matches the steward,
+            the steward is left out and reported in the `X-Stewards-Undecided` response
+            header, which lists at most 50 IDs.
         hidden:
           type: boolean
         tags:

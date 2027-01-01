@@ -49,6 +49,8 @@ type StewardInfo struct {
 	TamperCodes []string `json:"tamper_codes,omitempty"`
 	// NeverConnected is set for a steward that registered and never connected.
 	NeverConnected *stewardNeverConnected `json:"never_connected,omitempty"`
+	// DNAUnreadable reports that the controller cannot read the stored DNA of the steward.
+	DNAUnreadable bool `json:"dna_unreadable,omitempty"`
 }
 
 // stewardKey returns the unambiguous per-steward output key used as the JSON
