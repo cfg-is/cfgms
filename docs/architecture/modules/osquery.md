@@ -102,7 +102,8 @@ is silent for 10 seconds during a call and closes it when no reply comes in 5 se
 | `FAILED` | the query did not run to its end | `failed` |
 
 The rows travel as one JSON text, `{"columns":[...],"rows":[[...],...]}`, so that the column names
-are sent once (`EncodeTable` and `DecodeTable` in `rows.go`). The controller does not trust that
+are sent once (`EncodeTable` and `DecodeTable` in `rows.go`). The columns are sorted by name; they
+do not keep the order of the `SELECT`. The controller does not trust that
 text. An answer with more than 256 columns, an empty, repeated or longer than 128 bytes column name,
 a row of another length than the columns, or more than the limits below is malformed: all of it is
 refused and the steward is `failed`.

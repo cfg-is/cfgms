@@ -1632,8 +1632,9 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
   or when no device matched and they allow none in the tenant of the account. Otherwise the
   devices of such a tenant have the outcome `refused`.
 - Step 6: raw queries hold at most 4 of the 8 live places of a node, and those of one account
-  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. It keeps its place until
-  its answer is written.
+  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. When the account itself has 2
+  running, the message says so: wait until one of them has ended. Else other questions are the
+  cause: try again in a few seconds. A raw query keeps its place until its answer is written.
 - Step 7: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
   asked and no audit record is stored. When it passes for some devices, those for which it
   does not pass have the outcome `refused` with the reason, and those for which this node could not
@@ -1643,7 +1644,7 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
 
 The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
 `columns` holds the columns of all devices that have rows, each once, in the order of the
-devices. The rows of a device have the columns that this device returned, so a row can lack
+devices. The columns of one device are sorted by name, not in the order of the `SELECT`. The rows of a device have the columns that this device returned, so a row can lack
 some of `columns`. Do not name a column `cfgms_cannot_tell`: the controller keeps that name for
 itself. A device whose platform is not known is `not_available`, unless its tenant is
 refused in step 5.
