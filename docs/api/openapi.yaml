@@ -493,9 +493,11 @@ paths:
       description: >-
         Stores configuration for a steward and triggers delivery. Tenant
         scope: a scoped caller may write configuration only for a steward
-        within its own tenant subtree; an out-of-subtree or unknown steward
-        is rejected with 404 STEWARD_NOT_FOUND (not 403, to avoid disclosing
-        that the steward exists in another tenant). Root/unscoped callers
+        within its own tenant subtree; an out-of-subtree steward is rejected
+        with 404 STEWARD_NOT_FOUND (not 403, to avoid disclosing that the
+        steward exists in another tenant). The configuration of a steward that
+        the controller has no record of is stored under the caller's own
+        tenant. Root/unscoped callers
         retain authority across tenants, subject to the ADR-025 root/MSP
         tenant-crossing-boundary check for principals that are subject to it.
       operationId: updateStewardConfig
@@ -564,7 +566,9 @@ paths:
                   message: required module not approved
                 timestamp: "2025-07-27T16:00:00Z"
         '500':
-          description: Configuration could not be stored
+          description: >-
+            Configuration could not be stored (STORAGE_ERROR), or the recorded
+            tenant of the steward cannot be read (INTERNAL_ERROR)
           content:
             application/json:
               schema:
@@ -584,7 +588,8 @@ paths:
         scoped caller may read a steward of its own tenant or of a descendant
         of it; a steward outside that subtree returns 404. A scoped caller
         confined to the root tenant reads only that tenant's own stewards
-        (ADR-025); its request for a steward of a descendant is refused.
+        (ADR-025); its request for a steward of a descendant is refused. When
+        the recorded tenant of the steward cannot be read, the answer is 500.
       operationId: getEffectiveConfig
       tags:
         - Configuration
@@ -616,8 +621,11 @@ paths:
       description: >-
         Validates a configuration without applying it. Tenant scope: a
         scoped caller may validate only a steward within its own tenant
-        subtree; an out-of-subtree or unknown steward returns 404.
-        Root/unscoped callers may validate for any steward.
+        subtree; an out-of-subtree steward returns 404. A steward that the
+        controller has no record of is validated for the caller's own tenant.
+        Root callers may validate for any steward, subject to the
+        tenant-crossing boundary. When the recorded tenant of the steward
+        cannot be read, the answer is 500.
       operationId: validateConfig
       tags:
         - Configuration

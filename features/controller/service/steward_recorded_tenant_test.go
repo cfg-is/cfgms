@@ -144,17 +144,25 @@ func (p *movePair) move(t *testing.T) {
 // assertTenant asserts the tenant that every single-steward read of svc returns.
 func assertTenant(t *testing.T, svc *ControllerService, want string) {
 	t.Helper()
+	assertEntryTenant(t, svc, want)
+	for _, target := range []rollback.TargetType{rollback.TargetTypeDevice, rollback.TargetTypeSteward} {
+		tenant, known, err := svc.TenantForTarget(context.Background(), target, movedSteward)
+		assert.NoError(t, err)
+		assert.True(t, known)
+		assert.Equal(t, want, tenant, "TenantForTarget %s", target)
+	}
+}
+
+// assertEntryTenant asserts the tenant of the reads that use the entry of svc when the
+// recorded tenant cannot be read.
+func assertEntryTenant(t *testing.T, svc *ControllerService, want string) {
+	t.Helper()
 	info, ok := svc.GetStewardInfo(movedSteward)
 	require.True(t, ok)
 	assert.Equal(t, want, info.TenantID, "GetStewardInfo")
 	tenant, known := svc.TenantForDevice(movedSteward)
 	assert.True(t, known)
 	assert.Equal(t, want, tenant, "TenantForDevice")
-	for _, target := range []rollback.TargetType{rollback.TargetTypeDevice, rollback.TargetTypeSteward} {
-		tenant, known = svc.TenantForTarget(context.Background(), target, movedSteward)
-		assert.True(t, known)
-		assert.Equal(t, want, tenant, "TenantForTarget %s", target)
-	}
 }
 
 // TestSingleStewardReads_TenantIsTheRecordedOne: after a move through one node, the
@@ -358,7 +366,7 @@ func TestSingleStewardReads_MoveDuringARead(t *testing.T) {
 
 			assertTenant(t, p.node, newTenant)
 			p.records.failReads()
-			assertTenant(t, p.node, newTenant)
+			assertEntryTenant(t, p.node, newTenant)
 		})
 	}
 }
@@ -513,7 +521,14 @@ func TestConfigurationResolution_UnreadableTenantFailsClosed(t *testing.T) {
 			require.ErrorIs(t, err, errFleetSourcesUnreadable, "StewardMatchesSelector")
 			assert.False(t, matches)
 
-			assertTenant(t, p.peer, formerTenant)
+			assertEntryTenant(t, p.peer, formerTenant)
+			_, known, err := p.peer.TenantForDeviceChecked(ctx, movedSteward)
+			assert.True(t, known)
+			require.ErrorIs(t, err, errFleetSourcesUnreadable, "TenantForDeviceChecked")
+			tenant, known, err := p.peer.TenantForTarget(ctx, rollback.TargetTypeSteward, movedSteward)
+			require.ErrorIs(t, err, errFleetSourcesUnreadable, "TenantForTarget")
+			assert.False(t, known)
+			assert.Empty(t, tenant)
 		})
 	}
 }

@@ -393,6 +393,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The configuration and reboot-window routes of a steward, the launcher rollout writes that name a
+  steward and the rollback routes answer `500` when the recorded tenant of the steward cannot be
+  read (Issue #7477). A write then stores, deletes and sends nothing.
 - The `cfg steward` commands that rotate credentials, move an identity and ban a steward say which
   certificates they revoked, which were revoked before, and whether the steward's current certificate is revoked.
 - The controller refuses an installer upload for any tenant but the root tenant with

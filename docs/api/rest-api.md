@@ -607,9 +607,12 @@ write configuration only for a steward within its own tenant subtree; an
 out-of-subtree steward is rejected with `404 STEWARD_NOT_FOUND` (not `403`, to
 avoid disclosing that the steward exists in another tenant). Root callers retain
 authority across tenants, subject to the tenant-crossing boundary (see
-[Tenant Scope](#tenant-scope)). `GET /api/v1/stewards/{id}/config/effective` and
-`DELETE /api/v1/stewards/{id}/config` resolve and authorize the steward's tenant
-the same way.
+[Tenant Scope](#tenant-scope)). `GET /api/v1/stewards/{id}/config/effective`,
+`DELETE /api/v1/stewards/{id}/config` and `POST /api/v1/stewards/{id}/config/validate`
+resolve and authorize the steward's tenant the same way. When the recorded tenant of the
+steward cannot be read, each of them answers `500 INTERNAL_ERROR` to every caller, and
+nothing is stored, deleted or sent. So do `GET /api/v1/stewards/{id}/config` and the
+`reboot-window` routes of a steward.
 
 **Parameters:**
 
@@ -744,9 +747,10 @@ Validate configuration for a steward without applying it.
 **Required permission:** `steward:validate-config`
 
 **Tenant scope:** a scoped caller may validate configuration only for a steward
-within its own tenant subtree. An out-of-subtree or unknown steward is rejected
-with `404 STEWARD_NOT_FOUND`. Root/unscoped callers may validate for any
-steward.
+within its own tenant subtree. An out-of-subtree steward is rejected with
+`404 STEWARD_NOT_FOUND`. A steward ID that the controller has no record of is
+validated for the caller's own tenant. Root callers may validate for any steward,
+subject to the tenant-crossing boundary (see [Tenant Scope](#tenant-scope)).
 
 **Parameters:**
 
@@ -3829,7 +3833,7 @@ permission but takes no tap.
 
 Rollback endpoints are registered only when a `RollbackManager` is wired in (`SetRollbackManager()`). They are available in all deployments that include the rollback feature.
 
-Every rollback endpoint is bounded to the caller's tenant subtree by the rollback manager, which resolves the target's owning tenant from the steward registry — the same device→tenant authority the reports endpoints use. A tenant-scoped caller receives `403 Forbidden` for a target owned outside its subtree and for a target the registry does not own at all; the response names no target, so it neither confirms nor denies the existence of another tenant's steward. `GET /api/v1/rollback/history` filters instead of failing: it returns only the operations inside the caller's subtree. A manager wired without an ownership authority fails closed — a tenant-scoped caller receives `503 Service Unavailable`, never unauthorized data. Root-scoped admin certificates are unrestricted.
+Every rollback endpoint is bounded to the caller's tenant subtree by the rollback manager, which resolves the target's owning tenant from the steward registry — the same device→tenant authority the reports endpoints use. A tenant-scoped caller receives `403 Forbidden` for a target owned outside its subtree and for a target the registry does not own at all; the response names no target, so it neither confirms nor denies the existence of another tenant's steward. `GET /api/v1/rollback/history` filters instead of failing: it returns only the operations inside the caller's subtree. A manager wired without an ownership authority fails closed — a tenant-scoped caller receives `503 Service Unavailable`, never unauthorized data. Root-scoped admin certificates are unrestricted. When the recorded tenant of the target steward cannot be read, a rollback endpoint answers `500` and does nothing; an operation that is recorded for a tenant outside the caller's subtree is `404` then too.
 
 #### GET /api/v1/rollback/points
 
@@ -5900,6 +5904,7 @@ The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id
 | 404 | `TENANT_NOT_FOUND` | Unknown tenant, or (reads) one outside the caller's scope |
 | 409 | `NO_LAUNCHER_DECLARATION` | Rollback on a level that declares no launcher; use start |
 | 409 | `ROLLBACK_NOT_OLDER` | Rollback to a version that is not older than the declared one; use start |
+| 500 | `INTERNAL_ERROR` | A write with a `steward_id` while the recorded tenant of the steward cannot be read; nothing is stored or sent. Also: the stored document cannot be read, parsed or written |
 | 503 | `UNATTENDED_ROLLOUTS_UNAVAILABLE` | Start by the rollout credential while the setting cannot be read |
 | 503 | `BINARY_STORE_UNAVAILABLE`, `APPROVAL_UNAVAILABLE` | The approved-launcher check cannot be made (including when the tenant subtree a tenant-level write reaches cannot be read); it fails closed |
 | 503 | `FLEET_QUERY_UNAVAILABLE` | The stewards the write reaches cannot be read, so the controller cannot tell which platforms need an approved launcher |
