@@ -105,6 +105,12 @@ text. An answer with more than 256 columns, an empty, repeated or longer than 12
 a row of another length than the columns, or more than the limits below is malformed: all of it is
 refused and the steward is `failed`.
 
+The query of a question with `greater` or `less` names its columns `cfgms_<column>` and has one column
+more, `cfgms_not_compared`. In one row without other values this column holds the number of rows that
+could not be compared; it is 0 in every other row. The query leaves a version that writes a number with
+a zero in front, such as `26.06`, to the controller, which compares the rows of a question over versions
+again (`features/controller/osquery/versions.go`). The API returns neither these names nor that row.
+
 | Limit | Value | What happens |
 |---|---|---|
 | Rows of an answer | 5000 | the steward cuts, `partial` |

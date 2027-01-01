@@ -313,6 +313,8 @@ type queryFactKindInfo struct {
 type queryColumnInfo struct {
 	Name        string `json:"name"`
 	Description string `json:"description"`
+	// Order is "number" or "version", and absent for a column that greater and less do not take.
+	Order osquery.ColumnOrder `json:"order,omitempty"`
 }
 
 type queryTableInfo struct {

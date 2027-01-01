@@ -92,12 +92,16 @@ func TestFilters_GoAndSQLiteAgree(t *testing.T) {
 	for _, tc := range filterCases {
 		t.Run(string(tc.op)+"/"+tc.value[:min(len(tc.value), 20)], func(t *testing.T) {
 			filter := Filter{Column: "name", Op: tc.op, Value: tc.value}
-			q, err := NewQuestion("processes", []Filter{filter})
+			kind, column := "processes", "name"
+			if filter.Op.numeric() {
+				column = "pid" // a column of numbers
+			}
+			q, err := NewQuestion(kind, []Filter{{Column: column, Op: tc.op, Value: tc.value}})
 			require.NoError(t, err)
 
 			inGo := []string{}
 			for _, cell := range filterCells {
-				if q.Match(map[string]string{"name": cell}) {
+				if q.Match(map[string]string{column: cell}) {
 					inGo = append(inGo, cell)
 				}
 			}
@@ -105,7 +109,11 @@ func TestFilters_GoAndSQLiteAgree(t *testing.T) {
 			if q.Match(map[string]string{}) {
 				inGo = append(inGo, "NULL")
 			}
-			assert.Equal(t, inGo, selected(t, filter.condition()))
+			sql := filter.condition(false)
+			if comparable := filter.comparableSQL(false); comparable != "" {
+				sql = comparable + " AND " + sql
+			}
+			assert.Equal(t, inGo, selected(t, sql))
 
 			if tc.want != nil {
 				want := append([]string{}, tc.want...)
