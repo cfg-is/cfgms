@@ -54,21 +54,44 @@ func (s *emailTestSMTPServer) Messages() []string {
 	return append([]string(nil), s.messages...)
 }
 
+// emailTestSMTPPKI is the CA and server certificate of every test SMTP server of this
+// test process, made on first use and only read afterwards.
+var emailTestSMTPPKI = sync.OnceValues(func() (smtpPKI, error) {
+	ca, err := cert.NewCA(&cert.CAConfig{Organization: "notification-api-test", ValidityDays: 1})
+	if err != nil {
+		return smtpPKI{}, err
+	}
+	if err := ca.Initialize(nil); err != nil {
+		return smtpPKI{}, err
+	}
+	sc, err := ca.GenerateServerCertificate(&cert.ServerCertConfig{CommonName: "localhost", DNSNames: []string{"localhost"}, ValidityDays: 1})
+	if err != nil {
+		return smtpPKI{}, err
+	}
+	caPEM, err := ca.GetCACertificate()
+	if err != nil {
+		return smtpPKI{}, err
+	}
+	pair, err := cert.LoadTLSCertificate(sc.CertificatePEM, sc.PrivateKeyPEM)
+	if err != nil {
+		return smtpPKI{}, err
+	}
+	return smtpPKI{caPEM: string(caPEM), pair: pair}, nil
+})
+
+type smtpPKI struct {
+	caPEM string
+	pair  tls.Certificate
+}
+
 func newEmailTestSMTPServer(t *testing.T) *emailTestSMTPServer {
 	t.Helper()
-	ca, err := cert.NewCA(&cert.CAConfig{Organization: "notification-api-test", ValidityDays: 1})
-	require.NoError(t, err)
-	require.NoError(t, ca.Initialize(nil))
-	sc, err := ca.GenerateServerCertificate(&cert.ServerCertConfig{CommonName: "localhost", DNSNames: []string{"localhost"}, ValidityDays: 1})
-	require.NoError(t, err)
-	caPEM, err := ca.GetCACertificate()
-	require.NoError(t, err)
-	pair, err := cert.LoadTLSCertificate(sc.CertificatePEM, sc.PrivateKeyPEM)
+	pki, err := emailTestSMTPPKI()
 	require.NoError(t, err)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	s := &emailTestSMTPServer{ln: ln, CAPEM: string(caPEM), Port: ln.Addr().(*net.TCPAddr).Port}
-	tlsCfg := &tls.Config{Certificates: []tls.Certificate{pair}, MinVersion: tls.VersionTLS12}
+	s := &emailTestSMTPServer{ln: ln, CAPEM: pki.caPEM, Port: ln.Addr().(*net.TCPAddr).Port}
+	tlsCfg := &tls.Config{Certificates: []tls.Certificate{pki.pair}, MinVersion: tls.VersionTLS12}
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -226,7 +249,7 @@ func TestEmail_CredentialStoredOnlyInSecretStore_ThenTestSendDelivers(t *testing
 	assert.Equal(t, true, decodeEmailData(t, rec)["credential_present"])
 
 	// No file under the data dir holds the password in cleartext.
-	dataRoot := filepath.Dir(os.Getenv("CFGMS_SECRETS_REPO_PATH"))
+	dataRoot := server.cfg.DataDir
 	scanned := 0
 	require.NoError(t, filepath.WalkDir(dataRoot, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {

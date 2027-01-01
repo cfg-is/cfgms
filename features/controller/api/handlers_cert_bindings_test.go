@@ -41,9 +41,7 @@ import (
 // cert-binding handler tests. Uses the same composition as setupCertTestServer.
 func setupCertBindingServer(t *testing.T) (*Server, *cert.Manager) {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	logger := logging.NewNoopLogger()
 	storageManager := pkgtesting.SetupTestStorage(t)
@@ -143,11 +141,10 @@ func revokeCertBindingReq(t *testing.T, server *Server, principal *Principal, us
 // provisionTestClientCert issues a real client certificate via certMgr and returns its serial.
 func provisionTestClientCert(t *testing.T, certMgr *cert.Manager, commonName string) string {
 	t.Helper()
-	clientCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	clientCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		ClientID:   commonName,
 		CommonName: commonName,
 	})
-	require.NoError(t, err)
 	return clientCert.SerialNumber
 }
 
@@ -747,7 +744,7 @@ func bundleCertificate(t *testing.T, path string) *x509.Certificate {
 // authenticates and performs an admin action: creating a tenant (ADR-025 Amendment 3).
 func TestBootstrapBundle_BoundCertAuthenticatesAfterRestart(t *testing.T) {
 	// The server and the bootstrap commands resolve the secret store from the same
-	// CFGMS_SECRETS_* environment, exactly as the controller service and an operator's
+	// data directory and key, exactly as the controller service and an operator's
 	// shell do.
 	server := setupTestServer(t)
 
@@ -755,6 +752,7 @@ func TestBootstrapBundle_BoundCertAuthenticatesAfterRestart(t *testing.T) {
 	root := initialization.ControllerBaseDir()
 	require.NoError(t, os.MkdirAll(root, 0o700))
 	cfg := bootstrapTestConfig(t, root)
+	cfg.DataDir = server.cfg.DataDir
 	logger := logging.NewNoopLogger()
 
 	_, err := initialization.Run(cfg, logger)
@@ -772,7 +770,7 @@ func TestBootstrapBundle_BoundCertAuthenticatesAfterRestart(t *testing.T) {
 
 	// Restart: nothing cached, the secret store reopened from what is on disk.
 	require.NoError(t, server.secretStore.Close())
-	reopened, err := NewSecretStore(config.DefaultConfig())
+	reopened, err := NewSecretStore(server.cfg)
 	require.NoError(t, err)
 	server.secretStore = reopened
 	dropAccountCache(server)

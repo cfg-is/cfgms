@@ -50,10 +50,7 @@ const mtlsAdminPrincipalID = "test-admin"
 // 409 SUBTREE_NOT_SUSPENDED — is not reachable through the public API.
 func setupTenantDeletionServer(t *testing.T) (*Server, business.TenantStore) {
 	t.Helper()
-	setTestSecretsEnv(t)
-	withDefaultEmbeddedSPA(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.ExternalURL = "https://localhost:8080"
 	cfg.Certificate.EnableCertManagement = false
 

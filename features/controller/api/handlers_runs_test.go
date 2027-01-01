@@ -275,17 +275,15 @@ func signedOperatorEnvelopeFieldsWithMarker(t *testing.T, server *Server, conten
 	t.Helper()
 	require.NotNil(t, server.certManager, "test server must have a certManager to sign an operator envelope")
 
-	operator, err := server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+	operator := issueTestOperatorCert(t, server.certManager, &cert.ClientCertConfig{
 		CommonName:       "test-operator",
 		ValidityDays:     1,
-		KeySize:          2048,
 		ClientID:         "test-operator",
 		TemplateModifier: marker,
 	})
-	require.NoError(t, err)
 
 	nonceBytes := make([]byte, 16)
-	_, err = rand.Read(nonceBytes)
+	_, err := rand.Read(nonceBytes)
 	require.NoError(t, err)
 
 	envelope := operatorpayload.Envelope{
