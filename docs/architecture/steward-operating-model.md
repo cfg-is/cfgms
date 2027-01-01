@@ -601,13 +601,15 @@ What the controller stores about a connected steward follows the convergence run
 
 **Monitor events between two runs.** When a monitor reported a change event with its new state, or a targeted reconcile has ended whatever its result, the sender waits 5 seconds from the first such signal and then sends the module state. The targeted reconcile starts 1.5 seconds after the event, so one change normally gives one message with its final state. Later signals do not extend the wait. This read takes the module fragments from the memory of the executor: it starts no process and reads no host fact. The host facts, the fragments of an observe sweep and the bulk lane stay as they are.
 
-**The send limit.** Sends for monitor events and sends of runs together keep these limits, per connection:
+**The send limit.** Sends for monitor events and sends of runs together keep these limits, per steward:
 
 - at least 60 seconds between two sends;
 - at most 20 sends in one hour;
-- but the send of a run always goes out when the last send of a run is 30 minutes old or older (before the first one, the start of the connection counts), so a storm of events cannot hold back the regular facts.
+- but the send of a run always goes out when the last send of a run is 30 minutes old or older (before the first one, the time the first fact sender of the process started counts), so a storm of events cannot hold back the regular facts.
 
-Only a message counts, not a read that found no change. A change that the limit holds back is not lost: the facts are read when the limit allows the send, so the message has the newest state. Until then, or until a message outside the limit has it, the held-back change is not in the fragment set, nor in the aggregate root in the heartbeat. The messages after a config apply, after a connect, and at the end of a background read that no run waited for are outside the limit. While the offline queue holds events, monitor events send nothing more: the module state goes out when the queue is empty, or with the next run.
+All connections of one steward process share these counts: a connection that replaces another one, and the report-only link of a locked host, go on with them. The counts are in memory, so a restart of the service starts them again.
+
+Only a message counts, also one that failed, not a read that found no change. A change that the limit holds back is not lost: the facts are read when the limit allows the send, so the message has the newest state. Until then, or until a message outside the limit has it, the held-back change is not in the fragment set, nor in the aggregate root in the heartbeat. The messages after a config apply, after a connect, and at the end of a background read that no run waited for are outside the limit. While the offline queue holds events, monitor events send nothing more: the module state goes out when the queue is empty, or with the next run.
 
 No other timer reads the host facts. `converge_interval` is their clock: a steward that converges every 2 hours reads every 2 hours. Without a configuration the interval is 30 minutes.
 

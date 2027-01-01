@@ -141,10 +141,12 @@ every other case do not repeat the move, and bring the steward ID back to one ma
    Wait about an hour for the request of the machine that should have the steward ID. A
    locked steward does not always show one: the policy `reject` refuses it, under
    `auto_accept` a machine can get a certificate without your decision, and a machine that
-   knows that it is locked sends none. Look at the `Status` line of
-   `cfg steward status <steward-id>`. The steward is locked when it has the status that
-   [Restore, Repair and Ban](../architecture/controller-operating-model.md#restore-repair-and-ban)
-   describes. Then end the lock and rotate again:
+   knows that it is locked sends none. Open the page of the steward in the web UI: only for a
+   locked steward it shows the buttons **Restore**, **Repair and restore** and **Ban**. On the
+   command line, the `Status` line of `cfg steward status <steward-id>` then has the status
+   from which Restore starts in the table of
+   [Restore, Repair and Ban](../architecture/controller-operating-model.md#restore-repair-and-ban).
+   When the steward is locked, end the lock and rotate again:
    - Leave the steward service of the locked machine running, because the machine learns over
      its connection that the lock has ended. Stop the service only on a machine that you do
      not trust.
@@ -157,8 +159,10 @@ every other case do not repeat the move, and bring the steward ID back to one ma
 
    A machine that was locked when its certificate was revoked does not learn that the lock has
    ended. Remove the agent from it with `cfgms-steward uninstall --purge --all`, which also
-   removes its device key, and install it with a new registration token. It then registers as
-   a new device.
+   removes its device key, and install it with a new registration token. On Windows, run the
+   command from a copy of `cfgms-steward.exe` outside `C:\Program Files\CFGMS`; see
+   [Remove the agent from a device by hand](../administration/steward-management.md#remove-the-agent-from-a-device-by-hand).
+   The machine then registers as a new device.
 
    When the queued machine should have the steward ID and its request does not appear,
    [make it register again](#make-the-queued-machine-register-again).

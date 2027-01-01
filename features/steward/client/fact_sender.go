@@ -87,6 +87,7 @@ func (c *TransportClient) newFactSender() *factSender {
 			minGap:    cmp.Or(t.sendMinGap, defaultFactSendMinGap),
 			window:    cmp.Or(t.sendsWindow, defaultFactSendsWindow),
 			runMaxAge: cmp.Or(t.runSendMaxAge, defaultRunSendMaxAge),
+			history:   cmp.Or(c.factSends, &c.ownFactSends),
 		},
 	}
 }
@@ -128,8 +129,7 @@ func (c *TransportClient) startFactSender(ctx context.Context) <-chan struct{} {
 }
 
 func (s *factSender) run(ctx context.Context) {
-	// The limit has no send of a run to count from yet.
-	s.limit.lastRun = time.Now()
+	s.limit.history.begin(time.Now())
 	var tick <-chan time.Time
 	if s.every > 0 {
 		ticker := time.NewTicker(s.every)
@@ -247,8 +247,9 @@ func (s *factSender) guarded(ctx context.Context, fn func(context.Context)) {
 	s.c.guard(componentDNARefresh, func() { fn(ctx) })
 }
 
-// afterRun sends the changes since the last send in one message. The observe sweep of the run is requested after
-// that: this send would remove the host fragments of a sweep that had answered already.
+// afterRun sends the changes since the last send in one message. The observe sweep
+// of the run is requested after that: this send would remove the host fragments of
+// a sweep that had answered already.
 func (s *factSender) afterRun(ctx context.Context) {
 	s.runTicked, s.runUntil = time.Time{}, time.Time{}
 	s.covered, s.readGivenUp, _ = s.backgroundRuns()
@@ -263,7 +264,7 @@ func (s *factSender) afterRun(ctx context.Context) {
 		defer s.requestSweep(ctx)
 	}
 	if s.sendFacts(ctx) {
-		s.limit.record(time.Now(), true)
+		s.limit.history.record(time.Now(), true)
 	}
 	// The read above starts a background read that became due just now.
 	if ended, running, _ := s.backgroundRuns(); running || ended != s.covered {
@@ -283,7 +284,7 @@ func (s *factSender) afterModuleChange(ctx context.Context) {
 	s.moduleDue = time.Time{}
 	sent, err := s.c.publishModuleChange(ctx)
 	if sent {
-		s.limit.record(time.Now(), false)
+		s.limit.history.record(time.Now(), false)
 	}
 	s.logFailure(err)
 }
