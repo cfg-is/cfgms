@@ -1035,7 +1035,9 @@ type stewardEntry struct {
 	// NeverConnected is nil for a steward that has connected, and from a controller of a
 	// version that does not send it.
 	NeverConnected *stewardNeverConnected `json:"never_connected,omitempty"`
-	DNA            *struct {
+	// DNAUnreadable reports that the controller cannot read the stored DNA of the steward.
+	DNAUnreadable bool `json:"dna_unreadable,omitempty"`
+	DNA           *struct {
 		Hostname string `json:"hostname"`
 	} `json:"dna,omitempty"`
 }
@@ -1843,12 +1845,13 @@ type stewardRow struct {
 	HealthReasons                 []stewardHealthReason
 	TamperCodes                   []string
 	NeverConnected                *stewardNeverConnected
+	DNAUnreadable                 bool
 }
 
 func rowsFromStewardInfos(in []StewardInfo) []stewardRow {
 	rows := make([]stewardRow, len(in))
 	for i, s := range in {
-		rows[i] = stewardRow{ID: s.ID, Status: s.Status, Version: s.Version, LastSeen: s.LastSeen, HealthReasons: s.HealthReasons, TamperCodes: s.TamperCodes, NeverConnected: s.NeverConnected}
+		rows[i] = stewardRow{ID: s.ID, Status: s.Status, Version: s.Version, LastSeen: s.LastSeen, HealthReasons: s.HealthReasons, TamperCodes: s.TamperCodes, NeverConnected: s.NeverConnected, DNAUnreadable: s.DNAUnreadable}
 		if s.DNA != nil {
 			rows[i].Hostname = s.DNA.Hostname
 		}
@@ -1859,7 +1862,7 @@ func rowsFromStewardInfos(in []StewardInfo) []stewardRow {
 func rowsFromStewardEntries(in []stewardEntry) []stewardRow {
 	rows := make([]stewardRow, len(in))
 	for i, s := range in {
-		rows[i] = stewardRow{ID: s.ID, Status: s.Status, Version: s.Version, LastSeen: s.LastSeen, HealthReasons: s.HealthReasons, TamperCodes: s.TamperCodes, NeverConnected: s.NeverConnected}
+		rows[i] = stewardRow{ID: s.ID, Status: s.Status, Version: s.Version, LastSeen: s.LastSeen, HealthReasons: s.HealthReasons, TamperCodes: s.TamperCodes, NeverConnected: s.NeverConnected, DNAUnreadable: s.DNAUnreadable}
 		if s.DNA != nil {
 			rows[i].Hostname = s.DNA.Hostname
 		}
@@ -1916,8 +1919,12 @@ func printStewardTable(stewards []stewardRow) error {
 	}
 	for _, s := range stewards {
 		status, lastSeen := listStatusCells(s)
+		hostname := sanitizeTerminal(s.Hostname)
+		if s.DNAUnreadable {
+			hostname = "(DNA unreadable)"
+		}
 		if _, err := fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", sanitizeTerminal(s.ID), status, formatReasonsColumn(reasonsForRow(s)),
-			sanitizeTerminal(s.Version), lastSeen, sanitizeTerminal(s.Hostname)); err != nil {
+			sanitizeTerminal(s.Version), lastSeen, hostname); err != nil {
 			return err
 		}
 	}

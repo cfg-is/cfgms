@@ -467,3 +467,65 @@ func TestMigrationV2_SeedsDeviceTenantFromDNAHistory(t *testing.T) {
 	require.NoError(t, db.QueryRow(`SELECT COUNT(*) FROM device_tenant WHERE tenant_id = ''`).Scan(&rowCount))
 	assert.Zero(t, rowCount, "migration must not seed rows with empty tenant")
 }
+
+// assertNamedDeviceQueries checks queries that name devices, on either backend: the
+// latest record of each named device, filtered after that choice, with the count of the
+// matches with and without pagination. The device IDs it uses start with "named-".
+func assertNamedDeviceQueries(t *testing.T, mgr *Manager) {
+	t.Helper()
+	ctx := context.Background()
+	for _, store := range []struct{ id, version, status string }{
+		{"named-1", "1", "online"}, {"named-1", "2", "offline"},
+		{"named-2", "1", "online"},
+		{"named-3", "1", "online"}, {"named-3", "2", "online"},
+		{"named-other", "1", "online"},
+	} {
+		dna := makeTestDNA(t, store.id, map[string]string{"version": store.version})
+		require.NoError(t, mgr.Store(ctx, store.id, dna, &StoreOptions{TenantID: "named", Status: store.status}))
+	}
+	names := []string{"named-1", "named-2", "named-3", "named-absent"}
+	versionsOf := func(filter FleetFilter) (map[string]string, int64) {
+		result, err := mgr.QueryFleet(ctx, &filter)
+		require.NoError(t, err)
+		versions := map[string]string{}
+		for _, record := range result.Records {
+			versions[record.DeviceID] = dnaAttrs(record.DNA)["version"]
+		}
+		return versions, result.TotalCount
+	}
+
+	versions, total := versionsOf(FleetFilter{DeviceIDs: names})
+	assert.Equal(t, map[string]string{"named-1": "2", "named-2": "1", "named-3": "2"}, versions)
+	assert.Equal(t, int64(3), total)
+
+	// An older record that matches does not stand for the latest one.
+	versions, total = versionsOf(FleetFilter{DeviceIDs: names, Status: "online", TenantID: "named"})
+	assert.Equal(t, map[string]string{"named-2": "1", "named-3": "2"}, versions)
+	assert.Equal(t, int64(2), total)
+
+	versions, total = versionsOf(FleetFilter{DeviceIDs: names, Limit: 1})
+	assert.Equal(t, map[string]string{"named-1": "2"}, versions)
+	assert.Equal(t, int64(3), total)
+
+	versions, total = versionsOf(FleetFilter{DeviceIDs: names, Limit: 2, Offset: 2})
+	assert.Equal(t, map[string]string{"named-3": "2"}, versions)
+	assert.Equal(t, int64(3), total)
+
+	// Without DNA a record names the same version, time and content as with it.
+	with, err := mgr.QueryFleet(ctx, &FleetFilter{DeviceIDs: names})
+	require.NoError(t, err)
+	without, err := mgr.QueryFleet(ctx, &FleetFilter{DeviceIDs: names, WithoutDNA: true})
+	require.NoError(t, err)
+	require.Len(t, without.Records, len(with.Records))
+	for i, record := range without.Records {
+		assert.Nil(t, record.DNA)
+		assert.NotEmpty(t, record.ContentHash)
+		full := *with.Records[i]
+		full.DNA = nil
+		assert.Equal(t, full, *record)
+	}
+}
+
+func TestFleetQuery_NamedDevices(t *testing.T) {
+	assertNamedDeviceQueries(t, newTestFleetStorage(t))
+}

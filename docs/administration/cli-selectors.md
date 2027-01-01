@@ -78,6 +78,17 @@ The controller applies the same rule to the API routes, a config push and a scri
 step of a workflow included; see
 [Targets of an action](../api/rest-api.md#action-targets).
 
+A selector on DNA, such as `os:linux`, cannot decide a steward whose stored DNA the
+controller needs and cannot read. Such a steward is left out. When the answer of the
+controller reports that, `cfg` prints a warning to stderr:
+
+```
+Warning: 2 stewards were left out because their stored DNA cannot be read: steward-a, steward-b
+```
+
+`cfg steward list` shows `(DNA unreadable)` in the HOSTNAME column of such a steward. See
+[Stewards a selector could not decide](../api/rest-api.md#undecided-stewards).
+
 ---
 
 ## Bare hostname vs. glob

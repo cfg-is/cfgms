@@ -306,6 +306,7 @@ func TestHandleRestoreTamperedSteward_Refused_NoActor_Returns401(t *testing.T) {
 func TestHandleBanTamperedSteward_NoActor_Returns401(t *testing.T) {
 	env := newTamperEnv(t)
 	env.addTampered(t, "s-na-ban", cloneTenant, cloneDeviceA, time.Minute)
+	env.issueClientCerts(t, "s-na-ban", 1)
 	vars := map[string]string{"id": "s-na-ban"}
 
 	for _, tc := range noActorCases(cloneTenant) {

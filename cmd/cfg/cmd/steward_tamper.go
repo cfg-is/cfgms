@@ -25,10 +25,10 @@ var stewardTamperReason string
 
 // APITamperVerbResponse is the result of a tamper restore or ban.
 type APITamperVerbResponse struct {
-	ID             string   `json:"id"`
-	Status         string   `json:"status"`
-	RevokedSerials []string `json:"revoked_serials"`
-	Note           string   `json:"note"`
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	APIStewardRevocation
+	Note string `json:"note"`
 }
 
 // stewardFaultStillReportedError is the controller's refusal of a restore while
@@ -120,10 +120,11 @@ Requires strong assurance (admin mTLS or a passkey-elevated session).`,
 var stewardTamperBanCmd = &cobra.Command{
 	Use:   "ban <steward-id>",
 	Short: "Revoke a tampered steward's identity",
-	Long: `Revoke every client certificate issued for the steward ID and mark the record
+	Long: `Revoke every client certificate that is known for the steward ID and mark the record
 revoked. The live control stream is closed and the steward is refused from then
 on, including refresh, renewal and any registration naming it as the machine it
-was copied from.
+was copied from. When the controller does not know which certificate the steward
+uses now, the command reports that as an error and the ban is still in force.
 
 A ban affects only the identity named. A locked copy that names it is a different
 identity and may be the real endpoint: it is banned or linked on its own.
@@ -169,14 +170,7 @@ func runStewardTamperBan(_ *cobra.Command, args []string) error {
 		return err
 	}
 	fmt.Printf("Steward %s banned; status: %s.\n", res.ID, res.Status)
-	if len(res.RevokedSerials) == 0 {
-		fmt.Println("Revoked serials: none issued by this controller.")
-	} else {
-		fmt.Println("Revoked serials:")
-		for _, s := range res.RevokedSerials {
-			fmt.Printf("  %s\n", s)
-		}
-	}
+	res.print()
 	if res.Note != "" {
 		fmt.Printf("Note: %s\n", res.Note)
 	}

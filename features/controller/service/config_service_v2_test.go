@@ -1136,9 +1136,12 @@ func TestMemberClusters_PeerAttachedSteward(t *testing.T) {
 	require.Empty(t, svc2.ListFleetStewards(context.WithValue(ctx, ctxkeys.TenantID, "nonexistent-tenant")),
 		"sanity check: tenant-scoping actually filters ListFleetStewards")
 
-	// ListFleetStewards reads durable storage directly (ADR-031 Decision 3, Issue
-	// #3764), so MemberClusters sees the peer's cluster membership on the very
-	// first call — no separate refresh step, no populate-lag window.
+	// MemberClusters reads the steward's durable record and stored DNA, so it sees
+	// the peer's cluster membership on the very first call.
+	records := pkgtesting.SetupTestStorage(t).GetStewardStore()
+	require.NoError(t, records.RegisterSteward(ctx, &business.StewardRecord{
+		ID: "peer-member", TenantID: "tenant-a", Status: business.StewardStatusActive}))
+	svc2.SetStewardStore(records)
 	adapter := &clusterRegistryAdapter{controllerSvc: svc2}
 	clusters := adapter.MemberClusters("peer-member")
 	require.Contains(t, clusters, "my-peer-cluster",

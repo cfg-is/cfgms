@@ -249,9 +249,18 @@ func (p *Provider) observeAdmittedPeer(ctx context.Context, stewardID, serial st
 }
 
 // observeAcceptedPeer tells the peer credential observer which certificate serial
-// a connection was accepted on.
+// a connection was accepted on. The observer uses a store, so it runs beside the
+// caller, which goes on to serve an eviction and the re-checks of the stream. Stop
+// waits for it as for a capability write; once shutdown has begun, nothing is reported.
 func (p *Provider) observeAcceptedPeer(ctx context.Context, stewardID, serial string) {
-	if p.peerCredentialObserver != nil && serial != "" {
-		p.peerCredentialObserver.ObserveAcceptedPeer(ctx, stewardID, serial)
+	if p.peerCredentialObserver == nil || serial == "" {
+		return
 	}
+	if _, ok := p.beginCapabilityWrite(); !ok {
+		return
+	}
+	go func() {
+		defer p.endCapabilityWrite()
+		p.peerCredentialObserver.ObserveAcceptedPeer(ctx, stewardID, serial)
+	}()
 }
