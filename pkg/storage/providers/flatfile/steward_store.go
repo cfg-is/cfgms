@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -100,6 +101,41 @@ func (s *FlatFileStewardStore) RegisterSteward(_ context.Context, record *busine
 	if record == nil {
 		return fmt.Errorf("flatfile: record cannot be nil")
 	}
+	now := time.Now().UTC()
+	r := *record
+	r.RegisteredAt = now
+	r.LastSeen = now
+	return s.createSteward(&r)
+}
+
+// ImportSteward writes a steward record with the status and times of the given record. Of a
+// record that exists, only these are replaced, and a stored heartbeat time is never cleared.
+func (s *FlatFileStewardStore) ImportSteward(_ context.Context, record *business.StewardRecord) error {
+	if record == nil {
+		return fmt.Errorf("flatfile: record cannot be nil")
+	}
+	err := s.createSteward(record)
+	if !errors.Is(err, business.ErrStewardAlreadyExists) {
+		return err
+	}
+
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	stored, err := s.readSteward(record.ID)
+	if err != nil {
+		return err
+	}
+	stored.Status = record.StatusOrRegistered()
+	stored.RegisteredAt = record.RegisteredAt
+	stored.LastSeen = record.LastSeen
+	if !record.LastHeartbeatAt.IsZero() {
+		stored.LastHeartbeatAt = record.LastHeartbeatAt
+	}
+	return s.writeSteward(stored)
+}
+
+// createSteward writes a new record with the times it holds.
+func (s *FlatFileStewardStore) createSteward(record *business.StewardRecord) error {
 	if record.ID == "" {
 		return fmt.Errorf("flatfile: steward ID cannot be empty")
 	}
@@ -115,15 +151,10 @@ func (s *FlatFileStewardStore) RegisterSteward(_ context.Context, record *busine
 		return err
 	}
 
-	now := time.Now().UTC()
 	r := *record
 	r.Capabilities = record.Capabilities.Clone()
 	r.LastRun = record.LastRun.Clone()
-	r.RegisteredAt = now
-	r.LastSeen = now
-	if r.Status == "" {
-		r.Status = business.StewardStatusRegistered
-	}
+	r.Status = record.StatusOrRegistered()
 	return s.writeSteward(&r)
 }
 
