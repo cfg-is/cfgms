@@ -19,7 +19,7 @@ import (
 const maxTriggerScopeTenants = 200
 
 // triggerAttentionValues are the values of list --attention.
-var triggerAttentionValues = []string{"owner_unknown", "not_pinned", "stopped", "cannot_run", "any"}
+var triggerAttentionValues = []string{"owner_unknown", "not_pinned", "stopped", "schedule_off", "cannot_run", "any"}
 
 var (
 	// workflowTriggerAttention is the --attention flag of cfg workflow trigger list.
@@ -30,6 +30,7 @@ var (
 	workflowTriggerOwnTenants        []string
 	workflowTriggerOwnGrant          string
 	workflowTriggerOwnOwnerAuthority bool
+	workflowTriggerOwnScheduleOn     bool
 )
 
 // triggerScopeView is the scope of a trigger: the tenants it runs in.
@@ -388,8 +389,9 @@ Examples:
 
 var workflowTriggerSetCmd = &cobra.Command{
 	Use:   "set <id>",
-	Short: "Change the pinned version, scope or authority of a trigger you own",
-	Long: `Change the pinned version, the scope or the authority of a trigger you own. cfg reads the trigger,
+	Short: "Change the pinned version, scope or authority of a trigger you own, or turn its schedule on or off",
+	Long: `Change the pinned version, the scope or the authority of a trigger you own, or turn its schedule on or
+off with --schedule-enabled (a trigger whose schedule is off stays active and starts no run at its times). cfg reads the trigger,
 changes only what the flags name and writes the whole trigger back; every other field is kept as the
 controller returned it, so a change someone else made between the read and the write (its status
 included) is overwritten. The controller re-checks owner, version, scope and grant on every write and
@@ -404,7 +406,8 @@ step-up path.
 
 Examples:
   cfg workflow trigger set nightly-backup --version 1.3.0
-  cfg workflow trigger set nightly-backup --scope clients --owner-authority`,
+  cfg workflow trigger set nightly-backup --scope clients --owner-authority
+  cfg workflow trigger set nightly-backup --schedule-enabled=true`,
 	Args: cobra.ExactArgs(1),
 	RunE: runWorkflowTriggerSet,
 }
@@ -445,6 +448,7 @@ func init() {
 	}
 	_ = workflowTriggerClaimCmd.MarkFlagRequired("version")
 	workflowTriggerSetCmd.Flags().BoolVar(&workflowTriggerOwnOwnerAuthority, "owner-authority", false, "Have the owner authorize the start, not a grant")
+	workflowTriggerSetCmd.Flags().BoolVar(&workflowTriggerOwnScheduleOn, "schedule-enabled", false, "Turn the schedule on (true) or off (false); the trigger's status stays as it is")
 	workflowTriggerSetCmd.MarkFlagsMutuallyExclusive("grant", "owner-authority")
 }
 
@@ -543,7 +547,7 @@ func writeTriggerOwnership(cmd *cobra.Command, body []byte, title string) error 
 	return writeTriggerRows(cmd.OutOrStdout(), append(rows, triggerStatusReasonRows(t)...))
 }
 
-// triggerStatusReasonRows is the row that says why a trigger could not be set up to fire, or why
+// triggerStatusReasonRows is the row that says why a trigger cannot run, or why
 // its schedule is stopped; none when the controller gave no reason.
 func triggerStatusReasonRows(t triggerRecord) [][]string {
 	if t.StatusReason == "" {
@@ -571,8 +575,11 @@ func triggerSetChanges(cmd *cobra.Command) (map[string]any, error) {
 	if err := triggerAuthorityChanges(cmd, changes); err != nil {
 		return nil, err
 	}
+	if cmd.Flags().Changed("schedule-enabled") {
+		changes["schedule"] = triggerScheduleSwitch(workflowTriggerOwnScheduleOn)
+	}
 	if len(changes) == 0 {
-		return nil, fmt.Errorf("nothing to change: give at least one of --version, --scope, --tenants, --grant or --owner-authority")
+		return nil, fmt.Errorf("nothing to change: give at least one of --version, --scope, --tenants, --grant, --owner-authority or --schedule-enabled")
 	}
 	return changes, nil
 }
@@ -602,6 +609,24 @@ func encodeTriggerFields(fields map[string]json.RawMessage) ([]byte, error) {
 	return bytes.TrimRight(buf.Bytes(), "\n"), nil
 }
 
+// triggerScheduleSwitch is the change that turns the schedule of a trigger on or off and keeps the rest
+// of the schedule.
+type triggerScheduleSwitch bool
+
+// encodeTriggerChange is the new value of a field whose fetched value is stored.
+func encodeTriggerChange(stored json.RawMessage, change any) (json.RawMessage, error) {
+	on, ok := change.(triggerScheduleSwitch)
+	if !ok {
+		return json.Marshal(change)
+	}
+	var schedule map[string]json.RawMessage
+	if err := json.Unmarshal(stored, &schedule); err != nil || schedule == nil {
+		return nil, fmt.Errorf("the trigger has no schedule")
+	}
+	schedule["enabled"] = json.RawMessage(strconv.FormatBool(bool(on)))
+	return encodeTriggerFields(schedule)
+}
+
 // applyTriggerChanges replaces the changed fields in the fetched trigger and returns the PUT body; every
 // other field, including those the CLI does not know, goes back as the controller returned it.
 func applyTriggerChanges(id string, fetched []byte, changes map[string]any) ([]byte, error) {
@@ -617,9 +642,9 @@ func applyTriggerChanges(id string, fetched []byte, changes map[string]any) ([]b
 	// the current controller refuses a body that sends it, so it never goes back.
 	delete(fields, "setup_grant")
 	for k, v := range changes {
-		raw, err := json.Marshal(v)
+		raw, err := encodeTriggerChange(fields[k], v)
 		if err != nil {
-			return nil, fmt.Errorf("failed to encode %s: %w", k, err)
+			return nil, fmt.Errorf("failed to change %s: %w", k, err)
 		}
 		fields[k] = raw
 	}
