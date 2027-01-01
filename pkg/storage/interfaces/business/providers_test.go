@@ -1354,13 +1354,15 @@ func TestStewardStoreContract_ImportKeepsTimes(t *testing.T) {
 }
 
 // assertImportDeviceIDPair checks that ImportSteward takes a deregistered and a live steward
-// with one tenant and device ID, whichever comes first, and refuses a second live one.
+// with one tenant and device ID, whichever comes first, and refuses a second live one. The
+// IDs hold the status, so the deregistered one sorts first: the device lookup cannot pass
+// on the ID order alone.
 func assertImportDeviceIDPair(t *testing.T, store business.StewardStore) {
 	t.Helper()
 	ctx := context.Background()
 	for _, order := range [][]business.StewardStatus{
-		{business.StewardStatusDeregistered, business.StewardStatusActive},
-		{business.StewardStatusActive, business.StewardStatusDeregistered},
+		{business.StewardStatusDeregistered, business.StewardStatusLost},
+		{business.StewardStatusLost, business.StewardStatusDeregistered},
 	} {
 		t.Run(string(order[0])+" first", func(t *testing.T) {
 			suffix := fmt.Sprintf("%d", time.Now().UnixNano())
@@ -1381,7 +1383,7 @@ func assertImportDeviceIDPair(t *testing.T, store business.StewardStore) {
 			}
 			got, err := store.GetStewardByDeviceIDForTenant(ctx, device, tenant)
 			require.NoError(t, err)
-			assert.Equal(t, business.StewardStatusActive, got.Status, "the device lookup returns the live record")
+			assert.Equal(t, business.StewardStatusLost, got.Status, "the device lookup returns the live record")
 
 			second := rec("second", business.StewardStatusRegistered)
 			assert.ErrorIs(t, store.ImportSteward(ctx, second), business.ErrStewardDeviceIDConflict)
