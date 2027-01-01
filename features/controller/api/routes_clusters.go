@@ -12,8 +12,8 @@ func init() { RegisterRoutes(registerClusterRoutes) }
 
 func registerClusterRoutes(s *Server, api *mux.Router) {
 	// Cluster registry endpoints (Issue #2424): read-only view of cluster topology
-	// derived on demand from steward DNA attributes. Eventually consistent (up to one
-	// DNARefreshInterval, default 30 min) — see docs/api/rest-api.md for details.
+	// derived on demand from steward DNA attributes. Eventually consistent (about one
+	// convergence interval, default 30 min) — see docs/api/rest-api.md for details.
 	// Reconciliation endpoint (Issue #2704): compares declared vs actual cluster state.
 	clusters := api.PathPrefix("/clusters").Subrouter()
 	clusters.Handle("", s.requirePermission("cluster", "list")(http.HandlerFunc(s.handleListClusters))).Methods("GET")

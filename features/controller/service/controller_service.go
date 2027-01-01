@@ -1356,7 +1356,8 @@ func (s *ControllerService) GetStewardCount() int {
 // The tenant is the recorded one, read from the durable stores on every call
 // (stewardTenant), so a move made through a peer node is seen at once. When it
 // cannot be read, the fault is logged and the tenant is the one of this node's
-// entry, which the steward may have left; stewardInfoChecked reports the fault.
+// entry, which the steward may have left; stewardInfoChecked and TenantForDeviceChecked
+// report the fault.
 //
 // The returned value is a copy-on-read: the DNA pointer is deep-cloned and
 // the Metrics map is shallow-copied under the read lock, so callers can
@@ -1458,17 +1459,25 @@ func (s *ControllerService) TenantForDevice(deviceID string) (tenantID string, k
 		return "", false
 	}
 	// An unreadable record was logged where it was read.
-	tenant, known, _ := s.readStewardTenant(context.Background(), deviceID)
+	tenantID, known, _ = s.TenantForDeviceChecked(context.Background(), deviceID)
+	return tenantID, known
+}
+
+// TenantForDeviceChecked is TenantForDevice for a caller that must not act on a tenant the
+// steward may have left: when the recorded tenant cannot be read it also returns an error.
+// The tenant of this node's entry is returned in that case too.
+func (s *ControllerService) TenantForDeviceChecked(ctx context.Context, deviceID string) (tenantID string, known bool, err error) {
+	tenant, known, readErr := s.readStewardTenant(ctx, deviceID)
 	if !known {
-		return "", false
+		return "", false, nil
 	}
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	info, exists := s.stewards[deviceID]
 	if !exists {
-		return "", false
+		return "", false, nil
 	}
-	return tenant.of(info), true
+	return tenant.of(info), true, readErr
 }
 
 // stewardTenantReadTimeout bounds the read of one steward's tenant, which callers of
@@ -1575,13 +1584,16 @@ var _ rollback.TargetTenantResolver = (*ControllerService)(nil)
 // report unknown: a root-scoped caller may still roll them back, a tenant-scoped
 // caller is refused rather than served unchecked. Give one of those target kinds
 // an authority and it resolves here, in the single place target ownership is
-// decided.
-func (s *ControllerService) TenantForTarget(_ context.Context, targetType rollback.TargetType, targetID string) (string, bool) {
+// decided. A recorded tenant that cannot be read is an error (TenantForDeviceChecked).
+func (s *ControllerService) TenantForTarget(ctx context.Context, targetType rollback.TargetType, targetID string) (tenantID string, known bool, err error) {
 	switch targetType {
 	case rollback.TargetTypeDevice, rollback.TargetTypeSteward:
-		return s.TenantForDevice(targetID)
+		if tenantID, known, err = s.TenantForDeviceChecked(ctx, targetID); err != nil {
+			return "", false, err
+		}
+		return tenantID, known, nil
 	default:
-		return "", false
+		return "", false, nil
 	}
 }
 
