@@ -48,12 +48,7 @@ func (e *RingHealthNodeExecutor) ExecuteRingHealthStep(ctx context.Context, step
 		return failedRingHealthResult(startTime, fmt.Errorf("query_ring_health step %q: %w", step.Name, err)), err
 	}
 
-	if cfg.Ring == "" {
-		err = fmt.Errorf("query_ring_health step %q: ring must not be empty", step.Name)
-		return failedRingHealthResult(startTime, err), err
-	}
-	if cfg.DesiredVersion == "" {
-		err = fmt.Errorf("query_ring_health step %q: desired_version must not be empty", step.Name)
+	if err := cfg.requireRingAndVersion(step.Name); err != nil {
 		return failedRingHealthResult(startTime, err), err
 	}
 
@@ -71,15 +66,14 @@ func (e *RingHealthNodeExecutor) ExecuteRingHealthStep(ctx context.Context, step
 		TenantID:      tenantID,
 		DNAAttributes: map[string]string{"deployment_ring": cfg.Ring},
 	}
-	stewards, err := e.fleetQuery.Search(ctx, filter)
+	stewards, undecided, err := e.ringStewards(ctx, step.Name, filter, cfg.DesiredVersion)
 	if err != nil {
-		err = fmt.Errorf("query_ring_health step %q: fleet query failed: %w", step.Name, err)
 		return failedRingHealthResult(startTime, err), err
 	}
 
 	total := len(stewards)
 	if total == 0 {
-		return completedRingHealthResult(startTime, 0.0, 0.0, 0), nil
+		return withUndecidedDevices(completedRingHealthResult(startTime, 0.0, 0.0, 0), undecided), nil
 	}
 
 	onVersion := 0
@@ -91,16 +85,12 @@ func (e *RingHealthNodeExecutor) ExecuteRingHealthStep(ctx context.Context, step
 			onVersion++
 			continue
 		}
-		if e.upgradeStore == nil {
-			pending++
-			continue
-		}
-		upgradeStatus, found, queryErr := e.latestUpgradeStatus(ctx, s.ID, cfg.DesiredVersion)
+		upgradeFailed, queryErr := e.upgradeFailed(ctx, s.ID, cfg.DesiredVersion)
 		if queryErr != nil {
 			err = fmt.Errorf("query_ring_health step %q: upgrade query for steward %q failed: %w", step.Name, s.ID, queryErr)
 			return failedRingHealthResult(startTime, err), err
 		}
-		if found && isTerminalFailure(upgradeStatus) {
+		if upgradeFailed {
 			failed++
 		} else {
 			pending++
@@ -117,7 +107,54 @@ func (e *RingHealthNodeExecutor) ExecuteRingHealthStep(ctx context.Context, step
 	execution.SetVariable(step.Name+"_failed_pct", failedPct)
 	execution.SetVariable(step.Name+"_pending_count", pending)
 
-	return result, nil
+	return withUndecidedDevices(result, undecided), nil
+}
+
+// requireRingAndVersion refuses a step config without a ring or a desired version.
+func (c ringHealthConfig) requireRingAndVersion(stepName string) error {
+	if c.Ring == "" {
+		return fmt.Errorf("query_ring_health step %q: ring must not be empty", stepName)
+	}
+	if c.DesiredVersion == "" {
+		return fmt.Errorf("query_ring_health step %q: desired_version must not be empty", stepName)
+	}
+	return nil
+}
+
+// ringStewards returns the stewards the step counts: the members of the ring, and each
+// steward whose stored DNA, and so its ring, cannot be read and whose upgrade to version
+// failed. It warns about the other reachable stewards with unread DNA and returns their IDs.
+func (e *RingHealthNodeExecutor) ringStewards(ctx context.Context, stepName string, filter fleet.Filter, version string) ([]fleet.StewardResult, []string, error) {
+	selection, err := e.fleetQuery.Resolve(ctx, filter)
+	if err != nil {
+		return nil, nil, fmt.Errorf("query_ring_health step %q: fleet query failed: %w", stepName, err)
+	}
+	counted := selection.Stewards
+	var uncounted []fleet.StewardResult
+	for _, st := range selection.Undecided {
+		failed, err := e.upgradeFailed(ctx, st.ID, version)
+		if err != nil {
+			return nil, nil, fmt.Errorf("query_ring_health step %q: upgrade query for steward %q failed: %w", stepName, st.ID, err)
+		}
+		if failed {
+			counted = append(counted, st)
+		} else {
+			uncounted = append(uncounted, st)
+		}
+	}
+	undecided := undecidedDeviceIDs(uncounted)
+	warnUndecidedDevices(stepName, undecided)
+	return counted, undecided, nil
+}
+
+// upgradeFailed reports whether the latest upgrade of the steward to version is a terminal
+// failure. Without an upgrade store it is false.
+func (e *RingHealthNodeExecutor) upgradeFailed(ctx context.Context, stewardID, version string) (bool, error) {
+	if e.upgradeStore == nil {
+		return false, nil
+	}
+	status, found, err := e.latestUpgradeStatus(ctx, stewardID, version)
+	return found && isTerminalFailure(status), err
 }
 
 // latestUpgradeStatus returns the status of the most recent upgrade record for

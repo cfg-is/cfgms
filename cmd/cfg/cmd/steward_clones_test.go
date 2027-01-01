@@ -5,6 +5,7 @@ package cmd
 import (
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -190,4 +191,115 @@ func TestStewardCloneVerbs_RegisteredWithHelp(t *testing.T) {
 	assert.NotNil(t, stewardMoveIdentityCmd.Flags().Lookup("to"))
 	assert.NotNil(t, stewardClonesListCmd.Flags().Lookup("format"))
 	assert.NotNil(t, stewardCmd.PersistentFlags().Lookup("yes"))
+}
+
+// revocationAnswers are the revocation parts of a controller answer with the lines
+// the command prints for them.
+var revocationAnswers = []struct {
+	name     string
+	revoked  []string
+	earlier  []string
+	current  []string
+	state    string
+	expected string
+}{
+	{
+		name: "current certificate revoked by this call", revoked: []string{"1001", "1002"}, earlier: []string{"900"},
+		current: []string{"1002"}, state: "revoked_now",
+		expected: "Revoked by this call:\n  1001\n  1002\n" +
+			"Revoked before this call:\n  900\n" +
+			"Current certificate: 1002, revoked by this call.\n",
+	},
+	{
+		name: "current certificate revoked before this call", revoked: []string{}, earlier: []string{"900"},
+		current: []string{"900"}, state: "revoked_before",
+		expected: "Revoked by this call: none.\n" +
+			"Revoked before this call:\n  900\n" +
+			"Current certificate: 900, already revoked before this call.\n",
+	},
+}
+
+// assertRevocationOutput runs a command against each of revocationAnswers, merged
+// into the answer fields in base.
+func assertRevocationOutput(t *testing.T, base map[string]interface{}, run func(t *testing.T, serverURL string) error) {
+	t.Helper()
+	for _, tc := range revocationAnswers {
+		t.Run(tc.name, func(t *testing.T) {
+			data := map[string]interface{}{
+				"revoked_serials": tc.revoked, "previously_revoked_serials": tc.earlier,
+				"current_certificate": map[string]interface{}{"serials": tc.current, "state": tc.state},
+			}
+			maps.Copy(data, base)
+			srv, _ := newCloneVerbServer(t, http.StatusOK, data)
+
+			out := captureStdout(t, func() { require.NoError(t, run(t, srv.URL)) })
+			assert.Contains(t, out, tc.expected)
+		})
+	}
+}
+
+// assertCertificatesNotFoundSurfaced runs a command against a controller that
+// answers 409 STEWARD_CERTIFICATES_NOT_FOUND.
+func assertCertificatesNotFoundSurfaced(t *testing.T, run func(t *testing.T, serverURL string) error) {
+	t.Helper()
+	const message = "The current certificate of the steward is not known to the controller"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]interface{}{
+			"error": map[string]string{"code": "STEWARD_CERTIFICATES_NOT_FOUND", "message": message},
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	var err error
+	out := captureStdout(t, func() { err = run(t, srv.URL) })
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "409 Conflict: STEWARD_CERTIFICATES_NOT_FOUND: "+message)
+	assert.Empty(t, out, "a refused command reports no success")
+}
+
+func rotateAgainst(t *testing.T, serverURL string) error {
+	t.Helper()
+	setCloneVerbFlags(t, serverURL, true)
+	return runStewardRotateCredentials(stewardRotateCredentialsCmd, []string{"steward-1"})
+}
+
+func TestStewardRotateCredentials_PrintsRevocationGroups(t *testing.T) {
+	assertRevocationOutput(t, map[string]interface{}{"id": "steward-1", "status": "archived"}, rotateAgainst)
+}
+
+func TestStewardRotateCredentials_CertificatesNotFoundFails(t *testing.T) {
+	assertCertificatesNotFoundSurfaced(t, rotateAgainst)
+}
+
+func moveAgainst(t *testing.T, serverURL string) error {
+	t.Helper()
+	setCloneVerbFlags(t, serverURL, true)
+	stewardMoveIdentTo = "pending-9"
+	return runStewardMoveIdentity(stewardMoveIdentityCmd, []string{"steward-1"})
+}
+
+func TestStewardMoveIdentity_PrintsRevocationGroups(t *testing.T) {
+	assertRevocationOutput(t, map[string]interface{}{
+		"id": "steward-1", "pending_id": "pending-9", "status": "approved",
+	}, moveAgainst)
+}
+
+func TestStewardMoveIdentity_CertificatesNotFoundFails(t *testing.T) {
+	assertCertificatesNotFoundSurfaced(t, moveAgainst)
+}
+
+func TestStewardRevocation_PrintsWhenNothingWasRevoked(t *testing.T) {
+	out := captureStdout(t, func() { APIStewardRevocation{}.print() })
+	assert.Equal(t, "This call revoked no certificate.\n", out)
+}
+
+func TestStewardRevocation_PrintsOneOfTwoCurrentCertificatesRevoked(t *testing.T) {
+	var revocation APIStewardRevocation
+	require.NoError(t, json.Unmarshal([]byte(`{"revoked_serials":["12"],"previously_revoked_serials":["11"],
+		"current_certificate":{"serials":["11","12"],"state":"revoked_now"}}`), &revocation))
+	out := captureStdout(t, revocation.print)
+	assert.Contains(t, out, "Current certificate: 11 and 12, revoked, at least one of them by this call.")
 }
