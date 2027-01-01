@@ -162,7 +162,6 @@ func TestFleetSelection_EveryRouteNamesTheStewardWithUnreadDNA(t *testing.T) {
 		{"POST /api/v1/jobs", jobUnread},
 		{"POST /api/v1/stewards/upgrade", upgradeUnread},
 		{"POST /api/v1/runs/command", runCommandUnread},
-		{"POST /api/v1/osquery/query", osqueryUnread},
 		{"POST /api/v1/query", factQueryUnread},
 		{"POST /api/v1/query/raw", rawQueryUnread},
 		{"POST /api/v1/rollout", rolloutUnread},
@@ -256,18 +255,6 @@ func runCommandUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
 	}, signedOperatorEnvelopeFields(t, server, caller.ID, content, "bash", []string{selectionSteward})))
 	assert.Equal(t, "NO_TARGETS_MATCHED", errCode(t, rec.Body.Bytes()))
 	assert.Empty(t, queue.PeekForDevice(selectionSteward))
-	return rec
-}
-
-func osqueryUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
-	server := setupTestServer(t)
-	server.SetOsqueryDispatcher(silentDispatcher{t})
-	server.fleetQuery = node.fleetQuery
-	body := osqueryQueryRequest{CatalogID: "host_info", Selector: "os:linux"}
-
-	rec := httptest.NewRecorder()
-	server.handleOsqueryQuery(rec, makeOsqueryRequest(t, server, body, osqueryStrongPrincipal()))
-	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
 	return rec
 }
 

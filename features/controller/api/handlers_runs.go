@@ -1656,8 +1656,7 @@ func (s *Server) payloadAuditDetails(ctx context.Context, tenantID string, paylo
 //
 // Every steward reference in targets is already a cfg-declared resource id (steward ID),
 // never a live hostname. Target entries beyond the first 10 are counted but not
-// individually recorded, to keep audit record size bounded — the same cap
-// emitOsqueryAudit applies.
+// individually recorded, to keep audit record size bounded.
 func (s *Server) emitOperatorPayloadDispatchAudit(ctx context.Context, tenantID, callerID string, payload auditedPayload, credentialID string, targets []string, runID string, result business.AuditResult, rejectionReason string, extra ...auditDetail) {
 	if s.auditManager == nil {
 		return

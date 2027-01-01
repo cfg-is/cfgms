@@ -15,7 +15,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
-	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
 	"github.com/cfgis/cfgms/features/steward/modules/install"
 )
 
@@ -41,34 +40,31 @@ func newLiveControllerWithOsquery(t *testing.T) *liveController {
 	return ctl
 }
 
-// TestLiveLinux_CatalogOverTheStream sends each catalog query to a steward that
-// has the real osquery installed and reads the rows of this machine. The fleet suite
-// in the merge queue runs it (test/e2e/fleet/osquerylive).
-func TestLiveLinux_CatalogOverTheStream(t *testing.T) {
+// TestLiveLinux_FactKindsOverTheStream asks live fact kinds of a steward that has the
+// real osquery installed and reads the rows of this machine. The kinds are those that
+// have rows on every Linux machine that runs the test. The fleet suite in the merge queue
+// runs it (test/e2e/fleet/osquerylive).
+func TestLiveLinux_FactKindsOverTheStream(t *testing.T) {
 	ctl := newLiveControllerWithOsquery(t)
 
-	params := map[string]map[string]string{
-		"listening_ports": {"protocol_num": "17"},   // the test controller listens on UDP
-		"process_list":    {"name_prefix": "cfgms"}, // osquery runs as cfgms-module-osquery
-	}
-	columns := map[string]string{
-		"host_info": "os_name", "installed_packages": "name", "listening_ports": "port", "process_list": "pid",
-	}
-	for _, summary := range osquerymodule.ListCatalog() {
-		t.Run(summary.ID, func(t *testing.T) {
-			entry, err := osquerymodule.LookupCatalogEntry(summary.ID)
+	for kind, column := range map[string]string{
+		"uptime":          "total_seconds",
+		"software":        "name",
+		"listening_ports": "port", // the test controller listens on a port
+		"processes":       "pid",
+	} {
+		t.Run(kind, func(t *testing.T) {
+			question, err := stewardosquery.NewQuestion(kind, nil)
 			require.NoError(t, err)
-			require.NoError(t, osquerymodule.ValidateParams(entry, params[summary.ID]))
-			q, err := entry.Check("linux", params[summary.ID])
+			q, err := question.LiveQuery("linux")
 			require.NoError(t, err)
 
 			answer, err := ctl.askUntilAnswered("steward-1", q)
 			require.NoError(t, err)
 			require.NotEmpty(t, answer.Rows)
-			require.Contains(t, columns, summary.ID, "name a column of a new catalog entry here")
-			column := slices.Index(answer.Columns, columns[summary.ID])
-			require.GreaterOrEqual(t, column, 0, "columns: %v", answer.Columns)
-			assert.NotEmpty(t, answer.Rows[0][column])
+			index := slices.Index(answer.Columns, column)
+			require.GreaterOrEqual(t, index, 0, "columns: %v", answer.Columns)
+			assert.NotEmpty(t, answer.Rows[0][index])
 			t.Logf("%d rows, first: %v", len(answer.Rows), answer.Rows[0])
 		})
 	}

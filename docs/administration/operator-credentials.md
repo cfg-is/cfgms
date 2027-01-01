@@ -993,7 +993,7 @@ session token, even if one happens to be active.
 | `credential-request:list-orphaned` | none | Read-only; outside the elevated-assurance surface |
 | `credential-request:revoke-orphaned` | `AssuranceStrong` | Revokes a listed orphaned certificate (Issue #3725) |
 | — (none) | — | `POST /api/v1/credential-renewal` (Issue #3724) has no permission gate; the presented certificate is itself the authorization |
-| `osquery:list-catalog` | none | Read-only; lists osquery catalog ids and parameter schemas, never query text (Issue #5449) |
+| `osquery:list-catalog` | none | Read-only; gates `GET /api/v1/query/kinds`, which lists the fact kinds, operators and raw-query tables the caller may ask, never query text (Issue #5449, #6542) |
 
 ## cfg account — Account Lifecycle and Certificate Credentials (Issue #3582)
 
@@ -1722,7 +1722,7 @@ alone, so a permission change made to the same role at the same time is kept.
 
 `cfg role set-query-limit` sets the questions one holder of the role may ask in a minute (1 to
 6000); it asks for a passkey tap too, and automation cannot do it. `POST /api/v1/query`
-and `POST /api/v1/query/raw` count the questions and enforce the limit; `POST /api/v1/osquery/query` does not count them.
+and `POST /api/v1/query/raw` count the questions and enforce the limit.
 `cfg role assigned` shows the set and limit of each role. For the Tenant Agent role, and what
 to do for an existing tenant, see [Query limit](../api/rest-api.md#query-limit).
 

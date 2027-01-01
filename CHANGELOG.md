@@ -83,18 +83,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Windows device reports the state in force of its domain, private and public firewall
   profiles as DNA, in a new fragment `host:firewall` (Epic #6542). Each is `on`, `off` or
   `unknown`, also when group policy sets the state.
-- Live queries of the catalog reach the stewards (Epic #6542). A steward keeps a query stream
-  open, checks each query itself, runs it with the installed osquery bundle and answers; `POST
-  /api/v1/osquery/query` shows the rows. Before, no steward
-  opened the stream and every steward was `not_connected`. A steward runs one query at a time and at
+- Live queries reach the stewards (Epic #6542). A steward keeps a query stream
+  open, checks each query itself, runs it with the installed osquery bundle and answers. Before, no
+  steward opened the stream and no steward answered a live query. A steward runs one query at a time and at
   most 30 in a minute, and ends its stream after 120 requests in a minute. An answer over 5000 rows or
   4 MiB is cut and has the new outcome `partial` with a `reason`, and the summary has a `partial`
   count. The rows of all devices of one question share 32 MiB, 8 MiB for one device; what does not
   fit is left out and those devices are `partial`. A controller node answers at most 8 live questions
-  at a time and refuses one more with 503 `LIVE_QUERY_BUSY`. A device whose certificate is revoked
-  loses its query stream, and a device in report-only mode has none. The catalog names the platforms of
-  each query; `installed_packages` exists only for Linux. The path was run with the real osquery on
-  Linux; Windows and macOS are built and unit-tested only.
+  at a time and refuses one more with 503 `QUERY_BUSY`. A device whose certificate is revoked
+  loses its query stream, and a device in report-only mode has none. The path was run with the real
+  osquery on Linux; Windows and macOS are built and unit-tested only.
 - Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
   whether it allows raw queries: with such a set a person and an agent account alike may write
   one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
@@ -123,7 +121,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   and checks it for each device with the tables of its tenant; the audit record holds its text.
   `GET /api/v1/query/kinds` lists what the caller may ask, with the tables for raw queries.
   People and agent accounts only. `cfg query raw` and the **Raw query** choice on `/query` send
-  raw queries. `POST /api/v1/osquery/query` does not use the sets or the limit. `cfg query` and
+  raw queries. `cfg query` and
   `cfg query kinds` take the place of `cfg osquery query` and `cfg osquery catalog`: one table of
   all rows, the devices without a whole answer listed by outcome, and `--within <answer>` to ask
   only the devices that had rows. The web page `/query` takes the place of `/osquery` and narrows
@@ -143,8 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   audit record, writes a warning to its log and mails the administrator contacts of the
   account's tenant with the email settings of the controller. The questions are not stopped.
 - A live question reaches a device that is connected to another controller node of a cluster
-  (Epic #6542). This holds for `POST /api/v1/query` with a live kind, `POST /api/v1/query/raw`
-  and `POST /api/v1/osquery/query`. It needs `internal_delivery_listen_addr` on every node.
+  (Epic #6542). This holds for `POST /api/v1/query` with a live kind and for
+  `POST /api/v1/query/raw`. It needs `internal_delivery_listen_addr` on every node.
   When the other node cannot be asked, the device has the outcome `failed` with that reason.
   The reason text of `not_reached` is now "no connection of the device for live questions was
   found".
@@ -1068,6 +1066,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   is `500`, never an older answer.
 
 ### Removed
+
+- **Breaking:** `POST /api/v1/osquery/query`, `GET /api/v1/osquery/catalog` and the query catalog
+  are removed (Issue #6542). They did not use the query sets and the query limits of roles. Both
+  routes answer `404`. Ask with `POST /api/v1/query` or `POST /api/v1/query/raw`, and list what may
+  be asked with `GET /api/v1/query/kinds`. These need an account with a role. A script on a device
+  that listed `osquery:execute` or `osquery:list-catalog` could use the old routes; the new ones
+  refuse it with `403 SCRIPT_CANNOT_ASK`. An API key with `osquery:list-catalog` could read the
+  catalog; `GET /api/v1/query/kinds` refuses it with `403 CALLER_CANNOT_ASK`. An API key could not
+  run a catalog query, and on both `POST` routes it gets `403 INSUFFICIENT_PERMISSIONS`.
+  The audit action `osquery.query.dispatch` is not written any more; a question is recorded as
+  `fleet.question`.
 
 - The catalog query `file_info` is removed from the osquery catalog, the web page and the
   documents (Epic #6542). It read a path that the caller chose, which the review of the osquery
