@@ -43,16 +43,23 @@ func (f *ScheduleFailures) stopSentence() string {
 		f.StoppedAt.UTC().Format(time.RFC3339), starts)
 }
 
+// countsFor reports whether rec is one of the starts of stored's schedule that
+// countScheduledStart counts. A fire refused with authorization_unavailable, the reason of a
+// check that could not be made (a store read failed, say), is not: it neither adds to the
+// failures nor ends them, because a stop needs a person to undo it. Nor is a fire decided on
+// the trigger as it was before a change.
+func (rec FireRecord) countsFor(stored *Trigger) bool {
+	unavailable := rec.Outcome == FireOutcomeRefused && rec.Reason == FireReasonAuthorizationUnavailable
+	return rec.Kind == string(TriggerTypeSchedule) && rec.decidedOn.Equal(stored.UpdatedAt) && !unavailable
+}
+
 // countScheduledStart counts rec, a fire of stored's schedule, in stored.ScheduleFailures: a
 // start ends the failures in a row, a failed one adds to them and stops the schedule when
-// error_handling says so. A fire decided on the trigger as it was before a change does not
-// count, and a start that was already under way does not lift a stop.
+// error_handling says so. Only a fire that countsFor stored counts, and a start that was
+// already under way does not lift a stop.
 func countScheduledStart(stored *Trigger, rec FireRecord) {
 	handling := stored.ErrorHandling
-	if rec.Kind != string(TriggerTypeSchedule) || handling == nil || !rec.decidedOn.Equal(stored.UpdatedAt) {
-		return
-	}
-	if stored.scheduleStopped() {
+	if handling == nil || stored.scheduleStopped() || !rec.countsFor(stored) {
 		return
 	}
 	if rec.Outcome == FireOutcomeStarted {

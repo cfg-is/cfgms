@@ -32,7 +32,7 @@ var triggerOwnershipVerbNames = []string{"create", "claim", "set", "run", "delet
 func resetWorkflowTriggerFlags() {
 	workflowURL, workflowTLSInsecure, workflowServerName, workflowTriggerLimit = "", false, "", 50
 	workflowTriggerAttention, workflowTriggerOwnVersion, workflowTriggerOwnScope, workflowTriggerOwnGrant = "", "", "", ""
-	workflowTriggerOwnTenants, workflowTriggerOwnOwnerAuthority = nil, false
+	workflowTriggerOwnTenants, workflowTriggerOwnOwnerAuthority, workflowTriggerOwnScheduleOn = nil, false, false
 	reset := func(f *pflag.Flag) {
 		if f == nil {
 			return

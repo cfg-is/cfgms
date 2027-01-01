@@ -825,6 +825,13 @@ Two routes add one immutable script version to the caller's tenant script librar
 
 Publishes a version; the script id is `metadata.id`. The script is created when it has no version yet and gains a version otherwise.
 
+**Required permission:** `script:publish`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="script:publish"` in the challenge.
+
 #### POST /api/v1/scripts/{id}/versions
 
 Publishes a version; the script id is the path `{id}`. When `metadata.id` is present and differs from `{id}`, the request is refused with `400` `ID_MISMATCH`; when it is empty, the path id is used. This is the route clients use, because it needs no read first.
@@ -4693,10 +4700,17 @@ check every run passes.
   version or pinned content, and when.
 - `attention` — computed on every read: `owner_unknown` (no owner), `not_pinned` (no
   pinned version), `stopped` (the trigger was stopped and `stopped` says why, or its
-  `error_handling` stopped its schedule and `status_reason` says so), `cannot_run` (the
-  trigger could not be set up to fire; `status_reason` says why).
+  `error_handling` stopped its schedule and `status_reason` says so), `schedule_off` (the
+  `schedule` of an `active` trigger has `enabled` false, so no run starts at its times; an update
+  with `enabled` true turns it on, an enable of the trigger does not), `cannot_run` (the
+  trigger could not be set up to fire, or, on `GET /api/v1/triggers` and
+  `GET /api/v1/triggers/{id}`, it is `active` and a fire finds no version to run
+  (`version_not_found`, see fire check 6); `status_reason` says why). A pinned version that
+  cannot be read is not marked.
 - `status_reason` — for an `active` trigger whose `error_handling` stopped its schedule: when,
-  and after how many failed starts (see `schedule.next_execution`). For any other trigger,
+  and after how many failed starts (see `schedule.next_execution`). For an `active` trigger
+  marked `cannot_run`: why a fire finds no version to run, and what to do. When both hold it
+  says both. For any other trigger,
   why a trigger with `status` `error` does not fire, found when the
   controller loads it: for a schedule that cannot run, the sentence a
   create with it is refused with (`schedule_invalid`), for example `the schedule cannot run: it names a
@@ -4745,7 +4759,7 @@ check every run passes.
 - `pinned_publication` — on `GET /api/v1/triggers` and `GET /api/v1/triggers/{id}`, for each `active` trigger with a
   pinned version: the [publication state](#publication-state) of that version as a fire
   would find it, checked in the trigger's tenant (a state may be kept up to 30 seconds)
-  (absent for a script's one-step workflow and for a pinned version that cannot be read). `pinned_content_changed` marks a pinned
+  (absent for a script's one-step workflow and for a pinned version that is not found or cannot be read). `pinned_content_changed` marks a pinned
   version that verifies but was changed and published again since it was pinned.
 
 - `schedule.next_execution` — on the reads of a schedule trigger, the next time (UTC) the
@@ -4763,7 +4777,8 @@ check every run passes.
   `attention` marker `stopped` and `status_reason` say that the schedule is stopped. An update,
   a claim or an enable lifts the stop (the web console offers a disable, then an enable).
   Failed starts in a row are counted on every node together, in
-  `error_handling.current_consecutive_failures`: a start that was refused counts, a start of any
+  `error_handling.current_consecutive_failures`: a start that was refused counts, except
+  with `authorization_unavailable` (the reason of a check that could not be made), a start of any
   one of several runs is no failure, and a run now is not counted. A scheduled run that starts, an
   update, a claim, an enable and a disable begin the count again.
 
@@ -4884,7 +4899,10 @@ the caller (`run_now_by`), and the run's origin stays the trigger.
    `owner_lost_access` when every drop had that reason, else `no_target` (also when the
    scope names no tenant at all, such as `clients` with no active client). A drop never
    stops the trigger.
-6. `version_not_found` — the pinned version does not exist; `version_not_verified` — it
+6. `version_not_found` — the pinned version does not exist, or, for a script's one-step
+   workflow, more than one library of the trigger's tenant chain holds the script id or the
+   version cannot run as a workflow (when the version, a library or the record of who
+   published the version cannot be read, the fire is refused with `authorization_unavailable`); `version_not_verified` — it
    has no publication, its publication no longer verifies (for example its passkey was
    removed from its publisher, or an administrator revoked what its publisher set up; its
    publisher being disabled or losing `workflow:publish` does not stop it), or its content
@@ -5084,7 +5102,8 @@ request. An API key is refused with `403`.
 the trigger's tenant and published. The caller becomes the trigger's `owner`. `variables`
 are stored and passed to every run; for a version whose script steps read run inputs they
 must be inputs the version takes (`inputs_invalid` otherwise). A `schedule` or `webhook`
-fires only with `"enabled": true`.
+fires only with `"enabled": true`; a create without it leaves the schedule off, and an active
+trigger then carries the `attention` marker `schedule_off`.
 
 A `schedule` that cannot run is refused with `400` and code `schedule_invalid`, whatever the
 trigger's `status`, and `error` says why: `cron_expression` is missing, does not have 5 or 6
@@ -5112,7 +5131,8 @@ else.
 
 `error_handling.on_error` is `continue`, `pause` or `disable`; `pause` and `disable` both stop the
 schedule after a failed start, and with `continue` it stops after `max_consecutive_failures` failed
-starts in a row (0 sets no limit). Both act only on the starts of a schedule, and have no effect
+starts in a row (0 sets no limit). A start refused with `authorization_unavailable` is not a failed
+one: it neither stops the schedule nor counts. Both act only on the starts of a schedule, and have no effect
 on webhook, SIEM and manual starts. A trigger sends no notification:
 `on_error` `notify` and a non-empty `error_handling.notification_channels` are refused on a create
 and an update with `400` and code `notify_unsupported`. A trigger that an earlier release stored
@@ -5171,7 +5191,7 @@ trigger that an earlier release stored with it still runs that way; change it to
 
 #### GET /api/v1/triggers
 
-List triggers with optional filtering.
+List triggers with optional filtering, sorted by trigger ID.
 
 **Authentication:** Required
 
@@ -5182,8 +5202,8 @@ List triggers with optional filtering.
 - `tenant_id` — exact tenant filter
 - `tags` — comma-separated list
 - `created_after` / `created_before` — RFC 3339 timestamps
-- `attention` — `owner_unknown` | `not_pinned` | `stopped` | `cannot_run` | `any` (a trigger with at
-  least one marker); any other value is `400`. `?attention=owner_unknown` lists the
+- `attention` — `owner_unknown` | `not_pinned` | `stopped` | `schedule_off` | `cannot_run` | `any` (a trigger
+  with at least one marker); any other value is `400`. `?attention=owner_unknown` lists the
   triggers an admin must claim or delete (`cfg workflow trigger claim` or
   `cfg workflow trigger delete`).
 - `limit` / `offset` — pagination (without `limit` every matching trigger is returned)
@@ -6735,17 +6755,25 @@ On the subject routes the account record decides the tenant: the caller's scope 
 on the account's tenant, under the same rule as the account routes, and a subject stored
 in another tenant is repaired before it is served.
 
-`GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` list, assign and revoke the
-roles of an account. Every controller node reads the subject from the durable store on
-each of these requests, so a change made on another node is seen; when the store cannot
-be read the answer is `500 STORE_ERROR`. Assigning a role the account already holds
-answers success, adds nothing and writes no audit event. A role is assigned to accounts of
-its own tenant: a role of another tenant than the account's (a root-scope account belongs
-to the deployment's root tenant) is refused with `409 ROLE_TENANT_MISMATCH`. A caller cannot
-assign a system role or a role outside the tenants it can reach. Assigning, changing and
-deleting a role read it from the durable store, so a role deleted on another node answers
-`404`. Assigning a role to an account is audited as `account.role_assigned`, revoking one as
-`account.role_revoked`.
+`GET` and `POST /api/v1/rbac/subjects/{id}/roles` list and assign the roles of an account;
+`DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}` revokes one. Every controller node
+reads the subject from the durable store on each of these requests, so a change made on
+another node is seen; when the store cannot be read the answer is `500 STORE_ERROR`.
+Assigning a role the account already holds answers success, adds nothing and writes no
+audit event. A role is assigned to accounts of its own tenant: a role of another tenant
+than the account's (a root-scope account belongs to the deployment's root tenant) is
+refused with `409 ROLE_TENANT_MISMATCH`. A caller cannot assign a system role or a role
+outside the tenants it can reach. Assigning, changing and deleting a role read it from the
+durable store, so a role deleted on another node answers `404`. Assigning a role to an
+account is audited as `account.role_assigned`, revoking one as `account.role_revoked`.
+
+**Required permission:** `rbac:list-subject-roles` for `GET`, `rbac:assign-role` for `POST`
+and `rbac:revoke-role` for `DELETE`  
+**Assurance:** `POST` takes a Strong session and a presence tap: a fresh `X-Presence-Token`
+for each request. `DELETE` takes a Strong session and no tap. `GET` takes no tap.
+
+**Presence:** for `POST`, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:assign-role"` in the challenge.
 
 The controller's privilege escalation prevention limits assignments to one account. Each
 node counts its own, in memory, and answers `403 ESCALATION_BLOCKED`:

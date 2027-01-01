@@ -333,6 +333,8 @@ func TestWorkflowTriggerSet_ChangesOnlyWhatWasGiven(t *testing.T) {
 		{"tenants and grant", []string{"--tenants", "c1,c2", "--grant", "grant-7"}, map[string]string{
 			"scope": `{"mode":"tenants","tenants":["c1","c2"]}`, "authority": `{"kind":"grant","grant_id":"grant-7"}`}},
 		{"owner authority", []string{"--owner-authority"}, map[string]string{"authority": `{"kind":"owner"}`}},
+		{"schedule off", []string{"--schedule-enabled=false"}, map[string]string{"schedule": `{"cron_expression":"0 2 * * *","enabled":false}`}},
+		{"schedule on", []string{"--schedule-enabled"}, map[string]string{"schedule": `{"cron_expression":"0 2 * * *","enabled":true}`}},
 	}
 	var fetched map[string]json.RawMessage
 	require.NoError(t, json.Unmarshal([]byte(fetchedTrigger), &fetched))
@@ -357,6 +359,14 @@ func TestWorkflowTriggerSet_ChangesOnlyWhatWasGiven(t *testing.T) {
 			assert.Contains(t, out, "Trigger changed")
 		})
 	}
+}
+
+func TestWorkflowTriggerSet_ScheduleOfATriggerWithoutOne(t *testing.T) {
+	ciReportOnFailure(t)
+	ts := newTriggerServer(t, respondTriggerJSON(t, http.StatusOK, ownedTrigger("trg-1")))
+	_, err := runTriggerCmd(t, "workflow", "trigger", "set", "trg-1", "--schedule-enabled", "--url", ts.URL)
+	require.ErrorContains(t, err, "the trigger has no schedule")
+	assert.Equal(t, []triggerRequest{{http.MethodGet, "/api/v1/triggers/trg-1", ""}}, ts.requests(), "nothing is written")
 }
 
 func TestWorkflowTriggerSet_NotOwnerAndMissingTrigger(t *testing.T) {
