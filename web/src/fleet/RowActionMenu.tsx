@@ -396,14 +396,9 @@ function PanelHeader({ title, onBack }: { title: string; onBack: () => void }) {
   )
 }
 
-/**
- * The line to show for a failed action: the controller's message for
- * STEWARD_CERTIFICATES_NOT_FOUND, otherwise fallback.
- */
-function failureLine(status: number, err: { code: string; message: string }, fallback: string): string {
-  return status === 409 && err.code === CERTIFICATES_NOT_FOUND_CODE && err.message !== ''
-    ? err.message
-    : fallback
+/** The line to show for a failed action: the controller's message, or fallback when it sent none. */
+function failureLine(err: { message: string }, fallback: string): string {
+  return err.message || fallback
 }
 
 function RotateCredentialsPanel({
@@ -428,7 +423,7 @@ function RotateCredentialsPanel({
       )
       if (!resp.ok) {
         const err = await readEnvelopeError(resp)
-        setError(failureLine(resp.status, err, `Failed to rotate credentials (${resp.status})`))
+        setError(failureLine(err, `Failed to rotate credentials (${resp.status})`))
         return
       }
       setDone(true)
@@ -544,7 +539,7 @@ function MoveIdentityPanel({
           setBanned(err.message || 'Copy banned')
           return
         }
-        setError(`Failed to ban copy (${resp.status})`)
+        setError(failureLine(err, `Failed to ban copy (${resp.status})`))
         return
       }
       setBanned('Copy banned')
@@ -578,7 +573,7 @@ function MoveIdentityPanel({
           setLiveWarning(true)
           return
         }
-        setError(failureLine(resp.status, err, `Failed to move identity (${resp.status})`))
+        setError(failureLine(err, `Failed to move identity (${resp.status})`))
         return
       }
       setDone(true)

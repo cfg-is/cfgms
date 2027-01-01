@@ -231,6 +231,19 @@ describe('ban', () => {
     expect(screen.queryByText(/Nothing (was )?changed/)).not.toBeInTheDocument()
   })
 
+  it.each([
+    ['the message of the controller', () => json(500, { error: { code: 'INTERNAL_ERROR', message: 'The record is revoked.' } }), 'The record is revoked.'],
+    ['that the action can have run when no answer came', () => { throw new Error('offline') }, /can have run\. Check the steward/],
+  ])('a failed ban shows %s', async (_name, reply, text) => {
+    postReply = reply
+    renderPanel(tampered())
+    const input = await openBan()
+    fireEvent.change(input, { target: { value: 'WS-ACCT-07' } })
+    fireEvent.click(screen.getByRole('button', { name: /Ban — tap passkey/ }))
+    expect(await screen.findByText(text)).toBeInTheDocument()
+    expect(screen.queryByText(/Nothing (was )?changed/)).not.toBeInTheDocument()
+  })
+
   it('shows who/what changed it on a 409 and changes nothing', async () => {
     postReply = () => json(409, { error: { code: 'STEWARD_NOT_TAMPERED', message: 'Steward is active, not tampered' } })
     renderPanel(tampered())

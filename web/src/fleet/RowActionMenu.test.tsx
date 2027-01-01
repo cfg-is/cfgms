@@ -897,6 +897,23 @@ describe('RowActionMenu when the current certificate is not known', () => {
     await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(MESSAGE))
   })
 
+  it('moving the identity shows the message of a failure of another kind', async () => {
+    const message = 'Identity moved but old certificates could not all be revoked; run rotate-credentials to finish'
+    fetchMock.mockImplementation((input) =>
+      Promise.resolve(
+        String(input).endsWith('/stewards/identity-clones')
+          ? jsonRes(200, LOCKED_CLONES)
+          : jsonRes(500, { error: { code: 'INTERNAL_ERROR', message } }),
+      ),
+    )
+    renderMenu()
+    openItem('Move identity')
+    fireEvent.click(await screen.findByRole('radio', { name: /host-locked/ }))
+    fireEvent.click(screen.getByRole('button', { name: 'Link' }))
+    fireEvent.click(screen.getByRole('button', { name: 'Confirm' }))
+    await waitFor(() => expect(screen.getByRole('alert').textContent).toBe(message))
+  })
+
   it('banning a copy counts as done, with the message of the controller', async () => {
     stubNotFound('/stewards/stw-new/tamper/ban')
     renderMenu()

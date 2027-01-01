@@ -123,7 +123,7 @@ async function mapFailure<T>(resp: Response): Promise<TamperOutcome<T>> {
     }
     return { kind: 'conflict', message: message || 'Someone else already changed this steward.' }
   }
-  return { kind: 'error', message: `The request failed (${resp.status}).` }
+  return { kind: 'error', message: envelopeError(body).message || `The request failed (${resp.status}).` }
 }
 
 async function post<T>(
@@ -137,7 +137,10 @@ async function post<T>(
     const data = unwrapEnvelope<Record<string, unknown> | null>(await readBody(resp))
     return { kind: 'ok', value: parse(data ?? {}) }
   } catch {
-    return { kind: 'error', message: 'The request could not be sent.' }
+    return {
+      kind: 'error',
+      message: 'The controller did not answer, and the action can have run. Check the steward before you try again.',
+    }
   }
 }
 

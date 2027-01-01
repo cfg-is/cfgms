@@ -1091,17 +1091,23 @@ func (s *Server) rebindForRepair(w http.ResponseWriter, r *http.Request, record 
 // names what revocation holds.
 func (s *Server) abortRepairRotation(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, rot *repairRotation, repairID string, revocation StewardRevocation, cause error, reason, message string) {
 	err := s.stewardStore.RebindStewardIdentityIf(r.Context(), record.ID, rot.newKeyPub, record.DeviceID, record.IdentityKeyPub, record.KeyProtectionLevel, record.KeyAlgorithm)
+	details := map[string]interface{}{}
 	if err != nil {
 		s.logger.Error("repair: rollback of rebind failed",
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+	} else {
+		err = s.putProvenanceBack(r.Context(), *record)
+	}
+	if err != nil {
+		details["rollback_failed"] = true
 	}
 	var statusErr *stewardStatusError
 	if errors.As(cause, &statusErr) {
-		s.recordRepairFailed(r.Context(), record, repairID, string(statusErr.record.Status), revocation)
+		s.recordRepairFailed(r.Context(), record, repairID, string(statusErr.record.Status), revocation, details)
 		s.refuseRefreshByError(w, r, cause, record.DeviceID, "refresh_rejected", map[string]interface{}{"repair": true})
 		return
 	}
-	s.recordRepairFailed(r.Context(), record, repairID, reason, revocation)
+	s.recordRepairFailed(r.Context(), record, repairID, reason, revocation, details)
 	s.writeStatusError(w, http.StatusInternalServerError, message)
 }
 
@@ -1109,18 +1115,17 @@ func (s *Server) abortRepairRotation(w http.ResponseWriter, r *http.Request, rec
 // consumed, with nothing swapped: the repair failed, the steward is still
 // tampered, and the operator asks again.
 func (s *Server) failRepairComplete(w http.ResponseWriter, r *http.Request, record *business.StewardRecord, repairID string, status int, message, reason string) {
-	s.recordRepairFailed(r.Context(), record, repairID, reason, StewardRevocation{})
+	s.recordRepairFailed(r.Context(), record, repairID, reason, StewardRevocation{}, map[string]interface{}{})
 	s.writeStatusError(w, status, message)
 }
 
 // recordRepairFailed records that the repair ended without a rotation, why, and which
 // certificates it revoked.
-func (s *Server) recordRepairFailed(ctx context.Context, record *business.StewardRecord, repairID, reason string, revocation StewardRevocation) {
-	s.recordRepairAudit(ctx, record, auditActionTamperRepairFailed, business.AuditResultFailure, revocation.withAuditDetails(map[string]interface{}{
-		"repair_id": repairID,
-		"codes":     []string{controlplaneTypes.ReasonCodeRepairFailed},
-		"reason":    reason,
-	}))
+func (s *Server) recordRepairFailed(ctx context.Context, record *business.StewardRecord, repairID, reason string, revocation StewardRevocation, details map[string]interface{}) {
+	details["repair_id"] = repairID
+	details["codes"] = []string{controlplaneTypes.ReasonCodeRepairFailed}
+	details["reason"] = reason
+	s.recordRepairAudit(ctx, record, auditActionTamperRepairFailed, business.AuditResultFailure, revocation.withAuditDetails(details))
 }
 
 // storeRepairResult keeps the completion result for retries and writes the

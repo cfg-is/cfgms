@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -561,7 +562,7 @@ func TestStewardRotation_EntryNotWritable(t *testing.T) {
 		"at the end": {func(store *recordFaultStore) {
 			store.prefixes = []string{}
 			store.beforeList = func() { failWrites(store) }
-		}, true, revocationFailed},
+		}, true, "rotation_not_ended"},
 	}
 	for name, tt := range tests {
 		t.Run(name, func(t *testing.T) {
@@ -1045,18 +1046,269 @@ func (approvalFaultStore) UpdateStatus(context.Context, string, string) error {
 }
 
 func TestStewardRevocation_MoveWithoutAnApprovalIsPutBack(t *testing.T) {
+	const baseline = `{"hostname":"known"}`
+	const revoked, unknown, stillValid = "certificates of the steward are revoked", "is not known", "can still be valid"
+	tests := map[string]struct {
+		known   bool
+		fail    func(*revocationCluster)
+		device  string
+		failure interface{} // the audited failure of the revocation
+		says    []string
+		saysNot []string
+	}{
+		"certificates revoked": {true, func(*revocationCluster) {}, cloneDeviceA, nil,
+			[]string{"was not moved", revoked}, []string{unknown, stillValid}},
+		"current certificate not known": {false, func(*revocationCluster) {}, cloneDeviceA, revocationCurrentUnknown,
+			[]string{"was not moved", revoked, unknown}, []string{stillValid}},
+		"revocation not saved": {true, func(f *revocationCluster) { f.revocations.failing = true }, cloneDeviceA, revocationFailed,
+			[]string{"was not moved", stillValid}, []string{revoked, unknown}},
+		"entry not readable": {true, func(f *revocationCluster) {
+			f.second.failRecords().prefixes = []string{currentStewardCertificateKeyPrefix}
+		}, cloneDeviceA, revocationFailed, []string{"was not moved", stillValid}, []string{revoked, unknown}},
+		"baseline not written": {true, func(f *revocationCluster) {
+			f.second.server.stewardStore = baselineFaultStore{f.second.server.stewardStore}
+		}, cloneDeviceA, nil, []string{"was not moved, but the record has lost its provenance baseline", revoked}, []string{stillValid}},
+		"previous device not bound again": {true, func(f *revocationCluster) {
+			f.second.server.stewardStore = &changeOnceStore{StewardStore: f.second.server.stewardStore}
+		}, cloneDeviceB, nil, []string{"could not be bound to its previous device", revoked}, []string{"was not moved", stillValid}},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			f := newRevocationCluster(t)
+			addActive(t, f)
+			f.env(f.first).addPending(t, revPending, cloneTenant, revSubject, cloneDeviceB)
+			serial := ""
+			if tt.known {
+				serial = provisionedSerial(t, f.first, revSubject)
+			}
+			require.NoError(t, f.storage.GetStewardStore().SetStewardProvenance(context.Background(), revSubject, baseline))
+			queuedID, healthy := f.queued(t).StewardID, f.second.server.pendingStore
+			f.second.server.pendingStore = approvalFaultStore{healthy}
+			tt.fail(f)
+
+			rec := callMove(revSubject)(t, f, f.second)
+			assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+			for _, text := range tt.says {
+				assert.Contains(t, rec.Body.String(), text)
+			}
+			for _, text := range tt.saysNot {
+				assert.NotContains(t, rec.Body.String(), text)
+			}
+			assert.Equal(t, tt.device, f.record(t, revSubject).DeviceID)
+			assert.Equal(t, queuedID, f.queued(t).StewardID, "the entry names the copy again")
+			events := f.env(f.second).auditActions(t, auditActionIdentityMoved)
+			require.Len(t, events, 1)
+			assert.Equal(t, business.AuditResultFailure, events[0].Result)
+			assert.Equal(t, "approval_failed", events[0].Details["failure"])
+			assert.Equal(t, tt.failure, events[0].Details["revocation_failure"])
+			restored := f.record(t, revSubject).LastProvenanceJSON == baseline
+			assert.Equal(t, !restored, events[0].Details["rollback_failed"] == true)
+			assert.Equal(t, strings.Contains(rec.Body.String(), "provenance baseline") || tt.device == cloneDeviceB, !restored)
+			if tt.known {
+				f.requireRevocation(t, tt.failure == nil, serial)
+			}
+		})
+	}
+}
+
+// changeOnceStore is a real steward store that lets the first change of a status or of a device
+// through and fails the ones after it.
+type changeOnceStore struct {
+	business.StewardStore
+	changed bool
+}
+
+func (s *changeOnceStore) next() error {
+	if s.changed {
+		return errRecordFault
+	}
+	s.changed = true
+	return nil
+}
+
+func (s *changeOnceStore) TransitionStewardStatus(ctx context.Context, id string, status business.StewardStatus, from ...business.StewardStatus) (bool, error) {
+	if err := s.next(); err != nil {
+		return false, err
+	}
+	return s.StewardStore.TransitionStewardStatus(ctx, id, status, from...)
+}
+
+func (s *changeOnceStore) RebindStewardIdentity(ctx context.Context, id, deviceID string, key []byte, level, alg string) error {
+	if err := s.next(); err != nil {
+		return err
+	}
+	return s.StewardStore.RebindStewardIdentity(ctx, id, deviceID, key, level, alg)
+}
+
+func (s *changeOnceStore) RebindStewardIdentityIf(ctx context.Context, id string, expected []byte, deviceID string, key []byte, level, alg string) error {
+	if err := s.next(); err != nil {
+		return err
+	}
+	return s.StewardStore.RebindStewardIdentityIf(ctx, id, expected, deviceID, key, level, alg)
+}
+
+// The revocation fails and the first step of the action cannot be undone.
+func TestStewardRevocation_FailedRollbackIsAudited(t *testing.T) {
+	eachRevocationCaller(t, func(t *testing.T, f *revocationCluster, caller revocationCaller) {
+		if caller.name == "move" || strings.HasPrefix(caller.name, "link") {
+			return // a move keeps the device, and a link fails before its first change
+		}
+		provisionedSerial(t, f.first, caller.subject)
+		f.revocations.failing = true
+		f.second.server.stewardStore = &changeOnceStore{StewardStore: f.second.server.stewardStore}
+
+		rec := caller.call(t, f, f.second)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+		events := f.env(f.second).auditActions(t, caller.failureAudit)
+		require.Len(t, events, 1)
+		assert.Equal(t, true, events[0].Details["rollback_failed"])
+	})
+}
+
+// reassignFaultStore is the pending store that fails to approve an entry, and to point an entry at
+// another steward ID than allowed.
+type reassignFaultStore struct {
+	approvalFaultStore
+	allowed string
+}
+
+func (s reassignFaultStore) ReassignPendingSteward(ctx context.Context, pendingID, stewardID string) error {
+	if stewardID != s.allowed {
+		return errRecordFault
+	}
+	return s.approvalFaultStore.ReassignPendingSteward(ctx, pendingID, stewardID)
+}
+
+// approvedByAnotherStore is the pending store where another operator approves the entry first.
+type approvedByAnotherStore struct {
+	business.PendingRegistrationStore
+}
+
+func (s approvedByAnotherStore) UpdateStatus(ctx context.Context, pendingID, status string) error {
+	if err := s.PendingRegistrationStore.UpdateStatus(ctx, pendingID, status); err != nil {
+		return err
+	}
+	return business.ErrPendingRegistrationNotFound
+}
+
+func TestStewardRevocation_MoveThatCannotPutTheEntryBack(t *testing.T) {
+	stores := map[string]func(business.PendingRegistrationStore) business.PendingRegistrationStore{
+		"store failure": func(s business.PendingRegistrationStore) business.PendingRegistrationStore {
+			return reassignFaultStore{approvalFaultStore{s}, revSubject}
+		},
+		"approved by another operator": func(s business.PendingRegistrationStore) business.PendingRegistrationStore {
+			return approvedByAnotherStore{s}
+		},
+	}
+	for name, store := range stores {
+		t.Run(name, func(t *testing.T) {
+			f := newRevocationCluster(t)
+			addActive(t, f)
+			f.env(f.first).addPending(t, revPending, cloneTenant, revSubject, cloneDeviceB)
+			provisionedSerial(t, f.first, revSubject)
+			f.second.server.pendingStore = store(f.second.server.pendingStore)
+
+			rec := callMove(revSubject)(t, f, f.second)
+			assert.GreaterOrEqual(t, rec.Code, http.StatusConflict, rec.Body.String())
+			assert.Contains(t, rec.Body.String(), "still names this steward")
+			assert.Equal(t, cloneDeviceA, f.record(t, revSubject).DeviceID)
+			events := f.env(f.second).auditActions(t, auditActionIdentityMoved)
+			require.Len(t, events, 1)
+			assert.Equal(t, true, events[0].Details["rollback_failed"])
+		})
+	}
+}
+
+// baselineFaultStore is a real steward store that cannot write a provenance baseline.
+type baselineFaultStore struct {
+	business.StewardStore
+}
+
+func (baselineFaultStore) SetStewardProvenance(context.Context, string, string) error {
+	return errRecordFault
+}
+
+func TestStewardRevocation_MoveThatCannotTakeTheQueuedEntry(t *testing.T) {
 	f := newRevocationCluster(t)
 	addActive(t, f)
 	f.env(f.first).addPending(t, revPending, cloneTenant, revSubject, cloneDeviceB)
 	serial := provisionedSerial(t, f.first, revSubject)
-	f.second.server.pendingStore = approvalFaultStore{f.second.server.pendingStore}
+	f.second.server.pendingStore = reassignFaultStore{approvalFaultStore{f.second.server.pendingStore}, ""}
 
 	rec := callMove(revSubject)(t, f, f.second)
 	assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
-	assert.Contains(t, rec.Body.String(), "revoked")
+	assert.Contains(t, rec.Body.String(), "was not moved. No certificate was revoked")
+	assert.NotContains(t, rec.Body.String(), "queued entry")
 	assert.Equal(t, cloneDeviceA, f.record(t, revSubject).DeviceID)
+	f.requireRevocation(t, false, serial)
 	events := f.env(f.second).auditActions(t, auditActionIdentityMoved)
 	require.Len(t, events, 1)
-	assert.Equal(t, business.AuditResultFailure, events[0].Result)
-	assert.Contains(t, events[0].Details["revoked_serials"], serial)
+	assert.Equal(t, "reassign_failed", events[0].Details["failure"])
+	assert.NotContains(t, events[0].Details, "rollback_failed")
+}
+
+// A link that stops after it revoked certificates names them in its audit event.
+func TestStewardRevocation_StoppedLinkNamesWhatItRevoked(t *testing.T) {
+	t.Run("the entry is not approved", func(t *testing.T) {
+		f := newRevocationCluster(t)
+		addLockedCopy(revSubject)(t, f)
+		provisionedSerial(t, f.first, revQueued)
+		serial := provisionedSerial(t, f.first, revSubject)
+		f.second.server.pendingStore = approvalFaultStore{f.second.server.pendingStore}
+
+		rec := callMove(revSubject)(t, f, f.second)
+		assert.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+		events := f.env(f.second).auditActions(t, auditActionLinkFailed)
+		require.Len(t, events, 1)
+		assert.Equal(t, revSubject, events[0].Details["revoked_steward_id"])
+		assert.Contains(t, events[0].Details["revoked_serials"], serial)
+		assert.NotEmpty(t, events[0].Details["copy_revoked_serials"])
+		assert.Equal(t, revQueued, f.queued(t).StewardID, "the entry names the copy again")
+	})
+	t.Run("the current certificate of the copy is not known", func(t *testing.T) {
+		f := newRevocationCluster(t)
+		addLockedCopy(revSubject)(t, f)
+		provisionedSerial(t, f.first, revSubject)
+		serial := generateClient(t, f.second, revQueued, 1, nil)
+
+		rec := callMove(revSubject)(t, f, f.second)
+		requireNotFoundAnswer(t, rec)
+		assert.Contains(t, rec.Body.String(), "locked copy "+revQueued)
+		assert.Contains(t, rec.Body.String(), "ban the copy")
+		assert.NotContains(t, rec.Body.String(), "decommission")
+		events := f.env(f.second).auditActions(t, auditActionLinkFailed)
+		require.Len(t, events, 1)
+		assert.Equal(t, revQueued, events[0].Details["revoked_steward_id"])
+		assert.Contains(t, events[0].Details["revoked_serials"], serial)
+	})
+}
+
+func (f *revocationCluster) queued(t *testing.T) *business.PendingRegistrationEntry {
+	t.Helper()
+	entry, err := f.first.server.pendingStore.GetPendingByID(context.Background(), revPending)
+	require.NoError(t, err)
+	return entry
+}
+
+// The steward connects after the link found no current certificate for the old identity and before
+// the link revokes.
+func TestStewardRevocation_LinkCountsItsOwnRevocations(t *testing.T) {
+	f := newRevocationCluster(t)
+	addLockedCopy(revSubject)(t, f)
+	provisionedSerial(t, f.first, revQueued)
+	serial := generateClient(t, f.first, revSubject, 1, nil)
+	store := f.second.failRecords()
+	store.prefixes = []string{}
+	store.afterList = func() { f.first.server.ObserveAcceptedPeer(context.Background(), revSubject, serial) }
+
+	rec := callMove(revSubject)(t, f, f.second)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data moveIdentityResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, []string{serial}, resp.Data.RevokedSerials)
+	assert.Empty(t, resp.Data.PreviouslyRevokedSerials)
+	require.NotNil(t, resp.Data.CurrentCertificate)
+	assert.Equal(t, certificateRevokedNow, resp.Data.CurrentCertificate.State)
 }

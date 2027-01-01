@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"slices"
 
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -35,6 +36,14 @@ var (
 	// errRotationOvertaken is returned when another rotation of the steward has started or
 	// succeeded since.
 	errRotationOvertaken = errors.New("another rotation of the steward has started or succeeded since")
+
+	// errStatusNotGivenBack is returned when a rotation could not begin and the record may be
+	// archived.
+	errStatusNotGivenBack = errors.New("the status of the steward was not given back")
+
+	// errRotationNotEnded is returned when the certificates are revoked and the end of the rotation
+	// could not be stored.
+	errRotationNotEnded = errors.New("the end of the rotation could not be stored")
 
 	// errIssuedDuringRotation is returned when the entry names another certificate than it did
 	// before the rotation listed the certificates.
@@ -74,7 +83,10 @@ func (s *Server) beginRotation(ctx context.Context, record *business.StewardReco
 		return nil, err
 	}
 	if err := r.archive(ctx); err != nil {
-		return nil, errors.Join(err, r.giveBack(ctx))
+		if undoErr := r.giveBack(ctx); undoErr != nil {
+			err = errors.Join(err, errStatusNotGivenBack, undoErr)
+		}
+		return nil, err
 	}
 	return r, nil
 }
@@ -97,8 +109,12 @@ func (r *stewardRotation) revoke(ctx context.Context) (StewardRevocation, error)
 		if err != nil {
 			return revocation, err
 		}
-		if err := r.succeed(ctx, run); !errors.Is(err, errIssuedDuringRotation) {
-			return revocation, err
+		err = r.succeed(ctx, run)
+		if err == nil {
+			return revocation, nil
+		}
+		if !errors.Is(err, errIssuedDuringRotation) {
+			return revocation, errors.Join(errRotationNotEnded, err)
 		}
 	}
 	return run.result, errCurrentStewardCertificateContended
@@ -176,7 +192,9 @@ func (r *stewardRotation) giveBack(ctx context.Context) error {
 	switch {
 	case succeeded:
 		// The other rotation archived the record before this one gave the status back.
-		return errors.Join(err, r.archive(ctx))
+		if archiveErr := r.archive(ctx); archiveErr != nil {
+			return fmt.Errorf("archive the steward again: %w", archiveErr)
+		}
 	case err != nil && !errors.Is(err, errRotationOvertaken):
 		// The status is given back. The next rotation writes the stored one again.
 		r.server.logger.Warn("rotate credentials: the entry of the steward still holds its earlier status",

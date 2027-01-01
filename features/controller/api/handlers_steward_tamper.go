@@ -346,13 +346,19 @@ func (s *Server) finishBan(ctx context.Context, w http.ResponseWriter, actorID s
 func (s *Server) undoBan(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, revocation StewardRevocation, reason string, cause error) {
 	s.logger.Error("steward ban: revocation failed",
 		"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(cause.Error()))
-	s.auditFailedRevocation(ctx, actorID, auditActionTamperBanned, record, revocation, revocationFailed, map[string]interface{}{"reason": reason})
+	details := map[string]interface{}{"reason": reason}
 	message := "Failed to revoke certificates; the steward is still tampered, retry"
-	if _, err := s.stewardStore.TransitionStewardStatus(ctx, record.ID, business.StewardStatusTampered, business.StewardStatusRevoked); err != nil {
+	locked, err := s.stewardStore.TransitionStewardStatus(ctx, record.ID, business.StewardStatusTampered, business.StewardStatusRevoked)
+	switch {
+	case err != nil:
 		s.logger.Error("steward ban: rollback of the status failed",
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+		details["rollback_failed"] = true
 		message = "Failed to revoke certificates, and the status could not be put back: the record is revoked and the steward is refused"
+	case !locked:
+		message = "Failed to revoke certificates, and another request changed the status of the steward meanwhile; reload"
 	}
+	s.auditFailedRevocation(ctx, actorID, auditActionTamperBanned, record, revocation, revocationFailed, details)
 	s.writeErrorResponse(w, http.StatusInternalServerError, message, "INTERNAL_ERROR")
 }
 

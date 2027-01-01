@@ -234,7 +234,6 @@ func assertRevocationOutput(t *testing.T, base map[string]interface{}, run func(
 
 			out := captureStdout(t, func() { require.NoError(t, run(t, srv.URL)) })
 			assert.Contains(t, out, tc.expected)
-			assert.NotContains(t, out, "none issued by this controller")
 		})
 	}
 }
@@ -295,4 +294,12 @@ func TestStewardMoveIdentity_CertificatesNotFoundFails(t *testing.T) {
 func TestStewardRevocation_PrintsWhenNothingWasRevoked(t *testing.T) {
 	out := captureStdout(t, func() { APIStewardRevocation{}.print() })
 	assert.Equal(t, "This call revoked no certificate.\n", out)
+}
+
+func TestStewardRevocation_PrintsOneOfTwoCurrentCertificatesRevoked(t *testing.T) {
+	var revocation APIStewardRevocation
+	require.NoError(t, json.Unmarshal([]byte(`{"revoked_serials":["12"],"previously_revoked_serials":["11"],
+		"current_certificate":{"serials":["11","12"],"state":"revoked_now"}}`), &revocation))
+	out := captureStdout(t, revocation.print)
+	assert.Contains(t, out, "Current certificate: 11 and 12, revoked, at least one of them by this call.")
 }

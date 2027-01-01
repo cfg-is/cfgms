@@ -62,8 +62,8 @@ interface Props {
 type DialogKind = 'restore' | 'repair' | 'ban' | null
 
 /**
- * A failure line shown inside a dialog. certificates_unknown carries the controller's own
- * account of what is in force; in every other case nothing changed on the steward.
+ * A failure line shown inside a dialog. error and certificates_unknown carry the controller's own
+ * account of what is in force. The other cases are refusals that change nothing.
  */
 function failureText(out: TamperOutcome<unknown>): string | null {
   switch (out.kind) {
@@ -76,7 +76,6 @@ function failureText(out: TamperOutcome<unknown>): string | null {
     case 'session_expired':
       return 'Your session ended. Sign in again, then retry. Nothing changed.'
     case 'error':
-      return `${out.message} Nothing changed.`
     case 'certificates_unknown':
       return out.message
     default:

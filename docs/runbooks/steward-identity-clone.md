@@ -53,8 +53,8 @@ complete the handshake.
 **The current certificate is not known (`STEWARD_CERTIFICATES_NOT_FOUND`).** The controller
 does not know which certificate the steward uses now, so it does not report success. The
 record keeps its status, and the certificates that the controller does know are revoked.
-This happens for a steward that has not connected since the controller was upgraded to a
-version that records steward certificates.
+A controller learns it when it issues a certificate to the steward and when the steward
+connects.
 
 1. Let the steward come back once (`cfg steward status <steward-id>` shows when it was last seen).
    When the certificate it uses was among the revoked ones, it is refused and asks for a new one

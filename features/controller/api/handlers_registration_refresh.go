@@ -1284,6 +1284,7 @@ func (s *Server) releaseRefreshCertificate(ctx context.Context, record *business
 	revoked, err := s.certManager.IsRevoked(issue.serial)
 	switch {
 	case err != nil:
+		s.revokeUnusedCertificate(issue.serial, "its revocation could not be read")
 		err = fmt.Errorf("failed to read the revocation of the certificate: %w", err)
 	case revoked:
 		err = errRevokedDuringRefresh

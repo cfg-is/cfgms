@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 	"text/tabwriter"
 	"time"
@@ -76,8 +77,11 @@ func (r APIStewardRevocation) print() {
 		return
 	}
 	when := "revoked by this call"
-	if r.CurrentCertificate.State == "revoked_before" {
+	switch {
+	case r.CurrentCertificate.State == "revoked_before":
 		when = "already revoked before this call"
+	case slices.ContainsFunc(r.CurrentCertificate.Serials, func(serial string) bool { return !slices.Contains(r.RevokedSerials, serial) }):
+		when = "revoked, at least one of them by this call"
 	}
 	fmt.Printf("Current certificate: %s, %s.\n", strings.Join(r.CurrentCertificate.Serials, " and "), when)
 }
@@ -297,7 +301,7 @@ cluster the command covers the certificates of every node, whichever node answer
 
 The command succeeds only when the controller knows which certificate the steward
 uses now and that one is revoked. When the controller does not know it, the record
-is not archived: repeat the command after the steward has come back online, or
+keeps its status: repeat the command after the steward has come back online, or
 decommission the device when it is gone for good.
 
 The certificate stored on the approved machine is refused from then on; a stream

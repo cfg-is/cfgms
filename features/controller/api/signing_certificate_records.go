@@ -908,9 +908,10 @@ func (s *Server) newStewardRevocation(stewardID string) *stewardRevocationRun {
 		result: StewardRevocation{RevokedSerials: []string{}, PreviouslyRevokedSerials: []string{}}}
 }
 
-// execute is revokeStewardCertificates. A rotation can execute its run again: the result then
+// execute is revokeStewardCertificates. A rotation and a link can execute their run again: the result then
 // covers all of them.
 func (r *stewardRevocationRun) execute(ctx context.Context) (StewardRevocation, error) {
+	r.result.CurrentCertificate = nil // what an earlier call found can be out of date
 	if r.server.secretStore == nil {
 		return r.result, errors.New("the certificate records are not available")
 	}
@@ -934,7 +935,7 @@ func (r *stewardRevocationRun) execute(ctx context.Context) (StewardRevocation, 
 	return r.result, nil
 }
 
-// stewardRevocationRun is one call of revokeStewardCertificates, or the calls of one rotation.
+// stewardRevocationRun is one call of revokeStewardCertificates, or the calls of one rotation or link.
 type stewardRevocationRun struct {
 	server    *Server
 	stewardID string
