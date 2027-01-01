@@ -172,9 +172,9 @@ func TestFleetQuery_APIKeyRejectedAtTheRoute(t *testing.T) {
 
 // A strong session asks a question and a raw query with no X-Presence-Token.
 func TestFleetQuery_StrongSessionIsAnsweredWithoutATap(t *testing.T) {
-	server, person := rawServer(t, "fq-no-tap", []string{"uptime"}, fqDevice("steward-1", asMSPA, "linux"))
+	server, _ := rawServer(t, "fq-no-tap", []string{"uptime"}, fqDevice("steward-1", asMSPA, "linux"))
 	askingKinds(t, server, asMSPA, "fq-no-tap-kinds", 200, "uptime")
-	person = fqPerson(t, server, "fq-no-tap-both", asMSPA, "role-fq-no-tap", "fq-no-tap-kinds")
+	person := fqPerson(t, server, "fq-no-tap-both", asMSPA, "role-fq-no-tap", "fq-no-tap-kinds")
 	server.SetOsqueryDispatcher(&stubOsqueryDispatcher{rows: []map[string]string{{"days": "1", "hours": "2"}}})
 
 	for _, q := range []struct {
