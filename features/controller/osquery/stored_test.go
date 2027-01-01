@@ -87,7 +87,7 @@ func TestStoredFactsGathered(t *testing.T) {
 		"memory_total_bytes": "17179869184",
 	})
 	windows := gathered(t, map[string]string{
-		"os": "windows", "hostname": "HOST3", "windows_caption": "ServerOS", "windows_version": "10.0.26100",
+		"os": "windows", "hostname": "HOST3", "windows_caption": "Windows Server 2025 Standard", "windows_version": "10.0.26100.32684",
 		"windows_build_number": "26100", "domain_name": "corp.example",
 		"system_manufacturer": "acme-corp", "system_model": "Box 3", "bios_manufacturer": "vendor-a",
 		"bios_version": "2.0", "virtualization_type": "hyperv",
@@ -104,7 +104,7 @@ func TestStoredFactsGathered(t *testing.T) {
 			"kernel_version": "6.8.0", "build": "", "hostname": "host-1", "domain_name": "corp.example"}},
 		{"os", darwin, map[string]string{"os": "darwin", "name": "DesktopOS", "version": "15.1",
 			"kernel_version": "24.1.0", "build": "24B83", "hostname": "host-2", "domain_name": ""}},
-		{"os", windows, map[string]string{"os": "windows", "name": "ServerOS", "version": "10.0.26100",
+		{"os", windows, map[string]string{"os": "windows", "name": "Windows Server 2025 Standard", "version": "10.0.26100.32684",
 			"kernel_version": "", "build": "26100", "hostname": "HOST3", "domain_name": "corp.example"}},
 		{"hardware", linux, map[string]string{"manufacturer": "acme-corp", "model": "Box 1", "serial_number": "SN1",
 			"bios_vendor": "vendor-a", "bios_version": "1.2", "virtualization_type": "kvm"}},
@@ -127,13 +127,29 @@ func TestStoredFactsGathered(t *testing.T) {
 	}
 }
 
+// Both sources of the DNA give a Windows device the same row.
+func TestStoredFacts_OneNameAndVersionOfWindows(t *testing.T) {
+	fromGatherer := gathered(t, map[string]string{"os": "windows", "hostname": "HOST3",
+		"windows_caption": "Windows 11 Pro", "windows_version": "10.0.26200.6584", "windows_build_number": "26200"})
+	table := map[string]interface{}{"os": "Microsoft Windows 11 Pro", "platform": "windows",
+		"version": "10.0.26200", "build": "26200", "revision": "6584", "hostname": "HOST3"}
+	want := map[string]string{"os": "windows", "name": "Windows 11 Pro", "version": "10.0.26200.6584",
+		"kernel_version": "", "build": "26200", "hostname": "HOST3", "domain_name": ""}
+	assert.Equal(t, want, oneRow(t, "os", fromGatherer))
+	assert.Equal(t, want, oneRow(t, "os", queried(t, "host:os", table)))
+
+	delete(table, "revision")
+	assert.Equal(t, "10.0.26200", oneRow(t, "os", queried(t, "host:os", table))["version"])
+	delete(table, "version")
+	table["revision"] = "6584"
+	assert.Empty(t, oneRow(t, "os", queried(t, "host:os", table))["version"])
+}
+
 func TestStoredFactsFromOsquery(t *testing.T) {
 	osDNA := queried(t, "host:os", map[string]interface{}{"os": "Distro", "platform": "ubuntu",
 		"version": "22.04", "build": "b1", "hostname": "host-4"})
 	assert.Equal(t, map[string]string{"os": "linux", "name": "Distro", "version": "22.04", "kernel_version": "",
 		"build": "b1", "hostname": "host-4", "domain_name": ""}, oneRow(t, "os", osDNA))
-	winDNA := queried(t, "host:os", map[string]interface{}{"os": "ServerOS", "platform": "windows"})
-	assert.Equal(t, "windows", oneRow(t, "os", winDNA)["os"])
 
 	bios := queried(t, "host:bios", map[string]interface{}{"hardware_vendor": "acme-corp",
 		"hardware_model": "Box", "hardware_serial": "SN4", "hardware_version": "rev2"})

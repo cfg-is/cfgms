@@ -1590,6 +1590,13 @@ For Windows the `software` list holds the programs installed for the whole machi
 programs installed for one user only are not included. A device whose platform is not known is
 treated as a live one and is `not_available`.
 
+For Windows the kind `os` has the name with the edition, for example `Windows 11 Pro`, and a `version` that ends in the
+update revision, for example `10.0.26200.6584`. It ends in the build when the device could not read the revision. A
+steward of an older version reports Windows 11 as `Windows 10` and no revision. Each update changes the version; to
+find a release of Windows, compare `build`, and `name` too where a client and a server share the build. A raw query on
+the osquery table `os_version` of Windows 11 gives another name, such as `Microsoft Windows 11 Pro`, and the
+version without the revision, such as `10.0.26200`. The revision is in the column `revision`.
+
 `raw` is `true` when a query set of the caller that allows raw queries has at least one table
 to read in its own tenant. A raw query also needs the permission `osquery:execute`.
 `raw_tables` are the tables of those sets, and `[]` when `raw` is `false`. `platforms` are
