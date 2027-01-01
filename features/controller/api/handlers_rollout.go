@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"time"
 
@@ -220,11 +221,12 @@ func (s *Server) handleStartRollout(w http.ResponseWriter, r *http.Request) {
 
 // refuseNoRingMembers writes the refusal and returns true when the rollout must not
 // start: either the ring membership query failed (500 RING_QUERY_ERROR) or no steward in
-// the tenant scope resolves into any ring (409 NO_RING_MEMBERS). Refusing before any
+// the tenant scope resolves into any ring (409 NO_RING_MEMBERS, which says so when the
+// ring of some stewards is unknown because of unread DNA). Refusing before any
 // record exists keeps a rollout over an empty fleet from reporting completed with
 // nothing upgraded.
 func (s *Server) refuseNoRingMembers(w http.ResponseWriter, r *http.Request, rings []controllerconfig.RingSpec, tenantID string) bool {
-	members, err := s.countRingMembers(r.Context(), rings, tenantID)
+	members, undecided, err := s.countRingMembers(r.Context(), rings, tenantID)
 	if err != nil {
 		s.logger.Error("Ring membership query failed at rollout start",
 			"error", logging.SanitizeLogValue(err.Error()),
@@ -233,34 +235,47 @@ func (s *Server) refuseNoRingMembers(w http.ResponseWriter, r *http.Request, rin
 			"Failed to query deployment ring membership", "RING_QUERY_ERROR")
 		return true
 	}
+	undecided = fleet.OnlyReachable(undecided)
+	s.reportUndecided(w, r, undecided, "POST /api/v1/rollout")
 	if members == 0 {
-		s.writeErrorResponse(w, http.StatusConflict,
-			"No steward in the tenant is assigned to a deployment ring",
-			"NO_RING_MEMBERS")
+		message := "No steward in the tenant is assigned to a deployment ring"
+		if len(undecided) > 0 {
+			message = "No steward in the tenant is known to be in a deployment ring: the ring of some stewards is unknown, because their stored DNA cannot be read"
+		}
+		s.writeErrorResponse(w, http.StatusConflict, message, "NO_RING_MEMBERS")
 		return true
 	}
 	return false
 }
 
 // countRingMembers returns how many stewards in the tenant scope resolve into any of
-// the rings. It issues the same per-ring fleet search as queryRingHealthCounts so the
-// start-time check and the runtime health gate cannot disagree about membership.
-func (s *Server) countRingMembers(ctx context.Context, rings []controllerconfig.RingSpec, tenantID string) (int, error) {
+// the rings, and each steward that could not be decided for one of them, once. It issues
+// the same per-ring fleet query as queryRingHealthCounts so the start-time check and the
+// runtime health gate find the same ring members.
+func (s *Server) countRingMembers(ctx context.Context, rings []controllerconfig.RingSpec, tenantID string) (int, []fleet.StewardResult, error) {
 	if s.fleetQuery == nil {
-		return 0, errors.New("fleet query not configured")
+		return 0, nil, errors.New("fleet query not configured")
 	}
 	total := 0
+	var undecided []fleet.StewardResult
+	seen := make(map[string]bool)
 	for _, ring := range rings {
-		stewards, err := s.fleetQuery.Search(ctx, fleet.Filter{
+		selection, err := s.fleetQuery.Resolve(ctx, fleet.Filter{
 			TenantID:      tenantID,
 			DNAAttributes: map[string]string{"deployment_ring": ring.Name},
 		})
 		if err != nil {
-			return 0, fmt.Errorf("fleet query for ring %q failed: %w", ring.Name, err)
+			return 0, nil, fmt.Errorf("fleet query for ring %q failed: %w", ring.Name, err)
 		}
-		total += len(stewards)
+		total += len(selection.Stewards)
+		for _, st := range selection.Undecided {
+			if !seen[st.ID] {
+				seen[st.ID] = true
+				undecided = append(undecided, st)
+			}
+		}
 	}
-	return total, nil
+	return total, undecided, nil
 }
 
 // rolloutBinaryTarget names the stored binary a steward reaches: the blob tenant
@@ -305,7 +320,7 @@ func (s *Server) approvalFleetStewards(ctx context.Context, filter fleet.Filter)
 
 // binaryTargetsOf returns the distinct (blob tenant, platform, arch) targets of
 // stewards in a stable order, skipping a steward that has not reported its
-// platform and arch.
+// platform and arch, or whose stored DNA cannot be read.
 func binaryTargetsOf(stewards []fleet.StewardResult) []rolloutBinaryTarget {
 	seen := make(map[rolloutBinaryTarget]bool)
 	var targets []rolloutBinaryTarget
@@ -554,31 +569,36 @@ func (s *Server) handleGetRollout(w http.ResponseWriter, r *http.Request) {
 		Error:          record.Error,
 	}
 
-	// Compute live health metrics for the current ring when in-progress. A failed fleet
-	// query yields unknown counts, not zeros: surfacing them as 0% on_version / 0 failed /
-	// 0 pending would give operators silently false data to base rollout decisions on. On
-	// failure we log at warn level, leave the metrics at their zero value, and flag them as
-	// unavailable so the response is unambiguous rather than deceptively healthy-looking.
 	if record.Status == business.RolloutStatusInProgress && record.CurrentRing != "" && s.fleetQuery != nil {
-		onVersion, failed, pending, qErr := s.queryRingHealthCounts(r.Context(), record.CurrentRing, record.TargetVersion, record.TenantID)
-		if qErr != nil {
-			s.logger.Warn("Ring health query failed for rollout status; reporting metrics as unavailable",
-				"rollout_id", logging.SanitizeLogValue(rolloutID),
-				"ring", logging.SanitizeLogValue(record.CurrentRing),
-				"error", logging.SanitizeLogValue(qErr.Error()))
-			resp.HealthMetricsError = "ring health metrics are unavailable: the fleet query failed"
-		} else {
-			total := onVersion + failed + pending
-			if total > 0 {
-				resp.OnVersionPct = 100.0 * float64(onVersion) / float64(total)
-			}
-			resp.FailedCount = failed
-			resp.PendingCount = pending
-			resp.HealthMetricsAvailable = true
-		}
+		s.addRingHealth(w, r, record, &resp)
 	}
 
 	s.writeSuccessResponse(w, resp)
+}
+
+// addRingHealth puts the live health metrics of the current ring into resp and reports the
+// stewards the counts leave out (reportUndecided). A failed fleet
+// query yields unknown counts, not zeros: surfacing them as 0% on_version / 0 failed /
+// 0 pending would give operators silently false data to base rollout decisions on. On
+// failure we log at warn level, leave the metrics at their zero value, and flag them as
+// unavailable so the response is unambiguous rather than deceptively healthy-looking.
+func (s *Server) addRingHealth(w http.ResponseWriter, r *http.Request, record *business.RolloutRecord, resp *rolloutStatusResponse) {
+	onVersion, failed, pending, uncounted, err := s.queryRingHealthCounts(r.Context(), record.CurrentRing, record.TargetVersion, record.TenantID)
+	if err != nil {
+		s.logger.Warn("Ring health query failed for rollout status; reporting metrics as unavailable",
+			"rollout_id", logging.SanitizeLogValue(record.ID),
+			"ring", logging.SanitizeLogValue(record.CurrentRing),
+			"error", logging.SanitizeLogValue(err.Error()))
+		resp.HealthMetricsError = "ring health metrics are unavailable: the fleet query failed"
+		return
+	}
+	if total := onVersion + failed + pending; total > 0 {
+		resp.OnVersionPct = 100.0 * float64(onVersion) / float64(total)
+	}
+	resp.FailedCount = failed
+	resp.PendingCount = pending
+	resp.HealthMetricsAvailable = true
+	s.reportUndecided(w, r, uncounted, "GET /api/v1/rollout/{rollout_id}")
 }
 
 // handleHaltRollout handles POST /api/v1/rollout/{rollout_id}/halt.
@@ -811,7 +831,7 @@ func (s *Server) runRollout(ctx context.Context, record *business.RolloutRecord,
 		}
 
 		// Query ring health after soak.
-		onVersion, failed, pending, err := s.queryRingHealthCounts(ctx, ring.Name, record.TargetVersion, record.TenantID)
+		onVersion, failed, pending, _, err := s.queryRingHealthCounts(ctx, ring.Name, record.TargetVersion, record.TenantID)
 		if err != nil {
 			s.logger.Error("Ring health query failed, halting rollout",
 				"rollout_id", logging.SanitizeLogValue(record.ID),
@@ -832,14 +852,7 @@ func (s *Server) runRollout(ctx context.Context, record *business.RolloutRecord,
 
 		totalCounted += onVersion + failed + pending
 
-		// Identify failed stewards and add them to the deferred-retry list.
-		failedIDs := s.failedStewardIDs(ctx, ring.Name, record.TargetVersion, record.TenantID)
-		if len(failedIDs) > 0 {
-			if appendErr := s.rolloutStore.AppendDeferredStewards(ctx, record.ID, failedIDs); appendErr != nil {
-				s.logger.Warn("Failed to append deferred stewards",
-					"rollout_id", logging.SanitizeLogValue(record.ID), "ring", ring.Name, "error", logging.SanitizeLogValue(appendErr.Error()))
-			}
-		}
+		s.deferFailedStewards(ctx, record, ring.Name)
 
 		// Halt threshold: failed / (on_version + failed) > threshold.
 		// Pending stewards are excluded: they are still in-flight and will be retried.
@@ -1025,21 +1038,20 @@ func (s *Server) notifyRolloutTerminal(rolloutID string) {
 }
 
 // queryRingHealthCounts returns the count of stewards in a ring classified as
-// on-version, failed, or pending for the given desired version.
+// on-version, failed, or pending for the given desired version, and the stewards of the
+// tenant that are in no count because their stored DNA, which names their ring, cannot be
+// read (countedRingStewards).
 //
 // A steward is on-version when its RunningVersion matches desiredVersion.
 // A steward is failed when it has a terminal-failure upgrade record for desiredVersion.
 // All other stewards are pending (including those with no upgrade record yet).
-func (s *Server) queryRingHealthCounts(ctx context.Context, ring, desiredVersion, tenantID string) (onVersion, failed, pending int, err error) {
+func (s *Server) queryRingHealthCounts(ctx context.Context, ring, desiredVersion, tenantID string) (onVersion, failed, pending int, uncounted []fleet.StewardResult, err error) {
 	if s.fleetQuery == nil {
-		return 0, 0, 0, fmt.Errorf("fleet query not configured")
+		return 0, 0, 0, nil, fmt.Errorf("fleet query not configured")
 	}
-	stewards, err := s.fleetQuery.Search(ctx, fleet.Filter{
-		TenantID:      tenantID,
-		DNAAttributes: map[string]string{"deployment_ring": ring},
-	})
+	stewards, uncounted, err := s.countedRingStewards(ctx, ring, desiredVersion, tenantID)
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("fleet query for ring %q failed: %w", ring, err)
+		return 0, 0, 0, nil, err
 	}
 
 	for _, st := range stewards {
@@ -1047,43 +1059,84 @@ func (s *Server) queryRingHealthCounts(ctx context.Context, ring, desiredVersion
 			onVersion++
 			continue
 		}
-		if s.upgradeStore == nil {
-			pending++
-			continue
+		upgradeFailed, err := s.upgradeFailed(ctx, st.ID, desiredVersion)
+		if err != nil {
+			return 0, 0, 0, nil, err
 		}
-		records, lerr := s.upgradeStore.ListUpgradesBySteward(ctx, st.ID)
-		if lerr != nil {
-			return 0, 0, 0, fmt.Errorf("upgrade list for steward %q failed: %w", st.ID, lerr)
-		}
-		classified := false
-		for _, rec := range records {
-			if rec.Version == desiredVersion {
-				if rec.Status == business.UpgradeStatusFailed || rec.Status == business.UpgradeStatusRolledBack {
-					failed++
-				} else {
-					pending++
-				}
-				classified = true
-				break
-			}
-		}
-		if !classified {
+		if upgradeFailed {
+			failed++
+		} else {
 			pending++
 		}
 	}
-	return onVersion, failed, pending, nil
+	return onVersion, failed, pending, uncounted, nil
 }
 
-// failedStewardIDs returns the IDs of stewards in ring that have a terminal-failure
-// upgrade record for desiredVersion. Used to populate RolloutRecord.DeferredStewards.
+// upgradeFailed reports whether the first upgrade record of the steward for version, which
+// decides, is a terminal failure. Without an upgrade store it is false.
+func (s *Server) upgradeFailed(ctx context.Context, stewardID, version string) (bool, error) {
+	if s.upgradeStore == nil {
+		return false, nil
+	}
+	records, err := s.upgradeStore.ListUpgradesBySteward(ctx, stewardID)
+	if err != nil {
+		return false, fmt.Errorf("upgrade list for steward %q failed: %w", stewardID, err)
+	}
+	for _, rec := range records {
+		if rec.Version == version {
+			return upgradeStatusFailed(rec.Status), nil
+		}
+	}
+	return false, nil
+}
+
+// upgradeStatusFailed reports whether status is a terminal failure.
+func upgradeStatusFailed(status business.UpgradeStatus) bool {
+	return status == business.UpgradeStatusFailed || status == business.UpgradeStatusRolledBack
+}
+
+// countedRingStewards returns the stewards a ring health count reads: the members of the
+// ring, and each steward of the tenant whose stored DNA, and so its ring, cannot be read
+// and whose upgrade to version failed. A failed upgrade must not pass a health gate
+// because the ring of the steward is unknown. The other stewards with unread DNA are
+// uncounted.
+func (s *Server) countedRingStewards(ctx context.Context, ring, version, tenantID string) (counted, uncounted []fleet.StewardResult, err error) {
+	selection, err := s.fleetQuery.Resolve(ctx, fleet.Filter{
+		TenantID:      tenantID,
+		DNAAttributes: map[string]string{"deployment_ring": ring},
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("fleet query for ring %q failed: %w", ring, err)
+	}
+	counted = selection.Stewards
+	for _, st := range selection.Undecided {
+		failed, err := s.upgradeFailed(ctx, st.ID, version)
+		if err != nil {
+			return nil, nil, err
+		}
+		if failed {
+			counted = append(counted, st)
+		} else {
+			uncounted = append(uncounted, st)
+		}
+	}
+	if len(uncounted) > 0 {
+		s.logger.Warn("Stewards left out of a ring health count: their stored DNA cannot be read",
+			"ring", logging.SanitizeLogValue(ring),
+			"count", len(uncounted))
+	}
+	return counted, uncounted, nil
+}
+
+// failedStewardIDs returns the IDs of the stewards of a ring health count that do not run
+// desiredVersion and have a terminal-failure upgrade record for it. A steward whose records
+// cannot be read is left out; the result is nil when the stewards of the count cannot be
+// listed (countedRingStewards). Used to populate RolloutRecord.DeferredStewards.
 func (s *Server) failedStewardIDs(ctx context.Context, ring, desiredVersion, tenantID string) []string {
 	if s.fleetQuery == nil || s.upgradeStore == nil {
 		return nil
 	}
-	stewards, err := s.fleetQuery.Search(ctx, fleet.Filter{
-		TenantID:      tenantID,
-		DNAAttributes: map[string]string{"deployment_ring": ring},
-	})
+	stewards, _, err := s.countedRingStewards(ctx, ring, desiredVersion, tenantID)
 	if err != nil {
 		return nil
 	}
@@ -1096,15 +1149,25 @@ func (s *Server) failedStewardIDs(ctx context.Context, ring, desiredVersion, ten
 		if lerr != nil {
 			continue
 		}
-		for _, rec := range records {
-			if rec.Version == desiredVersion &&
-				(rec.Status == business.UpgradeStatusFailed || rec.Status == business.UpgradeStatusRolledBack) {
-				ids = append(ids, st.ID)
-				break
-			}
+		if slices.ContainsFunc(records, func(rec *business.UpgradeRecord) bool {
+			return rec.Version == desiredVersion && upgradeStatusFailed(rec.Status)
+		}) {
+			ids = append(ids, st.ID)
 		}
 	}
 	return ids
+}
+
+// deferFailedStewards adds the failed stewards of a ring to the deferred-retry list.
+func (s *Server) deferFailedStewards(ctx context.Context, record *business.RolloutRecord, ring string) {
+	failedIDs := s.failedStewardIDs(ctx, ring, record.TargetVersion, record.TenantID)
+	if len(failedIDs) == 0 {
+		return
+	}
+	if err := s.rolloutStore.AppendDeferredStewards(ctx, record.ID, failedIDs); err != nil {
+		s.logger.Warn("Failed to append deferred stewards",
+			"rollout_id", logging.SanitizeLogValue(record.ID), "ring", ring, "error", logging.SanitizeLogValue(err.Error()))
+	}
 }
 
 // setRingDesiredVersion updates the in-memory ring configuration to set the target

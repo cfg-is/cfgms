@@ -1505,6 +1505,8 @@ The value is a free-form string — pick a name that identifies the redundancy d
 
 When a rolling batch job runs, the `DnaRoleQuorumChecker` partitions the fleet such that **no two stewards with the same non-empty `cluster_role` appear in the same batch wave**. A cluster with four Hyper-V nodes gets one node per wave regardless of the requested batch size — ensuring at least three nodes remain operational during any wave.
 
+A steward whose DNA the controller cannot read can be in any cluster, so it gets a wave of its own.
+
 Stewards without a `cluster_role` are placed freely into available slots alongside role-bearing stewards, filling up to the requested batch size.
 
 ### Live Query Stream

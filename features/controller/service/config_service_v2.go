@@ -63,73 +63,62 @@ func (e *ValidationFailedError) Error() string {
 }
 
 // clusterRegistryAdapter adapts *ControllerService to the clusterMembership interface
-// expected by pkg/config.InheritanceResolver. It builds a fresh Registry snapshot on
-// each MemberClusters call from the controller's live in-memory steward state, which
-// reflects the DNA fragments last published by each steward's DNARefreshLoop ticker
-// (default 30 min — eventually consistent by design; see Issue #2425 Out of Scope).
+// expected by pkg/config.InheritanceResolver. Each call reads the one steward it is asked
+// about. Its membership comes from the DNA fragments it last published
+// (DNARefreshLoop ticker, default 30 min — eventually consistent by design; see Issue
+// #2425 Out of Scope).
 type clusterRegistryAdapter struct {
 	controllerSvc *ControllerService
 	configStore   cfgconfig.ConfigStore // the store the resolver reads cluster-policies from
 }
 
-// MemberClusters returns the sorted cluster names that stewardID belongs to,
-// derived from the cluster-wide steward DNA fragments. Cluster membership is
-// scoped to the queried steward's own tenant so that same-named clusters in
-// different tenants cannot pollute each other's member lists (BuildRegistry
-// contract: "Tenant scoping must be applied by the caller").
-//
-// Bug fix (Issue #3495): previously node-local (GetAllStewards), so a steward
-// whose cluster-tagged fragment was only observed by a peer controller node was
-// invisible here. Now uses ListFleetStewards so peer-node fragments are included.
+// MemberClusters is MemberClustersChecked for a caller that takes no error: a steward
+// whose membership cannot be read has no clusters.
 func (a *clusterRegistryAdapter) MemberClusters(stewardID string) []string {
-	// Use the fleet-wide source so peer-attached stewards with cluster
-	// membership fragments are included. Pass a system-internal context
-	// (unscoped, ctxkeys.WithSystem — Issue #4665) and apply exact-tenant
-	// filtering manually to preserve the prior exact-match
-	// scoping behaviour (ListFleetStewards applies subtree scoping, which
-	// would be a wider change than intended for MemberClusters). ListFleetStewards
-	// reads durable storage directly on every call (ADR-031 Decision 3, Issue
-	// #3764), so there is no populate-lag window to degrade around.
-	return MemberClustersAmong(stewardID, a.controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
+	clusters, err := a.MemberClustersChecked(context.Background(), stewardID)
+	if err != nil {
+		a.controllerSvc.logger.Warn("Failed to read the cluster membership of a steward",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+	return clusters
 }
 
-// MemberClustersChecked is MemberClusters for config resolution
-// (pkg/config.InheritanceResolver prefers it): when a durable fleet source, or
-// stewardID's own DNA, cannot be read (ListFleetStewardsCheckedFor) it returns
-// an error instead of a membership built from what could be read, so the
-// resolution fails instead of dropping the cluster layer (which could leave
-// the steward with "no configuration"). So it does for a steward with no registry entry on
-// this node of which no DNA attributes are stored, when its tenant has cluster policies: a
-// node that has the entry may know the membership.
+// MemberClustersChecked returns the sorted cluster names that stewardID belongs to, for
+// config resolution (pkg/config.InheritanceResolver prefers it). It reads that steward
+// alone: its entry or durable record (configurationSteward) and its current DNA
+// (currentDNA), so a steward attached to a peer node is answered too (Issue #3495). A
+// steward with neither entry nor record has no clusters. When its record, recorded
+// tenant or DNA cannot be read it returns an error, so the resolution fails instead of
+// dropping the cluster layer (which could leave the steward with "no configuration"). So
+// it does for a steward with no registry entry on this node of which no DNA attributes
+// are stored, when its tenant has cluster policies: a node that has the entry may know
+// the membership.
 func (a *clusterRegistryAdapter) MemberClustersChecked(ctx context.Context, stewardID string) ([]string, error) {
-	recordOnly := !a.controllerSvc.hasEntry(stewardID) // before the list is built, so an entry it holds is in the list
-	stewards, err := a.controllerSvc.ListFleetStewardsCheckedFor(ctxkeys.WithSystem(ctx), stewardID)
+	ctx = ctxkeys.WithSystem(ctx)
+	info, known, err := a.controllerSvc.configurationSteward(ctx, stewardID)
 	if err != nil {
 		return nil, fmt.Errorf("cluster membership: %w", err)
 	}
-	own := slices.IndexFunc(stewards, func(s *StewardInfo) bool { return s.ID == stewardID })
-	if own >= 0 {
-		if err := a.setMembershipDNA(ctx, stewards[own], recordOnly); err != nil {
-			return nil, fmt.Errorf("cluster membership: %w", err)
-		}
+	if !known {
+		return nil, nil
 	}
-	return MemberClustersAmong(stewardID, stewards), nil
+	if err := a.setMembershipDNA(ctx, info); err != nil {
+		return nil, fmt.Errorf("cluster membership: %w", err)
+	}
+	return MemberClustersAmong(stewardID, []*StewardInfo{info}), nil
 }
 
-// setMembershipDNA gives own, a steward of a fleet list, the DNA that decides its clusters.
-// For a steward with an entry on this node that is the current DNA: the list holds the one
-// of the entry. For a recordOnly one the list holds the stored DNA already; it is
+// setMembershipDNA gives own, the result of configurationSteward, the DNA that decides its
+// clusters: its current DNA. For a steward with no entry on this node it is
 // errStewardDNAUnknown when that has no attributes and the tenant has cluster policies.
-func (a *clusterRegistryAdapter) setMembershipDNA(ctx context.Context, own *StewardInfo, recordOnly bool) error {
-	if !recordOnly {
-		dna, err := a.controllerSvc.currentDNA(ctx, own)
-		if err != nil {
-			return err
-		}
-		own.DNA = dna
-		return nil
+func (a *clusterRegistryAdapter) setMembershipDNA(ctx context.Context, own *StewardInfo) error {
+	dna, err := a.controllerSvc.currentDNA(ctx, own)
+	if err != nil {
+		return err
 	}
-	if dnaHasAttributes(own.DNA) {
+	own.DNA = dna
+	if !own.recordOnly || dnaHasAttributes(own.DNA) {
 		return nil
 	}
 	policies, err := a.configStore.ListConfigs(ctx, &cfgconfig.ConfigFilter{
@@ -186,7 +175,7 @@ type storedRoleConfig struct {
 
 // singleStewardProvider is a fleet.StewardProvider wrapping exactly one StewardData.
 // Used by roleConfigAdapter to check filter matches via the canonical fleet.MemoryQuery
-// (which calls the unexported matchesFilter) — one matcher, two consumers (Issue #2546).
+// (the matcher of every fleet query) — one matcher, two consumers (Issue #2546).
 type singleStewardProvider struct{ s fleet.StewardData }
 
 func (p *singleStewardProvider) GetAllStewards() []fleet.StewardData {
