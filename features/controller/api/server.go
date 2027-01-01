@@ -1860,12 +1860,12 @@ func (s *Server) SetRollbackManager(m rollback.RollbackManager) {
 	// The live registry is per-node, so a steward that is offline or attached to a
 	// peer controller is resolved from its durable record (stewardOwnerTenant), as
 	// every other steward-scoped handler does (Issue #4665).
-	stewardTenantLookup := func(stewardID string) string {
-		if s.controllerService == nil {
-			return ""
+	stewardTenantLookup := func(ctx context.Context, stewardID string) (string, error) {
+		if s.controllerService == nil || stewardID == "" {
+			return "", nil
 		}
-		tenant, _ := s.stewardOwnerTenant(context.Background(), stewardID)
-		return tenant
+		tenant, _, err := s.stewardOwnerTenant(ctx, stewardID)
+		return tenant, err
 	}
 	rollbackHandler := NewRollbackHandler(m, rollbackPrincipalExtractor, stewardTenantLookup, s.auditManager, s.tenantSubtreeContains)
 	rollbackHandler.tenantAccess = s.tenantAccessForScope

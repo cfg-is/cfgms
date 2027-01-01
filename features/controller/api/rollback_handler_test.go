@@ -675,7 +675,7 @@ func TestConfigRollback_ServerSideTenantLookup(t *testing.T) {
 		stack := newRollbackStack(t)
 		stack.ownSteward(t, "steward-msp-b", "msp-b")
 		stack.seedLiveOperation(t, rollback.TargetTypeSteward, "steward-msp-b")
-		lookup := func(_ string) string { return "msp-b" }
+		lookup := func(context.Context, string) (string, error) { return "msp-b", nil }
 		handler := NewRollbackHandler(stack.manager, scopedPrincipalExtractor("msp-a"), lookup, nil, stack.subtree)
 
 		// No steward_tenant_path in body — server-side lookup must catch this anyway.
@@ -691,7 +691,7 @@ func TestConfigRollback_ServerSideTenantLookup(t *testing.T) {
 		stack := newRollbackStack(t)
 		stack.ownSteward(t, "steward-msp-a", "msp-a")
 		stack.seedLiveOperation(t, rollback.TargetTypeSteward, "steward-msp-a")
-		lookup := func(_ string) string { return "msp-a" }
+		lookup := func(context.Context, string) (string, error) { return "msp-a", nil }
 		handler := NewRollbackHandler(stack.manager, scopedPrincipalExtractor("msp-a"), lookup, nil, stack.subtree)
 
 		body := `{"target_type":"steward","target_id":"steward-msp-a","rollback_type":"full","rollback_to":"abc123","reason":"revert bad config"}`
@@ -710,7 +710,7 @@ func TestConfigRollback_ServerSideTenantLookup(t *testing.T) {
 		// letting an unowned target through (Issue #4340).
 		stack := newRollbackStack(t)
 		stack.seedLiveOperation(t, rollback.TargetTypeSteward, "steward-unknown")
-		lookup := func(_ string) string { return "" }
+		lookup := func(context.Context, string) (string, error) { return "", nil }
 		handler := NewRollbackHandler(stack.manager, scopedPrincipalExtractor("msp-a"), lookup, nil, stack.subtree)
 
 		body := `{"target_type":"steward","target_id":"steward-unknown","rollback_type":"full","rollback_to":"abc123","reason":"revert bad config"}`
@@ -734,7 +734,7 @@ func TestConfigRollback_ServerSideTenantLookup(t *testing.T) {
 		stack := newRollbackStack(t)
 		stack.seedLiveOperation(t, rollback.TargetTypeSteward, "steward-any")
 		// lookup would return a cross-tenant result but admin bypasses the check
-		lookup := func(_ string) string { return "msp-z" }
+		lookup := func(context.Context, string) (string, error) { return "msp-z", nil }
 		handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
 
 		body := `{"target_type":"steward","target_id":"steward-any","rollback_type":"full","rollback_to":"abc123","reason":"revert bad config"}`
@@ -873,7 +873,7 @@ func TestConfigRollback_CancelRollback(t *testing.T) {
 // distinguishable error — so the endpoint cannot be used to probe existence.
 func TestConfigRollback_CancelRollback_CrossTenant_NotFound(t *testing.T) {
 	stack := newRollbackStack(t)
-	lookup := func(_ string) string { return "tenant-b" }
+	lookup := func(context.Context, string) (string, error) { return "tenant-b", nil }
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
 	id := stack.seedOperation(t, rollback.TargetTypeSteward, "steward-tenant-b", rollback.RollbackStatusPending)
 
@@ -922,7 +922,7 @@ func TestConfigRollback_ListRollbackPoints_CrossTenant_EmptyList(t *testing.T) {
 	// for device/group/client/msp targets (getRepositoryID); the tenant guard under test
 	// is target-type independent.
 	stack.seedRepository(t, rollback.TargetTypeDevice, "device-tenant-b")
-	lookup := func(_ string) string { return "tenant-b" }
+	lookup := func(context.Context, string) (string, error) { return "tenant-b", nil }
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
 
 	const url = "/api/v1/rollback/points?target_type=device&target_id=device-tenant-b"
@@ -964,7 +964,7 @@ func TestConfigRollback_PreviewRollback_CrossTenant_Rejected(t *testing.T) {
 	stack := newRollbackStack(t)
 	// Device target, for the same getRepositoryID reason as the rollback-points test above.
 	baseline := stack.seedRepository(t, rollback.TargetTypeDevice, "device-tenant-b")
-	lookup := func(_ string) string { return "tenant-b" }
+	lookup := func(context.Context, string) (string, error) { return "tenant-b", nil }
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
 
 	body := fmt.Sprintf(
@@ -1015,7 +1015,7 @@ func TestConfigRollback_SubtreeGuard_ThroughInjectedAncestry(t *testing.T) {
 	} {
 		t.Run(tc.tenant, func(t *testing.T) {
 			stack := newRollbackStack(t)
-			lookup := func(_ string) string { return tc.tenant }
+			lookup := func(context.Context, string) (string, error) { return tc.tenant, nil }
 			handler := NewRollbackHandler(stack.manager, scopedPrincipalExtractor("msp-a"), lookup, nil, stack.subtree)
 			body := `{"target_type":"steward","target_id":"steward-x","rollback_type":"full","rollback_to":"abc1234567890","reason":"revert bad config"}`
 
@@ -1046,7 +1046,7 @@ func TestConfigRollback_SubtreeGuard_ThroughInjectedAncestry(t *testing.T) {
 // the operation is readable when the caller is in scope.
 func TestConfigRollback_GetRollbackStatus_CrossTenant_NotFound(t *testing.T) {
 	stack := newRollbackStack(t)
-	lookup := func(_ string) string { return "tenant-b" }
+	lookup := func(context.Context, string) (string, error) { return "tenant-b", nil }
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
 	id := stack.seedOperation(t, rollback.TargetTypeSteward, "steward-tenant-b", rollback.RollbackStatusPending)
 
@@ -1085,7 +1085,7 @@ func TestConfigRollback_GetRollbackStatus_CrossTenant_NotFound(t *testing.T) {
 // cannot be used to probe cross-tenant existence.
 func TestConfigRollback_ListRollbackHistory_CrossTenant_EmptyList(t *testing.T) {
 	stack := newRollbackStack(t)
-	lookup := func(_ string) string { return "tenant-b" }
+	lookup := func(context.Context, string) (string, error) { return "tenant-b", nil }
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
 	wanted := stack.seedOperation(t, rollback.TargetTypeSteward, "steward-tenant-b", rollback.RollbackStatusCompleted)
 
@@ -1300,7 +1300,7 @@ func TestConfigRollback_ListHandlers_Characterization(t *testing.T) {
 	stack := newRollbackStack(t)
 	stack.seedRepository(t, rollback.TargetTypeDevice, "device-tenant-b")
 	stack.seedOperation(t, rollback.TargetTypeDevice, "device-tenant-b", rollback.RollbackStatusCompleted)
-	lookup := func(_ string) string { return "tenant-b" }
+	lookup := func(context.Context, string) (string, error) { return "tenant-b", nil }
 	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
 
 	cases := []struct {
@@ -1349,4 +1349,119 @@ func TestConfigRollback_ListHandlers_Characterization(t *testing.T) {
 				"an unset scope gets an empty array")
 		})
 	}
+}
+
+// rollbackTargetRoutes are the rollback routes that name a target by its ID.
+func rollbackTargetRoutes(targetID string) []struct{ method, path, body string } {
+	target := `{"target_type":"device","target_id":"` + targetID + `","rollback_type":"full","rollback_to":"abc","reason":"test"}`
+	query := "?target_type=device&target_id=" + targetID
+	return []struct{ method, path, body string }{
+		{http.MethodGet, "/points" + query, ""},
+		{http.MethodGet, "/history" + query, ""},
+		{http.MethodPost, "/preview", target},
+		{http.MethodPost, "/execute", target},
+	}
+}
+
+// saveOperation stores a pending operation on targetID that is recorded for tenantID.
+func (s *rollbackStack) saveOperation(t *testing.T, targetID, tenantID string) string {
+	t.Helper()
+	id := uuid.NewString()
+	require.NoError(t, s.store.SaveOperation(context.Background(), &rollback.RollbackOperation{
+		ID: id, Status: rollback.RollbackStatusPending, InitiatedAt: time.Now(), TargetTenantID: tenantID,
+		Request: rollback.RollbackRequest{TargetType: rollback.TargetTypeDevice, TargetID: targetID},
+	}))
+	return id
+}
+
+// requireOperations asserts that want are the operations on targetID and that they are pending.
+func (s *rollbackStack) requireOperations(t *testing.T, targetID string, want ...string) {
+	t.Helper()
+	operations, err := s.store.ListOperations(context.Background(), rollback.RollbackFilters{TargetType: rollback.TargetTypeDevice, TargetID: targetID})
+	require.NoError(t, err)
+	got := make([]string, 0, len(operations))
+	for _, operation := range operations {
+		got = append(got, operation.ID)
+		assert.Equal(t, rollback.RollbackStatusPending, operation.Status)
+	}
+	assert.ElementsMatch(t, want, got)
+}
+
+// Every rollback route answers 500 when the recorded tenant of the target cannot be read, on a
+// node with an entry for the steward and on one without, and no operation is started or
+// cancelled. The routes are the ones of the server, with its own lookup of the tenant.
+func TestConfigRollback_RecordedTenantOfTheTargetCannotBeRead(t *testing.T) {
+	const withEntry, withoutEntry = "device-with-entry", "device-without-entry"
+	stack := newRollbackStack(t)
+	server := setupTestServer(t)
+	server.controllerService = stack.registry
+	server.SetRollbackManager(stack.manager)
+	stack.ownSteward(t, withEntry, "test-tenant")
+	unreadable := unreadableStewardStore{StewardStore: newTestSQLiteStewardStore(t)}
+	server.SetStewardStore(unreadable)
+	stack.registry.SetStewardStore(unreadable)
+	key := NewEphemeralTestKey(t, server, []string{"config:rollback"}, "test-tenant", ephemeralTTL)
+
+	for _, target := range []string{withEntry, withoutEntry} {
+		id := stack.saveOperation(t, target, "test-tenant")
+		for _, route := range append(rollbackTargetRoutes(target),
+			struct{ method, path, body string }{http.MethodGet, "/" + id + "/status", ""},
+			struct{ method, path, body string }{http.MethodPost, "/" + id + "/cancel", `{"reason":"test"}`},
+		) {
+			t.Run(target+" "+route.method+" "+strings.ReplaceAll(route.path, id, "{id}"), func(t *testing.T) {
+				req := httptest.NewRequest(route.method, "/api/v1/rollback"+route.path, strings.NewReader(route.body))
+				req.Header.Set("X-API-Key", key)
+				rec := serveRequest(server, req)
+				require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+				assert.Contains(t, rec.Body.String(), rollback.ErrRollbackTenantUnreadable.Message)
+			})
+		}
+		stack.requireOperations(t, target, id)
+	}
+}
+
+// The rollback manager reads the tenant of the target too, after the check of the handler. When
+// that read fails the answer is 500 for a root caller as well, and no operation is started: it
+// would be recorded for a tenant that was not read.
+func TestConfigRollback_ManagerCannotReadTheRecordedTenant(t *testing.T) {
+	const device = "device-1"
+	stack := newRollbackStack(t)
+	stack.ownSteward(t, device, "tenant-a")
+	stack.registry.SetStewardStore(unreadableStewardStore{StewardStore: newTestSQLiteStewardStore(t)})
+	lookup := func(context.Context, string) (string, error) { return "tenant-a", nil }
+	handler := NewRollbackHandler(stack.manager, adminPrincipalExtractor(), lookup, nil, stack.subtree)
+	router := mux.NewRouter()
+	handler.RegisterRoutes(router)
+	id := stack.saveOperation(t, device, "") // recorded without a tenant, so the manager reads it
+
+	for name, scope := range map[string]ctxkeys.TenantScope{
+		"tenant scope": ctxkeys.NewTenantScope("tenant-a"),
+		"root scope":   ctxkeys.NewRootScope(),
+	} {
+		for _, route := range rollbackTargetRoutes(device) {
+			if scope.IsRoot() && strings.HasPrefix(route.path, "/history") {
+				continue // root reads every operation, whatever tenant it is recorded for
+			}
+			t.Run(route.method+" "+route.path+" "+name, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				router.ServeHTTP(rec, scopedRollbackRequest(route.method, route.path, route.body, scope, nil))
+				require.Equal(t, http.StatusInternalServerError, rec.Code, rec.Body.String())
+				assert.Contains(t, rec.Body.String(), rollback.ErrRollbackTenantUnreadable.Message)
+			})
+		}
+	}
+	stack.requireOperations(t, device, id)
+}
+
+// A request that names no target is refused as one on an unknown target: no steward is read.
+func TestConfigRollback_EmptyTargetIsUnknown(t *testing.T) {
+	stack := newRollbackStack(t)
+	server := setupTestServer(t)
+	server.controllerService = stack.registry
+	server.SetRollbackManager(stack.manager)
+	server.SetStewardStore(unreadableStewardStore{StewardStore: newTestSQLiteStewardStore(t)})
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/rollback/execute", strings.NewReader(`{"target_type":"device","target_id":""}`))
+	req.Header.Set("X-API-Key", NewEphemeralTestKey(t, server, []string{"config:rollback"}, "test-tenant", ephemeralTTL))
+	rec := serveRequest(server, req)
+	assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
 }

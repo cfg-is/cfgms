@@ -2610,7 +2610,7 @@ describe('TriggerPanel — a table wider than the panel', () => {
     const css = fs.readFileSync('src/workflow/Workflow.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
     // The last two parts of a block are its selector and its rules, also inside @media.
     const blocks = css.split('}').map((b) => b.split('{').slice(-2))
-    return blocks.find(([selectors]) => selectors!.split(',').some((s) => s.trim() === selector))?.[1] ?? ''
+    return blocks.filter(([selectors]) => selectors!.split(',').some((s) => s.trim() === selector)).map(([, rules]) => rules).join(';')
   }
 
   it('keeps the name in view while the table scrolls, and cuts a long one that its title holds', async () => {
@@ -2633,6 +2633,12 @@ describe('TriggerPanel — a table wider than the panel', () => {
     expect(text).toMatch(/max-width:/)
     expect(text).toMatch(/overflow:\s*hidden/)
     expect(text).toMatch(/text-overflow:\s*ellipsis/)
+
+    // A control that gets the focus is scrolled to a place right of the column, so the padding
+    // is wider than the widest name.
+    const padding = (await rule('.wf-table-scroll')).match(/scroll-padding-left:\s*min\((\d+)px/)
+    const widestName = text.match(/max-width:\s*min\((\d+)px/)
+    expect(Number(padding?.[1])).toBeGreaterThan(Number(widestName?.[1]))
   })
 
   it('scrolls the table sideways, not the controls above it, and wraps the reason of a mark', async () => {
