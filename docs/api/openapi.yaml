@@ -2769,7 +2769,10 @@ paths:
                           properties:
                             name: {type: string}
                             description: {type: string}
-                            source: {type: string, enum: [stored, live]}
+                            source:
+                              type: string
+                              enum: [stored, live, mixed]
+                              description: A mixed kind is live on some platforms and stored on others.
                             columns:
                               type: array
                               items:
@@ -2779,7 +2782,7 @@ paths:
                                   description: {type: string}
                             platforms:
                               type: array
-                              description: Present for a live kind only.
+                              description: Present for a live and a mixed kind.
                               items: {type: string}
                       operators:
                         type: array
@@ -2811,7 +2814,8 @@ paths:
       summary: Answer a question about the fleet
       description: >-
         Takes a fact kind, filters and either a fleet selector or device ids, never SQL. Stored
-        kinds are answered without contacting a steward. The query sets and the query limit of the
+        kinds are answered without contacting a steward, and so is the kind software for Windows
+        devices. The query sets and the query limit of the
         caller's roles apply, and an audit record is stored before anything is read or asked.
         Requires osquery:execute with a presence tap. See the REST API guide, "Questions about the
         fleet".
@@ -2856,7 +2860,16 @@ paths:
                     type: object
                     properties:
                       kind: {type: string}
-                      source: {type: string, enum: [stored, live]}
+                      source:
+                        type: string
+                        enum: [stored, live, mixed]
+                        description: >-
+                          stored or live when all devices of the question have that source, else
+                          mixed. With no device, the source of the kind.
+                      notes:
+                        type: array
+                        description: What the rows do not hold. Left out when there is nothing to say.
+                        items: {type: string}
                       columns: {type: array, items: {type: string}}
                       asked_at: {type: string, format: date-time}
                       summary:
@@ -2903,6 +2916,8 @@ paths:
           description: A device is in a tenant the caller may not act on (STEWARD_NOT_FOUND)
         '429':
           description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
+        '500':
+          description: The roles of the account could not be read (STORE_ERROR), or the tenants of the devices could not be read or the question could not be answered (INTERNAL_ERROR)
         '503':
           description: AUDIT_UNAVAILABLE, QUERY_BUSY or SERVICE_UNAVAILABLE
 
@@ -2947,6 +2962,8 @@ paths:
           description: A device is in a tenant the caller may not act on (STEWARD_NOT_FOUND)
         '429':
           description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
+        '500':
+          description: The roles of the account could not be read (STORE_ERROR), or the tenants of the devices could not be read or the question could not be answered (INTERNAL_ERROR)
         '503':
           description: AUDIT_UNAVAILABLE, QUERY_BUSY, QUERY_NOT_CHECKED or SERVICE_UNAVAILABLE
 
@@ -5677,7 +5694,10 @@ paths:
             where there is one to name, a called workflow with no version that
             verifies or a script-run-* name; no ceremony is started)
         '503':
-          description: WEBAUTHN_NOT_CONFIGURED or the workflow engine is not available
+          description: >-
+            WEBAUTHN_NOT_CONFIGURED, WORKFLOW_REFERENCE_UNCHECKED (the publication of a called
+            version, which the message names, could not be checked; no ceremony is started) or
+            the workflow engine is not available
 
   /workflows/{id}/versions/{version}/publish/finish:
     post:
@@ -5755,6 +5775,10 @@ paths:
           description: VERSION_CHANGED, INVALID_ENVELOPE or WORKFLOW_REFERENCE_UNRESOLVED
         '429':
           description: THROTTLED
+        '503':
+          description: >-
+            WEBAUTHN_NOT_CONFIGURED, WORKFLOW_REFERENCE_UNCHECKED (as for begin) or the workflow
+            engine is not available
   /workflows/{id}/share:
     put:
       summary: Share a published workflow version with descendant tenants
@@ -5766,7 +5790,7 @@ paths:
         stored in the caller's tenant and its publication must verify there now. A
         version that calls other workflows must bind them in its publication, and each
         bound version must verify (409 WORKFLOW_NOT_SHAREABLE, 409
-        WORKFLOW_PUBLICATION_NOT_VERIFIED, or 503 when a bound version cannot be read): a
+        WORKFLOW_PUBLICATION_NOT_VERIFIED, or 503 when that could not be checked): a
         run calls each workflow at the version its publication binds, from the owner tenant.
         Audit action workflow.share under the owner tenant, recorded before the
         share record is written. A workflow named script-run-<id> is refused with 409
@@ -6126,8 +6150,8 @@ paths:
         '503':
           description: >-
             audit_failed (the change could not be audited; error says whether to reload the
-            trigger) or authorization_unavailable (the workflows the pinned version calls could
-            not be read). Also when tenant resolution or the permission check is not available.
+            trigger) or authorization_unavailable (the pinned version, or a workflow it calls,
+            could not be read). Also when tenant resolution or the permission check is not available.
           content:
             application/json:
               schema:
@@ -6159,7 +6183,7 @@ paths:
         - name: attention
           in: query
           description: Only triggers with this marker; any matches a trigger with at least one
-          schema: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run, any]}
+          schema: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run, any]}
         - name: tags
           in: query
           description: Comma-separated list
@@ -6347,8 +6371,8 @@ paths:
         '503':
           description: >-
             audit_failed (the change could not be audited; error says whether to reload the
-            trigger) or authorization_unavailable (the workflows the pinned version calls could
-            not be read). Also when tenant resolution or the permission check is not available.
+            trigger) or authorization_unavailable (the pinned version, or a workflow it calls,
+            could not be read). Also when tenant resolution or the permission check is not available.
           content:
             application/json:
               schema:
@@ -6655,8 +6679,8 @@ paths:
         '503':
           description: >-
             audit_failed (the change could not be audited; error says whether to reload the
-            trigger) or authorization_unavailable (the workflows the pinned version calls could
-            not be read). Also when tenant resolution or the permission check is not available.
+            trigger) or authorization_unavailable (the pinned version, or a workflow it calls,
+            could not be read). Also when tenant resolution or the permission check is not available.
           content:
             application/json:
               schema:
@@ -7380,15 +7404,18 @@ components:
         attention:
           type: array
           readOnly: true
-          items: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run]}
-          description: What an administrator must look at; computed on read
+          items: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run]}
+          description: >-
+            What an administrator must look at; computed on read. A pinned version that cannot
+            be read, also one whose stored record no longer decodes, does not add cannot_run
         status_reason:
           type: string
           readOnly: true
           description: >-
             Computed on read. Why the trigger does not fire when status is error; on an active
             trigger, when and after how many failed starts error_handling stopped its schedule
-            (attention then has stopped)
+            (attention then has stopped), and, on the list and the read by ID, why a fire
+            finds no version to run (attention then has cannot_run); both when both hold
         last_fire:
           allOf:
             - $ref: '#/components/schemas/TriggerFireRecord'
@@ -7426,7 +7453,7 @@ components:
               readOnly: true
               description: >-
                 Publication state of the pinned version of an active trigger; absent for a
-                script's one-step workflow and a version that cannot be read
+                script's one-step workflow and a version that is not found or cannot be read
     TriggerFilter:
       type: object
       description: The filter the list applied, from its query parameters; an empty object when none
@@ -7439,7 +7466,7 @@ components:
           items: {type: string}
         created_after: {type: string, format: date-time}
         created_before: {type: string, format: date-time}
-        attention: {type: string, enum: [owner_unknown, not_pinned, stopped, cannot_run, any]}
+        attention: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run, any]}
         limit: {type: integer}
         offset: {type: integer}
     TriggerScheduleConfig:
@@ -7632,7 +7659,8 @@ components:
           description: >-
             What the schedule does after a start that failed: pause and disable stop it on
             every node until the trigger is updated, claimed or enabled. Acts only on starts of
-            the schedule, not on webhook, SIEM and manual ones.
+            the schedule, not on webhook, SIEM and manual ones. A start refused with
+            authorization_unavailable does not stop it.
             notify is refused with notify_unsupported on every create and update; a trigger
             an earlier release stored with it is answered with continue, which is what it does.
             Empty in an answer when none was sent, which is the same as continue.
@@ -7647,7 +7675,8 @@ components:
           minimum: 0
           description: >-
             Failed starts of the schedule in a row that stop it, whatever on_error is; 0 or absent
-            sets no limit. Webhook, SIEM and manual starts do not count
+            sets no limit. Webhook, SIEM and manual starts, and starts refused with
+            authorization_unavailable, do not count
         current_consecutive_failures:
           type: integer
           readOnly: true
@@ -8440,6 +8469,14 @@ components:
           type: object
           additionalProperties: true
           nullable: true
+        dna_unreadable:
+          type: boolean
+          description: |
+            Present and true in the steward lists for a steward whose stored DNA the
+            answering node needs and cannot read. It needs it for a steward that is not
+            connected to it, or of which it holds no DNA. When only that DNA decides whether a selector matches the steward,
+            the steward is left out and reported in the `X-Stewards-Undecided` response
+            header, which lists at most 50 IDs.
         hidden:
           type: boolean
         tags:
@@ -8842,6 +8879,7 @@ components:
           type: string
         source:
           type: string
+          enum: [stored, live, mixed]
         columns:
           type: array
           items:

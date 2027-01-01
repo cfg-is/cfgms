@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -23,22 +24,32 @@ import (
 type APIHandler struct {
 	logger         *logging.ModuleLogger
 	triggerManager TriggerManager
-	// pinnedPublication returns the publication state of the pinned version of each
-	// enabled trigger the list and get answer (SetPinnedPublication); nil answers none.
-	pinnedPublication PinnedPublicationFunc
+	// pinnedVersion says what the list and get answer about the pinned version of each
+	// enabled trigger (SetPinnedVersion); nil answers nothing.
+	pinnedVersion PinnedVersionFunc
 	// namesWorkflows is the rule for the called workflow names in every trigger
 	// answer (SetNamesWorkflows).
 	namesWorkflows NamesWorkflowsFunc
 }
 
-// PinnedPublicationFunc returns a function, for one answer, that gives the publication
-// state of a trigger's pinned version: why it does not verify and which called workflows
-// to publish first, or nil when there is nothing to say.
-type PinnedPublicationFunc func(ctx context.Context) func(*Trigger) *workflow.PublicationState
+// PinnedVersion is what the list and get say about a trigger's pinned version.
+type PinnedVersion struct {
+	// Publication says why the version does not verify and which called workflows to
+	// publish first; nil when there is nothing to say.
+	Publication *workflow.PublicationState
+	// NotFound says, as a clause for Trigger.StatusReason, why a fire finds no version to
+	// run (version_not_found) and what to do about it. Empty for a version a fire finds, and
+	// for one that could not be read, which says nothing about the version.
+	NotFound string
+}
 
-// SetPinnedPublication wires the publication state the trigger list and get show for
-// each enabled trigger (listedTrigger.PinnedPublication).
-func (api *APIHandler) SetPinnedPublication(fn PinnedPublicationFunc) { api.pinnedPublication = fn }
+// PinnedVersionFunc returns a function, for one answer, that looks at the pinned version
+// of a trigger that has one.
+type PinnedVersionFunc func(ctx context.Context) func(*Trigger) PinnedVersion
+
+// SetPinnedVersion wires what the trigger list and get say about the pinned version of
+// each enabled trigger (listedTriggers).
+func (api *APIHandler) SetPinnedVersion(fn PinnedVersionFunc) { api.pinnedVersion = fn }
 
 // listedTrigger is one trigger of the list or get answer: the trigger and, for an
 // enabled trigger with a pinned version, that version's publication state.
@@ -48,23 +59,54 @@ type listedTrigger struct {
 }
 
 // listedTriggers is triggers as the list and get answer r (answeredTrigger): each
-// enabled (active) trigger carries the publication state of its pinned version when
-// api.pinnedPublication says one, because such a trigger fails with nobody watching.
+// enabled (active) trigger whose pinned version is not found is marked cannot_run, and else
+// carries that version's publication state when api.pinnedVersion says one, because such a
+// trigger fails with nobody watching.
 func (api *APIHandler) listedTriggers(r *http.Request, triggers []*Trigger) []listedTrigger {
-	var stateOf func(*Trigger) *workflow.PublicationState
-	if api.pinnedPublication != nil {
-		stateOf = api.pinnedPublication(r.Context())
+	var pinnedOf func(*Trigger) PinnedVersion
+	if api.pinnedVersion != nil {
+		pinnedOf = api.pinnedVersion(r.Context())
 	}
 	named := api.namesFor(r)
 	out := make([]listedTrigger, 0, len(triggers))
 	for _, t := range triggers {
 		item := listedTrigger{Trigger: answeredTrigger(t, named)}
-		if stateOf != nil && t.Status == TriggerStatusActive && t.WorkflowVersion != "" {
-			item.PinnedPublication = visibleState(named, t.TenantID, stateOf(t))
+		if pinnedOf != nil && t.Status == TriggerStatusActive && t.WorkflowVersion != "" {
+			pinned := pinnedOf(t)
+			item.PinnedPublication = visibleState(named, t.TenantID, pinned.Publication)
+			if pinned.NotFound != "" {
+				markVersionNotFound(item.Trigger, pinned.NotFound)
+			}
 		}
 		out = append(out, item)
 	}
 	return out
+}
+
+// listMatching is the list answer r for filter. The cannot_run marker of a pinned version
+// that is not found is known only once the answer is made (listedTriggers), so a filter that this
+// marker can match is applied to the answer, and the page is cut after it.
+func (api *APIHandler) listMatching(r *http.Request, filter *TriggerFilter) ([]listedTrigger, error) {
+	if api.pinnedVersion == nil || filter.Attention != AttentionCannotRun && filter.Attention != AttentionAny {
+		triggers, err := api.triggerManager.ListTriggers(r.Context(), filter)
+		if err != nil {
+			return nil, err
+		}
+		return api.listedTriggers(r, triggers), nil
+	}
+	all := *filter
+	all.Attention, all.Offset, all.Limit = "", 0, 0
+	triggers, err := api.triggerManager.ListTriggers(r.Context(), &all)
+	if err != nil {
+		return nil, err
+	}
+	matching := slices.DeleteFunc(api.listedTriggers(r, triggers), func(t listedTrigger) bool {
+		if filter.Attention == AttentionAny {
+			return len(t.Attention) == 0
+		}
+		return !slices.Contains(t.Attention, filter.Attention)
+	})
+	return paginate(matching, filter), nil
 }
 
 // NewAPIHandler creates a new API handler for triggers
@@ -162,7 +204,7 @@ func (api *APIHandler) handleListTriggers(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	triggers, err := api.triggerManager.ListTriggers(ctx, filter)
+	listed, err := api.listMatching(r, filter)
 	if err != nil {
 		logger.ErrorCtx(ctx, "Failed to list triggers", "error", logging.SanitizeLogValue(err.Error()))
 		api.sendErrorResponse(w, http.StatusInternalServerError, "Failed to list triggers", nil)
@@ -170,8 +212,8 @@ func (api *APIHandler) handleListTriggers(w http.ResponseWriter, r *http.Request
 	}
 
 	response := map[string]interface{}{
-		"triggers": api.listedTriggers(r, triggers),
-		"count":    len(triggers),
+		"triggers": listed,
+		"count":    len(listed),
 	}
 
 	if filter != nil {
@@ -591,7 +633,7 @@ func (api *APIHandler) parseFilterFromQuery(r *http.Request) (*TriggerFilter, er
 	// Parse attention filter (ADR-036 Amendment 3)
 	attention := query.Get("attention")
 	if attention != "" && !ValidAttentionFilter(attention) {
-		return nil, fmt.Errorf("invalid attention parameter: must be owner_unknown, not_pinned, stopped, cannot_run or any")
+		return nil, fmt.Errorf("invalid attention parameter: must be owner_unknown, not_pinned, stopped, schedule_off, cannot_run or any")
 	}
 	filter.Attention = attention
 

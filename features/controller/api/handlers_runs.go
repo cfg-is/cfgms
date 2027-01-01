@@ -440,7 +440,7 @@ func (s *Server) searchAuthorizedRunTargets(w http.ResponseWriter, r *http.Reque
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
 		return nil, false
 	}
-	devices, err := s.fleetQuery.Search(r.Context(), filter)
+	devices, err := s.searchFleetForAction(w, r, filter, "POST /api/v1/runs/command")
 	if err != nil {
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
 		return nil, false

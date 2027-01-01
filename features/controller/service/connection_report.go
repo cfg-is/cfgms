@@ -33,7 +33,7 @@ var connectionReportAddress = regexp.MustCompile(`^[A-Za-z0-9.:_%\[\]-]+$`)
 var connectionReportMessages = map[string]string{
 	types.ReasonCodeConnectionAddressUnusable:      "The device cannot use the address it was given. Check transport.external_address in the controller settings.",
 	types.ReasonCodeConnectionNameLookupFailed:     "The device cannot look up the controller's name. Check the name and the DNS settings of the device's network.",
-	types.ReasonCodeConnectionNoAnswer:             "The controller did not answer. Check that it is running and that firewalls allow UDP from the device to it.",
+	types.ReasonCodeConnectionNoAnswer:             "The controller did not answer. Check that it is running and that no firewall, also on the device, blocks UDP to it.",
 	types.ReasonCodeConnectionRefused:              "The connection was refused. Check that the controller is running and that the port is correct.",
 	types.ReasonCodeConnectionNetworkUnreachable:   "The device has no network route to the controller. Check its network connection, gateway and VPN.",
 	types.ReasonCodeConnectionBlockedOnDevice:      "The device blocked the connection. Check its firewall and security software for a rule on the agent.",

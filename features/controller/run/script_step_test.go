@@ -448,3 +448,23 @@ func TestStartScriptStep_RecordsTheSignatureKindOfAPersonsSignedRun(t *testing.T
 		})
 	}
 }
+
+// Issue #7477: a DNA-bound parameter of a device whose stored DNA cannot be read refuses
+// the step before any run, job or queue entry is created.
+func TestStartScriptStep_DNABoundParameterOfADeviceWithUnreadDNAQueuesNothing(t *testing.T) {
+	manager := newTestSynthesisManager(t)
+	queue := newTestExecutionQueue()
+	step := workflowStep()
+	step.Devices[len(step.Devices)-1].DNAUnread = true
+	step.ScriptMeta = &scriptmodule.ScriptMetadata{Parameters: []scriptmodule.ScriptParameter{
+		{Name: "site", Type: "string", DNAPath: "network.site_code", Default: "default-site"},
+	}}
+
+	_, err := StartScriptStep(context.Background(), manager, queue, step)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "cannot be read")
+	for _, device := range step.Devices {
+		assert.Zero(t, queue.GetQueueDepth(device.ID), device.ID)
+	}
+}

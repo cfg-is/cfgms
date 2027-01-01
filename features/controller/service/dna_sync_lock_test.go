@@ -219,7 +219,7 @@ func TestSyncDNA_LatestRecordIsTheEntry(t *testing.T) {
 // change it while an earlier DNA write of that steward is held.
 func (f *slowWriteFixture) requireWaits(t *testing.T, changed func(entry *StewardInfo) bool) {
 	t.Helper()
-	require.Never(t, func() bool { return changed(f.svc.liveStewardsSnapshot()["sync-a"]) },
+	require.Never(t, func() bool { return changed(f.svc.liveStewardsSnapshot(nil)["sync-a"]) },
 		200*time.Millisecond, 10*time.Millisecond, "the entry changes only after the running write")
 }
 
@@ -298,7 +298,7 @@ func TestDNAWriters_BeforeASync(t *testing.T) {
 			f := newSlowWriteFixture(t)
 			release := f.holdWrites(t)
 			written := f.start(func() error { return write(f.svc) })
-			require.Eventually(t, func() bool { return isRegistered(f.svc.liveStewardsSnapshot()["sync-a"]) },
+			require.Eventually(t, func() bool { return isRegistered(f.svc.liveStewardsSnapshot(nil)["sync-a"]) },
 				lockWaitBound, time.Millisecond, "the registry can be read while the write is held")
 
 			dna := revisionDNA("sync-a", "1")
@@ -363,7 +363,7 @@ func TestFirstEntryWriters_BeforeASync(t *testing.T) {
 			written := f.start(func() error { return write(node) })
 			var stewardID string
 			require.Eventually(t, func() bool {
-				for id := range node.liveStewardsSnapshot() {
+				for id := range node.liveStewardsSnapshot(nil) {
 					stewardID = id
 				}
 				return stewardID != ""
@@ -446,7 +446,7 @@ func TestPutEntry_WhenAnotherCallAddsTheFirstEntry(t *testing.T) {
 	}, func() {
 		stores++
 		assert.False(t, node.dnaWriteLock("sync-a").TryLock(), "the lock is held while the DNA is stored")
-		entry := node.liveStewardsSnapshot()["sync-a"]
+		entry := node.liveStewardsSnapshot(nil)["sync-a"]
 		assert.Equal(t, "registered", entry.Status)
 		assert.Equal(t, "revision-2", entry.DNA.GetSyncFingerprint(), "the entry was built again after the other call")
 	})

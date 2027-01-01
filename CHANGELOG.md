@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Triggers page of the web console (Epic #6490), `/workflows/triggers`, lists every trigger of
+  your tenant, also those of library scripts, with the actions of a workflow's Schedule tab: claim,
+  edit, enable, disable, run and delete.
+- An active trigger whose pinned workflow or script version was deleted is marked `cannot_run`
+  before it fires (Epic #6490), in `cfg workflow trigger list`, the web console and the API;
+  `cfg workflow trigger show`, the web console and the API say why. `?attention=cannot_run` and `any`
+  list it. A pinned version that cannot be read is not marked, and a fire then says
+  `authorization_unavailable`, not `version_not_found`.
+- An active trigger whose schedule is off (`schedule.enabled` false) is marked `schedule_off` in the
+  API, `cfg workflow trigger list` and `show`, and the web console (Epic #6490). The web console's
+  trigger form ("Schedule is on") and `cfg workflow trigger set --schedule-enabled` turn it on.
+- A scheduled start that is refused with `authorization_unavailable`, because a check could not be
+  made, no longer counts as a failed start for a trigger's `error_handling` (Epic #6490), so a store
+  that cannot be read when the trigger's owner or pinned version is read does not stop a schedule.
 - A steward that registered but never opened its control connection says so (Epic #7531):
   `cfg steward list`, `cfg steward status`, the web console and the API show it as never connected,
   with the time it registered and how long it has waited. While HTTPS reaches the controller, the
@@ -86,6 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a justification, and automation can do none of them. The question route below enforces the fact
   kinds of a set. `cfg query-set kinds` and
   `GET /api/v1/rbac/query-sets/kinds` also list the risky tables with their reasons.
+  The web console manages the sets on the page `/query-sets`, and the Roles tab of Accounts shows
+  and changes the set and question limit of a role.
 - Query limits. A role has a limit on the questions one holder may ask in a minute
   (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
   `PUT /api/v1/rbac/roles/{id}/query-limit` or `cfg role set-query-limit`: a presence tap, a
@@ -127,6 +143,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   When the other node cannot be asked, the device has the outcome `failed` with that reason.
   The reason text of `not_reached` is now "no connection of the device for live questions was
   found".
+- The fact kind `software` is answered for Windows devices (Issue #6542). `POST /api/v1/query`,
+  `cfg query software` and the web page `/query` read their installed programs from the DNA that
+  the controller holds, without contacting them. Linux and macOS devices are asked live. The
+  Windows list holds the programs installed for the whole machine; store apps and programs
+  installed for one user only are not included, and the answer says so in `notes`.
 - An account can hold an RBAC role. Every account has an RBAC subject with the account ID,
   so `GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` (and `cfg role assign`,
   `revoke` and `assigned`) work for it, on every controller node and after a restart.
@@ -363,6 +384,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The `cfg steward` commands that rotate credentials, move an identity and ban a steward say which
+  certificates they revoked, which were revoked before, and whether the steward's current certificate is revoked.
 - The controller refuses an installer upload for any tenant but the root tenant with
   `403 INSTALLER_UPLOAD_ROOT_ONLY` (Issue #7458). The public download serves only the root
   tenant's installers, so such an upload was stored and never served. Listing, reading and
@@ -685,6 +708,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   cannot read them. See the
   [rolling upgrade runbook](docs/operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
   A single-node controller keeps its tags in its SQLite file.
+- In a cluster a selector picks stewards by the DNA stored last (Issue #7477). A node loads all
+  stewards when it starts and used the DNA of that time for a steward attached to another node, so a
+  config push, a job, an upgrade or a rollout could miss a steward or pick one that no longer
+  matched. When that stored DNA cannot be read, the steward is not picked by its DNA: the response reports it
+  in the header `X-Stewards-Undecided`, `cfg` prints a warning, the web UI shows a notice, the
+  steward list has `dna_unreadable`, and a workflow script step lists it as `undecided_devices`.
+  A library script with a DNA-bound parameter is then refused for such a device, unless the run
+  gives the value. It does not run with the default of the parameter.
+- A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
+  A steward that the node of the edit knew only from its durable record, for example because it is
+  attached to another node, got the change only when it next fetched its configuration. A deregistered
+  or revoked steward no longer gets a config sync from a role edit. The request no longer waits for
+  the sends. A node now selects the role configs and cluster policies of a steward that is not
+  connected to it by the DNA stored last, not by the DNA it loaded at its start.
 - A controller node that could not store a steward's full DNA sync requests the DNA again at a later
   heartbeat that the steward sends to it (Issue #7477). Such a sync counted as stored, so the stored
   DNA could stay older than the device until a later sync was stored. A controller node that knows

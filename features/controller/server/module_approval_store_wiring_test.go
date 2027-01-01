@@ -38,9 +38,7 @@ func moduleApprovalWiringTestConfig(mode string) *config.Config {
 // each falling back to its own node-local file.
 func TestWireClusterModuleApprovalStore_ClusterModeSharesAcrossInstances(t *testing.T) {
 	t.Parallel()
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/module-approval-wiring.db")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	sm := interfaces.NewStorageManagerFromStores(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	sm.SetModuleApprovalStore(pkgtesting.SetupTestModuleApprovalStore())
 
 	cfg := moduleApprovalWiringTestConfig("cluster")
@@ -76,9 +74,7 @@ func TestWireClusterModuleApprovalStore_ClusterModeSharesAcrossInstances(t *test
 // IsClusterMode() check would pass the cluster test above and fail this one.
 func TestWireClusterModuleApprovalStore_SingleNodeKeepsNodeLocalFile(t *testing.T) {
 	t.Parallel()
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/module-approval-wiring-single.db")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	sm := interfaces.NewStorageManagerFromStores(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	sm.SetModuleApprovalStore(pkgtesting.SetupTestModuleApprovalStore())
 
 	cfg := moduleApprovalWiringTestConfig("single")
@@ -115,9 +111,8 @@ func TestWireClusterModuleApprovalStore_SingleNodeKeepsNodeLocalFile(t *testing.
 // fallback that still reported cluster-visible status would be the fail-open.
 func TestWireClusterModuleApprovalStore_NoStoreAvailableIsNoop(t *testing.T) {
 	t.Parallel()
-	unwired, err := interfaces.CreateOSSStorageManager(t.TempDir(), t.TempDir()+"/module-approval-unwired.db")
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = unwired.Close() })
+	srv, _ := sharedServer(t, plainShape)
+	unwired := srv.storageManager
 	require.Nil(t, unwired.GetModuleApprovalStore(), "sanity: the OSS tier wires no module approval store")
 
 	tests := []struct {

@@ -507,6 +507,48 @@ func TestMemoryQuery_TenantSubtree_DescendantSetDoesNotWidenOtherScopes(t *testi
 	assert.Equal(t, []string{"s-client-1"}, resultIDs(results), "TenantID exact match is AND-combined")
 }
 
+// Issue #7477: a steward whose stored DNA cannot be read is never matched or ruled out by
+// DNA. Resolve names the ones whose DNA would decide.
+func TestMemoryQuery_Resolve_StewardWithUnreadDNA(t *testing.T) {
+	unread := testSteward("unread", "client-1", "active", map[string]string{"tags": "kiosk", "steward.version": "v1.2.3"})
+	unread.DNAUnread = true
+	q := newQuery(unread, testSteward("read", "client-1", "active", map[string]string{"os": "linux", "hostname": "h1"}))
+
+	for name, tc := range map[string]struct {
+		filter               Filter
+		selected, notDecided []string
+	}{
+		"no term needs the DNA":            {Filter{TenantID: "client-1"}, []string{"unread", "read"}, nil},
+		"named by ID":                      {Filter{IDs: []string{"unread"}}, []string{"unread"}, nil},
+		"controller tag":                   {Filter{Tags: []string{"kiosk"}}, []string{"unread"}, nil},
+		"the tags attribute":               {Filter{DNAAttributes: map[string]string{"tags": "kiosk"}}, nil, []string{"unread"}},
+		"version of the record":            {Filter{DNAAttributes: map[string]string{"steward.version": "v1.2.3"}}, []string{"unread"}, nil},
+		"os":                               {Filter{OS: "linux"}, []string{"read"}, []string{"unread"}},
+		"hostname":                         {Filter{Name: "h*"}, []string{"read"}, []string{"unread"}},
+		"a tag the DNA can hold":           {Filter{Tags: []string{"lab"}}, nil, []string{"unread"}},
+		"an attribute that must be absent": {Filter{DNAAttributes: map[string]string{"site": ""}}, []string{"read"}, []string{"unread"}},
+		"another tenant":                   {Filter{TenantID: "client-2", OS: "linux"}, nil, nil},
+		"another status":                   {Filter{Status: "lost", OS: "linux"}, nil, nil},
+		"another ID":                       {Filter{IDs: []string{"read"}, OS: "linux"}, []string{"read"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			selection, err := q.Resolve(context.Background(), tc.filter)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.selected, resultIDs(selection.Stewards))
+			assert.ElementsMatch(t, tc.notDecided, resultIDs(selection.Undecided))
+			for _, st := range selection.Undecided {
+				assert.True(t, st.DNAUnread)
+			}
+			searched, err := q.Search(context.Background(), tc.filter)
+			require.NoError(t, err)
+			assert.Equal(t, selection.Stewards, searched)
+			count, err := q.Count(context.Background(), tc.filter)
+			require.NoError(t, err)
+			assert.Equal(t, len(searched), count)
+		})
+	}
+}
+
 // recordedProvider is a staticProvider that knows whether the records could be read.
 type recordedProvider struct {
 	staticProvider

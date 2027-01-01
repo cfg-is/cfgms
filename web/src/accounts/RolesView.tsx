@@ -26,6 +26,8 @@ import {
   type RoleInfo,
   type PermissionInfo,
 } from './useAccounts.ts'
+import { useQuerySets, type QuerySet, type Read } from '../querysets/useQuerySets.ts'
+import RoleQuerySettings, { setName, type RoleSetting } from './RoleQuerySettings.tsx'
 
 function LoadingRows() {
   return (
@@ -395,6 +397,17 @@ function EditRoleForm({
   )
 }
 
+const nameButton = {
+  appearance: 'none',
+  border: 0,
+  background: 'transparent',
+  padding: 0,
+  font: 'inherit',
+  color: 'inherit',
+  cursor: 'pointer',
+  textAlign: 'left',
+} as const
+
 function RoleRow({
   role,
   selected,
@@ -404,8 +417,12 @@ function RoleRow({
   onEditSaved,
   onEditCancel,
   onDeleteRequest,
+  sets,
+  onSettingChanged,
 }: {
   role: RoleInfo
+  sets: Read<QuerySet[]>
+  onSettingChanged: (change: RoleSetting) => void
   selected: boolean
   editing: boolean
   onClick: () => void
@@ -422,22 +439,31 @@ function RoleRow({
         style={{ cursor: 'pointer' }}
         data-testid="role-row"
       >
-        <td>
-          <span className="nm">{role.name}</span>
+        <td className="wrap" style={{ minWidth: 130 }}>
+          {/* The click reaches the row, which opens and closes it. */}
+          <button type="button" className="nm" style={nameButton} aria-expanded={selected}>
+            {role.name}
+          </button>
         </td>
         <td>
           <span className="mono2">{role.tenant_id || '—'}</span>
         </td>
-        <td>
+        <td className="wrap">
           <span className="mut">{role.description || '—'}</span>
         </td>
         <td>
           <span className="mono2">{role.permissions.length}</span>
         </td>
+        <td className="wrap">
+          <span className="mono2">{role.query_set_id ? setName(sets.data, role.query_set_id) : '—'}</span>
+        </td>
+        <td>
+          <span className="mono2">{role.query_limit ?? '—'}</span>
+        </td>
       </tr>
       {selected && !editing && (
         <tr data-testid="role-permissions-row">
-          <td colSpan={4} style={{ paddingTop: 0 }}>
+          <td colSpan={6} style={{ paddingTop: 0 }}>
             <div className="wf-form-panel" style={{ margin: '4px 0 8px' }}>
               <div style={{ padding: '8px 12px' }}>
                 <span className="wf-form-label">Permissions</span>
@@ -453,9 +479,10 @@ function RoleRow({
                   </ul>
                 )}
               </div>
+              <RoleQuerySettings role={role} sets={sets} onChanged={onSettingChanged} />
               <div
                 className="wf-form-actions"
-                style={{ paddingTop: 4 }}
+                style={{ padding: '4px 12px 0' }}
                 onClick={(e) => e.stopPropagation()}
               >
                 <button
@@ -481,7 +508,7 @@ function RoleRow({
       )}
       {selected && editing && (
         <tr data-testid="role-edit-row">
-          <td colSpan={4} style={{ paddingTop: 0 }} onClick={(e) => e.stopPropagation()}>
+          <td colSpan={6} style={{ paddingTop: 0 }} onClick={(e) => e.stopPropagation()}>
             <EditRoleForm
               role={role}
               onSaved={onEditSaved}
@@ -496,6 +523,10 @@ function RoleRow({
 
 export default function RolesView() {
   const { roles, loading, error, retry } = useRoleList()
+  const sets = useQuerySets()
+  // Sets and limits changed since this list was read; a new read replaces them.
+  const [changed, setChanged] = useState<{ of: RoleInfo[]; byId: Record<string, RoleSetting> }>({ of: [], byId: {} })
+  const patches = changed.of === roles ? changed.byId : {}
   const [selectedId, setSelectedId] = useState<string | null>(null)
   const [editingId, setEditingId] = useState<string | null>(null)
   const [showCreate, setShowCreate] = useState(false)
@@ -597,36 +628,48 @@ export default function RolesView() {
         ) : roles.length === 0 ? (
           <RolesEmpty />
         ) : (
-          <table className="tbl" data-testid="roles-table">
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Tenant</th>
-                <th>Description</th>
-                <th>Permissions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {roles.map((role) => (
-                <RoleRow
-                  key={role.id}
-                  role={role}
-                  selected={selectedId === role.id}
-                  editing={editingId === role.id}
-                  onClick={() => handleRowClick(role.id)}
-                  onEditStart={() => handleEditStart(role.id)}
-                  onEditSaved={handleEditSaved}
-                  onEditCancel={handleEditCancel}
-                  onDeleteRequest={() => {
-                    setDeleteError(null)
-                    setDeleteJustification('')
-                    setDeleteJustificationError(null)
-                    setDeletingRole(role)
-                  }}
-                />
-              ))}
-            </tbody>
-          </table>
+          <div style={{ overflowX: 'auto' }}>
+            <table className="tbl" data-testid="roles-table">
+              <thead>
+                <tr>
+                  <th>Name</th>
+                  <th>Tenant</th>
+                  <th>Description</th>
+                  <th>Permissions</th>
+                  <th>Query set</th>
+                  <th>Questions per minute</th>
+                </tr>
+              </thead>
+              <tbody>
+                {roles.map((role) => (
+                  <RoleRow
+                    key={role.id}
+                    role={{ ...role, ...patches[role.id] }}
+                    sets={sets}
+                    onSettingChanged={(change) =>
+                      // Built on the latest changes: another save may have answered meanwhile.
+                      setChanged((latest) => {
+                        const byId = latest.of === roles ? latest.byId : {}
+                        return { of: roles, byId: { ...byId, [role.id]: { ...byId[role.id], ...change } } }
+                      })
+                    }
+                    selected={selectedId === role.id}
+                    editing={editingId === role.id}
+                    onClick={() => handleRowClick(role.id)}
+                    onEditStart={() => handleEditStart(role.id)}
+                    onEditSaved={handleEditSaved}
+                    onEditCancel={handleEditCancel}
+                    onDeleteRequest={() => {
+                      setDeleteError(null)
+                      setDeleteJustification('')
+                      setDeleteJustificationError(null)
+                      setDeletingRole(role)
+                    }}
+                  />
+                ))}
+              </tbody>
+            </table>
+          </div>
         )}
       </section>
 

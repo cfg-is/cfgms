@@ -49,8 +49,9 @@ var queryCmd = &cobra.Command{
 	Long: `Ask a question about the fleet: a kind of fact with filters. 'cfg query kinds' lists the
 kinds your roles allow in your own tenant and their columns. The controller picks the
 source by the kind: stored facts come from the DNA and tags it holds, and no device is
-contacted; live facts are asked of the connected devices. 'cfg query raw' asks a query in
-SQL.
+contacted; live facts are asked of the connected devices. A mixed kind, such as software, is
+live on some platforms and stored on others. Notes of the controller follow the first line.
+'cfg query raw' asks a query in SQL.
 
 Name the devices with exactly one of:
 
@@ -96,8 +97,8 @@ var queryKindsCmd = &cobra.Command{
 	Use:   "kinds",
 	Short: "List the kinds of fact you may ask for",
 	Long: `List the kinds of fact your roles allow in your own tenant, with the source of each, the
-platforms of each live kind, its columns and the filter operators. Then say whether raw
-queries are allowed there and, when they are, list their tables with platforms and columns.
+platforms of each live and mixed kind, its columns and the filter operators. Then say
+whether raw queries are allowed there and, when they are, list their tables with platforms and columns.
 
 Example:
   cfg query kinds`,
@@ -400,6 +401,9 @@ const (
 	outcomeRefused      = "refused"
 )
 
+// sourceMixed is the source of an answer whose devices do not all have the same one.
+const sourceMixed = "mixed"
+
 func countOf(n int, one, many string) string {
 	if n == 1 {
 		return "1 " + one
@@ -547,10 +551,13 @@ func groupOf(d FleetDevice) string {
 	return outcomeFailed
 }
 
-// printQueryAnswer prints the summary, one table of all rows and one block for each
+// printQueryAnswer prints the summary, the notes of the controller, one table of all rows and one block for each
 // group of devices that the table does not say all about.
 func printQueryAnswer(out io.Writer, a *FleetAnswer) error {
 	_, _ = fmt.Fprintln(out, querySummaryLine(a))
+	for _, note := range a.Notes {
+		_, _ = fmt.Fprintln(out, escapeControl(note))
+	}
 	if err := printQueryRows(out, a); err != nil {
 		return err
 	}
@@ -559,14 +566,16 @@ func printQueryAnswer(out io.Writer, a *FleetAnswer) error {
 		members[groupOf(d)] = append(members[groupOf(d)], d)
 	}
 	for _, g := range queryGroups(a.AskedAt) {
-		if err := printQueryGroup(out, g, members[g.outcome]); err != nil {
+		// These groups have facts of a device, so a mixed answer says where they are from.
+		withSource := a.Source == sourceMixed && (g.outcome == outcomeAnswered || g.outcome == outcomePartial)
+		if err := printQueryGroup(out, g, members[g.outcome], withSource); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func printQueryGroup(out io.Writer, g queryGroup, members []FleetDevice) error {
+func printQueryGroup(out io.Writer, g queryGroup, members []FleetDevice, withSource bool) error {
 	if len(members) == 0 {
 		return nil
 	}
@@ -574,6 +583,9 @@ func printQueryGroup(out io.Writer, g queryGroup, members []FleetDevice) error {
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	for _, d := range members {
 		line := "  " + cellText(d.Hostname, "-") + "\t" + cellText(d.DeviceID, "-")
+		if withSource {
+			line += "\t" + cellText(d.Source, "-")
+		}
 		if detail := g.detail(d); detail != "" {
 			line += "\t" + detail
 		}
@@ -583,12 +595,16 @@ func printQueryGroup(out io.Writer, g queryGroup, members []FleetDevice) error {
 }
 
 // printQueryRows prints the rows of all devices as one table, with the columns in the
-// order of the controller.
+// order of the controller. In a mixed answer each row also has the source of its device.
 func printQueryRows(out io.Writer, a *FleetAnswer) error {
+	mixed := a.Source == sourceMixed
 	var rows [][]string
 	for _, d := range a.Devices {
 		for _, row := range d.Rows {
 			cells := []string{cellText(d.Hostname, "-"), cellText(d.DeviceID, "-"), factAge(d.ObservedAt, a.AskedAt)}
+			if mixed {
+				cells = append(cells, cellText(d.Source, "-"))
+			}
 			for _, column := range a.Columns {
 				cells = append(cells, escapeControl(row[column]))
 			}
@@ -601,6 +617,9 @@ func printQueryRows(out io.Writer, a *FleetAnswer) error {
 	_, _ = fmt.Fprintln(out)
 	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
 	header := []string{"DEVICE", "ID", "AGE"}
+	if mixed {
+		header = append(header, "SOURCE")
+	}
 	for _, column := range a.Columns {
 		header = append(header, escapeControl(column))
 	}

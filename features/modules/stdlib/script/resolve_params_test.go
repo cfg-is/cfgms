@@ -356,3 +356,40 @@ func TestResolveParams_AllowedValuesHigherPriorityRejectedDoesNotFallThrough(t *
 	require.Error(t, err)
 	assert.NotContains(t, err.Error(), "rm-rf-secret")
 }
+
+// Issue #7477: for a device whose stored DNA cannot be read, a parameter with a DNA
+// source and no runtime value is refused, never given its default.
+func TestResolveDeviceParams(t *testing.T) {
+	fromPath := ScriptParameter{Name: "p", Type: "string", DNAPath: "device.os", Default: "fallback"}
+	plain := ScriptParameter{Name: "p", Type: "string", Default: "fallback"}
+	bound := map[string]string{"p": "device.admin_os"}
+	for _, tc := range []struct {
+		name     string
+		param    ScriptParameter
+		bindings map[string]string
+		runtime  map[string]string
+		unread   bool
+		want     string // empty: the device is refused
+	}{
+		{"unread with a dna_path", fromPath, nil, nil, true, ""},
+		{"unread with an admin binding", plain, bound, nil, true, ""},
+		{"unread with a runtime value", fromPath, bound, map[string]string{"p": "given"}, true, "given"},
+		{"unread without a DNA source", plain, nil, nil, true, "fallback"},
+		{"read and the key absent", fromPath, bound, nil, false, "fallback"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := &ScriptMetadata{Parameters: []ScriptParameter{tc.param}}
+
+			resolved, err := ResolveDeviceParams(meta, tc.bindings, tc.runtime, nil, tc.unread)
+
+			if tc.want == "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), `parameter "p"`)
+				assert.Nil(t, resolved)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, map[string]string{"p": tc.want}, resolved)
+		})
+	}
+}

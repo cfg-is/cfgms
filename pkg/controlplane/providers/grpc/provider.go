@@ -75,8 +75,9 @@ func withQUICConfig(cfg *quicgo.Config) option {
 type Provider struct {
 	mu sync.RWMutex
 
-	// Durable capability writes (server mode) are detached from their stream, so
-	// the provider tracks them: capWriteWG counts the writer goroutines, and
+	// Durable capability writes and the reports of accepted connections (server
+	// mode) run beside their stream, so the provider tracks them: capWriteWG
+	// counts the goroutines, and
 	// capWriteStopping (set with capWriteMu held, as shutdown begins) makes
 	// beginCapabilityWrite refuse new ones so Add never races the drain's Wait.
 	capWriteMu       sync.Mutex
@@ -2477,7 +2478,8 @@ func (s *transportServer) ControlChannel(stream grpc.BidiStreamingServer[transpo
 	}
 
 	// After the registration: the observer uses a store, and between the copy check and
-	// the registration that would give a second host time to pass the same check.
+	// the registration that would give a second host time to pass the same check. It
+	// runs beside this handler, so the loop below serves an eviction meanwhile.
 	s.provider.observeAcceptedPeer(stream.Context(), stewardID, peerSerial)
 
 	// Close the stream once its steward is no longer admitted. Returning from the

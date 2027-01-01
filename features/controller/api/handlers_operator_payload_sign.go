@@ -669,14 +669,14 @@ func readAllAndClose(r *http.Request) ([]byte, error) {
 // matches nothing. It writes the refusal and returns false.
 func (s *Server) signEnvelopeTargets(w http.ResponseWriter, r *http.Request, req OperatorPayloadSignBeginRequest, route string) ([]fleet.StewardResult, bool) {
 	if req.runTenant != "" {
-		return s.runTenantTargets(w, r, req.Selector, req.runTenant)
+		return s.runTenantTargets(w, r, req.Selector, req.runTenant, route)
 	}
 	filter, rerr := s.resolveSelectorFilter(r, req.Selector, route)
 	if rerr != nil {
 		s.writeSelectorResolveError(w, rerr)
 		return nil, false
 	}
-	results, err := s.fleetQuery.Search(r.Context(), filter)
+	results, err := s.searchFleetForAction(w, r, filter, route)
 	if err != nil {
 		s.logger.Error("Operator-payload envelope: fleet query failed",
 			"error", logging.SanitizeLogValue(err.Error()))
@@ -693,7 +693,7 @@ func (s *Server) signEnvelopeTargets(w http.ResponseWriter, r *http.Request, req
 // a child signs only the child's devices), and a device named with id: that is not
 // a device of runTenant is refused, never dropped. It writes the refusal and
 // returns false.
-func (s *Server) runTenantTargets(w http.ResponseWriter, r *http.Request, selectorExpr, runTenant string) ([]fleet.StewardResult, bool) {
+func (s *Server) runTenantTargets(w http.ResponseWriter, r *http.Request, selectorExpr, runTenant, route string) ([]fleet.StewardResult, bool) {
 	if selectorExpr == "" {
 		s.writeErrorResponse(w, http.StatusBadRequest, "selector is required: use 'all' to match all stewards", "MISSING_SELECTOR")
 		return nil, false
@@ -710,7 +710,7 @@ func (s *Server) runTenantTargets(w http.ResponseWriter, r *http.Request, select
 		return nil, false
 	}
 	filter.TenantID = runTenant
-	results, err := s.fleetQuery.Search(r.Context(), filter)
+	results, err := s.searchFleetForAction(w, r, filter, route)
 	if err != nil {
 		s.logger.Error("Library run envelope: fleet query failed",
 			"error", logging.SanitizeLogValue(err.Error()))

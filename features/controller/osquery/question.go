@@ -137,13 +137,22 @@ func (q Question) LiveQuery(platform string) (*osquerymodule.CheckedQuery, error
 }
 
 // questionSQL is the text a device gets: the SELECT of the kind with the filters. A row
-// that says the device cannot tell the fact passes every filter.
+// that says the device cannot tell the fact passes every filter. Rows that are the same in
+// all columns come once: osquery can have a row for each of several things that no column
+// tells apart, such as a socket in two network namespaces.
 func questionSQL(kind FactKind, live LiveQuery, filters []Filter) string {
-	if live.Unable == "" || len(filters) == 0 {
-		return filteredSQL(kind, live.SQL, filters)
+	names, condition := columnNames(kind), conditionsSQL(filters)
+	if live.Unable != "" {
+		names = append([]string{unableColumn}, names...)
+		if condition != "" {
+			condition = unableColumn + " <> '' OR (" + condition + ")"
+		}
 	}
-	return "SELECT " + unableColumn + ", " + strings.Join(columnNames(kind), ", ") + " FROM (" + live.SQL + ") WHERE " +
-		unableColumn + " <> '' OR (" + conditionsSQL(filters) + ")"
+	selected := "SELECT DISTINCT " + strings.Join(names, ", ") + " FROM (" + live.SQL + ")"
+	if condition == "" {
+		return selected
+	}
+	return selected + " WHERE " + condition
 }
 
 // takeUnable takes unableColumn out of the table and returns the reason why the device
@@ -177,14 +186,6 @@ var unableReasons = func() map[string]bool {
 	return reasons
 }()
 
-// filteredSQL selects the columns of the kind from its SELECT, with the filters.
-func filteredSQL(kind FactKind, sql string, filters []Filter) string {
-	if len(filters) == 0 {
-		return sql
-	}
-	return "SELECT " + strings.Join(columnNames(kind), ", ") + " FROM (" + sql + ") WHERE " + conditionsSQL(filters)
-}
-
 func columnNames(kind FactKind) []string {
 	names := make([]string, len(kind.Columns))
 	for i, column := range kind.Columns {
@@ -193,6 +194,7 @@ func columnNames(kind FactKind) []string {
 	return names
 }
 
+// conditionsSQL returns the condition that all filters hold, or "" without a filter.
 func conditionsSQL(filters []Filter) string {
 	conditions := make([]string, len(filters))
 	for i, filter := range filters {

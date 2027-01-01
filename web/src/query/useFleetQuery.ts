@@ -65,6 +65,8 @@ export interface DeviceAnswer {
   hostname: string
   tenantId: string
   outcome: Outcome
+  /** 'live' or 'stored'. */
+  source: string
   observedAt: string
   lastSeen: string
   reason: string
@@ -76,23 +78,25 @@ export interface Answer {
   columns: string[]
   askedAt: string
   unknownIds: number
+  /** What the controller says the rows do not hold. */
+  notes: string[]
   devices: DeviceAnswer[]
 }
 
-function str(value: unknown): string {
+export function str(value: unknown): string {
   if (typeof value === 'number' || typeof value === 'boolean') return String(value)
   return typeof value === 'string' ? value : ''
 }
 
-function record(value: unknown): Record<string, unknown> {
+export function record(value: unknown): Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
 }
 
-function list(value: unknown): unknown[] {
+export function list(value: unknown): unknown[] {
   return Array.isArray(value) ? value : []
 }
 
-function strings(value: unknown): string[] {
+export function strings(value: unknown): string[] {
   return list(value).filter((v): v is string => typeof v === 'string' && v !== '')
 }
 
@@ -129,6 +133,7 @@ function parseDevice(item: unknown): DeviceAnswer {
     hostname: str(d.hostname),
     tenantId: str(d.tenant_id),
     outcome: outcome ?? 'failed',
+    source: str(d.source),
     observedAt: str(d.observed_at),
     lastSeen: str(d.last_seen),
     reason: outcome === undefined ? reason || 'the controller sent no outcome this page knows' : reason,
@@ -145,12 +150,13 @@ export function parseAnswer(data: unknown): Answer {
     columns: strings(payload.columns),
     askedAt: str(payload.asked_at),
     unknownIds: typeof unknown === 'number' && unknown > 0 ? unknown : 0,
+    notes: strings(payload.notes),
     devices: payload.devices.map(parseDevice),
   }
 }
 
 /** The code and message of a refusal; empty when the body has none. */
-async function refusal(response: Response): Promise<{ code: string; message: string }> {
+export async function refusal(response: Response): Promise<{ code: string; message: string }> {
   const error = record(record(await response.json().catch(() => null)).error)
   return { code: str(error.code), message: str(error.message) }
 }
