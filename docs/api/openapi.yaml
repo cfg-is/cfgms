@@ -2780,6 +2780,7 @@ paths:
                                 properties:
                                   name: {type: string}
                                   description: {type: string}
+                                  order: {type: string, enum: [number, version], description: How greater and less compare the values. Absent for a column of texts.}
                             platforms:
                               type: array
                               description: Present for a live and a mixed kind.
@@ -2885,6 +2886,7 @@ paths:
                           failed: {type: integer}
                           refused: {type: integer}
                           unknown_ids: {type: integer, description: Ids of devices that named no device for this caller.}
+                          not_compared: {type: integer, description: Sum of not_compared of the devices.}
                       devices:
                         type: array
                         items:
@@ -2900,6 +2902,7 @@ paths:
                             observed_at: {type: string, format: date-time}
                             last_seen: {type: string, format: date-time}
                             reason: {type: string}
+                            not_compared: {type: integer, description: Rows left out because greater or less could not compare their value. Absent when 0.}
                             rows:
                               type: array
                               items:

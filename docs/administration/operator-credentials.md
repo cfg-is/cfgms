@@ -1634,7 +1634,9 @@ account whose sets allow both, and only the SQL field when they allow raw querie
 
 `cfg query <kind>` takes exactly one of `--selector`, `--device` (repeatable) and `--within`.
 `--where "<column> <operator> <value>"` is repeatable; the value may be empty and may hold spaces, but not at its start.
-The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` and `less`.
+The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` and `less`. The last two
+take a column of numbers or versions, and compare a version part by part: `1.10` is greater than `1.9`.
+The answer says how many rows it could not compare, for example a version with letters.
 
 To narrow in steps, save an answer with `--json` and ask only the devices that had rows:
 

@@ -4,6 +4,7 @@
 package osquery
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"math"
@@ -17,9 +18,10 @@ import (
 // Operator compares the value of a column with the value of a filter. equals,
 // not_equals, contains and starts_with ignore the case of ASCII letters only;
 // every character of the value, % and _ included, stands for itself. greater
-// and less compare two numbers as 64-bit floating point. A number is an
+// and less compare two versions in a column that holds versions (versions.go), and two
+// numbers as 64-bit floating point in every other column. A number is an
 // optional minus sign and digits, with an optional decimal point between
-// digits. A row whose value is not a number matches neither greater nor less.
+// digits. greater and less cannot decide a row whose value is not of that form.
 // A missing or NULL value is the empty text.
 type Operator string
 
@@ -63,42 +65,89 @@ func (op Operator) known() bool { return op.numeric() || textConditions[op] != "
 // quoted returns the text as an SQL literal.
 func quoted(text string) string { return "'" + strings.ReplaceAll(text, "'", "''") + "'" }
 
-// condition returns the SQL condition of a validated filter.
-func (f Filter) condition() string {
-	if !f.Op.numeric() {
-		return fmt.Sprintf(textConditions[f.Op],
-			"lower(coalesce("+f.Column+", ''))", "lower("+quoted(f.Value)+")")
+// cellSQL is the value of the column, never NULL.
+func (f Filter) cellSQL() string { return "coalesce(" + f.Column + ", '')" }
+
+// comparableSQL is the SQL condition that the filter can decide the row. It is "" for
+// an operator that decides every row.
+func (f Filter) comparableSQL(version bool) string {
+	switch {
+	case !f.Op.numeric():
+		return ""
+	case version:
+		return isVersionSQL(f.cellSQL())
 	}
-	// The GLOB terms accept exactly what isNumber accepts. A NULL cell passes
-	// none of them.
+	// The GLOB terms accept exactly what isNumber accepts.
 	return fmt.Sprintf("(%[1]s GLOB '*[0-9]' AND (%[1]s GLOB '[0-9]*' OR %[1]s GLOB '-[0-9]*') "+
-		"AND substr(%[1]s, 2) NOT GLOB '*[^0-9.]*' AND %[1]s NOT GLOB '*.*.*' "+
-		"AND CAST(%[1]s AS REAL) %[2]s CAST(%[3]s AS REAL))", f.Column, numberSigns[f.Op], quoted(f.Value))
+		"AND substr(%[1]s, 2) NOT GLOB '*[^0-9.]*' AND %[1]s NOT GLOB '*.*.*')", f.cellSQL())
 }
 
-// Match reports whether the row, keyed by column name, passes every filter. A
-// question that NewQuestion would refuse matches no row.
-func (q Question) Match(row map[string]string) bool {
-	if _, err := q.validate(); err != nil {
-		return false
+// condition returns the SQL condition of a validated filter for a row that it can decide.
+func (f Filter) condition(version bool) string {
+	switch {
+	case !f.Op.numeric():
+		return fmt.Sprintf(textConditions[f.Op], "lower("+f.cellSQL()+")", "lower("+quoted(f.Value)+")")
+	case version:
+		return versionSQL(f.cellSQL(), numberSigns[f.Op], f.Value)
 	}
+	return fmt.Sprintf("CAST(%s AS REAL) %s CAST(%s AS REAL)", f.cellSQL(), numberSigns[f.Op], quoted(f.Value))
+}
+
+// A verdict says what filters decide about a row.
+type verdict int
+
+const (
+	passes verdict = iota
+	fails
+	undecided // no filter fails the row, and one cannot decide it
+)
+
+// judge returns what the filters of a valid question over kind decide about the row,
+// keyed by column name.
+func (q Question) judge(kind FactKind, row map[string]string) verdict {
+	result := passes
 	for _, filter := range q.Filters {
-		if !filter.holds(row[filter.Column]) {
-			return false
+		switch filter.judge(row[filter.Column], kind.isVersion(filter.Column)) {
+		case fails:
+			return fails
+		case undecided:
+			result = undecided
 		}
 	}
-	return true
+	return result
 }
 
-func (f Filter) holds(cell string) bool {
+// Match reports whether the row, keyed by column name, passes every filter. A question
+// that NewQuestion would refuse matches no row.
+func (q Question) Match(row map[string]string) bool {
+	kind, err := q.validate()
+	return err == nil && q.judge(kind, row) == passes
+}
+
+func (f Filter) judge(cell string, version bool) verdict {
+	comparable := isNumber
+	if version {
+		comparable = isVersion
+	}
+	if f.Op.numeric() && !comparable(cell) {
+		return undecided
+	}
+	if f.holds(cell, version) {
+		return passes
+	}
+	return fails
+}
+
+// holds compares a cell that the filter can decide.
+func (f Filter) holds(cell string, version bool) bool {
 	if f.Op.numeric() {
-		if !isNumber(cell) {
-			return false
+		order := 0
+		if version {
+			order = compareVersions(cell, f.Value)
+		} else {
+			order = cmp.Compare(number(cell), number(f.Value))
 		}
-		if f.Op == OpGreater {
-			return number(cell) > number(f.Value)
-		}
-		return number(cell) < number(f.Value)
+		return f.Op == OpGreater && order > 0 || f.Op == OpLess && order < 0
 	}
 	cell, value := lowerASCII(cell), lowerASCII(f.Value)
 	switch f.Op {
@@ -139,7 +188,7 @@ func allDigits(text string) bool {
 func number(text string) float64 {
 	value, err := strconv.ParseFloat(text, 64)
 	if errors.Is(err, strconv.ErrSyntax) {
-		return math.NaN() // NaN is neither greater nor less than any number
+		return math.NaN()
 	}
 	return value // with a range error the value is infinite
 }

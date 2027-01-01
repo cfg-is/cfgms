@@ -337,7 +337,7 @@ func TestRawQuery_ACheckThatCouldNotBeMade(t *testing.T) {
 	assert.Equal(t, stewardosquery.DeviceRefused, prepared.refused[0].Outcome)
 	assert.Same(t, query, prepared.query)
 	var entry stewardosquery.DeviceAnswer
-	entry.SetLive(nil, checks[0].Err, time.Now())
+	entry.SetLive(stewardosquery.Question{}, nil, checks[0].Err, time.Now())
 	assert.Equal(t, stewardosquery.DeviceFailed, entry.Outcome)
 	assert.Equal(t, "the query could not be checked, try again", entry.Reason)
 
