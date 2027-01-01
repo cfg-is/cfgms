@@ -5999,7 +5999,7 @@ Read-only view of the Hyper-V cluster topology derived on demand from steward DN
 fragments. **This API is eventually consistent**: it reflects whatever `cluster:<name>`
 DNA fragments each steward last sent. A steward reads them with each convergence run
 (`steward.converge_interval`, default 30 minutes) and sends them at the end of the run when
-they changed. A cluster topology change — a new member node, a role ownership transfer —
+they changed; a change that the module's monitor reports is normally sent within about a minute. A cluster topology change — a new member node, a role ownership transfer —
 can take one convergence interval, plus the run and the reads after it, to appear in these
 endpoints. No safety decision may depend on them. This is acceptable because no safety-critical behavior (no-duplicate-VM
 enforcement, owner-gated lifecycle actions) depends on this registry; those operations gate

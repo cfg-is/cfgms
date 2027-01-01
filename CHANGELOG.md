@@ -529,6 +529,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Epic #7423). At the end of each run the steward reads what can change on the device and sends
   its facts in one message when one changed; before, with the default intervals, a change could wait up
   to 90 minutes for a separate DNA refresh.
+  A change that a module monitor reports is normally sent within seconds. Together with the sends of
+  runs that is at most once a minute and 20 times an hour; only a run whose last send is 30 minutes old
+  is not held back.
   Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
   steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
   `cpu_count` is the number of processors of the system, no longer of the steward's process.

@@ -357,7 +357,7 @@ func (e *Executor) executeConfiguration(ctx context.Context, cfg config.StewardC
 					Error:        failedModules[bundleName],
 				}
 			} else {
-				result = e.ExecuteResource(ctx, resource)
+				result = e.executeInPass(ctx, resource)
 			}
 			report.ResourceResults = append(report.ResourceResults, result)
 
