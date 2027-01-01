@@ -27,6 +27,8 @@ func TestUndecidedWarning(t *testing.T) {
 			"Warning: 3 stewards were left out because their stored DNA cannot be read: a, b, c"},
 		{"more than listed", `{"count":60,"reason":"dna_unreadable","steward_ids":["a","b"]}`,
 			"Warning: 60 stewards were left out because their stored DNA cannot be read: a, b and 58 more"},
+		{"tags", `{"count":2,"reason":"tags_unreadable","steward_ids":["a","b"]}`,
+			"Warning: 2 stewards were left out because their tags cannot be read: a, b"},
 		{"control characters", `{"count":1,"reason":"dna_unreadable","steward_ids":["a\u001b[2J\r\nb"]}`,
 			`Warning: 1 steward was left out because its stored DNA cannot be read: a\x1b[2J\x0d\x0ab`},
 	}
@@ -51,6 +53,9 @@ func TestSendHeld_WarnsOnceAboutUndecidedStewards(t *testing.T) {
 			header = "{"
 		}
 		w.Header().Set(stewardsUndecidedHeader, header)
+		if r.URL.Path == "/ok" {
+			w.Header().Set(stewardsUndecidedByTagsHeader, `{"count":1,"reason":"tags_unreadable","steward_ids":["b"]}`)
+		}
 		_, _ = w.Write([]byte(`{"data":[]}`))
 	}))
 	defer server.Close()
@@ -66,7 +71,8 @@ func TestSendHeld_WarnsOnceAboutUndecidedStewards(t *testing.T) {
 		require.NoError(t, resp.Body.Close())
 		assert.Equal(t, `{"data":[]}`, string(body))
 	}
-	assert.Equal(t, "Warning: 1 steward was left out because its stored DNA cannot be read: a\n", warnings.String())
+	assert.Equal(t, "Warning: 1 steward was left out because its stored DNA cannot be read: a\n"+
+		"Warning: 1 steward was left out because its tags cannot be read: b\n", warnings.String())
 }
 
 // TestStewardTable_MarksUnreadableDNA: the list row says that the DNA cannot be read.

@@ -33,7 +33,7 @@ be. Check the machine itself where you can. Then choose:
 |-----------|--------|-------------------|
 | Both machines are legitimate (planned or accepted clone) | **Split**: `cfg registration approve <pending-id>` | The copy becomes its own steward with a new ID; the original is untouched. |
 | The copy is unwanted and the original is safe | **Remove the copy**: `cfg registration deny <pending-id>` | The queued entry is denied; the original is untouched. |
-| The copy is unwanted and the original's credentials may be stolen | Deny the copy, then **rotate**: `cfg steward rotate-credentials <steward-id>` | All certificates for the ID are revoked and the record is `archived`. |
+| The copy is unwanted and the original's credentials may be stolen | Deny the copy, then **rotate**: `cfg steward rotate-credentials <steward-id>` | The certificates that are known for the ID are revoked and the record is `archived`. |
 | The machine that kept the identity is the wrong one | **Move**: `cfg steward move-identity <steward-id> --to <pending-id>` | The record is rebound to the queued machine, which claims under the original ID. |
 
 ### Rotate and revoke
@@ -60,18 +60,20 @@ connects.
    When the certificate it uses was among the revoked ones, it is refused and asks for a new one
    with its device key. When the refresh policy of the tenant queues that request, verify the
    machine that sent it, then approve it with `cfg steward refresh approve`. Under the policy
-   `reject` the refresh is denied: set the policy to `require_approval` first, or register the
-   device again with a new token.
+   `reject` the refresh is denied: set the policy to `require_approval` first.
 2. Repeat `cfg steward rotate-credentials <steward-id>`.
-3. If the device will not come back, use `cfg steward decommission <steward-id>` instead.
+3. If the device will not come back, or is to start again as a new steward, use
+   `cfg steward decommission <steward-id>` instead. How to enroll the device again is in
+   [Decommissioned stewards](../deployment/steward-refresh-management.md#decommissioned-stewards).
 
 A move that reports this has moved the identity. When the previous machine connects again, its
 certificate is recorded; run `rotate-credentials` then. That also ends the certificate of the
 machine that has the identity, which asks for a new one. A ban that reports this is in force,
 and nothing has to be repeated. A link of a locked copy that reports this has not changed the
 record of the copy. When it is the copy whose current certificate is not known, the copy's known
-certificates are revoked. When the old identity can never connect again, the link cannot be completed: ban the copy
-and register the device as a new steward.
+certificates are revoked. When the old identity can never connect again, the link cannot be
+completed: ban the copy. The device needs a new device key to register as a new steward: run
+`cfgms-steward prepare-image` on it, then start the service with a valid registration token.
 
 **Limit for file-backed keys.** If the device key is stored in a file
 (`key_protection_level: file`), a copy that has the key can also file a refresh
@@ -91,8 +93,8 @@ a pending registration in the same tenant whose `clone_of` is the steward ID. It
 4. approves the queued entry.
 
 The queued machine then claims its registration and receives a certificate whose
-common name is the original steward ID. The previous machine's certificate is revoked
-and it is refused.
+common name is the original steward ID. When the revocation succeeded, the previous
+machine's certificate is revoked and it is refused.
 
 If the revocation (step 3) fails and the approval (step 4) succeeds, the identity is moved and
 the command reports the failure. Run `cfg steward rotate-credentials <steward-id>` to finish
@@ -106,30 +108,43 @@ be undone. A failed step 2 revokes nothing. After a failed approval, certificate
 revoked stay revoked.
 
 Look for `<pending-id>` in `cfg registration pending`. When it is listed with a steward ID
-of its own, repeat the move. When it is not listed, or is listed with `<steward-id>`, do not
-repeat the move, and bring the steward ID back to one machine:
+of its own, and the queued machine should still get `<steward-id>`, repeat the move. In
+every other case do not repeat the move, and bring the steward ID back to one machine:
 
 1. Run `cfg registration deny <pending-id>`. Go on when it succeeds, or when the answer says
    that the entry was modified concurrently: the entry is then denied, claimed or expired
    already. After any other failure, solve the cause and run it again, because the queued
    machine could still claim an approved entry after the rotation.
 2. Run `cfg steward rotate-credentials <steward-id>`. Go on only after a rotation that
-   succeeded: then every certificate of this steward ID is revoked, whichever machine holds
-   it. When it reports `STEWARD_CERTIFICATES_NOT_FOUND`, follow
+   succeeded: then every certificate that is known for this steward ID is revoked, whichever
+   machine holds it. When it reports `STEWARD_CERTIFICATES_NOT_FOUND`, follow
    [Rotate and revoke](#rotate-and-revoke), and check the machine as in step 3 before you
    approve any request there. After any other failure, certificates can still be valid: act
-   on the message and run the rotation again. The rotation does not reach a machine whose
-   entry was approved under a steward ID of its own: that machine is a separate steward.
+   on the message and run the rotation again. The rotation does not reach a certificate that
+   the queued machine claimed under a steward ID of its own. That machine is then a separate
+   steward, and steps 4 and 5 do not apply to it.
 3. A machine that holds the device key the record is bound to can now ask for a new
-   certificate. The request waits for your decision, unless the steward is locked meanwhile:
-   a locked steward renews by the refresh policy of the tenant. With
-   `key_protection_level: file` a copy that has the key can ask too (see the limit for
-   file-backed keys in [Rotate and revoke](#rotate-and-revoke)). Verify the machine that
-   sent the request. Run `cfg steward refresh approve` only when it is the one that should
-   have the steward ID. Otherwise run `cfg steward refresh reject`.
-4. Register the other machine with a new registration token when you want to manage it. When
-   it is the one that should have the steward ID and it is queued as a copy of this steward,
-   move the identity to its new entry.
+   certificate. `cfg steward refresh list` shows the request, which waits for your decision,
+   unless the steward is locked meanwhile: a locked steward renews by the refresh policy of
+   the tenant. With `key_protection_level: file` a copy that has the key can ask too (see
+   the limit for file-backed keys in [Rotate and revoke](#rotate-and-revoke)). Verify the
+   machine that sent the request. Run `cfg steward refresh approve` only when it is the one
+   that should have the steward ID. Otherwise run `cfg steward refresh reject`.
+4. When you approved a request in step 3, that machine has the steward ID. When the machine
+   that should have it did not ask, because the record is bound to the other device key, it
+   can get the steward ID only through a new move:
+   - **The queued machine should have it.** Register it again with a new registration token.
+     Do not run `prepare-image` on it, because that removes the record that it is a copy.
+     When it is queued as a copy of this steward, move the identity to its new entry.
+   - **The previous machine should have it.** When it is queued as a copy of this steward,
+     move the identity to its entry.
+   - A machine that is not queued as a copy of this steward can only become a steward of its
+     own.
+5. To manage the other machine as a steward of its own, give it a new device key: run
+   `cfgms-steward prepare-image` on it, which removes its stored identity and its device key,
+   and start the service with a valid registration token. When the registration waits for an
+   approval, run `cfg registration approve <pending-id>`. The steps on the device are in
+   [Decommissioned stewards](../deployment/steward-refresh-management.md#decommissioned-stewards).
 
 ## Permissions
 

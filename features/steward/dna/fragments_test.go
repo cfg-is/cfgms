@@ -840,3 +840,20 @@ func TestDocumentedWindowsHardwareFactsAreStored(t *testing.T) {
 		}
 	}
 }
+
+// boot_time is a stored fact of host:os and of no other fragment.
+func TestPartitionHostFacts_BootTimeInHostOS(t *testing.T) {
+	attrs := map[string]string{"os": "linux", "cpu_count": "4", "boot_time": "2026-03-01T10:00:00Z"}
+	fragments, _, err := PartitionHostFacts(attrs, entitygraphtypes.DefaultTaxonomy(), nil)
+	require.NoError(t, err)
+
+	require.True(t, fragmentIDSet(fragments)["host:os"])
+	for _, f := range fragments {
+		payload := pkgdna.FlattenFragments([]*commonpb.Fragment{f})
+		if f.FragmentId == "host:os" {
+			assert.Equal(t, "2026-03-01T10:00:00Z", payload["boot_time"])
+		} else {
+			assert.NotContains(t, payload, "boot_time")
+		}
+	}
+}
