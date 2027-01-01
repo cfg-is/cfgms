@@ -131,61 +131,12 @@ func (s *DatabaseAuditStore) StoreAuditEntry(ctx context.Context, entry *busines
 		entry.Checksum = hex.EncodeToString(hasher.Sum(nil))
 	}
 
-	// Serialize complex fields
-	detailsJSON, err := serializeMetadata(entry.Details)
+	args, err := auditEntryArgs(entry)
 	if err != nil {
-		return fmt.Errorf("failed to serialize details: %w", err)
+		return err
 	}
 
-	changesJSON, err := serializeAuditChanges(entry.Changes)
-	if err != nil {
-		return fmt.Errorf("failed to serialize changes: %w", err)
-	}
-
-	// Insert audit entry
-	query := `
-		INSERT INTO audit_entries (
-			id, tenant_id, timestamp, event_type, action, user_id, user_type, session_id,
-			resource_type, resource_id, resource_name, result, error_code, error_message,
-			request_id, ip_address, user_agent, method, path, details, changes, tags,
-			severity, source, version, checksum, sequence_number, previous_checksum
-		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28
-		)
-	`
-
-	_, err = tx.ExecContext(ctx, query,
-		entry.ID,
-		entry.TenantID,
-		entry.Timestamp,
-		string(entry.EventType),
-		entry.Action,
-		entry.UserID,
-		string(entry.UserType),
-		convertNullString(entry.SessionID),
-		entry.ResourceType,
-		entry.ResourceID,
-		convertNullString(entry.ResourceName),
-		string(entry.Result),
-		convertNullString(entry.ErrorCode),
-		convertNullString(entry.ErrorMessage),
-		convertNullString(entry.RequestID),
-		inetValue(entry.IPAddress),
-		convertNullString(entry.UserAgent),
-		convertNullString(entry.Method),
-		convertNullString(entry.Path),
-		detailsJSON,
-		changesJSON,
-		pq.Array(entry.Tags),
-		string(entry.Severity),
-		entry.Source,
-		entry.Version,
-		entry.Checksum,
-		entry.SequenceNumber,
-		entry.PreviousChecksum,
-	)
-
-	if err != nil {
+	if _, err := tx.ExecContext(ctx, insertAuditEntry, args...); err != nil {
 		return fmt.Errorf("failed to store audit entry: %w", err)
 	}
 
@@ -203,10 +154,7 @@ func (s *DatabaseAuditStore) GetAuditEntry(ctx context.Context, id string) (*bus
 	defer s.mutex.RUnlock()
 
 	query := `
-		SELECT id, tenant_id, timestamp, event_type, action, user_id, user_type, session_id,
-			   resource_type, resource_id, resource_name, result, error_code, error_message,
-			   request_id, ip_address, user_agent, method, path, details, changes, tags,
-			   severity, source, version, checksum, sequence_number, previous_checksum
+		SELECT ` + auditColumns + `
 		FROM audit_entries
 		WHERE id = $1
 	`
@@ -231,10 +179,7 @@ func (s *DatabaseAuditStore) ListAuditEntries(ctx context.Context, filter *busin
 
 	// Build query with filters
 	baseQuery := `
-		SELECT id, tenant_id, timestamp, event_type, action, user_id, user_type, session_id,
-			   resource_type, resource_id, resource_name, result, error_code, error_message,
-			   request_id, ip_address, user_agent, method, path, details, changes, tags,
-			   severity, source, version, checksum, sequence_number, previous_checksum
+		SELECT ` + auditColumns + `
 		FROM audit_entries
 	`
 
@@ -283,18 +228,7 @@ func (s *DatabaseAuditStore) StoreAuditBatch(ctx context.Context, entries []*bus
 	defer func() { _ = tx.Rollback() }()
 
 	// Prepare statement for batch insert
-	query := `
-		INSERT INTO audit_entries (
-			id, tenant_id, timestamp, event_type, action, user_id, user_type, session_id,
-			resource_type, resource_id, resource_name, result, error_code, error_message,
-			request_id, ip_address, user_agent, method, path, details, changes, tags,
-			severity, source, version, checksum, sequence_number, previous_checksum
-		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28
-		)
-	`
-
-	stmt, err := tx.PrepareContext(ctx, query)
+	stmt, err := tx.PrepareContext(ctx, insertAuditEntry)
 	if err != nil {
 		return fmt.Errorf("failed to prepare batch statement: %w", err)
 	}
@@ -334,50 +268,12 @@ func (s *DatabaseAuditStore) StoreAuditBatch(ctx context.Context, entries []*bus
 			entry.Checksum = hex.EncodeToString(hasher.Sum(nil))
 		}
 
-		// Serialize complex fields
-		detailsJSON, err := serializeMetadata(entry.Details)
+		args, err := auditEntryArgs(entry)
 		if err != nil {
-			return fmt.Errorf("failed to serialize details: %w", err)
+			return err
 		}
 
-		changesJSON, err := serializeAuditChanges(entry.Changes)
-		if err != nil {
-			return fmt.Errorf("failed to serialize changes: %w", err)
-		}
-
-		// Execute insert
-		_, err = stmt.ExecContext(ctx,
-			entry.ID,
-			entry.TenantID,
-			entry.Timestamp,
-			string(entry.EventType),
-			entry.Action,
-			entry.UserID,
-			string(entry.UserType),
-			convertNullString(entry.SessionID),
-			entry.ResourceType,
-			entry.ResourceID,
-			convertNullString(entry.ResourceName),
-			string(entry.Result),
-			convertNullString(entry.ErrorCode),
-			convertNullString(entry.ErrorMessage),
-			convertNullString(entry.RequestID),
-			inetValue(entry.IPAddress),
-			convertNullString(entry.UserAgent),
-			convertNullString(entry.Method),
-			convertNullString(entry.Path),
-			detailsJSON,
-			changesJSON,
-			pq.Array(entry.Tags),
-			string(entry.Severity),
-			entry.Source,
-			entry.Version,
-			entry.Checksum,
-			entry.SequenceNumber,
-			entry.PreviousChecksum,
-		)
-
-		if err != nil {
+		if _, err := stmt.ExecContext(ctx, args...); err != nil {
 			return fmt.Errorf("failed to execute batch insert for entry %s: %w", entry.ID, err)
 		}
 	}
@@ -541,10 +437,7 @@ func (s *DatabaseAuditStore) GetLastAuditEntry(ctx context.Context, tenantID str
 	defer s.mutex.RUnlock()
 
 	query := `
-		SELECT id, tenant_id, timestamp, event_type, action, user_id, user_type, session_id,
-			   resource_type, resource_id, resource_name, result, error_code, error_message,
-			   request_id, ip_address, user_agent, method, path, details, changes, tags,
-			   severity, source, version, checksum, sequence_number, previous_checksum
+		SELECT ` + auditColumns + `
 		FROM audit_entries
 		WHERE tenant_id = $1
 		ORDER BY sequence_number DESC
@@ -606,14 +499,6 @@ func (s *DatabaseAuditStore) AppendChainedEntry(ctx context.Context, tenantID st
 		entry.Version = "1.0"
 	}
 
-	detailsJSON, err := serializeMetadata(entry.Details)
-	if err != nil {
-		return fmt.Errorf("failed to serialize details: %w", err)
-	}
-	changesJSON, err := serializeAuditChanges(entry.Changes)
-	if err != nil {
-		return fmt.Errorf("failed to serialize changes: %w", err)
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
@@ -661,46 +546,11 @@ func (s *DatabaseAuditStore) AppendChainedEntry(ctx context.Context, tenantID st
 	entry.PreviousChecksum = headChecksum
 	entry.Checksum = computeChecksum(entry)
 
-	insertQuery := `
-		INSERT INTO audit_entries (
-			id, tenant_id, timestamp, event_type, action, user_id, user_type, session_id,
-			resource_type, resource_id, resource_name, result, error_code, error_message,
-			request_id, ip_address, user_agent, method, path, details, changes, tags,
-			severity, source, version, checksum, sequence_number, previous_checksum
-		) VALUES (
-			$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28
-		)
-	`
-	if _, err := tx.ExecContext(ctx, insertQuery,
-		entry.ID,
-		entry.TenantID,
-		entry.Timestamp,
-		string(entry.EventType),
-		entry.Action,
-		entry.UserID,
-		string(entry.UserType),
-		convertNullString(entry.SessionID),
-		entry.ResourceType,
-		entry.ResourceID,
-		convertNullString(entry.ResourceName),
-		string(entry.Result),
-		convertNullString(entry.ErrorCode),
-		convertNullString(entry.ErrorMessage),
-		convertNullString(entry.RequestID),
-		inetValue(entry.IPAddress),
-		convertNullString(entry.UserAgent),
-		convertNullString(entry.Method),
-		convertNullString(entry.Path),
-		detailsJSON,
-		changesJSON,
-		pq.Array(entry.Tags),
-		string(entry.Severity),
-		entry.Source,
-		entry.Version,
-		entry.Checksum,
-		entry.SequenceNumber,
-		entry.PreviousChecksum,
-	); err != nil {
+	args, err := auditEntryArgs(entry)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, insertAuditEntry, args...); err != nil {
 		return fmt.Errorf("failed to store chained audit entry: %w", err)
 	}
 
@@ -787,20 +637,80 @@ func (s *DatabaseAuditStore) generateAuditID(entry *business.AuditEntry) string 
 	return hex.EncodeToString(hasher.Sum(nil))[:16] // Use first 16 characters
 }
 
-// inetValue returns the parameter for a nullable inet column: the text of the address, which
-// Postgres parses, or NULL for a text that is no address.
-func inetValue(text string) sql.NullString {
-	address, ok := business.AuditAddress(text)
-	return sql.NullString{String: address, Valid: ok}
+// auditColumns are the columns of an entry, in the order of auditEntryArgs and
+// scanAuditEntry.
+const auditColumns = `id, tenant_id, timestamp, event_type, action, user_id, user_type, session_id,
+	resource_type, resource_id, resource_name, result, error_code, error_message,
+	request_id, ip_address, user_agent, method, path, details, changes, tags,
+	severity, source, version, checksum, sequence_number, previous_checksum, ip_address_text`
+
+const insertAuditEntry = `INSERT INTO audit_entries (` + auditColumns + `) VALUES (
+	$1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20,
+	$21, $22, $23, $24, $25, $26, $27, $28, $29)`
+
+// auditEntryArgs returns the parameters of insertAuditEntry.
+func auditEntryArgs(entry *business.AuditEntry) ([]interface{}, error) {
+	detailsJSON, err := serializeMetadata(entry.Details)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize details: %w", err)
+	}
+	changesJSON, err := serializeAuditChanges(entry.Changes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to serialize changes: %w", err)
+	}
+	address, addressText := addressValues(entry.IPAddress)
+	return []interface{}{
+		entry.ID,
+		entry.TenantID,
+		entry.Timestamp,
+		string(entry.EventType),
+		entry.Action,
+		entry.UserID,
+		string(entry.UserType),
+		convertNullString(entry.SessionID),
+		entry.ResourceType,
+		entry.ResourceID,
+		convertNullString(entry.ResourceName),
+		string(entry.Result),
+		convertNullString(entry.ErrorCode),
+		convertNullString(entry.ErrorMessage),
+		convertNullString(entry.RequestID),
+		address,
+		convertNullString(entry.UserAgent),
+		convertNullString(entry.Method),
+		convertNullString(entry.Path),
+		detailsJSON,
+		changesJSON,
+		pq.Array(entry.Tags),
+		string(entry.Severity),
+		entry.Source,
+		entry.Version,
+		entry.Checksum,
+		entry.SequenceNumber,
+		entry.PreviousChecksum,
+		addressText,
+	}, nil
 }
 
-// inetText returns the text of a nullable inet column as business.AuditAddress spells it.
-// Postgres can spell an address in another way.
-func inetText(column sql.NullString) string {
-	if address, ok := business.AuditAddress(column.String); ok {
-		return address
+// addressValues returns the parameters for the address of an entry: for the inet column the
+// address, or NULL for a text that is no address, and for ip_address_text the text when it is
+// not in the spelling of business.AuditAddress, else NULL. The checksum of an entry covers
+// that text, and an entry that was copied from another store can have any.
+func addressValues(text string) (address, addressText sql.NullString) {
+	spelled, ok := business.AuditAddress(text)
+	return sql.NullString{String: spelled, Valid: ok}, sql.NullString{String: text, Valid: text != spelled}
+}
+
+// addressOf returns the text that addressValues got. Postgres can spell an address in
+// another way than business.AuditAddress.
+func addressOf(address, addressText sql.NullString) string {
+	if addressText.Valid {
+		return addressText.String
 	}
-	return column.String
+	if spelled, ok := business.AuditAddress(address.String); ok {
+		return spelled
+	}
+	return address.String
 }
 
 // scanAuditEntry scans an audit entry from a database row
@@ -811,8 +721,7 @@ func (s *DatabaseAuditStore) scanAuditEntry(scanner interface {
 	var eventTypeStr, userTypeStr, resultStr, severityStr string
 	var detailsJSON, changesJSON []byte
 	var tags pq.StringArray
-	// ip_address is a nullable inet column.
-	var ipAddr sql.NullString
+	var ipAddr, ipAddrText sql.NullString
 	var sessionID, resourceName, errorCode, errorMessage, requestID, userAgent, method, path sql.NullString
 
 	err := scanner.Scan(
@@ -844,6 +753,7 @@ func (s *DatabaseAuditStore) scanAuditEntry(scanner interface {
 		&entry.Checksum,
 		&entry.SequenceNumber,
 		&entry.PreviousChecksum,
+		&ipAddrText,
 	)
 
 	if err != nil {
@@ -857,34 +767,18 @@ func (s *DatabaseAuditStore) scanAuditEntry(scanner interface {
 	entry.Severity = business.AuditSeverity(severityStr)
 	entry.Tags = []string(tags)
 
-	// Convert nullable strings
-	if sessionID.Valid {
-		entry.SessionID = sessionID.String
-	}
-	if resourceName.Valid {
-		entry.ResourceName = resourceName.String
-	}
-	if errorCode.Valid {
-		entry.ErrorCode = errorCode.String
-	}
-	if errorMessage.Valid {
-		entry.ErrorMessage = errorMessage.String
-	}
-	if requestID.Valid {
-		entry.RequestID = requestID.String
-	}
-	if userAgent.Valid {
-		entry.UserAgent = userAgent.String
-	}
-	if method.Valid {
-		entry.Method = method.String
-	}
-	if path.Valid {
-		entry.Path = path.String
-	}
+	// The String of a NULL is empty.
+	entry.SessionID = sessionID.String
+	entry.ResourceName = resourceName.String
+	entry.ErrorCode = errorCode.String
+	entry.ErrorMessage = errorMessage.String
+	entry.RequestID = requestID.String
+	entry.UserAgent = userAgent.String
+	entry.Method = method.String
+	entry.Path = path.String
 
 	// Convert IP address
-	entry.IPAddress = inetText(ipAddr)
+	entry.IPAddress = addressOf(ipAddr, ipAddrText)
 
 	// Deserialize JSON fields
 	if len(detailsJSON) > 0 {

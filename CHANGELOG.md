@@ -532,6 +532,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A change that a module monitor reports is normally sent within seconds. These sends and the
   sends of scheduled runs are together at most one a minute and 20 an hour; a run whose last send is 30
   minutes old is not held back.
+  After an event of a Hyper-V virtual machine the steward reads the machine again 5, 20 and 45 seconds
+  later, so a state on the way, such as `starting`, normally does not stay stored until the next run.
   Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
   steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
   `cpu_count` is the number of processors of the system, no longer of the steward's process.
@@ -726,6 +728,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   changes that is read from PostgreSQL passes the integrity check. The address of an entry is stored
   in one spelling: that of RFC 5952, IPv4 for an IPv4-mapped address, and without a zone. A text that
   is no address, or has a zone, is in the details as `ip_address_text`.
+  A text that is no address or has another spelling is in the new PostgreSQL column
+  `audit_entries.ip_address_text`, so an entry that `cfg migrate --provider storage` copies there keeps
+  the address that its checksum covers.
 - A Windows device without `wmic` collects its logical drives under the names of a device with
   `wmic` (`logical_drive_<letter>_*`), with the drive type and `logical_drive_count` (Issue #7424).
   The names `ps_drive_<letter>_*`, which held the size as the file system, are gone. On a device with
