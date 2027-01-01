@@ -4,7 +4,7 @@
 //
 // Tags are controller-owned: they are never steward-reported, survive controller
 // restarts, and are not clobbered when the controller replaces a steward's DNA
-// on each DNARefreshLoop cycle. This separation is the clobber-proof source of
+// on each DNA update. This separation is the clobber-proof source of
 // truth for operator-assigned steward metadata used by the selector engine (S1b).
 package tagstore
 
@@ -119,6 +119,10 @@ type Tagged struct {
 	// too unless only the time of the change cannot be decoded.
 	Unreadable bool
 }
+
+// TagsUnknown reports that the tags of the entry cannot be decoded. They are known when only
+// the time of the change cannot be.
+func (t Tagged) TagsUnknown() bool { return t.Unreadable && t.Tags == nil }
 
 // TaggedFor returns the tag entry of each of the stewards that has one. An entry
 // that cannot be decoded is marked Unreadable and does not hide the others.

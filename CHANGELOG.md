@@ -523,6 +523,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoint is not killed. A relay grant stored before this release has no origin and is
   refused; a run with no origin to check (the registration workflow, a credential with no account
   or key record) gets no relay access (Epic #6900).
+- What the controller stores about a connected steward follows one clock, the convergence run
+  (Epic #7423). At the end of each run the steward reads what can change on the device and sends
+  its facts in one message when one changed; before, with the default intervals, a change could wait up
+  to 90 minutes for a separate DNA refresh.
+  Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
+  steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
+  `cpu_count` is the number of processors of the system, no longer of the steward's process.
+- `steward.dna_refresh_interval` is retired (Epic #7423). A steward ignores it in its local file and,
+  when it is connected to a controller, reports the path of the file once per start. Nobody has to
+  act; an admin can delete the setting at any time.
 - **Breaking:** a workflow version whose permission list no person set (git sync, MSP share-down,
   import, never edited, or content changed after its list was set) runs only script steps and
   control flow. Its `task`, `http`, `api`, `webhook`, `notify`, `approval`, child-workflow,
@@ -729,6 +739,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   steward list has `dna_unreadable`, and a workflow script step lists it as `undecided_devices`.
   A library script with a DNA-bound parameter is then refused for such a device, unless the run
   gives the value. It does not run with the default of the parameter.
+- A selector on tags (`tag:` or `dna.tags:`) reports the stewards it could not decide because the
+  controller cannot read their tags (Issue #7477). Such a steward counted as one without tags of the
+  controller, so a `tag:` selector could leave it out and no answer said so. Unread tags pick no
+  steward, and a `dna.tags:` term no longer matches such a steward by the tags of its DNA alone. When
+  the steward does not match, but matches every term that is not on tags, the response names it in the
+  header `X-Stewards-Undecided-Tags`, `cfg` prints a warning, the web UI shows a notice, a workflow
+  script step lists it in `undecided_devices`, and the answer to a question of a run has a note.
 - A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
   A steward that the node of the edit knew only from its durable record, for example because it is
   attached to another node, got the change only when it next fetched its configuration. A deregistered

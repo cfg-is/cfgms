@@ -365,3 +365,21 @@ func TestServerBatchjobFleetQuery_Lookup_UnreadDNA(t *testing.T) {
 	}
 	assert.Equal(t, map[string]bool{"s-read": false, "s-unread": true}, unread)
 }
+
+// Issue #7477: a steward that only its unread tags keep out of a selection is undecided.
+func TestServerFleetStewardProvider_UnreadTags(t *testing.T) {
+	svc := newFleetQueryTestService(t)
+	ts := newTestTagStore(t)
+	svc.SetTagStore(ts)
+	require.NoError(t, ts.Close())
+
+	selection, err := controllerFleet.NewMemoryQuery(&serverFleetStewardProvider{svc: svc}).
+		Resolve(context.Background(), controllerFleet.Filter{Tags: []string{"github-runner"}, Hostname: "web-01"})
+
+	require.NoError(t, err)
+	assert.Empty(t, selection.Stewards)
+	require.Len(t, selection.Undecided, 1)
+	assert.Equal(t, "s-linux", selection.Undecided[0].ID)
+	assert.True(t, selection.Undecided[0].TagsUnread)
+	assert.False(t, selection.Undecided[0].DNAUnread)
+}

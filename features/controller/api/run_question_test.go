@@ -21,6 +21,7 @@ import (
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
+	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -123,7 +124,23 @@ func TestRunQuestion_SaysWhichDevicesTheSelectorCouldNotDecide(t *testing.T) {
 	server.fleetQuery = peer.fleetQuery
 	got := runAnswered(t, server, run)
 	assert.Empty(t, got.Devices)
-	assert.Equal(t, []string{stewardosquery.UndecidedNote(1)}, got.Notes)
+	assert.Equal(t, []string{"Devices left out because the controller cannot read their stored DNA, so it cannot tell whether the selector matches them: 1."}, got.Notes)
+
+	run.TenantID = asMSPA
+	assert.Empty(t, runAnswered(t, server, run).Notes, "a device of another tenant is not counted")
+}
+
+// A device whose tags cannot be read has a note of its own, which names the tags.
+func TestRunQuestion_SaysThatTheTagsOfADeviceCannotBeRead(t *testing.T) {
+	server, _ := fqServer(t)
+	createTestTenant(t, server, "client-1", asMSPA)
+	server.fleetQuery = setupUnreadTagsNode(t).fleetQuery
+	run := runOf("wf-unread-tags", "uptime")
+	run.TenantID, run.Selector = "client-1", "tag:env-prod"
+
+	got := runAnswered(t, server, run)
+	assert.Empty(t, got.Devices)
+	assert.Equal(t, []string{"Devices left out because the controller cannot read their tags, so it cannot tell whether the selector matches them: 1."}, got.Notes)
 
 	run.TenantID = asMSPA
 	assert.Empty(t, runAnswered(t, server, run).Notes, "a device of another tenant is not counted")
@@ -422,20 +439,19 @@ func TestRunQuestion_NeedsAnActiveTenant(t *testing.T) {
 func TestTenantGrants_TheLogNamesTheAsker(t *testing.T) {
 	server, person := fqServer(t)
 	reach := askerOf(t, server, person).reach
-	// The running server reads its logger, so the log is read on one that is not running.
-	logger := pkgtesting.NewMockLogger(true)
-	idle := &Server{logger: logger, tenantManager: server.tenantManager}
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	for asker, want := range map[*queryAsker]string{
 		{accountID: "wf-log", tenantID: asMSPA, reach: reach, workflow: true}: "workflow",
 		{accountID: "account-log", tenantID: asMSPA, reach: reach}:            "account",
 	} {
-		logger.Reset()
+		// The running server reads its logger, so the log is read on one that is not running.
+		logger := logging.NewCapturingLogger()
+		idle := &Server{logger: logger, tenantManager: server.tenantManager}
 		grants := idle.tenantGrants(ended, asker, []fleet.StewardResult{{TenantID: qaClient}})
 		assert.Equal(t, stewardosquery.Grant{}, grants[qaClient])
-		warnings := logger.GetLogs("warn")
-		require.Len(t, warnings, 1, want)
-		assert.Equal(t, []any{"asker_type", want, "asker_id", asker.accountID}, warnings[0].Data[:4])
+		require.Len(t, logger.WarnEntries, 1, want)
+		assert.Equal(t, want, logger.WarnEntries[0]["asker_type"])
+		assert.Equal(t, asker.accountID, logger.WarnEntries[0]["asker_id"])
 	}
 }
