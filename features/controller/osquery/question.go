@@ -111,6 +111,10 @@ func (f Filter) validateOrdered(order ColumnOrder) error {
 	case order == OrderVersion && !isVersion(f.Value):
 		return questionError("the operator %s needs a version for the column %s: whole numbers of at most %d digits "+
 			"with dots between them, such as 10.0.19045", f.Op, f.Column, maxPartDigits)
+	case order == OrderRelease && !isRelease(f.Value):
+		return questionError("the operator %s needs a version for the column %s: whole numbers of at most %d digits "+
+			"with dots between them, such as 10.0.19045, and after them nothing or a space, -, + or _ and more text",
+			f.Op, f.Column, maxPartDigits)
 	}
 	return nil
 }
