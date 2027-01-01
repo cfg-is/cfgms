@@ -1550,7 +1550,7 @@ Each step refuses before the next one runs.
 5. The query sets, decided for each tenant of the devices: 403 `KIND_NOT_ALLOWED` when every
    device is refused, or when no device matched and the kind is not allowed in the tenant of
    the account. Otherwise the devices of a refused tenant have the outcome `refused`.
-6. 503 `QUERY_BUSY`: for a question that asks devices when this node already runs 8 live
+6. 503 `QUERY_BUSY`: for a question that asks devices, and for each raw query, when this node already runs 8 live
    requests, this route and `POST /api/v1/query/raw` together;
    for a question that reads stored facts when it already answers 8 such questions. A question
    over a mixed kind that does both needs both places, and takes both or none. Raw queries hold only [some of the 8](#post-apiv1queryraw).
