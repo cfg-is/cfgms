@@ -847,7 +847,7 @@ func (e *Executor) recordReconcileOutcome(resourceID string, status ResourceStat
 }
 
 // overlayMonitorState lays the cached change events over merged. A declared resource
-// (in declared) that merged lacks has its first Get outstanding and is left out.
+// (in declared) that merged lacks has no good Get yet and is left out.
 func (e *Executor) overlayMonitorState(merged map[string]map[string]interface{}, declared map[string]string) {
 	e.monitorStateMu.Lock()
 	defer e.monitorStateMu.Unlock()

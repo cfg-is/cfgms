@@ -319,7 +319,7 @@ that case. Requires strong assurance (admin mTLS or a passkey-elevated session).
 func runStewardRotateCredentials(_ *cobra.Command, args []string) error {
 	stewardID := args[0]
 	if err := confirmIdentityAction(fmt.Sprintf(
-		"This revokes every certificate issued for steward %s and archives its record.", stewardID), stewardYes); err != nil {
+		"This revokes every certificate known for steward %s and archives its record.", stewardID), stewardYes); err != nil {
 		return err
 	}
 	client, err := getStewardClient()
@@ -343,8 +343,8 @@ var stewardMoveIdentityCmd = &cobra.Command{
 
 The steward record is rebound to the queued machine's device identity (the
 provenance baseline is cleared so it re-baselines), the queued registration is
-pointed at the original steward ID and approved, and every certificate previously
-issued for that ID is revoked. The queued machine then claims its registration
+pointed at the original steward ID and approved, and every certificate that is
+known for that ID is revoked. The queued machine then claims its registration
 under the original steward ID on its next poll.
 
 The queued registration must be a pending copy of <steward-id> in the same tenant
@@ -360,7 +360,7 @@ func runStewardMoveIdentity(_ *cobra.Command, args []string) error {
 		return fmt.Errorf("--to <pending-id> is required")
 	}
 	if err := confirmIdentityAction(fmt.Sprintf(
-		"This moves steward %s to queued registration %s and revokes the certificates of the machine that holds it now.",
+		"This moves steward %s to queued registration %s and revokes the certificates known for that steward ID.",
 		stewardID, stewardMoveIdentTo), stewardYes); err != nil {
 		return err
 	}

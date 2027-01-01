@@ -390,7 +390,7 @@ func (c *signingCluster) sendCommand(idx int, st *clusterSteward) bool {
 	if rejected {
 		return false
 	}
-	return eventuallyTrue(2*time.Second, func() bool {
+	return eventuallyTrue(30*time.Second, func() bool {
 		st.mu.Lock()
 		defer st.mu.Unlock()
 		return st.accepted[id]

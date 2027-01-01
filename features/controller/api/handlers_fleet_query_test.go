@@ -325,7 +325,7 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 	})
 	streams.connect(t, "l-part", &transportpb.OsqueryQueryResponse{
 		Outcome: transportpb.OsqueryOutcome_OSQUERY_OUTCOME_PARTIAL, Reason: "row limit",
-		TableJson: []byte(`{"columns":["days"],"rows":[["1"]]}`),
+		TableJson: []byte(`{"columns":["days"],"rows":[["4"]]}`),
 	})
 	streams.connect(t, "l-busy", &transportpb.OsqueryQueryResponse{Outcome: transportpb.OsqueryOutcome_OSQUERY_OUTCOME_BUSY})
 
@@ -345,7 +345,7 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Contains(t, sql, "CAST ( days AS REAL ) > CAST ( '2' AS REAL )")
+	assert.Contains(t, sql, "CAST ( coalesce ( days , '' ) AS REAL ) > CAST ( '2' AS REAL )")
 	assert.Equal(t, []int{2}, auditedFirst, "one record for the asker's tenant and one for the client")
 	assert.Zero(t, server.osqueryQuestions.Load())
 

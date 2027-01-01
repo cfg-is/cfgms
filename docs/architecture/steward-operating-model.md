@@ -181,8 +181,8 @@ The operator decides which machine is the original; each action leaves the stewa
 | Action | Command | Record afterwards |
 |--------|---------|-------------------|
 | Split | `cfg registration approve <pending-id>` | Original unchanged; the copy is a new steward with its own ID. |
-| Removal | `cfg registration deny <pending-id>` (plus `cfg steward rotate-credentials` if the original's credentials may be stolen) | Original unchanged; after rotate it is `archived` and every certificate for the ID is revoked. |
-| Move | `cfg steward move-identity <steward-id> --to <pending-id>` | Same ID, `DeviceID`/`IdentityKeyPub`/`KeyProtectionLevel` of the queued machine, provenance baseline cleared; old certificates revoked. What a failed step means is in the [runbook](../runbooks/steward-identity-clone.md#move). |
+| Removal | `cfg registration deny <pending-id>` (plus `cfg steward rotate-credentials` if the original's credentials may be stolen) | Original unchanged; after rotate it is `archived` and every certificate that is known for the ID is revoked. |
+| Move | `cfg steward move-identity <steward-id> --to <pending-id>` | Same ID, `DeviceID`/`IdentityKeyPub`/`KeyProtectionLevel` of the queued machine, provenance baseline cleared; the old certificates that are known are revoked. What a failed step means is in the [runbook](../runbooks/steward-identity-clone.md#move). |
 
 After a rotate the approved machine finds its stored certificate refused, runs the re-admission handshake with its device key (ADR-011 Amendment 1) and waits for `cfg steward refresh approve`. The approval also replaces the steward's signing certificates with the controller's current one (not when a scheduled renewal of an expired certificate collects it), so the same steps recover a steward that missed two or more signing certificate rotations ([Offline Steward Recovery](../security/certificate-rotation.md#offline-steward-recovery)). With a file-backed device key a copy holding the key can also file a request, so approve only after checking the machine; hardware-backed keys remove that case.
 
@@ -607,18 +607,18 @@ What the controller stores about a connected steward follows the convergence run
 - at most 20 sends in one hour;
 - but the send of a run always goes out when the last send of a run is 30 minutes old or older (before the first one, the start of the connection counts), so a storm of events cannot hold back the regular facts.
 
-Only a message counts, not a read that found no change. A change that the limit holds back is not lost: the facts are read when the limit allows the send, so the message has the newest state. Until then the held-back change is not in the fragment set, nor in the aggregate root in the heartbeat. The messages after a config apply, after a connect, and at the end of a background read that no run waited for are outside the limit. While the offline queue holds events, monitor events send nothing more: the module state goes out when the queue is empty, or with the next run.
+Only a message counts, not a read that found no change. A change that the limit holds back is not lost: the facts are read when the limit allows the send, so the message has the newest state. Until then, or until a message outside the limit has it, the held-back change is not in the fragment set, nor in the aggregate root in the heartbeat. The messages after a config apply, after a connect, and at the end of a background read that no run waited for are outside the limit. While the offline queue holds events, monitor events send nothing more: the module state goes out when the queue is empty, or with the next run.
 
 No other timer reads the host facts. `converge_interval` is their clock: a steward that converges every 2 hours reads every 2 hours. Without a configuration the interval is 30 minutes.
 
 | Facts | Read | Longest time from a change on the device to the store, with the default interval of 30 minutes |
 |---|---|---|
-| Managed state, for a change that a monitor reports | with each monitor event | seconds; about one minute when the 60-second gap holds it back, longer when the 20 sends of the hour are used up; never more than the next row |
+| Managed state, for a change that a monitor reports | after a monitor event | seconds; about one minute when the 60-second gap holds it back, longer when the 20 sends of the hour are used up; never more than the next row |
 | Managed state (the resources of the configuration), host name, domain role, operating system version, kernel, domain membership, Windows firewall profiles | with each convergence run | one interval, plus the run and the reads after it (the background read gets at most 5 minutes) |
 | Windows features, installed software | with a convergence run, at most every 30 minutes | the same; one interval more when a config apply had started the last read |
 | Processor, memory, BIOS and system identity, boot time | after each start, and once a day | one day plus one interval and the reads; after a restart of the device or the service, when the first background read ends |
 
-With another `converge_interval`, that interval takes the place of the 30 minutes. With a shorter one, Windows features and software can be 30 minutes plus one interval old, because the background read does not start more often, and when the 20 sends of the hour are used up, the other facts can wait until the last send of a run is 30 minutes old. The times hold while the steward is connected and the reads succeed.
+With another `converge_interval`, that interval takes the place of the 30 minutes. With a shorter one, Windows features and software can be 30 minutes plus one interval old, because the background read does not start more often, and when the 20 sends of the hour are used up, a run can wait until the last send of a run is 30 minutes old, and its background read starts only then. The times hold while the steward is connected and the reads succeed.
 
 **After a start.** The connection first publishes what is collected by then, without waiting. Until the first background read has ended, `host:os` has no `os` and the controller keeps the record it has: a snapshot that lacks a required field such as `os` is refused for a steward whose record holds facts, and logged as refused. For a steward without such a record, the controller stores the first snapshot with the required fields it does have. The complete snapshot follows when the read ends, without a convergence run. A first read that hits its 5-minute limit is kept with the facts read so far and sent like a finished one. The start, the connection, commands and heartbeats do not wait for a background read.
 
@@ -681,7 +681,7 @@ A resource that leaves monitoring (module close, steward shutdown) is evicted
 from the cache, so its flat keys disappear from the next collected map and its
 fragment disappears from the next `CollectModuleFragments` call — the delta
 publish signals the removal. The snapshot is **eventually consistent** by
-design: it is sent a few seconds after a monitor event or at the end of a convergence run, and any safety-critical decision
+design: it is normally sent a few seconds after a monitor event, or at the end of a convergence run, and any safety-critical decision
 (e.g. cluster ownership gating) always uses live module queries, never this
 snapshot.
 

@@ -1035,8 +1035,7 @@ func TestFactSchedule_FailedPublishIsSentByTheNextRun(t *testing.T) {
 }
 
 // monitored is a connected client with a running fact sender, whose executor
-// watches the resources res1 and res2 with real monitor modules. Each step of it
-// lets the time of the bubble pass.
+// watches the resources res1 and res2 with test modules that have a monitor.
 type monitored struct {
 	c         *TransportClient
 	hc        *heartbeatCapture
@@ -1435,7 +1434,7 @@ func TestFactSchedule_ReportOnlySendsNoModuleFragmentAfterAMonitorEvent(t *testi
 	})
 }
 
-// slowStartDNA takes ten seconds before each read of the facts.
+// slowStartDNA takes ten seconds before each read of the fragments.
 type slowStartDNA struct{ *hostDNA }
 
 func (d slowStartDNA) CollectFragments(ctx context.Context) []*commonpb.Fragment {
@@ -1454,10 +1453,16 @@ func TestFactSchedule_BackgroundReadStartedByTheReadOfARunKeepsTheGap(t *testing
 		m.c.dnaCollector = slowStartDNA{m.host}
 		m.c.mu.Unlock()
 		m.host.host.set("windows_feature.Telnet-Client", "enabled")
+		// Held, so the read of the run never has the facts of this one already.
+		release := m.host.host.hold()
+		defer release() // also after a failed check, or the read never ends
 		m.run(t, "2.0")
 
 		first := time.Now().Add(10 * time.Second)
-		assert.Equal(t, "2.0", pkgdna.FlattenFragments(m.sentAt(t, first))["os_version"])
+		facts := pkgdna.FlattenFragments(m.sentAt(t, first))
+		assert.Equal(t, "2.0", facts["os_version"])
+		assert.NotContains(t, facts, "windows_feature.Telnet-Client")
+		release()
 		second := pkgdna.FlattenFragments(m.sentAt(t, first.Add(time.Minute+10*time.Second)))
 		assert.Equal(t, "enabled", second["windows_feature.Telnet-Client"])
 	})
