@@ -525,6 +525,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   endpoint is not killed. A relay grant stored before this release has no origin and is
   refused; a run with no origin to check (the registration workflow, a credential with no account
   or key record) gets no relay access (Epic #6900).
+- What the controller stores about a connected steward follows one clock, the convergence run
+  (Epic #7423). At the end of each run the steward reads what can change on the device and sends
+  its facts in one message when one changed; before, with the default intervals, a change could wait up
+  to 90 minutes for a separate DNA refresh.
+  Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
+  steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
+  `cpu_count` is the number of processors of the system, no longer of the steward's process.
+- `steward.dna_refresh_interval` is retired (Epic #7423). A steward ignores it in its local file and,
+  when it is connected to a controller, reports the path of the file once per start. Nobody has to
+  act; an admin can delete the setting at any time.
 - **Breaking:** a workflow version whose permission list no person set (git sync, MSP share-down,
   import, never edited, or content changed after its list was set) runs only script steps and
   control flow. Its `task`, `http`, `api`, `webhook`, `notify`, `approval`, child-workflow,

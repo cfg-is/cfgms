@@ -27,17 +27,18 @@ const dnaSnapshotFixturePath = "../../features/steward/dna/testdata/dna_snapshot
 // collector run, instead of probing the live host on every test. This is the
 // multi-second-per-test cost Issue #4222 removes from tests that assert on
 // the adapter's forwarding and fragment-assembly behaviour.
-func newSnapshotDNACollector(t testing.TB, logger logging.Logger) *dna.Collector {
+func newSnapshotDNACollector(t testing.TB, logger logging.Logger, opts ...dna.CollectorOption) *dna.Collector {
 	t.Helper()
 	snap, err := dnasnapshot.Load(dnaSnapshotFixturePath)
 	require.NoError(t, err, "load DNA snapshot fixture")
 
-	return dna.NewCollector(logger,
+	base := []dna.CollectorOption{
 		dna.WithHardwareCollector(dnasnapshot.NewHardwareCollector(snap.Hardware)),
 		dna.WithSoftwareCollector(dnasnapshot.NewSoftwareCollector(snap.Software)),
 		dna.WithNetworkCollector(dnasnapshot.NewNetworkCollector(snap.Network)),
 		dna.WithSecurityCollector(dnasnapshot.NewSecurityCollector(snap.Security)),
-	)
+	}
+	return dna.NewCollector(logger, append(base, opts...)...)
 }
 
 // newSnapshotDNACollectorAdapter builds a dnaCollectorAdapter whose collector
