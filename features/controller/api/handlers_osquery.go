@@ -579,7 +579,7 @@ func (s *Server) runQuestion(ctx context.Context, prepared *preparedQuestion,
 	if !prepared.asks {
 		return read
 	}
-	return append(s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget), read...)
+	return append(s.askLiveQuestion(ctx, prepared.devices, prepared.checks, question, budget), read...)
 }
 
 // takePlaces takes the places of a question, all or none. The error is
@@ -678,8 +678,8 @@ func (s *Server) tenantGrants(ctx context.Context, asker *queryAsker, devices []
 		}
 		grant, err := s.queryGrant(ctx, asker, device.TenantID)
 		if err != nil {
-			s.logger.Warn("Failed to decide what the account may ask of a tenant",
-				"account_id", logging.SanitizeLogValue(asker.accountID),
+			s.logger.Warn("Failed to decide what may be asked of a tenant",
+				"asker_type", askerType(asker.workflow), "asker_id", logging.SanitizeLogValue(asker.accountID),
 				"tenant_id", logging.SanitizeLogValue(device.TenantID),
 				"error", logging.SanitizeLogValue(err.Error()))
 			grant = stewardosquery.Grant{}
@@ -845,12 +845,12 @@ func newRefusedAnswer(device fleet.StewardResult, source stewardosquery.FactSour
 
 // askLiveQuestion asks the devices and records the live-query metrics.
 func (s *Server) askLiveQuestion(ctx context.Context, devices []fleet.StewardResult,
-	checks []stewardosquery.QueryCheck, budget *stewardosquery.Budget) []stewardosquery.DeviceAnswer {
+	checks []stewardosquery.QueryCheck, question stewardosquery.Question, budget *stewardosquery.Budget) []stewardosquery.DeviceAnswer {
 	entries := make([]stewardosquery.DeviceAnswer, len(devices))
 	dispatchStart := time.Now()
 	s.askStewards(ctx, devices, checks, budget, func(i int, answer *stewardosquery.Answer, err error) {
 		entries[i] = newDeviceAnswer(devices[i], stewardosquery.FactLive)
-		entries[i].SetLive(answer, err, time.Now())
+		entries[i].SetLive(question, answer, err, time.Now())
 	})
 	var ok int
 	for _, entry := range entries {

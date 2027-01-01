@@ -2780,6 +2780,7 @@ paths:
                                 properties:
                                   name: {type: string}
                                   description: {type: string}
+                                  order: {type: string, enum: [number, version], description: How greater and less compare the values. Absent for a column of texts.}
                             platforms:
                               type: array
                               description: Present for a live and a mixed kind.
@@ -2885,6 +2886,7 @@ paths:
                           failed: {type: integer}
                           refused: {type: integer}
                           unknown_ids: {type: integer, description: Ids of devices that named no device for this caller.}
+                          not_compared: {type: integer, description: Sum of not_compared of the devices.}
                       devices:
                         type: array
                         items:
@@ -2900,6 +2902,7 @@ paths:
                             observed_at: {type: string, format: date-time}
                             last_seen: {type: string, format: date-time}
                             reason: {type: string}
+                            not_compared: {type: integer, description: Rows left out because greater or less could not compare their value. Absent when 0.}
                             rows:
                               type: array
                               items:
@@ -5694,7 +5697,10 @@ paths:
             where there is one to name, a called workflow with no version that
             verifies or a script-run-* name; no ceremony is started)
         '503':
-          description: WEBAUTHN_NOT_CONFIGURED or the workflow engine is not available
+          description: >-
+            WEBAUTHN_NOT_CONFIGURED, WORKFLOW_REFERENCE_UNCHECKED (the publication of a called
+            version, which the message names, could not be checked; no ceremony is started) or
+            the workflow engine is not available
 
   /workflows/{id}/versions/{version}/publish/finish:
     post:
@@ -5772,6 +5778,10 @@ paths:
           description: VERSION_CHANGED, INVALID_ENVELOPE or WORKFLOW_REFERENCE_UNRESOLVED
         '429':
           description: THROTTLED
+        '503':
+          description: >-
+            WEBAUTHN_NOT_CONFIGURED, WORKFLOW_REFERENCE_UNCHECKED (as for begin) or the workflow
+            engine is not available
   /workflows/{id}/share:
     put:
       summary: Share a published workflow version with descendant tenants
@@ -5783,7 +5793,7 @@ paths:
         stored in the caller's tenant and its publication must verify there now. A
         version that calls other workflows must bind them in its publication, and each
         bound version must verify (409 WORKFLOW_NOT_SHAREABLE, 409
-        WORKFLOW_PUBLICATION_NOT_VERIFIED, or 503 when a bound version cannot be read): a
+        WORKFLOW_PUBLICATION_NOT_VERIFIED, or 503 when that could not be checked): a
         run calls each workflow at the version its publication binds, from the owner tenant.
         Audit action workflow.share under the owner tenant, recorded before the
         share record is written. A workflow named script-run-<id> is refused with 409
@@ -7398,7 +7408,9 @@ components:
           type: array
           readOnly: true
           items: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run]}
-          description: What an administrator must look at; computed on read
+          description: >-
+            What an administrator must look at; computed on read. A pinned version that cannot
+            be read, also one whose stored record no longer decodes, does not add cannot_run
         status_reason:
           type: string
           readOnly: true

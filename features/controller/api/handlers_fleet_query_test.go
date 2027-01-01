@@ -344,7 +344,7 @@ func TestFleetQuery_LiveOverRealStreams(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	assert.Contains(t, sql, "CAST ( days AS REAL ) > CAST ( '2' AS REAL )")
+	assert.Contains(t, sql, "CAST ( coalesce ( days , '' ) AS REAL ) > CAST ( '2' AS REAL )")
 	assert.Equal(t, []int{2}, auditedFirst, "one record for the asker's tenant and one for the client")
 	assert.Zero(t, server.osqueryQuestions.Load())
 

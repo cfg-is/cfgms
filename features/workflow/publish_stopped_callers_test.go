@@ -115,6 +115,7 @@ func TestCallersStoppedByPublish_EveryVersionOfACallerDeprecatedToo(t *testing.T
 }
 
 func TestCallersStoppedByPublish_CallerOfAnotherVersionNotListed(t *testing.T) {
+	t.Parallel()
 	w, _ := childWithNewerLeaf(t)
 	w.publishedCalling(t, "old-caller", "1.0.0", "p1", "child")
 	child2 := w.publishedCalling(t, "child", "2.0.0", "p1", "leaf")
@@ -170,6 +171,7 @@ func TestCallersStoppedByPublish_OtherTenantsCallerNotListed(t *testing.T) {
 }
 
 func TestCallersStoppedByPublish_CheckThatCannotBeMadeIsAnError(t *testing.T) {
+	t.Parallel()
 	w, child := childWithNewerLeaf(t)
 	w.publishedCalling(t, "caller", "1.0.0", "p1", "child")
 	w.put(t, "leaf", "2.0.0", "p1")

@@ -91,9 +91,23 @@ a pending registration in the same tenant whose `clone_of` is the steward ID. It
 
 The queued machine then claims its registration and receives a certificate whose
 common name is the original steward ID. The previous machine's certificate is revoked
-and it is refused. If the revocation step fails, the identity is moved all the same and the
-command reports the failure; run `cfg steward rotate-credentials <steward-id>` to finish revoking, which
-also archives the record, so approve its refresh afterwards.
+and it is refused.
+
+If the revocation (step 3) fails and the approval (step 4) succeeds, the identity is moved and
+the command reports the failure. Run `cfg steward rotate-credentials <steward-id>` to finish
+revoking. When the command reports `STEWARD_CERTIFICATES_NOT_FOUND`, wait first until the previous
+machine has connected again. The rotation also archives the record, so approve its refresh afterwards.
+
+If step 2 or the approval fails, the controller binds the record to the previous machine
+again, and the identity is not moved unless that fails too. A failed step 2 revokes nothing.
+After a failed approval, certificates that were revoked stay revoked. The message says
+whether the identity was moved back, whether the revocation ran and succeeded, and what
+could not be undone.
+
+Look at the queued copy with `cfg steward clones list`, and repeat the move when it is still
+there. Do not repeat it when the message says that the queued entry still names this
+steward: a repeat would finish it as a link, and the queued machine could not claim it.
+Remove the entry with `cfg registration deny <pending-id>` and register that machine again.
 
 ## Permissions
 

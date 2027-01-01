@@ -388,6 +388,17 @@ func TestEvaluateWorkflow_FailsClosed(t *testing.T) {
 		assert.Equal(t, ContentDecisionDenied, d.State)
 	})
 
+	t.Run("publication cannot be checked", func(t *testing.T) {
+		env := newWFEvalEnv(t)
+		published := env.stagePublished(true)
+		env.setWFMode(ApprovalModeComment)
+		signer := published.Publication.SignerAccountID
+		writeRawSetUpRevocation(t, env.f.server, signer, revocationMetadata(signer, "not a time"))
+		d, err := env.ev.EvaluateWorkflow(ctx, wfOwner, published, wfOwner)
+		assert.ErrorIs(t, err, workflow.ErrPublicationCheckUnavailable)
+		assert.Equal(t, ContentDecisionDenied, d.State)
+	})
+
 	t.Run("publication verifier refuses", func(t *testing.T) {
 		env.setWFMode(ApprovalModeComment)
 		ev, err := NewContentApprovalEvaluator(env.store, env.resolveKeys)

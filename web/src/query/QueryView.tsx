@@ -11,7 +11,7 @@
  *
  * Security A9.1: host names, cells and reasons render as JSX text, never as HTML.
  */
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { Link } from 'react-router'
 import SelectorInput from '../shell/SelectorInput.tsx'
 import { formatLastSeen, parseLastSeen } from '../fleet/health.ts'
@@ -43,6 +43,20 @@ const operatorLabels = new Map([
   ['greater', 'greater than'],
   ['less', 'less than'],
 ])
+
+/** The operators that only a column with an order takes. */
+const orderOperators = new Set(['greater', 'less'])
+
+/** The operators a filter on this column may have. */
+function operatorsFor(kind: FactKind | undefined, column: string, operators: string[]): string[] {
+  return kind?.orders.has(column) ? operators : operators.filter((op) => !orderOperators.has(op))
+}
+
+/** The filter with an operator its column takes: the first one in place of one it does not. */
+function fitted(kind: FactKind | undefined, filter: QueryFilter, operators: string[]): QueryFilter {
+  const allowed = operatorsFor(kind, filter.column, operators)
+  return allowed.includes(filter.op) ? filter : { ...filter, op: allowed[0] ?? '' }
+}
 
 const sourceLabels = new Map([
   ['stored', 'Stored facts'],
@@ -142,18 +156,28 @@ function Device({ device, showTenant }: { device: DeviceAnswer; showTenant: bool
   )
 }
 
+/** "2 rows could not be compared", or '' when all were. */
+function notCompared(n: number): string {
+  return n === 0 ? '' : `${plural(n, 'row')} could not be compared`
+}
+
 function detail(device: DeviceAnswer, askedAt: string): string {
+  const left = notCompared(device.notCompared)
+  const tail = left === '' ? '' : ` · ${left}`
   if (device.outcome === 'not_reached') {
     const seen =
       parseLastSeen(device.lastSeen) === null ? 'no check-in recorded' : `last seen ${age(device.lastSeen, askedAt)}`
-    return device.reason === '' ? seen : `${seen} · ${device.reason}`
+    return (device.reason === '' ? seen : `${seen} · ${device.reason}`) + tail
   }
-  if (device.outcome === 'answered') return `facts: ${age(device.observedAt, askedAt)}`
+  if (device.outcome === 'answered') {
+    const facts = `facts: ${age(device.observedAt, askedAt)}`
+    return left === '' ? facts : `no matching rows; ${left} · ${facts}`
+  }
   if (device.outcome === 'partial') {
     const facts = device.rows.length === 0 ? ` · facts: ${age(device.observedAt, askedAt)}` : ''
-    return `${plural(device.rows.length, 'row')} · ${device.reason}${facts}`
+    return `${plural(device.rows.length, 'row')} · ${device.reason}${tail}${facts}`
   }
-  return device.reason
+  return device.reason === '' ? left : `${device.reason}${tail}`
 }
 
 /** One group of devices under the table, with a bounded number in the page at a time. */
@@ -229,6 +253,7 @@ function AnswerBody({ answer, showTenant }: { answer: Answer; showTenant: boolea
                     <Device device={device} showTenant={showTenant} />
                     {mixed && <span className="pill neutral">{device.source || '—'}</span>}
                     {device.outcome === 'partial' && <span className="pill warn">partial</span>}
+                    {device.notCompared > 0 && <span className="fq-id">{notCompared(device.notCompared)}</span>}
                   </td>
                   <td className="fq-age">{age(device.observedAt, answer.askedAt)}</td>
                   {answer.columns.map((c) => (
@@ -303,7 +328,7 @@ function KindFields({ kinds, kind, operators, filters, onKind, onFilters }: {
   onFilters: (update: (all: QueryFilter[]) => QueryFilter[]) => void
 }) {
   function change(index: number, part: Partial<QueryFilter>) {
-    onFilters((all) => all.map((f, i) => (i === index ? { ...f, ...part } : f)))
+    onFilters((all) => all.map((f, i) => (i === index ? fitted(kind, { ...f, ...part }, operators) : f)))
   }
 
   return (
@@ -326,45 +351,59 @@ function KindFields({ kinds, kind, operators, filters, onKind, onFilters }: {
 
       <div className="fq-field" role="group" aria-label="Filters">
         <span className="fq-lbl">Filters</span>
-        {filters.map((filter, i) => (
-          <div className="fq-filter" key={i}>
-            <select
-              aria-label={`Filter ${i + 1} column`}
-              value={filter.column}
-              onChange={(e) => change(i, { column: e.target.value })}
-            >
-              {kind.columns.map((c) => (
-                <option key={c}>{c}</option>
-              ))}
-            </select>
-            <select
-              aria-label={`Filter ${i + 1} operator`}
-              value={filter.op}
-              onChange={(e) => change(i, { op: e.target.value })}
-            >
-              {operators.map((op) => (
-                <option key={op} value={op}>
-                  {operatorLabels.get(op) ?? op}
-                </option>
-              ))}
-            </select>
-            <input
-              type="text"
-              aria-label={`Filter ${i + 1} value`}
-              maxLength={256}
-              value={filter.value}
-              onChange={(e) => change(i, { value: e.target.value })}
-            />
-            <button
-              type="button"
-              className="wf-btn-sm"
-              aria-label={`Remove filter ${i + 1}`}
-              onClick={() => onFilters((all) => all.filter((_, j) => j !== i))}
-            >
-              Remove
-            </button>
-          </div>
-        ))}
+        {filters.map((filter, i) => {
+          const versionHint =
+            orderOperators.has(filter.op) && kind.orders.get(filter.column) === 'version'
+              ? `fq-version-hint-${i}`
+              : undefined
+          return (
+            <Fragment key={i}>
+              <div className="fq-filter">
+                <select
+                  aria-label={`Filter ${i + 1} column`}
+                  value={filter.column}
+                  onChange={(e) => change(i, { column: e.target.value })}
+                >
+                  {kind.columns.map((c) => (
+                    <option key={c}>{c}</option>
+                  ))}
+                </select>
+                <select
+                  aria-label={`Filter ${i + 1} operator`}
+                  value={filter.op}
+                  onChange={(e) => change(i, { op: e.target.value })}
+                >
+                  {operatorsFor(kind, filter.column, operators).map((op) => (
+                    <option key={op} value={op}>
+                      {operatorLabels.get(op) ?? op}
+                    </option>
+                  ))}
+                </select>
+                <input
+                  type="text"
+                  aria-label={`Filter ${i + 1} value`}
+                  maxLength={256}
+                  aria-describedby={versionHint}
+                  value={filter.value}
+                  onChange={(e) => change(i, { value: e.target.value })}
+                />
+                <button
+                  type="button"
+                  className="wf-btn-sm"
+                  aria-label={`Remove filter ${i + 1}`}
+                  onClick={() => onFilters((all) => all.filter((_, j) => j !== i))}
+                >
+                  Remove
+                </button>
+              </div>
+              {versionHint !== undefined && (
+                <span className="fq-hint" id={versionHint}>
+                  a version, such as 10.0.19045
+                </span>
+              )}
+            </Fragment>
+          )
+        })}
         <div className="fq-btn-row">
           <button
             type="button"
@@ -421,9 +460,11 @@ export default function QueryView() {
   const showTenant = new Set(answer?.devices.map((d) => d.tenantId)).size > 1
 
   function chooseKind(name: string) {
-    const columns = ready?.kinds.find((k) => k.name === name)?.columns ?? []
+    const next = ready?.kinds.find((k) => k.name === name)
+    const columns = next?.columns ?? []
+    const operators = ready?.operators ?? []
     setChosen(name)
-    setFilters((all) => all.filter((f) => columns.includes(f.column)))
+    setFilters((all) => all.filter((f) => columns.includes(f.column)).map((f) => fitted(next, f, operators)))
   }
 
   function submit() {
@@ -580,6 +621,12 @@ export default function QueryView() {
           </div>
           {state.phase === 'done' && (
             <>
+              {state.answer.notCompared > 0 && (
+                <p className="fq-hint fq-note">
+                  {notCompared(state.answer.notCompared)}: their version or number has no order that is known.{' '}
+                  {state.answer.notCompared === 1 ? 'It is' : 'They are'} not shown.
+                </p>
+              )}
               {state.answer.notes.map((note, i) => (
                 <p className="fq-hint fq-note" key={i}>
                   {note}

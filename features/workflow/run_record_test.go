@@ -43,6 +43,7 @@ func runRecordCtx(tenantID string, rec RunRecord) context.Context {
 // The record a caller names is stored with the execution, read back on every node and
 // after a restart over the same store, and listed.
 func TestRunRecord_PersistedAndSurvivesEngineRestart(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cfgms.db")
 	first := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, path))
 	exec := runToCompletion(t, first, runRecordCtx("client-1", manualRunRecord), twoStepWorkflow("recorded-wf"))
@@ -69,6 +70,7 @@ func TestRunRecord_PersistedAndSurvivesEngineRestart(t *testing.T) {
 
 // The owner tenant is recorded only when it is not the run tenant.
 func TestRunRecord_OwnerTenantClearedWhenItIsTheRunTenant(t *testing.T) {
+	t.Parallel()
 	e := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db")))
 	rec := manualRunRecord
 	rec.OwnerTenant = "client-1"
@@ -80,6 +82,7 @@ func TestRunRecord_OwnerTenantClearedWhenItIsTheRunTenant(t *testing.T) {
 
 // A start path that names no record stores none, and its JSON carries no run_record.
 func TestRunRecord_AbsentWithoutCaller(t *testing.T) {
+	t.Parallel()
 	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
 	e := newExecutionStoreEngine(t, store)
 	exec := runToCompletion(t, e, execStoreCtx("client-1"), twoStepWorkflow("plain-wf"))
@@ -95,6 +98,7 @@ func TestRunRecord_AbsentWithoutCaller(t *testing.T) {
 
 // A run refused before it starts keeps the record of who tried.
 func TestRunRecord_RejectedRunKeepsRecord(t *testing.T) {
+	t.Parallel()
 	path := filepath.Join(t.TempDir(), "cfgms.db")
 	e := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, path))
 	wf := twoStepWorkflow("inputs-wf")
@@ -146,6 +150,7 @@ func executionStoreProviders() map[string]func(t *testing.T) business.WorkflowEx
 // the new field loads with no record, and the payload this code writes still decodes
 // into the previous shape.
 func TestRunRecord_PayloadSchemaEvolution(t *testing.T) {
+	t.Parallel()
 	for name, open := range executionStoreProviders() {
 		t.Run(name, func(t *testing.T) {
 			store := open(t)
@@ -196,7 +201,7 @@ func suspendWithRecord(t *testing.T, h *approvalHarness, e *Engine, rec RunRecor
 	t.Helper()
 	exec, err := runEdited(e, WithRunRecord(tenantCtx(), rec), gatedWorkflow(time.Millisecond), nil)
 	require.NoError(t, err)
-	waitForWorkflowCompletion(t, exec, 5*time.Second)
+	waitForWorkflowCompletion(t, exec, 30*time.Second)
 	require.Equal(t, StatusAwaitingApproval, exec.GetStatus(), exec.GetError())
 	pending, err := h.store.ListPending(context.Background(), approvalTestTenant)
 	require.NoError(t, err)
@@ -209,6 +214,7 @@ func suspendWithRecord(t *testing.T, h *approvalHarness, e *Engine, rec RunRecor
 // the previous shape (no run_record) resumes through ResumeFromApproval on the real
 // stores, with no record.
 func TestRunRecord_ApprovalCheckpointSchemaEvolution(t *testing.T) {
+	t.Parallel()
 	for name, open := range executionStoreProviders() {
 		t.Run(name, func(t *testing.T) {
 			h := newApprovalHarness(t)
@@ -262,6 +268,7 @@ func storeChild(t *testing.T, store *WorkflowStore, marker string) {
 // the owner tenant's store, never in the run tenant's, and the nested run inherits the
 // record without the version.
 func TestRunRecord_NestedReferenceResolvesInOwnerTenant(t *testing.T) {
+	t.Parallel()
 	cs := openTestConfigStore(t)
 	storeChild(t, NewWorkflowStore(cs, "msp-a"), "msp-copy")
 	storeChild(t, NewWorkflowStore(cs, "client-1"), "client-copy")
@@ -314,6 +321,7 @@ func ranSteps(ex *WorkflowExecution) []string {
 // The record is checkpointed at an approval gate and restored by the node that resumes
 // the run, so the resumed run's writes keep it.
 func TestRunRecord_SurvivesApprovalResumeOnAnotherEngine(t *testing.T) {
+	t.Parallel()
 	h := newApprovalHarness(t)
 	path := filepath.Join(t.TempDir(), "cfgms.db")
 	first := h.engine(WithExecutionStore(openSQLiteExecutionStore(t, path)))
@@ -322,7 +330,7 @@ func TestRunRecord_SurvivesApprovalResumeOnAnotherEngine(t *testing.T) {
 	rec.OwnerTenant = ""
 	exec, err := runEdited(first, WithRunRecord(tenantCtx(), rec), gatedWorkflow(time.Millisecond), nil)
 	require.NoError(t, err)
-	waitForWorkflowCompletion(t, exec, 5*time.Second)
+	waitForWorkflowCompletion(t, exec, 30*time.Second)
 	require.Equal(t, StatusAwaitingApproval, exec.GetStatus(), exec.GetError())
 	pending, err := h.store.ListPending(context.Background(), approvalTestTenant)
 	require.NoError(t, err)
@@ -402,6 +410,7 @@ func TestPublication_VerifiedInOwnerTenant(t *testing.T) {
 // owner, or a record owner without a matching version owner, is refused before
 // anything runs, and a matching pair (or an owner equal to the run tenant) starts.
 func TestRunRecord_VersionOwnerMustMatchRecordOwner(t *testing.T) {
+	t.Parallel()
 	e := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db")))
 	vw := &VersionedWorkflow{Workflow: twoStepWorkflow("owned-wf"), SemanticVersion: SemanticVersion{Major: 1}}
 	client := execStoreCtx("client-1")
@@ -431,7 +440,7 @@ func TestRunRecord_VersionOwnerMustMatchRecordOwner(t *testing.T) {
 	for name, ctx := range started {
 		exec, err := runEdited(e, ctx, vw.Workflow, nil)
 		require.NoError(t, err, name)
-		waitForWorkflowCompletion(t, exec, 5*time.Second)
+		waitForWorkflowCompletion(t, exec, 30*time.Second)
 		assert.Equal(t, StatusCompleted, exec.GetStatus(), name)
 	}
 }
@@ -449,6 +458,7 @@ type previousRunRecord struct {
 // without it reads as not shared; the record this code writes decodes in the previous
 // shape.
 func TestRunRecord_SharedMarkerSchemaEvolution(t *testing.T) {
+	t.Parallel()
 	shared := manualRunRecord
 	shared.Shared = true
 	for name, open := range executionStoreProviders() {
@@ -493,6 +503,7 @@ func fanOutCalling(step Step) Workflow {
 // workflow: the MSP's child runs and is recorded as owned by the MSP, never the client's
 // same-named child.
 func TestDerivedExecutions_FanOutWorkerResolvesNestedInOwnerTenant(t *testing.T) {
+	t.Parallel()
 	kinds := map[string]Step{
 		"workflow":       {Name: "call", Type: StepTypeWorkflow, WorkflowCall: &WorkflowCallConfig{WorkflowName: "child"}},
 		"error_workflow": {Name: "handle", Type: StepTypeErrorWorkflow, ErrorWorkflow: &ErrorWorkflowConfig{WorkflowName: "child"}},
@@ -520,7 +531,7 @@ func TestDerivedExecutions_FanOutWorkerResolvesNestedInOwnerTenant(t *testing.T)
 					}
 				}
 				return len(children) == 1
-			}, 5*time.Second, 10*time.Millisecond, "the nested child ran once")
+			}, 30*time.Second, 10*time.Millisecond, "the nested child ran once")
 			assert.Equal(t, []string{"msp-copy"}, ranSteps(children[0]), "the owner's child ran")
 			require.NotNil(t, children[0].Record)
 			assert.Equal(t, "msp-a", children[0].Record.OwnerTenant)

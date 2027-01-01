@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -22,11 +23,10 @@ import (
 // module read too.
 const envOsqueryLinuxBin = "CFGMS_E2E_OSQUERY_LINUX_BIN"
 
-// TestLiveLinux_FactKindsOverTheStream asks live fact kinds of a steward that has the
-// real osquery installed and reads the rows of this machine. The kinds are those that
-// have rows on every Linux machine that runs the test. The fleet suite in the merge queue
-// runs it (test/e2e/fleet/osquerylive).
-func TestLiveLinux_FactKindsOverTheStream(t *testing.T) {
+// newLiveControllerWithOsquery returns a controller with steward-1 connected, which has
+// the real osquery installed.
+func newLiveControllerWithOsquery(t *testing.T) *liveController {
+	t.Helper()
 	path := os.Getenv(envOsqueryLinuxBin)
 	if path == "" {
 		t.Skipf("the live test needs the osqueryd binary of the pinned release: set %s to its path", envOsqueryLinuxBin)
@@ -38,6 +38,15 @@ func TestLiveLinux_FactKindsOverTheStream(t *testing.T) {
 	installOsquery(t, modules, binary)
 	ctl := newLiveController(t)
 	ctl.connect(t, "steward-1", nil)
+	return ctl
+}
+
+// TestLiveLinux_FactKindsOverTheStream asks live fact kinds of a steward that has the
+// real osquery installed and reads the rows of this machine. The kinds are those that
+// have rows on every Linux machine that runs the test. The fleet suite in the merge queue
+// runs it (test/e2e/fleet/osquerylive).
+func TestLiveLinux_FactKindsOverTheStream(t *testing.T) {
+	ctl := newLiveControllerWithOsquery(t)
 
 	for kind, column := range map[string]string{
 		"uptime":          "total_seconds",
@@ -59,6 +68,46 @@ func TestLiveLinux_FactKindsOverTheStream(t *testing.T) {
 			assert.NotEmpty(t, answer.Rows[0][index])
 			t.Logf("%d rows, first: %v", len(answer.Rows), answer.Rows[0])
 		})
+	}
+}
+
+// TestLiveLinux_VersionsAreComparedOnTheDevice asks for the software with a range of
+// versions. The rows, and the number of those that were not compared, are the ones that the
+// controller finds itself in the answer without a filter.
+func TestLiveLinux_VersionsAreComparedOnTheDevice(t *testing.T) {
+	ctl := newLiveControllerWithOsquery(t)
+	ask := func(filters ...stewardosquery.Filter) (stewardosquery.Question, stewardosquery.DeviceAnswer) {
+		question, err := stewardosquery.NewQuestion("software", filters)
+		require.NoError(t, err)
+		q, err := question.LiveQuery("linux")
+		require.NoError(t, err)
+		answer, err := ctl.askUntilAnswered("steward-1", q)
+		require.NoError(t, err)
+		var device stewardosquery.DeviceAnswer
+		device.SetLive(question, answer, nil, time.Now())
+		return question, device
+	}
+	_, all := ask()
+	require.Equal(t, stewardosquery.DeviceAnswered, all.Outcome, all.Reason)
+	require.NotEmpty(t, all.Rows.Rows)
+
+	for _, op := range []stewardosquery.Operator{stewardosquery.OpGreater, stewardosquery.OpLess} {
+		question, got := ask(stewardosquery.Filter{Column: "version", Op: op, Value: "2.10"})
+		require.Equal(t, stewardosquery.DeviceAnswered, got.Outcome, got.Reason)
+		version := slices.Index(all.Rows.Columns, "version")
+		want, notCompared := [][]string{}, 0
+		for _, cells := range all.Rows.Rows {
+			switch {
+			case question.Match(map[string]string{"version": cells[version]}):
+				want = append(want, cells)
+			case strings.Trim(cells[version], "0123456789.") != "" || cells[version] == "":
+				notCompared++
+			}
+		}
+		assert.Equal(t, all.Rows.Columns, got.Rows.Columns)
+		assert.ElementsMatch(t, want, got.Rows.Rows, op)
+		assert.Equal(t, notCompared, got.NotCompared, op)
+		t.Logf("%s: %d rows, %d not compared", op, len(got.Rows.Rows), got.NotCompared)
 	}
 }
 
