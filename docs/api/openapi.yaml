@@ -6182,7 +6182,9 @@ paths:
           schema: {type: string}
         - name: attention
           in: query
-          description: Only triggers with this marker; any matches a trigger with at least one
+          description: >-
+            Only triggers with this marker; any matches a trigger with at least one, and one with a
+            pinned_publication whose verifies is false
           schema: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run, any]}
         - name: tags
           in: query
