@@ -208,6 +208,7 @@ func TestPublicationState_WithoutNamesHidesRevocation(t *testing.T) {
 // workflow: a name with more versions, none of the checked ones verifying, is not named,
 // and no older version is verified.
 func TestUnpublishedCalls_ChecksTheNewestVersionsOnly(t *testing.T) {
+	t.Parallel()
 	w := newBindingWorld(t)
 	for i := 0; i < MaxCheckedCallVersions; i++ {
 		w.put(t, "few", fmt.Sprintf("1.%d.0", i), "")
