@@ -41,6 +41,7 @@ const (
 // permissionAssurance and removes it on cleanup.
 func middlewarerequirepermissionCharRegister(t *testing.T, permissionID string, req Requirement) {
 	t.Helper()
+	requireSequential(t)
 	permissionAssurance[permissionID] = req
 	t.Cleanup(func() { delete(permissionAssurance, permissionID) })
 }

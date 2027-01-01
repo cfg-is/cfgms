@@ -85,6 +85,7 @@ func TestLauncherRolloutGitSource_DeclarationReachesGitTenantSteward(t *testing.
 		"stewards/" + gitSourceSteward + ".yaml":             doc,
 		tenantKey.Namespace + "/" + tenantKey.Name + ".yaml": doc,
 	})
+	controllerapi.RequireSequential(t)
 	testutil.InstallLocalGitHTTPS(t, map[string]string{gitSourceRepoURL: repo})
 
 	ctrl := startFlowController(t)
