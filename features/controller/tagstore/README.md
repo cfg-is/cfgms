@@ -6,7 +6,7 @@ Package `tagstore` provides a durable controller-side tag store keyed by steward
 
 Tags are controller-owned metadata assigned to stewards by operators. They are:
 
-- **Controller-owned, not steward-reported.** The controller replaces a steward's DNA wholesale on every DNA refresh cycle (see `controller_service.go:SyncDNA`). Any tag written into `DNA.Attributes` would be clobbered on the next cycle. This store is the clobber-proof source of truth.
+- **Controller-owned, not steward-reported.** The controller replaces a steward's DNA wholesale on every DNA update (see `controller_service.go:SyncDNA`). Any tag written into `DNA.Attributes` would be clobbered by the next one. This store is the clobber-proof source of truth.
 - **Durable across restarts.** Tags are persisted to a database and survive controller restarts.
 - **Selector-safe.** Tag values are validated against `^[a-z0-9][a-z0-9-]{0,63}$` (lowercase alphanumeric, optionally followed by hyphens and alphanumerics, 1–64 chars total) so they are safe to use as selector operands without escaping.
 
@@ -69,4 +69,4 @@ The store is injected into `ControllerService` via `SetTagStore(store)` after se
 
 ## Architecture
 
-Tags survive DNA refresh because this store is separate from the DNA/steward-attributes path. The invariant: **admin sets tags here; DNA refresh never touches this store.**
+Tags survive a DNA update because this store is separate from the DNA/steward-attributes path. The invariant: **admin sets tags here; a DNA update never touches this store.**

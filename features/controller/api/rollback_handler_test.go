@@ -1420,6 +1420,42 @@ func TestConfigRollback_RecordedTenantOfTheTargetCannotBeRead(t *testing.T) {
 	}
 }
 
+// An operation that is recorded for a tenant outside the caller's subtree reads as an unknown
+// one, also when the tenant of its target cannot be read: an answer of 500 would tell the
+// caller that the operation exists.
+func TestConfigRollback_OperationOutsideTheSubtreeWithUnreadableTarget(t *testing.T) {
+	const device = "device-1"
+	stack := newRollbackStack(t)
+	server := setupTestServer(t)
+	server.controllerService = stack.registry
+	server.SetRollbackManager(stack.manager)
+	stack.ownSteward(t, device, "other-tenant")
+	unreadable := unreadableStewardStore{StewardStore: newTestSQLiteStewardStore(t)}
+	server.SetStewardStore(unreadable)
+	stack.registry.SetStewardStore(unreadable)
+	key := NewEphemeralTestKey(t, server, []string{"config:rollback"}, "test-tenant", ephemeralTTL)
+	id := stack.saveOperation(t, device, "other-tenant")
+
+	for _, route := range []struct{ method, action, body string }{
+		{http.MethodGet, "status", ""},
+		{http.MethodPost, "cancel", `{"reason":"test"}`},
+	} {
+		t.Run(route.action, func(t *testing.T) {
+			answer := func(operationID string) *httptest.ResponseRecorder {
+				req := httptest.NewRequest(route.method, "/api/v1/rollback/"+operationID+"/"+route.action, strings.NewReader(route.body))
+				req.Header.Set("X-API-Key", key)
+				return serveRequest(server, req)
+			}
+			rec := answer(id)
+			require.Equal(t, http.StatusNotFound, rec.Code, rec.Body.String())
+			unknown := answer(uuid.NewString())
+			assert.Equal(t, unknown.Code, rec.Code)
+			assert.Equal(t, unknown.Body.String(), rec.Body.String())
+		})
+	}
+	stack.requireOperations(t, device, id)
+}
+
 // The rollback manager reads the tenant of the target too, after the check of the handler. When
 // that read fails the answer is 500 for a root caller as well, and no operation is started: it
 // would be recorded for a tenant that was not read.

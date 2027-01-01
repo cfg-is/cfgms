@@ -123,7 +123,23 @@ func TestRunQuestion_SaysWhichDevicesTheSelectorCouldNotDecide(t *testing.T) {
 	server.fleetQuery = peer.fleetQuery
 	got := runAnswered(t, server, run)
 	assert.Empty(t, got.Devices)
-	assert.Equal(t, []string{stewardosquery.UndecidedNote(1)}, got.Notes)
+	assert.Equal(t, []string{"Devices left out because the controller cannot read their stored DNA, so it cannot tell whether the selector matches them: 1."}, got.Notes)
+
+	run.TenantID = asMSPA
+	assert.Empty(t, runAnswered(t, server, run).Notes, "a device of another tenant is not counted")
+}
+
+// A device whose tags cannot be read has a note of its own, which names the tags.
+func TestRunQuestion_SaysThatTheTagsOfADeviceCannotBeRead(t *testing.T) {
+	server, _ := fqServer(t)
+	createTestTenant(t, server, "client-1", asMSPA)
+	server.fleetQuery = setupUnreadTagsNode(t).fleetQuery
+	run := runOf("wf-unread-tags", "uptime")
+	run.TenantID, run.Selector = "client-1", "tag:env-prod"
+
+	got := runAnswered(t, server, run)
+	assert.Empty(t, got.Devices)
+	assert.Equal(t, []string{"Devices left out because the controller cannot read their tags, so it cannot tell whether the selector matches them: 1."}, got.Notes)
 
 	run.TenantID = asMSPA
 	assert.Empty(t, runAnswered(t, server, run).Notes, "a device of another tenant is not counted")
