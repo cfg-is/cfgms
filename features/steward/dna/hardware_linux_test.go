@@ -6,12 +6,15 @@
 package dna
 
 import (
-	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/pkg/logging"
 
 	entitygraphtypes "github.com/cfgis/cfgms/pkg/entitygraph/types"
 )
@@ -21,9 +24,12 @@ import (
 // Values are host-dependent (bare metal vs guest), so only their shape is
 // asserted. It also verifies no VM inventory / running-VM count is emitted.
 func TestLinuxVirtualizationCollector(t *testing.T) {
-	col := &LinuxHardwareCollector{}
+	// Through the Collector: its first read fills the defaults for what the
+	// sources of this host cannot say.
+	c := NewCollector(logging.NewNoopLogger(), WithHardwareCollector(&LinuxHardwareCollector{}))
+	t.Cleanup(c.Stop)
 	attrs := make(map[string]string)
-	require.NoError(t, col.CollectMotherboard(context.Background(), attrs))
+	c.collectHardwareInfo(t.Context(), attrs)
 
 	// virtualization_type must be a non-empty string (at least "none").
 	vt, ok := attrs["virtualization_type"]
@@ -126,4 +132,86 @@ func TestParseProcCPUInfo_CurrentMHzDoesNotChangeHostCPUFragment(t *testing.T) {
 
 	assert.Equal(t, fastHash, slowHash,
 		"host:cpu FragmentHash must not change when only the current CPU clock changes")
+}
+
+func TestParseProcStatBootTime(t *testing.T) {
+	boot, err := parseProcStatBootTime("cpu 1 2 3\nbtime 1767225600\nprocesses 4\n")
+	require.NoError(t, err)
+	assert.Equal(t, int64(1767225600), boot.Unix())
+
+	for _, stat := range []string{"", "cpu 1 2 3\n", "btime x\n", "btime 0\n"} {
+		_, err := parseProcStatBootTime(stat)
+		assert.Error(t, err, "%q", stat)
+	}
+}
+
+func TestLinuxCollectCPU_CountsProcessors(t *testing.T) {
+	attrs := make(map[string]string)
+	require.NoError(t, (&LinuxHardwareCollector{}).CollectCPU(t.Context(), attrs))
+	assert.Equal(t, attrs["proc_cpu_count"], attrs["cpu_count"])
+}
+
+func TestLinuxCollectOSVersion(t *testing.T) {
+	dir := t.TempDir()
+	release := filepath.Join(dir, "os-release")
+	kernel := filepath.Join(dir, "osrelease")
+	require.NoError(t, os.WriteFile(release, []byte("NAME=\"Example\"\nVERSION_ID=\"2\"\n"), 0o600))
+	require.NoError(t, os.WriteFile(kernel, []byte("6.1.0\n"), 0o600))
+	col := &LinuxSoftwareCollector{}
+
+	attrs := make(map[string]string)
+	require.NoError(t, col.readOSVersion(release, kernel, attrs))
+	assert.Equal(t, map[string]string{"os_name": "Example", "os_version_id": "2", "kernel_version": "6.1.0"}, attrs)
+
+	attrs = make(map[string]string)
+	assert.Error(t, col.readOSVersion(filepath.Join(dir, "absent"), kernel, attrs))
+	assert.Equal(t, map[string]string{"kernel_version": "6.1.0"}, attrs, "what could be read is kept")
+
+	attrs = make(map[string]string)
+	require.NoError(t, col.CollectOSVersion(t.Context(), attrs))
+	assert.NotEmpty(t, attrs["kernel_version"])
+	assert.NotContains(t, attrs, "os")
+}
+
+// virtualizationSources points the virtualization detection at files and
+// commands in a temporary directory, none of which exist until the test makes them.
+func virtualizationSources(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	detect, dmi, mshv, lsmod := linuxDetectVirtCommand, linuxDMIProductPath, linuxMSHVDevicePath, linuxLsmodCommand
+	t.Cleanup(func() {
+		linuxDetectVirtCommand, linuxDMIProductPath, linuxMSHVDevicePath, linuxLsmodCommand = detect, dmi, mshv, lsmod
+	})
+	linuxDetectVirtCommand = filepath.Join(dir, "systemd-detect-virt")
+	linuxDMIProductPath = filepath.Join(dir, "product_name")
+	linuxMSHVDevicePath = filepath.Join(dir, "mshv")
+	linuxLsmodCommand = filepath.Join(dir, "lsmod")
+}
+
+func TestLinuxVirtualization_LeavesOutWhatItCannotDetermine(t *testing.T) {
+	virtualizationSources(t)
+	col := &LinuxHardwareCollector{}
+	read := func() map[string]string {
+		attrs := make(map[string]string)
+		col.collectVirtualizationInfo(t.Context(), attrs)
+		return attrs
+	}
+
+	assert.Empty(t, read(), "no source can be asked")
+
+	require.NoError(t, os.WriteFile(linuxDMIProductPath, []byte("Unlisted Product\n"), 0o600))
+	assert.Empty(t, read(), "a product name that names no hypervisor is not an answer of none")
+
+	require.NoError(t, os.WriteFile(linuxDMIProductPath, []byte("KVM\n"), 0o600))
+	assert.Equal(t, map[string]string{"virtualization_type": "kvm", "virtualization_role": "guest"}, read())
+
+	// "true" prints nothing and succeeds: a module list without mshv.
+	require.NoError(t, os.Remove(linuxDMIProductPath))
+	linuxLsmodCommand = "true"
+	assert.Equal(t, map[string]string{"hyperv_host": "false"}, read())
+
+	// "echo" prints an empty line, so the type stays unknown.
+	require.NoError(t, os.WriteFile(linuxMSHVDevicePath, nil, 0o600))
+	linuxDetectVirtCommand = "echo"
+	assert.Equal(t, map[string]string{"hyperv_host": "true"}, read())
 }
