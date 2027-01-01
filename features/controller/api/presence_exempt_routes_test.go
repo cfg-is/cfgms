@@ -202,6 +202,7 @@ func TestValidatePresenceExemptRoutes_RealRouterValid(t *testing.T) {
 }
 
 func TestValidatePresenceExemptRoutes_StaleEntryNamed(t *testing.T) {
+	requireSequential(t)
 	server := setupTestServer(t)
 	orig := permissionAssurance["script:admin"]
 	t.Cleanup(func() { permissionAssurance["script:admin"] = orig })
@@ -243,6 +244,7 @@ func TestValidatePresenceExemptRoutes_TriggerRoutesValidatedLate(t *testing.T) {
 }
 
 func TestValidatePresenceExemptRoutes_StaleTriggerEntryPanicsAtSetWorkflowHandler(t *testing.T) {
+	requireSequential(t)
 	server := setupTestServer(t)
 	orig := permissionAssurance["trigger:manage"]
 	t.Cleanup(func() { permissionAssurance["trigger:manage"] = orig })

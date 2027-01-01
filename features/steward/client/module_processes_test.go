@@ -5,7 +5,6 @@ package client
 
 import (
 	"context"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,8 +51,8 @@ func installWidget(t *testing.T, root, version, ldflags string) {
 }
 
 // newModuleProcessClient installs the real yaml_module as bundle "widget" and
-// returns a client with a real observe loader. The module answers with a
-// loopback address that accepts connections as long as its process runs.
+// returns a client with a real observe loader. The module answers with the
+// alive_addr by which testutil.ModuleProcessRuns knows its process.
 func newModuleProcessClient(t *testing.T) (*TransportClient, *factory.ModuleFactory) {
 	t.Helper()
 	root := filepath.Join(t.TempDir(), "modules")
@@ -112,26 +111,17 @@ func loaderModuleAddr(t *testing.T, loader *factory.ModuleFactory) string {
 	return addr
 }
 
-func moduleProcessRuns(addr string) bool {
-	conn, err := net.DialTimeout("tcp", addr, 30*time.Second)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
-}
-
 func TestInitializeConfigExecutor_StopsModuleProcessesOfTheReplacedExecutor(t *testing.T) {
 	c, loader := newModuleProcessClient(t)
 	observed := loaderModuleAddr(t, loader)
 	replaced := executorModuleAddr(t, c)
-	require.True(t, moduleProcessRuns(replaced))
+	require.True(t, testutil.ModuleProcessRuns(replaced))
 
 	require.NoError(t, c.InitializeConfigExecutor("tenant"))
 
-	require.Eventually(t, func() bool { return !moduleProcessRuns(replaced) }, 30*time.Second, 10*time.Millisecond)
-	assert.True(t, moduleProcessRuns(executorModuleAddr(t, c)), "the new executor starts its own")
-	assert.True(t, moduleProcessRuns(observed), "the observe loader is not replaced")
+	require.Eventually(t, func() bool { return !testutil.ModuleProcessRuns(replaced) }, 30*time.Second, 10*time.Millisecond)
+	assert.True(t, testutil.ModuleProcessRuns(executorModuleAddr(t, c)), "the new executor starts its own")
+	assert.True(t, testutil.ModuleProcessRuns(observed), "the observe loader is not replaced")
 }
 
 // initializeDuringReplacement starts a new config executor while a module
@@ -208,16 +198,16 @@ func TestDisconnect_StopsModuleProcesses(t *testing.T) {
 	defer c.configApplyMu.Unlock()
 	require.NoError(t, c.InitializeConfigExecutor("tenant"))
 	current := executorModuleAddr(t, c)
-	require.True(t, moduleProcessRuns(replaced))
+	require.True(t, testutil.ModuleProcessRuns(replaced))
 
 	// The time for the apply is over.
 	ended, cancel := context.WithCancel(context.Background())
 	cancel()
 	require.NoError(t, c.Disconnect(ended))
 
-	assert.False(t, moduleProcessRuns(replaced), "replaced executor")
-	assert.False(t, moduleProcessRuns(current), "current executor")
-	assert.False(t, moduleProcessRuns(observed), "observe loader")
+	assert.False(t, testutil.ModuleProcessRuns(replaced), "replaced executor")
+	assert.False(t, testutil.ModuleProcessRuns(current), "current executor")
+	assert.False(t, testutil.ModuleProcessRuns(observed), "observe loader")
 	_, err := loader.LoadModule("widget")
 	assert.ErrorIs(t, err, factory.ErrFactoryClosed)
 }
@@ -267,7 +257,7 @@ func TestModuleInstaller_ReplaceHoldsEveryOwner(t *testing.T) {
 	defer c.configApplyMu.Unlock()
 	require.NoError(t, c.InitializeConfigExecutor("tenant"))
 	executed := executorModuleAddr(t, c)
-	require.True(t, moduleProcessRuns(replaced))
+	require.True(t, testutil.ModuleProcessRuns(replaced))
 	installer, ok := c.newModuleInstaller(c.GetConfigExecutor()).(*install.Installer)
 	require.True(t, ok)
 	require.NotNil(t, installer.Replace)
@@ -275,14 +265,14 @@ func TestModuleInstaller_ReplaceHoldsEveryOwner(t *testing.T) {
 	swaps := 0
 	require.NoError(t, installer.Replace(context.Background(), "widget", func() error {
 		swaps++
-		assert.False(t, moduleProcessRuns(executed), "executor")
-		assert.False(t, moduleProcessRuns(replaced), "replaced executor")
-		assert.False(t, moduleProcessRuns(observed), "observe loader")
+		assert.False(t, testutil.ModuleProcessRuns(executed), "executor")
+		assert.False(t, testutil.ModuleProcessRuns(replaced), "replaced executor")
+		assert.False(t, testutil.ModuleProcessRuns(observed), "observe loader")
 		return nil
 	}))
 	assert.Equal(t, 1, swaps)
-	assert.True(t, moduleProcessRuns(executorModuleAddr(t, c)))
-	assert.True(t, moduleProcessRuns(loaderModuleAddr(t, loader)))
+	assert.True(t, testutil.ModuleProcessRuns(executorModuleAddr(t, c)))
+	assert.True(t, testutil.ModuleProcessRuns(loaderModuleAddr(t, loader)))
 }
 
 // requireBrokenWidget installs a version of widget that does not start and
@@ -320,7 +310,7 @@ func TestInitializeConfigExecutor_ReportsAModuleTheReplacedExecutorUsed(t *testi
 	c, loader := newModuleProcessClient(t)
 	replaced := executorModuleAddr(t, c)
 	require.NoError(t, c.InitializeConfigExecutor("tenant"))
-	require.Eventually(t, func() bool { return !moduleProcessRuns(replaced) }, 30*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return !testutil.ModuleProcessRuns(replaced) }, 30*time.Second, 10*time.Millisecond)
 
 	report := requireBrokenWidget(t, c, loader)
 	assert.Equal(t, "ERROR", report.Status)

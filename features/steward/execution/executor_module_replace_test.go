@@ -6,9 +6,7 @@ package execution_test
 import (
 	"context"
 	"encoding/json"
-	"net"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -22,6 +20,7 @@ import (
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
+	"github.com/cfgis/cfgms/pkg/testutil"
 )
 
 // versionConfig requires widget at version and has one resource whose desired
@@ -46,7 +45,7 @@ func requiringConfig(t *testing.T, version string, resources ...map[string]inter
 }
 
 // runningAnswer asks the running process of module for its version and the
-// address that accepts connections while it runs.
+// alive_addr by which testutil.ModuleProcessRuns knows it.
 func runningAnswer(t *testing.T, module modules.Module) (version, aliveAddr string) {
 	t.Helper()
 	state, err := module.Get(context.Background(), "res")
@@ -55,15 +54,6 @@ func runningAnswer(t *testing.T, module modules.Module) (version, aliveAddr stri
 	aliveAddr, _ = state.AsMap()["alive_addr"].(string)
 	require.NotEmpty(t, aliveAddr)
 	return version, aliveAddr
-}
-
-func processRuns(aliveAddr string) bool {
-	conn, err := net.DialTimeout("tcp", aliveAddr, 30*time.Second)
-	if err != nil {
-		return false
-	}
-	_ = conn.Close()
-	return true
 }
 
 // newReplacingExecutor is an executor whose installer replaces modules through
@@ -94,7 +84,7 @@ func TestApplyConfiguration_NewModuleVersionReplacesTheRunningProcess(t *testing
 	require.NoError(t, err)
 	version, first := runningAnswer(t, held)
 	require.Equal(t, "1.0.0", version)
-	require.True(t, processRuns(first))
+	require.True(t, testutil.ModuleProcessRuns(first))
 
 	f.publishBinary("acme-corp", "widget", "1.1.0", moduleBytes(t, "-X main.version=1.1.0"))
 	sync()
@@ -103,7 +93,7 @@ func TestApplyConfiguration_NewModuleVersionReplacesTheRunningProcess(t *testing
 	version, second := runningAnswer(t, held)
 	assert.Equal(t, "1.1.0", version, "the process that answers is the new version")
 	assert.NotEqual(t, first, second)
-	assert.False(t, processRuns(first), "the old process has ended")
+	assert.False(t, testutil.ModuleProcessRuns(first), "the old process has ended")
 
 	f.publishBinary("acme-corp", "widget", "1.2.0", moduleBytes(t, "-X main.version=1.2.0 -X main.failStart=yes"))
 	sync()
@@ -113,7 +103,7 @@ func TestApplyConfiguration_NewModuleVersionReplacesTheRunningProcess(t *testing
 	installed, err := bundle.DiscoverInstalled(f.root)
 	require.NoError(t, err)
 	assert.Equal(t, "1.2.0", installed["widget"].Bundle.Manifest.Version)
-	assert.False(t, processRuns(second), "no process of an older version is left")
+	assert.False(t, testutil.ModuleProcessRuns(second), "no process of an older version is left")
 	_, err = held.Get(context.Background(), "res")
 	assert.Error(t, err)
 
@@ -175,7 +165,7 @@ func TestApplyConfiguration_ModuleOfTheObserveLoaderThatDoesNotStartIsReported(t
 		assert.Equal(t, "ERROR", report.Modules["widget"].Status)
 		assert.Contains(t, report.Modules["widget"].Message, "does not start")
 	}
-	assert.False(t, processRuns(first))
+	assert.False(t, testutil.ModuleProcessRuns(first))
 
 	f.publishBinary("acme-corp", "widget", "1.2.0", moduleBytes(t, "-X main.version=1.2.0"))
 	assert.Equal(t, "OK", apply("1.2.0").Status)
@@ -196,7 +186,7 @@ func TestExecutorClose_StopsModuleProcessesAndStartsNone(t *testing.T) {
 	ex.Close(context.Background())
 	ex.Close(context.Background())
 
-	assert.False(t, processRuns(addr))
+	assert.False(t, testutil.ModuleProcessRuns(addr))
 	_, err = held.Get(context.Background(), "res")
 	require.ErrorIs(t, err, factory.ErrFactoryClosed)
 	_, err = execution.ExecutorFactory(ex).LoadModule("widget")

@@ -179,9 +179,11 @@ func storedDNA(t *testing.T, ctrl *flowController, stewardID string) map[string]
 }
 
 // waitStoredDNA waits until the stored DNA of the steward holds every value of want.
+// The steward can hold a send back for 60 seconds, twice when the values come with
+// two runs.
 func waitStoredDNA(t *testing.T, ctrl *flowController, s *flowSteward, what string, want map[string]string) {
 	t.Helper()
-	s.waitFor(t, what, func() bool {
+	s.waitForWithin(t, 150*time.Second, what, func() bool {
 		stored := storedDNA(t, ctrl, s.id)
 		for key, value := range want {
 			if stored[key] != value {
