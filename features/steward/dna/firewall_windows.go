@@ -38,13 +38,10 @@ func (w *WindowsNetworkCollector) FirewallProfiles(ctx context.Context) (pkgdna.
 	return windowsFirewall.Read(ctx)
 }
 
-// CollectFirewall sets windows_firewall_domain_profile,
-// windows_firewall_private_profile and windows_firewall_public_profile to
-// "enabled" or "disabled" from FirewallProfiles.
-func (w *WindowsNetworkCollector) CollectFirewall(ctx context.Context, attributes map[string]string) error {
-	profiles, err := w.FirewallProfiles(ctx)
-	setFirewallAttributes(profiles, attributes)
-	return err
+// CollectFirewall sets no attribute: the state of the firewall profiles is in the
+// host:firewall fragment only, see FirewallProfiles.
+func (w *WindowsNetworkCollector) CollectFirewall(context.Context, map[string]string) error {
+	return nil
 }
 
 // readFirewallRows enumerates MSFT_NetFirewallProfile in the ActiveStore, which

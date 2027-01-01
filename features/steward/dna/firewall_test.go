@@ -76,15 +76,6 @@ func TestFirewallProfilesFromRows(t *testing.T) {
 	}
 }
 
-func TestSetFirewallAttributes(t *testing.T) {
-	attrs := map[string]string{}
-	setFirewallAttributes(pkgdna.NewFirewallProfiles(on, off, unknown), attrs)
-	assert.Equal(t, map[string]string{
-		"windows_firewall_domain_profile":  "enabled",
-		"windows_firewall_private_profile": "disabled",
-	}, attrs)
-}
-
 func TestFirewallReader_ReadsEveryTime(t *testing.T) {
 	var reads atomic.Int32
 	r := &firewallReader{timeout: 30 * time.Second, read: func() ([]firewallRow, error) {
@@ -227,14 +218,15 @@ func TestCollect_FirewallFragmentWithOsquery(t *testing.T) {
 	assert.Equal(t, source.answers[0], firewallFragmentOf(t, dna))
 }
 
-func TestRawAttributes_FirewallProfiles(t *testing.T) {
+// The profiles are in the fragment only: the attributes neither hold nor read them.
+func TestRawAttributes_NoFirewallProfiles(t *testing.T) {
 	source := &readFirewall{answers: []pkgdna.FirewallProfiles{pkgdna.NewFirewallProfiles(on, off, unknown)}}
 	c := NewCollector(logging.NewNoopLogger(), WithNetworkCollector(source))
 	t.Cleanup(c.Stop)
-	attrs := c.RawAttributes(t.Context())
-	assert.Equal(t, "enabled", attrs["windows_firewall_domain_profile"])
-	assert.Equal(t, "disabled", attrs["windows_firewall_private_profile"])
-	assert.NotContains(t, attrs, "windows_firewall_public_profile")
+	for name := range c.RawAttributes(t.Context()) {
+		assert.NotContains(t, name, "windows_firewall")
+	}
+	assert.Zero(t, source.reads.Load())
 }
 
 // A collector with no firewall profiles, as on Linux and macOS, sends none.

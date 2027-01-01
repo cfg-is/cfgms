@@ -18,11 +18,11 @@ var (
 	liveKindNames   = []string{
 		"disks", "disk_encryption", "network_interfaces", "dns", "routes", "patches", "services",
 		"processes", "process_command_lines", "listening_ports", "open_connections", "logged_in_users", "local_users", "local_groups",
-		"startup_items", "scheduled_tasks", "drivers", "certificates", "security_products", "firewall_state",
+		"startup_items", "scheduled_tasks", "drivers", "certificates", "security_products",
 		"uptime", "battery",
 	}
 	// mixedKindNames are asked live on some platforms and read from stored DNA on others.
-	mixedKindNames = []string{"software"}
+	mixedKindNames = []string{"software", "firewall_state"}
 )
 
 // queryColumns are the columns of the rows a device returns.

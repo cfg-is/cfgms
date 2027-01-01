@@ -66,14 +66,14 @@ type StoredSource struct {
 }
 
 // StoredFacts returns the rows of one device for a stored fact kind, or for a mixed
-// kind on a platform where it is stored, keyed by the column names of the kind, and the
-// time of the DNA collection they are from. Every column
-// is present and is empty when the device reported no value.
+// kind on a platform where it is stored, keyed by the column names of the kind, and their
+// time. Every column is present and is empty when the device reported no value.
 //
 // The kind custom_properties comes from the operator tags: one row per tag, in
 // the order of the sorted tags, with the time of the last tag change, which is
 // zero when there is none. The kind software has one row for each program of its
-// fragment; SetStored says when that list is not complete. Every other kind comes
+// fragment, and firewall_state one for each profile; SetStored says when the list is
+// not complete or the state of a profile is not known. Every other kind comes
 // from one fragment of the DNA and has one row. The time is that of the fragment's envelope, else that of the
 // last DNA update, else the time the DNA was stored.
 //
@@ -97,6 +97,8 @@ func storedFacts(kind FactKind, stored StoredSource) (rows []map[string]string, 
 		return tagRows(stored.Tags), stored.TagsChangedAt, "", nil
 	case softwareKind:
 		return softwareRows(stored)
+	case firewallKind:
+		return firewallRows(stored)
 	}
 	source, ok := storedRows[known.Name]
 	if !ok {
@@ -140,6 +142,31 @@ func softwareRows(stored StoredSource) ([]map[string]string, time.Time, string, 
 		notAll = "the list is not complete: some entries could not be read"
 	}
 	return rows, observedTime(stored, pkgdna.SoftwareFragmentKind), notAll, nil
+}
+
+// firewallRows returns one row for each profile of the host:firewall fragment.
+func firewallRows(stored StoredSource) ([]map[string]string, time.Time, string, error) {
+	fragment := findFragment(stored.DNA, pkgdna.FirewallFragmentKind)
+	if fragment == nil {
+		return nil, time.Time{}, "", ErrNoStoredFact
+	}
+	profiles, err := pkgdna.DecodeFirewallProfiles(fragment.GetCanonicalBytes())
+	if err != nil {
+		return nil, time.Time{}, "", fmt.Errorf("osquery: fragment %s: %w", pkgdna.FirewallFragmentKind, err)
+	}
+	rows := make([]map[string]string, len(profiles))
+	var unknown []string
+	for i, profile := range profiles {
+		rows[i] = map[string]string{"name": profile.Name, "state": profile.State}
+		if profile.State == pkgdna.FirewallUnknown {
+			unknown = append(unknown, profile.Name)
+		}
+	}
+	var notAll string
+	if len(unknown) > 0 {
+		notAll = "the device could not read the state of these firewall profiles: " + strings.Join(unknown, ", ")
+	}
+	return rows, observedTime(stored, pkgdna.FirewallFragmentKind), notAll, nil
 }
 
 func findFragment(dna *common.DNA, id string) *common.Fragment {

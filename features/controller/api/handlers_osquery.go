@@ -302,6 +302,7 @@ var (
 	errRawNotAllowed          = errors.New("your roles do not allow raw queries for these devices")
 	errQuestionUnavailable    = errors.New("the source of this kind of fact is not available on this controller")
 	errQuestionBusy           = errors.New("too many questions are running")
+	errOwnRawQueriesRunning   = errors.New("the account runs all the raw queries it may run at one time")
 	errQuestionNotAudited     = errors.New("the audit record of the question could not be stored")
 )
 
@@ -505,15 +506,9 @@ func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 	if prepared.asks && s.osqueryDispatcher == nil || prepared.reads && s.controllerService == nil {
 		return nil, errQuestionUnavailable
 	}
-	var release func()
-	var ok bool
-	if q.raw != nil {
-		release, ok = s.takeRawPlaces(q.asker.accountID)
-	} else {
-		release, ok = s.takeQuestionPlaces(prepared.asks, prepared.reads)
-	}
-	if !ok {
-		return nil, errQuestionBusy
+	release, err := s.takePlaces(q, prepared)
+	if err != nil {
+		return nil, err
 	}
 	kept := false
 	defer func() {
@@ -521,7 +516,7 @@ func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 			release()
 		}
 	}()
-	prepared, err := checkQuestion(q, prepared, devices, grants)
+	prepared, err = checkQuestion(q, prepared, devices, grants)
 	if err != nil {
 		return nil, err
 	}
@@ -587,22 +582,39 @@ func (s *Server) runQuestion(ctx context.Context, prepared *preparedQuestion,
 	return append(s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget), read...)
 }
 
+// takePlaces takes the places of a question, all or none. The error is
+// errOwnRawQueriesRunning when the account itself runs all the raw queries that it may, else
+// errQuestionBusy.
+func (s *Server) takePlaces(q fleetQuestion, prepared *preparedQuestion) (release func(), err error) {
+	if q.raw != nil {
+		return s.takeRawPlaces(q.asker.accountID)
+	}
+	release, ok := s.takeQuestionPlaces(prepared.asks, prepared.reads)
+	if !ok {
+		return nil, errQuestionBusy
+	}
+	return release, nil
+}
+
 // takeRawPlaces takes one of the few places for raw queries and one of the live places,
 // both or none. release gives both back.
-func (s *Server) takeRawPlaces(accountID string) (release func(), ok bool) {
-	releaseRaw, ok := s.rawQuestions.Take(accountID)
-	if !ok {
-		return nil, false
+func (s *Server) takeRawPlaces(accountID string) (release func(), err error) {
+	releaseRaw, err := s.rawQuestions.Take(accountID)
+	if errors.Is(err, stewardosquery.ErrRawPlacesOfAccountTaken) {
+		return nil, errOwnRawQueriesRunning
+	}
+	if err != nil {
+		return nil, errQuestionBusy
 	}
 	releaseLive, ok := takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions)
 	if !ok {
 		releaseRaw()
-		return nil, false
+		return nil, errQuestionBusy
 	}
 	return func() {
 		releaseLive()
 		releaseRaw()
-	}, true
+	}, nil
 }
 
 // checkKindQuestion checks the live query of a question over a fact kind for each device.
@@ -987,6 +999,10 @@ func (s *Server) writeFleetQueryError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errQuestionKindNotAllowed):
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"Your roles do not allow this kind of question for these devices", "KIND_NOT_ALLOWED")
+	case errors.Is(err, errOwnRawQueriesRunning):
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, fmt.Sprintf(
+			"You already have %d raw queries running on this controller, the most for one account; wait until one of them has ended, then try again",
+			stewardosquery.MaxRawPlacesOfAccount), "QUERY_BUSY")
 	case errors.Is(err, errQuestionBusy):
 		s.writeErrorResponse(w, http.StatusServiceUnavailable,
 			"Too many questions are running on this controller, try again in a few seconds", "QUERY_BUSY")

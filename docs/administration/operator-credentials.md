@@ -1603,7 +1603,7 @@ the source of a kind of fact:
 *stored* facts come from the DNA and tags it holds, and no device is contacted; *live* facts
 are asked of the connected devices. A *mixed* kind is live on some platforms and stored on
 others: `software` asks Linux and macOS devices and reads the DNA of Windows devices, without
-contacting them. The Windows list holds the programs installed for the whole machine only; the
+contacting them; `firewall_state` asks macOS devices and reads the DNA of Windows devices. The Windows software list holds the programs installed for the whole machine only; the
 answer says so in a note under the first line. A question needs a role whose
 [query set](#cfg-query-set--query-sets) holds the kind. See
 [Questions about the fleet](../api/rest-api.md#questions-about-the-fleet) for the rules.
@@ -1625,6 +1625,8 @@ columns.
 `cfg query raw "<sql>"` sends one `SELECT` to the connected devices. It needs a query set with
 `allow_raw`, and it may read only the tables of such sets. It takes the same `--selector`,
 `--device`, `--within` and `--json` as `cfg query <kind>`, and prints and exits in the same way.
+The columns of a device come back sorted by name, not in the order of the `SELECT`. An account can run 2 raw
+queries at the same time on one controller node; the message of one more says so.
 It does not take `--where`: write the condition in the SQL. `-` in place of the SQL reads it from
 standard input; `--within -` cannot be used with it. When the controller refuses the query, `cfg`
 prints the reason. The page `/query` offers the same choice, **By kind** or **Raw query**, to an
