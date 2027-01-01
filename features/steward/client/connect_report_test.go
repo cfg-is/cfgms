@@ -199,6 +199,8 @@ func connectInBackground(t *testing.T, c *TransportClient) {
 // The steward's own connection to an address that never answers is reported to
 // the controller over HTTPS with the steward's certificate.
 func TestConnectReport_AddressThatNeverAnswers(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	s := newReportServer(t)
 	silent, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.NoError(t, err)

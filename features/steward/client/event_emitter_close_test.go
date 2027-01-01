@@ -73,12 +73,15 @@ func requireGivenUp(t *testing.T, emitter *client.EventEmitter, log *logging.Cap
 }
 
 func TestEventEmitter_Close_ControllerDoesNotAnswer_GivesUpAndCountsTheEntries(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	for name, message := range map[string]string{
 		"acknowledgement": "short",
 		// More than the stream takes while the controller reads nothing.
 		"blocked send": strings.Repeat("x", 256*1024),
 	} {
 		t.Run(name, func(t *testing.T) {
+			t.Parallel()
 			env := newEmitterTestEnv(t)
 			env.srv.silent.Store(true)
 			emitter, log, took := closeStarted(t, endedContext(), env.client, func(e *client.EventEmitter) {
@@ -134,6 +137,8 @@ func TestEventEmitter_Close_TheStreamBreaksWhileItDrains_CountsEachEntryOnce(t *
 }
 
 func TestEventEmitter_Close_WhileTheStreamIsBeingOpened(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = lis.Close() }) // It accepts no connection, so no handshake ends.

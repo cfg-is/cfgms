@@ -985,7 +985,7 @@ A failure after this request stored the version (moving `latest` or reading the 
 
 ### Script Version Permissions
 
-Each script version carries a permission list: existing permission ids from the RBAC registry (API actions and steward actions); it adds no new permissions. A run reaches the API only through the steward relay, and the relay serves exactly the run's scope, decided from the pinned versions' lists each time its command is dispatched: a library script runs only as a workflow script step, which gets (script version items ∩ workflow version items) ∪ the script basic set, so the workflow version's list must carry the script's items; a queue entry that is not a workflow step (only one stored by a controller before the upgrade) gets the script basic set, and an unpinned one no scope. A workflow a script starts through the relay carries the origin of the run whose grant it serves and stops when that origin is revoked. There is no never list for a run: the person who set a list held every item on it, with a presence tap, so the relay does not refuse a listed item for an assurance floor or a tenant's presence override. An unknown id is dropped and anything not listed is `403`. The relay serves a run only while its origin is live (the person, key, trigger or automation grant that started it; see [When a run's access ends](../architecture/controller-operating-model.md#script-api-relay)): every call after a revocation is `403`, and a call whose origin cannot be checked is `503`.
+Each script version carries a permission list: existing permission ids from the RBAC registry (API actions and steward actions); it adds no new permissions. A run reaches the API only through the steward relay, and the relay serves exactly the run's scope, decided from the pinned versions' lists each time its command is dispatched: a library script runs only as a workflow script step, which gets (script version items ∩ workflow version items) ∪ the script basic set, so the workflow version's list must carry the script's items; a queue entry that is not a workflow step (only one stored by a controller before the upgrade) gets the script basic set, and an unpinned one no scope. A workflow a script starts through the relay carries the origin of the run whose grant it serves and stops when that origin is revoked. There is no never list for a run: each item on a list was added by a signed-in account, a person's or an agent's, that held it and gave a presence tap for that edit, so the relay does not refuse a listed item for an assurance floor or a tenant's presence override. An edit is checked for what it adds only, so a later editor may keep an item without holding it, and the account recorded as the last to set the list need not hold all of it. An unknown id is dropped and anything not listed is `403`. The relay serves a run only while its origin is live (the person, key, trigger or automation grant that started it; see [When a run's access ends](../architecture/controller-operating-model.md#script-api-relay)): every call after a revocation is `403`, and a call whose origin cannot be checked is `503`.
 
 The effective list of a version is the person-set items, when a record exists and is bound to the version's current approval hash, together with the script basic set. Otherwise it is the basic set alone and the state is `received`: the version came from git sync, share-down or import, was never edited, or changed after its list was set. The basic set holds no API permission today, because running a script on the endpoint needs none. The record is stored per version in the owner tenant's config store; only the `PUT` route writes it. Library sync, share-down and import never do, and a git sync binding may not name the `content-permissions-` namespaces. A stored entry the route did not write (another source, or a key that is not exactly the version's) is not a person-set list: the version reads as `received` and the controller logs a warning. A record the route wrote that cannot be decoded fails closed: `GET` answers `500` `INTERNAL_ERROR`, a person's run of that version is refused, and a queued run of it ends `not_delivered` when it is dispatched.
 
@@ -1161,7 +1161,7 @@ Permission `steward:rotate-credentials`, **AssuranceStrong**. Revokes the certif
 
 Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending_id": "..."}`. The pending registration must be in the steward's tenant, have `clone_of` equal to `{id}`, and be `pending`; otherwise `404` (a pending ID from another tenant or without `clone_of` is indistinguishable from an unknown one) or `409` (not pending). The steward record is rebound to the queued machine's device identity (`409` `DEVICE_ID_CONFLICT` if another live steward in the tenant holds it; nothing changes), its provenance baseline is cleared, the queued entry is pointed at the original steward ID, the certificates of that ID are revoked ([below](#revoking-a-stewards-certificates)), and the entry is approved. The queued machine claims under the original steward ID. Returns `{"id", "pending_id", "status", "next_step"}` with the three certificate fields. Audit event `steward_identity_moved` (high). A [repair](../architecture/controller-operating-model.md#restore-repair-and-ban) is the only other way a steward's device identity changes.
 
-The entry is approved also when the revocation fails. With the entry approved, the identity is moved, and the answer reports the failed revocation: `409` `STEWARD_CERTIFICATES_NOT_FOUND` when the current certificate is not known, otherwise `500`. `credentials/rotate` then finishes the revocation; after the `409`, run it when the previous machine has connected again, because that connection records its certificate. When the queued entry cannot be pointed at the original steward ID or cannot be approved (`409` `PENDING_CONFLICT` or `500`), the controller binds the record to the previous device again, and the identity is not moved unless that fails too. In the first case no certificate is revoked; in the second, certificates that were revoked stay revoked. The message says whether the identity was moved back, whether the revocation ran and succeeded, and what could not be undone. Read the queued copies again, and repeat the move when the entry is still `pending`. When the message says that the queued entry still names this steward, deny the entry at once and register the machine again instead. A repeat would be taken as the link of a locked copy while the entry is `pending`, and is refused with `409` `PENDING_NOT_PENDING` when another request has approved it. When the deny answers `409`, the machine may have claimed the entry and received a certificate: call `credentials/rotate`.
+The entry is approved also when the revocation fails. With the entry approved, the identity is moved, and the answer reports the failed revocation: `409` `STEWARD_CERTIFICATES_NOT_FOUND` when the current certificate is not known, otherwise `500`. `credentials/rotate` then finishes the revocation; after the `409`, run it when the previous machine has connected again, because that connection records its certificate. When the queued entry cannot be pointed at the original steward ID or cannot be approved (`409` `PENDING_CONFLICT` or `500`), the controller binds the record to the previous device again, and the identity is not moved unless that fails too. In the first case no certificate is revoked; in the second, certificates that were revoked stay revoked. The message says whether the identity was moved back, whether the revocation ran and succeeded, and what could not be undone. Repeat the move only when `GET /api/v1/registration/pending` lists the entry with a `steward_id` other than `{id}`. Otherwise deny the entry and call `credentials/rotate`; the steps are in the [runbook](../runbooks/steward-identity-clone.md#move).
 
 **Link of a locked copy.** When the queued entry belongs to a copy that was admitted locked, the request links the copy back to `{id}`: it revokes the certificates of the copy and then those of `{id}`, and `status` is `linked`. The certificate fields of the answer are those of `{id}`. A failed revocation of either stops the link at that step, and the request can be repeated. When the current certificate of `{id}` is not known, the link stops before it changes the copy. A repeated request that has only its last step left revokes nothing; its answer has empty lists and no `current_certificate`.
 
@@ -1570,7 +1570,7 @@ name there in a raw query.
 
 ```json
 {"data": {"kinds": [{"name": "uptime", "description": "Time since the device started.", "source": "live",
-                     "columns": [{"name": "days", "description": "whole days"}],
+                     "columns": [{"name": "days", "description": "whole days", "order": "number"}],
                      "platforms": ["darwin", "linux", "windows"]}],
           "operators": ["equals", "not_equals", "contains", "starts_with", "greater", "less"],
           "raw": true,
@@ -1579,7 +1579,8 @@ name there in a raw query.
  "timestamp": "2026-12-30T14:03:05Z"}
 ```
 
-`platforms` of a kind is present for a live and a mixed kind.
+`platforms` of a kind is present for a live and a mixed kind. `order` of a column is `number` or
+`version`, and is absent for a column of texts, which the operators `greater` and `less` do not take.
 
 | Kind | Source | Linux and macOS | Windows |
 |------|--------|-----------------|---------|
@@ -1626,12 +1627,21 @@ The body has at most 1 MiB and no other field. Deregistered and revoked stewards
 |----------|-------------------|
 | `equals`, `not_equals` | The column is, or is not, the value |
 | `contains`, `starts_with` | The column contains, or starts with, the value |
-| `greater`, `less` | Both are numbers and compare so as 64-bit floating point |
+| `greater`, `less` | The column has the `order` `number` and both are numbers, compared as 64-bit floating point; or the `order` `version` and both are versions, compared part by part |
 
 Text operators ignore the case of ASCII letters only, and `%` and `_` stand for themselves. A
 number is an optional minus sign and digits with an optional decimal point between digits. A
 value that the device did not report is the empty text, which passes `not_equals`. A platform
 does not report every column of the stored kinds.
+
+A version is whole numbers with one dot between two of them. The numbers are compared from the left,
+and a number that one version lacks is 0: `1.10` is greater than `1.9`, `159.0.4402.78` is less
+than `160`, and `1.0` is neither greater nor less than `1`. Each number has at most 18 digits.
+
+`greater` and `less` put no other value in an order, for example the version `1:2.30-1ubuntu4`, a
+version with letters or an empty value. Such a row is not in `rows`. When no filter leaves it out, it
+counts in `not_compared` of the device, and `summary` has the sum. So a device with no rows and a
+`not_compared` above 0 can have a match. For a `partial` device the number is that of the rows that arrived.
 
 To narrow an answer, send the `device_id` values of the devices that have rows as `devices`,
 with one more filter or another kind. The controller keeps nothing between the requests.
@@ -1670,7 +1680,8 @@ tenant each device belongs to. Nothing is asked then.
   "kind": "uptime", "source": "live", "columns": ["days", "hours", "minutes", "total_seconds"],
   "asked_at": "2026-12-30T14:03:05Z",
   "summary": {"devices": 2, "with_rows": 1, "answered": 1, "partial": 0, "not_reached": 1,
-              "not_available": 0, "no_data": 0, "failed": 0, "refused": 0, "unknown_ids": 0},
+              "not_available": 0, "no_data": 0, "failed": 0, "refused": 0, "unknown_ids": 0,
+              "not_compared": 0},
   "devices": [
     {"device_id": "s-1", "hostname": "h-1", "tenant_id": "acme-corp", "outcome": "answered", "source": "live",
      "observed_at": "2026-12-30T14:03:06Z", "last_seen": "2026-12-30T14:02:00Z",
@@ -3084,7 +3095,7 @@ List devices quarantined at registration and awaiting approval. Approved, denied
 
 **Tenant scope:** a tenant-scoped caller sees the entries of its own tenant and of every descendant tenant (an MSP sees its clients' pending stewards), ordered by registration time, oldest first. A tenant outside the caller's subtree is never listed, including one whose ID merely starts with the caller's ID. An unscoped caller sees all tenants. `POST /api/v1/registration/approve-all`, `POST /api/v1/registration/approve-by-cidr` and `GET /api/v1/registration/approve-by-cidr/preview` act on the same set: the caller's tenant plus its descendants.
 
-An entry can name a steward that has a record already (a steward admitted locked, or the target of an identity move). When that steward is revoked or deregistered, `POST /api/v1/registration/{id}/approve` answers `409`, the bulk approvals and the preview leave the entry out. It can be denied, or, when it belongs to an [identity move](#post-apiv1stewardsididentitymove) that stopped part-way, completed by repeating that move. An entry approved before that gives no certificate: `GET /api/v1/registration/status/{pending_id}` answers `409` and an audit event `registration_rejected` has the reason.
+An entry can name a steward that has a record already (a steward admitted locked, or the target of an identity move). When that steward is revoked or deregistered, `POST /api/v1/registration/{id}/approve` answers `409`, the bulk approvals and the preview leave the entry out. It can be denied, or, when it belongs to the [link of a locked copy](#post-apiv1stewardsididentitymove) that stopped part-way, completed by repeating that request. An entry approved before that gives no certificate: `GET /api/v1/registration/status/{pending_id}` answers `409` and an audit event `registration_rejected` has the reason.
 
 Each item:
 
@@ -6002,10 +6013,11 @@ Workflow publication is a passkey ceremony over a web session. `cfg workflow pub
 
 Read-only view of the Hyper-V cluster topology derived on demand from steward DNA
 fragments. **This API is eventually consistent**: it reflects whatever `cluster:<name>`
-DNA fragments were last published by each steward's `DNARefreshLoop` ticker (default
-30 minutes, configurable via `DNARefreshInterval`). A cluster topology change — a new
-member node, a role ownership transfer — can take up to one refresh interval to appear
-in these endpoints. This is acceptable because no safety-critical behavior (no-duplicate-VM
+DNA fragments each steward last sent. A steward reads them with each convergence run
+(`steward.converge_interval`, default 30 minutes) and sends them at the end of the run when
+they changed. A cluster topology change — a new member node, a role ownership transfer —
+can take one convergence interval, plus the run and the reads after it, to appear in these
+endpoints. No safety decision may depend on them. This is acceptable because no safety-critical behavior (no-duplicate-VM
 enforcement, owner-gated lifecycle actions) depends on this registry; those operations gate
 off live PowerShell queries on every convergence tick, not off this read API.
 

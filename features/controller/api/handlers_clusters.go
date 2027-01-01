@@ -284,7 +284,8 @@ func dnaHostname(dna *commonpb.DNA) string {
 // Returns all clusters visible to the authenticated caller, derived on demand
 // from the cluster:<name> ADR-017 fragments in each steward's already-durable
 // DNA.Fragments. The result is eventually consistent — it reflects whatever
-// DNA was last published by the steward's DNARefreshLoop (default 30 min).
+// DNA each steward last sent, at the latest at the end of the convergence run
+// after a change (default 30 min).
 //
 // Tenant scoping mirrors handleListStewards: the caller's tenant from the
 // authenticated context limits which stewards' DNA is scanned. An admin mTLS

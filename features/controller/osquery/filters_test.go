@@ -4,6 +4,7 @@
 package osquery
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -92,20 +93,33 @@ func TestFilters_GoAndSQLiteAgree(t *testing.T) {
 	for _, tc := range filterCases {
 		t.Run(string(tc.op)+"/"+tc.value[:min(len(tc.value), 20)], func(t *testing.T) {
 			filter := Filter{Column: "name", Op: tc.op, Value: tc.value}
-			q, err := NewQuestion("processes", []Filter{filter})
+			kind, column := "processes", "name"
+			if filter.Op.numeric() {
+				column = "pid" // a column of numbers
+			}
+			q, err := NewQuestion(kind, []Filter{{Column: column, Op: tc.op, Value: tc.value}})
 			require.NoError(t, err)
 
 			inGo := []string{}
 			for _, cell := range filterCells {
-				if q.Match(map[string]string{"name": cell}) {
+				if matches(t, q, map[string]string{column: cell}) {
 					inGo = append(inGo, cell)
 				}
 			}
 			// The last row is NULL, which counts as the empty text.
-			if q.Match(map[string]string{}) {
+			if matches(t, q, map[string]string{}) {
 				inGo = append(inGo, "NULL")
 			}
-			assert.Equal(t, inGo, selected(t, filter.condition()))
+			order := ColumnOrder("")
+			if filter.Op.numeric() {
+				order = OrderNumber
+			}
+			fromDevice := selected(t, filter.conditionSQL(order))
+			if order == "" {
+				assert.Equal(t, inGo, fromDevice)
+			} else {
+				requireOnlyCertainFailuresLeftOut(t, q, column, append(slices.Clone(filterCells), "NULL"), fromDevice)
+			}
 
 			if tc.want != nil {
 				want := append([]string{}, tc.want...)
@@ -121,12 +135,36 @@ func TestFilters_GoAndSQLiteAgree(t *testing.T) {
 	}
 }
 
+// matches reports whether the row passes every filter of the question.
+func matches(t *testing.T, q Question, row map[string]string) bool {
+	t.Helper()
+	kind, err := q.validate()
+	require.NoError(t, err)
+	return q.judge(kind, row) == passes
+}
+
+// requireOnlyCertainFailuresLeftOut checks the cells that a device sends for a question
+// with greater or less: each one that the filter does not fail, and of the others only
+// those with another character than a digit.
+func requireOnlyCertainFailuresLeftOut(t *testing.T, q Question, column string, cells, fromDevice []string) {
+	t.Helper()
+	kind, err := LookupFactKind(q.Kind)
+	require.NoError(t, err)
+	for _, cell := range cells {
+		value := strings.TrimPrefix(cell, "NULL")
+		failed := q.judge(kind, map[string]string{column: value}) == fails
+		if sent := slices.Contains(fromDevice, cell); !failed || allDigits(value) {
+			assert.Equal(t, !failed, sent, "cell %q", cell)
+		}
+	}
+}
+
 func TestMatch_AllFiltersMustHold(t *testing.T) {
 	q, err := NewQuestion("custom_properties", []Filter{
 		{"name", OpStartsWith, "site-"}, {"name", OpContains, "ber"},
 	})
 	require.NoError(t, err)
-	assert.True(t, q.Match(map[string]string{"name": "Site-Berlin"}))
-	assert.False(t, q.Match(map[string]string{"name": "site-bonn"}))
-	assert.False(t, q.Match(map[string]string{"name": "role-berlin"}))
+	assert.True(t, matches(t, q, map[string]string{"name": "Site-Berlin"}))
+	assert.False(t, matches(t, q, map[string]string{"name": "site-bonn"}))
+	assert.False(t, matches(t, q, map[string]string{"name": "role-berlin"}))
 }

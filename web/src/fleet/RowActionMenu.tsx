@@ -450,7 +450,7 @@ function RotateCredentialsPanel({
       ) : confirming ? (
         <div className="rdecom-confirm">
           <p className="rdecom-warn">
-            Revoke every certificate issued to {stewardId} and archive its record?
+            Revoke every certificate known for {stewardId} and archive its record?
           </p>
           <div className="ract-btns">
             <button

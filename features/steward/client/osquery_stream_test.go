@@ -444,6 +444,8 @@ func installOsquery(t *testing.T, modules string, binary []byte) {
 // TestLiveQuery_StreamComesBack covers a controller that closes the stream and a
 // steward that renews its connection.
 func TestLiveQuery_StreamComesBack(t *testing.T) {
+	// It waits beside the other parallel tests of the package.
+	t.Parallel()
 	ctl := newLiveController(t)
 	streams, end := ctl.raw(t)
 	client := ctl.connect(t, "steward-1", func(context.Context, *osquerymodule.CheckedQuery) (*osquerymodule.Result, error) {

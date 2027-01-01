@@ -1101,8 +1101,8 @@ software-authenticator policy permits gives that proof, tenant-scoped accounts
 included: a root-scope operator with a passkey, the
 [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts), or a
 tenant-scoped account that holds `account:create`. The tap adds no permission. A
-tenant-scoped account creates accounts only in its own tenant and grants only
-permissions it holds itself. Without `account:create` the controller answers
+tenant-scoped account creates accounts in its own tenant and the tenants below it,
+and grants only permissions it holds itself. Without `account:create` the controller answers
 `403 INSUFFICIENT_PERMISSIONS`. [Presence-protected actions](#presence-protected-actions)
 describes the presence steps for a session opened with `--authenticator`.
 
@@ -1634,7 +1634,9 @@ account whose sets allow both, and only the SQL field when they allow raw querie
 
 `cfg query <kind>` takes exactly one of `--selector`, `--device` (repeatable) and `--within`.
 `--where "<column> <operator> <value>"` is repeatable; the value may be empty and may hold spaces, but not at its start.
-The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` and `less`.
+The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` and `less`. The last two
+take a column of numbers or versions, and compare a version part by part: `1.10` is greater than `1.9`.
+The answer says how many rows it could not compare, for example a version with letters.
 
 To narrow in steps, save an answer with `--json` and ask only the devices that had rows:
 
