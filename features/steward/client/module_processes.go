@@ -57,13 +57,16 @@ func (c *TransportClient) moduleProcessOwners() ([]*execution.Executor, ObserveM
 
 // adoptExecutor makes executor the client's config executor, keeps emitter when
 // the client has none yet, starts emitter, and stops the monitors of the executor it replaces and
-// retires it. The modules in use by that one stay in use.
+// retires it. The modules in use by that one stay in use. executor tells the fact
+// sender when module state may have changed.
 //
 // Taking over those modules waits for a module replacement of the outgoing
 // executor to end, so it never runs under c.mu. It runs before the change, so
 // that the new executor serves with the modules in use at that moment. A client
 // that was disconnected by then takes no executor: the new one is closed.
 func (c *TransportClient) adoptExecutor(executor *execution.Executor, emitter *EventEmitter) error {
+	executor.SetModuleStateObserver(c.signalModuleChanged)
+
 	var outgoing *execution.Executor
 	for swapped := false; !swapped; {
 		outgoing = c.GetConfigExecutor()

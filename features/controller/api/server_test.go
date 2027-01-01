@@ -112,14 +112,8 @@ func buildTestServer(t *testing.T, seedRoot bool) *Server {
 // buildTestServerWithConfig is buildTestServer with mutate applied to the default
 // configuration, when non-nil, before the server is built.
 func buildTestServerWithConfig(t *testing.T, seedRoot bool, mutate func(*config.Config)) *Server {
-	// Isolate secrets storage per test. initializeSecretStore() defaults to a
-	// shared os.TempDir() path, which causes file-lock contention on Windows CI.
-	setTestSecretsEnv(t)
-
-	withDefaultEmbeddedSPA(t)
-
 	// Create test configuration
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.ExternalURL = "https://localhost:8080"   // Required; DefaultConfig leaves this empty
 	cfg.Certificate.EnableCertManagement = false // Disable for testing
 	if mutate != nil {
@@ -211,11 +205,7 @@ func buildTestServerWithConfig(t *testing.T, seedRoot bool, mutate func(*config.
 //	   does as long as s.rbacService != nil — no permissions need to be loaded.
 func setupRouteTestServer(t *testing.T) *Server {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	withDefaultEmbeddedSPA(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	logger := logging.NewNoopLogger()
 
@@ -1063,12 +1053,7 @@ func TestEphemeralAPIKeys(t *testing.T) {
 // setupTestServerWithLogger creates a test server using the provided logger.
 // Use this when you need to capture log output for assertions.
 func setupTestServerWithLogger(t *testing.T, logger logging.Logger) *Server {
-	// Isolate secrets storage per test (same reason as setupTestServer).
-	setTestSecretsEnv(t)
-
-	withDefaultEmbeddedSPA(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 
 	storageManager := pkgtesting.SetupTestStorage(t)
@@ -1663,9 +1648,7 @@ func TestServer_MonitoringStubRoutesDeregistered(t *testing.T) {
 // controllerService so tests can interact with them directly.
 func setupServerWithPublisher(t *testing.T, fx *controlPlaneFixture) (*Server, *service.ConfigurationServiceV2, *service.ControllerService) {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 	logger := logging.NewNoopLogger()
 	storageManager := pkgtesting.SetupTestStorage(t)

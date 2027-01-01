@@ -38,10 +38,12 @@ const (
 	runSiteA   = "site-a"
 	runOther   = "msp-b"
 
-	probeTemplate  = "/api/v1/zz-automation-run/{run_id}/probe"
-	probePath      = "/api/v1/zz-automation-run/%s/probe"
-	runsBeginPath  = "/api/v1/automation/runs"
-	runsEndPathFmt = "/api/v1/automation/runs/%s/end"
+	probeTemplate = "/api/v1/zz-automation-run/{run_id}/probe"
+	// probeRoutePrefix starts every route the run tests add to the route table.
+	probeRoutePrefix = "/api/v1/zz-automation-run/"
+	probePath        = "/api/v1/zz-automation-run/%s/probe"
+	runsBeginPath    = "/api/v1/automation/runs"
+	runsEndPathFmt   = "/api/v1/automation/runs/%s/end"
 )
 
 type runFixture struct {
@@ -55,6 +57,34 @@ type runFixture struct {
 	tenantCtx string
 	scope     ctxkeys.TenantScope
 	runCtx    *RunBinding
+}
+
+// liveProbeFixtures counts the tests that use the probe routes, which are entries of
+// the process-wide route table. automationRoutesMu guards it.
+var liveProbeFixtures int
+
+// holdProbeRoutes keeps the probe entries in the route table for the length of the
+// test; the last holder to end removes them.
+func holdProbeRoutes(t *testing.T) {
+	t.Helper()
+	automationRoutesMu.Lock()
+	liveProbeFixtures++
+	automationRoutesMu.Unlock()
+	t.Cleanup(func() {
+		automationRoutesMu.Lock()
+		defer automationRoutesMu.Unlock()
+		liveProbeFixtures--
+		if liveProbeFixtures > 0 {
+			return
+		}
+		var kept []automationRoute
+		for _, rt := range automationRoutes {
+			if !strings.HasPrefix(rt.template, probeRoutePrefix) {
+				kept = append(kept, rt)
+			}
+		}
+		automationRoutes = kept
+	})
 }
 
 // newRunFixture builds a real server with a real tenant tree, a real grant on
@@ -82,12 +112,7 @@ func newRunFixture(t *testing.T) *runFixture {
 	f := &runFixture{srv: srv, store: store}
 	f.grant, f.cred = f.newGrant(t, runMSP)
 
-	snapshot := automationRouteTable()
-	t.Cleanup(func() {
-		automationRoutesMu.Lock()
-		automationRoutes = snapshot
-		automationRoutesMu.Unlock()
-	})
+	holdProbeRoutes(t)
 	srv.registerAutomationRoute(srv.apiRouter, http.MethodGet, "/zz-automation-run/{run_id}/probe", f.probe)
 	srv.registerAutomationRoute(srv.apiRouter, http.MethodPost, "/zz-automation-run/{run_id}/probe", f.probe)
 	return f
@@ -286,6 +311,8 @@ func TestAutomationRun_HandlerSeesRunTenantThroughEveryView(t *testing.T) {
 // [REQUIRED TEST] For every entry in the route table except begin: a request with
 // no run id, an ended or expired run, or another grant's run is refused.
 func TestAutomationRun_EveryRouteRefusesWithoutAValidRun(t *testing.T) {
+	// The route added below is in the process-wide table but only in this router.
+	requireSequential(t)
 	f := newRunFixture(t)
 
 	// A route registered through the helper with no run id in its template.

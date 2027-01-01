@@ -28,7 +28,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/rbac"
 	stwreg "github.com/cfgis/cfgms/features/steward/registration"
@@ -63,9 +62,7 @@ type refreshFixture struct {
 // and admin-approve paths); pass nil when the test never gets that far.
 func newRefreshFixture(t *testing.T, certMgr *cert.Manager) *refreshFixture {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 
 	storageManager := pkgtesting.SetupTestStorage(t)

@@ -636,7 +636,7 @@ func TestPrincipalHasCertifiedRootScope_RevokedCertFallsBackToOrdinarySession(t 
 	certManager := newSharedTestCertManager(t)
 	srv.certManager = certManager
 
-	issuedCert, err := certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+	issuedCert := issueTestClientCert(t, certManager, &cert.ClientCertConfig{
 		CommonName:   "root-operator",
 		Organization: "CFGMS",
 		ValidityDays: 1,
@@ -645,7 +645,6 @@ func TestPrincipalHasCertifiedRootScope_RevokedCertFallsBackToOrdinarySession(t 
 			cert.SetRootScopeMarker(template)
 		},
 	})
-	require.NoError(t, err)
 	require.NoError(t, certManager.Revoke(issuedCert.SerialNumber))
 
 	certBlock, _ := pem.Decode(issuedCert.CertificatePEM)

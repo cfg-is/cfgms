@@ -529,6 +529,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Epic #7423). At the end of each run the steward reads what can change on the device and sends
   its facts in one message when one changed; before, with the default intervals, a change could wait up
   to 90 minutes for a separate DNA refresh.
+  A change that a module monitor reports is normally sent within seconds. These sends and the
+  sends of scheduled runs are together at most one a minute and 20 an hour; a run whose last send is 30
+  minutes old is not held back.
   Processor, memory and BIOS facts and the boot time are read after each start and once a day. A
   steward with a `converge_interval` above 30 minutes reads its facts as often as it converges.
   `cpu_count` is the number of processors of the system, no longer of the steward's process.
@@ -718,6 +721,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
   later entries were not on disk. A start now uses one file of each log, where it could
   use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
+- A controller on PostgreSQL stores an audit entry that holds a client address (Epic #6542), so it
+  answers questions to the fleet; it refused them with `503` and `AUDIT_UNAVAILABLE`. An entry without
+  changes that is read from PostgreSQL passes the integrity check. The address of an entry is stored
+  in one spelling: that of RFC 5952, IPv4 for an IPv4-mapped address, and without a zone. A text that
+  is no address, or has a zone, is in the details as `ip_address_text`.
 - A Windows device without `wmic` collects its logical drives under the names of a device with
   `wmic` (`logical_drive_<letter>_*`), with the drive type and `logical_drive_count` (Issue #7424).
   The names `ps_drive_<letter>_*`, which held the size as the file system, are gone. On a device with
@@ -986,6 +994,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DNA are right after a full DNA sync (Epic #6542): the time the sync arrived, which a reconnect or a
   status change does not move. `collected_at` was missing then. A record stored before the upgrade
   gets its time with the next DNA update of the device.
+- `greater` and `less` in a question about the fleet compare versions part by part (Epic #6542): 1.10
+  is greater than 1.9, and 159.0.4402.78 is less than 160. They take only columns of numbers or
+  versions. The answer, `cfg query` and the web page say for each device how many rows could not be
+  compared, for example a package version with letters.
 - The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
   the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - While the DNA of one steward is written to the durable store, a controller node goes on recording

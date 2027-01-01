@@ -105,13 +105,12 @@ func revokeOrphanedCredential(t *testing.T, server *Server, principal *Principal
 // actions read from (Issue #3725 [REQUIRED TEST]: containment never touches these).
 func signTestCertificateOutsideEnrolmentFlow(t *testing.T, server *Server, commonName string) *cert.Certificate {
 	t.Helper()
-	issued, err := server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, server.certManager, &cert.ClientCertConfig{
 		CommonName:   commonName,
 		Organization: "CFGMS",
 		ClientID:     commonName,
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 	return issued
 }
 

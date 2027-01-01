@@ -51,10 +51,7 @@ type serverlifecycleCharOpts struct {
 //duplication:justified features/controller/api/server_test.go -- buildTestServer and setupTestServerWithLogger fix every New argument, and the cases here need to vary the config, logger and health dependencies
 func serverlifecycleCharNew(t *testing.T, o serverlifecycleCharOpts) (*Server, error) {
 	t.Helper()
-	setTestSecretsEnv(t)
-	withDefaultEmbeddedSPA(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.ExternalURL = "https://localhost:8080"
 	cfg.Certificate.EnableCertManagement = false
 	if o.mutateCfg != nil {
@@ -190,9 +187,7 @@ func TestServerlifecycleChar_New_HealthDetailHandler(t *testing.T) {
 }
 
 func TestServerlifecycleChar_New_HealthDetailHandlerNeedsAllThree(t *testing.T) {
-	setTestSecretsEnv(t)
-	withDefaultEmbeddedSPA(t)
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.ExternalURL = "https://localhost:8080"
 	collector := health.NewCollector(nil, nil, nil, nil)
 	alerts := health.NewAlertManager([]health.Threshold{}, health.SMTPConfig{})

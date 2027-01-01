@@ -51,7 +51,7 @@ func askTables(t *testing.T, platform, kind string, filters []Filter, setup ...s
 	}
 	require.NoError(t, rows.Err())
 	var device DeviceAnswer
-	device.SetLive(answer, nil, time.Now())
+	device.SetLive(q, answer, nil, time.Now())
 	return device
 }
 

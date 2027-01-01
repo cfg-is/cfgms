@@ -20,7 +20,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/features/controller/config"
 	pkgconfig "github.com/cfgis/cfgms/pkg/config"
 	notifif "github.com/cfgis/cfgms/pkg/notification/interfaces"
 	secretsif "github.com/cfgis/cfgms/pkg/secrets/interfaces"
@@ -139,7 +138,7 @@ func TestMSPEmailSender_PersistsAcrossRestart(t *testing.T) {
 	// Restart: close both stores and reopen them from what is on disk.
 	closeFn()
 	require.NoError(t, server.secretStore.Close())
-	reopened, err := NewSecretStore(config.DefaultConfig())
+	reopened, err := NewSecretStore(server.cfg)
 	require.NoError(t, err)
 	server.secretStore = reopened
 
@@ -312,6 +311,7 @@ func TestMSPEmailSender_PortAllowListIsAVariable(t *testing.T) {
 	s := testMSPSender()
 	s.Port = 2525
 	require.Error(t, ValidateMSPEmailSender(s, testMSPPassword))
+	requireSequential(t)
 	orig := mspEmailAllowedPorts
 	mspEmailAllowedPorts = []int{2525}
 	t.Cleanup(func() { mspEmailAllowedPorts = orig })
@@ -323,6 +323,7 @@ func TestBuildMSPEmailNotifier_GuardRefusesLoopbackAndNilWithoutPassword(t *test
 	smtp := newEmailTestSMTPServer(t)
 	server, st := newMSPEmailTestServer(t)
 
+	requireSequential(t)
 	orig := mspEmailAllowedPorts
 	mspEmailAllowedPorts = []int{smtp.Port}
 	t.Cleanup(func() { mspEmailAllowedPorts = orig })

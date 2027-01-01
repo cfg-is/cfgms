@@ -377,11 +377,10 @@ func (f *runWorkflowFixture) operatorSigner(t *testing.T, accountID string) *run
 		require.NoError(t, f.srv.persistAccount(ctx, acct, "test"))
 		f.srv.cacheAccount(acct)
 	}
-	issued, err := f.srv.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "run-operator", ValidityDays: 1, KeySize: 2048, ClientID: "run-operator",
+	issued := issueTestOperatorCert(t, f.srv.certManager, &cert.ClientCertConfig{
+		CommonName: "run-operator", ValidityDays: 1, ClientID: "run-operator",
 		TemplateModifier: boundSigningMarker(accountID),
 	})
-	require.NoError(t, err)
 	signer, err := configsignature.NewSigner(&configsignature.SignerConfig{
 		PrivateKeyPEM: issued.PrivateKeyPEM, CertificatePEM: issued.CertificatePEM,
 	})

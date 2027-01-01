@@ -62,6 +62,8 @@ Name the devices with exactly one of:
 
 --where ` + whereForm + ` keeps the rows that match and is repeatable. The operators are
 ` + queryOperators + `.
+greater and less take a column of numbers or versions, and compare versions part by part
+(1.10 is greater than 1.9).
 
 The first line is the summary of the answer. One table holds the rows of all devices,
 with the age of the facts of each device. The blocks after it list the devices that
@@ -165,6 +167,9 @@ func printQueryKinds(out io.Writer, kinds *FleetKinds) error {
 			columns := make([]string, len(k.Columns))
 			for i, c := range k.Columns {
 				columns[i] = c.Name
+				if c.Order != "" {
+					columns[i] += " (" + c.Order + ")"
+				}
 			}
 			platforms := "-"
 			if len(k.Platforms) > 0 {
@@ -502,6 +507,23 @@ func cellText(s, empty string) string {
 	return escapeControl(s)
 }
 
+// notComparedText says how many rows of a device greater or less could not compare.
+func notComparedText(n int) string {
+	return countOf(n, "row", "rows") + " could not be compared"
+}
+
+// notComparedLine is the sentence of the summary about the rows that were not compared.
+func notComparedLine(n int) string {
+	if n == 1 {
+		return notComparedText(n) + ", because its version or number is in no known order. It is not shown."
+	}
+	return notComparedText(n) + ", because their version or number is in no known order. They are not shown."
+}
+
+// groupNotCompared is the block of the answered devices that have rows and also rows that
+// were not compared.
+const groupNotCompared = "not_compared"
+
 // queryGroup is one block after the table: the devices of one outcome.
 type queryGroup struct {
 	title, outcome string
@@ -519,9 +541,22 @@ func queryGroups(askedAt time.Time) []queryGroup {
 		}
 		return reason(d) + " (facts: " + age(d) + ")"
 	}
+	// withNotCompared adds the rows of a device that were not compared to its detail.
+	withNotCompared := func(detail string, d FleetDevice) string {
+		if d.NotCompared <= 0 {
+			return detail
+		}
+		return detail + "; " + notComparedText(d.NotCompared)
+	}
 	return []queryGroup{
-		{"PARTIAL", outcomePartial, reasonAndAge},
-		{"ANSWERED, NO MATCHING ROWS", outcomeAnswered, age},
+		{"PARTIAL", outcomePartial, func(d FleetDevice) string { return withNotCompared(reasonAndAge(d), d) }},
+		{"ANSWERED, ROWS NOT COMPARED", groupNotCompared, func(d FleetDevice) string { return notComparedText(d.NotCompared) }},
+		{"ANSWERED, NO MATCHING ROWS", outcomeAnswered, func(d FleetDevice) string {
+			if d.NotCompared <= 0 {
+				return age(d)
+			}
+			return withNotCompared(age(d)+"; no matching rows", d)
+		}},
 		{"NOT REACHED", outcomeNotReached, func(d FleetDevice) string {
 			if d.Reason == "" {
 				return lastSeenText(d.LastSeen, askedAt)
@@ -535,26 +570,32 @@ func queryGroups(askedAt time.Time) []queryGroup {
 	}
 }
 
-// groupOf is the block of a device, "" for an answered device with rows: the table says
-// all about it. An outcome this command does not know is failed, as the controller
+// groupOf is the block of a device, "" for an answered device with rows and all of them
+// compared: the table says all about it. An outcome this command does not know is failed, as the controller
 // counts it.
 func groupOf(d FleetDevice) string {
 	switch d.Outcome {
 	case outcomeAnswered:
-		if len(d.Rows) > 0 {
-			return ""
+		if len(d.Rows) == 0 {
+			return outcomeAnswered
 		}
-		return outcomeAnswered
+		if d.NotCompared > 0 {
+			return groupNotCompared
+		}
+		return ""
 	case outcomePartial, outcomeNotReached, outcomeNotAvailable, outcomeNoData, outcomeRefused:
 		return d.Outcome
 	}
 	return outcomeFailed
 }
 
-// printQueryAnswer prints the summary, the notes of the controller, one table of all rows and one block for each
+// printQueryAnswer prints the summary, the rows that were not compared, the notes of the controller, one table of all rows and one block for each
 // group of devices that the table does not say all about.
 func printQueryAnswer(out io.Writer, a *FleetAnswer) error {
 	_, _ = fmt.Fprintln(out, querySummaryLine(a))
+	if n := a.Summary.NotCompared; n > 0 {
+		_, _ = fmt.Fprintln(out, notComparedLine(n))
+	}
 	for _, note := range a.Notes {
 		_, _ = fmt.Fprintln(out, escapeControl(note))
 	}
