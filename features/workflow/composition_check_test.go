@@ -4,6 +4,7 @@ package workflow
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -12,7 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // callingSteps is one step of each kind that calls another workflow, each naming child.
@@ -32,27 +32,37 @@ func callingSteps() map[string]Step {
 	}
 }
 
-// composedCheckEngine is an engine over a real execution store whose called workflows
-// resolve from a real workflow store holding child@1.0.0 in client-1, with the check the
-// controller installs. verify is the check's Publication verifier.
-func composedCheckEngine(t *testing.T, verify CalledVersionVerifier, child *VersionedWorkflow) *Engine {
+// composedCheckEngine is an engine over store whose called workflows resolve from a real
+// workflow store holding child@1.0.0 in tenant, with the check the controller installs and
+// no Publication verifier.
+func composedCheckEngine(t *testing.T, store business.WorkflowExecutionStore, tenant string, child *VersionedWorkflow) *Engine {
 	t.Helper()
-	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	cs := openTestConfigStore(t)
 	if child == nil {
 		child = &VersionedWorkflow{Workflow: Workflow{Name: "child", Steps: []Step{delayStep("child-ran", time.Millisecond)}},
 			SemanticVersion: SemanticVersion{Major: 1}}
 	}
-	require.NoError(t, NewWorkflowStore(cs, "client-1").StoreWorkflow(context.Background(), child))
-	e := newExecutionStoreEngine(t, openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db")))
+	require.NoError(t, NewWorkflowStore(cs, tenant).StoreWorkflow(context.Background(), child))
+	e := newExecutionStoreEngine(t, store)
 	e.SetWorkflowResolver(NewStoreWorkflowResolver(cs))
-	e.SetComposedWorkflowCheck(NewComposedWorkflowCheck(verify))
+	e.SetComposedWorkflowCheck(NewComposedWorkflowCheck(nil))
 	return e
 }
 
-// childRuns is every execution of child in client-1.
-func childRuns(t *testing.T, e *Engine) []*WorkflowExecution {
+// caseTenants returns a function that names a new tenant at each call. The cases of a test
+// share one execution store, so a tenant of its own is what keeps the runs of a case apart.
+func caseTenants() func() string {
+	n := 0
+	return func() string {
+		n++
+		return fmt.Sprintf("client-%d", n)
+	}
+}
+
+// childRuns is every execution of child in tenant.
+func childRuns(t *testing.T, e *Engine, tenant string) []*WorkflowExecution {
 	t.Helper()
-	all, err := e.ListExecutions(context.Background(), "client-1")
+	all, err := e.ListExecutions(context.Background(), tenant)
 	require.NoError(t, err)
 	var out []*WorkflowExecution
 	for _, ex := range all {
@@ -85,58 +95,62 @@ func relayRecord(origin business.RunOrigin) RunRecord {
 // the call at load, for every kind of call: nothing of the called workflow runs and the
 // run fails.
 func TestCalledWorkflow_RunUnderTriggerOrGrantCallsNone(t *testing.T) {
-	starts := map[string]func(e *Engine, wf Workflow) (*WorkflowExecution, error){
-		"trigger owner authority": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
-			return runEdited(e, runRecordCtx("client-1", RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorTrigger, ID: "t1"},
+	t.Parallel()
+	starts := map[string]func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error){
+		"trigger owner authority": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
+			return runEdited(e, runRecordCtx(tenant, RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorTrigger, ID: "t1"},
 				Authority: RunAuthorityOwner, Version: "1.0.0"}), wf, nil)
 		},
-		"grant authority": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
-			return runEdited(e, runRecordCtx("client-1", RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorAutomationGrant, ID: "g1"},
+		"grant authority": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
+			return runEdited(e, runRecordCtx(tenant, RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorAutomationGrant, ID: "g1"},
 				Authority: RunAuthorityGrant, Version: "1.0.0"}), wf, nil)
 		},
-		"shared version": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
-			return runEdited(e, runRecordCtx("client-1", RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorUser, ID: "u1"},
+		"shared version": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
+			return runEdited(e, runRecordCtx(tenant, RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorUser, ID: "u1"},
 				Authority: RunAuthorityCaller, Version: "1.0.0", Shared: true}), wf, nil)
 		},
-		"no record": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
-			return runEdited(e, execStoreCtx("client-1"), wf, nil)
+		"no record": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
+			return runEdited(e, execStoreCtx(tenant), wf, nil)
 		},
-		"authority not known": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
-			return runEdited(e, runRecordCtx("client-1", RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorUser, ID: "u1"},
+		"authority not known": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
+			return runEdited(e, runRecordCtx(tenant, RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorUser, ID: "u1"},
 				Authority: "someone-else", Version: "1.0.0"}), wf, nil)
 		},
-		"relay start by a trigger's run": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
-			return runEdited(e, runRecordCtx("client-1", relayRecord(business.RunOrigin{Kind: business.RunOriginTrigger,
+		"relay start by a trigger's run": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
+			return runEdited(e, runRecordCtx(tenant, relayRecord(business.RunOrigin{Kind: business.RunOriginTrigger,
 				ID: "t1", Tenant: "msp-a", Owner: "u1"})), wf, nil)
 		},
-		"relay start by a grant's run": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
-			return runEdited(e, runRecordCtx("client-1", relayRecord(business.RunOrigin{Kind: business.RunOriginGrant,
+		"relay start by a grant's run": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
+			return runEdited(e, runRecordCtx(tenant, relayRecord(business.RunOrigin{Kind: business.RunOriginGrant,
 				ID: "g1", Tenant: "msp-a"})), wf, nil)
 		},
-		"relay start with no origin": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
+		"relay start with no origin": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
 			rec := relayRecord(business.RunOrigin{})
 			rec.Origin = nil
-			return runEdited(e, runRecordCtx("client-1", rec), wf, nil)
+			return runEdited(e, runRecordCtx(tenant, rec), wf, nil)
 		},
-		"relay start with an origin not known": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
-			return runEdited(e, runRecordCtx("client-1", relayRecord(business.RunOrigin{Kind: business.RunOriginPerson})), wf, nil)
+		"relay start with an origin not known": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
+			return runEdited(e, runRecordCtx(tenant, relayRecord(business.RunOrigin{Kind: business.RunOriginPerson})), wf, nil)
 		},
-		"relay start with an origin of a kind not known": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
-			return runEdited(e, runRecordCtx("client-1", relayRecord(business.RunOrigin{Kind: "share", ID: "s1"})), wf, nil)
+		"relay start with an origin of a kind not known": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
+			return runEdited(e, runRecordCtx(tenant, relayRecord(business.RunOrigin{Kind: "share", ID: "s1"})), wf, nil)
 		},
-		"grant binding, no record": func(e *Engine, wf Workflow) (*WorkflowExecution, error) {
+		"grant binding, no record": func(e *Engine, tenant string, wf Workflow) (*WorkflowExecution, error) {
 			permitEveryStep(e)
-			return e.ExecuteRestrictedWorkflow(asEdited(execStoreCtx("client-1"), wf), wf, nil,
-				RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: "client-1"})
+			return e.ExecuteRestrictedWorkflow(asEdited(execStoreCtx(tenant), wf), wf, nil,
+				RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: tenant})
 		},
 	}
 	authorityUnknown := map[string]bool{"authority not known": true, "no record": true, "relay start with no origin": true,
 		"relay start with an origin not known": true, "relay start with an origin of a kind not known": true}
+	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	nextTenant := caseTenants()
 	for startName, start := range starts {
 		for kind, step := range callingSteps() {
 			t.Run(startName+"/"+kind, func(t *testing.T) {
-				e := composedCheckEngine(t, nil, nil)
-				exec, err := start(e, Workflow{Name: "outer", Steps: []Step{step}})
+				tenant := nextTenant()
+				e := composedCheckEngine(t, store, tenant, nil)
+				exec, err := start(e, tenant, Workflow{Name: "outer", Steps: []Step{step}})
 				require.NoError(t, err)
 				got := finishedRun(t, exec)
 				assert.Equal(t, StatusFailed, got.GetStatus(), "the call fails the run")
@@ -145,7 +159,7 @@ func TestCalledWorkflow_RunUnderTriggerOrGrantCallsNone(t *testing.T) {
 					want = ErrCalledWorkflowAuthorityUnknown
 				}
 				assert.Contains(t, got.GetError(), want.Error())
-				assert.Empty(t, childRuns(t, e), "nothing of the called workflow runs")
+				assert.Empty(t, childRuns(t, e, tenant), "nothing of the called workflow runs")
 			})
 		}
 	}
@@ -155,24 +169,28 @@ func TestCalledWorkflow_RunUnderTriggerOrGrantCallsNone(t *testing.T) {
 // started by a person or an API key, or through the relay by a person's or a key's run, runs an unpublished called workflow, for every kind
 // of call.
 func TestCalledWorkflow_PersonsOwnRunCallsAsBefore(t *testing.T) {
-	starts := map[string]context.Context{
-		"person's own run": runRecordCtx("client-1", RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorUser, ID: "u1"},
-			Authority: RunAuthorityCaller, Version: "1.0.0"}),
-		"person's run by an API key": runRecordCtx("client-1", RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorAPIKey, ID: "k1"},
-			Authority: RunAuthorityCaller, Version: "1.0.0"}),
-		"relay start by a person's run":   runRecordCtx("client-1", relayRecord(business.RunOrigin{Kind: business.RunOriginPerson, ID: "u1"})),
-		"relay start by an API key's run": runRecordCtx("client-1", relayRecord(business.RunOrigin{Kind: business.RunOriginAPIKey, ID: "k1"})),
+	t.Parallel()
+	starts := map[string]RunRecord{
+		"person's own run": {StartedBy: RunInitiator{Kind: RunInitiatorUser, ID: "u1"},
+			Authority: RunAuthorityCaller, Version: "1.0.0"},
+		"person's run by an API key": {StartedBy: RunInitiator{Kind: RunInitiatorAPIKey, ID: "k1"},
+			Authority: RunAuthorityCaller, Version: "1.0.0"},
+		"relay start by a person's run":   relayRecord(business.RunOrigin{Kind: business.RunOriginPerson, ID: "u1"}),
+		"relay start by an API key's run": relayRecord(business.RunOrigin{Kind: business.RunOriginAPIKey, ID: "k1"}),
 	}
-	for startName, ctx := range starts {
+	store := openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db"))
+	nextTenant := caseTenants()
+	for startName, record := range starts {
 		for kind, step := range callingSteps() {
 			t.Run(startName+"/"+kind, func(t *testing.T) {
-				e := composedCheckEngine(t, nil, nil)
-				exec, err := runEdited(e, ctx, Workflow{Name: "outer", Steps: []Step{step}}, nil)
+				tenant := nextTenant()
+				e := composedCheckEngine(t, store, tenant, nil)
+				exec, err := runEdited(e, runRecordCtx(tenant, record), Workflow{Name: "outer", Steps: []Step{step}}, nil)
 				require.NoError(t, err)
 				got := finishedRun(t, exec)
 				assert.Equal(t, StatusCompleted, got.GetStatus(), got.GetError())
 				require.Eventually(t, func() bool {
-					runs := childRuns(t, e)
+					runs := childRuns(t, e, tenant)
 					return len(runs) == 1 && runs[0].GetStatus() == StatusCompleted
 				}, 10*time.Second, 10*time.Millisecond, "the called workflow ran")
 			})
@@ -189,13 +207,13 @@ func TestCalledWorkflow_PublishedChildWithoutVerifierIsRefused(t *testing.T) {
 		SemanticVersion: SemanticVersion{Major: 1}, Publication: &Publication{ContentHash: "recorded"}}
 	ctx := runRecordCtx("client-1", RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorUser, ID: "u1"},
 		Authority: RunAuthorityCaller, Version: "1.0.0"})
-	e := composedCheckEngine(t, nil, published)
+	e := composedCheckEngine(t, openSQLiteExecutionStore(t, filepath.Join(t.TempDir(), "cfgms.db")), "client-1", published)
 	exec, err := runEdited(e, ctx, Workflow{Name: "outer", Steps: []Step{callingSteps()["workflow"]}}, nil)
 	require.NoError(t, err)
 	got := finishedRun(t, exec)
 	assert.Equal(t, StatusFailed, got.GetStatus())
 	assert.Contains(t, got.GetError(), ErrCalledWorkflowNotVerified.Error())
-	assert.Empty(t, childRuns(t, e))
+	assert.Empty(t, childRuns(t, e, "client-1"))
 }
 
 // TestCalledWorkflow_RelayStartedRunKeepsTheRuleAfterApproval: a run started through the
@@ -214,7 +232,7 @@ func TestCalledWorkflow_RelayStartedRunKeepsTheRuleAfterApproval(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			h := newApprovalHarness(t)
 			e := h.engine()
-			cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
+			cs := openTestConfigStore(t)
 			require.NoError(t, NewWorkflowStore(cs, approvalTestTenant).StoreWorkflow(context.Background(), &VersionedWorkflow{
 				Workflow: Workflow{Name: "child", Steps: []Step{delayStep("child-ran", time.Millisecond)}}, SemanticVersion: SemanticVersion{Major: 1}}))
 			e.SetWorkflowResolver(NewStoreWorkflowResolver(cs))

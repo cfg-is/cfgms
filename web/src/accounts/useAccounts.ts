@@ -103,6 +103,10 @@ export interface RoleInfo {
   description: string
   permissions: string[]
   tenant_id: string
+  /** The query set of the role (Issue #6542). Absent when the answer names none. */
+  query_set_id?: string
+  /** Questions one holder may ask in a minute. Absent when the answer names none. */
+  query_limit?: number
   created_at: string
   updated_at: string
 }
@@ -189,6 +193,8 @@ export function parseRoleInfo(value: unknown): RoleInfo | null {
     description: str(r.description),
     permissions: strArr(r.permissions),
     tenant_id: str(r.tenant_id),
+    ...(str(r.query_set_id) !== '' ? { query_set_id: str(r.query_set_id) } : {}),
+    ...(typeof r.query_limit === 'number' && r.query_limit > 0 ? { query_limit: r.query_limit } : {}),
     created_at: str(r.created_at),
     updated_at: str(r.updated_at),
   }
@@ -970,7 +976,7 @@ export function validateJustification(justification: string): string | null {
  * grant/revoke), throwing when the justification is unusable so no request
  * leaves the browser without one.
  */
-function mutationHeaders(justification: string, withBody: boolean): Headers {
+export function mutationHeaders(justification: string, withBody: boolean): Headers {
   const invalid = validateJustification(justification)
   if (invalid !== null) throw new Error(invalid)
   const headers = new Headers({ 'X-Justification': justification.trim() })

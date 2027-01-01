@@ -2746,13 +2746,14 @@ paths:
       summary: List the fact kinds the caller may ask about
       description: >-
         The fact kinds that the query sets of the caller's roles allow in its own tenant, and the
-        filter operators. People and agent accounts only. Requires osquery:list-catalog.
+        filter operators, and the tables it may name in a raw query there. People and agent
+        accounts only. Requires osquery:list-catalog.
       operationId: listFleetQuestionKinds
       tags:
         - Fleet
       responses:
         '200':
-          description: Fact kinds and operators
+          description: Fact kinds, operators and tables for raw queries
           content:
             application/json:
               schema:
@@ -2783,6 +2784,22 @@ paths:
                       operators:
                         type: array
                         items: {type: string, enum: [equals, not_equals, contains, starts_with, greater, less]}
+                      raw: {type: boolean, description: The query sets of the caller allow raw queries in its own tenant.}
+                      raw_tables:
+                        type: array
+                        description: Empty when raw is false.
+                        items:
+                          type: object
+                          properties:
+                            name: {type: string}
+                            platforms:
+                              type: array
+                              description: The platforms on which the table is safe.
+                              items: {type: string}
+                            columns:
+                              type: array
+                              description: The columns that a query may name on at least one of the platforms.
+                              items: {type: string}
                   timestamp: {type: string, format: date-time}
         '401':
           $ref: '#/components/responses/Unauthorized'
@@ -2886,8 +2903,56 @@ paths:
           description: A device is in a tenant the caller may not act on (STEWARD_NOT_FOUND)
         '429':
           description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
+        '500':
+          description: The roles of the account (STORE_ERROR) or the tenants of the devices (INTERNAL_ERROR) could not be read
         '503':
           description: AUDIT_UNAVAILABLE, QUERY_BUSY or SERVICE_UNAVAILABLE
+
+  /query/raw:
+    post:
+      summary: Answer a raw query about the fleet
+      description: >-
+        Takes one read-only SQL query and either a fleet selector or device ids. The query may
+        read the tables of the query sets of the caller's roles that allow raw queries, decided
+        for the tenant of each device. It is always live. People and agent accounts only. The
+        query limit of the caller's roles applies, and an audit record with the text is stored
+        before a device is asked. Requires osquery:execute with a presence tap. See the REST API
+        guide, "Questions about the fleet".
+      operationId: askFleetRawQuery
+      tags:
+        - Fleet
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sql]
+              properties:
+                sql: {type: string, minLength: 1, maxLength: 8192, description: At most 8192 bytes of UTF-8.}
+                selector: {type: string, description: Give either selector or devices.}
+                devices:
+                  type: array
+                  maxItems: 10000
+                  items: {type: string}
+      responses:
+        '200':
+          $ref: '#/paths/~1query/post/responses/200'
+        '400':
+          description: INVALID_JSON, INVALID_TARGET, INVALID_SELECTOR or QUERY_REFUSED
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          description: SCRIPT_CANNOT_ASK, CALLER_CANNOT_ASK, NO_QUERY_ROLE, CROSS_TENANT or RAW_NOT_ALLOWED
+        '404':
+          description: A device is in a tenant the caller may not act on (STEWARD_NOT_FOUND)
+        '429':
+          description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
+        '500':
+          description: The roles of the account (STORE_ERROR) or the tenants of the devices (INTERNAL_ERROR) could not be read
+        '503':
+          description: AUDIT_UNAVAILABLE, QUERY_BUSY, QUERY_NOT_CHECKED or SERVICE_UNAVAILABLE
 
   /rbac/permissions:
     get:

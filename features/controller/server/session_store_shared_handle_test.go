@@ -38,10 +38,10 @@ func sharedHandleTestSession(id string) *session.Session {
 // TestInitializeSessionStore_UsesStorageManagerStore covers choice (c): a
 // storage manager that supplies a session-token store is used as is.
 func TestInitializeSessionStore_UsesStorageManagerStore(t *testing.T) {
+	t.Parallel()
+	srv, _ := sharedServer(t, plainShape)
+	sm := srv.storageManager
 	cfg := servernewCharConfig(t)
-	sm, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
 	require.NotNil(t, sm.GetSessionTokenStore(), "the OSS bundle must supply a session-token store")
 
 	store, shared := initializeSessionStore(context.Background(), cfg, sm, logging.NewNoopLogger())
@@ -52,6 +52,7 @@ func TestInitializeSessionStore_UsesStorageManagerStore(t *testing.T) {
 // TestInitializeSessionStore_ManagerWithoutStoreOpensOwn covers choice (d): a
 // manager that supplies no session-token store leaves the existing open path.
 func TestInitializeSessionStore_ManagerWithoutStoreOpensOwn(t *testing.T) {
+	t.Parallel()
 	cfg := servernewCharConfig(t)
 	sm := interfaces.NewStorageManagerFromStores(nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	require.Nil(t, sm.GetSessionTokenStore())
@@ -70,10 +71,9 @@ func TestInitializeSessionStore_ManagerWithoutStoreOpensOwn(t *testing.T) {
 // in-memory fallback stays reachable exactly when SQLitePath is empty, even if
 // a manager supplies a store.
 func TestInitializeSessionStore_EmptyPathIgnoresManagerStore(t *testing.T) {
-	cfg := servernewCharConfig(t)
-	sm, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	t.Parallel()
+	srv, _ := sharedServer(t, plainShape)
+	sm := srv.storageManager
 
 	emptyCfg := &config.Config{Storage: &config.StorageConfig{SQLitePath: ""}}
 	store, shared := initializeSessionStore(context.Background(), emptyCfg, sm, logging.NewNoopLogger())
@@ -84,7 +84,8 @@ func TestInitializeSessionStore_EmptyPathIgnoresManagerStore(t *testing.T) {
 }
 
 func TestServerNew_SessionStoreSharesStorageManagerHandle(t *testing.T) {
-	srv := servernewCharNewServer(t, servernewCharConfig(t), logging.NewNoopLogger())
+	t.Parallel()
+	srv, _ := sharedServer(t, plainShape)
 
 	shared := srv.storageManager.GetSessionTokenStore()
 	require.NotNil(t, shared)
@@ -93,11 +94,12 @@ func TestServerNew_SessionStoreSharesStorageManagerHandle(t *testing.T) {
 }
 
 func TestServerNew_SessionsSurviveRestart(t *testing.T) {
+	t.Parallel()
 	cfg := servernewCharConfig(t)
 	ctx := context.Background()
 	hash := session.HashToken("restart-token-6672")
 
-	first, err := New(cfg, logging.NewNoopLogger())
+	first, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = first.Stop() })
 	require.NoError(t, first.sessionStore.Set(ctx, hash, sharedHandleTestSession("sess-restart-6672")))
@@ -112,6 +114,7 @@ func TestServerNew_SessionsSurviveRestart(t *testing.T) {
 }
 
 func TestServerStop_SharedSessionStoreOutlivesServerTeardownAndClosesWithStorageManager(t *testing.T) {
+	t.Parallel()
 	rec := &recordingLogger{}
 	srv := servernewCharNewServer(t, servernewCharConfig(t), rec)
 	ctx := context.Background()

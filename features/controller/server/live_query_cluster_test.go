@@ -61,6 +61,7 @@ func namedTLSPair(t *testing.T, clientName string) (serverTLS, clientTLS *tls.Co
 // TestLiveQueryClusterWiring asks node A for a steward whose query stream node B
 // holds, with each node wired the way server.New and Start wire it.
 func TestLiveQueryClusterWiring(t *testing.T) {
+	t.Parallel()
 	const stewardID = "steward-on-b"
 	ctx, cancel := context.WithTimeout(context.Background(), liveQueryWait)
 	defer cancel()
@@ -141,6 +142,7 @@ func TestLiveQueryClusterWiring(t *testing.T) {
 // The certificate of a node for its own calls is made at start and is in no store. It
 // comes with the intermediate that issued it, because the other node trusts the root.
 func TestDeliveryClientTLSConfig_OfAnImportedIntermediate(t *testing.T) {
+	t.Parallel()
 	root, err := certpkg.NewManager(&certpkg.ManagerConfig{StoragePath: t.TempDir(), CAConfig: &certpkg.CAConfig{
 		Organization: "Test Root", Country: "US", ValidityDays: 3, KeySize: 2048, PathLength: 1, PathLengthSet: true,
 	}})
