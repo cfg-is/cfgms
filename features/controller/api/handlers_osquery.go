@@ -151,7 +151,7 @@ func (s *Server) handleOsqueryQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	defer release() // after the response is written: until then its rows are in memory
 
-	stewards, err := s.fleetQuery.Search(r.Context(), filter)
+	stewards, err := s.searchFleetForAction(w, r, filter, "POST /api/v1/osquery/query")
 	if err != nil {
 		s.logger.Error("Fleet query failed during osquery dispatch",
 			"error", logging.SanitizeLogValue(err.Error()))
@@ -1396,33 +1396,34 @@ func (s *Server) fleetQueryDevices(w http.ResponseWriter, r *http.Request, targe
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
 		return nil, 0, false
 	}
-	devices, unknown, err := s.searchQuestionDevices(r.Context(), filter, ids)
+	found, err := s.searchQuestionDevices(r.Context(), filter)
 	if err != nil {
 		s.logger.Error("Fleet query failed for a question",
 			"error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve the devices", "INTERNAL_ERROR")
 		return nil, 0, false
 	}
-	if !s.authorizeFleetTargets(w, r, devices, target.route) {
+	s.reportUndecided(w, r, found.Undecided, target.route)
+	if !s.authorizeFleetTargets(w, r, found.Stewards, target.route) {
 		return nil, 0, false
 	}
-	return devices, unknown, true
+	return found.Stewards, unknownIDs(ids, found.Stewards), true
 }
 
-// searchQuestionDevices returns the reachable devices of the filter, and how many of the
-// ids, those that the question names, are none of them.
-func (s *Server) searchQuestionDevices(ctx context.Context, filter fleet.Filter, ids []string) ([]fleet.StewardResult, int, error) {
+// searchQuestionDevices returns the reachable devices that the filter matches, and those
+// that it could not decide.
+func (s *Server) searchQuestionDevices(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
 	filter.RecordedTenants = true // what a question may ask is decided for each tenant
-	found, err := s.fleetQuery.Search(ctx, filter)
+	found, err := s.fleetQuery.Resolve(ctx, filter)
 	if err != nil {
-		return nil, 0, err
+		return fleet.Selection{}, err
 	}
-	devices := fleet.OnlyReachable(found)
-	unknown := 0
-	if len(ids) > 0 {
-		unknown = max(0, len(ids)-len(devices))
-	}
-	return devices, unknown, nil
+	return fleet.Selection{Stewards: fleet.OnlyReachable(found.Stewards), Undecided: fleet.OnlyReachable(found.Undecided)}, nil
+}
+
+// unknownIDs returns how many of the ids, those that a question names, are none of devices.
+func unknownIDs(ids []string, devices []fleet.StewardResult) int {
+	return max(0, len(ids)-len(devices))
 }
 
 // A question of a run (osquery.RunAsker): no route, the same way as for a person.
@@ -1448,13 +1449,13 @@ func (s *Server) AskForRun(ctx context.Context, run stewardosquery.RunQuestion) 
 	if admitted, wait := s.countQuestion(ctx, asker); !admitted {
 		return nil, nil, &stewardosquery.QueryLimitError{Wait: wait}
 	}
-	devices, unknown, err := s.runDevices(ctx, run)
+	found, unknown, err := s.runDevices(ctx, run)
 	if err != nil {
 		return nil, nil, err
 	}
 	answer, release, err := s.answerFleetQuestion(ctx, fleetQuestion{
 		asker: asker, actorType: business.AuditUserTypeWorkflow, question: question,
-		devices: devices, unknownIDs: unknown, selector: run.Selector, started: started,
+		devices: found.Stewards, unknownIDs: unknown, selector: run.Selector, started: started,
 		origin: func(event *audit.AuditEventBuilder) {
 			event.Detail("run_id", logging.SanitizeLogValue(run.RunID)).
 				Detail("query_set_id", logging.SanitizeLogValue(run.QuerySetID))
@@ -1462,6 +1463,10 @@ func (s *Server) AskForRun(ctx context.Context, run stewardosquery.RunQuestion) 
 	})
 	if err != nil {
 		return nil, nil, runRefusal(err)
+	}
+	// A person gets these devices in a header (reportUndecided); a run has no response.
+	if undecided := len(found.Undecided); undecided > 0 {
+		answer.Notes = append(answer.Notes, stewardosquery.UndecidedNote(undecided))
 	}
 	return answer, release, nil
 }
@@ -1527,24 +1532,24 @@ func (s *Server) runTenantActive(ctx context.Context, tenantID string) error {
 
 // runDevices returns the devices of the tenant of the run that its targets name, and the
 // number of its ids that named none.
-func (s *Server) runDevices(ctx context.Context, run stewardosquery.RunQuestion) ([]fleet.StewardResult, int, error) {
+func (s *Server) runDevices(ctx context.Context, run stewardosquery.RunQuestion) (fleet.Selection, int, error) {
 	ids := slices.Compact(slices.Sorted(slices.Values(run.Devices)))
 	filter := fleet.Filter{IDs: ids}
 	if len(ids) == 0 {
 		var err error
 		if filter, err = s.runSelector(ctx, run.TenantID, run.Selector); err != nil {
-			return nil, 0, err
+			return fleet.Selection{}, 0, err
 		}
 	}
 	filter.TenantID = run.TenantID // exact: never a tenant below it
 	if s.fleetQuery == nil {
-		return nil, 0, stewardosquery.ErrQuestionUnavailable
+		return fleet.Selection{}, 0, stewardosquery.ErrQuestionUnavailable
 	}
-	devices, unknown, err := s.searchQuestionDevices(ctx, filter, ids)
+	found, err := s.searchQuestionDevices(ctx, filter)
 	if err != nil {
-		return nil, 0, fmt.Errorf("failed to resolve the devices of the run: %w", err)
+		return fleet.Selection{}, 0, fmt.Errorf("failed to resolve the devices of the run: %w", err)
 	}
-	return devices, unknown, nil
+	return found, unknownIDs(ids, found.Stewards), nil
 }
 
 // runSelector parses the selector of a run. A tenant path in it must name the tenant of

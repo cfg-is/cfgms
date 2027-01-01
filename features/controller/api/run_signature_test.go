@@ -1124,6 +1124,23 @@ func TestRunSignature_LibraryRunNeedsTheExecuteAssurance(t *testing.T) {
 	assert.Contains(t, rec.Body.String(), "step_up_required")
 }
 
+// A library-run envelope for a selector on DNA leaves out a steward whose stored DNA cannot
+// be read, and the response reports it: the person signs for the named targets only.
+func TestRunSignature_EnvelopeReportsStewardWithUnreadDNA(t *testing.T) {
+	const unread = "rw-dev-child-unread"
+	f := newRunSigFixture(t)
+	f.srv.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: []fleet.StewardData{
+		{ID: rwChildDev, TenantID: rwChildTenant, Status: "online", LastHeartbeat: time.Now(),
+			DNAAttributes: map[string]string{"os": "linux"}},
+		{ID: unread, TenantID: rwChildTenant, Status: "online", LastHeartbeat: time.Now(), DNAUnread: true},
+	}})
+	rec := f.envelopeAsIn(t, f.signerPrincipal(), "?tenant="+rwChildTenant, OperatorPayloadSignBeginRequest{Selector: "os:linux",
+		LibraryRun: &OperatorPayloadSignLibraryRun{ScriptID: rsigScriptID, Version: "1.0.0", Parameters: map[string]string{"zone": "eu"}}})
+	assert.Equal(t, []string{rwChildDev}, envelopeOf(t, rec).Targets)
+	assert.JSONEq(t, `{"count":1,"reason":"dna_unreadable","steward_ids":["`+unread+`"]}`,
+		rec.Header().Get(stewardsUndecidedHeader))
+}
+
 // A library-run envelope never names a deregistered or revoked steward of the run
 // tenant (fleet.OnlyReachable), as every other selector resolution for an action:
 // the selector all leaves them out, and naming one with id: matches nothing.

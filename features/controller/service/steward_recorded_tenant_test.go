@@ -441,8 +441,11 @@ func TestConfigurationResolution_MoveAfterTheRoleLayerRead(t *testing.T) {
 	ended := make(chan result, 1)
 	go func() { ended <- resolve() }()
 	requireHeld(t, reached, ended)
-	reached, releaseRole := p.records.holdNextRead(t) // the role layer's read
+	reached, releaseCluster := p.records.holdNextRead(t) // the cluster layer's read
 	releaseFirst()
+	requireHeld(t, reached, ended)
+	reached, releaseRole := p.records.holdNextRead(t) // the role layer's read
+	releaseCluster()
 	requireHeld(t, reached, ended)
 	p.move(t)
 	releaseRole()

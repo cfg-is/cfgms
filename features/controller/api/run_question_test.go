@@ -106,6 +106,28 @@ func TestRunQuestion_TheSameAnswerAsForAPerson(t *testing.T) {
 	assert.Zero(t, server.storedQuestions.Load())
 }
 
+// A device whose stored DNA cannot be read may match the selector: the answer says that it
+// is left out, also when no other device matches.
+func TestRunQuestion_SaysWhichDevicesTheSelectorCouldNotDecide(t *testing.T) {
+	node, peer, dataDir := setupSelectionPeerNodes(t)
+	server, _ := fqServer(t)
+	createTestTenant(t, server, "client-1", asMSPA)
+	run := runOf("wf-undecided", "uptime")
+	run.TenantID, run.Selector = "client-1", "os:windows"
+
+	server.fleetQuery = node.fleetQuery
+	assert.Empty(t, runAnswered(t, server, run).Notes, "the DNA says that the device does not match")
+
+	breakStoredDNA(t, dataDir, selectionSteward)
+	server.fleetQuery = peer.fleetQuery
+	got := runAnswered(t, server, run)
+	assert.Empty(t, got.Devices)
+	assert.Equal(t, []string{stewardosquery.UndecidedNote(1)}, got.Notes)
+
+	run.TenantID = asMSPA
+	assert.Empty(t, runAnswered(t, server, run).Notes, "a device of another tenant is not counted")
+}
+
 func TestRunQuestion_EachShippedSetWorks(t *testing.T) {
 	server, _ := fqServer(t, fqDevice("ship-a", asMSPA, "linux"))
 	fqStored(t, server, map[string]map[string]string{"ship-a": {"os": "linux"}}, nil)

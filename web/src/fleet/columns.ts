@@ -40,6 +40,8 @@ export interface Steward {
   launcher_placement_state?: string
   launcher_placement_error?: string
   dna?: StewardDNA | null
+  /** The controller cannot read the stored DNA, so dna holds no fact. */
+  dna_unreadable?: boolean
   hidden?: boolean
   tags?: string[]
   health_reasons?: HealthReason[]
@@ -185,7 +187,7 @@ export const COLUMNS: readonly ColumnDef[] = [
     defaultVisible: true,
     locked: true,
     kind: 'name',
-    value: (s) => s.dna?.hostname || s.id,
+    value: (s) => (s.dna_unreadable ? `${s.id} (DNA unreadable)` : s.dna?.hostname || s.id),
   },
   {
     key: 'company',
