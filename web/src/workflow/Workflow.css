@@ -142,6 +142,12 @@ table.tbl {
   padding: 0;
 }
 
+/* A table wider than its panel scrolls sideways in this container, so that every column can
+   be reached: .panel cuts what is outside it. */
+.wf-table-scroll {
+  overflow-x: auto;
+}
+
 /* ── Loading skeleton ──────────────────────────────────────────── */
 .skel {
   background: linear-gradient(
@@ -658,8 +664,11 @@ a.wf-btn-secondary {
 .wf-trigger-attention .pill {
   white-space: normal;
 }
+/* These two cells hold sentences: they wrap, and the other columns keep their width. */
+.tbl td.wf-trigger-status,
 .tbl td.wf-trigger-fire {
   white-space: normal;
+  min-width: 240px;
 }
 .wf-trigger-runs {
   margin: 4px 0;
