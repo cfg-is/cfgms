@@ -493,6 +493,11 @@ type TransportClient struct {
 	moduleChanged  chan struct{}
 	factSenderStop chan struct{}
 	factTiming     factTiming
+	// factSends is the history that the clients of this process share. Without one
+	// the senders of this client use ownFactSends, which is held by value so that a
+	// directly-constructed TransportClient has one too.
+	factSends    *FactSendHistory
+	ownFactSends FactSendHistory
 	// dnaCollector is the DNA collection implementation used by the fact sender.
 	// Injectable for testing; production code uses dna.NewCollector.
 	dnaCollector DNACollector
@@ -888,6 +893,10 @@ type TransportConfig struct {
 	// real dna.Collector via main.go after registration.
 	DNACollector DNACollector
 
+	// FactSends holds the sends that the limit of the fact sender counts. The clients
+	// of one steward process share it. When nil, the client counts only its own sends.
+	FactSends *FactSendHistory
+
 	// ObserveSweepN sets the Tier-2 observe sweep cadence: every Nth convergence
 	// cycle the steward publishes an EventObserveSweepRequest so the controller can
 	// push back the resolved observe-module set (Issue #3104, ADR-024 Amendment 1 §3).
@@ -1030,6 +1039,7 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		runEnded:                        make(chan time.Time, 1),
 		moduleChanged:                   make(chan struct{}, 1),
 		dnaCollector:                    cfg.DNACollector,
+		factSends:                       cfg.FactSends,
 		transportAddress:                cfg.ControllerURL,
 		controllerHTTPSBaseURL:          cfg.ControllerHTTPSBaseURL,
 		certPath:                        cfg.TLSCertPath,

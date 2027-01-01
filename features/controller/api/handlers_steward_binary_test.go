@@ -1668,13 +1668,12 @@ func newTestSteward(t *testing.T, server *Server, id, tenantID string) testStewa
 // registry does not know.
 func newUnregisteredTestSteward(t *testing.T, server *Server, id string) testSteward {
 	t.Helper()
-	issued, err := server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, server.certManager, &cert.ClientCertConfig{
 		CommonName:   id,
 		Organization: "Test CFGMS",
 		ClientID:     id,
 		ValidityDays: 365,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)
 	return testSteward{id: id, cert: x509Cert, certPEM: issued.CertificatePEM, keyPEM: issued.PrivateKeyPEM, serial: issued.SerialNumber}

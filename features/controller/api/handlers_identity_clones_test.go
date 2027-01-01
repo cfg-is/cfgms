@@ -97,8 +97,7 @@ func (e *cloneEnv) issueClientCerts(t *testing.T, stewardID string, n int) []str
 	t.Helper()
 	serials := make([]string, 0, n)
 	for i := 0; i < n; i++ {
-		c, err := e.certMgr.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
-		require.NoError(t, err)
+		c := issueTestClientCert(t, e.certMgr, &cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
 		serials = append(serials, c.SerialNumber)
 	}
 	return serials

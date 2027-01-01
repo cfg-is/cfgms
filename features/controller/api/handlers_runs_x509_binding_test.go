@@ -211,10 +211,9 @@ func TestPostRunCommand_X509FailureBodyCarriesNoDetail(t *testing.T) {
 	seedOperatorAccount(t, server, p.ID, true)
 
 	foreignCA := newTLSTestCertManager(t)
-	foreign, err := foreignCA.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "x", ValidityDays: 1, KeySize: 2048, TemplateModifier: boundSigningMarker(p.ID),
+	foreign := issueTestOperatorCert(t, foreignCA, &cert.ClientCertConfig{
+		CommonName: "x", ValidityDays: 1, TemplateModifier: boundSigningMarker(p.ID),
 	})
-	require.NoError(t, err)
 
 	revoked := signedOperatorEnvelopeFields(t, server, p.ID, []byte(bindingContent), "bash", []string{"steward-1"})
 	require.NoError(t, server.certManager.Revoke(certSerial(t, revoked)))

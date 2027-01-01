@@ -412,7 +412,7 @@ func TestWebAuthnCluster_PresenceTokenMintedOnAConsumedOnceOnB(t *testing.T) {
 	f := newClusterFixture(t)
 	a := f.join(setupTestServer(t))
 	b := f.join(setupTestServer(t))
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeAdminTestCert(t, true)
 	bindTestAdminCertOn(t, b, adminCert)
 
 	token := "cluster-presence-token"
@@ -710,7 +710,7 @@ func TestWebAuthnCluster_UnwiredNonceStoreReturns503ForEveryCeremony(t *testing.
 		withPresencePermission(t)
 		handler := wrapWithAuth(n, "test", "presence-required",
 			func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
-		adminCert := makeSelfSignedAdminCert(t)
+		adminCert := makeAdminTestCert(t, true)
 		bindTestAdminCertOn(t, n, adminCert)
 		req := requestWithTLSCert(http.MethodPost, "/api/v1/test/presence-action", adminCert)
 		req.Header.Set(presenceTokenHeader, "any-token")
