@@ -3593,7 +3593,7 @@ func (c *TransportClient) setCurrentDNAFragments(fragments []*commonpb.Fragment)
 }
 
 // setCurrentHostDNAFragments is setCurrentDNAFragments for the reads of the
-// collector: the collector only produces host fragments, so the bulk lane built by
+// collector: the collector produces no bulk fragments, so the bulk lane built by
 // the last observe sweep is left untouched instead of being wiped at every read.
 func (c *TransportClient) setCurrentHostDNAFragments(fragments []*commonpb.Fragment) {
 	c.storeDNAFragments(fragments, true)

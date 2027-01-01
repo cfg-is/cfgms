@@ -18,6 +18,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -430,4 +431,27 @@ func TestRunQuestion_NeedsAnActiveTenant(t *testing.T) {
 	_, err := server.tenantManager.SuspendTenant(ctx, asMSPA)
 	require.NoError(t, err)
 	runRefused(t, server, run, stewardosquery.ErrTenantNotActive, "suspended")
+}
+
+// TestTenantGrants_TheLogNamesTheAsker reads the log line of a tenant that cannot be
+// decided, here because the request has ended. The tenant grants nothing then.
+func TestTenantGrants_TheLogNamesTheAsker(t *testing.T) {
+	server, person := fqServer(t)
+	reach := askerOf(t, server, person).reach
+	// The running server reads its logger, so the log is read on one that is not running.
+	logger := pkgtesting.NewMockLogger(true)
+	idle := &Server{logger: logger, tenantManager: server.tenantManager}
+	ended, cancel := context.WithCancel(context.Background())
+	cancel()
+	for asker, want := range map[*queryAsker]string{
+		{accountID: "wf-log", tenantID: asMSPA, reach: reach, workflow: true}: "workflow",
+		{accountID: "account-log", tenantID: asMSPA, reach: reach}:            "account",
+	} {
+		logger.Reset()
+		grants := idle.tenantGrants(ended, asker, []fleet.StewardResult{{TenantID: qaClient}})
+		assert.Equal(t, stewardosquery.Grant{}, grants[qaClient])
+		warnings := logger.GetLogs("warn")
+		require.Len(t, warnings, 1, want)
+		assert.Equal(t, []any{"asker_type", want, "asker_id", asker.accountID}, warnings[0].Data[:4])
+	}
 }

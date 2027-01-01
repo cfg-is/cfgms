@@ -1636,7 +1636,7 @@ func TestExecutor_StartMonitors_SkipsResourceWhenMonitorFails(t *testing.T) {
 // ─── module state observer ───────────────────────────────────────────────────
 
 // startWatched starts the monitor of one resource "res1" of mod and returns the
-// executor. It must be called inside a synctest bubble, and after observer is set.
+// executor, which calls observer. It must be called inside a synctest bubble.
 func startWatched(t *testing.T, mod *monitorTestModule, observer func()) *execution.Executor {
 	t.Helper()
 	e := newMonitorExecutor(t)

@@ -23,7 +23,7 @@ const (
 
 	// defaultModuleChangeWait is the time from the first signal of a module change
 	// to its send. The targeted reconcile starts 1.5 seconds after a monitor event,
-	// so one change gives one send with its final state.
+	// so one change normally gives one send with its final state.
 	defaultModuleChangeWait = 5 * time.Second
 )
 
@@ -207,8 +207,8 @@ func (s *factSender) runDueAt(reading bool) time.Time {
 }
 
 // moduleDueAt returns when the pending module change may go out. While the offline
-// queue holds events it stays pending: each event in the queue holds all fragments,
-// and only the last state counts.
+// queue holds events it stays pending: another message with all fragments would only
+// join the queue, and only the last state counts.
 func (s *factSender) moduleDueAt() time.Time {
 	at := later(s.moduleDue, s.limit.eventAllowedAt())
 	if now := time.Now(); !now.Before(at) && s.c.hasQueuedEvents() {

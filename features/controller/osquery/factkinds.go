@@ -32,10 +32,42 @@ const (
 	FactMixed FactSource = "mixed"
 )
 
+// ColumnOrder is the order of the values of a column.
+type ColumnOrder string
+
+const (
+	// OrderNumber compares two numbers.
+	OrderNumber ColumnOrder = "number"
+	// OrderVersion compares two versions part by part (versions.go).
+	OrderVersion ColumnOrder = "version"
+)
+
+// columnOrders holds the columns with an order, by the name they have in every kind. A
+// column whose order differs between kinds is not here: see ordered.
+var columnOrders = func() map[string]ColumnOrder {
+	orders := map[string]ColumnOrder{}
+	for _, name := range []string{
+		"physical_cores", "logical_cores", "total_bytes", "module_count", "size_bytes", "memory_bytes",
+		"days", "hours", "minutes", "total_seconds", "percent_remaining", "cycle_count",
+		"pid", "parent_pid", "user_id", "group_id", "port", "local_port", "remote_port", "protocol", "mtu", "metric",
+		"login_time", "not_valid_before", "not_valid_after",
+		"encrypted", "enabled", "self_signed", "signatures_up_to_date", // 1 or 0
+	} {
+		orders[name] = OrderNumber
+	}
+	for _, name := range []string{"version", "kernel_version", "build", "bios_version"} {
+		orders[name] = OrderVersion
+	}
+	return orders
+}()
+
 // FactColumn is one column of a fact kind.
 type FactColumn struct {
 	Name        string
 	Description string
+	// Order says how greater and less compare the values of the column. Empty for a
+	// column of texts, which takes neither.
+	Order ColumnOrder
 }
 
 // LiveQuery is the SELECT of a live kind on one platform, with the tables it
@@ -129,11 +161,22 @@ func (k FactKind) clone() FactKind {
 	return k
 }
 
+// ordered gives one column of the list the order, for a name that has another order, or
+// none, in another kind.
+func ordered(name string, order ColumnOrder, list []FactColumn) []FactColumn {
+	for i := range list {
+		if list[i].Name == name {
+			list[i].Order = order
+		}
+	}
+	return list
+}
+
 // columns builds a column list from name and description pairs.
 func columns(pairs ...string) []FactColumn {
 	list := make([]FactColumn, 0, len(pairs)/2)
 	for i := 0; i+1 < len(pairs); i += 2 {
-		list = append(list, FactColumn{Name: pairs[i], Description: pairs[i+1]})
+		list = append(list, FactColumn{Name: pairs[i], Description: pairs[i+1], Order: columnOrders[pairs[i]]})
 	}
 	return list
 }
