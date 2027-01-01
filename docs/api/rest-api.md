@@ -128,10 +128,11 @@ session stays valid; a logout that is answered this way has not ended it.
 <a id="undecided-stewards"></a>
 ### Stewards a selector could not decide
 
-A fleet selector or filter such as `os:linux` is decided by the DNA of each steward. When
-the stored DNA of a steward cannot be read, and the steward does not match by what the
-controller knows of it without the DNA, it is left out of the result: it may or may not
-match. The response then has the header `X-Stewards-Undecided` with a JSON value:
+A fleet selector or filter such as `os:linux` is decided by the DNA of each steward. For a
+steward that is connected to the node that answers, this is the DNA that the node holds of
+it. For any other steward, or when the node holds none, it is the DNA stored last. "Unread DNA" means that the node needs
+the stored DNA of a steward and cannot read it. When such a steward does not match by what
+the controller knows of it without the DNA, it is left out of the result. The response then has the header `X-Stewards-Undecided` with a JSON value:
 
 ```
 X-Stewards-Undecided: {"count":2,"reason":"dna_unreadable","steward_ids":["steward-a","steward-b"]}
@@ -147,7 +148,7 @@ The header is absent when there is no such steward. It names only stewards the c
 read. A route that acts on the stewards does not name a `deregistered` or `revoked` one
 (see [Targets of an action](#action-targets)). The header can be there on a refusal too, for
 example when nothing matched. A steward in [`GET /api/v1/stewards`](#get-apiv1stewards)
-whose DNA cannot be read has `dna_unreadable: true`, so the list shows all of them, not only
+with unread DNA has `dna_unreadable: true`, so the list shows all of them, not only
 the 50 the header lists. A list without `q` or a filter parameter leaves some stewards out
 [by default](#steward-list-defaults).
 
@@ -5740,7 +5741,7 @@ The start is refused, and no rollout record is created, in these cases:
 | `503` | `FLEET_QUERY_UNAVAILABLE` | The fleet query is not configured, or the fleet query for the stewards in the tenant scope failed, so the controller cannot tell which binaries the rollout would reach. |
 | `503` | `BINARY_STORE_UNAVAILABLE` | Binary storage is not available, so no stored binary can be checked. |
 | `503` | `APPROVAL_UNAVAILABLE` | The steward binary approval store is missing, or reading a stored binary or its approval record failed. The message is `Steward binary approval status unavailable`. |
-| `409` | `NO_RING_MEMBERS` | No steward in the tenant scope is assigned to any deployment ring. Nothing would be rolled out, so the controller does not report a rollout it cannot deliver. |
+| `409` | `NO_RING_MEMBERS` | No steward in the tenant scope is known to be in a deployment ring. The message says when the ring of some stewards is unknown, because their stored DNA cannot be read. Nothing would be rolled out, so the controller does not report a rollout it cannot deliver. |
 | `500` | `RING_QUERY_ERROR` | The fleet query that counts ring members failed. |
 | `500` | `NO_RINGS` | No deployment rings are configured. |
 

@@ -79,7 +79,8 @@ step of a workflow included; see
 [Targets of an action](../api/rest-api.md#action-targets).
 
 A selector on DNA, such as `os:linux`, cannot decide a steward whose stored DNA the
-controller cannot read. Such a steward is left out, and `cfg` prints a warning to stderr:
+controller needs and cannot read. Such a steward is left out. When the answer of the
+controller reports that, `cfg` prints a warning to stderr:
 
 ```
 Warning: 2 stewards were left out because their stored DNA cannot be read: steward-a, steward-b

@@ -152,7 +152,7 @@ func registerResumeStewardInTenant(t *testing.T, srv *Server, dnaID, tenantID st
 // GetPendingPushes() results trigger TriggerConfigSync for each affected
 // steward and that the push record status is updated to completed.
 func TestLeaderResumePendingPushes(t *testing.T) {
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
+	t.Parallel()
 
 	tempDir := t.TempDir()
 	cfg := &config.Config{
@@ -167,7 +167,7 @@ func TestLeaderResumePendingPushes(t *testing.T) {
 		},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop() })
 
@@ -228,7 +228,7 @@ func TestLeaderResumePendingPushes(t *testing.T) {
 // TestLeaderResumePendingPushes_NoPendingPushes verifies that resumePendingPushes
 // is a no-op when no in_progress records exist in the push store.
 func TestLeaderResumePendingPushes_NoPendingPushes(t *testing.T) {
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
+	t.Parallel()
 
 	tempDir := t.TempDir()
 	cfg := &config.Config{
@@ -243,7 +243,7 @@ func TestLeaderResumePendingPushes_NoPendingPushes(t *testing.T) {
 		},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop() })
 
@@ -260,7 +260,7 @@ func TestLeaderResumePendingPushes_NoPendingPushes(t *testing.T) {
 // TestLeaderResumePendingPushes_BadDataMarkedFailed verifies that a push record
 // with an undecodable Data blob is marked PushStatusFailed and processing continues.
 func TestLeaderResumePendingPushes_BadDataMarkedFailed(t *testing.T) {
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
+	t.Parallel()
 
 	tempDir := t.TempDir()
 	cfg := &config.Config{
@@ -275,7 +275,7 @@ func TestLeaderResumePendingPushes_BadDataMarkedFailed(t *testing.T) {
 		},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop() })
 
@@ -314,7 +314,7 @@ func TestLeaderResumePendingPushes_BadDataMarkedFailed(t *testing.T) {
 // TestLeaderResumePendingPushes_DeliveryFailureMarkedFailed verifies that when
 // all stewards fail delivery during resume, the push record is marked PushStatusFailed.
 func TestLeaderResumePendingPushes_DeliveryFailureMarkedFailed(t *testing.T) {
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
+	t.Parallel()
 
 	tempDir := t.TempDir()
 	cfg := &config.Config{
@@ -329,7 +329,7 @@ func TestLeaderResumePendingPushes_DeliveryFailureMarkedFailed(t *testing.T) {
 		},
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop() })
 
@@ -396,9 +396,8 @@ func TestLeaderResumePendingPushes_DeliveryFailureMarkedFailed(t *testing.T) {
 // newResumeTestServer builds a server with a recording publisher for resume tests.
 func newResumeTestServer(t *testing.T) (*Server, *recordingControlPlane) {
 	t.Helper()
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
 	tempDir := t.TempDir()
-	srv, err := New(&config.Config{
+	srv, err := newOnSeededDatabases(t, &config.Config{
 		ListenAddr:  "127.0.0.1:0",
 		Certificate: &config.CertificateConfig{EnableCertManagement: false},
 		Storage: &config.StorageConfig{
@@ -409,9 +408,16 @@ func newResumeTestServer(t *testing.T) (*Server, *recordingControlPlane) {
 	}, logging.NewNoopLogger())
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = srv.Stop() })
+	return srv, recordPushesOf(t, srv)
+}
+
+// recordPushesOf gives srv a command publisher that records what it sends until the
+// test ends.
+func recordPushesOf(t *testing.T, srv *Server) *recordingControlPlane {
+	t.Helper()
 	rcp := &recordingControlPlane{}
 	srv.commandPublisher = makeRecordingPublisher(t, rcp)
-	return srv, rcp
+	return rcp
 }
 
 func resumeTestPayload(t *testing.T, configID, tenantID string) (push.StewardConfiguration, []byte) {
@@ -426,6 +432,7 @@ func resumeTestPayload(t *testing.T, configID, tenantID string) (push.StewardCon
 // stewards in two tenants, resume delivers only to the steward the record
 // was authorized for, not the whole fleet.
 func TestLeaderResumePendingPushes_DeliversOnlyToStoredTargets(t *testing.T) {
+	t.Parallel()
 	srv, rcp := newResumeTestServer(t)
 	ctx := context.Background()
 
@@ -459,6 +466,7 @@ func TestLeaderResumePendingPushes_DeliversOnlyToStoredTargets(t *testing.T) {
 // behavior: a pending record with no stored targets (including one written
 // before targets were persisted) is failed and nothing is delivered.
 func TestLeaderResumePendingPushes_NoStoredTargetsMarkedFailed(t *testing.T) {
+	t.Parallel()
 	srv, rcp := newResumeTestServer(t)
 	ctx := context.Background()
 
@@ -555,24 +563,8 @@ func (p *testNoPushStoreProvider) CreateWorkflowExecutionStore(_ map[string]inte
 // store requirement does not block startup in the OSS composite (flatfile+SQLite)
 // deployment shape, where SQLite supplies a non-nil PushStore.
 func TestPushStoreRequirement_OSSCompositeStartsCleanly(t *testing.T) {
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
-
-	tempDir := t.TempDir()
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: false,
-		},
-		Storage: &config.StorageConfig{
-			Provider:     "flatfile",
-			FlatfileRoot: tempDir + "/flatfile",
-			SQLitePath:   tempDir + "/cfgms.db",
-		},
-	}
-
-	srv, err := New(cfg, logging.NewNoopLogger())
-	require.NoError(t, err, "OSS composite (flatfile+SQLite) must satisfy push store requirements")
-	t.Cleanup(func() { _ = srv.Stop() })
+	t.Parallel()
+	srv, _ := sharedServer(t, plainShape)
 
 	assert.NotNil(t, srv.storageManager.GetPushStore(),
 		"OSS composite must supply a non-nil push store via SQLite")
@@ -590,7 +582,6 @@ func TestPushStoreRequirement_DatabaseProviderShapePassesValidation(t *testing.T
 			"(CFGMS_TEST_DB_HOST/CFGMS_TEST_DB_PASSWORD, postgres-test on 5433) - " +
 			"run 'make test-integration-setup'")
 	}
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", t.TempDir())
 
 	cfg := &config.Config{
 		ListenAddr: "127.0.0.1:0",
@@ -601,7 +592,7 @@ func TestPushStoreRequirement_DatabaseProviderShapePassesValidation(t *testing.T
 		DataDir: t.TempDir(),
 	}
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err, "database-provider shape must satisfy push store requirements")
 	t.Cleanup(func() { _ = srv.Stop() })
 

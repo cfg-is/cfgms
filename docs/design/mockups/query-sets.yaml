@@ -1,0 +1,4 @@
+file: query-sets.html
+order: 19
+status: **Reference**
+what: **Query sets** (Epic #6542) — own nav entry / `/query-sets` route beside Accounts. A list of sets (owner or Shipped, numbers of fact kinds and tables, raw queries), the fact kinds and tables of the selected set with **private** and **command lines** marks, and a form to make, change or copy a set, with a table filter and the risky tables listed apart with their reason per platform. Shipped sets are read-only. The Accounts **Roles** tab shows the set and question limit of each role and changes them with a justification. Changes need a passkey presence tap. Also conflict, delete, in use, read-only, loading, error, empty and no-permission states. Renders directly with its own **State / Theme** strip; both themes.

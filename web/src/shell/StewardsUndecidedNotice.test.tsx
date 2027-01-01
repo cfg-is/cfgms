@@ -8,12 +8,12 @@ import { apiFetch } from '../api/client.ts'
 
 const fetchMock = vi.fn<typeof fetch>()
 
-async function answer(header: string | null) {
+async function answer(header: string | null, method = 'GET') {
   fetchMock.mockResolvedValueOnce(
     new Response('{}', { status: 200, headers: header === null ? {} : { 'X-Stewards-Undecided': header } }),
   )
   await act(async () => {
-    await apiFetch('/api/v1/stewards?os=linux')
+    await apiFetch('/api/v1/stewards?os=linux', { method })
   })
 }
 
@@ -74,6 +74,30 @@ describe('StewardsUndecidedNotice', () => {
     }
     await answer(report(1, ['a']))
     expect(screen.queryByTestId('undecided-notice')).toBeNull()
+  })
+
+  it('shows the report of an action again after the same one was dismissed', async () => {
+    render(<StewardsUndecidedNotice />)
+    await answer(report(1, ['a']))
+    for (let i = 0; i < 2; i++) {
+      fireEvent.click(screen.getByTestId('undecided-dismiss-btn'))
+      await answer(report(1, ['a']))
+      expect(screen.queryByTestId('undecided-notice')).toBeNull()
+      await answer(report(1, ['a']), 'POST')
+      expect(screen.getByRole('status')).toHaveTextContent('cannot be read: a')
+    }
+  })
+
+  it('keeps the report of an action over that of a later read, until it is dismissed', async () => {
+    render(<StewardsUndecidedNotice />)
+    await answer(report(1, ['a']), 'POST')
+    await answer(report(1, ['b']))
+    expect(screen.getByRole('status')).toHaveTextContent('cannot be read: a')
+    await answer(report(1, ['c']), 'POST')
+    expect(screen.getByRole('status')).toHaveTextContent('cannot be read: c')
+    fireEvent.click(screen.getByTestId('undecided-dismiss-btn'))
+    await answer(report(1, ['b']))
+    expect(screen.getByRole('status')).toHaveTextContent('cannot be read: b')
   })
 
   it.each([

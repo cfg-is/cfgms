@@ -219,7 +219,11 @@ function parseUndecidedStewards(value: string): UndecidedStewards | null {
   }
 }
 
-type StewardsUndecidedListener = (undecided: UndecidedStewards) => void
+/**
+ * isAction is true when the request had an unsafe method. That covers a fleet question and
+ * a selector resolve too: both are sent for one answer that is then not complete.
+ */
+type StewardsUndecidedListener = (undecided: UndecidedStewards, isAction: boolean) => void
 let stewardsUndecidedListener: StewardsUndecidedListener | null = null
 
 /** Register the central undecided-stewards listener (or clear it with null). The app shell owns this. */
@@ -231,11 +235,11 @@ export function onStewardsUndecided(listener: StewardsUndecidedListener | null):
  * Tells the listener about the stewards an answer names as undecided and returns the
  * answer. It is synchronous: apiFetch callers see the same timing with or without it.
  */
-function noteUndecidedStewards(response: Response): Response {
+function noteUndecidedStewards(response: Response, method: string): Response {
   const header = response.headers?.get(stewardsUndecidedHeader) ?? null
   if (header !== null) {
     const undecided = parseUndecidedStewards(header)
-    if (undecided !== null) stewardsUndecidedListener?.(undecided)
+    if (undecided !== null) stewardsUndecidedListener?.(undecided, UNSAFE_METHODS.has(method))
   }
   return response
 }
@@ -269,7 +273,7 @@ export async function apiFetch(
       // Crossing challenge: the session is intact, so session-expired never fires.
       if (tenantCrossingPromptDone !== null) {
         await tenantCrossingPromptDone
-        return noteUndecidedStewards(await replayRequest(path, { ...init, headers }))
+        return noteUndecidedStewards(await replayRequest(path, { ...init, headers }), method)
       }
       if (tenantCrossingListener !== null) {
         // Claim the slot before the first await so concurrent 401s see it.
@@ -280,7 +284,7 @@ export async function apiFetch(
           if (challenge === null) return response
           const retryResponse = await tenantCrossingListener({ path, init, ...challenge })
           // Cap: whatever the listener resolved is returned, never re-prompted.
-          return noteUndecidedStewards(retryResponse ?? response)
+          return noteUndecidedStewards(retryResponse ?? response, method)
         } finally {
           tenantCrossingPromptDone = null
           promptDone()
@@ -304,7 +308,7 @@ export async function apiFetch(
           const freshCsrf = readCookie(csrfCookieSession)
           if (freshCsrf !== null) dedupeHeaders.set(csrfHeader, freshCsrf)
         }
-        return noteUndecidedStewards(await fetch(path, { ...init, headers: dedupeHeaders, credentials: 'same-origin' }))
+        return noteUndecidedStewards(await fetch(path, { ...init, headers: dedupeHeaders, credentials: 'same-origin' }), method)
       }
 
       if (stepUpRequiredListener !== null) {
@@ -320,7 +324,7 @@ export async function apiFetch(
           })
           // Cap: return whatever the listener resolved (including a failed 401) —
           // never re-enter the step-up handler for this apiFetch call.
-          return noteUndecidedStewards(retryResponse ?? response)
+          return noteUndecidedStewards(retryResponse ?? response, method)
         } finally {
           // Signal waiters before clearing the slot so they see the resolved promise.
           stepUpCeremonyDone = null
@@ -337,7 +341,7 @@ export async function apiFetch(
   // Non-401 response: the session cookie is valid (or there is no session guard on
   // this endpoint). Signal to AuthProvider that the probe resolved successfully.
   sessionConfirmedListener?.()
-  return noteUndecidedStewards(response)
+  return noteUndecidedStewards(response, method)
 }
 
 /**
