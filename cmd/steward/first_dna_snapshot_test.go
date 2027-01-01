@@ -481,12 +481,12 @@ func startSteward(t *testing.T, c *dnaController, cf connectFuncT) *startedStewa
 	return s
 }
 
-// completeDNAPublishRunning reports whether a goroutine is still doing the publish
-// that follows the slow collection.
-func completeDNAPublishRunning() bool {
+// backgroundDNAPublishRunning reports whether a goroutine still waits for
+// background runs, or publishes after one.
+func backgroundDNAPublishRunning() bool {
 	stacks := string(allGoroutineStacks())
-	return strings.Contains(stacks, "(*TransportClient).publishCompleteDNA") ||
-		strings.Contains(stacks, "(*TransportClient).StartCompleteDNAPublish.func")
+	return strings.Contains(stacks, "(*TransportClient).publishAfterBackgroundRuns") ||
+		strings.Contains(stacks, "(*TransportClient).StartBackgroundDNAPublish.func")
 }
 
 // awaitRefusedFirstPublish waits until the controller refused what the steward
@@ -524,7 +524,7 @@ func TestFirstCompleteDNA_StoredWhenBackgroundCollectionEnds(t *testing.T) {
 	}, dnaWait, 50*time.Millisecond, "the first start stores a complete record")
 	s.stop(t)
 	// Nothing of the first start may land on the record put back below.
-	require.Eventually(t, func() bool { return !completeDNAPublishRunning() && c.settled(s, start) },
+	require.Eventually(t, func() bool { return !backgroundDNAPublishRunning() && c.settled(s, start) },
 		dnaWait, 20*time.Millisecond)
 
 	c.storeOlderRecord(t)
@@ -613,13 +613,13 @@ func TestFirstCompleteDNA_ClosedConnectionPublishesNothing(t *testing.T) {
 		c := newDNAController(t)
 		s := startSteward(t, c, c.connectApproved)
 		awaitRefusedFirstPublish(t, c, g, dnaMark{syncs: 1})
-		require.Eventually(t, completeDNAPublishRunning, dnaWait, 20*time.Millisecond,
+		require.Eventually(t, backgroundDNAPublishRunning, dnaWait, 20*time.Millisecond,
 			"the publish waits for the slow collection")
 
 		s.stop(t)
 		events, _, _ := c.counts()
 		decided := len(c.syncResults())
-		require.Eventually(t, func() bool { return !completeDNAPublishRunning() }, dnaWait, 20*time.Millisecond,
+		require.Eventually(t, func() bool { return !backgroundDNAPublishRunning() }, dnaWait, 20*time.Millisecond,
 			"the waiting publish ends")
 		select {
 		case <-g.ended:
@@ -641,18 +641,19 @@ func TestFirstCompleteDNA_ClosedConnectionPublishesNothing(t *testing.T) {
 		f := newROFixture(t, trustSourceCompileBaked)
 		tc := connectRO(t, f, trustSourceCompileBaked)
 		awaitDNAEvent(t, f.srv)
-		require.Eventually(t, completeDNAPublishRunning, dnaWait, 20*time.Millisecond,
+		require.Eventually(t, backgroundDNAPublishRunning, dnaWait, 20*time.Millisecond,
 			"the publish waits for the slow collection")
 
 		ctx, cancel := context.WithTimeout(context.Background(), dnaWait)
 		defer cancel()
 		require.NoError(t, tc.Disconnect(ctx))
-		require.Eventually(t, func() bool { return !completeDNAPublishRunning() }, dnaWait, 20*time.Millisecond,
+		require.Eventually(t, func() bool { return !backgroundDNAPublishRunning() }, dnaWait, 20*time.Millisecond,
 			"the waiting publish ends with the disconnect, before the collection does")
 
 		g.open()
 		collector := reportOnlyHostFacts(logging.NewNoopLogger())
-		require.True(t, collector.WaitForBackground(ctx), "the shared collection ran to its end")
+		collector.collector.WaitForBackground(ctx)
+		require.False(t, collector.collector.SlowCollectedAt().IsZero(), "the shared collection ran to its end")
 		require.Eventually(t, func() bool { return f.srv.reg.Count() == 0 }, dnaWait, 20*time.Millisecond)
 		assert.Empty(t, f.srv.events, "no second DNA event")
 	})

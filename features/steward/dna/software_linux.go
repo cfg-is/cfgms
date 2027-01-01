@@ -7,6 +7,7 @@ package dna
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -16,6 +17,11 @@ import (
 )
 
 const linuxSwCmdTimeout = 30 * time.Second
+
+const (
+	linuxOSReleasePath     = "/etc/os-release"
+	linuxKernelReleasePath = "/proc/sys/kernel/osrelease"
+)
 
 // CollectOS gathers detailed operating system information on Linux
 func (l *LinuxSoftwareCollector) CollectOS(ctx context.Context, attributes map[string]string) error {
@@ -82,6 +88,23 @@ func (l *LinuxSoftwareCollector) CollectOS(ctx context.Context, attributes map[s
 	cancel8()
 
 	return nil
+}
+
+// CollectOSVersion reads /etc/os-release and the running kernel's release.
+func (l *LinuxSoftwareCollector) CollectOSVersion(_ context.Context, attributes map[string]string) error {
+	return l.readOSVersion(linuxOSReleasePath, linuxKernelReleasePath, attributes)
+}
+
+func (l *LinuxSoftwareCollector) readOSVersion(osRelease, kernelRelease string, attributes map[string]string) error {
+	release, releaseErr := os.ReadFile(osRelease) // #nosec G304 -- fixed system paths
+	if releaseErr == nil {
+		l.parseOSRelease(string(release), attributes)
+	}
+	kernel, kernelErr := os.ReadFile(kernelRelease) // #nosec G304 -- fixed system paths
+	if kernelErr == nil {
+		attributes["kernel_version"] = strings.TrimSpace(string(kernel))
+	}
+	return errors.Join(releaseErr, kernelErr)
 }
 
 // CollectPackages gathers installed packages/applications on Linux

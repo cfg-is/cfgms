@@ -61,7 +61,7 @@ func (s *Server) searchFleetForAction(w http.ResponseWriter, r *http.Request, fi
 }
 
 // reportUndecided sets the undecided-stewards headers for the undecided stewards the caller
-// may read, and logs one warning for each. It does nothing when there are none.
+// may read, and logs one warning for each header. It does nothing when there are none.
 func (s *Server) reportUndecided(w http.ResponseWriter, r *http.Request, undecided []fleet.StewardResult, route string) {
 	if len(undecided) == 0 {
 		return
@@ -76,8 +76,8 @@ func (s *Server) reportUndecided(w http.ResponseWriter, r *http.Request, undecid
 }
 
 // undecidedByReason returns the IDs of the undecided stewards whose DNA cannot be read, and
-// of the others, whose tags cannot be read. Nothing is known of a steward without its DNA, so
-// one that has neither is only in the first list.
+// of the others, whose tags cannot be read. A steward of which neither can be
+// read is only in the first list.
 func undecidedByReason(undecided []fleet.StewardResult) (withoutDNA, withoutTags []string) {
 	for _, st := range undecided {
 		if st.DNAUnread {

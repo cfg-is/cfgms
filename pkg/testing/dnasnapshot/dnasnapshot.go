@@ -37,6 +37,7 @@ import (
 	"fmt"
 	"os"
 	"sync/atomic"
+	"time"
 )
 
 // Snapshot holds one flat attribute map per DNA sub-collector domain, as
@@ -71,17 +72,30 @@ func merge(dst, src map[string]string) {
 	}
 }
 
+// DefaultBootTime is the boot instant a HardwareCollector reports unless
+// BootTime is changed.
+var DefaultBootTime = time.Date(2026, time.January, 1, 8, 30, 0, 0, time.UTC)
+
 // HardwareCollector replays a captured hardware attribute map instead of
-// probing real hardware. Calls counts how many CollectX methods have run, so
+// probing real hardware. Calls counts how many attribute reads have run, so
 // tests can verify a caller queried it exactly once (e.g. cache-reuse tests).
 type HardwareCollector struct {
+	// BootTime is what CollectBootTime returns. Set it only while no
+	// collection is running.
+	BootTime time.Time
+
 	attrs map[string]string
 	calls int64
 }
 
 // NewHardwareCollector returns a HardwareCollector that replays attrs.
 func NewHardwareCollector(attrs map[string]string) *HardwareCollector {
-	return &HardwareCollector{attrs: attrs}
+	return &HardwareCollector{BootTime: DefaultBootTime, attrs: attrs}
+}
+
+// CollectBootTime returns BootTime. It is not counted in Calls.
+func (h *HardwareCollector) CollectBootTime(context.Context) (time.Time, error) {
+	return h.BootTime, nil
 }
 
 // Calls returns the number of CollectX calls made so far.
@@ -195,5 +209,41 @@ func (s *SecurityCollector) CollectPermissions(_ context.Context, attributes map
 
 func (s *SecurityCollector) CollectCertificates(_ context.Context, attributes map[string]string) error {
 	merge(attributes, s.attrs)
+	return nil
+}
+
+// mergeKeys copies only the named keys of src into dst.
+func mergeKeys(dst, src map[string]string, keys []string) {
+	for _, k := range keys {
+		if v, ok := src[k]; ok {
+			dst[k] = v
+		}
+	}
+}
+
+// OSVersionKeys and DomainKeys are the keys of the two light reads.
+//
+// They repeat the lists of features/steward/dna/dna.go: this package cannot
+// import dna, because dna's in-package tests import it. A test in dna fails when
+// they differ.
+var (
+	OSVersionKeys = []string{
+		"os_name", "os_version", "os_id", "os_id_like", "os_version_id",
+		"os_version_codename", "os_pretty_name", "os_home_url", "os_support_url",
+		"os_bug_report_url", "os_build", "kernel_version",
+		"windows_caption", "windows_build_number", "windows_version",
+	}
+	DomainKeys = []string{"domain_joined", "domain_name"}
+)
+
+// CollectOSVersion replays the operating system version keys of the captured map.
+func (s *SoftwareCollector) CollectOSVersion(_ context.Context, attributes map[string]string) error {
+	mergeKeys(attributes, s.attrs, OSVersionKeys)
+	return nil
+}
+
+// CollectDomain replays the domain keys of the captured map.
+func (s *SecurityCollector) CollectDomain(_ context.Context, attributes map[string]string) error {
+	mergeKeys(attributes, s.attrs, DomainKeys)
 	return nil
 }

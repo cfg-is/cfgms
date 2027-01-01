@@ -1463,6 +1463,23 @@ describe('TriggerPanel — Needs attention filter', () => {
   })
 })
 
+describe('TriggerPanel — a pinned version that is not published, under Needs attention', () => {
+  it('asks the controller for any, and shows what it lists, also a trigger with no marker', async () => {
+    const sent = routeFetch(() => [
+      makeTrigger({
+        name: 'to-publish', owner: 'a', workflow_version: '1.0.0', status: 'active',
+        pinned_publication: { verifies: false, reason: 'not_published', message: 'Version 1.0.0 is not published.' },
+      }),
+    ])
+    renderTriggerPanel()
+    fireEvent.click(screen.getByTestId('trigger-filter-attention'))
+    await waitFor(() => expect(sent.some((s) => s.url === '/api/v1/triggers?attention=any')).toBe(true))
+    const row = await screen.findByTestId('trigger-row')
+    expect(within(row).getByTestId('trigger-pinned-publication')).toHaveTextContent('Not published')
+    expect(within(row).queryByTestId('trigger-attention')).toBeNull()
+  })
+})
+
 describe('TriggerPanel — claim', () => {
   const legacy = () => makeTrigger({ owner: '', attention: ['owner_unknown', 'not_pinned'] })
   const claimed = () => makeTrigger({ owner: 'acct-me', workflow_version: '1.2.0', attention: [] })
@@ -2591,9 +2608,38 @@ describe('TriggerPanel — a table wider than the panel', () => {
   async function rule(selector: string): Promise<string> {
     const fs = await vi.importActual<{ readFileSync(path: string, enc: 'utf8'): string }>('node:fs')
     const css = fs.readFileSync('src/workflow/Workflow.css', 'utf8').replace(/\/\*[\s\S]*?\*\//g, '')
-    const block = css.split('}').find((b) => b.split('{')[0]!.split(',').some((s) => s.trim() === selector))
-    return block?.split('{')[1] ?? ''
+    // The last two parts of a block are its selector and its rules, also inside @media.
+    const blocks = css.split('}').map((b) => b.split('{').slice(-2))
+    return blocks.filter(([selectors]) => selectors!.split(',').some((s) => s.trim() === selector)).map(([, rules]) => rules).join(';')
   }
+
+  it('keeps the name in view while the table scrolls, and cuts a long one that its title holds', async () => {
+    const long = 'nightly-'.repeat(20)
+    routeFetch(() => [makeTrigger({ name: long, owner: 'a', workflow_version: '1.0.0', status: 'active' })])
+    renderTriggerPanel()
+    const row = await screen.findByTestId('trigger-row')
+    const name = within(row).getByText(long)
+    expect(name).toHaveAttribute('title', long)
+    expect(name.closest('td')).toBe(row.querySelector('td'))
+    expect(name.closest('td')).toHaveClass('wf-col-name')
+    expect(within(screen.getByTestId('trigger-table')).getByText('Name')).toHaveClass('wf-col-name')
+
+    const column = await rule('.tbl .wf-col-name')
+    expect(column).toMatch(/position:\s*sticky/)
+    expect(column).toMatch(/left:\s*0/)
+    expect(column).toMatch(/background:\s*var\(--bg-sunk\)/)
+    const text = await rule('.tbl .wf-col-name .nm')
+    expect(text).toMatch(/display:\s*block/)
+    expect(text).toMatch(/max-width:/)
+    expect(text).toMatch(/overflow:\s*hidden/)
+    expect(text).toMatch(/text-overflow:\s*ellipsis/)
+
+    // A control that gets the focus is scrolled to a place right of the column, so the padding
+    // is wider than the widest name.
+    const padding = (await rule('.wf-table-scroll')).match(/scroll-padding-left:\s*min\((\d+)px/)
+    const widestName = text.match(/max-width:\s*min\((\d+)px/)
+    expect(Number(padding?.[1])).toBeGreaterThan(Number(widestName?.[1]))
+  })
 
   it('scrolls the table sideways, not the controls above it, and wraps the reason of a mark', async () => {
     routeFetch(() => [

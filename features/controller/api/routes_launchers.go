@@ -377,7 +377,8 @@ func (s *Server) validateLauncherRolloutVersion(w http.ResponseWriter, version s
 // of every steward-keyed handler. A tenant outside the caller's subtree is 403
 // CROSS_TENANT, as for a rollout start's tenant_id. A root caller subject to the ADR-025
 // boundary gets the crossing challenge for a tenant below root with no active crossing.
-// write selects the write decision; a read uses the shared read decision.
+// write selects the write decision; a read uses the shared read decision. A write to a
+// steward whose recorded tenant cannot be read is 500 INTERNAL_ERROR.
 func (s *Server) resolveLauncherRolloutTarget(w http.ResponseWriter, r *http.Request, stewardID, tenantID, route string, write bool) (launcherRolloutTarget, bool) {
 	var target launcherRolloutTarget
 	if (stewardID == "") == (tenantID == "") {
@@ -393,7 +394,7 @@ func (s *Server) resolveLauncherRolloutTarget(w http.ResponseWriter, r *http.Req
 		var stewardTenant string
 		var ok bool
 		if write {
-			stewardTenant, ok = s.authorizeStewardScopeTenant(w, r, stewardID, route)
+			stewardTenant, ok = s.authorizeStewardOfRecordedTenant(w, r, stewardID, route)
 		} else {
 			stewardTenant, ok = s.authorizeStewardReadTenant(w, r, stewardID, route)
 		}
@@ -448,10 +449,11 @@ func (s *Server) authorizeLauncherRolloutTenant(w http.ResponseWriter, r *http.R
 // launcherReachFilter is the fleet filter selecting the stewards a declaration on
 // target reaches: the one steward of a steward-level target, else every steward whose
 // tenant is the target tenant or a descendant. A failed subtree walk is returned as an
-// error, never narrowed to the target tenant.
+// error, never narrowed to the target tenant. The approval of a steward-level target depends
+// on the tenant of the steward, so the filter asks for the recorded one.
 func (s *Server) launcherReachFilter(ctx context.Context, target launcherRolloutTarget) (fleet.Filter, error) {
 	if target.stewardID != "" {
-		return fleet.Filter{IDs: []string{target.stewardID}}, nil
+		return fleet.Filter{IDs: []string{target.stewardID}, RecordedTenants: true}, nil
 	}
 	subtree, err := s.tenantSubtreeIDsErr(ctx, target.tenantID)
 	if err != nil {

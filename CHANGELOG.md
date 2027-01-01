@@ -20,6 +20,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An active trigger whose schedule is off (`schedule.enabled` false) is marked `schedule_off` in the
   API, `cfg workflow trigger list` and `show`, and the web console (Epic #6490). The web console's
   trigger form ("Schedule is on") and `cfg workflow trigger set --schedule-enabled` turn it on.
+- `GET /api/v1/triggers?attention=any`, `cfg workflow trigger list --attention any` and the web
+  console's "Needs attention" also list an active trigger whose `pinned_publication` does not verify
+  (Epic #6490), for example one whose pinned version is stored and not published.
 - A scheduled start that is refused with `authorization_unavailable`, because a check could not be
   made, no longer counts as a failed start for a trigger's `error_handling` (Epic #6490), so a store
   that cannot be read when the trigger's owner or pinned version is read does not stop a schedule.
@@ -393,6 +396,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The configuration and reboot-window routes of a steward, the launcher rollout writes that name a
+  steward and the rollback routes answer `500` when the recorded tenant of the steward cannot be
+  read (Issue #7477). A write then stores, deletes and sends nothing.
 - The `cfg steward` commands that rotate credentials, move an identity and ban a steward say which
   certificates they revoked, which were revoked before, and whether the steward's current certificate is revoked.
 - The controller refuses an installer upload for any tenant but the root tenant with
@@ -727,10 +733,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gives the value. It does not run with the default of the parameter.
 - A selector on tags (`tag:` or `dna.tags:`) reports the stewards it could not decide because the
   controller cannot read their tags (Issue #7477). Such a steward counted as one without tags of the
-  controller, so an action left it out and no answer said so. Unread tags still pick no steward. When
-  only its tags are missing for a match, the response names the steward in the header
-  `X-Stewards-Undecided-Tags`, `cfg` prints a warning, the web UI shows a notice, a workflow script
-  step lists it in `undecided_devices`, and the answer to a question of a run has a note.
+  controller, so a `tag:` selector could leave it out and no answer said so. Unread tags pick no
+  steward, and a `dna.tags:` term no longer matches such a steward by the tags of its DNA alone. When
+  the steward does not match, but matches every term that is not on tags, the response names it in the
+  header `X-Stewards-Undecided-Tags`, `cfg` prints a warning, the web UI shows a notice, a workflow
+  script step lists it in `undecided_devices`, and the answer to a question of a run has a note.
+  A script step with a parameter that takes its value from the DNA path `tags` is refused when one of
+  its devices has unread tags, and nothing is queued, unless the run gives the value. It does not run
+  with the default of the parameter or with the tags of the DNA alone.
 - A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
   A steward that the node of the edit knew only from its durable record, for example because it is
   attached to another node, got the change only when it next fetched its configuration. A deregistered

@@ -100,10 +100,13 @@ func WithPDCEmulatorResolver(r PDCEmulatorResolver) CollectorOption {
 // a comprehensive system profile. This information is used by the controller
 // for configuration targeting and system management.
 //
-// Static hardware data (CPU, memory, motherboard, BIOS) is cached after the
-// first collection and reused on subsequent calls. Software inventory
-// (packages, services, processes) is collected asynchronously in a background
-// goroutine after the first Collect() call, so startup is never blocked.
+// Facts are read on three schedules. The operating system version, the kernel
+// and the domain membership are light reads made on every Collect and
+// RawAttributes; the Windows firewall profiles are read on every Collect.
+// Software, security and network facts are re-read about once
+// per slow-collection interval, and processor, memory, motherboard and boot time
+// once per hardware interval; both re-reads run in a background goroutine that
+// Collect starts, so no caller waits for them. Disks are read once.
 type Collector struct {
 	logger logging.Logger
 
@@ -128,10 +131,30 @@ type Collector struct {
 	pdcResolver    PDCEmulatorResolver
 	pdcResolverSet bool
 
-	// Hardware cache — static hardware data collected once and reused.
-	hwCacheOnce sync.Once
-	hwCacheMu   sync.RWMutex
-	hwCache     map[string]string
+	// Hardware cache. The first caller reads it under hwCacheOnce; background
+	// runs refresh it. hwCacheMu guards hwCache, hwReadAt and bootTime and is
+	// never held while a platform collector runs.
+	hwCacheOnce      sync.Once
+	hwCacheMu        sync.RWMutex
+	hwCache          map[string]string
+	hwReadAt         time.Time
+	bootTime         time.Time // zero until a boot time read succeeds
+	hardwareInterval time.Duration
+	// hardwareRereadTimeout bounds one re-read inside a background run.
+	hardwareRereadTimeout time.Duration
+
+	// Network cache, read by the first caller and refreshed by background runs.
+	netOnce  sync.Once
+	netMu    sync.RWMutex
+	netCache map[string]string
+
+	// Last results of the light reads. lightReadMu is held over a read and its
+	// update, so an older read cannot replace a newer one. lightMu guards the
+	// facts and is never held during a read.
+	lightReadMu sync.Mutex
+	lightMu     sync.Mutex
+	lightOS     lightFacts
+	lightDomain lightFacts
 
 	// Background collection — slow software/security data collected asynchronously.
 	// The first run closes bgDone (exactly once, via bgDoneOnce); later runs are
@@ -155,6 +178,8 @@ type Collector struct {
 	slowAttempted   bool      // at least one run has been started
 	slowLastAttempt time.Time // start time of the most recent run
 	slowCollectedAt time.Time // completion time of the last run whose result was kept
+	runsEnded       uint64    // background runs that ended other than by Stop
+	runsNext        chan struct{}
 
 	// stopCtx is the parent of every slow run's context. Stop cancels it, which
 	// ends a run in progress and keeps any new run from starting.
@@ -169,9 +194,108 @@ const DefaultSlowCollectionInterval = 30 * time.Minute
 // slowCollectionTimeout bounds a single slow collection run.
 const slowCollectionTimeout = 5 * time.Minute
 
-// WithSlowCollectionInterval sets the minimum time between slow software and
-// security collection runs. A non-positive value keeps
-// DefaultSlowCollectionInterval.
+// maxScheduleSlack is the most by which a slow read starts before its interval
+// is over, so that callers one interval apart each start one.
+const maxScheduleSlack = time.Minute
+
+// DefaultHardwareInterval is how often processor, memory, motherboard and boot
+// time are re-read when WithHardwareInterval is not used.
+const DefaultHardwareInterval = 24 * time.Hour
+
+// firstReadTimeout bounds the synchronous first read of hardware or network
+// facts. It does not follow the caller's deadline, so the cache is always filled.
+const firstReadTimeout = 3 * time.Minute
+
+// hardwareRereadTimeout bounds one hardware re-read. It is below
+// slowCollectionTimeout, so a hanging hardware tool does not cost the slow run.
+const hardwareRereadTimeout = 2 * time.Minute
+
+// lightReadTimeout bounds each light read; callers wait for them.
+const lightReadTimeout = 10 * time.Second
+
+// lightMaxAgeIntervals is for how many slow-collection intervals after its last
+// successful read a held light value outlives failing reads.
+const lightMaxAgeIntervals = 2
+
+// bootTimeTolerance is the smallest change of the boot instant that replaces the
+// held one. A new boot ends the process, so any change is a correction of the
+// clock; a small one is ignored.
+const bootTimeTolerance = 5 * time.Minute
+
+// The attribute keys each light read owns.
+var (
+	osVersionKeys = []string{
+		"os_name", "os_version", "os_id", "os_id_like", "os_version_id",
+		"os_version_codename", "os_pretty_name", "os_home_url", "os_support_url",
+		"os_bug_report_url", "os_build", "kernel_version",
+		"windows_caption", "windows_build_number", "windows_version",
+	}
+	domainKeys = []string{"domain_joined", "domain_name"}
+)
+
+// lightFacts holds the last result of one light read.
+type lightFacts struct {
+	held      map[string]string
+	complete  bool      // a successful read is held
+	lastGood  time.Time // when the last successful read ended
+	lastError string    // text of the last read's error, empty after a success
+}
+
+// update takes in one read. A successful read replaces the held facts; a failed
+// one only overlays the keys it did read. Once the last successful read is more
+// than maxAge old, a failed read holds only what it did read itself. It reports
+// whether the read failed with another error text than the one before.
+func (l *lightFacts) update(read map[string]string, err error, maxAge time.Duration) (newError bool) {
+	if err == nil {
+		l.held, l.complete, l.lastError = read, true, ""
+		l.lastGood = time.Now()
+		return false
+	}
+	merged := make(map[string]string, len(l.held)+len(read))
+	if !l.lastGood.IsZero() && time.Since(l.lastGood) > maxAge {
+		l.complete = false
+	} else {
+		mergeAttributes(merged, l.held)
+	}
+	mergeAttributes(merged, read)
+	l.held = merged
+	newError = err.Error() != l.lastError
+	l.lastError = err.Error()
+	return newError
+}
+
+// apply makes the held facts win over attributes. Once a read has succeeded,
+// keys the group no longer has are removed from attributes too.
+func (l *lightFacts) apply(attributes map[string]string, keys []string) {
+	if l.complete {
+		for _, k := range keys {
+			delete(attributes, k)
+		}
+	}
+	mergeAttributes(attributes, l.held)
+}
+
+func mergeAttributes(dst, src map[string]string) {
+	for k, v := range src {
+		dst[k] = v
+	}
+}
+
+// WithHardwareInterval sets the minimum time between re-reads of processor,
+// memory, motherboard and boot time. A non-positive value keeps
+// DefaultHardwareInterval.
+func WithHardwareInterval(d time.Duration) CollectorOption {
+	return func(c *Collector) {
+		if d > 0 {
+			c.hardwareInterval = d
+		}
+	}
+}
+
+// WithSlowCollectionInterval sets the interval of the slow software and security
+// collection runs. A run counts as due up to a minute, or a thirtieth of the
+// interval if that is shorter, before the interval is over. A non-positive value
+// keeps DefaultSlowCollectionInterval.
 func WithSlowCollectionInterval(d time.Duration) CollectorOption {
 	return func(c *Collector) {
 		if d > 0 {
@@ -194,6 +318,10 @@ func NewCollector(logger logging.Logger, opts ...CollectorOption) *Collector {
 		slowInterval: DefaultSlowCollectionInterval,
 		stopCtx:      stopCtx,
 		stopCancel:   stopCancel,
+		runsNext:     make(chan struct{}),
+
+		hardwareInterval:      DefaultHardwareInterval,
+		hardwareRereadTimeout: hardwareRereadTimeout,
 	}
 	for _, opt := range opts {
 		opt(c)
@@ -204,9 +332,10 @@ func NewCollector(logger logging.Logger, opts ...CollectorOption) *Collector {
 // Collect gathers the current system DNA (attributes).
 //
 // On the first call, this method synchronously collects fast data (basic system
-// info, cached hardware, network, environment) and immediately returns. Slow
-// data (installed packages, services, processes, security) is collected
-// asynchronously in a background goroutine.
+// info, hardware, network, light reads, environment) and immediately returns.
+// Slow data (installed packages, services, processes, security) is collected
+// asynchronously in a background goroutine. The "os" attribute comes from that
+// data, so it is absent until the first background run has ended.
 //
 // On subsequent calls, if the background collection has completed, the returned
 // DNA includes the full merged dataset. If background collection is still
@@ -220,52 +349,18 @@ func (c *Collector) Collect(ctx context.Context) (*commonpb.DNA, error) {
 	startTime := time.Now()
 	c.logger.Debug("Collecting system DNA")
 
-	attributes := make(map[string]string)
+	// Start the background goroutine for slow data on the first call, and again
+	// once the slow-collection interval has elapsed. Never blocks and never
+	// overlaps a run already in progress. The synchronous first reads come
+	// before it, so the first run does not repeat them.
+	c.firstHardwareRead()
+	c.firstNetworkRead()
+	c.maybeStartSlowCollection()
 
-	// Collect basic system information (always fast)
-	basicStart := time.Now()
-	c.collectBasicInfo(attributes)
-	c.logger.Debug("Basic info collected", "duration", time.Since(basicStart))
-
-	// Collect hardware information (cached after first call)
-	hwStart := time.Now()
-	c.collectHardwareInfo(ctx, attributes)
-	c.logger.Debug("Hardware info collected", "duration", time.Since(hwStart))
-
-	// Collect network information (fast on all platforms)
-	netStart := time.Now()
-	c.collectNetworkInfo(ctx, attributes)
-	c.logger.Debug("Network info collected", "duration", time.Since(netStart))
+	attributes := c.gatherAttributes(ctx)
 
 	// Read the firewall profiles; on Windows this waits up to 10 seconds for WMI
 	firewall := c.collectFirewallProfiles(ctx)
-
-	// Collect directory-role facts (not cached: the PDC-emulator role can move)
-	dirStart := time.Now()
-	c.collectDirectoryRoleInfo(ctx, attributes)
-	c.logger.Debug("Directory role info collected", "duration", time.Since(dirStart))
-
-	// Collect environment information (always fast)
-	envStart := time.Now()
-	c.collectEnvironmentInfo(attributes)
-	c.logger.Debug("Environment info collected", "duration", time.Since(envStart))
-
-	// Start the background goroutine for slow data on the first call, and again
-	// once the slow-collection interval has elapsed. Never blocks and never
-	// overlaps a run already in progress.
-	c.maybeStartSlowCollection()
-
-	// Merge the last completed background data, if any.
-	select {
-	case <-c.bgDone:
-		c.slowMu.RLock()
-		for k, v := range c.slowAttrs {
-			attributes[k] = v
-		}
-		c.slowMu.RUnlock()
-	default:
-		// Background not yet complete; return fast data only.
-	}
 
 	// Source-selection gate (ADR-017 Amendment 3, Issue #3565): a single
 	// deterministic per-cycle decision — osquery if active and healthy, gatherer
@@ -408,7 +503,7 @@ func (c *Collector) Stop() {
 func (c *Collector) maybeStartSlowCollection() {
 	c.slowStateMu.Lock()
 	if c.slowRunning || c.stopCtx.Err() != nil ||
-		(c.slowAttempted && time.Since(c.slowLastAttempt) < c.slowInterval) {
+		(c.slowAttempted && !c.dueEveryInterval(c.slowLastAttempt)) {
 		c.slowStateMu.Unlock()
 		return
 	}
@@ -423,6 +518,37 @@ func (c *Collector) maybeStartSlowCollection() {
 		defer bgCancel()
 		c.runBackgroundCollection(bgCtx, first)
 	}()
+}
+
+// dueEveryInterval reports whether a read last made at last is due again. It is
+// due slightly before the slow-collection interval is over.
+func (c *Collector) dueEveryInterval(last time.Time) bool {
+	slack := min(maxScheduleSlack, c.slowInterval/30)
+	return time.Since(last) >= c.slowInterval-slack
+}
+
+// BackgroundRuns reports on the background runs, as one consistent snapshot.
+// ended counts the runs that ended for any reason except Stop, running says
+// whether one is in progress, and next is closed when ended next grows. The
+// results of a run are visible to Collect before its next is closed. A listener
+// that compares ended with the value it saw last misses no run.
+func (c *Collector) BackgroundRuns() (ended uint64, running bool, next <-chan struct{}) {
+	c.slowStateMu.Lock()
+	defer c.slowStateMu.Unlock()
+	return c.runsEnded, c.slowRunning, c.runsNext
+}
+
+// finishRun ends the run in progress. counted is false for a run ended by Stop.
+func (c *Collector) finishRun(counted bool) {
+	c.slowStateMu.Lock()
+	defer c.slowStateMu.Unlock()
+	c.slowRunning = false
+	if !counted {
+		return
+	}
+	c.runsEnded++
+	close(c.runsNext)
+	c.runsNext = make(chan struct{})
 }
 
 // WaitForBackground blocks until the first asynchronous background collection
@@ -459,27 +585,80 @@ func (c *Collector) WaitForBackground(ctx context.Context) {
 //
 // Re-homing the first two onto fragments retires this method.
 func (c *Collector) RawAttributes(ctx context.Context) map[string]string {
+	return c.gatherAttributes(ctx)
+}
+
+// gatherAttributes assembles the flat attribute map from the caches, the light
+// reads and the last completed background data.
+func (c *Collector) gatherAttributes(ctx context.Context) map[string]string {
 	attributes := make(map[string]string)
 	c.collectBasicInfo(attributes)
 	c.collectHardwareInfo(ctx, attributes)
 	c.collectNetworkInfo(ctx, attributes)
+	// Not cached: the PDC-emulator role can move.
 	c.collectDirectoryRoleInfo(ctx, attributes)
 	c.collectEnvironmentInfo(attributes)
 	// Merge slow background data if already completed.
 	select {
 	case <-c.bgDone:
 		c.slowMu.RLock()
-		for k, v := range c.slowAttrs {
-			attributes[k] = v
-		}
+		mergeAttributes(attributes, c.slowAttrs)
 		c.slowMu.RUnlock()
 	default:
 	}
+	// Last, so the light reads win over the caches and the slow data.
+	c.collectLightFacts(ctx, attributes)
 	return attributes
 }
 
-// runBackgroundCollection collects slow software and security data asynchronously.
-// Software and security run concurrently since they write to separate attribute keys.
+// collectLightFacts reads the operating system version and the domain
+// membership and applies what is held for both to attributes.
+func (c *Collector) collectLightFacts(ctx context.Context, attributes map[string]string) {
+	c.lightReadMu.Lock()
+	defer c.lightReadMu.Unlock()
+
+	software := c.softwareCollector(ctx)
+	c.lightRead(ctx, attributes, &c.lightOS, osVersionKeys,
+		"Failed to read the operating system version", software.CollectOSVersion)
+	c.lightRead(ctx, attributes, &c.lightDomain, domainKeys,
+		"Failed to read the domain membership", c.securityCollector().CollectDomain)
+}
+
+// lightRead makes one light read under its time limit, takes it into facts and
+// applies those to attributes. The caller holds lightReadMu.
+func (c *Collector) lightRead(
+	ctx context.Context, attributes map[string]string, facts *lightFacts, keys []string,
+	failure string, collect func(context.Context, map[string]string) error,
+) {
+	readCtx, cancel := context.WithTimeout(ctx, lightReadTimeout)
+	defer cancel()
+	read := make(map[string]string)
+	err := collect(readCtx, read)
+
+	c.lightMu.Lock()
+	newError := facts.update(read, err, lightMaxAgeIntervals*c.slowInterval)
+	facts.apply(attributes, keys)
+	c.lightMu.Unlock()
+
+	c.logLightError(failure, err, newError)
+}
+
+// logLightError warns about a light read error once; a repeat of the same error
+// is a debug line, since light reads run on every collection.
+func (c *Collector) logLightError(msg string, err error, isNew bool) {
+	if err == nil {
+		return
+	}
+	log := c.logger.Debug
+	if isNew {
+		log = c.logger.Warn
+	}
+	log(msg, "error", logging.SanitizeLogValue(err.Error()))
+}
+
+// runBackgroundCollection collects slow software and security data asynchronously,
+// and re-reads network and hardware facts when those are due. The reads run
+// concurrently since they write to separate caches.
 // It replaces slowAttrs atomically when finished and closes bgDone after the
 // first run. A run whose result is dropped (see discardSlowRun: any run ended
 // by Stop, or a re-run that hit its timeout) leaves slowAttrs as they were.
@@ -491,7 +670,15 @@ func (c *Collector) runBackgroundCollection(ctx context.Context, first bool) {
 	secAttrs := make(map[string]string)
 
 	var wg sync.WaitGroup
-	wg.Add(2)
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		c.refreshNetwork(ctx, first)
+	}()
+	go func() {
+		defer wg.Done()
+		c.refreshHardware(ctx)
+	}()
 	go func() {
 		defer wg.Done()
 		// Read first and kept at once: slow external commands can use up the
@@ -523,10 +710,11 @@ func (c *Collector) runBackgroundCollection(ctx context.Context, first bool) {
 
 	c.slowStateMu.Lock()
 	c.slowCollectedAt = time.Now()
-	c.slowRunning = false
 	c.slowStateMu.Unlock()
 
+	// bgDone before finishRun: a listener woken by it must see slowAttrs.
 	c.bgDoneOnce.Do(func() { close(c.bgDone) })
+	c.finishRun(true)
 	c.logger.Info("Background DNA collection completed",
 		"attributes", len(slowAttrs),
 		"duration", time.Since(start))
@@ -547,15 +735,14 @@ func (c *Collector) discardSlowRun(ctx context.Context, first bool, start time.T
 		return false
 	}
 
-	c.slowStateMu.Lock()
-	c.slowRunning = false
-	c.slowStateMu.Unlock()
 	if stopped {
+		c.finishRun(false)
 		c.bgDoneOnce.Do(func() { close(c.bgDone) })
 		c.logger.Debug("Background DNA collection stopped; result discarded",
 			"duration", time.Since(start))
 		return true
 	}
+	c.finishRun(true)
 	c.logger.Warn("Background DNA re-collection did not complete; keeping previous slow attributes",
 		"error", logging.SanitizeLogValue(ctxErr.Error()),
 		"duration", time.Since(start))
@@ -579,53 +766,175 @@ func (c *Collector) collectBasicInfo(attributes map[string]string) {
 	}
 }
 
-// collectHardwareInfo collects hardware-specific information using platform-specific collectors.
-// Static hardware data (CPU, memory, disk model, motherboard) is cached after the first call.
-func (c *Collector) collectHardwareInfo(ctx context.Context, attributes map[string]string) {
-	// Populate the hardware cache exactly once. Use a background context with a
-	// generous timeout so the cache is always filled even when the caller's
-	// context has a short deadline.
-	c.hwCacheOnce.Do(func() {
-		cacheCtx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
+// collectHardwareInfo copies the cached hardware facts and the boot time into
+// attributes, reading them first if no caller has yet.
+func (c *Collector) collectHardwareInfo(_ context.Context, attributes map[string]string) {
+	c.firstHardwareRead()
 
-		cache := make(map[string]string)
-		hwCollector := c.hardware
-		if hwCollector == nil {
-			hwCollector = NewHardwareCollector(cacheCtx)
-		}
-
-		if err := hwCollector.CollectCPU(cacheCtx, cache); err != nil {
-			c.logger.Error("Failed to collect CPU information", "error", err)
-		}
-
-		if err := hwCollector.CollectMemory(cacheCtx, cache); err != nil {
-			c.logger.Error("Failed to collect memory information", "error", err)
-		}
-
-		if err := hwCollector.CollectDisk(cacheCtx, cache); err != nil {
-			c.logger.Error("Failed to collect disk information", "error", err)
-		}
-
-		if err := hwCollector.CollectMotherboard(cacheCtx, cache); err != nil {
-			c.logger.Error("Failed to collect motherboard information", "error", err)
-		}
-
-		c.hwCacheMu.Lock()
-		c.hwCache = cache
-		c.hwCacheMu.Unlock()
-	})
-
-	// Copy cached hardware data into the caller's attribute map.
 	c.hwCacheMu.RLock()
-	for k, v := range c.hwCache {
-		attributes[k] = v
+	mergeAttributes(attributes, c.hwCache)
+	if !c.bootTime.IsZero() {
+		attributes["boot_time"] = c.bootTime.UTC().Truncate(time.Minute).Format(time.RFC3339)
 	}
 	c.hwCacheMu.RUnlock()
 
 	// Runtime fallback — always present, fast.
 	attributes["runtime_arch"] = runtime.GOARCH
 	attributes["runtime_os"] = runtime.GOOS
+}
+
+func (c *Collector) hardwareCollector(ctx context.Context) HardwareCollector {
+	if c.hardware != nil {
+		return c.hardware
+	}
+	return NewHardwareCollector(ctx)
+}
+
+// hardwareSubRead is one hardware read and the name it is logged under.
+type hardwareSubRead struct {
+	name    string
+	collect func(context.Context, map[string]string) error
+}
+
+// firstHardwareRead fills the hardware cache once. Concurrent callers wait for
+// it. What a failed sub-read gathered is kept, since nothing is held yet.
+func (c *Collector) firstHardwareRead() {
+	c.hwCacheOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), firstReadTimeout)
+		defer cancel()
+
+		hw := c.hardwareCollector(ctx)
+		cache := make(map[string]string)
+		for _, read := range []hardwareSubRead{
+			{"CPU", hw.CollectCPU},
+			{"memory", hw.CollectMemory},
+			{"disk", hw.CollectDisk},
+			{"motherboard", hw.CollectMotherboard},
+		} {
+			if err := read.collect(ctx, cache); err != nil {
+				c.logger.Error("Failed to collect hardware information",
+					"part", read.name, "error", logging.SanitizeLogValue(err.Error()))
+			}
+		}
+		fillFirstReadDefaults(cache, runtime.GOOS)
+		boot := c.readBootTime(ctx, hw)
+
+		c.hwCacheMu.Lock()
+		defer c.hwCacheMu.Unlock()
+		c.hwCache, c.bootTime, c.hwReadAt = cache, boot, time.Now()
+	})
+}
+
+// fillFirstReadDefaults sets the facts that the first read could not determine.
+// Nothing is held yet, so they take a default; a re-read that cannot determine
+// them leaves them out instead and the held values stay.
+func fillFirstReadDefaults(cache map[string]string, goos string) {
+	setMissing := func(key, value string) {
+		if cache[key] == "" {
+			cache[key] = value
+		}
+	}
+	setMissing("cpu_count", fmt.Sprintf("%d", runtime.NumCPU()))
+
+	var hypervKey string
+	switch goos {
+	case "linux":
+		hypervKey = "hyperv_host"
+	case "windows":
+		hypervKey = "hyperv_role_installed"
+	default:
+		return
+	}
+	setMissing("virtualization_type", "none")
+	setMissing(hypervKey, "false")
+	setMissing("virtualization_role", virtualizationRole(cache["virtualization_type"], cache[hypervKey]))
+}
+
+// virtualizationRole returns guest, host or baremetal from the virtualization
+// type and from whether the machine is a Hyper-V host ("true" or "false"). It
+// returns "" when what is known does not decide it.
+func virtualizationRole(virtType, hypervHost string) string {
+	switch {
+	case virtType != "" && virtType != "none":
+		return "guest"
+	case virtType == "" || hypervHost == "":
+		return ""
+	case hypervHost == "true":
+		return "host"
+	default:
+		return "baremetal"
+	}
+}
+
+// readBootTime returns the boot instant, or the zero time when it cannot be read.
+func (c *Collector) readBootTime(ctx context.Context, hw HardwareCollector) time.Time {
+	boot, err := hw.CollectBootTime(ctx)
+	if err != nil {
+		c.logger.Warn("Failed to read the boot time",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return time.Time{}
+	}
+	return boot
+}
+
+// refreshHardware re-reads processor, memory, motherboard and boot time once the
+// hardware interval is over. A fact that a read did not give keeps its value.
+// Disks are not read again.
+func (c *Collector) refreshHardware(ctx context.Context) {
+	c.hwCacheMu.RLock()
+	last := c.hwReadAt
+	c.hwCacheMu.RUnlock()
+	// A zero time means the first read, which a caller makes, has not happened.
+	if last.IsZero() || time.Since(last) < c.hardwareInterval {
+		return
+	}
+
+	started := time.Now()
+	readCtx, cancel := context.WithTimeout(ctx, c.hardwareRereadTimeout)
+	defer cancel()
+	hw := c.hardwareCollector(readCtx)
+	fresh := make(map[string]string)
+	for _, read := range []hardwareSubRead{
+		{"CPU", hw.CollectCPU},
+		{"memory", hw.CollectMemory},
+		{"motherboard", hw.CollectMotherboard},
+	} {
+		part := make(map[string]string)
+		if err := read.collect(readCtx, part); err != nil {
+			c.logger.Warn("Failed to re-read hardware information; keeping the last values",
+				"part", read.name, "error", logging.SanitizeLogValue(err.Error()))
+			continue
+		}
+		for k, v := range part {
+			if v != "" {
+				fresh[k] = v
+			}
+		}
+	}
+	boot := c.readBootTime(readCtx, hw)
+	// Cancelled means Stop: no later run uses this read.
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return
+	}
+	// A re-read that ran out of time is dropped as a whole, but counts as made,
+	// so that a hanging tool is tried once per hardware interval.
+	if readCtx.Err() != nil {
+		c.logger.Warn("Hardware re-read did not end in time; keeping the last values")
+		c.keepHardware(nil, time.Time{}, started)
+		return
+	}
+	c.keepHardware(fresh, boot, started)
+}
+
+// keepHardware overlays a re-read on the held hardware facts.
+func (c *Collector) keepHardware(fresh map[string]string, boot, readAt time.Time) {
+	c.hwCacheMu.Lock()
+	defer c.hwCacheMu.Unlock()
+	mergeAttributes(c.hwCache, fresh)
+	if !boot.IsZero() && (c.bootTime.IsZero() || boot.Sub(c.bootTime).Abs() >= bootTimeTolerance) {
+		c.bootTime = boot
+	}
+	c.hwReadAt = readAt
 }
 
 // collectSoftwareInfo collects software and OS information using platform-specific collectors.
@@ -757,30 +1066,65 @@ func (c *Collector) networkCollector() NetworkCollector {
 	return NewNetworkCollector()
 }
 
-// collectNetworkInfo collects network configuration information using platform-specific collectors.
-func (c *Collector) collectNetworkInfo(ctx context.Context, attributes map[string]string) {
+// collectNetworkInfo copies the cached network facts into attributes, reading
+// them first if no caller has yet.
+func (c *Collector) collectNetworkInfo(_ context.Context, attributes map[string]string) {
+	c.firstNetworkRead()
+
+	c.netMu.RLock()
+	defer c.netMu.RUnlock()
+	mergeAttributes(attributes, c.netCache)
+}
+
+// firstNetworkRead fills the network cache once. Concurrent callers wait for it.
+func (c *Collector) firstNetworkRead() {
+	c.netOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), firstReadTimeout)
+		defer cancel()
+		c.keepNetwork(c.readNetwork(ctx))
+	})
+}
+
+// refreshNetwork re-reads the network facts in a background run and replaces the
+// cached set as a whole. The first run follows right after the first read, so it
+// does not read them again.
+func (c *Collector) refreshNetwork(ctx context.Context, first bool) {
+	if first {
+		return
+	}
+	read := c.readNetwork(ctx)
+	if ctx.Err() != nil {
+		return
+	}
+	c.keepNetwork(read)
+}
+
+func (c *Collector) keepNetwork(read map[string]string) {
+	c.netMu.Lock()
+	defer c.netMu.Unlock()
+	c.netCache = read
+}
+
+// readNetwork collects network configuration information using platform-specific collectors.
+func (c *Collector) readNetwork(ctx context.Context) map[string]string {
+	attributes := make(map[string]string)
 	netCollector := c.networkCollector()
 
-	// Collect network interface information
-	if err := netCollector.CollectInterfaces(ctx, attributes); err != nil {
-		c.logger.Error("Failed to collect network interface information", "error", err)
+	for _, read := range []struct {
+		name    string
+		collect func(context.Context, map[string]string) error
+	}{
+		{"interface", netCollector.CollectInterfaces},
+		{"routing", netCollector.CollectRouting},
+		{"DNS", netCollector.CollectDNS},
+		{"firewall", netCollector.CollectFirewall},
+	} {
+		if err := read.collect(ctx, attributes); err != nil {
+			c.logger.Error("Failed to collect network information",
+				"part", read.name, "error", logging.SanitizeLogValue(err.Error()))
+		}
 	}
-
-	// Collect routing information
-	if err := netCollector.CollectRouting(ctx, attributes); err != nil {
-		c.logger.Error("Failed to collect routing information", "error", err)
-	}
-
-	// Collect DNS configuration
-	if err := netCollector.CollectDNS(ctx, attributes); err != nil {
-		c.logger.Error("Failed to collect DNS information", "error", err)
-	}
-
-	// Collect firewall configuration
-	if err := netCollector.CollectFirewall(ctx, attributes); err != nil {
-		c.logger.Error("Failed to collect firewall information",
-			"error", logging.SanitizeLogValue(err.Error()))
-	}
+	return attributes
 }
 
 // collectFirewallProfiles reads the firewall profiles for the host:firewall
@@ -813,12 +1157,16 @@ func (c *Collector) collectDirectoryRoleInfo(ctx context.Context, attributes map
 	}
 }
 
+func (c *Collector) securityCollector() SecurityCollector {
+	if c.security != nil {
+		return c.security
+	}
+	return NewSecurityCollector()
+}
+
 // collectSecurityInfo collects security attributes using platform-specific collectors.
 func (c *Collector) collectSecurityInfo(ctx context.Context, attributes map[string]string) {
-	secCollector := c.security
-	if secCollector == nil {
-		secCollector = NewSecurityCollector()
-	}
+	secCollector := c.securityCollector()
 
 	// Collect user information
 	if err := secCollector.CollectUsers(ctx, attributes); err != nil {
@@ -897,8 +1245,9 @@ func (c *Collector) generateSystemID(attributes map[string]string) string {
 		identifiers = append(identifiers, hostname)
 	}
 
-	// CPU count and architecture (hardware characteristics)
-	if cpuCount := attributes["cpu_count"]; cpuCount != "" {
+	// CPU count and architecture (hardware characteristics). num_cpu is fixed for
+	// the life of the process, unlike cpu_count, which is re-read.
+	if cpuCount := attributes["num_cpu"]; cpuCount != "" {
 		identifiers = append(identifiers, cpuCount)
 	}
 	if arch := attributes["arch"]; arch != "" {

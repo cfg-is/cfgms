@@ -4,7 +4,8 @@
 /*
  * Notice for stewards a fleet selection left out because their stored DNA or their
  * tags cannot be read (X-Stewards-Undecided, X-Stewards-Undecided-Tags). The reports of
- * one answer are shown together until the operator dismisses them. The report of an
+ * one answer are shown together until the operator dismisses them or a later report
+ * replaces them. The report of an
  * action is always shown, also when the same stewards were dismissed before, and a read
  * never takes its place. The report of a read (a list that is read again and again) is
  * not shown when it was dismissed before. Styled as the elevation banner; every server

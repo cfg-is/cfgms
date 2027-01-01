@@ -56,26 +56,67 @@ func ResolveParams(
 	return resolved, nil
 }
 
-// ResolveDeviceParams is ResolveParams for one device of a fleet selection. dnaUnread says
-// that the stored DNA of the device cannot be read, so that a missing key is not known to
-// be absent. A declared parameter that has a DNA source and no runtime value is then an
-// error: its default, or no value, could be the wrong one for the device.
+// tagsDNAPath is the DNA path of the tags of a device. Its value is the list of the tags
+// in the DNA together with the tags the controller keeps.
+const tagsDNAPath = "tags"
+
+// DeviceDNA is what the controller knows of one device of a fleet selection when it
+// resolves the parameters of a script.
+type DeviceDNA struct {
+	// Attributes are the DNA attributes by path, with the tags the controller keeps in
+	// "tags".
+	Attributes map[string]string
+	// Unread says that the stored DNA of the device cannot be read, so that a missing
+	// attribute is not known to be absent.
+	Unread bool
+	// TagsUnread says that the tags the controller keeps for the device cannot be read, so
+	// that the "tags" attribute is not known to be complete.
+	TagsUnread bool
+}
+
+// unreadSource names the part of the device, "DNA" or "tags", that decides the value of a
+// parameter and cannot be read. paths are the DNA paths of the parameter in the order
+// resolveParam tries them. It is empty when what can be read decides the value.
+func (d DeviceDNA) unreadSource(paths ...string) string {
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		if d.Unread {
+			return "DNA"
+		}
+		if d.TagsUnread && path == tagsDNAPath {
+			return "tags"
+		}
+		if _, found := d.Attributes[path]; found {
+			return ""
+		}
+	}
+	return ""
+}
+
+// ResolveDeviceParams is ResolveParams for one device of a fleet selection. A declared
+// parameter without a runtime value is an error when it has a DNA source and the DNA of the
+// device cannot be read, or when its value depends on the tags of the device and the
+// controller cannot read them: its default, no value, or the tags of the DNA alone could be
+// wrong for the device.
 func ResolveDeviceParams(
 	scriptMeta *ScriptMetadata,
 	paramPlatformBindings map[string]string,
 	runtimeParams map[string]string,
-	stewardDNA map[string]string,
-	dnaUnread bool,
+	device DeviceDNA,
 ) (map[string]string, error) {
-	if dnaUnread && scriptMeta != nil {
+	if scriptMeta != nil {
 		for _, param := range scriptMeta.Parameters {
-			_, given := runtimeParams[param.Name]
-			if !given && (param.DNAPath != "" || paramPlatformBindings[param.Name] != "") {
-				return nil, fmt.Errorf("parameter %q takes its value from the DNA of the device, which cannot be read", param.Name)
+			if _, given := runtimeParams[param.Name]; given {
+				continue
+			}
+			if source := device.unreadSource(paramPlatformBindings[param.Name], param.DNAPath); source != "" {
+				return nil, fmt.Errorf("parameter %q takes its value from the %s of the device, which cannot be read", param.Name, source)
 			}
 		}
 	}
-	return ResolveParams(scriptMeta, paramPlatformBindings, runtimeParams, stewardDNA)
+	return ResolveParams(scriptMeta, paramPlatformBindings, runtimeParams, device.Attributes)
 }
 
 // resolveParam resolves one declared parameter from the first source that has a
