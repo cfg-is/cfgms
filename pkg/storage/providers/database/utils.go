@@ -55,7 +55,8 @@ func serializeAuditChanges(changes *business.AuditChanges) ([]byte, error) {
 	return data, nil
 }
 
-// deserializeAuditChanges converts JSON to AuditChanges
+// deserializeAuditChanges converts JSON to AuditChanges. An object without a field is an
+// entry without changes: serializeAuditChanges writes nil so.
 func deserializeAuditChanges(data []byte) (*business.AuditChanges, error) {
 	if len(data) == 0 {
 		return nil, nil
@@ -64,6 +65,9 @@ func deserializeAuditChanges(data []byte) (*business.AuditChanges, error) {
 	var changes business.AuditChanges
 	if err := json.Unmarshal(data, &changes); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal audit changes: %w", err)
+	}
+	if changes.Before == nil && changes.After == nil && changes.Fields == nil {
+		return nil, nil
 	}
 
 	return &changes, nil

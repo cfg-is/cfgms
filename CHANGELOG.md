@@ -716,6 +716,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   file of the steward log after an hour without an entry, or when `max_files` was reached, and
   later entries were not on disk. A start now uses one file of each log, where it could
   use two of the same `max_files`, so a series of failed starts keeps the log of its first one longer.
+- A controller on PostgreSQL stores an audit entry that holds a client address (Epic #6542), so it
+  answers questions to the fleet; it refused them with `503` and `AUDIT_UNAVAILABLE`. An entry without
+  changes that is read from PostgreSQL passes the integrity check. The address of an entry is stored
+  in one spelling: that of RFC 5952, IPv4 for an IPv4-mapped address, and without a zone. A text that
+  is no address, or has a zone, is in the details as `ip_address_text`.
 - A Windows device without `wmic` collects its logical drives under the names of a device with
   `wmic` (`logical_drive_<letter>_*`), with the drive type and `logical_drive_count` (Issue #7424).
   The names `ps_drive_<letter>_*`, which held the size as the file system, are gone. On a device with

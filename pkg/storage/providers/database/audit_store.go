@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"net"
 	"sync"
 	"time"
 
@@ -143,12 +142,6 @@ func (s *DatabaseAuditStore) StoreAuditEntry(ctx context.Context, entry *busines
 		return fmt.Errorf("failed to serialize changes: %w", err)
 	}
 
-	// Parse IP address
-	var ipAddr net.IP
-	if entry.IPAddress != "" {
-		ipAddr = net.ParseIP(entry.IPAddress)
-	}
-
 	// Insert audit entry
 	query := `
 		INSERT INTO audit_entries (
@@ -177,7 +170,7 @@ func (s *DatabaseAuditStore) StoreAuditEntry(ctx context.Context, entry *busines
 		convertNullString(entry.ErrorCode),
 		convertNullString(entry.ErrorMessage),
 		convertNullString(entry.RequestID),
-		ipAddr,
+		inetValue(entry.IPAddress),
 		convertNullString(entry.UserAgent),
 		convertNullString(entry.Method),
 		convertNullString(entry.Path),
@@ -352,12 +345,6 @@ func (s *DatabaseAuditStore) StoreAuditBatch(ctx context.Context, entries []*bus
 			return fmt.Errorf("failed to serialize changes: %w", err)
 		}
 
-		// Parse IP address
-		var ipAddr net.IP
-		if entry.IPAddress != "" {
-			ipAddr = net.ParseIP(entry.IPAddress)
-		}
-
 		// Execute insert
 		_, err = stmt.ExecContext(ctx,
 			entry.ID,
@@ -375,7 +362,7 @@ func (s *DatabaseAuditStore) StoreAuditBatch(ctx context.Context, entries []*bus
 			convertNullString(entry.ErrorCode),
 			convertNullString(entry.ErrorMessage),
 			convertNullString(entry.RequestID),
-			ipAddr,
+			inetValue(entry.IPAddress),
 			convertNullString(entry.UserAgent),
 			convertNullString(entry.Method),
 			convertNullString(entry.Path),
@@ -627,11 +614,6 @@ func (s *DatabaseAuditStore) AppendChainedEntry(ctx context.Context, tenantID st
 	if err != nil {
 		return fmt.Errorf("failed to serialize changes: %w", err)
 	}
-	var ipAddr net.IP
-	if entry.IPAddress != "" {
-		ipAddr = net.ParseIP(entry.IPAddress)
-	}
-
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("failed to begin transaction: %w", err)
@@ -705,7 +687,7 @@ func (s *DatabaseAuditStore) AppendChainedEntry(ctx context.Context, tenantID st
 		convertNullString(entry.ErrorCode),
 		convertNullString(entry.ErrorMessage),
 		convertNullString(entry.RequestID),
-		ipAddr,
+		inetValue(entry.IPAddress),
 		convertNullString(entry.UserAgent),
 		convertNullString(entry.Method),
 		convertNullString(entry.Path),
@@ -805,6 +787,22 @@ func (s *DatabaseAuditStore) generateAuditID(entry *business.AuditEntry) string 
 	return hex.EncodeToString(hasher.Sum(nil))[:16] // Use first 16 characters
 }
 
+// inetValue returns the parameter for a nullable inet column: the text of the address, which
+// Postgres parses, or NULL for a text that is no address.
+func inetValue(text string) sql.NullString {
+	address, ok := business.AuditAddress(text)
+	return sql.NullString{String: address, Valid: ok}
+}
+
+// inetText returns the text of a nullable inet column as business.AuditAddress spells it.
+// Postgres can spell an address in another way.
+func inetText(column sql.NullString) string {
+	if address, ok := business.AuditAddress(column.String); ok {
+		return address
+	}
+	return column.String
+}
+
 // scanAuditEntry scans an audit entry from a database row
 func (s *DatabaseAuditStore) scanAuditEntry(scanner interface {
 	Scan(dest ...interface{}) error
@@ -813,9 +811,7 @@ func (s *DatabaseAuditStore) scanAuditEntry(scanner interface {
 	var eventTypeStr, userTypeStr, resultStr, severityStr string
 	var detailsJSON, changesJSON []byte
 	var tags pq.StringArray
-	// ip_address is a nullable inet column; net.IP has no sql.Scanner, so a NULL
-	// value fails the whole Scan() call (database/sql's built-in NULL handling
-	// does not cover net.IP). Scan into sql.NullString instead.
+	// ip_address is a nullable inet column.
 	var ipAddr sql.NullString
 	var sessionID, resourceName, errorCode, errorMessage, requestID, userAgent, method, path sql.NullString
 
@@ -888,9 +884,7 @@ func (s *DatabaseAuditStore) scanAuditEntry(scanner interface {
 	}
 
 	// Convert IP address
-	if ipAddr.Valid {
-		entry.IPAddress = ipAddr.String
-	}
+	entry.IPAddress = inetText(ipAddr)
 
 	// Deserialize JSON fields
 	if len(detailsJSON) > 0 {
