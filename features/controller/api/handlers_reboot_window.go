@@ -19,7 +19,6 @@ import (
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/pkg/audit"
 	pkgconfig "github.com/cfgis/cfgms/pkg/config"
-	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	schedule "github.com/cfgis/cfgms/pkg/maintenance/schedule"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -351,7 +350,7 @@ func (s *Server) resolveStewardTenant(stewardID string) (string, bool) {
 }
 
 // authorizeStewardRebootWindowTenant resolves the steward's tenant, from this node's
-// registry or else its durable record (stewardOwnerTenantChecked), and enforces the caller's
+// registry or else its durable record (stewardOwnerTenant), and enforces the caller's
 // tenant boundary for the steward-scoped reboot_window endpoints. It returns the
 // steward's tenant, or writes the refusal response and returns ok=false.
 //
@@ -371,35 +370,9 @@ func (s *Server) resolveStewardTenant(stewardID string) (string, bool) {
 //   - root-scoped caller (ADR-025 Amendment 1 A1.3) acting on a tenant below root with
 //     no active crossing → tenant-crossing challenge (ADR-025 Decision 3), so a
 //     legitimate break-glass invocation still learns its remedy.
-//   - a durable record that cannot be read → 500 INTERNAL_ERROR, whoever asks.
+//   - a recorded tenant that cannot be read → 500 INTERNAL_ERROR, whoever asks.
 func (s *Server) authorizeStewardRebootWindowTenant(w http.ResponseWriter, r *http.Request, stewardID string) (string, bool) {
-	stewardTenant, known, err := s.stewardOwnerTenantChecked(r.Context(), stewardID)
-	if err != nil {
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve configuration", "INTERNAL_ERROR")
-		return "", false
-	}
-	if !known {
-		s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-		return "", false
-	}
-
-	// Migrated to ctxkeys.TenantScope (Issue #4335): an unset scope is refused, not
-	// silently treated as unrestricted the way a raw callerTenant=="" comparison would.
-	// tenantAccessForScope also applies the ADR-025 crossing boundary to a root caller
-	// subject to it (Issue #4665): the route carries a steward ID, so this is the only
-	// guard.
-	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if access := s.tenantAccessForScope(r.Context(), scope, stewardTenant, "/api/v1/stewards/{id}/reboot-window"); access != tenantAuthAllowed {
-		if !s.writeTenantCrossingIfNeeded(w, access, stewardTenant) {
-			s.logger.Info("Cross-tenant steward reboot_window access refused",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"steward_tenant", logging.SanitizeLogValue(stewardTenant))
-			s.writeErrorResponse(w, http.StatusNotFound, "Steward not found", "STEWARD_NOT_FOUND")
-		}
-		return "", false
-	}
-
-	return stewardTenant, true
+	return s.authorizeStewardOfRecordedTenant(w, r, stewardID, "/api/v1/stewards/{id}/reboot-window")
 }
 
 // buildNextOccurrenceResponse computes the resolved next occurrence from a schedule.Config.
