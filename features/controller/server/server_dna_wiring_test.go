@@ -274,6 +274,7 @@ func TestServerWiring_PostFullSyncHeartbeat_NoResync(t *testing.T) {
 // root reflects changed fragments requests exactly one full sync, and that
 // syncing the changed fragments closes the loop.
 func TestServerWiring_ChangedRoot_TriggersOneSync(t *testing.T) {
+	t.Parallel()
 	f := newPostSyncFixture(t)
 
 	changed := validDNA(f.stewardID, 2).GetFragments()

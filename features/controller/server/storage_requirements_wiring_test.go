@@ -209,7 +209,7 @@ func TestServer_New_ManualReviewStartupValidatesPendingStore(t *testing.T) {
 	t.Parallel()
 	cfg := newRegistrationWorkflowTestConfig(t, "manual-review")
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
@@ -234,7 +234,7 @@ func TestServer_New_IPTrustStartupRequiresNoPendingStore(t *testing.T) {
 	t.Parallel()
 	cfg := newRegistrationWorkflowTestConfig(t, "ip-trust")
 
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { _ = srv.Stop() })
