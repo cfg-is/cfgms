@@ -2569,8 +2569,11 @@ scope does not hold the named ID gets the scope refusal instead.
 of a role, whatever its permission list says.
 
 **Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
-`role.query_set_change` are stored before the change, and a failure record follows when the
-change is not made. A set's record lists its fact kinds and tables, and for an update also
+`role.query_set_change` are stored before the change, with the result `success`. When the
+change is then refused or fails (for example `409 QUERY_SET_NAME_TAKEN`), a second record of
+the same action follows with the result `failure`: a `failure` record after a `success` record
+of the same change means that nothing was changed. The first record stays as it was stored.
+A set's record lists its fact kinds and tables, and for an update also
 what was added and removed and the previous `allow_raw`. A role's record holds the previous
 set, the new set and the justification. When
 the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
@@ -2621,8 +2624,8 @@ request
 `permission="rbac:update-role"` in the challenge.
 
 **Audit:** `role.query_limit_change`, with the previous limit, the new limit and the
-justification, is stored before the change, and a failure record follows when the change is
-not made. When it cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE`. A
+justification, is stored before the change with the result `success`. As for a
+[query set](#query-sets), a `failure` record after it means that nothing was changed. When it cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE`. A
 role create with a limit other than 0 or 60 needs a person and is recorded the same way (previous
 limit 0); when it also names a query set, the one record is `role.query_set_change` and
 holds both.

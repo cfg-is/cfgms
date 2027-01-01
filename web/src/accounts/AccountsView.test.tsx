@@ -709,6 +709,33 @@ describe('AccountsView — delete confirm', () => {
 })
 
 describe('AccountsView — roles tab', () => {
+  it('marks the active tab and opens the tab beside it with the arrow keys', async () => {
+    fetchMock.mockImplementation(() => Promise.resolve(makeAccountsResponse([])))
+    renderAccountsView()
+    await waitFor(() => expect(screen.getByTestId('toggle-create-btn')).toBeInTheDocument())
+
+    const strip = screen.getByRole('tablist', { name: 'Account sections' })
+    expect(strip.closest('.asset-page')).not.toBeNull()
+    const expectActive = (active: string) => {
+      for (const key of ['accounts', 'deleted', 'roles']) {
+        const tab = screen.getByTestId(`tab-${key}`)
+        expect(tab).toHaveClass('asset-tab')
+        expect(tab.classList.contains('active')).toBe(key === active)
+        expect(tab).toHaveAttribute('aria-selected', String(key === active))
+        expect(tab).toHaveAttribute('tabindex', key === active ? '0' : '-1')
+      }
+      expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', `acct-tab-${active}`)
+    }
+    expectActive('accounts')
+    fireEvent.keyDown(screen.getByTestId('tab-accounts'), { key: 'ArrowLeft' })
+    expectActive('roles')
+    expect(screen.getByTestId('tab-roles')).toHaveFocus()
+    fireEvent.keyDown(screen.getByTestId('tab-roles'), { key: 'ArrowRight' })
+    fireEvent.keyDown(screen.getByTestId('tab-accounts'), { key: 'ArrowRight' })
+    expectActive('deleted')
+    expect(screen.getByTestId('tab-deleted')).toHaveFocus()
+  })
+
   it('switches to the Roles tab when clicked', async () => {
     fetchMock
       .mockResolvedValueOnce(makeAccountsResponse([]))

@@ -1028,6 +1028,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   documents (Epic #6542). It read a path that the caller chose, which the review of the osquery
   tables blocks. It never gave an answer, because no steward opened the query stream.
 
+- The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
+  the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - **Breaking:** the external public API certificate source is removed (Issue #7294). Stewards and
   `cfg` trust only the controller CA, so they could not use a listener with a certificate from
   another CA. The controller now refuses to start when `certificate.public_api.source` or
