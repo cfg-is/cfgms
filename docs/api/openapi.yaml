@@ -2814,8 +2814,8 @@ paths:
       summary: Answer a question about the fleet
       description: >-
         Takes a fact kind, filters and either a fleet selector or device ids, never SQL. Stored
-        kinds are answered without contacting a steward, and so is the kind software for Windows
-        devices. The query sets and the query limit of the
+        kinds are answered without contacting a steward, and so are the kinds software and
+        firewall_state for Windows devices. The query sets and the query limit of the
         caller's roles apply, and an audit record is stored before anything is read or asked.
         Requires osquery:execute with a presence tap. See the REST API guide, "Questions about the
         fleet".

@@ -250,7 +250,7 @@ Per ADR-003, the providers and interfaces above are **not all implemented today*
 
 ### StewardStore (Issue #663)
 
-`StewardStore` is the durable fleet registry. The controller persists per-steward data (ID, hostname, platform, arch, version, IP address, status, `registered_at`, `last_seen`, `last_heartbeat_at`) so the fleet view survives controller restarts without waiting for all stewards to re-register.
+`StewardStore` is the durable fleet registry. The controller persists per-steward data (ID, hostname, platform, arch, version, IP address, status, `registered_at`, `last_seen`, `last_heartbeat_at`) so the fleet view survives controller restarts without waiting for all stewards to re-register. `RegisterSteward` sets `registered_at` and `last_seen` itself; `ImportSteward`, which the storage migration uses, stores the three times of the source record.
 
 **Status values**: `registered` → `active` → `lost` / `deregistered`. Records are never deleted; `lost` and `deregistered` stewards are retained for audit history. `UpdateHeartbeat` moves a `lost` record to `active` in the same write and keeps every other status.
 

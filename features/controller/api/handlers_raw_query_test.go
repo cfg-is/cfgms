@@ -263,7 +263,7 @@ func TestRawQuery_EachDeviceIsCheckedWithTheTablesOfItsTenant(t *testing.T) {
 		devices.connect(t, id, rawRow, nil)
 	}
 	rawSet := func(tables ...string) *business.QuerySet { return &business.QuerySet{Tables: tables, AllowRaw: true} }
-	asker := &queryAsker{person.ID, asMSPA, stewardosquery.NewReach(testRootTenantID, []stewardosquery.RoleReach{
+	asker := &queryAsker{accountID: person.ID, tenantID: asMSPA, reach: stewardosquery.NewReach(testRootTenantID, []stewardosquery.RoleReach{
 		{TenantID: asMSPA, Set: rawSet("uptime"), QueryLimit: 1},
 		{TenantID: qaClient, Set: rawSet("users"), QueryLimit: 1},
 		{TenantID: asMSPB, Set: &business.QuerySet{Tables: []string{"uptime", "users"}}, QueryLimit: 1},
@@ -435,20 +435,26 @@ func TestRawQuery_HoldsOnlyAFewLivePlaces(t *testing.T) {
 			slow <- got
 		}()
 	}
-	busy := func(p *Principal) {
+	const ownLimit = "You already have 2 raw queries running on this controller, the most for one account; " +
+		"wait until one of them has ended, then try again"
+	const nodeLimit = "Too many questions are running on this controller, try again in a few seconds"
+	busy := func(p *Principal, message string) {
 		t.Helper()
-		refusedWith(t, postRawQuery(t, server, p, rawByIDs(rawUptime, "r-off")), http.StatusServiceUnavailable, "QUERY_BUSY")
+		rec := postRawQuery(t, server, p, rawByIDs(rawUptime, "r-off"))
+		refusedWith(t, rec, http.StatusServiceUnavailable, "QUERY_BUSY")
+		assert.Contains(t, rec.Body.String(), message)
 	}
 
 	hold(person)
 	hold(person)
 	require.Eventually(t, func() bool { return server.rawQuestions.Taken() == 2 }, 30*time.Second, time.Millisecond)
-	busy(person)
+	busy(person, ownLimit)
 	answered(t, postRawQuery(t, server, others[0], rawByIDs(rawUptime, "r-off")))
 	hold(others[0])
 	hold(others[1])
 	require.Eventually(t, func() bool { return server.rawQuestions.Taken() == 4 }, 30*time.Second, time.Millisecond)
-	busy(others[1])
+	busy(others[1], nodeLimit)
+	busy(person, ownLimit)
 	answered(t, postFleetQuery(t, server, kinds, byIDs("uptime", []string{"r-off"})))
 	assert.EqualValues(t, 4, server.osqueryQuestions.Load())
 

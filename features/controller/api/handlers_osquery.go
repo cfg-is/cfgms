@@ -13,15 +13,18 @@ import (
 	"maps"
 	"net/http"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/cfgis/cfgms/api/proto/common"
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/fleet/selector"
 	"github.com/cfgis/cfgms/features/controller/health"
 	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 	osquerymodule "github.com/cfgis/cfgms/features/modules/extended/osquery"
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -607,6 +610,7 @@ var (
 	errRawNotAllowed          = errors.New("your roles do not allow raw queries for these devices")
 	errQuestionUnavailable    = errors.New("the source of this kind of fact is not available on this controller")
 	errQuestionBusy           = errors.New("too many questions are running")
+	errOwnRawQueriesRunning   = errors.New("the account runs all the raw queries it may run at one time")
 	errQuestionNotAudited     = errors.New("the audit record of the question could not be stored")
 )
 
@@ -810,15 +814,9 @@ func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 	if prepared.asks && s.osqueryDispatcher == nil || prepared.reads && s.controllerService == nil {
 		return nil, errQuestionUnavailable
 	}
-	var release func()
-	var ok bool
-	if q.raw != nil {
-		release, ok = s.takeRawPlaces(q.asker.accountID)
-	} else {
-		release, ok = s.takeQuestionPlaces(prepared.asks, prepared.reads)
-	}
-	if !ok {
-		return nil, errQuestionBusy
+	release, err := s.takePlaces(q, prepared)
+	if err != nil {
+		return nil, err
 	}
 	kept := false
 	defer func() {
@@ -826,7 +824,7 @@ func (s *Server) prepareQuestion(q fleetQuestion, kind stewardosquery.FactKind,
 			release()
 		}
 	}()
-	prepared, err := checkQuestion(q, prepared, devices, grants)
+	prepared, err = checkQuestion(q, prepared, devices, grants)
 	if err != nil {
 		return nil, err
 	}
@@ -892,22 +890,39 @@ func (s *Server) runQuestion(ctx context.Context, prepared *preparedQuestion,
 	return append(s.askLiveQuestion(ctx, prepared.devices, prepared.checks, budget), read...)
 }
 
+// takePlaces takes the places of a question, all or none. The error is
+// errOwnRawQueriesRunning when the account itself runs all the raw queries that it may, else
+// errQuestionBusy.
+func (s *Server) takePlaces(q fleetQuestion, prepared *preparedQuestion) (release func(), err error) {
+	if q.raw != nil {
+		return s.takeRawPlaces(q.asker.accountID)
+	}
+	release, ok := s.takeQuestionPlaces(prepared.asks, prepared.reads)
+	if !ok {
+		return nil, errQuestionBusy
+	}
+	return release, nil
+}
+
 // takeRawPlaces takes one of the few places for raw queries and one of the live places,
 // both or none. release gives both back.
-func (s *Server) takeRawPlaces(accountID string) (release func(), ok bool) {
-	releaseRaw, ok := s.rawQuestions.Take(accountID)
-	if !ok {
-		return nil, false
+func (s *Server) takeRawPlaces(accountID string) (release func(), err error) {
+	releaseRaw, err := s.rawQuestions.Take(accountID)
+	if errors.Is(err, stewardosquery.ErrRawPlacesOfAccountTaken) {
+		return nil, errOwnRawQueriesRunning
+	}
+	if err != nil {
+		return nil, errQuestionBusy
 	}
 	releaseLive, ok := takeQuestionPlace(&s.osqueryQuestions, maxLiveOsqueryQuestions)
 	if !ok {
 		releaseRaw()
-		return nil, false
+		return nil, errQuestionBusy
 	}
 	return func() {
 		releaseLive()
 		releaseRaw()
-	}, true
+	}, nil
 }
 
 // checkKindQuestion checks the live query of a question over a fact kind for each device.
@@ -1292,6 +1307,10 @@ func (s *Server) writeFleetQueryError(w http.ResponseWriter, err error) {
 	case errors.Is(err, errQuestionKindNotAllowed):
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"Your roles do not allow this kind of question for these devices", "KIND_NOT_ALLOWED")
+	case errors.Is(err, errOwnRawQueriesRunning):
+		s.writeErrorResponse(w, http.StatusServiceUnavailable, fmt.Sprintf(
+			"You already have %d raw queries running on this controller, the most for one account; wait until one of them has ended, then try again",
+			stewardosquery.MaxRawPlacesOfAccount), "QUERY_BUSY")
 	case errors.Is(err, errQuestionBusy):
 		s.writeErrorResponse(w, http.StatusServiceUnavailable,
 			"Too many questions are running on this controller, try again in a few seconds", "QUERY_BUSY")
@@ -1328,17 +1347,24 @@ func (s *Server) decodeQuestionBody(w http.ResponseWriter, r *http.Request, req 
 // checkQuestionTarget checks what a request says about its devices. On false the
 // response has been written.
 func (s *Server) checkQuestionTarget(w http.ResponseWriter, target questionTarget) bool {
-	var message string
-	switch {
-	case (target.selector == "") == (len(target.devices) == 0):
-		message = "Give either selector or devices"
-	case len(target.devices) > maxQuestionDevices:
-		message = fmt.Sprintf("devices names at most %d devices", maxQuestionDevices)
-	default:
+	message := questionTargetRefusal(target)
+	if message == "" {
 		return true
 	}
 	s.writeErrorResponse(w, http.StatusBadRequest, message, "INVALID_TARGET")
 	return false
+}
+
+// questionTargetRefusal says why the targets of a question are not valid, and is empty
+// when they are.
+func questionTargetRefusal(target questionTarget) string {
+	switch {
+	case (target.selector == "") == (len(target.devices) == 0):
+		return "Give either selector or devices"
+	case len(target.devices) > maxQuestionDevices:
+		return fmt.Sprintf("devices names at most %d devices", maxQuestionDevices)
+	}
+	return ""
 }
 
 // decodeFleetQuery reads the body and checks the question. On false the response has
@@ -1386,23 +1412,205 @@ func (s *Server) fleetQueryDevices(w http.ResponseWriter, r *http.Request, targe
 		s.writeErrorResponse(w, http.StatusServiceUnavailable, "Fleet query not available", "SERVICE_UNAVAILABLE")
 		return nil, 0, false
 	}
-	filter.RecordedTenants = true // what the roles allow is decided for each tenant
-	devices, err := s.searchFleetForAction(w, r, filter, target.route)
+	found, err := s.searchQuestionDevices(r.Context(), filter)
 	if err != nil {
 		s.logger.Error("Fleet query failed for a question",
 			"error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to resolve the devices", "INTERNAL_ERROR")
 		return nil, 0, false
 	}
-	devices = fleet.OnlyReachable(devices)
-	if !s.authorizeFleetTargets(w, r, devices, target.route) {
+	s.reportUndecided(w, r, found.Undecided, target.route)
+	if !s.authorizeFleetTargets(w, r, found.Stewards, target.route) {
 		return nil, 0, false
 	}
-	unknown := 0
-	if len(ids) > 0 {
-		unknown = max(0, len(ids)-len(devices))
+	return found.Stewards, unknownIDs(ids, found.Stewards), true
+}
+
+// searchQuestionDevices returns the reachable devices that the filter matches, and those
+// that it could not decide.
+func (s *Server) searchQuestionDevices(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	filter.RecordedTenants = true // what a question may ask is decided for each tenant
+	found, err := s.fleetQuery.Resolve(ctx, filter)
+	if err != nil {
+		return fleet.Selection{}, err
 	}
-	return devices, unknown, true
+	return fleet.Selection{Stewards: fleet.OnlyReachable(found.Stewards), Undecided: fleet.OnlyReachable(found.Undecided)}, nil
+}
+
+// unknownIDs returns how many of the ids, those that a question names, are none of devices.
+func unknownIDs(ids []string, devices []fleet.StewardResult) int {
+	return max(0, len(ids)-len(devices))
+}
+
+// A question of a run (osquery.RunAsker): no route, the same way as for a person.
+
+var _ stewardosquery.RunAsker = (*Server)(nil)
+
+// AskForRun answers the question of a workflow run or an agent run. Each step refuses
+// before the next runs: the question, the tenant of the run, its query set, the limit of the workflow, the
+// devices, what the set allows, the audit record.
+func (s *Server) AskForRun(ctx context.Context, run stewardosquery.RunQuestion) (*stewardosquery.FleetAnswer, func(), error) {
+	started := time.Now()
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
+	question, err := checkRunQuestion(run)
+	if err != nil {
+		return nil, nil, err
+	}
+	asker, err := s.runAsker(ctx, run)
+	if err != nil {
+		return nil, nil, err
+	}
+	if admitted, wait := s.countQuestion(ctx, asker); !admitted {
+		return nil, nil, &stewardosquery.QueryLimitError{Wait: wait}
+	}
+	found, unknown, err := s.runDevices(ctx, run)
+	if err != nil {
+		return nil, nil, err
+	}
+	answer, release, err := s.answerFleetQuestion(ctx, fleetQuestion{
+		asker: asker, actorType: business.AuditUserTypeWorkflow, question: question,
+		devices: found.Stewards, unknownIDs: unknown, selector: run.Selector, started: started,
+		origin: func(event *audit.AuditEventBuilder) {
+			event.Detail("run_id", logging.SanitizeLogValue(run.RunID)).
+				Detail("query_set_id", logging.SanitizeLogValue(run.QuerySetID))
+		},
+	})
+	if err != nil {
+		return nil, nil, runRefusal(err)
+	}
+	// A person gets these devices in a header (reportUndecided); a run has no response.
+	if undecided := len(found.Undecided); undecided > 0 {
+		answer.Notes = append(answer.Notes, stewardosquery.UndecidedNote(undecided))
+	}
+	return answer, release, nil
+}
+
+// checkRunQuestion checks the ids, that one kind of target is given, and the question.
+func checkRunQuestion(run stewardosquery.RunQuestion) (stewardosquery.Question, error) {
+	var none stewardosquery.Question
+	for _, field := range []struct{ name, value string }{
+		{"RunID", run.RunID}, {"WorkflowID", run.WorkflowID}, {"TenantID", run.TenantID}, {"QuerySetID", run.QuerySetID},
+	} {
+		if field.value == "" {
+			return none, fmt.Errorf("%w: %s is required", stewardosquery.ErrInvalidQuestion, field.name)
+		}
+	}
+	if refusal := questionTargetRefusal(questionTarget{selector: run.Selector, devices: run.Devices}); refusal != "" {
+		return none, fmt.Errorf("%w: %s", stewardosquery.ErrInvalidQuestion, refusal)
+	}
+	question, err := stewardosquery.NewQuestion(run.Question.Kind, run.Question.Filters)
+	if err != nil {
+		return none, fmt.Errorf("%w: %w", stewardosquery.ErrInvalidQuestion, err)
+	}
+	return question, nil
+}
+
+// runAsker returns the asker that the run is: the workflow in its tenant, with the query
+// set as it is now and AgentQueryLimit. A run may use a set that a role of its tenant could
+// name (roleQuerySet).
+func (s *Server) runAsker(ctx context.Context, run stewardosquery.RunQuestion) (*queryAsker, error) {
+	if s.rbacManager == nil || s.rbacManager.GetRBACStore() == nil {
+		return nil, stewardosquery.ErrQuestionUnavailable
+	}
+	if err := s.runTenantActive(ctx, run.TenantID); err != nil {
+		return nil, err
+	}
+	set, err := s.roleQuerySet(ctx, s.rbacManager.GetRBACStore(),
+		&common.Role{TenantId: run.TenantID, QuerySetId: run.QuerySetID})
+	if err != nil {
+		return nil, fmt.Errorf("failed to read the query set of the run: %w", err)
+	}
+	if set == nil {
+		return nil, stewardosquery.ErrQuerySetNotAllowed
+	}
+	reach := stewardosquery.NewReach(run.TenantID, []stewardosquery.RoleReach{
+		{TenantID: run.TenantID, Set: set, QueryLimit: business.AgentQueryLimit},
+	})
+	return &queryAsker{accountID: run.WorkflowID, tenantID: run.TenantID, reach: reach, workflow: true}, nil
+}
+
+// runTenantActive refuses the question of a run whose tenant is not active.
+func (s *Server) runTenantActive(ctx context.Context, tenantID string) error {
+	if s.tenantManager == nil {
+		return stewardosquery.ErrQuestionUnavailable
+	}
+	found, err := s.tenantManager.GetTenant(ctx, tenantID)
+	switch {
+	case errors.Is(err, tenant.ErrTenantNotFound), err == nil && (found == nil || found.Status != business.TenantStatusActive):
+		return stewardosquery.ErrTenantNotActive
+	case err != nil:
+		return fmt.Errorf("failed to read the tenant of the run: %w", err)
+	}
+	return nil
+}
+
+// runDevices returns the devices of the tenant of the run that its targets name, and the
+// number of its ids that named none.
+func (s *Server) runDevices(ctx context.Context, run stewardosquery.RunQuestion) (fleet.Selection, int, error) {
+	ids := slices.Compact(slices.Sorted(slices.Values(run.Devices)))
+	filter := fleet.Filter{IDs: ids}
+	if len(ids) == 0 {
+		var err error
+		if filter, err = s.runSelector(ctx, run.TenantID, run.Selector); err != nil {
+			return fleet.Selection{}, 0, err
+		}
+	}
+	filter.TenantID = run.TenantID // exact: never a tenant below it
+	if s.fleetQuery == nil {
+		return fleet.Selection{}, 0, stewardosquery.ErrQuestionUnavailable
+	}
+	found, err := s.searchQuestionDevices(ctx, filter)
+	if err != nil {
+		return fleet.Selection{}, 0, fmt.Errorf("failed to resolve the devices of the run: %w", err)
+	}
+	return found, unknownIDs(ids, found.Stewards), nil
+}
+
+// runSelector parses the selector of a run. A tenant path in it must name the tenant of
+// the run.
+func (s *Server) runSelector(ctx context.Context, tenantID, expr string) (fleet.Filter, error) {
+	filter, path, err := selector.Parse(expr)
+	if err != nil {
+		return fleet.Filter{}, fmt.Errorf("%w: invalid selector: %w", stewardosquery.ErrInvalidQuestion, err)
+	}
+	if path == "" {
+		return filter, nil
+	}
+	refused := fmt.Errorf("%w: the selector names another tenant than that of the run", stewardosquery.ErrInvalidQuestion)
+	segments := strings.Split(path, "/")
+	if slices.ContainsFunc(segments, malformedTenantSegment) {
+		return fleet.Filter{}, refused
+	}
+	named, err := s.resolveSelectorTenant(ctx, segments, tenantID)
+	switch {
+	case selectorTenantRefused(err) || err == nil && named != tenantID:
+		return fleet.Filter{}, refused
+	case err != nil:
+		return fleet.Filter{}, fmt.Errorf("failed to resolve the tenant of the selector: %w", err)
+	}
+	return filter, nil
+}
+
+// runRefusal turns a refusal of answerFleetQuestion, whose text speaks to a person, into
+// the exported error for a run.
+func runRefusal(err error) error {
+	var unaskable *stewardosquery.UnaskableValueError
+	if errors.As(err, &unaskable) {
+		return fmt.Errorf("%w: %w", stewardosquery.ErrInvalidQuestion, err)
+	}
+	for _, refusal := range []struct{ of, as error }{
+		{errQuestionKindNotAllowed, stewardosquery.ErrKindNotAllowed},
+		{errQuestionBusy, stewardosquery.ErrQuestionBusy},
+		{errQuestionNotAudited, stewardosquery.ErrQuestionNotAudited},
+		{errQuestionUnavailable, stewardosquery.ErrQuestionUnavailable},
+	} {
+		if errors.Is(err, refusal.of) {
+			return refusal.as
+		}
+	}
+	return err
 }
 
 type fleetQueryKinds struct {

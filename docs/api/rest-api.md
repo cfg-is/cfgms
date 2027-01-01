@@ -1042,7 +1042,9 @@ Replaces the list of one version.
 request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="script:admin"` in the challenge.
+`permission="script:admin"` in the challenge. `GET /api/v1/scripts`,
+`GET /api/v1/scripts/{id}` and `GET /api/v1/scripts/{id}/versions/{version}/permissions`
+share the permission but take no tap.
 
 ```json
 {"items": ["steward:read-scripts"], "approval_hash": "<hash>", "revision": 3}
@@ -1139,7 +1141,7 @@ Permission `steward:rotate-credentials`, **AssuranceStrong**. Revokes the certif
 
 Permission `steward:move-identity`, **AssuranceStrong**. Request body `{"pending_id": "..."}`. The pending registration must be in the steward's tenant, have `clone_of` equal to `{id}`, and be `pending`; otherwise `404` (a pending ID from another tenant or without `clone_of` is indistinguishable from an unknown one) or `409` (not pending). The steward record is rebound to the queued machine's device identity (`409` `DEVICE_ID_CONFLICT` if another live steward in the tenant holds it; nothing changes), its provenance baseline is cleared, the queued entry is pointed at the original steward ID, the certificates of that ID are revoked ([below](#revoking-a-stewards-certificates)), and the entry is approved. The queued machine claims under the original steward ID. Returns `{"id", "pending_id", "status", "next_step"}` with the three certificate fields. Audit event `steward_identity_moved` (high). A [repair](../architecture/controller-operating-model.md#restore-repair-and-ban) is the only other way a steward's device identity changes.
 
-A move whose revocation fails, `409` `STEWARD_CERTIFICATES_NOT_FOUND` included, has already moved the identity. When the previous machine connects again, its certificate is recorded, and `credentials/rotate` then revokes it.
+The entry is approved also when the revocation fails. With the entry approved, the identity is moved, and the answer reports the failed revocation: `409` `STEWARD_CERTIFICATES_NOT_FOUND` when the current certificate is not known, otherwise `500`. `credentials/rotate` then finishes the revocation; after the `409`, run it when the previous machine has connected again, because that connection records its certificate. When the queued entry cannot be pointed at the original steward ID or cannot be approved (`409` `PENDING_CONFLICT` or `500`), the controller binds the record to the previous device again, and the identity is not moved unless that fails too. In the first case no certificate is revoked; in the second, certificates that were revoked stay revoked. The message says whether the identity was moved back, whether the revocation ran and succeeded, and what could not be undone. Read the queued copies again, and repeat the move when the entry is still `pending`. When the message says that the queued entry still names this steward, deny the entry and register the machine again instead: a repeat would be taken as the link of a locked copy.
 
 **Link of a locked copy.** When the queued entry belongs to a copy that was admitted locked, the request links the copy back to `{id}`: it revokes the certificates of the copy and then those of `{id}`, and `status` is `linked`. The certificate fields of the answer are those of `{id}`. A failed revocation of either stops the link at that step, and the request can be repeated. When the current certificate of `{id}` is not known, the link stops before it changes the copy. A repeated request that has only its last step left revokes nothing; its answer has empty lists and no `current_certificate`.
 
@@ -1562,8 +1564,13 @@ name there in a raw query.
 | Kind | Source | Linux and macOS | Windows |
 |------|--------|-----------------|---------|
 | `software` | `mixed` | Asked of the device | Answered from the DNA that the controller holds. No Windows device is contacted |
+| `firewall_state` | `mixed` | macOS: asked of the device. Linux: `not_available` | Answered from the DNA that the controller holds. No Windows device is contacted |
 
-For Windows the list holds the programs installed for the whole machine. Store apps and
+For Windows `firewall_state` has one row for each of the profiles `domain`, `private` and
+`public`. The `state` is `on` or `off`, the state in force also when group policy sets it, or
+`unknown` when the device could not read it. A device with an `unknown` profile is `partial`.
+
+For Windows the `software` list holds the programs installed for the whole machine. Store apps and
 programs installed for one user only are not included. A device whose platform is not known is
 treated as a live one and is `not_available`.
 
@@ -1662,19 +1669,22 @@ asked, within one time limit and one 32 MiB budget for their rows.
 `notes` is a list of texts that say what the rows do not hold, and is left out when there is
 none. An answer with a Windows device whose software came from stored facts has the note
 `Windows: the list holds the programs installed for the whole machine. Store apps and programs
-installed for one user only are not included.`
+installed for one user only are not included.` The devices that a selector could not decide are in
+the header [`X-Stewards-Undecided`](#undecided-stewards), not in `notes`.
 
 Every device that matched has one entry, ordered by hostname and then id, and
 `answered + partial + not_reached + not_available + no_data + failed + refused` equals
 `devices`. `with_rows` counts the entries with at least one row. `unknown_ids` counts the ids
 in `devices` that named no device for this caller. `observed_at` is the time a live answer
-came. For stored facts it is the time of the DNA collection that gave the facts, and for
-`custom_properties` the time the tags were last changed. `last_seen` is present when a heartbeat is on record.
+came. For stored facts it is the time of the last DNA update that the controller stored, or the
+time the record was written when it holds no time. A connected device sends an update when a fact
+changed or a fetched configuration was applied, so an older time does not mean that the device is
+offline. For `custom_properties` it is the time the tags were last changed. `last_seen` is present when a heartbeat is on record.
 
 | Outcome | Meaning |
 |---------|---------|
 | `answered` | The whole result; there may be no rows. For a live kind, rows that are the same in every column come once |
-| `partial` | Not all rows; `reason` says which limit cut them: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list |
+| `partial` | Not the whole answer; `reason` says why. For a cut list it names the limit: 8 MiB for one device, 32 MiB for one question, or a limit of the device. For stored `software` it also says when the device reported only part of its list, and for stored `firewall_state` it names the profiles that the device could not read, whose `state` is `unknown` |
 | `not_reached` | Device that is asked: no open query stream of the device was found, on this node or, in a cluster, on the node to which the controller has the device connected. That node is asked when [`internal_delivery_listen_addr`](../reference/config-schema.md) is set on every node |
 | `not_available` | Device that is asked: the platform has no query for the kind, or is not known, or the device cannot tell the fact; `reason` says which |
 | `no_data` | Stored facts: the controller holds no such fact. A device without custom properties is `answered` with no rows |
@@ -1713,8 +1723,9 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
   or when no device matched and they allow none in the tenant of the account. Otherwise the
   devices of such a tenant have the outcome `refused`.
 - Step 6: raw queries hold at most 4 of the 8 live places of a node, and those of one account
-  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. It keeps its place until
-  its answer is written.
+  at most 2. A raw query over either number is 503 `QUERY_BUSY` too. When the account itself has 2
+  running, the message says so: wait until one of them has ended. Else the
+  places of the node are taken: try again in a few seconds. A raw query keeps its place until its answer is written.
 - Step 7: 400 `QUERY_REFUSED` with the reason when the check passes for no device. Nothing is
   asked and no audit record is stored. When it passes for some devices, those for which it
   does not pass have the outcome `refused` with the reason, and those for which this node could not
@@ -1724,7 +1735,7 @@ the time limit are those of `POST /api/v1/query`. These steps differ:
 
 The answer has the form of `POST /api/v1/query`, with the `kind` `raw` and the `source` `live`.
 `columns` holds the columns of all devices that have rows, each once, in the order of the
-devices. The rows of a device have the columns that this device returned, so a row can lack
+devices. The columns of one device are sorted by name, not in the order of the `SELECT`. The rows of a device have the columns that this device returned, so a row can lack
 some of `columns`. Do not name a column `cfgms_cannot_tell`: the controller keeps that name for
 itself. A device whose platform is not known is `not_available`, unless its tenant is
 refused in step 5.
@@ -1749,6 +1760,10 @@ more records, numbered with `record` and `records`, and the counts in each are t
 whole tenant. A question that is refused as a whole has no record. When a record cannot be
 stored, the answer is 503 `AUDIT_UNAVAILABLE` and nothing is asked; records of the question
 that were stored before it stay.
+
+A [question of a workflow run](../architecture/modules/osquery.md#a-question-of-a-workflow-run)
+has such records too. They hold the workflow in place of the account, `run_id` and
+`query_set_id`, and no address and no user agent.
 
 The record of a raw query has the resource type `raw_query` and no filters. `tables` lists the
 tables that the query reads. `query` is the text that the devices get, with one space between
@@ -1783,6 +1798,10 @@ mail: `sent`, `partial`, `failed`, `not_configured` or `no_contacts`. The mail n
 account, the tenant, the measure, the count, the line, the query limit and the time. It holds
 no question text and no device name. What to do:
 [fleet question alarm](../operations/production-runbooks.md#fleet-question-alarm).
+
+A workflow whose runs ask questions is counted in the same way, for each of its tenants by
+itself, with a limit of 600 questions in a minute that no role changes. Its record holds
+`workflow_id` in place of `account_id`, and its mail names the workflow.
 
 ### Steward Service and Process Actions
 
@@ -2642,8 +2661,11 @@ scope does not hold the named ID gets the scope refusal instead.
 of a role, whatever its permission list says.
 
 **Audit:** `query_set.create`, `query_set.update`, `query_set.delete` and
-`role.query_set_change` are stored before the change, and a failure record follows when the
-change is not made. A set's record lists its fact kinds and tables, and for an update also
+`role.query_set_change` are stored before the change, with the result `success`. When the
+store then refuses the change (for example `409 QUERY_SET_NAME_TAKEN`), a second record of
+the same action follows with the result `failure`: a `failure` record after a `success` record
+of the same change means that nothing was changed. The first record stays as it was stored.
+A set's record lists its fact kinds and tables, and for an update also
 what was added and removed and the previous `allow_raw`. A role's record holds the previous
 set, the new set and the justification. When
 the record cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE` and nothing
@@ -2694,8 +2716,8 @@ request
 `permission="rbac:update-role"` in the challenge.
 
 **Audit:** `role.query_limit_change`, with the previous limit, the new limit and the
-justification, is stored before the change, and a failure record follows when the change is
-not made. When it cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE`. A
+justification, is stored before the change with the result `success`. As for a
+[query set](#query-sets), a `failure` record after it means that nothing was changed. When it cannot be stored the request is refused with `503 AUDIT_UNAVAILABLE`. A
 role create with a limit other than 0 or 60 needs a person and is recorded the same way (previous
 limit 0); when it also names a query set, the one record is `role.query_set_change` and
 holds both.
@@ -3794,7 +3816,8 @@ Create a role config in the target tenant (`tenant` query parameter). A create o
 request
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="role:write"` in the challenge.
+`permission="role:write"` in the challenge. `DELETE /api/v1/roles/{name}` shares the
+permission but takes no tap.
 
 **Request Body:** `name`, `selector` and `fragment` (a partial steward configuration).
 
@@ -4199,7 +4222,8 @@ Make one published version of the caller's own workflow available to every desce
 request. An API key is refused with `403` even when it holds the permission.
 
 **Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
-`permission="workflow:share"` in the challenge.
+`permission="workflow:share"` in the challenge. `DELETE /api/v1/workflows/{id}/share`
+shares the permission but takes no tap.
 
 **Request Body:** `{"version": "1.2.0"}`. Unknown fields, a second JSON value and an invalid version are `400`.
 
@@ -4256,6 +4280,8 @@ and no Strong session.
 with `permission="workflow:execute"` in the challenge. A person's run
 now of a library script (`script-run-<id>`) carries the person's signature over the run in place of
 the tap ([A person's run signature](#a-persons-run-signature)).
+`DELETE /api/v1/runs/{run_id}`, `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}` and
+`GET /api/v1/scripts/{id}/versions/{version}/run-workflow` share the permission but take no tap.
 
 A run that a trigger's schedule starts needs no tap. The steps of a running workflow take no per-step tap. A `script` step runs only from a version published with a tap; see [Workflow publication](#workflow-publication) and [Script step](#script-step).
 
@@ -4373,6 +4399,8 @@ and no Strong session.
 
 **Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
 with `permission="workflow:execute"` in the challenge.
+`DELETE /api/v1/runs/{run_id}`, `GET /api/v1/scripts`, `GET /api/v1/scripts/{id}` and
+`GET /api/v1/scripts/{id}/versions/{version}/run-workflow` share the permission but take no tap.
 
 **Workflow:** the caller's own tenant's workflow `{id}` at its latest version. A name the caller's tenant does not hold answers `404` `{"error":"workflow \"<id>\" not found"}`, as an unknown workflow does; a workflow a descendant holds, or an ancestor shares, is not a fan-out source.
 
@@ -4749,7 +4777,11 @@ every trigger route needs a Strong session. Five routes also take a presence tap
 six take no tap:
 `GET /api/v1/triggers/health`, `GET /api/v1/triggers`, `GET /api/v1/triggers/{id}`,
 `DELETE /api/v1/triggers/{id}`, `POST /api/v1/triggers/{id}/disable` and
-`GET /api/v1/triggers/{id}/executions`. A scoped API key that holds `trigger:manage` needs
+`GET /api/v1/triggers/{id}/executions`. Two reads outside this section share
+`trigger:manage` and take no tap either:
+[`GET /api/v1/accounts/{username}/set-up`](#get-apiv1accountsusernameset-up) and
+[`GET /api/v1/deleted-accounts/{id}/set-up`](#get-apiv1deleted-accountsidset-up).
+A scoped API key that holds `trigger:manage` needs
 no tap and no Strong session on the `trigger:manage` routes. An API key is refused with
 `403` on create, update and claim even when it holds `trigger:create`, `trigger:update`
 and `workflow:execute`: only a person with a tap creates, changes or claims a trigger.
@@ -5433,7 +5465,9 @@ with code `schedule_invalid` and the reason (audited the same way).
 `X-Presence-Token` for each request. A scoped API key needs no tap.
 
 **Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
-with `permission="trigger:manage"` in the challenge.
+with `permission="trigger:manage"` in the challenge. The introduction of
+[Workflow Triggers](#workflow-triggers) names the routes that share the permission but
+take no tap.
 
 **Parameters:**
 
@@ -5483,7 +5517,9 @@ bound grant): the run record names the trigger (`started_by.kind` `trigger`) and
 `X-Presence-Token` for each request. A scoped API key needs no tap.
 
 **Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
-with `permission="trigger:manage"` in the challenge.
+with `permission="trigger:manage"` in the challenge. The introduction of
+[Workflow Triggers](#workflow-triggers) names the routes that share the permission but
+take no tap.
 
 **Parameters:**
 
@@ -5834,6 +5870,8 @@ permission needs no tap and no Strong session. Halt and rollback take no tap.
 
 **Presence:** for a human session, as for [`POST /api/v1/accounts`](#post-apiv1accounts),
 with `permission="installer:dispatch:steward"` in the challenge.
+`POST /api/v1/rollout/{rollout_id}/halt` and
+`POST /api/v1/stewards/upgrade/{upgrade_id}/rollback` also share the permission but take no tap.
 
 The POST bodies name exactly one level, `{"steward_id": "<id>"}` or `{"tenant_id": "<tenant>"}`, plus `"version"` for start and rollback; unknown fields are refused. Every route answers `200` with the declaration stored at that level after the request, never the value a steward inherits:
 

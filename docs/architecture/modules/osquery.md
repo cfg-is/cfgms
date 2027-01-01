@@ -11,11 +11,12 @@ when the signed osquery bundle is installed in its module cache: those over the 
 `POST /api/v1/query/raw` (`cfg query raw` and the same page), and the catalog queries of
 `POST /api/v1/osquery/query`. The path of a catalog query was run with
 the real osquery binary on Linux only; the fleet suite in the merge queue
-(`make test-e2e-fleet`) runs these live tests with the pinned release. The Windows and macOS code
-is built and unit-tested; it was not run on a live host. A steward does not fetch the bundle by
+(`make test-e2e-fleet`) runs these live tests with the pinned release. The live fact kinds were
+also asked of a Windows Server host. The macOS code is built and unit-tested; it was not run on a
+live host, and neither was a Windows client. A steward does not fetch the bundle by
 itself for a query; an operator [gives it to the devices](../../administration/operator-credentials.md#devices-need-the-osquery-module-for-live-questions). `POST /api/v1/query` ([REST API](../../api/rest-api.md#questions-about-the-fleet))
-asks fact kinds and enforces the fact kinds of the query sets. Its kind `software` asks Linux
-and macOS devices and answers for Windows devices from their DNA, without contacting them. `POST /api/v1/query/raw` takes a raw
+asks fact kinds and enforces the fact kinds of the query sets. Its kinds `software` and
+`firewall_state` answer for Windows devices from their DNA, without contacting them, and ask the others when the kind has a query for the platform. `POST /api/v1/query/raw` takes a raw
 query over the tables of the sets that allow one. `POST /api/v1/osquery/query` does not
 use the sets. The use of osquery for DNA is not implemented.
 
@@ -101,7 +102,8 @@ is silent for 10 seconds during a call and closes it when no reply comes in 5 se
 | `FAILED` | the query did not run to its end | `failed` |
 
 The rows travel as one JSON text, `{"columns":[...],"rows":[[...],...]}`, so that the column names
-are sent once (`EncodeTable` and `DecodeTable` in `rows.go`). The controller does not trust that
+are sent once (`EncodeTable` and `DecodeTable` in `rows.go`). The columns are sorted by name; they
+do not keep the order of the `SELECT`. The controller does not trust that
 text. An answer with more than 256 columns, an empty, repeated or longer than 128 bytes column name,
 a row of another length than the columns, or more than the limits below is malformed: all of it is
 refused and the steward is `failed`.
@@ -129,6 +131,29 @@ only how many bytes it was.
 When the certificate of a steward is revoked, the controller ends its open stream at the next check
 (every 30 seconds). When a steward goes into report-only mode it closes the stream itself, so no
 operator can query a locked host this way.
+
+## A question of a workflow run
+
+`AskForRun` (`osquery.RunAsker` in `features/controller/osquery`, implemented by the controller's
+API server) answers a question for a workflow run or an agent run as `POST /api/v1/query` answers a
+person. It has no HTTP route, and no workflow step calls it. Controller code that starts or carries
+the run fills in the run, workflow, tenant and query set ids; only the question and its targets may
+come from the input of the workflow. A run asks fact kinds only: there is no field for raw SQL.
+
+- The query set is named by the run, with no default. It is a shipped set or one that a role of the
+  run's tenant could name; a set that is not shipped is read from the store for each question.
+- Only the devices of the run's own tenant are asked, never those of a tenant below it. A selector
+  that names another tenant is refused, and a device id of another tenant counts as unknown.
+- When the controller cannot read the stored DNA of a device, it cannot tell whether a selector
+  matches it. The answer then has a note with the number of these devices. A person gets their ids
+  in the header [`X-Stewards-Undecided`](../../api/rest-api.md#undecided-stewards).
+- Each workflow may ask 600 questions a minute in a tenant, the limit that the shipped role for
+  agent accounts starts with. A changed role does not change it. It is counted apart from accounts,
+  on all controller nodes that share a rate counter store, else on each node by itself. The alarm on
+  unusual use names it as a workflow.
+- The audit record, stored in the run's tenant before anything is asked, names the workflow, the run
+  and the query set.
+- A refusal is one of the errors of `runs.go`, told apart with `errors.Is`.
 
 ## Safe-table review
 
