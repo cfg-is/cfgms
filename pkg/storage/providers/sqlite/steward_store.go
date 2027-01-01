@@ -40,14 +40,51 @@ func (s *SQLiteStewardStore) RegisterSteward(ctx context.Context, record *busine
 	if record == nil {
 		return fmt.Errorf("sqlite: record cannot be nil")
 	}
+	now := nowUTC()
+	r := *record
+	r.RegisteredAt = now
+	r.LastSeen = now
+	r.LastHeartbeatAt = time.Time{} // none until the first heartbeat
+	return s.createSteward(ctx, &r)
+}
+
+// ImportSteward writes a steward record with the status and times of the given record. Of a
+// record that exists, only these are replaced, and a stored heartbeat time is never cleared.
+func (s *SQLiteStewardStore) ImportSteward(ctx context.Context, record *business.StewardRecord) error {
+	if record == nil {
+		return fmt.Errorf("sqlite: record cannot be nil")
+	}
+	err := s.createSteward(ctx, record)
+	if !errors.Is(err, business.ErrStewardAlreadyExists) {
+		return err
+	}
+	err = retryOnBusy(ctx, func() error {
+		_, e := s.db.ExecContext(ctx, `
+			UPDATE stewards SET status = ?, registered_at = ?, last_seen = ?,
+				last_heartbeat_at = COALESCE(NULLIF(?, ''), last_heartbeat_at)
+			WHERE id = ?`,
+			string(record.StatusOrRegistered()), formatTime(record.RegisteredAt), formatTime(record.LastSeen),
+			formatHeartbeat(record.LastHeartbeatAt), record.ID)
+		return e
+	})
+	if err != nil {
+		return fmt.Errorf("sqlite: failed to import steward %s: %w", record.ID, err)
+	}
+	return nil
+}
+
+// formatHeartbeat formats a heartbeat time; the column is empty until the first heartbeat.
+func formatHeartbeat(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return formatTime(t)
+}
+
+// createSteward inserts a new record with the times it holds.
+func (s *SQLiteStewardStore) createSteward(ctx context.Context, record *business.StewardRecord) error {
 	if record.ID == "" {
 		return fmt.Errorf("sqlite: steward ID cannot be empty")
-	}
-
-	now := nowUTC()
-	status := record.Status
-	if status == "" {
-		status = business.StewardStatusRegistered
 	}
 
 	capabilitiesJSON, err := business.EncodeStewardCapabilities(record.Capabilities)
@@ -83,10 +120,10 @@ func (s *SQLiteStewardStore) RegisterSteward(ctx context.Context, record *busine
 			record.Arch,
 			record.Version,
 			record.IPAddress,
-			string(status),
-			formatTime(now),
-			formatTime(now),
-			"", // last_heartbeat_at empty until first heartbeat
+			string(record.StatusOrRegistered()),
+			formatTime(record.RegisteredAt),
+			formatTime(record.LastSeen),
+			formatHeartbeat(record.LastHeartbeatAt),
 			record.DeviceID,
 			keyPub,
 			record.KeyProtectionLevel,
