@@ -825,6 +825,13 @@ Two routes add one immutable script version to the caller's tenant script librar
 
 Publishes a version; the script id is `metadata.id`. The script is created when it has no version yet and gains a version otherwise.
 
+**Required permission:** `script:publish`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="script:publish"` in the challenge.
+
 #### POST /api/v1/scripts/{id}/versions
 
 Publishes a version; the script id is the path `{id}`. When `metadata.id` is present and differs from `{id}`, the request is refused with `400` `ID_MISMATCH`; when it is empty, the path id is used. This is the route clients use, because it needs no read first.
@@ -6748,17 +6755,25 @@ On the subject routes the account record decides the tenant: the caller's scope 
 on the account's tenant, under the same rule as the account routes, and a subject stored
 in another tenant is repaired before it is served.
 
-`GET`, `POST` and `DELETE /api/v1/rbac/subjects/{id}/roles` list, assign and revoke the
-roles of an account. Every controller node reads the subject from the durable store on
-each of these requests, so a change made on another node is seen; when the store cannot
-be read the answer is `500 STORE_ERROR`. Assigning a role the account already holds
-answers success, adds nothing and writes no audit event. A role is assigned to accounts of
-its own tenant: a role of another tenant than the account's (a root-scope account belongs
-to the deployment's root tenant) is refused with `409 ROLE_TENANT_MISMATCH`. A caller cannot
-assign a system role or a role outside the tenants it can reach. Assigning, changing and
-deleting a role read it from the durable store, so a role deleted on another node answers
-`404`. Assigning a role to an account is audited as `account.role_assigned`, revoking one as
-`account.role_revoked`.
+`GET` and `POST /api/v1/rbac/subjects/{id}/roles` list and assign the roles of an account;
+`DELETE /api/v1/rbac/subjects/{id}/roles/{role_id}` revokes one. Every controller node
+reads the subject from the durable store on each of these requests, so a change made on
+another node is seen; when the store cannot be read the answer is `500 STORE_ERROR`.
+Assigning a role the account already holds answers success, adds nothing and writes no
+audit event. A role is assigned to accounts of its own tenant: a role of another tenant
+than the account's (a root-scope account belongs to the deployment's root tenant) is
+refused with `409 ROLE_TENANT_MISMATCH`. A caller cannot assign a system role or a role
+outside the tenants it can reach. Assigning, changing and deleting a role read it from the
+durable store, so a role deleted on another node answers `404`. Assigning a role to an
+account is audited as `account.role_assigned`, revoking one as `account.role_revoked`.
+
+**Required permission:** `rbac:list-subject-roles` for `GET`, `rbac:assign-role` for `POST`
+and `rbac:revoke-role` for `DELETE`  
+**Assurance:** `POST` takes a Strong session and a presence tap: a fresh `X-Presence-Token`
+for each request. `DELETE` takes a Strong session and no tap. `GET` takes no tap.
+
+**Presence:** for `POST`, as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="rbac:assign-role"` in the challenge.
 
 The controller's privilege escalation prevention limits assignments to one account. Each
 node counts its own, in memory, and answers `403 ESCALATION_BLOCKED`:
