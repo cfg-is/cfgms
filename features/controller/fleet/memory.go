@@ -25,18 +25,31 @@ func NewMemoryQuery(provider StewardProvider) *MemoryQuery {
 // Search returns all stewards matching the filter. Fields are AND-combined.
 // An empty filter returns all stewards.
 func (q *MemoryQuery) Search(ctx context.Context, filter Filter) ([]StewardResult, error) {
+	selection, err := q.Resolve(ctx, filter)
+	return selection.Stewards, err
+}
+
+// Resolve returns the stewards matching the filter, and apart from them the undecided ones
+// (Selection.Undecided).
+func (q *MemoryQuery) Resolve(ctx context.Context, filter Filter) (Selection, error) {
 	all, err := q.stewards(ctx, filter)
 	if err != nil {
-		return nil, err
+		return Selection{}, err
 	}
 	named := namedBy(filter)
-	results := make([]StewardResult, 0, len(all))
+	selection := Selection{Stewards: make([]StewardResult, 0, len(all))}
 	for _, s := range all {
-		if named(s.ID) && matchesFilter(s, filter) {
-			results = append(results, toStewardResult(s))
+		if !named(s.ID) || !matchesRecord(s, filter) {
+			continue
+		}
+		switch {
+		case matchesAttributes(s, filter):
+			selection.Stewards = append(selection.Stewards, toStewardResult(s))
+		case s.DNAUnread:
+			selection.Undecided = append(selection.Undecided, toStewardResult(s))
 		}
 	}
-	return results, nil
+	return selection, nil
 }
 
 // Count returns the number of stewards matching the filter.
@@ -48,7 +61,7 @@ func (q *MemoryQuery) Count(ctx context.Context, filter Filter) (int, error) {
 	named := namedBy(filter)
 	count := 0
 	for _, s := range all {
-		if named(s.ID) && matchesFilter(s, filter) {
+		if named(s.ID) && matchesRecord(s, filter) && matchesAttributes(s, filter) {
 			count++
 		}
 	}
@@ -85,14 +98,9 @@ func namedBy(f Filter) func(id string) bool {
 	}
 }
 
-// matchesFilter returns true if s satisfies all non-empty filter fields other than IDs, which
-// namedBy checks.
-func matchesFilter(s StewardData, f Filter) bool {
-	attrs := s.DNAAttributes
-	if attrs == nil {
-		attrs = map[string]string{}
-	}
-
+// matchesRecord returns true if s satisfies the filter fields that need no DNA: the device
+// ID, the tenant scope and the status. namedBy checks the IDs.
+func matchesRecord(s StewardData, f Filter) bool {
 	if f.DeviceID != "" && s.ID != f.DeviceID {
 		return false
 	}
@@ -102,18 +110,33 @@ func matchesFilter(s StewardData, f Filter) bool {
 	if f.TenantSubtree != "" && s.TenantID != f.TenantSubtree && !slices.Contains(f.TenantSubtreeIDs, s.TenantID) {
 		return false
 	}
+	return f.Status == "" || f.Status == "any" || s.Status == f.Status
+}
+
+// matchesAttributes returns true if s satisfies the filter fields that DNAAttributes
+// decide.
+func matchesAttributes(s StewardData, f Filter) bool {
+	attrs := s.DNAAttributes
+	if attrs == nil {
+		attrs = map[string]string{}
+	}
+	return matchesSystem(attrs, f) && matchesHostname(attrs, f) &&
+		matchesTagsAndValues(attrs, f, s.DNAUnread)
+}
+
+// matchesSystem checks the operating system, platform and architecture of the filter.
+func matchesSystem(attrs map[string]string, f Filter) bool {
 	if f.OS != "" && attrs["os"] != f.OS {
 		return false
 	}
 	if f.Platform != "" && attrs["platform"] != f.Platform {
 		return false
 	}
-	if f.Architecture != "" && attrs["arch"] != f.Architecture {
-		return false
-	}
-	if f.Status != "" && f.Status != "any" && s.Status != f.Status {
-		return false
-	}
+	return f.Architecture == "" || attrs["arch"] == f.Architecture
+}
+
+// matchesHostname checks the name glob and the hostname of the filter.
+func matchesHostname(attrs map[string]string, f Filter) bool {
 	if f.Name != "" {
 		matched, err := path.Match(strings.ToLower(f.Name), strings.ToLower(attrs["hostname"]))
 		if err != nil || !matched {
@@ -130,13 +153,21 @@ func matchesFilter(s StewardData, f Filter) bool {
 			return false
 		}
 	}
+	return true
+}
+
+// matchesTagsAndValues checks the tags and the attribute values of the filter. dnaUnread is
+// StewardData.DNAUnread.
+func matchesTagsAndValues(attrs map[string]string, f Filter, dnaUnread bool) bool {
 	for _, tag := range f.Tags {
 		if !stewardHasTag(attrs, tag) {
 			return false
 		}
 	}
 	for k, v := range f.DNAAttributes {
-		if attrs[k] != v {
+		// An absent attribute equals an empty value, but not when the DNA is unread. The
+		// tags are then only the ones the controller keeps.
+		if got, known := attrs[k]; got != v || (dnaUnread && (!known || k == "tags")) {
 			return false
 		}
 	}
@@ -178,5 +209,6 @@ func toStewardResult(s StewardData) StewardResult {
 		DNAFragments:   s.DNAFragments,
 		RunningVersion: attrs["steward.version"],
 		Hidden:         s.Hidden,
+		DNAUnread:      s.DNAUnread,
 	}
 }

@@ -38,13 +38,39 @@ be. Check the machine itself where you can. Then choose:
 
 ### Rotate and revoke
 
-`rotate-credentials` revokes every client certificate issued for the steward ID. The
-certificate stored on the approved machine is refused at once, including on streams
-that are already open. It sets the record to `archived`, so the next refresh is queued
-for approval whatever the refresh policy says. The approved machine runs the normal
+`rotate-credentials` revokes every client certificate that is known for the steward ID, on
+every node of a cluster, whichever node answers the command. The certificate stored on the
+approved machine is refused at the next connection, and a stream that is already open is
+closed at its next re-check. The command prints which serials it revoked, which ones were
+revoked before, and the state of the certificate the steward uses now. It sets the
+record to `archived`, so the next refresh is queued for approval whatever the refresh
+policy says. Only a steward that is locked meanwhile can get a new certificate without that approval,
+and it stays locked. The approved machine runs the normal
 re-admission handshake with its device key; finish with `cfg steward refresh approve <pending-id>`
 after you have checked that machine. A copy that does not hold the device key cannot
 complete the handshake.
+
+**The current certificate is not known (`STEWARD_CERTIFICATES_NOT_FOUND`).** The controller
+does not know which certificate the steward uses now, so it does not report success. The
+record keeps its status, and the certificates that the controller does know are revoked.
+A controller learns it when it issues a certificate to the steward and when the steward
+connects.
+
+1. Let the steward come back once (`cfg steward status <steward-id>` shows when it was last seen).
+   When the certificate it uses was among the revoked ones, it is refused and asks for a new one
+   with its device key. Approve that request with `cfg steward refresh approve` when the refresh
+   policy of the tenant queues it. Under the policy `reject` the refresh is denied: set the
+   policy to `require_approval` first, or register the device again with a new token.
+2. Repeat `cfg steward rotate-credentials <steward-id>`.
+3. If the device will not come back, use `cfg steward decommission <steward-id>` instead.
+
+A move that reports this has moved the identity. When the previous machine connects again, its
+certificate is recorded; run `rotate-credentials` then. That also ends the certificate of the
+machine that has the identity, which asks for a new one. A ban that reports this is in force,
+and nothing has to be repeated. A link of a locked copy that reports this has not changed the
+record of the copy. When it is the copy whose current certificate is not known, the copy's known
+certificates are revoked. When the old identity can never connect again, the link cannot be completed: ban the copy
+and register the device as a new steward.
 
 **Limit for file-backed keys.** If the device key is stored in a file
 (`key_protection_level: file`), a copy that has the key can also file a refresh
@@ -59,13 +85,14 @@ a pending registration in the same tenant whose `clone_of` is the steward ID. It
 1. rebinds the steward record to the queued machine's device identity and clears the
    provenance baseline, so that machine re-baselines at its first admission (a device
    already held by another live steward in the tenant is refused, changing nothing);
-2. points the queued entry at the original steward ID and approves it;
-3. revokes every certificate previously issued for that ID.
+2. points the queued entry at the original steward ID;
+3. revokes every certificate that is known for that ID;
+4. approves the queued entry.
 
 The queued machine then claims its registration and receives a certificate whose
 common name is the original steward ID. The previous machine's certificate is revoked
-and it is refused. If the revocation step fails after the move, the command reports
-it; run `cfg steward rotate-credentials <steward-id>` to finish revoking, which
+and it is refused. If the revocation step fails, the identity is moved all the same and the
+command reports the failure; run `cfg steward rotate-credentials <steward-id>` to finish revoking, which
 also archives the record, so approve its refresh afterwards.
 
 ## Permissions
@@ -73,4 +100,5 @@ also archives the record, so approve its refresh afterwards.
 `cfg steward clones list` needs `steward:read`. `rotate-credentials` and
 `move-identity` need `steward:rotate-credentials` and `steward:move-identity`, both
 at AssuranceStrong. Each writes a high-severity security audit event
-(`steward_credentials_rotated`, `steward_identity_moved`) listing the revoked serials.
+(`steward_credentials_rotated`, `steward_identity_moved`) with the revoked serials, those
+revoked before, and the current certificate.
