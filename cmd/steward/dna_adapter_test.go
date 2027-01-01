@@ -557,10 +557,6 @@ func TestDNACollectorAdapter_PassesBackgroundRunsOn(t *testing.T) {
 			ended, _, next = runs.BackgroundRuns()
 			require.EqualValues(t, 1, ended)
 
-			// The next run is due a nanosecond after the start of this one, and the clock of
-			// Windows can give one time twice.
-			read := time.Now()
-			require.Eventually(t, func() bool { return time.Now().After(read) }, 30*time.Second, time.Millisecond)
 			runs.StartBackgroundRun(time.Now())
 			awaitRun(t, next)
 			ended, _, _ = runs.BackgroundRuns()

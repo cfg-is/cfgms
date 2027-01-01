@@ -92,7 +92,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fit is left out and those devices are `partial`. A controller node answers at most 8 live questions
   at a time and refuses one more with 503 `QUERY_BUSY`. A device whose certificate is revoked
   loses its query stream, and a device in report-only mode has none. The path was run with the real
-  osquery on Linux; Windows and macOS are built and unit-tested only.
+  osquery on Linux, and live fact kinds also on a Windows Server host; macOS is built and unit-tested only.
 - Query sets. A query set names the fact kinds and osquery tables a caller may ask for, and
   whether it allows raw queries: with such a set a person and an agent account alike may write
   one, API keys and scripts may not. `minimal-technician`, `agent-default` and `all` ship
