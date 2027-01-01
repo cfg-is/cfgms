@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -44,18 +45,41 @@ type osqueryStreams struct {
 	caPEM   []byte
 }
 
-func newOsqueryStreams(t *testing.T) *osqueryStreams {
-	t.Helper()
+// osqueryTestPKI is the CA and server certificate of every osqueryStreams of this test
+// process, made on first use. Issuing a steward certificate only reads the CA, so
+// tests may do that at the same time.
+var osqueryTestPKI = sync.OnceValues(func() (osqueryPKI, error) {
 	ca, err := cert.NewCA(&cert.CAConfig{Organization: "CFGMS Osquery API Test", Country: "US", ValidityDays: 1, KeySize: 2048})
-	require.NoError(t, err)
-	require.NoError(t, ca.Initialize(nil))
+	if err != nil {
+		return osqueryPKI{}, err
+	}
+	if err := ca.Initialize(nil); err != nil {
+		return osqueryPKI{}, err
+	}
 	caPEM, err := ca.GetCACertificate()
-	require.NoError(t, err)
-	own, err := ca.GenerateServerCertificate(&cert.ServerCertConfig{
+	if err != nil {
+		return osqueryPKI{}, err
+	}
+	server, err := ca.GenerateServerCertificate(&cert.ServerCertConfig{
 		CommonName: "localhost", DNSNames: []string{"localhost"}, IPAddresses: []string{"127.0.0.1"}, ValidityDays: 1, KeySize: 2048,
 	})
+	if err != nil {
+		return osqueryPKI{}, err
+	}
+	return osqueryPKI{ca: ca, caPEM: caPEM, server: server}, nil
+})
+
+type osqueryPKI struct {
+	ca     *cert.CA
+	caPEM  []byte
+	server *cert.Certificate
+}
+
+func newOsqueryStreams(t *testing.T) *osqueryStreams {
+	t.Helper()
+	pki, err := osqueryTestPKI()
 	require.NoError(t, err)
-	tlsConfig, err := cert.CreateServerTLSConfig(own.CertificatePEM, own.PrivateKeyPEM, caPEM, tls.VersionTLS13)
+	tlsConfig, err := cert.CreateServerTLSConfig(pki.server.CertificatePEM, pki.server.PrivateKeyPEM, pki.caPEM, tls.VersionTLS13)
 	require.NoError(t, err)
 
 	handler := stewardosquery.NewOsqueryHandler(logging.NewNoopLogger())
@@ -65,7 +89,7 @@ func newOsqueryStreams(t *testing.T) *osqueryStreams {
 	require.NoError(t, err)
 	go func() { _ = server.Serve(listener) }()
 	t.Cleanup(server.Stop)
-	return &osqueryStreams{handler: handler, addr: listener.Addr().String(), ca: ca, caPEM: caPEM}
+	return &osqueryStreams{handler: handler, addr: listener.Addr().String(), ca: pki.ca, caPEM: pki.caPEM}
 }
 
 // connect opens the stream of a steward that gives answer to every request, and
@@ -80,8 +104,7 @@ func (s *osqueryStreams) connect(t *testing.T, stewardID string, answer *transpo
 func (s *osqueryStreams) connectFunc(t *testing.T, stewardID string,
 	answerTo func(*transportpb.OsqueryQueryRequest) *transportpb.OsqueryQueryResponse) {
 	t.Helper()
-	own, err := s.ca.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1, KeySize: 2048})
-	require.NoError(t, err)
+	own := issueTestClientCert(t, s.ca, &cert.ClientCertConfig{CommonName: stewardID, ValidityDays: 1})
 	tlsConfig, err := cert.CreateClientTLSConfig(own.CertificatePEM, own.PrivateKeyPEM, s.caPEM, "localhost", tls.VersionTLS13)
 	require.NoError(t, err)
 	conn, err := grpc.NewClient(s.addr, grpc.WithTransportCredentials(credentials.NewTLS(tlsConfig)))

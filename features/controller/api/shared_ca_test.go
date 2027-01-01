@@ -5,44 +5,27 @@ package api
 import (
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 
 	"github.com/cfgis/cfgms/pkg/cert"
 )
 
 // sharedTestCACertPEM and sharedTestCAKeyPEM hold one real, RSA-backed CA identity,
-// generated once per test binary run by buildSharedTestCA (called from TestMain).
-//
-// Issue #3797: features/controller/api exceeded its macOS merge-queue timeout because
-// the package's ~1900 tests each pay full RSA-2048 CA keygen (and often RSA-4096
-// config-signing keygen) through their own fresh cert.Manager — a cost `go tool pprof`
-// showed as ~35% of the package's total CPU time (crypto/internal/fips140/rsa.GenerateKey
-// under CA.Initialize and Manager.EnsureSigningCertificate). None of these tests are
-// exercising CA generation itself (that is pkg/cert's own test suite); they only need
-// *a* valid, working CA as scaffolding for handler logic. seedSharedTestCA installs the
-// pre-generated CA into a fresh per-test storage path via cert.Manager's production
-// LoadExistingCA path (the same code a controller uses to survive a restart without
-// regenerating its CA), so CA identity is shared while every other piece of
-// cert.Manager state (issued certs, revocations) stays private per test.
+// generated once per test process by buildSharedTestCA. A test that needs *a* working
+// CA as scaffolding installs it into its own storage path with seedSharedTestCA, and
+// its cert.Manager loads it through the production LoadExistingCA path. The CA identity
+// is shared, and the signing certificate where a test seeds it
+// (ensureSharedSigningCertificate); what the Manager issues and revokes is private to
+// the test.
 var (
 	sharedTestCACertPEM []byte
 	sharedTestCAKeyPEM  []byte
-
-	// sharedSigningCert* cache the one config-signing certificate (RSA-4096,
-	// EnsureSigningCertificate's default shape) built alongside the shared CA. Only
-	// call sites that call Manager.EnsureSigningCertificate(nil) purely as scaffolding
-	// (they need *a* signing cert to exist, not a freshly generated one) should seed
-	// it — see ensureSharedSigningCertificate. Tests asserting the absence of a
-	// signing cert (e.g. TestHandleGetRevocationManifest_NoSigningCert_Returns500)
-	// must keep calling certMgr.EnsureSigningCertificate directly without seeding.
-	sharedSigningCertPEM []byte
-	sharedSigningKeyPEM  []byte
 )
 
-// buildSharedTestCA generates the process-wide shared test CA (and one config-signing
-// certificate under it) into a throwaway directory, captures their PEM/metadata bytes,
-// and returns a cleanup func that removes the directory. Called once from TestMain
-// before any test runs.
+// buildSharedTestCA generates the process-wide shared test CA into a throwaway
+// directory, captures its PEM bytes, and returns a cleanup func that removes the
+// directory. TestMain calls it before any test runs.
 func buildSharedTestCA() (func(), error) {
 	dir, err := os.MkdirTemp("", "cfgms-api-shared-ca-")
 	if err != nil {
@@ -79,45 +62,37 @@ func buildSharedTestCA() (func(), error) {
 	sharedTestCACertPEM = certPEM
 	sharedTestCAKeyPEM = keyPEM
 
-	// Build the shared signing cert via the real GenerateSigningCertificate +
-	// FileStore.StoreCertificate path (not hand-built PEM), then read the resulting
-	// on-disk record back so seeding elsewhere is a byte-identical file copy.
-	signingCert, err := ca.GenerateSigningCertificate(&cert.SigningCertConfig{
-		CommonName:   "cfgms-config-signer",
-		ValidityDays: 1095,
-		KeySize:      4096,
-	})
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	signingStoreDir := filepath.Join(dir, "signing-store")
-	signingStore, err := cert.NewFileStore(signingStoreDir)
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	if err := signingStore.StoreCertificate(signingCert); err != nil {
-		cleanup()
-		return nil, err
-	}
-	signingCertDir := filepath.Join(signingStoreDir, signingCert.SerialNumber)
-	signingCertPEM, err := os.ReadFile(filepath.Join(signingCertDir, "cert.pem")) // #nosec G304 -- fixed template path this process just wrote
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-	signingKeyPEM, err := os.ReadFile(filepath.Join(signingCertDir, "key.pem")) // #nosec G304 -- fixed template path this process just wrote
-	if err != nil {
-		cleanup()
-		return nil, err
-	}
-
-	sharedSigningCertPEM = signingCertPEM
-	sharedSigningKeyPEM = signingKeyPEM
-
 	return cleanup, nil
 }
+
+// sharedSigningCertificate makes, on first use, the config-signing certificate
+// (RSA-2048, issued by the shared test CA) that the tests of this process share.
+var sharedSigningCertificate = sync.OnceValues(func() (*cert.Certificate, error) {
+	dir, err := os.MkdirTemp("", "cfgms-api-shared-signer-")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+
+	if err := os.WriteFile(filepath.Join(dir, "ca.crt"), sharedTestCACertPEM, 0o600); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ca.key"), sharedTestCAKeyPEM, 0o600); err != nil {
+		return nil, err
+	}
+	ca, err := cert.NewCA(&cert.CAConfig{StoragePath: dir})
+	if err != nil {
+		return nil, err
+	}
+	if err := ca.LoadCA(dir); err != nil {
+		return nil, err
+	}
+	return ca.GenerateSigningCertificate(&cert.SigningCertConfig{
+		CommonName:   "cfgms-config-signer",
+		ValidityDays: 1095,
+		KeySize:      2048,
+	})
+})
 
 // seedSharedTestCA installs the shared test CA into storagePath/ca/, the layout
 // cert.Manager's LoadExistingCA option expects. Call before cert.NewManager(&cert.ManagerConfig{
@@ -136,16 +111,18 @@ func seedSharedTestCA(t *testing.T, storagePath string) {
 	}
 }
 
-// ensureSharedSigningCertificate imports the process-wide shared config-signing
-// certificate into certMgr through the production ImportCertificate path — which
-// stores via FileStore.StoreCertificate and updates its in-memory by-serial index
-// — and then calls EnsureSigningCertificate(nil), which becomes a cheap no-op
-// (store already has a CertificateTypeConfigSigning record) instead of paying
-// RSA-4096 keygen. Only use where a test needs *a* signing cert as scaffolding —
-// never in a test asserting the absence of one.
+// ensureSharedSigningCertificate imports the shared config-signing certificate into
+// certMgr through the production ImportCertificate path and then calls
+// EnsureSigningCertificate(nil), which generates no key when the store already has a
+// config-signing record. Use it only where a test needs *a* signing certificate as
+// scaffolding, never in a test that asserts there is none.
 func ensureSharedSigningCertificate(t *testing.T, certMgr *cert.Manager) {
 	t.Helper()
-	if _, err := certMgr.ImportCertificate(sharedSigningCertPEM, sharedSigningKeyPEM, cert.CertificateTypeConfigSigning); err != nil {
+	signing, err := sharedSigningCertificate()
+	if err != nil {
+		t.Fatalf("ensureSharedSigningCertificate: generate: %v", err)
+	}
+	if _, err := certMgr.ImportCertificate(signing.CertificatePEM, signing.PrivateKeyPEM, cert.CertificateTypeConfigSigning); err != nil {
 		t.Fatalf("ensureSharedSigningCertificate: import: %v", err)
 	}
 	if err := certMgr.EnsureSigningCertificate(nil); err != nil {
@@ -154,9 +131,9 @@ func ensureSharedSigningCertificate(t *testing.T, certMgr *cert.Manager) {
 }
 
 // newSharedTestCertManager returns a cert.Manager backed by the process-wide shared
-// test CA (see sharedTestCACertPEM), rooted at a fresh t.TempDir(). Loading a known CA
-// skips CA.Initialize's RSA keygen; every other Manager code path (issuing, revoking,
-// rotating a config-signing cert) still runs for real.
+// test CA (see sharedTestCACertPEM), rooted at a fresh t.TempDir(). Loading a CA
+// generates no CA key; issuing, revoking and rotating a config-signing certificate are
+// the Manager's own.
 func newSharedTestCertManager(t *testing.T) *cert.Manager {
 	t.Helper()
 	return newSharedTestCertManagerAt(t, t.TempDir())

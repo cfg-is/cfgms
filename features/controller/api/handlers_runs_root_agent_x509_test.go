@@ -60,11 +60,10 @@ func newRootAgentX509Fixture(t *testing.T, username string) rootAgentX509Fixture
 // the shape handleRequestSigningCredential issues.
 func (f rootAgentX509Fixture) mintBoundSigningCert(t *testing.T) *x509.Certificate {
 	t.Helper()
-	issued, err := f.agent.server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName: "root-agent-operator", ClientID: "root-agent-operator", ValidityDays: 1, KeySize: 2048,
+	issued := issueTestOperatorCert(t, f.agent.server.certManager, &cert.ClientCertConfig{
+		CommonName: "root-agent-operator", ClientID: "root-agent-operator", ValidityDays: 1,
 		TemplateModifier: boundSigningMarker(f.agent.acct.ID),
 	})
-	require.NoError(t, err)
 	parsed, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)
 	return parsed

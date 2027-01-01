@@ -179,8 +179,7 @@ func (c *readmissionCluster) enrol(t *testing.T, n *readmissionNode) ed25519.Pri
 		Status: business.StewardStatusRegistered, IdentityKeyPub: []byte(pub),
 	})
 	require.NoError(t, n.server.controllerService.RegisterSteward(readmitSteward, readmitTenant, "", "registered"))
-	_, err := n.server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{CommonName: readmitSteward, ValidityDays: 1})
-	require.NoError(t, err)
+	issueTestClientCert(t, n.server.certManager, &cert.ClientCertConfig{CommonName: readmitSteward, ValidityDays: 1})
 	n.connect()
 	require.Equal(t, business.StewardStatusActive, c.recordStatus(t))
 	return priv
