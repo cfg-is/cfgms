@@ -4,6 +4,7 @@ package api
 
 import (
 	"context"
+	"crypto/ed25519"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -114,20 +115,33 @@ func (c *stewardCertCluster) claimRegistration(t *testing.T, n signingCertNode) 
 	return stewardIssue{serveRequest(n.server, req), stewardID}
 }
 
-// refresh refreshes a known steward's certificate through n, under a policy that accepts it.
-func (c *stewardCertCluster) refresh(t *testing.T, n signingCertNode) stewardIssue {
+// refreshSteward is the steward that addRefreshSteward registers.
+const refreshSteward = "steward-refreshed"
+
+// addRefreshSteward registers a steward with a device key, under a policy that accepts its refresh.
+func (c *stewardCertCluster) addRefreshSteward(t *testing.T) ed25519.PrivateKey {
 	t.Helper()
-	const stewardID = "steward-refreshed"
 	pub, priv := newTestEd25519KeyPair(t)
 	seedSteward(t, c.storage.GetStewardStore(), &business.StewardRecord{
-		ID: stewardID, TenantID: stewardCertTenant, DeviceID: testDeviceID,
+		ID: refreshSteward, TenantID: stewardCertTenant, DeviceID: testDeviceID,
 		Status: business.StewardStatusActive, IdentityKeyPub: []byte(pub),
 	})
 	require.NoError(t, c.storage.GetRefreshPolicyStore().SetPolicy(context.Background(),
 		&business.RefreshPolicy{TenantID: stewardCertTenant, Mode: "auto_accept"}))
+	return priv
+}
+
+// refreshWith runs the refresh handshake of refreshSteward on n with its device key.
+func refreshWith(t *testing.T, n signingCertNode, priv ed25519.PrivateKey) *httptest.ResponseRecorder {
+	t.Helper()
 	challenge := issueChallenge(t, n.server, testDeviceID, stewardCertTenant)
-	rec := postComplete(n.server, testDeviceID, buildValidCompleteRequest(t, testDeviceID, stewardCertTenant, challenge, priv, nil))
-	return stewardIssue{rec, stewardID}
+	return postComplete(n.server, testDeviceID, buildValidCompleteRequest(t, testDeviceID, stewardCertTenant, challenge, priv, nil))
+}
+
+// refresh refreshes a known steward's certificate through n.
+func (c *stewardCertCluster) refresh(t *testing.T, n signingCertNode) stewardIssue {
+	t.Helper()
+	return stewardIssue{refreshWith(t, n, c.addRefreshSteward(t)), refreshSteward}
 }
 
 // provisionThroughRoute asks n's provisioning route for a certificate. An empty commonName takes the default.

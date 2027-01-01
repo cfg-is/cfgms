@@ -21,6 +21,11 @@ type StewardData struct {
 	DNAFragments  []*commonpb.Fragment // ADR-017 fragments (cluster:* and host:* fragment-shaped state)
 	Hidden        bool                 // Operator-controlled fleet-view visibility flag (Issue #2944)
 
+	// DNAUnread reports that the stored DNA of the steward could not be read. DNAAttributes
+	// then hold only what does not come from the DNA (controller tags, the version and
+	// launcher identity of the record).
+	DNAUnread bool
+
 	// Live reports that the steward counts as online (service.StewardInfo.Live). Only
 	// cluster reconciliation sets and reads it.
 	Live bool
@@ -79,13 +84,28 @@ type StewardResult struct {
 	DNAFragments   []*commonpb.Fragment // ADR-017 fragments (cluster:* and host:* fragment-shaped state)
 	RunningVersion string               // populated from the steward.version DNA attribute (Issue #2260)
 	Hidden         bool                 // operator-controlled fleet-view visibility flag (Issue #2918)
+	DNAUnread      bool                 // the stored DNA could not be read (StewardData.DNAUnread)
+}
+
+// Selection is the answer of a fleet query with the stewards it could not decide.
+type Selection struct {
+	// Stewards match the filter.
+	Stewards []StewardResult
+	// Undecided stewards are in the IDs, the tenant scope and the status of the filter, but
+	// do not match it by what is known of them without their DNA, which could not be read
+	// (DNAUnread).
+	Undecided []StewardResult
 }
 
 // FleetQuery is the single query path for all device filtering.
 // REST API, workflow dispatch, and future Web UI all use this interface.
 // No duplicate filtering logic elsewhere.
 type FleetQuery interface {
+	// Search returns the stewards that match the filter.
 	Search(ctx context.Context, filter Filter) ([]StewardResult, error)
+	// Resolve is Search for a caller that reports the stewards left out because their DNA
+	// could not be read.
+	Resolve(ctx context.Context, filter Filter) (Selection, error)
 	Count(ctx context.Context, filter Filter) (int, error)
 }
 

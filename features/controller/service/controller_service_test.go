@@ -30,6 +30,7 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
+	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
 
 // newTestFleetStorage creates a real SQLite storage manager for controller service tests.
@@ -2333,9 +2334,9 @@ func TestListFleetStewards_CrossInstance(t *testing.T) {
 		"steward from peer node must be visible via ListFleetStewards without a restart")
 }
 
-// TestListFleetStewards_LiveStewardTakesPrecedence verifies that a steward
-// actively connected to this node is never overwritten by a possibly stale durable
-// read for the same ID. The live entry (in-memory registry) wins.
+// TestListFleetStewards_LiveStewardTakesPrecedence verifies that the entry of a
+// steward with a control connection to this node is not overwritten by a possibly
+// stale durable read for the same ID.
 func TestListFleetStewards_LiveStewardTakesPrecedence(t *testing.T) {
 	storage := newTestFleetStorage(t)
 	ctx := context.Background()
@@ -2358,6 +2359,7 @@ func TestListFleetStewards_LiveStewardTakesPrecedence(t *testing.T) {
 		Metrics:  make(map[string]string),
 	}
 	svc.mu.Unlock()
+	require.NoError(t, svc.ResetCapabilities(ctx, &registry.StewardConnection{StewardID: "dev-live", ConnectionID: "c1"}))
 
 	cluster := svc.ListFleetStewards(ctxkeys.WithSystem(ctx))
 	require.Len(t, cluster, 1)
@@ -2460,9 +2462,7 @@ func TestListFleetStewards_UnreadableTagEntryAffectsOnlyItsSteward(t *testing.T)
 	svc.SetTagStore(tags)
 
 	got := map[string][]string{}
-	listed, err := svc.ListFleetStewardsCheckedFor(ctxkeys.WithSystem(ctx), "dev-broken")
-	require.NoError(t, err)
-	for _, steward := range listed {
+	for _, steward := range svc.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
 		got[steward.ID] = steward.Tags
 	}
 	require.Len(t, got, 2)

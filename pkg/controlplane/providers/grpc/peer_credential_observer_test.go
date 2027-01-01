@@ -12,7 +12,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
+	"github.com/cfgis/cfgms/pkg/transport/registry"
 )
 
 // recordingPeerObserver records the serials it is told about.
@@ -166,4 +170,25 @@ func TestPeerCredentialObserver_SlowObserverDoesNotDelayRegistration(t *testing.
 
 	requireIdentityInUse(t, recvStatus(t, openStreamFrom(t, "::1", "[::1]:"+port, tlsCfg, nil)))
 	assert.Empty(t, obs.acceptedSnapshot(), "the observer still holds the first connection")
+}
+
+// A stream can be closed while the observer still works on it.
+func TestPeerCredentialObserver_SlowObserverDoesNotDelayEviction(t *testing.T) {
+	env := newRevocationEnv(t)
+	obs := &recordingPeerObserver{release: make(chan struct{})}
+	_, reg, port := env.startWildcardServer(t, WithRevocationChecker(env.mgr), WithPeerCredentialObserver(obs))
+	t.Cleanup(func() { close(obs.release) }) // before the server stops
+	tlsCfg, _ := env.sharedClientTLS(t, "steward-obs-evicted")
+
+	stream := openStreamFrom(t, "127.0.0.1", "127.0.0.1:"+port, tlsCfg, nil)
+	var conn *registry.StewardConnection
+	require.Eventually(t, func() bool {
+		var ok bool
+		conn, ok = reg.Get("steward-obs-evicted")
+		return ok
+	}, 30*time.Second, 10*time.Millisecond)
+	conn.Evict(status.Error(codes.PermissionDenied, "closed by the test"))
+
+	assert.Equal(t, codes.PermissionDenied, status.Code(recvStatus(t, stream)))
+	assert.Empty(t, obs.acceptedSnapshot(), "the observer still holds the connection")
 }
