@@ -227,6 +227,18 @@ func TestEvaluateWorkflow_CommentModeNeverApprovesWithoutOptIn(t *testing.T) {
 	assert.Empty(t, d.Method)
 }
 
+// A published, verified version without the opt-in is pending with the named reason,
+// which a caller is shown as it is.
+func TestEvaluateWorkflow_MissingOptInNamesWhatToAdd(t *testing.T) {
+	env := newWFEvalEnv(t)
+	d := env.evalWF(wfOwner, env.stagePublished(false), wfOwner)
+	assert.Equal(t, ContentDecisionPending, d.State)
+	assert.Equal(t, workflow.ApprovalReasonNotOptedIn, d.Reason)
+	assert.Contains(t, d.Reason, "preapproved_for_automation: true")
+	assert.True(t, workflow.IsAutomationOptInMissingReason(d.Reason))
+	assert.Equal(t, d.Reason, workflow.CallerApprovalReason(d.Reason))
+}
+
 func TestEvaluateWorkflow_PublishedWithoutOptInIsNotApprovedInAnyMode(t *testing.T) {
 	signer := newEvalSigner(t)
 	env := newWFEvalEnv(t)
@@ -373,6 +385,17 @@ func TestEvaluateWorkflow_FailsClosed(t *testing.T) {
 		require.NoError(t, err)
 		d, err := ev.EvaluateWorkflow(ctx, wfOwner, published, wfOwner)
 		assert.Error(t, err)
+		assert.Equal(t, ContentDecisionDenied, d.State)
+	})
+
+	t.Run("publication cannot be checked", func(t *testing.T) {
+		env := newWFEvalEnv(t)
+		published := env.stagePublished(true)
+		env.setWFMode(ApprovalModeComment)
+		signer := published.Publication.SignerAccountID
+		writeRawSetUpRevocation(t, env.f.server, signer, revocationMetadata(signer, "not a time"))
+		d, err := env.ev.EvaluateWorkflow(ctx, wfOwner, published, wfOwner)
+		assert.ErrorIs(t, err, workflow.ErrPublicationCheckUnavailable)
 		assert.Equal(t, ContentDecisionDenied, d.State)
 	})
 

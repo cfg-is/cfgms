@@ -923,6 +923,7 @@ func TestAuditEventBuilder_NeutralizesRequestDerivedFields(t *testing.T) {
 		"Method":       entry.Method,
 		"Path":         entry.Path,
 		"IPAddress":    entry.IPAddress,
+		"address text": fmt.Sprint(entry.Details["ip_address_text"]),
 		"UserAgent":    entry.UserAgent,
 		"ResourceName": entry.ResourceName,
 	} {

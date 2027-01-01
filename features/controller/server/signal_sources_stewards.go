@@ -21,15 +21,20 @@ import (
 
 func init() { registerSignalSource(registerStewardSignals) }
 
-// transportCounterFeed mirrors one cumulative ControlPlaneStats field into a
-// signal counter. The counter can only be advanced by a delta, so the feed
-// remembers the last value it saw.
-type transportCounterFeed struct {
-	name    string
-	help    string
-	read    func(*controlplaneTypes.ControlPlaneStats) int64
+// cumulativeFeed mirrors a cumulative count of a component into a signal
+// counter. The counter can only be advanced by a delta, so the feed remembers
+// the last value it saw. It is not safe for concurrent use.
+type cumulativeFeed struct {
 	counter *health.Counter
 	last    int64
+}
+
+// transportCounterFeed mirrors one ControlPlaneStats field.
+type transportCounterFeed struct {
+	cumulativeFeed
+	name string
+	help string
+	read func(*controlplaneTypes.ControlPlaneStats) int64
 }
 
 // registerStewardSignals registers the heartbeat-fresh gauge and the transport
@@ -106,10 +111,10 @@ func registerTransportCounterSignals(s *Server) error {
 	return nil
 }
 
-// advance moves the counter to the provider's current cumulative value. A value
-// below the last one means the provider restarted its count, so the new value is
+// advance moves the counter to the component's current cumulative value. A value
+// below the last one means the component restarted its count, so the new value is
 // all activity since that restart.
-func (f *transportCounterFeed) advance(current int64) error {
+func (f *cumulativeFeed) advance(current int64) error {
 	delta := current - f.last
 	if current < f.last {
 		delta = current

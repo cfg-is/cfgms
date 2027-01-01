@@ -44,6 +44,10 @@ type relayScopeEnv struct {
 	handler  *RelayHandler
 	routed   atomic.Int64
 	stewards map[string]string // tenant ID -> steward ID
+	// state is the steward store behind the handler's real lockdown predicate.
+	// Every steward of the env, and every device a grant is recorded for, has an
+	// active record in it.
+	state *relayStewardState
 	// origins is, per run tenant, the origin of the runs whose grants the env
 	// records: a person who may run workflows there (Epic #6900).
 	origins map[string]business.RunOrigin
@@ -68,6 +72,11 @@ func newRelayScopeEnv(t *testing.T) *relayScopeEnv {
 		router.ServeHTTP(w, r)
 	})
 	env.handler = NewRelayHandler(env.cp, env.runs, counting, nil, logging.NewNoopLogger())
+	env.state = newRelayStewardState(t)
+	for _, id := range env.stewards {
+		env.state.register(t, id)
+	}
+	env.handler.SetLockdownChecker(env.state.lockdown)
 	env.handler.SetRunPermissionFilter(srv)
 	env.handler.SetRunOriginChecker(srv)
 	return env
@@ -120,8 +129,11 @@ func (e *relayScopeEnv) wireLikeProduction(t *testing.T) {
 	srv.SetReportsHandler(reports)
 }
 
+// grant records a grant for device, which is registered as an active steward first:
+// a grant is only ever made for a registered steward.
 func (e *relayScopeEnv) grant(t *testing.T, device, tenantID, exec string, scope []string) {
 	t.Helper()
+	e.state.register(t, device)
 	require.NoError(t, e.runs.CreateGrant(device, tenantID, exec, scope, time.Hour, e.originIn(t, tenantID)))
 }
 
@@ -143,8 +155,7 @@ func (r relayResult) code(t *testing.T) string {
 // call sends one relay_request through handleRelayEvent and returns the response it sent.
 func (e *relayScopeEnv) call(t *testing.T, device, exec, method, path, bodyB64 string) relayResult {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	ctx := testContext(t)
 	before := len(e.cp.SentCommands())
 	require.NoError(t, e.handler.handleRelayEvent(ctx, &cpTypes.Event{
 		Type: cpTypes.EventRelayRequest, StewardID: device, Timestamp: time.Now(),

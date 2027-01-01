@@ -40,9 +40,10 @@ var workflowFanoutCmd = &cobra.Command{
 	Short: "Run a workflow of your tenant in several client tenants at once",
 	Long: `Run the latest version of a workflow stored in your own tenant in every ACTIVE direct client tenant
 (--all-clients; a suspended client gets no run) or in the tenants you name (--tenants a,b,c; repeatable). Give exactly one of the two. The
-controller starts one run per tenant; each acts only in its tenant with your permissions and is recorded
-there with its own outcome. It needs workflow:execute and a presence tap, which cfg answers through its
-normal step-up path. A caller of the root tenant cannot fan out.
+controller starts one run per tenant; each acts only in its tenant, with the permission list of the version
+it runs, and is recorded there with its own outcome. Your permissions in each tenant authorize the start:
+it needs workflow:execute and a presence tap, which cfg answers through its normal step-up path. A caller
+of the root tenant cannot fan out.
 
 Every named tenant is checked before anything starts: if one is unknown or outside your tenant subtree the
 whole request is refused and nothing starts (the controller does not say which one).

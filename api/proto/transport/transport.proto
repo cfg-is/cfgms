@@ -66,11 +66,10 @@ service StewardTransport {
   // control messages. Sampling only runs while an inbound subscribe=true request is active.
   rpc TelemetryStream(stream TelemetrySnapshot) returns (stream TelemetryRequest);
 
-  // OsqueryQuery is the ad-hoc catalog query channel (Issue #3566, Epic #2855).
-  // The steward (client) opens the stream and sends OsqueryQueryResponse result
-  // frames; the controller (server) sends OsqueryQueryRequest frames to request
-  // execution of a catalog query on the steward. Query text is never sent on the
-  // wire — the steward resolves SQL from the catalog ID after front-door admission.
+  // OsqueryQuery is the live query channel. The steward (client) opens the stream
+  // and keeps it open; the controller (server) sends an OsqueryQueryRequest for
+  // each question, and the steward sends one OsqueryQueryResponse with the same
+  // request_id for each request it receives.
   rpc OsqueryQuery(stream OsqueryQueryResponse) returns (stream OsqueryQueryRequest);
 
   // IssueInitialCredential returns the controller-generated one-time initial

@@ -14,6 +14,7 @@ import (
 
 	certinterfaces "github.com/cfgis/cfgms/pkg/cert/interfaces"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/session"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
@@ -59,6 +60,20 @@ type BusinessStoreBundle struct {
 	Approval            business.ApprovalStore          // Issue #4607: durable workflow approvals
 	ReportTemplate      business.ReportTemplateStore    // Issue #5527: durable custom report templates
 	WorkflowExecution   business.WorkflowExecutionStore // Issue #4675: durable workflow execution history
+
+	// SessionToken is the durable session-token store on the bundle's shared
+	// database (Issue #6672). It is a view over the same handle as the other
+	// stores and is closed with them by the StorageManager; callers must not close
+	// it separately. Nil when the provider does not supply one.
+	SessionToken session.Store
+
+	// Upgrade and BatchJob are the durable steward-upgrade and rolling batch job
+	// stores on the bundle's shared database (Issues #5977, #6568), with their
+	// schema created on that handle. Owned and closed by the StorageManager. Nil
+	// when the provider does not supply them; the manager then falls back to the
+	// provider's per-store creators.
+	Upgrade  business.UpgradeStore
+	BatchJob business.BatchJobStore
 }
 
 // BusinessStoreOpener is an optional StorageProvider extension. A provider that
@@ -180,6 +195,15 @@ type UpgradeStoreCreator interface {
 //duplication:justified pkg/storage/interfaces/provider.go -- same optional-creator interface shape as ScriptRunStoreCreator and its siblings; each store keeps its own creator so providers opt in independently
 type BatchJobStoreCreator interface {
 	CreateBatchJobStore(config map[string]interface{}) (business.BatchJobStore, error)
+}
+
+// StewardTagStoreCreator is an optional StorageProvider extension for backends that
+// can hold the operator-assigned tags of stewards shared across controller nodes
+// (Issue #7477).
+//
+//duplication:justified pkg/storage/interfaces/provider.go -- same optional-creator interface shape as ScriptRunStoreCreator and its siblings; each store keeps its own creator so providers opt in independently
+type StewardTagStoreCreator interface {
+	CreateStewardTagStore(config map[string]interface{}) (business.StewardTagStore, error)
 }
 
 // ExecutionQueueStoreCreator is an optional StorageProvider extension for
@@ -838,6 +862,7 @@ type StorageManager struct {
 	tenantStore              business.TenantStore
 	registrationTokenStore   business.RegistrationTokenStore
 	sessionStore             business.SessionStore
+	sessionTokenStore        session.Store // Issue #6672: durable session-token store on the bundle's shared database; nil when not supplied
 	stewardStore             business.StewardStore
 	commandStore             business.CommandStore
 	triggerStore             business.TriggerStore
@@ -859,6 +884,7 @@ type StorageManager struct {
 	routingStore             business.RoutingStore               // ADR-031 Decision 3, Issue #3764: shared steward-routing table
 	scriptRunStore           business.ScriptRunStore             // Issue #4528: shared script runs (cluster mode)
 	rolloutStore             business.RolloutStore               // Issue #5976: shared ring-advance rollouts (cluster mode)
+	stewardTagStore          business.StewardTagStore            // Issue #7477: shared steward tags (cluster mode)
 	upgradeStore             business.UpgradeStore               // Issue #5977: durable steward upgrade records
 	batchJobStore            business.BatchJobStore              // Issue #6568: durable rolling batch jobs
 	executionQueueStore      business.ExecutionQueueStore        // Issue #4528: shared execution queue (cluster mode)
@@ -1142,6 +1168,20 @@ func (sm *StorageManager) SetRolloutStore(s business.RolloutStore) {
 	sm.rolloutStore = s
 }
 
+// GetStewardTagStore returns the shared steward tag store (Issue #7477), or nil when
+// the manager is not one of a cluster or its provider does not implement
+// StewardTagStoreCreator. A single node keeps its own tag table.
+//
+//duplication:justified pkg/storage/interfaces/provider.go -- same Get/Set accessor pair as GetScriptRunStore and the other StorageManager stores; the fields are distinct typed interfaces
+func (sm *StorageManager) GetStewardTagStore() business.StewardTagStore {
+	return sm.stewardTagStore
+}
+
+// SetStewardTagStore wires the steward tag store after construction.
+func (sm *StorageManager) SetStewardTagStore(s business.StewardTagStore) {
+	sm.stewardTagStore = s
+}
+
 // GetUpgradeStore returns the durable steward upgrade store (Issue #5977), or nil
 // when the provider does not implement UpgradeStoreCreator.
 //
@@ -1153,6 +1193,14 @@ func (sm *StorageManager) GetUpgradeStore() business.UpgradeStore {
 // SetUpgradeStore wires the upgrade store after construction.
 func (sm *StorageManager) SetUpgradeStore(s business.UpgradeStore) {
 	sm.upgradeStore = s
+}
+
+// GetSessionTokenStore returns the durable session-token store that shares the
+// business-store database handle (Issue #6672), or nil when the backing provider
+// does not supply one. The StorageManager owns the shared handle: callers must
+// not close the returned store.
+func (sm *StorageManager) GetSessionTokenStore() session.Store {
+	return sm.sessionTokenStore
 }
 
 // GetBatchJobStore returns the durable rolling batch job store (Issue #6568), or
@@ -1294,6 +1342,7 @@ func (sm *StorageManager) Close() error {
 		sm.tenantStore,
 		sm.registrationTokenStore,
 		sm.sessionStore,
+		sm.sessionTokenStore,
 		sm.stewardStore,
 		sm.commandStore,
 		sm.triggerStore,
@@ -1321,6 +1370,7 @@ func (sm *StorageManager) Close() error {
 		sm.rateCounterStore,
 		sm.scriptRunStore,
 		sm.rolloutStore,
+		sm.stewardTagStore,
 		sm.upgradeStore,
 		sm.batchJobStore,
 		sm.executionQueueStore,
@@ -1455,7 +1505,8 @@ func wireClusterPolicyStores(w *storageWiring, sm *StorageManager, p StorageProv
 // GetTerm() run on, so a failure here must not be swallowed), routing store
 // (Issue #3764), the shared script run and execution queue stores (Issue #4528),
 // the rollout store (Issue #5976), the upgrade store (Issue #5977), the batch job
-// store (Issue #6568) and the node registry store (Issue #3763).
+// store (Issue #6568), the steward tag store (Issue #7477) and the node registry
+// store (Issue #3763).
 func wireClusterSharedStores(w *storageWiring, sm *StorageManager, p StorageProvider, cfg map[string]interface{}) {
 	//duplication:justified pkg/storage/interfaces/provider.go -- one wireOptionalStore call per optional store; the calls share a shape by design and differ only in the store field, label and creator
 	wireOptionalStore(w, p, &sm.nonceStore, clusterWiringPrefix+"nonce store", cfg, NonceStoreCreator.CreateNonceStore)
@@ -1463,6 +1514,7 @@ func wireClusterSharedStores(w *storageWiring, sm *StorageManager, p StorageProv
 	wireOptionalStore(w, p, &sm.routingStore, clusterWiringPrefix+"routing store", cfg, RoutingStoreCreator.CreateRoutingStore)
 	wireOptionalStore(w, p, &sm.scriptRunStore, clusterWiringPrefix+"script run store", cfg, ScriptRunStoreCreator.CreateScriptRunStore)
 	wireOptionalStore(w, p, &sm.rolloutStore, clusterWiringPrefix+"rollout store", cfg, RolloutStoreCreator.CreateRolloutStore)
+	wireOptionalStore(w, p, &sm.stewardTagStore, clusterWiringPrefix+"steward tag store", cfg, StewardTagStoreCreator.CreateStewardTagStore)
 	wireOptionalStore(w, p, &sm.upgradeStore, clusterWiringPrefix+"upgrade store", cfg, UpgradeStoreCreator.CreateUpgradeStore)
 	wireOptionalStore(w, p, &sm.batchJobStore, clusterWiringPrefix+"batch job store", cfg, BatchJobStoreCreator.CreateBatchJobStore)
 	wireOptionalStore(w, p, &sm.executionQueueStore, clusterWiringPrefix+"execution queue store", cfg, ExecutionQueueStoreCreator.CreateExecutionQueueStore)
@@ -1566,6 +1618,9 @@ func applyOSSBundle(sm *StorageManager, opener BusinessStoreOpener, path string)
 	sm.tenantStore = bundle.Tenant
 	sm.registrationTokenStore = bundle.RegistrationToken
 	sm.sessionStore = bundle.Session
+	sm.sessionTokenStore = bundle.SessionToken
+	sm.upgradeStore = bundle.Upgrade
+	sm.batchJobStore = bundle.BatchJob
 	sm.commandStore = bundle.Command
 	sm.triggerStore = bundle.Trigger
 	sm.pushStore = bundle.Push
@@ -1611,6 +1666,19 @@ func wireOSSSQLiteExtraStores(w *storageWiring, sm *StorageManager, p StoragePro
 	wireOptionalStore(w, p, &sm.nodeRegistryStore, "failed to create node registry store (sqlite)", cfg, NodeRegistryStoreCreator.CreateNodeRegistryStore)
 	wireOptionalStore(w, p, &sm.upgradeStore, "failed to create upgrade store (sqlite)", cfg, UpgradeStoreCreator.CreateUpgradeStore)
 	wireOptionalStore(w, p, &sm.batchJobStore, "failed to create batch job store (sqlite)", cfg, BatchJobStoreCreator.CreateBatchJobStore)
+}
+
+// wireOSSBundleGapStores fills the upgrade and batch job stores when the
+// business-store bundle did not supply them. A bundle that carries them
+// (Issues #5977, #6568) has already built them on the shared handle; a bundle
+// without them gets each from the provider's own creator on the same file.
+func wireOSSBundleGapStores(w *storageWiring, sm *StorageManager, p StorageProvider, cfg map[string]interface{}) {
+	if sm.upgradeStore == nil {
+		wireOptionalStore(w, p, &sm.upgradeStore, "failed to create upgrade store (sqlite)", cfg, UpgradeStoreCreator.CreateUpgradeStore)
+	}
+	if sm.batchJobStore == nil {
+		wireOptionalStore(w, p, &sm.batchJobStore, "failed to create batch job store (sqlite)", cfg, BatchJobStoreCreator.CreateBatchJobStore)
+	}
 }
 
 // CreateOSSStorageManager composes the OSS storage tier from a flatfile provider (for
@@ -1663,16 +1731,17 @@ func CreateOSSStorageManager(flatfileRoot, sqliteConnStr string) (*StorageManage
 
 	// Prefer single-connection bundle when the provider supports it.
 	// This opens the SQLite database exactly once and shares the *sql.DB across
-	// all seven business stores, preventing WAL read-lock slot exhaustion that
+	// the business stores, preventing WAL read-lock slot exhaustion that
 	// causes test hangs on Windows when each store opens its own connection.
 	if opener, ok := sqProvider.(BusinessStoreOpener); ok {
 		if err := applyOSSBundle(sm, opener, sqliteConnStr); err != nil {
 			return nil, err
 		}
-		// The bundle carries no upgrade store and no batch job store; each comes
-		// from the provider's own creator on the same file (Issues #5977, #6568).
-		wireOptionalStore(w, sqProvider, &sm.upgradeStore, "failed to create upgrade store (sqlite)", sqliteCfg, UpgradeStoreCreator.CreateUpgradeStore)
-		wireOptionalStore(w, sqProvider, &sm.batchJobStore, "failed to create batch job store (sqlite)", sqliteCfg, BatchJobStoreCreator.CreateBatchJobStore)
+		// The bundle's stores share one handle; registering one of them releases
+		// it if a fallback creator below fails. A successful return disarms the
+		// release and the manager's Close owns the handle.
+		appendIfCloser(&w.opened, sm.rbacStore)
+		wireOSSBundleGapStores(w, sm, sqProvider, sqliteCfg)
 		if w.err != nil {
 			return nil, w.err
 		}

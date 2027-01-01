@@ -7,6 +7,7 @@ package cfgms.clusterdelivery;
 option go_package = "github.com/cfgis/cfgms/api/proto/clusterdelivery";
 
 import "transport/control.proto";
+import "transport/data.proto";
 
 // DeliveryService is the internal controller-to-controller delivery RPC
 // (ADR-031 Decision 3, Issue #3764) — the first inter-node RPC other than
@@ -14,7 +15,8 @@ import "transport/control.proto";
 // steward's control-plane connection ask the node that does to deliver a
 // command immediately, without waiting for the steward to poll or reconnect.
 // It also carries a steward's terminal command event from the node the steward
-// reported to back to the node that delivered the command.
+// reported to back to the node that delivered the command, and a live query to
+// the node that holds the steward's query stream.
 //
 // mTLS-secured on the internal listener using the same certificate
 // infrastructure as the Raft transport (pkg/cert.Manager); this service mints
@@ -24,7 +26,9 @@ import "transport/control.proto";
 // application-layer check — the caller must present a client certificate whose
 // CommonName is a known cluster node ID (internaldelivery.PeerAuthorizer),
 // mirroring the CN allowlist the Raft transport applies on its own listener.
-// Steward and admin certificates are refused with PERMISSION_DENIED.
+// Steward and admin certificates are refused with PERMISSION_DENIED. RunLiveQuery
+// also needs the cluster node marker (cert.SetClusterNodeMarker) in the
+// certificate, and so does the operator origin of a command.
 service DeliveryService {
   // DeliverCommand asks the receiving node to deliver command to the steward
   // named by steward_id using ITS OWN local control-plane connection. The
@@ -42,6 +46,16 @@ service DeliveryService {
   // It only feeds the receiving node's command tracking: it never causes a
   // delivery and is never relayed onward.
   rpc ReportCommandEvents(ReportCommandEventsRequest) returns (ReportCommandEventsResponse);
+
+  // RunLiveQuery asks the receiving node to run one live query on the steward
+  // over ITS OWN query stream and to return the steward's answer. It is never
+  // forwarded onward. The receiving node checks the query again before it sends
+  // it and does not decode the rows. Errors: INVALID_ARGUMENT when that check
+  // refuses the query, FAILED_PRECONDITION when the steward is locked down,
+  // ABORTED when the steward disconnected during the query, DEADLINE_EXCEEDED
+  // when it did not answer in time and RESOURCE_EXHAUSTED when the receiving node
+  // runs too many live queries.
+  rpc RunLiveQuery(RunLiveQueryRequest) returns (RunLiveQueryResponse);
 }
 
 // DeliverCommandRequest carries the target steward and the full signed
@@ -55,7 +69,7 @@ message DeliverCommandRequest {
 
   // operator_origin is true when the sending node's caller marked the command
   // as started by an authenticated operator. The receiving node restores the
-  // marker only for a caller that passed the peer-node authorization.
+  // marker only for a caller whose certificate carries the cluster node marker.
   bool operator_origin = 3;
 
   // operator_principal names the operator when operator_origin is true.
@@ -104,4 +118,28 @@ message ReportCommandEventsResponse {
   // resolved has one entry per request event, in order: true when the receiving
   // node was tracking that command and the event ended it.
   repeated bool resolved = 1;
+}
+
+// RunLiveQueryRequest carries one checked query for one steward.
+message RunLiveQueryRequest {
+  string steward_id = 1;
+  // platform is the GOOS value of the device.
+  string platform = 2;
+  // sql is one SELECT statement.
+  string sql = 3;
+  // tables names the tables the query may read.
+  repeated string tables = 4;
+
+  // operator_origin and operator_principal are those of DeliverCommandRequest.
+  bool operator_origin = 5;
+  string operator_principal = 6;
+}
+
+// RunLiveQueryResponse is the steward's answer, or says that the receiving node
+// has no query stream of the steward.
+message RunLiveQueryResponse {
+  bool not_connected = 1;
+  // answer is the message of the steward as it came. It is unset when
+  // not_connected is true.
+  cfgms.transport.OsqueryQueryResponse answer = 2;
 }

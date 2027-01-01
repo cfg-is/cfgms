@@ -684,8 +684,19 @@ func TestFileModule_TypeDirectory_RecursiveRequired(t *testing.T) {
 	m := New()
 	cfg := createDirConfigFromYAML(testDirConfigYAML(base, nestedPath, "", "", "recursive: false"))
 	err := m.Set(context.Background(), nestedPath, cfg)
-	if err == nil {
-		t.Error("Set() with non-existent parent and recursive: false should fail")
+	if !errors.Is(err, ErrRecursiveRequired) {
+		t.Errorf("Set() with non-existent parent and recursive: false = %v, want ErrRecursiveRequired", err)
+	}
+}
+
+// A directory that appears after the module saw it missing is not the module's own,
+// so the create step must fail instead of handing it on for a mode change.
+func TestCreateDirectory_RefusesADirectoryThatAlreadyExists(t *testing.T) {
+	path := t.TempDir()
+	for _, recursive := range []bool{false, true} {
+		if err := createDirectory(path, 0755, recursive); !errors.Is(err, os.ErrExist) {
+			t.Errorf("createDirectory(recursive=%t) = %v, want os.ErrExist", recursive, err)
+		}
 	}
 }
 

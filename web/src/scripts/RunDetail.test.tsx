@@ -209,6 +209,54 @@ describe('RunDetail — results', () => {
     expect(screen.queryByTestId('run-workflow-execution')).not.toBeInTheDocument()
   })
 
+  it('says who signed a person\'s run and with which kind of signature, and nothing for another run', async () => {
+    for (const [kind, words] of [
+      ['passkey', 'Signed by alice with a passkey'],
+      ['certificate', 'Signed by alice with a certificate'],
+    ]) {
+      fetchMock.mockImplementation((input) => {
+        const path = String(input)
+        if (path.endsWith('/jobs')) return Promise.resolve(json({ data: [] }))
+        return Promise.resolve(
+          json({ data: makeRun('run-signed', 'completed', { created_by: 'alice', signature_kind: kind, signed_by: 'alice' }) }),
+        )
+      })
+      renderDetail('run-signed')
+      expect(await screen.findByTestId('run-signed-by')).toHaveTextContent(words!)
+      cleanup()
+    }
+
+    stubApi({ status: 'completed', jobs: [] })
+    renderDetail()
+    await screen.findByTestId('run-status')
+    expect(screen.queryByTestId('run-signed-by')).not.toBeInTheDocument()
+  })
+
+  it('names the signer with the account id when the controller sends the name', async () => {
+    fetchMock.mockImplementation((input) => {
+      const path = String(input)
+      if (path.endsWith('/jobs')) return Promise.resolve(json({ data: [] }))
+      return Promise.resolve(
+        json({ data: makeRun('run-signed', 'completed', { signature_kind: 'passkey', signed_by: 'acct-1', signed_by_name: 'alice' }) }),
+      )
+    })
+    renderDetail('run-signed')
+    expect(await screen.findByTestId('run-signed-by')).toHaveTextContent('Signed by alice (acct-1) with a passkey')
+  })
+
+  it('renders an HTML-looking signer as text', async () => {
+    fetchMock.mockImplementation((input) => {
+      const path = String(input)
+      if (path.endsWith('/jobs')) return Promise.resolve(json({ data: [] }))
+      return Promise.resolve(
+        json({ data: makeRun('run-signed', 'completed', { signature_kind: 'passkey', signed_by: '<b>alice</b>' }) }),
+      )
+    })
+    const { container } = renderDetail('run-signed')
+    expect(await screen.findByTestId('run-signed-by')).toHaveTextContent('Signed by <b>alice</b> with a passkey')
+    expect(container.querySelector('[data-testid="run-signed-by"] b')).toBeNull()
+  })
+
   it('shows the jobs table with per-device results in text nodes', async () => {
     stubApi({
       status: 'completed',
@@ -344,6 +392,19 @@ describe('RunDetail — results', () => {
     expect(screen.getAllByTestId('run-job-result-detail')).toHaveLength(1)
   })
 
+  it("says on the device's row that the script ran without cfg API access", async () => {
+    const note = 'ran without cfg API access (steward locked)'
+    stubApi({
+      status: 'completed',
+      jobs: [makeJob({ note }), makeJob({ job_id: 'job-2', device_id: 'steward-2' })],
+    })
+    renderDetail()
+    await screen.findByTestId('run-jobs-table')
+    const rows = screen.getAllByTestId('run-job-row')
+    expect(within(rows[0]!).getByTestId('run-job-note').textContent).toBe(note)
+    expect(within(rows[1]!).queryByTestId('run-job-note')).not.toBeInTheDocument()
+  })
+
   it('lets a long result detail wrap inside the status cell', async () => {
     stubApi({
       status: 'failed',
@@ -415,5 +476,48 @@ describe('RunDetail — states', () => {
     renderDetail()
     await waitFor(() => expect(screen.getByTestId('run-status')).toBeInTheDocument())
     expect(screen.queryByTestId('run-detail-close-btn')).not.toBeInTheDocument()
+  })
+})
+
+describe('RunDetail — steward too old for a locked library run', () => {
+  it("names the device and shows the controller's sentence on its row only", async () => {
+    const sentence =
+      "this steward's version cannot run a library script while it is locked down; update the steward"
+    stubApi({
+      status: 'failed',
+      jobs: [
+        makeJob({
+          job_id: 'job-old',
+          device_id: 'steward-old',
+          status: 'failed',
+          output: '',
+          stderr: sentence,
+          exit_code: 1,
+          result_code: 'locked_run_unsupported',
+          result_detail: sentence,
+        }),
+        makeJob({ job_id: 'job-new', device_id: 'steward-new' }),
+      ],
+    })
+    renderDetail()
+
+    const rows = await screen.findAllByTestId('run-job-row')
+    const [old, current] = rows as [HTMLElement, HTMLElement]
+    expect(old).toHaveTextContent('steward-old')
+    expect(within(old).getByTestId('run-job-result-detail')).toHaveTextContent(sentence)
+    expect(current).toHaveTextContent('steward-new')
+    expect(within(current).queryByTestId('run-job-result-detail')).not.toBeInTheDocument()
+  })
+})
+
+describe('RunDetail — steward too old to verify a signed library run', () => {
+  it("shows the controller's run_unsupported sentence on the device's row", async () => {
+    const sentence = "this steward's version cannot verify a person's run of a library script; update the steward"
+    stubApi({
+      status: 'failed',
+      jobs: [makeJob({ status: 'failed', output: '', result_code: 'run_unsupported', result_detail: sentence })],
+    })
+    renderDetail()
+    expect(await screen.findByTestId('run-job-result-detail')).toHaveTextContent(sentence)
   })
 })

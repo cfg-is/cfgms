@@ -21,7 +21,7 @@
 //
 // Delivery (Issue #4400): features/steward/client/client_transport.go's
 // setupCommandHandler builds the manifest URL (fetch.go's BuildManifestURL) and starts
-// FetchAndVerify/RunPeriodicRefresh against the controller's steward-authenticated,
+// a ManifestRefresher (refresher.go) against the controller's steward-authenticated,
 // per-steward-filtered manifest endpoint (features/controller/api/
 // handlers_revocation_manifest.go's handleGetStewardRevocationManifest,
 // GET /api/v1/public/steward-revocation-manifest) — a separate route from the
@@ -441,13 +441,16 @@ func (v *RevocationVerifier) FetchAndVerify(ctx context.Context, httpClient *htt
 // implementation detail, not an acceptance criterion (Issue #3699). logFn may be
 // nil to discard fetch errors silently.
 func (v *RevocationVerifier) RunPeriodicRefresh(ctx context.Context, httpClient *http.Client, manifestURL string, mode stewardtrust.TrustMode, interval time.Duration, logFn func(err error)) {
-	report := func(err error) {
-		if err != nil && logFn != nil {
+	everyInterval(ctx, interval, func() {
+		if err := v.FetchAndVerify(ctx, httpClient, manifestURL, mode); err != nil && logFn != nil {
 			logFn(err)
 		}
-	}
-	report(v.FetchAndVerify(ctx, httpClient, manifestURL, mode))
+	})
+}
 
+// everyInterval runs fn once immediately and then every interval until ctx ends.
+func everyInterval(ctx context.Context, interval time.Duration, fn func()) {
+	fn()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
@@ -455,7 +458,7 @@ func (v *RevocationVerifier) RunPeriodicRefresh(ctx context.Context, httpClient 
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			report(v.FetchAndVerify(ctx, httpClient, manifestURL, mode))
+			fn()
 		}
 	}
 }

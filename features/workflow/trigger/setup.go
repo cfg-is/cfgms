@@ -16,7 +16,7 @@ import (
 )
 
 // ADR-036 Amendment 3 (Epic #6490): every trigger records its owner, the tenants its
-// runs may target, the authority it runs under and a pinned workflow version. This
+// runs may target, the authority its runs start under and a pinned workflow version. This
 // file holds the stored types, their structural validation and the seams the
 // controller fills in: a SetupAuthorizer that checks a person's right to set a
 // trigger up, and a SetupAuditor that records every set-up action. The trigger
@@ -42,17 +42,17 @@ type TriggerScope struct {
 	Tenants []string         `json:"tenants,omitempty" yaml:"tenants,omitempty"`
 }
 
-// TriggerAuthorityKind names whose authority a trigger's runs act under.
+// TriggerAuthorityKind names whose authority a trigger's runs start under.
 type TriggerAuthorityKind string
 
 const (
 	// AuthorityOwner starts runs attributed to the trigger's owner (the default when Authority is nil).
 	AuthorityOwner TriggerAuthorityKind = "owner"
-	// AuthorityGrant runs under the named automation grant (ADR-036 section 3).
+	// AuthorityGrant starts runs under the named automation grant (ADR-036 section 3).
 	AuthorityGrant TriggerAuthorityKind = "grant"
 )
 
-// TriggerAuthority is the authority a trigger's runs act under.
+// TriggerAuthority is the authority a trigger's runs start under.
 type TriggerAuthority struct {
 	Kind    TriggerAuthorityKind `json:"kind" yaml:"kind"`
 	GrantID string               `json:"grant_id,omitempty" yaml:"grant_id,omitempty"`
@@ -66,9 +66,17 @@ type TriggerAuthority struct {
 const (
 	AttentionOwnerUnknown = "owner_unknown"
 	AttentionNotPinned    = "not_pinned"
-	// AttentionStopped marks a trigger a fire stopped (Stopped is set).
+	// AttentionStopped marks a trigger that was stopped (Stopped is set), or whose schedule
+	// error_handling stopped (StatusReason says so).
 	AttentionStopped = "stopped"
-	// AttentionAny is the list filter value matching a trigger with any marker.
+	// AttentionScheduleOff marks an active trigger whose schedule is off (Schedule.Enabled is
+	// false), so that no run starts at its times.
+	AttentionScheduleOff = "schedule_off"
+	// AttentionCannotRun marks a trigger that could not be set up to fire, or whose pinned
+	// version a fire does not find (markVersionNotFound); StatusReason says why.
+	AttentionCannotRun = "cannot_run"
+	// AttentionAny is the list filter value matching a trigger with any marker; the REST list
+	// also matches one whose pinned publication does not verify (listedTrigger.matchesAttention).
 	AttentionAny = "any"
 )
 
@@ -81,8 +89,9 @@ const (
 	SetupActionClaim  SetupAction = "claim"
 )
 
-// Sentinel kinds of a refused set-up. The REST handlers map them to 400, 403, 404
-// and 409; a SetupError wraps one of them.
+// Sentinel kinds of a refused set-up. The REST handlers map them to 400, 403, 404,
+// 409 and 503; a SetupError wraps one of them. ErrSetupCheckUnavailable is a check
+// that could not be made (a store read failed): nothing was found wrong with the set-up.
 var (
 	ErrSetupInvalid            = errors.New("trigger set-up is invalid")
 	ErrSetupForbidden          = errors.New("trigger set-up is not allowed")
@@ -90,6 +99,7 @@ var (
 	ErrGrantUnavailable        = errors.New("the automation grant is not available")
 	ErrNotTriggerOwner         = errors.New("caller is not the trigger owner")
 	ErrSetupAuditUnavailable   = errors.New("trigger set-up could not be audited")
+	ErrSetupCheckUnavailable   = errors.New("trigger set-up could not be checked")
 	errSetupAuthorizerRequired = "this set-up requires a set-up authorizer"
 )
 
@@ -104,10 +114,24 @@ type SetupError struct {
 	Kind    error
 	Reason  string
 	Message string
+	// Publication says why the pinned version does not verify and which called workflows
+	// to publish first; nil for a refusal about something else.
+	Publication *workflow.PublicationState
 }
 
 func (e *SetupError) Error() string { return e.Message }
 func (e *SetupError) Unwrap() error { return e.Kind }
+
+// ReasonScheduleInvalid is the reason code of a schedule that cannot run.
+const ReasonScheduleInvalid = "schedule_invalid"
+
+// ReasonTriggerInvalid is the reason code of a trigger definition that is not valid in
+// something other than its schedule.
+const ReasonTriggerInvalid = "trigger_invalid"
+
+// ReasonNotifyUnsupported is the reason code of a trigger that asks for a notification on an
+// error, which no trigger sends.
+const ReasonNotifyUnsupported = "notify_unsupported"
 
 // NewSetupError returns a SetupError of the given kind.
 func NewSetupError(kind error, reason, message string) *SetupError {
@@ -138,6 +162,14 @@ type SetupAuditEvent struct {
 	// trigger.enable, trigger.disable or trigger.revoke.
 	Action  string
 	Trigger *Trigger
+	// Previous is the trigger an update or a claim replaced, nil for any other action. A
+	// tenant only its scope covers is affected too: the trigger no longer runs there.
+	Previous *Trigger
+	// Settled is set when no answer of the auditor changes the outcome, and the affected
+	// tenants must see it: a change that stays, or one recorded as done that was then not
+	// made. An auditor records what it can of it. Without Settled, a successful action that
+	// cannot be recorded in full is not made.
+	Settled bool
 	// Result is "success", "denied" or "failure".
 	Result string
 	// Reason is the refusal code of a denied event, the outcome of a failed one, and
@@ -154,9 +186,9 @@ const (
 	SetupAuditFailure = "failure"
 )
 
-// SetupAuditor records trigger set-up actions. For create, update and claim the
-// manager records the event before storing the change and refuses the change if it
-// cannot be recorded.
+// SetupAuditor records trigger set-up actions. The manager records a create before it
+// stores the trigger, and an update or a claim once its write applied; it refuses or undoes
+// the change when it cannot be recorded.
 type SetupAuditor interface {
 	RecordTriggerSetup(ctx context.Context, ev SetupAuditEvent) error
 }
@@ -212,10 +244,68 @@ func attentionMarkers(t *Trigger) []string {
 	if t.WorkflowVersion == "" {
 		out = append(out, AttentionNotPinned)
 	}
-	if t.Stopped != nil {
+	if t.Stopped != nil || t.scheduleStopped() {
 		out = append(out, AttentionStopped)
 	}
+	if t.scheduleOff() {
+		out = append(out, AttentionScheduleOff)
+	}
+	if t.StatusReason != "" {
+		out = append(out, AttentionCannotRun)
+	}
 	return out
+}
+
+// scheduleOff reports whether t is an active schedule trigger whose schedule is off: the
+// scheduler skips it until an update turns the schedule on.
+func (t *Trigger) scheduleOff() bool {
+	return t.Status == TriggerStatusActive && t.Type == TriggerTypeSchedule && t.Schedule != nil && !t.Schedule.Enabled
+}
+
+// markVersionNotFound marks t, an answered copy, as one that cannot run because a fire finds
+// no version to run, with why, after any reason t has: a schedule that error_handling stopped
+// would not run again when a person only starts it.
+func markVersionNotFound(t *Trigger, why string) {
+	if !slices.Contains(t.Attention, AttentionCannotRun) {
+		t.Attention = append(slices.Clone(t.Attention), AttentionCannotRun)
+	}
+	if t.StatusReason != "" {
+		why = t.StatusReason + ". Also, " + why
+	}
+	t.StatusReason = why
+}
+
+// clearComputed clears the fields of t that are computed on read, which a caller never
+// sets and the store never holds.
+func clearComputed(t *Trigger) {
+	t.Ownerless, t.Attention, t.StatusReason = false, nil, ""
+	t.ErrorHandling = withFailures(t.ErrorHandling, 0)
+}
+
+// withFailures is a copy of h that answers failures in a row, nil for a nil h. The trigger
+// shares h with the scheduler, so it is never changed in place.
+func withFailures(h *TriggerErrorHandling, failures int) *TriggerErrorHandling {
+	if h == nil {
+		return nil
+	}
+	c := *h
+	c.CurrentConsecutiveFailures = failures
+	return &c
+}
+
+// loadedErrorHandling is the stored h as the trigger acts on it. An earlier release stored a
+// notification that refuseErrorNotify refuses now: such a trigger sends none and goes on after
+// an error, so it is loaded as one that continues, and an update can send back what was read.
+func loadedErrorHandling(h *TriggerErrorHandling) *TriggerErrorHandling {
+	c := withFailures(h, 0)
+	if c == nil {
+		return nil
+	}
+	if c.OnError == TriggerErrorActionNotify {
+		c.OnError = TriggerErrorActionContinue
+	}
+	c.NotificationChannels = nil
+	return c
 }
 
 // readCopy returns the copy of t handed to callers, with the computed fields set and
@@ -227,6 +317,11 @@ func readCopy(t *Trigger) *Trigger {
 	c.RecentFires = nil
 	c.Ownerless = c.Owner == ""
 	c.Attention = attentionMarkers(&c)
+	c.ErrorHandling = withFailures(c.ErrorHandling, c.ScheduleFailures.inARow())
+	if c.scheduleStopped() {
+		c.StatusReason = c.ScheduleFailures.stopSentence()
+	}
+	c.ScheduleFailures = nil
 	if c.Scope == nil {
 		c.Scope = &TriggerScope{Mode: ScopeModeOwn}
 	} else {
@@ -262,7 +357,7 @@ func matchesAttention(t *Trigger, want string) bool {
 
 // ValidAttentionFilter reports whether v is an accepted ?attention= value.
 func ValidAttentionFilter(v string) bool {
-	return v == AttentionOwnerUnknown || v == AttentionNotPinned || v == AttentionStopped || v == AttentionAny
+	return slices.Contains([]string{AttentionOwnerUnknown, AttentionNotPinned, AttentionStopped, AttentionScheduleOff, AttentionCannotRun, AttentionAny}, v)
 }
 
 // scopeTenantIDPattern is the path-safe form of a tenant id in a scope.
@@ -270,6 +365,26 @@ var scopeTenantIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._:/-]{0,25
 
 func invalidSetup(reason, format string, args ...interface{}) error {
 	return NewSetupError(ErrSetupInvalid, reason, fmt.Sprintf(format, args...))
+}
+
+// invalidDefinition refuses a trigger definition with the field and the reason, which may
+// quote what was sent.
+func invalidDefinition(format string, args ...interface{}) error {
+	return NewSetupError(ErrSetupInvalid, ReasonTriggerInvalid, capDetail(fmt.Sprintf(format, args...)))
+}
+
+// refuseErrorNotify refuses a notification on an error (on_error notify, or channels): a
+// trigger sends none.
+func refuseErrorNotify(h *TriggerErrorHandling) error {
+	switch {
+	case h == nil:
+		return nil
+	case h.OnError == TriggerErrorActionNotify:
+		return invalidSetup(ReasonNotifyUnsupported, "error_handling.on_error notify is not supported: a trigger sends no notification; use continue, pause or disable")
+	case len(h.NotificationChannels) != 0:
+		return invalidSetup(ReasonNotifyUnsupported, "error_handling.notification_channels is not supported: a trigger sends no notification")
+	}
+	return nil
 }
 
 // validateSetupFields checks the set-up fields of t structurally. It knows nothing
@@ -391,7 +506,25 @@ func (tm *TriggerManagerImpl) checkSetup(ctx context.Context, action SetupAction
 	if err := tm.authorizeSetupAudited(ctx, action, proposed, stored); err != nil {
 		return err
 	}
-	return tm.recordSetupSuccess(ctx, action, proposed)
+	if err := tm.recordSetupSuccess(ctx, action, proposed, nil); err != nil {
+		tm.recordNotMade(ctx, action, proposed, nil, notMadeAuditFailed)
+		return err
+	}
+	return nil
+}
+
+// Reasons of a failure event of recordNotMade.
+const (
+	notMadeAuditFailed    = "audit_failed"
+	notMadeStoreFailed    = "store_failed"
+	notMadeRegisterFailed = "register_failed"
+)
+
+// recordNotMade records that a change was not made although its success was, or may have been,
+// recorded, under every tenant that success names.
+func (tm *TriggerManagerImpl) recordNotMade(ctx context.Context, action SetupAction, proposed, previous *Trigger, reason string) {
+	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: "trigger." + string(action), Trigger: proposed,
+		Previous: previous, Settled: true, Result: SetupAuditFailure, Reason: reason})
 }
 
 // authorizeSetupAudited is the set-up check without its success event: a refusal is
@@ -399,6 +532,9 @@ func (tm *TriggerManagerImpl) checkSetup(ctx context.Context, action SetupAction
 // conditional write applied (recordSetupSuccess).
 func (tm *TriggerManagerImpl) authorizeSetupAudited(ctx context.Context, action SetupAction, proposed, stored *Trigger) error {
 	err := validateSetupFields(proposed)
+	if err == nil {
+		err = refuseNodeTimezone(proposed, stored)
+	}
 	if err == nil {
 		err = tm.authorizeSetup(ctx, action, proposed, stored)
 	}
@@ -410,13 +546,14 @@ func (tm *TriggerManagerImpl) authorizeSetupAudited(ctx context.Context, action 
 
 // recordSetupSuccess records a set-up action as done. It fails closed: an audit that
 // cannot be recorded is ErrSetupAuditUnavailable, and the caller does not make (or
-// undoes) the change.
-func (tm *TriggerManagerImpl) recordSetupSuccess(ctx context.Context, action SetupAction, proposed *Trigger) error {
+// undoes) the change. previous is the trigger an update or a claim replaced, else nil.
+func (tm *TriggerManagerImpl) recordSetupSuccess(ctx context.Context, action SetupAction, proposed, previous *Trigger) error {
 	auditAction := "trigger." + string(action)
 	if tm.setupAuditor == nil {
 		return nil
 	}
-	if aerr := tm.setupAuditor.RecordTriggerSetup(ctx, SetupAuditEvent{Action: auditAction, Trigger: proposed, Result: SetupAuditSuccess}); aerr != nil {
+	ev := SetupAuditEvent{Action: auditAction, Trigger: proposed, Previous: previous, Result: SetupAuditSuccess}
+	if aerr := tm.setupAuditor.RecordTriggerSetup(ctx, ev); aerr != nil {
 		tm.logger.ErrorCtx(ctx, "Trigger set-up audit failed; change refused",
 			"trigger_id", logging.RedactedID(proposed.ID), "error", logging.SanitizeLogValue(aerr.Error()))
 		return NewSetupError(ErrSetupAuditUnavailable, "audit_failed", "the change could not be audited and was not made")
@@ -432,15 +569,18 @@ func (tm *TriggerManagerImpl) recordDenied(ctx context.Context, action string, t
 // recordDone records a completed delete, enable or disable. Failures are logged only:
 // these actions keep their existing behaviour.
 func (tm *TriggerManagerImpl) recordDone(ctx context.Context, action string, t *Trigger) {
-	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: action, Trigger: t, Result: SetupAuditSuccess})
+	tm.recordSetupEvent(ctx, tm.setupAuditor, SetupAuditEvent{Action: action, Trigger: t, Settled: true, Result: SetupAuditSuccess})
 }
 
 // recordSetupEvent records ev through auditor, the manager's set-up auditor read by the
-// caller. Failures are logged only.
+// caller. It runs detached from the request (setupTailTimeout), so a client that goes away
+// does not lose the record. Failures are logged only.
 func (tm *TriggerManagerImpl) recordSetupEvent(ctx context.Context, auditor SetupAuditor, ev SetupAuditEvent) {
 	if auditor == nil || ev.Trigger == nil {
 		return
 	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), setupTailTimeout)
+	defer cancel()
 	if err := auditor.RecordTriggerSetup(ctx, ev); err != nil {
 		tm.logger.WarnCtx(ctx, "Trigger audit failed",
 			"trigger_id", logging.RedactedID(ev.Trigger.ID), "error", logging.SanitizeLogValue(err.Error()))
@@ -484,7 +624,7 @@ func (tm *TriggerManagerImpl) ClaimTrigger(ctx context.Context, triggerID string
 // the store first. The write is conditional on the record the claim was decided on, so a
 // claim lifts a revocation only when it read it. Caller holds tm.mutex.
 func (tm *TriggerManagerImpl) claimTriggerLocked(ctx context.Context, triggerID string, req *ClaimRequest) (*Trigger, error) {
-	tm.reconcileFromStoreLocked(ctx)
+	_ = tm.reconcileFromStoreLocked(ctx) // logged there; this node's copy answers
 
 	tenantID := extractTenantFromContext(ctx)
 	base, err := tm.decisionBaseLocked(ctx, triggerID)
@@ -508,12 +648,16 @@ func (tm *TriggerManagerImpl) claimTriggerLocked(ctx context.Context, triggerID 
 	if err := tm.authorizeSetupAudited(ctx, SetupActionClaim, next, existing); err != nil {
 		return nil, err
 	}
+	// A schedule that cannot run does not refuse the claim, since only the owner can repair
+	// it. The next reconcile loads such a trigger in error, and the answer says so.
+	broken := refuseUnrunnable(next, next.Status)
 	// A claim changes no credential: it keeps the stored credential references.
-	claim := setupWrite{action: SetupActionClaim, rule: liftRevocation, plan: keepCredentials, inMemory: !base.fromStore}
+	claim := setupWrite{action: SetupActionClaim, rule: liftRevocation, plan: keepCredentials, inMemory: !base.fromStore && broken == nil}
 	if err := tm.replaceTriggerLocked(ctx, base, next, claim); err != nil {
 		return nil, err
 	}
-	return readCopy(next), nil
+	markNotSetUp(next, broken)
+	return tm.answeredCopy(next), nil
 }
 
 // claimedCopy is existing as claimed by principal at now with req applied.
@@ -527,8 +671,7 @@ func claimedCopy(existing *Trigger, req *ClaimRequest, principal string, now tim
 	next.AuthorizedAt = now
 	next.UpdatedBy = principal
 	next.UpdatedAt = now
-	next.Ownerless = false
-	next.Attention = nil
+	clearComputed(&next)
 	// A fire only stops an active trigger, so a stop that is not a revocation resumes
 	// whether or not it records ResumeActive (stops stored before the field existed).
 	if existing.Stopped != nil && (existing.Stopped.ResumeActive || !existing.Revoked()) {
@@ -539,7 +682,8 @@ func claimedCopy(existing *Trigger, req *ClaimRequest, principal string, now tim
 		next.Status = TriggerStatusActive
 		next.LastDisabledAt = now.UTC()
 	}
-	next.Stopped = nil
+	next.Stopped, next.ScheduleFailures = nil, nil
+	carryScheduledAt(&next, existing)
 	return &next
 }
 

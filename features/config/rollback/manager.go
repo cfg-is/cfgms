@@ -4,6 +4,7 @@ package rollback
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -362,7 +363,9 @@ func (m *DefaultRollbackManager) ListRollbackHistory(ctx context.Context, target
 	// earlier operations) returns the caller's own history instead of an error.
 	visible := make([]RollbackOperation, 0, len(operations))
 	for i := range operations {
-		if err := m.authorizeOperation(ctx, &operations[i]); err != nil {
+		if err := m.authorizeOperation(ctx, &operations[i]); errors.Is(err, ErrRollbackTenantUnreadable) {
+			return nil, err
+		} else if err != nil {
 			continue
 		}
 		visible = append(visible, operations[i])
@@ -791,9 +794,13 @@ func (m *DefaultRollbackManager) verifyApproval(ctx context.Context, approvalID 
 // a caller with no resolver wired is refused, a target the registry does not own
 // is refused, and a caller whose scope is unset (never established by the
 // authentication middleware) is refused. Root scope always allows and still
-// receives the resolved tenant so it is recorded on the operation.
+// receives the resolved tenant so it is recorded on the operation. A tenant that cannot be
+// read is ErrRollbackTenantUnreadable for every caller.
 func (m *DefaultRollbackManager) authorizeTarget(ctx context.Context, targetType TargetType, targetID string) (string, error) {
-	tenantID, known := m.resolveTargetTenant(ctx, targetType, targetID)
+	tenantID, known, err := m.resolveTargetTenant(ctx, targetType, targetID)
+	if err != nil {
+		return "", err
+	}
 
 	scope, _ := ctx.Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
 	if scope.IsRoot() {
@@ -831,7 +838,10 @@ func (m *DefaultRollbackManager) authorizeOperation(ctx context.Context, operati
 
 	tenantID := operation.TargetTenantID
 	if tenantID == "" {
-		tenantID, _ = m.resolveTargetTenant(ctx, operation.Request.TargetType, operation.Request.TargetID)
+		var err error
+		if tenantID, _, err = m.resolveTargetTenant(ctx, operation.Request.TargetType, operation.Request.TargetID); err != nil {
+			return err
+		}
 	}
 
 	return authorizeTenant(scope, tenantID)
@@ -841,18 +851,22 @@ func (m *DefaultRollbackManager) authorizeOperation(ctx context.Context, operati
 // known is false when no resolver is wired, when the registry does not hold the
 // target, or when it holds the target with no tenant recorded — all three are
 // "ownership not established", which authorizeTarget and authorizeOperation
-// treat as outside every tenant.
-func (m *DefaultRollbackManager) resolveTargetTenant(ctx context.Context, targetType TargetType, targetID string) (string, bool) {
+// treat as outside every tenant. A resolver that cannot read the owner gives
+// ErrRollbackTenantUnreadable; it has logged the cause.
+func (m *DefaultRollbackManager) resolveTargetTenant(ctx context.Context, targetType TargetType, targetID string) (tenantID string, known bool, err error) {
 	if m.tenants == nil {
-		return "", false
+		return "", false, nil
 	}
 
-	tenantID, known := m.tenants.TenantForTarget(ctx, targetType, targetID)
+	tenantID, known, err = m.tenants.TenantForTarget(ctx, targetType, targetID)
+	if err != nil {
+		return "", false, ErrRollbackTenantUnreadable
+	}
 	if !known || tenantID == "" {
-		return "", false
+		return "", false, nil
 	}
 
-	return tenantID, true
+	return tenantID, true, nil
 }
 
 // authorizeTenant reports whether scope contains resourceTenant. An unset scope

@@ -54,6 +54,14 @@ that command. A development credential or a root principal does not bypass the
 registered permission/assurance checks. Never expose the metrics listener by
 copying a wildcard bind from an old example.
 
+`open_file_descriptors` in the system section of `/api/v1/health/metrics` and
+`/api/v1/health/metrics/history` is the controller process's own descriptor
+count. When the controller cannot read that count, the system section carries
+`open_file_descriptors_unavailable: true` and `open_file_descriptors` is 0, which
+is not a measurement. A Windows controller always reports the count as
+unavailable. `cfg controller metrics` then prints the count as unavailable, and
+its `--format json` output keeps `open_file_descriptors_unavailable`.
+
 ## Service-level signals and markers
 
 `GET /api/v1/health/metrics/prometheus` returns the collector snapshot and the
@@ -63,6 +71,17 @@ against those signals. All three routes exist only on the private metrics
 listener. [Service-Level Signals and Markers](operations/service-level-signals.md)
 lists every metric name, type, label and limit, and the marker request rules.
 Signal values are per controller node; the collector sums them for a cluster.
+
+Under the shipped service unit, which sets `ProcSubset=pid`, the controller
+cannot read host memory statistics and reports host memory as unavailable.
+`/api/v1/health/metrics` and each entry of `/api/v1/health/metrics/history`
+carry `memory_unavailable: true` in the system section; `memory_percent` and
+`memory_used_bytes` there are then 0 and are not measurements. The system component
+details of `/api/v1/health/detailed` carry `memory_unavailable: true` and no
+`memory_percent`. The memory series are omitted from the Prometheus exposition,
+`used_bytes` is omitted from `/api/v1/monitoring/metrics`, and no
+`memory_percent` alert threshold is evaluated. `cfg controller status` and
+`cfg controller metrics` show memory as unavailable.
 
 ## Logging and tracing
 

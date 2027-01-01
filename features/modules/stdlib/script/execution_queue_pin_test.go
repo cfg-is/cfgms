@@ -946,3 +946,77 @@ func TestQueueDedup_CoversTheRunOrigin(t *testing.T) {
 		assert.Equal(t, want, entries[0].ParamHash)
 	})
 }
+
+// TestQueueDedup_CoversThePersonRunSignatureNonce: an entry that carries a person's
+// run signature also covers its single-use nonce (Epic #6900), so a new signed run
+// is never dropped as a duplicate of an earlier entry of the same script,
+// parameters and person that is unsigned or signed with another nonce. An entry
+// without a signature, a retry copy included, keeps the key it had before.
+func TestQueueDedup_CoversThePersonRunSignatureNonce(t *testing.T) {
+	alice := business.RunOrigin{Kind: business.RunOriginPerson, ID: "alice", StartedAt: time.Now()}
+	entry := func(id string, vs *script.VersionedScript, nonce string) *script.QueuedExecution {
+		qe := pinned(id, "msp", vs).WithOrigin(alice)
+		qe.Metadata = map[string]interface{}{"job_id": "job-" + id}
+		if nonce != "" {
+			script.StampPersonRunSignature(qe.Metadata, &script.PersonRunSignature{
+				RunSignature: business.RunSignature{ScriptID: "dup", Nonce: nonce}})
+		}
+		return qe
+	}
+	setup := func(t *testing.T) (*pinFixture, *script.ExecutionQueue, *script.VersionedScript) {
+		f := newPinFixture(t)
+		return f, f.queue(t), f.put(t, "msp", "dup", "echo one\n")
+	}
+	queue := func(q *script.ExecutionQueue, qe *script.QueuedExecution) error {
+		return q.QueueStepExecution(script.NewStepCapability(), pinDevice, qe)
+	}
+	unsignedKey := func(vs *script.VersionedScript) string {
+		qe := pinned("x", "msp", vs)
+		base := script.ComputeParamHash("dup", pinDevice, qe.Parameters, qe.Kind, qe.Action)
+		pinnedKey := script.ApprovalDigest("cfgms/queue-dedup/pinned/v1", base, "msp", "1.0.0", script.ScriptApprovalHash("msp", vs))
+		return script.ApprovalDigest("cfgms/queue-dedup/with-origin/v1", pinnedKey, alice.Kind, alice.ID, alice.Tenant,
+			alice.Owner, alice.Permission, alice.AuthorizedAt.UTC().Format(time.RFC3339Nano), "by:none")
+	}
+	keyOf := func(t *testing.T, f *pinFixture, executionID string) string {
+		entries, err := f.store.List(pinDevice)
+		require.NoError(t, err)
+		for _, e := range entries {
+			if e.ExecutionID == executionID {
+				return e.ParamHash
+			}
+		}
+		t.Fatalf("no entry %s", executionID)
+		return ""
+	}
+
+	t.Run("a signed run beside an unsigned entry of the same person is separate", func(t *testing.T) {
+		f, q, vs := setup(t)
+		require.NoError(t, queue(q, entry("e-unsigned", vs, "")))
+		require.NoError(t, queue(q, entry("e-signed", vs, "nonce-1")))
+		assert.Equal(t, unsignedKey(vs), keyOf(t, f, "e-unsigned"), "an unsigned entry keeps the key it had")
+		assert.Equal(t, script.ApprovalDigest("cfgms/queue-dedup/person-run/v1", unsignedKey(vs), "nonce-1"),
+			keyOf(t, f, "e-signed"))
+	})
+
+	t.Run("runs signed with different nonces are separate, one nonce twice is a duplicate", func(t *testing.T) {
+		_, q, vs := setup(t)
+		require.NoError(t, queue(q, entry("e1", vs, "nonce-1")))
+		require.NoError(t, queue(q, entry("e2", vs, "nonce-2")))
+		require.ErrorIs(t, queue(q, entry("e3", vs, "nonce-2")), script.ErrDuplicateExecution)
+	})
+
+	t.Run("two unsigned runs of one person are still a duplicate", func(t *testing.T) {
+		_, q, vs := setup(t)
+		require.NoError(t, queue(q, entry("e1", vs, "")))
+		require.ErrorIs(t, queue(q, entry("e2", vs, "")), script.ErrDuplicateExecution)
+	})
+
+	t.Run("a retry copy of a signed entry has the unsigned key", func(t *testing.T) {
+		f, q, vs := setup(t)
+		require.NoError(t, queue(q, entry("e1", vs, "nonce-1")))
+		first := f.dequeueOne(t, q)
+		require.NoError(t, q.AcknowledgeCompletion(first.ExecutionID, pinDevice, script.QueueStateFailed, nil))
+		require.NoError(t, q.QueueExecution(pinDevice, first.RetryCopy("e2")))
+		assert.Equal(t, unsignedKey(vs), keyOf(t, f, "e2"))
+	})
+}

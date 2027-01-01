@@ -1756,3 +1756,27 @@ func TestNodeInfo_JSONIncludesSchemaRange(t *testing.T) {
 		assert.Equal(t, float64(tc.min), decoded["schema_min_tolerated"])
 	}
 }
+
+// contextStore is a node registry whose read ends with its context.
+type contextStore struct{ business.NodeRegistryStore }
+
+func (contextStore) ListNodes(ctx context.Context) ([]business.NodeRecord, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func TestManager_GetClusterNodesContext_EndsWithItsContext(t *testing.T) {
+	storageManager, err := storage.CreateTestStorageManager()
+	require.NoError(t, err)
+	cfg := DefaultConfig()
+	cfg.Mode = SingleServerMode
+	manager, err := NewManager(cfg, logging.GetLogger(), storageManager)
+	require.NoError(t, err)
+	manager.nodeRegistryStore = contextStore{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = manager.GetClusterNodesContext(ctx)
+
+	require.ErrorIs(t, err, context.Canceled)
+}

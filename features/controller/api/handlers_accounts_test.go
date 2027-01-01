@@ -2539,6 +2539,7 @@ func setupTwoNodeSharedStoreServers(t *testing.T) (*Server, *Server) {
 
 		tenantStore := tenant.NewStorageAdapter(storageManager.GetTenantStore())
 		tenantManager := tenant.NewManager(tenantStore, rbacManager)
+		seedTestRootTenant(t, tenantManager)
 		controllerSvc := service.NewControllerService(logger)
 		configSvc := service.NewConfigurationServiceV2(logger, storageManager, controllerSvc)
 		rbacSvc := service.NewRBACService(rbacManager)
@@ -3292,9 +3293,6 @@ func TestAccounts_ListIncludesRoles(t *testing.T) {
 	for _, a := range accounts {
 		byName[a.Username] = a
 	}
-	for _, name := range []string{"roles-user-0", "roles-user-1"} {
-		createSubjectForTenant(t, server, "tenant-roles", byName[name].ID, name)
-	}
 	rec := callHandleAssignSubjectRole(server, "tenant-roles", byName["roles-user-0"].ID, "role-alpha")
 	require.Equal(t, http.StatusCreated, rec.Code, "body: %s", rec.Body.String())
 	rec = callHandleAssignSubjectRole(server, "tenant-roles", byName["roles-user-1"].ID, "role-alpha")
@@ -3582,4 +3580,148 @@ func TestFirstUnknownPermission(t *testing.T) {
 	rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{Username: "empty-perm", TenantID: "default", Permissions: []string{""}})
 	assert.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
 	assert.Equal(t, "INVALID_PERMISSION", errCode(t, rec.Body.Bytes()))
+}
+
+// ---- Epic #7228: an account's creation date stays the same across later writes ----
+
+// accountCreationPast is a creation date well before any write a test makes, so the
+// store's record time (the time of the latest write) can never equal it by chance.
+var accountCreationPast = time.Date(2024, time.March, 5, 9, 30, 15, 0, time.UTC)
+
+// storeAccountRecord writes an account record straight into the server's real secret
+// store, as the account handlers write it, with created_at set by editMeta (nil keeps
+// the value buildAccountSecretRequest writes from acct.CreatedAt). The account cache
+// is dropped so every later read loads the record from the store.
+func storeAccountRecord(t *testing.T, server *Server, username string, createdAt time.Time, editMeta func(map[string]string)) {
+	t.Helper()
+	req := buildAccountSecretRequest(&account{
+		ID:          "acct-" + username,
+		Username:    username,
+		TenantID:    "tenant-a",
+		Permissions: []string{"steward:list"},
+		CreatedAt:   createdAt,
+	}, "test")
+	if editMeta != nil {
+		editMeta(req.Metadata)
+	}
+	require.NoError(t, server.secretStore.StoreSecret(context.Background(), req))
+	dropAccountCache(server)
+}
+
+// storedAccountMetadata returns the stored record of username as ListSecrets reports it.
+func storedAccountMetadata(t *testing.T, server *Server, username string) *secretsif.SecretMetadata {
+	t.Helper()
+	metas, err := server.secretStore.ListSecrets(context.Background(), &secretsif.SecretFilter{
+		Tags: []string{"account"},
+		Metadata: map[string]string{
+			secretsif.MetadataKeySecretType: accountSecretType,
+			"username":                      username,
+		},
+	})
+	require.NoError(t, err)
+	require.Len(t, metas, 1, "exactly one stored record for %q", username)
+	return metas[0]
+}
+
+// assertAccountCreatedAt checks that GET and list (both read from the store, with the
+// cache dropped) show want as the creation date of username.
+func assertAccountCreatedAt(t *testing.T, server *Server, username string, want time.Time) {
+	t.Helper()
+	admin := testAdminPrincipal()
+
+	dropAccountCache(server)
+	getRec := getAccountHandler(t, server, admin, username)
+	require.Equal(t, http.StatusOK, getRec.Code, "body: %s", getRec.Body.String())
+	got := parseAccountInfo(t, getRec).CreatedAt
+	assert.True(t, want.Equal(got), "GET created_at = %s, want %s", got, want)
+
+	listRec, accounts := listAccounts(t, server, admin)
+	require.Equal(t, http.StatusOK, listRec.Code, "body: %s", listRec.Body.String())
+	var listed *AccountInfo
+	for i := range accounts {
+		if accounts[i].Username == username {
+			listed = &accounts[i]
+		}
+	}
+	require.NotNil(t, listed, "list must include %q", username)
+	assert.True(t, want.Equal(listed.CreatedAt), "list created_at = %s, want %s", listed.CreatedAt, want)
+	assert.True(t, got.Equal(listed.CreatedAt), "GET and list must show the same creation date")
+}
+
+// TestAccounts_CreatedAt_KeptAcrossUpdate is the [REQUIRED TEST] of Epic #7228: an
+// account created well in the past and then updated through PUT keeps its creation
+// date in the update response, in GET and list, and in the stored created_at.
+func TestAccounts_CreatedAt_KeptAcrossUpdate(t *testing.T) {
+	server := setupTestServer(t)
+	const username = "created-at-update-user"
+	storeAccountRecord(t, server, username, accountCreationPast, nil)
+
+	newPerms := []string{"steward:list", "steward:read"}
+	putRec := putAccount(t, server, testAdminPrincipal(), username, AccountUpdateRequest{Permissions: &newPerms})
+	require.Equal(t, http.StatusOK, putRec.Code, "body: %s", putRec.Body.String())
+	updated := parseUpdateResponse(t, putRec)
+	assert.Equal(t, newPerms, updated.Permissions, "the update itself must apply")
+	assert.True(t, accountCreationPast.Equal(updated.CreatedAt),
+		"update response created_at = %s, want %s", updated.CreatedAt, accountCreationPast)
+
+	assertAccountCreatedAt(t, server, username, accountCreationPast)
+	stored := storedAccountMetadata(t, server, username)
+	assert.Equal(t, accountCreationPast.Format(time.RFC3339), stored.Metadata["created_at"],
+		"the stored created_at must still hold the creation date after the update")
+}
+
+// TestAccounts_CreatedAt_KeptAcrossCredentialReset is the [REQUIRED TEST] of Epic #7228:
+// a credential reset through POST /api/v1/accounts keeps the creation date in the
+// reset response, in GET and list, and in the stored created_at.
+func TestAccounts_CreatedAt_KeptAcrossCredentialReset(t *testing.T) {
+	server := setupTestServer(t)
+	const username = "created-at-reset-user"
+	storeAccountRecord(t, server, username, accountCreationPast, nil)
+
+	rec := postAccount(t, server, testAdminPrincipal(), AccountRequest{
+		Username:         username,
+		TenantID:         "tenant-a",
+		ResetCredentials: true,
+	})
+	require.Equal(t, http.StatusOK, rec.Code, "body: %s", rec.Body.String())
+	reset := parseCreateResponse(t, rec)
+	require.NotEmpty(t, reset.EnrollmentMagicLink, "the reset itself must apply")
+	assert.True(t, accountCreationPast.Equal(reset.CreatedAt),
+		"reset response created_at = %s, want %s", reset.CreatedAt, accountCreationPast)
+
+	assertAccountCreatedAt(t, server, username, accountCreationPast)
+	stored := storedAccountMetadata(t, server, username)
+	assert.Equal(t, accountCreationPast.Format(time.RFC3339), stored.Metadata["created_at"],
+		"the stored created_at must still hold the creation date after the reset")
+}
+
+// TestAccounts_CreatedAt_FromMetadataElseRecordTime is the [REQUIRED TEST] of Epic #7228:
+// the creation date comes from the created_at metadata when it parses, and from the
+// store's record time when it is missing or does not parse; GET and list agree in all
+// three cases.
+func TestAccounts_CreatedAt_FromMetadataElseRecordTime(t *testing.T) {
+	cases := []struct {
+		name         string
+		editMeta     func(map[string]string)
+		fromMetadata bool
+	}{
+		{name: "parsable metadata", fromMetadata: true},
+		{name: "missing metadata", editMeta: func(m map[string]string) { delete(m, "created_at") }},
+		{name: "unparsable metadata", editMeta: func(m map[string]string) { m["created_at"] = "not-a-date" }},
+	}
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := setupTestServer(t)
+			username := fmt.Sprintf("created-at-source-%d", i)
+			storeAccountRecord(t, server, username, accountCreationPast, tc.editMeta)
+
+			stored := storedAccountMetadata(t, server, username)
+			require.False(t, stored.CreatedAt.IsZero(), "the store must report a record time")
+			want := stored.CreatedAt
+			if tc.fromMetadata {
+				want = accountCreationPast
+			}
+			assertAccountCreatedAt(t, server, username, want)
+		})
+	}
 }

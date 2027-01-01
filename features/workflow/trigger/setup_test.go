@@ -329,6 +329,9 @@ func TestSetup_ClaimOwnerlessAndTakeOver(t *testing.T) {
 	require.Len(t, auditor.events, 2)
 	assert.Equal(t, "trigger.claim", auditor.events[0].Action)
 	assert.Equal(t, SetupAuditSuccess, auditor.events[0].Result)
+	assert.False(t, auditor.events[1].Settled, "a claim that cannot be recorded is undone")
+	require.NotNil(t, auditor.events[1].Previous, "the event holds the trigger the claim replaced")
+	assert.Equal(t, "dave", auditor.events[1].Previous.Owner)
 
 	// Persisted: a restart keeps the claimant.
 	require.NoError(t, mgr.Stop(context.Background()))
@@ -355,6 +358,7 @@ func TestSetup_AuditFailureRefusesTheChange(t *testing.T) {
 	var actions []string
 	for _, ev := range auditor.events {
 		actions = append(actions, ev.Action)
+		assert.Equal(t, ev.Action != "trigger.create", ev.Settled, "only the create can still be refused: %s", ev.Action)
 	}
 	assert.Equal(t, []string{"trigger.create", "trigger.disable", "trigger.enable", "trigger.delete"}, actions)
 
@@ -364,4 +368,32 @@ func TestSetup_AuditFailureRefusesTheChange(t *testing.T) {
 	last := auditor.events[len(auditor.events)-1]
 	assert.Equal(t, SetupAuditDenied, last.Result)
 	assert.Equal(t, "version_invalid", last.Reason)
+}
+
+// endingStore is a real trigger store that ends the request once a write applied, as a
+// client that goes away does.
+type endingStore struct {
+	business.TriggerStore
+	end context.CancelFunc
+}
+
+func (s *endingStore) DeleteTrigger(ctx context.Context, id string) error {
+	err := s.TriggerStore.DeleteTrigger(ctx, id)
+	s.end()
+	return err
+}
+
+// TestSetup_ADoneActionIsRecordedAfterTheClientLeft: a delete whose request ends right after
+// the store deleted the trigger is still recorded.
+func TestSetup_ADoneActionIsRecordedAfterTheClientLeft(t *testing.T) {
+	_, ts := sqliteSetupManager(t)
+	ctx, cancel := context.WithCancel(contextWithTenantAndPrincipal("tenant-a", "alice"))
+	defer cancel()
+	mgr := restartedManager(t, &endingStore{TriggerStore: ts, end: cancel})
+	auditor := &recordingAuditor{}
+	mgr.SetSetupAuditor(auditor)
+	require.NoError(t, mgr.CreateTrigger(ctx, manualTrigger("gone")))
+	require.NoError(t, mgr.DeleteTrigger(ctx, "gone"))
+	require.Len(t, auditor.events, 2)
+	assert.Equal(t, "trigger.delete", auditor.events[1].Action)
 }

@@ -52,6 +52,7 @@ From the certificate store directory (`/var/lib/cfgms/steward/certs` on Linux,
 | `steward-identity.json` | Steward ID, tenant, device ID, and for trust-on-first-use installs the CA pin. |
 | `steward-pending.json` | Pending registration state. |
 | `steward-refresh-pending.json` | A queued re-admission request. |
+| `steward-clone-of.json` | Steward ID and controller root of an identity this machine discarded when it re-keyed. |
 | `steward-readmit-pace.json` | Re-admission pacing. |
 | `revocation.json`, `signing-cursor.json` | Node-local records of the issued credential. |
 | `ca/` | The local certificate-store CA and its key. |
@@ -65,10 +66,10 @@ directory that is itself a symlink.
 - The installed binary and the service definition and the registration token file.
   The token file is kept after a successful registration so clones can register
   again, and a plain `uninstall` keeps it so an uninstall and reinstall cycle still
-  has it. Only `cfgms-steward uninstall --purge` deletes it.
+  has it. Only `cfgms-steward uninstall --purge` (with or without `--all`) deletes it.
 - The trust anchor: the install-pinned CA file (`/etc/cfgms/controller-ca.crt`, or
-  `%ProgramData%\cfgms\controller-ca.crt` on Windows). A compile-baked trust anchor
-  needs nothing.
+  `%ProgramData%\cfgms\controller-ca.crt` on Windows). A steward with a compile-baked
+  controller URL uses the same file: the build does not carry the CA certificate.
 - Machine-generic state: the key-derivation salt and machine-id files, and the
   steward secrets store (its offline-queue key names no identity). The steward
   keeps no DNA cache or offline queue on disk.

@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/cfgis/cfgms/pkg/secrets/interfaces"
@@ -35,6 +36,20 @@ func platformBackend(t *testing.T) backend {
 	require.NoError(t, err)
 	require.NotNil(t, b, "platformNewBackend must always return a backend")
 	return b
+}
+
+// skipWithoutKeychain ends a test that needs a usable OS keychain on a host that
+// offers none. It is the package's one rule for that: on GitHub Actions on Linux
+// it fails the test, so a green run of this package there proves that the tests
+// ran: without -v a skip looks like a pass. Everywhere else it is a justified
+// skip: a usable keychain is a property of the host (the agent containers refuse
+// add_key), not of the test.
+func skipWithoutKeychain(t *testing.T, format string, args ...any) {
+	t.Helper()
+	if runtime.GOOS == "linux" && os.Getenv("GITHUB_ACTIONS") == "true" {
+		t.Fatalf("this test must run on GitHub Actions on Linux, not skip: "+format, args...)
+	}
+	t.Skipf(format, args...)
 }
 
 func TestProviderMetadata(t *testing.T) {
@@ -208,13 +223,13 @@ func TestNativeOnlyConfig(t *testing.T) {
 
 // TestRealBackendRoundTrip is the core store/get/delete test. It exercises the
 // actual OS keychain on the build platform (live Credential Manager on Windows,
-// Keychain on macOS, Secret Service / keyring on Linux). Skips when no backend
-// is usable (e.g. a headless Linux host with neither Secret Service nor a
-// kernel keyring).
+// Keychain on macOS, Secret Service / keyring on Linux). When no backend is
+// usable (e.g. a headless Linux host with neither Secret Service nor a kernel
+// keyring), skipWithoutKeychain decides.
 func TestRealBackendRoundTrip(t *testing.T) {
 	b := platformBackend(t)
 	if !b.available() {
-		t.Skipf("no OS keychain backend available on this host (%s); nothing to round-trip", b.name())
+		skipWithoutKeychain(t, "no OS keychain backend available on this host (%s); nothing to round-trip", b.name())
 	}
 	t.Logf("exercising backend: %s", b.name())
 
@@ -243,7 +258,7 @@ func TestRealBackendRoundTrip(t *testing.T) {
 func TestNoCleartextOnDisk(t *testing.T) {
 	b := platformBackend(t)
 	if !b.available() {
-		t.Skipf("no OS keychain backend available on this host (%s); cannot prove no-disk behavior", b.name())
+		skipWithoutKeychain(t, "no OS keychain backend available on this host (%s); cannot prove no-disk behavior", b.name())
 	}
 
 	store := newStore(b)

@@ -9,6 +9,7 @@
  * never saw a control for can never be sent. The engine stays the authority
  * (features/workflow/inputs.go); the local checks only save a round trip.
  */
+import type { SignedProof } from '../fleet/signAction.ts'
 import { apiFetch } from '../api/client.ts'
 import { workflowQuery, type InputSpec, type WorkflowTarget } from './useWorkflows.ts'
 import { parseApiError, readApiError, workflowErrorMessage, type TenantLabeler } from './workflowErrors.ts'
@@ -93,6 +94,7 @@ export class RunError extends Error {
  * when set, is the exact version the run must start (refused unless it is the
  * published version the name resolves to). `contentHash`, when set, is the content
  * hash the client read: the run is refused (CONTENT_HASH_MISMATCH) for other content.
+ * `runSignature`, when set, is the person's signature over this run (run_signature).
  */
 export async function startWorkflowRun(
   workflowName: string,
@@ -102,11 +104,13 @@ export async function startWorkflowRun(
   label?: TenantLabeler,
   version?: string,
   contentHash?: string,
+  runSignature?: SignedProof,
 ): Promise<string | null> {
   const body: Record<string, unknown> = { variables }
   if (Object.keys(inputs).length > 0) body.inputs = inputs
   if (version !== undefined) body.version = version
   if (contentHash !== undefined) body.content_hash = contentHash
+  if (runSignature !== undefined) body.run_signature = runSignature
   const response = await apiFetch(`/api/v1/workflows/${encodeURIComponent(workflowName)}/execute${workflowQuery(target)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

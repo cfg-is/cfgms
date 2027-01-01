@@ -11,11 +11,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -147,6 +150,7 @@ func TestAutomationCommandTree(t *testing.T) {
 		{"automation", "approve", "workflow", "w-1"},
 		{"automation", "approval", "revoke", "script", "s-1"},
 		{"automation", "approval", "revoke", "workflow", "w-1"},
+		{"automation", "approval", "list"},
 		{"automation", "pending"},
 		{"automation", "mode", "get"},
 		{"automation", "mode", "set", "approve"},
@@ -555,9 +559,9 @@ func TestAutomationApprove_HashMismatchAndNonInteractive(t *testing.T) {
 }
 
 func TestAutomationApprovalRevoke(t *testing.T) {
-	for _, tc := range []struct{ kind, path string }{
-		{automationKindScript, "/api/v1/automation/approvals/scripts/s%2F1/1.2.0/hash-a"},
-		{automationKindWorkflow, "/api/v1/automation/approvals/workflows/s%2F1/1.2.0/hash-a"},
+	for _, tc := range []struct{ kind, id, path string }{
+		{automationKindScript, "s-1", "/api/v1/automation/approvals/scripts/s-1/1.2.0/hash-a"},
+		{automationKindWorkflow, "s/1", "/api/v1/automation/approvals/workflows/s%2F1/1.2.0/hash-a"},
 	} {
 		t.Run(tc.kind, func(t *testing.T) {
 			var gotPath string
@@ -570,12 +574,74 @@ func TestAutomationApprovalRevoke(t *testing.T) {
 			h := newAutomationHarness(t, srv.URL)
 			automationVersion, automationApprovalHash = "1.2.0", "hash-a"
 
-			require.NoError(t, runAutomationApprovalRevoke(h.cmd, tc.kind, "s/1"))
+			require.NoError(t, runAutomationApprovalRevoke(h.cmd, tc.kind, tc.id))
 
 			assert.Equal(t, tc.path, gotPath, "the id is escaped as one path segment")
 			assert.Contains(t, h.out.String(), "Withdrew approval of "+tc.kind)
 		})
 	}
+}
+
+// revokeScriptApprovalServer records every request it gets and answers it as a withdrawn approval.
+func revokeScriptApprovalServer(t *testing.T) (srvURL string, requests func() []string) {
+	t.Helper()
+	var mu sync.Mutex
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, r.Method+" "+r.URL.EscapedPath())
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL, func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(got)
+	}
+}
+
+// revokeScriptApproval runs cfg automation approval revoke script through the root command.
+func revokeScriptApproval(t *testing.T, id, version string) error {
+	t.Helper()
+	t.Cleanup(func() {
+		automationApprovalRevokeScriptCmd.Flags().VisitAll(func(f *pflag.Flag) { f.Changed = false })
+	})
+	_, err := runRoot(t, "automation", "approval", "revoke", "script", id, "--version", version, "--approval-hash", "hash-a")
+	return err
+}
+
+// revoke script checks <script-id> and --version before the API client is created, so
+// the refusal is the same when the named bundle does not exist, and nothing is sent.
+func TestAutomationApprovalRevokeScript_BadIDOrVersionRefusedBeforeAnyRequest(t *testing.T) {
+	for _, tc := range []struct{ name, id, version, what, rule, value string }{
+		{"id escapes", "../x", "1.0.0", "<script-id>", "must be a script id", "../x"},
+		{"id has a separator", "s/1", "1.0.0", "<script-id>", "must be a script id", "s/1"},
+		{"version is a dot segment", "ok-id", "..", "--version", "must be an exact script version", ".."},
+		{"version is not exact", "ok-id", "1.0", "--version", "must be an exact script version", "1.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srvURL, requests := revokeScriptApprovalServer(t)
+			h := newAutomationHarness(t, srvURL)
+
+			assertRefusedNothingSent(t, revokeScriptApproval(t, tc.id, tc.version), tc.what, tc.rule, tc.value)
+
+			bundlePath = filepath.Join(h.dir, "no-such-bundle.yaml")
+			assertRefusedNothingSent(t, revokeScriptApproval(t, tc.id, tc.version), tc.what, tc.rule, tc.value)
+			assert.Empty(t, requests(), "nothing is sent")
+		})
+	}
+}
+
+// Only an id and version that pass the check are sent, and they are the request path, unaltered.
+func TestAutomationApprovalRevokeScript_CheckedIDAndVersionAreThePath(t *testing.T) {
+	srvURL, requests := revokeScriptApprovalServer(t)
+	newAutomationHarness(t, srvURL)
+
+	require.Error(t, revokeScriptApproval(t, "s/1", "1.0.0"))
+	require.Error(t, revokeScriptApproval(t, "ok-id", "1.0"))
+	require.NoError(t, revokeScriptApproval(t, "ok-id", "1.0.0"))
+	assert.Equal(t, []string{"DELETE /api/v1/automation/approvals/scripts/ok-id/1.0.0/hash-a"}, requests())
 }
 
 func TestAutomationApprovalRevoke_NotFound(t *testing.T) {
@@ -632,6 +698,43 @@ func TestAutomationPending_ScriptsEmpty(t *testing.T) {
 
 	require.NoError(t, runAutomationPending(h.cmd, nil))
 	assert.Contains(t, h.out.String(), "No pending changes.")
+}
+
+// The approvals list shows, per script version, whether the stored approval still
+// counts as the controller says, with the reason when it does not.
+func TestAutomationApprovalList_ShowsWhetherEachScriptApprovalCounts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/api/v1/automation/approvals/scripts", r.URL.Path)
+		writeAutomationData(w, http.StatusOK, map[string]any{"mode": "approve", "scripts": []map[string]any{
+			{"script_id": "s-wait", "version": "1.0.0", "approval_hash": "h1", "state": "pending"},
+			{"script_id": "s-ok", "version": "1.0.0", "approval_hash": "h2", "state": "approved", "counts_for_run_now": true,
+				"approval": map[string]any{"approved_by": "acct-b", "approved_at": "2026-12-02T10:00:00Z"}},
+			{"script_id": "s-lapsed", "version": "2.0.0", "approval_hash": "h3", "state": "approved", "counts_for_run_now": false,
+				"run_now_reason": "its approver's tap no longer counts",
+				"approval":       map[string]any{"approved_by": "acct-a", "approved_at": "2026-12-01T10:00:00Z"}},
+		}})
+	}))
+	defer srv.Close()
+	h := newAutomationHarness(t, srv.URL)
+	automationKind = automationKindScript
+
+	require.NoError(t, runAutomationApprovalList(h.cmd, nil))
+	lines := strings.Split(h.out.String(), "\n")
+	row := func(id string) string {
+		for _, l := range lines {
+			if strings.HasPrefix(l, id+" ") {
+				return l
+			}
+		}
+		t.Fatalf("no row for %s in %q", id, h.out.String())
+		return ""
+	}
+	assert.Contains(t, lines[0], "RUN NOW")
+	assert.Contains(t, row("s-lapsed"), "no: its approver's tap no longer counts")
+	assert.Contains(t, row("s-lapsed"), "acct-a")
+	assert.Contains(t, row("s-ok"), "yes")
+	assert.NotContains(t, row("s-wait"), "yes")
+	assert.NotContains(t, row("s-wait"), "no:")
 }
 
 func TestAutomationPending_WorkflowsFiltersToPending(t *testing.T) {
@@ -776,4 +879,61 @@ func TestAutomationApprove_PrintsTheHeaderNote(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An approve answer that kept a stored approval names its approver and does not report
+// the caller's approval as stored; one that renewed an approval names the one replaced.
+func TestAutomationApprove_NamesTheStoredOrReplacedApproval(t *testing.T) {
+	for _, tc := range []struct {
+		name, want, notWant string
+		body                map[string]any
+	}{
+		{"already approved", "The script s-1 version 1.2.0 is already approved by acct-a at 2026-12-01T10:00:00Z; that approval is kept and yours was not stored.",
+			"Approved script", map[string]any{"state": "approved", "outcome": "already_approved",
+				"approval": map[string]any{"approved_by": "acct-a", "approved_at": "2026-12-01T10:00:00Z"}}},
+		{"renewed", "Approved script s-1 version 1.2.0; it replaces the approval by acct-a at 2026-12-01T10:00:00Z, which no longer counted.",
+			"already approved", map[string]any{"state": "approved", "outcome": "renewed",
+				"approval": map[string]any{"approved_by": "acct-b", "approved_at": "2026-12-02T10:00:00Z"},
+				"replaced": map[string]any{"approved_by": "acct-a", "approved_at": "2026-12-01T10:00:00Z"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("X-Presence-Token") != automationTestPresenceToken {
+					challengePresence(w, "content-approval:approve")
+					return
+				}
+				writeAutomationData(w, http.StatusOK, tc.body)
+			}))
+			defer srv.Close()
+			h := newAutomationHarness(t, srv.URL)
+			answerPresenceWith(t, automationTestPresenceToken)
+			automationVersion, automationApprovalHash, automationContentHash = "1.2.0", "hash-a", ""
+
+			require.NoError(t, runAutomationApprove(h.cmd, automationKindScript, "s-1"))
+
+			assert.Contains(t, h.out.String(), tc.want)
+			assert.NotContains(t, h.out.String(), tc.notWant)
+		})
+	}
+}
+
+// A version that does not opt in is refused on approve, and cfg prints the
+// controller's words and code.
+func TestAutomationApprove_NotOptedInPrintsWhatToAdd(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{"error": map[string]any{
+			"code": "WORKFLOW_NOT_OPTED_IN", "message": notOptedInReason}})
+	}))
+	defer srv.Close()
+	h := newAutomationHarness(t, srv.URL)
+	automationVersion, automationApprovalHash = "1.0.0", "hash-a"
+
+	err := runAutomationApprove(h.cmd, automationKindWorkflow, "w-1")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), notOptedInReason)
+	assert.Contains(t, err.Error(), "WORKFLOW_NOT_OPTED_IN")
+	assert.Empty(t, h.out.String(), "nothing is reported approved")
 }

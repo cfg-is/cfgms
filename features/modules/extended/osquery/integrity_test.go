@@ -14,6 +14,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/modules"
+	"github.com/cfgis/cfgms/features/steward/modules/install"
 	"github.com/cfgis/cfgms/pkg/modules/bundle"
 	pkgtrust "github.com/cfgis/cfgms/pkg/modules/trust"
 )
@@ -37,10 +38,9 @@ func installOsqueryBundle(t *testing.T, binaryContent []byte) (string, *bundle.B
 // is written as binaries/<binaryName> with the given mode, and returns the
 // installation root, the bundle, and an enforcer trusting the signing key.
 //
-// binaryName is a parameter because Windows decides executability by file
-// extension (PATHEXT), so a runnable fake osquery must keep its .bat suffix
-// inside the bundle. The bundle's os-arch key is always platformKey(); only the
-// on-disk file name varies.
+// binaryName is a parameter because Windows starts only a file with an .exe
+// suffix. The bundle's os-arch key is always platformKey(); only the on-disk file
+// name varies.
 func installOsqueryBundleAs(
 	t *testing.T,
 	binaryName string,
@@ -50,6 +50,9 @@ func installOsqueryBundleAs(
 	t.Helper()
 
 	root := t.TempDir()
+	if err := install.EnsureProtectedDir(root); err != nil {
+		t.Fatalf("protect installation root: %v", err)
+	}
 
 	manifestBytes, err := os.ReadFile("module.yaml")
 	if err != nil {

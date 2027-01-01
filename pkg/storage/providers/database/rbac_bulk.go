@@ -8,6 +8,7 @@ import (
 	"fmt"
 
 	"github.com/cfgis/cfgms/api/proto/common"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Bulk operations
@@ -85,14 +86,18 @@ func (s *DatabaseRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.
 
 	// Use batch insert for efficiency
 	for _, role := range roles {
+		if err := business.CheckNamedQueryLimit(role.QueryLimit); err != nil {
+			return err
+		}
 		permissionIDsJSON, err := json.Marshal(role.PermissionIds)
 		if err != nil {
 			return fmt.Errorf("failed to serialize permission IDs for role %s: %w", role.Id, err)
 		}
 
 		query := `
-			INSERT INTO rbac_roles (id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+			INSERT INTO rbac_roles (id, name, description, permission_ids, is_system_role, tenant_id, parent_role_id, inheritance_type, query_set_id, query_limit)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, COALESCE(NULLIF($9::text, ''), $10::text),
+				COALESCE(NULLIF($11::integer, 0), $12::integer))
 			ON CONFLICT (id) DO UPDATE SET
 				name = EXCLUDED.name,
 				description = EXCLUDED.description,
@@ -104,16 +109,7 @@ func (s *DatabaseRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.
 				updated_at = NOW()
 		`
 
-		_, err = tx.ExecContext(ctx, query,
-			role.Id,
-			role.Name,
-			role.Description,
-			permissionIDsJSON,
-			role.IsSystemRole,
-			role.TenantId,
-			nullStringOrEmpty(role.ParentRoleId), // empty means "no parent"; "" must become NULL or the self-referential FK rejects it (same as StoreRole)
-			int32(role.InheritanceType),
-		)
+		_, err = tx.ExecContext(ctx, query, roleUpsertArgs(role, permissionIDsJSON)...)
 
 		if err != nil {
 			return fmt.Errorf("failed to store role %s: %w", role.Id, err)

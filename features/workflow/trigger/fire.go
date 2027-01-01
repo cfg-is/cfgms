@@ -55,6 +55,12 @@ const (
 	FireReasonVersionNotApproved      = "version_not_approved"
 	FireReasonEventTenantOutsideScope = "event_tenant_outside_scope"
 	FireReasonGrantRunRefused         = "grant_run_refused"
+	// FireReasonCallsOtherWorkflows refuses a start of a version that calls other
+	// workflows (a workflow, error_workflow or composite step, at any depth) where only
+	// the one version started may run: a trigger's fire or run now, a start under an
+	// automation grant and a run of a shared version. It refuses that start only; it
+	// never stops the trigger.
+	FireReasonCallsOtherWorkflows = "calls_other_workflows"
 	// FireReasonRunNowNotPermitted refuses a run now whose caller is not the trigger's
 	// owner and may not trigger the run (workflow:execute) in a tenant it runs in. It is
 	// the caller's refusal, not the trigger's: it is audited but not stored as the
@@ -77,7 +83,9 @@ const (
 	FireOutcomeFailed = "failed"
 )
 
-// FireReasonStartFailed is the reason of a FireOutcomeFailed record.
+// FireReasonStartFailed is the reason of a failed start that has no more specific one
+// (start_failure.go), and of a FireOutcomeFailed record whose targets failed for
+// different reasons.
 const FireReasonStartFailed = "start_failed"
 
 // FireAuthorizer is the one fire-time authorization point (ADR-036 Amendment 3, point 3).
@@ -168,6 +176,10 @@ type FireDroppedTenant struct {
 type FireRefusal struct {
 	Reason string
 	Stop   bool // Stop: the trigger must be stopped, not only this run
+	// Publication says why the version the start runs does not verify, and which called
+	// workflows to publish first, for a version_not_verified or calls_other_workflows
+	// refusal; nil when the reason is about something else or the check could not say.
+	Publication *workflow.PublicationState
 	// Caller marks a refusal of the run-now caller, not of the trigger
 	// (FireReasonRunNowNotPermitted): it is audited, not stored on the trigger, never
 	// stops it, and Fire returns it as a forbidden SetupError.
@@ -182,7 +194,7 @@ type FireRecord struct {
 	Targets      []string            `json:"targets,omitempty"`
 	Dropped      []FireDroppedTenant `json:"dropped,omitempty"`
 	ExecutionIDs []string            `json:"execution_ids,omitempty"`
-	// Runs lists every target of a started fire with its execution ID or, for a start
+	// Runs lists every target of an allowed fire with its execution ID and, for a start
 	// that failed, error_reason; Targets and ExecutionIDs keep the simple lists.
 	Runs []FireRun `json:"runs,omitempty"`
 	// FanoutID names the fan-out record (workflow.RunFanout) of a fan-out fire.
@@ -202,6 +214,12 @@ type FireRecord struct {
 	// RunsOmitted is how many runs of a wide fan-out a history entry (Trigger.RecentFires)
 	// does not list; always 0 on LastFire.
 	RunsOmitted int `json:"runs_omitted,omitempty"`
+	// Publication is the refusal's FireRefusal.Publication: why the pinned version does
+	// not verify and which called workflows to publish first. The pinned version is held
+	// by the trigger's tenant, whose callers read the record.
+	Publication *workflow.PublicationState `json:"publication,omitempty"`
+	// decidedOn is UpdatedAt of the trigger the fire was decided on. It is not stored.
+	decidedOn time.Time
 }
 
 // MaxRunsPerHistoryEntry caps the runs one history entry keeps.
@@ -217,9 +235,13 @@ const FireKindManual = "manual"
 
 // FireRun is one target of a fire and the run started there.
 type FireRun struct {
-	Tenant      string `json:"tenant"`
+	Tenant string `json:"tenant"`
+	// ExecutionID is the run: the started one, or the refused one the engine recorded.
 	ExecutionID string `json:"execution_id,omitempty"`
 	ErrorReason string `json:"error_reason,omitempty"`
+	// ErrorDetail is the refusal's sentence for a refused step or refused inputs, at most
+	// 512 bytes; only LastFire keeps it.
+	ErrorDetail string `json:"error_detail,omitempty"`
 }
 
 // FanoutRecorder stores the fan-out record of a trigger fan-out (workflow.RunFanoutStore).
@@ -271,9 +293,12 @@ type RunEngine interface {
 	ExecuteWorkflow(ctx context.Context, wf workflow.Workflow, variables map[string]interface{}) (*workflow.WorkflowExecution, error)
 }
 
-// FireRefusedError is the error of a refused fire. Its text names only the reason code.
+// FireRefusedError is the error of a refused fire. Its text names only the reason code;
+// Publication is the refusal's FireRefusal.Publication and Tenant the trigger's tenant.
 type FireRefusedError struct {
-	Reason string
+	Reason      string
+	Publication *workflow.PublicationState
+	Tenant      string
 }
 
 func (e *FireRefusedError) Error() string { return "trigger fire refused: " + e.Reason }
@@ -308,6 +333,8 @@ var firerLogger = logging.ForModule("workflow.trigger.fire").WithField("componen
 // a *FireRefusedError; a refusal of a run-now caller (FireRefusal.Caller) returns a
 // forbidden *SetupError and is audited without being stored on the trigger. The tenants
 // and the version come only from the plan, never from data or the trigger's variables.
+// A due time of a schedule that error_handling stopped is no fire: errScheduleStopped, with
+// nothing recorded.
 func (f *Firer) Fire(ctx context.Context, trig *Trigger, data map[string]interface{}) (*workflow.WorkflowExecution, error) {
 	if trig == nil {
 		return nil, &FireRefusedError{Reason: FireReasonAuthorizationUnavailable}
@@ -324,6 +351,9 @@ func (f *Firer) Fire(ctx context.Context, trig *Trigger, data map[string]interfa
 		f.recordRefusal(ctx, &c, nil, &FireRefusal{Reason: FireReasonAuthorizationUnavailable})
 		return nil, &FireRefusedError{Reason: FireReasonAuthorizationUnavailable}
 	}
+	if cur.scheduleStopped() && fireKind(ctx, cur) == string(TriggerTypeSchedule) {
+		return nil, errScheduleStopped
+	}
 	plan, refusal := f.authorize(ctx, cur)
 	if refusal != nil && refusal.Caller {
 		return nil, f.refuseCaller(ctx, cur, refusal)
@@ -338,7 +368,7 @@ func (f *Firer) Fire(ctx context.Context, trig *Trigger, data map[string]interfa
 		refusal = &FireRefusal{Reason: FireReasonRecordUnavailable}
 	}
 	f.recordRefusal(ctx, cur, plan, refusal)
-	return nil, &FireRefusedError{Reason: refusal.Reason}
+	return nil, &FireRefusedError{Reason: refusal.Reason, Publication: refusal.Publication, Tenant: cur.TenantID}
 }
 
 // load returns a private copy of the trigger as stored now.
@@ -363,8 +393,9 @@ func (f *Firer) startPlan(ctx context.Context, trig *Trigger, plan *FirePlan, fa
 	var startErr error
 	for i, target := range plan.Targets {
 		exec, err := f.startRunRecovered(trig, plan, target, workflow.DeepCopyValues(data), rec.FanoutID)
-		rec.Runs = append(rec.Runs, fireRunOf(target, exec, err))
-		f.recordFanoutTarget(ctx, fan, i, exec, err)
+		run := fireRunOf(target, exec, err)
+		rec.Runs = append(rec.Runs, run)
+		f.recordFanoutTarget(ctx, fan, i, exec, err, run.ErrorReason)
 		if err != nil {
 			startErr = err
 			continue
@@ -377,7 +408,7 @@ func (f *Firer) startPlan(ctx context.Context, trig *Trigger, plan *FirePlan, fa
 	f.completeFanout(ctx, fan)
 	rec.Outcome = FireOutcomeStarted
 	if first == nil {
-		rec.Outcome, rec.Reason = FireOutcomeFailed, FireReasonStartFailed
+		rec.Outcome, rec.Reason = FireOutcomeFailed, failedFireReason(rec.Runs)
 	}
 	f.record(ctx, trig, rec, nil)
 	if first == nil {
@@ -409,11 +440,8 @@ func fireRunOf(target string, exec *workflow.WorkflowExecution, err error) FireR
 	if exec != nil {
 		run.ExecutionID = exec.ID
 	}
-	switch {
-	case errors.Is(err, ErrGrantRunRefused):
-		run.ErrorReason = FireReasonGrantRunRefused
-	case err != nil:
-		run.ErrorReason = FireReasonStartFailed
+	if err != nil {
+		run.ErrorReason, run.ErrorDetail = startFailureOf(err)
 	}
 	return run
 }
@@ -453,12 +481,13 @@ func (f *Firer) beginFanout(ctx context.Context, trig *Trigger, plan *FirePlan) 
 	return fan, nil
 }
 
-// recordFanoutTarget records target i's start on fan and stores it.
-func (f *Firer) recordFanoutTarget(ctx context.Context, fan *workflow.RunFanout, i int, exec *workflow.WorkflowExecution, err error) {
+// recordFanoutTarget records target i's start on fan, with the fire record's reason when
+// it failed, and stores it.
+func (f *Firer) recordFanoutTarget(ctx context.Context, fan *workflow.RunFanout, i int, exec *workflow.WorkflowExecution, err error, reason string) {
 	if fan == nil {
 		return
 	}
-	fan.Targets[i].RecordStart(exec, err, FireReasonStartFailed)
+	fan.Targets[i].RecordStart(exec, err, reason)
 	f.putFanout(ctx, fan)
 }
 
@@ -608,7 +637,7 @@ func (f *Firer) refuseCaller(ctx context.Context, trig *Trigger, refusal *FireRe
 // trigger.
 func (f *Firer) recordRefusal(ctx context.Context, trig *Trigger, plan *FirePlan, refusal *FireRefusal) {
 	now := time.Now().UTC()
-	rec := FireRecord{At: now, Outcome: FireOutcomeRefused, Reason: refusal.Reason}
+	rec := FireRecord{At: now, Outcome: FireOutcomeRefused, Reason: refusal.Reason, Publication: refusal.Publication}
 	if plan != nil {
 		rec.Dropped = plan.Dropped
 	}
@@ -626,6 +655,7 @@ func (f *Firer) recordRefusal(ctx context.Context, trig *Trigger, plan *FirePlan
 func (f *Firer) record(ctx context.Context, trig *Trigger, rec FireRecord, stop *StopRecord) {
 	rec.RunNowBy = runNowCaller(ctx)
 	rec.Kind = fireKind(ctx, trig)
+	rec.decidedOn = trig.UpdatedAt
 	if f.Recorder != nil {
 		if err := f.Recorder.RecordTriggerFire(ctx, trig.ID, rec, stop); err != nil {
 			firerLogger.Warn("Trigger fire could not be recorded on the trigger",
@@ -681,7 +711,7 @@ func (tm *TriggerManagerImpl) dropLocalTrigger(ctx context.Context, triggerID st
 
 // fireRecordAttempts bounds the read-modify-write retries of RecordTriggerFire when the
 // stored record changes between its read and its conditional write.
-const fireRecordAttempts = 3
+const fireRecordAttempts = 10
 
 // RecordTriggerFire stores rec as the trigger's last fire, as a read-modify-write of the
 // stored record: it re-reads the record, sets only LastFire (and, for a stop, Stopped
@@ -710,9 +740,13 @@ func (tm *TriggerManagerImpl) RecordTriggerFire(ctx context.Context, triggerID s
 		defer tm.mutex.Unlock()
 		return tm.recordFireInMemoryLocked(ctx, triggerID, rec, stop)
 	}
-	_, _, err := tm.updateStoredState(ctx, store, updater, triggerID, func(stored *Trigger) (bool, bool) {
+	written, _, err := tm.updateStoredState(ctx, store, updater, triggerID, func(stored *Trigger) (bool, bool) {
 		return true, applyFireRecord(stored, rec, stop)
 	})
+	if written != nil && written.scheduleStopped() && written.ScheduleFailures.StoppedAt.Equal(rec.At) {
+		tm.logger.WarnCtx(ctx, "Schedule stopped by its error handling",
+			"trigger_id", logging.RedactedID(triggerID), "failures_in_a_row", written.ScheduleFailures.Count)
+	}
 	if errors.Is(err, errStoredStateChanged) {
 		return fmt.Errorf("trigger changed while its fire was recorded; fire record dropped")
 	}
@@ -772,18 +806,26 @@ func writeTriggerState(ctx context.Context, store business.TriggerStore, updater
 	if err != nil {
 		return nil, false, false, err
 	}
-	newUpdatedAt := time.Time{}
-	if stopping {
+	expected, newUpdatedAt := business.TriggerVersion{UpdatedAt: record.UpdatedAt}, time.Time{}
+	switch {
+	case stopping:
 		newUpdatedAt = stored.UpdatedAt
+	case stored.Type == TriggerTypeSchedule:
+		// Another fire record can have counted a failure or stopped the schedule since the
+		// read, which updated_at does not show. The other types keep no such state, and can
+		// fire too often to compare what each fire wrote.
+		expected.ConfigPayload = record.ConfigPayload
 	}
-	written, err := updater.UpdateTriggerState(ctx, record.ID, record.UpdatedAt, string(stored.Status), payload, newUpdatedAt)
+	written, err := updater.UpdateTriggerState(ctx, record.ID, expected, string(stored.Status), payload, newUpdatedAt)
 	return stored, stopping, written, err
 }
 
-// applyFireRecord sets rec, and a stop when it still applies, on stored. It reports
-// whether the trigger is being stopped.
+// applyFireRecord sets rec, the failures in a row with it (countScheduledStart), and a stop
+// when it still applies, on stored. It reports whether the trigger is being stopped.
 func applyFireRecord(stored *Trigger, rec FireRecord, stop *StopRecord) bool {
+	countScheduledStart(stored, rec)
 	last := rec
+	last.decidedOn = time.Time{}
 	last.Since = last.At
 	if prev := stored.LastFire; prev != nil && prev.Outcome == rec.Outcome && prev.Reason == rec.Reason && !prev.Since.IsZero() {
 		last.Since = prev.Since
@@ -850,8 +892,9 @@ func historyEntry(rec FireRecord) FireRecord {
 	rec.Targets, rec.ExecutionIDs, rec.Dropped = nil, nil, nil
 	if len(rec.Runs) > MaxRunsPerHistoryEntry {
 		rec.RunsOmitted = len(rec.Runs) - MaxRunsPerHistoryEntry
-		rec.Runs = append([]FireRun(nil), rec.Runs[:MaxRunsPerHistoryEntry]...)
+		rec.Runs = rec.Runs[:MaxRunsPerHistoryEntry]
 	}
+	rec.Runs = withoutDetails(rec.Runs)
 	return rec
 }
 
@@ -878,13 +921,14 @@ func (tm *TriggerManagerImpl) mirrorFireRecordLocked(ctx context.Context, trigge
 	next := *existing
 	next.LastFire = stored.LastFire
 	next.RecentFires = stored.RecentFires
+	next.ScheduleFailures = stored.ScheduleFailures
 	if stopping {
 		next.Stopped, next.Status = stored.Stopped, stored.Status
 		next.LastDisabledAt = stored.LastDisabledAt
 	}
 	tm.triggers[triggerID] = &next
 	if next.Status != existing.Status {
-		tm.syncHandlerForStatus(ctx, &next, existing.Status, next.Status)
+		tm.syncHandlerForStatus(ctx, existing, &next)
 	}
 }
 
@@ -912,7 +956,7 @@ func (tm *TriggerManagerImpl) applyInMemoryLocked(ctx context.Context, triggerID
 	}
 	tm.triggers[triggerID] = &next
 	if stopping {
-		tm.syncHandlerForStatus(ctx, &next, existing.Status, next.Status)
+		tm.syncHandlerForStatus(ctx, existing, &next)
 	}
 	return &next, stopping
 }

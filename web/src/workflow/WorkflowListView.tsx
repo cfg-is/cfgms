@@ -15,6 +15,7 @@
  * value — never dangerouslySetInnerHTML.
  */
 import { useState } from 'react'
+import { Link } from 'react-router'
 import { apiFetch } from '../api/client.ts'
 import {
   entryKey,
@@ -23,6 +24,7 @@ import {
   type VersionedWorkflow,
 } from './useWorkflows.ts'
 import { originLabel } from './workflowOrigin.ts'
+import { publicationNote } from './workflowErrors.ts'
 import WorkflowDrawer from './WorkflowDrawer.tsx'
 import NewWorkflowDialog from './NewWorkflowDialog.tsx'
 import ImportYamlDialog from './ImportYamlDialog.tsx'
@@ -113,6 +115,7 @@ function WorkflowRow({
   // trigger switch and no delete.
   const readOnly = workflow.read_only
   const origin = originLabel(workflow)
+  const note = publicationNote(workflow.publication_state)
   return (
     <tr
       className={selected ? 'selected' : ''}
@@ -121,6 +124,17 @@ function WorkflowRow({
     >
       <td>
         <span className="nm">{workflow.name}</span>
+        {note !== '' && (
+          // The version's publication does not verify now: what to publish, and why.
+          <div data-testid="wf-publication-note">
+            <span className="pill warn">{note}</span>
+            {workflow.publication_state?.message && (
+              <div className="mut" data-testid="wf-publication-message">
+                {workflow.publication_state.message}
+              </div>
+            )}
+          </div>
+        )}
       </td>
       <td>
         <span className="mono2">{workflow.version || '—'}</span>
@@ -344,6 +358,9 @@ export default function WorkflowListView() {
             >
               {showApprovals ? 'Close library approvals' : 'Library approvals'}
             </button>
+            <Link to="/workflows/triggers" className="wf-btn-secondary" data-testid="all-triggers-link">
+              All triggers
+            </Link>
             <button
               type="button"
               className="wf-btn-secondary"

@@ -55,6 +55,7 @@
       "Bash(./.claude/tooling/scripts/pipeline-helper.sh validate-story-body *)",
       "Bash(./.claude/tooling/scripts/pipeline-helper.sh file-fix *)",
       "Bash(./.claude/tooling/scripts/pipeline-helper.sh file-fix-protected *)",
+      "Bash(./.claude/tooling/scripts/pipeline-helper.sh file-private-fix *)",
       "Bash(./.claude/tooling/scripts/pipeline-helper.sh protected-status *)",
       "Bash(./.claude/tooling/scripts/pipeline-helper.sh protected-judge *)",
       "Skill(refresh-pins)",

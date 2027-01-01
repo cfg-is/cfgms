@@ -5,6 +5,7 @@ package business
 
 import (
 	"context"
+	"net/netip"
 	"time"
 )
 
@@ -63,6 +64,18 @@ type AuditStore interface {
 	Close() error
 }
 
+// AuditAddress returns the IP address in text in the spelling of RFC 5952, without a zone,
+// and false when text is no IP address. The checksum of an entry covers the text of its
+// address, and a store can keep the address as a number: one spelling for each address
+// keeps the text, and so the checksum, the same after a read.
+func AuditAddress(text string) (string, bool) {
+	address, err := netip.ParseAddr(text)
+	if err != nil {
+		return "", false
+	}
+	return address.WithZone("").Unmap().String(), true
+}
+
 // AuditEntry represents an immutable audit log entry
 type AuditEntry struct {
 	ID        string         `json:"id"`                   // Unique identifier (UUID)
@@ -86,7 +99,7 @@ type AuditEntry struct {
 
 	// Request details
 	RequestID string `json:"request_id,omitempty"` // Trace requests across systems
-	IPAddress string `json:"ip_address,omitempty"` // Client IP address
+	IPAddress string `json:"ip_address,omitempty"` // Client IP address, as AuditAddress returns it
 	UserAgent string `json:"user_agent,omitempty"` // Client user agent
 	Method    string `json:"method,omitempty"`     // HTTP method or action method
 	Path      string `json:"path,omitempty"`       // API path or resource path

@@ -131,7 +131,7 @@ func TestGrantLifecycle_FailedSendEndsGrantAndResendRevivesIt(t *testing.T) {
 	ctx := context.Background()
 	exec := e.dispatched(t, "device-1", grantExec("exec-resend", 5*time.Minute))
 
-	err := e.d.sendCommand(ctx, "device-1", exec, scopedPrepared("runs:read"))
+	err := sendHoldingSlot(ctx, e.d, "device-1", exec, scopedPrepared("runs:read"), false)
 	require.Error(t, err, "the steward is not connected, so the send fails")
 	_, err = e.mgr.LookupGrant("device-1", "exec-resend")
 	assert.ErrorIs(t, err, run.ErrGrantConsumed, "a failed send must leave no usable grant")
@@ -139,7 +139,7 @@ func TestGrantLifecycle_FailedSendEndsGrantAndResendRevivesIt(t *testing.T) {
 	// The dispatched entry is sent again under the same execution id: the next
 	// send revives the grant ended by the failed send.
 	e.connectSteward(t, "device-1")
-	require.NoError(t, e.d.sendCommand(ctx, "device-1", exec, scopedPrepared("runs:read")))
+	require.NoError(t, sendHoldingSlot(ctx, e.d, "device-1", exec, scopedPrepared("runs:read"), false))
 	g, err := e.mgr.LookupGrant("device-1", "exec-resend")
 	require.NoError(t, err, "the grant ended by the failed send is valid again")
 	assert.Equal(t, "root/tenant-a", g.TenantID)
@@ -151,12 +151,12 @@ func TestGrantLifecycle_ResendNeverRevivesOrStretchesTheGrant(t *testing.T) {
 	ctx := context.Background()
 	exec := e.dispatched(t, "device-1", grantExec("exec-again", 5*time.Minute))
 
-	require.NoError(t, e.d.sendCommand(ctx, "device-1", exec, scopedPrepared("runs:read")))
+	require.NoError(t, sendHoldingSlot(ctx, e.d, "device-1", exec, scopedPrepared("runs:read"), false))
 	first, err := e.mgr.LookupGrant("device-1", "exec-again")
 	require.NoError(t, err)
 
 	// A reconnect re-send of the dispatched entry keeps the first expiry.
-	require.NoError(t, e.d.sendCommand(ctx, "device-1", exec, scopedPrepared("runs:read")))
+	require.NoError(t, sendHoldingSlot(ctx, e.d, "device-1", exec, scopedPrepared("runs:read"), false))
 	again, err := e.mgr.LookupGrant("device-1", "exec-again")
 	require.NoError(t, err)
 	assert.True(t, first.ExpiresAt.Equal(again.ExpiresAt), "a re-send never extends the grant")
@@ -164,7 +164,7 @@ func TestGrantLifecycle_ResendNeverRevivesOrStretchesTheGrant(t *testing.T) {
 
 	// Once the run reported completion, a re-send of its entry gets no grant.
 	e.d.finishCompletion("exec-again", "device-1")
-	require.NoError(t, e.d.sendCommand(ctx, "device-1", exec, scopedPrepared("runs:read")))
+	require.NoError(t, sendHoldingSlot(ctx, e.d, "device-1", exec, scopedPrepared("runs:read"), false))
 	_, err = e.mgr.LookupGrant("device-1", "exec-again")
 	assert.ErrorIs(t, err, run.ErrGrantConsumed, "a re-send after completion never revives the grant")
 }
@@ -173,7 +173,7 @@ func TestGrantLifecycle_CompletionEndsOnlyTheDevicesGrant(t *testing.T) {
 	e := newGrantEnv(t)
 	e.connectSteward(t, "device-1")
 	exec := e.dispatched(t, "device-1", grantExec("exec-done", 5*time.Minute))
-	require.NoError(t, e.d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("runs:read")))
+	require.NoError(t, sendHoldingSlot(context.Background(), e.d, "device-1", exec, scopedPrepared("runs:read"), false))
 	_, err := e.mgr.LookupGrant("device-1", "exec-done")
 	require.NoError(t, err)
 
@@ -246,7 +246,7 @@ func TestGrantLifecycle_CancelEndsGrant(t *testing.T) {
 	e.runWithJob(t, "run-c", "device-1", "exec-cancel")
 	exec := e.dispatched(t, "device-1", grantExec("exec-cancel", 5*time.Minute))
 
-	require.NoError(t, e.d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("runs:read")))
+	require.NoError(t, sendHoldingSlot(context.Background(), e.d, "device-1", exec, scopedPrepared("runs:read"), false))
 	_, err := e.mgr.LookupGrant("device-1", "exec-cancel")
 	require.NoError(t, err)
 
@@ -274,7 +274,7 @@ func TestGrantLifecycle_CancelBetweenDequeueAndSendSendsNothing(t *testing.T) {
 	_, err := e.mgr.LookupGrant("device-1", "exec-race")
 	require.ErrorIs(t, err, run.ErrGrantNotFound, "the cancel ran before any grant existed")
 
-	err = e.d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("runs:read"))
+	err = sendHoldingSlot(context.Background(), e.d, "device-1", exec, scopedPrepared("runs:read"), false)
 	require.ErrorIs(t, err, errExecutionNotDispatched)
 	_, err = e.mgr.LookupGrant("device-1", "exec-race")
 	assert.ErrorIs(t, err, run.ErrGrantConsumed, "the grant created for a cancelled execution is ended")
@@ -301,7 +301,7 @@ func TestGrantLifecycle_CancelSurvivesAFailedGrantEnd(t *testing.T) {
 	exec := e.dispatched(t, "device-1", grantExec("exec-f", 5*time.Minute))
 	require.True(t, e.d.tryAcquireDevice("device-1"))
 	e.d.setLockExecution("device-1", "exec-f", 5*time.Minute)
-	require.NoError(t, e.d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("runs:read")))
+	require.NoError(t, sendHoldingSlot(context.Background(), e.d, "device-1", exec, scopedPrepared("runs:read"), false))
 
 	_, err := e.db.Exec(`CREATE TRIGGER refuse_grant_end BEFORE UPDATE ON execution_grants
 BEGIN SELECT RAISE(ABORT, 'grant store unavailable'); END`)
@@ -325,10 +325,9 @@ func TestGrantLifecycle_LockSweepEndsGrant(t *testing.T) {
 	e := newGrantEnv(t)
 	e.connectSteward(t, "device-1")
 	exec := e.dispatched(t, "device-1", grantExec("exec-sweep", 5*time.Minute))
-	require.NoError(t, e.d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("runs:read")))
+	require.NoError(t, sendHoldingSlot(context.Background(), e.d, "device-1", exec, scopedPrepared("runs:read"), false))
 
-	// Hold the device lock for the execution, long past its lock lifetime.
-	require.True(t, e.d.tryAcquireDevice("device-1"))
+	// The execution holds the device lock, long past its lock lifetime.
 	e.d.lockMetaMu.Lock()
 	e.d.lockMetaMap["device-1"] = lockMetaEntry{executionID: "exec-sweep", acquiredAt: time.Now().Add(-48 * time.Hour), lockTTL: time.Minute}
 	e.d.lockMetaMu.Unlock()
@@ -338,7 +337,7 @@ func TestGrantLifecycle_LockSweepEndsGrant(t *testing.T) {
 	assert.ErrorIs(t, err, run.ErrGrantConsumed, "a lock released by the sweep ends the grant")
 
 	// The swept execution's entry is still dispatched; a re-send never revives it.
-	require.NoError(t, e.d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("runs:read")))
+	require.NoError(t, sendHoldingSlot(context.Background(), e.d, "device-1", exec, scopedPrepared("runs:read"), false))
 	_, err = e.mgr.LookupGrant("device-1", "exec-sweep")
 	assert.ErrorIs(t, err, run.ErrGrantConsumed, "a re-send after the lock sweep never revives the grant")
 }
@@ -358,7 +357,7 @@ func TestGrantLifecycle_TimeoutIsGrantLifetimeAndCapped(t *testing.T) {
 			e := newGrantEnv(t)
 			e.connectSteward(t, "device-1")
 			exec := e.dispatched(t, "device-1", grantExec("exec-ttl", tc.declared))
-			require.NoError(t, e.d.sendCommand(context.Background(), "device-1", exec, scopedPrepared("runs:read")))
+			require.NoError(t, sendHoldingSlot(context.Background(), e.d, "device-1", exec, scopedPrepared("runs:read"), false))
 
 			cmd := <-e.received
 			assert.EqualValues(t, tc.want.Seconds(), cmd.Command.Params["timeout_seconds"])

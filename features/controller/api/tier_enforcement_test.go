@@ -61,6 +61,14 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	{"POST", "/api/v1/rbac/roles", "rbac:create-role"},
 	{"PUT", "/api/v1/rbac/roles/test-id", "rbac:update-role"},
 	{"DELETE", "/api/v1/rbac/roles/test-id", "rbac:delete-role"},
+	{"PUT", "/api/v1/rbac/roles/test-id/query-set", "rbac:update-role"},
+	{"PUT", "/api/v1/rbac/roles/test-id/query-limit", "rbac:update-role"},
+	{"GET", "/api/v1/rbac/query-sets", "rbac:list-query-sets"},
+	{"GET", "/api/v1/rbac/query-sets/kinds", "rbac:list-query-sets"},
+	{"GET", "/api/v1/rbac/query-sets/test-id", "rbac:read-query-set"},
+	{"POST", "/api/v1/rbac/query-sets", "rbac:create-query-set"},
+	{"PUT", "/api/v1/rbac/query-sets/test-id", "rbac:update-query-set"},
+	{"DELETE", "/api/v1/rbac/query-sets/test-id", "rbac:delete-query-set"},
 	{"POST", "/api/v1/rbac/subjects/test-id/roles", "rbac:assign-role"},                // Issue #3128: subject role binding
 	{"DELETE", "/api/v1/rbac/subjects/test-id/roles/test-role-id", "rbac:revoke-role"}, // Issue #3128: subject role binding
 	{"POST", "/api/v1/api-keys", "api-key:create"},
@@ -157,6 +165,9 @@ var strongAssuranceRouteTable = []strongAssuranceRouteEntry{
 	// OSquery ad-hoc fleet query dispatch (Issue #3569) — catalog queries may reach sensitive
 	// host state; RequireUserPresence mirrors module:approve/module:reject.
 	{"POST", "/api/v1/osquery/query", "osquery:execute"},
+	// A question about the fleet, and a raw query (Issue #6542).
+	{"POST", "/api/v1/query", "osquery:execute"},
+	{"POST", "/api/v1/query/raw", "osquery:execute"},
 	// osquery:list-catalog (Issue #5449) is intentionally absent: a read of catalog ids and
 	// parameter schemas, mirroring enrolment-token:list.
 	// Strong-credential floor for script execution (Issue #3687) - a compromised or

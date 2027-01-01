@@ -29,7 +29,11 @@ package api_test
 //     the steward. The declared v1.6.0 is newer, so v1.0.0 is admitted and carries the
 //     downgrade authorization; the steward, which runs v1.5.0, places the older
 //     launcher, the guard commits it and the controller receives a report made after
-//     the placement with launcher v1.0.0 and change state committed for v1.0.0.
+//     the placement with launcher v1.0.0 and change state committed for v1.0.0;
+//  5. full removal: runs `cfgms-steward uninstall --purge --all` twice from the install
+//     bundle. The first run leaves no service, no guard, no service account and no
+//     CFGMS-named path that was not there before the install (liveNamedPaths); the
+//     second finds nothing to do and succeeds (launcher_rollout_live_removal_test.go).
 //
 // Gate: it installs the production service and writes production paths, so it runs
 // only with CFGMS_LIVE_STEWARD_INSTALL=1, on a disposable CI runner (jobs
@@ -60,6 +64,7 @@ import (
 
 	stewardservice "github.com/cfgis/cfgms/cmd/steward/service"
 	controllerapi "github.com/cfgis/cfgms/features/controller/api"
+	"github.com/cfgis/cfgms/features/steward/client"
 	"github.com/cfgis/cfgms/features/steward/launcherupdate"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -115,6 +120,7 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 	r.fail.enter("build")
 	r.build(t)
 	r.fail.enter("prepare host")
+	before := liveNamedPaths(r.h.env)
 	livePrepareHost(t, r.h)
 	r.reportOnFailure(t)
 	r.fail.enter("install")
@@ -122,12 +128,15 @@ func TestLiveStewardLauncherRollout(t *testing.T) {
 
 	r.fail.enter("installed")
 	r.phaseInstalled(t)
+	r.requireIdentityOnDisk(t)
 	r.fail.enter("rollout")
 	r.phaseRollout(t)
 	r.fail.enter("fallback")
 	r.phaseFallback(t)
 	r.fail.enter("rollback")
 	r.phaseRollback(t)
+	r.fail.enter("full removal")
+	r.phaseFullRemoval(t, before)
 }
 
 // setupLiveRollout checks the host (privilege, no existing install, then check
@@ -398,11 +407,17 @@ type liveReport struct {
 	LauncherVersion string
 	ChangeState     string
 	ChangeVersion   string
+	// DeclaredVersion, PlacementState and PlacementError are the declared
+	// launcher version and whether placing it failed, as the steward reports.
+	DeclaredVersion string
+	PlacementState  string
+	PlacementError  string
 }
 
 func (r liveReport) String() string {
-	return fmt.Sprintf("last_heartbeat=%s status=%s steward=%s launcher=%s change=%s/%s",
-		r.LastHeartbeat.Format(time.RFC3339Nano), r.Status, r.StewardVersion, r.LauncherVersion, r.ChangeState, r.ChangeVersion)
+	return fmt.Sprintf("last_heartbeat=%s status=%s steward=%s launcher=%s change=%s/%s declared=%s placement=%s error=%q",
+		r.LastHeartbeat.Format(time.RFC3339Nano), r.Status, r.StewardVersion, r.LauncherVersion, r.ChangeState, r.ChangeVersion,
+		r.DeclaredVersion, r.PlacementState, r.PlacementError)
 }
 
 // liveRollout drives the phases and keeps what the diagnostics print.
@@ -591,11 +606,21 @@ func (r *liveRollout) phaseRollout(t *testing.T) {
 		r.fatalf(t, "the guard committed SHA-256 %s; want the published %s (%s)", res.SHA256, want, liveRolledOutLauncher)
 	}
 	r.requireFixedPath(t, r.bins.rolledOut, "the committed launcher "+liveRolledOutLauncher)
+	// "ok" comes from a launcher convergence run that judged the declaration:
+	// the placing process's (if a heartbeat left before the guard's restart)
+	// or that of the process the guard restarted, which reports no placement
+	// status until its run from the config apply on connect, once it has run
+	// client.LauncherPlacementSettle (startup window + 15 s), finds v1.5.0
+	// running (the test config sets no converge_interval, so no tick runs).
+	// The commit above already waited one startup window from that restart,
+	// so the limit leaves the remaining 15 s, two heartbeat intervals and a
+	// minute.
 	rep := r.waitReport(t, 2*liveHeartbeatEvery+time.Minute,
-		fmt.Sprintf("a report after the placement (%s) with launcher %s and change committed/%s", placed.Format(time.RFC3339Nano), liveRolledOutLauncher, liveRolledOutLauncher),
+		fmt.Sprintf("a report after the placement (%s) with launcher %s, change committed/%s and placement ok/%s", placed.Format(time.RFC3339Nano), liveRolledOutLauncher, liveRolledOutLauncher, liveRolledOutLauncher),
 		func(rep liveReport) bool {
 			return rep.LastHeartbeat.After(placed) && rep.LauncherVersion == liveRolledOutLauncher &&
-				rep.ChangeState == string(launcherupdate.StateCommitted) && rep.ChangeVersion == liveRolledOutLauncher
+				rep.ChangeState == string(launcherupdate.StateCommitted) && rep.ChangeVersion == liveRolledOutLauncher &&
+				rep.DeclaredVersion == liveRolledOutLauncher && rep.PlacementState == "ok"
 		})
 	t.Logf("phase rollout: placed by %s, guard committed at %s, controller view %s", placed.Format(time.RFC3339Nano), res.At.Format(time.RFC3339Nano), rep)
 	r.waitGuardSettled(t)
@@ -615,8 +640,23 @@ func (r *liveRollout) phaseFallback(t *testing.T) {
 			return rep.LastHeartbeat.After(res.At) && rep.LauncherVersion == liveRolledOutLauncher &&
 				rep.ChangeState == string(launcherupdate.StateRolledBack) && rep.ChangeVersion == liveBrokenLauncher
 		})
-	t.Logf("phase fallback: placed by %s, guard rolled back at %s (%s), controller view %s",
-		placed.Format(time.RFC3339Nano), res.At.Format(time.RFC3339Nano), res.Reason, rep)
+	// The steward process the guard restarted under the restored launcher still
+	// has v1.6.0 declared and does not place it again; it reports the placement
+	// as failed. Until a run judged the declaration it reports no placement
+	// status (the controller keeps the "ok" the placing process may have
+	// sent). It acts on the declaration once it has run
+	// client.LauncherPlacementSettle, from the config apply on connect (the test
+	// config sets no converge_interval, so the steward's 30-minute default never
+	// ticks within the test), and the next heartbeat carries it. The limit adds
+	// to that wait two heartbeat intervals and three minutes for the restart and
+	// reconnect on a slow runner.
+	failed := r.waitReport(t, client.LauncherPlacementSettle+2*liveHeartbeatEvery+3*time.Minute,
+		fmt.Sprintf("a report declaring %s with placement failed", liveBrokenLauncher),
+		func(rep liveReport) bool {
+			return rep.DeclaredVersion == liveBrokenLauncher && rep.PlacementState == "failed"
+		})
+	t.Logf("phase fallback: placed by %s, guard rolled back at %s (%s), controller view %s, then %s",
+		placed.Format(time.RFC3339Nano), res.At.Format(time.RFC3339Nano), res.Reason, rep, failed)
 }
 
 // phaseRollback: the installed launcher's own bytes (v1.0.0) are published and
@@ -634,11 +674,15 @@ func (r *liveRollout) phaseRollback(t *testing.T) {
 		r.fatalf(t, "the guard committed SHA-256 %s; want the published %s (%s)", res.SHA256, want, liveInstalledLauncher)
 	}
 	r.requireFixedPath(t, r.bins.installed, "the committed launcher "+liveInstalledLauncher)
+	// "ok" as in phaseRollout: the restarted process reports it once its run
+	// from the config apply on connect, after client.LauncherPlacementSettle,
+	// finds v1.0.0 running.
 	rep := r.waitReport(t, 2*liveHeartbeatEvery+time.Minute,
-		fmt.Sprintf("a report after the placement (%s) with launcher %s and change committed/%s", placed.Format(time.RFC3339Nano), liveInstalledLauncher, liveInstalledLauncher),
+		fmt.Sprintf("a report after the placement (%s) with launcher %s, change committed/%s and placement ok/%s", placed.Format(time.RFC3339Nano), liveInstalledLauncher, liveInstalledLauncher, liveInstalledLauncher),
 		func(rep liveReport) bool {
 			return rep.LastHeartbeat.After(placed) && rep.LauncherVersion == liveInstalledLauncher &&
-				rep.ChangeState == string(launcherupdate.StateCommitted) && rep.ChangeVersion == liveInstalledLauncher
+				rep.ChangeState == string(launcherupdate.StateCommitted) && rep.ChangeVersion == liveInstalledLauncher &&
+				rep.DeclaredVersion == liveInstalledLauncher && rep.PlacementState == "ok"
 		})
 	t.Logf("phase rollback: placed by %s, guard committed at %s, controller view %s", placed.Format(time.RFC3339Nano), res.At.Format(time.RFC3339Nano), rep)
 	r.waitGuardSettled(t)
@@ -712,6 +756,7 @@ func (r *liveRollout) observe() (liveReport, bool) {
 	rep := liveReport{
 		LastHeartbeat: info.LastHeartbeat, Status: info.Status, StewardVersion: info.Version,
 		LauncherVersion: info.LauncherVersion, ChangeState: info.LauncherChangeState, ChangeVersion: info.LauncherChangeVersion,
+		DeclaredVersion: info.LauncherDeclaredVersion, PlacementState: info.LauncherPlacementState, PlacementError: info.LauncherPlacementError,
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()

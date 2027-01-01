@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"math"
 	"net/http"
 	"os"
@@ -35,7 +36,6 @@ import (
 	"github.com/cfgis/cfgms/features/config/signature"
 	"github.com/cfgis/cfgms/features/controller/api"
 	"github.com/cfgis/cfgms/features/controller/batchjob"
-	"github.com/cfgis/cfgms/features/controller/clusterregistry"
 	"github.com/cfgis/cfgms/features/controller/commands"
 	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/credentials"
@@ -117,6 +117,7 @@ import (
 	dbprovider "github.com/cfgis/cfgms/pkg/storage/providers/database"    // Postgres-backed stores; used by initializeSessionStore in cluster mode (Issue #2775)
 	_ "github.com/cfgis/cfgms/pkg/storage/providers/flatfile"             // register flatfile provider for OSS composite manager
 	sqliteprovider "github.com/cfgis/cfgms/pkg/storage/providers/sqlite"  // register sqlite provider
+	"github.com/cfgis/cfgms/pkg/storage/sqlitefile"
 	quictransport "github.com/cfgis/cfgms/pkg/transport/quic"
 	"github.com/cfgis/cfgms/pkg/transport/registry"
 	"github.com/cfgis/cfgms/pkg/version"
@@ -222,8 +223,10 @@ type Server struct {
 	controlPlane                    controlplaneInterfaces.ControlPlaneProvider // Story #363 / #514
 	connRegistry                    registry.Registry                           // Issue #1572: shared steward connection registry (CP provider + API server)
 	clusterAwareSender              *internaldelivery.ClusterAwareSender        // ADR-031 Decision 3, Issue #3764: dispatch-path cluster fallback; nil outside cluster mode
+	deliveryServer                  *internaldelivery.Server                    // runs what peer nodes send; nil without a transport
 	admissionQueues                 *ingestAdmissionQueues                      // Issue #3759: per-tenant ingest admission gates, split by bucket-key trust level
 	heartbeatService                *heartbeat.Service
+	lostSweep                       *heartbeat.LostSweep // marks silent steward records lost; built when the heartbeat service starts
 	commandPublisher                *commands.Publisher
 	registrationTokenStore          pkgRegistration.Store
 	dataPlaneProvider               dataplaneInterfaces.DataPlaneProvider
@@ -233,6 +236,7 @@ type Server struct {
 	lockdown                controlplaneInterfaces.LockdownChecker
 	logStreamHandler        *controllerTransport.LogStreamHandler // Issue #2140: LogStream ingestion handler
 	grpcServer              *grpc.Server                          // Shared gRPC server for CP+DP (Story #515)
+	callGate                *stewardCallGate                      // Admission check of grpcServer's steward calls, set with it
 	quicListener            *quictransport.Listener               // Shared QUIC listener (Story #515)
 	signerCertSerial        string                                // Serial number of server cert used for config signing (Story #378)
 	healthCollector         *health.Collector
@@ -241,6 +245,10 @@ type Server struct {
 	healthTraceManager      *health.DefaultTraceManager              // Issue #4208: request trace manager backing GET /api/v1/health/trace/{request_id}
 	dnaStorageManager       *dnaStorage.Manager                      // Reports engine DNA storage (must be closed on Stop)
 	triggerManager          *workflowtrigger.TriggerManagerImpl      // Issue #414: Workflow trigger manager
+	triggerStore            business.TriggerStore                    // The trigger manager's store over the storage manager's; its background conversion must end before the storage manager closes
+	stopLogCleanup          func()                                   // Ends the background cleanup of the controller's own log; must run before the audit manager stops
+	stopExecutionCleanup    func()                                   // Ends the background cleanup of stored executions; must run before the storage manager closes
+	stopNonceCleanup        func()                                   // Ends the background removal of expired nonce store entries; must run before the storage manager closes
 	workflowEngine          *workflow.Engine                         // Issue #4609: owns approval-gate recovery; shut down on Stop
 	gitSyncer               *gitsync.Syncer                          // Issue #666: git-sync write-through component
 	webhookHandler          *gitsync.WebhookHandler                  // Issue #681: drain in-flight webhook syncs on shutdown
@@ -251,8 +259,9 @@ type Server struct {
 	relaySources            relaySources                             // signer, signing versions and term source the relay handler shares with the dispatcher
 	relayHandler            *api.RelayHandler                        // serves script API relay requests on the node holding the steward's session; nil without transport or run manager
 	runManager              *controllerrun.Manager                   // Issue #1673: run/job tracking (must be closed on Stop to release SQLite handle)
-	tagStore                *tagstore.Store                          // Issue #2542: durable tag store (must be closed on Stop to release SQLite handle)
+	tagStore                *tagstore.Store                          // Issue #2542: durable tag store (closed on Stop to release the SQLite handle of a single node)
 	sessionStore            session.Store                            // Issue #2774: durable session token store (must be closed on Stop to release SQLite handle)
+	sessionStoreShared      bool                                     // Issue #6672: sessionStore is a view over the storage manager's handle; the manager closes it, Server must not
 	ipTrustExpiryJob        *controllerRegistration.IPTrustExpiryJob // Issue #1697: 30-day dark-window expiry
 	pendingExpiryJob        *controllerRegistration.PendingExpiryJob // Issue #1697: 5-day pending-registration expiry
 	stewardEventManager     *logging.LoggingManager                  // Issue #2139: dedicated sink for ingested steward events
@@ -266,6 +275,7 @@ type Server struct {
 	configSyncService       *configrouting.SyncService               // Issue #4408: periodic git-sourced tenant config polling
 	configSyncCancel        context.CancelFunc                       // Issue #4408: cancels configSyncService's Run context on Stop
 	directoryManager        *directoryif.DirectoryProviderManager    // Issue #5431: Entra ID registered unconnected, closed on Stop
+	drainHook               *service.PendingDeliveryDrainHook        // nil without a transport; given its push delivery gate once httpServer exists
 	routerSecretStore       secretsif.SecretStore                    // Issue #4408: dedicated secret store for the git-capable config router (separate instance from httpServer's own, closed on Stop)
 	egTenantSyncWriter      *tenantsync.Writer                       // Issue #4413: tenant-hierarchy mirror writer (ADR-022 §7); periodic sweep started in Start()
 	egCorrelatorWriter      *correlator.Writer                       // Issue #4413: MAC-identity correlator writer (ADR-022 §3); periodic sweep started in Start()
@@ -478,10 +488,6 @@ func resolveWORMMarkerRoot(cfg *config.Config) string {
 	return filepath.Join(cfg.DataDir, "audit-worm-pending")
 }
 
-// makeHeartbeatStatusChangeCallback builds the OnStatusChange closure wired into
-// the heartbeat.Service. When a steward's liveness state changes, the callback
-// persists the new status to the durable StewardStore so that cfg steward list
-// and GET /api/v1/stewards reflect the change without a restart (Issue #2463).
 // newHeartbeatReceivedHook builds the per-heartbeat hook: it drains the steward's
 // pending jobs, persists its health reasons (written only when the set changes,
 // Issue #5651) and, when a routing table is configured, refreshes the steward's
@@ -578,14 +584,23 @@ func (g *repairGuardRelay) allowRevoked(stewardID string, now time.Time) bool {
 }
 
 // ObserveAdmittedPeer implements grpcCP.PeerCredentialObserver. It looks at a
-// (steward, serial) pair once per node: only a repair issues a new serial, and
-// the audit event it may write is durable and visible to every node.
+// (steward, serial) pair once per node: the certificate record and the audit
+// event it may write are durable and visible to every node.
 func (g *repairGuardRelay) ObserveAdmittedPeer(ctx context.Context, stewardID, serial string) {
 	s := g.target.Load()
 	if s == nil || !g.firstAdmission(stewardID, serial) {
 		return
 	}
 	s.ObserveAdmittedPeer(ctx, stewardID, serial)
+}
+
+// ObserveAcceptedPeer implements grpcCP.PeerCredentialObserver. Every accepted connection is
+// passed on: a steward can go back to an earlier certificate, and the next connection repeats a
+// write that failed.
+func (g *repairGuardRelay) ObserveAcceptedPeer(ctx context.Context, stewardID, serial string) {
+	if s := g.target.Load(); s != nil {
+		s.ObserveAcceptedPeer(ctx, stewardID, serial)
+	}
 }
 
 func (g *repairGuardRelay) firstAdmission(stewardID, serial string) bool {
@@ -646,8 +661,9 @@ func (h *repairConnectHook) OnConnect(ctx context.Context, stewardID string) err
 
 // wireHTTPFleetStores binds the fleet, refresh, policy, crossing and case stores
 // to the API server. Each is optional: a store the composite does not provide
-// leaves its endpoints degraded rather than failing construction.
-func wireHTTPFleetStores(httpServer *api.Server, storageManager *interfaces.StorageManager) {
+// leaves its endpoints degraded rather than failing construction. The nonce store
+// encrypts the pending records that api.SealedNonceKeyPrefixes names.
+func wireHTTPFleetStores(httpServer *api.Server, storageManager *interfaces.StorageManager, logger logging.Logger) {
 	if ss := storageManager.GetStewardStore(); ss != nil {
 		httpServer.SetStewardStore(ss)
 	}
@@ -658,7 +674,7 @@ func wireHTTPFleetStores(httpServer *api.Server, storageManager *interfaces.Stor
 		httpServer.SetRefreshPolicyStore(rps)
 	}
 	if ns := storageManager.GetNonceStore(); ns != nil {
-		httpServer.SetNonceStore(ns)
+		httpServer.SetNonceStore(controllerrun.NewSealedNonceStore(ns, httpServer.GetSecretStore(), logger, api.SealedNonceKeyPrefixes()...))
 	}
 	if aps := storageManager.GetAssurancePolicyStore(); aps != nil {
 		httpServer.SetAssurancePolicyStore(aps)
@@ -752,8 +768,10 @@ type tamperAlarmFunc func(stewardID string, reasons []controlplaneTypes.HealthRe
 // dropped: no heartbeat is processed before the server finishes construction.
 type tamperAlarmRelay struct {
 	target atomic.Pointer[api.Server]
-	// lockdown, when set, is told about a steward that the alarm just moved to
-	// tampered so a connected steward learns without reconnecting (Issue #5664).
+	// lockdown, when set, tells a connected steward without a reconnect that it is
+	// locked, when it reads as locked after the alarm and did not before (Issue #5664).
+	// Any other report goes to its OnReport, so a steward restored by another node
+	// learns too (Issue #7483).
 	lockdown *controllerFleet.Lockdown
 	logger   logging.Logger
 }
@@ -782,15 +800,21 @@ func (r *tamperAlarmRelay) Handle(stewardID string, reasons []controlplaneTypes.
 		wasLocked, _ = r.lockdown.IsLockedDown(ctx, stewardID)
 	}
 	s.HandleStewardTamperAlarm(ctx, stewardID, reasons)
-	if wasLocked {
+	if r.lockdown == nil {
 		return
 	}
-	if locked, _ := r.lockdown.IsLockedDown(ctx, stewardID); locked {
-		if err := r.lockdown.NotifyTransition(ctx, stewardID); err != nil && r.logger != nil {
-			r.logger.Warn("tamper state not delivered to connected steward",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
+	nowLocked := wasLocked
+	if !wasLocked {
+		nowLocked, _ = r.lockdown.IsLockedDown(ctx, stewardID)
+	}
+	tell := func() error { return r.lockdown.OnReport(ctx, stewardID, reasons) }
+	if nowLocked != wasLocked {
+		tell = func() error { return r.lockdown.NotifyLocked(ctx, stewardID) }
+	}
+	if err := tell(); err != nil && r.logger != nil {
+		r.logger.Warn("tamper state not delivered to connected steward",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
@@ -807,6 +831,13 @@ func recordRoutingHeartbeat(routingStore business.RoutingStore, localNodeID, ste
 	}
 }
 
+// makeHeartbeatStatusChangeCallback builds the OnStatusChange closure wired into
+// the heartbeat.Service. When a steward's liveness state changes, the callback
+// persists the new status to the durable StewardStore so that cfg steward list
+// and GET /api/v1/stewards reflect the change without a restart (Issue #2463).
+// A steward that went silent here becomes lost only when its record is silent too
+// (heartbeat.RecordSilent): a newer heartbeat in it means a peer node serves the
+// steward. A record that cannot be read is left to heartbeat.LostSweep.
 func makeHeartbeatStatusChangeCallback(store business.StewardStore, logger logging.Logger) heartbeat.StatusChangeCallback {
 	return func(sid string, healthy bool, status heartbeat.StewardStatus) {
 		if healthy {
@@ -825,6 +856,17 @@ func makeHeartbeatStatusChangeCallback(store business.StewardStore, logger loggi
 		} else {
 			logger.Warn("Steward heartbeat failed", "steward_id", logging.SanitizeLogValue(sid), "status", status.Status)
 			if store == nil {
+				return
+			}
+			rec, getErr := store.GetSteward(context.Background(), sid)
+			if getErr != nil {
+				logger.Warn("Heartbeat lost: failed to read the steward record",
+					"steward_id", logging.SanitizeLogValue(sid), "error", logging.SanitizeLogValue(getErr.Error()))
+				return
+			}
+			if !heartbeat.RecordSilent(rec, time.Now()) {
+				logger.Info("Steward not marked lost: its record is not silent past the offline threshold",
+					"steward_id", logging.SanitizeLogValue(sid), "record_status", string(rec.Status))
 				return
 			}
 			// Lost is only a valid successor of registered/active; a revoked,
@@ -881,6 +923,14 @@ type openedStoreList []func() error
 
 func (l *openedStoreList) add(closeFn func() error) {
 	*l = append(*l, closeFn)
+}
+
+// releaseUnless releases every store unless construction completed. New defers
+// it; constructed is read when New returns.
+func (l *openedStoreList) releaseUnless(constructed *bool, logger logging.Logger) {
+	if !*constructed {
+		l.releaseAll(logger)
+	}
 }
 
 // releaseAll closes every store in reverse order, so a store closes before
@@ -1067,6 +1117,20 @@ func startWORMAuditSink(cfg *config.Config, logger logging.Logger, storageManage
 	return wormAuditStore, nil
 }
 
+// newAccessManagers builds the RBAC and audit managers, and the tenant manager that
+// needs both.
+func newAccessManagers(cfg *config.Config, logger logging.Logger, storageManager *interfaces.StorageManager) (*rbac.Manager, *audit.Manager, *tenant.Manager, error) {
+	rbacManager, auditManager, err := newRBACAndAuditManagers(cfg, logger, storageManager)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	tenantManager, err := newTenantManager(cfg, storageManager, rbacManager, auditManager)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return rbacManager, auditManager, tenantManager, nil
+}
+
 // newRBACAndAuditManagers builds the RBAC manager and the unified audit manager
 // over the pluggable stores, then seeds the default permissions and roles.
 func newRBACAndAuditManagers(cfg *config.Config, logger logging.Logger, storageManager *interfaces.StorageManager) (*rbac.Manager, *audit.Manager, error) {
@@ -1169,8 +1233,9 @@ func newDNAStorageManager(cfg *config.Config, logger logging.Logger, isClusterMo
 // newControllerService creates the controller service and the durable tag store
 // wired into it. With durable DNA storage its in-memory steward registry is
 // warm-loaded from a previous run on startup, so a controller restart does not
-// lose track of connected stewards. (Issue #1572) The tag store is nil when
-// SQLite is not configured.
+// lose track of connected stewards. (Issue #1572) The tag store of a single node is
+// nil when SQLite is not available; a cluster node without its tag store is an error
+// (initializeTagStore).
 func newControllerService(cfg *config.Config, logger logging.Logger, storageManager *interfaces.StorageManager, tenantManager *tenant.Manager, dnaStorageManager *dnaStorage.Manager, opened *openedStoreList) (*service.ControllerService, *tagstore.Store, error) {
 	var controllerService *service.ControllerService
 	if dnaStorageManager != nil {
@@ -1204,9 +1269,12 @@ func newControllerService(cfg *config.Config, logger logging.Logger, storageMana
 	}
 	controllerService.SetRingConfig(cfg.EffectiveRings())
 
-	// Issue #2542: Wire durable SQLite-backed tag store. Nil when SQLite is not
-	// configured (tags API degrades gracefully; SetTagStore is a no-op on nil).
-	tagStoreInstance := initializeTagStore(context.Background(), cfg, logger)
+	// Issue #2542: Wire the durable tag store. Nil when a single node has no SQLite
+	// configured (the tags API answers 503).
+	tagStoreInstance, err := initializeTagStore(context.Background(), cfg, storageManager, logger)
+	if err != nil {
+		return nil, nil, err
+	}
 	if tagStoreInstance != nil {
 		opened.add(tagStoreInstance.Close)
 		controllerService.SetTagStore(tagStoreInstance)
@@ -1329,7 +1397,7 @@ func newCertificateServices(cfg *config.Config, logger logging.Logger, storageMa
 	if cfg.Certificate.ClientCertValidityDays > 0 {
 		certProvisioningService.SetCertificateDefaults(
 			cfg.Certificate.ClientCertValidityDays,
-			cfg.Certificate.Server.Organization,
+			cfg.Certificate.ServerOrDefault().Organization,
 		)
 	}
 	return certManager, certProvisioningService, signingMigrationSvc, nil
@@ -1470,23 +1538,19 @@ func validateNewConfig(cfg *config.Config) error {
 	if err := cfg.ValidateExecutionSecurity(); err != nil {
 		return fmt.Errorf("execution security validation failed: %w", err)
 	}
+	if err := cfg.Certificate.ValidatePublicAPISource(); err != nil {
+		return err
+	}
 	return validateTransportExternalAddress(cfg)
 }
 
-// validateTransportExternalAddress refuses to start when the transport binds
-// 0.0.0.0 without an external address to advertise.
+// validateTransportExternalAddress refuses to start when the transport binds a
+// wildcard address and has no port, or the external address is missing, a
+// wildcard itself, or written with a port. ResolveAdvertisedAddress decides, so
+// the check cannot differ from what stewards are told.
 func validateTransportExternalAddress(cfg *config.Config) error {
-	if cfg.Transport == nil || !strings.HasPrefix(cfg.Transport.ListenAddr, "0.0.0.0") {
-		return nil
-	}
-	externalAddr := cfg.Transport.ExternalAddress
-	if externalAddr == "" {
-		externalAddr = os.Getenv("CFGMS_EXTERNAL_HOSTNAME")
-	}
-	if externalAddr == "" {
-		return fmt.Errorf("transport.listen_addr binds 0.0.0.0 but no external address is configured; set transport.external_address in controller.cfg or CFGMS_EXTERNAL_HOSTNAME env var")
-	}
-	return nil
+	_, err := cfg.Transport.ResolveAdvertisedAddress()
+	return err
 }
 
 // New creates a new server instance
@@ -1509,11 +1573,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// any other code runs — so every post-construction failure path is covered.
 	constructed := false
 	var openedStores openedStoreList
-	defer func() {
-		if !constructed {
-			openedStores.releaseAll(logger)
-		}
-	}()
+	defer openedStores.releaseUnless(&constructed, logger)
 
 	storageManager, storageErr := openStorageManager(cfg, logger, &openedStores)
 	if storageErr != nil {
@@ -1531,14 +1591,9 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		return nil, auditSinkErr
 	}
 
-	rbacManager, auditManager, rbacAuditErr := newRBACAndAuditManagers(cfg, logger, storageManager)
-	if rbacAuditErr != nil {
-		return nil, rbacAuditErr
-	}
-
-	tenantManager, tenantErr := newTenantManager(cfg, storageManager, rbacManager, auditManager)
-	if tenantErr != nil {
-		return nil, tenantErr
+	rbacManager, auditManager, tenantManager, accessErr := newAccessManagers(cfg, logger, storageManager)
+	if accessErr != nil {
+		return nil, accessErr
 	}
 
 	// Detect HA cluster mode from cfg.HA (populated by LoadWithPath from ha.mode YAML
@@ -1632,6 +1687,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// RPC service handler and the dispatch-path cluster fallback it backs. Both
 	// stay nil outside cluster mode (see the wiring block below).
 	var deliveryServer *internaldelivery.Server
+	members := newClusterMembership(haManager, logger) // the one reader for the sender and the delivery server
 	var clusterAwareSender *internaldelivery.ClusterAwareSender
 	// hoistedSigner is the static signing cert captured at boot. It is kept for
 	// the config handler's nil-certManager fallback path. The command publisher and
@@ -1643,6 +1699,9 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// and the HTTP API rotate endpoint (Issue #1816).
 	var signingRotationSvc *service.SigningRotationService
 	var stewardMigrationSvc *service.StewardSigningMigrationService
+	// drainHook is hoisted so that bindAPIServerHooks can give it the API server as
+	// its push delivery gate.
+	var drainHook *service.PendingDeliveryDrainHook
 	if cfg.Transport != nil && certManager != nil {
 		cpStage, err := newControlPlaneStage(&controlPlaneInputs{
 			cfg:               cfg,
@@ -1667,7 +1726,8 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		routingStore = cpStage.routingStore
 		lockdown = cpStage.lockdown
 		signingRotationSvc, stewardMigrationSvc = cpStage.signingRotationSvc, cpStage.stewardMigrationSvc
-		routingHook, drainHook, transportAddrHook := cpStage.routingHook, cpStage.drainHook, cpStage.transportAddrHook
+		drainHook = cpStage.drainHook
+		routingHook, transportAddrHook := cpStage.routingHook, cpStage.transportAddrHook
 
 		// Story #919: Hoist signer construction so the command publisher, config
 		// handler, and job dispatcher all share the same signer instance.
@@ -1712,10 +1772,10 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		commandTracker := commands.NewTracker(commands.TrackerConfig{Logger: logger})
 		trackedLocal, sender, dispatchControlPlane := trackCommandDelivery(commandTracker, controlPlane,
 			func(local controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
-				return newClusterDispatchSender(cfg, logger, certManager, haManager, routingStore, local)
+				return newClusterDispatchSender(cfg, logger, certManager, haManager, members, routingStore, local)
 			})
 		clusterAwareSender = sender
-		deliveryServer = newInternalDeliveryServer(cfg, connRegistry, trackedLocal, haManager, logger)
+		deliveryServer = newInternalDeliveryServer(cfg, connRegistry, trackedLocal, members, certManager, logger)
 		registerRoutingDisconnectCleanup(connRegistry, routingStore, routingHook.localNodeID, logger)
 
 		// Every controller-signed command (publisher, dispatcher, relay) picks its
@@ -1732,7 +1792,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		commandTerms := ha.CommandTermSource{Manager: haManager}
 		// Initialize execution queue and job dispatcher (Issue #1672).
 		logger.Info("Initializing execution queue and job dispatcher...")
-		scriptStage, scriptStageErr := newScriptDispatchStage(cfg, storageManager, connRegistry, logger, &dispatcher.Config{
+		scriptStage, scriptStageErr := newScriptDispatchStage(cfg, storageManager, connRegistry, routerSecretStore, logger, &dispatcher.Config{
 			ControlPlane:       dispatchControlPlane,
 			Signer:             commandSigner,
 			SignerChains:       signerChains,
@@ -1880,6 +1940,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 		executionQueue:          executionQueue,   // Issue #1672
 		jobDispatcher:           jobDispatcher,    // Issue #1672
 		relaySources:            relaySrc,
+		drainHook:               drainHook,
 		egProvider:              egProvider,        // Issue #3253: closed in Stop() to release DB handle
 		configSyncService:       configSyncService, // Issue #4408: Run() started in Start(), Stop()ped in Stop()
 		routerSecretStore:       routerSecretStore, // Issue #4408: closed in Stop()
@@ -1902,6 +1963,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 			lockdown:                lockdown,
 			routingStore:            routingStore,
 			deliveryServer:          deliveryServer,
+			clusterMembers:          members,
 			signingRotationSvc:      signingRotationSvc,
 			scriptMonitor:           scriptMonitor,
 			scriptLibrary:           scriptLibrary,
@@ -1913,10 +1975,7 @@ func New(cfg *config.Config, logger logging.Logger) (*Server, error) {
 	// Hand the cluster rate counter store to the API server. It stays a direct
 	// call in New: TestServer_New_CallsRateCounterStoreWiring parses New for it.
 	wireClusterRateCounterStore(srv.httpServer, storageManager)
-	if err := w.wireHTTPAPIServer(); err != nil {
-		return nil, err
-	}
-	if err := w.wireServerComponents(); err != nil {
+	if err := w.wireAPIServerAndComponents(); err != nil {
 		return nil, err
 	}
 
@@ -1942,6 +2001,7 @@ type apiWiringInputs struct {
 	lockdown                *controllerFleet.Lockdown
 	routingStore            business.RoutingStore
 	deliveryServer          *internaldelivery.Server
+	clusterMembers          *clusterMembership
 	signingRotationSvc      *service.SigningRotationService
 	scriptMonitor           *scriptmodule.ExecutionMonitor
 	scriptLibrary           *scriptmodule.TenantScriptRepository
@@ -2134,6 +2194,15 @@ func newFilesystemInstallerBlobStore(cfg *config.Config, logger logging.Logger) 
 	return store, nil
 }
 
+// wireAPIServerAndComponents wires the HTTP API server, then the components that
+// depend on the wired server.
+func (w *apiWiring) wireAPIServerAndComponents() error {
+	if err := w.wireHTTPAPIServer(); err != nil {
+		return err
+	}
+	return w.wireServerComponents()
+}
+
 // wireHTTPAPIServer wires the stores, services and optional capabilities into
 // the HTTP API server, in the order the REST surface depends on them.
 func (w *apiWiring) wireHTTPAPIServer() error {
@@ -2169,6 +2238,11 @@ func (w *apiWiring) bindAPIServerHooks() error {
 	// which owns the transition, audit event and admin notification.
 	w.tamperRelay.Set(httpServer)
 	s.repairGuard.Set(httpServer)
+	// Issue #7316: a config push row is drained only after the API server decided
+	// that its caller may still reach the steward's tenant.
+	if s.drainHook != nil {
+		s.drainHook.SetPushDeliveryGate(httpServer)
+	}
 	// Issue #5726: repair requests are signed with the command signer and sent
 	// over the control plane; a reconnecting steward is sent its pending one.
 	bindRepairDelivery(httpServer, w.repairConnect, s.controlPlane, w.lockdown, w.repairSigner, w.repairChains)
@@ -2197,7 +2271,7 @@ func (w *apiWiring) bindAPIServerHooks() error {
 	// {id}/tags`, handlers_tags.go) read the API server's OWN tagStore field —
 	// without this call it stays nil and every tag REST request returns 503
 	// TAG_STORE_UNAVAILABLE even though tags resolve fine internally. Nil when
-	// SQLite is unconfigured (SetTagStore stores nil, leaving the field unset;
+	// a single node has no SQLite (SetTagStore stores nil, leaving the field unset;
 	// endpoints degrade to 503 by design in that case).
 	httpServer.SetTagStore(s.tagStore)
 
@@ -2370,7 +2444,15 @@ func (w *apiWiring) wireDurableStores() {
 	// operational. GetStewardStore is always non-nil for the OSS composite (flatfile
 	// provider creates it); the refresh stores are nil when the non-bundle SQLite
 	// fallback path was taken (unit-test-only scenario).
-	wireHTTPFleetStores(httpServer, storageManager)
+	wireHTTPFleetStores(httpServer, storageManager, logger)
+	// Expired nonce store entries are removed in the background. It ends before the
+	// storage manager closes.
+	stopNonceCleanup := controllerrun.StartNonceCleanup(httpServer.NonceStore(), logger)
+	s.stopNonceCleanup = stopNonceCleanup
+	w.openedStores.add(func() error {
+		stopNonceCleanup()
+		return nil
+	})
 	// TenantStore is core and always present; wire unconditionally for the assurance resolver.
 	httpServer.SetTenantStore(storageManager.GetTenantStore())
 	if as := storageManager.GetAuditStore(); as != nil {
@@ -2397,8 +2479,10 @@ func (w *apiWiring) wireDurableStores() {
 	// CLI session manager (ADR-014 defaults) and the web session manager (60m/12h/30s)
 	// from a single shared store, so POST /api/v1/sessions and POST /api/v1/auth/login
 	// are operational on every startup path and never return 503 SESSION_UNAVAILABLE.
-	// The store is held in srv.sessionStore so Stop() can close the SQLite handle.
-	s.sessionStore = initializeSessionStore(context.Background(), s.cfg, logger)
+	// The store is held in srv.sessionStore so Stop() can close the SQLite handle,
+	// unless it shares the storage manager's handle (Issue #6672), in which case
+	// the storage manager closes it.
+	s.sessionStore, s.sessionStoreShared = initializeSessionStore(context.Background(), s.cfg, storageManager, logger)
 	httpServer.SetDurableSessionStore(s.sessionStore)
 
 	// Issue #6568: wire the batch job store the storage provider created (shared
@@ -2439,7 +2523,8 @@ func (w *apiWiring) wireRoutingAndDelivery() {
 	// CommonName is their cluster node ID, exactly as pkg/ha's Raft transport
 	// requires on the sibling internal listener. Outside cluster mode it returns
 	// no IDs, so the endpoint (which is itself unstarted there) denies everything.
-	httpServer.SetDeliveryHandler(w.deliveryServer, s.cfg.InternalDeliveryListenAddr, clusterPeerNodeIDs(s.haManager))
+	s.deliveryServer = w.deliveryServer // wireOsqueryHandler binds its live queries at Start
+	httpServer.SetDeliveryHandler(w.deliveryServer, s.cfg.InternalDeliveryListenAddr, clusterPeerNodeIDs(w.clusterMembers))
 }
 
 // wireSigningRotation wires the signing rotation and retirement services into
@@ -2461,14 +2546,8 @@ func (w *apiWiring) wireSigningRotation() {
 		logger.Info("Signing rotation service wired to HTTP API server (Issue #1816)")
 
 		// Issue #4795: the retirement sweep and the emergency revoke share one
-		// service. In a cluster only the node holding lease-backed authority
-		// sweeps; HasLeadership(), never the raw Raft flag. A nil haManager is
-		// single-node mode, which is always authoritative.
-		var hasLeadership func() bool
-		if s.haManager != nil {
-			hasLeadership = s.haManager.HasLeadership
-		}
-		s.signingRetirementSvc = service.NewSigningRetirementService(w.signingRotationSvc, hasLeadership, logger)
+		// service.
+		s.signingRetirementSvc = service.NewSigningRetirementService(w.signingRotationSvc, s.leadershipGate(), logger)
 		s.signingRetirementSvc.SetAuditManager(s.auditManager)
 		httpServer.SetSigningRetirementService(s.signingRetirementSvc)
 	}
@@ -2606,8 +2685,9 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 
 	// Issue #1673: Wire run/job/execution model into API server.
 	// The run store opens a dedicated connection to the same SQLite database.
-	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, logger); runManager != nil {
+	if runManager := initializeRunManager(context.Background(), s.cfg, s.storageManager, s.executionQueue, s.routerSecretStore, s.compactionHooks(logger), logger); runManager != nil {
 		s.runManager = runManager
+		w.openedStores.add(runManager.Close)
 		httpServer.SetRunManager(runManager, s.executionQueue)
 		// Wire the run manager as the dispatcher's completion sink so steward
 		// completion events advance run/job status to terminal (Issue #1673).
@@ -2616,6 +2696,8 @@ func (w *apiWiring) wireDNAGraphRunAndRollback() error {
 			// Per-run relay grants: the dispatcher creates one at dispatch time and
 			// ends it at completion; the relay handler below looks it up.
 			s.jobDispatcher.SetGrantManager(runManager)
+			// A cancelled run or an expired job frees the device for its next command.
+			runManager.SetDeviceLockReleaser(s.jobDispatcher)
 		}
 		s.relayHandler = s.newRelayHandler(runManager)
 		logger.Info("Run manager wired to HTTP API server and job dispatcher")
@@ -2704,6 +2786,17 @@ func (w *apiWiring) wireModuleCache() error {
 	return nil
 }
 
+// storedExecutionCleanups returns what the controller removes from stored executions.
+func storedExecutionCleanups() []controllerrun.ExecutionCleanup {
+	cleanups := []controllerrun.ExecutionCleanup{
+		{Marker: business.StoredRunSignatureMarker, Remove: workflow.WithoutStoredRunSignature},
+	}
+	for _, marker := range business.StoredErrorValueMarkers {
+		cleanups = append(cleanups, controllerrun.ExecutionCleanup{Marker: marker, Remove: workflow.WithoutStoredErrorValues})
+	}
+	return cleanups
+}
+
 // wireWorkflow builds the workflow engine, trigger manager and handler, wires
 // them into the HTTP API server, and attaches the M365 convergence pass.
 func (w *apiWiring) wireWorkflow() error {
@@ -2712,7 +2805,32 @@ func (w *apiWiring) wireWorkflow() error {
 
 	workflowRuntimeDir := filepath.Join(resolveDNADataRoot(s.cfg), "workflow-runtime")
 	workflowModuleRuntime := workflowruntime.NewModuleRuntime(workflowRuntimeDir)
-	workflowHandler, triggerMgr, workflowEngine, workflowModuleFactory := initializeWorkflowHandler(s.storageManager, w.moduleCache, workflowModuleRuntime, logger, s.httpServer.GetSecretStore(), s.configService, workflowScriptDeps{
+	// The trigger store encrypts the configuration of each trigger with a key from the
+	// secret store, and converts the stored ones in the background. The storage manager
+	// owns the wrapped store and closes it, so only the conversion is ended here: before
+	// the storage manager closes, when New fails and in Stop.
+	secrets := s.httpServer.GetSecretStore()
+	s.triggerStore = controllerrun.NewSealedTriggerStore(s.storageManager.GetTriggerStore(), secrets, logger)
+	w.openedStores.add(func() error {
+		controllerrun.StopTriggerConversion(s.triggerStore)
+		return nil
+	})
+	// Stored executions lose the person's run signature and the values in error texts
+	// in the background. It ends before the storage manager closes, like the conversion
+	// above.
+	stopCleanup := controllerrun.StartExecutionCleanup(s.storageManager.GetWorkflowExecutionStore(), logger,
+		storedExecutionCleanups()...)
+	s.stopExecutionCleanup = stopCleanup
+	// The same goes for older entries in the controller's own log. Its audit entries need
+	// the audit manager, which drains after this ends.
+	stopLogCleanup := s.startLogCleanup(logger)
+	s.stopLogCleanup = stopLogCleanup
+	w.openedStores.add(func() error {
+		stopCleanup()
+		stopLogCleanup()
+		return nil
+	})
+	workflowHandler, triggerMgr, workflowEngine, workflowModuleFactory := initializeWorkflowHandler(s.storageManager, s.triggerStore, w.moduleCache, workflowModuleRuntime, logger, secrets, s.configService, workflowScriptDeps{
 		Queue:   s.executionQueue,
 		Monitor: w.scriptMonitor,
 		Library: w.scriptLibrary,
@@ -2725,11 +2843,14 @@ func (w *apiWiring) wireWorkflow() error {
 		FireAuthorizer:    s.httpServer,
 		FireAuditor:       s.httpServer,
 		ParamBindings:     s.httpServer.ScriptParamBindings,
+		OperatorManifests: s.httpServer.BuildWebAuthnManifestForSteward,
 
 		ContentPermissions: s.httpServer.WorkflowStepPermissions,
 		ResumeGuard:        s.httpServer.ResumeRunGuard,
 		EndRunBinding:      s.httpServer.EndResumedRun,
 		Runs:               s.runManager,
+
+		DeliverStewardConfig: s.httpServer.SyncStewardConfigForWorkflow,
 	})
 	w.workflowHandler = workflowHandler
 	// Issue #5562: converge the tenants' declared m365-entra-user/-group resources
@@ -2893,13 +3014,14 @@ func initializeGitSync(
 	leaseJobFactory := func(name string) (lease.SingletonJob, error) {
 		return haManager.NewBackgroundLoopLease(name, logger)
 	}
-	// The launcher declaration guard keeps the general config write rule for every
+	// The document guard keeps the general config write rule for every
 	// document a sync stores or prunes: a repository document never sets, changes or
-	// drops a launcher declaration (ADR-013 Amendment 1, point 4).
+	// drops a launcher declaration (ADR-013 Amendment 1, point 4). It also refuses a
+	// role config whose selector carries a tenant path, as POST /api/v1/roles does.
 	syncer, err := gitsync.NewSyncer(configStore, bindingStore, workDir, logger,
 		gitsync.WithLeaseJobFactory(leaseJobFactory),
 		gitsync.WithAuditManager(auditManager),
-		gitsync.WithDocumentGuard(service.LauncherDeclarationGuard{}))
+		gitsync.WithDocumentGuard(service.GitSyncGuard{}))
 	if err != nil {
 		logger.Warn("git-sync: failed to create syncer, git-sync disabled", "error", err)
 		return nil, nil
@@ -3179,8 +3301,9 @@ func reportShareScope(tenantPath func(ctx context.Context, tenantID string) ([]s
 // check the dispatcher uses. In cluster mode with a shared queue store it is that
 // store, so the node holding a steward's session dispatches its work whichever
 // node queued it (Issue #4528); otherwise both are nil and the queue keeps its
-// in-memory store.
-func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
+// in-memory store. secrets holds the key that the shared store's entries
+// are encrypted with.
+func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger) (scriptmodule.QueueStore, func(string) bool) {
 	if !cfg.HA.IsClusterMode() {
 		return nil, nil
 	}
@@ -3194,7 +3317,7 @@ func clusterQueueStore(cfg *config.Config, storageManager *interfaces.StorageMan
 		_, ok := connRegistry.Get(stewardID)
 		return ok
 	}
-	return controllerrun.NewSharedQueueStore(shared), isLocallyConnected
+	return controllerrun.NewSharedQueueStore(shared, secrets, logger), isLocallyConnected
 }
 
 // scriptDispatchStage is the script library, execution monitor, execution queue
@@ -3213,7 +3336,7 @@ type scriptDispatchStage struct {
 // within one heartbeat cycle even before the next polling tick. dc carries every
 // dispatcher setting except Queue and IsLocallyConnected, which come from the
 // queue built here.
-func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, logger logging.Logger, dc *dispatcher.Config) (*scriptDispatchStage, error) {
+func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.StorageManager, connRegistry registry.Registry, secrets secretsif.SecretStore, logger logging.Logger, dc *dispatcher.Config) (*scriptDispatchStage, error) {
 	st := &scriptDispatchStage{monitor: scriptmodule.NewExecutionMonitor()}
 	var err error
 	// The script library is stored per tenant; the queue resolves a library run
@@ -3224,7 +3347,7 @@ func newScriptDispatchStage(cfg *config.Config, storageManager *interfaces.Stora
 	// Issue #4528: in cluster mode the queue is the shared database store, so
 	// the node holding a steward's session dispatches its work whichever node
 	// queued it. Single-node keeps the in-memory store (nil).
-	queueStore, isLocallyConnected := clusterQueueStore(cfg, storageManager, connRegistry, logger)
+	queueStore, isLocallyConnected := clusterQueueStore(cfg, storageManager, connRegistry, secrets, logger)
 	st.queue = scriptmodule.NewExecutionQueue(
 		st.monitor,
 		0,                              // maxAge — defaults to 24 h
@@ -3274,6 +3397,10 @@ type workflowScriptDeps struct {
 	// (api.Server.ScriptParamBindings). When nil
 	// a script step resolves parameters with no admin bindings.
 	ParamBindings func(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
+	// OperatorManifests builds the signed WebAuthn roster manifest a steward verifies
+	// a person's WebAuthn run signature against (api.Server.BuildWebAuthnManifestForSteward).
+	// When nil a WebAuthn run signature is not recorded and a locked target gets nothing.
+	OperatorManifests func(ctx context.Context, stewardID string) (string, error)
 	// ContentPermissions reads the permission list a person set on a workflow version
 	// (api.Server.WorkflowStepPermissions). The engine resolves it at each start and
 	// resume and runs a step only when its permission is on the list. When nil every
@@ -3288,6 +3415,11 @@ type workflowScriptDeps struct {
 	// Runs records the run a script's one-step workflow starts (its run step). When
 	// nil such a step refuses to run.
 	Runs *controllerrun.Manager
+	// DeliverStewardConfig delivers a steward's configuration after a step changed it
+	// (api.Server.SyncStewardConfigForWorkflow). It reads the API server's command store
+	// and publisher at each call. When nil the save=deploy fan-out is the only delivery,
+	// and a steward that is not connected misses it.
+	DeliverStewardConfig workflownodes.DeliverConfigFunc
 }
 
 // newWorkflowScriptExecutor builds the script step executor from the queue,
@@ -3302,6 +3434,7 @@ func newWorkflowScriptExecutor(deps workflowScriptDeps) *workflownodes.ScriptSte
 		executor.SetApprover(deps.ScriptApprover)
 	}
 	executor.SetParamBindingLookup(deps.ParamBindings)
+	executor.SetOperatorManifestLookup(deps.OperatorManifests)
 	executor.SetRunManager(deps.Runs)
 	return executor
 }
@@ -3330,8 +3463,29 @@ func engineScriptRunVerifier(verify func(ctx context.Context, tenantID string, v
 // secrets is the controller's central secret store (Issue #2374); it is threaded through
 // NewEngine → NewProviderRegistry → GitHubAppProvider so the github provider can mint
 // App-JWTs on a live controller without failing with "secrets store not configured".
+// loggedCalledVersionVerifier is verify, logging with logger why a called version's
+// Publication does not verify: the run's step error names only that it does not, and the
+// cause (which may name the signer or the revocation) stays in the controller's log.
+// Nil verify stays nil, so the check refuses every called version that carries a
+// Publication.
+func loggedCalledVersionVerifier(verify workflow.CalledVersionVerifier, logger logging.Logger) workflow.CalledVersionVerifier {
+	if verify == nil {
+		return nil
+	}
+	return func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error {
+		err := verify(ctx, tenantID, vw)
+		if err != nil {
+			logger.Warn("Called workflow version refused: its publication does not verify",
+				"workflow", logging.SanitizeLogValue(vw.Name), "tenant_id", logging.SanitizeLogValue(tenantID),
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		return err
+	}
+}
+
 func initializeWorkflowHandler(
 	storageManager *interfaces.StorageManager,
+	triggerStore business.TriggerStore,
 	moduleCache *modulecache.ModuleCache,
 	workflowRT *workflowruntime.ModuleRuntime,
 	logger logging.Logger,
@@ -3351,8 +3505,8 @@ func initializeWorkflowHandler(
 
 	configStore := storageManager.GetConfigStore()
 
-	setHARoleExecutor := workflownodes.NewSetHARoleNodeExecutor(configStore, configService)
-	moveResourceToClusterExecutor := workflownodes.NewMoveResourceToClusterNodeExecutor(configStore, configService)
+	setHARoleExecutor := workflownodes.NewSetHARoleNodeExecutor(configStore, configService, scriptDeps.DeliverStewardConfig)
+	moveResourceToClusterExecutor := workflownodes.NewMoveResourceToClusterNodeExecutor(configStore, configService, scriptDeps.DeliverStewardConfig)
 	// The approval store is the durable home of approval gates (Issue #4609); a nil
 	// store (provider without one) makes approval steps fail with a clear error.
 	engineOpts := []workflow.EngineOption{}
@@ -3403,6 +3557,18 @@ func initializeWorkflowHandler(
 	// Composed workflows (nested steps, error workflows, components) resolve by
 	// name from the executing tenant's workflow store (Issue #4638).
 	workflowEngine.SetWorkflowResolver(workflow.NewStoreWorkflowResolver(configStore))
+	// A run calls each workflow at the version its publication binds: a run whose
+	// verified Publication binds the workflows it calls resolves each at exactly the
+	// bound version, from the same store.
+	workflowEngine.SetWorkflowVersionResolver(workflow.NewStoreWorkflowVersionResolver(configStore))
+	// A called workflow passes the same version checks as the workflow that calls it: a
+	// bound call's version must be the bound content and verify now; otherwise a run
+	// started by a trigger, an automation grant or a share, and a run whose authority is
+	// not known, calls none, and in a person's own run a called version that carries a
+	// Publication must verify now in the tenant that owns it (without a verifier, such a
+	// version never runs). The step error run readers see stays generic; the cause is
+	// logged here.
+	workflowEngine.SetComposedWorkflowCheck(workflow.NewComposedWorkflowCheck(loggedCalledVersionVerifier(scriptDeps.VerifyPublication, logger)))
 
 	// workflowEngineAdapter bridges workflow.Engine to trigger.WorkflowTrigger. Every
 	// fire passes the fire-time check and runs the trigger's pinned, published version.
@@ -3416,12 +3582,12 @@ func initializeWorkflowHandler(
 		fanouts: workflow.NewRunFanoutStore(configStore, logger),
 	}
 
-	// Triggers persist in the storage manager's trigger store, their credentials
+	// Triggers persist in triggerStore, over the storage manager's, their credentials
 	// in the controller's secret store (Issue #4641). The flatfile provider the
 	// manager was built from implements no trigger store, which left triggers in
 	// memory only: every trigger was lost on restart.
 	triggerMgr := workflowtrigger.NewControllerTriggerManager(nil, adapter)
-	triggerMgr.SetPersistence(storageManager.GetTriggerStore(), secrets)
+	triggerMgr.SetPersistence(triggerStore, secrets)
 	// The outcome of each fire is stored on the trigger; set before anything fires.
 	adapter.recorder = triggerMgr
 
@@ -3568,7 +3734,7 @@ func (s *Server) listenSharedTransport(grpcTLSConfig *tls.Config) error {
 		// IssueInitialCredential never reaches a payload log or a span attribute.
 		grpc.ChainUnaryInterceptor(controllerTransport.NewUnaryAccessLogInterceptor(s.logger)),
 	}
-	grpcOpts = append(grpcOpts, s.revocationServerOptions()...)
+	grpcOpts = append(grpcOpts, s.stewardCallServerOptions()...)
 	s.grpcServer = grpc.NewServer(append(grpcOpts, dataplaneGRPC.ServerOptions()...)...)
 	ql, err := quictransport.ListenWithLimits(
 		s.cfg.Transport.ListenAddr,
@@ -3744,8 +3910,7 @@ func (s *Server) wireTerminalHandler(composite *compositeTransportServer) error 
 		return fmt.Errorf("failed to create terminal session manager: %w", terminalMgrErr)
 	}
 	// Retained so Stop can finalize recordings of sessions still live at
-	// shutdown; without the finalizing .meta sidecar a recording is treated as
-	// unverifiable and discarded on the next start.
+	// shutdown; without the finalizing .meta sidecar a recording cannot be verified.
 	s.terminalSessionMgr = terminalSessionMgr
 	// Avoid a non-nil interface with a nil pointer (would bypass the nil-check in ServeWebSocket).
 	var terminalCmdPub controllerTransport.TerminalCommandPublisher
@@ -3773,10 +3938,18 @@ func (s *Server) wireTerminalHandler(composite *compositeTransportServer) error 
 }
 
 // wireOsqueryHandler wires osquery ad-hoc fleet query dispatch (Issue #3569).
-// The controller side of OsqueryHandler manages the stream registry (HandleGRPC,
-// QuerySteward); Execute is steward-side only so binPath is irrelevant here.
+// The handler holds the streams of the stewards and sends queries over them; the
+// controller never runs osquery itself. In a cluster it asks the node that holds
+// a stream this node does not have, and runs the queries of peer nodes on its own
+// streams. It is called before the delivery listener starts.
 func (s *Server) wireOsqueryHandler(composite *compositeTransportServer) {
-	osqueryHandler := stewardosquery.NewOsqueryHandler(s.logger, "").WithLockdown(s.lockdown)
+	osqueryHandler := stewardosquery.NewOsqueryHandler(s.logger).WithLockdown(s.lockdown)
+	if s.clusterAwareSender != nil {
+		osqueryHandler.WithForwarder(s.clusterAwareSender)
+	}
+	if s.deliveryServer != nil {
+		s.deliveryServer.SetLiveQueryRunner(osqueryHandler)
+	}
 	composite.SetOsqueryHandler(osqueryHandler)
 	if s.httpServer != nil {
 		s.httpServer.SetOsqueryDispatcher(osqueryHandler)
@@ -3795,6 +3968,7 @@ func (s *Server) startTransportServices() error {
 			return fmt.Errorf("failed to start heartbeat service: %w", err)
 		}
 		s.logger.Info("Heartbeat monitoring service started")
+		s.startLostSweep()
 	}
 
 	// Start command publisher
@@ -3822,6 +3996,33 @@ func (s *Server) startTransportServices() error {
 		s.logger.Info("Script relay handler started")
 	}
 	return nil
+}
+
+// leadershipGate returns the check that lets only one node of a cluster run a
+// background loop: lease-backed authority (HasLeadership, never the raw Raft flag). It
+// is nil without an haManager: a single node is always authoritative.
+func (s *Server) leadershipGate() func() bool {
+	if s.haManager == nil {
+		return nil
+	}
+	return s.haManager.HasLeadership
+}
+
+// lostSweepConfig binds the lost sweep to the server's steward store and leadership.
+func (s *Server) lostSweepConfig() heartbeat.LostSweepConfig {
+	return heartbeat.LostSweepConfig{
+		Store: s.storageManager.GetStewardStore(), HasLeadership: s.leadershipGate(), Logger: s.logger,
+	}
+}
+
+// startLostSweep starts the sweep that marks silent steward records lost.
+func (s *Server) startLostSweep() {
+	cfg := s.lostSweepConfig()
+	if cfg.Store == nil {
+		return
+	}
+	s.lostSweep = heartbeat.NewLostSweep(cfg)
+	s.lostSweep.Start(ctxkeys.WithSystem(context.Background()))
 }
 
 // startExpiryJobs starts the background expiry jobs (Issue #1697).
@@ -4066,6 +4267,7 @@ func (s *Server) Stop() error {
 
 	s.logger.Info("Shutting down controller server")
 
+	s.stopDatabaseCompaction()
 	s.stopHealthServices()
 	s.stopApprovalAndSessions()
 	s.stopWorkflowEngineAndTriggers()
@@ -4083,6 +4285,14 @@ func (s *Server) Stop() error {
 	s.closeAPIServerAndStorage()
 
 	return nil
+}
+
+// stopDatabaseCompaction ends the background work of the run store. It comes first: the
+// steps after it write to the database file and would wait for a running compaction.
+func (s *Server) stopDatabaseCompaction() {
+	if s.runManager != nil {
+		s.runManager.StopConversion()
+	}
 }
 
 // stopHealthServices stops the health collector, system monitor and alert
@@ -4125,8 +4335,9 @@ func (s *Server) stopApprovalAndSessions() {
 	}
 }
 
-// stopWorkflowEngineAndTriggers stops approval recovery and the workflow
-// trigger manager.
+// stopWorkflowEngineAndTriggers stops approval recovery, the workflow trigger
+// manager, the background conversion of its store and the cleanups of stored
+// executions, of the controller's log and of expired nonces.
 func (s *Server) stopWorkflowEngineAndTriggers() {
 	// Stop approval recovery and cancel runs resumed from approvals; their
 	// claims lapse and another engine finishes them (Issue #4609).
@@ -4141,6 +4352,17 @@ func (s *Server) stopWorkflowEngineAndTriggers() {
 		if err := s.triggerManager.Stop(ctx); err != nil {
 			s.logger.Warn("Failed to stop trigger manager", "error", err)
 		}
+	}
+	// These run from New on, also when the trigger manager was never started.
+	controllerrun.StopTriggerConversion(s.triggerStore)
+	if s.stopExecutionCleanup != nil {
+		s.stopExecutionCleanup()
+	}
+	if s.stopLogCleanup != nil {
+		s.stopLogCleanup()
+	}
+	if s.stopNonceCleanup != nil {
+		s.stopNonceCleanup()
 	}
 }
 
@@ -4219,14 +4441,15 @@ func (s *Server) stopControlAndDataPlanes() {
 	// Stop shared gRPC server and QUIC listener (Story #515)
 	if s.grpcServer != nil {
 		s.grpcServer.GracefulStop()
+		s.callGate.handlers.Wait()
 	}
 	if s.quicListener != nil {
 		_ = s.quicListener.Close()
 	}
 }
 
-// stopCommandAndHeartbeatServices stops the command publisher and the
-// heartbeat service.
+// stopCommandAndHeartbeatServices stops the command publisher, the lost sweep and
+// the heartbeat service.
 func (s *Server) stopCommandAndHeartbeatServices() {
 	// Stop command publisher
 	if s.commandPublisher != nil {
@@ -4234,6 +4457,14 @@ func (s *Server) stopCommandAndHeartbeatServices() {
 		defer cancel()
 		if err := s.commandPublisher.Stop(ctx); err != nil {
 			s.logger.Warn("Failed to stop command publisher", "error", err)
+		}
+	}
+
+	if s.lostSweep != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := s.lostSweep.Stop(ctx); err != nil {
+			s.logger.Warn("Failed to stop lost sweep", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
 
@@ -4285,11 +4516,11 @@ func (s *Server) closeLocalStores() {
 		}
 	}
 
-	// Close tag store — releases the SQLite connection so temp-directory cleanup
-	// succeeds on Windows (Issue #2542).
+	// Close tag store — releases the SQLite connection of a single node so
+	// temp-directory cleanup succeeds on Windows (Issue #2542).
 	if s.tagStore != nil {
 		if err := s.tagStore.Close(); err != nil {
-			s.logger.Warn("Failed to close tag store", "error", err)
+			s.logger.Warn("Failed to close tag store", "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
 }
@@ -4348,8 +4579,11 @@ func (s *Server) closeEntityGraphAndSessionStore() {
 // no error return while SQLiteSessionTokenStore and DatabaseSessionTokenStore do
 // — use a type switch since the concrete Close signatures do not unify into a
 // shared interface.
+//
+// A store shared with the storage manager (Issue #6672) is not closed here: the
+// storage manager owns that handle and closes it exactly once in Stop.
 func (s *Server) closeSessionStore() {
-	if s.sessionStore != nil {
+	if s.sessionStore != nil && !s.sessionStoreShared {
 		switch st := s.sessionStore.(type) {
 		case *session.MemStore:
 			st.Close()
@@ -4505,6 +4739,7 @@ var pushStoreRequirements = []interfaces.StoreRequirement{
 // operations that were recorded as in_progress before the previous leader
 // stopped. It unmarshals the stored StewardConfiguration blob and calls
 // push.Fanout for each pending record, updating the final status on completion.
+// A target steward the push may no longer be delivered to is left out.
 func (s *Server) resumePendingPushes(ctx context.Context) {
 	if s.storageManager == nil || s.commandPublisher == nil {
 		return
@@ -4544,32 +4779,101 @@ func (s *Server) resumePendingPushes(ctx context.Context) {
 			}
 			continue
 		}
-		allowed := make(map[string]struct{}, len(record.TargetStewardIDs))
-		for _, id := range record.TargetStewardIDs {
-			allowed[id] = struct{}{}
+		s.resumePush(ctx, pushStore, record, &cfg)
+	}
+}
+
+// resumePush fans record's push out to the target stewards it may still be delivered to
+// and records the outcome. When the stewards' tenants cannot be read nothing is sent and
+// the record stays in progress for the next resume.
+func (s *Server) resumePush(ctx context.Context, pushStore business.PushStore, record *business.PushRecord, cfg *push.StewardConfiguration) {
+	stewards, withheld, err := s.resumeTargets(ctx, record)
+	if err != nil {
+		s.logger.Error("Resumed push not sent, left in progress: the tenants of its target stewards could not be read",
+			"push_id", logging.SanitizeLogValue(record.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return
+	}
+	result := push.Fanout(ctx, cfg, stewards, s.commandPublisher, s.logger)
+	s.logger.Info("Resumed push fan-out complete",
+		"push_id", logging.SanitizeLogValue(record.ID),
+		"succeeded", len(result.Succeeded),
+		"failed", len(result.Failed),
+		"withheld", withheld)
+	finalStatus := business.PushStatusCompleted
+	if len(result.Failed)+withheld > 0 && len(result.Succeeded) == 0 {
+		finalStatus = business.PushStatusFailed
+	}
+	if updateErr := pushStore.UpdatePushStatus(ctx, record.ID, finalStatus); updateErr != nil {
+		s.logger.Warn("Failed to update push record status after resume",
+			"push_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(updateErr.Error()))
+	}
+}
+
+// resumeTargets returns the stewards of record's stored target set that the push may
+// still be delivered to, and how many it withheld: those for which the API server
+// refused the delivery or could not decide it (ADR-025). It changes no delivery row;
+// the outbox drain takes the same decision before it sends a withheld steward's row. It
+// returns an error when the decision needs the stewards' tenants and they could not be read.
+func (s *Server) resumeTargets(ctx context.Context, record *business.PushRecord) (stewards []*service.StewardInfo, withheld int, err error) {
+	if s.httpServer == nil {
+		s.logger.Warn("Resumed push not sent: no API server to decide its delivery",
+			"push_id", logging.SanitizeLogValue(record.ID))
+		return nil, len(record.TargetStewardIDs), nil
+	}
+	allowed := make(map[string]struct{}, len(record.TargetStewardIDs))
+	for _, id := range record.TargetStewardIDs {
+		allowed[id] = struct{}{}
+	}
+	// Fleet-wide read (a resumed push has no caller of its own, Issue #4665),
+	// narrowed to the set the original caller was authorized for.
+	fleetStewards, err := s.resumeFleet(ctx, record)
+	if err != nil {
+		return nil, 0, err
+	}
+	for _, st := range fleetStewards {
+		if _, ok := allowed[st.ID]; !ok {
+			continue
 		}
-		// Fleet-wide read (a resumed push has no caller of its own, Issue #4665),
-		// narrowed to the set the original caller was authorized for.
-		var stewards []*service.StewardInfo
-		for _, st := range s.controllerService.ListFleetStewards(ctxkeys.WithSystem(ctx)) {
-			if _, ok := allowed[st.ID]; ok {
-				stewards = append(stewards, st)
-			}
-		}
-		result := push.Fanout(ctx, &cfg, stewards, s.commandPublisher, s.logger)
-		s.logger.Info("Resumed push fan-out complete",
-			"push_id", record.ID,
-			"succeeded", len(result.Succeeded),
-			"failed", len(result.Failed))
-		finalStatus := business.PushStatusCompleted
-		if len(result.Failed) > 0 && len(result.Succeeded) == 0 {
-			finalStatus = business.PushStatusFailed
-		}
-		if updateErr := pushStore.UpdatePushStatus(ctx, record.ID, finalStatus); updateErr != nil {
-			s.logger.Warn("Failed to update push record status after resume",
-				"push_id", record.ID, "error", updateErr)
+		if s.resumeAdmits(ctx, record, st) {
+			stewards = append(stewards, st)
+		} else {
+			withheld++
 		}
 	}
+	return stewards, withheld, nil
+}
+
+// resumeFleet lists the fleet for the replay of record's push. Only the push of a caller
+// exempt from the ADR-025 boundary is not decided on the stewards' tenants, so only that
+// one goes on when they cannot be read.
+func (s *Server) resumeFleet(ctx context.Context, record *business.PushRecord) ([]*service.StewardInfo, error) {
+	ctx = ctxkeys.WithSystem(ctx)
+	if record.CrossingBoundary == business.PushCrossingBoundaryExempt {
+		return s.controllerService.ListFleetStewards(ctx), nil
+	}
+	return s.controllerService.ListFleetStewardsWithRecordedTenant(ctx)
+}
+
+// resumeAdmits asks the API server whether record's push may still be delivered to st
+// in its current tenant, and logs why when it may not or the answer is unknown.
+func (s *Server) resumeAdmits(ctx context.Context, record *business.PushRecord, st *service.StewardInfo) bool {
+	detail, err := s.httpServer.PushRecordDeliveryRefusal(ctx, record, st.TenantID)
+	if err != nil {
+		s.logger.Warn("Resumed push not sent to steward: could not decide its delivery",
+			"push_id", logging.SanitizeLogValue(record.ID),
+			"steward_id", logging.SanitizeLogValue(st.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return false
+	}
+	if detail != "" {
+		s.logger.Info("Resumed push not sent to steward: refused after the request",
+			"push_id", logging.SanitizeLogValue(record.ID),
+			"steward_id", logging.SanitizeLogValue(st.ID),
+			"delivery_detail", logging.SanitizeLogValue(detail))
+		return false
+	}
+	return true
 }
 
 // GetConfigurationService returns the configuration service instance
@@ -4992,6 +5296,7 @@ func newRegistrationTokenStore(logger logging.Logger, storageManager *interfaces
 		// Seed fleet cascade tenant hierarchy and MSP-level parent policy (Issue #1723).
 		// Creates fleet-root → fleet-child-a/fleet-child-b so the InheritanceResolver
 		// can walk the ancestor chain and cascade the parent policy to both child tenants.
+		// Also creates the tenant that the integration tokens above belong to.
 		seedFleetCascadeTestData(context.Background(), storageManager, logger)
 	}
 	return regTokenStore, regStore, nil
@@ -5234,7 +5539,7 @@ func newConnectHooks(in *controlPlaneInputs, connRegistry registry.Registry, ste
 	// immediately rather than waiting for the next dispatch attempt. publisher
 	// is nil here (commands.Publisher does not exist yet — same init-cycle
 	// break as signingRotationSvc) and wired in via SetPublisher once it does.
-	drainHook := service.NewPendingDeliveryDrainHook(in.storageManager.GetCommandStore(), stewardStore, nil, logger)
+	drainHook := service.NewPendingDeliveryDrainHook(in.storageManager.GetCommandStore(), stewardStore, in.storageManager.GetTenantStore(), nil, logger)
 	hooks := &connectHooks{routingStore: routingStore, routingHook: routingHook, drainHook: drainHook}
 	if in.certManager == nil {
 		hooks.slotted = []service.SlottedConnectHook{
@@ -5411,7 +5716,7 @@ func loadConfigSigner(cfg *config.Config, logger logging.Logger, certManager *ce
 // a single-node deployment dispatches on the node-local controlPlane exactly as
 // before. Every reason the fallback cannot be built is logged and leaves the
 // node-local path in place.
-func newClusterDispatchSender(cfg *config.Config, logger logging.Logger, certManager *cert.Manager, haManager *ha.Manager, routingStore business.RoutingStore, controlPlane controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
+func newClusterDispatchSender(cfg *config.Config, logger logging.Logger, certManager *cert.Manager, haManager *ha.Manager, members *clusterMembership, routingStore business.RoutingStore, controlPlane controlplaneInterfaces.ControlPlaneProvider) *internaldelivery.ClusterAwareSender {
 	if haManager == nil || !cfg.HA.IsClusterMode() || routingStore == nil || certManager == nil || cfg.InternalDeliveryListenAddr == "" {
 		return nil
 	}
@@ -5420,7 +5725,7 @@ func newClusterDispatchSender(cfg *config.Config, logger logging.Logger, certMan
 	if deliveryClientTLS == nil {
 		return nil
 	}
-	resolver, resErr := newHAClusterNodeResolver(haManager, cfg.InternalDeliveryListenAddr, logger)
+	resolver, resErr := newHAClusterNodeResolver(members, cfg.InternalDeliveryListenAddr)
 	if resErr != nil {
 		logger.Warn("internaldelivery: invalid InternalDeliveryListenAddr, cluster dispatch fallback disabled", "error", resErr)
 		return nil
@@ -5451,11 +5756,17 @@ func selectDispatchControlPlane(local controlplaneInterfaces.ControlPlaneProvide
 // ExtKeyUsage ServerAuth only, so a peer's RequireAndVerifyClientCert handshake
 // rejects it outright; and its CommonName is the fixed "cfgms-internal", which
 // cannot identify which node is calling. The CommonName here is the local
-// cluster node ID, which is what the receiving node's PeerAuthorizer allowlists.
+// cluster node ID, which is what the receiving node's PeerAuthorizer allowlists,
+// and the certificate carries the cluster node marker, which that authorizer
+// requires for a live query and for the operator origin of a command. No other
+// certificate gets the marker. The certificate is made at each start and its key is
+// in memory only. It is sent with its issuer chain: a peer trusts the root of the
+// cluster CA, which can be an imported intermediate.
 func newDeliveryClientTLSConfig(logger logging.Logger, certManager *cert.Manager, localNodeID string) *tls.Config {
-	deliveryClientCert, dErr := certManager.GenerateClientCertificate(&cert.ClientCertConfig{
-		CommonName:   localNodeID,
-		ValidityDays: 365,
+	deliveryClientCert, dErr := certManager.GenerateUnstoredClientCertificate(&cert.ClientCertConfig{
+		CommonName:       localNodeID,
+		ValidityDays:     365,
+		TemplateModifier: cert.SetClusterNodeMarker,
 	})
 	if dErr != nil {
 		logger.Warn("internaldelivery: peer client certificate unavailable, cluster dispatch fallback disabled", "error", dErr)
@@ -5467,7 +5778,7 @@ func newDeliveryClientTLSConfig(logger logging.Logger, certManager *cert.Manager
 		return nil
 	}
 	deliveryClientTLS, tlsErr := cert.CreateClientTLSConfig(
-		deliveryClientCert.CertificatePEM, deliveryClientCert.PrivateKeyPEM, caCertPEM, "", tls.VersionTLS13)
+		deliveryClientCert.ChainPEM(), deliveryClientCert.PrivateKeyPEM, caCertPEM, "", tls.VersionTLS13)
 	if tlsErr != nil {
 		logger.Warn("internaldelivery: failed to build client TLS config, cluster dispatch fallback disabled", "error", tlsErr)
 		return nil
@@ -5542,7 +5853,12 @@ func newHeartbeatRegistryBridgeHandler(logger logging.Logger, controllerService 
 			return nil
 		}
 		recorded := controllerService.RecordHeartbeat(hb.StewardID, hb.Version, hb.Timestamp)
-		controllerService.RecordLauncherIdentity(hb.StewardID, hb.LauncherVersion, hb.LauncherSHA256, hb.LauncherChangeState, hb.LauncherChangeVersion)
+		controllerService.RecordLauncherIdentity(hb.StewardID, business.LauncherReport{
+			LauncherVersion: hb.LauncherVersion, LauncherSHA256: hb.LauncherSHA256,
+			LauncherChangeState: hb.LauncherChangeState, LauncherChangeVersion: hb.LauncherChangeVersion,
+			LauncherDeclaredVersion: hb.LauncherDeclaredVersion,
+			LauncherPlacementState:  hb.LauncherPlacementState, LauncherPlacementError: hb.LauncherPlacementError,
+		})
 
 		now := time.Now()
 		if prev, ok := heartbeatGapTracker.Load(hb.StewardID); ok {
@@ -5659,9 +5975,11 @@ func expectedDNAHash(dna *common.DNA) (string, error) {
 	return dnaStorage.ContentHash(dna)
 }
 
-// wirePostDNASyncExpectedHash makes each successful full sync update the
-// expected hash in the heartbeat service, suppressing repeated mismatch
-// triggers once the steward's DNA is in sync (Issue #2524).
+// wirePostDNASyncExpectedHash makes each accepted SyncDNA call update the expected
+// hash in the heartbeat service, suppressing repeated mismatch triggers once the
+// steward's DNA is in sync (Issue #2524). When the durable write of the snapshot
+// failed, the heartbeat service forgets the expected hash instead, so that the
+// full sync is requested again.
 func wirePostDNASyncExpectedHash(logger logging.Logger, controllerService *service.ControllerService, heartbeatService *heartbeat.Service) {
 	if controllerService == nil || heartbeatService == nil {
 		return
@@ -5674,6 +5992,9 @@ func wirePostDNASyncExpectedHash(logger logging.Logger, controllerService *servi
 			return
 		}
 		heartbeatService.SetExpectedDNAHash(stewardID, hash)
+	})
+	controllerService.SetDNAStoreFailedHook(func(stewardID string, _ *common.DNA) {
+		heartbeatService.ForgetExpectedDNAHash(stewardID)
 	})
 	logger.Info("Post-DNA-sync hook wired (Issue #2524)")
 }
@@ -5767,6 +6088,8 @@ func (s *Server) handleEventFromProvider(ctx context.Context, event *controlplan
 	case controlplaneTypes.EventObserveSweepRequest:
 		return s.handleObserveSweepRequest(ctx, event)
 	case controlplaneTypes.EventCommandCompleted, controlplaneTypes.EventCommandFailed:
+		// The steward's report settles the delivery of a sync_config; never fails the event.
+		service.ConfirmConfigSync(ctx, s.commandStoreOrNil(), s.logger, event)
 		// Convergence signals: measured off the command id; never fails the event.
 		s.observeConvergence(ctx, event)
 	default:
@@ -5829,23 +6152,33 @@ func (s *Server) handleDNAEvent(ctx context.Context, event *controlplaneTypes.Ev
 		}
 	}
 
-	// Update DNA in controller service
-	status, err := s.controllerService.SyncDNA(ctx, dna)
+	return s.syncEventDNA(ctx, event.StewardID, dna)
+}
+
+// syncEventDNA gives the DNA of a change event to the controller service and logs what
+// became of it.
+func (s *Server) syncEventDNA(ctx context.Context, stewardID string, dna *common.DNA) error {
+	safeStewardID := logging.SanitizeLogValue(stewardID)
+	result, err := s.controllerService.SyncDNA(ctx, dna)
 	if err != nil {
 		s.logger.Error("Failed to sync DNA",
-			"steward_id", logging.SanitizeLogValue(event.StewardID),
+			"steward_id", safeStewardID,
 			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to sync DNA: %w", err)
 	}
 
-	if status.Code != common.Status_OK {
+	switch {
+	case result.Code != common.Status_OK:
 		s.logger.Warn("DNA sync returned non-OK status",
-			"steward_id", logging.SanitizeLogValue(event.StewardID),
-			"status_code", status.Code,
-			"message", status.Message)
-	} else {
-		s.logger.Info("DNA synced successfully",
-			"steward_id", logging.SanitizeLogValue(event.StewardID))
+			"steward_id", safeStewardID,
+			"status_code", result.Code,
+			"message", logging.SanitizeLogValue(result.Message))
+	case result.Outcome == service.DNAStored:
+		s.logger.Info("DNA synced successfully", "steward_id", safeStewardID)
+	case result.Outcome == service.DNARefused:
+		s.logger.Warn("DNA sync refused; the stored record is unchanged", "steward_id", safeStewardID)
+	default:
+		s.logger.Warn("DNA sync accepted but not written to storage", "steward_id", safeStewardID)
 	}
 
 	return nil
@@ -5928,9 +6261,18 @@ func (s *Server) handleConfigAppliedEvent(ctx context.Context, event *controlpla
 		}
 	}
 
-	// TODO: Store status report in database/audit log for MSP admin visibility
+	// Keep the result of the run for the compliance endpoints; never fails the event.
+	service.RecordStewardRun(ctx, s.stewardStoreOrNil(), s.logger, event)
 
 	return nil
+}
+
+// stewardStoreOrNil is the steward store, or nil in a deployment that has none.
+func (s *Server) stewardStoreOrNil() business.StewardStore {
+	if s.storageManager == nil {
+		return nil
+	}
+	return s.storageManager.GetStewardStore()
 }
 
 // maxApplyOutcomeRecordsPerEvent bounds how many apply-outcome records a single
@@ -6312,30 +6654,12 @@ func (r *applyOutcomeEIDResolver) verifiedClusterName() string {
 	if controllerSvc == nil {
 		return ""
 	}
-	info, exists := controllerSvc.GetStewardInfo(r.peerHostAuthority)
-	if !exists || info == nil {
+	if _, exists := controllerSvc.GetStewardInfo(r.peerHostAuthority); !exists {
 		return ""
 	}
-	tenantID := info.TenantID
 
-	allStewards := controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background()))
-	fleetData := make([]controllerFleet.StewardData, 0, len(allStewards))
-	for _, si := range allStewards {
-		if si == nil || si.TenantID != tenantID {
-			continue
-		}
-		var frags []*common.Fragment
-		if si.DNA != nil {
-			frags = si.DNA.Fragments
-		}
-		fleetData = append(fleetData, controllerFleet.StewardData{
-			ID:           si.ID,
-			TenantID:     si.TenantID,
-			DNAFragments: frags,
-		})
-	}
-
-	candidates := clusterregistry.BuildRegistry(fleetData).MemberClusters(r.peerHostAuthority)
+	candidates := service.MemberClustersAmong(r.peerHostAuthority,
+		controllerSvc.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
 	for _, name := range candidates {
 		if r.membership.IsClusterMember(r.peerHostAuthority, name) {
 			r.clusterName = name
@@ -6523,12 +6847,16 @@ func (s *Server) GetTransportListenAddr() string {
 
 // initializeRunManager opens a dedicated SQLite connection for the run store,
 // initializes the schema, and returns a run.Manager. Returns nil on failure so
-// the controller starts without run support rather than failing.
+// the controller starts without run support rather than failing. secrets holds the
+// key the command text of a run is encrypted with; onCompaction gets the start and the
+// end of each compaction of the SQLite file.
 func initializeRunManager(
 	ctx context.Context,
 	cfg *config.Config,
 	storageManager *interfaces.StorageManager,
 	executionQueue *scriptmodule.ExecutionQueue,
+	secrets secretsif.SecretStore,
+	compaction controllerrun.CompactionHooks,
 	logger logging.Logger,
 ) *controllerrun.Manager {
 	// Issue #4528: in cluster mode runs live in the shared database so a run
@@ -6536,7 +6864,7 @@ func initializeRunManager(
 	if cfg.HA.IsClusterMode() && storageManager != nil {
 		if shared := storageManager.GetScriptRunStore(); shared != nil {
 			logger.Info("Run manager initialized with the cluster-shared run store")
-			return controllerrun.NewManager(controllerrun.NewSharedRunStore(shared), executionQueue)
+			return controllerrun.NewManager(controllerrun.NewSharedRunStore(shared, secrets, logger), executionQueue)
 		}
 		logger.Warn("Run manager: cluster mode without a shared run store; runs are visible only on the node that accepted them")
 	}
@@ -6561,18 +6889,83 @@ func initializeRunManager(
 	}
 
 	logger.Info("Run manager initialized", "sqlite_path", cfg.Storage.SQLitePath)
-	return controllerrun.NewManager(store, executionQueue)
+	return controllerrun.NewManager(controllerrun.NewSealedRunStoreSQL(store, secrets, logger, compaction), executionQueue)
 }
 
-// initializeTagStore opens a SQLite-backed tag store at cfg.Storage.SQLitePath,
-// initializes its schema, and returns it. Returns nil (logging a warning) when
-// SQLitePath is empty or either open/Initialize fails — controller startup is
-// never blocked on tag store availability.
+// initializeTagStore returns the tag store of the controller.
+//
+// In cluster mode it is the store all nodes share, with the tags of this node's SQLite
+// file carried over into it. A failure to read or store them is an error: a node that starts without its tags
+// would deliver configurations without the roles they select.
+//
+// A single node uses the SQLite file at cfg.Storage.SQLitePath. It returns nil (logging a
+// warning) when SQLitePath is empty or either open or Initialize fails; controller startup
+// is not blocked on the tag store.
 func initializeTagStore(
 	ctx context.Context,
 	cfg *config.Config,
+	storageManager *interfaces.StorageManager,
 	logger logging.Logger,
-) *tagstore.Store {
+) (*tagstore.Store, error) {
+	if cfg.HA.IsClusterMode() {
+		return initializeSharedTagStore(ctx, cfg, storageManager, logger)
+	}
+	return initializeLocalTagStore(ctx, cfg, logger), nil
+}
+
+func initializeSharedTagStore(
+	ctx context.Context,
+	cfg *config.Config,
+	storageManager *interfaces.StorageManager,
+	logger logging.Logger,
+) (*tagstore.Store, error) {
+	shared := storageManager.GetStewardTagStore()
+	if shared == nil {
+		return nil, errors.New("cluster mode needs a storage provider with a shared steward tag store")
+	}
+	store := tagstore.NewShared(shared, logger)
+	if err := carryOverLocalTags(ctx, cfg, store, logger); err != nil {
+		return nil, err
+	}
+	logger.Info("Tag store initialized with the shared storage of the cluster")
+	return store, nil
+}
+
+// carryOverLocalTags carries the tags of the SQLite file of this node over into shared.
+// A node without such a file has nothing to carry over, and none is created.
+func carryOverLocalTags(ctx context.Context, cfg *config.Config, shared *tagstore.Store, logger logging.Logger) error {
+	if cfg.Storage == nil || cfg.Storage.SQLitePath == "" || sqlitefile.IsMemoryDSN(cfg.Storage.SQLitePath) {
+		return nil
+	}
+	// The errors name the file, never the configured DSN.
+	file := sqlitefile.FilePath(cfg.Storage.SQLitePath)
+	if _, err := os.Stat(file); errors.Is(err, fs.ErrNotExist) {
+		logger.Info("Tag store: this node has no local tag file to carry over", "file", logging.SanitizeLogValue(file))
+		return nil
+	} else if err != nil {
+		return fmt.Errorf("tag store: cannot read the local tag file %s: %w", file, err)
+	}
+	local, err := tagstore.NewFromDSN(cfg.Storage.SQLitePath, logger)
+	if err != nil {
+		// The outer error of NewFromDSN names the configured DSN; its cause does not.
+		return fmt.Errorf("tag store: cannot open the local tag file %s: %w", file, errors.Unwrap(err))
+	}
+	defer func() {
+		if err := local.Close(); err != nil {
+			logger.Warn("Tag store: failed to close the local tag file",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+	}()
+	if err := local.Initialize(ctx); err != nil {
+		return fmt.Errorf("tag store: cannot read the local tag file %s: %w", file, err)
+	}
+	if err := shared.CarryOverFrom(ctx, local); err != nil {
+		return fmt.Errorf("tag store: cannot carry over the tags of the local file %s: %w", file, err)
+	}
+	return nil
+}
+
+func initializeLocalTagStore(ctx context.Context, cfg *config.Config, logger logging.Logger) *tagstore.Store {
 	if cfg.Storage == nil || cfg.Storage.SQLitePath == "" {
 		logger.Warn("Tag store: SQLite path not configured, tag persistence disabled")
 		return nil
@@ -6582,16 +6975,19 @@ func initializeTagStore(
 	// initializeRunManager).
 	store, err := tagstore.NewFromDSN(cfg.Storage.SQLitePath, logger)
 	if err != nil {
-		logger.Warn("Tag store: failed to open SQLite, tag persistence disabled", "error", err)
+		logger.Warn("Tag store: failed to open SQLite, tag persistence disabled",
+			"error", logging.SanitizeLogValue(err.Error()))
 		return nil
 	}
 	if err := store.Initialize(ctx); err != nil {
-		logger.Warn("Tag store: failed to initialize schema, tag persistence disabled", "error", err)
+		logger.Warn("Tag store: failed to initialize schema, tag persistence disabled",
+			"error", logging.SanitizeLogValue(err.Error()))
 		_ = store.Close()
 		return nil
 	}
 
-	logger.Info("Tag store initialized with SQLite backend (Issue #2542)", "sqlite_path", cfg.Storage.SQLitePath)
+	logger.Info("Tag store initialized with SQLite backend (Issue #2542)",
+		"sqlite_path", logging.SanitizeLogValue(cfg.Storage.SQLitePath))
 	return store
 }
 
@@ -6731,46 +7127,75 @@ func entityGraphConfigInt(config map[string]interface{}, key string, defaultValu
 // full cluster. Single-node deployments are unaffected.
 //
 // Single-node fallback: opens a SQLite-backed store at cfg.Storage.SQLitePath so
-// sessions survive controller restarts. Falls back to an in-memory store (with a
+// sessions survive controller restarts. When the storage manager already opened the
+// business-store SQLite database (the OSS composite path, opened on
+// cfg.Storage.SQLitePath by openOSSStorageManager) and supplies a session-token
+// store on that handle, that store is used: no second open and schema
+// initialization of the same file (Issue #6672). The storage manager owns the
+// handle, so the caller must not close a store taken this way. Otherwise a store
+// is opened on SQLitePath. Falls back to an in-memory store (with a
 // warning) when SQLitePath is empty or the SQLite open fails — startup is never blocked
-// on session store availability.
+// on session store availability. storageManager may be nil. shared is true only
+// when the returned store is the storage manager's, which the caller must not close.
 func initializeSessionStore(
 	ctx context.Context,
 	cfg *config.Config,
+	storageManager *interfaces.StorageManager,
 	logger logging.Logger,
-) session.Store {
+) (session.Store, bool) {
 	_ = ctx // reserved for future use (consistent with initializeRunManager)
 
-	// Cluster mode: use the shared Postgres backend for cross-node session validation.
-	if cfg.HA.IsClusterMode() {
-		pgDSN := ""
-		if cfg.Storage != nil && cfg.Storage.Cluster != nil {
-			pgDSN = cfg.Storage.Cluster.PostgresDSN
-		}
-		if pgDSN != "" {
-			store, err := (&dbprovider.DatabaseProvider{}).CreateSessionTokenStore(map[string]interface{}{"dsn": pgDSN})
-			if err != nil {
-				logger.Warn("Session store: failed to open Postgres cluster store, falling back to SQLite/mem", "error", err)
-			} else {
-				logger.Info("Session store initialized with Postgres backend for cluster mode (Issue #2775)")
-				return store
-			}
-		}
+	if store := clusterSessionStore(cfg, logger); store != nil {
+		return store, false
 	}
 
 	if cfg.Storage == nil || cfg.Storage.SQLitePath == "" {
 		logger.Warn("Session store: SQLite path not configured, using in-memory store (sessions will not survive restart)")
-		return session.NewMemStore(session.DefaultConfig(), time.Now)
+		return session.NewMemStore(session.DefaultConfig(), time.Now), false
+	}
+
+	// Only the OSS composite manager built by openOSSStorageManager carries a
+	// session-token store, and it is opened on cfg.Storage.SQLitePath. Cluster and
+	// database managers never set one, so they fall through to the open below.
+	if managed := managerSessionStore(storageManager); managed != nil {
+		logger.Info("Session store shares the business SQLite database (Issue #6672)", "sqlite_path", cfg.Storage.SQLitePath)
+		return managed, true
 	}
 
 	store, err := (&sqliteprovider.SQLiteProvider{}).CreateSessionTokenStore(map[string]interface{}{"path": cfg.Storage.SQLitePath})
 	if err != nil {
 		logger.Warn("Session store: failed to open SQLite, falling back to in-memory store", "error", err)
-		return session.NewMemStore(session.DefaultConfig(), time.Now)
+		return session.NewMemStore(session.DefaultConfig(), time.Now), false
 	}
 
 	logger.Info("Session store initialized with SQLite backend (Issue #2774)", "sqlite_path", cfg.Storage.SQLitePath)
+	return store, false
+}
+
+// clusterSessionStore returns the shared Postgres session store in cluster
+// mode, for cross-node session validation (Issue #2775). It returns nil when
+// the controller is not in cluster mode, no Postgres DSN is configured, or the
+// open fails (logged), so the caller falls back to SQLite or memory.
+func clusterSessionStore(cfg *config.Config, logger logging.Logger) session.Store {
+	if !cfg.HA.IsClusterMode() || cfg.Storage == nil || cfg.Storage.Cluster == nil || cfg.Storage.Cluster.PostgresDSN == "" {
+		return nil
+	}
+	store, err := (&dbprovider.DatabaseProvider{}).CreateSessionTokenStore(map[string]interface{}{"dsn": cfg.Storage.Cluster.PostgresDSN})
+	if err != nil {
+		logger.Warn("Session store: failed to open Postgres cluster store, falling back to SQLite/mem", "error", err)
+		return nil
+	}
+	logger.Info("Session store initialized with Postgres backend for cluster mode (Issue #2775)")
 	return store
+}
+
+// managerSessionStore returns the storage manager's session-token store, or nil
+// when there is no manager or it carries none.
+func managerSessionStore(storageManager *interfaces.StorageManager) session.Store {
+	if storageManager == nil {
+		return nil
+	}
+	return storageManager.GetSessionTokenStore()
 }
 
 // seedFleetCascadeTestData seeds the tenant hierarchy and MSP-level parent policy
@@ -6780,9 +7205,14 @@ func initializeSessionStore(
 //	fleet-root (parent)
 //	  fleet-root/fleet-child-a (steward-1 tenant)
 //	  fleet-root/fleet-child-b (steward-2 tenant)
+//	  test-tenant-integration (tenant of the integration tokens and region API keys)
+//
+// The permission gate resolves the tenant of the caller and refuses the request with
+// 503 when no record of it exists, so the integration tenant needs one. It has a
+// parent because a second tenant without one leaves the deployment with no root.
 //
 // Stores an MSP-level policy under fleet-root/msp-policies/global so the
-// InheritanceResolver delivers it to stewards in both child tenants via cascade.
+// InheritanceResolver delivers it to stewards in every child tenant via cascade.
 // Errors are logged as warnings (idempotent — tolerated on controller restart).
 func seedFleetCascadeTestData(ctx context.Context, sm *interfaces.StorageManager, logger logging.Logger) {
 	ts := sm.GetTenantStore()
@@ -6792,6 +7222,7 @@ func seedFleetCascadeTestData(ctx context.Context, sm *interfaces.StorageManager
 		{ID: "fleet-root", Name: "Fleet Root", Status: business.TenantStatusActive},
 		{ID: "fleet-root/fleet-child-a", Name: "Fleet Child A", ParentID: "fleet-root", Status: business.TenantStatusActive},
 		{ID: "fleet-root/fleet-child-b", Name: "Fleet Child B", ParentID: "fleet-root", Status: business.TenantStatusActive},
+		{ID: "test-tenant-integration", Name: "Integration Test Tenant", ParentID: "fleet-root", Status: business.TenantStatusActive},
 	}
 	for i := range tenants {
 		if err := ts.CreateTenant(ctx, &tenants[i]); err != nil {
@@ -6910,7 +7341,7 @@ func (a *serverBatchjobFleetQuery) Lookup(_ context.Context, ids []string) ([]ba
 	metas := make([]batchjob.StewardMeta, 0, len(ids))
 	for _, sd := range (&serverFleetStewardProvider{svc: a.svc}).GetAllStewards() {
 		if _, ok := want[sd.ID]; ok {
-			metas = append(metas, batchjob.StewardMeta{ID: sd.ID, DNAAttributes: sd.DNAAttributes})
+			metas = append(metas, batchjob.StewardMeta{ID: sd.ID, DNAAttributes: sd.DNAAttributes, DNAUnread: sd.DNAUnread})
 		}
 	}
 	return metas, nil
@@ -6949,6 +7380,8 @@ func (p *serverFleetStewardProvider) GetAllStewards() []controllerFleet.StewardD
 			DNAAttributes: attrs,
 			DNAFragments:  frags,
 			Hidden:        info.Hidden,
+			DNAUnread:     info.DNAUnread(),
+			TagsUnread:    info.TagsUnread(),
 		})
 	}
 	return result
@@ -7164,26 +7597,40 @@ func (s *Server) wirePullHandlers(composite *compositeTransportServer, tenantQue
 	}
 	// Issue #5555: IssueInitialCredential is a unary RPC so a password never
 	// passes through the steward offline queue (which persists to disk). It is
-	// wired only with a certificate manager: without one the unary revocation
-	// interceptor is not installed, and a revoked steward must never be able
-	// to collect a plaintext initial password.
+	// wired only with a certificate manager: without one the unary interceptor
+	// does not check the certificate serial, and a revoked steward must never
+	// be able to collect a plaintext initial password.
 	if s.certManager != nil && s.credentialService != nil && s.configService != nil && s.controllerService != nil {
 		composite.SetCredentialHandler(controllerTransport.NewCredentialHandler(
 			s.credentialService, s.configService, s.controllerService, s.logger).WithLockdown(s.lockdown))
 	}
 }
 
-// revocationServerOptions returns the unary and stream revocation interceptors of
-// the steward gRPC server, or none when there is no certificate manager.
-func (s *Server) revocationServerOptions() []grpc.ServerOption {
-	if s.certManager == nil {
-		s.logger.Warn("no certificate manager; steward unary and stream revocation checks are not installed, IssueInitialCredential is disabled")
-		return nil
+// stewardCallGate returns the admission check for steward calls. The steward's status is
+// always checked, with the admission function of the control channel; the certificate
+// serial only with a certificate manager.
+func (s *Server) stewardCallGate() *stewardCallGate {
+	gate := &stewardCallGate{
+		approval: grpcCP.NewStewardStoreApprovalChecker(s.storageManager.GetStewardStore()),
+		logger:   s.logger,
 	}
+	if s.certManager != nil {
+		gate.revocation = s.certManager
+	} else {
+		s.logger.Warn("no certificate manager; the certificate revocation check of steward calls is not installed, IssueInitialCredential is disabled")
+	}
+	return gate
+}
+
+// stewardCallServerOptions returns the unary and stream interceptors of the steward
+// gRPC server that admit a steward's calls.
+func (s *Server) stewardCallServerOptions() []grpc.ServerOption {
+	gate := s.stewardCallGate()
+	s.callGate = gate
 	return []grpc.ServerOption{
-		grpc.ChainUnaryInterceptor(newUnaryRevocationInterceptor(s.certManager, s.logger)),
+		grpc.ChainUnaryInterceptor(newUnaryRevocationInterceptor(gate)),
 		grpc.ChainStreamInterceptor(
-			newStreamRevocationInterceptor(s.certManager, s.logger, s.streamRevocationRecheckInterval, s.revokedPeerObserver())),
+			newStreamRevocationInterceptor(gate, s.streamRevocationRecheckInterval, s.revokedPeerObserver())),
 	}
 }
 

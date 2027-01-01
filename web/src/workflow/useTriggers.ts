@@ -5,9 +5,12 @@
  * Trigger ownership requests and wording (Issue #6490).
  *
  * Every trigger has an owner (the person who set it up) and a pinned published
- * workflow version. The controller checks both each time the trigger fires and
- * stops a trigger whose owner was disabled or deleted. A trigger created before
- * that change has neither and does not fire until a person claims it.
+ * workflow version. The controller checks both each time the trigger fires. A
+ * change to the owner's access (disabled, a permission or role removed) does not
+ * stop the trigger; a revocation of what the owner set up does, and so does the
+ * deletion of an owner who cannot be shown not to have been root-bound. A trigger
+ * created before owners were recorded has neither and does not fire until a person
+ * claims it.
  *
  *   POST /api/v1/triggers                 create (workflow_version required)  → saveTrigger(null, ...)
  *   PUT  /api/v1/triggers/{id}            update (owner only; else 409)        → saveTrigger(id, ...)
@@ -57,13 +60,19 @@ export function triggerReasonSentence(code: string): string {
     case 'TRIGGER_REVOKED':
       return 'This trigger was revoked with its owner’s access. A person must claim it to resume it; it cannot be enabled.'
     case 'owner_lost_access':
-      return 'The owner no longer has the permission to run this workflow.'
+      return 'The owner is an account of the root tenant and may not run in the tenant now: it needs an active access crossing there.'
     case 'version_not_found':
       return 'That workflow version is not stored in this tenant.'
     case 'version_not_verified':
-      return 'The pinned version was changed after it was pinned, or is no longer published. Pin a published version again.'
+      return 'The pinned version, or a workflow it calls at the version its publication binds, was changed or is no longer published, or the workflows it calls nest deeper than 8, call each other in a cycle or bind more than 64 versions in all. Publish it again and pin a published version.'
+    case 'calls_other_workflows':
+      return 'The pinned version calls other workflows its publication does not bind. A run calls each workflow at the version its publication binds: publish it again to bind the workflows it calls.'
     case 'start_failed':
       return 'The run could not be started.'
+    case 'step_not_permitted':
+      return 'The pinned version’s permission list does not allow one of its steps.'
+    case 'step_permissions_unavailable':
+      return 'The pinned version’s permission list could not be read, so nothing ran.'
     case 'run_now_not_permitted':
       return 'You are not this trigger’s owner and may not run its workflow (workflow:execute) in a tenant it runs in.'
     case 'authorization_unavailable':
@@ -103,7 +112,7 @@ export function triggerReasonSentence(code: string): string {
     case 'grant_unavailable':
       return 'This grant cannot be used here. It may be revoked or expired, out of reach, or you may not be allowed to bind triggers to it.'
     case 'version_not_approved':
-      return 'Under an automation grant the pinned version must be approved for automation. Approve it first, or run as the owner.'
+      return 'Under an automation grant the pinned version must be approved for automation. Get it approved for automation first, or run as the owner.'
     // Fire-time: runs across tenants and grant runs
     case 'tenant_unavailable':
       return 'The tenant is not available to the trigger any more, so it was left out.'
@@ -122,7 +131,7 @@ export function triggerReasonSentence(code: string): string {
     case 'event_tenant_outside_scope':
       return 'The event came from a tenant the trigger does not run in, so nothing was started.'
     case 'grant_run_refused':
-      return 'The grant run was refused: a grant run can only read and run pre-approved content.'
+      return 'The automation grant refused the run, for example because it has too many open runs.'
     default:
       return code
   }
@@ -147,7 +156,11 @@ export function triggerErrorMessage(info: ApiErrorInfo, fallback: string): strin
     const reason = at >= 0 ? info.message.slice(at + 2).trim() : ''
     if (reason !== '') return `${triggerReasonSentence(info.code)} ${reason}`
   }
-  if (info.code !== '' && triggerReasonSentence(info.code) !== info.code) return triggerReasonSentence(info.code)
+  if (info.code !== '' && triggerReasonSentence(info.code) !== info.code) {
+    // A refused pinned version: the controller says why and what to publish first.
+    const why = info.publication !== undefined && !info.publication.verifies ? (info.publication.message ?? '') : ''
+    return why !== '' ? `${triggerReasonSentence(info.code)} ${why}` : triggerReasonSentence(info.code)
+  }
   if (info.status === 401) return sessionEndedSentence
   return info.message !== '' ? info.message : fallback
 }

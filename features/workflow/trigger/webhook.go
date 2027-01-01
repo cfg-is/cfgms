@@ -684,13 +684,7 @@ func checkJSONType(value interface{}, schemaType string) error {
 			return fmt.Errorf("expected type number, got %T", value)
 		}
 	case "integer":
-		f, ok := value.(float64)
-		if !ok {
-			return fmt.Errorf("expected type integer, got %T", value)
-		}
-		if f != float64(int64(f)) {
-			return fmt.Errorf("expected integer value, got %v", f)
-		}
+		return checkJSONInteger(value)
 	case "boolean":
 		if _, ok := value.(bool); !ok {
 			return fmt.Errorf("expected type boolean, got %T", value)
@@ -699,6 +693,19 @@ func checkJSONType(value interface{}, schemaType string) error {
 		if value != nil {
 			return fmt.Errorf("expected null, got %T", value)
 		}
+	}
+	return nil
+}
+
+// checkJSONInteger verifies that a JSON value is a whole number. The error does not name
+// the value.
+func checkJSONInteger(value interface{}) error {
+	f, ok := value.(float64)
+	if !ok {
+		return fmt.Errorf("expected type integer, got %T", value)
+	}
+	if f != float64(int64(f)) {
+		return errors.New("expected type integer, got a number that is none")
 	}
 	return nil
 }

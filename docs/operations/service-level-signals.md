@@ -38,6 +38,8 @@ signal carries a tenant, steward, command or path identifier.
 | `cfgms_command_send_total` | counter | `command_type`, `outcome` | — | Commands handed to the control plane, by command type and send outcome. |
 | `cfgms_config_apply_failed_total` | counter | — | — | Config push deliveries the steward reported as failed to apply. |
 | `cfgms_config_convergence_seconds` | histogram | — | 0.1, 0.5, 1, 2, 5, 10, 30, 60, 120, 300, 600, 1800, 3600 | Seconds from a config push delivery row being issued to the steward reporting its command completed. |
+| `cfgms_dna_history_removed_records_total` | counter | — | — | Historical DNA records this controller node removed because they were over the age or count limit. |
+| `cfgms_dna_history_sweep_failures_total` | counter | — | — | DNA history sweeps on this controller node with a fault, on one or more devices or while listing them. |
 | `cfgms_has_leadership` | gauge | — | — | 1 when this controller holds cluster leadership (lease-backed), 0 otherwise. |
 | `cfgms_leadership_changes_total` | counter | — | — | Leadership changes observed on this controller at the sampler interval; a change that reverts within one interval is not counted. |
 | `cfgms_osquery_queries_total` | counter | `outcome` | — | Live fleet osquery requests that reached dispatch, by outcome: ok (every steward answered), partial (some) or failed (none). |
@@ -65,7 +67,7 @@ A histogram is exported as `<name>_bucket` (with an `le` label, cumulative, plus
 | `outcome` | `cfgms_command_completion_seconds` | `completed`, `failed`, `timeout` |
 | `outcome` | `cfgms_osquery_queries_total` | `ok`, `partial`, `failed` |
 | `result` | `cfgms_osquery_steward_results_total` | `steward_ok`, `steward_failed` |
-| `route_class` | `cfgms_api_requests_total`, `cfgms_api_request_duration_seconds` | `accounts`, `alerts`, `api-keys`, `audit`, `automation`, `billing`, `cases`, `certificates`, `cli-login`, `cli-presence`, `cluster`, `clusters`, `commands`, `compliance`, `config`, `configs`, `credential-renewal`, `credential-requests`, `deleted-accounts`, `directory`, `enrolment-tokens`, `entities`, `fleet`, `ha`, `health`, `hyperv`, `installer`, `jobs`, `launcher-rollout`, `modules`, `monitoring`, `notifications`, `operator-payload`, `osquery`, `public`, `rbac`, `ready`, `register`, `registration`, `reports`, `rollback`, `roles`, `rollout`, `rollout-credentials`, `rollout-settings`, `runs`, `scripts`, `sessions`, `signing-credential`, `software-authenticator`, `stewards`, `tenant-crossings`, `tenants`, `terminal`, `triggers`, `web`, `webauthn`, `webhooks`, `workflows`, `static`, `other`. The first segment after `/api/v1` of the matched route when it is in this set (every value but `static` and `other`), `static` for the web application fallback route, and `other` for every route outside the set, an unmatched path and a method mismatch |
+| `route_class` | `cfgms_api_requests_total`, `cfgms_api_request_duration_seconds` | `accounts`, `alerts`, `api-keys`, `audit`, `automation`, `billing`, `cases`, `certificates`, `cli-login`, `cli-presence`, `cluster`, `clusters`, `commands`, `compliance`, `config`, `configs`, `credential-renewal`, `credential-requests`, `deleted-accounts`, `directory`, `enrolment-tokens`, `entities`, `fleet`, `ha`, `health`, `hyperv`, `installer`, `jobs`, `launcher-rollout`, `modules`, `monitoring`, `notifications`, `operator-payload`, `osquery`, `public`, `query`, `rbac`, `ready`, `register`, `registration`, `reports`, `rollback`, `roles`, `rollout`, `rollout-credentials`, `rollout-settings`, `runs`, `scripts`, `sessions`, `signing-credential`, `software-authenticator`, `stewards`, `tenant-crossings`, `tenants`, `terminal`, `triggers`, `web`, `webauthn`, `webhooks`, `workflows`, `static`, `other`. The first segment after `/api/v1` of the matched route when it is in this set (every value but `static` and `other`), `static` for the web application fallback route, and `other` for every route outside the set, an unmatched path and a method mismatch |
 | `status_class` | `cfgms_api_requests_total`, `cfgms_api_request_duration_seconds` | `2xx`, `3xx`, `4xx`, `5xx` |
 | `revision` | `cfgms_build_info` | A hex commit id, optionally suffixed `-dirty`, or `unknown`; any other build value is exported as `unknown` |
 | `version` | `cfgms_build_info` | The controller version string |
@@ -98,7 +100,9 @@ these names.
 | `cfgms_heap_bytes` | gauge |
 
 A storage series the configured provider does not instrument is omitted rather
-than reported as zero. Before the collector's first snapshot only the registered
+than reported as zero. `cfgms_memory_percent` and `cfgms_memory_bytes` are
+omitted when the controller cannot read host memory statistics (as under the
+shipped service unit). Before the collector's first snapshot only the registered
 signals are rendered.
 
 ## Limits
@@ -112,12 +116,20 @@ signals are rendered.
   `cfgms_leadership_changes_total` see leadership only at those ticks, so a
   change that reverts inside one interval is not counted. The storage probe
   runs once per tick, with a 5 second deadline per probe; a probe still running
-  at the next tick is recorded as a failure. The heartbeat-fresh gauge and the
-  transport counters are also refreshed on these ticks.
+  at the next tick is recorded as a failure. The heartbeat-fresh gauge, the
+  transport counters and the DNA history counters are also refreshed on these
+  ticks.
 - **Absent is not zero.** A signal whose backing component is missing is not
   registered: no heartbeat service means no `cfgms_stewards_heartbeat_fresh`, no
   control plane means no `cfgms_transport_*_total`, no command publisher means
-  no `cfgms_command_*`, and no controller service means no `cfgms_storage_*`.
+  no `cfgms_command_*`, no controller service means no `cfgms_storage_*`, and
+  no DNA storage means no `cfgms_dna_history_*`.
+- **DNA history counters count on the node that removes.** In a cluster only
+  the node that holds the maintenance lease sweeps, so the counters of the other
+  nodes do not move. On SQLite the removed records include those that go after a
+  store. That a node loses the lease or stops during a sweep does not by itself
+  count as a failure. See
+  [DNA History Retention](../architecture/controller-operating-model.md#dna-history-retention).
 - **Command signals cover every command, on the node that delivers it.**
   `cfgms_command_send_total` and `cfgms_command_completion_seconds` count every
   command a controller node hands to a steward, whichever component sent it,
@@ -199,7 +211,8 @@ signals are rendered.
   `cfgms_osquery_*` instruments register the first time the controller
   dispatches a live fleet osquery request, so a controller that has dispatched
   none exports no `cfgms_osquery_*` series. A request rejected before dispatch
-  records nothing. No catalog identifier, query text or steward identifier is a
+  records nothing. A steward that returned only a part of its rows counts as
+  `steward_ok`. No catalog identifier, query text or steward identifier is a
   label value.
 - **Tenant-scoped rollouts write a marker as well as an audit event.** A rollout
   scoped to a tenant writes its audit event under the owning tenant and a

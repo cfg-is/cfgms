@@ -22,6 +22,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	sdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 )
 
@@ -421,6 +422,91 @@ func TestHandleClusterReconciliation_DeadOwner(t *testing.T) {
 	require.Len(t, resp.Data.Alerts, 1, "one warning alert for a dead owner")
 	assert.Equal(t, health.SeverityWarning, resp.Data.Alerts[0].Severity)
 	assert.Equal(t, "cluster_role_dead_owner", resp.Data.Alerts[0].MetricName)
+}
+
+// reconciledStatus returns the reconciliation status of the only declared resource of
+// cluster cfg-lab in tenantID.
+func reconciledStatus(t *testing.T, server *Server, tenantID string) clusterregistry.ResourceStatus {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/clusters/cfg-lab/reconciliation", nil)
+	req = withVars(req, map[string]string{"name": "cfg-lab"})
+	req = withClusterTenant(req, tenantID)
+	rec := httptest.NewRecorder()
+	server.handleClusterReconciliation(rec, req)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var resp struct {
+		Data ClusterReconciliationResponse `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&resp))
+	require.Len(t, resp.Data.Resources, 1)
+	return resp.Data.Resources[0].Status
+}
+
+// TestHandleClusterReconciliation_OwnerServedByAPeer: the owner's heartbeats reach a peer
+// node, so its record decides here. The record is up to the write interval behind, which
+// does not make a live owner dead; a lost owner is dead at once.
+func TestHandleClusterReconciliation_OwnerServedByAPeer(t *testing.T) {
+	p := newPeerServedSteward(t, true)
+	hostFacts, err := sdna.NewFragment("host:os", "gatherer", sdna.MapState{"hostname": "CFG-70-02"})
+	require.NoError(t, err)
+	require.True(t, p.server.controllerService.SetStewardDNA(p.id, &commonpb.DNA{
+		Id: p.id, Fragments: []*commonpb.Fragment{clusterFragment(t, "cfg-lab", map[string]string{"vm1": "CFG-70-02"}), hostFacts},
+	}))
+	seedClusterPoliciesConfig(t, p.server, "msp-a", "cfg-lab", "vm1")
+
+	for _, c := range []struct {
+		age  time.Duration
+		want clusterregistry.ResourceStatus
+	}{
+		{20 * time.Second, clusterregistry.StatusPresentLiveOwner},
+		{75 * time.Second, clusterregistry.StatusPresentLiveOwner},
+		{100 * time.Second, clusterregistry.StatusOrphanDeadOwner},
+	} {
+		p.recordHeartbeatAge(t, c.age)
+		assert.Equal(t, c.want, reconciledStatus(t, p.server, "msp-a"), "record heartbeat %s old", c.age)
+	}
+
+	p.recordHeartbeatAge(t, 65*time.Second)
+	require.Equal(t, clusterregistry.StatusPresentLiveOwner, reconciledStatus(t, p.server, "msp-a"))
+	moved, err := p.store.TransitionStewardStatus(context.Background(), p.id, business.StewardStatusLost, business.StewardStatusActive)
+	require.NoError(t, err)
+	require.True(t, moved)
+	assert.Equal(t, clusterregistry.StatusOrphanDeadOwner, reconciledStatus(t, p.server, "msp-a"), "lost owner")
+}
+
+// TestOwnerLiveness_AfterRestart: a node that served a steward and restarted has only the
+// record's heartbeat, so the write interval is allowed for although no peer exists.
+func TestOwnerLiveness_AfterRestart(t *testing.T) {
+	p := newPeerServedSteward(t, false)
+	before := service.NewControllerService(logging.NewNoopLogger())
+	before.SetStewardStore(p.store)
+	require.NoError(t, before.RegisterSteward(p.id, "msp-a", "addr", "active"))
+	require.True(t, before.RecordHeartbeat(p.id, "v1.0", time.Now()))
+
+	for age, want := range map[time.Duration]bool{75 * time.Second: true, 100 * time.Second: false} {
+		p.recordHeartbeatAge(t, age)
+		after := service.NewControllerService(logging.NewNoopLogger())
+		after.SetStewardStore(p.store)
+		require.NoError(t, after.LoadFromStorage(context.Background()))
+		stewards, _ := indexStewards(after.ListFleetStewards(ctxkeys.WithSystem(context.Background())))
+		require.Len(t, stewards, 1)
+		require.Equal(t, "active", stewards[0].Status)
+		assert.Equal(t, want, ownerLivenessChecker(stewards, nil)(p.id), "record heartbeat %s old", age)
+	}
+}
+
+// TestHandleClusterReconciliation_OwnerServedHere: a heartbeat time this node received
+// itself gets no allowance over DeadOwnerStaleThreshold.
+func TestHandleClusterReconciliation_OwnerServedHere(t *testing.T) {
+	server := setupTestServer(t)
+	seedClusterSteward(t, server, "steward-a", "default",
+		map[string]string{"hostname": "CFG-70-02"},
+		clusterFragment(t, "cfg-lab", map[string]string{"vm1": "CFG-70-02"}))
+	seedClusterPoliciesConfig(t, server, "default", "cfg-lab", "vm1")
+
+	require.True(t, server.controllerService.RecordHeartbeat("steward-a", "", time.Now().Add(-75*time.Second)))
+
+	assert.Equal(t, clusterregistry.StatusOrphanDeadOwner, reconciledStatus(t, server, "default"))
 }
 
 // TestHandleClusterReconciliation_SplitBrain is the required AC test:

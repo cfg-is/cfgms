@@ -213,6 +213,38 @@ func TestStewardDecommissionSelector_SingleMatch_NoConfirmNeeded(t *testing.T) {
 	assert.Contains(t, output, "decommissioned")
 }
 
+// ---- a refusal while the controller accepts no changes ----------------------
+
+// The text of a 503 names its cause: the controller's own words for CHANGES_PAUSED, and the
+// fleet store for every other one.
+func TestStewardDecommissionSelector_ServiceUnavailable_NamesTheCause(t *testing.T) {
+	const paused = "The controller is not accepting changes at the moment"
+	const noStore = "fleet store unavailable; retry later"
+	for _, tc := range []struct {
+		name, code, message, want, not string
+	}{
+		{"changes paused", "CHANGES_PAUSED", paused, paused, noStore},
+		{"no fleet store", "SERVICE_UNAVAILABLE", "Fleet storage not available", noStore, paused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stewards := []StewardInfo{{ID: "s1", DNA: &StewardInfoDNA{Hostname: "host-a"}}}
+			srv := newDecommissionMultiServer(t, stewards, func(_ string) (int, interface{}) {
+				return http.StatusServiceUnavailable, map[string]interface{}{
+					"error": map[string]string{"code": tc.code, "message": tc.message},
+				}
+			})
+			t.Cleanup(srv.Close)
+			setStewardDecommissionFlags(t, srv.URL, false, false)
+
+			err := runStewardDecommission(stewardDecommissionCmd, []string{"s1"})
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+			assert.NotContains(t, err.Error(), tc.not)
+		})
+	}
+}
+
 // ---- --json flag registered -------------------------------------------------
 
 func TestStewardDecommissionCmd_JSONFlagRegistered(t *testing.T) {

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 	"github.com/cfgis/cfgms/pkg/atomicfile"
 )
 
@@ -45,7 +46,7 @@ const (
 
 // ErrUntrustedDir is returned when a launcher directory could be changed by
 // an account other than the one the guard runs as; the guard then does nothing.
-var ErrUntrustedDir = errors.New("launcherupdate: launcher directory is not trusted")
+var ErrUntrustedDir = detachedjob.ErrUntrustedDir
 
 // ErrGuardCannotRetry marks a guard failure that running the guard again at
 // once would only repeat: pending.json cannot be read, the launcher
@@ -70,7 +71,7 @@ func GuardExitStatus(err error) int { return guardExitStatus(runtime.GOOS, err) 
 // GuardExitCannotRetry for an error carrying ErrGuardCannotRetry, 1 otherwise.
 // On darwin an error carrying ErrGuardCannotRetry exits 0: launchd has no
 // RestartPreventExitStatus and restarts the guard job on any unsuccessful
-// exit (guardPlist), so only a successful exit keeps it from restarting in a
+// exit (detachedjob.Job.Plist), so only a successful exit keeps it from restarting in a
 // loop; the registration stays for the next boot.
 func guardExitStatus(goos string, err error) int {
 	switch {

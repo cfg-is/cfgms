@@ -33,7 +33,8 @@ var stewardUpgradeCmd = &cobra.Command{
 	Short: "Upgrade steward binary on matching hosts",
 	Long: `Dispatch a steward binary upgrade to all stewards matching the selector.
 
-The selector identifies which stewards receive the upgrade command. The upgrade
+The selector identifies which stewards receive the upgrade command; a
+deregistered or revoked one never does. The upgrade
 is dispatched asynchronously by default; use --wait to block until completion.
 
 A selector that matches more than one steward requires --yes (or interactive
@@ -92,13 +93,23 @@ Examples:
 var stewardUpgradeRollbackCmd = &cobra.Command{
 	Use:   "rollback",
 	Short: "Roll back a dispatched upgrade",
-	Long: `Roll back a steward upgrade to a prior version.
+	Long: `Dispatch the steward of an upgrade back to the version it ran before that upgrade.
 
-Requires --upgrade-id to identify the specific upgrade record. Use --to-version
-to specify the rollback target version (optional when --upgrade-id is provided).
+Requires --upgrade-id to identify the upgrade record. Without --to-version the
+target is the version the steward reported running when that upgrade was
+dispatched. When the record holds no such version (for example because the
+steward had not reported one), or the same version that the upgrade dispatched,
+the request is refused and --to-version must name the target.
+
+The target binary must be published and approved. The command prints the ID and
+status of the new upgrade record it creates.
+
+By default a steward refuses a target that is not newer than the version it
+runs. This command does not change that, so it does not by itself bring a
+steward back to an older version.
 
 Examples:
-  # Roll back a specific upgrade
+  # Roll back to the version the steward ran before the upgrade
   cfg steward upgrade rollback --upgrade-id abc123-upgrade-id
 
   # Roll back to a specific version
@@ -122,7 +133,7 @@ func runStewardUpgrade(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to create API client: %w", err)
 	}
 
-	matches, err := resolveOrFailFast(context.Background(), client, selector)
+	matches, err := resolveActionTargets(context.Background(), client, selector)
 	if err != nil {
 		return err
 	}
@@ -201,12 +212,8 @@ func runStewardUpgradeStatus(_ *cobra.Command, args []string) error {
 }
 
 func runStewardUpgradeRollback(_ *cobra.Command, _ []string) error {
-	if stewardUpgradeID == "" && stewardUpgradeToVersion == "" {
-		return fmt.Errorf("rollback requires --upgrade-id or --to-version")
-	}
-
 	if stewardUpgradeID == "" {
-		return fmt.Errorf("rollback requires --upgrade-id; --to-version may only be combined with --upgrade-id to specify a target version")
+		return fmt.Errorf("rollback requires --upgrade-id; --to-version only names the target version")
 	}
 
 	client, err := getStewardClient()
@@ -215,7 +222,7 @@ func runStewardUpgradeRollback(_ *cobra.Command, _ []string) error {
 	}
 
 	req := &APIRollbackRequest{
-		ToVersion: stewardUpgradeToVersion,
+		Version: stewardUpgradeToVersion,
 	}
 
 	result, err := client.RollbackUpgrade(context.Background(), stewardUpgradeID, req)
@@ -223,24 +230,9 @@ func runStewardUpgradeRollback(_ *cobra.Command, _ []string) error {
 		return err
 	}
 
-	if len(result.Stewards) == 0 {
-		fmt.Println("No stewards in rollback result.")
-		return nil
-	}
-
-	w := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
-	if _, err := fmt.Fprintln(w, "DEVICE\tSTATUS"); err != nil {
-		return err
-	}
-	if _, err := fmt.Fprintln(w, "------\t------"); err != nil {
-		return err
-	}
-	for _, s := range result.Stewards {
-		if _, err := fmt.Fprintf(w, "%s\t%s\n", s.Device, s.Status); err != nil {
-			return err
-		}
-	}
-	return w.Flush()
+	fmt.Printf("Upgrade id: %s\n", result.UpgradeID)
+	fmt.Printf("Status: %s\n", result.Status)
+	return nil
 }
 
 // ---------------------------------------------------------------------------

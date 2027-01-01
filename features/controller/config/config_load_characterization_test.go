@@ -5,11 +5,14 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // Characterization tests for LoadWithPath (Issue #5820). They pin the current
@@ -23,7 +26,7 @@ var configloadCharEnvVars = []string{
 	"CFGMS_CERT_RENEWAL_THRESHOLD_DAYS", "CFGMS_CERT_SERVER_VALIDITY_DAYS",
 	"CFGMS_CERT_CLIENT_VALIDITY_DAYS", "CFGMS_CERT_SERVER_COMMON_NAME",
 	"CFGMS_CERT_SERVER_ORGANIZATION", "CFGMS_CERT_ARCHITECTURE", "CFGMS_CERT_SIGNING_VALIDITY_DAYS",
-	"CFGMS_CERT_PUBLIC_API_SOURCE", "CFGMS_CERT_PUBLIC_API_CERT_PATH", "CFGMS_CERT_PUBLIC_API_KEY_PATH",
+	"CFGMS_CERT_PUBLIC_API_SOURCE",
 	"CFGMS_STORAGE_PROVIDER", "CFGMS_STORAGE_DATABASE_HOST", "CFGMS_DB_HOST",
 	"CFGMS_STORAGE_DATABASE_PORT", "CFGMS_DB_PORT", "CFGMS_STORAGE_DATABASE_NAME", "CFGMS_DB_NAME",
 	"CFGMS_STORAGE_DATABASE_USER", "CFGMS_DB_USER", "CFGMS_STORAGE_DATABASE_PASSWORD", "CFGMS_DB_PASSWORD",
@@ -35,15 +38,24 @@ var configloadCharEnvVars = []string{
 	"CFGMS_HTTP_LISTEN_ADDR", "CFGMS_REGISTRATION_WORKFLOW", "CFGMS_HA_MODE",
 	"CFGMS_STORAGE_CLUSTER_POSTGRES_DSN", "CFGMS_STORAGE_CLUSTER_SESSION_HMAC_KEY", "CFGMS_AUDIT_SINK",
 	"CFGMS_CLUSTER_CA_VAULT_ADDRESS", "CFGMS_CLUSTER_CA_VAULT_KEY_PATH", "CFGMS_CONTROLLER_CONFIG",
+	"CFGMS_SESSION_KEY_ALGORITHMS",
 }
 
-// configloadCharLoad clears every override variable, applies env, writes yaml
+// configloadCharUnsetEnv unsets every override variable for the test. A blank value
+// would not do: for CFGMS_SESSION_KEY_ALGORITHMS it counts as set and is refused.
+func configloadCharUnsetEnv(t *testing.T) {
+	t.Helper()
+	for _, k := range configloadCharEnvVars {
+		t.Setenv(k, "") // restores the caller's value when the test ends
+		require.NoError(t, os.Unsetenv(k))
+	}
+}
+
+// configloadCharLoad unsets every override variable, applies env, writes yaml
 // under t.TempDir() and loads it.
 func configloadCharLoad(t *testing.T, yamlText string, env map[string]string) (*Config, error) {
 	t.Helper()
-	for _, k := range configloadCharEnvVars {
-		t.Setenv(k, "")
-	}
+	configloadCharUnsetEnv(t)
 	for k, v := range env {
 		t.Setenv(k, v)
 	}
@@ -82,14 +94,9 @@ func TestConfigloadChar_EnvOverrides(t *testing.T) {
 		{"server cn", map[string]string{"CFGMS_CERT_SERVER_COMMON_NAME": "cn-a"}, func(t *testing.T, c *Config) { assert.Equal(t, "cn-a", c.Certificate.Server.CommonName) }},
 		{"server org", map[string]string{"CFGMS_CERT_SERVER_ORGANIZATION": "org-a"}, func(t *testing.T, c *Config) { assert.Equal(t, "org-a", c.Certificate.Server.Organization) }},
 		{"cert architecture", map[string]string{"CFGMS_CERT_ARCHITECTURE": "unified"}, func(t *testing.T, c *Config) { assert.Equal(t, "unified", c.Certificate.Architecture) }},
-		{"public api source", map[string]string{"CFGMS_CERT_PUBLIC_API_SOURCE": "file"}, func(t *testing.T, c *Config) {
+		{"public api source", map[string]string{"CFGMS_CERT_PUBLIC_API_SOURCE": "internal"}, func(t *testing.T, c *Config) {
 			require.NotNil(t, c.Certificate.PublicAPI)
-			assert.Equal(t, "file", c.Certificate.PublicAPI.Source)
-		}},
-		{"public api cert and key", map[string]string{"CFGMS_CERT_PUBLIC_API_CERT_PATH": "/p/c.pem", "CFGMS_CERT_PUBLIC_API_KEY_PATH": "/p/k.pem"}, func(t *testing.T, c *Config) {
-			require.NotNil(t, c.Certificate.PublicAPI)
-			assert.Equal(t, "/p/c.pem", c.Certificate.PublicAPI.CertPath)
-			assert.Equal(t, "/p/k.pem", c.Certificate.PublicAPI.KeyPath)
+			assert.Equal(t, "internal", c.Certificate.PublicAPI.Source)
 		}},
 		{"database primary vars", map[string]string{
 			"CFGMS_STORAGE_PROVIDER": "database", "CFGMS_STORAGE_DATABASE_HOST": "h1", "CFGMS_STORAGE_DATABASE_PORT": "5433",
@@ -226,9 +233,7 @@ func TestConfigloadChar_StageOrderAndErrors(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to parse config file")
 	})
 	t.Run("relative cert_path anchored to config dir", func(t *testing.T) {
-		for _, k := range configloadCharEnvVars {
-			t.Setenv(k, "")
-		}
+		configloadCharUnsetEnv(t)
 		dir := t.TempDir()
 		path := filepath.Join(dir, "controller.cfg")
 		require.NoError(t, os.WriteFile(path, []byte("cert_path: certs\n"), 0600))
@@ -297,9 +302,7 @@ func TestConfigloadChar_PostOverrideValidation(t *testing.T) {
 		assert.Contains(t, err.Error(), "invalid certificate.ca_path")
 	})
 	t.Run("defaults without any config file", func(t *testing.T) {
-		for _, k := range configloadCharEnvVars {
-			t.Setenv(k, "")
-		}
+		configloadCharUnsetEnv(t)
 		t.Chdir(t.TempDir())
 		if _, statErr := os.Stat("/etc/cfgms/controller.cfg"); statErr == nil {
 			t.Fatal("unexpected production config present in test environment")
@@ -326,12 +329,6 @@ func TestConfigloadChar_ValidationOrderAndNilSections(t *testing.T) {
 		require.Error(t, err)
 		assert.ErrorIs(t, err, ErrModuleSourceBadBase)
 	})
-	t.Run("public api key path alone materialises section", func(t *testing.T) {
-		cfg, err := configloadCharLoad(t, "listen_addr: \"127.0.0.1:8080\"\n", map[string]string{"CFGMS_CERT_PUBLIC_API_KEY_PATH": "/p/k.pem"})
-		require.NoError(t, err)
-		require.NotNil(t, cfg.Certificate.PublicAPI)
-		assert.Equal(t, "/p/k.pem", cfg.Certificate.PublicAPI.KeyPath)
-	})
 	t.Run("vault key path alone materialises section", func(t *testing.T) {
 		cfg, err := configloadCharLoad(t, "listen_addr: \"127.0.0.1:8080\"\n", map[string]string{"CFGMS_CLUSTER_CA_VAULT_KEY_PATH": "transit/k"})
 		require.NoError(t, err)
@@ -357,4 +354,191 @@ func TestConfigloadChar_NilSectionsWithoutEnv(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The public API certificate always comes from the controller CA: any other
+// source is refused at load, whether the file or the environment sets it.
+func TestConfigloadChar_PublicAPISource(t *testing.T) {
+	const sourceVar = "CFGMS_CERT_PUBLIC_API_SOURCE"
+
+	refused := []struct {
+		name string
+		yaml string
+		env  map[string]string
+	}{
+		{"file sets external", "certificate:\n  public_api:\n    source: external\n", nil},
+		{"file sets a mistyped value", "certificate:\n  public_api:\n    source: internl\n", nil},
+		{"file sets another case", "certificate:\n  public_api:\n    source: Internal\n", nil},
+		{"variable sets external without a section", "listen_addr: \"127.0.0.1:8080\"\n", map[string]string{sourceVar: "external"}},
+		{"variable overrides internal in the file", "certificate:\n  public_api:\n    source: internal\n", map[string]string{sourceVar: "external"}},
+		{"variable sets external and the certificate section is null", "certificate: null\n", map[string]string{sourceVar: "external"}},
+	}
+	for _, tc := range refused {
+		t.Run("refused: "+tc.name, func(t *testing.T) {
+			_, err := configloadCharLoad(t, tc.yaml, tc.env)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "certificate.public_api.source")
+			assert.Contains(t, err.Error(), `"internal"`)
+		})
+	}
+
+	accepted := []struct {
+		name string
+		yaml string
+		env  map[string]string
+	}{
+		{"no section and no variable", "listen_addr: \"127.0.0.1:8080\"\n", nil},
+		{"source internal", "certificate:\n  public_api:\n    source: internal\n", nil},
+		{"section without a source", "certificate:\n  public_api: {}\n", nil},
+		{"certificate section set to null", "certificate: null\n", nil},
+		{"variable sets internal and the certificate section is null", "certificate: null\n", map[string]string{sourceVar: "internal"}},
+		{"cert_path directly under certificate", "certificate:\n  cert_path: /p/c.pem\n", nil},
+	}
+	for _, tc := range accepted {
+		t.Run("accepted: "+tc.name, func(t *testing.T) {
+			_, err := configloadCharLoad(t, tc.yaml, tc.env)
+			require.NoError(t, err)
+		})
+	}
+}
+
+// TestConfigloadChar_CertificateOverridesOnNullSections: an override for a section
+// that the file sets to null applies to an empty section. It does not turn
+// certificate management back on.
+func TestConfigloadChar_CertificateOverridesOnNullSections(t *testing.T) {
+	const nullCertificate = "certificate: null\n"
+	const nullServer = "certificate:\n  enable_cert_management: false\n  server: null\n"
+
+	cases := []struct {
+		name  string
+		yaml  string
+		env   map[string]string
+		check func(t *testing.T, cc *CertificateConfig)
+	}{
+		{"ca path", nullCertificate, map[string]string{"CFGMS_CERT_CA_PATH": "/x/ca"}, func(t *testing.T, cc *CertificateConfig) { assert.Equal(t, "/x/ca", cc.CAPath) }},
+		{"renewal days", nullCertificate, map[string]string{"CFGMS_CERT_RENEWAL_THRESHOLD_DAYS": "7"}, func(t *testing.T, cc *CertificateConfig) { assert.Equal(t, 7, cc.RenewalThresholdDays) }},
+		{"cluster ca vault address", nullCertificate, map[string]string{"CFGMS_CLUSTER_CA_VAULT_ADDRESS": "https://v.example"}, func(t *testing.T, cc *CertificateConfig) {
+			assert.Equal(t, "https://v.example", cc.ClusterCA.VaultAddress)
+		}},
+		{"server common name", nullCertificate, map[string]string{"CFGMS_CERT_SERVER_COMMON_NAME": "cn-a"}, func(t *testing.T, cc *CertificateConfig) { assert.Equal(t, "cn-a", cc.Server.CommonName) }},
+		{"server organization with a null server section", nullServer, map[string]string{"CFGMS_CERT_SERVER_ORGANIZATION": "org-a"}, func(t *testing.T, cc *CertificateConfig) { assert.Equal(t, "org-a", cc.Server.Organization) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := configloadCharLoad(t, tc.yaml, tc.env)
+			require.NoError(t, err)
+			require.NotNil(t, cfg.Certificate)
+			assert.False(t, cfg.Certificate.EnableCertManagement)
+			tc.check(t, cfg.Certificate)
+		})
+	}
+
+	t.Run("enable management", func(t *testing.T) {
+		cfg, err := configloadCharLoad(t, nullCertificate, map[string]string{"CFGMS_CERT_ENABLE_MANAGEMENT": "true"})
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Certificate)
+		assert.True(t, cfg.Certificate.EnableCertManagement)
+		assert.Nil(t, cfg.Certificate.Server, "no variable set it, so it stays null")
+		assert.Equal(t, DefaultConfig().Certificate.Server, cfg.Certificate.ServerOrDefault())
+	})
+	t.Run("a server override keeps the other default names", func(t *testing.T) {
+		cfg, err := configloadCharLoad(t, "certificate:\n  server: null\n", map[string]string{"CFGMS_CERT_SERVER_ORGANIZATION": "org-a"})
+		require.NoError(t, err)
+		want := DefaultConfig().Certificate.Server
+		want.Organization = "org-a"
+		assert.Equal(t, want, cfg.Certificate.Server)
+	})
+	t.Run("no variable leaves the section unset", func(t *testing.T) {
+		cfg, err := configloadCharLoad(t, nullCertificate, nil)
+		require.NoError(t, err)
+		assert.Nil(t, cfg.Certificate)
+	})
+}
+
+// TestConfigloadChar_LoggingOverridesOnNullSection: a null logging section means the
+// defaults of the logging package, so an override changes only its own field of them.
+func TestConfigloadChar_LoggingOverridesOnNullSection(t *testing.T) {
+	cases := []struct {
+		variable string
+		apply    func(want *logging.LoggingConfig, value string)
+	}{
+		{"CFGMS_LOGGING_PROVIDER", func(want *logging.LoggingConfig, value string) { want.Provider = value }},
+		{"CFGMS_LOG_LEVEL", func(want *logging.LoggingConfig, value string) { want.Level = value }},
+		{"CFGMS_LOGGING_SERVICE_NAME", func(want *logging.LoggingConfig, value string) { want.ServiceName = value }},
+		{"CFGMS_LOGGING_COMPONENT", func(want *logging.LoggingConfig, value string) { want.Component = value }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.variable, func(t *testing.T) {
+			cfg, err := configloadCharLoad(t, "logging: null\n", map[string]string{tc.variable: "value-a"})
+			require.NoError(t, err)
+
+			var null *LoggingConfig
+			want := null.ToLoggingManagerConfig()
+			tc.apply(want, "value-a")
+			assert.Equal(t, want, cfg.Logging.ToLoggingManagerConfig())
+		})
+	}
+
+	t.Run("no variable leaves the section unset", func(t *testing.T) {
+		cfg, err := configloadCharLoad(t, "logging: null\n", nil)
+		require.NoError(t, err)
+		assert.Nil(t, cfg.Logging)
+	})
+}
+
+// TestConfigloadChar_StorageOverridesOnNullSection: an override on a null storage
+// section adds nothing that the operator did not set, no default data path above all.
+func TestConfigloadChar_StorageOverridesOnNullSection(t *testing.T) {
+	cases := []struct {
+		name string
+		env  map[string]string
+		want *StorageConfig
+	}{
+		{"provider", map[string]string{"CFGMS_STORAGE_PROVIDER": "database", "CFGMS_DB_HOST": "db.example"},
+			&StorageConfig{Provider: "database", Config: map[string]interface{}{"host": "db.example"}}},
+		{"cluster postgres dsn", map[string]string{"CFGMS_STORAGE_CLUSTER_POSTGRES_DSN": "host=db.example"},
+			&StorageConfig{Cluster: &ClusterStorageConfig{PostgresDSN: "host=db.example"}}},
+		{"no variable leaves the section unset", nil, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := configloadCharLoad(t, "storage: null\n", tc.env)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cfg.Storage)
+		})
+	}
+}
+
+// TestConfigloadChar_EveryOverrideOnNullSections: no override variable may panic on a
+// file that sets every section to null. An error is fine; it reaches the operator.
+func TestConfigloadChar_EveryOverrideOnNullSections(t *testing.T) {
+	const nullSections = "certificate: null\nstorage: null\nlogging: null\ntransport: null\n" +
+		"registration: null\nha: null\naudit: null\n"
+
+	for _, variable := range configloadCharEnvVars {
+		if variable == "CFGMS_CONTROLLER_CONFIG" {
+			continue // names the file to load; it overrides no section
+		}
+		for _, value := range []string{"1", "true", "30s"} {
+			t.Run(variable+"="+value, func(t *testing.T) {
+				env := map[string]string{variable: value}
+				// The provider's own variables are read only when it is selected.
+				switch {
+				case strings.HasPrefix(variable, "CFGMS_STORAGE_GIT_"):
+					env["CFGMS_STORAGE_PROVIDER"] = "git"
+				case strings.HasPrefix(variable, "CFGMS_STORAGE_DATABASE_"), strings.HasPrefix(variable, "CFGMS_DB_"):
+					env["CFGMS_STORAGE_PROVIDER"] = "database"
+				}
+				require.NotPanics(t, func() { _, _ = configloadCharLoad(t, nullSections, env) })
+			})
+		}
+	}
+}
+
+// The refusal must also reach the operator when other sections are null and overridden.
+func TestConfigloadChar_PublicAPISourceRefusedWithOtherNullSections(t *testing.T) {
+	_, err := configloadCharLoad(t, "certificate:\n  public_api:\n    source: external\nlogging: null\nstorage: null\n",
+		map[string]string{"CFGMS_LOG_LEVEL": "DEBUG", "CFGMS_STORAGE_PROVIDER": "flatfile"})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "certificate.public_api.source")
 }

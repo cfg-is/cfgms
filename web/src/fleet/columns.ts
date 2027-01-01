@@ -17,7 +17,7 @@
  * read back are untrusted input and are shape-validated before use.
  */
 
-import type { HealthReason } from './health.ts'
+import type { HealthReason, NeverConnected } from './health.ts'
 
 export interface StewardDNA {
   hostname?: string
@@ -36,10 +36,16 @@ export interface Steward {
   launcher_sha256?: string
   launcher_change_state?: string
   launcher_change_version?: string
+  launcher_declared_version?: string
+  launcher_placement_state?: string
+  launcher_placement_error?: string
   dna?: StewardDNA | null
+  /** The controller cannot read the stored DNA, so dna holds no fact. */
+  dna_unreadable?: boolean
   hidden?: boolean
   tags?: string[]
   health_reasons?: HealthReason[]
+  never_connected?: NeverConnected
 }
 
 export interface StewardPage {
@@ -58,6 +64,7 @@ export type ColumnKey =
   | 'agent'
   | 'launcher'
   | 'launcher_change'
+  | 'launcher_target'
   | 'serial'
   | 'model'
   | 'mac'
@@ -125,6 +132,39 @@ function launcherChangeValue(s: Steward): string {
   )
 }
 
+/**
+ * Display text for the launcher declared to a steward: the declared version,
+ * with the placement failure and its reason when placing it failed, or ''
+ * when there is nothing to report. The reason is steward-supplied (untrusted)
+ * and must be rendered as plain text. Shared by the fleet column and the DNA
+ * drawer.
+ */
+export function launcherTargetDisplay(declared: string, state: string, error: string): string {
+  if (state !== 'failed') return declared
+  if (declared) {
+    return error ? `${declared} (placement failed: ${error})` : `${declared} (placement failed)`
+  }
+  return error ? `placement failed: ${error}` : 'placement failed'
+}
+
+/* Launcher target column value. Version, state and error come from one source,
+ * never mixed per field: the API fields when the API reports a placement state,
+ * otherwise the DNA attributes. */
+function launcherTargetValue(s: Steward): string {
+  if (s.launcher_placement_state) {
+    return launcherTargetDisplay(
+      s.launcher_declared_version ?? '',
+      s.launcher_placement_state,
+      s.launcher_placement_error ?? '',
+    )
+  }
+  return launcherTargetDisplay(
+    attr(s, 'steward.launcher.declared_version'),
+    attr(s, 'steward.launcher.placement_state'),
+    attr(s, 'steward.launcher.placement_error'),
+  )
+}
+
 /* Launcher column value. Precedence for both the version and the sha256 is
  * the API field first, then the DNA attribute. */
 function launcherValue(s: Steward): string {
@@ -147,7 +187,7 @@ export const COLUMNS: readonly ColumnDef[] = [
     defaultVisible: true,
     locked: true,
     kind: 'name',
-    value: (s) => s.dna?.hostname || s.id,
+    value: (s) => (s.dna_unreadable ? `${s.id} (DNA unreadable)` : s.dna?.hostname || s.id),
   },
   {
     key: 'company',
@@ -206,6 +246,14 @@ export const COLUMNS: readonly ColumnDef[] = [
     defaultVisible: false,
     kind: 'mono',
     value: launcherChangeValue,
+  },
+  {
+    key: 'launcher_target',
+    label: 'Launcher target',
+    pickerLabel: 'Launcher target',
+    defaultVisible: false,
+    kind: 'mono',
+    value: launcherTargetValue,
   },
   {
     key: 'serial',

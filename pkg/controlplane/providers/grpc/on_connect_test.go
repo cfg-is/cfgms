@@ -146,6 +146,27 @@ func TestWithOnConnectHook_OptionSetsField(t *testing.T) {
 	assert.Equal(t, StewardOnConnectHook(hook), p.onConnectHook)
 }
 
+// TestWithStewardCapabilities_CopiesSlices verifies that the option keeps its own
+// copy of every slice in the declaration, so a caller that reuses or mutates its
+// slices after the call cannot change what the provider declares on later streams.
+func TestWithStewardCapabilities_CopiesSlices(t *testing.T) {
+	t.Parallel()
+	caps := types.StewardCapabilities{
+		CommandTypes:           []int32{1, 2},
+		SigningPayloadVersions: []uint32{2},
+		Features:               []string{"locked_library_run_v1"},
+	}
+	p := New(ModeClient, WithStewardCapabilities(caps))
+	caps.CommandTypes[0] = 99
+	caps.SigningPayloadVersions[0] = 99
+	caps.Features[0] = "changed_after_the_call"
+
+	require.NotNil(t, p.declaredCaps)
+	assert.Equal(t, []int32{1, 2}, p.declaredCaps.CommandTypes)
+	assert.Equal(t, []uint32{2}, p.declaredCaps.SigningPayloadVersions)
+	assert.Equal(t, []string{"locked_library_run_v1"}, p.declaredCaps.Features)
+}
+
 // TestOnConnectHookNotCalledWhenNil verifies that a nil hook is a no-op and the
 // ControlChannel handler does not panic.
 func TestOnConnectHookNotCalledWhenNil(t *testing.T) {

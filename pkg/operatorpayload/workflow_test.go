@@ -4,6 +4,8 @@
 package operatorpayload
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"os"
 	"strings"
@@ -252,4 +254,233 @@ func TestWorkflowEnvelope_ScriptBindingsRefused(t *testing.T) {
 			assert.True(t, errors.Is(err, ErrInvalidEnvelope), "got %v", err)
 		})
 	}
+}
+
+func testCallBindings() []WorkflowCallBinding {
+	return []WorkflowCallBinding{
+		{Name: "b-child", Version: "1.0.0", ContentHash: strings.Repeat("33", 32)},
+		{Name: "a-child", Version: "2.1.0", ContentHash: strings.Repeat("44", 32)},
+	}
+}
+
+func TestWorkflowEnvelope_WorkflowBindingsExactForm(t *testing.T) {
+	w := WorkflowVersion{TenantID: "t", Name: "n", Version: "1", ContentHash: testWorkflowHash,
+		WorkflowBindings: testCallBindings()}
+	got, err := WorkflowContent(w)
+	require.NoError(t, err)
+	assert.Equal(t, `{"v":1,"tenant_id":"t","name":"n","version":"1","content_hash":"`+testWorkflowHash+`",`+
+		`"workflow_bindings":[{"name":"a-child","version":"2.1.0","content_hash":"`+strings.Repeat("44", 32)+`"},`+
+		`{"name":"b-child","version":"1.0.0","content_hash":"`+strings.Repeat("33", 32)+`"}]}`, string(got))
+
+	w.ScriptBindings = []WorkflowScriptBinding{{ScriptID: "s", ScriptVersion: "1", ApprovalHash: strings.Repeat("11", 32)}}
+	got, err = WorkflowContent(w)
+	require.NoError(t, err)
+	assert.Equal(t, `{"v":1,"tenant_id":"t","name":"n","version":"1","content_hash":"`+testWorkflowHash+`",`+
+		`"script_bindings":[{"script_id":"s","script_version":"1","approval_hash":"`+strings.Repeat("11", 32)+`"}],`+
+		`"workflow_bindings":[{"name":"a-child","version":"2.1.0","content_hash":"`+strings.Repeat("44", 32)+`"},`+
+		`{"name":"b-child","version":"1.0.0","content_hash":"`+strings.Repeat("33", 32)+`"}]}`, string(got))
+}
+
+func TestWorkflowEnvelope_WorkflowBindingsChangeContent(t *testing.T) {
+	baseEnv, baseHash := workflowChallenge(t, testWorkflow())
+
+	bound := testWorkflow()
+	bound.WorkflowBindings = testCallBindings()
+	env, hash := workflowChallenge(t, bound)
+	assert.NotEqual(t, baseHash, hash)
+	assert.NotEqual(t, string(baseEnv.Content), string(env.Content))
+	assert.Contains(t, string(env.Content), `"workflow_bindings"`)
+
+	mutations := map[string]func([]WorkflowCallBinding) []WorkflowCallBinding{
+		"hash": func(b []WorkflowCallBinding) []WorkflowCallBinding {
+			b[0].ContentHash = strings.Repeat("55", 32)
+			return b
+		},
+		"version": func(b []WorkflowCallBinding) []WorkflowCallBinding { b[0].Version = "1.0.1"; return b },
+		"name":    func(b []WorkflowCallBinding) []WorkflowCallBinding { b[0].Name = "c-child"; return b },
+		"removed": func(b []WorkflowCallBinding) []WorkflowCallBinding { return b[:1] },
+		"added": func(b []WorkflowCallBinding) []WorkflowCallBinding {
+			return append(b, WorkflowCallBinding{Name: "z", Version: "1.0.0", ContentHash: strings.Repeat("66", 32)})
+		},
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			w := testWorkflow()
+			w.WorkflowBindings = mutate(testCallBindings())
+			_, h := workflowChallenge(t, w)
+			assert.NotEqual(t, hash, h)
+		})
+	}
+}
+
+func TestWorkflowEnvelope_WorkflowBindingOrderDoesNotChangeBytes(t *testing.T) {
+	a := testWorkflow()
+	a.WorkflowBindings = testCallBindings()
+	b := testWorkflow()
+	b.WorkflowBindings = testCallBindings()
+	b.WorkflowBindings[0], b.WorkflowBindings[1] = b.WorkflowBindings[1], b.WorkflowBindings[0]
+
+	ea, ha := workflowChallenge(t, a)
+	eb, hb := workflowChallenge(t, b)
+	assert.Equal(t, string(ea.Content), string(eb.Content))
+	assert.Equal(t, ha, hb)
+	assert.Equal(t, "b-child", a.WorkflowBindings[0].Name, "the caller's slice is not reordered")
+}
+
+// An envelope published before workflow bindings existed (none, or script bindings
+// only) signs exactly the bytes it always did, so its stored assertion still verifies.
+func TestWorkflowEnvelope_NoWorkflowBindingsIsByteIdenticalToBefore(t *testing.T) {
+	want, err := os.ReadFile("testdata/workflow_content.golden")
+	require.NoError(t, err)
+	wantCanonical, err := os.ReadFile("testdata/workflow_canonical.golden")
+	require.NoError(t, err)
+	for name, bindings := range map[string][]WorkflowCallBinding{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			w := testWorkflow()
+			w.WorkflowBindings = bindings
+			e, err := WorkflowEnvelope(w, "nonce-1", testWorkflowExpiry)
+			require.NoError(t, err)
+			assert.Equal(t, string(want), string(e.Content))
+			canonical, err := CanonicalBytes(e)
+			require.NoError(t, err)
+			assert.Equal(t, string(wantCanonical), string(canonical))
+			assert.NotContains(t, string(e.Content), "workflow_bindings")
+
+			w.ScriptBindings = []WorkflowScriptBinding{{ScriptID: "s", ScriptVersion: "1", ApprovalHash: strings.Repeat("11", 32)}}
+			got, err := WorkflowContent(w)
+			require.NoError(t, err)
+			assert.Equal(t, `{"v":1,"tenant_id":"root/msp-a/client-1","name":"onboard<user>&co","version":"3","content_hash":"`+
+				testWorkflowHash+`","script_bindings":[{"script_id":"s","script_version":"1","approval_hash":"`+
+				strings.Repeat("11", 32)+`"}]}`, string(got), "a script-bound envelope is unchanged")
+		})
+	}
+}
+
+func TestWorkflowEnvelope_WorkflowBindingsRefused(t *testing.T) {
+	good := WorkflowCallBinding{Name: "child", Version: "1.0.0", ContentHash: strings.Repeat("11", 32)}
+	with := func(mut func(*WorkflowCallBinding)) []WorkflowCallBinding {
+		b := good
+		mut(&b)
+		return []WorkflowCallBinding{b}
+	}
+	other := good
+	other.Version = "2.0.0"
+	cases := map[string][]WorkflowCallBinding{
+		"duplicate":          {good, good},
+		"duplicate name":     {good, other},
+		"empty name":         with(func(b *WorkflowCallBinding) { b.Name = "" }),
+		"empty version":      with(func(b *WorkflowCallBinding) { b.Version = "" }),
+		"empty hash":         with(func(b *WorkflowCallBinding) { b.ContentHash = "" }),
+		"short hash":         with(func(b *WorkflowCallBinding) { b.ContentHash = "abcd" }),
+		"uppercase hash":     with(func(b *WorkflowCallBinding) { b.ContentHash = strings.Repeat("AB", 32) }),
+		"non-hex hash":       with(func(b *WorkflowCallBinding) { b.ContentHash = strings.Repeat("zz", 32) }),
+		"control char":       with(func(b *WorkflowCallBinding) { b.Name = "a\nb" }),
+		"control in version": with(func(b *WorkflowCallBinding) { b.Version = "1\x00" }),
+		"invalid utf8":       with(func(b *WorkflowCallBinding) { b.Name = "n\xff" }),
+		"script-run name":    with(func(b *WorkflowCallBinding) { b.Name = ScriptRunWorkflowPrefix + "inventory" }),
+	}
+	for name, bindings := range cases {
+		t.Run(name, func(t *testing.T) {
+			w := testWorkflow()
+			w.WorkflowBindings = bindings
+			_, err := WorkflowEnvelope(w, "n", testWorkflowExpiry)
+			assert.True(t, errors.Is(err, ErrInvalidEnvelope), "got %v", err)
+			_, err = WorkflowContent(w)
+			assert.True(t, errors.Is(err, ErrInvalidEnvelope), "got %v", err)
+		})
+	}
+}
+
+// A binding of a version that calls no workflow carries no bindings_hash and signs
+// exactly the bytes a binding signed before the field existed.
+func TestWorkflowEnvelope_LeafBindingIsByteIdenticalToBefore(t *testing.T) {
+	w := WorkflowVersion{TenantID: "t", Name: "n", Version: "1", ContentHash: testWorkflowHash,
+		WorkflowBindings: testCallBindings()}
+	got, err := WorkflowContent(w)
+	require.NoError(t, err)
+	assert.Equal(t, `{"v":1,"tenant_id":"t","name":"n","version":"1","content_hash":"`+testWorkflowHash+`",`+
+		`"workflow_bindings":[{"name":"a-child","version":"2.1.0","content_hash":"`+strings.Repeat("44", 32)+`"},`+
+		`{"name":"b-child","version":"1.0.0","content_hash":"`+strings.Repeat("33", 32)+`"}]}`, string(got))
+	assert.NotContains(t, string(got), "bindings_hash")
+}
+
+func TestWorkflowEnvelope_BindingsHashExactFormAndChangesEnvelope(t *testing.T) {
+	leaf := testWorkflow()
+	leaf.WorkflowBindings = testCallBindings()
+	_, leafHash := workflowChallenge(t, leaf)
+
+	calling := testWorkflow()
+	calling.WorkflowBindings = testCallBindings()
+	calling.WorkflowBindings[1].BindingsHash = strings.Repeat("77", 32)
+	env, callingHash := workflowChallenge(t, calling)
+	assert.NotEqual(t, leafHash, callingHash)
+	assert.Contains(t, string(env.Content), `{"name":"a-child","version":"2.1.0","content_hash":"`+
+		strings.Repeat("44", 32)+`","bindings_hash":"`+strings.Repeat("77", 32)+`"}`)
+
+	other := testWorkflow()
+	other.WorkflowBindings = testCallBindings()
+	other.WorkflowBindings[1].BindingsHash = strings.Repeat("78", 32)
+	_, otherHash := workflowChallenge(t, other)
+	assert.NotEqual(t, callingHash, otherHash)
+}
+
+func TestWorkflowEnvelope_BindingsHashRefused(t *testing.T) {
+	for name, h := range map[string]string{
+		"short":     "abcd",
+		"uppercase": strings.Repeat("AB", 32),
+		"non-hex":   strings.Repeat("zz", 32),
+		"control":   strings.Repeat("ab", 31) + "a\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			w := testWorkflow()
+			w.WorkflowBindings = []WorkflowCallBinding{{Name: "child", Version: "1.0.0",
+				ContentHash: strings.Repeat("11", 32), BindingsHash: h}}
+			_, err := WorkflowEnvelope(w, "n", testWorkflowExpiry)
+			assert.True(t, errors.Is(err, ErrInvalidEnvelope), "got %v", err)
+			_, err = WorkflowBindingsHash(w.WorkflowBindings)
+			assert.True(t, errors.Is(err, ErrInvalidEnvelope), "got %v", err)
+		})
+	}
+}
+
+func TestWorkflowBindingsHash(t *testing.T) {
+	for name, empty := range map[string][]WorkflowCallBinding{"nil": nil, "empty": {}} {
+		t.Run(name, func(t *testing.T) {
+			h, err := WorkflowBindingsHash(empty)
+			require.NoError(t, err)
+			assert.Empty(t, h)
+		})
+	}
+
+	bindings := testCallBindings()
+	h, err := WorkflowBindingsHash(bindings)
+	require.NoError(t, err)
+	sum := sha256.Sum256([]byte(`[{"name":"a-child","version":"2.1.0","content_hash":"` + strings.Repeat("44", 32) + `"},` +
+		`{"name":"b-child","version":"1.0.0","content_hash":"` + strings.Repeat("33", 32) + `"}]`))
+	assert.Equal(t, hex.EncodeToString(sum[:]), h, "sha256 of the sorted canonical JSON, lowercase hex")
+	assert.Equal(t, "b-child", bindings[0].Name, "the caller's slice is not reordered")
+
+	reordered := []WorkflowCallBinding{bindings[1], bindings[0]}
+	h2, err := WorkflowBindingsHash(reordered)
+	require.NoError(t, err)
+	assert.Equal(t, h, h2)
+
+	mutations := map[string]func(b []WorkflowCallBinding){
+		"version":       func(b []WorkflowCallBinding) { b[0].Version = "1.0.1" },
+		"content hash":  func(b []WorkflowCallBinding) { b[0].ContentHash = strings.Repeat("55", 32) },
+		"bindings hash": func(b []WorkflowCallBinding) { b[0].BindingsHash = strings.Repeat("66", 32) },
+		"name":          func(b []WorkflowCallBinding) { b[0].Name = "c-child" },
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			b := testCallBindings()
+			mutate(b)
+			got, err := WorkflowBindingsHash(b)
+			require.NoError(t, err)
+			assert.NotEqual(t, h, got)
+		})
+	}
+
+	_, err = WorkflowBindingsHash([]WorkflowCallBinding{bindings[0], bindings[0]})
+	assert.True(t, errors.Is(err, ErrInvalidEnvelope), "a list the envelope refuses has no hash: %v", err)
 }

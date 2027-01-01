@@ -126,7 +126,7 @@ func TestSetHARoleNode_SetsPersistsHARole(t *testing.T) {
 			},
 		}))
 
-	executor := NewSetHARoleNodeExecutor(store, configSvc)
+	executor := NewSetHARoleNodeExecutor(store, configSvc, nil)
 	step := newHARoleStep("promote-vm")
 	execution := newHARoleExecution(map[string]interface{}{
 		"steward_id":   stewardID,
@@ -170,7 +170,7 @@ func TestSetHARoleNode_WithResourceGroupName(t *testing.T) {
 			{Name: vmName, Module: "hyperv.vm", Config: map[string]interface{}{"memory_mb": 2048}},
 		}))
 
-	executor := NewSetHARoleNodeExecutor(store, configSvc)
+	executor := NewSetHARoleNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteSetHARoleStep(ctx, newHARoleStep("promote-with-rg"),
 		newHARoleExecution(map[string]interface{}{
 			"steward_id":          stewardID,
@@ -227,7 +227,7 @@ func TestSetHARoleNode_IdempotentWhenAlreadySet(t *testing.T) {
 		fanoutCalled = true
 	})
 
-	executor := NewSetHARoleNodeExecutor(store, configSvc)
+	executor := NewSetHARoleNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteSetHARoleStep(ctx, newHARoleStep("idempotent-promote"),
 		newHARoleExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -265,7 +265,7 @@ func TestSetHARoleNode_ResourceNotFound(t *testing.T) {
 			{Name: "other-resource", Module: "file", Config: map[string]interface{}{"path": "/tmp/x"}},
 		}))
 
-	executor := NewSetHARoleNodeExecutor(store, configSvc)
+	executor := NewSetHARoleNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteSetHARoleStep(ctx, newHARoleStep("miss-vm"),
 		newHARoleExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -292,7 +292,7 @@ func TestSetHARoleNode_StewardConfigNotFound(t *testing.T) {
 	store := sm.GetConfigStore()
 	// No device config stored for stewardID.
 
-	executor := NewSetHARoleNodeExecutor(store, configSvc)
+	executor := NewSetHARoleNodeExecutor(store, configSvc, nil)
 	result, err := executor.ExecuteSetHARoleStep(ctx, newHARoleStep("miss-config"),
 		newHARoleExecution(map[string]interface{}{
 			"steward_id":   stewardID,
@@ -314,7 +314,7 @@ func TestSetHARoleNode_MissingVariable(t *testing.T) {
 
 	configSvc := controllersvc.NewConfigurationServiceV2(logger, sm, nil)
 	store := sm.GetConfigStore()
-	executor := NewSetHARoleNodeExecutor(store, configSvc)
+	executor := NewSetHARoleNodeExecutor(store, configSvc, nil)
 
 	fullVars := map[string]interface{}{
 		"steward_id":   "s1",
@@ -361,7 +361,7 @@ func TestSetHARoleNode_TenantMismatch_Refused(t *testing.T) {
 			{Name: vmName, Module: "hyperv.vm", Config: map[string]interface{}{"memory_mb": 4096}},
 		}))
 
-	executor := NewSetHARoleNodeExecutor(store, configSvc)
+	executor := NewSetHARoleNodeExecutor(store, configSvc, nil)
 
 	// The execution is authenticated to (owned by) tenant A, but its variables
 	// name tenant B.
@@ -382,7 +382,7 @@ func TestSetHARoleNode_TenantMismatch_Refused(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
 	assert.Contains(t, err.Error(), authenticatedTenant)
-	assert.Contains(t, err.Error(), attackerTenant)
+	assert.NotContains(t, err.Error(), attackerTenant, "the error does not repeat the tenant that was asked for")
 
 	// Tenant B's config must be unchanged — the step must not have acted on it.
 	unchanged := readStewardConfig(t, store, attackerTenant, stewardID)
@@ -400,7 +400,7 @@ func TestSetHARoleNode_WrongVariableType(t *testing.T) {
 
 	configSvc := controllersvc.NewConfigurationServiceV2(logger, sm, nil)
 	store := sm.GetConfigStore()
-	executor := NewSetHARoleNodeExecutor(store, configSvc)
+	executor := NewSetHARoleNodeExecutor(store, configSvc, nil)
 
 	result, err := executor.ExecuteSetHARoleStep(ctx, newHARoleStep("bad-type"),
 		newHARoleExecution(map[string]interface{}{
@@ -412,4 +412,38 @@ func TestSetHARoleNode_WrongVariableType(t *testing.T) {
 	require.Error(t, err)
 	assert.Equal(t, workflow.StatusFailed, result.Status)
 	assert.Contains(t, err.Error(), "steward_id")
+}
+
+// deliveryCalls records the steward configurations a step asked to deliver.
+type deliveryCalls []string
+
+func (d *deliveryCalls) deliver(_ context.Context, tenantID, stewardID string) {
+	*d = append(*d, tenantID+"/"+stewardID)
+}
+
+// A step that changed a steward's configuration delivers it, after the write; a step that
+// changed nothing, or whose write failed, delivers nothing.
+func TestSetHARoleNode_DeliversAfterAWrite(t *testing.T) {
+	const tenantID, stewardID = "tenant-ha", "steward-ha-deliver"
+	ctx := context.Background()
+	sm := pkgtesting.SetupTestStorage(t)
+	store := sm.GetConfigStore()
+	configSvc := controllersvc.NewConfigurationServiceV2(logging.NewNoopLogger(), sm, nil)
+	storeInitialStewardConfig(t, store, tenantID, stewardID, minimalStewardCfg(stewardID, []stewardtypes.ResourceConfig{
+		{Name: "vm-1", Module: "hyperv.vm", Config: map[string]interface{}{"memory_mb": 2048}},
+	}))
+	var calls deliveryCalls
+	executor := NewSetHARoleNodeExecutor(store, configSvc, calls.deliver)
+	run := func(vm string) error {
+		_, err := executor.ExecuteSetHARoleStep(ctx, newHARoleStep("promote-vm"), newHARoleExecution(map[string]interface{}{
+			"steward_id": stewardID, "tenant_id": tenantID, "vm_name": vm, "cluster_name": "cluster-prod",
+		}))
+		return err
+	}
+
+	require.NoError(t, run("vm-1"))
+	assert.Equal(t, deliveryCalls{tenantID + "/" + stewardID}, calls)
+	require.NoError(t, run("vm-1"))
+	require.Error(t, run("no-such-vm"))
+	assert.Len(t, calls, 1, "no write, no delivery")
 }

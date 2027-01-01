@@ -5,10 +5,12 @@ package api
 import (
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/cfgis/cfgms/features/controller/fleet/selector"
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
@@ -280,14 +282,60 @@ func (a *triggerSetupAuthorizer) findGrant(ctx context.Context, t *trigger.Trigg
 	return nil
 }
 
+// errSetupCallsOtherWorkflows refuses a set-up that pins a version calling other
+// workflows its Publication does not bind (callsUnbound): a run calls each workflow at
+// the version its publication binds, and without bindings a called workflow would run
+// at the latest version of its name.
+var errSetupCallsOtherWorkflows = trigger.NewSetupError(trigger.ErrSetupInvalid, trigger.FireReasonCallsOtherWorkflows,
+	"the pinned workflow version calls other workflows its publication does not bind; publish it again to bind the workflows it calls")
+
+// errSetupCalledVersionNotVerified refuses a set-up that pins a version a workflow it
+// calls no longer holds for: the bound version is gone, changed or no longer verifies.
+var errSetupCalledVersionNotVerified = setupForbidden(trigger.FireReasonVersionNotVerified,
+	"a workflow the pinned version calls is no longer published at the version its publication binds; publish it again")
+
+// errSetupCalledVersionsUnavailable refuses a set-up whose pinned version's bound
+// workflows could not be read: the check could not be made (503,
+// authorization_unavailable), as the other start routes answer it.
+var errSetupCalledVersionsUnavailable = trigger.NewSetupError(trigger.ErrSetupCheckUnavailable, trigger.FireReasonAuthorizationUnavailable,
+	"the workflows the pinned version calls could not be read; try again shortly")
+
+// errSetupPinnedVersionUnavailable is errSetupCalledVersionsUnavailable for the pinned
+// version itself (errPinnedVersionUnreadable).
+var errSetupPinnedVersionUnavailable = trigger.NewSetupError(trigger.ErrSetupCheckUnavailable, trigger.FireReasonAuthorizationUnavailable,
+	"the pinned workflow version could not be read; try again shortly")
+
+// withPublication is a copy of the set-up refusal err that carries state (why the pinned
+// version does not verify and which called workflows to publish first) and says it after
+// its own message. The trigger's set-up acts in the tenant that holds the pinned version,
+// so the state names the called workflows. A state that is nil or verifies, or an err
+// that is not a *trigger.SetupError, leaves err as it is.
+func withPublication(err error, state *workflow.PublicationState) error {
+	var se *trigger.SetupError
+	if state == nil || state.Verifies || !errors.As(err, &se) {
+		return err
+	}
+	c := *se
+	c.Message, c.Publication = se.Message+". "+state.Message, state
+	return &c
+}
+
 // checkVersion requires a pinned version of the trigger's workflow, stored in the
-// trigger's tenant, whose publication verifies now, and whose run inputs the trigger's
-// variables hold (checkTriggerRunInputs); for a grant authority it must also be approved
-// for automation.
+// trigger's tenant, whose publication verifies now, that binds every workflow it calls
+// (loadPinnedVersion), each bound version holding at every depth (boundCallsRefusal, the
+// fire-time check), and whose run inputs the trigger's variables hold
+// (checkTriggerRunInputs); for a grant authority it must also be approved for
+// automation (the versions it calls need only verify).
 func (a *triggerSetupAuthorizer) checkVersion(ctx context.Context, t *trigger.Trigger) error {
 	vw, owner, err := a.loadPinnedVersion(ctx, t)
 	if err != nil {
 		return err
+	}
+	if refusal := a.s.boundCallsRefusal(ctx, vw, owner); refusal != nil {
+		if refusal.Reason == trigger.FireReasonVersionNotVerified {
+			return withPublication(errSetupCalledVersionNotVerified, refusal.Publication)
+		}
+		return errSetupCalledVersionsUnavailable
 	}
 	if err := checkTriggerRunInputs(t, vw); err != nil {
 		return err
@@ -360,8 +408,14 @@ func (a *triggerSetupAuthorizer) loadPinnedVersion(ctx context.Context, t *trigg
 	}
 	vw, hash, owner, err := a.s.loadPublishedVersion(ctx, a.h.configStore, t.TenantID, t.WorkflowName, t.WorkflowVersion)
 	switch {
+	case errors.Is(err, errPinnedVersionCallsUnbound):
+		return nil, "", withPublication(errSetupCallsOtherWorkflows, a.s.pinnedPublicationState(ctx, t, a.s.publicationLookup()))
 	case errors.Is(err, errPinnedVersionNotVerified):
 		return nil, "", setupForbidden("version_not_published", "the pinned workflow version is not published")
+	case errors.Is(err, errPinnedVersionUnreadable):
+		a.s.logger.Error("Trigger set-up: the pinned workflow version could not be checked",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, "", errSetupPinnedVersionUnavailable
 	case err != nil:
 		return nil, "", trigger.NewSetupError(trigger.ErrSetupInvalid, "version_not_found", "the pinned workflow version was not found")
 	}
@@ -397,52 +451,112 @@ func (a *triggerSetupAuthorizer) checkApprovedForAutomation(ctx context.Context,
 // triggerSetupAuditor implements trigger.SetupAuditor with the server's audit manager.
 type triggerSetupAuditor struct{ s *Server }
 
-// RecordTriggerSetup files the event under the trigger's tenant and, for a successful
-// action, one copy under each tenant an explicit tenants scope names. A refused action
-// is filed only under the trigger's tenant: its scope may name tenants the caller had
-// no right to.
+// RecordTriggerSetup files the event under the trigger's tenant and, for a success or a
+// settled event, one copy under each other tenant the action affects (affectedTenants). A
+// refused action is filed only under the trigger's tenant: its scope may name tenants the
+// caller had no right to. When the affected tenants cannot be read, an action that can
+// still be refused is not recorded and the error refuses it; a settled one is recorded
+// under the trigger's tenant and the affected tenants that were read.
 func (a *triggerSetupAuditor) RecordTriggerSetup(ctx context.Context, ev trigger.SetupAuditEvent) error {
 	if a.s.auditManager == nil {
 		return errors.New("audit manager unavailable")
 	}
-	t := ev.Trigger
-	tenants := []string{t.TenantID}
-	if ev.Result == trigger.SetupAuditSuccess && t.EffectiveScopeMode() == trigger.ScopeModeTenants {
-		for _, id := range t.Scope.Tenants {
-			if id != t.TenantID {
-				tenants = append(tenants, id)
-			}
-		}
+	var copies []setupAuditCopy
+	var readErr error
+	if ev.Settled || ev.Result == trigger.SetupAuditSuccess {
+		copies, readErr = a.affectedTenants(ctx, ev)
 	}
-	actor, _ := ctx.Value(ctxkeys.UserIDKey).(string)
-	result := setupAuditResult(ev.Result)
-	full := triggerAuditDetails(t, ev.Reason)
-	for _, tenantID := range tenants {
-		details := full
-		if tenantID != t.TenantID {
-			// The copy under a scope tenant says only that this tenant is in the scope of
-			// that trigger: never the other tenants of the scope.
-			details = map[string]interface{}{
-				"trigger_id": logging.SanitizeLogValue(t.ID),
-				"owner":      logging.SanitizeLogValue(t.Owner),
-				"in_scope":   true,
-			}
-		}
-		b := audit.NewEventBuilder().
-			Tenant(logging.SanitizeLogValue(tenantID)).
-			Type(business.AuditEventConfiguration).
-			Action(ev.Action).
-			User(logging.SanitizeLogValue(actor), business.AuditUserTypeHuman).
-			Resource("trigger", logging.SanitizeLogValue(t.ID), logging.SanitizeLogValue(t.Name)).
-			Result(result).
-			Severity(business.AuditSeverityHigh).
-			Details(details).
-			Detail("trigger_tenant", logging.SanitizeLogValue(t.TenantID))
-		if err := a.s.auditManager.RecordEvent(ctx, b); err != nil {
+	if readErr != nil && !ev.Settled {
+		return readErr
+	}
+	if err := a.record(ctx, ev, ev.Trigger.TenantID, triggerAuditDetails(ev.Trigger, ev.Reason)); err != nil {
+		return err
+	}
+	for _, c := range copies {
+		// A copy never names another tenant of the scope.
+		err := a.record(ctx, ev, c.tenantID, map[string]interface{}{
+			"trigger_id": logging.SanitizeLogValue(ev.Trigger.ID),
+			"owner":      logging.SanitizeLogValue(ev.Trigger.Owner),
+			"in_scope":   c.inScope,
+		})
+		if err != nil {
 			return err
 		}
 	}
-	return nil
+	return readErr
+}
+
+// record files ev with details under tenantID.
+func (a *triggerSetupAuditor) record(ctx context.Context, ev trigger.SetupAuditEvent, tenantID string, details map[string]interface{}) error {
+	t := ev.Trigger
+	actor, _ := ctx.Value(ctxkeys.UserIDKey).(string)
+	return a.s.auditManager.RecordEvent(ctx, audit.NewEventBuilder().
+		Tenant(logging.SanitizeLogValue(tenantID)).
+		Type(business.AuditEventConfiguration).
+		Action(ev.Action).
+		User(logging.SanitizeLogValue(actor), business.AuditUserTypeHuman).
+		Resource("trigger", logging.SanitizeLogValue(t.ID), logging.SanitizeLogValue(t.Name)).
+		Result(setupAuditResult(ev.Result)).
+		Severity(business.AuditSeverityHigh).
+		Details(details).
+		Detail("trigger_tenant", logging.SanitizeLogValue(t.TenantID)))
+}
+
+// setupAuditCopy is a tenant a set-up change affects, other than the trigger's own.
+type setupAuditCopy struct {
+	tenantID string
+	// inScope is false for a tenant the change took out of the trigger's scope.
+	inScope bool
+}
+
+// affectedTenants is the tenants other than the trigger's own that ev's change affects:
+// those the trigger's scope covers, and those only the scope it replaced covered. With an
+// error it returns the ones that could be read.
+func (a *triggerSetupAuditor) affectedTenants(ctx context.Context, ev trigger.SetupAuditEvent) ([]setupAuditCopy, error) {
+	covered, err := a.coveredTenants(ctx, ev.Trigger)
+	copies := make([]setupAuditCopy, 0, len(covered))
+	for _, id := range covered {
+		copies = append(copies, setupAuditCopy{tenantID: id, inScope: true})
+	}
+	bothClients := ev.Previous != nil && ev.Previous.EffectiveScopeMode() == trigger.ScopeModeClients &&
+		ev.Trigger.EffectiveScopeMode() == trigger.ScopeModeClients
+	if ev.Previous == nil || bothClients {
+		return copies, err
+	}
+	before, beforeErr := a.coveredTenants(ctx, ev.Previous)
+	for _, id := range before {
+		if !slices.Contains(covered, id) {
+			copies = append(copies, setupAuditCopy{tenantID: id})
+		}
+	}
+	return copies, errors.Join(err, beforeErr)
+}
+
+// coveredTenants is the tenants t's scope covers now, without t's own tenant: the direct
+// children for clients, the listed ones for tenants. A suspended tenant is covered, since
+// the trigger runs there once it is active again. A listed tenant that is gone or has left
+// the subtree of t's tenant is not, as at a fire. A scope mode this release does not know
+// covers none. With an error it returns the ones that could be read.
+func (a *triggerSetupAuditor) coveredTenants(ctx context.Context, t *trigger.Trigger) ([]string, error) {
+	if t.EffectiveScopeMode() == trigger.ScopeModeClients {
+		active, inactive, err := a.s.directChildren(ctx, t.TenantID)
+		return append(active, inactive...), err
+	}
+	var covered []string
+	var errs error
+	for _, id := range t.ScopeTenants() {
+		if id == t.TenantID {
+			continue
+		}
+		inside, err := a.s.tenantSubtreeContainsErr(ctx, t.TenantID, id)
+		if err != nil && !errors.Is(err, tenant.ErrTenantNotFound) {
+			errs = errors.Join(errs, err)
+		}
+		if inside {
+			covered = append(covered, id)
+		}
+	}
+	return covered, errs
 }
 
 // setupAuditResult is the audit result of a set-up event's result: success, failure (an
@@ -491,11 +605,20 @@ type triggerSetupInstaller interface {
 	SetSetupAuditor(trigger.SetupAuditor)
 }
 
-// installTriggerSetup installs the set-up authorizer and auditor on h's trigger
+// installTriggerSetup wires the trigger answers' pinned publication state and who sees
+// called workflow names in them on h's trigger API, and installs the set-up authorizer and auditor on h's trigger
 // manager, if it accepts them.
 func (s *Server) installTriggerSetup(h *WorkflowHandler) {
 	if h == nil || h.triggerManager == nil {
 		return
+	}
+	if h.triggerAPI != nil {
+		// Each enabled trigger in the list and get says when its pinned version is missing,
+		// and else shows that version's publication state, other than for a script's one-step
+		// workflow or a pinned version that cannot be read. Called workflows are named only to
+		// a caller that may read them.
+		h.triggerAPI.SetPinnedVersion(s.pinnedVersionFor)
+		h.triggerAPI.SetNamesWorkflows(s.triggerNamesWorkflows)
 	}
 	if inst, ok := h.triggerManager.(triggerSetupInstaller); ok {
 		inst.SetSetupAuthorizer(newTriggerSetupAuthorizer(s, h))

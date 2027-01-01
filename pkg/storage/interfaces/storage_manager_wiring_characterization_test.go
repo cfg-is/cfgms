@@ -217,6 +217,7 @@ var storagemanagerwiringCharIsSet = map[string]func(*interfaces.StorageManager) 
 	"signingcursor":       func(sm *interfaces.StorageManager) bool { return sm.GetSigningCursorStore() != nil },
 	"signingtrustack":     func(sm *interfaces.StorageManager) bool { return sm.GetSigningTrustAckStore() != nil },
 	"moduleapproval":      func(sm *interfaces.StorageManager) bool { return sm.GetModuleApprovalStore() != nil },
+	"stewardtag":          func(sm *interfaces.StorageManager) bool { return sm.GetStewardTagStore() != nil },
 	"ratecounter":         func(sm *interfaces.StorageManager) bool { return sm.GetRateCounterStore() != nil },
 }
 
@@ -327,7 +328,7 @@ func TestStoragemanagerwiringChar_Cluster_HappyPathFieldWiring(t *testing.T) {
 		// SQLite declines config, IP trust and alert stores, and does not implement
 		// the remaining optional creators.
 		[]string{"config", "iptrust", "alert", "refreshpolicy", "pendingrefresh", "assurancepolicy", "blastradiuspolicy", "scriptrun",
-			"executionqueue", "certrevocation", "signingcursor", "signingtrustack", "moduleapproval", "ratecounter"})
+			"executionqueue", "certrevocation", "signingcursor", "signingtrustack", "moduleapproval", "ratecounter", "stewardtag"})
 }
 
 func TestStoragemanagerwiringChar_Cluster_Preconditions(t *testing.T) {
@@ -419,7 +420,7 @@ func TestStoragemanagerwiringChar_OSS_BundlePathFieldWiring(t *testing.T) {
 			"workflowexecution", "tenantcrossing", "case", "nonce", "lease", "refreshpolicy", "pendingrefresh",
 			"assurancepolicy", "blastradiuspolicy"},
 		[]string{"routing", "noderegistry", "scriptrun", "executionqueue", "certrevocation", "signingcursor",
-			"signingtrustack", "moduleapproval", "ratecounter"})
+			"signingtrustack", "moduleapproval", "ratecounter", "stewardtag"})
 }
 
 func TestStoragemanagerwiringChar_OSS_FallbackPathFieldWiring(t *testing.T) {
@@ -437,7 +438,7 @@ func TestStoragemanagerwiringChar_OSS_FallbackPathFieldWiring(t *testing.T) {
 		// Only the bundle path wires these; the per-store fallback leaves them nil.
 		[]string{"tenantcrossing", "case", "refreshpolicy", "pendingrefresh", "assurancepolicy",
 			"blastradiuspolicy", "scriptrun", "executionqueue", "certrevocation", "signingcursor",
-			"signingtrustack", "moduleapproval", "ratecounter"})
+			"signingtrustack", "moduleapproval", "ratecounter", "stewardtag"})
 }
 
 func TestStoragemanagerwiringChar_OSS_StoreFailures(t *testing.T) {
@@ -537,7 +538,7 @@ func TestStoragemanagerwiringChar_All_HappyPathFieldWiring(t *testing.T) {
 			"nonce", "lease", "routing", "noderegistry"},
 		[]string{"config", "iptrust", "alert", "pendingregistration", "tenantcrossing", "case", "refreshpolicy", "pendingrefresh",
 			"assurancepolicy", "blastradiuspolicy", "scriptrun", "executionqueue", "certrevocation",
-			"signingcursor", "signingtrustack", "moduleapproval", "ratecounter"})
+			"signingcursor", "signingtrustack", "moduleapproval", "ratecounter", "stewardtag"})
 }
 
 func TestStoragemanagerwiringChar_All_UnknownProvider(t *testing.T) {

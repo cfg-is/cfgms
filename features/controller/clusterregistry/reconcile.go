@@ -16,7 +16,9 @@ import (
 // heartbeat.Config.StewardOfflineTimeout (epic #1664: 3 missed heartbeats at 20 s
 // interval = 60 s). Both values must stay in sync; this const documents the
 // relationship rather than importing the heartbeat package (which would create a
-// circular dependency and is not needed here).
+// circular dependency and is not needed here). The caller that judges an owner
+// (service.StewardInfo.Live) also counts a lost owner as dead, and adds the write
+// interval of the durable record to this age for a heartbeat taken from it.
 const DeadOwnerStaleThreshold = 60 * time.Second
 
 // ResourceStatus classifies a declared clustered resource's reconciliation outcome.
@@ -33,7 +35,7 @@ const (
 	StatusDeclaredMissing ResourceStatus = "declared-but-missing"
 
 	// StatusOrphanDeadOwner means the resource exists in the registry but its owner
-	// node's last heartbeat exceeds DeadOwnerStaleThreshold — the owner steward is
+	// node is lost or its last heartbeat exceeds DeadOwnerStaleThreshold — the owner steward is
 	// considered offline and the resource is orphaned.
 	StatusOrphanDeadOwner ResourceStatus = "orphan-dead-owner"
 
@@ -78,7 +80,7 @@ type ReconciliationResult struct {
 //   - declared-but-missing: the resource is declared in config but has no owner
 //     in any member steward's cluster fragment (create-coverage gap).
 //   - orphan-dead-owner: the resource has a registry entry but its owner steward
-//     has not sent a heartbeat within DeadOwnerStaleThreshold.
+//     is lost or has not sent a heartbeat within DeadOwnerStaleThreshold.
 //   - split-brain: two or more cluster members report different owner values for
 //     the same role (>1 claimed owner); all claims are surfaced.
 //

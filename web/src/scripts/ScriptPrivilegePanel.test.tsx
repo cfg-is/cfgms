@@ -39,6 +39,7 @@ const script: ScriptMetadata = {
   created_at: '',
   updated_at: '',
   idempotent: false,
+  timeout: 0,
   run_pick: false,
 }
 

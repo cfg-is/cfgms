@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 )
 
 func TestRestartArgv_IsFixed(t *testing.T) {
@@ -23,27 +25,6 @@ func TestRestartArgv_IsFixed(t *testing.T) {
 	}
 	if got := NewServiceController().(systemdService).unit; got != "cfgms-steward.service" {
 		t.Fatalf("production controller restarts %q", got)
-	}
-	if got := isActiveArgv(); !reflect.DeepEqual(got, []string{"is-active", "cfgms-launcher-guard.service"}) {
-		t.Fatalf("isActiveArgv = %q", got)
-	}
-}
-
-func TestGuardUnitArgv_IsFixed(t *testing.T) {
-	for _, tc := range []struct {
-		got, want []string
-	}{
-		{isActiveArgv(), []string{"is-active", "cfgms-launcher-guard.service"}},
-		{daemonReloadArgv(), []string{"daemon-reload"}},
-		{enableArgv(), []string{"enable", "cfgms-launcher-guard.service"}},
-		{startArgv(), []string{"start", "cfgms-launcher-guard.service"}},
-		{resetFailedArgv(), []string{"reset-failed", "cfgms-launcher-guard.service"}},
-		{stopArgv(), []string{"stop", "cfgms-launcher-guard.service"}},
-		{disableArgv(), []string{"disable", "cfgms-launcher-guard.service"}},
-	} {
-		if !reflect.DeepEqual(tc.got, tc.want) {
-			t.Errorf("argv = %q, want %q", tc.got, tc.want)
-		}
 	}
 }
 
@@ -56,13 +37,13 @@ func TestGuardUnit_FixedNameAndPath(t *testing.T) {
 	if got := NewGuardSpawner().(systemdSpawner).unitPath; got != guardUnitPath {
 		t.Fatalf("production spawner writes %q", got)
 	}
-	if got := defaultGuardRegistration().(systemdRegistration).unitPath; got != guardUnitPath {
+	if got := defaultGuardRegistration().(jobRegistration).job.UnitPath; got != guardUnitPath {
 		t.Fatalf("production registration removes %q", got)
 	}
 }
 
 func TestGuardUnitFile_ExactContent(t *testing.T) {
-	got, err := guardUnitFile("/opt/cfgms", "/opt/cfgms/versions/1.2.3/cfgms-steward")
+	got, err := newSystemdSpawner("/opt/cfgms").job("/opt/cfgms/versions/1.2.3/cfgms-steward").UnitFile()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -89,7 +70,8 @@ WantedBy=multi-user.target
 }
 
 // TestGuardUnitFile_RefusesInvalidExe: every exe validateGuardExe refuses
-// (outside versions/, whitespace, quotes, $, %, newlines) yields no unit file.
+// (outside versions/, whitespace, quotes, $, %, newlines) is refused by Spawn
+// before a unit file is written.
 func TestGuardUnitFile_RefusesInvalidExe(t *testing.T) {
 	for _, bad := range []string{
 		"/usr/local/bin/cfgms-steward",
@@ -100,8 +82,14 @@ func TestGuardUnitFile_RefusesInvalidExe(t *testing.T) {
 		"/opt/cfgms/versions/1/a\"b",
 		"/opt/cfgms/versions/1/../../cfgms-steward",
 	} {
-		if unit, err := guardUnitFile("/opt/cfgms", bad); err == nil {
-			t.Errorf("guardUnitFile(%q) = %q, want an error", bad, unit)
+		s := newSystemdSpawner("/opt/cfgms")
+		s.unitPath = filepath.Join(t.TempDir(), guardServiceUnit)
+		err := s.Spawn(context.Background(), bad)
+		if want := validateGuardExe("/opt/cfgms", bad); err == nil || want == nil || err.Error() != want.Error() {
+			t.Errorf("Spawn(%q) = %v, want %v", bad, err, want)
+		}
+		if !fileGone(s.unitPath) {
+			t.Errorf("Spawn(%q) wrote a unit file", bad)
 		}
 	}
 }
@@ -160,19 +148,6 @@ func TestSpawn_RejectsExeOutsideVersionsBeforeRunningAnything(t *testing.T) {
 	}
 }
 
-func TestFirstExisting(t *testing.T) {
-	dir := t.TempDir()
-	present := filepath.Join(dir, "present")
-	writeFile(t, present, nil)
-	missing := filepath.Join(dir, "missing")
-	if got := firstExisting([]string{missing, present}); got != present {
-		t.Fatalf("firstExisting = %q, want %q", got, present)
-	}
-	if got := firstExisting([]string{missing, filepath.Join(dir, "other")}); got != missing {
-		t.Fatalf("firstExisting with none present = %q, want the first candidate", got)
-	}
-}
-
 // requireRealSystemd skips unless the test runs as root on a host whose PID 1
 // is systemd: the TestRealSystemd* tests register, start and remove the real
 // guard unit (guardUnitPath), which needs both. They are named so that a
@@ -191,12 +166,24 @@ func requireRealSystemd(t *testing.T) {
 	if !fileGone(guardUnitPath) {
 		t.Fatalf("%s already exists on this host; the test does not replace it", guardUnitPath)
 	}
-	if state := systemctlOutput(t, "is-active", guardServiceUnit); guardActiveStates[state] {
-		t.Fatalf("a %s unit is already %s on this host", guardServiceUnit, state)
+	if guardJob("").Active(context.Background()) {
+		t.Fatalf("a %s unit is already %s on this host", guardServiceUnit, systemctlOutput(t, "is-active", guardServiceUnit))
 	}
 }
 
-func realSystemctl() string { return firstExisting(systemctlCandidates) }
+func realSystemctl() string { return SystemctlPath() }
+
+// firstExisting returns the first candidate that exists, or the first one.
+//
+//duplication:justified features/steward/detachedjob/job_linux.go -- a few lines the tests need for journalctl and systemd-run; the original stays private to its package
+func firstExisting(candidates []string) string {
+	for _, c := range candidates {
+		if _, err := os.Stat(c); err == nil {
+			return c
+		}
+	}
+	return candidates[0]
+}
 
 func systemctlOutput(t *testing.T, args ...string) string {
 	t.Helper()
@@ -261,7 +248,7 @@ func cleanRealGuardUnit(t *testing.T, root, exe string) systemdSpawner {
 // at its fixed path with the fixed content, enabled for multi-user.target.
 func requireEnabledForBoot(t *testing.T, s systemdSpawner, exe string) {
 	t.Helper()
-	want, err := guardUnitFile(s.root, exe)
+	want, err := s.job(exe).UnitFile()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -352,11 +339,11 @@ func TestRealSystemdGuard_FinishedChangeRemovesRegistration(t *testing.T) {
 func TestRealSystemdGuard_FailingGuardIsRestarted(t *testing.T) {
 	requireRealSystemd(t)
 	s, exe := spawnRealGuard(t, guardModeFailOnce)
-	waitUntil(t, (guardRestartSec+30)*time.Second, "systemd to restart the failed guard", func() bool {
+	waitUntil(t, (detachedjob.RestartDelaySeconds+30)*time.Second, "systemd to restart the failed guard", func() bool {
 		return len(guardRuns(exe)) >= 2
 	})
 	// The second run exited 0: not restarted again, still registered.
-	time.Sleep((guardRestartSec + 2) * time.Second)
+	time.Sleep((detachedjob.RestartDelaySeconds + 2) * time.Second)
 	if n := len(guardRuns(exe)); n != 2 {
 		t.Fatalf("guard ran %d times, want 2 (a clean exit is not restarted)", n)
 	}
@@ -374,8 +361,8 @@ func TestRealSystemdStopGuard_StopsAndRemovesRegistration(t *testing.T) {
 	if err := s.stop(ctx); err != nil {
 		t.Fatalf("stop: %v", err)
 	}
-	if state := systemctlOutput(t, "is-active", guardServiceUnit); guardActiveStates[state] {
-		t.Fatalf("guard unit still %s", state)
+	if guardJob("").Active(context.Background()) {
+		t.Fatalf("guard unit still %s", systemctlOutput(t, "is-active", guardServiceUnit))
 	}
 	requireRegistrationGone(t)
 	// A second stop finds nothing and is not an error.
@@ -397,18 +384,15 @@ func TestRealSystemdSpawn_WaitsForGuardToTakeLock(t *testing.T) {
 }
 
 // installUnitByHand writes and enables the guard unit for exe and starts it
-// with the same argv lists Spawn uses, without Spawn's checks and wait, for
+// with the same job operations Spawn uses, without Spawn's checks and wait, for
 // states Spawn refuses to start from. The start's own result is returned.
 func installUnitByHand(t *testing.T, s systemdSpawner, exe string) error {
 	t.Helper()
-	unit, err := guardUnitFile(s.root, exe)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.register(context.Background(), unit); err != nil {
+	job := s.job(exe)
+	if err := job.Register(context.Background()); err != nil {
 		t.Fatalf("register: %v", err)
 	}
-	return systemctlRun(context.Background(), s.systemctl, startArgv())
+	return job.Start(context.Background())
 }
 
 // requireNoRestartLoop waits past RestartSec and checks that systemd did not

@@ -5,18 +5,23 @@
 //
 // The cursor tracks which certificate serial is "current" and which (if any) is
 // "rotating" during the overlap window. A single JSON sidecar file persists the
-// state atomically via temp-rename so that a crash mid-write never leaves a
-// half-updated cursor.
+// state: a write stages a temp file and swaps it over the cursor with
+// atomicfile.AtomicReplace, so a crash mid-write never leaves a half-updated
+// cursor. Reads go through atomicfile.ReadFile, which does not block that swap,
+// so a reader that runs without the store lock sees the whole old or the whole
+// new cursor instead of failing (on Windows a plain read and rename collide).
 package cert
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"time"
 
+	"github.com/cfgis/cfgms/pkg/atomicfile"
 	certinterfaces "github.com/cfgis/cfgms/pkg/cert/interfaces"
 )
 
@@ -47,10 +52,12 @@ type SigningCertCursor = certinterfaces.SigningCertCursor
 
 // loadSigningCursor reads the cursor file from basePath.
 // Returns (nil, nil) when the file does not exist — no rotation in progress.
+// The read uses atomicfile.ReadFile so it neither fails nor blocks while
+// saveSigningCursor replaces the file (callers such as LoadCursor read without
+// the store lock).
 func loadSigningCursor(basePath string) (*SigningCertCursor, error) {
-	// #nosec G304 — path is controlled: constructed from the cert manager's storage path
-	data, err := os.ReadFile(filepath.Join(basePath, signingCursorFileName))
-	if os.IsNotExist(err) {
+	data, err := atomicfile.ReadFile(filepath.Join(basePath, signingCursorFileName))
+	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
 	}
 	if err != nil {
@@ -64,8 +71,12 @@ func loadSigningCursor(basePath string) (*SigningCertCursor, error) {
 	return &cursor, nil
 }
 
-// saveSigningCursor writes the cursor to basePath/signing-cursor.json atomically
-// via a temp-rename so a crash never leaves a half-written file.
+// saveSigningCursor writes the cursor to basePath/signing-cursor.json atomically:
+// it stages basePath/signing-cursor.json.tmp and swaps it over the cursor with
+// atomicfile.AtomicReplace, so a crash never leaves a half-written file and a
+// reader that holds the cursor open through atomicfile.ReadFile never makes the
+// replace fail. The staging file is removed when the replace fails
+// (AtomicReplace does not remove its source).
 func saveSigningCursor(basePath string, cursor *SigningCertCursor) error {
 	data, err := json.MarshalIndent(cursor, "", "  ")
 	if err != nil {
@@ -79,7 +90,7 @@ func saveSigningCursor(basePath string, cursor *SigningCertCursor) error {
 		return fmt.Errorf("failed to write signing cursor: %w", err)
 	}
 
-	if err := os.Rename(tmpPath, filePath); err != nil {
+	if err := atomicfile.AtomicReplace(tmpPath, filePath); err != nil {
 		_ = os.Remove(tmpPath)
 		return fmt.Errorf("failed to finalize signing cursor: %w", err)
 	}

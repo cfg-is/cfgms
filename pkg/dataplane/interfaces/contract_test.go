@@ -126,6 +126,13 @@ func testDPSessionClose(t *testing.T, factory DPProviderFactory) {
 	// Close the client session
 	require.NoError(t, clientSess.Close(context.Background()))
 	assert.True(t, clientSess.IsClosed(), "client session should be closed after Close()")
+
+	// A session that cannot ask must not answer that the configuration is unchanged.
+	for name, sess := range map[string]dpinterfaces.DataPlaneSession{"closed client": clientSess, "server": serverSess} {
+		_, err := sess.ReceiveConfigIfChanged(context.Background(), "held-content")
+		require.Error(t, err, name)
+		assert.NotErrorIs(t, err, dpinterfaces.ErrConfigUnchanged, name)
+	}
 }
 
 // testDPStatsTracking verifies that provider-level session counters increment

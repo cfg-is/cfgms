@@ -595,6 +595,31 @@ func (m *Manager) recordTenantLifecycleEvent(ctx context.Context, tenantID, tena
 	}
 }
 
+// deleteTenantRBAC removes the subjects, roles and query sets of a deleted tenant, in
+// this order: subjects reference roles, and roles name query sets. It is best-effort: a
+// failure is logged and the cascade goes on.
+func (m *Manager) deleteTenantRBAC(ctx context.Context, tenantID string) {
+	if m.rbacManager == nil {
+		return
+	}
+	for _, step := range []struct {
+		what   string
+		remove func(context.Context, string) error
+	}{
+		{"subjects", m.rbacManager.DeleteSubjectsByTenant},
+		{"roles", m.rbacManager.DeleteRolesByTenant},
+		{"query sets", m.rbacManager.DeleteQuerySetsByTenant},
+	} {
+		if err := step.remove(ctx, tenantID); err != nil {
+			slog.Warn("tenant: failed to delete RBAC records of a deleted tenant",
+				"records", step.what,
+				"tenant_id", logging.SanitizeLogValue(tenantID),
+				"error", logging.SanitizeLogValue(err.Error()),
+			)
+		}
+	}
+}
+
 // DeleteTenant deletes a tenant
 func (m *Manager) DeleteTenant(ctx context.Context, tenantID string) error {
 	// Cannot delete the root tenant
@@ -611,23 +636,7 @@ func (m *Manager) DeleteTenant(ctx context.Context, tenantID string) error {
 		return ErrTenantHasChildren
 	}
 
-	// Cascade RBAC cleanup: remove subjects then roles scoped to this tenant.
-	// Subjects first — they reference roles. Both loops are best-effort: a single
-	// child failure is logged and the cascade continues rather than aborting.
-	if m.rbacManager != nil {
-		if err := m.rbacManager.DeleteSubjectsByTenant(ctx, tenantID); err != nil {
-			slog.Warn("tenant: failed to list subjects for RBAC cascade cleanup",
-				"tenant_id", logging.SanitizeLogValue(tenantID),
-				"error", logging.SanitizeLogValue(err.Error()),
-			)
-		}
-		if err := m.rbacManager.DeleteRolesByTenant(ctx, tenantID); err != nil {
-			slog.Warn("tenant: failed to list roles for RBAC cascade cleanup",
-				"tenant_id", logging.SanitizeLogValue(tenantID),
-				"error", logging.SanitizeLogValue(err.Error()),
-			)
-		}
-	}
+	m.deleteTenantRBAC(ctx, tenantID)
 
 	// Hard-delete the tenant row from storage.
 	if err := m.store.DeleteTenant(ctx, tenantID); err != nil {
@@ -723,22 +732,8 @@ func (m *Manager) ApproveTenantDeletion(ctx context.Context, tenantID, approverI
 		return nil, err
 	}
 
-	// RBAC cleanup for each deleted tenant (best-effort).
-	if m.rbacManager != nil {
-		for _, id := range deleted {
-			if err := m.rbacManager.DeleteSubjectsByTenant(ctx, id); err != nil {
-				slog.Warn("tenant: failed to delete subjects for deleted tenant",
-					"tenant_id", logging.SanitizeLogValue(id),
-					"error", logging.SanitizeLogValue(err.Error()),
-				)
-			}
-			if err := m.rbacManager.DeleteRolesByTenant(ctx, id); err != nil {
-				slog.Warn("tenant: failed to delete roles for deleted tenant",
-					"tenant_id", logging.SanitizeLogValue(id),
-					"error", logging.SanitizeLogValue(err.Error()),
-				)
-			}
-		}
+	for _, id := range deleted {
+		m.deleteTenantRBAC(ctx, id)
 	}
 
 	m.recordTenantLifecycleEvent(ctx, tenantID, tenantID, "tenant_deletion_approved")

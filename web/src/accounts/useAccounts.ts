@@ -103,6 +103,10 @@ export interface RoleInfo {
   description: string
   permissions: string[]
   tenant_id: string
+  /** The query set of the role (Issue #6542). Absent when the answer names none. */
+  query_set_id?: string
+  /** Questions one holder may ask in a minute. Absent when the answer names none. */
+  query_limit?: number
   created_at: string
   updated_at: string
 }
@@ -189,6 +193,8 @@ export function parseRoleInfo(value: unknown): RoleInfo | null {
     description: str(r.description),
     permissions: strArr(r.permissions),
     tenant_id: str(r.tenant_id),
+    ...(str(r.query_set_id) !== '' ? { query_set_id: str(r.query_set_id) } : {}),
+    ...(typeof r.query_limit === 'number' && r.query_limit > 0 ? { query_limit: r.query_limit } : {}),
     created_at: str(r.created_at),
     updated_at: str(r.updated_at),
   }
@@ -944,8 +950,9 @@ export const JUSTIFICATION_MAX_LENGTH = 1000
  *
  * M-AUTH-2: role create/update/delete are sensitive operations. The RBAC
  * manager rejects them before any store write unless a justification of
- * 10–1000 characters is present, and records it on the audit event. Checking
- * here keeps the feedback specific instead of surfacing a generic 500.
+ * 10–1000 bytes is present, and records it on the audit event. A header value
+ * is sent as one byte per character, so counting characters here gives the
+ * same bounds. Checking here gives the reason without a round trip.
  *
  * The value travels as an HTTP header, so it must also be a valid header
  * value: no control characters (header injection / request splitting) and no
@@ -969,7 +976,7 @@ export function validateJustification(justification: string): string | null {
  * grant/revoke), throwing when the justification is unusable so no request
  * leaves the browser without one.
  */
-function mutationHeaders(justification: string, withBody: boolean): Headers {
+export function mutationHeaders(justification: string, withBody: boolean): Headers {
   const invalid = validateJustification(justification)
   if (invalid !== null) throw new Error(invalid)
   const headers = new Headers({ 'X-Justification': justification.trim() })
@@ -980,11 +987,9 @@ function mutationHeaders(justification: string, withBody: boolean): Headers {
 // ── Role mutations ────────────────────────────────────────────────────────────
 
 /*
- * No tenant_id is sent by any role mutation: the caller's tenant is authoritative
- * only on the server, which derives it from the session context
- * (handlers_rbac.go — callerTenantForRole) and rejects a mismatched body value
- * with 403 TENANT_MISMATCH. A browser-supplied tenant would be a cross-tenant
- * write vector, so the client never sends one.
+ * No tenant_id is sent by any role mutation. The server creates the role of a
+ * tenant account that names none in the account's own tenant (handlers_rbac.go,
+ * handleCreateRole).
  */
 export async function createRole(
   name: string,
@@ -1009,7 +1014,7 @@ export async function createRole(
 /*
  * The role's tenant attribution survives the edit without the client sending it:
  * handleUpdateRole loads the stored role, refuses the write when it belongs to
- * another tenant (404) or is a system role (403), and carries the stored
+ * a tenant outside the caller's scope (404), and carries the stored
  * tenant_id — plus hierarchy links and creation time — into the replacement
  * record itself.
  */

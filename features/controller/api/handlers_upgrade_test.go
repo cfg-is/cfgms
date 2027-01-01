@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -231,9 +232,12 @@ func doUpgradeStatus(server *Server, tenantID, upgradeID string) *httptest.Respo
 }
 
 // doUpgradeRollback calls handleUpgradeRollback for the given upgrade_id and target version.
+// Without a target version the body is {}.
 func doUpgradeRollback(server *Server, tenantID, upgradeID, targetVersion string) *httptest.ResponseRecorder {
-	body := rollbackRequest{Version: targetVersion}
-	b, _ := json.Marshal(body)
+	b := []byte(`{}`)
+	if targetVersion != "" {
+		b, _ = json.Marshal(rollbackRequest{Version: targetVersion})
+	}
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/stewards/upgrade/"+upgradeID+"/rollback", bytes.NewReader(b))
 	req = withScopedPrincipal(req, tenantID)
 	req = mux.SetURLVars(req, map[string]string{"upgrade_id": upgradeID})
@@ -276,28 +280,28 @@ func TestDispatch_RejectsCrossTenantSelector(t *testing.T) {
 
 // TestDispatch_ExplicitTenantPrefix_OutsideSubtreeRejected verifies that a
 // non-admin caller whose selector carries an explicit tenant-path prefix outside
-// their authorized subtree is rejected with 403 CROSS_TENANT by the early-return
-// branch (handlers_upgrade.go:137-144), before the fleet query or approval gate.
+// their authorized subtree is rejected with 403 CROSS_TENANT, before the fleet
+// query or approval gate.
 // The existing TestDispatch_RejectsCrossTenantSelector uses a prefix-less selector
 // and hits the len(stewards)==0 path instead, leaving this branch uncovered.
 func TestDispatch_ExplicitTenantPrefix_OutsideSubtreeRejected(t *testing.T) {
 	stewards := []fleet.StewardData{
-		{ID: "steward-1", TenantID: "tenant-a", Status: "online"},
+		{ID: "steward-1", TenantID: "msp-a", Status: "online"},
 	}
-	server, _ := setupUpgradeServer(t, "tenant-a", stewards)
-	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+	server, _ := setupUpgradeServer(t, "msp-a", stewards)
+	seedTenantTree(t, server)
+	publishApprovedBinary(t, server, "msp-a", "v0.5.12", "linux", "amd64")
 
-	// Caller tenant-a, but the selector prefix targets tenant-b (outside subtree).
-	rec := doDispatchUpgrade(server, "tenant-a", "tenant-b/id:steward-1", "v0.5.12", "linux", "amd64")
+	// Caller msp-a, but the selector prefix targets its sibling msp-b.
+	rec := doDispatchUpgrade(server, "msp-a", "msp-b/id:steward-1", "v0.5.12", "linux", "amd64")
 
 	assert.Equal(t, http.StatusForbidden, rec.Code)
 	assert.Contains(t, rec.Body.String(), "CROSS_TENANT")
 }
 
 // TestDispatch_ExplicitTenantPrefix_ScopesToSubtree verifies that a valid
-// in-subtree tenant-path prefix drives filter.TenantSubtree = parsedTenantPath
-// (handlers_upgrade.go:145): dispatch resolves only stewards at or below the
-// prefixed sub-tenant, excluding sibling sub-tenants under the caller's tenant.
+// in-subtree tenant-path prefix narrows dispatch to stewards at or below the
+// named tenant, excluding sibling sub-tenants under the caller's tenant.
 func TestDispatch_ExplicitTenantPrefix_ScopesToSubtree(t *testing.T) {
 	stewards := []fleet.StewardData{
 		{ID: "steward-c1", TenantID: "client-1", Status: "online"},
@@ -465,6 +469,29 @@ func TestDispatch_EmptySelectorReturns400(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
+// TestDispatch_RepeatedTermRefused: a selector that repeats name: is refused with 400
+// INVALID_SELECTOR and records no upgrade, although a steward matches its last value.
+func TestDispatch_RepeatedTermRefused(t *testing.T) {
+	server, store := setupUpgradeServer(t, "tenant-a", []fleet.StewardData{
+		{ID: "steward-1", TenantID: "tenant-a", Status: "online", DNAAttributes: map[string]string{"hostname": "web-02"}},
+	})
+	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+
+	rec := doDispatchUpgrade(server, "tenant-a", "name:web-01 name:web-02", "v0.5.12", "linux", "amd64")
+	require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	var resp ErrorResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "INVALID_SELECTOR", resp.Error.Code)
+	assert.Contains(t, resp.Error.Message, `"name" takes one value`)
+	recs, err := store.ListUpgradesByTenant(context.Background(), "tenant-a")
+	require.NoError(t, err)
+	assert.Empty(t, recs, "no upgrade is recorded")
+
+	// The last value alone is dispatched: the refusal is what kept it out.
+	rec = doDispatchUpgrade(server, "tenant-a", "name:web-02", "v0.5.12", "linux", "amd64")
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+}
+
 // TestDispatch_NoMatchingStewardsReturns403 verifies 403 when selector matches
 // no stewards in the caller's tenant.
 func TestDispatch_NoMatchingStewardsReturns403(t *testing.T) {
@@ -558,6 +585,27 @@ func TestUpgradeStatus_Returns200WithRecord(t *testing.T) {
 	assert.Equal(t, "dispatched", statusData["Status"])
 }
 
+// TestUpgradeStatus_LeavesOutPreviousVersion verifies that the status answer does not carry
+// the previous version that the stored record holds.
+func TestUpgradeStatus_LeavesOutPreviousVersion(t *testing.T) {
+	server, store := setupUpgradeServer(t, "tenant-a", runningSteward("v0.5.11"))
+	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+	upgradeID := acceptedUpgradeID(t, doDispatchUpgrade(server, "tenant-a", "id:steward-1", "v0.5.12", "linux", "amd64"))
+	stored, err := store.GetUpgrade(context.Background(), upgradeID)
+	require.NoError(t, err)
+	require.Equal(t, "v0.5.11", stored.PreviousVersion)
+
+	rec := doUpgradeStatus(server, "tenant-a", upgradeID)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp struct {
+		Data map[string]any `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, "v0.5.12", resp.Data["Version"])
+	assert.NotContains(t, resp.Data, "PreviousVersion")
+	assert.NotContains(t, rec.Body.String(), "v0.5.11")
+}
+
 // TestUpgradeStatus_CrossTenantReturns404 verifies that a tenant cannot query
 // another tenant's upgrade record, and that the rejection is a 404 — indistinguishable
 // from a genuinely unknown upgrade_id — rather than a 403 that would disclose the
@@ -640,33 +688,234 @@ func TestUpgradeRollback_NoDurableStoreReturns503(t *testing.T) {
 	assert.Equal(t, http.StatusServiceUnavailable, rollbackRec.Code)
 }
 
-// TestUpgradeRollback_MissingVersionReturns400 verifies 400 when target version
-// is omitted from rollback body.
+// runningSteward is steward-1 of tenant-a, reporting that it runs version.
+func runningSteward(version string) []fleet.StewardData {
+	return []fleet.StewardData{{ID: "steward-1", TenantID: "tenant-a", Status: "online",
+		DNAAttributes: map[string]string{"steward.version": version}}}
+}
+
+// wireCapturingPublisher gives the server a real command publisher over a control plane
+// that records what is sent.
+func wireCapturingPublisher(t *testing.T, server *Server) *capturingControlPlane {
+	t.Helper()
+	cp := &capturingControlPlane{}
+	pub, err := commands.New(&commands.Config{ControlPlane: cp, Logger: logging.NewNoopLogger()})
+	require.NoError(t, err)
+	server.commandPublisher = pub
+	return cp
+}
+
+// sentVersions returns the version param of every command sent so far.
+func (c *capturingControlPlane) sentVersions() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	out := []string{}
+	for _, cmd := range c.commands {
+		v, _ := cmd.Command.Params["version"].(string)
+		out = append(out, v)
+	}
+	return out
+}
+
+// acceptedUpgradeID returns the upgrade_id of a 202 dispatch or rollback answer.
+func acceptedUpgradeID(t *testing.T, rec *httptest.ResponseRecorder) string {
+	t.Helper()
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	var resp struct {
+		Data dispatchUpgradeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.NotEmpty(t, resp.Data.UpgradeID)
+	return resp.Data.UpgradeID
+}
+
+// TestUpgradeRollback_WithoutVersionUsesPreviousVersion dispatches an upgrade to a steward
+// that reports v0.5.11 and rolls it back with the body {}: the new record and the command
+// name v0.5.11, and the new record holds the version the steward runs by then.
+func TestUpgradeRollback_WithoutVersionUsesPreviousVersion(t *testing.T) {
+	ctx := context.Background()
+	server, store := setupUpgradeServer(t, "tenant-a", runningSteward("v0.5.11"))
+	cp := wireCapturingPublisher(t, server)
+	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+	publishApprovedBinary(t, server, "tenant-a", "v0.5.11", "linux", "amd64")
+
+	upgradeID := acceptedUpgradeID(t, doDispatchUpgrade(server, "tenant-a", "id:steward-1", "v0.5.12", "linux", "amd64"))
+	dispatched, err := store.GetUpgrade(ctx, upgradeID)
+	require.NoError(t, err)
+	assert.Equal(t, "v0.5.12", dispatched.Version)
+	assert.Equal(t, "v0.5.11", dispatched.PreviousVersion, "the dispatch stores the version the steward reported")
+	require.Eventually(t, func() bool { return len(cp.sentVersions()) == 1 }, 30*time.Second, 5*time.Millisecond)
+
+	// The steward runs the new version by the time of the rollback.
+	server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: runningSteward("v0.5.12")})
+	rollbackID := acceptedUpgradeID(t, doUpgradeRollback(server, "tenant-a", upgradeID, ""))
+	require.NotEqual(t, upgradeID, rollbackID)
+	rollback, err := store.GetUpgrade(ctx, rollbackID)
+	require.NoError(t, err)
+	assert.Equal(t, "steward-1", rollback.StewardID)
+	assert.Equal(t, "v0.5.11", rollback.Version)
+	assert.Equal(t, "v0.5.12", rollback.PreviousVersion)
+	require.Eventually(t, func() bool { return len(cp.sentVersions()) == 2 }, 30*time.Second, 5*time.Millisecond)
+	assert.Equal(t, []string{"v0.5.12", "v0.5.11"}, cp.sentVersions())
+}
+
+// TestUpgradeRecords_HoldTheVersionOfTheirOwnSteward dispatches one upgrade to three
+// stewards that run different versions and rolls each back: every record holds the version
+// of its own steward.
+func TestUpgradeRecords_HoldTheVersionOfTheirOwnSteward(t *testing.T) {
+	ctx := context.Background()
+	running := map[string]string{"steward-1": "v0.5.9", "steward-2": "v0.5.10", "steward-3": "v0.5.11"}
+	var stewards []fleet.StewardData
+	for id, version := range running {
+		stewards = append(stewards, fleet.StewardData{ID: id, TenantID: "tenant-a", Status: "online",
+			DNAAttributes: map[string]string{"steward.version": version}})
+	}
+	server, store := setupUpgradeServer(t, "tenant-a", stewards)
+	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+	publishApprovedBinary(t, server, "tenant-a", "v0.5.8", "linux", "amd64")
+	acceptedUpgradeID(t, doDispatchUpgrade(server, "tenant-a", "all", "v0.5.12", "linux", "amd64"))
+
+	for id, version := range running {
+		records, err := store.ListUpgradesBySteward(ctx, id)
+		require.NoError(t, err)
+		require.Len(t, records, 1)
+		assert.Equal(t, version, records[0].PreviousVersion, "the dispatch record of %s", id)
+
+		rollback, err := store.GetUpgrade(ctx, acceptedUpgradeID(t, doUpgradeRollback(server, "tenant-a", records[0].ID, "v0.5.8")))
+		require.NoError(t, err)
+		assert.Equal(t, version, rollback.PreviousVersion, "the rollback record of %s", id)
+	}
+}
+
+// TestUpgradeRollback_NamedVersionWins verifies that a version in the request is used and
+// not the previous version of the record.
+func TestUpgradeRollback_NamedVersionWins(t *testing.T) {
+	server, store := setupUpgradeServer(t, "tenant-a", runningSteward("v0.5.11"))
+	for _, v := range []string{"v0.5.12", "v0.5.11", "v0.5.10"} {
+		publishApprovedBinary(t, server, "tenant-a", v, "linux", "amd64")
+	}
+	upgradeID := acceptedUpgradeID(t, doDispatchUpgrade(server, "tenant-a", "id:steward-1", "v0.5.12", "linux", "amd64"))
+	rollback, err := store.GetUpgrade(context.Background(),
+		acceptedUpgradeID(t, doUpgradeRollback(server, "tenant-a", upgradeID, "v0.5.10")))
+	require.NoError(t, err)
+	assert.Equal(t, "v0.5.10", rollback.Version)
+}
+
+// TestUpgradeRollback_MissingVersionReturns400 verifies that a rollback without a version
+// is refused when the record holds no version to go back to: the answer names the flag and
+// the field, no record is created and no command is sent.
 func TestUpgradeRollback_MissingVersionReturns400(t *testing.T) {
-	stewards := []fleet.StewardData{
-		{ID: "steward-1", TenantID: "tenant-a", Status: "online"},
-	}
-	server, upgradeStore := setupUpgradeServer(t, "tenant-a", stewards)
+	for _, tc := range []struct{ name, running string }{
+		{"the steward reported no version", ""},
+		{"the steward reported a version no binary can have", "0.5.0-dev"},
+		{"the steward already ran the version of the upgrade", "v0.5.12"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			server, store := setupUpgradeServer(t, "tenant-a", runningSteward(tc.running))
+			publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+			// Dispatch without a publisher, so the only command that could be sent is the rollback's.
+			upgradeID := acceptedUpgradeID(t, doDispatchUpgrade(server, "tenant-a", "id:steward-1", "v0.5.12", "linux", "amd64"))
+			cp := wireCapturingPublisher(t, server)
 
-	// Create a record manually so the rollback has something to look up.
-	fakeSig := make([]byte, 64)
-	record := &business.UpgradeRecord{
-		ID:              "upgrade-for-rollback",
-		StewardID:       "steward-1",
-		TenantID:        "tenant-a",
-		Version:         "v0.5.12",
-		Platform:        "linux",
-		Arch:            "amd64",
-		Status:          business.UpgradeStatusCommitted,
-		Publisher:       "cfgms",
-		BundleSignature: fakeSig,
-		CreatedAt:       time.Now().UTC(),
-		OperationNonce:  make([]byte, 32),
-	}
-	require.NoError(t, upgradeStore.CreateUpgrade(context.Background(), record))
+			rec := doUpgradeRollback(server, "tenant-a", upgradeID, "")
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+			var resp ErrorResponse
+			require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+			assert.Equal(t, "MISSING_VERSION", resp.Error.Code)
+			assert.Contains(t, resp.Error.Message, "--to-version")
+			assert.Contains(t, resp.Error.Message, "version field")
 
-	rollbackRec := doUpgradeRollback(server, "tenant-a", "upgrade-for-rollback", "" /* empty version */)
-	assert.Equal(t, http.StatusBadRequest, rollbackRec.Code)
+			records, err := store.ListUpgradesBySteward(ctx, "steward-1")
+			require.NoError(t, err)
+			assert.Len(t, records, 1, "only the dispatch has a record")
+			assert.Empty(t, cp.sentVersions())
+		})
+	}
+}
+
+// TestUpgradeRollback_DerivedVersionNotApprovedReturns403 verifies that a derived target
+// passes the same approval gate as a named one.
+func TestUpgradeRollback_DerivedVersionNotApprovedReturns403(t *testing.T) {
+	server, store := setupUpgradeServer(t, "tenant-a", runningSteward("v0.5.11"))
+	publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+	publishUnapprovedBinary(t, server, "tenant-a", "v0.5.11", "linux", "amd64")
+	upgradeID := acceptedUpgradeID(t, doDispatchUpgrade(server, "tenant-a", "id:steward-1", "v0.5.12", "linux", "amd64"))
+
+	rec := doUpgradeRollback(server, "tenant-a", upgradeID, "")
+	assert.Equal(t, http.StatusForbidden, rec.Code)
+	assert.Contains(t, rec.Body.String(), "NOT_APPROVED")
+	records, err := store.ListUpgradesBySteward(context.Background(), "steward-1")
+	require.NoError(t, err)
+	assert.Len(t, records, 1, "a refused rollback creates no record")
+}
+
+// TestUpgradeRollback_UnknownRunningVersionStillRollsBack verifies that a rollback goes
+// ahead, with an empty previous version, when the running version cannot be read.
+func TestUpgradeRollback_UnknownRunningVersionStillRollsBack(t *testing.T) {
+	for name, query := range map[string]fleet.FleetQuery{
+		"the fleet lookup fails":           &failingFleetQuery{},
+		"the fleet has no such steward":    fleet.NewMemoryQuery(&fleetTestStewardProvider{}),
+		"the server has no fleet to query": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			server, store := setupUpgradeServer(t, "tenant-a", runningSteward("v0.5.11"))
+			publishApprovedBinary(t, server, "tenant-a", "v0.5.12", "linux", "amd64")
+			publishApprovedBinary(t, server, "tenant-a", "v0.5.11", "linux", "amd64")
+			upgradeID := acceptedUpgradeID(t, doDispatchUpgrade(server, "tenant-a", "id:steward-1", "v0.5.12", "linux", "amd64"))
+			server.fleetQuery = query
+
+			rollback, err := store.GetUpgrade(context.Background(),
+				acceptedUpgradeID(t, doUpgradeRollback(server, "tenant-a", upgradeID, "")))
+			require.NoError(t, err)
+			assert.Equal(t, "v0.5.11", rollback.Version)
+			assert.Empty(t, rollback.PreviousVersion)
+		})
+	}
+}
+
+// TestRecordedPreviousVersion pins which reported versions an upgrade record keeps.
+func TestRecordedPreviousVersion(t *testing.T) {
+	longest := "v1.0.0-" + strings.Repeat("a", maxPreviousVersionLen-len("v1.0.0-"))
+	for _, kept := range []string{"v0.5.11", "v0.5.12-rc.1", longest} {
+		assert.Equal(t, kept, recordedPreviousVersion(kept))
+	}
+	for _, dropped := range []string{"", "0.5.11", "v0.5", "v0.5.11\n", "v1.0.0-a/b", "v1.0.0-a..b", longest + "a"} {
+		assert.Empty(t, recordedPreviousVersion(dropped), "%q", dropped)
+	}
+}
+
+// TestStewardRunningVersion_LeavesOutACutVersion verifies, through the real steward
+// registry, that a version too long for the registry, which cuts it, is not taken for the
+// version the steward runs, and that a version of ordinary length is.
+func TestStewardRunningVersion_LeavesOutACutVersion(t *testing.T) {
+	server, svc, _ := versionTestServer(t)
+	require.NoError(t, svc.RegisterSteward("s-cut-ver", "test-tenant", "addr", "active"))
+	original := &business.UpgradeRecord{StewardID: "s-cut-ver", TenantID: "test-tenant"}
+
+	require.True(t, svc.RecordHeartbeat("s-cut-ver", "v2.0.1", time.Now()))
+	assert.Equal(t, "v2.0.1", server.stewardRunningVersion(context.Background(), original))
+
+	reported := "v1.0.0-" + strings.Repeat("a", 100)
+	require.True(t, svc.RecordHeartbeat("s-cut-ver", reported, time.Now()))
+	info, ok := svc.GetStewardInfo("s-cut-ver")
+	require.True(t, ok)
+	require.NotEqual(t, reported, info.Version, "the registry cuts an over-long version")
+	require.Regexp(t, stewardBinaryVersionRe, info.Version, "what is left still looks like a version")
+	assert.Empty(t, server.stewardRunningVersion(context.Background(), original))
+}
+
+// TestStewardRunningVersion_FollowsTheRecordsTenant verifies that the running version is
+// read for a steward in the record's tenant or below it, and for no other.
+func TestStewardRunningVersion_FollowsTheRecordsTenant(t *testing.T) {
+	server, _ := setupUpgradeServer(t, "msp-a", nil)
+	seedTenantTree(t, server)
+	for stewardTenant, want := range map[string]string{"msp-a": "v0.5.11", "client-1": "v0.5.11", "msp-b": ""} {
+		server.fleetQuery = fleet.NewMemoryQuery(&fleetTestStewardProvider{stewards: []fleet.StewardData{
+			{ID: "steward-1", TenantID: stewardTenant, DNAAttributes: map[string]string{"steward.version": "v0.5.11"}}}})
+		got := server.stewardRunningVersion(context.Background(), &business.UpgradeRecord{StewardID: "steward-1", TenantID: "msp-a"})
+		assert.Equal(t, want, got, "a steward in %s", stewardTenant)
+	}
 }
 
 // TestUpgradeStatus_MissingTenantReturns401 verifies 401 when caller has no tenant.
@@ -1380,4 +1629,42 @@ func TestHandleDispatchUpgrade_NoActor_Returns401(t *testing.T) {
 	events := auditEntriesByAction(t, server, auditUpgradeDispatched)
 	require.Len(t, events, 1)
 	assert.Equal(t, scope.ID, events[0].UserID)
+}
+
+// TestDispatch_LeavesOutRetiredStewards: an upgrade is neither counted nor recorded
+// for a deregistered or revoked steward, and naming one matches nothing.
+func TestDispatch_LeavesOutRetiredStewards(t *testing.T) {
+	server, _ := setupTestServerWithBlobStore(t)
+	wireTestStewardBinaryApprovalStore(t, server)
+	_, store := newTestSQLiteJobAndUpgradeStores(t)
+	server.upgradeStore = store
+	active, lost, deregistered, revoked := seedOneStewardPerReach(t, server, "msp-a")
+	publishApprovedBinary(t, server, "msp-a", "v0.5.12", "linux", "amd64")
+
+	recorded := func(t *testing.T) []string {
+		t.Helper()
+		records, err := store.ListUpgradesByTenant(context.Background(), "msp-a")
+		require.NoError(t, err)
+		ids := make([]string, 0, len(records))
+		for _, r := range records {
+			ids = append(ids, r.StewardID)
+		}
+		return ids
+	}
+
+	for _, id := range []string{deregistered, revoked} {
+		rec := doDispatchUpgrade(server, "msp-a", "id:"+id, "v0.5.12", "linux", "amd64")
+		assert.Equal(t, http.StatusForbidden, rec.Code, rec.Body.String())
+		assert.Contains(t, rec.Body.String(), "CROSS_TENANT")
+		assert.Empty(t, recorded(t))
+	}
+
+	rec := doDispatchUpgrade(server, "msp-a", "all", "v0.5.12", "linux", "amd64")
+	require.Equal(t, http.StatusAccepted, rec.Code, rec.Body.String())
+	var resp struct {
+		Data dispatchUpgradeResponse `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	assert.Equal(t, 2, resp.Data.StewardCount)
+	assert.ElementsMatch(t, []string{active, lost}, recorded(t))
 }

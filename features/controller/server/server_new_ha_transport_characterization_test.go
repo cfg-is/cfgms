@@ -15,6 +15,7 @@ import (
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	"github.com/cfgis/cfgms/pkg/ha"
 	"github.com/cfgis/cfgms/pkg/logging"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // Characterization tests for the HA, registration token, transport and control
@@ -41,8 +42,7 @@ func servernewhatransportCharTransportConfig(t *testing.T) *config.Config {
 
 func TestServernewhatransportChar_HAWiring(t *testing.T) {
 	t.Run("default config builds a single-server HA manager", func(t *testing.T) {
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
+		srv, logger := sharedServer(t, plainShape)
 
 		require.NotNil(t, srv.haManager)
 		assert.Equal(t, ha.SingleServerMode, srv.haManager.GetDeploymentMode())
@@ -66,7 +66,7 @@ func TestServernewhatransportChar_HAWiring(t *testing.T) {
 		cfg.HA = &config.HAConfig{Mode: "blue-green"}
 		logger := &recordingLogger{}
 
-		srv, err := New(cfg, logger)
+		srv, err := newOnSeededDatabases(t, cfg, logger)
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize HA manager: failed to create HA manager:")
@@ -76,8 +76,7 @@ func TestServernewhatransportChar_HAWiring(t *testing.T) {
 	})
 
 	t.Run("the DNA maintenance lease is claimed from the HA manager", func(t *testing.T) {
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logging.NewNoopLogger())
-
+		srv, _ := sharedServer(t, plainShape)
 		require.NotNil(t, srv.dnaStorageManager)
 		require.NotNil(t, srv.haManager)
 		// The lease job the region installs is a real singleton job of the
@@ -93,7 +92,7 @@ func TestServernewhatransportChar_HAWiring(t *testing.T) {
 		cfg.HA = &config.HAConfig{Mode: "not-a-real-mode"}
 		logger := &recordingLogger{}
 
-		srv, err := New(cfg, logger)
+		srv, err := newOnSeededDatabases(t, cfg, logger)
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize HA manager: invalid ha.mode in config:")
@@ -106,7 +105,7 @@ func TestServernewhatransportChar_HAWiring(t *testing.T) {
 		// New cannot reach this stage in cluster mode without a Postgres
 		// server (the storage stage refuses first), so the stage function is
 		// exercised against a real single-node storage manager.
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logging.NewNoopLogger())
+		srv, _ := sharedServer(t, plainShape)
 		cfg := servernewCharConfig(t)
 		cfg.HA = &config.HAConfig{Mode: "cluster"}
 
@@ -117,8 +116,7 @@ func TestServernewhatransportChar_HAWiring(t *testing.T) {
 	})
 
 	t.Run("outside cluster mode no cluster-aware dispatch fallback is built", func(t *testing.T) {
-		srv := servernewCharNewServer(t, servernewhatransportCharTransportConfig(t), logging.NewNoopLogger())
-
+		srv, _ := sharedServer(t, transportShape)
 		assert.Nil(t, srv.clusterAwareSender)
 	})
 
@@ -133,13 +131,13 @@ func TestServernewhatransportChar_HAWiring(t *testing.T) {
 
 func TestServernewhatransportChar_RegistrationTokenStore(t *testing.T) {
 	t.Run("the store is initialized and handed to the Server", func(t *testing.T) {
-		t.Setenv("CFGMS_SEED_TEST_TOKENS", "")
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logging.NewNoopLogger())
+		srv, _ := sharedServer(t, plainShape) // built with CFGMS_SEED_TEST_TOKENS unset
 
 		require.NotNil(t, srv.registrationTokenStore)
 		require.NotNil(t, srv.storageManager.GetRegistrationTokenStore())
 		_, err := srv.registrationTokenStore.GetToken(context.Background(), "dockertest_standalone")
 		assert.Error(t, err, "no token is seeded unless explicitly requested")
+		servernewhatransportCharNoIntegrationTenant(t, srv)
 	})
 
 	t.Run("a value other than 1 does not seed", func(t *testing.T) {
@@ -148,12 +146,12 @@ func TestServernewhatransportChar_RegistrationTokenStore(t *testing.T) {
 
 		_, err := srv.registrationTokenStore.GetToken(context.Background(), "dockertest_standalone")
 		assert.Error(t, err)
+		servernewhatransportCharNoIntegrationTenant(t, srv)
 	})
 
 	t.Run("CFGMS_SEED_TEST_TOKENS=1 seeds the test tokens and the fleet hierarchy", func(t *testing.T) {
 		t.Setenv("CFGMS_SEED_TEST_TOKENS", "1")
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
+		srv, logger := sharedServer(t, seedTokensShape)
 		ctx := context.Background()
 
 		standalone, err := srv.registrationTokenStore.GetToken(ctx, "dockertest_standalone")
@@ -189,13 +187,35 @@ func TestServernewhatransportChar_RegistrationTokenStore(t *testing.T) {
 			require.NoError(t, tenantErr, "fleet cascade tenant %s must be seeded", id)
 			assert.Equal(t, id, td.ID)
 		}
+
+		integration, err := srv.storageManager.GetTenantStore().GetTenant(ctx, "test-tenant-integration")
+		require.NoError(t, err, "the tenant of the integration tokens must be seeded")
+		assert.Equal(t, "fleet-root", integration.ParentID)
+
+		tenants, err := srv.storageManager.GetTenantStore().ListTenants(ctx, nil)
+		require.NoError(t, err)
+		var parentless []string
+		for _, td := range tenants {
+			if td.ParentID == "" {
+				parentless = append(parentless, td.ID)
+			}
+		}
+		assert.Equal(t, []string{"fleet-root"}, parentless, "a second tenant without a parent leaves no resolvable root")
 	})
+}
+
+// servernewhatransportCharNoIntegrationTenant asserts that the integration
+// test tenant was not seeded.
+func servernewhatransportCharNoIntegrationTenant(t *testing.T, srv *Server) {
+	t.Helper()
+	_, err := srv.storageManager.GetTenantStore().GetTenant(context.Background(), "test-tenant-integration")
+	assert.ErrorIs(t, err, business.ErrTenantDoesNotExist)
 }
 
 func TestServernewhatransportChar_RegistrationTokenReseed(t *testing.T) {
 	t.Setenv("CFGMS_SEED_TEST_TOKENS", "1")
 	cfg := servernewCharConfig(t)
-	first, err := New(cfg, logging.NewNoopLogger())
+	first, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	require.NoError(t, first.Stop())
 
@@ -212,8 +232,7 @@ func TestServernewhatransportChar_RegistrationTokenReseed(t *testing.T) {
 
 func TestServernewhatransportChar_Transport(t *testing.T) {
 	t.Run("no transport section leaves the control plane disabled", func(t *testing.T) {
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewCharConfig(t), logger)
+		srv, logger := sharedServer(t, plainShape)
 
 		assert.Nil(t, srv.controlPlane)
 		assert.Nil(t, srv.connRegistry)
@@ -239,8 +258,7 @@ func TestServernewhatransportChar_Transport(t *testing.T) {
 	})
 
 	t.Run("transport with certificate management builds the control plane and its services", func(t *testing.T) {
-		logger := &recordingLogger{}
-		srv := servernewCharNewServer(t, servernewhatransportCharTransportConfig(t), logger)
+		srv, logger := sharedServer(t, transportShape)
 
 		provider, ok := srv.controlPlane.(*grpcCP.Provider)
 		require.True(t, ok, "control plane must be the gRPC provider")
@@ -280,9 +298,7 @@ func TestServernewhatransportChar_Transport(t *testing.T) {
 	})
 
 	t.Run("transport log lines keep their order", func(t *testing.T) {
-		logger := &recordingLogger{}
-		servernewCharNewServer(t, servernewhatransportCharTransportConfig(t), logger)
-
+		_, logger := sharedServer(t, transportShape)
 		order := []string{
 			"Initializing HA manager...",
 			"HA manager initialized successfully",
@@ -310,7 +326,7 @@ func TestServernewhatransportChar_Transport(t *testing.T) {
 		cfg.Transport.MaxConnections = 0 // the real provider refuses fewer than one connection
 		logger := &recordingLogger{}
 
-		srv, err := New(cfg, logger)
+		srv, err := newOnSeededDatabases(t, cfg, logger)
 		assert.Nil(t, srv)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to initialize gRPC control plane provider: max_connections must be at least 1")
@@ -323,7 +339,7 @@ func TestServernewhatransportChar_Transport(t *testing.T) {
 
 	t.Run("a successful transport New closes nothing before Stop", func(t *testing.T) {
 		counting := servernewCharInstallCountingFlatfile(t)
-		srv, err := New(servernewhatransportCharTransportConfig(t), logging.NewNoopLogger())
+		srv, err := newOnSeededDatabases(t, servernewhatransportCharTransportConfig(t), logging.NewNoopLogger())
 		require.NoError(t, err)
 
 		assert.Zero(t, counting.auditCloses)

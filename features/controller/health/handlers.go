@@ -155,31 +155,8 @@ func (h *Handler) HandleDetailedHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// System component
-	systemStatus := "healthy"
-	systemMessage := "System resources healthy"
 	if metrics.System != nil {
-		if metrics.System.CPUPercent > 80 || metrics.System.MemoryPercent > 80 {
-			systemStatus = "degraded"
-			systemMessage = fmt.Sprintf("High resource utilization - CPU: %.1f%%, Memory: %.1f%%",
-				metrics.System.CPUPercent, metrics.System.MemoryPercent)
-		}
-		if metrics.System.CPUPercent > 90 || metrics.System.MemoryPercent > 90 {
-			systemStatus = "unhealthy"
-			systemMessage = fmt.Sprintf("Critical resource utilization - CPU: %.1f%%, Memory: %.1f%%",
-				metrics.System.CPUPercent, metrics.System.MemoryPercent)
-		}
-		components["system"] = ComponentHealth{
-			Name:      "System Resources",
-			Status:    systemStatus,
-			Message:   systemMessage,
-			LastCheck: metrics.System.CollectedAt,
-			Details: map[string]interface{}{
-				"cpu_percent":    metrics.System.CPUPercent,
-				"memory_percent": metrics.System.MemoryPercent,
-				"goroutines":     metrics.System.GoroutineCount,
-				"heap_bytes":     metrics.System.HeapBytes,
-			},
-		}
+		components["system"] = systemComponentHealth(metrics.System)
 	}
 
 	// Determine overall status
@@ -203,6 +180,48 @@ func (h *Handler) HandleDetailedHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	h.writeSuccessResponse(w, healthStatus)
+}
+
+// systemComponentHealth builds the system component of the detailed health
+// response. When host memory statistics could not be read, memory takes no part
+// in the thresholds, the details carry memory_unavailable instead of
+// memory_percent, and the message names memory as unavailable rather than
+// printing its 0 placeholder.
+func systemComponentHealth(s *SystemMetrics) ComponentHealth {
+	memPercent := s.MemoryPercent
+	memText := fmt.Sprintf("%.1f%%", s.MemoryPercent)
+	details := map[string]interface{}{
+		"cpu_percent": s.CPUPercent,
+		"goroutines":  s.GoroutineCount,
+		"heap_bytes":  s.HeapBytes,
+	}
+	message := "System resources healthy"
+	if s.MemoryUnavailable {
+		memPercent = 0
+		memText = "unavailable"
+		details["memory_unavailable"] = true
+		message = "System resources healthy (host memory unavailable)"
+	} else {
+		details["memory_percent"] = s.MemoryPercent
+	}
+
+	status := "healthy"
+	switch {
+	case s.CPUPercent > 90 || memPercent > 90:
+		status = "unhealthy"
+		message = fmt.Sprintf("Critical resource utilization - CPU: %.1f%%, Memory: %s", s.CPUPercent, memText)
+	case s.CPUPercent > 80 || memPercent > 80:
+		status = "degraded"
+		message = fmt.Sprintf("High resource utilization - CPU: %.1f%%, Memory: %s", s.CPUPercent, memText)
+	}
+
+	return ComponentHealth{
+		Name:      "System Resources",
+		Status:    status,
+		Message:   message,
+		LastCheck: s.CollectedAt,
+		Details:   details,
+	}
 }
 
 // HandleMetrics handles GET /api/v1/health/metrics
@@ -400,17 +419,27 @@ type builtinFamily struct {
 }
 
 // sample returns the formatted value and whether to render the family. A family
-// is skipped when its section is nil (collector not configured) or, for storage,
+// is skipped when its section is nil (collector not configured); for storage,
 // when the value is a negative "not instrumented" sentinel (as
 // UnimplementedStorageStats in the controller server package reports), so a
 // provider with no storage instrumentation exposes no storage series rather than
-// a misleading -1.
+// a misleading -1; and for the host memory families, when the system section
+// reports host memory as unavailable, so its 0 placeholders are not exposed as
+// measurements.
 func (f builtinFamily) sample(m *ControllerMetrics) (string, bool) {
 	sec := reflect.ValueOf(m).Elem().FieldByName(f.section)
 	if !sec.IsValid() || sec.Kind() != reflect.Pointer || sec.IsNil() {
 		return "", false
 	}
+	if f.isHostMemory() && m.System.MemoryUnavailable {
+		return "", false
+	}
 	return formatMetricValue(sec.Elem().FieldByName(f.field), f.section == "Storage")
+}
+
+// isHostMemory reports whether the family renders a host memory measurement.
+func (f builtinFamily) isHostMemory() bool {
+	return f.section == "System" && (f.field == "MemoryPercent" || f.field == "MemoryUsedBytes")
 }
 
 // formatMetricValue formats an integer or float field; skipNegative drops
@@ -495,7 +524,8 @@ type signalSource interface {
 // registry in Prometheus text format. The output carries no tenant, steward or
 // path data: built-in values are controller-wide and registry labels are drawn
 // from closed, code-declared sets. Storage values the provider has not
-// instrumented are omitted. Before the collector's first snapshot exists only
+// instrumented are omitted, as are the host memory series when host memory
+// statistics could not be read. Before the collector's first snapshot exists only
 // the registry is rendered.
 func (h *Handler) HandlePrometheusMetrics(w http.ResponseWriter, r *http.Request) {
 	var sb strings.Builder
@@ -519,25 +549,49 @@ func (h *Handler) HandlePrometheusMetrics(w http.ResponseWriter, r *http.Request
 	}
 }
 
-// writeSuccessResponse writes a successful JSON response
+// errorEncodeFallback is the body written when an error response itself cannot
+// be encoded.
+const errorEncodeFallback = `{"error":"Failed to encode response","status":500}` + "\n"
+
+// writeSuccessResponse writes a successful JSON response. The body is encoded
+// before any header is written, so a value that cannot be encoded (such as a
+// NaN) produces a 500 with a JSON error body rather than an empty 200.
 func (h *Handler) writeSuccessResponse(w http.ResponseWriter, data interface{}) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	if err := json.NewEncoder(w).Encode(data); err != nil {
-		fmt.Printf("Failed to encode success response: %v\n", err)
+	body, err := json.Marshal(data)
+	if err != nil {
+		logging.ForModule("controller.health").Error("Failed to encode health response",
+			"error", logging.SanitizeLogValue(err.Error()))
+		h.writeErrorResponse(w, http.StatusInternalServerError, "Failed to encode response", "response could not be encoded")
+		return
 	}
+	writeJSONBody(w, http.StatusOK, append(body, '\n'))
 }
 
-// writeErrorResponse writes an error JSON response
+// writeErrorResponse writes an error JSON response, encoding it before the
+// status is written.
 func (h *Handler) writeErrorResponse(w http.ResponseWriter, statusCode int, message, detail string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(statusCode)
-	if err := json.NewEncoder(w).Encode(map[string]interface{}{
+	body, err := json.Marshal(map[string]interface{}{
 		"error":     message,
 		"detail":    detail,
 		"status":    statusCode,
 		"timestamp": time.Now().Format(time.RFC3339),
-	}); err != nil {
-		fmt.Printf("Failed to encode error response: %v\n", err)
+	})
+	if err != nil {
+		logging.ForModule("controller.health").Error("Failed to encode health error response",
+			"error", logging.SanitizeLogValue(err.Error()))
+		writeJSONBody(w, http.StatusInternalServerError, []byte(errorEncodeFallback))
+		return
+	}
+	writeJSONBody(w, statusCode, append(body, '\n'))
+}
+
+// writeJSONBody writes an already-encoded JSON body with its status.
+func writeJSONBody(w http.ResponseWriter, statusCode int, body []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(statusCode)
+	if _, err := w.Write(body); err != nil {
+		// Can't return an HTTP error after WriteHeader.
+		logging.ForModule("controller.health").Warn("Failed to write health response",
+			"error", logging.SanitizeLogValue(err.Error()))
 	}
 }

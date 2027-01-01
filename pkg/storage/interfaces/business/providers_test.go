@@ -21,6 +21,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/audit"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	"github.com/cfgis/cfgms/pkg/storage/providers/database"
 	"github.com/cfgis/cfgms/pkg/storage/providers/flatfile"
@@ -253,6 +255,41 @@ func TestStewardStoreContract_DeregisteredReleasesDeviceID(t *testing.T) {
 	})
 }
 
+// assertHeartbeatEndsOnlyLost: a heartbeat moves a lost record to active and keeps
+// every other status, whoever set it.
+func assertHeartbeatEndsOnlyLost(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	for status, want := range map[business.StewardStatus]business.StewardStatus{
+		business.StewardStatusLost:         business.StewardStatusActive,
+		business.StewardStatusRegistered:   business.StewardStatusRegistered,
+		business.StewardStatusActive:       business.StewardStatusActive,
+		business.StewardStatusTampered:     business.StewardStatusTampered,
+		business.StewardStatusDeregistered: business.StewardStatusDeregistered,
+		business.StewardStatusRevoked:      business.StewardStatusRevoked,
+		business.StewardStatusArchived:     business.StewardStatusArchived,
+		business.StewardStatusDormant:      business.StewardStatusDormant,
+	} {
+		id := "steward-hb-" + string(status) + "-" + suffix
+		require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, "tenant-hb-"+suffix, "dev-hb-"+string(status)+"-"+suffix)))
+		require.NoError(t, store.UpdateStewardStatus(ctx, id, status))
+		require.NoError(t, store.UpdateHeartbeat(ctx, id, "v3.0.0"))
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, want, got.Status, "status after a heartbeat of a %s steward", status)
+		assert.Equal(t, "v3.0.0", got.Version)
+	}
+}
+
+// TestStewardStoreContract_HeartbeatEndsOnlyLost runs the contract across all three
+// StewardStore providers.
+func TestStewardStoreContract_HeartbeatEndsOnlyLost(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertHeartbeatEndsOnlyLost(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
+
 // assertHealthReasonsRoundTrip is the Issue #5651 contract: SetHealthReasons is
 // read back by GetSteward and by every list path, an empty set clears it, a
 // fresh record has none, and an unknown steward reports ErrStewardNotFound.
@@ -345,12 +382,89 @@ func TestStewardStoreContract_HealthReasons(t *testing.T) {
 	})
 }
 
+// assertRecordConnectionFailure is the RecordConnectionFailure contract: it replaces the
+// reason set of a registered steward with no heartbeat, At round trips, every other state
+// refuses it without a write, and an unknown steward reports ErrStewardNotFound.
+func assertRecordConnectionFailure(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	tenant := "tenant-cf-" + suffix
+	register := func(name string) string {
+		id := "steward-cf-" + name + "-" + suffix
+		require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, tenant, "dev-cf-"+name+"-"+suffix)))
+		return id
+	}
+	failure := func(code string, at time.Time) business.HealthReasonRecord {
+		return business.HealthReasonRecord{Component: "control_connection", Code: code, Message: "message of " + code, At: at}
+	}
+	first := failure("connection.no_answer", time.Date(2026, 3, 4, 5, 6, 7, 0, time.UTC))
+	second := failure("connection.refused", first.At.Add(time.Minute))
+
+	id := register("never")
+	require.NoError(t, store.SetHealthReasons(ctx, id, []business.HealthReasonRecord{{Component: "disk", Code: "disk.low"}}))
+	before, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+
+	for _, reason := range []business.HealthReasonRecord{first, second} {
+		applied, err := store.RecordConnectionFailure(ctx, id, reason)
+		require.NoError(t, err)
+		assert.True(t, applied)
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, []business.HealthReasonRecord{reason}, got.HealthReasons)
+		assert.Equal(t, before.Status, got.Status)
+		assert.Equal(t, before.LastSeen, got.LastSeen)
+		assert.True(t, got.LastHeartbeatAt.IsZero())
+	}
+
+	refused := map[string]string{}
+	heard := register("heard")
+	require.NoError(t, store.UpdateHeartbeat(ctx, heard, ""))
+	refused["heartbeat recorded"] = heard
+	for _, status := range []business.StewardStatus{
+		business.StewardStatusActive, business.StewardStatusLost,
+		business.StewardStatusTampered, business.StewardStatusDeregistered, business.StewardStatusRevoked,
+	} {
+		other := register(string(status))
+		require.NoError(t, store.UpdateStewardStatus(ctx, other, status))
+		refused[string(status)] = other
+	}
+	for name, refusedID := range refused {
+		was, err := store.GetSteward(ctx, refusedID)
+		require.NoError(t, err)
+		applied, err := store.RecordConnectionFailure(ctx, refusedID, first)
+		require.NoError(t, err, name)
+		assert.False(t, applied, name)
+		now, err := store.GetSteward(ctx, refusedID)
+		require.NoError(t, err)
+		assert.Equal(t, was.HealthReasons, now.HealthReasons, name)
+	}
+
+	applied, err := store.RecordConnectionFailure(ctx, "steward-cf-unknown-"+suffix, first)
+	assert.ErrorIs(t, err, business.ErrStewardNotFound)
+	assert.False(t, applied)
+}
+
+func TestStewardStoreContract_RecordConnectionFailure(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) {
+		assertRecordConnectionFailure(t, newContractFlatFileStewardStore(t))
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		assertRecordConnectionFailure(t, newContractSQLiteStewardStore(t))
+	})
+	t.Run("database", func(t *testing.T) {
+		assertRecordConnectionFailure(t, newContractDatabaseStewardStoreOrSkip(t))
+	})
+}
+
 // assertLauncherIdentityRoundTrip is the launcher identity contract:
 // SetLauncherIdentity is read back by GetSteward and by every list path, it
 // replaces the pair (an empty member clears that member), it leaves the
 // heartbeat timestamps, the version and other records alone, RegisterSteward
-// persists a pair given at registration, and an unknown steward reports
-// ErrStewardNotFound.
+// persists a pair given at registration, the change status and the declared
+// version with its placement state and error travel with it, and an unknown
+// steward reports ErrStewardNotFound.
 func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) {
 	t.Helper()
 	ctx := context.Background()
@@ -372,7 +486,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	assert.Empty(t, got.LauncherSHA256)
 	before := got.LastHeartbeatAt
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.4.0", sum, "", ""))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.4.0", sum, "", "")))
 
 	find := func(list []*business.StewardRecord) *business.StewardRecord {
 		for _, r := range list {
@@ -428,7 +542,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 
 	// The pair is replaced as a unit: a launcher too old to report a version.
 	other64 := strings.Repeat("cd", 32)
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "", other64, "", ""))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("", other64, "", "")))
 	got, err = store.GetSteward(ctx, id)
 	require.NoError(t, err)
 	check(got, "", other64)
@@ -444,7 +558,7 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	// The launcher change status travels with the pair, reads back through every
 	// read path, and is replaced as part of the set. A record that never had one
 	// reads back empty (checked above for the other steward).
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.4.0", sum, "pending", "v1.5.0"))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.4.0", sum, "pending", "v1.5.0")))
 	checkChange := func(r *business.StewardRecord, wantState, wantVersion string) {
 		t.Helper()
 		require.NotNil(t, r)
@@ -465,13 +579,13 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	require.NoError(t, err)
 	checkChange(o, "", "")
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.5.0", sum, "rolled_back", "v1.5.0"))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.5.0", sum, "rolled_back", "v1.5.0")))
 	got, err = store.GetSteward(ctx, id)
 	require.NoError(t, err)
 	check(got, "v1.5.0", sum)
 	checkChange(got, "rolled_back", "v1.5.0")
 
-	require.NoError(t, store.SetLauncherIdentity(ctx, id, "v1.5.0", sum, "", ""))
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, launcherReport("v1.5.0", sum, "", "")))
 	got, err = store.GetSteward(ctx, id)
 	require.NoError(t, err)
 	checkChange(got, "", "")
@@ -484,7 +598,79 @@ func assertLauncherIdentityRoundTrip(t *testing.T, store business.StewardStore) 
 	require.NoError(t, err)
 	checkChange(got, "committed", "v1.6.0")
 
-	assert.ErrorIs(t, store.SetLauncherIdentity(ctx, "ghost-"+suffix, "v1", sum, "", ""), business.ErrStewardNotFound)
+	// The declared launcher version and its placement state and error travel
+	// with the rest of the report, read back through every read path and are
+	// replaced as part of the set; the change status and identity are kept by
+	// the caller passing them again.
+	failed := business.LauncherReport{
+		LauncherVersion: "v1.5.0", LauncherSHA256: sum,
+		LauncherChangeState: "rolled_back", LauncherChangeVersion: "v1.6.0",
+		LauncherDeclaredVersion: "v1.6.0", LauncherPlacementState: "failed",
+		LauncherPlacementError: "no launcher guard can run: no systemd unit directory",
+	}
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, failed))
+	checkPlacement := func(r *business.StewardRecord, want business.LauncherReport) {
+		t.Helper()
+		require.NotNil(t, r)
+		assert.Equal(t, want, business.LauncherReportOf(r))
+	}
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	checkPlacement(got, failed)
+	all, err = store.ListStewards(ctx)
+	require.NoError(t, err)
+	checkPlacement(find(all), failed)
+	reg, err = store.ListStewardsByStatus(ctx, business.StewardStatusRegistered)
+	require.NoError(t, err)
+	checkPlacement(find(reg), failed)
+	seen, err = store.GetStewardsSeen(ctx, time.Now().Add(-time.Hour))
+	require.NoError(t, err)
+	checkPlacement(find(seen), failed)
+	byDev, err = store.GetStewardByDeviceIDForTenant(ctx, "dev-li-"+suffix, tenant)
+	require.NoError(t, err)
+	checkPlacement(byDev, failed)
+	byDevAny, err = store.GetStewardByDeviceID(ctx, "dev-li-"+suffix)
+	require.NoError(t, err)
+	checkPlacement(byDevAny, failed)
+	o, err = store.GetSteward(ctx, other)
+	require.NoError(t, err)
+	assert.Empty(t, o.LauncherDeclaredVersion)
+	assert.Empty(t, o.LauncherPlacementState)
+	assert.Empty(t, o.LauncherPlacementError)
+
+	// A heartbeat keeps the placement report.
+	require.NoError(t, store.UpdateHeartbeat(ctx, id, "v2.0.2"))
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	checkPlacement(got, failed)
+
+	none := failed
+	none.LauncherDeclaredVersion, none.LauncherPlacementState, none.LauncherPlacementError = "", "none", ""
+	require.NoError(t, store.SetLauncherIdentity(ctx, id, none))
+	got, err = store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	checkPlacement(got, none)
+
+	// A placement report given at registration is persisted.
+	withPlacement := contractStewardRec("steward-li-plc-"+suffix, tenant, "dev-li5-"+suffix)
+	withPlacement.LauncherDeclaredVersion, withPlacement.LauncherPlacementState = "v1.7.0", "ok"
+	require.NoError(t, store.RegisterSteward(ctx, withPlacement))
+	got, err = store.GetSteward(ctx, withPlacement.ID)
+	require.NoError(t, err)
+	assert.Equal(t, "v1.7.0", got.LauncherDeclaredVersion)
+	assert.Equal(t, "ok", got.LauncherPlacementState)
+	assert.Empty(t, got.LauncherPlacementError)
+
+	assert.ErrorIs(t, store.SetLauncherIdentity(ctx, "ghost-"+suffix, launcherReport("v1", sum, "", "")), business.ErrStewardNotFound)
+}
+
+// launcherReport is a launcher report with no declared version or placement
+// state.
+func launcherReport(launcherVersion, launcherSHA256, changeState, changeVersion string) business.LauncherReport {
+	return business.LauncherReport{
+		LauncherVersion: launcherVersion, LauncherSHA256: launcherSHA256,
+		LauncherChangeState: changeState, LauncherChangeVersion: changeVersion,
+	}
 }
 
 func TestStewardStoreContract_LauncherIdentity(t *testing.T) {
@@ -497,6 +683,219 @@ func TestStewardStoreContract_LauncherIdentity(t *testing.T) {
 	t.Run("database", func(t *testing.T) {
 		assertLauncherIdentityRoundTrip(t, newContractDatabaseStewardStoreOrSkip(t))
 	})
+}
+
+// assertStewardRunRoundTrip is the last run contract: RecordRun is read back by
+// GetSteward and by every list path and changes nothing else on the record, a
+// later report replaces it, an older report is refused while the stored one was
+// received less than 10 minutes before and applies after that, RegisterSteward
+// persists a result, UpdateStewardTenant strips its details, a report after it keeps
+// them only for a configuration of the new tenant, and an unknown
+// steward reports ErrStewardNotFound.
+func assertStewardRunRoundTrip(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	tenant := "tenant-run-" + suffix
+	id := "steward-run-" + suffix
+	require.NoError(t, store.RegisterSteward(ctx, contractStewardRec(id, tenant, "dev-run-"+suffix)))
+
+	before, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	assert.Nil(t, before.LastRun)
+
+	base := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+	failed := business.StewardRunResult{
+		ReportedAt: base, ReceivedAt: base.Add(time.Second), ConfigVersion: "v7", Status: "ERROR",
+		NotApplied:        []business.StewardResourceNotApplied{{Resource: "motd", Module: "file", Reason: "no such directory"}},
+		NotAppliedOmitted: 3, TenantID: tenant,
+	}
+	record := func(run business.StewardRunResult) bool {
+		run.ConfigID = business.StewardConfigID(tenant, "c0")
+		applied, err := store.RecordRun(ctx, id, run)
+		require.NoError(t, err)
+		return applied
+	}
+	stored := func() *business.StewardRunResult {
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		return got.LastRun
+	}
+	require.True(t, record(failed))
+	after, err := store.GetSteward(ctx, id)
+	require.NoError(t, err)
+	require.Equal(t, &failed, after.LastRun)
+	after.LastRun = nil
+	assert.Equal(t, before, after, "RecordRun must change no other field")
+
+	byStatus, err := store.ListStewardsByStatus(ctx, before.Status)
+	require.NoError(t, err)
+	all, err := store.ListStewards(ctx)
+	require.NoError(t, err)
+	seen, err := store.GetStewardsSeen(ctx, before.LastSeen.Add(-time.Hour))
+	require.NoError(t, err)
+	byDevice, err := store.GetStewardByDeviceID(ctx, "dev-run-"+suffix)
+	require.NoError(t, err)
+	forTenant, err := store.GetStewardByDeviceIDForTenant(ctx, "dev-run-"+suffix, tenant)
+	require.NoError(t, err)
+	assert.Equal(t, &failed, byDevice.LastRun)
+	assert.Equal(t, &failed, forTenant.LastRun)
+	for name, list := range map[string][]*business.StewardRecord{"by status": byStatus, "all": all, "seen": seen} {
+		found := false
+		for _, r := range list {
+			if r.ID == id {
+				found = true
+				assert.Equal(t, &failed, r.LastRun, name)
+			}
+		}
+		assert.True(t, found, name)
+	}
+
+	clean := business.StewardRunResult{ReportedAt: base.Add(time.Minute), ReceivedAt: base.Add(time.Minute), Status: "OK", TenantID: tenant}
+	require.True(t, record(clean))
+	assert.Equal(t, &clean, stored())
+
+	older := failed
+	older.ReceivedAt = clean.ReceivedAt.Add(10*time.Minute - time.Second)
+	assert.False(t, record(older), "an older report within the period is refused")
+	assert.Equal(t, &clean, stored())
+
+	older.ReceivedAt = clean.ReceivedAt.Add(10 * time.Minute)
+	assert.True(t, record(older), "an older report counts after the period")
+	assert.Equal(t, &older, stored())
+
+	given := contractStewardRec("steward-run-reg-"+suffix, tenant, "dev-run2-"+suffix)
+	given.LastRun = &failed
+	require.NoError(t, store.RegisterSteward(ctx, given))
+	got, err := store.GetSteward(ctx, given.ID)
+	require.NoError(t, err)
+	assert.Equal(t, &failed, got.LastRun)
+
+	// A move keeps that the run was incomplete and drops what it contained.
+	movedTo := "tenant-run-to-" + suffix
+	require.NoError(t, store.UpdateStewardTenant(ctx, given.ID, tenant, movedTo))
+	got, err = store.GetSteward(ctx, given.ID)
+	require.NoError(t, err)
+	assert.Equal(t, movedTo, got.TenantID)
+	assert.Equal(t, &business.StewardRunResult{ReportedAt: failed.ReportedAt, ReceivedAt: failed.ReceivedAt,
+		Status: "ERROR", NotAppliedOmitted: 4}, got.LastRun)
+	assert.True(t, got.LastRun.Incomplete())
+	assertRunsAfterMove(t, store, given.ID, tenant, movedTo, failed)
+
+	_, err = store.RecordRun(ctx, "ghost-"+suffix, clean)
+	assert.ErrorIs(t, err, business.ErrStewardNotFound)
+}
+
+// assertRunsAfterMove requires that a steward that moved from tenant from to tenant
+// to keeps the details of a report only when it is of a configuration of to, in any
+// order of the reports.
+func assertRunsAfterMove(t *testing.T, store business.StewardStore, id, from, to string, run business.StewardRunResult) {
+	t.Helper()
+	at := run.ReportedAt
+	for _, step := range []struct {
+		name, configID string
+		named          bool
+	}{
+		{"queued run of the previous tenant", business.StewardConfigID(from, "c1"), false},
+		{"steward that names no configuration", "", false},
+		{"identifier without a tenant", "c1", false},
+		{"run of the new tenant", business.StewardConfigID(to, "c1"), true},
+		{"late run of the previous tenant", business.StewardConfigID(from, "c1"), false},
+		{"next run of the new tenant", business.StewardConfigID(to, "c2"), true},
+	} {
+		at = at.Add(time.Minute)
+		run.ReportedAt, run.ReceivedAt, run.ConfigID = at, at, step.configID
+		applied, err := store.RecordRun(context.Background(), id, run)
+		require.NoError(t, err)
+		require.True(t, applied, step.name)
+		got, err := store.GetSteward(context.Background(), id)
+		require.NoError(t, err)
+
+		want := business.StewardRunResult{ReportedAt: at, ReceivedAt: at, Status: run.Status,
+			NotAppliedOmitted: len(run.NotApplied) + run.NotAppliedOmitted}
+		if step.named {
+			want = run
+			want.ConfigID = ""
+		}
+		want.TenantID = to
+		assert.Equal(t, &want, got.LastRun, step.name)
+	}
+}
+
+func TestStewardStoreContract_LastRun(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertStewardRunRoundTrip(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
+
+func TestStewardRunResult_Incomplete(t *testing.T) {
+	var none *business.StewardRunResult
+	assert.False(t, none.Incomplete())
+	assert.False(t, (&business.StewardRunResult{Status: "OK"}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "ERROR"}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "OK", NotAppliedOmitted: 1}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "RETRY_EXHAUSTED"}).Incomplete())
+	assert.True(t, (&business.StewardRunResult{Status: "OK",
+		NotApplied: []business.StewardResourceNotApplied{{Resource: "r"}}}).Incomplete())
+}
+
+func TestDecodeStewardRun_UnreadableIsNotCompliantUntilTheNextReport(t *testing.T) {
+	assert.Nil(t, business.DecodeStewardRun("", "t"))
+	for _, stored := range []string{"not json", "{}", "null"} {
+		run := business.DecodeStewardRun(stored, "t")
+		assert.True(t, run.Incomplete(), stored)
+		assert.True(t, business.StewardRunSupersedes(run, business.StewardRunResult{ReportedAt: time.Now(), Status: "OK"}), stored)
+	}
+}
+
+func TestEncodeStewardRun_DoesNotGrowMarkup(t *testing.T) {
+	reason := strings.Repeat("<&>", 100)
+	run := &business.StewardRunResult{Status: "ERROR", TenantID: "t", NotApplied: []business.StewardResourceNotApplied{{Resource: "r", Reason: reason}}}
+	encoded, err := business.EncodeStewardRun(run)
+	require.NoError(t, err)
+	assert.Contains(t, encoded, reason)
+	assert.Equal(t, run, business.DecodeStewardRun(encoded, "t"))
+}
+
+// A controller version that does not know the last run moves a steward without
+// changing the stored result.
+func TestDecodeStewardRun_OfAnotherTenantHasNoDetails(t *testing.T) {
+	encoded, applied, err := business.ApplyStewardRun("", "from", business.StewardRunResult{
+		Status: "ERROR", ReceivedAt: time.Now(), ConfigID: business.StewardConfigID("from", "c1"),
+		NotApplied: []business.StewardResourceNotApplied{{Resource: "r", Module: "file", Reason: "x"}}})
+	require.NoError(t, err)
+	require.True(t, applied)
+	require.Len(t, business.DecodeStewardRun(encoded, "from").NotApplied, 1)
+
+	stored := business.DecodeStewardRun(encoded, "to")
+	assert.Empty(t, stored.NotApplied)
+	assert.Equal(t, 1, stored.NotAppliedOmitted)
+}
+
+// Only a report that names a configuration of the record's tenant keeps its details,
+// whatever the record says about earlier runs.
+func TestNextStewardRun_KeepsDetailsOnlyForTheTenantOfTheConfiguration(t *testing.T) {
+	const tenant = "tenant-a"
+	previous := &business.StewardRunResult{Status: "ERROR", TenantID: tenant}
+	for _, tc := range []struct {
+		name, recordTenant, configID string
+		named                        bool
+	}{
+		{"identifier of the tenant", tenant, business.StewardConfigID(tenant, "c1"), true},
+		{"identifier of another tenant", tenant, business.StewardConfigID("tenant-b", "c1"), false},
+		{"no identifier", tenant, "", false},
+		{"identifier without a tenant", tenant, "c1", false},
+		{"record without a tenant", "", business.StewardConfigID("", "c1"), false},
+	} {
+		for _, existing := range []*business.StewardRunResult{nil, previous} {
+			run := business.StewardRunResult{Status: "ERROR", ReceivedAt: time.Now(), ConfigID: tc.configID,
+				NotApplied: []business.StewardResourceNotApplied{{Resource: "r", Module: "file", Reason: "x"}}}
+			next := business.NextStewardRun(existing, tc.recordTenant, run)
+			assert.True(t, next.Incomplete(), tc.name)
+			assert.Equal(t, 1, len(next.NotApplied)+next.NotAppliedOmitted, tc.name)
+			assert.Equal(t, tc.named, len(next.NotApplied) == 1, tc.name)
+		}
+	}
 }
 
 // assertRebindStewardIdentityIf is the Issue #5722 contract: the compare-and-swap
@@ -747,4 +1146,341 @@ func TestAuditStoreContract_AppendChainedEntry(t *testing.T) {
 		store := newContractDatabaseAuditStoreOrSkip(t)
 		assertAuditChainAppendGapFreeAndLinked(t, store)
 	})
+}
+
+// auditAddresses are the texts that a caller can give and what an entry holds then.
+var auditAddresses = []struct{ given, address, detail string }{
+	{"192.0.2.10", "192.0.2.10", ""},
+	{"::ffff:192.0.2.11", "192.0.2.11", ""},
+	{"2001:db8::1", "2001:db8::1", ""},
+	{"2001:0DB8:0000:0000:0000:0000:0000:0002", "2001:db8::2", ""},
+	{"2001:db8:0:1:1:1:1:1", "2001:db8:0:1:1:1:1:1", ""},
+	{"::192.0.2.12", "::c000:20c", ""},
+	{"", "", ""},
+	{"fe80::1%eth0", "fe80::1", "fe80::1%eth0"},
+	{"proxy.example.com", "", "proxy.example.com"},
+}
+
+// forEachAuditStore runs the test with every provider of an audit store.
+func forEachAuditStore(t *testing.T, test func(*testing.T, business.AuditStore)) {
+	t.Helper()
+	t.Run("flatfile", func(t *testing.T) { test(t, newContractFlatFileAuditStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { test(t, newContractSQLiteAuditStore(t)) })
+	t.Run("database", func(t *testing.T) { test(t, newContractDatabaseAuditStoreOrSkip(t)) })
+}
+
+// TestAuditStoreContract_Address writes an address on each write path and reads the same
+// text.
+func TestAuditStoreContract_Address(t *testing.T) {
+	forEachAuditStore(t, func(t *testing.T, store business.AuditStore) {
+		ctx := context.Background()
+		tenant := fmt.Sprintf("audit-address-%d", time.Now().UnixNano())
+		for path, write := range map[string]func(*business.AuditEntry) error{
+			"entry": func(e *business.AuditEntry) error { return store.StoreAuditEntry(ctx, e) },
+			"batch": func(e *business.AuditEntry) error {
+				return store.StoreAuditBatch(ctx, []*business.AuditEntry{e})
+			},
+			"chain": func(e *business.AuditEntry) error {
+				return store.AppendChainedEntry(ctx, tenant+"-chain", e, contractChecksum)
+			},
+		} {
+			for i, tc := range auditAddresses {
+				entry := contractAuditEntry(fmt.Sprintf("%s-%s-%d", tenant, path, i), "contract_address", "res")
+				entry.TenantID, entry.IPAddress = tenant+"-"+path, tc.address
+				if path != "chain" {
+					entry.SequenceNumber, entry.Checksum = uint64(i+1), contractChecksum(entry)
+				}
+				require.NoError(t, write(entry), "%s %q", path, tc.address)
+				got, err := store.GetAuditEntry(ctx, entry.ID)
+				require.NoError(t, err)
+				assert.Equal(t, tc.address, got.IPAddress, path)
+			}
+		}
+	})
+}
+
+// TestAuditManager_AddressKeepsTheChain records events with an address through the audit
+// manager, reads them back and checks the chain of their checksums.
+func TestAuditManager_AddressKeepsTheChain(t *testing.T) {
+	forEachAuditStore(t, func(t *testing.T, store business.AuditStore) {
+		ctx := context.Background()
+		tenant := fmt.Sprintf("audit-chain-%d", time.Now().UnixNano())
+		manager, err := audit.NewManager(store, "contract-test")
+		require.NoError(t, err)
+		t.Cleanup(func() { assert.NoError(t, manager.Stop(ctx)) })
+		changes := []map[string]interface{}{nil, {}, {"name": "value"}}
+		for i, tc := range auditAddresses {
+			event := audit.AuthorizationEvent(
+				tenant, "contract-user", "resource", strconv.Itoa(i), "read", business.AuditResultSuccess,
+			).Request("", "GET", "/", tc.given, "agent").Detail("text", "<a> & é").
+				Detail("values", map[string]interface{}{"b": []string{"x"}, "a": 1.5, "none": nil})
+			if i > 0 { // the first entry has no changes at all
+				event = event.Changes(nil, changes[i%len(changes)], nil)
+			}
+			require.NoError(t, manager.RecordEventDurable(ctx, event), tc.given)
+		}
+
+		entries, err := manager.QueryEntries(ctx, &business.AuditFilter{TenantID: tenant})
+		require.NoError(t, err)
+		require.Len(t, entries, len(auditAddresses))
+		for _, entry := range entries {
+			i, err := strconv.Atoi(entry.ResourceID)
+			require.NoError(t, err)
+			assert.Equal(t, auditAddresses[i].address, entry.IPAddress)
+			detail, _ := entry.Details["ip_address_text"].(string)
+			assert.Equal(t, auditAddresses[i].detail, detail)
+		}
+		assert.Empty(t, manager.VerifyChain(entries))
+	})
+}
+
+// TestTriggerStoreContract_ConfigUpgrade runs the shared TriggerConfigUpgradeStore
+// contract against every provider that has a trigger store.
+func TestTriggerStoreContract_ConfigUpgrade(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		store, err := (&sqlite.SQLiteProvider{}).CreateTriggerStore(map[string]interface{}{"path": ":memory:"})
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.Close() })
+		allowed, err := store.(business.TriggerConfigUpgradeStore).SealedConfigAllowed(context.Background())
+		require.NoError(t, err)
+		assert.True(t, allowed, "one controller owns the database")
+		business.TriggerConfigUpgradeStoreContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		business.TriggerConfigUpgradeStoreContract(t, newContractDatabaseTriggerStoreOrSkip(t))
+	})
+}
+
+// TestNonceStoreContract_Expiry runs the shared expiry contract against every provider
+// that has a nonce store.
+func TestNonceStoreContract_Expiry(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) {
+		store, err := flatfile.NewFlatFileNonceStore(t.TempDir())
+		require.NoError(t, err)
+		business.NonceStoreExpiryContract(t, store)
+	})
+	t.Run("sqlite", func(t *testing.T) {
+		store, err := (&sqlite.SQLiteProvider{}).CreateNonceStore(map[string]interface{}{"path": ":memory:"})
+		require.NoError(t, err)
+		if closer, ok := store.(interface{ Close() error }); ok {
+			t.Cleanup(func() { _ = closer.Close() })
+		}
+		business.NonceStoreExpiryContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		store, err := newContractDatabaseProviderOrSkip(t).CreateNonceStore(contractDatabaseConfig())
+		require.NoError(t, err)
+		business.NonceStoreExpiryContract(t, store)
+	})
+}
+
+// newContractDatabaseTriggerStoreOrSkip returns a trigger store that the database
+// provider opened, or skips as newContractDatabaseStewardStoreOrSkip does. The store
+// answers from the schema version record, which only the provider creates.
+func newContractDatabaseTriggerStoreOrSkip(t *testing.T) business.TriggerStore {
+	t.Helper()
+	store, err := newContractDatabaseProviderOrSkip(t).CreateTriggerStore(contractDatabaseConfig())
+	require.NoError(t, err)
+	return store
+}
+
+// newContractDatabaseProviderOrSkip returns a database provider for
+// contractDatabaseConfig, or skips as newContractDatabaseStewardStoreOrSkip does.
+func newContractDatabaseProviderOrSkip(t *testing.T) *database.DatabaseProvider {
+	t.Helper()
+	newContractDatabaseStewardStoreOrSkip(t)
+	provider := &database.DatabaseProvider{}
+	t.Cleanup(func() { _ = provider.Close() })
+	return provider
+}
+
+func contractDatabaseConfig() map[string]interface{} {
+	port := 5432
+	if p, err := strconv.Atoi(os.Getenv("CFGMS_TEST_DB_PORT")); err == nil {
+		port = p
+	}
+	return map[string]interface{}{
+		"host": "localhost", "port": port, "database": "cfgms_test", "username": "cfgms_test",
+		"password": os.Getenv("CFGMS_TEST_DB_PASSWORD"), "sslmode": "disable",
+	}
+}
+
+// TestWorkflowExecutionStoreContract_Cleanup runs the shared
+// WorkflowExecutionCleanupStore contract against every provider that implements it.
+func TestWorkflowExecutionStoreContract_Cleanup(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "executions.db")
+		store, err := (&sqlite.SQLiteProvider{}).CreateWorkflowExecutionStore(map[string]interface{}{"path": path})
+		require.NoError(t, err)
+		sqliteStore, ok := store.(*sqlite.SQLiteWorkflowExecutionStore)
+		require.True(t, ok)
+		t.Cleanup(func() {
+			require.NoError(t, sqliteStore.Close())
+			// SQLite removes the log with the last connection. Windows does not remove an
+			// open file, so a connection left open fails the test only there.
+			require.NoFileExists(t, path+"-wal", "a connection to the database is still open")
+		})
+		business.WorkflowExecutionCleanupStoreContract(t, store)
+	})
+	t.Run("database", func(t *testing.T) {
+		newContractDatabaseStewardStoreOrSkip(t)
+		port := 5432
+		if p, err := strconv.Atoi(os.Getenv("CFGMS_TEST_DB_PORT")); err == nil {
+			port = p
+		}
+		provider := &database.DatabaseProvider{}
+		t.Cleanup(func() { _ = provider.Close() })
+		store, err := provider.CreateWorkflowExecutionStore(map[string]interface{}{
+			"host": "localhost", "port": port, "database": "cfgms_test", "username": "cfgms_test",
+			"password": os.Getenv("CFGMS_TEST_DB_PASSWORD"), "sslmode": "disable",
+		})
+		require.NoError(t, err)
+		business.WorkflowExecutionCleanupStoreContract(t, store)
+	})
+}
+
+// assertImportKeepsTimes checks that ImportSteward stores the times of the record, also for a
+// record that exists, and that RegisterSteward sets the registration time itself.
+func assertImportKeepsTimes(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	tenant := "tenant-imp-" + suffix
+	registered := time.Now().UTC().Add(-72 * time.Hour).Truncate(time.Millisecond)
+	seen := registered.Add(time.Hour)
+	heartbeat := registered.Add(30 * time.Minute)
+
+	rec := func(name string) *business.StewardRecord {
+		r := contractStewardRec("steward-"+name+"-"+suffix, tenant, "dev-"+name+"-"+suffix)
+		r.Status = business.StewardStatusRegistered
+		r.RegisteredAt = registered
+		r.LastSeen = seen
+		return r
+	}
+	read := func(id string) *business.StewardRecord {
+		got, err := store.GetSteward(ctx, id)
+		require.NoError(t, err)
+		return got
+	}
+
+	waiting := rec("waiting")
+	require.NoError(t, store.ImportSteward(ctx, waiting))
+	got := read(waiting.ID)
+	assert.True(t, registered.Equal(got.RegisteredAt), "registered_at: %s", got.RegisteredAt)
+	assert.True(t, seen.Equal(got.LastSeen), "last_seen: %s", got.LastSeen)
+	assert.True(t, got.LastHeartbeatAt.IsZero(), "last_heartbeat_at: %s", got.LastHeartbeatAt)
+	assert.True(t, got.NeverConnected())
+
+	connected := rec("connected")
+	connected.LastHeartbeatAt = heartbeat
+	require.NoError(t, store.ImportSteward(ctx, connected))
+	got = read(connected.ID)
+	assert.True(t, heartbeat.Equal(got.LastHeartbeatAt), "last_heartbeat_at: %s", got.LastHeartbeatAt)
+	assert.False(t, got.NeverConnected())
+
+	// A record that exists takes the status and the times, and nothing else.
+	again := rec("waiting")
+	again.Hostname = "other-host"
+	again.Status = business.StewardStatusLost
+	again.RegisteredAt = registered.Add(time.Minute)
+	again.LastSeen = seen.Add(time.Minute)
+	again.LastHeartbeatAt = heartbeat
+	require.NoError(t, store.ImportSteward(ctx, again))
+	got = read(waiting.ID)
+	assert.Equal(t, business.StewardStatusLost, got.Status)
+	assert.Equal(t, waiting.Hostname, got.Hostname)
+	assert.True(t, again.RegisteredAt.Equal(got.RegisteredAt), "registered_at: %s", got.RegisteredAt)
+	assert.True(t, again.LastSeen.Equal(got.LastSeen), "last_seen: %s", got.LastSeen)
+	assert.True(t, heartbeat.Equal(got.LastHeartbeatAt), "last_heartbeat_at: %s", got.LastHeartbeatAt)
+	// An empty status is stored as registered; no heartbeat time leaves the stored one.
+	again = rec("waiting")
+	again.Status = ""
+	require.NoError(t, store.ImportSteward(ctx, again))
+	got = read(waiting.ID)
+	assert.Equal(t, business.StewardStatusRegistered, got.Status)
+	assert.True(t, heartbeat.Equal(got.LastHeartbeatAt), "last_heartbeat_at: %s", got.LastHeartbeatAt)
+	assert.False(t, got.NeverConnected())
+
+	conflict := rec("conflict")
+	conflict.DeviceID = waiting.DeviceID
+	assert.ErrorIs(t, store.ImportSteward(ctx, conflict), business.ErrStewardDeviceIDConflict)
+	assert.Error(t, store.ImportSteward(ctx, nil))
+	assert.Error(t, store.ImportSteward(ctx, &business.StewardRecord{TenantID: tenant}))
+
+	live := rec("live")
+	require.NoError(t, store.RegisterSteward(ctx, live))
+	got = read(live.ID)
+	assert.True(t, got.RegisteredAt.After(seen), "RegisterSteward must set registered_at: %s", got.RegisteredAt)
+	assert.True(t, got.LastSeen.After(seen), "RegisterSteward must set last_seen: %s", got.LastSeen)
+	assert.True(t, registered.Equal(live.RegisteredAt), "the caller's record must not change")
+}
+
+// assertRegisterHasNoHeartbeat checks that RegisterSteward of the SQL providers stores no
+// heartbeat time, whatever the record holds.
+func assertRegisterHasNoHeartbeat(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+	rec := contractStewardRec("steward-nohb-"+suffix, "tenant-nohb-"+suffix, "dev-nohb-"+suffix)
+	rec.LastHeartbeatAt = time.Now().UTC()
+	require.NoError(t, store.RegisterSteward(ctx, rec))
+	got, err := store.GetSteward(ctx, rec.ID)
+	require.NoError(t, err)
+	assert.True(t, got.LastHeartbeatAt.IsZero(), "last_heartbeat_at: %s", got.LastHeartbeatAt)
+}
+
+func TestStewardStoreContract_RegisterHasNoHeartbeat(t *testing.T) {
+	t.Run("sqlite", func(t *testing.T) { assertRegisterHasNoHeartbeat(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertRegisterHasNoHeartbeat(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
+
+func TestStewardStoreContract_ImportKeepsTimes(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertImportKeepsTimes(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertImportKeepsTimes(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertImportKeepsTimes(t, newContractDatabaseStewardStoreOrSkip(t)) })
+}
+
+// assertImportDeviceIDPair checks that ImportSteward takes a deregistered and a live steward
+// with one tenant and device ID, whichever comes first, and refuses a second live one. The
+// IDs hold the status, so the deregistered one sorts first: the device lookup cannot pass
+// on the ID order alone.
+func assertImportDeviceIDPair(t *testing.T, store business.StewardStore) {
+	t.Helper()
+	ctx := context.Background()
+	for _, order := range [][]business.StewardStatus{
+		{business.StewardStatusDeregistered, business.StewardStatusLost},
+		{business.StewardStatusLost, business.StewardStatusDeregistered},
+	} {
+		t.Run(string(order[0])+" first", func(t *testing.T) {
+			suffix := fmt.Sprintf("%d", time.Now().UnixNano())
+			tenant, device := "tenant-pair-"+suffix, "dev-pair-"+suffix
+			rec := func(name string, status business.StewardStatus) *business.StewardRecord {
+				r := contractStewardRec("steward-"+name+"-"+suffix, tenant, device)
+				r.Status = status
+				return r
+			}
+			for _, status := range order {
+				require.NoError(t, store.ImportSteward(ctx, rec(string(status), status)), "import the %s steward", status)
+			}
+			for _, status := range order {
+				got, err := store.GetSteward(ctx, rec(string(status), status).ID)
+				require.NoError(t, err)
+				assert.Equal(t, status, got.Status)
+				assert.Equal(t, device, got.DeviceID)
+			}
+			got, err := store.GetStewardByDeviceIDForTenant(ctx, device, tenant)
+			require.NoError(t, err)
+			assert.Equal(t, business.StewardStatusLost, got.Status, "the device lookup returns the live record")
+
+			second := rec("second", business.StewardStatusRegistered)
+			assert.ErrorIs(t, store.ImportSteward(ctx, second), business.ErrStewardDeviceIDConflict)
+		})
+	}
+}
+
+// TestStewardStoreContract_ImportDeviceIDPair runs assertImportDeviceIDPair on every provider.
+func TestStewardStoreContract_ImportDeviceIDPair(t *testing.T) {
+	t.Run("flatfile", func(t *testing.T) { assertImportDeviceIDPair(t, newContractFlatFileStewardStore(t)) })
+	t.Run("sqlite", func(t *testing.T) { assertImportDeviceIDPair(t, newContractSQLiteStewardStore(t)) })
+	t.Run("database", func(t *testing.T) { assertImportDeviceIDPair(t, newContractDatabaseStewardStoreOrSkip(t)) })
 }

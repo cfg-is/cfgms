@@ -28,13 +28,14 @@ const (
 	RunInitiatorRelay RunInitiatorKind = "relay"
 )
 
-// RunAuthority names whose permissions an execution acts with.
+// RunAuthority names who authorized the start of an execution. What the run may do comes
+// from the permission list of the version it runs.
 type RunAuthority string
 
 const (
 	// RunAuthorityCaller is the permissions of the person or key that started it.
 	RunAuthorityCaller RunAuthority = "caller"
-	// RunAuthorityGrant is the actions of the automation grant that started it.
+	// RunAuthorityGrant is the automation grant that started it.
 	RunAuthorityGrant RunAuthority = "grant"
 	// RunAuthorityOwner is the authority of a schedule or trigger's owner, checked at
 	// each fire (trigger.FireAuthorizer).
@@ -58,8 +59,11 @@ type RunRecord struct {
 	StartedBy RunInitiator `json:"started_by"`
 	Authority RunAuthority `json:"authority"`
 	// Version is the semantic version that ran. A nested run (a workflow step, an error
-	// workflow, a composite component) inherits the record without it: it runs the
-	// latest version of the name it references.
+	// workflow, a composite component) inherits the record without it; a nested run of
+	// a called version that carries a publication (the version its caller's verified
+	// Publication binds, or a published latest version a person's run of an unpublished
+	// version calls) names that version here, and a nested run of an unpublished called
+	// version names none.
 	Version string `json:"version,omitempty"`
 	// OwnerTenant is the tenant whose library holds the version, set only when it is
 	// not the execution's own tenant. Nested workflow references of the execution
@@ -201,9 +205,13 @@ func (we *WorkflowExecution) derivedExecution(id, name string, ctx context.Conte
 		// A worker of a grant-bound run stays bound to the grant (guard, ceiling,
 		// shared bounds); it has no Publication, so its script steps are
 		// refused as in a plain run.
-		Restricted:  we.Restricted,
-		noScripts:   true,
-		stepPerms:   we.stepPerms,
+		Restricted: we.Restricted,
+		noScripts:  true,
+		stepPerms:  we.stepPerms,
+		// A worker calls workflows as its parent does: at the versions the parent's
+		// verified Publication binds.
+		callsBound:  we.callsBound,
+		boundCalls:  we.boundCalls,
 		Status:      StatusPending,
 		StartTime:   time.Now(),
 		StepResults: make(map[string]StepResult),

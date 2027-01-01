@@ -306,6 +306,30 @@ describe('WorkflowApprovalPanel approve', () => {
     })
   }
 
+  it('keeps Approve disabled for a version that does not opt in and shows what to add', async () => {
+    const reason = 'workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again'
+    serve([{ ...pendingEntry, reason }])
+    renderPanel()
+
+    expect(await screen.findByTestId('workflow-approve-btn')).toBeDisabled()
+    expect(screen.getByTestId('workflow-approval-reason')).toHaveTextContent(reason)
+  })
+
+  it('shows what to add when the version does not opt in to automation', async () => {
+    const reason = 'workflow does not request pre-approval for automation: set `preapproved_for_automation: true` on the version and save it again'
+    serve([pendingEntry], (url, init) =>
+      url === LIST && init?.method === 'POST'
+        ? json(409, { error: { code: 'WORKFLOW_NOT_OPTED_IN', message: reason } })
+        : undefined,
+    )
+    renderPanel()
+
+    fireEvent.click(await screen.findByTestId('workflow-approve-btn'))
+
+    expect(await screen.findByTestId('workflow-approval-error')).toHaveTextContent(reason)
+    expect(screen.queryByTestId('workflow-approval-notice')).toBeNull()
+  })
+
   it('sends the server-provided hashes after the presence tap and refreshes the list', async () => {
     vi.stubGlobal('navigator', { credentials: { get: vi.fn().mockResolvedValue(credential) } })
     serveApprove([pendingEntry])

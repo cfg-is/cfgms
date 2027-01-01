@@ -30,6 +30,26 @@ const (
 	// MaxDeclaredSigningPayloadVersions caps the payload versions kept per
 	// declaration.
 	MaxDeclaredSigningPayloadVersions = 16
+	// MaxDeclaredFeatures caps the feature names kept per declaration.
+	MaxDeclaredFeatures = 32
+	// MaxDeclaredFeatureNameLength caps the length of one kept feature name.
+	MaxDeclaredFeatureNameLength = 64
+)
+
+// Named features a steward declares. A feature names a behaviour of the build
+// that no command type or signing payload version shows.
+const (
+	// FeatureLockedLibraryRun means a locked steward runs a library script that
+	// carries a person's signature over that exact run (Epic #6900). A steward
+	// without it refuses every library script while locked.
+	FeatureLockedLibraryRun = "locked_library_run_v1"
+
+	// FeaturePersonRunVerified means an unlocked steward verifies a person's
+	// signature over a library-script run when the command carries one, in
+	// addition to the publisher signature, and refuses the run when it does not
+	// verify (Epic #6900). The signed run may name parameters the controller
+	// fills at dispatch. A steward without it ignores the proof while unlocked.
+	FeaturePersonRunVerified = "person_run_verified_v1"
 )
 
 // maxRawDeclaredEntries bounds how many entries of a declared list are examined
@@ -59,6 +79,10 @@ type StewardCapabilities struct {
 	// SigningPayloadVersions are the signing payload versions the steward can
 	// verify.
 	SigningPayloadVersions []uint32
+
+	// Features are the named features the steward's build has
+	// (FeatureLockedLibraryRun, FeaturePersonRunVerified, ...).
+	Features []string
 }
 
 // CapabilityProfile is the capability set the controller works with for one
@@ -74,6 +98,10 @@ type CapabilityProfile struct {
 
 	// SigningPayloadVersions are the payload versions the steward verifies.
 	SigningPayloadVersions []uint32
+
+	// Features are the named features the steward declared. The floor and
+	// pending profiles have none.
+	Features []string
 }
 
 // FloorProfile is the baseline profile: command types 1..13 and signing payload
@@ -89,6 +117,17 @@ func FloorProfile() CapabilityProfile {
 		CommandTypes:           cmds,
 		SigningPayloadVersions: []uint32{SigningPayloadV1},
 	}
+}
+
+// SupportsFeature reports whether the profile lists the named feature. A floor or
+// pending profile lists none.
+func (p CapabilityProfile) SupportsFeature(name string) bool {
+	for _, f := range p.Features {
+		if f == name {
+			return true
+		}
+	}
+	return false
 }
 
 // SupportsCommandType reports whether the profile lists the command type number.
@@ -169,6 +208,49 @@ func NormalizeCapabilityLists(commandTypes []int32, versions []uint32, knownComm
 	})
 	vers := normalizeList(versions, MaxDeclaredSigningPayloadVersions, func(v uint32) bool { return v > 0 })
 	return cmds, vers
+}
+
+// NormalizeDeclaredFeatures returns the declared feature names in the form the
+// controller stores: sorted, deduplicated and capped at MaxDeclaredFeatures, with
+// every name that is empty, longer than MaxDeclaredFeatureNameLength or holds a
+// character outside [a-z0-9_] dropped. A name this build does not know is kept;
+// it is only never asked about. Declarations are untrusted, so at most
+// maxRawDeclaredEntries names are examined.
+func NormalizeDeclaredFeatures(features []string) []string {
+	if len(features) > maxRawDeclaredEntries {
+		features = features[:maxRawDeclaredEntries]
+	}
+	seen := make(map[string]struct{}, len(features))
+	out := make([]string, 0, len(features))
+	for _, f := range features {
+		if _, dup := seen[f]; dup || !validFeatureName(f) {
+			continue
+		}
+		seen[f] = struct{}{}
+		out = append(out, f)
+	}
+	sort.Strings(out)
+	if len(out) > MaxDeclaredFeatures {
+		out = out[:MaxDeclaredFeatures]
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// validFeatureName reports whether f is a non-empty, bounded [a-z0-9_] name.
+func validFeatureName(f string) bool {
+	if f == "" || len(f) > MaxDeclaredFeatureNameLength {
+		return false
+	}
+	for i := 0; i < len(f); i++ {
+		c := f[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeList examines at most maxRawDeclaredEntries of in, keeps the distinct

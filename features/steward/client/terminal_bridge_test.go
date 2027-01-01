@@ -62,18 +62,7 @@ func newBridgeTestEnv(t *testing.T) (*client.TerminalBridge, *terminalTestServer
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 
-	// Forward the Serve error to the test goroutine. GracefulStop causes Serve
-	// to return nil, so a non-nil error here means the server exited
-	// unexpectedly — surface it instead of swallowing it behind opaque
-	// downstream transport failures.
-	serveErr := make(chan error, 1)
-	go func() { serveErr <- grpcSrv.Serve(lis) }()
-	t.Cleanup(func() {
-		grpcSrv.GracefulStop()
-		if err := <-serveErr; err != nil {
-			t.Errorf("gRPC test server exited with error: %v", err)
-		}
-	})
+	serveUntilCleanup(t, grpcSrv, lis)
 
 	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.NoError(t, err)

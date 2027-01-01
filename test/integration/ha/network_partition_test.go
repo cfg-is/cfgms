@@ -23,18 +23,14 @@ func TestNetworkPartition(t *testing.T) {
 
 	helper := NewDockerComposeHelper()
 
-	// Start the full cluster with chaos network
-	t.Log("Starting HA cluster with network chaos tools...")
+	t.Log("Starting HA cluster...")
 	require.NoError(t, helper.StartCluster(ctx))
 	defer func() {
-		// Ensure network is restored before cleanup
-		_ = helper.RestoreNetwork(context.Background())
 		if err := helper.StopCluster(context.Background()); err != nil {
 			t.Logf("Warning: Failed to stop cluster: %v", err)
 		}
 	}()
 
-	// Wait for services including chaos network
 	services := []string{"controller-east", "controller-central", "controller-west", "git-server-ha"}
 	require.NoError(t, helper.WaitForServices(ctx, 3*time.Minute, services...))
 
@@ -47,35 +43,17 @@ func TestNetworkPartition(t *testing.T) {
 	// Wait for initial cluster formation
 	t.Log("Waiting for initial cluster formation...")
 	require.Eventually(t, func() bool {
-		healthyCount := 0
-		leaderCount := 0
-
-		for _, url := range controllers {
-			if err := waitForHealthy(ctx, url, 10*time.Second); err != nil {
-				continue
-			}
-			healthyCount++
-
-			instance, err := getControllerState(url)
-			if err != nil {
-				continue
-			}
-			if instance.IsLeader {
-				leaderCount++
-			}
-		}
-
-		return healthyCount == 3 && leaderCount == 1
+		seen := observeCluster(ctx, t, 10*time.Second, controllers)
+		return seen.Healthy == 3 && len(seen.Leaders) == 1
 	}, 3*time.Minute, 5*time.Second, "Initial cluster formation failed")
 
 	t.Log("✓ Initial cluster formed with 3 healthy controllers")
 
 	// Test minority partition isolation
 	t.Run("MinorityPartitionIsolation", func(t *testing.T) {
-		// Isolate one controller (minority)
-		t.Log("Isolating controller-west (minority partition)...")
+		// Restarting controller-west stands in for isolating a minority.
+		t.Log("Restarting controller-west (minority partition)...")
 
-		// Stop controller-west to simulate network partition
 		require.NoError(t, helper.RestartService(ctx, "controller-west"))
 
 		// Wait a bit for the partition to take effect
@@ -88,26 +66,9 @@ func TestNetworkPartition(t *testing.T) {
 		}
 
 		require.Eventually(t, func() bool {
-			healthyCount := 0
-			leaderCount := 0
-
-			for _, url := range majorityControllers {
-				if err := waitForHealthy(ctx, url, 10*time.Second); err != nil {
-					continue
-				}
-				healthyCount++
-
-				instance, err := getControllerState(url)
-				if err != nil {
-					continue
-				}
-				if instance.IsLeader {
-					leaderCount++
-				}
-			}
-
+			seen := observeCluster(ctx, t, 10*time.Second, majorityControllers)
 			// Majority partition should maintain quorum and leadership
-			return healthyCount >= 2 && leaderCount == 1
+			return seen.Healthy >= 2 && len(seen.Leaders) == 1
 		}, 30*time.Second, 2*time.Second, "Majority partition failed to maintain leadership")
 
 		t.Log("✓ Majority partition maintains leadership during minority isolation")
@@ -155,31 +116,11 @@ func TestNetworkPartition(t *testing.T) {
 
 		// Verify exactly one leader exists
 		require.Eventually(t, func() bool {
-			healthyCount := 0
-			leaderCount := 0
-			leaders := make([]string, 0)
-
-			for _, url := range controllers {
-				if err := waitForHealthy(ctx, url, 10*time.Second); err != nil {
-					continue
-				}
-				healthyCount++
-
-				instance, err := getControllerState(url)
-				if err != nil {
-					continue
-				}
-				if instance.IsLeader {
-					leaderCount++
-					leaders = append(leaders, instance.NodeID)
-				}
+			seen := observeCluster(ctx, t, 10*time.Second, controllers)
+			if len(seen.Leaders) != 1 {
+				pollLogf(t, "Found %d leaders: %v", len(seen.Leaders), seen.Leaders)
 			}
-
-			if leaderCount != 1 {
-				t.Logf("Found %d leaders: %v", leaderCount, leaders)
-			}
-
-			return healthyCount >= 2 && leaderCount == 1
+			return seen.Healthy >= 2 && len(seen.Leaders) == 1
 		}, 2*time.Minute, 5*time.Second, "Split-brain detected or leadership failure")
 
 		t.Log("✓ Split-brain prevention successful - single leader maintained")
@@ -239,26 +180,10 @@ func TestPartitionRecovery(t *testing.T) {
 			time.Sleep(20 * time.Second)
 
 			// Verify cluster still has leadership
-			leaderCount := 0
-			healthyCount := 0
+			seen := observeCluster(ctx, t, 15*time.Second, controllers)
 
-			for _, url := range controllers {
-				if err := waitForHealthy(ctx, url, 15*time.Second); err != nil {
-					continue
-				}
-				healthyCount++
-
-				instance, err := getControllerState(url)
-				if err != nil {
-					continue
-				}
-				if instance.IsLeader {
-					leaderCount++
-				}
-			}
-
-			assert.GreaterOrEqual(t, healthyCount, 2, "Not enough healthy controllers after restart")
-			assert.Equal(t, 1, leaderCount, "Should have exactly one leader after restart")
+			assert.GreaterOrEqual(t, seen.Healthy, 2, "Not enough healthy controllers after restart: %v", seen.Problems)
+			assert.Equal(t, 1, len(seen.Leaders), "Should have exactly one leader after restart: %v", seen.Problems)
 		}
 
 		// Final verification that all controllers are back
@@ -295,25 +220,8 @@ func TestPartitionRecovery(t *testing.T) {
 
 		// Verify full recovery
 		require.Eventually(t, func() bool {
-			healthyCount := 0
-			leaderCount := 0
-
-			for _, url := range controllers {
-				if err := waitForHealthy(ctx, url, 10*time.Second); err != nil {
-					continue
-				}
-				healthyCount++
-
-				instance, err := getControllerState(url)
-				if err != nil {
-					continue
-				}
-				if instance.IsLeader {
-					leaderCount++
-				}
-			}
-
-			return healthyCount == 3 && leaderCount == 1
+			seen := observeCluster(ctx, t, 10*time.Second, controllers)
+			return seen.Healthy == 3 && len(seen.Leaders) == 1
 		}, 3*time.Minute, 10*time.Second, "Failed to recover from cascading failure")
 
 		t.Log("✓ Cascading failure recovery successful")

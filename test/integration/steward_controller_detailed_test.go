@@ -39,13 +39,11 @@ import (
 
 // DetailedIntegrationTestSuite provides comprehensive steward-controller integration tests.
 //
-// Architecture note: the controller and transport client run in the same Go process.
-// The gRPC data plane provider is a process-level singleton; when the controller starts
-// it in server mode, the transport client cannot start it again in client mode. Full
-// QUIC connection testing therefore lives in the E2E suite (test/e2e/), where controller
-// and steward run in separate processes. These tests focus on the parts that can be
-// exercised in-process: controller startup, certificate configuration, transport client
-// creation, and error resilience.
+// The controller and the transport client run in the same Go process and connect over
+// QUIC, each with its own data plane provider. TestEnv.Start logs a failed connect and
+// goes on, so these tests check controller startup, certificate configuration, transport
+// client creation, and error resilience. The connection itself is checked in the E2E
+// suite (test/e2e/).
 type DetailedIntegrationTestSuite struct {
 	suite.Suite
 	env *testutil.TestEnv
@@ -67,8 +65,7 @@ func (s *DetailedIntegrationTestSuite) SetupTest() {
 // depend on: the controller starts, transport client is created without error, and the
 // connection attempt exercises the TLS / control-plane initialization path.
 //
-// Full heartbeat round-trip (steward → controller) requires separate processes and is
-// covered by the E2E test suite.
+// Full heartbeat round-trip (steward → controller) is covered by the E2E test suite.
 func (s *DetailedIntegrationTestSuite) TestHeartbeatProcessing() {
 	// Start controller
 	s.env.Start()
@@ -97,7 +94,7 @@ func (s *DetailedIntegrationTestSuite) TestHeartbeatProcessing() {
 // reporting to the controller uses the gRPC data plane transport.
 //
 // This test verifies: controller starts, transport client is created with the correct
-// CA so TLS verification would succeed in a separate-process scenario.
+// CA for TLS verification.
 func (s *DetailedIntegrationTestSuite) TestDNASynchronization() {
 	// Start controller and create transport client
 	s.env.Start()
@@ -119,9 +116,7 @@ func (s *DetailedIntegrationTestSuite) TestDNASynchronization() {
 
 // TestMTLSAuthentication validates that mTLS certificates are correctly configured.
 // The transport client is created with the CA cert from the controller's cert manager,
-// meaning it would successfully verify the controller's server cert in a separate-process
-// scenario. In-process QUIC connection is not possible because the global data plane
-// provider is already in server mode (started by the controller).
+// which issued the controller's server cert.
 func (s *DetailedIntegrationTestSuite) TestMTLSAuthentication() {
 	// Verify certificates are properly configured
 	err := s.env.ValidateCertificateSetup()

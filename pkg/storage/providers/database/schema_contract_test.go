@@ -16,9 +16,8 @@ import (
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
-// The contract-step tests run against a real Postgres. The production step list is
-// empty and SchemaVersion is 1, so no step is valid against the production constants:
-// the tests inject a schemaRange with a higher ceiling and their own step lists. Every
+// The contract-step tests run against a real Postgres. No step above SchemaVersion
+// is valid against the production constants: the tests inject a schemaRange with a higher ceiling and their own step lists. Every
 // step drops a column of a scratch table the test creates, never a production table.
 
 // contractTestRange is the range the tests apply steps under: a node at schema version 5.
@@ -140,11 +139,30 @@ func requireUnchanged(t *testing.T, db *sql.DB, wantMinNode, wantApplied int) {
 	assert.Equal(t, wantApplied, row.contractApplied, "contract_applied")
 }
 
-func TestApplyContractSteps_ProductionListIsEmptyNoOp(t *testing.T) {
-	assert.Empty(t, contractSteps, "no real contract step ships in this story")
+func TestApplyContractSteps_ProductionListRaisesFloorWithoutOlderNodes(t *testing.T) {
+	_, err := validateContractSteps(currentSchemaRange(), contractSteps)
+	require.NoError(t, err)
 
-	// A nil database proves that no step means no database access.
-	require.NoError(t, ApplyContractSteps(context.Background(), nil, currentSchemaRange(), contractSteps))
+	db := contractEnv(t, SchemaVersion, true)
+	require.NoError(t, ApplyContractSteps(context.Background(), db, currentSchemaRange(), contractSteps))
+	requireUnchanged(t, db, 4, 5)
+
+	older := newGateProvider(t, schemaRange{SchemaVersion: 3})
+	_, err = older.sharedPool(getTestConfig())
+	require.ErrorIs(t, err, ErrSchemaVersionOutOfRange)
+	previous := newGateProvider(t, schemaRange{SchemaVersion: 4})
+	_, err = previous.sharedPool(getTestConfig())
+	require.NoError(t, err, "rollback by one version")
+}
+
+// A node at version 3 blocks the later step only.
+func TestApplyContractSteps_ProductionListStopsAtTheBlockedStep(t *testing.T) {
+	db := contractEnv(t, SchemaVersion, true)
+	insertNode(t, db, "node-other", 3, 0)
+	err := ApplyContractSteps(context.Background(), db, currentSchemaRange(), contractSteps)
+	require.ErrorIs(t, err, ErrContractStepBlocked)
+	require.ErrorContains(t, err, "step version 5")
+	requireUnchanged(t, db, 2, 3)
 }
 
 func TestApplyContractSteps_InvalidStepRejected(t *testing.T) {
@@ -170,9 +188,10 @@ func TestApplyContractSteps_InvalidStepRejected(t *testing.T) {
 		})
 	}
 
-	t.Run("production constants admit no step", func(t *testing.T) {
-		err := ApplyContractSteps(context.Background(), nil, currentSchemaRange(), []ContractStep{{Version: 2, UnusedSince: 1}})
-		assert.ErrorIs(t, err, ErrInvalidContractStep, "SchemaVersion is %d, so version 2 is above it", SchemaVersion)
+	t.Run("production constants admit no step above the schema version", func(t *testing.T) {
+		err := ApplyContractSteps(context.Background(), nil, currentSchemaRange(),
+			[]ContractStep{{Version: SchemaVersion + 1, UnusedSince: SchemaVersion}})
+		assert.ErrorIs(t, err, ErrInvalidContractStep, "SchemaVersion is %d", SchemaVersion)
 	})
 }
 

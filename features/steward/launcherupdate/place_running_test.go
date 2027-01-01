@@ -17,12 +17,22 @@ import (
 )
 
 // shortRunningGuardWait shortens Place's wait for a running guard for one
-// test.
+// test whose guard never takes the change, so the wait runs out.
 func shortRunningGuardWait(t *testing.T) {
 	t.Helper()
-	wait, poll := runningGuardWait, runningGuardPoll
-	runningGuardWait, runningGuardPoll = 600*time.Millisecond, 20*time.Millisecond
-	t.Cleanup(func() { runningGuardWait, runningGuardPoll = wait, poll })
+	setRunningGuardWait(t, 600*time.Millisecond)
+}
+
+// setRunningGuardWait sets Place's wait for a running guard for one test.
+// A test whose guard does take the change uses a wait far longer than the
+// guard needs: Place returns as soon as the change is taken, so the long
+// wait costs nothing on a fast machine and keeps a loaded runner from
+// failing the test.
+func setRunningGuardWait(t *testing.T, wait time.Duration) {
+	t.Helper()
+	prevWait, prevPoll := runningGuardWait, runningGuardPoll
+	runningGuardWait, runningGuardPoll = wait, 20*time.Millisecond
+	t.Cleanup(func() { runningGuardWait, runningGuardPoll = prevWait, prevPoll })
 }
 
 // holdGuardLockOnce takes guard.lock through its own handle on the first
@@ -73,7 +83,10 @@ func TestPlace_GuardRunning_LockFreed_SpawnsAgain(t *testing.T) {
 // it. Place returns nil and does not put the previous launcher back under
 // that guard.
 func TestPlace_GuardRunning_ItTookTheChange_LeavesItToThatGuard(t *testing.T) {
-	shortRunningGuardWait(t)
+	// The guard below records the change about 100ms after the spawn; the
+	// wait must outlast that on a loaded runner (a 600ms wait failed on
+	// Windows CI).
+	setRunningGuardWait(t, 10*time.Second)
 	f := newPlaceFixture(t)
 	sp := &withdrawingSpawner{recordingSpawner: recordingSpawner{onSpawn: func(n int) error {
 		holdGuardLockOnce(t, f.p, n)

@@ -860,6 +860,17 @@ func TestWebhookPayloadSchemaValidation(t *testing.T) {
 			errorContains: "payload does not match JSON schema",
 		},
 		{
+			name: "integer mismatch names no value",
+			webhook: &WebhookConfig{
+				PayloadValidation: &PayloadValidation{
+					JSONSchema: `{"type": "object", "properties": {"count": {"type": "integer"}}}`,
+				},
+			},
+			payload:       []byte(`{"count": 4821.5}`),
+			expectError:   true,
+			errorContains: "expected type integer, got a number that is none",
+		},
+		{
 			name: "invalid JSON schema config returns error",
 			webhook: &WebhookConfig{
 				PayloadValidation: &PayloadValidation{

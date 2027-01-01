@@ -13,7 +13,8 @@
  * tenant; a root admin's is the deployment's root tenant, Issue #4634) but
  * GET /api/v1/installer/download/{platform}/{arch} is unauthenticated and
  * always reads the root tenant (resolved by position, Issue #4634), returning a
- * tar.gz of the binary plus CA material — not the raw blob whose checksum the
+ * tar.gz of the binary, a README and (when the controller can read it) the CA
+ * certificate and fingerprint — not the raw blob whose checksum the
  * row displays. Two consequences the operator must be told about before they
  * run the result under sudo: for a non-root tenant the link serves someone
  * else's package (or 404s), and the Checksum column can never match the
@@ -27,8 +28,10 @@
  *
  * Command-assembler form (below the table): platform/arch pickers + a
  * password-type token input (client-side only) + the controller origin
- * (window.location.origin) produce a copy-paste install one-liner mirroring
- * the readmeText helper in handlers_installer.go. The token value:
+ * (window.location.origin) produce a copy-paste install one-liner with the same
+ * files and flags as readmeText in handlers_installer.go. The package holds no
+ * launcher and "cfgms-steward install" stops without one, so InstallPreparation
+ * tells the operator what to put in place before the command runs. The token value:
  *   - is never sent in any network request from this page
  *   - is never stored in localStorage or sessionStorage
  *   - is cleared when the component unmounts (navigation away)
@@ -155,13 +158,18 @@ export function isSecureControllerOrigin(origin: string): boolean {
   return parsed.protocol === 'https:'
 }
 
-// Binary name mirrors installerFilename and the sudo prefix mirrors readmeText
-// (both in handlers_installer.go). The subcommand and flag names come from
-// buildInstallCommand in cmd/steward/main.go — `install --regtoken-file
-// --controller-url`, not `--token`/`--controller`, which the packaged
-// README.txt does not spell out. The token never appears in a process argument
+// Binary name mirrors installerFilename, and the flags mirror readmeSteps (both in
+// handlers_installer.go). The subcommand and flag names come from
+// buildInstallCommand in cmd/steward/main.go — `--regtoken-file`/`--controller-url`,
+// not `--token`/`--controller`. The token never appears in a process argument
 // list: it reaches a root/admin-only temp file through shell builtins, and the
 // steward reads it from there.
+//
+// The command runs in the directory of the binary in the extracted package, so the
+// CA files are one directory up. The steward verifies the controller against the CA
+// certificate before it registers. The fingerprint check catches a damaged or mixed-up
+// ca.crt only, because both files come from the same download; InstallPreparation
+// tells the operator to compare the fingerprint with the controller's.
 //
 // Every interpolated segment is validated here rather than relying on the caller:
 // the output is presented to operators as a root (`sudo`) one-liner, so an
@@ -188,25 +196,37 @@ export function assembleCommand(platform: string, arch: string, token: string): 
     )
   }
   if (platform === 'windows') {
-    // Run in an elevated PowerShell. The ACL is restricted to SYSTEM and
-    // BUILTIN\Administrators (the only principals the steward's Windows token
-    // file check accepts) before the token is written.
+    // Run in an elevated PowerShell. The steward's Windows token file check accepts
+    // only a file that SYSTEM or BUILTIN\Administrators own and that grants access to
+    // those two alone. Some administrator accounts own the files they create, so the
+    // owner is set too. Both are done before the token is written. The name is random,
+    // so nobody can create the file first and keep access to it. The fingerprint is
+    // read first: without a value nothing runs and no token is written, because an
+    // install with an empty fingerprint would not check the certificate.
     return (
-      `$f = Join-Path $env:TEMP 'cfgms-regtoken'; ` +
+      `$p = Get-Content ..\\ca.fingerprint; if ($p) { ` +
+      `$f = Join-Path $env:TEMP ([IO.Path]::GetRandomFileName()); ` +
       `New-Item -ItemType File -Path $f -Force | Out-Null; ` +
       `icacls $f /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null; ` +
+      `icacls $f /setowner '*S-1-5-32-544' | Out-Null; ` +
       `Set-Content -LiteralPath $f -Value '${token}' -NoNewline; ` +
-      `.\\cfgms-steward-${arch}.exe install --regtoken-file $f --controller-url ${origin}; ` +
-      `Remove-Item -LiteralPath $f -Force`
+      `.\\cfgms-steward-${arch}.exe install --regtoken-file $f --controller-url ${origin} ` +
+      `--controller-ca ..\\ca.crt --fingerprint "$p"; ` +
+      `Remove-Item -LiteralPath $f -Force ` +
+      `} else { Write-Error 'Nothing was installed: ca.fingerprint is missing or empty.' }`
     )
   }
   // `sudo mktemp` creates a root-owned 0600 file, which is what the steward's
   // token file check requires. printf and tee are fed the token through a pipe,
-  // not an argument list the steward sees.
+  // not an argument list the steward sees. The fingerprint is read first: grep
+  // fails on a missing or an empty file, which stops the command before the token is
+  // written. An install with an empty fingerprint would not check the certificate.
   return (
+    `CFGMS_CA_FP=$(grep . ../ca.fingerprint) && ` +
     `CFGMS_TOKEN_FILE=$(sudo mktemp) && ` +
     `printf '%s' '${token}' | sudo tee "$CFGMS_TOKEN_FILE" >/dev/null && ` +
-    `sudo ./cfgms-steward-${arch} install --regtoken-file "$CFGMS_TOKEN_FILE" --controller-url ${origin}; ` +
+    `sudo ./cfgms-steward-${arch} install --regtoken-file "$CFGMS_TOKEN_FILE" --controller-url ${origin} ` +
+    `--controller-ca ../ca.crt --fingerprint "$CFGMS_CA_FP"; ` +
     `sudo rm -f "$CFGMS_TOKEN_FILE"`
   )
 }
@@ -243,7 +263,9 @@ function ArtifactEmpty() {
 // module constant so the page and its tests share one source of truth.
 export const DOWNLOAD_SCOPE_NOTE =
   'Download serves the root-published install package — a tar.gz of the steward ' +
-  'binary plus CA material, published by the root tenant. It is not this tenant’s ' +
+  'binary, a README and, when the controller can read it, the controller CA ' +
+  'certificate with its fingerprint. It is published by the root tenant and does not ' +
+  'hold the launcher that an install needs. It is not this tenant’s ' +
   'uploaded artifact, and the Checksum column above is the SHA-256 of the raw ' +
   'binary blob listed in this row, so it will not match the downloaded archive.'
 
@@ -362,6 +384,57 @@ export const INSECURE_ORIGIN_NOTE =
   'in cleartext from every endpoint you enrol. Reach the controller over HTTPS ' +
   'and reload this page.'
 
+// What the operator puts in place before the assembled command can work.
+function InstallPreparation() {
+  return (
+    <div data-testid="assembler-preparation">
+      <p className="mut">Before you run the command, on the endpoint:</p>
+      <ol className="mut">
+        <li>
+          Extract the downloaded package into a directory that only administrators can
+          write, and go to the directory of the steward binary,
+          for example <span className="mono2">installer/linux-amd64</span>.
+        </li>
+        <li>
+          Put the launcher beside the steward binary:{' '}
+          <span className="mono2">cfgms-steward-launcher</span>, on Windows{' '}
+          <span className="mono2">cfgms-steward-launcher.exe</span>. The downloaded package
+          does not hold the launcher, and the install stops without it. The launcher is in
+          the archives that{' '}
+          <span className="mono2">scripts/release/build-reproducible.sh</span> writes.
+        </li>
+        <li>
+          Check that <span className="mono2">ca.crt</span> and{' '}
+          <span className="mono2">ca.fingerprint</span> are in the directory above it. The
+          package holds them when the controller can read its CA certificate. If they are
+          not there, get them from the administrator of the controller. Compare the
+          fingerprint with the one the administrator gives you: both files come from the
+          same download.
+        </li>
+        <li>
+          On Linux and macOS, make the steward binary and the launcher executable with{' '}
+          <span className="mono2">chmod +x</span>.
+        </li>
+        <li>
+          On Linux, create the OS user <span className="mono2">cfgms</span> if the host does
+          not have it:{' '}
+          <span className="mono2">
+            sudo useradd --system --no-create-home --shell /usr/sbin/nologin cfgms
+          </span>
+        </li>
+        <li>On Windows, use an elevated PowerShell.</li>
+        <li>
+          The install does not copy the module bundles. To use them, copy the directories in{' '}
+          <span className="mono2">modules/</span> of the same archive to{' '}
+          <span className="mono2">/usr/local/lib/cfgms/modules</span>, on Windows{' '}
+          <span className="mono2">C:\Program Files\CFGMS\modules</span>, which only
+          administrators may write.
+        </li>
+      </ol>
+    </div>
+  )
+}
+
 function CommandAssembler() {
   const [platform, setPlatform] = useState('')
   const [arch, setArch] = useState('')
@@ -430,6 +503,7 @@ function CommandAssembler() {
         command. The token is interpolated locally — it is never sent to the
         server from this page.
       </p>
+      <InstallPreparation />
 
       <div className="assembler-form">
         <label className="field-label">
@@ -483,7 +557,7 @@ function CommandAssembler() {
             data-testid="assembler-token-error"
           >
             Token must contain only lowercase letters a–z and digits 2–7 (base32 format from{' '}
-            <span className="mono2">cfg registration create-token</span>).
+            <span className="mono2">cfg token create</span>).
           </span>
         )}
 

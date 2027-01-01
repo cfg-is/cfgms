@@ -3,6 +3,7 @@
 package api
 
 import (
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/x509"
@@ -96,35 +97,17 @@ func (s *Server) handleRequestSigningCredential(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	var req SigningCredentialRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
-		return
-	}
-	if req.PublicKeyPEM == "" {
-		s.writeErrorResponse(w, http.StatusBadRequest, "public_key_pem is required", "MISSING_PUBLIC_KEY")
-		return
-	}
-
-	pubKey, err := parseSigningCredentialPublicKey(req.PublicKeyPEM)
-	if err != nil {
-		s.writeErrorResponse(w, http.StatusBadRequest,
-			"Invalid public key: only PEM-encoded ECDSA P-256 SubjectPublicKeyInfo is accepted", "INVALID_PUBLIC_KEY")
-		return
-	}
-
-	commonName, ok := s.signingCredentialCommonName(w, principal)
+	pubKey, ok := s.decodeSigningCredentialRequest(w, r)
 	if !ok {
 		return
 	}
 
-	issuedCert, err := s.certManager.SignClientCertificateRequest(pubKey, &cert.ClientCertConfig{
-		CommonName:       commonName,
-		Organization:     "CFGMS",
-		ClientID:         principal.ID,
-		ValidityDays:     signingCredentialValidityDays,
-		TemplateModifier: payloadSigningTemplateModifier(principal.ID),
-	})
+	commonName, ok := s.signingCredentialCommonName(r.Context(), w, principal)
+	if !ok {
+		return
+	}
+
+	issuedCert, err := s.issueSigningCredential(r.Context(), pubKey, commonName, principal.ID)
 	if err != nil {
 		s.logger.Error("Failed to issue payload-signing credential",
 			"principal", logging.SanitizeLogValue(commonName),
@@ -144,7 +127,7 @@ func (s *Server) handleRequestSigningCredential(w http.ResponseWriter, r *http.R
 
 	s.logger.Info("Issued payload-signing credential",
 		"principal", logging.SanitizeLogValue(commonName),
-		"serial", issuedCert.SerialNumber)
+		"serial", logging.SanitizeLogValue(issuedCert.SerialNumber))
 
 	s.emitOperatorAudit(r, principal, auditTenantOrSystem(principal.TenantID), business.AuditEventSecurityEvent,
 		"signing_credential_issued", "signing_credential", issuedCert.SerialNumber,
@@ -157,6 +140,47 @@ func (s *Server) handleRequestSigningCredential(w http.ResponseWriter, r *http.R
 		SerialNumber:     issuedCert.SerialNumber,
 		ExpiresAt:        issuedCert.ExpiresAt,
 	})
+}
+
+// decodeSigningCredentialRequest reads the caller's public key from the request body, or writes the
+// error response and returns false.
+func (s *Server) decodeSigningCredentialRequest(w http.ResponseWriter, r *http.Request) (*ecdsa.PublicKey, bool) {
+	var req SigningCredentialRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid JSON body", "INVALID_JSON")
+		return nil, false
+	}
+	if req.PublicKeyPEM == "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, "public_key_pem is required", "MISSING_PUBLIC_KEY")
+		return nil, false
+	}
+
+	pubKey, err := parseSigningCredentialPublicKey(req.PublicKeyPEM)
+	if err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			"Invalid public key: only PEM-encoded ECDSA P-256 SubjectPublicKeyInfo is accepted", "INVALID_PUBLIC_KEY")
+		return nil, false
+	}
+	return pubKey, true
+}
+
+// issueSigningCredential signs a payload-signing certificate for pubKey, bound to accountID, and
+// records it so that every node of the cluster knows it.
+func (s *Server) issueSigningCredential(ctx context.Context, pubKey *ecdsa.PublicKey, commonName, accountID string) (*cert.Certificate, error) {
+	issued, err := s.certManager.SignClientCertificateRequest(pubKey, &cert.ClientCertConfig{
+		CommonName:       commonName,
+		Organization:     "CFGMS",
+		ClientID:         accountID,
+		ValidityDays:     signingCredentialValidityDays,
+		TemplateModifier: payloadSigningTemplateModifier(accountID),
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := s.recordIssuedSigningCertificate(ctx, issued); err != nil {
+		return nil, err
+	}
+	return issued, nil
 }
 
 // signingCredentialCommonName resolves the display name for a payload-signing credential and
@@ -174,7 +198,7 @@ func (s *Server) handleRequestSigningCredential(w http.ResponseWriter, r *http.R
 // The certificate's identity is the authenticated principal's own identity, never a
 // client-supplied field — a caller-chosen CommonName would let any principal holding this
 // permission mint a signing credential impersonating someone else.
-func (s *Server) signingCredentialCommonName(w http.ResponseWriter, principal *Principal) (string, bool) {
+func (s *Server) signingCredentialCommonName(ctx context.Context, w http.ResponseWriter, principal *Principal) (string, bool) {
 	if !principal.AccountBound || principal.ID == "" {
 		s.writeErrorResponse(w, http.StatusForbidden,
 			"A payload-signing credential can only be issued to an account-bound principal", "ACCOUNT_BINDING_REQUIRED")
@@ -189,6 +213,9 @@ func (s *Server) signingCredentialCommonName(w http.ResponseWriter, principal *P
 	commonName := principal.Name
 	if commonName == "" {
 		commonName = principal.ID
+	}
+	if s.refuseClusterNodeName(ctx, w, commonName) {
+		return "", false
 	}
 	return commonName, true
 }

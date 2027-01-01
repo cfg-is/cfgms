@@ -23,12 +23,15 @@
  *  - On cancel or failure: onSuccess is NOT called; the original mutation
  *    receives null (its 401) and the operator stays signed-in at their prior
  *    assurance level.
+ *  - A replay that gets no answer may have been carried out: the modal says so,
+ *    and closing it reports an unknown outcome (onOutcomeUnknown), not a cancel.
+ *    The answer to a later replay is marked for the caller (followsLostReplay).
  *
  * Design: docs/design/mockups/login.html `mfa` state, rendered as a modal.
  */
 
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { csrfCookieSession, unwrapEnvelope, type StepUpRequest } from '../api/client.ts'
+import { csrfCookieSession, markAnswerAfterLostReplay, unwrapEnvelope, type StepUpRequest } from '../api/client.ts'
 import './StepUpModal.css'
 
 // ── CSRF cookie helper (session token only; pre-session is for login) ────────
@@ -164,6 +167,11 @@ export interface StepUpModalProps {
   principalUsername: string | null
   onSuccess: (response: Response) => void
   onCancel: () => void
+  /**
+   * Closes after a replay that got no answer, with the network error: the request
+   * may have been carried out. Without it, closing is a cancel.
+   */
+  onOutcomeUnknown?: (cause: unknown) => void
 }
 
 type Phase = 'loading' | 'waiting' | 'running' | 'error'
@@ -175,9 +183,12 @@ export default function StepUpModal({
   principalUsername,
   onSuccess,
   onCancel,
+  onOutcomeUnknown,
 }: StepUpModalProps) {
   const [phase, setPhase] = useState<Phase>('loading')
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  // The network error of a replay that got no answer. A new ceremony does not clear it.
+  const [lostReplay, setLostReplay] = useState<{ cause: unknown } | null>(null)
   const optsRef = useRef<PresenceOptions | null>(null)
   const modalRef = useRef<HTMLDivElement>(null)
   // Incrementing this triggers the presence/begin effect to re-run on retry.
@@ -345,12 +356,26 @@ export default function StepUpModal({
         retryHeaders.set('X-CSRF-Token', csrf)
       }
 
-      const retryResp = await fetch(request.path, {
-        ...request.init,
-        headers: retryHeaders,
-        credentials: 'same-origin',
-      })
+      let retryResp: Response
+      try {
+        retryResp = await fetch(request.path, {
+          ...request.init,
+          headers: retryHeaders,
+          credentials: 'same-origin',
+        })
+      } catch (cause) {
+        setLostReplay({ cause })
+        setPhase('error')
+        setErrorMsg(null)
+        return
+      }
 
+      // A refused second replay does not say what became of the first one.
+      if (retryResp.status === 401 && lostReplay !== null && onOutcomeUnknown !== undefined) {
+        onOutcomeUnknown(lostReplay.cause)
+        return
+      }
+      if (lostReplay !== null) markAnswerAfterLostReplay(retryResp)
       onSuccess(retryResp)
     } catch (err) {
       const isCancelled =
@@ -358,17 +383,29 @@ export default function StepUpModal({
       setPhase('error')
       setErrorMsg(
         isCancelled
-          ? 'Verification cancelled — click Cancel to go back, or try again.'
+          ? `Verification cancelled — ${lostReplay === null ? 'click Cancel to go back, or ' : ''}try again.`
           : 'An unexpected error occurred — please try again.',
       )
     }
-  }, [request, onSuccess])
+  }, [request, onSuccess, onOutcomeUnknown, lostReplay])
 
   function handleRetry() {
     setBeginKey((k) => k + 1)
   }
 
   const username = principalUsername ?? 'your account'
+
+  const shownError = [
+    lostReplay !== null ? 'No answer arrived, so the action may have been carried out.' : null,
+    phase === 'error' ? errorMsg : null,
+  ]
+    .filter((text) => text !== null)
+    .join(' ')
+
+  function handleClose() {
+    if (lostReplay !== null && onOutcomeUnknown !== undefined) onOutcomeUnknown(lostReplay.cause)
+    else onCancel()
+  }
 
   return (
     <div className="step-up-overlay" data-testid="step-up-overlay">
@@ -412,14 +449,14 @@ export default function StepUpModal({
             security key to continue.
           </p>
 
-          {phase === 'error' && errorMsg !== null && (
+          {shownError !== '' && (
             <div
               className="step-up-error"
               role="alert"
               data-testid="step-up-error"
             >
               <span className="step-up-err-dot" aria-hidden="true" />
-              {errorMsg}
+              {shownError}
             </div>
           )}
 
@@ -479,11 +516,11 @@ export default function StepUpModal({
           <button
             type="button"
             className="step-up-cancel"
-            onClick={onCancel}
+            onClick={handleClose}
             disabled={phase === 'running'}
             data-testid="step-up-cancel-btn"
           >
-            Cancel — action not completed
+            {lostReplay !== null ? 'Close — the outcome is unknown' : 'Cancel — action not completed'}
           </button>
         </div>
       </div>

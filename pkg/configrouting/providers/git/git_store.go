@@ -33,6 +33,13 @@ import (
 // ErrReadOnlySource is returned by all write methods — external git repos are never written to.
 var ErrReadOnlySource = errors.New("git config store is read-only: external git sources cannot be written to")
 
+// ErrCloneUnavailable is returned by a read when the store's clone is not there: the
+// store was retired, or the clone directory was removed. It is never
+// cfgconfig.ErrConfigNotFound: a document cannot be called absent from a clone that
+// cannot be read, and a reader that took "not found" for every level would serve a
+// steward "no configuration".
+var ErrCloneUnavailable = errors.New("git config source clone is unavailable")
+
 const (
 	// DefaultMaxCloneBytes bounds the on-disk size of one clone.
 	DefaultMaxCloneBytes int64 = 256 << 20
@@ -108,6 +115,9 @@ type GitConfigStore struct {
 	// dirMu guards the clone directory: readers hold it shared, and SyncWithRemote holds
 	// it exclusively only while swapping a freshly synced clone into repoDir.
 	dirMu sync.RWMutex
+	// retired is set, under dirMu held exclusively, once the clone directory is to be
+	// removed (Retire); every later read fails with ErrCloneUnavailable.
+	retired bool
 	// syncMu serializes SyncWithRemote calls so they never share a staging directory.
 	syncMu sync.Mutex
 
@@ -615,10 +625,42 @@ func (s *GitConfigStore) GetCurrentSHA() (string, error) {
 
 // --- cfgconfig.ConfigStore read methods ---
 
+// Retire marks the store's clone as about to be removed. It waits for the reads in
+// progress; every later read fails with ErrCloneUnavailable. The router retires a
+// store whose cache entry was evicted before it removes the clone directory, so a
+// read through a store obtained before the eviction never finds the files gone.
+func (s *GitConfigStore) Retire() {
+	s.dirMu.Lock()
+	s.retired = true
+	s.dirMu.Unlock()
+}
+
+// readableLocked returns ErrCloneUnavailable when the store was retired. Caller
+// holds dirMu.
+func (s *GitConfigStore) readableLocked() error {
+	if s.retired {
+		return ErrCloneUnavailable
+	}
+	return nil
+}
+
+// missingFileError is the error of a read that found no file at relPath: the
+// document is absent (cfgconfig.ErrConfigNotFound) only when the clone itself is
+// still there; a removed clone is ErrCloneUnavailable. Caller holds dirMu.
+func (s *GitConfigStore) missingFileError() error {
+	if _, err := os.Lstat(filepath.Join(s.repoDir, ".git")); err != nil {
+		return ErrCloneUnavailable
+	}
+	return cfgconfig.ErrConfigNotFound
+}
+
 // GetConfig reads the config file at <repoDir>/<subPath>/<namespace>/<name>.yaml.
 func (s *GitConfigStore) GetConfig(_ context.Context, key *cfgconfig.ConfigKey) (*cfgconfig.ConfigEntry, error) {
 	s.dirMu.RLock()
 	defer s.dirMu.RUnlock()
+	if err := s.readableLocked(); err != nil {
+		return nil, err
+	}
 	relPath, err := s.keyToRelativePath(key)
 	if err != nil {
 		return nil, err
@@ -638,7 +680,7 @@ func (s *GitConfigStore) GetConfig(_ context.Context, key *cfgconfig.ConfigKey) 
 	data, info, err := security.ReadRegularFileNoSymlinks(s.repoDir, relPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, cfgconfig.ErrConfigNotFound
+			return nil, s.missingFileError()
 		}
 		return nil, fmt.Errorf("failed to read config: %w", err)
 	}
@@ -682,19 +724,16 @@ func (s *GitConfigStore) logOversize(op string) {
 	)
 }
 
-// ListConfigs enumerates config files under <repoDir>/<subPath>/<filter.Namespace>/.
-// When filter.TenantID is non-empty it is validated and the walk is skipped entirely
-// if the filter names a different tenant than this store holds — matching the scoping
-// behaviour of the flatfile and database providers.
-func (s *GitConfigStore) ListConfigs(_ context.Context, filter *cfgconfig.ConfigFilter) ([]*cfgconfig.ConfigEntry, error) {
-	s.dirMu.RLock()
-	defer s.dirMu.RUnlock()
-	base := s.repoDir
+// listSearchDirs returns the config base directory (<repoDir>/<subPath>) and
+// the directory ListConfigs walks for filter (base/<filter.Namespace>). ok is
+// false when filter names another tenant than this store holds: there is
+// nothing to list. Every path is validated against traversal.
+func (s *GitConfigStore) listSearchDirs(filter *cfgconfig.ConfigFilter) (base, searchDir string, ok bool, err error) {
+	base = s.repoDir
 	if s.source.SubPath != "" {
-		var err error
 		base, err = security.ValidateAndCleanPath(s.repoDir, s.source.SubPath)
 		if err != nil {
-			return nil, fmt.Errorf("invalid subPath: %w", err)
+			return "", "", false, fmt.Errorf("invalid subPath: %w", err)
 		}
 	}
 
@@ -703,25 +742,36 @@ func (s *GitConfigStore) ListConfigs(_ context.Context, filter *cfgconfig.Config
 	// Empty TenantID preserves today's unscoped-walk behaviour.
 	if filter != nil && filter.TenantID != "" {
 		if _, err := security.ValidateAndCleanPath(s.repoDir, filter.TenantID); err != nil {
-			return nil, fmt.Errorf("invalid tenant ID in filter: %w", err)
+			return "", "", false, fmt.Errorf("invalid tenant ID in filter: %w", err)
 		}
 		if filter.TenantID != s.tenantID {
-			return nil, nil
+			return "", "", false, nil
 		}
 	}
 
-	namespace := ""
-	if filter != nil {
-		namespace = filter.Namespace
-	}
-
-	searchDir := base
-	if namespace != "" {
-		var err error
-		searchDir, err = security.ValidateAndCleanPath(base, namespace)
+	searchDir = base
+	if filter != nil && filter.Namespace != "" {
+		searchDir, err = security.ValidateAndCleanPath(base, filter.Namespace)
 		if err != nil {
-			return nil, fmt.Errorf("invalid namespace: %w", err)
+			return "", "", false, fmt.Errorf("invalid namespace: %w", err)
 		}
+	}
+	return base, searchDir, true, nil
+}
+
+// ListConfigs enumerates config files under <repoDir>/<subPath>/<filter.Namespace>/.
+// When filter.TenantID is non-empty it is validated and the walk is skipped entirely
+// if the filter names a different tenant than this store holds — matching the scoping
+// behaviour of the flatfile and database providers.
+func (s *GitConfigStore) ListConfigs(_ context.Context, filter *cfgconfig.ConfigFilter) ([]*cfgconfig.ConfigEntry, error) {
+	s.dirMu.RLock()
+	defer s.dirMu.RUnlock()
+	if err := s.readableLocked(); err != nil {
+		return nil, err
+	}
+	base, searchDir, ok, err := s.listSearchDirs(filter)
+	if err != nil || !ok {
+		return nil, err
 	}
 
 	configRoot, err := os.OpenRoot(searchDir)
@@ -797,8 +847,11 @@ func (s *GitConfigStore) ListConfigs(_ context.Context, filter *cfgconfig.Config
 
 // headCommitFile returns the HEAD commit and the file at relPath in it. The clone is
 // shallow (depth 1), so HEAD is the only commit available locally. found is false when
-// the file does not exist at HEAD.
+// the file does not exist at HEAD. Caller holds dirMu.
 func (s *GitConfigStore) headCommitFile(relPath string) (commit *object.Commit, file *object.File, found bool, err error) {
+	if err := s.readableLocked(); err != nil {
+		return nil, nil, false, err
+	}
 	repo, err := gogit.PlainOpen(s.repoDir)
 	if err != nil {
 		return nil, nil, false, fmt.Errorf("failed to open repo: %w", err)

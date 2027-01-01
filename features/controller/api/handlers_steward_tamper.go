@@ -69,10 +69,10 @@ type tamperVerbRequest struct {
 
 // tamperVerbResponse is the body of a successful restore or ban.
 type tamperVerbResponse struct {
-	ID             string   `json:"id"`
-	Status         string   `json:"status"`
-	RevokedSerials []string `json:"revoked_serials,omitempty"`
-	Note           string   `json:"note"`
+	ID                 string `json:"id"`
+	Status             string `json:"status"`
+	*StewardRevocation        // set by a ban
+	Note               string `json:"note"`
 }
 
 // faultStillReportedResponse is the 409 body of a restore refused because the
@@ -134,7 +134,7 @@ func liveTamperCodes(record *business.StewardRecord, now time.Time) []string {
 }
 
 // handleRestoreTamperedSteward handles POST /api/v1/stewards/{id}/tamper/restore.
-// The steward returns to trusted (active, or registered if it never heartbeated)
+// The steward returns to trusted (active, or registered if it never heartbeated or connected)
 // and normal traffic resumes. A steward that still reports a tamper code is
 // refused: nothing overrides that check.
 func (s *Server) handleRestoreTamperedSteward(w http.ResponseWriter, r *http.Request) {
@@ -274,14 +274,15 @@ func (s *Server) handleBanTamperedSteward(w http.ResponseWriter, r *http.Request
 		return
 	}
 	record, ok := s.tamperedStewardRecord(w, r, "POST /api/v1/stewards/{id}/tamper/ban")
-	if !ok {
+	if !ok || !s.requireStewardCertificatesRecorded(w) {
 		return
 	}
 	reason, ok := s.decodeTamperVerbRequest(w, r)
 	if !ok {
 		return
 	}
-	ctx := r.Context()
+	// A caller that goes away does not stop the ban half way.
+	ctx := context.WithoutCancel(r.Context())
 
 	// Status first: the transition is the atomic step that lets exactly one of
 	// two parallel restore/ban calls win, and a revoked status refuses admission
@@ -297,43 +298,74 @@ func (s *Server) handleBanTamperedSteward(w http.ResponseWriter, r *http.Request
 		s.writeErrorResponse(w, http.StatusConflict, "Steward is no longer tampered", "STEWARD_NOT_TAMPERED")
 		return
 	}
-	serials, err := revokeStewardSerials(s.certManager, record.ID)
-	if err != nil {
-		s.logger.Error("tamper ban: revocation failed",
-			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
-		// Put the steward back to tampered so the operator can retry the ban.
-		if _, rbErr := s.stewardStore.TransitionStewardStatus(ctx, record.ID, business.StewardStatusTampered, business.StewardStatusRevoked); rbErr != nil {
-			s.logger.Error("tamper ban: rollback to tampered failed",
-				"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(rbErr.Error()))
-		}
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to revoke certificates; the steward is still tampered, retry", "INTERNAL_ERROR")
+	s.finishBan(ctx, w, principal.ID, record, reason)
+}
+
+// finishBan revokes the certificates of a steward whose status is already revoked, closes its
+// stream and answers the request. When its current certificate is not known, the ban stays in
+// force, because a steward with this status is refused whatever its certificate is, and the
+// answer is 409 STEWARD_CERTIFICATES_NOT_FOUND. Any other failure puts the steward back so that the operator
+// can retry.
+func (s *Server) finishBan(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, reason string) {
+	revocation, err := s.revokeStewardCertificates(ctx, record.ID)
+	var unknown *currentCertificateUnknownError
+	if err != nil && !errors.As(err, &unknown) {
+		s.undoBan(ctx, w, actorID, record, revocation, reason, err)
 		return
 	}
 	if s.controllerService != nil {
 		if err := s.controllerService.UpdateStewardStatus(record.ID, string(business.StewardStatusRevoked)); err != nil {
-			s.logger.Debug("tamper ban: in-memory status update skipped",
+			s.logger.Debug("steward ban: in-memory status update skipped",
 				"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
-	s.evictStewardStream(record.ID)
-	s.emitIdentityOperatorAudit(ctx, principal.ID, auditActionTamperBanned, record, map[string]interface{}{
+	s.evictStewardStream(record.ID, "steward banned")
+	if unknown != nil {
+		s.logger.Error("steward ban: the current certificate is not known",
+			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+		s.refuseUnknownCertificate(ctx, w, actorID, auditActionTamperBanned, record, unknown, map[string]interface{}{"reason": reason},
+			"The ban is in force: the steward is refused from now on. Its certificates could not all be revoked: "+unknown.Error())
+		return
+	}
+	s.emitIdentityOperatorAudit(ctx, actorID, auditActionTamperBanned, record, revocation.withAuditDetails(map[string]interface{}{
 		"previous_status": string(record.Status),
-		"revoked_serials": serials,
 		"reason":          reason,
-	})
-	s.logger.Info("Tampered steward banned",
-		"steward_id", logging.SanitizeLogValue(record.ID), "revoked_serials", len(serials))
+	}))
+	s.logger.Info("Steward banned",
+		"steward_id", logging.SanitizeLogValue(record.ID), "revoked_serials", len(revocation.RevokedSerials))
 	s.writeSuccessResponse(w, tamperVerbResponse{
-		ID:             record.ID,
-		Status:         string(business.StewardStatusRevoked),
-		RevokedSerials: serials,
-		Note:           "Banned: the identity is revoked and refused from now on. This affects only this identity; a locked copy that names it is a different identity and is banned or linked through its own verbs.",
+		ID:                record.ID,
+		Status:            string(business.StewardStatusRevoked),
+		StewardRevocation: &revocation,
+		Note:              "Banned: the identity is revoked and refused from now on. This affects only this identity; a locked copy that names it is a different identity and is banned or linked through its own verbs.",
 	})
 }
 
-// evictStewardStream closes the steward's live control stream on this node. The
-// periodic revocation re-check closes streams held by other nodes.
-func (s *Server) evictStewardStream(stewardID string) {
+// undoBan puts the steward back to its status before a ban whose revocation failed with cause, so
+// that the operator can retry, and answers 500.
+func (s *Server) undoBan(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, revocation StewardRevocation, reason string, cause error) {
+	s.logger.Error("steward ban: revocation failed",
+		"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(cause.Error()))
+	details := map[string]interface{}{"reason": reason}
+	message := "Failed to revoke certificates; the steward is still tampered, retry"
+	locked, err := s.stewardStore.TransitionStewardStatus(ctx, record.ID, business.StewardStatusTampered, business.StewardStatusRevoked)
+	switch {
+	case err != nil:
+		s.logger.Error("steward ban: rollback of the status failed",
+			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+		details["rollback_failed"] = true
+		message = "Failed to revoke certificates, and the status could not be put back: the record is revoked and the steward is refused"
+	case !locked:
+		message = "Failed to revoke certificates, and another request changed the status of the steward meanwhile; reload"
+	}
+	s.auditFailedRevocation(ctx, actorID, auditActionTamperBanned, record, revocation, revocationFailed, details)
+	s.writeErrorResponse(w, http.StatusInternalServerError, message, "INTERNAL_ERROR")
+}
+
+// evictStewardStream closes the steward's live control stream on this node with
+// PermissionDenied and reason. A stream on another node closes at that node's next
+// periodic re-check (certificate revocation or steward status).
+func (s *Server) evictStewardStream(stewardID, reason string) {
 	s.mu.RLock()
 	reg := s.registry
 	s.mu.RUnlock()
@@ -341,6 +373,6 @@ func (s *Server) evictStewardStream(stewardID string) {
 		return
 	}
 	if conn, ok := reg.Get(stewardID); ok && conn.Evict != nil {
-		conn.Evict(status.Error(codes.PermissionDenied, "steward banned"))
+		conn.Evict(status.Error(codes.PermissionDenied, reason))
 	}
 }

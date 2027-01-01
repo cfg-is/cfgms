@@ -72,6 +72,14 @@ type Handler struct {
 	// When nil, signature verification is skipped (unsecured/transitional mode).
 	verifier signature.Verifier
 
+	// verifierGen counts the replacements of verifier. signingPushes counts the
+	// admitted push_signing_cert commands whose handler has not returned, and
+	// signingPushesEnded is closed when that count returns to zero (nil at zero).
+	// All three are protected by mu.
+	verifierGen        uint64
+	signingPushes      int
+	signingPushesEnded chan struct{}
+
 	// replayWindow is the maximum age of a command timestamp before it is
 	// rejected as a potential replay.
 	replayWindow time.Duration
@@ -384,7 +392,37 @@ func (h *Handler) Wait() {
 func (h *Handler) UpdateVerifier(v signature.Verifier) {
 	h.mu.Lock()
 	h.verifier = v
+	h.verifierGen++
 	h.mu.Unlock()
+}
+
+// beginSigningPush counts cmd as a signing certificate push in progress until the
+// returned function is called, which also ends its place in the stream order. That
+// function may be called more than once. For any other command type both do nothing.
+func (h *Handler) beginSigningPush(cmd *cpTypes.Command, position *cpTypes.StreamPosition) (end func()) {
+	if cmd.Type != cpTypes.CommandPushSigningCert {
+		return func() {}
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.signingPushes == 0 {
+		h.signingPushesEnded = make(chan struct{})
+	}
+	h.signingPushes++
+	return sync.OnceFunc(func() {
+		h.uncountSigningPush()
+		position.EndPush()
+	})
+}
+
+func (h *Handler) uncountSigningPush() {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.signingPushes--
+	if h.signingPushes == 0 {
+		close(h.signingPushesEnded)
+		h.signingPushesEnded = nil
+	}
 }
 
 // HasVerifier reports whether the handler verifies command signatures. A handler
@@ -543,6 +581,7 @@ func (h *Handler) HandleCommand(ctx context.Context, signed *cpTypes.SignedComma
 		return err
 	}
 	restoreOperatorProofParams(signed)
+	restorePersonRunScriptID(signed)
 
 	if err := h.admitCommand(cmd); err != nil {
 		return err
@@ -557,22 +596,31 @@ func (h *Handler) HandleCommand(ctx context.Context, signed *cpTypes.SignedComma
 		}
 	}
 
-	return h.dispatch(ctx, cmd)
+	return h.dispatch(ctx, cmd, signed.Position)
 }
 
 // admitCommand applies steps 2 to 5 of HandleCommand, in that order: steward ID,
 // timestamp freshness, replay deduplication and the params size bound.
 func (h *Handler) admitCommand(cmd *cpTypes.Command) error {
+	if err := h.checkAddressAndAge(cmd); err != nil {
+		return err
+	}
+	if !h.replayCache.Add(cmd.ID) {
+		return ErrCommandDuplicate
+	}
+	return h.checkParamsSize(cmd)
+}
+
+// checkAddressAndAge refuses a command for another steward and one outside the replay
+// window.
+func (h *Handler) checkAddressAndAge(cmd *cpTypes.Command) error {
 	if cmd.StewardID != h.stewardID {
 		return ErrWrongSteward
 	}
 	if time.Since(cmd.Timestamp) > h.replayWindow {
 		return ErrCommandStale
 	}
-	if !h.replayCache.Add(cmd.ID) {
-		return ErrCommandDuplicate
-	}
-	return h.checkParamsSize(cmd)
+	return nil
 }
 
 // verifyCommandSignature authenticates signed against the configured verifier. It is
@@ -582,7 +630,7 @@ func (h *Handler) verifyCommandSignature(signed *cpTypes.SignedCommand) error {
 	// Read verifier under the lock because UpdateVerifier may replace it concurrently
 	// after a push_signing_cert delivery (Issue #1844).
 	h.mu.RLock()
-	verifier := h.verifier
+	verifier, verifierGen := h.verifier, h.verifierGen
 	h.mu.RUnlock()
 	if verifier == nil {
 		return nil
@@ -607,7 +655,7 @@ func (h *Handler) verifyCommandSignature(signed *cpTypes.SignedCommand) error {
 		return fmt.Errorf("refused command signing payload: %w", err)
 	}
 	if err := h.verifySafely(verifier, cmdBytes, signed.Signature); err != nil {
-		return fmt.Errorf("%w: %w", ErrUnauthenticatedCommand, err)
+		return &SignatureCheckError{cause: err, handler: h, verifierGen: verifierGen}
 	}
 	return nil
 }
@@ -627,8 +675,21 @@ func (h *Handler) checkParamsSize(cmd *cpTypes.Command) error {
 	return nil
 }
 
-// dispatch records an authenticated command and runs it in the background.
-func (h *Handler) dispatch(ctx context.Context, cmd *cpTypes.Command) error {
+// dispatch records an authenticated command and runs it in the background. position is
+// the command's place in the stream order, nil when it has none.
+func (h *Handler) dispatch(ctx context.Context, cmd *cpTypes.Command, position *cpTypes.StreamPosition) error {
+	// Counted before the store write and the event below: a command that the pushed
+	// certificate signs can arrive while they run.
+	endSigningPush := h.beginSigningPush(cmd, position)
+	started := false
+	defer func() {
+		// The provider recovers a panic of the store or the status callback; the
+		// count must not outlive it.
+		if !started {
+			endSigningPush()
+		}
+	}()
+
 	h.logger.Debug("Received command", "id", logging.SanitizeLogValue(cmd.ID), "type", logging.SanitizeLogValue(string(cmd.Type)))
 
 	// Persist incoming command record (Story #665).
@@ -667,7 +728,8 @@ func (h *Handler) dispatch(ctx context.Context, cmd *cpTypes.Command) error {
 	// Execute command in background; wg.Done is called inside executeCommand.
 	// #nosec G118 -- accepted commands intentionally outlive receipt handling;
 	// executeCommand applies a command timeout and Handler.Stop waits on h.wg.
-	go h.executeCommand(cmd)
+	go h.executeCommand(cmd, endSigningPush)
+	started = true
 
 	return nil
 }
@@ -719,13 +781,17 @@ func (h *Handler) recordCommandStatus(ctx context.Context, commandID string, sta
 	}
 }
 
-// executeCommand executes a command with timeout and error handling.
-func (h *Handler) executeCommand(cmd *cpTypes.Command) {
+// executeCommand executes a command with timeout and error handling. It calls
+// endSigningPush when the command's handler has returned, before the result is
+// reported, so a slow control channel does not prolong a push.
+func (h *Handler) executeCommand(cmd *cpTypes.Command, endSigningPush func()) {
 	defer h.wg.Done()
 	// Registered after wg.Done so it runs first: a panic in a command handler is
 	// recovered here, the command is marked failed, and the process keeps running.
 	// runtime.Goexit is not intercepted (recover returns nil for it).
 	defer h.recoverExecution(cmd)
+	// Registered last so it runs first: a panic ends the push before it is reported.
+	defer endSigningPush()
 
 	h.logger.Info("Executing command",
 		"command_id", logging.SanitizeLogValue(cmd.ID),
@@ -789,6 +855,7 @@ func (h *Handler) executeCommand(cmd *cpTypes.Command) {
 	// Execute handler
 	startTime := time.Now()
 	err := handler(ctx, cmd)
+	endSigningPush()
 	executionTime := time.Since(startTime)
 
 	if err != nil {

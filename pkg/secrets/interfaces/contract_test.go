@@ -4,9 +4,9 @@
 // Contract test for SecretStore.CompareAndSwapSecret (Issue #3775 / ADR-031 Decision
 // 1). Runs the same semantics against every provider that can be exercised without
 // external infrastructure: sops (flatfile, temp dir), steward (encrypted local
-// files, temp dir), and oskeychain (real platform backend, skipped when this host
-// offers none). OpenBao — the one ClusterCapable provider, and the only one with a
-// genuine server-side check-and-set — requires a running OpenBao instance and is
+// files, temp dir), and oskeychain (real platform backend; see skipWithoutKeychain
+// for a host that offers none). OpenBao — the one ClusterCapable provider, and the
+// only one with a genuine server-side check-and-set — requires a running OpenBao instance and is
 // covered by the equivalent contract in
 // pkg/secrets/providers/openbao/cas_test.go, gated by the existing
 // "//go:build integration" convention store_test.go established for that provider.
@@ -18,6 +18,7 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -36,8 +37,9 @@ import (
 // against. newStore returns a fresh, isolated store or an empty skip reason;
 // when skip is non-empty the case is skipped rather than failed — matching the
 // justified-skip convention this codebase already uses for infrastructure this
-// specific host may not offer (e.g. steward's /etc/machine-id requirement,
-// oskeychain's platform-backend requirement).
+// specific host may not offer (e.g. steward's /etc/machine-id requirement).
+// oskeychain's platform-backend requirement goes through skipWithoutKeychain
+// instead, which fails rather than skips on GitHub Actions on Linux.
 type casProviderCase struct {
 	name       string
 	newStore   func(t *testing.T) (secretsif.SecretStore, string /* skip reason */)
@@ -50,6 +52,21 @@ type casProviderCase struct {
 	// refuses a record as expired), so the rule is vacuous there and the expiry
 	// case is not run against it rather than asserted falsely.
 	honoursExpiry bool
+}
+
+// skipWithoutKeychain ends an oskeychain case on a host that offers no usable OS
+// keychain. On GitHub Actions on Linux it fails the test, so a green run of this
+// package there proves that the case ran: without -v a skip looks like a pass.
+// Everywhere else it is a justified skip: a usable keychain is a property of the host (the
+// agent containers refuse add_key), not of the test. The oskeychain package's
+// own tests follow the same rule through their helper of the same name; Go test
+// helpers cannot be shared across packages.
+func skipWithoutKeychain(t *testing.T, reason string) {
+	t.Helper()
+	if runtime.GOOS == "linux" && os.Getenv("GITHUB_ACTIONS") == "true" {
+		t.Fatalf("this test must run on GitHub Actions on Linux, not skip: %s", reason)
+	}
+	t.Skip(reason)
 }
 
 func newTestSecretsKeyFile(t *testing.T, dir string) string {
@@ -109,7 +126,7 @@ func casProviderCases() []casProviderCase {
 				p := &oskeychain.Provider{}
 				ok, _ := p.Available()
 				if !ok {
-					return nil, "no usable OS keychain backend on this host"
+					skipWithoutKeychain(t, "no usable OS keychain backend on this host")
 				}
 				store, err := p.CreateSecretStore(nil)
 				require.NoError(t, err)

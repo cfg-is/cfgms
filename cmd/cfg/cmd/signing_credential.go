@@ -28,19 +28,20 @@ const (
 	signingCredentialName = "signing-key"
 
 	// signingKeyPrefix prefixes the key name derived from a connection:
-	// signing-key.<connection>.
+	// signing-key.<connection>. connectionSigningKeyName derives the whole name.
 	signingKeyPrefix = signingCredentialName + "."
 
 	// authenticatorSigningKeyPrefix prefixes the key name derived from a selected
 	// authenticator: signing-key.authenticator.<name>.
-	authenticatorSigningKeyPrefix = signingKeyPrefix + "authenticator."
+	authenticatorSigningKeyPrefix = signingKeyPrefix + authenticatorCredentialPrefix
 
 	signingCertBase = "signing-cert"
 )
 
 // signingCredentialFlagUsage is the --signing-credential help text shared by every command that registers the flag.
 const signingCredentialFlagUsage = "Signing credential to use (default: signing-key.authenticator.<name> under --authenticator <name>, " +
-	"else signing-key.<active connection>, or the legacy signing-key when no session is active)"
+	"else signing-key.<active connection>, or signing-key._connection.<active connection> when the connection name begins with " +
+	"authenticator. or _connection., or the legacy signing-key when no session is active)"
 
 // signingCredentialRef identifies one signing credential: the CredentialStore entry
 // holding the private key and the default location of the matching certificate.
@@ -92,8 +93,8 @@ func newSigningCredentialRef(keyName, connection string) (signingCredentialRef, 
 // resolveSigningCredentialRef picks the signing credential: the explicit
 // --signing-credential selector, else signing-key.authenticator.<name> when an
 // authenticator is selected (the stored session is not read: the authenticator takes
-// its place), else signing-key.<active connection> when a live session exists, else
-// (no session, e.g. bundle-only use) the legacy signing-key.
+// its place), else the active connection's key (connectionSigningKeyName) when a live
+// session exists, else (no session, e.g. bundle-only use) the legacy signing-key.
 func resolveSigningCredentialRef() (signingCredentialRef, error) {
 	if signingCredentialSelector != "" {
 		return newSigningCredentialRef(signingCredentialSelector, "")
@@ -116,7 +117,7 @@ func resolveSigningCredentialRef() (signingCredentialRef, error) {
 	if rec == nil || rec.ConnectionName == "" {
 		return newSigningCredentialRef(signingCredentialName, "")
 	}
-	return newSigningCredentialRef(signingKeyPrefix+rec.ConnectionName, rec.ConnectionName)
+	return newSigningCredentialRef(connectionSigningKeyName(rec.ConnectionName), rec.ConnectionName)
 }
 
 // missingError names the selector (or the derived name) and the

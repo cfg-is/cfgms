@@ -49,7 +49,7 @@ type crossNodeResolver struct {
 	addrs map[string]string
 }
 
-func (r *crossNodeResolver) ResolveDeliveryAddr(nodeID string) (string, bool) {
+func (r *crossNodeResolver) ResolveDeliveryAddr(_ context.Context, nodeID string) (string, bool) {
 	addr, ok := r.addrs[nodeID]
 	return addr, ok
 }
@@ -104,7 +104,7 @@ func startNodeBDeliveryListener(t *testing.T, stewardID string, serverTLS *tls.C
 	// anchor admits any controller-CA leaf, so only the CommonName check keeps a
 	// steward or admin certificate off this endpoint.
 	peerAuth := internaldelivery.NewPeerAuthorizer(
-		func() []string { return authorizedNodeIDs }, logging.NewNoopLogger())
+		func(context.Context) ([]string, error) { return authorizedNodeIDs, nil }, logging.NewNoopLogger())
 
 	grpcServer := grpc.NewServer(
 		grpc.Creds(credentials.NewTLS(serverTLS)),
@@ -226,8 +226,9 @@ func TestCrossNodeCommandDelivery_ReachesStewardConnectedToPeerNode(t *testing.T
 	}
 
 	// The outbox row's lifecycle transition (Issue #3757, ADR-031 Decision 2):
-	// a successful publish is recorded exactly as handlers_stewards.go records
-	// one after a successful commandPublisher call.
+	// this test records the successful publish as delivered itself. The API's
+	// senders do so for every type but sync_config, whose row stays pending
+	// until the steward confirms it (service.MarkSent).
 	require.NoError(t, commandStore.UpdateDeliveryStatus(ctx, rec.ID, business.DeliveryStatusDelivered, ""))
 	after, err := commandStore.GetCommandRecord(ctx, rec.ID)
 	require.NoError(t, err)

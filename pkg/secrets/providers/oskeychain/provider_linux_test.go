@@ -66,12 +66,10 @@ func TestLinuxKeyringFallback(t *testing.T) {
 
 	kr := newKeyringBackend()
 	if !kr.available() {
-		// Justified skip: the kernel keyring (keyctl) is a host/kernel
-		// capability, not something the test controls. GitHub-hosted Linux
-		// runners support the session keyring; a kernel built without
-		// CONFIG_KEYS (ENOSYS), or a runtime whose filter lets the keyring be
-		// looked up but refuses add_key, cannot exercise this path.
-		t.Skip("kernel session keyring unavailable (no CONFIG_KEYS, or the keyring refuses writes); cannot exercise keyring fallback")
+		// A kernel built without CONFIG_KEYS (ENOSYS), or a runtime whose filter
+		// lets the keyring be looked up but refuses add_key, cannot exercise this
+		// path.
+		skipWithoutKeychain(t, "kernel session keyring unavailable (no CONFIG_KEYS, or the keyring refuses writes); cannot exercise keyring fallback")
 	}
 
 	// With Secret Service unavailable, backend selection must fall through to
@@ -120,9 +118,9 @@ func workerKeyringSearch(description string) error {
 }
 
 // skipUnlessKeyringTakesWrite adds and unlinks a test-owned throwaway key in the
-// keyring worker's session keyring, through the unwrapped syscall, and skips the
-// test when the add is refused. Both steps run as one job on the worker, so they
-// address the keyring the backend writes to.
+// keyring worker's session keyring, through the unwrapped syscall, and calls
+// skipWithoutKeychain when the add is refused. Both steps run as one job on the
+// worker, so they address the keyring the backend writes to.
 func skipUnlessKeyringTakesWrite(t *testing.T, purpose string) {
 	t.Helper()
 	own := "cfgms/test/write-precheck-" + randHex(t, 8)
@@ -135,11 +133,7 @@ func skipUnlessKeyringTakesWrite(t *testing.T, purpose string) {
 		_, unlinkErr = unix.KeyctlInt(unix.KEYCTL_UNLINK, id, unix.KEY_SPEC_SESSION_KEYRING, 0, 0)
 	})
 	if addErr != nil {
-		// Justified skip: whether the kernel session keyring takes a write is a
-		// property of the host and its seccomp filter (the agent containers
-		// refuse add_key), not of the test. The GitHub-hosted Linux runners take
-		// the write and run the test.
-		t.Skipf("kernel session keyring takes no write on this host (add_key: %v); cannot exercise %s", addErr, purpose)
+		skipWithoutKeychain(t, "kernel session keyring takes no write on this host (add_key: %v); cannot exercise %s", addErr, purpose)
 	}
 	require.NoError(t, unlinkErr, "the test's own throwaway key must unlink")
 }
@@ -391,9 +385,9 @@ func TestKeyringAvailable_ProbeWritesAndLeavesNoKey(t *testing.T) {
 // key description, so concurrent probes cannot unlink each other's key.
 func TestKeyringAvailable_ProbeNamesAreUnique(t *testing.T) {
 	if _, err := workerSessionKeyringID(true); err != nil {
-		// Justified skip: the probe stops at the lookup on a host without a
-		// session keyring, so it never names a key there.
-		t.Skipf("kernel session keyring cannot be looked up on this host (%v); the probe never reaches add_key", err)
+		// The probe stops at the lookup on a host without a session keyring, so
+		// it never names a key there.
+		skipWithoutKeychain(t, "kernel session keyring cannot be looked up on this host (%v); the probe never reaches add_key", err)
 	}
 	seen := map[string]bool{}
 	old := addKey
@@ -496,10 +490,10 @@ func TestKeyringBackend_RoundTripAcrossThreadsWithOwnSessionKeyrings(t *testing.
 	o := <-res
 
 	if o.joinErr != nil {
-		// Justified skip: a host may refuse KEYCTL_JOIN_SESSION_KEYRING (a
-		// seccomp filter, or a key quota that is full); without the join the two
-		// threads share one session keyring and the test cannot show anything.
-		t.Skipf("cannot join a new anonymous session keyring on this host (keyctl join: %v)", o.joinErr)
+		// A host may refuse KEYCTL_JOIN_SESSION_KEYRING (a seccomp filter, or a
+		// key quota that is full); without the join the two threads share one
+		// session keyring and the test cannot show anything.
+		skipWithoutKeychain(t, "cannot join a new anonymous session keyring on this host (keyctl join: %v)", o.joinErr)
 	}
 	require.NoError(t, o.ringErr, "the joined session keyring must be readable")
 	require.True(t, o.finished)

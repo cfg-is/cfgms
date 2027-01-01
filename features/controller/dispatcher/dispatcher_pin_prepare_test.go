@@ -58,6 +58,11 @@ func (h *lockdownHook) IsLockedDown(context.Context, string) (bool, error) {
 
 func newPinPrepareEnv(t *testing.T) *pinPrepareEnv {
 	t.Helper()
+	return newPinPrepareEnvWithMaxAge(t, time.Hour)
+}
+
+func newPinPrepareEnvWithMaxAge(t *testing.T, maxAge time.Duration) *pinPrepareEnv {
+	t.Helper()
 	db := mustOpenMemDB(t)
 	db.SetMaxOpenConns(1)
 	runs := run.NewRunStoreSQL(db)
@@ -70,7 +75,7 @@ func newPinPrepareEnv(t *testing.T) *pinPrepareEnv {
 	require.NoError(t, err)
 
 	qstore := script.NewInMemoryQueueStore()
-	q := script.NewExecutionQueue(script.NewExecutionMonitor(), time.Hour, qstore, lib, time.Hour)
+	q := script.NewExecutionQueue(script.NewExecutionMonitor(), maxAge, qstore, lib, time.Hour)
 	t.Cleanup(q.Stop)
 
 	cp := &testControlPlane{}

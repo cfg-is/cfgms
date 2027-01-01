@@ -8,6 +8,9 @@
  * renders RunDetail, which reads GET /api/v1/runs/{run_id} and
  * GET /api/v1/runs/{run_id}/jobs and can cancel the run. A run that a workflow
  * execution started (run now of a library script) names the workflow.
+ * The runs are those of one tenant, newest first, a page at a time. A person with
+ * tenants below their own picks it in "Runs of", with the choices of the run panel's
+ * "Run in"; the list opens on the tenant of the last run started (initialTenant).
  * Opening a batch job renders BatchJobPanel, which reads GET /api/v1/jobs/{id}.
  * Each batch job row can be paused, resumed or cancelled (BatchJobControls);
  * the list, and the open job, are re-read after every action.
@@ -17,7 +20,8 @@
  * dangerouslySetInnerHTML.
  */
 import { useRef, useState } from 'react'
-import { useRunList, useJobList } from './useScripts.ts'
+import { RUN_LIST_PAGE, useRunList, useJobList } from './useScripts.ts'
+import { useRunTenant } from './runTenant.ts'
 import RunDetail from './RunDetail.tsx'
 import BatchJobPanel from './BatchJobPanel.tsx'
 import BatchJobControls, { pauseReasonText } from './BatchJobControls.tsx'
@@ -40,15 +44,29 @@ export function statusTone(status: string): string {
   }
 }
 
-export default function RunsView() {
+interface RunsViewProps {
+  /** The tenant the run list opens on; '' (the default) is the person's own. */
+  initialTenant?: string
+}
+
+export default function RunsView({ initialTenant = '' }: RunsViewProps) {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const openerRef = useRef<HTMLButtonElement | null>(null)
+  const [chosenTenant, setChosenTenant] = useState(initialTenant)
+  const [offset, setOffset] = useState(0)
+  const listTenant = useRunTenant(chosenTenant)
   const {
     runs,
+    hasMore,
     loading: runsLoading,
     error: runsError,
     retry: retryRuns,
-  } = useRunList()
+  } = useRunList({
+    tenant: listTenant.tenant,
+    offset,
+    // The person's own list needs no tenant list; another tenant is known only after it.
+    enabled: chosenTenant === '' || !listTenant.loading,
+  })
   const {
     jobs,
     loading: jobsLoading,
@@ -61,6 +79,13 @@ export default function RunsView() {
   const [actionError, setActionError] = useState<string | null>(null)
   const [panelRefresh, setPanelRefresh] = useState(0)
 
+  // Another tenant or page holds other runs, so the open run is closed.
+  function showRuns(tenant: string, from: number) {
+    setChosenTenant(tenant)
+    setOffset(from)
+    setSelectedRunId(null)
+  }
+
   // A failed action usually means the row was stale (the job moved on), so
   // the list is re-read on failure as well.
   function handleJobAction(jobId: string, error: string | null) {
@@ -72,6 +97,33 @@ export default function RunsView() {
   return (
     <div data-testid="runs-view">
       <h3>Script runs</h3>
+
+      {listTenant.error !== null && !listTenant.rootOnly && (
+        <p className="mono2" data-testid="runs-tenant-unavailable">
+          The tenants below yours could not be listed. These are the runs of your own tenant.
+        </p>
+      )}
+
+      {listTenant.options.length > 0 && (
+        <div className="cfg-push-row">
+          <label className="cfg-push-field">
+            <span className="cfg-push-label">Runs of</span>
+            <select
+              aria-label="Runs of"
+              value={listTenant.tenant}
+              onChange={(event) => showRuns(event.target.value, 0)}
+              data-testid="runs-tenant"
+            >
+              <option value="">{listTenant.ownLabel}</option>
+              {listTenant.options.map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.label}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>
+      )}
 
       {runsLoading ? (
         <div data-testid="runs-loading" aria-label="Loading runs">
@@ -152,6 +204,34 @@ export default function RunsView() {
             ))}
           </tbody>
         </table>
+      )}
+
+      {!runsLoading && runsError === null && (offset > 0 || hasMore) && (
+        <div className="pager" data-testid="runs-pager">
+          {runs.length > 0 && (
+            <span>
+              Showing <b>{offset + 1}</b>–<b>{offset + runs.length}</b>
+            </span>
+          )}
+          <div className="pg">
+            <button
+              type="button"
+              aria-label="Previous page"
+              disabled={offset === 0}
+              onClick={() => showRuns(chosenTenant, Math.max(0, offset - RUN_LIST_PAGE))}
+            >
+              ‹
+            </button>
+            <button
+              type="button"
+              aria-label="Next page"
+              disabled={!hasMore}
+              onClick={() => showRuns(chosenTenant, offset + RUN_LIST_PAGE)}
+            >
+              ›
+            </button>
+          </div>
+        </div>
       )}
 
       {selectedRunId !== null && (

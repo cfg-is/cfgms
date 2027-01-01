@@ -13,4 +13,7 @@ type StewardMeta struct {
 
 	// DNAAttributes holds device DNA key/value pairs (e.g. "cluster_role": "hyperv-cluster").
 	DNAAttributes map[string]string
+
+	// DNAUnread says that the DNA could not be read, so that the cluster role is unknown.
+	DNAUnread bool
 }

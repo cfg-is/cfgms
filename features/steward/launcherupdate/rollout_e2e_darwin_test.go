@@ -16,6 +16,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 )
 
 // The launchd part of the end-to-end launcher rollout tests, whose shared
@@ -96,7 +98,7 @@ func (s *launchdTestService) start(t *testing.T, argv []string) {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, s.label+".plist")
-	if err := writeRegistrationFile(path, plist); err != nil {
+	if err := writeServiceFile(path, plist); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -105,12 +107,13 @@ func (s *launchdTestService) start(t *testing.T, argv []string) {
 			data, _ := os.ReadFile(s.logPath()) // #nosec G304 -- test temp path
 			t.Logf("--- %s output ---\n%s", s.label, data)
 		}
-		if err := bootoutGuard(context.Background(), s.target()); err != nil {
+		job := detachedjob.Job{LaunchdLabel: s.label, PlistPath: path}
+		if err := job.Unregister(context.Background()); err != nil {
 			t.Errorf("cleanup: boot out %s: %v", s.target(), err)
 		}
 		waitLaunchdJobGone(t, s.target())
 	})
-	if out, err := launchctlRun(context.Background(), "bootstrap", "system", path); err != nil {
+	if out, err := detachedjob.RunLaunchctl(context.Background(), "bootstrap", "system", path); err != nil {
 		t.Fatalf("launchctl bootstrap system %s: %v: %s", path, err, out)
 	}
 }
@@ -143,10 +146,20 @@ func stewardTestPlist(label string, argv []string, logPath string) ([]byte, erro
 	return b.Bytes(), nil
 }
 
+// plistString appends one string entry of a plist dictionary.
+func plistString(b *bytes.Buffer, key, val string) error {
+	b.WriteString("\t<key>" + key + "</key>\n\t<string>")
+	if err := xml.EscapeText(b, []byte(val)); err != nil {
+		return err
+	}
+	b.WriteString("</string>\n")
+	return nil
+}
+
 // mainPID is the `pid = <n>` of `launchctl print`, which launchd shows while
 // the job runs.
 func (s *launchdTestService) mainPID(*testing.T) int {
-	out, err := launchctlRun(context.Background(), "print", s.target())
+	out, err := detachedjob.RunLaunchctl(context.Background(), "print", s.target())
 	if err != nil {
 		return 0
 	}

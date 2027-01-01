@@ -6,6 +6,8 @@ package launcherupdate
 import (
 	"context"
 	"errors"
+
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 )
 
 // GuardSubcommand is the fixed steward subcommand that runs the guard. The
@@ -18,12 +20,12 @@ const GuardSubcommand = "launcher-guard"
 var ErrGuardRunning = errors.New("launcherupdate: a launcher guard is already running")
 
 // guardRestartThrottle is the macOS guard job's ThrottleInterval, in seconds
-// (guardPlist): launchd starts a guard that exited unsuccessfully again no
+// (detachedjob.Job.Plist): launchd starts a guard that exited unsuccessfully again no
 // sooner than this. While it waits, the job is not "not running", so Spawn
 // reports ErrGuardRunning although no guard holds guard.lock; Place's wait for
 // a running guard covers it on macOS (runningGuardWaitFor). It is defined for
 // every OS so that wait can be computed and tested everywhere.
-const guardRestartThrottle = 60
+const guardRestartThrottle = detachedjob.LaunchdThrottleSeconds
 
 // ErrFixedPathMayBeEmpty is returned when moving a launcher into the fixed
 // path failed and putting the launcher that was there back failed too. The
@@ -31,8 +33,19 @@ const guardRestartThrottle = 60
 // launchers/previous/.
 var ErrFixedPathMayBeEmpty = errors.New("launcherupdate: the launcher fixed path may be empty")
 
-// ErrUnsupported is returned by a mechanism that is not built for this OS yet.
+// ErrUnsupported is returned by a mechanism that is not built for this OS yet,
+// and by Preflight when the OS facility the guard runs through (GuardFacility)
+// is missing on this host.
 var ErrUnsupported = errors.New("launcherupdate: launcher replacement is not supported on this OS")
+
+// ErrNoGuardCanRun wraps a GuardSpawner.Preflight error returned by Place and
+// EnsureGuard: no launcher guard can run on this host, and nothing was
+// written.
+var ErrNoGuardCanRun = errors.New("launcherupdate: no launcher guard can run")
+
+// ErrGuardStartFailed wraps the GuardSpawner.Spawn error of a placement or an
+// EnsureGuard whose guard could not be started.
+var ErrGuardStartFailed = errors.New("launcherupdate: start launcher guard")
 
 // ServiceController restarts the steward's OS service (its name is fixed per
 // OS). Restart returns once the service manager has started the service

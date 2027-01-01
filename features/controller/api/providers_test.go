@@ -49,14 +49,33 @@ func newTestStewardDurableStore(t *testing.T) (business.StewardStore, string) {
 // */providers_test.go path.
 func newTestSQLiteStewardStore(t *testing.T) business.StewardStore {
 	t.Helper()
-	st, err := sqliteprovider.NewSQLiteProvider("").CreateStewardStore(map[string]interface{}{
-		"path": filepath.Join(t.TempDir(), "stewards.db"),
-	})
+	return newTestSQLiteStewardStoreAt(t, filepath.Join(t.TempDir(), "stewards.db"))
+}
+
+// newTestSQLiteStewardStoreAt is newTestSQLiteStewardStore with the database file at path.
+func newTestSQLiteStewardStoreAt(t *testing.T, path string) business.StewardStore {
+	t.Helper()
+	st, err := sqliteprovider.NewSQLiteProvider("").CreateStewardStore(map[string]interface{}{"path": path})
 	require.NoError(t, err, "creating sqlite steward store")
 	// Registered after t.TempDir(), so it runs first (LIFO) and releases the
 	// file handle before the directory is removed (required on Windows).
 	t.Cleanup(func() { _ = st.Close() })
 	return st
+}
+
+// newTestSQLiteJobAndUpgradeStores returns the SQLite batch job and upgrade stores, each
+// over its own database file.
+func newTestSQLiteJobAndUpgradeStores(t *testing.T) (business.BatchJobStore, business.UpgradeStore) {
+	t.Helper()
+	dir := t.TempDir()
+	p := sqliteprovider.NewSQLiteProvider("")
+	jobs, err := p.CreateBatchJobStore(map[string]interface{}{"path": filepath.Join(dir, "jobs.db")})
+	require.NoError(t, err, "creating sqlite batch job store")
+	t.Cleanup(func() { _ = jobs.Close() })
+	upgrades, err := p.CreateUpgradeStore(map[string]interface{}{"path": filepath.Join(dir, "upgrades.db")})
+	require.NoError(t, err, "creating sqlite upgrade store")
+	t.Cleanup(func() { _ = upgrades.Close() })
+	return jobs, upgrades
 }
 
 // controlCharAuditStore wraps a real flat-file AuditStore, overriding only
@@ -198,6 +217,21 @@ func tryNewDatabaseAlertStore(t *testing.T) business.AlertStore {
 	if err != nil {
 		return nil
 	}
+	return st
+}
+
+// tryNewDatabaseStewardTagStore returns a real PostgreSQL-backed StewardTagStore, or nil
+// when the test database is not reachable.
+func tryNewDatabaseStewardTagStore(t *testing.T) business.StewardTagStore {
+	t.Helper()
+	db, err := sql.Open("postgres", testDatabaseDSN())
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	if db.Ping() != nil {
+		return nil
+	}
+	st, err := database.NewDatabaseStewardTagStore(db, map[string]interface{}{})
+	require.NoError(t, err)
 	return st
 }
 

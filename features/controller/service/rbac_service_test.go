@@ -361,3 +361,24 @@ func TestRBACService_Integration(t *testing.T) {
 		assert.Error(t, err)
 	})
 }
+
+func TestRBACService_CreateRole_AlreadyExistsOnlyForARoleThatExists(t *testing.T) {
+	storage := pkgtesting.SetupTestStorage(t)
+	manager := rbac.NewManagerWithStorage(storage.GetAuditStore(), storage.GetRBACStore())
+	require.NoError(t, manager.Initialize(context.Background()))
+	t.Cleanup(func() { _ = manager.Close(context.Background()) })
+	service := NewRBACService(manager)
+	create := func(ctx context.Context) error {
+		_, err := service.CreateRole(ctx, &controller.CreateRoleRequest{
+			Role: &common.Role{Id: "one", Name: "One", TenantId: "tenant-a"}})
+		return err
+	}
+
+	err := create(context.Background())
+	require.ErrorIs(t, err, rbac.ErrJustificationRequired)
+	assert.NotContains(t, err.Error(), "already exists")
+
+	justified := rbac.WithSensitiveOperationJustification(context.Background(), "test: the same role twice")
+	require.NoError(t, create(justified))
+	require.ErrorContains(t, create(justified), "role already exists")
+}

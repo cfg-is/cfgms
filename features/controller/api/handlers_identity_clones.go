@@ -7,7 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
+	"maps"
 	"net/http"
 	"sort"
 	"time"
@@ -15,7 +15,6 @@ import (
 	"github.com/gorilla/mux"
 
 	"github.com/cfgis/cfgms/pkg/audit"
-	"github.com/cfgis/cfgms/pkg/cert"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -257,11 +256,7 @@ func (s *Server) addLockedCopyEvidence(ctx context.Context, c *identityCloneQueu
 	c.CopyStewardID = p.StewardID
 	c.ClaimVerified = &unverified
 	if old, err := s.stewardStore.GetSteward(ctx, p.CloneOf); err == nil && old != nil {
-		seen := old.LastSeen
-		if old.LastHeartbeatAt.After(seen) {
-			seen = old.LastHeartbeatAt
-		}
-		if !seen.IsZero() {
+		if seen := recordLastSeen(old); !seen.IsZero() {
 			t := seen.UTC()
 			c.OldLastSeen = &t
 		}
@@ -331,29 +326,6 @@ func (s *Server) operatorStewardLookup(w http.ResponseWriter, r *http.Request, r
 	return record, true
 }
 
-// revokeStewardSerials revokes every client-certificate serial issued for
-// stewardID and returns them. A revocation reaches the control plane through the
-// admission gate (checkPeerRevocation), including the periodic re-check of open
-// streams.
-func revokeStewardSerials(mgr *cert.Manager, stewardID string) ([]string, error) {
-	infos, err := mgr.GetCertificateByCommonName(stewardID)
-	if err != nil {
-		return nil, fmt.Errorf("list certificates: %w", err)
-	}
-	serials := make([]string, 0, len(infos))
-	for _, info := range infos {
-		if info.Type != cert.CertificateTypeClient || info.SerialNumber == "" {
-			continue
-		}
-		if err := mgr.Revoke(info.SerialNumber); err != nil {
-			return serials, fmt.Errorf("revoke serial %s: %w", info.SerialNumber, err)
-		}
-		serials = append(serials, info.SerialNumber)
-	}
-	sort.Strings(serials)
-	return serials, nil
-}
-
 // emitIdentityOperatorAudit records a successful operator identity verb under actorID,
 // the acting principal the handler resolved with requireActingPrincipal.
 func (s *Server) emitIdentityOperatorAudit(ctx context.Context, actorID, action string, record *business.StewardRecord, extras map[string]interface{}) {
@@ -387,38 +359,45 @@ func (s *Server) emitOperatorAuditResult(ctx context.Context, actorID, action st
 
 // rotateCredentialsResponse is the body of POST /stewards/{id}/credentials/rotate.
 type rotateCredentialsResponse struct {
-	ID             string   `json:"id"`
-	Status         string   `json:"status"`
-	RevokedSerials []string `json:"revoked_serials"`
-	NextStep       string   `json:"next_step"`
+	ID     string `json:"id"`
+	Status string `json:"status"`
+	StewardRevocation
+	NextStep string `json:"next_step"`
 }
 
 // handleRotateCredentials handles POST /api/v1/stewards/{id}/credentials/rotate
-// (ADR-034 §5 removal): revoke every client-certificate serial issued for the
-// steward and archive the record, so the next refresh is queued for approval
-// whatever the refresh policy says.
+// (ADR-034 §5 removal): archive the record, so the next refresh is queued for
+// approval whatever the refresh policy says, and revoke every client certificate
+// known for the steward, as revokeStewardCertificates does. The rotation is counted
+// and the record is archived first (beginRotation): the certificate of a refresh that
+// is under way is withheld or is revoked here. When the revocation fails or the current
+// certificate is not known, the record gets its status back. The record is archived
+// again at the end, because the approval of a refresh or the rollback of another
+// rotation can have changed it meanwhile.
 func (s *Server) handleRotateCredentials(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireActingPrincipal(w, r)
 	if !ok {
 		return
 	}
 	record, ok := s.operatorStewardRecord(w, r, "POST /api/v1/stewards/{id}/credentials/rotate")
-	if !ok {
+	if !ok || !s.requireStewardCertificatesRecorded(w) {
 		return
 	}
-	serials, err := revokeStewardSerials(s.certManager, record.ID)
+	// The first step changes the record, so a caller that goes away does not stop the others.
+	ctx := context.WithoutCancel(r.Context())
+	rotation, err := s.beginRotation(ctx, record)
 	if err != nil {
-		s.logger.Error("rotate credentials: revocation failed",
-			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to revoke certificates; retry", "INTERNAL_ERROR")
+		s.refuseRotation(ctx, w, principal.ID, record, err)
 		return
 	}
-	if _, err := s.stewardStore.TransitionStewardStatus(r.Context(), record.ID, business.StewardStatusArchived,
-		business.StewardStatusRegistered, business.StewardStatusActive, business.StewardStatusLost,
-		business.StewardStatusDormant, business.StewardStatusArchived); err != nil {
-		s.logger.Error("rotate credentials: archive failed",
-			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Certificates revoked but the record could not be archived; retry", "INTERNAL_ERROR")
+	revocation, err := rotation.revoke(ctx)
+	if err != nil {
+		s.undoRotation(ctx, w, principal.ID, rotation, revocation, err)
+		return
+	}
+	// The status can have changed since, for example through the approval of a refresh.
+	if err := rotation.archive(ctx); err != nil {
+		s.refuseUnfinishedRotation(ctx, w, principal.ID, record, revocation, err)
 		return
 	}
 	if s.controllerService != nil {
@@ -427,18 +406,94 @@ func (s *Server) handleRotateCredentials(w http.ResponseWriter, r *http.Request)
 				"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
 		}
 	}
-	s.emitIdentityOperatorAudit(r.Context(), principal.ID, auditActionCredentialsRotated, record, map[string]interface{}{
-		"revoked_serials": serials,
-		"previous_status": string(record.Status),
-	})
+	s.emitIdentityOperatorAudit(ctx, principal.ID, auditActionCredentialsRotated, record,
+		revocation.withAuditDetails(map[string]interface{}{"previous_status": string(record.Status)}))
 	s.logger.Info("Steward credentials rotated",
-		"steward_id", logging.SanitizeLogValue(record.ID), "revoked_serials", len(serials))
+		"steward_id", logging.SanitizeLogValue(record.ID), "revoked_serials", len(revocation.RevokedSerials))
 	s.writeSuccessResponse(w, rotateCredentialsResponse{
-		ID:             record.ID,
-		Status:         string(business.StewardStatusArchived),
-		RevokedSerials: serials,
-		NextStep:       "The approved machine will re-admit with its device key; complete the rotation with `cfg refresh approve` after checking that machine.",
+		ID:                record.ID,
+		Status:            string(business.StewardStatusArchived),
+		StewardRevocation: revocation,
+		NextStep:          "The approved machine will re-admit with its device key; complete the rotation with `cfg steward refresh approve` after checking that machine.",
 	})
+}
+
+// refuseRotation answers a rotation that could not begin, and audits a failure of a store.
+func (s *Server) refuseRotation(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, err error) {
+	s.logger.Error("rotate credentials: the rotation could not begin",
+		"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+	if errors.Is(err, errStewardNotRotatable) {
+		s.writeErrorResponse(w, http.StatusConflict, "Steward changed during the request; reload", "STEWARD_NOT_ACTIVE")
+		return
+	}
+	details := map[string]interface{}{}
+	if errors.Is(err, errStatusNotGivenBack) {
+		details["rollback_failed"] = true
+	}
+	s.auditFailedRevocation(ctx, actorID, auditActionCredentialsRotated, record, StewardRevocation{}, "rotation_not_begun", details)
+	s.writeErrorResponse(w, http.StatusInternalServerError, "The rotation could not begin and no certificate was revoked; check the status of the steward, then retry", "INTERNAL_ERROR")
+}
+
+// refuseUnfinishedRotation audits and answers a rotation that revoked the certificates and could
+// not leave the record archived.
+func (s *Server) refuseUnfinishedRotation(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, revocation StewardRevocation, err error) {
+	s.logger.Error("rotate credentials: archive failed",
+		"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+	s.auditFailedRevocation(ctx, actorID, auditActionCredentialsRotated, record, revocation, "archive_failed", nil)
+	if errors.Is(err, errStewardNotRotatable) {
+		s.writeErrorResponse(w, http.StatusConflict, "Certificates revoked, but the steward changed during the request; reload", "STEWARD_NOT_ACTIVE")
+		return
+	}
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Certificates revoked but the record could not be archived; retry", "INTERNAL_ERROR")
+}
+
+// undoRotation gives the record its status back after the revocation of a rotation failed with
+// cause, and answers the request. A status that changed since the record was archived stays.
+func (s *Server) undoRotation(ctx context.Context, w http.ResponseWriter, actorID string, rotation *stewardRotation, revocation StewardRevocation, cause error) {
+	record := rotation.record
+	s.logger.Error("rotate credentials: revocation failed",
+		"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(cause.Error()))
+	rollback, details := "", map[string]interface{}{}
+	if err := rotation.giveBack(ctx); err != nil {
+		s.logger.Error("rotate credentials: the status was not given back",
+			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+		details["rollback_failed"] = true
+		rollback = ". The record may not have its status back; check the status of the steward"
+		if errors.Is(err, errRotationOvertaken) {
+			rollback = ". The controller has counted a newer rotation of this steward, which decides the status of the record"
+		}
+	}
+	var unknown *currentCertificateUnknownError
+	if errors.As(cause, &unknown) {
+		s.refuseUnknownCertificate(ctx, w, actorID, auditActionCredentialsRotated, record, unknown, details, unknown.repeatAdvice()+rollback)
+		return
+	}
+	failure := revocationFailed
+	if errors.Is(cause, errRotationNotEnded) {
+		failure = "rotation_not_ended"
+	}
+	s.auditFailedRevocation(ctx, actorID, auditActionCredentialsRotated, record, revocation, failure, details)
+	s.writeErrorResponse(w, http.StatusInternalServerError, "The rotation failed and certificates of the steward can still be valid; retry"+rollback, "INTERNAL_ERROR")
+}
+
+// Values of the audit detail "failure" of an action whose revocation did not succeed.
+const (
+	revocationFailed         = "revocation_failed"
+	revocationCurrentUnknown = "current_certificate_not_known"
+)
+
+// auditFailedRevocation audits action as failed, with details and what the call revoked.
+func (s *Server) auditFailedRevocation(ctx context.Context, actorID, action string, record *business.StewardRecord, revocation StewardRevocation, failure string, details map[string]interface{}) {
+	audited := map[string]interface{}{"previous_status": string(record.Status), "failure": failure}
+	maps.Copy(audited, details)
+	s.emitOperatorAuditResult(ctx, actorID, action, business.AuditResultFailure, record, revocation.withAuditDetails(audited))
+}
+
+// refuseUnknownCertificate audits action as failed, with details and what the call revoked, and
+// answers 409 STEWARD_CERTIFICATES_NOT_FOUND with message.
+func (s *Server) refuseUnknownCertificate(ctx context.Context, w http.ResponseWriter, actorID, action string, record *business.StewardRecord, unknown *currentCertificateUnknownError, details map[string]interface{}, message string) {
+	s.auditFailedRevocation(ctx, actorID, action, record, unknown.revocation, revocationCurrentUnknown, details)
+	s.writeErrorResponse(w, http.StatusConflict, message, stewardCertificatesNotFoundCode)
 }
 
 // moveIdentityRequest is the body of POST /stewards/{id}/identity/move.
@@ -446,18 +501,18 @@ type moveIdentityRequest struct {
 	PendingID string `json:"pending_id"`
 
 	// ConfirmLive acknowledges linking a locked copy to an old record that has
-	// heartbeated within linkLiveWindow: the machine holding it may be the
+	// heartbeated or connected within linkLiveWindow: the machine holding it may be the
 	// legitimate one.
 	ConfirmLive bool `json:"confirm_live,omitempty"`
 }
 
 // moveIdentityResponse is the body of POST /stewards/{id}/identity/move.
 type moveIdentityResponse struct {
-	ID             string   `json:"id"`
-	PendingID      string   `json:"pending_id"`
-	Status         string   `json:"status"`
-	RevokedSerials []string `json:"revoked_serials"`
-	NextStep       string   `json:"next_step"`
+	ID        string `json:"id"`
+	PendingID string `json:"pending_id"`
+	Status    string `json:"status"`
+	StewardRevocation
+	NextStep string `json:"next_step"`
 
 	// Set when the move linked a locked copy back to its old identity.
 	CopyStewardID string `json:"copy_steward_id,omitempty"`
@@ -466,22 +521,16 @@ type moveIdentityResponse struct {
 // handleMoveIdentity handles POST /api/v1/stewards/{id}/identity/move
 // (ADR-034 §5 move): the machine that kept the identity is the wrong one, so the
 // steward record is rebound to the queued copy's device identity, the queued
-// entry is pointed at the original steward ID and approved (the ordinary claim
-// then signs the certificate under that ID), and the previous serials are
-// revoked. Nothing else moves an identity.
+// entry is pointed at the original steward ID, the previous serials are revoked and
+// the entry is approved (the ordinary claim then signs the certificate under that
+// ID). Nothing else moves an identity.
 func (s *Server) handleMoveIdentity(w http.ResponseWriter, r *http.Request) {
 	principal, ok := s.requireActingPrincipal(w, r)
 	if !ok {
 		return
 	}
-	// A tampered record is a valid source only when the queued entry is a locked
-	// copy being linked back to it; that is decided once the entry is loaded.
-	record, ok := s.operatorStewardLookup(w, r, "POST /api/v1/stewards/{id}/identity/move")
+	record, ok := s.moveSourceRecord(w, r)
 	if !ok {
-		return
-	}
-	if record.Status == business.StewardStatusRevoked || record.Status == business.StewardStatusDeregistered {
-		s.writeErrorResponse(w, http.StatusConflict, "Steward is "+string(record.Status), "STEWARD_NOT_ACTIVE")
 		return
 	}
 	if s.pendingStore == nil {
@@ -493,11 +542,13 @@ func (s *Server) handleMoveIdentity(w http.ResponseWriter, r *http.Request) {
 		s.writeErrorResponse(w, http.StatusBadRequest, "pending_id is required", "INVALID_REQUEST")
 		return
 	}
-	ctx := r.Context()
 	entry, ok := s.loadMoveEntry(w, r, record, req.PendingID)
 	if !ok {
 		return
 	}
+	// The steps from here on change the record, so a caller that goes away does not stop them.
+	ctx := context.WithoutCancel(r.Context())
+	r = r.WithContext(ctx)
 	if s.tryLinkLockedCopy(w, r, principal.ID, record, entry, req.ConfirmLive) {
 		return
 	}
@@ -505,76 +556,200 @@ func (s *Server) handleMoveIdentity(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	oldDeviceID, ok := s.rebindAndApproveMove(ctx, w, record, entry)
+	details := map[string]interface{}{
+		"pending_id":    entry.PendingID,
+		"old_device_id": record.DeviceID,
+		"new_device_id": entry.DeviceID,
+	}
+	rollback, ok := s.rebindForMove(ctx, w, principal.ID, record, entry, details)
 	if !ok {
 		return
 	}
+	// Only the previous machine's certificates exist here: a refresh of that machine is withheld
+	// once the record is rebound, and the queued machine claims only after the approval.
+	revocation, revokeErr := s.revokeStewardCertificates(ctx, record.ID)
+	if err := s.pendingStore.UpdateStatus(ctx, entry.PendingID, business.PendingRegistrationStatusApproved); err != nil {
+		outcome := s.putMoveBack(record, rollback, revokeErr, details)
+		s.auditFailedRevocation(ctx, principal.ID, auditActionIdentityMoved, record, revocation, "approval_failed", details)
+		s.refuseMoveEntry(w, entry, err, outcome)
+		return
+	}
+	s.finishMove(ctx, w, principal.ID, record, entry, revocation, revokeErr, details)
+}
 
-	// (c) Revoke every serial issued so far. The queued machine's certificate is
-	// signed at claim, after this point, so it is not affected.
-	serials, err := revokeStewardSerials(s.certManager, record.ID)
+// moveSourceRecord returns the steward an identity move names, when its certificates can be
+// revoked on this node and it is neither revoked nor deregistered. A locked record is a valid
+// source only when the queued entry is a locked copy being linked back to it; that is decided once
+// the entry is loaded. On false the response has been written.
+func (s *Server) moveSourceRecord(w http.ResponseWriter, r *http.Request) (*business.StewardRecord, bool) {
+	record, ok := s.operatorStewardLookup(w, r, "POST /api/v1/stewards/{id}/identity/move")
+	if !ok || !s.requireStewardCertificatesRecorded(w) {
+		return nil, false
+	}
+	if record.Status == business.StewardStatusRevoked || record.Status == business.StewardStatusDeregistered {
+		s.writeErrorResponse(w, http.StatusConflict, "Steward is "+string(record.Status), "STEWARD_NOT_ACTIVE")
+		return nil, false
+	}
+	return record, true
+}
+
+// putMoveBack runs the rollback of an ordinary identity move whose queued entry was not approved.
+// It returns what the answer says about the record and about the revocation before the approval,
+// which failed when revokeErr is set. It adds to details what failed.
+func (s *Server) putMoveBack(record *business.StewardRecord, rollback func() string, revokeErr error, details map[string]interface{}) string {
+	outcome := rollback()
+	var unknown *currentCertificateUnknownError
+	switch {
+	case revokeErr == nil:
+		return outcome + ". The known certificates of the steward are revoked"
+	case errors.As(revokeErr, &unknown):
+		details["revocation_failure"] = revocationCurrentUnknown
+		outcome += ". The known certificates of the steward are revoked, but its current certificate is not known; run rotate-credentials after the steward has connected again"
+	default:
+		details["revocation_failure"] = revocationFailed
+		outcome += ". The revocation failed too, and certificates of the steward can still be valid; run rotate-credentials"
+	}
+	s.logger.Error("move identity: revocation failed",
+		"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(revokeErr.Error()))
+	return outcome
+}
+
+// finishMove answers an ordinary identity move whose queued entry is approved. The move stands
+// also when the revocation before the approval failed with err.
+func (s *Server) finishMove(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, entry *business.PendingRegistrationEntry, revocation StewardRevocation, err error, details map[string]interface{}) {
 	if err != nil {
-		s.logger.Error("move identity: revocation failed after move",
+		s.logger.Error("move identity: revocation failed",
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
+		var unknown *currentCertificateUnknownError
+		if errors.As(err, &unknown) {
+			s.refuseUnknownCertificate(ctx, w, actorID, auditActionIdentityMoved, record, unknown, details,
+				"Identity moved but the old certificates could not all be revoked: "+unknown.Error()+
+					". When the previous machine connects again its certificate is recorded, and rotate-credentials then revokes it")
+			return
+		}
+		s.auditFailedRevocation(ctx, actorID, auditActionIdentityMoved, record, revocation, revocationFailed, details)
 		s.writeErrorResponse(w, http.StatusInternalServerError,
 			"Identity moved but old certificates could not all be revoked; run rotate-credentials to finish", "INTERNAL_ERROR")
 		return
 	}
-	s.emitIdentityOperatorAudit(ctx, principal.ID, auditActionIdentityMoved, record, map[string]interface{}{
-		"pending_id":      entry.PendingID,
-		"old_device_id":   oldDeviceID,
-		"new_device_id":   entry.DeviceID,
-		"revoked_serials": serials,
-	})
+	s.emitIdentityOperatorAudit(ctx, actorID, auditActionIdentityMoved, record, revocation.withAuditDetails(details))
 	s.logger.Info("Steward identity moved",
 		"steward_id", logging.SanitizeLogValue(record.ID),
-		"pending_id", logging.SanitizeLogValue(entry.PendingID), "revoked_serials", len(serials))
+		"pending_id", logging.SanitizeLogValue(entry.PendingID), "revoked_serials", len(revocation.RevokedSerials))
 	s.writeSuccessResponse(w, moveIdentityResponse{
-		ID:             record.ID,
-		PendingID:      entry.PendingID,
-		Status:         string(business.PendingRegistrationStatusApproved),
-		RevokedSerials: serials,
-		NextStep:       "The queued machine claims its approved registration under the original steward ID on its next poll; the previous machine's certificates are revoked.",
+		ID:                record.ID,
+		PendingID:         entry.PendingID,
+		Status:            string(business.PendingRegistrationStatusApproved),
+		StewardRevocation: revocation,
+		NextStep:          "The queued machine claims its approved registration under the original steward ID on its next poll; the previous machine's certificates are revoked.",
 	})
 }
 
-// rebindAndApproveMove runs the first two steps of an ordinary identity move: (a) rebind
-// the record to the queued copy's device identity (a device_id conflict changes
-// nothing), then (b) point the queued entry at the original ID and approve it, putting
-// the record back when that fails so the original machine keeps its identity. It returns
-// the record's previous device ID; on false the response has been written.
-func (s *Server) rebindAndApproveMove(ctx context.Context, w http.ResponseWriter, record *business.StewardRecord, entry *business.PendingRegistrationEntry) (oldDeviceID string, ok bool) {
-	oldDeviceID, oldKey, oldLevel, oldAlg := record.DeviceID, record.IdentityKeyPub, record.KeyProtectionLevel, record.KeyAlgorithm
+// putIdentityBack binds the record to the device identity of previous again, after a rebind, and
+// gives it the provenance baseline back that the rebind cleared.
+func (s *Server) putIdentityBack(ctx context.Context, action string, previous business.StewardRecord) error {
+	err := s.stewardStore.RebindStewardIdentity(ctx, previous.ID, previous.DeviceID, previous.IdentityKeyPub, previous.KeyProtectionLevel, previous.KeyAlgorithm)
+	if err != nil {
+		s.logger.Error(action+": rollback of rebind failed",
+			"steward_id", logging.SanitizeLogValue(previous.ID), "error", logging.SanitizeLogValue(err.Error()))
+		return err
+	}
+	return s.putProvenanceBack(ctx, previous)
+}
+
+// errBaselineNotPutBack is returned when a record is bound to its previous device again and its
+// provenance baseline could not be written.
+var errBaselineNotPutBack = errors.New("the provenance baseline was not put back")
+
+// putProvenanceBack writes the provenance baseline of previous. It returns errBaselineNotPutBack
+// when that fails.
+func (s *Server) putProvenanceBack(ctx context.Context, previous business.StewardRecord) error {
+	if previous.LastProvenanceJSON == "" {
+		return nil
+	}
+	if err := s.stewardStore.SetStewardProvenance(ctx, previous.ID, previous.LastProvenanceJSON); err != nil {
+		s.logger.Error("The provenance baseline of a steward was not put back",
+			"steward_id", logging.SanitizeLogValue(previous.ID), "error", logging.SanitizeLogValue(err.Error()))
+		return errBaselineNotPutBack
+	}
+	return nil
+}
+
+// putEntryBack points a queued entry at stewardID again. An entry that is not pending any more
+// stays as it is, and that is an error when it is approved.
+func (s *Server) putEntryBack(ctx context.Context, action, pendingID, stewardID string) error {
+	err := s.pendingStore.ReassignPendingSteward(ctx, pendingID, stewardID)
+	if errors.Is(err, business.ErrPendingRegistrationNotFound) {
+		entry, readErr := s.pendingStore.GetPendingByID(ctx, pendingID)
+		if errors.Is(readErr, business.ErrPendingRegistrationNotFound) || readErr == nil && entry.Status != business.PendingRegistrationStatusApproved {
+			return nil
+		}
+	}
+	if err == nil {
+		return nil
+	}
+	s.logger.Error(action+": rollback of reassignment failed",
+		"pending_id", logging.SanitizeLogValue(pendingID), "error", logging.SanitizeLogValue(err.Error()))
+	return err
+}
+
+// rebindForMove runs the first two steps of an ordinary identity move: (a) rebind the
+// record to the queued copy's device identity (a device_id conflict changes nothing),
+// then (b) point the queued entry at the original ID, putting the record back when that
+// fails so the original machine keeps its identity. It returns the function that puts
+// the record and the entry back, adds to details when that fails, and returns what the
+// answer says about it; record keeps the previous identity. On false the response has been
+// written.
+func (s *Server) rebindForMove(ctx context.Context, w http.ResponseWriter, actorID string, record *business.StewardRecord, entry *business.PendingRegistrationEntry, details map[string]interface{}) (rollback func() string, ok bool) {
 	if err := s.stewardStore.RebindStewardIdentity(ctx, record.ID, entry.DeviceID, entry.IdentityKeyPub, entry.KeyProtectionLevel, entry.KeyAlgorithm); err != nil {
 		if errors.Is(err, business.ErrStewardDeviceIDConflict) {
 			s.writeErrorResponse(w, http.StatusConflict, "Device identity is held by another steward in this tenant", "DEVICE_ID_CONFLICT")
-			return "", false
+			return nil, false
 		}
 		s.logger.Error("move identity: rebind failed",
 			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(err.Error()))
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to move identity", "INTERNAL_ERROR")
-		return "", false
+		return nil, false
 	}
+	previous, queuedID := *record, entry.StewardID
+	putRecordBack := func() string {
+		err := s.putIdentityBack(ctx, "move identity", previous)
+		if err == nil {
+			return ". The identity was not moved"
+		}
+		details["rollback_failed"] = true
+		if errors.Is(err, errBaselineNotPutBack) {
+			return ". The identity was not moved, but the record has lost its provenance baseline"
+		}
+		return ". The record could not be bound to its previous device again"
+	}
+	if err := s.pendingStore.ReassignPendingSteward(ctx, entry.PendingID, record.ID); err != nil {
+		outcome := putRecordBack() + ". No certificate was revoked"
+		s.auditFailedRevocation(ctx, actorID, auditActionIdentityMoved, record, StewardRevocation{}, "reassign_failed", details)
+		s.refuseMoveEntry(w, entry, err, outcome)
+		return nil, false
+	}
+	rollback = func() string {
+		outcome := putRecordBack()
+		if s.putEntryBack(ctx, "move identity", entry.PendingID, queuedID) != nil {
+			details["rollback_failed"] = true
+			outcome += ". The queued entry still names this steward and not the copy: check it"
+		}
+		return outcome
+	}
+	return rollback, true
+}
 
-	stepErr := s.pendingStore.ReassignPendingSteward(ctx, entry.PendingID, record.ID)
-	if stepErr == nil {
-		stepErr = s.pendingStore.UpdateStatus(ctx, entry.PendingID, business.PendingRegistrationStatusApproved)
-	}
-	if stepErr == nil {
-		return oldDeviceID, true
-	}
-	if rbErr := s.stewardStore.RebindStewardIdentity(ctx, record.ID, oldDeviceID, oldKey, oldLevel, oldAlg); rbErr != nil {
-		s.logger.Error("move identity: rollback of rebind failed",
-			"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(rbErr.Error()))
-	}
-	if errors.Is(stepErr, business.ErrPendingRegistrationNotFound) {
-		s.writeErrorResponse(w, http.StatusConflict, "Queued copy was modified concurrently; reload and retry", "PENDING_CONFLICT")
-		return "", false
+// refuseMoveEntry answers a move whose queued entry could not be changed because of err. outcome
+// is added to the message.
+func (s *Server) refuseMoveEntry(w http.ResponseWriter, entry *business.PendingRegistrationEntry, err error, outcome string) {
+	if errors.Is(err, business.ErrPendingRegistrationNotFound) {
+		s.writeErrorResponse(w, http.StatusConflict, "Queued copy was modified concurrently; reload and retry"+outcome, "PENDING_CONFLICT")
+		return
 	}
 	s.logger.Error("move identity: approving queued copy failed",
-		"pending_id", logging.SanitizeLogValue(entry.PendingID), "error", logging.SanitizeLogValue(stepErr.Error()))
-	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to move identity", "INTERNAL_ERROR")
-	return "", false
+		"pending_id", logging.SanitizeLogValue(entry.PendingID), "error", logging.SanitizeLogValue(err.Error()))
+	s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to move identity"+outcome, "INTERNAL_ERROR")
 }
 
 // loadMoveEntry loads the queued entry an identity move names. An entry in
@@ -730,11 +905,14 @@ func (s *Server) linkLockedCopy(w http.ResponseWriter, r *http.Request, actorID 
 	if !ok {
 		return
 	}
-	l := &linkRun{s: s, w: w, actorID: actorID, ctx: r.Context(), record: record, entry: entry, lk: lk, confirmed: live && confirmLive}
+	l := &linkRun{s: s, w: w, actorID: actorID, ctx: r.Context(), record: record, entry: entry, lk: lk, confirmed: live && confirmLive,
+		oldRevocation: s.newStewardRevocation(record.ID), copyRevocation: s.newStewardRevocation(lk.copyID)}
 
-	var serials []string
+	// The earlier attempt has revoked the old ID's certificates. The endpoint may hold a new one
+	// under that ID since then, so a retry of the last step revokes nothing.
+	revocation := StewardRevocation{RevokedSerials: []string{}, PreviouslyRevokedSerials: []string{}}
 	if !supersedeOnly {
-		if serials, ok = l.relinkIdentity(); !ok {
+		if revocation, ok = l.relinkIdentity(); !ok {
 			return
 		}
 	}
@@ -742,11 +920,11 @@ func (s *Server) linkLockedCopy(w http.ResponseWriter, r *http.Request, actorID 
 	if !l.supersedePending() {
 		return
 	}
-	l.finish(serials)
+	l.finish(revocation)
 }
 
 // linkPreconditions checks that entry can be linked and, when the old record
-// heartbeated within linkLiveWindow, that the operator confirmed it. It returns
+// heartbeated or connected within linkLiveWindow, that the operator confirmed it. It returns
 // whether the old record is live. On false the response has been written.
 func (s *Server) linkPreconditions(w http.ResponseWriter, r *http.Request, actorID string, record *business.StewardRecord, entry *business.PendingRegistrationEntry,
 	lk lockedLink, supersedeOnly, confirmLive bool) (live bool, ok bool) {
@@ -763,7 +941,7 @@ func (s *Server) linkPreconditions(w http.ResponseWriter, r *http.Request, actor
 			"pending_id": entry.PendingID, "copy_steward_id": lk.copyID, "reason": "confirm_live_required",
 		})
 		s.writeErrorResponse(w, http.StatusConflict,
-			"The old record heartbeated within the last 10 minutes, so the machine holding it may be the legitimate one; repeat the request with confirm_live to link anyway",
+			"The old record heartbeated or connected within the last 10 minutes, so the machine holding it may be the legitimate one; repeat the request with confirm_live to link anyway",
 			"CONFIRM_LIVE_REQUIRED")
 		return false, false
 	}
@@ -782,6 +960,9 @@ type linkRun struct {
 	entry     *business.PendingRegistrationEntry
 	lk        lockedLink
 	confirmed bool // the old record was live and the operator confirmed it
+
+	oldRevocation  *stewardRevocationRun // the revocation of the old ID's certificates
+	copyRevocation *stewardRevocationRun // the revocation of the copy's certificates
 }
 
 // step audits a completed link step.
@@ -798,39 +979,73 @@ func (l *linkRun) step(name string, extras map[string]interface{}) {
 	l.s.emitIdentityOperatorAudit(l.ctx, l.actorID, auditActionLinkStep, l.record, d)
 }
 
-// fail runs rollback (when set), audits the failed step and answers status.
-func (l *linkRun) fail(status int, code, name string, err error, rollback func()) {
-	if rollback != nil {
-		rollback()
+// fail runs rollback (when set), audits the failed step with what the link has revoked for the ID of
+// this step and for both IDs, and answers status. When the step failed because the current certificate is not known, it answers 409
+// STEWARD_CERTIFICATES_NOT_FOUND.
+func (l *linkRun) fail(status int, code, name string, err error, rollback func() error) {
+	run := l.oldRevocation
+	if name == linkStepRetireCopy {
+		run = l.copyRevocation
+	}
+	details := run.result.withAuditDetails(map[string]interface{}{
+		"pending_id": l.entry.PendingID, "copy_steward_id": l.lk.copyID, "step": name, "revoked_steward_id": run.stewardID,
+		"old_revoked_serials": l.oldRevocation.result.RevokedSerials, "copy_revoked_serials": l.copyRevocation.result.RevokedSerials,
+	})
+	undone := ""
+	if rollback != nil && rollback() != nil {
+		details["rollback_failed"] = true
+		undone = ". The earlier steps could not all be undone"
 	}
 	l.s.logger.Error("link locked copy: step failed",
 		"steward_id", logging.SanitizeLogValue(l.record.ID), "step", name, "error", logging.SanitizeLogValue(err.Error()))
-	l.s.emitOperatorAuditResult(l.ctx, l.actorID, auditActionLinkFailed, business.AuditResultFailure, l.record, map[string]interface{}{
-		"pending_id": l.entry.PendingID, "copy_steward_id": l.lk.copyID, "step": name,
-	})
-	l.s.writeErrorResponse(l.w, status, "Link failed at step "+name+"; retry to complete the link", code)
+	message := "Link failed at step " + name + "; retry to complete the link"
+	var unknown *currentCertificateUnknownError
+	if errors.As(err, &unknown) {
+		status, code = http.StatusConflict, stewardCertificatesNotFoundCode
+		message = "Link failed at step " + name + ". " + unknown.repeatAdvice()
+		if name == linkStepRetireCopy {
+			message = "Link failed at step " + name + ". For the locked copy " + run.stewardID + ", " + unknown.Error() +
+				". Repeat the link after the copy has connected once, or ban the copy"
+		}
+	}
+	l.s.emitOperatorAuditResult(l.ctx, l.actorID, auditActionLinkFailed, business.AuditResultFailure, l.record, details)
+	l.s.writeErrorResponse(l.w, status, message+undone, code)
 }
 
-// relinkIdentity runs steps (1) to (4) and returns the old ID's revoked serials.
-func (l *linkRun) relinkIdentity() ([]string, bool) {
-	if !l.retireCopy() {
-		return nil, false
+// relinkIdentity runs steps (1) to (4) and returns the revocation of the old ID's certificates.
+func (l *linkRun) relinkIdentity() (StewardRevocation, bool) {
+	if !l.oldCertificateKnown() || !l.retireCopy() {
+		return StewardRevocation{}, false
 	}
 	rollbackRebind, ok := l.rebindOld()
 	if !ok {
-		return nil, false
+		return StewardRevocation{}, false
 	}
 	// (3) The old ID's own credentials end before anything can return under it.
-	serials, err := revokeStewardSerials(l.s.certManager, l.record.ID)
+	revocation, err := l.oldRevocation.execute(l.ctx)
 	if err != nil {
 		l.fail(http.StatusInternalServerError, "LINK_STEP_FAILED", linkStepRevokeOld, err, rollbackRebind)
-		return nil, false
+		return StewardRevocation{}, false
 	}
-	l.step(linkStepRevokeOld, map[string]interface{}{"revoked_serials": serials})
+	l.step(linkStepRevokeOld, revocation.withAuditDetails(map[string]interface{}{}))
 	if !l.approvePending(rollbackRebind) {
-		return nil, false
+		return StewardRevocation{}, false
 	}
-	return serials, true
+	return revocation, true
+}
+
+// oldCertificateKnown stops the link when the old ID's current certificate is not known. It runs
+// before the first step, so the copy keeps its record and can be linked later.
+func (l *linkRun) oldCertificateKnown() bool {
+	known, err := l.s.currentStewardCertificateKnown(l.ctx, l.record.ID)
+	if err == nil && !known {
+		_, err = l.oldRevocation.execute(l.ctx)
+	}
+	if err != nil {
+		l.fail(http.StatusInternalServerError, "LINK_STEP_FAILED", linkStepRevokeOld, err, nil)
+		return false
+	}
+	return true
 }
 
 // retireCopy is step (1): the copy's credential dies first, then its record,
@@ -839,7 +1054,7 @@ func (l *linkRun) retireCopy() bool {
 	if l.lk.copyID == "" {
 		return true
 	}
-	copySerials, err := revokeStewardSerials(l.s.certManager, l.lk.copyID)
+	revocation, err := l.copyRevocation.execute(l.ctx)
 	if err != nil {
 		l.fail(http.StatusInternalServerError, "LINK_STEP_FAILED", linkStepRetireCopy, err, nil)
 		return false
@@ -853,8 +1068,8 @@ func (l *linkRun) retireCopy() bool {
 				"steward_id", logging.SanitizeLogValue(l.lk.copyID), "error", logging.SanitizeLogValue(uErr.Error()))
 		}
 	}
-	l.s.evictStewardStream(l.lk.copyID)
-	l.step(linkStepRetireCopy, map[string]interface{}{"revoked_serials": copySerials})
+	l.s.evictStewardStream(l.lk.copyID, "steward deregistered")
+	l.step(linkStepRetireCopy, revocation.withAuditDetails(map[string]interface{}{}))
 	return true
 }
 
@@ -875,9 +1090,9 @@ func (l *linkRun) deregisterCopy() bool {
 
 // rebindOld is step (2): rebind the old record to the copy's device identity. It
 // returns the rollback that restores the old record's previous identity.
-func (l *linkRun) rebindOld() (func(), bool) {
+func (l *linkRun) rebindOld() (func() error, bool) {
 	record, entry := l.record, l.entry
-	oldDeviceID, oldKey, oldLevel, oldAlg := record.DeviceID, record.IdentityKeyPub, record.KeyProtectionLevel, record.KeyAlgorithm
+	previous := *record
 	if record.DeviceID != entry.DeviceID || !bytes.Equal(record.IdentityKeyPub, entry.IdentityKeyPub) {
 		if err := l.s.stewardStore.RebindStewardIdentity(l.ctx, record.ID, entry.DeviceID, entry.IdentityKeyPub, entry.KeyProtectionLevel, entry.KeyAlgorithm); err != nil {
 			status, code := http.StatusInternalServerError, "LINK_STEP_FAILED"
@@ -888,18 +1103,13 @@ func (l *linkRun) rebindOld() (func(), bool) {
 			return nil, false
 		}
 	}
-	l.step(linkStepRebindOld, map[string]interface{}{"old_device_id": oldDeviceID, "new_device_id": entry.DeviceID})
-	return func() {
-		if rbErr := l.s.stewardStore.RebindStewardIdentity(l.ctx, record.ID, oldDeviceID, oldKey, oldLevel, oldAlg); rbErr != nil {
-			l.s.logger.Error("link locked copy: rollback of rebind failed",
-				"steward_id", logging.SanitizeLogValue(record.ID), "error", logging.SanitizeLogValue(rbErr.Error()))
-		}
-	}, true
+	l.step(linkStepRebindOld, map[string]interface{}{"old_device_id": previous.DeviceID, "new_device_id": entry.DeviceID})
+	return func() error { return l.s.putIdentityBack(l.ctx, "link locked copy", previous) }, true
 }
 
 // approvePending is step (4): point the entry at the old ID and approve it. A
 // failure undoes the reassignment and the rebind.
-func (l *linkRun) approvePending(rollbackRebind func()) bool {
+func (l *linkRun) approvePending(rollbackRebind func() error) bool {
 	reassigned := false
 	var err error
 	if l.entry.StewardID != l.record.ID {
@@ -918,24 +1128,14 @@ func (l *linkRun) approvePending(rollbackRebind func()) bool {
 	if errors.Is(err, business.ErrPendingRegistrationNotFound) {
 		status, code = http.StatusConflict, "PENDING_CONFLICT"
 	}
-	l.fail(status, code, linkStepApprovePend, err, func() {
-		if reassigned {
-			l.undoReassign()
+	l.fail(status, code, linkStepApprovePend, err, func() error {
+		var entryErr error
+		if reassigned && l.lk.copyID != "" {
+			entryErr = l.s.putEntryBack(l.ctx, "link locked copy", l.entry.PendingID, l.lk.copyID)
 		}
-		rollbackRebind()
+		return errors.Join(entryErr, rollbackRebind())
 	})
 	return false
-}
-
-// undoReassign points the entry back at the copy's steward ID.
-func (l *linkRun) undoReassign() {
-	if l.lk.copyID == "" {
-		return
-	}
-	if err := l.s.pendingStore.ReassignPendingSteward(l.ctx, l.entry.PendingID, l.lk.copyID); err != nil {
-		l.s.logger.Error("link locked copy: rollback of reassignment failed",
-			"pending_id", logging.SanitizeLogValue(l.entry.PendingID), "error", logging.SanitizeLogValue(err.Error()))
-	}
 }
 
 // supersedePending is step (5): the approved entry is superseded so it can never
@@ -950,25 +1150,24 @@ func (l *linkRun) supersedePending() bool {
 }
 
 // finish audits the completed link and answers with its outcome.
-func (l *linkRun) finish(serials []string) {
+func (l *linkRun) finish(revocation StewardRevocation) {
 	record, entry := l.record, l.entry
-	l.s.emitIdentityOperatorAudit(l.ctx, l.actorID, auditActionIdentityMoved, record, map[string]interface{}{
+	l.s.emitIdentityOperatorAudit(l.ctx, l.actorID, auditActionIdentityMoved, record, revocation.withAuditDetails(map[string]interface{}{
 		"pending_id":      entry.PendingID,
 		"copy_steward_id": l.lk.copyID,
 		"new_device_id":   entry.DeviceID,
-		"revoked_serials": serials,
 		"linked":          true,
 		"confirm_live":    l.confirmed,
-	})
+	}))
 	l.s.logger.Info("Locked copy linked to its old identity",
 		"steward_id", logging.SanitizeLogValue(record.ID), "pending_id", logging.SanitizeLogValue(entry.PendingID))
 	l.s.writeSuccessResponse(l.w, moveIdentityResponse{
-		ID:             record.ID,
-		PendingID:      entry.PendingID,
-		Status:         "linked",
-		RevokedSerials: serials,
-		CopyStewardID:  l.lk.copyID,
-		NextStep:       "The locked copy is retired. The endpoint returns under the original steward ID through its refresh; the original record keeps its current status until it is restored.",
+		ID:                record.ID,
+		PendingID:         entry.PendingID,
+		Status:            "linked",
+		StewardRevocation: revocation,
+		CopyStewardID:     l.lk.copyID,
+		NextStep:          "The locked copy is retired. The endpoint returns under the original steward ID through its refresh; the original record keeps its current status until it is restored.",
 	})
 }
 

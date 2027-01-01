@@ -52,7 +52,8 @@ actually shipping — on 2026-10-01, 2.1.285 was held until 2026-10-02 while
 for no supply-chain benefit the other pins get from waiting.
 
 Instead, `.claude/tooling/devcontainer/Dockerfile` and `windows-setup.ps1` install npm's
-`stable` dist-tag at build/setup time. There is no pinned version for
+`stable` dist-tag at build/setup time. The agent image takes 2.1.354 when
+`stable` is older (`CFGMS_CLAUDE_CODE_MIN`). There is no pinned version for
 `dependency-pin-check.yml` to compare against upstream, and
 `discover-pins.py` does not emit a `claude-code-cli` inventory entry — do not
 file a bump story for it; there is nothing to bump. The version actually

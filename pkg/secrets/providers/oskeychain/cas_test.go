@@ -38,13 +38,14 @@ func TestCompareAndSwapSecret_Validation(t *testing.T) {
 // TestCompareAndSwapSecret_RoundTripAndRace is the [REQUIRED TEST] contract
 // proof for oskeychain: create-if-absent succeeds once, a stale expected
 // version is refused with ok=false and no error, and exactly one of N
-// concurrent create-if-absent calls for the same key wins. Skipped when this
-// host offers no usable OS keychain backend — CFGMS forbids substituting a
-// stand-in for the real backend (see platformBackend's doc comment).
+// concurrent create-if-absent calls for the same key wins. When this host offers
+// no usable OS keychain backend, skipWithoutKeychain decides — CFGMS forbids
+// substituting a stand-in for the real backend (see platformBackend's doc
+// comment).
 func TestCompareAndSwapSecret_RoundTripAndRace(t *testing.T) {
 	b := platformBackend(t)
 	if !b.available() {
-		t.Skip("no usable OS keychain backend on this host; CompareAndSwapSecret round-trip requires one")
+		skipWithoutKeychain(t, "no usable OS keychain backend on this host; CompareAndSwapSecret round-trip requires one")
 	}
 	store := newStore(b)
 	ctx := context.Background()
@@ -99,12 +100,12 @@ func TestCompareAndSwapSecret_RoundTripAndRace(t *testing.T) {
 // TestDeleteSecret_RemovesCompareAndSwapVersion is the [REQUIRED TEST] for
 // DeleteSecret's half of the compare-and-swap contract: after a delete no secret
 // exists at the key, so the companion version entry must be gone too and a
-// create-if-absent must win again at version 1. Skipped when this host offers no
-// usable OS keychain backend, as the round-trip test above is.
+// create-if-absent must win again at version 1. It needs a usable OS keychain
+// backend, as the round-trip test above does.
 func TestDeleteSecret_RemovesCompareAndSwapVersion(t *testing.T) {
 	b := platformBackend(t)
 	if !b.available() {
-		t.Skip("no usable OS keychain backend on this host; DeleteSecret after CompareAndSwapSecret requires one")
+		skipWithoutKeychain(t, "no usable OS keychain backend on this host; DeleteSecret after CompareAndSwapSecret requires one")
 	}
 	store := newStore(b)
 	ctx := context.Background()
