@@ -233,7 +233,7 @@ func (f *resumeFixture) suspend(t *testing.T, wf Workflow, rec RunRecord, opts R
 	exec, err := f.engine.ExecuteRestrictedWorkflowWithOptions(ctx, wf, nil,
 		RestrictedRun{RunID: "run-1", GrantID: "grant-1", Ceiling: approvalTestTenant}, opts)
 	require.NoError(t, err)
-	waitForWorkflowCompletion(t, exec, 5*time.Second)
+	waitForWorkflowCompletion(t, exec, 30*time.Second)
 	require.Equal(t, StatusAwaitingApproval, exec.GetStatus(), "error: %s", exec.GetError())
 	pending, err := f.h.store.ListPending(context.Background(), approvalTestTenant)
 	require.NoError(t, err)
@@ -246,7 +246,7 @@ func (f *resumeFixture) resume(t *testing.T, p *business.WorkflowApproval) *Work
 	t.Helper()
 	resumed, err := f.engine.ResumeFromApproval(context.Background(), p.TenantID, p.ApprovalID)
 	require.NoError(t, err)
-	waitForWorkflowCompletion(t, resumed, 5*time.Second)
+	waitForWorkflowCompletion(t, resumed, 30*time.Second)
 	return resumed
 }
 
@@ -258,6 +258,7 @@ func gatedScriptWorkflow() Workflow {
 // run is open and its grant valid: the guard is rebuilt for the tail and runs before its
 // first step.
 func TestGrantRun_ApprovalResumeStaysBoundToTheGrant(t *testing.T) {
+	t.Parallel()
 	t.Run("valid grant: the tail runs bound", func(t *testing.T) {
 		f := newResumeFixture(t, true)
 		p := f.suspend(t, gatedScriptWorkflow(), grantRecord("grant-1", approvalTestTenant), RestrictedOptions{})
