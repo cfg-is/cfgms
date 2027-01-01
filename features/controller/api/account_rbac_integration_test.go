@@ -21,11 +21,8 @@ import (
 )
 
 // setupRBACIntegrationServer extends setupCertBindingServer with a session manager.
-// withDefaultEmbeddedSPA is called first so the SPA state is correct when New() runs
-// inside setupCertBindingServer.
 func setupRBACIntegrationServer(t *testing.T) (*Server, session.Manager) {
 	t.Helper()
-	withDefaultEmbeddedSPA(t)
 	srv, _ := setupCertBindingServer(t)
 	cfg := session.DefaultConfig()
 	store := session.NewMemStore(cfg, time.Now)
