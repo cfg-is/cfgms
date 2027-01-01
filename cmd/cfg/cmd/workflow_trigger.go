@@ -117,7 +117,7 @@ what needs attention (ATTENTION: owner_unknown, not_pinned, stopped, schedule_of
 does not report.
 
 --attention owner_unknown|not_pinned|stopped|schedule_off|cannot_run|any lists only the triggers that need that
-attention; a trigger with no owner or no pinned version does not fire until someone claims it, and
+attention (any: every trigger that shows something under ATTENTION, also a pinned version to publish); a trigger with no owner or no pinned version does not fire until someone claims it, and
 'cfg workflow trigger show <id>' says why one marked cannot_run or stopped does not.
 
 Examples:

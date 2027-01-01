@@ -747,7 +747,8 @@ type TriggerFilter struct {
 	// CreatedBefore filters by creation date
 	CreatedBefore *time.Time `json:"created_before,omitempty"`
 
-	// Attention filters by attention marker: owner_unknown, not_pinned, stopped, schedule_off, cannot_run or any.
+	// Attention filters by attention marker: owner_unknown, not_pinned, stopped, schedule_off,
+	// cannot_run or any (AttentionAny).
 	Attention string `json:"attention,omitempty"`
 
 	// Limit limits the number of results
