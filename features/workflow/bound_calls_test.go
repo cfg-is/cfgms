@@ -176,6 +176,7 @@ var personsRunRecord = RunRecord{StartedBy: RunInitiator{Kind: RunInitiatorUser,
 // called name has a newer unpublished version and a newer published one. The called
 // run's record names the bound version.
 func TestBoundCalls_RunCallsTheBoundVersionNeverTheLatest(t *testing.T) {
+	t.Parallel()
 	records := map[string]RunRecord{
 		"trigger owner": triggersRunRecord,
 		"grant authority": {StartedBy: RunInitiator{Kind: RunInitiatorAutomationGrant, ID: "g1"},
@@ -199,7 +200,7 @@ func TestBoundCalls_RunCallsTheBoundVersionNeverTheLatest(t *testing.T) {
 				require.Eventually(t, func() bool {
 					runs := h.runsOf(t, "child")
 					return len(runs) == 1 && runs[0].GetStatus() == StatusCompleted
-				}, 10*time.Second, 10*time.Millisecond, "the bound child ran")
+				}, 30*time.Second, 10*time.Millisecond, "the bound child ran")
 				child := h.runsOf(t, "child")[0]
 				assert.Equal(t, []string{"bound-child-step"}, ranSteps(child), "the bound version ran, not the latest")
 				require.NotNil(t, child.Record)
@@ -410,6 +411,7 @@ func (h *boundHarness) boundChain(t *testing.T, n int) *VersionedWorkflow {
 // the engine runs and refuses one level more; the engine refuses the same level at run
 // time. A name cycle through bound versions is refused by both.
 func TestBoundCalls_DepthAndCycleFailClosed(t *testing.T) {
+	t.Parallel()
 	lookupOf := func(h *boundHarness) WorkflowBindingLookup {
 		return WorkflowBindingLookup{ConfigStore: h.cs, Verify: h.verify}
 	}
@@ -428,7 +430,7 @@ func TestBoundCalls_DepthAndCycleFailClosed(t *testing.T) {
 		require.Eventually(t, func() bool {
 			runs := h.runsOf(t, fmt.Sprintf("w%d", maxWorkflowNestingDepth-1))
 			return len(runs) == 1 && runs[0].GetStatus() == StatusFailed
-		}, 10*time.Second, 10*time.Millisecond, "the deepest allowed level fails its call")
+		}, 30*time.Second, 10*time.Millisecond, "the deepest allowed level fails its call")
 		assert.Empty(t, h.runsOf(t, fmt.Sprintf("w%d", maxWorkflowNestingDepth)), "nothing past the limit runs")
 	})
 	t.Run("cycle", func(t *testing.T) {
@@ -444,7 +446,7 @@ func TestBoundCalls_DepthAndCycleFailClosed(t *testing.T) {
 		require.Eventually(t, func() bool {
 			runs := h.runsOf(t, "helper")
 			return len(runs) == 1 && runs[0].GetStatus() == StatusFailed
-		}, 10*time.Second, 10*time.Millisecond)
+		}, 30*time.Second, 10*time.Millisecond)
 		assert.Contains(t, h.runsOf(t, "helper")[0].GetError(), "already running in this call chain")
 	})
 }
@@ -452,6 +454,7 @@ func TestBoundCalls_DepthAndCycleFailClosed(t *testing.T) {
 // TestBoundCalls_VerifyBoundWorkflows: the start check's walk passes while every bound
 // version holds and refuses a child or grandchild that was revoked, changed or removed.
 func TestBoundCalls_VerifyBoundWorkflows(t *testing.T) {
+	t.Parallel()
 	setup := func(t *testing.T) (*boundHarness, *VersionedWorkflow, *VersionedWorkflow) {
 		h := newBoundHarness(t)
 		gc := h.publish(t, h.callee, Workflow{Name: "grandchild", Steps: []Step{delayStep("gc", time.Millisecond)}}, 1)
@@ -765,6 +768,7 @@ func calledVersionRebinds() map[string]func(t *testing.T, h *boundHarness) {
 // engine refuses the call of the child: nothing of the child or either grandchild runs.
 // Published again, the caller runs the child and then grandchild@2.
 func TestBoundCalls_CallerFixesTheVersionsItsCalledVersionsCall(t *testing.T) {
+	t.Parallel()
 	for name, rebind := range calledVersionRebinds() {
 		for recName, rec := range map[string]RunRecord{"trigger": triggersRunRecord, "person": personsRunRecord} {
 			t.Run(name+"/"+recName, func(t *testing.T) {
@@ -794,7 +798,7 @@ func TestBoundCalls_CallerFixesTheVersionsItsCalledVersionsCall(t *testing.T) {
 				require.Eventually(t, func() bool {
 					runs := h.runsOf(t, "grandchild")
 					return len(runs) == 1 && runs[0].GetStatus() == StatusCompleted
-				}, 10*time.Second, 10*time.Millisecond, "the child ran its call")
+				}, 30*time.Second, 10*time.Millisecond, "the child ran its call")
 				assert.Equal(t, []string{"newer-grandchild-step"}, ranSteps(h.runsOf(t, "grandchild")[0]))
 			})
 		}

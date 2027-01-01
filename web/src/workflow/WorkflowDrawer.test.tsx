@@ -835,6 +835,7 @@ describe('WorkflowDrawer — Schedule tab (TriggerPanel)', () => {
     expect(rows).toHaveLength(1)
     expect(rows[0]).toHaveTextContent('mine')
     expect(rows[0]!.closest('.wf-table-scroll')).not.toBeNull()
+    expect(screen.getByText('mine').closest('td')).toHaveClass('wf-col-name')
     expect(screen.queryByText('other')).toBeNull()
     expect(screen.queryByText(/coming in a later story/)).toBeNull()
 

@@ -25,6 +25,11 @@ func (q *staticFleetQuery) Search(_ context.Context, _ fleet.Filter) ([]fleet.St
 	return q.results, nil
 }
 
+func (q *staticFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := q.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
+}
+
 func (q *staticFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error) {
 	return len(q.results), nil
 }

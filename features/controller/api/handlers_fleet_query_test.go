@@ -161,6 +161,7 @@ type fqAnswer struct {
 	AskedAt time.Time                   `json:"asked_at"`
 	Summary stewardosquery.FleetSummary `json:"summary"`
 	Devices []fqDeviceAnswer            `json:"devices"`
+	Notes   []string                    `json:"notes"`
 }
 
 func (a fqAnswer) ids() []string {
@@ -621,6 +622,23 @@ func TestFleetQuery_TheLimitOfTheRole(t *testing.T) {
 	rec := postFleetQuery(t, server, person, fleetQueryRequest{Kind: "os", Selector: "all"})
 	refusedWith(t, rec, http.StatusTooManyRequests, "QUERY_LIMIT_REACHED")
 	assert.NotEmpty(t, rec.Header().Get("Retry-After"))
+}
+
+// fleetKindsOf returns the answer of GET /api/v1/query/kinds by name.
+func fleetKindsOf(t *testing.T, server *Server, person *Principal) map[string]fleetQueryKind {
+	t.Helper()
+	rec := httptest.NewRecorder()
+	server.handleFleetQueryKinds(rec, withPrincipal(httptest.NewRequest(http.MethodGet, "/api/v1/query/kinds", nil), person))
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var body struct {
+		Data fleetQueryKinds `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	kinds := map[string]fleetQueryKind{}
+	for _, kind := range body.Data.Kinds {
+		kinds[kind.Name] = kind
+	}
+	return kinds
 }
 
 func TestFleetQuery_KindsRoute(t *testing.T) {

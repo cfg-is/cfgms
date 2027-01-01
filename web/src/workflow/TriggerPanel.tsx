@@ -981,7 +981,7 @@ export default function TriggerPanel({
           <table className="tbl" data-testid="trigger-table">
             <thead>
               <tr>
-                <th>Name</th>
+                <th className="wf-col-name">Name</th>
                 <th>Type</th>
                 <th>Workflow</th>
                 <th>Version</th>
@@ -1315,8 +1315,11 @@ function TriggerRow({
 
   return (
     <tr data-testid="trigger-row">
-      <td>
-        <span className="nm">{trigger.name}</span>
+      <td className="wf-col-name">
+        {/* A long name is cut; the title holds all of it. */}
+        <span className="nm" title={trigger.name}>
+          {trigger.name}
+        </span>
       </td>
       <td>
         <span className="mono2">{trigger.type}</span>

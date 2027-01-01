@@ -2769,7 +2769,10 @@ paths:
                           properties:
                             name: {type: string}
                             description: {type: string}
-                            source: {type: string, enum: [stored, live]}
+                            source:
+                              type: string
+                              enum: [stored, live, mixed]
+                              description: A mixed kind is live on some platforms and stored on others.
                             columns:
                               type: array
                               items:
@@ -2779,7 +2782,7 @@ paths:
                                   description: {type: string}
                             platforms:
                               type: array
-                              description: Present for a live kind only.
+                              description: Present for a live and a mixed kind.
                               items: {type: string}
                       operators:
                         type: array
@@ -2811,7 +2814,8 @@ paths:
       summary: Answer a question about the fleet
       description: >-
         Takes a fact kind, filters and either a fleet selector or device ids, never SQL. Stored
-        kinds are answered without contacting a steward. The query sets and the query limit of the
+        kinds are answered without contacting a steward, and so is the kind software for Windows
+        devices. The query sets and the query limit of the
         caller's roles apply, and an audit record is stored before anything is read or asked.
         Requires osquery:execute with a presence tap. See the REST API guide, "Questions about the
         fleet".
@@ -2856,7 +2860,16 @@ paths:
                     type: object
                     properties:
                       kind: {type: string}
-                      source: {type: string, enum: [stored, live]}
+                      source:
+                        type: string
+                        enum: [stored, live, mixed]
+                        description: >-
+                          stored or live when all devices of the question have that source, else
+                          mixed. With no device, the source of the kind.
+                      notes:
+                        type: array
+                        description: What the rows do not hold. Left out when there is nothing to say.
+                        items: {type: string}
                       columns: {type: array, items: {type: string}}
                       asked_at: {type: string, format: date-time}
                       summary:
@@ -2904,7 +2917,7 @@ paths:
         '429':
           description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
         '500':
-          description: The roles of the account (STORE_ERROR) or the tenants of the devices (INTERNAL_ERROR) could not be read
+          description: The roles of the account could not be read (STORE_ERROR), or the tenants of the devices could not be read or the question could not be answered (INTERNAL_ERROR)
         '503':
           description: AUDIT_UNAVAILABLE, QUERY_BUSY or SERVICE_UNAVAILABLE
 
@@ -2950,7 +2963,7 @@ paths:
         '429':
           description: The query limit of the caller's roles is reached (QUERY_LIMIT_REACHED, with Retry-After)
         '500':
-          description: The roles of the account (STORE_ERROR) or the tenants of the devices (INTERNAL_ERROR) could not be read
+          description: The roles of the account could not be read (STORE_ERROR), or the tenants of the devices could not be read or the question could not be answered (INTERNAL_ERROR)
         '503':
           description: AUDIT_UNAVAILABLE, QUERY_BUSY, QUERY_NOT_CHECKED or SERVICE_UNAVAILABLE
 
@@ -6169,7 +6182,9 @@ paths:
           schema: {type: string}
         - name: attention
           in: query
-          description: Only triggers with this marker; any matches a trigger with at least one
+          description: >-
+            Only triggers with this marker; any matches a trigger with at least one, and one with a
+            pinned_publication whose verifies is false
           schema: {type: string, enum: [owner_unknown, not_pinned, stopped, schedule_off, cannot_run, any]}
         - name: tags
           in: query
@@ -8456,6 +8471,14 @@ components:
           type: object
           additionalProperties: true
           nullable: true
+        dna_unreadable:
+          type: boolean
+          description: |
+            Present and true in the steward lists for a steward whose stored DNA the
+            answering node needs and cannot read. It needs it for a steward that is not
+            connected to it, or of which it holds no DNA. When only that DNA decides whether a selector matches the steward,
+            the steward is left out and reported in the `X-Stewards-Undecided` response
+            header, which lists at most 50 IDs.
         hidden:
           type: boolean
         tags:
@@ -8858,6 +8881,7 @@ components:
           type: string
         source:
           type: string
+          enum: [stored, live, mixed]
         columns:
           type: array
           items:
