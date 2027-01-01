@@ -70,16 +70,23 @@ func (s *Server) reportUndecided(w http.ResponseWriter, r *http.Request, undecid
 	if len(readable) == 0 {
 		return
 	}
-	var withoutDNA, withoutTags []string
-	for _, st := range readable {
+	withoutDNA, withoutTags := undecidedByReason(readable)
+	s.reportUndecidedFor(w, route, stewardsUndecidedHeader, undecidedDNAUnreadable, withoutDNA)
+	s.reportUndecidedFor(w, route, stewardsUndecidedByTagsHeader, undecidedTagsUnreadable, withoutTags)
+}
+
+// undecidedByReason returns the IDs of the undecided stewards whose DNA cannot be read, and
+// of the others, whose tags cannot be read. Nothing is known of a steward without its DNA, so
+// one that has neither is only in the first list.
+func undecidedByReason(undecided []fleet.StewardResult) (withoutDNA, withoutTags []string) {
+	for _, st := range undecided {
 		if st.DNAUnread {
 			withoutDNA = append(withoutDNA, st.ID)
 		} else {
 			withoutTags = append(withoutTags, st.ID)
 		}
 	}
-	s.reportUndecidedFor(w, route, stewardsUndecidedHeader, undecidedDNAUnreadable, withoutDNA)
-	s.reportUndecidedFor(w, route, stewardsUndecidedByTagsHeader, undecidedTagsUnreadable, withoutTags)
+	return withoutDNA, withoutTags
 }
 
 // reportUndecidedFor sets header for the stewards ids, which reason left out, and logs a
@@ -101,9 +108,9 @@ func (s *Server) reportUndecidedFor(w http.ResponseWriter, route, header, reason
 		"count", len(ids))
 }
 
-// encodeUndecidedStewards returns the header value for reason and ids: JSON in printable ASCII, with
-// the count of all of them and at most maxUndecidedStewardIDs IDs in sorted order. Every
-// other character is written as a JSON escape, so no ID can split the header.
+// encodeUndecidedStewards returns the header value for reason and ids: JSON in printable
+// ASCII, with the count of all of them and at most maxUndecidedStewardIDs IDs in sorted
+// order. Every other character is written as a JSON escape, so no ID can split the header.
 func encodeUndecidedStewards(reason string, ids []string) (string, error) {
 	sorted := slices.Sorted(slices.Values(ids))
 	raw, err := json.Marshal(undecidedStewardsReport{

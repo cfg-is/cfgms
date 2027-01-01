@@ -3208,6 +3208,9 @@ func (s *ControllerService) loadFleetSources(ctx context.Context) fleetSources {
 // tag store could not be read; that is not a fleet fault. Without a tag store no device has
 // tags.
 func (s *ControllerService) fleetTags(ctx context.Context, devices map[string]struct{}) (tags map[string]tagstore.Tagged, unread bool) {
+	if s.TagStore() == nil {
+		return nil, false
+	}
 	tags, err := s.StoredTagsOf(ctx, slices.Collect(maps.Keys(devices)))
 	if err != nil {
 		s.logger.Warn("ListFleetStewards: failed to read steward tags",

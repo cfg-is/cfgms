@@ -73,8 +73,8 @@ func TestScriptNode_Execute_ReportsUndecidedDevicesWhenNoneMatch(t *testing.T) {
 	assert.Equal(t, []string{"unread-a"}, output.Data[outputUndecidedDevices])
 }
 
-// TestScriptNode_Execute_ReportsDevicesWithUnreadTags: a filter on tags does not select a
-// device whose tags cannot be read, and the output lists the device.
+// TestScriptNode_Execute_ReportsDevicesWithUnreadTags: a device that only its
+// unread tags keep out of the targets is listed in the output.
 func TestScriptNode_Execute_ReportsDevicesWithUnreadTags(t *testing.T) {
 	device := unreadSteward("unread-tags")
 	device.DNAUnread, device.TagsUnread = false, true

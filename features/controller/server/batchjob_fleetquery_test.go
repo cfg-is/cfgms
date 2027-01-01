@@ -366,7 +366,7 @@ func TestServerBatchjobFleetQuery_Lookup_UnreadDNA(t *testing.T) {
 	assert.Equal(t, map[string]bool{"s-read": false, "s-unread": true}, unread)
 }
 
-// Issue #7477: a selector on tags reports a steward whose tags cannot be read as undecided.
+// Issue #7477: a steward that only its unread tags keep out of a selection is undecided.
 func TestServerFleetStewardProvider_UnreadTags(t *testing.T) {
 	svc := newFleetQueryTestService(t)
 	ts := newTestTagStore(t)

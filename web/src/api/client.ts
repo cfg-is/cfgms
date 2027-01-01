@@ -238,8 +238,8 @@ export function onStewardsUndecided(listener: StewardsUndecidedListener | null):
 }
 
 /**
- * Tells the listener about the stewards an answer names as undecided and returns the
- * answer. It is synchronous: apiFetch callers see the same timing with or without it.
+ * Tells the listener about the stewards an answer names as undecided, one report for each
+ * reason, and returns the answer. It is synchronous: apiFetch callers see the same timing with or without it.
  */
 function noteUndecidedStewards(response: Response, method: string): Response {
   const undecided = stewardsUndecidedHeaders

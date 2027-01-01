@@ -105,5 +105,10 @@ func TestListFleetStewards_UnreadTags(t *testing.T) {
 		node := NewControllerService(logging.NewNoopLogger())
 		require.NoError(t, node.RegisterSteward("s1", "tenant-a", "addr", "active"))
 		assertListedTags(t, node, nil)
+
+		ended, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, unread := node.fleetTags(ended, map[string]struct{}{"s1": {}})
+		assert.False(t, unread, "also when the caller is gone")
 	})
 }

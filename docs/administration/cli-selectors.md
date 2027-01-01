@@ -86,9 +86,9 @@ controller reports that, `cfg` prints a warning to stderr:
 Warning: 2 stewards were left out because their stored DNA cannot be read: steward-a, steward-b
 ```
 
-A term on tags, such as `tag:web-server`, cannot decide a steward whose tags the controller cannot
-read. Such a steward is left out too, and `cfg` prints a warning of its own when the other terms of
-the selector match the steward:
+When the controller cannot read the tags it keeps for a steward, a term on tags, such as
+`tag:web-server`, matches the steward only by a tag in its DNA. A steward that is left out only
+because of this has a warning of its own:
 
 ```
 Warning: 1 steward was left out because its tags cannot be read: steward-c

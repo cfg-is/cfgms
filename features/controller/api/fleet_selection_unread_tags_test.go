@@ -18,8 +18,8 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 )
 
-// Issue #7477: a selector on tags does not select a steward whose tags cannot be read, and
-// the response names it.
+// Issue #7477: a steward that only its unread tags keep out of a selection is named on the
+// response.
 
 const unreadTagsStewardReport = `{"count":1,"reason":"tags_unreadable","steward_ids":["` + selectionSteward + `"]}`
 
