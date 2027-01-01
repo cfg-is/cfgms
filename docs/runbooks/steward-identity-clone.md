@@ -133,30 +133,54 @@ every other case do not repeat the move, and bring the steward ID back to one ma
 
    When the move reported that the record could not be bound to its previous device again,
    the record can be bound to the device key of the queued machine. Then that machine asks,
-   although it has no certificate yet: after the deny its steward registers again, the
-   controller answers `409`, and the steward files a refresh request with its device key.
-   This needs a registration token that is still valid, and the request can take about an
-   hour to appear. When this machine should have the steward ID and no request appears, use
-   the last paragraph of step 4.
+   although it has no certificate yet: after the deny, and while its registration token is
+   valid, its steward registers again, the controller answers `409`, and the steward files a
+   refresh request with its device key.
+
+   Wait about an hour for the request of the machine that should have the steward ID. When
+   the steward is locked and the refresh policy of the tenant is `reject`, no request
+   appears: set the policy to `require_approval` and wait again. When the queued machine
+   should have the steward ID and its request does not appear,
+   [make it register again](#make-the-queued-machine-register-again).
 4. When you approved a request in step 3, that machine has the steward ID. When the machine
    that should have it did not ask, because the record is bound to the other device key, it
    can get the steward ID only through a new move:
-   - **The queued machine should have it.** Register it again with a new registration token.
-     Do not run `prepare-image` on it, because that removes the record that it is a copy.
-     When it is queued as a copy of this steward, move the identity to its new entry.
+   - **The queued machine should have it.**
+     [Make it register again](#make-the-queued-machine-register-again). When it is queued as a
+     copy of this steward, move the identity to its new entry.
    - **The previous machine should have it.** When it is queued as a copy of this steward,
      move the identity to its entry.
    - A machine that is not queued as a copy of this steward can only become a steward of its
      own.
+   - A locked steward refuses this move. After an operator has restored it, the move is
+     possible.
 
-   When no machine can get the steward ID in this way, or none should have it, run
-   `cfg steward decommission <steward-id>`. Then do step 5 for each machine that you want to
-   manage and that is not registered, or queued for an approval, as a steward of its own.
+   Only when no machine can get the steward ID in one of these ways, or none should have it,
+   run `cfg steward decommission <steward-id>`. That is final for the steward record. Then do
+   step 5 for each machine that you want to manage and that is not registered, or queued for
+   an approval, as a steward of its own.
 5. To manage the other machine as a steward of its own, give it a new device key: run
    `cfgms-steward prepare-image` on it, which removes its stored identity and its device key,
    and start the service with a valid registration token. When the registration waits for an
    approval, run `cfg registration approve <pending-id>`. The steps on the device are in
    [Decommissioned stewards](../deployment/steward-refresh-management.md#decommissioned-stewards).
+
+#### Make the queued machine register again
+
+The machine needs a new registration token of the same tenant. A token queues the same device
+key only once, also when the entry is denied or has expired. On the queued machine:
+
+1. Stop the steward service.
+2. Delete `steward-pending.json`, when it is there, in the
+   [certificate store directory](../deployment/steward-image-preparation.md#what-it-removes),
+   and no other file. With this file the steward goes on asking for the result of its old
+   entry, for up to 24 hours (the setting `registration_poll_timeout`).
+3. Reinstall the steward with the new token: `cfgms-steward install --regtoken-file PATH` and
+   the other options of the first installation. Do not uninstall it first. The installation
+   keeps the device key and starts the service.
+
+Do not run `prepare-image` on it: that removes the device key and the record that the machine
+is a copy.
 
 ## Permissions
 
