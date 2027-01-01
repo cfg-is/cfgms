@@ -3,10 +3,11 @@
 
 /*
  * Notice for stewards a fleet selection left out because their stored DNA cannot
- * be read (X-Stewards-Undecided). It shows the latest report until the operator
- * dismisses it. A dismissed report is not shown again while the app shell stays
- * mounted. Styled as the elevation banner; every server string renders as a
- * JSX text node.
+ * be read (X-Stewards-Undecided). It shows a report until the operator dismisses
+ * it. The report of an action is always shown, also when the same stewards were
+ * dismissed before, and a read never takes its place. The report of a read (a list
+ * that is read again and again) is not shown when it was dismissed before. Styled
+ * as the elevation banner; every server string renders as a JSX text node.
  */
 import { useEffect, useRef, useState } from 'react'
 import { onStewardsUndecided, type UndecidedStewards } from '../api/client.ts'
@@ -30,12 +31,13 @@ function reportKey({ count, stewardIds }: UndecidedStewards): string {
 }
 
 export default function StewardsUndecidedNotice() {
-  const [shown, setShown] = useState<UndecidedStewards | null>(null)
+  const [shown, setShown] = useState<{ report: UndecidedStewards; isAction: boolean } | null>(null)
   const dismissed = useRef(new Set<string>())
 
   useEffect(() => {
-    onStewardsUndecided((report) => {
-      if (!dismissed.current.has(reportKey(report))) setShown(report)
+    onStewardsUndecided((report, isAction) => {
+      if (!isAction && dismissed.current.has(reportKey(report))) return
+      setShown((current) => (current?.isAction && !isAction ? current : { report, isAction }))
     })
     return () => onStewardsUndecided(null)
   }, [])
@@ -43,14 +45,14 @@ export default function StewardsUndecidedNotice() {
   if (shown === null) return null
 
   const dismiss = () => {
-    dismissed.current.add(reportKey(shown))
+    dismissed.current.add(reportKey(shown.report))
     setShown(null)
   }
 
   return (
     <div className="elevbanner" role="status" data-testid="undecided-notice">
       <div className="elevbanner-row">
-        <span className="elevbanner-text">{noticeText(shown)}</span>
+        <span className="elevbanner-text">{noticeText(shown.report)}</span>
         <button
           type="button"
           className="elevbanner-end"

@@ -298,6 +298,7 @@ func rolloutUnread(t *testing.T, node *Server) *httptest.ResponseRecorder {
 	server.fleetQuery = node.fleetQuery
 	rec := doStartRollout(server, "client-1", "v0.5.21")
 	require.Equal(t, http.StatusConflict, rec.Code, rec.Body.String())
+	assert.Contains(t, rec.Body.String(), "the ring of some stewards is unknown")
 	return rec
 }
 

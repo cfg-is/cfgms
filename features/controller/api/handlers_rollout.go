@@ -221,7 +221,8 @@ func (s *Server) handleStartRollout(w http.ResponseWriter, r *http.Request) {
 
 // refuseNoRingMembers writes the refusal and returns true when the rollout must not
 // start: either the ring membership query failed (500 RING_QUERY_ERROR) or no steward in
-// the tenant scope resolves into any ring (409 NO_RING_MEMBERS). Refusing before any
+// the tenant scope resolves into any ring (409 NO_RING_MEMBERS, which says so when the
+// ring of some stewards is unknown because of unread DNA). Refusing before any
 // record exists keeps a rollout over an empty fleet from reporting completed with
 // nothing upgraded.
 func (s *Server) refuseNoRingMembers(w http.ResponseWriter, r *http.Request, rings []controllerconfig.RingSpec, tenantID string) bool {
@@ -234,11 +235,14 @@ func (s *Server) refuseNoRingMembers(w http.ResponseWriter, r *http.Request, rin
 			"Failed to query deployment ring membership", "RING_QUERY_ERROR")
 		return true
 	}
-	s.reportUndecided(w, r, fleet.OnlyReachable(undecided), "POST /api/v1/rollout")
+	undecided = fleet.OnlyReachable(undecided)
+	s.reportUndecided(w, r, undecided, "POST /api/v1/rollout")
 	if members == 0 {
-		s.writeErrorResponse(w, http.StatusConflict,
-			"No steward in the tenant is assigned to a deployment ring",
-			"NO_RING_MEMBERS")
+		message := "No steward in the tenant is assigned to a deployment ring"
+		if len(undecided) > 0 {
+			message = "No steward in the tenant is known to be in a deployment ring: the ring of some stewards is unknown, because their stored DNA cannot be read"
+		}
+		s.writeErrorResponse(w, http.StatusConflict, message, "NO_RING_MEMBERS")
 		return true
 	}
 	return false
@@ -1126,7 +1130,8 @@ func (s *Server) countedRingStewards(ctx context.Context, ring, version, tenantI
 
 // failedStewardIDs returns the IDs of the stewards of a ring health count that do not run
 // desiredVersion and have a terminal-failure upgrade record for it. A steward whose records
-// cannot be read is left out. Used to populate RolloutRecord.DeferredStewards.
+// cannot be read is left out; the result is nil when the stewards of the count cannot be
+// listed (countedRingStewards). Used to populate RolloutRecord.DeferredStewards.
 func (s *Server) failedStewardIDs(ctx context.Context, ring, desiredVersion, tenantID string) []string {
 	if s.fleetQuery == nil || s.upgradeStore == nil {
 		return nil

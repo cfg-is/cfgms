@@ -9,6 +9,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The Triggers page of the web console (Epic #6490), `/workflows/triggers`, lists every trigger of
+  your tenant, also those of library scripts, with the actions of a workflow's Schedule tab: claim,
+  edit, enable, disable, run and delete.
+- An active trigger whose pinned workflow or script version was deleted is marked `cannot_run`
+  before it fires (Epic #6490), in `cfg workflow trigger list`, the web console and the API;
+  `cfg workflow trigger show`, the web console and the API say why. `?attention=cannot_run` and `any`
+  list it. A pinned version that cannot be read is not marked, and a fire then says
+  `authorization_unavailable`, not `version_not_found`.
+- An active trigger whose schedule is off (`schedule.enabled` false) is marked `schedule_off` in the
+  API, `cfg workflow trigger list` and `show`, and the web console (Epic #6490). The web console's
+  trigger form ("Schedule is on") and `cfg workflow trigger set --schedule-enabled` turn it on.
+- A scheduled start that is refused with `authorization_unavailable`, because a check could not be
+  made, no longer counts as a failed start for a trigger's `error_handling` (Epic #6490), so a store
+  that cannot be read when the trigger's owner or pinned version is read does not stop a schedule.
 - A steward that registered but never opened its control connection says so (Epic #7531):
   `cfg steward list`, `cfg steward status`, the web console and the API show it as never connected,
   with the time it registered and how long it has waited. While HTTPS reaches the controller, the
@@ -86,6 +100,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a justification, and automation can do none of them. The question route below enforces the fact
   kinds of a set. `cfg query-set kinds` and
   `GET /api/v1/rbac/query-sets/kinds` also list the risky tables with their reasons.
+  The web console manages the sets on the page `/query-sets`, and the Roles tab of Accounts shows
+  and changes the set and question limit of a role.
 - Query limits. A role has a limit on the questions one holder may ask in a minute
   (`query_limit`, 1 to 6000, 60 unless another is chosen), changed with
   `PUT /api/v1/rbac/roles/{id}/query-limit` or `cfg role set-query-limit`: a presence tap, a
@@ -688,11 +704,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - In a cluster a selector picks stewards by the DNA stored last (Issue #7477). A node loads all
   stewards when it starts and used the DNA of that time for a steward attached to another node, so a
   config push, a job, an upgrade or a rollout could miss a steward or pick one that no longer
-  matched. A steward whose stored DNA cannot be read is not picked by its DNA: the response reports it
+  matched. When that stored DNA cannot be read, the steward is not picked by its DNA: the response reports it
   in the header `X-Stewards-Undecided`, `cfg` prints a warning, the web UI shows a notice, the
   steward list has `dna_unreadable`, and a workflow script step lists it as `undecided_devices`.
-  A library script with a DNA-bound parameter is refused for a device whose stored DNA cannot be
-  read, unless the run gives the value. It does not run with the default of the parameter.
+  A library script with a DNA-bound parameter is then refused for such a device, unless the run
+  gives the value. It does not run with the default of the parameter.
 - A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
   A steward that the node of the edit knew only from its durable record, for example because it is
   attached to another node, got the change only when it next fetched its configuration. A deregistered

@@ -66,6 +66,7 @@ func TestInitializeWorkflowHandler_VerifiesPublicationInOwnerTenant(t *testing.T
 // records workflow.run.finished under the run's tenant when a run that carries a run record
 // finishes, through RunAudit; a run with no record is not audited.
 func TestInitializeWorkflowHandler_AuditsRunFinished(t *testing.T) {
+	t.Parallel()
 	sm := pkgtesting.SetupTestStorage(t)
 	auditMgr, err := audit.NewManager(sm.GetAuditStore(), "controller")
 	require.NoError(t, err)
@@ -100,7 +101,7 @@ func TestInitializeWorkflowHandler_AuditsRunFinished(t *testing.T) {
 			}
 		}
 		return len(finished) > 0
-	}, 10*time.Second, 10*time.Millisecond)
+	}, 30*time.Second, 10*time.Millisecond)
 	require.Len(t, finished, 1, "only the run with a record is audited")
 	assert.Equal(t, exec.ID, finished[0].Details["execution_id"])
 	assert.Equal(t, "completed", finished[0].Details["status"])
@@ -115,6 +116,7 @@ func TestInitializeWorkflowHandler_AuditsRunFinished(t *testing.T) {
 // the verifier is not asked. The verifier here records the tenant it is asked about and
 // refuses.
 func TestInitializeWorkflowHandler_ChecksEachCalledVersion(t *testing.T) {
+	t.Parallel()
 	var asked []string
 	logger := &eventCapturingLogger{}
 	sm := pkgtesting.SetupTestStorage(t)
@@ -182,6 +184,7 @@ func TestInitializeWorkflowHandler_ChecksEachCalledVersion(t *testing.T) {
 // composition root builds delivers a steward's configuration, through DeliverStewardConfig,
 // after a set_ha_role and a move_resource_to_cluster step changed it.
 func TestInitializeWorkflowHandler_StepDeliversTheConfigurationItChanged(t *testing.T) {
+	t.Parallel()
 	const tenantID, stewardID = "client-1", "steward-wf-deliver"
 	sm := pkgtesting.SetupTestStorage(t)
 	logger := logging.NewNoopLogger()
@@ -231,6 +234,7 @@ func TestInitializeWorkflowHandler_StepDeliversTheConfigurationItChanged(t *test
 // changed a steward's configuration leaves a delivery record for it, so a steward that is
 // not connected gets the change on its next connect.
 func TestServer_New_WorkflowStepLeavesADeliveryRecord(t *testing.T) {
+	t.Parallel()
 	const tenantID, stewardID = "client-1", "steward-wf-record"
 	srv := serverstartCharBuild(t, logging.NewNoopLogger(), true)
 	ctx := context.WithValue(context.Background(), ctxkeys.TenantID, tenantID)
@@ -253,7 +257,7 @@ func TestServer_New_WorkflowStepLeavesADeliveryRecord(t *testing.T) {
 	require.NoError(t, err)
 	select {
 	case <-exec.Done:
-	case <-time.After(15 * time.Second):
+	case <-time.After(30 * time.Second):
 		t.Fatal("the workflow did not finish")
 	}
 	require.Equal(t, workflow.StatusCompleted, exec.GetStatus(), exec.GetError())

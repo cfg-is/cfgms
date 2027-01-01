@@ -298,6 +298,11 @@ var errSetupCalledVersionNotVerified = setupForbidden(trigger.FireReasonVersionN
 var errSetupCalledVersionsUnavailable = trigger.NewSetupError(trigger.ErrSetupCheckUnavailable, trigger.FireReasonAuthorizationUnavailable,
 	"the workflows the pinned version calls could not be read; try again shortly")
 
+// errSetupPinnedVersionUnavailable is errSetupCalledVersionsUnavailable for the pinned
+// version itself (errPinnedVersionUnreadable).
+var errSetupPinnedVersionUnavailable = trigger.NewSetupError(trigger.ErrSetupCheckUnavailable, trigger.FireReasonAuthorizationUnavailable,
+	"the pinned workflow version could not be read; try again shortly")
+
 // withPublication is a copy of the set-up refusal err that carries state (why the pinned
 // version does not verify and which called workflows to publish first) and says it after
 // its own message. The trigger's set-up acts in the tenant that holds the pinned version,
@@ -405,6 +410,10 @@ func (a *triggerSetupAuthorizer) loadPinnedVersion(ctx context.Context, t *trigg
 		return nil, "", withPublication(errSetupCallsOtherWorkflows, a.s.pinnedPublicationState(ctx, t, a.s.publicationLookup()))
 	case errors.Is(err, errPinnedVersionNotVerified):
 		return nil, "", setupForbidden("version_not_published", "the pinned workflow version is not published")
+	case errors.Is(err, errPinnedVersionUnreadable):
+		a.s.logger.Error("Trigger set-up: the pinned workflow version could not be checked",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return nil, "", errSetupPinnedVersionUnavailable
 	case err != nil:
 		return nil, "", trigger.NewSetupError(trigger.ErrSetupInvalid, "version_not_found", "the pinned workflow version was not found")
 	}
@@ -542,10 +551,11 @@ func (s *Server) installTriggerSetup(h *WorkflowHandler) {
 		return
 	}
 	if h.triggerAPI != nil {
-		// Each enabled trigger in the list and get shows its pinned version's publication
-		// state, other than a script's one-step workflow or a pinned version that cannot be
-		// read, and called workflows are named only to a caller that may read them.
-		h.triggerAPI.SetPinnedPublication(s.pinnedPublicationFor)
+		// Each enabled trigger in the list and get says when its pinned version is missing,
+		// and else shows that version's publication state, other than for a script's one-step
+		// workflow or a pinned version that cannot be read. Called workflows are named only to
+		// a caller that may read them.
+		h.triggerAPI.SetPinnedVersion(s.pinnedVersionFor)
 		h.triggerAPI.SetNamesWorkflows(s.triggerNamesWorkflows)
 	}
 	if inst, ok := h.triggerManager.(triggerSetupInstaller); ok {

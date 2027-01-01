@@ -8,8 +8,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // unexportedField returns the unexported field name of the struct v points to.
@@ -29,7 +27,7 @@ func unexportedField(t *testing.T, v reflect.Value, name string) reflect.Value {
 // ends locked_run_unsigned.
 func TestServer_New_WiresTheLockedRunManifestLookup(t *testing.T) {
 	t.Parallel()
-	srv := servernewCharNewServer(t, approverWiringConfig(t), logging.NewNoopLogger())
+	srv, _ := sharedServer(t, transportShape)
 	require.NotNil(t, srv.workflowEngine, "the workflow engine must be wired")
 
 	executor := unexportedField(t, reflect.ValueOf(srv.workflowEngine), "scriptExecutor")
@@ -44,7 +42,7 @@ func TestServer_New_WiresTheLockedRunManifestLookup(t *testing.T) {
 // run now; without a verifier such a run is answered 503.
 func TestServer_New_WiresTheRunSignatureVerifier(t *testing.T) {
 	t.Parallel()
-	srv := servernewCharNewServer(t, approverWiringConfig(t), logging.NewNoopLogger())
+	srv, _ := sharedServer(t, transportShape)
 	require.NotNil(t, srv.httpServer)
 
 	handler := unexportedField(t, reflect.ValueOf(srv.httpServer), "workflowHandler")

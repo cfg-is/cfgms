@@ -7,9 +7,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/cfgis/cfgms/features/controller/config"
-	"github.com/cfgis/cfgms/pkg/logging"
 )
 
 // TestServer_New_WiresTagAndRoleConfigStoresIntoAPIServer is the regression guard
@@ -23,39 +20,7 @@ import (
 // REST handlers actually read from.
 func TestServer_New_WiresTagAndRoleConfigStoresIntoAPIServer(t *testing.T) {
 	t.Parallel()
-	logger := logging.NewNoopLogger()
-
-	tempDir := t.TempDir()
-	// cert.NewManager with StoragePath=tempDir stores the CA at tempDir/ca/;
-	// CAPath is tempDir+"/ca" so loadExistingCertificateManager derives StoragePath=tempDir.
-	caDir := tempDir + "/ca"
-	PreInitControllerForTest(t, tempDir, caDir)
-
-	cfg := &config.Config{
-		ListenAddr: "127.0.0.1:0",
-		Certificate: &config.CertificateConfig{
-			EnableCertManagement: true,
-			CAPath:               caDir,
-			Server: &config.ServerCertificateConfig{
-				CommonName:   "store-wiring-controller",
-				Organization: "Store Wiring Test",
-			},
-		},
-		Transport: &config.TransportConfig{
-			ListenAddr:     "127.0.0.1:0",
-			UseCertManager: true,
-			MaxConnections: 10,
-		},
-		// createTestStorageConfig sets SQLitePath, which initializeTagStore
-		// requires — without it the tag store is deliberately nil and this test
-		// would not distinguish "unconfigured" from "unwired".
-		Storage: createTestStorageConfig(t, tempDir, "store-wiring"),
-	}
-
-	srv, err := New(cfg, logger)
-	require.NoError(t, err)
-	require.NotNil(t, srv)
-	t.Cleanup(func() { _ = srv.Stop() })
+	srv, _ := sharedServer(t, transportShape)
 
 	require.NotNil(t, srv.httpServer, "API server must be initialized")
 
