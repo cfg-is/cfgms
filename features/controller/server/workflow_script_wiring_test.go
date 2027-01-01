@@ -49,7 +49,7 @@ func TestServer_New_WiresWorkflowScriptExecutor(t *testing.T) {
 		Storage: createTestStorageConfig(t, tempDir, "workflow-script-wiring"),
 	}
 
-	srv, err := New(cfg, logger)
+	srv, err := newOnSeededDatabases(t, cfg, logger)
 	require.NoError(t, err)
 	require.NotNil(t, srv)
 	t.Cleanup(func() { assert.NoError(t, srv.Stop()) })

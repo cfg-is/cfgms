@@ -128,6 +128,7 @@ func saveReportsTestTemplate(t *testing.T, ctx context.Context, mgr reportinterf
 }
 
 func TestInitializeReportsHandler_NilEntityGraphReturnsNothing(t *testing.T) {
+	t.Parallel()
 	f := newReportsWiringFixture(t)
 	h, dp, mgr, builder := initializeReportsHandler(nil, f.ctrl, f.sm.GetTenantStore().IsTenantAncestor, nil, f.sm.GetReportTemplateStore(), f.sm.GetTenantStore().GetTenantPath, reportsTestRoot, logging.NewNoopLogger())
 	assert.Nil(t, h)

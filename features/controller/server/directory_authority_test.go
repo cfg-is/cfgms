@@ -111,6 +111,7 @@ func (f *dirFixture) visibleTo(t *testing.T, tenant, subject string) bool {
 }
 
 func TestVerifier_SameTenantPeerWithoutDomainResource_Denied(t *testing.T) {
+	t.Parallel()
 	f := newDirFixture(t)
 	f.declare(t, "tenant-a", "dc-a", "corp.example.com")
 	auth := f.srv.directoryAuthorityVerifier()
@@ -132,6 +133,7 @@ func TestVerifier_SameTenantPeerWithoutDomainResource_Denied(t *testing.T) {
 }
 
 func TestDomainRelease_RetractsEntitiesAndAllowsNewOwner(t *testing.T) {
+	t.Parallel()
 	f := newDirFixture(t)
 	w, err := f.srv.buildDNAEntityGraphWriter() // also wires the release handler
 	require.NoError(t, err)

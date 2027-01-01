@@ -227,6 +227,8 @@ Use the `?q=` selector parameter to narrow further (e.g. `?q=root/msp-a/all` or 
 
 **Steward reads by ID need a crossing.** For a root session subject to the boundary, every `GET` under `/api/v1/stewards/{id}` — the steward, `/dna`, `/logs`, `/modules`, `/config`, `/config/effective`, `/connection`, `/tags`, `/compliance`, `/compliance/report`, `/reboot-window` and `/pending-deliveries` — on a steward owned by a tenant below root returns the `401` tenant-crossing challenge (see [Tenant Scope](#tenant-scope)) instead of data, whether the steward is attached to this node or served from the durable record. With an active crossing on the owning MSP or on that client, the request succeeds as for any other caller. A steward unknown to the controller is `404` for every caller on each of these routes except `/config` and `/config/effective`, which authorize such an ID against the caller's own tenant. On all of them a tenant-scoped caller still receives `404` for a steward outside its subtree. `/pending-deliveries` lists only the records whose owning tenant the caller can read, so a tenant-scoped caller is not shown a pending push made by a tenant above its own. The same rule applies to `GET /api/v1/compliance/summary`, `GET /api/v1/stewards/refresh/pending`, `POST /api/v1/fleet/resolve` and the live telemetry stream `GET /api/v1/telemetry/ws/{id}`: client-tenant rows are omitted from the lists, and the stream is refused with the challenge, until a crossing is active.
 
+**Steward tags in a cluster.** The nodes of a cluster share the tags, so `GET`, `POST` and `DELETE /api/v1/stewards/{id}/tags` answer a caller that passes the access check with `500 INTERNAL_ERROR` when the node has an entry for the steward and the steward's recorded tenant cannot be read, or is another one when it is read again after the access check. No tag is shown or changed then. A single-node controller uses the tenant of its own entry when the recorded one cannot be read.
+
 <a id="steward-status"></a>**`status` and `lost`.** A steward that is `lost` in its durable record and has had no contact with the answering controller node since is `lost` in every list, detail, count and selector: this list with and without `?q=`, `GET /api/v1/stewards/{id}`, the `unreachable` count of `GET /api/v1/fleet/health` and every other route that shows a steward's fleet status. This includes the node the steward was last connected to. Two times decide it, both controller times: the time the record became `lost`, and the time this node last received a registration, connection or heartbeat from the steward. `last_seen` is not one of them; for a steward this node served it can be the send time on the steward's clock. A steward whose record another node marked `lost` does not show `lost` here while its last contact with this node is later than that and no older than 60 seconds. A record becomes `lost` when its last heartbeat or connection, received by any controller node, is more than 60 seconds old. The node that last served the steward checks this when it stops hearing from it, and one node of the controller checks all active stewards every 30 seconds, starting 6 minutes after that node started. So a steward that goes silent while its controller node is down becomes `lost` too, and one that moves to another node within 60 seconds stays `active`. See [who writes `lost`](../architecture/controller-operating-model.md#who-writes-lost).
 
 **`last_seen`** is the steward's last heartbeat or authenticated connection, in the list, in the detail and in every other route that returns it from the fleet. A controller node that has not heard from the steward for 60 seconds shows the last heartbeat in the durable record when that is later than its own; the record can be 30 seconds plus one heartbeat interval old while the steward keeps heartbeating. A change of status, such as becoming `lost`, does not move it. A steward that has never sent a heartbeat shows the time it registered, connected or stored its DNA.
@@ -522,6 +524,11 @@ configuration that lacks a layer, in these cases:
 During the upgrade of a cluster to the revision that shares the steward tags, a
 role config that selects by a tag can be missing from the answer; see
 [Steward tags during the rollout](../operations/rolling-cluster-upgrade.md#steward-tags-during-the-rollout).
+
+A steward that is in the live registry of the node but not connected to it, for
+example one that the node loaded at its start, gets its role configs and cluster
+policies by the stored DNA too. The answer is `500 INTERNAL_ERROR` when that DNA
+cannot be read.
 
 A steward ID that the controller has no record of is answered
 `400 CONFIG_ERROR`.
@@ -1486,7 +1493,12 @@ came. For stored facts it is the time of the DNA collection that gave the facts,
 
 #### POST /api/v1/query/raw
 
-**Required permission:** `osquery:execute` (strong assurance with a presence tap)
+**Required permission:** `osquery:execute`  
+**Assurance:** Strong session and a presence tap: a fresh `X-Presence-Token` for each
+request
+
+**Presence:** as for [`POST /api/v1/accounts`](#post-apiv1accounts), with
+`permission="osquery:execute"` in the challenge.
 
 ```json
 {"sql": "SELECT name, version FROM os_version", "selector": "all"}
@@ -3604,6 +3616,8 @@ request
 **Request Body:** `name`, `selector` and `fragment` (a partial steward configuration).
 
 `selector` uses the [selector syntax](../administration/cli-selectors.md) without a tenant path: a role applies to stewards of its own tenant only. A selector that carries a tenant path, the role's own tenant included, is refused with `400` and code `INVALID_SELECTOR`. The message is the same whichever tenant the path names, and nothing is stored. A selector that does not parse, for example because it gives [a term that takes one value](../administration/cli-selectors.md#grammar) more than once, is refused with the same code and the parse error, and nothing is stored.
+
+**Delivery:** a create, a replace and a `DELETE /api/v1/roles/{name}` record and send a `sync_config` delivery for each steward of the role's tenant that matches the new, the replaced or the deleted selector, whichever controller node the steward is attached to. The request does not wait for the sends. A deregistered or revoked steward gets none. A steward for which the node cannot evaluate a selector, for example because its stored DNA cannot be read, and that matches no other selector of the edit, gets none either: the node logs a WARN, and the steward gets the change at a later scheduled configuration check, when its configuration can be resolved. The delivery follows the rules of a [configuration update](#config-delivery-status): one that cannot be sent stays `pending` and is sent when the steward connects again. A failed delivery never fails the request.
 
 ### Rollback Management
 

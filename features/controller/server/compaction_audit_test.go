@@ -5,7 +5,6 @@ package server
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -40,7 +39,7 @@ func compactionEntries(t *testing.T, manager *audit.Manager) map[string]*busines
 // A started controller compacts a database file that is due and records the start and the
 // end in its audit trail.
 func TestServer_CompactionIsAudited(t *testing.T) {
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", filepath.Join(t.TempDir(), "secrets"))
+	t.Parallel()
 	cfg := relayWiringConfig(t)
 	storageManager, err := interfaces.CreateOSSStorageManager(cfg.Storage.FlatfileRoot, cfg.Storage.SQLitePath)
 	require.NoError(t, err)
