@@ -576,7 +576,12 @@ describe('QueryView greater and less', () => {
         name: 'os',
         description: 'Operating system.',
         source: 'stored',
-        columns: [column('name'), column('version', 'version'), column('cores', 'number')],
+        columns: [
+          column('name'),
+          column('version', 'version'),
+          column('kernel_version', 'release'),
+          column('cores', 'number'),
+        ],
       },
       { name: 'uptime', description: 'Time since start.', source: 'live', columns: [column('version')] },
     ],
@@ -628,6 +633,9 @@ describe('QueryView greater and less', () => {
     set('Filter 1 column', 'version')
     expect(screen.queryByText(hint)).toBeNull()
     set('Filter 1 operator', 'greater')
+    expect(screen.getByLabelText('Filter 1 value')).toHaveAccessibleDescription(hint)
+    set('Filter 1 column', 'kernel_version')
+    expect(screen.getByLabelText('Filter 1 operator')).toHaveValue('greater')
     expect(screen.getByLabelText('Filter 1 value')).toHaveAccessibleDescription(hint)
     set('Filter 1 column', 'cores')
     expect(screen.queryByText(hint)).toBeNull()

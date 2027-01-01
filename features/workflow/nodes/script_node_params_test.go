@@ -299,26 +299,40 @@ func TestScriptNode_QueuedStepBindingLookupErrorQueuesNothing(t *testing.T) {
 	assert.Empty(t, f.monitor.ListExecutions(""), "a refused step starts no execution")
 }
 
-// Issue #7477: a DNA-bound parameter of a device whose stored DNA cannot be read refuses
-// the step, although the parameter has a default.
-func TestScriptNode_DNABoundParameterOfADeviceWithUnreadDNAQueuesNothing(t *testing.T) {
-	f := newRestrictedFixture(t)
-	param := siteParam(false)
-	param.Default = "default-site"
-	f.put(t, rsRunTenant, "inventory", "echo ok\n", param)
-	cfg := &ScriptStepConfig{ScriptID: "inventory", ScriptVersion: "1.0.0", DeviceFilter: &fleet.Filter{Status: "online"}}
-	n := NewScriptNode("collect", "collect", cfg, f.repo, f.monitor)
-	n.SetExecutionQueue(f.queue)
-	n.SetFleetQuery(fleet.NewMemoryQuery(&testStewardProvider{stewards: []fleet.StewardData{
-		{ID: paramDeviceA, TenantID: rsRunTenant, Status: "online", LastHeartbeat: time.Now(), DNAAttributes: map[string]string{paramDNAKey: "site-a"}},
-		{ID: paramDeviceB, TenantID: rsRunTenant, Status: "online", LastHeartbeat: time.Now(), DNAUnread: true},
-	}}))
-	n.SetTenantID(rsRunTenant)
+// Issue #7477: a parameter whose DNA source cannot be read for one device, its stored DNA or
+// its tags, refuses the step, although the parameter has a default.
+func TestScriptNode_ParameterFromUnreadDNAOrTagsQueuesNothing(t *testing.T) {
+	tagsBinding := func(context.Context, string, string) (map[string]string, error) {
+		return map[string]string{"site": "tags"}, nil
+	}
+	for name, tc := range map[string]struct {
+		dnaPath  string
+		bindings ParamBindingLookup
+		device   fleet.StewardData
+		source   string
+	}{
+		"stored DNA":                {paramDNAKey, nil, fleet.StewardData{DNAUnread: true}, "DNA"},
+		"tags by dna_path":          {"tags", nil, fleet.StewardData{TagsUnread: true, DNAAttributes: map[string]string{"tags": "from-dna"}}, "tags"},
+		"tags by admin DNA binding": {"", tagsBinding, fleet.StewardData{TagsUnread: true}, "tags"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newRestrictedFixture(t)
+			param := script.ScriptParameter{Name: "site", Type: "string", DNAPath: tc.dnaPath, Default: "default-site"}
+			n := queuedParamNode(t, f, tc.bindings, nil, param)
+			tc.device.ID, tc.device.TenantID, tc.device.Status, tc.device.LastHeartbeat = paramDeviceB, rsRunTenant, "online", time.Now()
+			n.SetFleetQuery(fleet.NewMemoryQuery(&testStewardProvider{stewards: []fleet.StewardData{
+				{ID: paramDeviceA, TenantID: rsRunTenant, Status: "online", LastHeartbeat: time.Now(),
+					DNAAttributes: map[string]string{paramDNAKey: "site-a", "tags": "site-a"}},
+				tc.device,
+			}}))
 
-	out, err := n.Execute(context.Background(), workflow.NodeInput{})
+			out, err := n.Execute(context.Background(), workflow.NodeInput{})
 
-	require.Error(t, err)
-	assert.False(t, out.Success)
-	assert.Contains(t, out.Error, "cannot be read")
-	assert.Zero(t, f.queued(), "a refused step leaves nothing queued")
+			require.Error(t, err)
+			assert.False(t, out.Success)
+			assert.Contains(t, out.Error, tc.source+" of the device, which cannot be read")
+			assert.Zero(t, f.queued(), "a refused step leaves nothing queued")
+			assert.Empty(t, f.monitor.ListExecutions(""), "a refused step starts no execution")
+		})
+	}
 }

@@ -757,6 +757,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the steward does not match, but matches every term that is not on tags, the response names it in the
   header `X-Stewards-Undecided-Tags`, `cfg` prints a warning, the web UI shows a notice, a workflow
   script step lists it in `undecided_devices`, and the answer to a question of a run has a note.
+  A script step with a parameter that takes its value from the DNA path `tags` is refused when one of
+  its devices has unread tags, and nothing is queued, unless the run gives the value. It does not run
+  with the default of the parameter or with the tags of the DNA alone.
 - A role edit sends the config sync to the matching stewards of every controller node (Issue #7477).
   A steward that the node of the edit knew only from its durable record, for example because it is
   attached to another node, got the change only when it next fetched its configuration. A deregistered
@@ -995,7 +998,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `greater` and `less` in a question about the fleet compare versions part by part (Epic #6542): 1.10
   is greater than 1.9, and 159.0.4402.78 is less than 160. They take only columns of numbers or
   versions. The answer, `cfg query` and the web page say for each device how many rows could not be
-  compared, for example a package version with letters.
+  compared, for example a package version with letters. In the kind `os` they also compare a version
+  with more text after its numbers, when the numbers decide: `13 (trixie)` is greater than `12`, and the
+  kernel `6.1.0-18-amd64` is less than `6.6`. A Windows version without the update revision, such as
+  `10.0.26200`, is not compared with a revision of the same build.
 - The tabs of the Accounts page of the web console look like the tabs of the other pages and mark
   the active one, and the left and right arrow keys go to the tab beside it (Epic #6542).
 - While the DNA of one steward is written to the durable store, a controller node goes on recording

@@ -40,6 +40,9 @@ const (
 	OrderNumber ColumnOrder = "number"
 	// OrderVersion compares two versions part by part (versions.go).
 	OrderVersion ColumnOrder = "version"
+	// OrderRelease is OrderVersion for versions that can have text after them (versions.go).
+	// Only a stored column has it: conditionSQL does not know it.
+	OrderRelease ColumnOrder = "release"
 )
 
 // columnOrders holds the columns with an order, by the name they have in every kind. A
@@ -55,9 +58,10 @@ var columnOrders = func() map[string]ColumnOrder {
 	} {
 		orders[name] = OrderNumber
 	}
-	for _, name := range []string{"version", "kernel_version", "build", "bios_version"} {
+	for _, name := range []string{"version", "build", "bios_version"} {
 		orders[name] = OrderVersion
 	}
+	orders["kernel_version"] = OrderRelease
 	return orders
 }()
 
@@ -239,7 +243,7 @@ var factKinds = slices.Concat(storedFactKinds, hardwareFactKinds, networkFactKin
 	softwareFactKinds, activityFactKinds, securityFactKinds)
 
 var storedFactKinds = []FactKind{
-	stored("os", "Operating system of the device (fragment host:os).", columns(
+	stored("os", "Operating system of the device (fragment host:os).", ordered("version", OrderRelease, columns(
 		"os", "operating system family",
 		"name", "operating system name",
 		"version", "operating system version",
@@ -247,7 +251,7 @@ var storedFactKinds = []FactKind{
 		"build", "operating system build",
 		"hostname", "observed hostname",
 		"domain_name", "directory domain the device is joined to",
-	)),
+	))),
 	stored("hardware", "System, board and firmware identity (fragment host:bios).", columns(
 		"manufacturer", "system manufacturer",
 		"model", "system model",

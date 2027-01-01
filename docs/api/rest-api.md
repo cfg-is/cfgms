@@ -184,6 +184,11 @@ What follows from unread DNA when a steward is targeted anyway, for example by i
   whose ring cannot be read when its latest upgrade to the version failed: as failed, or as
   on-version when it reports that version now. They leave any other such steward out.
 
+What follows from unread tags when a steward is targeted anyway: a library script with a
+parameter whose value depends on the DNA path `tags` is also refused for all devices of the
+step, and nothing is queued, unless the run gives a value for that parameter. See
+[Library script parameters](../modules/script-module.md#library-script-parameters).
+
 ## Endpoints
 
 This is an integration/behavior guide, not a second exhaustive schema catalog.
@@ -1471,8 +1476,8 @@ name there in a raw query.
  "timestamp": "2026-12-30T14:03:05Z"}
 ```
 
-`platforms` of a kind is present for a live and a mixed kind. `order` of a column is `number` or
-`version`, and is absent for a column of texts, which the operators `greater` and `less` do not take.
+`platforms` of a kind is present for a live and a mixed kind. `order` of a column is `number`,
+`version` or `release`, and is absent for a column of texts, which the operators `greater` and `less` do not take.
 
 | Kind | Source | Linux and macOS | Windows |
 |------|--------|-----------------|---------|
@@ -1519,7 +1524,7 @@ The body has at most 1 MiB and no other field. Deregistered and revoked stewards
 |----------|-------------------|
 | `equals`, `not_equals` | The column is, or is not, the value |
 | `contains`, `starts_with` | The column contains, or starts with, the value |
-| `greater`, `less` | The column has the `order` `number` and both are numbers, compared as 64-bit floating point; or the `order` `version` and both are versions, compared part by part |
+| `greater`, `less` | The column has the `order` `number` and both are numbers, compared as 64-bit floating point; or the `order` `version` or `release` and both are versions, compared part by part |
 
 Text operators ignore the case of ASCII letters only, and `%` and `_` stand for themselves. A
 number is an optional minus sign and digits with an optional decimal point between digits. A
@@ -1530,8 +1535,17 @@ A version is whole numbers with one dot between two of them. The numbers are com
 and a number that one version lacks is 0: `1.10` is greater than `1.9`, `159.0.4402.78` is less
 than `160`, and `1.0` is neither greater nor less than `1`. Each number has at most 18 digits.
 
-`greater` and `less` put no other value in an order, for example the version `1:2.30-1ubuntu4`, a
-version with letters or an empty value. Such a row is not in `rows`. When no filter leaves it out, it
+A column with the `order` `release` (`version` and `kernel_version` of the kind `os`) also takes a
+version with more text after its numbers, when the text starts with a space, `-`, `+` or `_`. The
+numbers decide from the left where both have a number and the two differ: `13 (trixie)` is greater than
+`12`, and `6.1.0-18-amd64` is less than `6.6`. Where the numbers of a value with more text end first, or the
+numbers are equal and a value has more text, the order is not known, unless the two texts are the same: `13 (trixie)` is not compared
+with `13` or `13.1`, and `5.14.0-427.el9` is not compared with `5.14.0-503`. A version of Windows that ends in the
+build, such as `10.0.26200`, does not say the update revision of the device: it is not compared with a revision of
+the same build, such as `10.0.26200.6584`.
+
+`greater` and `less` put no other value in an order, for example the package version `1:2.30-1ubuntu4` or
+`2.0rc1`, or an empty value. Such a row is not in `rows`. When no filter leaves it out, it
 counts in `not_compared` of the device, and `summary` has the sum. So a device with no rows and a
 `not_compared` above 0 can have a match. For a `partial` device the number is that of the rows that arrived.
 

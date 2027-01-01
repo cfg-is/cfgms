@@ -448,8 +448,9 @@ func (n *ScriptNode) queueStep(deviceID string, qe *script.QueuedExecution) erro
 // admin binding, then the parameter's own dna_path (both read from the device's
 // DNA attributes), then its default. A step naming no library script carries its
 // literals unchanged. A parameter that is required and has no value from any
-// source, a failed binding lookup, or a parameter with a DNA source for a device
-// whose stored DNA cannot be read, is an error: the caller queues nothing.
+// source, a failed binding lookup, or a parameter whose value depends on DNA or tags
+// of a device that cannot be read (script.ResolveDeviceParams), is an error: the
+// caller queues nothing.
 // Values are never logged.
 func (n *ScriptNode) resolveDeviceParams(ctx context.Context, vs *script.VersionedScript, devices []fleet.StewardResult) (map[string]map[string]string, error) {
 	var meta *script.ScriptMetadata
@@ -462,7 +463,8 @@ func (n *ScriptNode) resolveDeviceParams(ctx context.Context, vs *script.Version
 	}
 	out := make(map[string]map[string]string, len(devices))
 	for _, d := range devices {
-		resolved, err := script.ResolveDeviceParams(meta, bindings, n.config.Parameters, d.DNAAttributes, d.DNAUnread)
+		resolved, err := script.ResolveDeviceParams(meta, bindings, n.config.Parameters,
+			script.DeviceDNA{Attributes: d.DNAAttributes, Unread: d.DNAUnread, TagsUnread: d.TagsUnread})
 		if err != nil {
 			return nil, fmt.Errorf("device %q: %w; nothing was queued", d.ID, err)
 		}

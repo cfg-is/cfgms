@@ -1636,7 +1636,9 @@ account whose sets allow both, and only the SQL field when they allow raw querie
 `--where "<column> <operator> <value>"` is repeatable; the value may be empty and may hold spaces, but not at its start.
 The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` and `less`. The last two
 take a column of numbers or versions, and compare a version part by part: `1.10` is greater than `1.9`.
-The answer says how many rows it could not compare, for example a version with letters.
+In the kind `os` the numbers at the start decide for a version with more text: `13 (trixie)` is greater than `12`.
+The answer says how many rows it could not compare, for example a package version with letters, or
+`13 (trixie)` with `13`.
 
 To narrow in steps, save an answer with `--json` and ask only the devices that had rows:
 

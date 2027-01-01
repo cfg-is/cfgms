@@ -353,7 +353,7 @@ function KindFields({ kinds, kind, operators, filters, onKind, onFilters }: {
         <span className="fq-lbl">Filters</span>
         {filters.map((filter, i) => {
           const versionHint =
-            orderOperators.has(filter.op) && kind.orders.get(filter.column) === 'version'
+            orderOperators.has(filter.op) && ['version', 'release'].includes(kind.orders.get(filter.column) ?? '')
               ? `fq-version-hint-${i}`
               : undefined
           return (
