@@ -184,6 +184,6 @@ func TestGetConfiguration_TagReadFault_FailsClosed(t *testing.T) {
 	resp, err = svc.GetConfiguration(ctx, req)
 	require.Error(t, err, "a tag read fault fails the request")
 	assert.Nil(t, resp, "no \"no configuration\" answer on a read fault")
-	_, err = controllerSvc.StewardMatchesSelector(ctx, reg.StewardId, "tag:web")
+	_, err = controllerSvc.StewardMatchesSelector(ctx, "tenant-tag", reg.StewardId, "tag:web")
 	assert.Error(t, err, "a selector match that needs the tags fails")
 }

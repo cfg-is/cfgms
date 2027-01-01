@@ -90,9 +90,10 @@ func relayWiringStartWith(t *testing.T, cfg *config.Config, beforeStart func(*Se
 	metrics, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	cfg.MetricsListenAddr = metrics.Addr().String()
-	srv, err := New(cfg, logging.NewNoopLogger())
+	srv, err := newOnSeededDatabases(t, cfg, logging.NewNoopLogger())
 	require.NoError(t, err)
 	srv.httpServer.SetMetricsListener(metrics)
+	useOwnDataPlaneProvider(srv)
 	stopped := false
 	stop := func() {
 		if !stopped {
@@ -186,6 +187,7 @@ func relayWiringCall(t *testing.T, st *capWiringSteward, exec string, seq int, p
 // its own steward and execution id, and is then stopped; the second is started on
 // the same config and data directory for the restart and term-source checks.
 func TestRelayWiring(t *testing.T) {
+	t.Parallel()
 	cfg := relayWiringConfig(t)
 	srv, stop := relayWiringStart(t, cfg)
 	require.NotNil(t, srv.relayHandler, "a controller with a transport and a run manager builds the relay handler")

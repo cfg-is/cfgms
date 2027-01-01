@@ -51,6 +51,7 @@ const NAV_ITEMS = [
   { label: 'Billing', to: '/billing', soon: false },
   { label: 'Audit', to: '/audit', soon: false },
   { label: 'Accounts', to: '/accounts', soon: false },
+  { label: 'Query sets', to: '/query-sets', soon: false },
   { label: 'Certificates', to: '/certificates', soon: false },
   { label: 'Cluster nodes', to: '/cluster', soon: false },
   { label: 'Installer', to: '/installer', soon: false },
