@@ -17,6 +17,7 @@ import (
 	"github.com/cfgis/cfgms/pkg/session"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
+	"github.com/cfgis/cfgms/pkg/storage/interfaces/timeseries"
 )
 
 var (
@@ -195,6 +196,17 @@ type UpgradeStoreCreator interface {
 //duplication:justified pkg/storage/interfaces/provider.go -- same optional-creator interface shape as ScriptRunStoreCreator and its siblings; each store keeps its own creator so providers opt in independently
 type BatchJobStoreCreator interface {
 	CreateBatchJobStore(config map[string]interface{}) (business.BatchJobStore, error)
+}
+
+// LogStoreCreator is an optional StorageProvider extension for backends that can hold
+// the logs stewards send (ADR-003, Epic #7443). The shared database provider
+// implements it so every controller node reads the same logs; the SQLite provider
+// implements it for a single node, in a database file of its own. The config may carry
+// a timeseries.LogLimits under timeseries.LogLimitsConfigKey.
+//
+//duplication:justified pkg/storage/interfaces/provider.go -- same optional-creator interface shape as ScriptRunStoreCreator and its siblings; each store keeps its own creator so providers opt in independently
+type LogStoreCreator interface {
+	CreateLogStore(config map[string]interface{}) (timeseries.LogStore, error)
 }
 
 // StewardTagStoreCreator is an optional StorageProvider extension for backends that
@@ -810,6 +822,7 @@ func wireAllOptionalStores(w *storageWiring, sm *StorageManager, p StorageProvid
 	wireOptionalStore(w, p, &sm.nodeRegistryStore, "failed to create node registry store", cfg, NodeRegistryStoreCreator.CreateNodeRegistryStore)
 	wireOptionalStore(w, p, &sm.upgradeStore, "failed to create upgrade store", cfg, UpgradeStoreCreator.CreateUpgradeStore)
 	wireOptionalStore(w, p, &sm.batchJobStore, "failed to create batch job store", cfg, BatchJobStoreCreator.CreateBatchJobStore)
+	wireOptionalStore(w, p, &sm.logStore, "failed to create log store", cfg, LogStoreCreator.CreateLogStore)
 }
 
 func CreateAllStoresFromConfig(providerName string, config map[string]interface{}) (*StorageManager, error) {
@@ -887,6 +900,7 @@ type StorageManager struct {
 	stewardTagStore          business.StewardTagStore            // Issue #7477: shared steward tags (cluster mode)
 	upgradeStore             business.UpgradeStore               // Issue #5977: durable steward upgrade records
 	batchJobStore            business.BatchJobStore              // Issue #6568: durable rolling batch jobs
+	logStore                 timeseries.LogStore                 // Epic #7443: logs of the stewards
 	executionQueueStore      business.ExecutionQueueStore        // Issue #4528: shared execution queue (cluster mode)
 	nodeRegistryStore        business.NodeRegistryStore          // Issue #3763, ADR-031 Decision 5: post-Raft cluster membership
 	certRevocationStore      certinterfaces.RevocationStore      // Issue #3852, ADR-031: cluster-visible cert revocation list
@@ -1214,6 +1228,17 @@ func (sm *StorageManager) SetBatchJobStore(s business.BatchJobStore) {
 	sm.batchJobStore = s
 }
 
+// GetLogStore returns the store of the logs that stewards send (Epic #7443), or nil
+// when the provider does not implement LogStoreCreator.
+func (sm *StorageManager) GetLogStore() timeseries.LogStore {
+	return sm.logStore
+}
+
+// SetLogStore wires the log store after construction.
+func (sm *StorageManager) SetLogStore(s timeseries.LogStore) {
+	sm.logStore = s
+}
+
 // GetExecutionQueueStore returns the shared execution queue store (Issue
 // #4528), or nil when the provider does not implement
 // ExecutionQueueStoreCreator.
@@ -1373,6 +1398,7 @@ func (sm *StorageManager) Close() error {
 		sm.stewardTagStore,
 		sm.upgradeStore,
 		sm.batchJobStore,
+		sm.logStore,
 		sm.executionQueueStore,
 	}
 	var firstErr error
@@ -1505,8 +1531,8 @@ func wireClusterPolicyStores(w *storageWiring, sm *StorageManager, p StorageProv
 // GetTerm() run on, so a failure here must not be swallowed), routing store
 // (Issue #3764), the shared script run and execution queue stores (Issue #4528),
 // the rollout store (Issue #5976), the upgrade store (Issue #5977), the batch job
-// store (Issue #6568), the steward tag store (Issue #7477) and the node registry
-// store (Issue #3763).
+// store (Issue #6568), the steward tag store (Issue #7477), the log store (Epic #7443)
+// and the node registry store (Issue #3763).
 func wireClusterSharedStores(w *storageWiring, sm *StorageManager, p StorageProvider, cfg map[string]interface{}) {
 	//duplication:justified pkg/storage/interfaces/provider.go -- one wireOptionalStore call per optional store; the calls share a shape by design and differ only in the store field, label and creator
 	wireOptionalStore(w, p, &sm.nonceStore, clusterWiringPrefix+"nonce store", cfg, NonceStoreCreator.CreateNonceStore)
@@ -1517,6 +1543,7 @@ func wireClusterSharedStores(w *storageWiring, sm *StorageManager, p StorageProv
 	wireOptionalStore(w, p, &sm.stewardTagStore, clusterWiringPrefix+"steward tag store", cfg, StewardTagStoreCreator.CreateStewardTagStore)
 	wireOptionalStore(w, p, &sm.upgradeStore, clusterWiringPrefix+"upgrade store", cfg, UpgradeStoreCreator.CreateUpgradeStore)
 	wireOptionalStore(w, p, &sm.batchJobStore, clusterWiringPrefix+"batch job store", cfg, BatchJobStoreCreator.CreateBatchJobStore)
+	wireOptionalStore(w, p, &sm.logStore, clusterWiringPrefix+"log store", cfg, LogStoreCreator.CreateLogStore)
 	wireOptionalStore(w, p, &sm.executionQueueStore, clusterWiringPrefix+"execution queue store", cfg, ExecutionQueueStoreCreator.CreateExecutionQueueStore)
 	wireOptionalStore(w, p, &sm.nodeRegistryStore, clusterWiringPrefix+"node registry store", cfg, NodeRegistryStoreCreator.CreateNodeRegistryStore)
 }
@@ -1666,6 +1693,13 @@ func wireOSSSQLiteExtraStores(w *storageWiring, sm *StorageManager, p StoragePro
 	wireOptionalStore(w, p, &sm.nodeRegistryStore, "failed to create node registry store (sqlite)", cfg, NodeRegistryStoreCreator.CreateNodeRegistryStore)
 	wireOptionalStore(w, p, &sm.upgradeStore, "failed to create upgrade store (sqlite)", cfg, UpgradeStoreCreator.CreateUpgradeStore)
 	wireOptionalStore(w, p, &sm.batchJobStore, "failed to create batch job store (sqlite)", cfg, BatchJobStoreCreator.CreateBatchJobStore)
+	wireOSSLogStore(w, sm, p, cfg)
+}
+
+// wireOSSLogStore wires the log store (Epic #7443). It is never part of the
+// business-store bundle: it has a database file of its own.
+func wireOSSLogStore(w *storageWiring, sm *StorageManager, p StorageProvider, cfg map[string]interface{}) {
+	wireOptionalStore(w, p, &sm.logStore, "failed to create log store (sqlite)", cfg, LogStoreCreator.CreateLogStore)
 }
 
 // wireOSSBundleGapStores fills the upgrade and batch job stores when the
@@ -1742,6 +1776,7 @@ func CreateOSSStorageManager(flatfileRoot, sqliteConnStr string) (*StorageManage
 		// release and the manager's Close owns the handle.
 		appendIfCloser(&w.opened, sm.rbacStore)
 		wireOSSBundleGapStores(w, sm, sqProvider, sqliteCfg)
+		wireOSSLogStore(w, sm, sqProvider, sqliteCfg)
 		if w.err != nil {
 			return nil, w.err
 		}
