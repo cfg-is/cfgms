@@ -13,7 +13,7 @@ func init() { RegisterRoutes(registerStewardRoutes) }
 
 // registerStewardRoutes registers all routes on the /stewards subrouter.
 // Routes come from two scattered regions of the original setupRouter:
-// region 1 (core CRUD, config, connections, scripts, tags) and
+// region 1 (core CRUD, config, connections, tags) and
 // region 2 (compliance, module inventory) — both appended to the same variable.
 func registerStewardRoutes(s *Server, api *mux.Router) {
 	// Steward management endpoints (require API key authentication)
@@ -37,12 +37,6 @@ func registerStewardRoutes(s *Server, api *mux.Router) {
 	// Connection monitoring endpoints (Issue #2367)
 	stewards.Handle("/connections/all", s.requirePermission("steward", "read")(http.HandlerFunc(s.handleListAllConnections))).Methods("GET")
 	stewards.Handle("/{id}/connection", s.requirePermission("steward", "read")(http.HandlerFunc(s.handleGetStewardConnection))).Methods("GET")
-
-	// Script management endpoints
-	stewards.Handle("/{id}/scripts/executions", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleGetScriptExecutions))).Methods("GET")
-	stewards.Handle("/{id}/scripts/executions/{execution_id}", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleGetScriptExecution))).Methods("GET")
-	stewards.Handle("/{id}/scripts/metrics", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleGetScriptMetrics))).Methods("GET")
-	stewards.Handle("/{id}/scripts/status", s.requirePermission("steward", "read-scripts")(http.HandlerFunc(s.handleGetScriptStatus))).Methods("GET")
 
 	// Steward tag management endpoints (Issue #2545)
 	stewards.Handle("/{id}/tags", s.requirePermission("steward", "tag:read")(http.HandlerFunc(s.handleListStewardTags))).Methods("GET")

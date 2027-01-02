@@ -41,8 +41,10 @@
 //	  - name: example-directory
 //	    module: directory
 //	    config:
+//	      type: directory
+//	      allowed_base_path: /opt
 //	      path: /opt/example
-//	      permissions: 755
+//	      permissions: 0755
 //
 // #nosec G304 - Steward configuration system requires file access for loading config files
 package config
@@ -55,6 +57,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -174,7 +177,8 @@ func expandEnvWithDefaults(content string) string {
 // the complete configuration before returning.
 //
 // Returns the loaded and validated configuration, or an error if no configuration
-// is found, parsing fails, or validation fails.
+// is found, parsing fails, or validation fails. The error is ErrNoConfiguration
+// only when every candidate is certainly absent.
 func LoadConfiguration(configPath string) (StewardConfig, error) {
 	var config StewardConfig
 
@@ -186,14 +190,61 @@ func LoadConfiguration(configPath string) (StewardConfig, error) {
 	// Search for configuration file in priority order
 	searchPaths := getConfigSearchPaths()
 
+	var unreachable error
 	for _, path := range searchPaths {
-		if _, err := os.Stat(path); err == nil {
+		found, err := findCandidate(path)
+		if found {
+			if unreachable != nil {
+				logging.ForModule("steward-config").Warn("a higher-priority steward configuration file cannot be reached; settings in it have no effect",
+					"loaded_path", logging.SanitizeLogValue(path),
+					"error", logging.SanitizeLogValue(unreachable.Error()))
+			}
 			warnShadowedConfigs(searchPaths, path)
 			return loadAndRecord(path)
 		}
+		if unreachable == nil {
+			unreachable = err
+		}
+	}
+	if unreachable != nil {
+		return config, unreachable
 	}
 
 	return config, fmt.Errorf("%w in search paths", ErrNoConfiguration)
+}
+
+// findCandidate reports whether the configuration file path can be read from.
+// The error is nil only when the file is certainly absent. A file that may exist
+// but cannot be reached (a link whose target is missing, a directory that may
+// not be searched, a drive that is offline) is an error: a caller that applies
+// defaults when there is no file must not apply them over settings it could not
+// read.
+func findCandidate(path string) (bool, error) {
+	_, err := os.Stat(path)
+	if err == nil {
+		return true, nil
+	}
+	absent := func(err error) bool {
+		return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
+	}
+	if !absent(err) {
+		return false, fmt.Errorf("configuration file cannot be reached: %w", err)
+	}
+
+	// Stat follows links, so its not-exist error does not prove absence. The file
+	// is absent when the nearest existing entry above it is itself reachable.
+	for entry := path; ; entry = filepath.Dir(entry) {
+		_, lerr := os.Lstat(entry)
+		if lerr == nil {
+			if _, terr := os.Stat(entry); entry != path && terr == nil {
+				return false, nil
+			}
+			return false, fmt.Errorf("configuration file cannot be reached: %s does not lead to an existing target: %w", entry, err)
+		}
+		if !absent(lerr) || filepath.Dir(entry) == entry {
+			return false, fmt.Errorf("configuration file cannot be reached: %w", lerr)
+		}
+	}
 }
 
 // loadAndRecord loads path and records it with the boot-config write guard, so
@@ -203,24 +254,29 @@ func loadAndRecord(path string) (StewardConfig, error) {
 	if _, err := os.Stat(path); err == nil {
 		security.SetLoadedBootConfigPath(path)
 	}
-	return loadFromPath(path)
+	config, dropped, err := loadFromPath(path)
+	recordDroppedKeys(path, dropped)
+	return config, err
 }
 
-// loadFromPath loads configuration from a specific file path
-func loadFromPath(configPath string) (StewardConfig, error) {
+// loadFromPath loads configuration from a specific file path. It also returns
+// the retired keys it ignored, which are nil when loading fails.
+func loadFromPath(configPath string) (StewardConfig, []string, error) {
 	var config StewardConfig
 
 	data, err := os.ReadFile(configPath)
 	if err != nil {
-		return config, fmt.Errorf("failed to read configuration file: %w", err)
+		return config, nil, fmt.Errorf("failed to read configuration file: %w", err)
 	}
 
-	content := string(data)
+	var local localConfig
+	content, blanked := blankRetiredReferences(string(data))
+	local.blanked = blanked
 
 	// Validate that all referenced env vars (without defaults) are set
 	// This provides fail-safe behavior for missing env vars
 	if err := validateEnvVars(content); err != nil {
-		return config, fmt.Errorf("configuration validation failed: %w", err)
+		return config, nil, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
 	// Expand environment variables in the configuration content
@@ -229,14 +285,15 @@ func loadFromPath(configPath string) (StewardConfig, error) {
 
 	dec := yaml.NewDecoder(strings.NewReader(expandedData))
 	dec.KnownFields(true)
-	if err := dec.Decode(&config); err != nil {
+	if err := dec.Decode(&local); err != nil {
 		// An empty (or whitespace-only) configuration file yields io.EOF from the
 		// streaming decoder. Treat it as an empty config: defaults are applied below
 		// and ID falls back to the hostname.
 		if !errors.Is(err, io.EOF) {
-			return config, fmt.Errorf("failed to parse configuration: %w", err)
+			return config, nil, fmt.Errorf("failed to parse configuration: %w", err)
 		}
 	}
+	config = local.config
 
 	// Security invariant: DriftMode must come from controller-delivered cfg only.
 	// Clear any local-file value so a tampered hostname.cfg cannot flip a
@@ -253,10 +310,10 @@ func loadFromPath(configPath string) (StewardConfig, error) {
 
 	// Validate configuration
 	if err := ValidateConfiguration(config); err != nil {
-		return config, fmt.Errorf("configuration validation failed: %w", err)
+		return config, nil, fmt.Errorf("configuration validation failed: %w", err)
 	}
 
-	return config, nil
+	return config, local.dropped, nil
 }
 
 // getConfigSearchPaths returns the prioritized list of configuration search
@@ -292,6 +349,14 @@ func warnShadowedConfigs(searchPaths []string, loaded string) []string {
 		}
 	}
 	return shadowed
+}
+
+// DefaultConfiguration returns the configuration of a steward that has no
+// configuration file: every default an empty file would get.
+func DefaultConfiguration() StewardConfig {
+	var config StewardConfig
+	applyDefaults(&config)
+	return config
 }
 
 // applyDefaults sets default values for configuration fields
@@ -336,11 +401,6 @@ func applyDefaults(config *StewardConfig) {
 	// Default poll timeout for manual-review registration: 24h (Issue #1899).
 	if config.Steward.RegistrationPollTimeout == 0 {
 		config.Steward.RegistrationPollTimeout = 24 * time.Hour
-	}
-
-	// Default DNA refresh interval: 30m (Issue #1915).
-	if config.Steward.DNARefreshInterval == "" {
-		config.Steward.DNARefreshInterval = "30m"
 	}
 }
 

@@ -46,6 +46,18 @@ type clusterMembership interface {
 	MemberClusters(stewardID string) []string
 }
 
+// checkedClusterMembership is optionally implemented by a clusterMembership
+// that can tell a steward with no cluster membership from one whose membership
+// could not be read. The resolver prefers it: a membership read failure fails
+// the resolution instead of resolving without the cluster layer, which could
+// serve a steward less configuration, or none, because of a storage fault.
+type checkedClusterMembership interface {
+	// MemberClustersChecked returns the sorted cluster names that stewardID
+	// belongs to (nil when it has no cluster membership), or an error when the
+	// membership could not be read.
+	MemberClustersChecked(ctx context.Context, stewardID string) ([]string, error)
+}
+
 // RoleFragment pairs a role's name with its StewardConfig fragment for merge ordering.
 // Returned by roleConfigProvider.MatchingRoleFragments, sorted alphabetically by Name
 // so that multiple matching roles produce a deterministic merge order.
@@ -266,34 +278,8 @@ func (ir *InheritanceResolver) ResolveConfiguration(ctx context.Context, tenantI
 	}
 
 	// Apply cluster-policies after tenant hierarchy and before device config.
-	// Cluster membership is a device-level concept: the config key uses tenantID
-	// (the device's own tenant), not any ancestor tenantID from the loop above.
-	// A registry hiccup must not fail resolution — log and treat as no membership.
-	if ir.clusterRegistry != nil {
-		clusterNames := ir.clusterRegistry.MemberClusters(stewardID)
-		for _, clusterName := range clusterNames {
-			if err := ir.applyClusterConfiguration(ctx, effective, tenantID, clusterName); err != nil {
-				// A storage read failure fails closed: continuing would silently drop policies.
-				var readErr *clusterReadError
-				if errors.As(err, &readErr) {
-					return nil, fmt.Errorf("failed to resolve cluster-policies for steward: %w", err)
-				}
-				// Non-fatal: parse failure for one cluster must not block others.
-				// Missing cluster config is already silently skipped inside applyClusterConfiguration,
-				// so an error here signals a corrupt document that must be surfaced, not swallowed.
-				stewardID = strings.ReplaceAll(stewardID, "\n", "_")
-				stewardID = strings.ReplaceAll(stewardID, "\r", "_")
-				tenantID = strings.ReplaceAll(tenantID, "\n", "_")
-				tenantID = strings.ReplaceAll(tenantID, "\r", "_")
-				clusterName = strings.ReplaceAll(clusterName, "\n", "_")
-				clusterName = strings.ReplaceAll(clusterName, "\r", "_")
-				ir.log().WarnCtx(ctx, "skipping cluster-policies config for cluster; treating as no membership",
-					"steward_id", stewardID,
-					"tenant_id", tenantID,
-					"cluster", clusterName,
-					"error", logging.SanitizeLogValue(err.Error()))
-			}
-		}
+	if err := ir.applyClusterLayer(ctx, effective, tenantID, stewardID); err != nil {
+		return nil, err
 	}
 
 	if err := ir.applyRoleLayer(ctx, effective, tenantID, stewardID); err != nil {
@@ -592,6 +578,53 @@ func (ir *InheritanceResolver) applyRoleFragment(ctx context.Context, effective 
 		Source:     fmt.Sprintf("Role (role-policies/%s)", frag.Name),
 	}
 	ir.applyConfigurationWithSource(ctx, effective, &frag.Config, inheritSrc)
+}
+
+// applyClusterLayer applies the cluster-policies of every cluster stewardID
+// belongs to. Cluster membership is a device-level concept: the config key uses
+// tenantID (the device's own tenant), not any ancestor tenantID of the
+// hierarchy. A membership that cannot be read fails resolution (see
+// checkedClusterMembership); a membership source without that check is
+// trusted as read.
+func (ir *InheritanceResolver) applyClusterLayer(ctx context.Context, effective *EffectiveConfiguration, tenantID, stewardID string) error {
+	if ir.clusterRegistry == nil {
+		return nil
+	}
+	clusterNames, err := ir.memberClusters(ctx, stewardID)
+	if err != nil {
+		ir.log().WarnCtx(ctx, "failed to read cluster membership; failing resolution",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"tenant_id", logging.SanitizeLogValue(tenantID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		return fmt.Errorf("failed to resolve cluster membership for steward: %w", err)
+	}
+	for _, clusterName := range clusterNames {
+		if err := ir.applyClusterConfiguration(ctx, effective, tenantID, clusterName); err != nil {
+			// A storage read failure fails closed: continuing would silently drop policies.
+			var readErr *clusterReadError
+			if errors.As(err, &readErr) {
+				return fmt.Errorf("failed to resolve cluster-policies for steward: %w", err)
+			}
+			// Non-fatal: parse failure for one cluster must not block others.
+			// Missing cluster config is already silently skipped inside applyClusterConfiguration,
+			// so an error here signals a corrupt document that must be surfaced, not swallowed.
+			ir.log().WarnCtx(ctx, "skipping cluster-policies config for cluster; treating as no membership",
+				"steward_id", logging.SanitizeLogValue(stewardID),
+				"tenant_id", logging.SanitizeLogValue(tenantID),
+				"cluster", logging.SanitizeLogValue(clusterName),
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
+	return nil
+}
+
+// memberClusters returns the clusters stewardID belongs to, through
+// MemberClustersChecked when the membership source implements it.
+func (ir *InheritanceResolver) memberClusters(ctx context.Context, stewardID string) ([]string, error) {
+	if checked, ok := ir.clusterRegistry.(checkedClusterMembership); ok {
+		return checked.MemberClustersChecked(ctx, stewardID)
+	}
+	return ir.clusterRegistry.MemberClusters(stewardID), nil
 }
 
 // applyRoleLayer applies role-policies after cluster-policies and before device config.

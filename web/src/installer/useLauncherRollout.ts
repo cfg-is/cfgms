@@ -3,19 +3,21 @@
 
 /*
  * useLauncherRollout (Epic #6896) — the launcher version declared for one
- * steward or one tenant path, for the Installer page.
+ * steward or one tenant (named by its tenant ID), for the Installer page.
  *
- *   GET  /api/v1/launcher-rollout?steward_id=<id>|tenant_id=<path>
+ *   GET  /api/v1/launcher-rollout?steward_id=<id>|tenant_id=<id>
  *   POST /api/v1/launcher-rollout            {steward_id|tenant_id, version}  passkey tap
  *   POST /api/v1/launcher-rollout/halt       {steward_id|tenant_id}           tap-exempt
  *   POST /api/v1/launcher-rollout/rollback   {steward_id|tenant_id, version}  tap-exempt
  *
+ * Every success answers the declaration inside the standard envelope
+ * {"data": {steward_id|tenant_id, version, allow_downgrade, declared}}.
  * Exactly one of steward_id / tenant_id is sent. apiFetch runs the step-up
  * ceremony; a cancelled one comes back as the original 401 and surfaces as a
  * worded message with no second request.
  */
 import { useCallback, useRef, useState } from 'react'
-import { apiFetch } from '../api/client.ts'
+import { apiFetch, unwrapEnvelope } from '../api/client.ts'
 
 export type LauncherTargetKind = 'steward' | 'tenant'
 
@@ -36,6 +38,12 @@ export interface LauncherDeclaration {
 // continuation, so it cannot backtrack catastrophically.
 // eslint-disable-next-line security/detect-unsafe-regex
 const VERSION_RE = /^v\d+\.\d+\.\d+(-[a-zA-Z0-9][a-zA-Z0-9.-]*)?$/
+
+/** What the stewards under a halted level do from then on (the halt success note). */
+export const LAUNCHER_HALTED_NOTE =
+  'Launcher rollout halted. Stewards under this level no longer place the removed version, now or when they ' +
+  'reconnect. A change a steward already placed finishes or rolls back as usual, and stewards keep the launcher ' +
+  "they run; a declaration at another level (a parent tenant or the steward's own) still applies."
 
 /** True when the (trimmed) text is a v-prefixed semantic version (as the server requires). */
 export function isValidLauncherVersion(raw: string): boolean {
@@ -120,7 +128,7 @@ export function useLauncherRollout(): UseLauncherRollout {
           if (current()) setError(message)
           return
         }
-        const parsed = parseLauncherDeclaration(await response.json())
+        const parsed = parseLauncherDeclaration(unwrapEnvelope(await response.json()))
         if (!current()) return
         if (parsed === null) {
           setError(`${fallback} — unexpected response`)
@@ -161,7 +169,7 @@ export function useLauncherRollout(): UseLauncherRollout {
   )
   const halt = useCallback(
     (target: LauncherTarget) =>
-      run('Halt failed', 'Launcher rollout halted. Stewards stay on their current launcher.', () =>
+      run('Halt failed', LAUNCHER_HALTED_NOTE, () =>
         post('/api/v1/launcher-rollout/halt', targetBody(target)),
       ),
     [run],

@@ -139,6 +139,7 @@ var automationReadTemplates = []string{
 
 // The route table lists the read templates plus begin and end, and nothing else.
 func TestAutomationReads_RouteTableIsTheClosedSet(t *testing.T) {
+	requireSequential(t)
 	f := newReadsFixture(t)
 	var got []string
 	for _, rt := range automationRouteTable() {
@@ -183,6 +184,7 @@ func TestAutomationReads_ReturnRunTenantData(t *testing.T) {
 	assert.Equal(t, f.c1Steward, one.ID)
 	assert.Equal(t, runClient1, one.TenantID)
 	assert.Equal(t, listed[0].Version, one.Version)
+	assert.Equal(t, &StewardComplianceInfo{Error: "not_permitted"}, one.Compliance, "a run does not hold steward:read-compliance")
 
 	dna := f.get(f.runPath(runID, "/stewards/"+f.c1Steward+"/dna"), f.cred)
 	require.Equal(t, http.StatusOK, dna.Code, dna.Body.String())

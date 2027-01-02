@@ -303,50 +303,125 @@ func TestPushStore_TargetStewardIDsRoundTrip(t *testing.T) {
 	assert.Equal(t, []string{"steward-a", "steward-b"}, listed[0].TargetStewardIDs)
 }
 
-// A database created before target_steward_ids existed gains the column on open,
-// its rows read back with no targets (so a pending push is failed on resume), and
-// a second open is a no-op.
-func TestPushStore_BackfillAddsTargetStewardIDsColumn(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "legacy.db")
+// The crossing-boundary state survives every write and read path; a record that does
+// not set it, and a row written by an older node without the column, read as unknown.
+func TestPushStore_CrossingBoundaryRoundTrip(t *testing.T) {
+	db, err := openAndInit(":memory:")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = db.Close() })
+	store := &SQLitePushStore{db: db}
+	commandStore := &SQLiteCommandStore{db: db}
 	ctx := context.Background()
 
-	legacy, err := sql.Open("sqlite", path)
+	want := map[string]business.PushCrossingBoundary{
+		"push-subject": business.PushCrossingBoundarySubject,
+		"push-exempt":  business.PushCrossingBoundaryExempt,
+		"push-unset":   business.PushCrossingBoundaryUnknown,
+		"push-tx":      business.PushCrossingBoundarySubject,
+		"push-older":   business.PushCrossingBoundaryUnknown,
+	}
+	for _, id := range []string{"push-subject", "push-exempt", "push-unset"} {
+		rec := testPushRecord(id)
+		rec.CrossingBoundary = want[id]
+		require.NoError(t, store.CreatePush(ctx, rec))
+	}
+	txRec := testPushRecord("push-tx")
+	txRec.CrossingBoundary = want["push-tx"]
+	require.NoError(t, commandStore.CreatePushAndCommandRecords(ctx, txRec, nil))
+	_, err = db.ExecContext(ctx, `INSERT INTO push_records
+		(id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, created_at, updated_at)
+		VALUES ('push-older', 'cfg-push-older', 'tenant-1', 'v1', 'pending', 'user', x'7b7d', '', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
 	require.NoError(t, err)
-	_, err = legacy.ExecContext(ctx, `CREATE TABLE push_records (
-		id           TEXT PRIMARY KEY,
-		config_id    TEXT NOT NULL,
-		tenant_id    TEXT NOT NULL,
-		version      TEXT NOT NULL,
-		status       TEXT NOT NULL,
-		initiated_by TEXT NOT NULL,
-		data         BLOB NOT NULL,
-		created_at   TEXT NOT NULL,
-		updated_at   TEXT NOT NULL
-	)`)
-	require.NoError(t, err)
-	_, err = legacy.ExecContext(ctx, `INSERT INTO push_records
-		(id, config_id, tenant_id, version, status, initiated_by, data, created_at, updated_at)
-		VALUES ('legacy-push', 'cfg', 'tenant-1', 'v1', 'pending', 'user', x'7b7d', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
-	require.NoError(t, err)
-	require.NoError(t, legacy.Close())
 
-	db, err := openAndInit(path)
+	pending, err := store.GetPendingPushes(ctx)
 	require.NoError(t, err)
-	store := &SQLitePushStore{db: db}
-	got, err := store.GetPush(ctx, "legacy-push")
-	require.NoError(t, err)
-	assert.Empty(t, got.TargetStewardIDs, "pre-existing rows must read back with no targets")
+	got := make(map[string]business.PushCrossingBoundary, len(pending))
+	for _, r := range pending {
+		got[r.ID] = r.CrossingBoundary
+	}
+	assert.Equal(t, want, got, "GetPendingPushes")
 
-	rec := testPushRecord("new-push")
-	rec.TargetStewardIDs = []string{"steward-a"}
-	require.NoError(t, store.CreatePush(ctx, rec))
-	require.NoError(t, db.Close())
+	for id, boundary := range want {
+		one, err := store.GetPush(ctx, id)
+		require.NoError(t, err)
+		assert.Equal(t, boundary, one.CrossingBoundary, "GetPush %s", id)
+		listed, err := store.ListPushesByConfigID(ctx, "cfg-"+id, "tenant-1")
+		require.NoError(t, err)
+		require.Len(t, listed, 1)
+		assert.Equal(t, boundary, listed[0].CrossingBoundary, "ListPushesByConfigID %s", id)
+	}
+}
 
-	db2, err := openAndInit(path)
-	require.NoError(t, err, "second open must be a no-op")
-	t.Cleanup(func() { _ = db2.Close() })
-	store2 := &SQLitePushStore{db: db2}
-	again, err := store2.GetPush(ctx, "new-push")
-	require.NoError(t, err)
-	assert.Equal(t, []string{"steward-a"}, again.TargetStewardIDs)
+// A database created before target_steward_ids or crossing_boundary existed gains the
+// missing columns on open. Its rows read back with no targets (so a pending push is
+// failed on resume) unless that column was there, and with an unknown crossing
+// boundary. A second open is a no-op.
+func TestPushStore_BackfillAddsMissingColumns(t *testing.T) {
+	tests := []struct {
+		name        string
+		extraColumn string
+		extraName   string
+		extraValue  string
+		wantTargets []string
+	}{
+		{name: "neither column"},
+		{
+			name:        "target_steward_ids only",
+			extraColumn: "target_steward_ids TEXT NOT NULL DEFAULT '',",
+			extraName:   "target_steward_ids,",
+			extraValue:  `'["steward-old"]',`,
+			wantTargets: []string{"steward-old"},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "legacy.db")
+			ctx := context.Background()
+
+			legacy, err := sql.Open("sqlite", path)
+			require.NoError(t, err)
+			_, err = legacy.ExecContext(ctx, `CREATE TABLE push_records (
+				id           TEXT PRIMARY KEY,
+				config_id    TEXT NOT NULL,
+				tenant_id    TEXT NOT NULL,
+				version      TEXT NOT NULL,
+				status       TEXT NOT NULL,
+				initiated_by TEXT NOT NULL,
+				data         BLOB NOT NULL,
+				`+tt.extraColumn+`
+				created_at   TEXT NOT NULL,
+				updated_at   TEXT NOT NULL
+			)`)
+			require.NoError(t, err)
+			_, err = legacy.ExecContext(ctx, `INSERT INTO push_records
+				(id, config_id, tenant_id, version, status, initiated_by, data, `+tt.extraName+` created_at, updated_at)
+				VALUES ('legacy-push', 'cfg', 'tenant-1', 'v1', 'pending', 'user', x'7b7d', `+tt.extraValue+` '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`)
+			require.NoError(t, err)
+			require.NoError(t, legacy.Close())
+
+			db, err := openAndInit(path)
+			require.NoError(t, err)
+			store := &SQLitePushStore{db: db}
+			got, err := store.GetPush(ctx, "legacy-push")
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantTargets, got.TargetStewardIDs)
+			assert.Equal(t, business.PushCrossingBoundaryUnknown, got.CrossingBoundary,
+				"pre-existing rows must read back with an unknown crossing boundary")
+
+			rec := testPushRecord("new-push")
+			rec.TargetStewardIDs = []string{"steward-a"}
+			rec.CrossingBoundary = business.PushCrossingBoundarySubject
+			require.NoError(t, store.CreatePush(ctx, rec))
+			require.NoError(t, db.Close())
+
+			db2, err := openAndInit(path)
+			require.NoError(t, err, "second open must be a no-op")
+			t.Cleanup(func() { _ = db2.Close() })
+			store2 := &SQLitePushStore{db: db2}
+			again, err := store2.GetPush(ctx, "new-push")
+			require.NoError(t, err)
+			assert.Equal(t, []string{"steward-a"}, again.TargetStewardIDs)
+			assert.Equal(t, business.PushCrossingBoundarySubject, again.CrossingBoundary)
+		})
+	}
 }

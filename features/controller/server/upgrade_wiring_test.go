@@ -49,7 +49,15 @@ type upgradeNoCreatorSQLite struct {
 }
 
 func (p upgradeNoCreatorSQLite) OpenBusinessStores(path string) (*interfaces.BusinessStoreBundle, error) {
-	return p.opener.OpenBusinessStores(path)
+	bundle, err := p.opener.OpenBusinessStores(path)
+	if err != nil {
+		return nil, err
+	}
+	// The real bundle carries the upgrade and batch job stores on its shared
+	// handle; a provider without them supplies neither (Issues #5977, #6568).
+	bundle.Upgrade = nil
+	bundle.BatchJob = nil
+	return bundle, nil
 }
 
 // installSQLiteWithoutOptionalStoreCreators swaps the registered sqlite provider
@@ -168,9 +176,8 @@ func TestWireUpgradeStore_SQLiteProviderStoreIsWiredAndDurable(t *testing.T) {
 
 func TestWireUpgradeStore_NilArgumentsAreNoops(t *testing.T) {
 	t.Parallel()
-	sm, err := interfaces.CreateOSSStorageManager(t.TempDir(), filepath.Join(t.TempDir(), "upgrade-wiring-nil.db"))
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = sm.Close() })
+	srv, _ := sharedServer(t, plainShape)
+	sm := srv.storageManager
 
 	assert.NotPanics(t, func() { wireUpgradeStore(nil, sm, &config.Config{}, logging.NewNoopLogger()) })
 	assert.NotPanics(t, func() { wireUpgradeStore(newBareAPIServer(t), nil, &config.Config{}, logging.NewNoopLogger()) })

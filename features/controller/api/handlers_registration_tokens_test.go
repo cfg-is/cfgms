@@ -16,7 +16,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/rbac"
 	"github.com/cfgis/cfgms/features/tenant"
@@ -33,11 +32,8 @@ import (
 func setupTestServerWithTokenStore(t *testing.T) (*Server, registration.Store) {
 	t.Helper()
 
-	// Isolate secrets storage per test to prevent shared-path contention on Windows CI.
-	setTestSecretsEnv(t)
-
 	// Create test configuration
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false // Disable for testing
 
 	// Create test logger

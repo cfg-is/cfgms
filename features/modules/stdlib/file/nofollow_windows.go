@@ -38,3 +38,15 @@ func chmodNoFollow(path string, mode os.FileMode, _ bool) error {
 	}
 	return os.Chmod(path, mode)
 }
+
+// modeNoFollow refuses link leaves, then returns the mode.
+func modeNoFollow(path string, _ bool) (os.FileMode, error) {
+	if err := rejectLinkLeaf(path); err != nil {
+		return 0, err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return 0, err
+	}
+	return info.Mode().Perm(), nil
+}

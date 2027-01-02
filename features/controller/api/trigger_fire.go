@@ -3,15 +3,20 @@
 package api
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
+	"github.com/cfgis/cfgms/pkg/cache"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
@@ -39,8 +44,14 @@ const triggerFireAuditAction = "trigger.fire"
 
 // Errors of loadPublishedVersion.
 var (
-	errPinnedVersionNotFound    = errors.New("pinned workflow version not found")
+	errPinnedVersionNotFound = errors.New("pinned workflow version not found")
+	// errPinnedVersionUnreadable: the version could not be read, or its Publication could
+	// not be checked, so whether it can run is not known.
+	errPinnedVersionUnreadable  = errors.New("pinned workflow version could not be read")
 	errPinnedVersionNotVerified = errors.New("pinned workflow version is not published")
+	// errPinnedVersionCallsUnbound: the version calls other workflows and its
+	// Publication binds none of them (callsUnbound): published before bindings existed.
+	errPinnedVersionCallsUnbound = errors.New("pinned workflow version calls workflows its publication does not bind")
 )
 
 // loadPublishedVersion loads exactly version of name from tenantID's workflow store,
@@ -48,21 +59,22 @@ var (
 // hash (the hash the Publication covers, workflow.CanonicalWorkflowHash) and the tenant
 // that owns it. It is the one "load version X and verify its Publication" step of both
 // the trigger set-up check (which pins the hash) and the start check (which compares
-// it). An unparsable version or a missing one is errPinnedVersionNotFound; a version
-// without a Publication, whose Publication no longer verifies or whose content cannot be
-// hashed is errPinnedVersionNotVerified. A script-run workflow is never read from the
-// store: it is derived from the script library (loadScriptRunVersion).
+// it). An unparsable version or a missing one is errPinnedVersionNotFound; one that, or
+// whose Publication's signer, could not be read is errPinnedVersionUnreadable; a version that
+// calls other workflows its Publication does not bind is errPinnedVersionCallsUnbound; a
+// version without a Publication, whose Publication no longer verifies or whose content
+// cannot be hashed is errPinnedVersionNotVerified. A script-run workflow is never read
+// from the store: it is derived from the script library (loadScriptRunVersion).
 func (s *Server) loadPublishedVersion(ctx context.Context, store cfgconfig.ConfigStore, tenantID, name, version string) (*workflow.VersionedWorkflow, string, string, error) {
 	if scriptID, ok := scriptRunID(name); ok {
 		return s.loadScriptRunVersion(ctx, tenantID, scriptID, version)
 	}
-	sv, err := workflow.ParseSemanticVersion(version)
-	if err != nil || store == nil {
-		return nil, "", "", errPinnedVersionNotFound
+	vw, err := readPinnedVersion(ctx, store, tenantID, name, version)
+	if err != nil {
+		return nil, "", "", err
 	}
-	vw, err := workflow.NewWorkflowStore(store, tenantID).GetWorkflow(ctx, name, *sv)
-	if err != nil || vw == nil {
-		return nil, "", "", errPinnedVersionNotFound
+	if callsUnbound(vw) {
+		return nil, "", "", errPinnedVersionCallsUnbound
 	}
 	hash, err := s.publishedContentHash(ctx, tenantID, vw)
 	if err != nil {
@@ -71,13 +83,41 @@ func (s *Server) loadPublishedVersion(ctx context.Context, store cfgconfig.Confi
 	return vw, hash, tenantID, nil
 }
 
+// readPinnedVersion reads exactly version of name from tenantID's workflow store:
+// errPinnedVersionNotFound when it is not stored there, and
+// errPinnedVersionUnreadable when the read failed, which says nothing about the version. A
+// stored version that does not decode is unreadable too, for as long as its record stays so:
+// its trigger is not marked cannot_run, and its fires, each refused with
+// authorization_unavailable, never make error_handling stop the schedule
+// (FireRecord.countsFor); setting the trigger to another version ends it. The flat-file store also fails the read of a name that no
+// store takes (scriptRefNamesStoredObject) or that is too long for its file: such a version
+// is not found.
+func readPinnedVersion(ctx context.Context, store cfgconfig.ConfigStore, tenantID, name, version string) (*workflow.VersionedWorkflow, error) {
+	sv, err := workflow.ParseSemanticVersion(version)
+	if err != nil {
+		return nil, errPinnedVersionNotFound
+	}
+	if store == nil {
+		return nil, errPinnedVersionUnreadable
+	}
+	vw, err := workflow.NewWorkflowStore(store, tenantID).GetWorkflow(ctx, name, *sv)
+	switch {
+	case err == nil:
+		return vw, nil
+	case configMissing(err), !scriptRefNamesStoredObject(name), errors.Is(err, syscall.ENAMETOOLONG):
+		return nil, errPinnedVersionNotFound
+	}
+	return nil, fmt.Errorf("%w: %w", errPinnedVersionUnreadable, err)
+}
+
 // loadScriptRunVersion is loadPublishedVersion for the one-step workflow of script
 // scriptID at version (Epic #6900): built from the script version tenantID's library
 // chain holds, published while a person's tapped publish or approval of that script
 // version holds (scriptVersionPublished), owned by the tenant whose library holds the
 // script. A version the chain does not hold, or that cannot run as a workflow, is
-// errPinnedVersionNotFound; one no person published with a tap, or whose publication
-// cannot be decided now, is errPinnedVersionNotVerified.
+// errPinnedVersionNotFound; one no person published with a tap is
+// errPinnedVersionNotVerified; when the library, or whether the version is published,
+// cannot be read now, errPinnedVersionUnreadable.
 func (s *Server) loadScriptRunVersion(ctx context.Context, tenantID, scriptID, version string) (*workflow.VersionedWorkflow, string, string, error) {
 	if !isExactScriptVersion(version) {
 		return nil, "", "", errPinnedVersionNotFound
@@ -85,9 +125,10 @@ func (s *Server) loadScriptRunVersion(ctx context.Context, tenantID, scriptID, v
 	// A trigger resolves in its own tenant's request: a script id two libraries of its
 	// chain hold is ambiguous, and not found for the trigger.
 	c, err := s.deriveScriptRun(ctx, workflowRunScope{tenant: tenantID, ceiling: tenantID}, scriptID, version)
-	var ambiguous *workflow.AmbiguousWorkflowError
 	switch {
-	case errors.Is(err, errScriptRunNotFound) || errors.Is(err, errScriptRunNotRunnable) || errors.As(err, &ambiguous):
+	case errors.Is(err, errScriptRunUnavailable):
+		return nil, "", "", fmt.Errorf("%w: %w", errPinnedVersionUnreadable, err)
+	case scriptNotFoundClause(err, scriptID, version) != "":
 		return nil, "", "", errPinnedVersionNotFound
 	case err != nil || !c.published:
 		return nil, "", "", errPinnedVersionNotVerified
@@ -98,9 +139,15 @@ func (s *Server) loadScriptRunVersion(ctx context.Context, tenantID, scriptID, v
 // publishedContentHash verifies vw's stored Publication now in owner, the tenant that
 // holds vw, and returns vw's canonical content hash. A version without a Publication,
 // whose Publication does not verify or whose content cannot be hashed is
-// errPinnedVersionNotVerified.
+// errPinnedVersionNotVerified; when the check could not be made
+// (workflow.ErrPublicationCheckUnavailable), errPinnedVersionUnreadable.
 func (s *Server) publishedContentHash(ctx context.Context, owner string, vw *workflow.VersionedWorkflow) (string, error) {
-	if vw == nil || vw.Publication == nil || s.VerifyWorkflowPublication(ctx, owner, vw) != nil {
+	if vw == nil || vw.Publication == nil {
+		return "", errPinnedVersionNotVerified
+	}
+	if err := s.VerifyWorkflowPublication(ctx, owner, vw); errors.Is(err, workflow.ErrPublicationCheckUnavailable) {
+		return "", fmt.Errorf("%w: %w", errPinnedVersionUnreadable, err)
+	} else if err != nil {
 		return "", errPinnedVersionNotVerified
 	}
 	hash, err := workflow.CanonicalWorkflowHash(vw)
@@ -181,15 +228,53 @@ type runStart struct {
 	// workflow:execute. Only a running direct script run names another
 	// (steward:execute-scripts), from its stored origin.
 	permission string
-	// underGrant is set by relayStart for a trigger's run now by a run that acts under a
-	// grant: the content must be approved for automation, as under a grant start.
-	underGrant bool
+	// alsoUnder is set by relayStart for a start a run asks through the relay: the
+	// grants that run acts under, read now, beyond the grant the start itself acts under.
+	// A start made by a run passes every grant that applies: each must reach every
+	// target, and the content must be approved for automation.
+	alsoUnder []*AutomationGrant
+	// automatic is set by relayStart for a start a trigger's run asks through the relay
+	// when no grant applies to it: the start stays a person start, and the version it
+	// names is held to the rule of a trigger's run, published with a Publication that
+	// verifies now and that binds every workflow it calls.
+	automatic bool
+}
+
+// runsOnlyItsVersion reports whether the start runs only a version a pin, a share, an
+// approval or a trigger's rule covers: a trigger's fire or run now, a start under an
+// automation grant, a run of a version pinned by its owner's share, and a start a
+// trigger's run asks through the relay (automatic). Such a start calls other workflows
+// only at the versions its version's Publication binds.
+func (st runStart) runsOnlyItsVersion(plan *runStartPlan) bool {
+	return st.origin == runOriginTrigger || st.origin == runOriginGrant ||
+		st.actsUnderGrant(plan) || st.content.pinnedHash != "" || st.automatic
 }
 
 // actsUnderGrant reports whether the start runs under a grant: a grant start or a
 // trigger under grant authority (plan.grant), or a relay start held to the grant rule.
 func (st runStart) actsUnderGrant(plan *runStartPlan) bool {
-	return plan.grant != nil || st.underGrant
+	return plan.grant != nil || len(st.alsoUnder) > 0
+}
+
+// targetDecision decides one run tenant of a start: mayTriggerIn, then the reach of
+// every further grant a relay start must pass (alsoUnderReach).
+func (s *Server) targetDecision(ctx context.Context, start runStart, plan *runStartPlan, tenantID string) (string, error) {
+	if reason, err := s.mayTriggerIn(ctx, start, plan, tenantID); err != nil || reason != "" {
+		return reason, err
+	}
+	return s.alsoUnderReach(ctx, start, tenantID)
+}
+
+// alsoUnderReach decides tenantID for the further grants a relay start must pass
+// (alsoUnder): "" when each reaches it, else the drop reason. An error is a failed
+// ancestry read.
+func (s *Server) alsoUnderReach(ctx context.Context, start runStart, tenantID string) (string, error) {
+	for _, grant := range start.alsoUnder {
+		if reason, err := s.grantReachDecision(ctx, grant, tenantID); err != nil || reason != "" {
+			return reason, err
+		}
+	}
+	return "", nil
 }
 
 // personPermission is the permission a person's start needs in the run tenant.
@@ -227,9 +312,11 @@ type runStartPlan struct {
 }
 
 // authorizeRunStart is the one start check (see the top of this file). The checks run in
-// this order and the first that fails refuses the start: a trigger's run-now caller who is
-// not its owner may trigger in every tenant of the scope (runNowCallerRefusal, before
-// anything else is read); the origin is live (for a
+// this order and the first that fails refuses the start: a start a script asks through
+// the relay is held to every grant its run acts under (relayStart, which reads only that
+// run's own trigger and grants); a trigger's run-now caller who is not its owner may
+// trigger in every tenant of the scope, and a relay caller's grants reach each of them
+// (runNowCallerRefusal, before anything else about the trigger is read); the origin is live (for a
 // trigger: active, owned, pinned, its owner's account read fresh exists or the owner was
 // deleted without having been root-bound (deletedFireOwner: an owner who cannot be shown
 // not root-bound runs only a root-tenant trigger, and stops any other after
@@ -243,7 +330,10 @@ type runStartPlan struct {
 // is dropped, with none left the start is refused; a trigger fired for an event is
 // narrowed to the event's tenant; the content (a trigger's pinned version exists, its Publication verifies
 // now and its content hash is the pinned one; a person's pinned version likewise, and a
-// person's unpinned version that carries a Publication verifies now; under a
+// person's unpinned version that carries a Publication verifies now; a trigger's, a
+// grant's and a pinned version calls other workflows only when its Publication binds
+// them, and every start of a version whose Publication binds the workflows it calls
+// passes only while each bound version, at every depth, verifies; under a
 // grant the version is approved for automation in every target). On a refusal the plan
 // is nil before the targets are resolved and carries the targets and dropped tenants
 // after.
@@ -267,7 +357,7 @@ func (s *Server) authorizeRunStart(ctx context.Context, start runStart) (*runSta
 	}
 	plan.dropped = dropped
 	for _, c := range candidates {
-		reason, err := s.mayTriggerIn(ctx, start, plan, c)
+		reason, err := s.targetDecision(ctx, start, plan, c)
 		if err != nil {
 			return nil, fireRefused(trigger.FireReasonAuthorizationUnavailable)
 		}
@@ -397,8 +487,10 @@ func narrowTargets(ctx context.Context, start runStart, plan *runStartPlan) *tri
 // runNowCallerRefusal checks the caller of a trigger's run now, before anything about the
 // trigger is read: the trigger's owner (start.person.ID) is the trigger's own origin and
 // needs nothing more; anyone else must pass personMayTriggerIn in every tenant the
-// trigger's scope names, read now (cut like the targets, scopeCandidates). A refusal is
-// the caller's (FireRefusal.Caller): never stored on the trigger, never a stop.
+// trigger's scope names, read now (cut like the targets, scopeCandidates), and a script
+// of a run under grants (start.alsoUnder, set by relayStart) must also have every such
+// tenant in the reach of each of them. A refusal is the caller's (FireRefusal.Caller):
+// never stored on the trigger, never a stop.
 func (s *Server) runNowCallerRefusal(ctx context.Context, start runStart) *trigger.FireRefusal {
 	if start.origin != runOriginTrigger || !trigger.IsRunNow(ctx) || start.trig == nil {
 		return nil
@@ -413,7 +505,7 @@ func (s *Server) runNowCallerRefusal(ctx context.Context, start runStart) *trigg
 	if !s.hasPermission(start.person, triggerSetupPermission) {
 		return refused
 	}
-	ok, err := s.personMayTriggerInScope(ctx, start.person, start.trig)
+	ok, err := s.callerMayTriggerInScope(ctx, start)
 	if err != nil {
 		s.logger.Warn("Trigger run now: caller check failed",
 			"trigger_id", logging.RedactedID(start.trig.ID), "error", logging.SanitizeLogValue(err.Error()))
@@ -425,10 +517,11 @@ func (s *Server) runNowCallerRefusal(ctx context.Context, start runStart) *trigg
 	return nil
 }
 
-// personMayTriggerInScope reports whether p passes personMayTriggerIn in every tenant
-// trig's scope names, read now and cut like the targets. An error is a failed read.
-func (s *Server) personMayTriggerInScope(ctx context.Context, p *Principal, trig *trigger.Trigger) (bool, error) {
-	tenants, _, err := s.scopeCandidates(ctx, trig)
+// callerMayTriggerInScope reports whether the run-now caller start.person passes
+// personMayTriggerIn, and every grant of start.alsoUnder reaches, each tenant
+// start.trig's scope names, read now and cut like the targets. An error is a failed read.
+func (s *Server) callerMayTriggerInScope(ctx context.Context, start runStart) (bool, error) {
+	tenants, _, err := s.scopeCandidates(ctx, start.trig)
 	if err != nil {
 		return false, err
 	}
@@ -436,7 +529,10 @@ func (s *Server) personMayTriggerInScope(ctx context.Context, p *Principal, trig
 		tenants = tenants[:workflow.MaxRunFanoutTargets]
 	}
 	for _, tenantID := range tenants {
-		if ok, err := s.personMayTriggerIn(ctx, p, tenantID, ""); err != nil || !ok {
+		if ok, err := s.personMayTriggerIn(ctx, start.person, tenantID, ""); err != nil || !ok {
+			return false, err
+		}
+		if reason, err := s.alsoUnderReach(ctx, start, tenantID); err != nil || reason != "" {
 			return false, err
 		}
 	}
@@ -650,49 +746,176 @@ func (s *Server) unboundMayTriggerIn(ctx context.Context, p *Principal, tenantID
 }
 
 // runStartContent checks the content and records it on plan: a trigger's pinned version
-// (triggerContent); the version a person or grant start names (namedContentRefusal);
-// under a grant (a grant start, or a trigger under grant authority) the version must be
-// approved for automation in every target, the way the grant workflow
-// route evaluates it, with the content's owner tenant as the owner of the version.
+// (triggerContent); the version a person or grant start names (namedContentRefusal); the
+// workflows the version calls (boundCallsRefusal: a run calls each workflow at the
+// version its publication binds); under a grant (a grant start, or a trigger under grant
+// authority) the version must be approved for automation in every target, the way the
+// grant workflow route evaluates it, with the content's owner tenant as the owner of the
+// version. The versions it calls need no approval of their own: they need only verify.
 func (s *Server) runStartContent(ctx context.Context, start runStart, plan *runStartPlan) *trigger.FireRefusal {
 	vw, owner := start.content.vw, start.content.owner
-	switch start.origin {
-	case runOriginTrigger:
-		var refusal *trigger.FireRefusal
-		if vw, owner, refusal = s.triggerContent(ctx, start.trig); refusal != nil {
-			return refusal
-		}
-	default:
-		if refusal := s.namedContentRefusal(ctx, start.origin, start.content); refusal != nil {
-			return refusal
-		}
+	var refusal *trigger.FireRefusal
+	if start.origin == runOriginTrigger {
+		vw, owner, refusal = s.triggerContent(ctx, start.trig)
+	} else {
+		refusal = s.namedContentRefusal(ctx, start, plan)
 	}
-	if start.actsUnderGrant(plan) {
-		if refusal := s.approvedForAutomation(ctx, start.env, plan, vw, owner); refusal != nil {
-			return refusal
-		}
+	if refusal == nil {
+		refusal = s.boundCallsRefusal(ctx, vw, owner)
+	}
+	if refusal == nil && start.actsUnderGrant(plan) {
+		refusal = s.approvedForAutomation(ctx, start.env, plan, vw, owner)
+	}
+	if refusal != nil {
+		return refusal
 	}
 	plan.version, plan.versionOwner = vw, owner
 	return nil
 }
 
-// namedContentRefusal checks the content a person or grant start names: a pinned version
-// (a share record's) must carry a Publication of the pinned hash that verifies now, and a
-// person's unpinned version must pass personPublicationRefusal.
-func (s *Server) namedContentRefusal(ctx context.Context, origin runOrigin, content runContent) *trigger.FireRefusal {
+// unboundCallsRefusal refuses, with calls_other_workflows, a start that runs only its
+// version (runsOnlyItsVersion) of a version that calls other workflows its Publication
+// does not bind (callsUnbound: a draft, or a version published before a publication bound
+// the workflows it calls; publishing it again binds them). Without a Publication that
+// binds them, a called workflow would resolve at the latest version of its name, which
+// no pin or approval covers. A person's own run (an unpinned version of the person's own
+// or an inherited library, and each target of a fan-out of it) is not refused here: the
+// engine checks each version an unpublished one calls when it loads
+// (workflow.NewComposedWorkflowCheck). The refusal carries the state that names the
+// called workflows to publish first (workflow.UnboundCallsState, in owner).
+func (s *Server) unboundCallsRefusal(ctx context.Context, start runStart, plan *runStartPlan, vw *workflow.VersionedWorkflow, owner string) *trigger.FireRefusal {
+	switch {
+	case !start.runsOnlyItsVersion(plan):
+		return nil
+	case vw == nil:
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	case callsUnbound(vw):
+		refusal := fireRefused(trigger.FireReasonCallsOtherWorkflows)
+		refusal.Publication = workflow.UnboundCallsState(ctx, owner, vw, s.publicationLookup())
+		return refusal
+	}
+	return nil
+}
+
+// publicationLookup is the lookup the start check reads called versions with: the
+// workflow handler's config store and VerifyWorkflowPublication. Its ConfigStore is nil
+// while no workflow handler is wired.
+func (s *Server) publicationLookup() workflow.WorkflowBindingLookup {
+	s.mu.RLock()
+	h := s.workflowHandler
+	s.mu.RUnlock()
+	lookup := workflow.WorkflowBindingLookup{Verify: s.VerifyWorkflowPublication}
+	if h != nil {
+		lookup.ConfigStore = h.configStore
+	}
+	return lookup
+}
+
+// notVerifiedRefusal is the version_not_verified refusal of vw, held by owner, whose
+// Publication or a version it binds failed with err: it carries the state that says why
+// (workflow.DescribePublicationFailure). A check that could not be made is
+// authorization_unavailable: nothing was found wrong with the version.
+func (s *Server) notVerifiedRefusal(ctx context.Context, vw *workflow.VersionedWorkflow, owner string, err error) *trigger.FireRefusal {
+	if errors.Is(err, workflow.ErrPublicationCheckUnavailable) || errors.Is(err, workflow.ErrBoundWorkflowsUnavailable) {
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	refusal := fireRefused(trigger.FireReasonVersionNotVerified)
+	refusal.Publication = workflow.DescribePublicationFailure(ctx, owner, vw, s.publicationLookup(), err)
+	return refusal
+}
+
+// boundCallsRefusal refuses, with version_not_verified, a start of a version whose
+// Publication binds the workflows it calls when a bound version does not hold
+// (workflow.VerifyBoundWorkflows, in owner, the tenant that holds vw and in which its
+// calls resolve): each bound version, at every depth, must be stored in owner, be the
+// bound content, and carry a Publication that verifies now (revocation included). Every
+// start is held to it, a person's included: the engine runs each call at its bound
+// version. A check that could not be made (workflow.ErrBoundWorkflowsUnavailable) is
+// authorization_unavailable, never version_not_verified. A
+// version whose Publication binds nothing is not checked here.
+func (s *Server) boundCallsRefusal(ctx context.Context, vw *workflow.VersionedWorkflow, owner string) *trigger.FireRefusal {
+	if vw == nil || !bindsCalls(vw) {
+		return nil
+	}
+	s.mu.RLock()
+	h := s.workflowHandler
+	s.mu.RUnlock()
+	if h == nil || h.configStore == nil {
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	err := workflow.VerifyBoundWorkflows(ctx, owner, vw, workflow.WorkflowBindingLookup{
+		ConfigStore: h.configStore, Verify: s.VerifyWorkflowPublication})
+	if err == nil {
+		return nil
+	}
+	s.logger.Warn("Run start: a workflow the version calls does not hold at its bound version",
+		"workflow", logging.SanitizeLogValue(vw.Name), "error", logging.SanitizeLogValue(err.Error()))
+	return s.notVerifiedRefusal(ctx, vw, owner, err)
+}
+
+// namedContentRefusal checks the content a person or grant start names: a start that
+// runs only its version must bind what it calls (unboundCallsRefusal); a pinned version
+// (a share record's) must carry a Publication of the pinned hash that verifies now; a
+// version a trigger's run names through the relay (automatic) must be published now
+// (automaticPublicationRefusal); and a person's unpinned version must pass
+// personPublicationRefusal.
+func (s *Server) namedContentRefusal(ctx context.Context, start runStart, plan *runStartPlan) *trigger.FireRefusal {
+	content := start.content
 	vw, owner := content.vw, content.owner
+	if refusal := s.unboundCallsRefusal(ctx, start, plan, vw, owner); refusal != nil {
+		return refusal
+	}
 	switch {
 	case content.pinnedHash != "":
 		if vw.Publication == nil || vw.Publication.ContentHash != content.pinnedHash {
 			return fireRefused(trigger.FireReasonVersionNotVerified)
 		}
-		if hash, err := s.publishedContentHash(ctx, owner, vw); err != nil || hash != content.pinnedHash {
+		hash, err := s.publishedContentHash(ctx, owner, vw)
+		if errors.Is(err, errPinnedVersionUnreadable) {
+			return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+		}
+		if err != nil || hash != content.pinnedHash {
 			return fireRefused(trigger.FireReasonVersionNotVerified)
 		}
-	case origin == runOriginPerson:
+	case start.automatic:
+		return s.automaticPublicationRefusal(ctx, vw, owner)
+	case start.origin == runOriginPerson:
 		return s.personPublicationRefusal(ctx, vw, owner)
 	}
 	return nil
+}
+
+// automaticPublicationRefusal refuses, with version_not_verified, a start a trigger's run
+// asks through the relay (automatic) of a version that is not published now, as the
+// trigger's own pinned version would be refused (loadPublishedVersion): a script's
+// one-step workflow must be exactly what its script version builds in owner, with a
+// person's tapped publish of that script version standing (verifiedScriptRunVersion); any
+// other version must carry a Publication that verifies now in owner. A publication state
+// that cannot be decided is authorization_unavailable.
+func (s *Server) automaticPublicationRefusal(ctx context.Context, vw *workflow.VersionedWorkflow, owner string) *trigger.FireRefusal {
+	switch {
+	case vw == nil:
+		return fireRefused(trigger.FireReasonVersionNotVerified)
+	case workflow.IsScriptRunName(vw.Name):
+		_, _, err := s.verifiedScriptRunVersion(ctx, owner, vw)
+		return scriptRunPublicationRefusal(err)
+	case vw.Publication == nil:
+		return fireRefused(trigger.FireReasonVersionNotVerified)
+	}
+	return s.personPublicationRefusal(ctx, vw, owner)
+}
+
+// scriptRunPublicationRefusal is the refusal of verifiedScriptRunVersion's err: none for
+// nil, authorization_unavailable when the publication could not be read, else
+// version_not_verified.
+func scriptRunPublicationRefusal(err error) *trigger.FireRefusal {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errScriptRunUnavailable):
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	return fireRefused(trigger.FireReasonVersionNotVerified)
 }
 
 // personPublicationRefusal refuses a person's start of vw, held by owner, when vw carries
@@ -709,7 +932,7 @@ func (s *Server) personPublicationRefusal(ctx context.Context, vw *workflow.Vers
 	if err := s.VerifyWorkflowPublication(ctx, owner, vw); err != nil {
 		s.logger.Warn("Run start: the version's publication does not verify",
 			"workflow", logging.SanitizeLogValue(vw.Name), "error", logging.SanitizeLogValue(err.Error()))
-		return fireRefused(trigger.FireReasonVersionNotVerified)
+		return s.notVerifiedRefusal(ctx, vw, owner, err)
 	}
 	return nil
 }
@@ -939,12 +1162,13 @@ func missingLongEnough(last *trigger.FireRecord, reason string, now time.Time) b
 		!last.Since.IsZero() && now.Sub(last.Since) >= ownerMissingStopAfter
 }
 
-// noTargetReason is the refusal of a start that kept no target. A person or grant start
-// has one run tenant: its drop reason. A trigger refuses with owner_lost_access when
-// every tenant was dropped for it, else no_target.
+// noTargetReason is the refusal of a start that kept no target. A start with no
+// candidate tenant at all (a clients scope whose tenant has no active client) refuses
+// with no_target. A person or grant start has one run tenant: its drop reason. A trigger
+// refuses with owner_lost_access when every tenant was dropped for it, else no_target.
 func noTargetReason(origin runOrigin, dropped []trigger.FireDroppedTenant) string {
 	if len(dropped) == 0 {
-		return trigger.FireReasonOwnerLostAccess
+		return trigger.FireReasonNoTarget
 	}
 	if origin != runOriginTrigger {
 		return dropped[0].Reason
@@ -1133,50 +1357,270 @@ func (s *Server) triggerContent(ctx context.Context, trig *trigger.Trigger) (*wo
 		return nil, "", fireRefused(trigger.FireReasonAuthorizationUnavailable)
 	}
 	vw, hash, owner, err := s.loadPublishedVersion(ctx, h.configStore, trig.TenantID, trig.WorkflowName, trig.WorkflowVersion)
-	switch {
-	case errors.Is(err, errPinnedVersionNotVerified):
-		return nil, "", fireRefused(trigger.FireReasonVersionNotVerified)
-	case err != nil:
-		return nil, "", fireRefused(trigger.FireReasonVersionNotFound)
-	case hash != trig.WorkflowHash:
-		// The version was changed in place since it was pinned (and published again):
-		// it is not the content the owner pinned.
-		return nil, "", fireRefused(trigger.FireReasonVersionNotVerified)
+	if err == nil && hash == trig.WorkflowHash {
+		return vw, owner, nil
 	}
-	return vw, owner, nil
+	refusal := s.pinnedVersionRefusal(trig, err)
+	switch refusal.Reason {
+	case trigger.FireReasonVersionNotVerified, trigger.FireReasonCallsOtherWorkflows:
+		if state := s.pinnedPublicationState(ctx, trig, s.publicationLookup()); state != nil && !state.Verifies {
+			refusal.Publication = state
+		}
+	}
+	return nil, "", refusal
+}
+
+// pinnedVersionRefusal is the refusal of a fire of trig for err, of loadPublishedVersion.
+// Without an err the version was changed in place since it was pinned (and published
+// again): it is not the content the owner pinned, so it is version_not_verified.
+func (s *Server) pinnedVersionRefusal(trig *trigger.Trigger, err error) *trigger.FireRefusal {
+	switch {
+	case err == nil, errors.Is(err, errPinnedVersionNotVerified):
+		return fireRefused(trigger.FireReasonVersionNotVerified)
+	case errors.Is(err, errPinnedVersionCallsUnbound):
+		return fireRefused(trigger.FireReasonCallsOtherWorkflows)
+	case errors.Is(err, errPinnedVersionUnreadable):
+		s.logger.Error("Trigger fire: the pinned workflow version could not be read",
+			"trigger_id", logging.SanitizeLogValue(trig.ID), "error", logging.SanitizeLogValue(err.Error()))
+		return fireRefused(trigger.FireReasonAuthorizationUnavailable)
+	}
+	return fireRefused(trigger.FireReasonVersionNotFound)
+}
+
+// pinnedVersionFor is the trigger.PinnedVersionFunc: for one list or get answer, why a
+// fire finds no version to run for a trigger (version_not_found), or else the trigger's
+// pinnedPublicationState, with a verifier remembered for that answer (memoVerifier). The
+// state names the called workflows; the answer's triggerNamesWorkflows decides whether the
+// caller sees them. For a version that cannot be read now it says nothing.
+func (s *Server) pinnedVersionFor(ctx context.Context) func(*trigger.Trigger) trigger.PinnedVersion {
+	lookup := s.publicationLookup()
+	lookup.Verify = memoVerifier(lookup.Verify)
+	scripts := map[string]string{} // the answer for each pinned script version seen
+	return func(trig *trigger.Trigger) trigger.PinnedVersion {
+		if scriptID, ok := scriptRunID(trig.WorkflowName); ok {
+			key := trig.TenantID + "\x00" + scriptID + "\x00" + trig.WorkflowVersion
+			clause, seen := scripts[key]
+			if !seen {
+				clause = s.scriptNotFound(ctx, trig.TenantID, scriptID, trig.WorkflowVersion)
+				scripts[key] = clause
+			}
+			return trigger.PinnedVersion{NotFound: clause}
+		}
+		vw, err := readPinnedVersion(ctx, lookup.ConfigStore, trig.TenantID, trig.WorkflowName, trig.WorkflowVersion)
+		switch {
+		case errors.Is(err, errPinnedVersionNotFound):
+			return trigger.PinnedVersion{NotFound: notFoundClause("workflow", trig.WorkflowName, trig.WorkflowVersion)}
+		case err != nil:
+			return trigger.PinnedVersion{}
+		}
+		return trigger.PinnedVersion{Publication: s.storedPublicationState(ctx, trig, vw, lookup)}
+	}
+}
+
+// notFoundClause is the trigger.PinnedVersion.NotFound of version of the workflow or script
+// (kind) name, which is not stored.
+func notFoundClause(kind, name, version string) string {
+	return fmt.Sprintf("version %s of %s %s was not found, so no run starts; set the trigger to a version that exists, or delete the trigger",
+		version, kind, name)
+}
+
+// scriptNotFound is the trigger.PinnedVersion.NotFound of a trigger of tenantID pinned to
+// the one-step workflow of scriptID at version, decided as loadScriptRunVersion does.
+// Whether the version is published is not read.
+func (s *Server) scriptNotFound(ctx context.Context, tenantID, scriptID, version string) string {
+	if !isExactScriptVersion(version) {
+		return notFoundClause("script", scriptID, version)
+	}
+	vs, owner, err := s.resolveRunScript(ctx, workflowRunScope{tenant: tenantID, ceiling: tenantID}, scriptID, version)
+	if err == nil {
+		_, err = buildScriptRunContent(vs, owner)
+	}
+	return scriptNotFoundClause(err, scriptID, version)
+}
+
+// scriptNotFoundClause says why a trigger finds no version of scriptID to run when err, of
+// deriveScriptRun, means that: its tenant's library chain does not hold the version, two
+// libraries of the chain hold the script id, or the version cannot run as a workflow. It is
+// empty for any other err and for none.
+func scriptNotFoundClause(err error, scriptID, version string) string {
+	var ambiguous *workflow.AmbiguousWorkflowError
+	switch {
+	case errors.Is(err, errScriptRunNotFound):
+		return notFoundClause("script", scriptID, version)
+	case errors.Is(err, errScriptRunNotRunnable):
+		return fmt.Sprintf("version %s of script %s cannot run as a workflow, so no run starts; set the trigger to a version that can, or delete the trigger",
+			version, scriptID)
+	case errors.As(err, &ambiguous):
+		return fmt.Sprintf("more than one script library that the trigger's tenant uses holds script %s, so no run starts; remove or rename all but one of them, or delete the trigger",
+			scriptID)
+	}
+	return ""
+}
+
+// pinnedPublicationState is the publication state of trig's pinned version, held by
+// trig's tenant, as a fire finds it (triggerContent, then boundCallsRefusal): nil for a
+// trigger with no pinned version, pinned to a script's one-step workflow (it calls no
+// workflow and has no Publication of its own) or to a version that is not stored or
+// cannot be read; for a version that calls workflows its Publication does not bind,
+// workflow.UnboundCallsState; for one with no Publication, not_published; else
+// workflow.PublicationStateOf, and pinned_content_changed when that verifies but the
+// version is not the content trig pinned. The state of the version is kept in the
+// handler's publicationStates (workflow.KeptPublicationState): it is for display and for the detail a refusal adds,
+// never for the decision, which the fire's own check makes.
+func (s *Server) pinnedPublicationState(ctx context.Context, trig *trigger.Trigger, lookup workflow.WorkflowBindingLookup) *workflow.PublicationState {
+	if trig == nil || trig.WorkflowVersion == "" {
+		return nil
+	}
+	if _, ok := scriptRunID(trig.WorkflowName); ok {
+		return nil
+	}
+	vw, err := readPinnedVersion(ctx, lookup.ConfigStore, trig.TenantID, trig.WorkflowName, trig.WorkflowVersion)
+	if err != nil {
+		return nil
+	}
+	return s.storedPublicationState(ctx, trig, vw, lookup)
+}
+
+// storedPublicationState is pinnedPublicationState for vw, trig's pinned version as read
+// from the store of trig's tenant.
+func (s *Server) storedPublicationState(ctx context.Context, trig *trigger.Trigger, vw *workflow.VersionedWorkflow, lookup workflow.WorkflowBindingLookup) *workflow.PublicationState {
+	s.mu.RLock()
+	h := s.workflowHandler
+	s.mu.RUnlock()
+	var states *cache.Cache
+	if h != nil {
+		states = h.publicationStates
+	}
+	state := workflow.KeptPublicationState(states, pinnedVersionStateKind, trig.TenantID, vw, func() *workflow.PublicationState {
+		return pinnedVersionState(ctx, trig.TenantID, vw, lookup)
+	})
+	if hash, err := workflow.CanonicalWorkflowHash(vw); state.Verifies && (err != nil || hash != trig.WorkflowHash) {
+		return workflow.PinnedContentChangedState()
+	}
+	return state
+}
+
+// pinnedVersionState is the state of vw, a trigger's pinned version held by tenantID, as
+// a fire finds it: workflow.UnboundCallsState for a version that calls workflows its
+// Publication does not bind, not_published for one with no Publication, else
+// workflow.PublicationStateOf.
+func pinnedVersionState(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow, lookup workflow.WorkflowBindingLookup) *workflow.PublicationState {
+	switch {
+	case callsUnbound(vw):
+		return workflow.UnboundCallsState(ctx, tenantID, vw, lookup)
+	case vw.Publication == nil:
+		return workflow.NotPublishedState(nil)
+	}
+	return workflow.PublicationStateOf(ctx, tenantID, vw, lookup)
 }
 
 // AuditTriggerFire implements trigger.FireAuditor: trigger.fire under the trigger's
-// tenant and under each target tenant that differs, each naming the fan-out id of a
-// fan-out fire. A started fire is a success naming the owner, authority, version,
-// targets, dropped tenants, failed targets and execution ids; a refused or failed one is
-// DENIED with the reason, and stopped: true when it stopped the trigger. Each dropped
-// tenant also gets its own DENIED trigger.fire, under the trigger's tenant only (never
-// under a tenant the owner may no longer act in), naming the tenant and the reason. The
-// audit user is the owner when known, with user type API (the run is started by a
-// trigger, not a person); an ownerless trigger is audited as "system".
+// tenant (fireAuditDetails), one denied trigger.fire there for each dropped tenant
+// (auditDroppedTenants), and one copy under each other tenant the fire affects
+// (fireCopies). The audit user is the owner when known, or the grant, with user type API
+// (the run is started by a trigger, not a person); an ownerless trigger is audited as
+// "system". When the affected tenants cannot all be read, the record under the trigger's
+// tenant says so (affected_incomplete), the ones that were read get their copy and the
+// error is returned.
 func (s *Server) AuditTriggerFire(ctx context.Context, trig *trigger.Trigger, rec trigger.FireRecord, stopped bool) error {
 	if s.auditManager == nil {
 		return errors.New("audit manager unavailable")
 	}
+	without, readErr := s.tenantsWithoutRun(ctx, trig, rec, stopped)
 	details, result, severity := fireAuditDetails(trig, rec, stopped)
+	if rec.Outcome == trigger.FireOutcomeRefused {
+		details["affected_tenants"] = joinSanitized(droppedTenantIDs(without))
+	}
+	if readErr != nil {
+		details["affected_incomplete"] = true
+	}
 	if err := s.recordTriggerFireEvent(ctx, trig, trig.TenantID, result, severity, details); err != nil {
 		return err
 	}
-	for _, run := range rec.Runs {
-		if run.Tenant == trig.TenantID {
-			continue
-		}
-		if err := s.recordTriggerFireEvent(ctx, trig, run.Tenant, targetResult(run), business.AuditSeverityMedium, targetAuditDetails(trig, rec, run)); err != nil {
+	if err := s.auditDroppedTenants(ctx, trig, rec); err != nil {
+		return err
+	}
+	for _, c := range fireCopies(trig, rec, without, stopped) {
+		if err := s.recordTriggerFireEvent(ctx, trig, c.tenantID, c.result, c.severity, c.details); err != nil {
 			return err
 		}
 	}
-	return s.auditDroppedTenants(ctx, trig, rec)
+	return readErr
 }
 
-// targetAuditDetails is the trigger.fire copy under one target tenant: the trigger, the
-// workflow and version, the fan-out id and that tenant's own run and outcome, and
-// nothing about any other tenant.
+// tenantFireCopy is the trigger.fire copy under one tenant other than the trigger's.
+type tenantFireCopy struct {
+	tenantID string
+	result   business.AuditResult
+	severity business.AuditSeverity
+	details  map[string]interface{}
+}
+
+// fireCopies is the copies of a fire: one for each target other than the trigger's own
+// tenant, with that target's run, and a denied one for each tenant of without, with the
+// reason it got no run and stopped: true when the fire stopped the trigger.
+func fireCopies(trig *trigger.Trigger, rec trigger.FireRecord, without []trigger.FireDroppedTenant, stopped bool) []tenantFireCopy {
+	copies := make([]tenantFireCopy, 0, len(rec.Runs)+len(without))
+	for _, run := range rec.Runs {
+		if run.Tenant != trig.TenantID {
+			copies = append(copies, tenantFireCopy{run.Tenant, targetResult(run), business.AuditSeverityMedium, targetAuditDetails(trig, rec, run)})
+		}
+	}
+	for _, w := range without {
+		refused := targetAuditDetails(trig, rec, trigger.FireRun{Tenant: w.Tenant, ErrorReason: w.Reason})
+		refused["outcome"] = trigger.FireOutcomeRefused
+		if stopped {
+			refused["stopped"] = true
+		}
+		copies = append(copies, tenantFireCopy{w.Tenant, business.AuditResultDenied, business.AuditSeverityHigh, refused})
+	}
+	return copies
+}
+
+// tenantsWithoutRun is the tenants other than the trigger's own that rec affects without
+// a run of their own, each with the reason: the dropped tenants of an allowed fire, and
+// for a refused fire every tenant the trigger's scope covers (coveredTenants), with its
+// drop reason when rec has one, else the refusal's. A refused fire for an event affects
+// only the event's tenant, unless it stopped the trigger. A tenant that is gone or has
+// left the subtree of the trigger's tenant is not affected. With an error it returns the
+// ones that could be read.
+func (s *Server) tenantsWithoutRun(ctx context.Context, trig *trigger.Trigger, rec trigger.FireRecord, stopped bool) ([]trigger.FireDroppedTenant, error) {
+	readCtx, cancel := auditReadContext(ctx)
+	defer cancel()
+	var ids []string
+	var err error
+	if rec.Outcome == trigger.FireOutcomeRefused {
+		ids, err = s.coveredTenants(readCtx, trig)
+	} else {
+		ids, err = s.othersInSubtree(readCtx, trig.TenantID, droppedTenantIDs(rec.Dropped))
+	}
+	if eventTenant, ok := trigger.EventTenant(ctx); ok && !stopped {
+		ids = slices.DeleteFunc(ids, func(id string) bool { return id != eventTenant })
+	}
+	reasons := make(map[string]string, len(rec.Dropped))
+	for _, d := range rec.Dropped {
+		reasons[d.Tenant] = d.Reason
+	}
+	out := make([]trigger.FireDroppedTenant, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, trigger.FireDroppedTenant{Tenant: id, Reason: cmp.Or(reasons[id], rec.Reason)})
+	}
+	return out, err
+}
+
+// droppedTenantIDs is the tenant IDs of dropped.
+func droppedTenantIDs(dropped []trigger.FireDroppedTenant) []string {
+	ids := make([]string, 0, len(dropped))
+	for _, d := range dropped {
+		ids = append(ids, d.Tenant)
+	}
+	return ids
+}
+
+// targetAuditDetails is the trigger.fire copy under one tenant: the trigger, the workflow
+// and version, the fan-out id, whether someone ran it now (who is in the record under the
+// trigger's tenant) and that tenant's own run and outcome. It says nothing about any other
+// tenant of the scope.
 func targetAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, run trigger.FireRun) map[string]interface{} {
 	d := map[string]interface{}{
 		"trigger_id":       logging.SanitizeLogValue(trig.ID),
@@ -1190,11 +1634,17 @@ func targetAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, run trigg
 	if trig.Authority != nil && trig.Authority.GrantID != "" {
 		d["grant_id"] = logging.SanitizeLogValue(trig.Authority.GrantID)
 	}
+	if rec.RunNowBy != "" {
+		d["run_now"] = true
+	}
 	if run.ExecutionID != "" {
 		d["execution_id"] = logging.SanitizeLogValue(run.ExecutionID)
 	}
 	if run.ErrorReason != "" {
 		d["outcome"], d["reason"] = trigger.FireOutcomeFailed, logging.SanitizeLogValue(run.ErrorReason)
+	}
+	if rec.ScheduleStopped {
+		d["schedule_stopped"] = true
 	}
 	return d
 }
@@ -1207,7 +1657,10 @@ func targetResult(run trigger.FireRun) business.AuditResult {
 	return business.AuditResultSuccess
 }
 
-// fireAuditDetails is the details, result and severity of a fire's trigger.fire event.
+// fireAuditDetails is the details, result and severity of a fire's trigger.fire event under
+// the trigger's tenant. A started fire is a success naming the owner, authority, version,
+// targets, dropped tenants, failed targets and execution ids; a refused or failed one is
+// DENIED with the reason, and stopped: true when it stopped the trigger.
 func fireAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, stopped bool) (map[string]interface{}, business.AuditResult, business.AuditSeverity) {
 	details := triggerAuditDetails(trig, rec.Reason)
 	details["outcome"] = logging.SanitizeLogValue(rec.Outcome)
@@ -1228,11 +1681,14 @@ func fireAuditDetails(trig *trigger.Trigger, rec trigger.FireRecord, stopped boo
 	if stopped {
 		details["stopped"] = true
 	}
+	if rec.ScheduleStopped {
+		details["schedule_stopped"] = true
+	}
 	return details, business.AuditResultDenied, business.AuditSeverityHigh
 }
 
-// auditDroppedTenants writes one denied trigger.fire per dropped tenant, under the
-// trigger's tenant only, naming the tenant and the reason.
+// auditDroppedTenants writes one denied trigger.fire per dropped tenant under the
+// trigger's tenant, naming the tenant and the reason.
 func (s *Server) auditDroppedTenants(ctx context.Context, trig *trigger.Trigger, rec trigger.FireRecord) error {
 	for _, d := range rec.Dropped {
 		dropped := triggerAuditDetails(trig, d.Reason)
@@ -1302,60 +1758,85 @@ func joinDropped(dropped []trigger.FireDroppedTenant) string {
 type relayGrantRef struct{ tenant, id string }
 
 // relayStart applies the grant rule to a start made through the steward relay (Epic
-// #6900): a run that acts under an automation grant (its origin is the grant, or a
-// trigger bound to a grant) may start only what a grant start may, so the start passes
-// the grant's checks: the grant usable and the run tenant in its reach, and the content
-// approved for automation there. A start by any other relay principal (a person's, a
-// key's or an unbound trigger's run) is the person start it was. The trigger is read
-// fresh; when that cannot be decided the start is refused.
+// #6900): a run that acts under automation grants (its origin is a grant, or a trigger
+// bound to a grant, or a trigger run now by a run under a grant) may start only what a
+// grant start may, and passes every grant that applies: each grant usable and the run
+// tenants in its reach, and the content approved for automation there. A person's start
+// becomes a grant start of the first grant, held to the others too; a trigger's run now
+// keeps the trigger's own checks and is held to every grant of the run that asks. A
+// person's start asked by a trigger's run under no grant stays a person start held to
+// the rule of the trigger's run (automatic): the version it names is published, its
+// Publication verifies now, and it calls other workflows only when that Publication binds
+// them (a run calls each workflow at the version its publication binds). A start by a person's or a
+// key's run is the start it was. The trigger and the grants are read fresh; when that
+// cannot be decided the start is refused.
 func (s *Server) relayStart(ctx context.Context, start runStart) (runStart, *trigger.FireRefusal) {
 	p := start.person
 	if p == nil || p.Channel != AuthChannelRelay || p.RunOrigin == nil || start.origin == runOriginGrant {
 		return start, nil
 	}
-	ref, under, refusal := s.relayGrantAuthority(ctx, *p.RunOrigin)
-	if refusal != nil || !under {
+	ranNow := start.origin == runOriginTrigger
+	start, refusal := s.relayGrants(ctx, start, *p.RunOrigin)
+	start.automatic = start.origin == runOriginPerson && p.RunOrigin.Kind == business.RunOriginTrigger
+	if refusal != nil && ranNow {
+		// A refusal about the run that asks is the run-now caller's: never stored on the
+		// trigger it runs now, never a stop.
+		return start, &trigger.FireRefusal{Reason: refusal.Reason, Caller: true}
+	}
+	return start, refusal
+}
+
+// relayGrants is relayStart for a relay principal whose run has origin.
+func (s *Server) relayGrants(ctx context.Context, start runStart, origin business.RunOrigin) (runStart, *trigger.FireRefusal) {
+	refs, refusal := s.relayGrantAuthority(ctx, origin)
+	if refusal != nil || len(refs) == 0 {
 		return start, refusal
 	}
 	if start.origin == runOriginPerson {
-		start.origin, start.grantTenant, start.grantID, start.person = runOriginGrant, ref.tenant, ref.id, nil
-		return start, nil
+		start.origin, start.grantTenant, start.grantID, start.person = runOriginGrant, refs[0].tenant, refs[0].id, nil
+		refs = refs[1:]
 	}
-	// A trigger's run now: the trigger's own checks stay, and the grant of the run that
-	// asks must be usable and the content approved for automation.
-	if _, refusal := s.readGrant(ctx, ref.tenant, ref.id, nil); refusal != nil {
-		return start, refusal
+	for _, ref := range refs {
+		grant, refusal := s.readGrant(ctx, ref.tenant, ref.id, nil)
+		if refusal != nil {
+			return start, refusal
+		}
+		start.alsoUnder = append(start.alsoUnder, grant)
 	}
-	start.underGrant = true
 	return start, nil
 }
 
-// relayGrantAuthority is the grant the run of origin acts under, and whether it acts
-// under one at all: a grant origin names it; a trigger origin names the grant its
-// stored trigger is bound to, or else, for a run now by another run (origin.By), the
-// grant that run acts under, so a run a grant's run started through a trigger of a
-// person's authority stays under that grant. Anything else acts under no grant.
-func (s *Server) relayGrantAuthority(ctx context.Context, origin business.RunOrigin) (relayGrantRef, bool, *trigger.FireRefusal) {
+// relayGrantAuthority is every grant the run of origin acts under, none for a run
+// under no grant: a grant origin names it; a trigger origin names, for a run now by
+// another run (origin.By), the grants that run acts under, so a run a grant's run
+// started through a trigger stays under that grant, and then the grant its stored
+// trigger is bound to.
+func (s *Server) relayGrantAuthority(ctx context.Context, origin business.RunOrigin) ([]relayGrantRef, *trigger.FireRefusal) {
 	switch origin.Kind {
 	case business.RunOriginGrant:
-		return relayGrantRef{tenant: origin.Tenant, id: origin.ID}, true, nil
+		return []relayGrantRef{{tenant: origin.Tenant, id: origin.ID}}, nil
 	case business.RunOriginTrigger:
+		var refs []relayGrantRef
 		if origin.By != nil {
 			// runNowByOrigin records one level of By: the run that ran the trigger now.
 			by := *origin.By
 			by.By = nil
-			if ref, under, refusal := s.relayGrantAuthority(ctx, by); refusal != nil || under {
-				return ref, under, refusal
+			var refusal *trigger.FireRefusal
+			if refs, refusal = s.relayGrantAuthority(ctx, by); refusal != nil {
+				return nil, refusal
 			}
 		}
 		trig, refusal := s.runningTrigger(ctx, origin)
 		if refusal != nil {
-			return relayGrantRef{}, false, refusal
+			return nil, refusal
 		}
-		if trig.EffectiveAuthorityKind() != trigger.AuthorityGrant {
-			return relayGrantRef{}, false, nil
+		if trig.EffectiveAuthorityKind() == trigger.AuthorityGrant {
+			ref := relayGrantRef{tenant: trig.Authority.GrantTenant, id: trig.Authority.GrantID}
+			if !slices.Contains(refs, ref) {
+				refs = append(refs, ref)
+			}
 		}
-		return relayGrantRef{tenant: trig.Authority.GrantTenant, id: trig.Authority.GrantID}, true, nil
+		return refs, nil
 	}
-	return relayGrantRef{}, false, nil
+	return nil, nil
 }

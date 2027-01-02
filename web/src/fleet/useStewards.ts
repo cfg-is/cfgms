@@ -19,7 +19,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { apiFetch } from '../api/client.ts'
 import { useTenantScope } from '../shell/TenantScopeContext.tsx'
 import type { Steward, StewardPage } from './columns.ts'
-import type { HealthReason } from './health.ts'
+import { parseLastSeen, type HealthReason, type NeverConnected } from './health.ts'
 
 export interface UseStewardsResult {
   page: StewardPage | null
@@ -49,6 +49,24 @@ export function parseHealthReasons(value: unknown): HealthReason[] {
   return reasons
 }
 
+/**
+ * Validate never_connected (untrusted wire data). Without a usable registration
+ * time and waiting time the field is dropped; an unusable last attempt time is
+ * left out.
+ */
+export function parseNeverConnected(value: unknown): NeverConnected | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const r = value as Record<string, unknown>
+  const { registered_at: registeredAt, waiting_seconds: waiting, last_attempt_at: attempt } = r
+  if (typeof registeredAt !== 'string' || parseLastSeen(registeredAt) === null) return undefined
+  if (typeof waiting !== 'number' || !Number.isFinite(waiting) || waiting < 0) return undefined
+  const result: NeverConnected = { registered_at: registeredAt, waiting_seconds: waiting }
+  if (typeof attempt === 'string' && parseLastSeen(attempt) !== null) {
+    result.last_attempt_at = attempt
+  }
+  return result
+}
+
 function parseSteward(value: unknown): Steward | null {
   if (typeof value !== 'object' || value === null) return null
   const record = value as Record<string, unknown>
@@ -63,9 +81,18 @@ function parseSteward(value: unknown): Steward | null {
     steward.launcher_change_state = record.launcher_change_state
   if (typeof record.launcher_change_version === 'string')
     steward.launcher_change_version = record.launcher_change_version
+  if (typeof record.launcher_declared_version === 'string')
+    steward.launcher_declared_version = record.launcher_declared_version
+  if (typeof record.launcher_placement_state === 'string')
+    steward.launcher_placement_state = record.launcher_placement_state
+  if (typeof record.launcher_placement_error === 'string')
+    steward.launcher_placement_error = record.launcher_placement_error
   if (typeof record.hidden === 'boolean') steward.hidden = record.hidden
+  if (record.dna_unreadable === true) steward.dna_unreadable = true
   const healthReasons = parseHealthReasons(record.health_reasons)
   if (healthReasons.length > 0) steward.health_reasons = healthReasons
+  const neverConnected = parseNeverConnected(record.never_connected)
+  if (neverConnected) steward.never_connected = neverConnected
   if (Array.isArray(record.tags)) {
     const tags = record.tags.filter((t): t is string => typeof t === 'string')
     if (tags.length > 0) steward.tags = tags

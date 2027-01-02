@@ -13,9 +13,11 @@ One-time bootstrap for agent dispatch. Builds the container image, sets up crede
 
 ## Execution Flow
 
+The container runtime is rootless podman. The tooling refuses docker.
+
 1. **Check prerequisites**:
    ```bash
-   docker info >/dev/null 2>&1  # Docker running?
+   podman info >/dev/null 2>&1  # podman working?
    gh auth status               # GitHub authenticated?
    ```
    If either fails, provide specific fix instructions and stop.
@@ -43,33 +45,36 @@ One-time bootstrap for agent dispatch. Builds the container image, sets up crede
    - **Dev-agent launches refuse.** `po-act.sh dispatch`, `dispatch --branch`, `dispatch-fix`, `resolve-conflict` and `dispatch resume` start FSM supervisor runs whose agent and validator entrypoints and prompts are baked into the image. On a mismatch (or a missing label) they print `IMAGE_STALE:<image>:<checkout>` and `…_REFUSED:<target>:image_stale` and exit 3, before any lease, claim or container. They never build, rebuild or retag the image. **After any change under `.claude/tooling/devcontainer/` — including a `.claude/tooling` submodule bump that changes it — rebuild the image (`/agent-setup rebuild`, or step 5 here) before the next dispatch**, or every dev, fix and resolve dispatch is refused.
    - **The other launch subcommands rebuild.** `live`, `launch-interactive`, `review-pr` and `launch-investigator` in `agent-dispatch.sh` print `IMAGE_STALE:…`, rebuild the image under the rebuild lock, and refuse (`IMAGE_REBUILD_FAILED:…`) only when that rebuild fails.
 
-   Claude Code is exempt from this image's pin-and-cooldown policy (Issue #4473, founder decision 2026-10-01): resolve npm's current `stable` release first, then pass it as both the `CLAUDE_CODE_VERSION_OVERRIDE` build-arg (so the installed version is pinned to exactly what was resolved, not re-resolved inside the build) and the `cfgms.claude_code_version` label (so it's recorded on the image the same way `cfgms.build_inputs_hash` is):
+   Claude Code is exempt from this image's pin-and-cooldown policy (Issue #4473, founder decision 2026-10-01): resolve npm's current `stable` release first, take 2.1.354 when `stable` is older (`CFGMS_CLAUDE_CODE_MIN` in `agent-dispatch.sh`; older versions run `opus` as 5.5), then pass it as both the `CLAUDE_CODE_VERSION_OVERRIDE` build-arg (so the installed version is pinned to exactly what was resolved, not re-resolved inside the build) and the `cfgms.claude_code_version` label (so it's recorded on the image the same way `cfgms.build_inputs_hash` is):
    The Codex CLI is exempt the same way (Issue #4969, founder decision 2026-10-13), but resolves npm's `latest` dist-tag because Codex publishes no `stable` tag; pass `CODEX_CLI_VERSION_OVERRIDE` and the `cfgms.codex_version` label alongside the Claude Code ones:
    ```bash
-   CC_VERSION=$(curl -fsSL "https://registry.npmjs.org/@anthropic-ai/claude-code" | jq -r '.["dist-tags"].stable')
+   CC_VERSION=$({ echo 2.1.354; curl -fsSL "https://registry.npmjs.org/@anthropic-ai/claude-code" | jq -r '.["dist-tags"].stable // empty'; } | sort -V | tail -n 1)
    CODEX_VERSION=$(curl -fsSL "https://registry.npmjs.org/@openai/codex" | jq -r '.["dist-tags"].latest')
-   docker build --label "cfgms.build_inputs_hash=$(git -C .claude/tooling rev-parse --verify HEAD:devcontainer)" --build-arg "CLAUDE_CODE_VERSION_OVERRIDE=${CC_VERSION}" --label "cfgms.claude_code_version=${CC_VERSION}" --build-arg "CODEX_CLI_VERSION_OVERRIDE=${CODEX_VERSION}" --label "cfgms.codex_version=${CODEX_VERSION}" -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .
+   podman build --format docker --label "cfgms.build_inputs_hash=$(git -C .claude/tooling rev-parse --verify HEAD:devcontainer)" --build-arg "CLAUDE_CODE_VERSION_OVERRIDE=${CC_VERSION}" --label "cfgms.claude_code_version=${CC_VERSION}" --build-arg "CODEX_CLI_VERSION_OVERRIDE=${CODEX_VERSION}" --label "cfgms.codex_version=${CODEX_VERSION}" -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .
    ```
-   For rebuild: `docker build --no-cache --label "cfgms.build_inputs_hash=$(git -C .claude/tooling rev-parse --verify HEAD:devcontainer)" --build-arg "CLAUDE_CODE_VERSION_OVERRIDE=${CC_VERSION}" --label "cfgms.claude_code_version=${CC_VERSION}" --build-arg "CODEX_CLI_VERSION_OVERRIDE=${CODEX_VERSION}" --label "cfgms.codex_version=${CODEX_VERSION}" -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .`
+   For rebuild: `podman build --format docker --no-cache --label "cfgms.build_inputs_hash=$(git -C .claude/tooling rev-parse --verify HEAD:devcontainer)" --build-arg "CLAUDE_CODE_VERSION_OVERRIDE=${CC_VERSION}" --label "cfgms.claude_code_version=${CC_VERSION}" --build-arg "CODEX_CLI_VERSION_OVERRIDE=${CODEX_VERSION}" --label "cfgms.codex_version=${CODEX_VERSION}" -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .`
 
    This is also how the Claude Code version actually moves forward: there is
    no automatic trigger — the git-tree-hash staleness gate above only fires
    on a `.claude/tooling/devcontainer/` content change, which a new npm release does not
    produce. A rebuild (this step, run manually or via `/agent-setup rebuild`)
    is what picks up a newer release; the `WARN:image_age` (image >= 7 days
-   old) and `WARN:claude_version` (host `claude` newer than the container's)
+   old) and `WARN:claude_version` (host `claude` version differs from the container's)
    health-check signals below are what prompt one.
 
    **Reclaiming old images and cache:** each rebuild leaves the previous image and
    its layers behind. You do not need to prune by hand — `agent-dispatch.sh
-   cleanup-stale` (run by every `/orc` cycle) prunes unused images and BuildKit cache
+   cleanup-stale` (run by every `/orc` cycle) prunes unused and dangling images
    once disk usage reaches `CFGMS_AGENT_DOCKER_PRUNE_AT` (default `0.80`),
-   keeping anything newer than `CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE` /
-   `CFGMS_AGENT_DOCKER_PRUNE_CACHE_AGE` (default `168h` each, so recent cache and
-   base layers survive Docker Hub's anonymous pull limit). It never touches an
-   image used by any container, `cfg-agent:latest`, or any volume, and skips
-   (`DOCKER_PRUNED:skipped=build_in_progress`) while a rebuild holds the rebuild
-   lock. Result line: `DOCKER_PRUNED:images=<bytes>:cache=<bytes>`.
+   keeping unused images newer than `CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE`
+   (default `168h`). It never touches an image used by any container,
+   `cfg-agent:latest` or the newest backup tag, removes no volume, and skips
+   (`PODMAN_PRUNED:skipped=build_in_progress`) while a rebuild holds the rebuild
+   lock. Result line: `PODMAN_PRUNED:images=<count>:cache=<count>`.
+   `cleanup-stale` also deletes old files inside the agents' Go build cache
+   volume: over its size limit (`CFGMS_AGENT_GO_CACHE_MAX_GB`, default 60), or
+   by age (`CFGMS_AGENT_GO_CACHE_MAX_AGE`, default `24h`) once disk
+   usage reaches `CFGMS_AGENT_DOCKER_PRUNE_AT`.
 
    While waiting, proceed with steps 6-8 (they're independent).
 
@@ -110,7 +115,7 @@ One-time bootstrap for agent dispatch. Builds the container image, sets up crede
 
 9. **Verify setup** (after image build completes):
    ```bash
-   docker run --rm --entrypoint claude cfg-agent:latest --version  # Should print claude version
+   podman run --rm --entrypoint claude cfg-agent:latest --version  # Should print claude version
    ```
 
 10. **Print summary**:
@@ -122,7 +127,7 @@ One-time bootstrap for agent dispatch. Builds the container image, sets up crede
 
 ## Error Handling
 
-- **Docker not installed**: Provide install link, stop
+- **podman not installed**: Provide install link, stop
 - **GitHub not authenticated**: Tell user to run `gh auth login`, stop
 - **Image build fails**: Show build output, suggest checking Dockerfile
 - **OAuth flow fails**: Tell user to retry by running `claude` normally on the host to re-authenticate

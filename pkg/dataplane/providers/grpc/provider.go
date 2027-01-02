@@ -318,6 +318,7 @@ func (p *Provider) Connect(ctx context.Context, serverAddr string) (interfaces.D
 	mode := p.mode
 	started := p.started.Load()
 	client := p.grpcClient
+	stewardID := p.stewardID
 	p.mu.RUnlock()
 
 	if mode != "client" {
@@ -331,11 +332,12 @@ func (p *Provider) Connect(ctx context.Context, serverAddr string) (interfaces.D
 
 	sessionID := fmt.Sprintf("grpc-client-session-%d", p.sessionCounter.Add(1))
 	s := &Session{
-		id:       sessionID,
-		peerID:   "controller",
-		mode:     "client",
-		client:   client,
-		provider: p,
+		id:        sessionID,
+		peerID:    "controller",
+		mode:      "client",
+		client:    client,
+		stewardID: stewardID,
+		provider:  p,
 	}
 
 	p.mu.Lock()
@@ -344,7 +346,7 @@ func (p *Provider) Connect(ctx context.Context, serverAddr string) (interfaces.D
 
 	p.logger.Debug("gRPC data plane client session created",
 		"session_id", sessionID,
-		"steward_id", logging.SanitizeLogValue(p.stewardID))
+		"steward_id", logging.SanitizeLogValue(stewardID))
 	return s, nil
 }
 

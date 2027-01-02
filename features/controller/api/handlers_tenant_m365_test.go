@@ -125,6 +125,7 @@ func newM365EnvWithServer(t *testing.T, server *Server) *m365Env {
 		_ = json.NewEncoder(w).Encode(map[string]interface{}{"items": items})
 	}))
 	t.Cleanup(pc.Close)
+	requireSequential(t)
 	prev := m365PartnerEndpoints
 	m365PartnerEndpoints.partnerCenterBaseURL, m365PartnerEndpoints.loginBaseURL = pc.URL, pc.URL
 	t.Cleanup(func() { m365PartnerEndpoints = prev })

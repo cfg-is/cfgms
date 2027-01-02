@@ -38,8 +38,9 @@ var workflowTriggerCreateCmd = &cobra.Command{
 	Use:   "create <name> (--workflow <name> | --script <id>) --version <MAJOR.MINOR.PATCH> (--cron <expr> | --webhook-path <path>)",
 	Short: "Set up a schedule or an event trigger of a published workflow version",
 	Long: `Set up a trigger: a schedule (--cron, with --timezone) or an event (--webhook-path) that starts one
-exact, published workflow version. You become its owner; your access to run the workflow in each tenant (or a named
-automation grant's reach) is what lets the trigger start there.
+exact, published workflow version. You become its owner. You need the right to run the workflow in each tenant you
+name (or the right to bind a named automation grant, whose reach then decides where it starts); a later change to your
+access does not stop the trigger, only a revocation of what you set up does.
 
 --workflow names the workflow; --input name=value (repeatable) stores a value the run gets.
 
@@ -173,9 +174,10 @@ func parseNamedValues(flag string, values []string) (map[string]string, error) {
 	return out, nil
 }
 
-// triggerCreateKind adds the schedule or the webhook the flags name to body.
-func triggerCreateKind(body *triggerCreateBody) error {
-	if triggerCreateCron != "" {
+// triggerCreateKind adds the schedule or the webhook the flags name to body: the webhook
+// when eventFlag says that --webhook-path is given.
+func triggerCreateKind(body *triggerCreateBody, eventFlag bool) error {
+	if !eventFlag { // one of --cron and --webhook-path is given
 		if strings.TrimSpace(triggerCreateCron) == "" {
 			return fmt.Errorf("--cron must not be blank")
 		}
@@ -211,7 +213,7 @@ func triggerCreateRequest(cmd *cobra.Command, name string) (*triggerCreateBody, 
 	}
 	body := &triggerCreateBody{Name: name, Description: triggerCreateDescription, WorkflowName: workflow,
 		WorkflowVersion: workflowTriggerOwnVersion, Variables: vars}
-	if err := triggerCreateKind(body); err != nil {
+	if err := triggerCreateKind(body, cmd.Flags().Changed("webhook-path")); err != nil {
 		return nil, err
 	}
 	if body.Scope, err = triggerScopeFromFlags(cmd); err != nil {

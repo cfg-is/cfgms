@@ -33,6 +33,7 @@ func controllerCollectorOf(t *testing.T, srv *Server) *monitoring.ControllerColl
 // TestMonitor_RealProbesForAllFiveComponents starts a real controller and checks
 // each UI component name resolves to a real, populated health result.
 func TestMonitor_RealProbesForAllFiveComponents(t *testing.T) {
+	t.Parallel()
 	srv := newStartableWiredEntityGraphTestServer(t, logging.NewNoopLogger())
 	require.NoError(t, srv.Start())
 	cc := controllerCollectorOf(t, srv)
@@ -42,7 +43,7 @@ func TestMonitor_RealProbesForAllFiveComponents(t *testing.T) {
 	require.Eventually(t, func() bool {
 		_, err := srv.healthCollector.GetCurrentMetrics()
 		return err == nil
-	}, 10*time.Second, 50*time.Millisecond)
+	}, 30*time.Second, 50*time.Millisecond)
 
 	ctx := context.Background()
 	for _, name := range monitorComponentNames {

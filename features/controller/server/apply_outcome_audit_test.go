@@ -116,6 +116,7 @@ func TestAuditApplyOutcome_UsesDeclaredResourceID(t *testing.T) {
 }
 
 func TestAuditApplyOutcome_UnchangedOutcomeIsNotAudited(t *testing.T) {
+	t.Parallel()
 	s, store, mgr := newOutcomeAuditServer(t)
 	details := outcomeDetails(t,
 		controlplaneTypes.ApplyOutcomeRecord{ResourceID: "alice-user", ModuleName: "activedirectory.user", Status: "applied"},

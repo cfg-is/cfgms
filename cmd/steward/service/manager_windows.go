@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -324,7 +325,7 @@ func newReplaceDefinitionSteps(scm *mgr.Mgr, existing **mgr.Service, controllerU
 	if *existing != nil {
 		steps.deleteExisting = func() error {
 			fmt.Println("Removing existing service definition...")
-			err := (*existing).Delete()
+			err := deleteService(*existing)
 			// Close before CreateService: an open handle keeps a
 			// deleted service in the marked-for-delete state.
 			_ = (*existing).Close()
@@ -708,7 +709,7 @@ func (m *windowsManager) Uninstall(purge bool) error {
 	// is stopped and the change cancelled (uninstallLauncherChange: a previous
 	// launcher that cannot be put back drops the change, an untrusted
 	// launcher root fails the uninstall).
-	if err := stopAndDeleteService(scm); err != nil {
+	if err := stopAndDeleteService(scm, windowsServiceName); err != nil {
 		return err
 	}
 	if err := uninstallLauncherChange(stopWindowsService, windowsLauncherChangePaths(), launcherupdate.StopGuard); err != nil {
@@ -729,20 +730,46 @@ func (m *windowsManager) Uninstall(purge bool) error {
 	return nil
 }
 
-// stopAndDeleteService stops the steward service and deletes its definition,
-// when it is registered.
-func stopAndDeleteService(scm *mgr.Mgr) error {
-	existing, err := scm.OpenService(windowsServiceName)
-	if err != nil {
+// deleteService deletes the definition of s. One that is marked for deletion
+// already, as after an MSI removal while another process holds a handle of it, goes
+// with the last handle; it is an error only when the service is not stopped.
+func deleteService(s *mgr.Service) error {
+	return deleteOutcome(s.Delete(), s.Query)
+}
+
+// deleteOutcome is the result of deleteService for the error of the delete; query
+// reads the state of the service.
+func deleteOutcome(err error, query func() (svc.Status, error)) error {
+	if !errors.Is(err, windows.ERROR_SERVICE_MARKED_FOR_DELETE) {
+		return err
+	}
+	status, queryErr := query()
+	if queryErr != nil {
+		return errors.Join(err, queryErr)
+	}
+	if status.State != svc.Stopped {
+		return fmt.Errorf("the service did not stop: %w", err)
+	}
+	return nil
+}
+
+// stopAndDeleteService stops the named service and deletes its definition, when
+// it is registered.
+func stopAndDeleteService(scm *mgr.Mgr, name string) error {
+	existing, err := scm.OpenService(name)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
 		fmt.Println("Service not registered — nothing to remove.")
 		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("failed to open service %s: %w", name, err)
 	}
 	defer func() { _ = existing.Close() }()
 	fmt.Println("Stopping service...")
 	stopAndWait(existing)
 
 	fmt.Println("Removing service definition...")
-	if err := existing.Delete(); err != nil {
+	if err := deleteService(existing); err != nil {
 		return fmt.Errorf("failed to delete service: %w", err)
 	}
 	return nil
@@ -751,54 +778,24 @@ func stopAndDeleteService(scm *mgr.Mgr) error {
 // purgeInstalledBinaries removes the launcher binary, its versioned staging
 // layout and the legacy bare-steward binary. Uninstall calls it on purge.
 func (m *windowsManager) purgeInstalledBinaries() error {
-	// Launcher binary + versioned layout (versions\, state.json, its lock file
-	// and the legacy pointer files) for launcher-managed installs. Remove the
-	// specific known paths only — windowsInstallDir also holds MSI-owned
+	// Launcher binary + versioned layout for launcher-managed installs. Remove
+	// the specific known paths only — windowsInstallDir also holds MSI-owned
 	// files (cfgms-steward.exe, modules\), so never RemoveAll the root.
-	if _, err := os.Stat(windowsLauncherPath); err == nil {
-		fmt.Printf("Removing %s...\n", windowsLauncherPath)
-		if err := os.Remove(windowsLauncherPath); err != nil {
-			return fmt.Errorf("failed to remove launcher: %w", err)
-		}
-	}
-	versionsDir := filepath.Join(windowsInstallDir, "versions")
-	if _, err := os.Stat(versionsDir); err == nil {
-		fmt.Printf("Removing %s...\n", versionsDir)
-		if err := os.RemoveAll(versionsDir); err != nil {
-			return fmt.Errorf("failed to remove launcher versions dir: %w", err)
-		}
+	if err := removeIfPresent(windowsLauncherPath, "launcher"); err != nil {
+		return err
 	}
 	if err := removeLauncherStateFiles(windowsInstallDir); err != nil {
 		return err
 	}
 	// Legacy bare-steward binary (pre-launcher direct-service installs).
-	if _, err := os.Stat(windowsInstallPath); err == nil {
-		fmt.Printf("Removing %s...\n", windowsInstallPath)
-		if err := os.Remove(windowsInstallPath); err != nil {
-			return fmt.Errorf("failed to remove binary: %w", err)
-		}
-	}
-	return nil
+	return removeIfPresent(windowsInstallPath, "binary")
 }
 
-// launcherStateFiles are the files the launcher keeps directly under its root.
-var launcherStateFiles = []string{"state.json", "state.lock", "current.txt", "previous.txt"}
-
-// removeLauncherStateFiles removes the launcher's state files from root, the
-// launcher change directory root\launchers and the change's incoming temp file
-// next to the launcher (features/steward/launcherupdate; the launcher's fixed
-// path is root\cfgms-steward-launcher.exe), and leaves every other file there.
+// removeLauncherStateFiles removes the launcher's files under root
+// (removeLauncherRootFiles; the launcher's fixed path is
+// root\cfgms-steward-launcher.exe) and leaves every other file there.
 func removeLauncherStateFiles(root string) error {
-	for _, stateFile := range launcherStateFiles {
-		p := filepath.Join(root, stateFile)
-		if _, err := os.Stat(p); err == nil {
-			fmt.Printf("Removing %s...\n", p)
-			if err := os.Remove(p); err != nil {
-				return fmt.Errorf("failed to remove launcher state file: %w", err)
-			}
-		}
-	}
-	return removeLauncherChangeFiles(launcherupdate.Paths{
+	return removeLauncherRootFiles(launcherupdate.Paths{
 		Root:         root,
 		LauncherPath: filepath.Join(root, filepath.Base(windowsLauncherPath)),
 	})
@@ -835,6 +832,34 @@ func (m *windowsManager) Stop() error {
 	return waitForStop(existing, 30*time.Second)
 }
 
+// Start starts the Windows service; a service that already runs is left as it is.
+func (m *windowsManager) Start() error {
+	if !m.IsElevated() {
+		return fmt.Errorf("start requires Administrator privileges: right-click the binary and select 'Run as administrator'")
+	}
+	return startWindowsService(windowsServiceName)
+}
+
+// startWindowsService is Start for the service name.
+func startWindowsService(name string) error {
+	scm, err := mgr.Connect()
+	if err != nil {
+		return fmt.Errorf("failed to connect to Windows Service Control Manager: %w", err)
+	}
+	defer func() { _ = scm.Disconnect() }()
+
+	existing, err := scm.OpenService(name)
+	if err != nil {
+		return fmt.Errorf("service %s is not installed: %w", name, err)
+	}
+	defer func() { _ = existing.Close() }()
+
+	if err := existing.Start(); err != nil && !errors.Is(err, windows.ERROR_SERVICE_ALREADY_RUNNING) {
+		return fmt.Errorf("failed to start service %s: %w", name, err)
+	}
+	return nil
+}
+
 // RegistrationTokenConfigured reports whether the registration token file exists
 // and is non-empty. The file content is never returned. The service command
 // line is not consulted: it carries only the token file path.
@@ -844,36 +869,98 @@ func (m *windowsManager) RegistrationTokenConfigured() (bool, error) {
 
 // Status returns the current service state without requiring elevated privileges.
 func (m *windowsManager) Status() (*ServiceStatus, error) {
+	return windowsServiceStatus(windowsServiceName), nil
+}
+
+// windowsServiceStatus is Status for the named service, so tests can run it
+// against a throwaway service.
+func windowsServiceStatus(name string) *ServiceStatus {
 	status := &ServiceStatus{
-		ServiceName: windowsServiceName,
+		ServiceName: name,
 		// Launcher-managed: the service's exec target is the launcher
-		// (mirrors linuxManager.Status reporting linuxLauncherPath).
+		// (mirrors linuxServiceStatus reporting linuxLauncherPath).
 		InstallPath: windowsLauncherPath,
 	}
 
-	scm, err := mgr.Connect()
-	if err != nil {
-		// Cannot connect to SCM — report not installed.
-		return status, nil
+	s, err := openServiceForQuery(name)
+	if errors.Is(err, windows.ERROR_SERVICE_DOES_NOT_EXIST) {
+		return status
 	}
-	defer func() { _ = scm.Disconnect() }()
-
-	existing, err := scm.OpenService(windowsServiceName)
 	if err != nil {
-		// Service not registered.
-		return status, nil
+		status.InstalledErr, status.RunningErr, status.ControllerURLErr = err, err, err
+		return status
 	}
-	defer func() { _ = existing.Close() }()
+	defer func() { _ = s.Close() }()
 
+	q, err := s.Query()
+	// A deleted service stays listed while a process holds a handle of it.
+	// One that still runs counts as installed, so that it is stopped.
+	if err == nil && q.State == svc.Stopped && markedForDeletion(name) {
+		return status
+	}
 	status.Installed = true
-
-	q, err := existing.Query()
 	if err != nil {
-		return status, nil
+		status.RunningErr = fmt.Errorf("query service %s: %w", name, err)
+	} else {
+		status.Running = q.State == svc.Running
 	}
-	status.Running = q.State == svc.Running
 
-	return status, nil
+	if cfg, err := s.Config(); err != nil {
+		status.ControllerURLErr = fmt.Errorf("read service %s configuration: %w", name, err)
+	} else {
+		status.ControllerURL, status.ControllerURLErr = controllerURLFromCommandLine(cfg.BinaryPathName)
+	}
+	return status
+}
+
+// markedForDeletion reports whether the service control manager has the named
+// service down for deletion: DeleteService sets DeleteFlag in the service's key,
+// which every user can read. A key that cannot be read does not show it.
+func markedForDeletion(name string) bool {
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`SYSTEM\CurrentControlSet\Services\`+name, registry.QUERY_VALUE)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = key.Close() }()
+	flag, _, err := key.GetIntegerValue("DeleteFlag")
+	return err == nil && flag == 1
+}
+
+// openServiceForQuery opens the named service with the rights to connect to the
+// service control manager and to query the state and configuration of the service,
+// and no others: mgr.Connect and Mgr.OpenService ask for all access, which only an
+// elevated process gets.
+func openServiceForQuery(name string) (*mgr.Service, error) {
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, fmt.Errorf("service name %q: %w", name, err)
+	}
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return nil, fmt.Errorf("connect to the service control manager: %w", err)
+	}
+	defer func() { _ = windows.CloseServiceHandle(scm) }()
+
+	handle, err := windows.OpenService(scm, namePtr, windows.SERVICE_QUERY_STATUS|windows.SERVICE_QUERY_CONFIG)
+	if err != nil {
+		return nil, fmt.Errorf("open service %s: %w", name, err)
+	}
+	return &mgr.Service{Name: name, Handle: handle}, nil
+}
+
+// controllerURLFromCommandLine returns the --controller-url in an SCM binary path:
+// the launcher executable followed by the arguments buildLauncherServiceArgs builds.
+func controllerURLFromCommandLine(binaryPath string) (string, error) {
+	argv, err := windows.DecomposeCommandLine(binaryPath)
+	if err != nil {
+		return "", errDefinitionForm
+	}
+	i := slices.Index(argv, childArgsFlag)
+	if i < 0 || i+1 >= len(argv) {
+		return "", errDefinitionForm
+	}
+	return controllerURLFromChildArgs(argv[i+1]), nil
 }
 
 // waitForStop polls the service state until it reaches Stopped or the timeout

@@ -287,8 +287,17 @@ required_modules:
   controller serves it only when the steward's own effective configuration requires that
   exact publisher/name/version and the bundle is approved.
 - The steward verifies the received bytes, applies its trust mode, installs the tree and
-  loads the module in the same apply. A failed pull fails only the resources of that
-  module; other resources still converge.
+  loads the module in the same apply. One fetch and install ends after 15 minutes. A
+  failed pull fails only the resources of that module; other resources still converge.
+  The status report names the failed module as `ERROR`, also when no resource uses it.
+- A new version takes effect without a steward restart: the steward ends the old module
+  process after its current call, and the next use starts the new version. When the old
+  process does not finish its call within 2 minutes, or the new version does not start,
+  the module is reported as `ERROR` and the next apply tries again. This also holds for a
+  module that only the observe sweep uses. A module that nothing on the steward has used
+  yet is not started, so its first use shows whether it starts.
+- While the steward waits for the old process, its other modules can wait too: up to
+  2 minutes for each part of the steward that has a call of this module running.
 
 Installed trees live at `C:\Program Files\CFGMS\modules\<name>\` (Windows) and
 `/usr/local/lib/cfgms/modules/<name>/` (Linux and macOS).

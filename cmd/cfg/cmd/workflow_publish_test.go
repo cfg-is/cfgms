@@ -4,6 +4,7 @@ package cmd
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -22,6 +23,7 @@ import (
 	"github.com/cfgis/cfgms/features/modules/stdlib/script"
 	wfpkg "github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/pkg/operatorpayload"
+	cfgconfig "github.com/cfgis/cfgms/pkg/storage/interfaces/config"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
@@ -64,6 +66,13 @@ type publishServer struct {
 	afterBegin    func() error                   // runs right after begin answers (library edits)
 	afterBeginErr error                          // what afterBegin returned; checked by the test
 	beginBindings [][]wfpkg.ScriptBinding        // script_bindings each begin response carried
+
+	workflows             cfgconfig.ConfigStore   // the workflow tenant's real workflow store
+	finishWorkflowsFor    []wfpkg.WorkflowBinding // when set, finish reports these workflow bindings
+	beginWorkflowBindings [][]wfpkg.WorkflowBinding
+
+	stoppedCallers     []wfpkg.StoppedCaller // begin reports these callers as stopped
+	stoppedUnavailable bool                  // begin reports that it could not check them
 }
 
 func newPublishServer(t *testing.T) *publishServer {
@@ -79,9 +88,11 @@ func newPublishServer(t *testing.T) *publishServer {
 		},
 		pending: map[string]publishPending{},
 	}
-	library, err := script.NewTenantScriptRepository(pkgtesting.SetupTestStorage(t).GetConfigStore())
+	cs := pkgtesting.SetupTestStorage(t).GetConfigStore()
+	library, err := script.NewTenantScriptRepository(cs)
 	require.NoError(t, err)
 	ps.library = library
+	ps.workflows = cs
 	f.srv.Config.Handler = http.HandlerFunc(ps.serve)
 	return ps
 }
@@ -151,7 +162,11 @@ func (ps *publishServer) begin(w http.ResponseWriter, session, name, version str
 	if !ok {
 		return
 	}
-	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, bindings, nonce, expires)
+	calls, ok := ps.resolveWorkflowBindings(w, vw)
+	if !ok {
+		return
+	}
+	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, bindings, calls, nonce, expires)
 	if err != nil {
 		ps.apiError(w, http.StatusBadRequest, "INVALID_ENVELOPE", "Workflow version cannot be published")
 		return
@@ -174,18 +189,28 @@ func (ps *publishServer) begin(w http.ResponseWriter, session, name, version str
 		bindings = []wfpkg.ScriptBinding{}
 	}
 	ps.beginBindings = append(ps.beginBindings, bindings)
+	if calls == nil {
+		calls = []wfpkg.WorkflowBinding{}
+	}
+	ps.beginWorkflowBindings = append(ps.beginWorkflowBindings, calls)
 
 	named := vw.SemanticVersion.String()
 	if ps.beginVersion != "" {
 		named = ps.beginVersion
 	}
-	ps.reply(w, http.StatusOK, map[string]any{"data": map[string]any{
-		"assertion":       assertion,
-		"name":            vw.Name,
-		"version":         named,
-		"content_hash":    contentHash,
-		"script_bindings": bindings,
-	}})
+	data := map[string]any{
+		"assertion":         assertion,
+		"name":              vw.Name,
+		"version":           named,
+		"content_hash":      contentHash,
+		"script_bindings":   bindings,
+		"workflow_bindings": calls,
+		"stopped_callers":   append([]wfpkg.StoppedCaller{}, ps.stoppedCallers...),
+	}
+	if ps.stoppedUnavailable {
+		data["stopped_callers_unavailable"] = true
+	}
+	ps.reply(w, http.StatusOK, map[string]any{"data": data})
 	if ps.editAfterBegin {
 		vw.Steps[0].Name = "edited-after-begin"
 	}
@@ -211,6 +236,32 @@ func (ps *publishServer) resolveBindings(w http.ResponseWriter, vw *wfpkg.Versio
 	return bindings, true
 }
 
+// resolveWorkflowBindings binds the workflows vw calls, as the controller does at begin
+// and again at finish, from the tenant's real workflow store. This test controller holds
+// no account store, so a stored called version counts as verifying when it carries a
+// Publication. A call that cannot be bound is answered with 409
+// WORKFLOW_REFERENCE_UNRESOLVED.
+func (ps *publishServer) resolveWorkflowBindings(w http.ResponseWriter, vw *wfpkg.VersionedWorkflow) ([]wfpkg.WorkflowBinding, bool) {
+	calls, err := wfpkg.ResolveWorkflowBindings(context.Background(), publishTestTenant, vw, wfpkg.WorkflowBindingLookup{
+		ConfigStore: ps.workflows,
+		Verify: func(_ context.Context, _ string, called *wfpkg.VersionedWorkflow) error {
+			if called.Publication == nil {
+				return wfpkg.ErrPublicationInvalid
+			}
+			return nil
+		},
+	})
+	if errors.Is(err, wfpkg.ErrWorkflowReferenceUnresolved) {
+		ps.apiError(w, http.StatusConflict, "WORKFLOW_REFERENCE_UNRESOLVED", "Not published: "+err.Error())
+		return nil, false
+	}
+	if err != nil {
+		ps.apiError(w, http.StatusInternalServerError, "STORE_ERROR", "Failed to resolve called workflows")
+		return nil, false
+	}
+	return calls, true
+}
+
 func (ps *publishServer) finish(w http.ResponseWriter, r *http.Request, session, name, version string) {
 	ps.finishes++
 	pending, ok := ps.pending[session]
@@ -228,7 +279,11 @@ func (ps *publishServer) finish(w http.ResponseWriter, r *http.Request, session,
 	if !ok {
 		return
 	}
-	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, bindings, pending.nonce, pending.expires)
+	calls, ok := ps.resolveWorkflowBindings(w, vw)
+	if !ok {
+		return
+	}
+	envelope, contentHash, err := wfpkg.PublicationEnvelope(publishTestTenant, vw, bindings, calls, pending.nonce, pending.expires)
 	if err != nil {
 		ps.apiError(w, http.StatusConflict, "INVALID_ENVELOPE", "Workflow version cannot be published")
 		return
@@ -247,12 +302,19 @@ func (ps *publishServer) finish(w http.ResponseWriter, r *http.Request, session,
 	ps.published = append(ps.published, wfpkg.Publication{
 		ContentHash: contentHash, Nonce: pending.nonce, ExpiresAt: pending.expires,
 		SignerAccountID: publishTestSigner, SignedAt: time.Now().UTC(),
-		ScriptBindings: bindings,
+		ScriptBindings: bindings, WorkflowBindings: calls,
 	})
 	ps.finishedOnVersion = append(ps.finishedOnVersion, vw.SemanticVersion.String())
 	reported := contentHash
 	if ps.finishHashFor != "" {
 		reported = ps.finishHashFor
+	}
+	reportedCalls := calls
+	if ps.finishWorkflowsFor != nil {
+		reportedCalls = ps.finishWorkflowsFor
+	}
+	if reportedCalls == nil {
+		reportedCalls = []wfpkg.WorkflowBinding{}
 	}
 	ps.reply(w, http.StatusOK, map[string]any{"data": map[string]any{
 		"name":              vw.Name,
@@ -260,6 +322,7 @@ func (ps *publishServer) finish(w http.ResponseWriter, r *http.Request, session,
 		"content_hash":      reported,
 		"signer_account_id": publishTestSigner,
 		"signed_at":         time.Now().UTC(),
+		"workflow_bindings": reportedCalls,
 	}})
 }
 
@@ -336,10 +399,17 @@ func (ps *publishServer) counts() (begins, finishes int, published []wfpkg.Publi
 // session that could not be stored) all run as they do for the shipped binary.
 func runPublish(t *testing.T, args ...string) (string, error) {
 	t.Helper()
-	origURL, origServer, origJSON := workflowURL, workflowServerName, workflowPublishJSON
 	var out bytes.Buffer
-	rootCmd.SetOut(&out)
-	rootCmd.SetErr(&out)
+	err := runPublishTo(t, &out, &out, args...)
+	return out.String(), err
+}
+
+// runPublishTo is runPublish with separate stdout and stderr writers.
+func runPublishTo(t *testing.T, stdout, stderr io.Writer, args ...string) error {
+	t.Helper()
+	origURL, origServer, origJSON := workflowURL, workflowServerName, workflowPublishJSON
+	rootCmd.SetOut(stdout)
+	rootCmd.SetErr(stderr)
 	rootCmd.SetArgs(append([]string{"workflow", "publish"}, args...))
 	t.Cleanup(func() {
 		rootCmd.SetOut(nil)
@@ -347,8 +417,7 @@ func runPublish(t *testing.T, args ...string) (string, error) {
 		rootCmd.SetArgs(nil)
 		workflowURL, workflowServerName, workflowPublishJSON = origURL, origServer, origJSON
 	})
-	err := rootCmd.Execute()
-	return out.String(), err
+	return rootCmd.Execute()
 }
 
 func TestWorkflowPublishCmd_RegisteredOnWorkflowGroup(t *testing.T) {
@@ -577,6 +646,29 @@ func TestWorkflowPublish_ServerRefusals(t *testing.T) {
 			finishes:    1,
 		},
 		{
+			name: "called workflow has no published version",
+			setup: func(t *testing.T, ps *publishServer) {
+				ps.putCalledWorkflow(t, "child", "1.0.0", false)
+				ps.setSteps(callStep("child"))
+			},
+			version:     publishTestSemver,
+			wantCode:    "WORKFLOW_REFERENCE_UNRESOLVED",
+			wantMessage: `workflow "child" has no published version that verifies`,
+			finishes:    0,
+		},
+		{
+			name: "newer version of a called workflow published between begin and finish",
+			setup: func(t *testing.T, ps *publishServer) {
+				ps.putCalledWorkflow(t, "child", "1.0.0", true)
+				ps.setSteps(callStep("child"))
+				ps.afterBegin = func() error { return ps.storeCalledWorkflow("child", "1.1.0", true) }
+			},
+			version:     publishTestSemver,
+			wantCode:    "VERSION_CHANGED",
+			wantMessage: "changed since the publish ceremony began",
+			finishes:    1,
+		},
+		{
 			name:        "version not stored",
 			setup:       func(t *testing.T, ps *publishServer) {},
 			version:     "9.9.9",
@@ -678,4 +770,230 @@ func TestDecodeWorkflowPublishStep_MalformedResponses(t *testing.T) {
 func TestWorkflowPublishPath_EscapesSegments(t *testing.T) {
 	assert.Equal(t, "/api/v1/workflows/wf/versions/1.2.0/publish/begin", workflowPublishPath("wf", "1.2.0", "begin"))
 	assert.Equal(t, "/api/v1/workflows/a%2Fb/versions/1.0.0/publish/finish", workflowPublishPath("a/b", "1.0.0", "finish"))
+}
+
+// storeCalledWorkflow stores name@version in the workflow tenant's workflow store, with a
+// Publication when published. It runs inside the HTTP handler (afterBegin) too, so it
+// returns its error.
+func (ps *publishServer) storeCalledWorkflow(name, version string, published bool) error {
+	sv, err := wfpkg.ParseSemanticVersion(version)
+	if err != nil {
+		return err
+	}
+	vw := &wfpkg.VersionedWorkflow{
+		Workflow:        wfpkg.Workflow{Name: name, Version: version, Steps: []wfpkg.Step{{Name: "work", Type: wfpkg.StepTypeTask}}},
+		SemanticVersion: *sv,
+	}
+	if published {
+		vw.Publication = &wfpkg.Publication{SignerAccountID: publishTestSigner}
+	}
+	return wfpkg.NewWorkflowStore(ps.workflows, publishTestTenant).StoreWorkflow(context.Background(), vw)
+}
+
+func (ps *publishServer) putCalledWorkflow(t *testing.T, name, version string, published bool) {
+	t.Helper()
+	require.NoError(t, ps.storeCalledWorkflow(name, version, published))
+}
+
+func callStep(child string) wfpkg.Step {
+	return wfpkg.Step{Name: "call-" + child, Type: wfpkg.StepTypeWorkflow, WorkflowCall: &wfpkg.WorkflowCallConfig{WorkflowName: child}}
+}
+
+// calledBinding is the binding of name@version as the test controller stores it.
+func (ps *publishServer) calledBinding(t *testing.T, name, version string) wfpkg.WorkflowBinding {
+	t.Helper()
+	sv, err := wfpkg.ParseSemanticVersion(version)
+	require.NoError(t, err)
+	vw, err := wfpkg.NewWorkflowStore(ps.workflows, publishTestTenant).GetWorkflow(context.Background(), name, *sv)
+	require.NoError(t, err)
+	hash, err := wfpkg.CanonicalWorkflowHash(vw)
+	require.NoError(t, err)
+	return wfpkg.WorkflowBinding{Name: name, Version: version, ContentHash: hash}
+}
+
+// A calling version's publication binds the highest published version of each called
+// workflow; the command prints each one, and --json carries them.
+func TestWorkflowPublish_PrintsEachCalledWorkflowVersion(t *testing.T) {
+	ps := newPublishServer(t)
+	ps.putCalledWorkflow(t, "alpha", "1.0.0", true)
+	ps.putCalledWorkflow(t, "alpha", "1.4.0", true)
+	ps.putCalledWorkflow(t, "alpha", "2.0.0", false)
+	ps.putCalledWorkflow(t, "beta", "3.1.0", true)
+	ps.setSteps(callStep("beta"), callStep("alpha"))
+	want := []wfpkg.WorkflowBinding{ps.calledBinding(t, "alpha", "1.4.0"), ps.calledBinding(t, "beta", "3.1.0")}
+
+	out, err := runPublish(t, publishTestName, publishTestSemver, "--authenticator", ps.name)
+	require.NoError(t, err, out)
+	assert.Contains(t, out, "  Calls:        alpha 1.4.0\n  Calls:        beta 3.1.0\n")
+	assert.NotContains(t, out, "alpha 2.0.0")
+
+	_, _, published := ps.counts()
+	require.Len(t, published, 1)
+	assert.Equal(t, want, published[0].WorkflowBindings, "the controller signed and stored these bindings")
+
+	var stdout, stderr bytes.Buffer
+	require.NoError(t, runPublishTo(t, &stdout, &stderr, publishTestName, publishTestSemver, "--authenticator", ps.name, "--json"), stderr.String())
+	var got workflowPublishResult
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &got), stdout.String())
+	assert.Equal(t, want, got.WorkflowBindings)
+}
+
+// A finish that reports other called workflow versions than begin announced is not
+// reported as a success.
+func TestWorkflowPublish_RefusesInconsistentFinishWorkflowBindings(t *testing.T) {
+	ps := newPublishServer(t)
+	ps.putCalledWorkflow(t, "child", "1.0.0", true)
+	ps.setSteps(callStep("child"))
+	ps.finishWorkflowsFor = []wfpkg.WorkflowBinding{{Name: "child", Version: "9.9.9", ContentHash: strings.Repeat("0", 64)}}
+
+	out, err := runPublish(t, publishTestName, publishTestSemver, "--authenticator", ps.name)
+	require.Error(t, err, out)
+	assert.Contains(t, err.Error(), "inconsistent")
+	assert.NotContains(t, out, "Workflow published")
+}
+
+// finishWatchWriter records, for each write, how many finish requests the controller
+// had received when the write happened.
+type finishWatchWriter struct {
+	ps     *publishServer
+	out    bytes.Buffer
+	writes []int
+}
+
+func (w *finishWatchWriter) Write(p []byte) (int, error) {
+	w.ps.mu.Lock()
+	w.writes = append(w.writes, w.ps.finishes)
+	w.ps.mu.Unlock()
+	return w.out.Write(p)
+}
+
+// failingWriter refuses every write.
+type failingWriter struct{}
+
+func (failingWriter) Write([]byte) (int, error) { return 0, errors.New("write refused") }
+
+// The called workflow versions the signature approves are printed from begin's answer
+// before the assertion is sent: the first write happens with no finish received.
+func TestWorkflowPublish_PrintsCalledWorkflowVersionsBeforeSigning(t *testing.T) {
+	ps := newPublishServer(t)
+	ps.putCalledWorkflow(t, "alpha", "1.4.0", true)
+	ps.putCalledWorkflow(t, "beta", "3.1.0", true)
+	ps.setSteps(callStep("beta"), callStep("alpha"))
+
+	stdout := &finishWatchWriter{ps: ps}
+	var stderr bytes.Buffer
+	require.NoError(t, runPublishTo(t, stdout, &stderr, publishTestName, publishTestSemver, "--authenticator", ps.name), stderr.String())
+
+	require.NotEmpty(t, stdout.writes)
+	assert.Zero(t, stdout.writes[0], "the called versions are printed before the signed assertion reaches the controller")
+	out := stdout.out.String()
+	announced := "Signing this publication also approves:\n  Calls:        alpha 1.4.0\n  Calls:        beta 3.1.0\n"
+	assert.True(t, strings.HasPrefix(out, announced), out)
+	assert.Contains(t, out[len(announced):], "Workflow published")
+}
+
+// With --json the called versions are printed on stderr before signing and stdout
+// stays one JSON document.
+func TestWorkflowPublish_JSONPrintsCalledWorkflowVersionsOnStderr(t *testing.T) {
+	ps := newPublishServer(t)
+	ps.putCalledWorkflow(t, "alpha", "1.4.0", true)
+	ps.setSteps(callStep("alpha"))
+
+	var stdout bytes.Buffer
+	stderr := &finishWatchWriter{ps: ps}
+	require.NoError(t, runPublishTo(t, &stdout, stderr, publishTestName, publishTestSemver, "--authenticator", ps.name, "--json"), stdout.String())
+
+	require.NotEmpty(t, stderr.writes)
+	assert.Zero(t, stderr.writes[0])
+	assert.Equal(t, "Signing this publication also approves:\n  Calls:        alpha 1.4.0\n", stderr.out.String())
+	var got workflowPublishResult
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &got), stdout.String())
+	assert.Equal(t, []wfpkg.WorkflowBinding{ps.calledBinding(t, "alpha", "1.4.0")}, got.WorkflowBindings)
+}
+
+// A version that calls no workflow prints nothing before signing.
+func TestWorkflowPublish_NoCallsPrintsNothingBeforeSigning(t *testing.T) {
+	ps := newPublishServer(t)
+
+	var stdout bytes.Buffer
+	stderr := &finishWatchWriter{ps: ps}
+	require.NoError(t, runPublishTo(t, &stdout, stderr, publishTestName, publishTestSemver, "--authenticator", ps.name, "--json"), stdout.String())
+	assert.Empty(t, stderr.out.String())
+}
+
+// When the called versions cannot be shown, nothing is signed or sent.
+func TestWorkflowPublish_UnshownCalledWorkflowVersionsAreNotSigned(t *testing.T) {
+	ps := newPublishServer(t)
+	ps.putCalledWorkflow(t, "alpha", "1.4.0", true)
+	ps.setSteps(callStep("alpha"))
+
+	var stdout bytes.Buffer
+	err := runPublishTo(t, &stdout, failingWriter{}, publishTestName, publishTestSemver, "--authenticator", ps.name, "--json")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nothing was signed")
+	begins, finishes, published := ps.counts()
+	assert.Equal(t, 1, begins)
+	assert.Zero(t, finishes)
+	assert.Empty(t, published)
+	assert.Empty(t, stdout.String())
+}
+
+const stoppedHeader = "This publish stops these published callers until each is published again, in this order:\n"
+
+// The published callers a publish stops are printed in the controller's order before
+// anything is signed, with --json on stderr, and those with an enabled trigger are marked.
+func TestWorkflowPublish_PrintsStoppedCallersBeforeSigning(t *testing.T) {
+	ps := newPublishServer(t)
+	ps.putCalledWorkflow(t, "alpha", "1.4.0", true)
+	ps.setSteps(callStep("alpha"))
+	ps.stoppedCallers = []wfpkg.StoppedCaller{
+		{Name: "zulu", Version: "1.0.0", EnabledTrigger: true},
+		{Name: "bravo\x1b[2J", Version: "2.0.0"},
+	}
+
+	var stdout bytes.Buffer
+	stderr := &finishWatchWriter{ps: ps}
+	require.NoError(t, runPublishTo(t, &stdout, stderr, publishTestName, publishTestSemver, "--authenticator", ps.name, "--json"), stdout.String())
+
+	require.NotEmpty(t, stderr.writes)
+	assert.Zero(t, stderr.writes[0], "printed before the signed assertion reaches the controller")
+	assert.Equal(t, "Signing this publication also approves:\n  Calls:        alpha 1.4.0\n"+stoppedHeader+
+		"  zulu 1.0.0 (has an enabled trigger)\n  "+escapeControl("bravo\x1b[2J")+" 2.0.0\n", stderr.out.String())
+	assert.NotContains(t, stderr.out.String(), "\x1b")
+}
+
+// A version that calls nothing still names the callers its publish stops, and says what
+// the controller could not check.
+func TestWorkflowPublish_SaysWhatCouldNotBeCheckedAboutStoppedCallers(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		stopped []wfpkg.StoppedCaller
+		want    string
+	}{
+		{"callers unknown", nil, "Which published callers this publish stops could not be checked.\n"},
+		{"triggers unknown", []wfpkg.StoppedCaller{{Name: "zulu", Version: "1.0.0"}},
+			stoppedHeader + "  zulu 1.0.0\nWhether they have an enabled trigger could not be checked.\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ps := newPublishServer(t)
+			ps.stoppedCallers, ps.stoppedUnavailable = tc.stopped, true
+
+			out, err := runPublish(t, publishTestName, publishTestSemver, "--authenticator", ps.name)
+			require.NoError(t, err, out)
+			assert.True(t, strings.HasPrefix(out, tc.want+"Workflow published"), out)
+		})
+	}
+}
+
+// When the stopped callers cannot be shown, nothing is signed.
+func TestWorkflowPublish_UnshownStoppedCallersAreNotSigned(t *testing.T) {
+	ps := newPublishServer(t)
+	ps.stoppedCallers = []wfpkg.StoppedCaller{{Name: "zulu", Version: "1.0.0"}}
+
+	var stdout bytes.Buffer
+	err := runPublishTo(t, &stdout, failingWriter{}, publishTestName, publishTestSemver, "--authenticator", ps.name, "--json")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nothing was signed")
+	_, finishes, _ := ps.counts()
+	assert.Zero(t, finishes)
 }

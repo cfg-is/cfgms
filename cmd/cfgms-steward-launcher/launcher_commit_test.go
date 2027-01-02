@@ -246,13 +246,7 @@ func TestSupervise_StewardCommitSkipped_LauncherMarkerStillWritten(t *testing.T)
 	b := newBGSupervise(t)
 	b.start(s)
 
-	expire := time.Now().Add(15 * time.Second)
-	for readStateShared(f.l).Current != "v2" {
-		if time.Now().After(expire) {
-			t.Fatal("the child's swap to v2 never landed")
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	waitForSwap(t, f.l, "v2", b, stderr)
 	tick <- time.Now()
 	select {
 	case <-skipped:

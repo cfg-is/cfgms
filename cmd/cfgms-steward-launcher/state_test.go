@@ -471,3 +471,49 @@ func TestWriteCurrent_StateLockTimeout_ReturnsErrorAndWritesNothing(t *testing.T
 		t.Errorf("state.json changed:\nbefore %s\nafter  %s", before, after)
 	}
 }
+
+// holdOpen opens path the way a reader without FILE_SHARE_DELETE does (os.Open,
+// which on Windows blocks a rename over path) and closes it shortly after.
+func holdOpen(t *testing.T, path string) {
+	t.Helper()
+	f, err := os.Open(path) //nolint:gosec // test temp path
+	if err != nil {
+		t.Fatal(err)
+	}
+	closed := make(chan error, 1)
+	time.AfterFunc(30*time.Millisecond, func() { closed <- f.Close() })
+	t.Cleanup(func() {
+		if err := <-closed; err != nil {
+			t.Error(err)
+		}
+	})
+}
+
+func TestWriteCurrent_SucceedsWhileStateIsOpen(t *testing.T) {
+	l := newLayout(t)
+	if err := l.WriteCurrent("v1"); err != nil {
+		t.Fatal(err)
+	}
+	holdOpen(t, l.StatePath())
+	if err := l.WriteCurrent("v2"); err != nil {
+		t.Fatalf("WriteCurrent with state.json open: %v", err)
+	}
+	if cur, err := l.ReadCurrent(); err != nil || cur != "v2" {
+		t.Errorf("current = %q (%v), want v2", cur, err)
+	}
+}
+
+func TestWriteFlagFile_SucceedsWhileFlagIsOpen(t *testing.T) {
+	s := &Supervisor{CertStoreDir: t.TempDir()}
+	if err := s.writeFlagFile("upgrade-committed", "v1"); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(s.CertStoreDir, "upgrade-committed")
+	holdOpen(t, path)
+	if err := s.writeFlagFile("upgrade-committed", "v2"); err != nil {
+		t.Fatalf("writeFlagFile with the flag open: %v", err)
+	}
+	if data, err := atomicfile.ReadFile(path); err != nil || string(data) != "v2\n" {
+		t.Errorf("flag = %q (%v), want v2", data, err)
+	}
+}

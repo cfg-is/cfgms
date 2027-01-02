@@ -112,8 +112,8 @@ func dbInsertPushRecord(ctx context.Context, tx *sql.Tx, record *business.PushRe
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO cfgms_push_records
-			(id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, created_at, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
+			(id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, crossing_boundary, created_at, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
 		record.ID,
 		record.ConfigID,
 		record.TenantID,
@@ -122,6 +122,7 @@ func dbInsertPushRecord(ctx context.Context, tx *sql.Tx, record *business.PushRe
 		record.InitiatedBy,
 		nullableBytes(record.Data),
 		targets,
+		string(record.CrossingBoundary),
 		createdAt,
 		now,
 	)
@@ -156,7 +157,7 @@ func (s *DatabasePushStore) UpdatePushStatus(ctx context.Context, id string, sta
 // A new leader calls this on startup to resume all unfinished work after failover.
 func (s *DatabasePushStore) GetPendingPushes(ctx context.Context) ([]*business.PushRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, created_at, updated_at
+		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, crossing_boundary, created_at, updated_at
 		FROM cfgms_push_records
 		WHERE status IN ($1, $2)
 		ORDER BY created_at ASC`,
@@ -173,7 +174,7 @@ func (s *DatabasePushStore) GetPendingPushes(ctx context.Context) ([]*business.P
 // Returns ErrPushNotFound if no record exists.
 func (s *DatabasePushStore) GetPush(ctx context.Context, id string) (*business.PushRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, created_at, updated_at
+		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, crossing_boundary, created_at, updated_at
 		FROM cfgms_push_records WHERE id = $1`, id)
 	return scanDBPushRow(row)
 }
@@ -184,7 +185,7 @@ func (s *DatabasePushStore) GetPush(ctx context.Context, id string) (*business.P
 // cross-tenant data disclosure.
 func (s *DatabasePushStore) ListPushesByConfigID(ctx context.Context, configID, tenantID string) ([]*business.PushRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, created_at, updated_at
+		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, crossing_boundary, created_at, updated_at
 		FROM cfgms_push_records
 		WHERE config_id = $1 AND tenant_id = $2
 		ORDER BY created_at DESC`,
@@ -213,7 +214,7 @@ func scanDBPushRow(row *sql.Row) (*business.PushRecord, error) {
 	var data []byte
 	err := row.Scan(
 		&r.ID, &r.ConfigID, &r.TenantID, &r.Version,
-		&statusStr, &r.InitiatedBy, &data, &targetsStr,
+		&statusStr, &r.InitiatedBy, &data, &targetsStr, &r.CrossingBoundary,
 		&r.CreatedAt, &r.UpdatedAt,
 	)
 	if err == sql.ErrNoRows {
@@ -241,7 +242,7 @@ func scanDBPushRows(rows *sql.Rows) ([]*business.PushRecord, error) {
 		var data []byte
 		if err := rows.Scan(
 			&r.ID, &r.ConfigID, &r.TenantID, &r.Version,
-			&statusStr, &r.InitiatedBy, &data, &targetsStr,
+			&statusStr, &r.InitiatedBy, &data, &targetsStr, &r.CrossingBoundary,
 			&r.CreatedAt, &r.UpdatedAt,
 		); err != nil {
 			return nil, fmt.Errorf("database: failed to scan push record row: %w", err)

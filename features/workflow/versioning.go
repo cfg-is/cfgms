@@ -211,6 +211,15 @@ type Publication struct {
 	// Publication verifying. A published script step runs only when its binding is here
 	// and its library version still has that hash.
 	ScriptBindings []ScriptBinding `yaml:"script_bindings,omitempty" json:"script_bindings,omitempty"`
+	// WorkflowBindings are the workflows the version calls, at any depth of its
+	// definition, each bound to the exact stored version and content hash it resolved
+	// to in the workflow's tenant when the publisher tapped, with the hash of that
+	// version's own workflow bindings (ResolveWorkflowBindings):
+	// the highest version, not deprecated, whose own Publication verified then. They are part of the
+	// signed envelope, so a changed, added or removed binding stops the Publication
+	// verifying, and VerifyPublication also refuses a Publication whose bindings do not
+	// name exactly the workflows the version calls.
+	WorkflowBindings []WorkflowBinding `yaml:"workflow_bindings,omitempty" json:"workflow_bindings,omitempty"`
 }
 
 // ChangelogEntry represents a single changelog entry

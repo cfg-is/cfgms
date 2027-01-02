@@ -103,6 +103,22 @@ export function onStepUpRequired(listener: StepUpRequiredListener | null): void 
   }
 }
 
+// Answers to a replay that followed a replay of the same request with no answer.
+const answersAfterLostReplay = new WeakSet<Response>()
+
+/** The step-up modal marks the answer it hands over after a replay that got none. */
+export function markAnswerAfterLostReplay(response: Response): void {
+  answersAfterLostReplay.add(response)
+}
+
+/**
+ * True when the same request was sent before this answer and got no answer, so a
+ * refusal here does not say that the request was never carried out.
+ */
+export function followsLostReplay(response: Response): boolean {
+  return answersAfterLostReplay.has(response)
+}
+
 /** Required token of the CFGMS-StepUp challenge that asks for a tenant crossing. */
 const tenantCrossingToken = 'tenant-crossing'
 
@@ -178,6 +194,61 @@ export function replayRequest(path: string, init: RequestInit): Promise<Response
 // (regardless of success/failure) so waiters can attempt one more retry.
 let stepUpCeremonyDone: Promise<void> | null = null
 
+/** Response headers naming the stewards a fleet selection left out as undecided, one for each reason. */
+const stewardsUndecidedHeaders = ['X-Stewards-Undecided', 'X-Stewards-Undecided-Tags']
+
+/** What cannot be read of a steward that a fleet selection left out. */
+export type UndecidedReason = 'dna_unreadable' | 'tags_unreadable'
+
+/** Stewards a fleet selection left out because what decides the selector cannot be read. */
+export interface UndecidedStewards {
+  reason: UndecidedReason
+  /** Number of all of them. */
+  count: number
+  /** The IDs the controller listed, which can be fewer than count. */
+  stewardIds: string[]
+}
+
+/** Reads a header value; null when it is absent, malformed or gives a reason not known here. */
+function parseUndecidedStewards(value: string | null): UndecidedStewards | null {
+  if (value === null) return null
+  try {
+    const body = JSON.parse(value) as Record<string, unknown> | null
+    const count = body?.count
+    const ids = body?.steward_ids
+    const reason = body?.reason
+    if ((reason !== 'dna_unreadable' && reason !== 'tags_unreadable') || !Array.isArray(ids)) return null
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 1 || count < ids.length) return null
+    return { reason, count, stewardIds: ids.filter((id): id is string => typeof id === 'string') }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * isAction is true when the request had an unsafe method. That covers a fleet question and
+ * a selector resolve too: both are sent for one answer that is then not complete.
+ */
+type StewardsUndecidedListener = (undecided: UndecidedStewards[], isAction: boolean) => void
+let stewardsUndecidedListener: StewardsUndecidedListener | null = null
+
+/** Register the central undecided-stewards listener (or clear it with null). The app shell owns this. */
+export function onStewardsUndecided(listener: StewardsUndecidedListener | null): void {
+  stewardsUndecidedListener = listener
+}
+
+/**
+ * Tells the listener about the stewards an answer names as undecided, one report for each
+ * reason, and returns the answer. It is synchronous: apiFetch callers see the same timing with or without it.
+ */
+function noteUndecidedStewards(response: Response, method: string): Response {
+  const undecided = stewardsUndecidedHeaders
+    .map((header) => parseUndecidedStewards(response.headers?.get(header) ?? null))
+    .filter((report) => report !== null)
+  if (undecided.length > 0) stewardsUndecidedListener?.(undecided, UNSAFE_METHODS.has(method))
+  return response
+}
+
 /**
  * Fetch wrapper for all cookie-authenticated API calls.
  * Same-origin credentials, automatic CSRF header on unsafe methods,
@@ -207,7 +278,7 @@ export async function apiFetch(
       // Crossing challenge: the session is intact, so session-expired never fires.
       if (tenantCrossingPromptDone !== null) {
         await tenantCrossingPromptDone
-        return replayRequest(path, { ...init, headers })
+        return noteUndecidedStewards(await replayRequest(path, { ...init, headers }), method)
       }
       if (tenantCrossingListener !== null) {
         // Claim the slot before the first await so concurrent 401s see it.
@@ -218,7 +289,7 @@ export async function apiFetch(
           if (challenge === null) return response
           const retryResponse = await tenantCrossingListener({ path, init, ...challenge })
           // Cap: whatever the listener resolved is returned, never re-prompted.
-          return retryResponse ?? response
+          return noteUndecidedStewards(retryResponse ?? response, method)
         } finally {
           tenantCrossingPromptDone = null
           promptDone()
@@ -242,7 +313,7 @@ export async function apiFetch(
           const freshCsrf = readCookie(csrfCookieSession)
           if (freshCsrf !== null) dedupeHeaders.set(csrfHeader, freshCsrf)
         }
-        return fetch(path, { ...init, headers: dedupeHeaders, credentials: 'same-origin' })
+        return noteUndecidedStewards(await fetch(path, { ...init, headers: dedupeHeaders, credentials: 'same-origin' }), method)
       }
 
       if (stepUpRequiredListener !== null) {
@@ -258,7 +329,7 @@ export async function apiFetch(
           })
           // Cap: return whatever the listener resolved (including a failed 401) —
           // never re-enter the step-up handler for this apiFetch call.
-          return retryResponse ?? response
+          return noteUndecidedStewards(retryResponse ?? response, method)
         } finally {
           // Signal waiters before clearing the slot so they see the resolved promise.
           stepUpCeremonyDone = null
@@ -275,12 +346,28 @@ export async function apiFetch(
   // Non-401 response: the session cookie is valid (or there is no session guard on
   // this endpoint). Signal to AuthProvider that the probe resolved successfully.
   sessionConfirmedListener?.()
-  return response
+  return noteUndecidedStewards(response, method)
+}
+
+/**
+ * True when the controller refused the request because it is pausing changes
+ * (503 CHANGES_PAUSED): nothing was carried out, a session stays as it was, and
+ * the request can be sent again. Reads the body of a 503.
+ */
+async function changesPaused(response: Response): Promise<boolean> {
+  if (response.status !== 503) return false
+  try {
+    const body = (await response.json()) as { error?: { code?: unknown } } | null
+    return body?.error?.code === 'CHANGES_PAUSED'
+  } catch {
+    return false
+  }
 }
 
 export interface LoginResult {
   ok: boolean
   status: number
+  paused?: boolean // on a failure: refused because the controller is pausing changes
   username: string  // authenticated principal from the server (Issue #2993)
   tenantId: string  // Issue #2919: empty string means root scope
   rootScope: boolean // Issue #2919: true when tenantId is "" by explicit grant
@@ -324,6 +411,7 @@ export interface PasskeyLoginOptions {
 export interface PasskeyBeginResult {
   ok: boolean
   status: number
+  paused?: boolean // on a failure: refused because the controller is pausing changes
   options?: PasskeyLoginOptions
 }
 
@@ -354,7 +442,7 @@ export async function passkeyLoginBeginRequest(username?: string): Promise<Passk
     body: username ? JSON.stringify({ username }) : '{}',
   })
   if (!response.ok) {
-    return { ok: false, status: response.status }
+    return { ok: false, status: response.status, paused: await changesPaused(response) }
   }
   const options = unwrapEnvelope<PasskeyLoginOptions>(await response.json())
   return { ok: true, status: response.status, options }
@@ -374,7 +462,15 @@ export async function passkeyLoginFinishRequest(assertion: AssertionJSON): Promi
     body: JSON.stringify(assertion),
   })
   if (!response.ok) {
-    return { ok: false, status: response.status, username: '', tenantId: '', rootScope: false, expiresAt: null }
+    return {
+      ok: false,
+      status: response.status,
+      paused: await changesPaused(response),
+      username: '',
+      tenantId: '',
+      rootScope: false,
+      expiresAt: null,
+    }
   }
   const principal = await readWebPrincipal(response)
   return { ok: true, status: response.status, ...principal.value }
@@ -434,7 +530,15 @@ async function readWebPrincipal(
 export async function fetchWebSession(): Promise<LoginResult> {
   const response = await apiFetch('/api/v1/web/session')
   if (!response.ok) {
-    return { ok: false, status: response.status, username: '', tenantId: '', rootScope: false, expiresAt: null }
+    return {
+      ok: false,
+      status: response.status,
+      paused: await changesPaused(response),
+      username: '',
+      tenantId: '',
+      rootScope: false,
+      expiresAt: null,
+    }
   }
   const principal = await readWebPrincipal(response)
   if (!principal.complete) {
@@ -918,16 +1022,21 @@ export async function denyCredentialRequest(id: string): Promise<DenyCredentialR
  * Server-side logout (CSRF-checked). A 401 means the session was already
  * gone — the caller returns to the signin state either way, so it is not
  * routed through the session-expired listener.
+ *
+ * Resolves false only when the controller refused the request because it is
+ * pausing changes: nothing was carried out, the session and its cookies are as
+ * they were, and the logout has to be sent again.
  */
-export async function logoutRequest(): Promise<void> {
+export async function logoutRequest(): Promise<boolean> {
   const headers = new Headers()
   const cookieValue = readCookie(csrfCookieSession)
   if (cookieValue !== null) {
     headers.set(csrfHeader, cookieValue)
   }
-  await fetch('/api/v1/web/logout', {
+  const response = await fetch('/api/v1/web/logout', {
     method: 'POST',
     headers,
     credentials: 'same-origin',
   })
+  return !(await changesPaused(response))
 }

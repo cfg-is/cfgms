@@ -214,6 +214,114 @@ describe('RunsView — script runs section', () => {
   })
 })
 
+// ── Tenant choice and pages (Epic #6900) ─────────────────────────────────────
+
+describe('RunsView — the tenant of the runs and the pages', () => {
+  const MSP_TENANTS = [
+    { id: 'root', name: 'Root', parent_id: '', status: 'active' },
+    { id: 'msp-a', name: 'MSP A', parent_id: 'root', status: 'active' },
+    { id: 'client-1', name: 'Client One', parent_id: 'msp-a', status: 'active' },
+  ]
+
+  /** Serves total runs per tenant ('' is the person's own), a page as limit and offset select it. */
+  function installRuns(totals: [tenant: string, runs: number][], tenants = () => makeRunsResponse(MSP_TENANTS)) {
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock, { username: 'tech', tenant_id: 'msp-a', root_scope: false }))
+    fetchMock.mockImplementation((input) => {
+      const url = new URL(String(input), 'http://x')
+      if (url.pathname === '/api/v1/tenants') return Promise.resolve(tenants())
+      if (url.pathname !== '/api/v1/runs') return Promise.resolve(makeJobsResponse([]))
+      const tenant = url.searchParams.get('tenant') ?? ''
+      const offset = Number(url.searchParams.get('offset'))
+      const runs = Array.from({ length: new Map(totals).get(tenant) ?? 0 }, (_, i) => makeRunRecord({ run_id: `${tenant || 'own'}-${i + 1}` }))
+      return Promise.resolve(makeRunsResponse(runs.slice(offset, offset + Number(url.searchParams.get('limit')))))
+    })
+  }
+
+  function renderOn(initialTenant?: string) {
+    render(
+      <MemoryRouter>
+        <AuthProvider>
+          <RunsView initialTenant={initialTenant} />
+        </AuthProvider>
+      </MemoryRouter>,
+    )
+  }
+
+  function runQueries(): string[] {
+    return fetchMock.mock.calls.map((c) => String(c[0])).filter((u) => u.startsWith('/api/v1/runs?'))
+  }
+
+  it('lists your own tenant with no ?tenant= and offers the tenants below it', async () => {
+    installRuns([['', 1], ['client-1', 2]])
+    renderOn()
+    const pick = await screen.findByTestId('runs-tenant')
+    expect(pick).toHaveValue('')
+    expect(within(pick).getAllByRole('option').map((o) => o.textContent)).toEqual([
+      'MSP A (msp-a) — your tenant',
+      'Client One (client-1)',
+    ])
+    expect(await screen.findByText('own-1')).toBeInTheDocument()
+    expect(runQueries().every((u) => !u.includes('tenant='))).toBe(true)
+
+    fireEvent.change(pick, { target: { value: 'client-1' } })
+    expect(await screen.findByText('client-1-2')).toBeInTheDocument()
+    expect(screen.queryByText('own-1')).not.toBeInTheDocument()
+    expect(runQueries().at(-1)).toContain('tenant=client-1')
+  })
+
+  it('opens on the tenant it is given, without reading another list first', async () => {
+    installRuns([['', 1], ['client-1', 1]])
+    renderOn('client-1')
+    expect(await screen.findByText('client-1-1')).toBeInTheDocument()
+    expect(screen.getByTestId('runs-tenant')).toHaveValue('client-1')
+    expect(runQueries()).toHaveLength(1)
+    expect(runQueries()[0]).toContain('tenant=client-1')
+  })
+
+  it('pages past 50 runs and starts a newly picked tenant on its first page', async () => {
+    installRuns([['', 51], ['client-1', 1]])
+    renderOn()
+    expect(await screen.findByText('own-50')).toBeInTheDocument()
+    expect(screen.queryByText('own-51')).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /previous page/i })).toBeDisabled()
+
+    fireEvent.click(screen.getByRole('button', { name: /next page/i }))
+    expect(await screen.findByText('own-51')).toBeInTheDocument()
+    expect(screen.getAllByTestId('run-row')).toHaveLength(1)
+    expect(screen.getByTestId('runs-pager')).toHaveTextContent('Showing 51–51')
+    expect(screen.getByRole('button', { name: /next page/i })).toBeDisabled()
+
+    fireEvent.change(screen.getByTestId('runs-tenant'), { target: { value: 'client-1' } })
+    expect(await screen.findByText('client-1-1')).toBeInTheDocument()
+    expect(runQueries().at(-1)).toContain('offset=0')
+    expect(screen.queryByTestId('runs-pager')).not.toBeInTheDocument()
+  })
+
+  it('shows no pager for exactly one full page', async () => {
+    installRuns([['', 50]])
+    renderOn()
+    expect(await screen.findByText('own-50')).toBeInTheDocument()
+    expect(screen.queryByTestId('runs-pager')).not.toBeInTheDocument()
+  })
+
+  it('says so and lists your own runs when the tenants cannot be read', async () => {
+    installRuns([['', 1], ['client-1', 1]], () => makeRunsResponse([], 403))
+    renderOn('client-1')
+    expect(await screen.findByTestId('runs-tenant-unavailable')).toBeInTheDocument()
+    expect(await screen.findByText('own-1')).toBeInTheDocument()
+    expect(screen.queryByTestId('runs-tenant')).not.toBeInTheDocument()
+  })
+
+  it('does not call the list of a root-scoped person the runs of their own tenant', async () => {
+    installRuns([['', 1]], () => makeRunsResponse([], 403))
+    vi.stubGlobal('fetch', withSessionProbe(fetchMock))
+    renderOn()
+    expect(await screen.findByText('own-1')).toBeInTheDocument()
+    await waitFor(() => expect(fetchMock.mock.calls.map((c) => String(c[0]))).toContain('/api/v1/tenants'))
+    expect(screen.queryByTestId('runs-tenant-unavailable')).not.toBeInTheDocument()
+  })
+})
+
 // ── Batch jobs section ────────────────────────────────────────────────────────
 
 describe('RunsView — batch jobs section', () => {
@@ -347,7 +455,7 @@ describe('RunsView — run detail', () => {
     ]
     fetchMock.mockImplementation((input) => {
       const path = String(input)
-      if (path === '/api/v1/runs') return Promise.resolve(jsonResponse({ data: runs }))
+      if (path.startsWith('/api/v1/runs?')) return Promise.resolve(jsonResponse({ data: runs }))
       if (path === '/api/v1/jobs') return Promise.resolve(makeJobsResponse([]))
       if (path === '/api/v1/runs/run-a/jobs') {
         return Promise.resolve(

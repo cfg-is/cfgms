@@ -30,6 +30,8 @@ func NewDnaRoleQuorumChecker() *DnaRoleQuorumChecker {
 //  4. At the end of each round, fill remaining batch slots with plain (no-role)
 //     stewards and flush.
 //  5. Any leftover plain stewards form additional naively-partitioned batches.
+//  6. A steward whose DNA cannot be read (DNAUnread) can be in any cluster, so
+//     each one is a batch of its own, after the others.
 //
 // Edge case: a single group with more members than batchSize produces batches
 // of exactly one role-bearing steward each (may be smaller than batchSize if
@@ -38,27 +40,25 @@ func (c *DnaRoleQuorumChecker) Partition(stewards []StewardMeta, batchSize int) 
 	if len(stewards) == 0 {
 		return nil
 	}
+	var read []StewardMeta
+	var unread [][]string
+	for _, s := range stewards {
+		if s.DNAUnread {
+			unread = append(unread, []string{s.ID})
+		} else {
+			read = append(read, s)
+		}
+	}
+	return append(partitionByRole(read, batchSize), unread...)
+}
+
+// partitionByRole is steps 1 to 5 of Partition, for stewards whose DNA is known.
+func partitionByRole(stewards []StewardMeta, batchSize int) [][]string {
 	if batchSize <= 0 {
 		batchSize = len(stewards)
 	}
 
-	// Separate role-bearing stewards into named groups and collect plain stewards.
-	// groupOrder preserves deterministic iteration order.
-	groups := make(map[string][]string)
-	groupOrder := make([]string, 0)
-	var plain []string
-
-	for _, s := range stewards {
-		role := s.DNAAttributes["cluster_role"]
-		if role == "" {
-			plain = append(plain, s.ID)
-			continue
-		}
-		if _, exists := groups[role]; !exists {
-			groupOrder = append(groupOrder, role)
-		}
-		groups[role] = append(groups[role], s.ID)
-	}
+	groups, groupOrder, plain := groupByRole(stewards)
 
 	// No role-bearing stewards — fall back to naive partitioning.
 	if len(groupOrder) == 0 {
@@ -103,16 +103,25 @@ func (c *DnaRoleQuorumChecker) Partition(stewards []StewardMeta, batchSize int) 
 	}
 
 	// Emit any remaining plain stewards as additional naive batches.
-	for plainIdx < len(plain) {
-		size := batchSize
-		if size > len(plain)-plainIdx {
-			size = len(plain) - plainIdx
-		}
-		batches = append(batches, plain[plainIdx:plainIdx+size])
-		plainIdx += size
-	}
+	return append(batches, naivePartition(plain[plainIdx:], batchSize)...)
+}
 
-	return batches
+// groupByRole returns the IDs of the role-bearing stewards by role, the roles in the order
+// they first appear, and the IDs of the stewards without a role.
+func groupByRole(stewards []StewardMeta) (groups map[string][]string, groupOrder, plain []string) {
+	groups = make(map[string][]string)
+	for _, s := range stewards {
+		role := s.DNAAttributes["cluster_role"]
+		if role == "" {
+			plain = append(plain, s.ID)
+			continue
+		}
+		if _, exists := groups[role]; !exists {
+			groupOrder = append(groupOrder, role)
+		}
+		groups[role] = append(groups[role], s.ID)
+	}
+	return groups, groupOrder, plain
 }
 
 // fillWithPlain appends plain stewards into batch until it reaches batchSize.

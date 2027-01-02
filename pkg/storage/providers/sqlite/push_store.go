@@ -76,8 +76,8 @@ func sqliteInsertPushRecord(ctx context.Context, tx *sql.Tx, record *business.Pu
 
 	_, err = tx.ExecContext(ctx, `
 		INSERT INTO push_records
-			(id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			(id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, crossing_boundary, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		record.ID,
 		record.ConfigID,
 		record.TenantID,
@@ -86,6 +86,7 @@ func sqliteInsertPushRecord(ctx context.Context, tx *sql.Tx, record *business.Pu
 		record.InitiatedBy,
 		record.Data,
 		targets,
+		string(record.CrossingBoundary),
 		formatTime(createdAt),
 		formatTime(now),
 	)
@@ -119,7 +120,7 @@ func (s *SQLitePushStore) UpdatePushStatus(ctx context.Context, id string, statu
 // Both states are returned so a new leader can resume all unfinished work.
 func (s *SQLitePushStore) GetPendingPushes(ctx context.Context) ([]*business.PushRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, created_at, updated_at
+		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, crossing_boundary, created_at, updated_at
 		FROM push_records
 		WHERE status IN ('pending', 'in_progress')
 		ORDER BY created_at ASC, rowid ASC`,
@@ -135,7 +136,7 @@ func (s *SQLitePushStore) GetPendingPushes(ctx context.Context) ([]*business.Pus
 // Returns ErrPushNotFound if no record exists.
 func (s *SQLitePushStore) GetPush(ctx context.Context, id string) (*business.PushRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, created_at, updated_at
+		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, crossing_boundary, created_at, updated_at
 		FROM push_records WHERE id = ?`, id)
 	return scanPushRow(row)
 }
@@ -148,7 +149,7 @@ func (s *SQLitePushStore) GetPush(ctx context.Context, id string) (*business.Pus
 // tenant isolation.
 func (s *SQLitePushStore) ListPushesByConfigID(ctx context.Context, configID, tenantID string) ([]*business.PushRecord, error) {
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, created_at, updated_at
+		SELECT id, config_id, tenant_id, version, status, initiated_by, data, target_steward_ids, crossing_boundary, created_at, updated_at
 		FROM push_records
 		WHERE config_id = ? AND tenant_id = ?
 		ORDER BY created_at DESC, rowid DESC`,
@@ -176,7 +177,7 @@ func scanPushRow(row *sql.Row) (*business.PushRecord, error) {
 	var statusStr, createdStr, updatedStr, targetsStr string
 	err := row.Scan(
 		&r.ID, &r.ConfigID, &r.TenantID, &r.Version,
-		&statusStr, &r.InitiatedBy, &r.Data, &targetsStr,
+		&statusStr, &r.InitiatedBy, &r.Data, &targetsStr, &r.CrossingBoundary,
 		&createdStr, &updatedStr,
 	)
 	if err == sql.ErrNoRows {
@@ -199,7 +200,7 @@ func scanPushRows(rows *sql.Rows) ([]*business.PushRecord, error) {
 		var statusStr, createdStr, updatedStr, targetsStr string
 		if err := rows.Scan(
 			&r.ID, &r.ConfigID, &r.TenantID, &r.Version,
-			&statusStr, &r.InitiatedBy, &r.Data, &targetsStr,
+			&statusStr, &r.InitiatedBy, &r.Data, &targetsStr, &r.CrossingBoundary,
 			&createdStr, &updatedStr,
 		); err != nil {
 			return nil, fmt.Errorf("sqlite: failed to scan push record row: %w", err)

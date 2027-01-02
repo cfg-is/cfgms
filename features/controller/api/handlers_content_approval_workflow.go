@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
-	"time"
 
 	"github.com/gorilla/mux"
 
@@ -63,6 +62,9 @@ type WorkflowApprovalEntry struct {
 	State        WorkflowApprovalState `json:"state"`
 	Reason       string                `json:"reason"`
 	Approval     *WorkflowApprovalInfo `json:"approval,omitempty"`
+	// Outcome and Replaced are set on an approval answer only (approveOutcome*).
+	Outcome  string                `json:"outcome,omitempty"`
+	Replaced *WorkflowApprovalInfo `json:"replaced,omitempty"`
 }
 
 // WorkflowApprovalListResponse is the body of GET /api/v1/automation/approvals/workflows.
@@ -85,13 +87,21 @@ func workflowApprovalHashOf(owner string, vw *workflow.VersionedWorkflow) (conte
 	return contentHash, WorkflowApprovalHash(owner, vw.Name, vw.SemanticVersion.String(), contentHash)
 }
 
+// errCodeWorkflowNotOptedIn refuses the approval of a version that does not opt in
+// to automation; the message is workflow.ApprovalReasonNotOptedIn.
+const errCodeWorkflowNotOptedIn = "WORKFLOW_NOT_OPTED_IN"
+
 // evaluateWorkflowApproval is the evaluator state of a workflow version: approved
-// only while a record bound to its current approval hash exists. It reads the store
+// only while the version opts in and a record bound to its current approval hash exists. It reads the store
 // on every call, so a withdrawn approval reads as pending at once.
 func (st *ContentApprovalStore) evaluateWorkflowApproval(ctx context.Context, owner string, vw *workflow.VersionedWorkflow) (WorkflowApprovalState, *ContentApproval, string, string, error) {
 	_, hash := workflowApprovalHashOf(owner, vw)
 	if hash == "" {
 		return WorkflowApprovalPending, nil, "", "the workflow version cannot be hashed and so cannot be approved", nil
+	}
+	if !vw.PreapprovedForAutomation {
+		// The evaluator refuses such a version whatever is recorded for it.
+		return WorkflowApprovalPending, nil, hash, workflow.ApprovalReasonNotOptedIn, nil
 	}
 	a, err := st.GetApproval(ctx, owner, LibraryKindWorkflow, vw.Name, vw.SemanticVersion.String(), hash)
 	if err != nil {
@@ -122,9 +132,10 @@ func (s *Server) workflowApprovalDeps(w http.ResponseWriter, r *http.Request) (*
 }
 
 // recordWorkflowApprovalAudit stores the audit event in the audit store and returns its
-// error. The callers write it BEFORE changing the approval, so an audit failure changes
-// nothing. The wait is detached from the request and bounded by auditWriteTimeout.
-func (s *Server) recordWorkflowApprovalAudit(ctx context.Context, action, owner string, p *Principal, id, version, contentHash, approvalHash string) error {
+// error. The callers write the approve and revoke events BEFORE changing the approval, so
+// an audit failure changes nothing (storeTappedApproval for an approve). The wait is detached from the request and
+// bounded by auditWriteTimeout. details are added to the event (nil: none).
+func (s *Server) recordWorkflowApprovalAudit(ctx context.Context, action, owner string, p *Principal, id, version, contentHash, approvalHash string, details map[string]interface{}) error {
 	if s.auditManager == nil {
 		return errors.New("audit manager not configured")
 	}
@@ -141,6 +152,9 @@ func (s *Server) recordWorkflowApprovalAudit(ctx context.Context, action, owner 
 		Detail("content_hash", logging.SanitizeLogValue(contentHash)).
 		Detail("approval_hash", logging.SanitizeLogValue(approvalHash)).
 		Detail("actor", logging.SanitizeLogValue(p.ID))
+	if details != nil {
+		b.Details(details)
+	}
 	auditCtx, cancel := detachedAuditContext(ctx)
 	defer cancel()
 	return s.auditManager.RecordEventDurable(auditCtx, b)
@@ -236,27 +250,36 @@ func (s *Server) handleApproveWorkflow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	vw, owner, contentHash, approvalHash := target.vw, target.owner, target.contentHash, target.approvalHash
-	version := vw.SemanticVersion.String()
-	if err := s.recordWorkflowApprovalAudit(r.Context(), auditActionContentApprovalApprove, owner, p, vw.Name, version, contentHash, approvalHash); err != nil {
-		s.writeAuditFailure(w, auditActionContentApprovalApprove, err)
+	if !vw.PreapprovedForAutomation {
+		s.writeErrorResponse(w, http.StatusConflict, workflow.ApprovalReasonNotOptedIn, errCodeWorkflowNotOptedIn)
 		return
 	}
+	version := vw.SemanticVersion.String()
 	rec := ContentApproval{
 		TenantID: owner, Kind: LibraryKindWorkflow, ContentID: vw.Name, Version: version,
 		ContentHash: approvalHash, ApprovedBy: p.ID, Method: ApprovalMethodApproveTap,
 	}
-	if err := st.PutApproval(r.Context(), rec); err != nil {
-		s.logger.Error("Failed to store workflow approval", "error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to record approval", "INTERNAL_ERROR")
+	renewal, ok := s.storeTappedApproval(w, r, st, rec, func(action string, details map[string]interface{}) error {
+		return s.recordWorkflowApprovalAudit(r.Context(), action, owner, p, vw.Name, version, contentHash, approvalHash, details)
+	})
+	if !ok {
 		return
 	}
-	s.writeResponse(w, http.StatusCreated, WorkflowApprovalEntry{
+	status, outcome := renewal.answer()
+	s.writeResponse(w, status, WorkflowApprovalEntry{
 		WorkflowID: vw.Name, Version: version, ContentHash: contentHash, ApprovalHash: approvalHash,
 		State: WorkflowApprovalApproved, Reason: "an approval is recorded for this exact version and content",
-		Approval: &WorkflowApprovalInfo{
-			ApprovedBy: p.ID, ApprovedAt: time.Now().UTC().Format(time.RFC3339), Method: string(ApprovalMethodApproveTap),
-		},
+		Approval: workflowApprovalInfoOf(renewal.Stored), Outcome: outcome, Replaced: workflowApprovalInfoOf(renewal.Replaced),
 	})
+}
+
+// workflowApprovalInfoOf is approvalInfoOf for a workflow answer.
+func workflowApprovalInfoOf(a *ContentApproval) *WorkflowApprovalInfo {
+	info := approvalInfoOf(a)
+	if info == nil {
+		return nil
+	}
+	return (*WorkflowApprovalInfo)(info)
 }
 
 // handleRevokeWorkflowApproval handles
@@ -277,7 +300,7 @@ func (s *Server) handleRevokeWorkflowApproval(w http.ResponseWriter, r *http.Req
 	id, version, hash := vars["id"], vars["version"], vars["approval_hash"]
 	existing, err := st.GetApproval(r.Context(), owner, LibraryKindWorkflow, id, version, hash)
 	if err != nil {
-		s.logger.Error("Failed to read workflow approval", "error", logging.SanitizeLogValue(err.Error()))
+		s.logger.Error("Failed to read workflow approval", approvalLogFields(&ContentApproval{TenantID: owner, Kind: LibraryKindWorkflow, ContentID: id, Version: version}, err)...)
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to read approval", "INTERNAL_ERROR")
 		return
 	}
@@ -285,12 +308,12 @@ func (s *Server) handleRevokeWorkflowApproval(w http.ResponseWriter, r *http.Req
 		s.writeErrorResponse(w, http.StatusNotFound, "Approval not found", "NOT_FOUND")
 		return
 	}
-	if err := s.recordWorkflowApprovalAudit(r.Context(), auditActionContentApprovalRevoke, owner, p, id, version, "", hash); err != nil {
+	if err := s.recordWorkflowApprovalAudit(r.Context(), auditActionContentApprovalRevoke, owner, p, id, version, "", hash, nil); err != nil {
 		s.writeAuditFailure(w, auditActionContentApprovalRevoke, err)
 		return
 	}
 	if _, err := st.DeleteApproval(r.Context(), owner, LibraryKindWorkflow, id, version, hash); err != nil {
-		s.logger.Error("Failed to delete workflow approval", "error", logging.SanitizeLogValue(err.Error()))
+		s.logger.Error("Failed to delete workflow approval", approvalLogFields(&ContentApproval{TenantID: owner, Kind: LibraryKindWorkflow, ContentID: id, Version: version}, err)...)
 		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to withdraw approval", "INTERNAL_ERROR")
 		return
 	}
@@ -359,8 +382,6 @@ func workflowApprovalEntry(ctx context.Context, st *ContentApprovalStore, owner 
 		WorkflowID: vw.Name, Version: vw.SemanticVersion.String(), ContentHash: contentHash,
 		ApprovalHash: approvalHash, State: state, Reason: reason,
 	}
-	if a != nil {
-		e.Approval = &WorkflowApprovalInfo{ApprovedBy: a.ApprovedBy, ApprovedAt: a.ApprovedAt.Format(time.RFC3339), Method: string(a.Method)}
-	}
+	e.Approval = workflowApprovalInfoOf(a)
 	return e, nil
 }

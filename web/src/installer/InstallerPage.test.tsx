@@ -220,14 +220,14 @@ describe('assembleCommand', () => {
   it('produces linux install command that hands the token over by file', () => {
     const cmd = assembleCommand('linux', 'amd64', 'abcde2345')
     expect(cmd).toBe(
-      `CFGMS_TOKEN_FILE=$(sudo mktemp) && printf '%s' 'abcde2345' | sudo tee "$CFGMS_TOKEN_FILE" >/dev/null && sudo ./cfgms-steward-amd64 install --regtoken-file "$CFGMS_TOKEN_FILE" --controller-url ${window.location.origin}; sudo rm -f "$CFGMS_TOKEN_FILE"`,
+      `CFGMS_CA_FP=$(grep . ../ca.fingerprint) && CFGMS_TOKEN_FILE=$(sudo mktemp) && printf '%s' 'abcde2345' | sudo tee "$CFGMS_TOKEN_FILE" >/dev/null && sudo ./cfgms-steward-amd64 install --regtoken-file "$CFGMS_TOKEN_FILE" --controller-url ${window.location.origin} --controller-ca ../ca.crt --fingerprint "$CFGMS_CA_FP"; sudo rm -f "$CFGMS_TOKEN_FILE"`,
     )
   })
 
   it('produces darwin command like linux', () => {
     const cmd = assembleCommand('darwin', 'arm64', 'abc2345fg')
     expect(cmd).toBe(
-      `CFGMS_TOKEN_FILE=$(sudo mktemp) && printf '%s' 'abc2345fg' | sudo tee "$CFGMS_TOKEN_FILE" >/dev/null && sudo ./cfgms-steward-arm64 install --regtoken-file "$CFGMS_TOKEN_FILE" --controller-url ${window.location.origin}; sudo rm -f "$CFGMS_TOKEN_FILE"`,
+      `CFGMS_CA_FP=$(grep . ../ca.fingerprint) && CFGMS_TOKEN_FILE=$(sudo mktemp) && printf '%s' 'abc2345fg' | sudo tee "$CFGMS_TOKEN_FILE" >/dev/null && sudo ./cfgms-steward-arm64 install --regtoken-file "$CFGMS_TOKEN_FILE" --controller-url ${window.location.origin} --controller-ca ../ca.crt --fingerprint "$CFGMS_CA_FP"; sudo rm -f "$CFGMS_TOKEN_FILE"`,
     )
   })
 
@@ -256,8 +256,38 @@ describe('assembleCommand', () => {
   it('produces windows command with .exe and backslash prefix', () => {
     const cmd = assembleCommand('windows', 'amd64', 'abc2345fg')
     expect(cmd).toBe(
-      `$f = Join-Path $env:TEMP 'cfgms-regtoken'; New-Item -ItemType File -Path $f -Force | Out-Null; icacls $f /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null; Set-Content -LiteralPath $f -Value 'abc2345fg' -NoNewline; .\\cfgms-steward-amd64.exe install --regtoken-file $f --controller-url ${window.location.origin}; Remove-Item -LiteralPath $f -Force`,
+      `$p = Get-Content ..\\ca.fingerprint; if ($p) { $f = Join-Path $env:TEMP ([IO.Path]::GetRandomFileName()); New-Item -ItemType File -Path $f -Force | Out-Null; icacls $f /inheritance:r /grant:r '*S-1-5-18:(F)' '*S-1-5-32-544:(F)' | Out-Null; icacls $f /setowner '*S-1-5-32-544' | Out-Null; Set-Content -LiteralPath $f -Value 'abc2345fg' -NoNewline; .\\cfgms-steward-amd64.exe install --regtoken-file $f --controller-url ${window.location.origin} --controller-ca ..\\ca.crt --fingerprint "$p"; Remove-Item -LiteralPath $f -Force } else { Write-Error 'Nothing was installed: ca.fingerprint is missing or empty.' }`,
     )
+  })
+
+  it.each(['linux', 'darwin'])('passes the CA files of the package on %s', (platform) => {
+    const cmd = assembleCommand(platform, 'amd64', 'abc2345fg')
+    expect(cmd).toContain('--controller-ca ../ca.crt')
+    expect(cmd).toContain('CFGMS_CA_FP=$(grep . ../ca.fingerprint) && ')
+    expect(cmd).toContain('--fingerprint "$CFGMS_CA_FP"')
+  })
+
+  it('passes the CA files of the package on windows', () => {
+    const cmd = assembleCommand('windows', 'amd64', 'abc2345fg')
+    expect(cmd).toContain('--controller-ca ..\\ca.crt')
+    expect(cmd).toContain('--fingerprint "$p"')
+  })
+
+  it('writes no token and installs nothing on windows when ca.fingerprint has no value', () => {
+    const cmd = assembleCommand('windows', 'amd64', 'abc2345fg')
+    expect(cmd.startsWith('$p = Get-Content ..\\ca.fingerprint; if ($p) { ')).toBe(true)
+    const refused = cmd.slice(cmd.indexOf('} else { '))
+    expect(refused).toContain('Write-Error')
+    expect(refused).not.toContain('abc2345fg')
+    expect(refused).not.toContain('install --regtoken-file')
+  })
+
+  it('makes Administrators the owner of the windows token file before the token and the install', () => {
+    const cmd = assembleCommand('windows', 'amd64', 'abc2345fg')
+    const setOwner = cmd.indexOf("icacls $f /setowner '*S-1-5-32-544'")
+    expect(setOwner).toBeGreaterThan(-1)
+    expect(setOwner).toBeLessThan(cmd.indexOf('Set-Content'))
+    expect(setOwner).toBeLessThan(cmd.indexOf('.exe install'))
   })
 
   it('uses --regtoken-file and --controller-url flags (not --token/--controller)', () => {
@@ -534,6 +564,15 @@ describe('InstallerPage — command assembler', () => {
     expect(
       screen.getByRole('heading', { name: /assemble install command/i }),
     ).toBeInTheDocument()
+  })
+
+  it('names the launcher and says that the package does not hold it', async () => {
+    await setupWithArtifacts()
+    const steps = screen.getByTestId('assembler-preparation')
+    expect(steps).toHaveTextContent('Put the launcher beside the steward binary: cfgms-steward-launcher, on Windows cfgms-steward-launcher.exe')
+    expect(steps).toHaveTextContent('The downloaded package does not hold the launcher')
+    expect(steps).toHaveTextContent('chmod +x')
+    expect(steps).toHaveTextContent('useradd --system --no-create-home --shell /usr/sbin/nologin cfgms')
   })
 
   it('copy button is disabled when all fields are empty', async () => {

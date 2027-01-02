@@ -685,5 +685,5 @@ func (s *Supervisor) writeFlagFile(name, version string) error {
 	if err := os.WriteFile(tmp, []byte(version+"\n"), 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tmp, dst)
+	return replaceFile(tmp, dst)
 }

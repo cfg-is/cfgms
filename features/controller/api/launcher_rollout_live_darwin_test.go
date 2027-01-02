@@ -103,3 +103,18 @@ func liveGuardSettled() (bool, string) {
 	}
 	return false, "the guard job is still loaded: " + strings.TrimSpace(liveTail(string(out)))
 }
+
+// liveScanRoots are the folders a full removal is checked in. /Library/Logs is
+// left out: macOS writes its own reports about any process there.
+func liveScanRoots([]string) []string {
+	return []string{"/Library/Application Support", "/Library/LaunchDaemons", "/etc", "/opt", "/usr/local", "/var/root", "/var/lib", "/var/log", "/var/db/receipts", "/tmp"}
+}
+
+// liveLeftovers names what a full removal left that is not a path: a daemon
+// that is still loaded.
+func liveLeftovers() []string {
+	if err := exec.Command("launchctl", "print", "system/"+liveStewardLabel).Run(); err == nil { // #nosec G204 -- test: fixed launchctl verb and label
+		return []string{"launchd job " + liveStewardLabel}
+	}
+	return nil
+}

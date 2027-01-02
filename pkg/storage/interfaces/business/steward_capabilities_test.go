@@ -3,6 +3,8 @@
 package business
 
 import (
+	"encoding/json"
+	"strings"
 	"testing"
 	"time"
 
@@ -14,7 +16,7 @@ func TestStewardCapabilities_EncodeDecodeRoundTrip(t *testing.T) {
 	now := time.Date(2026, 11, 18, 1, 2, 3, 0, time.UTC)
 	in := &StewardCapabilityRecord{
 		State: StewardCapabilityDeclared, ConnectionID: "c1", ConnectedAt: now, UpdatedAt: now,
-		CommandTypes: []int32{1, 2}, SigningPayloadVersions: []uint32{3},
+		CommandTypes: []int32{1, 2}, SigningPayloadVersions: []uint32{3}, Features: []string{"locked_library_run_v1"},
 	}
 	enc, err := EncodeStewardCapabilities(in)
 	require.NoError(t, err)
@@ -25,6 +27,31 @@ func TestStewardCapabilities_EncodeDecodeRoundTrip(t *testing.T) {
 	assert.True(t, in.ConnectedAt.Equal(out.ConnectedAt))
 	assert.Equal(t, in.CommandTypes, out.CommandTypes)
 	assert.Equal(t, in.SigningPayloadVersions, out.SigningPayloadVersions)
+	assert.Equal(t, in.Features, out.Features)
+}
+
+// Features is additive: a record written before the field existed reads with no
+// features, and a record with features stays readable by a decoder that does not
+// know the field.
+func TestStewardCapabilities_FeaturesAdditive(t *testing.T) {
+	old := DecodeStewardCapabilities(`{"state":"declared","connection_id":"c1","command_types":[1],"signing_payload_versions":[1,2]}`)
+	require.NotNil(t, old)
+	assert.Empty(t, old.Features)
+	assert.Equal(t, []uint32{1, 2}, old.SigningPayloadVersions)
+
+	enc, err := EncodeStewardCapabilities(&StewardCapabilityRecord{State: StewardCapabilityDeclared, ConnectionID: "c1", Features: []string{"f_1"}})
+	require.NoError(t, err)
+	var previous struct {
+		State        string `json:"state"`
+		ConnectionID string `json:"connection_id"`
+	}
+	dec := json.NewDecoder(strings.NewReader(enc))
+	require.NoError(t, dec.Decode(&previous))
+	assert.Equal(t, "c1", previous.ConnectionID)
+
+	none, err := EncodeStewardCapabilities(&StewardCapabilityRecord{State: StewardCapabilityDeclared, ConnectionID: "c1"})
+	require.NoError(t, err)
+	assert.NotContains(t, none, "features", "an empty set is omitted")
 }
 
 func TestStewardCapabilities_AbsentAndMalformedReadAbsent(t *testing.T) {
@@ -67,10 +94,12 @@ func TestStewardCapabilities_NewPendingAndClone(t *testing.T) {
 
 	var nilRec *StewardCapabilityRecord
 	assert.Nil(t, nilRec.Clone())
-	src := &StewardCapabilityRecord{CommandTypes: []int32{1}}
+	src := &StewardCapabilityRecord{CommandTypes: []int32{1}, Features: []string{"f"}}
 	cp := src.Clone()
 	cp.CommandTypes[0] = 9
+	cp.Features[0] = "g"
 	assert.Equal(t, int32(1), src.CommandTypes[0], "clone does not alias slices")
+	assert.Equal(t, "f", src.Features[0], "clone does not alias features")
 }
 
 func TestStewardCapabilities_ApplyDeclaration(t *testing.T) {

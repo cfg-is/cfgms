@@ -76,6 +76,11 @@ func (q *errorFleetQuery) Search(_ context.Context, _ fleet.Filter) ([]fleet.Ste
 	return nil, q.err
 }
 
+func (q *errorFleetQuery) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := q.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
+}
+
 func (q *errorFleetQuery) Count(_ context.Context, _ fleet.Filter) (int, error) {
 	return 0, q.err
 }
@@ -1698,6 +1703,11 @@ type unscopedFleet struct{ inner fleet.FleetQuery }
 func (u unscopedFleet) Search(ctx context.Context, f fleet.Filter) ([]fleet.StewardResult, error) {
 	f.TenantID = ""
 	return u.inner.Search(ctx, f)
+}
+
+func (u unscopedFleet) Resolve(ctx context.Context, filter fleet.Filter) (fleet.Selection, error) {
+	stewards, err := u.Search(ctx, filter)
+	return fleet.Selection{Stewards: stewards}, err
 }
 
 func (u unscopedFleet) Count(ctx context.Context, f fleet.Filter) (int, error) {

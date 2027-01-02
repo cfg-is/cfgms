@@ -7,6 +7,8 @@ package dna
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strconv"
 	"testing"
 
@@ -90,7 +92,7 @@ func TestLinuxCollectPermissions_SudoCheck(t *testing.T) {
 func TestLinuxCollectDomainMembership_NotJoined(t *testing.T) {
 	col := &LinuxSecurityCollector{}
 	attrs := make(map[string]string)
-	col.collectDomainMembership(context.Background(), attrs)
+	require.NoError(t, col.collectDomainMembership(context.Background(), attrs))
 
 	djVal, ok := attrs["domain_joined"]
 	require.True(t, ok, "domain_joined must be set")
@@ -122,4 +124,70 @@ func TestLinuxCollectAVProducts_AlwaysSet(t *testing.T) {
 	avVal, ok := attrs["av_products_detected"]
 	require.True(t, ok, "av_products_detected must be set")
 	assert.NotEmpty(t, avVal, "av_products_detected must not be empty")
+}
+
+// domainSources points the domain membership read at files and a command in a
+// temporary directory, none of which exist until the test makes them.
+func domainSources(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	realm, sssd, winbind := linuxRealmCommand, linuxSSSDConfPath, linuxWinbindConfigPath
+	t.Cleanup(func() { linuxRealmCommand, linuxSSSDConfPath, linuxWinbindConfigPath = realm, sssd, winbind })
+	linuxRealmCommand = filepath.Join(dir, "realm")
+	linuxSSSDConfPath = filepath.Join(dir, "sssd.conf")
+	linuxWinbindConfigPath = filepath.Join(dir, "winbind.conf")
+	return dir
+}
+
+func TestLinuxCollectDomain_CertainAnswers(t *testing.T) {
+	domainSources(t)
+	col := &LinuxSecurityCollector{}
+
+	attrs := make(map[string]string)
+	require.NoError(t, col.CollectDomain(context.Background(), attrs))
+	assert.Equal(t, map[string]string{"domain_joined": "false"}, attrs)
+
+	require.NoError(t, os.WriteFile(linuxSSSDConfPath, []byte("[sssd]\ndomains = corp.example, other.example\n"), 0o600))
+	attrs = make(map[string]string)
+	require.NoError(t, col.CollectDomain(context.Background(), attrs))
+	assert.Equal(t, map[string]string{"domain_joined": "true", "domain_name": "corp.example"}, attrs)
+}
+
+// A source that cannot be asked gives an error and no fact, not "false".
+func TestLinuxCollectDomain_UncertainAnswerIsAnError(t *testing.T) {
+	cases := map[string]func(t *testing.T) context.Context{
+		"sssd.conf cannot be read": func(t *testing.T) context.Context {
+			require.NoError(t, os.Mkdir(linuxSSSDConfPath, 0o700))
+			return context.Background()
+		},
+		"realm list fails": func(t *testing.T) context.Context {
+			// /bin/false exists and exits with a failure.
+			linuxRealmCommand = "false"
+			return context.Background()
+		},
+		"context ended": func(t *testing.T) context.Context {
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+			return ctx
+		},
+	}
+	for name, arrange := range cases {
+		t.Run(name, func(t *testing.T) {
+			domainSources(t)
+			ctx := arrange(t)
+			attrs := make(map[string]string)
+			assert.Error(t, (&LinuxSecurityCollector{}).CollectDomain(ctx, attrs))
+			assert.Empty(t, attrs)
+		})
+	}
+}
+
+// The slow read keeps reporting "false" when the answer is not certain.
+func TestLinuxCollectUsers_UncertainDomainReportsFalse(t *testing.T) {
+	domainSources(t)
+	require.NoError(t, os.Mkdir(linuxSSSDConfPath, 0o700))
+
+	attrs := make(map[string]string)
+	require.NoError(t, (&LinuxSecurityCollector{}).CollectUsers(context.Background(), attrs))
+	assert.Equal(t, "false", attrs["domain_joined"])
 }

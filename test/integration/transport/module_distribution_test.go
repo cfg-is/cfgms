@@ -12,7 +12,6 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"fmt"
@@ -33,7 +32,10 @@ import (
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/test/bufconn"
+	"google.golang.org/protobuf/proto"
+	"gopkg.in/yaml.v3"
 
+	controllerpb "github.com/cfgis/cfgms/api/proto/controller"
 	transportpb "github.com/cfgis/cfgms/api/proto/transport"
 	stewardtypes "github.com/cfgis/cfgms/features/config/stewardtypes"
 	"github.com/cfgis/cfgms/features/controller/modules/approval"
@@ -42,6 +44,7 @@ import (
 	gitresolver "github.com/cfgis/cfgms/features/controller/modules/sources/git"
 	"github.com/cfgis/cfgms/features/controller/service"
 	controllertransport "github.com/cfgis/cfgms/features/controller/transport"
+	stewardconfig "github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/features/steward/discovery"
 	"github.com/cfgis/cfgms/features/steward/execution"
 	"github.com/cfgis/cfgms/features/steward/factory"
@@ -517,17 +520,26 @@ func (f *distFixture) newSteward(mode stewardtypes.ModuleTrustMode, enforcer *pk
 	return &distSteward{installer: inst, executor: ex}
 }
 
-// applyBytes is the configuration the steward applies: the pushed required_modules
-// and one resource of the pulled module.
+// applyBytes is the configuration the steward applies: the pushed required_modules and one
+// resource of the pulled module, as the steward decodes them from the bytes the controller
+// sends (ToProto on the controller, FromProto and YAML in the steward's transport client).
 func applyBytes(t *testing.T, module string, required ...stewardtypes.RequiredModule) []byte {
 	t.Helper()
-	data, err := json.Marshal(map[string]interface{}{
-		"steward": map[string]interface{}{"id": "s", "logging": map[string]string{"level": "info"}},
-		"resources": []map[string]interface{}{
-			{"name": "uses-module", "module": module, "config": map[string]interface{}{"key": "value"}},
+	sent, err := stewardtypes.ToProto(&stewardtypes.StewardConfig{
+		Steward: stewardtypes.StewardSettings{ID: "s", Logging: stewardtypes.LoggingConfig{Level: "info"}},
+		Resources: []stewardtypes.ResourceConfig{
+			{Name: "uses-module", Module: module, Config: map[string]interface{}{"key": "value"}},
 		},
-		"required_modules": required,
+		RequiredModules: required,
 	})
+	require.NoError(t, err)
+	wire, err := proto.Marshal(sent)
+	require.NoError(t, err)
+	var received controllerpb.StewardConfig
+	require.NoError(t, proto.Unmarshal(wire, &received))
+	cfg, err := stewardconfig.FromProto(&received)
+	require.NoError(t, err)
+	data, err := yaml.Marshal(cfg)
 	require.NoError(t, err)
 	return data
 }

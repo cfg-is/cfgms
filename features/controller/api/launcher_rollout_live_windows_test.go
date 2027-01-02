@@ -4,6 +4,7 @@
 package api_test
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,12 +14,13 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 )
 
 // The Service Control Manager part of TestLiveStewardLauncherRollout. The paths
 // are the ones cmd/steward/service (manager_windows.go) and the steward's data
 // directory use; the data directory is under the machine's real %ProgramData%
-// (the env the test started with), not the one startFlowController moves.
+// (the env of the test process at its start), not a test's temporary one.
 
 const (
 	livePrivilege       = "an elevated Administrator"
@@ -102,4 +104,30 @@ func writeLiveTokenFile(t *testing.T, path, token string) {
 	_, err = f.WriteString(token + "\n")
 	require.NoError(t, err)
 	require.NoError(t, f.Close())
+}
+
+// liveScanRoots are the folders a full removal is checked in.
+func liveScanRoots(env []string) []string {
+	return []string{`C:\Program Files`, `C:\Program Files (x86)`, liveProgramData(env), `C:\Windows\Temp`, `C:\Windows\SystemTemp`, `C:\Windows\System32\Tasks`}
+}
+
+// liveLeftovers names what a full removal left that is not a path: the event
+// log source, the scheduled task folder and the service's registry key.
+func liveLeftovers() []string {
+	var left []string
+	for _, key := range []string{
+		`SYSTEM\CurrentControlSet\Services\EventLog\Application\cfgms-steward`,
+		`SOFTWARE\Microsoft\Windows NT\CurrentVersion\Schedule\TaskCache\Tree\CFGMS`,
+		`SYSTEM\CurrentControlSet\Services\` + liveStewardService,
+	} {
+		k, err := registry.OpenKey(registry.LOCAL_MACHINE, key, registry.QUERY_VALUE)
+		if errors.Is(err, registry.ErrNotExist) {
+			continue
+		}
+		left = append(left, `registry key HKLM\`+key)
+		if err == nil {
+			_ = k.Close()
+		}
+	}
+	return left
 }

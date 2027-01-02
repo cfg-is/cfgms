@@ -865,20 +865,20 @@ func (s *failDeleteTenantStore) DeleteTenant(_ context.Context, _ string) error 
 	return s.delErr
 }
 
-// failBulkRolesRBACStore wraps a real RBACStore but can be toggled to fail
-// StoreBulkRoles. It embeds the real store so initialization (which also calls
-// StoreBulkRoles for system roles) succeeds while fail is false; flipping fail to
-// true afterward makes CreateTenantDefaultRoles fail without touching any other path.
-type failBulkRolesRBACStore struct {
+// failStoreRoleRBACStore wraps a real RBACStore but can be toggled to fail
+// StoreRole, which writes each default role of a new tenant. It embeds the real store so
+// initialization succeeds while fail is false; flipping fail to true afterward makes
+// CreateTenantDefaultRoles fail without touching any other path.
+type failStoreRoleRBACStore struct {
 	business.RBACStore
 	fail bool
 }
 
-func (s *failBulkRolesRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.Role) error {
+func (s *failStoreRoleRBACStore) StoreRole(ctx context.Context, role *common.Role) error {
 	if s.fail {
 		return errors.New("simulated durable RBAC store failure")
 	}
-	return s.RBACStore.StoreBulkRoles(ctx, roles)
+	return s.RBACStore.StoreRole(ctx, role)
 }
 
 // TestManager_CreateTenant_RollbackFailure_LogsOrphanedTenant covers the double-failure
@@ -890,7 +890,7 @@ func TestManager_CreateTenant_RollbackFailure_LogsOrphanedTenant(t *testing.T) {
 	ctx := context.Background()
 
 	// Build a real RBAC manager whose durable store can be made to fail on demand.
-	failingRBACStore := &failBulkRolesRBACStore{RBACStore: storageManager.GetRBACStore()}
+	failingRBACStore := &failStoreRoleRBACStore{RBACStore: storageManager.GetRBACStore()}
 	rbacManager := rbac.NewManagerWithStorage(
 		storageManager.GetAuditStore(),
 		failingRBACStore,

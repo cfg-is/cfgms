@@ -379,6 +379,7 @@ func TestReveal_ClusterModeWithNonAtomicStore_FailsClosed(t *testing.T) {
 	rec := f.put("tenant-a", "user-cluster")
 	require.False(t, cfgconfig.ClusterAtomic(pkgtesting.SetupTestStorage(t).GetConfigStore()), "the flatfile store is not cluster-atomic")
 
+	requireSequential(t)
 	cfgconfig.SetClusterConfigured(true)
 	t.Cleanup(func() { cfgconfig.SetClusterConfigured(false) })
 

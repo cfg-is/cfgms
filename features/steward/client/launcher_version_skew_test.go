@@ -31,6 +31,9 @@ const (
 	stewardSettingsAllowLauncherDowngrade protowire.Number = 13
 )
 
+// stewardConfigRequiredModules is the field number of StewardConfig.required_modules.
+const stewardConfigRequiredModules protowire.Number = 4
+
 // skewConfig is a config the controller signs that declares a launcher and
 // sets the StewardSettings fields around it.
 func skewConfig(stewardID string) *controllerpb.StewardConfig {
@@ -233,10 +236,15 @@ func TestOlderSteward_UnknownMapFieldDependsOnWireOrder(t *testing.T) {
 // settingsRecordBytes returns the encoded StewardSettings inside SignedConfig wire bytes.
 func settingsRecordBytes(t *testing.T, wire []byte) []byte {
 	t.Helper()
-	configBytes := lengthDelimitedField(t, wire,
-		(&controllerpb.SignedConfig{}).ProtoReflect().Descriptor().Fields().ByName("config").Number())
-	return lengthDelimitedField(t, configBytes,
+	return lengthDelimitedField(t, configRecordBytes(t, wire),
 		(&controllerpb.StewardConfig{}).ProtoReflect().Descriptor().Fields().ByName("steward").Number())
+}
+
+// configRecordBytes returns the encoded StewardConfig inside SignedConfig wire bytes.
+func configRecordBytes(t *testing.T, wire []byte) []byte {
+	t.Helper()
+	return lengthDelimitedField(t, wire,
+		(&controllerpb.SignedConfig{}).ProtoReflect().Descriptor().Fields().ByName("config").Number())
 }
 
 // reverseRecordsOf returns b with the records of field num in reverse order and
@@ -263,4 +271,32 @@ func reverseRecordsOf(t *testing.T, b []byte, num protowire.Number) []byte {
 		out = append(out, r...)
 	}
 	return out
+}
+
+// TestOlderSteward_AcceptsRequiredModules: a steward built before StewardConfig carried
+// required_modules still verifies a config that has them, and installs none.
+func TestOlderSteward_AcceptsRequiredModules(t *testing.T) {
+	_, signer, certPEM := newSigningCA(t)
+	verifier, err := signature.NewVerifier(&signature.VerifierConfig{CertificatePEM: []byte(certPEM)})
+	require.NoError(t, err)
+	cfg := skewConfig("steward-skew")
+	cfg.RequiredModules = []*controllerpb.RequiredModule{
+		{Name: "vendor-a/widget", Version: "1.2.0"},
+		{Name: "cfgms/another", Version: "0.2.0"},
+	}
+	wire := marshalSignedConfig(t, signer, cfg)
+
+	var held controllerpb.SignedConfig
+	require.NoError(t, proto.Unmarshal(wire, &held))
+	unknown := wireRecords(t, configRecordBytes(t, wire), stewardConfigRequiredModules)
+	require.NotEmpty(t, unknown)
+	held.Config.RequiredModules = nil
+	held.Config.ProtoReflect().SetUnknown(unknown)
+
+	verified, err := signature.VerifyProtoConfig(verifier, &held)
+	require.NoError(t, err, "a steward that predates required_modules must still accept the signed config")
+	goCfg, err := stewardconfig.FromProto(verified)
+	require.NoError(t, err)
+	assert.Empty(t, goCfg.RequiredModules)
+	assert.Equal(t, "v1.3.0", goCfg.Steward.Upgrade.DesiredVersion)
 }

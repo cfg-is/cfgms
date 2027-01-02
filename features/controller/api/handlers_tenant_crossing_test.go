@@ -27,7 +27,6 @@ import (
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
-	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
 
 // rootScopedPrincipal returns a Principal shaped like a root-scoped SaaS-operator
@@ -122,8 +121,7 @@ func setupCrossingTestServerWithLogger(t *testing.T, logger logging.Logger) *Ser
 // constructed test server and returns it.
 func wireCrossingStore(t *testing.T, server *Server) *Server {
 	t.Helper()
-	sm := pkgtesting.SetupTestStorage(t)
-	tcs := sm.GetTenantCrossingStore()
+	tcs := storageOf(t, server).GetTenantCrossingStore()
 	require.NotNil(t, tcs, "OSS bundle path must populate TenantCrossingStore")
 	server.SetTenantCrossingStore(tcs)
 	return server
@@ -356,7 +354,7 @@ func TestEmptyCallerTenant_NoRootScopeMarker_RetainsUnscopedAccess(t *testing.T)
 func TestExtractAdminPrincipal_RootScopeMarker(t *testing.T) {
 	server := setupTestServer(t)
 
-	ordinaryAdminCert := makeSelfSignedAdminCert(t)
+	ordinaryAdminCert := makeSelfSignedAdminCert(t, server)
 	ordinaryReq := requestWithTLSCert(http.MethodGet, "/api/v1/tenants/x", ordinaryAdminCert)
 	ordinaryPrincipal := server.extractAdminPrincipal(ordinaryReq)
 	require.NotNil(t, ordinaryPrincipal)

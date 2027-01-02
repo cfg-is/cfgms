@@ -5,7 +5,6 @@ package ha
 
 import (
 	"context"
-	"fmt"
 	"net/http"
 	"testing"
 	"time"
@@ -43,86 +42,43 @@ func TestFailoverTiming(t *testing.T) {
 	}
 
 	// Wait for initial cluster and identify leader
-	var initialLeader string
-	var leaderService string
+	var initialLeader ControllerInstance
 
 	require.Eventually(t, func() bool {
-		leaderCount := 0
-		for i, url := range controllers {
-			if err := waitForHealthy(ctx, url, 10*time.Second); err != nil {
-				continue
-			}
-
-			instance, err := getControllerState(url)
-			if err != nil {
-				continue
-			}
-			if instance.IsLeader {
-				leaderCount++
-				initialLeader = instance.NodeID
-				services := []string{"controller-east", "controller-central", "controller-west"}
-				leaderService = services[i]
-			}
+		seen := observeCluster(ctx, t, 10*time.Second, controllers)
+		if len(seen.Leaders) != 1 {
+			return false
 		}
-		return leaderCount == 1
+		initialLeader = seen.Leaders[0]
+		return true
 	}, 3*time.Minute, 5*time.Second, "Initial leader election failed")
 
-	t.Logf("Initial leader: %s (service: %s)", initialLeader, leaderService)
+	t.Logf("Initial leader: %s (service: %s)", initialLeader.NodeID, initialLeader.Name)
 
 	// Test failover timing requirements
 	t.Run("FailoverUnder30Seconds", func(t *testing.T) {
-		t.Logf("Stopping leader service: %s", leaderService)
+		t.Logf("Stopping leader service: %s", initialLeader.Name)
 
 		// Record the time when we initiate failover
 		failoverStart := time.Now()
 
-		// Determine which URL corresponds to the stopped leader
-		services := []string{"controller-east", "controller-central", "controller-west"}
-		stoppedIndex := -1
-		for i, svc := range services {
-			if svc == leaderService {
-				stoppedIndex = i
-				break
-			}
-		}
-
 		// Stop the leader to trigger failover
-		require.NoError(t, helper.StopService(ctx, leaderService))
+		require.NoError(t, helper.StopService(ctx, initialLeader.Name))
+		remaining := otherURLs(controllers, initialLeader.URL)
 
 		// Wait for new leader election and measure time
 		var newLeader string
 		var failoverComplete time.Time
 
 		require.Eventually(t, func() bool {
-			healthyCount := 0
-			leaderCount := 0
-
-			for i, url := range controllers {
-				// Skip the stopped controller
-				if i == stoppedIndex {
-					continue
-				}
-
-				if err := waitForHealthy(ctx, url, 5*time.Second); err != nil {
-					continue
-				}
-				healthyCount++
-
-				instance, err := getControllerState(url)
-				if err != nil {
-					continue
-				}
-				if instance.IsLeader {
-					leaderCount++
-					newLeader = instance.NodeID
-					if newLeader != initialLeader {
-						failoverComplete = time.Now()
-					}
-				}
-			}
-
 			// Need at least 2 healthy remaining controllers and exactly 1 new leader
-			return healthyCount >= 2 && leaderCount == 1 && newLeader != initialLeader
+			seen := observeCluster(ctx, t, 5*time.Second, remaining)
+			if seen.Healthy < 2 || len(seen.Leaders) != 1 || seen.Leaders[0].NodeID == initialLeader.NodeID {
+				return false
+			}
+			newLeader = seen.Leaders[0].NodeID
+			failoverComplete = time.Now()
+			return true
 		}, 45*time.Second, 1*time.Second, "Failover did not complete within 45 seconds (NODE_TIMEOUT=15s + DISCOVERY_INTERVAL=10s + ELECTION_TIMEOUT=5s + buffer)")
 
 		failoverDuration := failoverComplete.Sub(failoverStart)
@@ -175,18 +131,12 @@ func TestSessionContinuity(t *testing.T) {
 		return count == 3
 	}, 3*time.Minute, 5*time.Second)
 
+	client := buildMultiControllerTLSClient("controller-east", "controller-central", "controller-west")
+
 	// Test session synchronization across nodes
 	t.Run("SessionSynchronization", func(t *testing.T) {
 		// Create a test session on the leader
-		leaderURL := ""
-		for _, url := range controllers {
-			instance, err := getControllerState(url)
-			if err == nil && instance.IsLeader {
-				leaderURL = url
-				break
-			}
-		}
-		require.NotEmpty(t, leaderURL, "Could not find leader")
+		requireLeader(t, controllers)
 
 		// Mock session data would be created here in real implementation
 		// For testing purposes, we verify shared storage access instead
@@ -197,18 +147,13 @@ func TestSessionContinuity(t *testing.T) {
 
 		// Verify all controllers can reach the shared storage
 		for i, url := range controllers {
-			if err := waitForHealthy(ctx, url, 10*time.Second); err != nil {
-				t.Logf("Controller %d not healthy, skipping", i)
-				continue
-			}
+			require.NoError(t, waitForHealthy(ctx, url, 10*time.Second), "Controller %d is not healthy", i)
 
 			// Test that controller can access configuration (shared state)
-			resp, err := http.Get(fmt.Sprintf("%s/api/v1/health", url))
-			if err == nil {
-				_ = resp.Body.Close()
-				assert.Equal(t, http.StatusOK, resp.StatusCode,
-					"Controller %d should be able to access shared state", i)
-			}
+			status, err := getHealthStatus(client, url)
+			require.NoError(t, err, "Controller %d health request failed", i)
+			assert.Equal(t, http.StatusOK, status,
+				"Controller %d should be able to access shared state", i)
 		}
 
 		t.Log("✓ Session data accessible from all controllers")
@@ -216,17 +161,7 @@ func TestSessionContinuity(t *testing.T) {
 
 	// Test session persistence during failover
 	t.Run("SessionPersistenceDuringFailover", func(t *testing.T) {
-		// Find current leader
-		var leaderService string
-		for i, url := range controllers {
-			instance, err := getControllerState(url)
-			if err == nil && instance.IsLeader {
-				services := []string{"controller-east", "controller-central", "controller-west"}
-				leaderService = services[i]
-				break
-			}
-		}
-		require.NotEmpty(t, leaderService, "Could not identify leader service")
+		leader := requireLeader(t, controllers)
 
 		// Simulate ongoing session activity before failover
 		t.Log("Simulating active sessions before failover...")
@@ -244,49 +179,36 @@ func TestSessionContinuity(t *testing.T) {
 		}
 
 		// Trigger failover
-		t.Logf("Triggering failover by stopping leader: %s", leaderService)
-		require.NoError(t, helper.RestartService(ctx, leaderService))
+		failOverLeader(ctx, t, helper, controllers, leader, 1*time.Minute)
 
 		// Wait for new leader
 		require.Eventually(t, func() bool {
-			leaderCount := 0
-			healthyCount := 0
-
-			for _, url := range controllers {
-				if err := waitForHealthy(ctx, url, 5*time.Second); err != nil {
-					continue
-				}
-				healthyCount++
-
-				instance, err := getControllerState(url)
-				if err != nil {
-					continue
-				}
-				if instance.IsLeader {
-					leaderCount++
-				}
-			}
-
-			return healthyCount >= 2 && leaderCount == 1
+			seen := observeCluster(ctx, t, 5*time.Second, controllers)
+			return seen.Healthy >= 2 && len(seen.Leaders) == 1
 		}, 1*time.Minute, 3*time.Second, "New leader not elected after failover")
 
 		// Verify sessions can continue on new leader
 		t.Log("Verifying session continuity after failover...")
 
+		// The restarted controller takes requests only once it is up again.
+		waitForController(t, leader.URL)
+
 		// Test that the new leader can handle session-like requests
+		answered := 0
 		for _, url := range controllers {
 			if err := waitForHealthy(ctx, url, 5*time.Second); err != nil {
+				t.Logf("%s is not healthy: %v", url, err)
 				continue
 			}
 
 			// Simulate session validation request
-			resp, err := http.Get(fmt.Sprintf("%s/api/v1/health", url))
-			if err == nil {
-				defer func() { _ = resp.Body.Close() }()
-				assert.Equal(t, http.StatusOK, resp.StatusCode,
-					"Session requests should work after failover")
-			}
+			status, err := getHealthStatus(client, url)
+			require.NoError(t, err, "health request to %s failed after failover", url)
+			assert.Equal(t, http.StatusOK, status,
+				"Session requests should work after failover")
+			answered++
 		}
+		assert.GreaterOrEqual(t, answered, 2, "Session requests should work on at least 2 controllers")
 
 		t.Log("✓ Session continuity maintained during failover")
 	})
@@ -331,6 +253,8 @@ func TestLoadBalancerFailover(t *testing.T) {
 		return count == 3
 	}, 3*time.Minute, 5*time.Second)
 
+	client := buildMultiControllerTLSClient("controller-east", "controller-central", "controller-west")
+
 	t.Run("RequestDistribution", func(t *testing.T) {
 		// Test that requests can be handled by all healthy controllers
 		t.Log("Testing request distribution across controllers...")
@@ -342,12 +266,11 @@ func TestLoadBalancerFailover(t *testing.T) {
 			// Try each controller in round-robin fashion
 			url := controllers[i%len(controllers)]
 
-			resp, err := http.Get(fmt.Sprintf("%s/api/v1/health", url))
-			if err == nil {
-				_ = resp.Body.Close()
-				if resp.StatusCode == http.StatusOK {
-					requestCounts[url]++
-				}
+			status, err := getHealthStatus(client, url)
+			if err != nil {
+				t.Logf("health request to %s: %v", url, err)
+			} else if status == http.StatusOK {
+				requestCounts[url]++
 			}
 
 			time.Sleep(100 * time.Millisecond)
@@ -369,29 +292,17 @@ func TestLoadBalancerFailover(t *testing.T) {
 	})
 
 	t.Run("FailoverRedirection", func(t *testing.T) {
-		// Find current leader
-		var leaderURL string
-		var leaderService string
-
-		for i, url := range controllers {
-			instance, err := getControllerState(url)
-			if err == nil && instance.IsLeader {
-				leaderURL = url
-				services := []string{"controller-east", "controller-central", "controller-west"}
-				leaderService = services[i]
-				break
-			}
-		}
-		require.NotEmpty(t, leaderURL, "Could not find leader")
+		leader := requireLeader(t, controllers)
 
 		// Send requests before failover
 		t.Log("Sending requests before failover...")
 		preFailoverSuccess := 0
 		for i := 0; i < 5; i++ {
-			resp, err := http.Get(fmt.Sprintf("%s/api/v1/health", leaderURL))
-			if err == nil && resp.StatusCode == http.StatusOK {
+			status, err := getHealthStatus(client, leader.URL)
+			if err != nil {
+				t.Logf("health request to %s: %v", leader.URL, err)
+			} else if status == http.StatusOK {
 				preFailoverSuccess++
-				_ = resp.Body.Close()
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
@@ -400,8 +311,7 @@ func TestLoadBalancerFailover(t *testing.T) {
 		assert.GreaterOrEqual(t, preFailoverSuccess, 4, "Most requests should succeed before failover")
 
 		// Trigger failover
-		t.Logf("Triggering failover by stopping leader: %s", leaderService)
-		require.NoError(t, helper.RestartService(ctx, leaderService))
+		failOverLeader(ctx, t, helper, controllers, leader, 30*time.Second)
 
 		// Wait for cluster to stabilize
 		time.Sleep(15 * time.Second)
@@ -409,20 +319,15 @@ func TestLoadBalancerFailover(t *testing.T) {
 		// Send requests after failover to remaining controllers
 		t.Log("Sending requests after failover...")
 		postFailoverSuccess := 0
-		remainingControllers := []string{}
-
-		for _, url := range controllers {
-			if url != leaderURL { // Skip the failed leader
-				remainingControllers = append(remainingControllers, url)
-			}
-		}
+		remainingControllers := otherURLs(controllers, leader.URL) // Skip the failed leader
 
 		for i := 0; i < 10; i++ {
 			url := remainingControllers[i%len(remainingControllers)]
-			resp, err := http.Get(fmt.Sprintf("%s/api/v1/health", url))
-			if err == nil && resp.StatusCode == http.StatusOK {
+			status, err := getHealthStatus(client, url)
+			if err != nil {
+				t.Logf("health request to %s: %v", url, err)
+			} else if status == http.StatusOK {
 				postFailoverSuccess++
-				_ = resp.Body.Close()
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
@@ -434,10 +339,12 @@ func TestLoadBalancerFailover(t *testing.T) {
 	})
 }
 
-// SessionInfo represents session information for testing
-type SessionInfo struct {
-	SessionID string            `json:"session_id"`
-	UserID    string            `json:"user_id"`
-	CreatedAt time.Time         `json:"created_at"`
-	Data      map[string]string `json:"data"`
+// getHealthStatus returns the status code of GET /api/v1/health.
+func getHealthStatus(client *http.Client, url string) (int, error) {
+	resp, err := client.Get(url + "/api/v1/health")
+	if err != nil {
+		return 0, err
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode, nil
 }

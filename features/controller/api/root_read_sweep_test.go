@@ -187,9 +187,8 @@ func newRootReadSweepFixture(t *testing.T) *rootReadSweepFixture {
 
 	// Certificate (owned through its steward), registration token and pending
 	// registration, RBAC role, API key, session and cluster.
-	clientCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{
+	clientCert := issueTestClientCert(t, certMgr, &cert.ClientCertConfig{
 		CommonName: clientSteward, Organization: "Test CFGMS", ClientID: clientSteward, ValidityDays: 365})
-	require.NoError(t, err)
 	tokenStore := newTestRegistrationStore(t)
 	server.registrationTokenStore = tokenStore
 	tok, err := registration.CreateToken(&registration.TokenCreateRequest{
@@ -268,6 +267,7 @@ var rootReadSweepRoutes = map[string]rootReadSweepRoute{
 	"/api/v1/audit/entries":                                     {Query: "tenant_id=" + sweepClient},
 	"/api/v1/software-authenticator/eligibility":                {Query: "tenant_id=" + sweepClient},
 	"/api/v1/rbac/roles/{id}":                                   {Vars: map[string]string{"id": "role-sweep"}},
+	"/api/v1/rbac/query-sets/{id}":                              {Vars: map[string]string{"id": "set-unseeded"}},
 	"/api/v1/rbac/subjects/{id}/roles":                          {Vars: map[string]string{"id": "subject-sweep"}},
 	"/api/v1/api-keys/{id}":                                     {Vars: map[string]string{"id": "key-sweep"}},
 	"/api/v1/configs/{id}/deployments":                          {Vars: map[string]string{"id": "cfg-" + sweepMarker}},
@@ -278,7 +278,6 @@ var rootReadSweepRoutes = map[string]rootReadSweepRoute{
 	"/api/v1/triggers/{id}/executions":                          {Vars: map[string]string{"id": "trigger-unseeded"}, Query: "tenant=" + sweepClient},
 	"/api/v1/hyperv/profiles/{name}":                            {Vars: map[string]string{"name": "profile-unseeded"}, Query: "tenant_id=" + sweepClient},
 	"/api/v1/roles/{name}":                                      {Vars: map[string]string{"name": "role-unseeded"}},
-	"/api/v1/stewards/{id}/scripts/executions/{execution_id}":   {Vars: map[string]string{"execution_id": "exec-" + sweepMarker}},
 }
 
 var routeVarPattern = regexp.MustCompile(`\{(\w+)(?::[^}]*)?\}`)

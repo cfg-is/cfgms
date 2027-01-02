@@ -169,6 +169,7 @@ function Cfgms-CreateVM {
         # the dispatcher (#1887 follow-up).
         [int]$VHDSizeGB = 64
     )
+    Cfgms-RequireFreePath -Path $VHDPath
     # New-VM does NOT accept -ProcessorCount (real PS pitfall — surfaced by
     # PR #1912 live B1 bucket). Create with default 1 vCPU, then resize via
     # Set-VMProcessor only when the operator asked for something different.
@@ -178,6 +179,56 @@ function Cfgms-CreateVM {
     if ($CPU -ne 1) {
         Set-VMProcessor -VMName $Name -Count $CPU
     }
+}
+
+# Cfgms-IsPathTaken returns whether anything is at $Path. It throws when it cannot
+# tell, also when the volume of $Path is not there: the file can come back with it.
+function Cfgms-IsPathTaken {
+    param([Parameter(Mandatory)][string]$Path)
+    try { [void][System.IO.File]::GetAttributes($Path); return $true }
+    catch {
+        $e = $_.Exception.GetBaseException()
+        if (-not ($e -is [System.IO.FileNotFoundException] -or $e -is [System.IO.DirectoryNotFoundException])) { throw }
+    }
+    $volume = [System.IO.Path]::GetPathRoot($Path)
+    if ($Path.Replace('/', '\') -match '^[A-Za-z]:\\ClusterStorage\\[^\\]+') { $volume = $Matches[0] }
+    if (-not [System.IO.Directory]::Exists($volume)) { throw ('the volume is not available: ' + $volume) }
+    return $false
+}
+
+# Cfgms-StatDiskFile reports whether anything is at $Path. created and content
+# make up the stamp that the provisioning record keeps of a file (DiskFile).
+function Cfgms-StatDiskFile {
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not (Cfgms-IsPathTaken -Path $Path)) { Write-Output '{"exists":false}'; return }
+    $f = Get-Item -LiteralPath $Path -Force
+    $length = 0
+    if (-not $f.PSIsContainer) { $length = $f.Length }
+    $result = [ordered]@{
+        exists  = $true
+        created = [string]$f.CreationTimeUtc.Ticks
+        content = [string]$f.LastWriteTimeUtc.Ticks + '/' + [string]$length
+    }
+    ConvertTo-Json $result -Compress
+}
+
+# Cfgms-RequireFreePath throws the text that the Go side looks for
+# (diskFileInWay) when anything is at $Path. Each function that makes a virtual
+# disk file calls it right before the make. None of them replaces a file.
+function Cfgms-RequireFreePath {
+    param([Parameter(Mandatory)][string]$Path)
+    if (Cfgms-IsPathTaken -Path $Path) { throw 'cfgms-file-exists' }
+}
+
+# Cfgms-RemoveDiskFile removes the file at $Path that the Go side has looked at
+# before: its creation time must be $Created. Another file, or a folder, is left
+# alone. No file at $Path is not an error.
+function Cfgms-RemoveDiskFile {
+    param([Parameter(Mandatory)][string]$Path, [Parameter(Mandatory)][string]$Created)
+    if (-not (Cfgms-IsPathTaken -Path $Path)) { return }
+    $f = Get-Item -LiteralPath $Path -Force
+    if ($f.PSIsContainer -or ([string]$f.CreationTimeUtc.Ticks -ne $Created)) { throw 'cfgms-file-exists' }
+    Remove-Item -LiteralPath $Path -Force
 }
 
 # Cfgms-CreateVMFromDisk creates a VM that boots an EXISTING prepared disk
@@ -297,7 +348,7 @@ function Cfgms-DisconnectVMNic {
 function Cfgms-NewSeedVHD {
     param([Parameter(Mandatory)][string]$Path, [int]$SizeBytes = 67108864)
     [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($Path))
-    if (Test-Path -LiteralPath $Path) { Remove-Item -LiteralPath $Path -Force }
+    Cfgms-RequireFreePath -Path $Path
     New-VHD -Path $Path -SizeBytes $SizeBytes -Dynamic | Out-Null
 }
 
@@ -531,10 +582,39 @@ function Cfgms-VhdFixedFooter {
     return ,$f
 }
 
+# Cfgms-CopyToNewFile copies $From to $To and never overwrites: a file that gets
+# to $To after the check (ERROR_FILE_EXISTS) gives the same text as the check. The
+# copy does not keep the write time and the attributes of $From: the provisioning
+# record knows a half-made file by the time of its last write.
+function Cfgms-CopyToNewFile {
+    param([Parameter(Mandatory)][string]$From, [Parameter(Mandatory)][string]$To)
+    Cfgms-RequireFreePath -Path $To
+    try { [System.IO.File]::Copy($From, $To, $false) }
+    catch {
+        if ($_.Exception.GetBaseException().HResult -eq -2147024816) { throw 'cfgms-file-exists' }
+        throw
+    }
+    [System.IO.File]::SetAttributes($To, [System.IO.FileAttributes]::Normal)
+    [System.IO.File]::SetLastWriteTimeUtc($To, [DateTime]::UtcNow)
+}
+
+# Cfgms-PrepRawImage copies a raw cloud image to $TempPath and adds the fixed VHD
+# footer, so that Cfgms-PrepCloudBootDisk can convert it.
+function Cfgms-PrepRawImage {
+    param([Parameter(Mandatory)][string]$ImagePath, [Parameter(Mandatory)][string]$TempPath)
+    [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($TempPath))
+    Cfgms-CopyToNewFile -From $ImagePath -To $TempPath
+    $size = (Get-Item -LiteralPath $TempPath).Length
+    if (($size % 512) -ne 0) { throw ('cloud image size not a multiple of 512: ' + $size) }
+    $footer = Cfgms-VhdFixedFooter -Size $size
+    $fsAppend = [IO.File]::Open($TempPath, [IO.FileMode]::Append, [IO.FileAccess]::Write)
+    try { $fsAppend.Write($footer, 0, 512) } finally { $fsAppend.Dispose() }
+}
+
 # Cfgms-PrepCloudBootDisk prepares the VM boot disk from a cloud image. A .vhdx is
-# copied as-is; a .vhd is converted; any other extension is treated as a raw image
-# (footer-wrapped → fixed VHD → dynamic VHDX). Optionally resized larger
-# ($ResizeBytes > 0; cloud-init growpart expands the rootfs on first boot).
+# copied as-is; any other image must be a VHD file (see Cfgms-PrepRawImage) and is
+# converted to a dynamic VHDX. Optionally resized larger ($ResizeBytes > 0;
+# cloud-init growpart expands the rootfs on first boot).
 function Cfgms-PrepCloudBootDisk {
     param(
         [Parameter(Mandatory)][string]$ImagePath,
@@ -542,24 +622,11 @@ function Cfgms-PrepCloudBootDisk {
         [long]$ResizeBytes = 0
     )
     [void][System.IO.Directory]::CreateDirectory([System.IO.Path]::GetDirectoryName($VhdPath))
-    if (Test-Path -LiteralPath $VhdPath) { Remove-Item -LiteralPath $VhdPath -Force }
-    $ext = [IO.Path]::GetExtension($ImagePath).ToLowerInvariant()
-    if ($ext -eq '.vhdx') {
-        Copy-Item -LiteralPath $ImagePath -Destination $VhdPath -Force
-    } elseif ($ext -eq '.vhd') {
-        Convert-VHD -Path $ImagePath -DestinationPath $VhdPath -VHDType Dynamic
+    if ([IO.Path]::GetExtension($ImagePath).ToLowerInvariant() -eq '.vhdx') {
+        Cfgms-CopyToNewFile -From $ImagePath -To $VhdPath
     } else {
-        $parent = Split-Path -Path $VhdPath -Parent
-        $tmpVhd = Join-Path $parent ([IO.Path]::GetFileNameWithoutExtension($VhdPath) + '.fixed.vhd')
-        if (Test-Path -LiteralPath $tmpVhd) { Remove-Item -LiteralPath $tmpVhd -Force }
-        Copy-Item -LiteralPath $ImagePath -Destination $tmpVhd -Force
-        $size = (Get-Item -LiteralPath $tmpVhd).Length
-        if (($size % 512) -ne 0) { throw ('cloud image size not a multiple of 512: ' + $size) }
-        $footer = Cfgms-VhdFixedFooter -Size $size
-        $fsAppend = [IO.File]::Open($tmpVhd, [IO.FileMode]::Append, [IO.FileAccess]::Write)
-        try { $fsAppend.Write($footer, 0, 512) } finally { $fsAppend.Dispose() }
-        Convert-VHD -Path $tmpVhd -DestinationPath $VhdPath -VHDType Dynamic
-        Remove-Item -LiteralPath $tmpVhd -Force -ErrorAction SilentlyContinue
+        Cfgms-RequireFreePath -Path $VhdPath
+        Convert-VHD -Path $ImagePath -DestinationPath $VhdPath -VHDType Dynamic
     }
     if ($ResizeBytes -gt 0) { Resize-VHD -Path $VhdPath -SizeBytes $ResizeBytes }
 }

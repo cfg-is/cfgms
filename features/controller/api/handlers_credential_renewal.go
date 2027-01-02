@@ -262,15 +262,56 @@ func (s *Server) renewBoundCertificate(
 		return nil, nil, false, errCredentialRenewalNoAccountBinding
 	}
 
+	newCert, err := s.issueRenewedCertificate(ctx, fresh, oldBinding, csr, newKeyFingerprint, markers, actingPrincipalID)
+	if err != nil {
+		return nil, nil, false, err
+	}
+
+	// The new certificate is now live and bound: the host has a working credential
+	// regardless of what happens below. Revoke and unbind the old one.
+	if revokeErr := s.certManager.Revoke(oldSerial); revokeErr != nil {
+		s.logger.Error("Renewed certificate issued and bound, but revoking the old certificate failed; "+
+			"two certificates are live for this account until this is retried",
+			"old_serial", logging.SanitizeLogValue(oldSerial),
+			"new_serial", logging.SanitizeLogValue(newCert.SerialNumber),
+			"error", logging.SanitizeLogValue(revokeErr.Error()))
+		return newCert, fresh, false, nil
+	}
+	if removeErr := s.removeCertBindingFromAccount(ctx, fresh.Username, oldSerial, actingPrincipalID); removeErr != nil {
+		s.logger.Error("Renewed certificate issued and bound and the old certificate was revoked, but removing "+
+			"its binding failed; the old binding will appear active for a certificate that is no longer valid",
+			"old_serial", logging.SanitizeLogValue(oldSerial),
+			"new_serial", logging.SanitizeLogValue(newCert.SerialNumber),
+			"error", logging.SanitizeLogValue(removeErr.Error()))
+		return newCert, fresh, false, nil
+	}
+
+	return newCert, fresh, true, nil
+}
+
+// issueRenewedCertificate signs the certificate that replaces oldBinding's, binds it to acct,
+// and records it when it is a payload-signing certificate. When a step after the signing fails, the
+// new certificate is revoked rather than left live with no binding (mirrors
+// signAndBindCollectedCertificate, #3719); the old one is still bound and valid, so the host has
+// not lost authentication.
+func (s *Server) issueRenewedCertificate(
+	ctx context.Context,
+	acct *account,
+	oldBinding *CertBinding,
+	csr *x509.CertificateRequest,
+	newKeyFingerprint string,
+	markers []string,
+	actingPrincipalID string,
+) (*cert.Certificate, error) {
 	newCert, err := s.certManager.SignClientCertificateRequest(csr.PublicKey, &cert.ClientCertConfig{
-		CommonName:       fresh.Username,
+		CommonName:       acct.Username,
 		Organization:     "CFGMS",
-		ClientID:         fresh.ID,
+		ClientID:         acct.ID,
 		ValidityDays:     credentialCollectValidityDays,
-		TemplateModifier: credentialMarkerModifier(markers, fresh.ID),
+		TemplateModifier: credentialMarkerModifier(markers, acct.ID),
 	})
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("failed to sign renewed certificate: %w", err)
+		return nil, fmt.Errorf("failed to sign renewed certificate: %w", err)
 	}
 
 	newBinding := CertBinding{
@@ -282,38 +323,49 @@ func (s *Server) renewBoundCertificate(
 		// "now" by a renewal (Issue #3724 AC).
 		HumanApprovedAt: oldBinding.HumanApprovedAt,
 	}
+	if err := s.bindIssuedCertificate(ctx, acct.Username, newCert, newBinding, actingPrincipalID); err != nil {
+		return nil, fmt.Errorf("failed to bind and record renewed certificate: %w", err)
+	}
+	return newCert, nil
+}
 
-	if err := s.bindCertOnAccount(ctx, fresh.Username, newBinding, actingPrincipalID); err != nil {
-		// The old certificate is still bound and valid — the host has not lost
-		// authentication. Revoke the orphaned new certificate rather than leaving it
-		// live with no binding (mirrors signAndBindCollectedCertificate, #3719).
-		if revokeErr := s.certManager.Revoke(newCert.SerialNumber); revokeErr != nil {
-			s.logger.Error("Failed to revoke renewed certificate after bind failure",
-				"error", logging.SanitizeLogValue(revokeErr.Error()))
+// mayRenewForAccount reports whether the account that the presented certificate is bound to
+// may get a new one from this caller. On false the response has been written.
+func (s *Server) mayRenewForAccount(w http.ResponseWriter, r *http.Request, certSerial string) bool {
+	// The bound account is derived exclusively from the presented certificate's
+	// serial. No account is ever selectable or nameable in the request (enforced
+	// below by DisallowUnknownFields); this early check also refuses the
+	// bootstrap-fallback case — a certificate with no account binding — before any
+	// CSR parsing happens.
+	acct, err := s.getAccountByCertSerial(r.Context(), certSerial)
+	if err != nil {
+		s.logger.Error("Failed to look up account bound to presented certificate",
+			"error", logging.SanitizeLogValue(err.Error()))
+		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
+		return false
+	}
+	if acct == nil {
+		s.writeErrorResponse(w, http.StatusForbidden,
+			"No account is bound to the presented certificate; renewal is not permitted", "NO_ACCOUNT_BINDING")
+		return false
+	}
+
+	// Issue #4334: renewal is scoped exclusively to the account resolved from the
+	// presented certificate's own serial — there is no separate caller-supplied
+	// target, so this is the fail-closed contract itself (Issue #4316): an unset
+	// scope, or a scope that somehow disagrees with the resolved account's own
+	// tenant, must be refused rather than silently treated as self-consistent.
+	// Reaching this handler at all (credential-renewal carries no requirePermission
+	// gate) does not by itself prove a valid caller scope was established.
+	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
+	if access := s.tenantAccessForScope(r.Context(), scope, acct.TenantID, "POST /api/v1/credential-renewal"); access != tenantAuthAllowed {
+		if !s.writeTenantCrossingIfNeeded(w, access, acct.TenantID) {
+			s.writeErrorResponse(w, http.StatusForbidden,
+				"No account is bound to the presented certificate; renewal is not permitted", "NO_ACCOUNT_BINDING")
 		}
-		return nil, nil, false, fmt.Errorf("failed to bind renewed certificate: %w", err)
+		return false
 	}
-
-	// The new certificate is now live and bound: the host has a working credential
-	// regardless of what happens below. Revoke and unbind the old one.
-	if revokeErr := s.certManager.Revoke(oldSerial); revokeErr != nil {
-		s.logger.Error("Renewed certificate issued and bound, but revoking the old certificate failed; "+
-			"two certificates are live for this account until this is retried",
-			"old_serial", logging.SanitizeLogValue(oldSerial),
-			"new_serial", newCert.SerialNumber,
-			"error", logging.SanitizeLogValue(revokeErr.Error()))
-		return newCert, fresh, false, nil
-	}
-	if removeErr := s.removeCertBindingFromAccount(ctx, fresh.Username, oldSerial, actingPrincipalID); removeErr != nil {
-		s.logger.Error("Renewed certificate issued and bound and the old certificate was revoked, but removing "+
-			"its binding failed; the old binding will appear active for a certificate that is no longer valid",
-			"old_serial", logging.SanitizeLogValue(oldSerial),
-			"new_serial", newCert.SerialNumber,
-			"error", logging.SanitizeLogValue(removeErr.Error()))
-		return newCert, fresh, false, nil
-	}
-
-	return newCert, fresh, true, nil
+	return !s.refuseClusterNodeName(r.Context(), w, acct.Username)
 }
 
 // handleRenewCredential handles POST /api/v1/credential-renewal. Registered on the
@@ -358,37 +410,7 @@ func (s *Server) handleRenewCredential(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// The bound account is derived exclusively from the presented certificate's
-	// serial. No account is ever selectable or nameable in the request (enforced
-	// below by DisallowUnknownFields); this early check also refuses the
-	// bootstrap-fallback case — a certificate with no account binding — before any
-	// CSR parsing happens.
-	acct, err := s.getAccountByCertSerial(r.Context(), principal.CertSerial)
-	if err != nil {
-		s.logger.Error("Failed to look up account bound to presented certificate",
-			"error", logging.SanitizeLogValue(err.Error()))
-		s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to look up account", "STORE_ERROR")
-		return
-	}
-	if acct == nil {
-		s.writeErrorResponse(w, http.StatusForbidden,
-			"No account is bound to the presented certificate; renewal is not permitted", "NO_ACCOUNT_BINDING")
-		return
-	}
-
-	// Issue #4334: renewal is scoped exclusively to the account resolved from the
-	// presented certificate's own serial — there is no separate caller-supplied
-	// target, so this is the fail-closed contract itself (Issue #4316): an unset
-	// scope, or a scope that somehow disagrees with the resolved account's own
-	// tenant, must be refused rather than silently treated as self-consistent.
-	// Reaching this handler at all (credential-renewal carries no requirePermission
-	// gate) does not by itself prove a valid caller scope was established.
-	scope, _ := r.Context().Value(ctxkeys.TenantScopeKey).(ctxkeys.TenantScope)
-	if access := s.tenantAccessForScope(r.Context(), scope, acct.TenantID, "POST /api/v1/credential-renewal"); access != tenantAuthAllowed {
-		if !s.writeTenantCrossingIfNeeded(w, access, acct.TenantID) {
-			s.writeErrorResponse(w, http.StatusForbidden,
-				"No account is bound to the presented certificate; renewal is not permitted", "NO_ACCOUNT_BINDING")
-		}
+	if !s.mayRenewForAccount(w, r, principal.CertSerial) {
 		return
 	}
 

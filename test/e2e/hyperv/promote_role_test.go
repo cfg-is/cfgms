@@ -106,8 +106,8 @@ func prBuildStack(t *testing.T, env ccEnv) prStack {
 	return prStack{
 		store:     store,
 		configSvc: configSvc,
-		setExec:   workflownodes.NewSetHARoleNodeExecutor(store, configSvc),
-		moveExec:  workflownodes.NewMoveResourceToClusterNodeExecutor(store, configSvc),
+		setExec:   workflownodes.NewSetHARoleNodeExecutor(store, configSvc, nil),
+		moveExec:  workflownodes.NewMoveResourceToClusterNodeExecutor(store, configSvc, nil),
 		module:    m,
 		stewardID: "cfgms-e2e-steward-" + env.localNode,
 	}

@@ -36,8 +36,9 @@ const (
 	// kept changing).
 	RevokeOutcomeFailed = "failed"
 	// RevokeOutcomeUnreadable: a stored trigger record could not be decoded, so whether
-	// it is the owner's is not known and it is not revoked. Such a record cannot fire
-	// either, but the revocation is incomplete.
+	// it is the owner's is not known and it is not revoked. This node does not fire such
+	// a record either, but the revocation is incomplete: a node that can decode it, or
+	// this one once it can, still fires it.
 	RevokeOutcomeUnreadable = "unreadable"
 )
 
@@ -220,7 +221,7 @@ func (tm *TriggerManagerImpl) auditRevocation(ctx context.Context, t *Trigger, o
 	tm.mutex.RUnlock()
 	ev := SetupAuditEvent{Action: "trigger.revoke", Trigger: t, Result: SetupAuditFailure, Reason: outcome}
 	if outcome == RevokeOutcomeRevoked {
-		ev.Result, ev.Reason = SetupAuditSuccess, StopReasonOwnerAccessRevoked
+		ev.Result, ev.Reason, ev.Settled = SetupAuditSuccess, StopReasonOwnerAccessRevoked, true
 	}
 	tm.recordSetupEvent(ctx, auditor, ev)
 }

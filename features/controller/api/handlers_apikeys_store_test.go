@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"sync"
 	"testing"
 	"time"
@@ -124,15 +123,11 @@ func (c *steppingClock) Advance(d time.Duration) {
 func setupPeerServers(t *testing.T) (*Server, *Server) {
 	t.Helper()
 	serverA := setupTestServer(t)
-	repoPath := os.Getenv("CFGMS_SECRETS_REPO_PATH")
-	keyFile := os.Getenv("CFGMS_SECRETS_KEY_FILE")
 
 	serverB := setupTestServer(t)
 
 	// Point node B at node A's secret storage with a store instance of its own.
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", repoPath)
-	t.Setenv("CFGMS_SECRETS_KEY_FILE", keyFile)
-	sharedForB, err := NewSecretStore(serverB.cfg)
+	sharedForB, err := NewSecretStore(serverA.cfg)
 	require.NoError(t, err)
 	require.NoError(t, serverB.secretStore.Close())
 	serverB.secretStore = sharedForB
@@ -643,15 +638,13 @@ func TestAPIKey_Revalidation_ExpiredRecord_FailsClosedAtOnce(t *testing.T) {
 // treated as an outage: the cached key is rejected at the next re-validation.
 func TestAPIKey_Revalidation_UndecryptableRecord_FailsClosedAtOnce(t *testing.T) {
 	server := setupTestServer(t)
-	repoPath := os.Getenv("CFGMS_SECRETS_REPO_PATH")
 	clock := &steppingClock{now: time.Now()}
 	server.apiKeyClock = clock.Now
 	apiKey, keyID := mintStoreAPIKey(t, server, []string{"steward:list"}, "tenant-a")
 	require.Equal(t, http.StatusOK, stewardsStatus(server, apiKey))
 
 	// A store instance on the same data under a different encryption key.
-	setTestSecretsEnv(t)
-	t.Setenv("CFGMS_SECRETS_REPO_PATH", repoPath)
+	t.Setenv("CFGMS_SECRETS_KEY_FILE", writeTestSecretsKey(t))
 	foreign, err := NewSecretStore(server.cfg)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = foreign.Close() })

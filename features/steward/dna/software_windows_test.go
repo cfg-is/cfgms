@@ -54,13 +54,12 @@ func TestWindowsSoftwareCollector_CollectOS(t *testing.T) {
 	assert.Greater(t, build, 0, "windows_build_number must be a positive build number")
 
 	// CurrentMajorVersionNumber / CurrentMinorVersionNumber exist on Windows 10 /
-	// Server 2016 and later, so the composed version string must be present.
+	// Server 2016 and later, and the update revision (UBR) too, so
+	// the composed version must be present and end in the revision.
 	version, ok := attrs["windows_version"]
 	require.True(t, ok, "windows_version must be set")
-	assert.Regexp(t, regexp.MustCompile(`^\d+\.\d+\.\d+$`), version,
-		"windows_version must be major.minor.build")
-	assert.True(t, strings.HasSuffix(version, "."+attrs["windows_build_number"]),
-		"windows_version %q must end in the build number %q", version, attrs["windows_build_number"])
+	assert.Regexp(t, regexp.MustCompile(`^\d+\.\d+\.`+attrs["windows_build_number"]+`\.\d+$`), version,
+		"windows_version must be major.minor.build.revision")
 
 	// Always set: "0" when no service pack is recorded (Windows 10+).
 	assert.NotEmpty(t, attrs["windows_service_pack"], "windows_service_pack must always be set")
@@ -112,20 +111,6 @@ func TestWindowsSoftwareCollector_CollectPackages(t *testing.T) {
 	attrs := make(map[string]string)
 
 	require.NoError(t, col.CollectPackages(context.Background(), attrs))
-
-	// The Uninstall registry hives are populated on every real Windows install.
-	programCount := intAttr(t, attrs, "installed_program_count")
-	assert.Greater(t, programCount, 0, "installed_program_count must be > 0 on a real host")
-
-	if sample, ok := attrs["installed_programs_sample"]; ok {
-		entries := strings.Split(sample, "; ")
-		assert.LessOrEqual(t, len(entries), 20, "the program sample is capped at 20 entries")
-		assert.LessOrEqual(t, len(entries), programCount,
-			"the sample cannot hold more entries than were counted")
-		for _, entry := range entries {
-			assert.NotEmpty(t, entry, "no sampled program may be an empty string")
-		}
-	}
 
 	// The CBS Packages hive needs elevation; when it is readable the KB list must
 	// be deduplicated and correctly shaped.
@@ -442,14 +427,6 @@ func TestWindowsSoftwareCollector_RegistryHelpersAreIndependent(t *testing.T) {
 	osAttrs := make(map[string]string)
 	col.collectOSVersion(osAttrs)
 	assert.NotEmpty(t, osAttrs["windows_caption"])
-	assert.NotContains(t, osAttrs, "installed_program_count",
-		"collectOSVersion must not emit package attributes")
-
-	pkgAttrs := make(map[string]string)
-	col.collectInstalledPrograms(pkgAttrs)
-	assert.Greater(t, intAttr(t, pkgAttrs, "installed_program_count"), 0)
-	assert.NotContains(t, pkgAttrs, "windows_caption",
-		"collectInstalledPrograms must not emit OS attributes")
 
 	startupAttrs := make(map[string]string)
 	col.collectStartupPrograms(startupAttrs)
@@ -458,6 +435,33 @@ func TestWindowsSoftwareCollector_RegistryHelpersAreIndependent(t *testing.T) {
 	procAttrs := make(map[string]string)
 	col.collectProcessSnapshot(procAttrs)
 	assert.Greater(t, intAttr(t, procAttrs, "total_process_count"), 0)
+}
+
+// TestWindowsSoftwareCollector_InstalledPrograms reads the real uninstall keys.
+func TestWindowsSoftwareCollector_InstalledPrograms(t *testing.T) {
+	found, unread, err := (&WindowsSoftwareCollector{}).InstalledPrograms(context.Background())
+	require.NoError(t, err)
+	require.NotEmpty(t, found, "a real host has installed programs")
+	for _, p := range found {
+		assert.NotEmpty(t, p.Name)
+	}
+	inventory, err := buildSoftwareInventory(found, unread)
+	require.NoError(t, err)
+	assert.NotEmpty(t, inventory.Programs)
+}
+
+// A registry path that does not exist holds no programs and is not an error.
+func TestReadUninstall_MissingPath(t *testing.T) {
+	const missing = `SOFTWARE\CFGMS-test-path-that-does-not-exist`
+
+	found, unread, err := readUninstallKey(context.Background(), missing)
+	require.NoError(t, err)
+	assert.Empty(t, found)
+	assert.Zero(t, unread)
+
+	program, err := readUninstallEntry(missing)
+	require.NoError(t, err)
+	assert.Zero(t, program)
 }
 
 // TestParseWindowsFeaturesCSV feeds captured Win32_OptionalFeature
@@ -509,4 +513,28 @@ func TestParseWindowsFeaturesCSV(t *testing.T) {
 			assert.Empty(t, parseWindowsFeaturesCSV(in), name)
 		}
 	})
+}
+
+func TestWindowsCollectOSVersion(t *testing.T) {
+	col := &WindowsSoftwareCollector{}
+	attrs := make(map[string]string)
+	require.NoError(t, col.CollectOSVersion(context.Background(), attrs))
+	for _, key := range []string{"windows_caption", "windows_build_number", "windows_version"} {
+		assert.NotEmpty(t, attrs[key], key)
+	}
+	assert.Len(t, attrs, 3, "the light read gives only the version")
+
+	full := make(map[string]string)
+	col.collectOSVersion(full)
+	for key, value := range attrs {
+		assert.Equal(t, value, full[key], key)
+	}
+}
+
+func TestWindowsCollectCPU_CountsActiveProcessors(t *testing.T) {
+	attrs := make(map[string]string)
+	require.NoError(t, (&WindowsHardwareCollector{}).CollectCPU(context.Background(), attrs))
+	count, err := strconv.Atoi(attrs["cpu_count"])
+	require.NoError(t, err)
+	assert.Positive(t, count)
 }

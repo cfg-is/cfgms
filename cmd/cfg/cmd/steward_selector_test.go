@@ -3,18 +3,28 @@
 package cmd
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	commonpb "github.com/cfgis/cfgms/api/proto/common"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // newResolveSelectorServer creates a test HTTP server that responds to
@@ -387,4 +397,320 @@ func TestStewardKey_WithHostname(t *testing.T) {
 func TestStewardKey_WithoutDNA(t *testing.T) {
 	s := StewardInfo{ID: "abc123"}
 	assert.Equal(t, "#abc123", stewardKey(s))
+}
+
+// ---- retired stewards are never action targets --------------------------------
+
+const resolveRequest = "POST /api/v1/fleet/resolve"
+
+// fleetRecorder is a TLS controller whose fleet/resolve answers fleet; every other
+// request goes to next. It records each request and its last body by path.
+type fleetRecorder struct {
+	url string
+
+	mu       sync.Mutex
+	requests []string
+	bodies   map[string][]byte
+}
+
+func newFleetRecorder(t *testing.T, fleet []StewardInfo, next http.Handler) *fleetRecorder {
+	t.Helper()
+	f := &fleetRecorder{bodies: map[string][]byte{}}
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read request body: %v", err)
+		}
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		line := r.Method + " " + r.URL.Path
+		f.mu.Lock()
+		f.requests = append(f.requests, line)
+		f.bodies[r.URL.Path] = raw
+		f.mu.Unlock()
+		if line == resolveRequest {
+			writeRunAPIResponse(w, fleet)
+			return
+		}
+		next.ServeHTTP(w, r)
+	}))
+	t.Cleanup(srv.Close)
+	f.url = srv.URL
+	return f
+}
+
+func (f *fleetRecorder) sent() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.requests...)
+}
+
+func (f *fleetRecorder) body(t *testing.T, path string) map[string]interface{} {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var body map[string]interface{}
+	require.NoError(t, json.Unmarshal(f.bodies[path], &body), "no JSON body sent to %s", path)
+	return body
+}
+
+func TestActionVerbs_NeverTargetDeregisteredOrRevokedStewards(t *testing.T) {
+	steward := func(id string, status business.StewardStatus) StewardInfo {
+		return StewardInfo{ID: id, Status: string(status), DNA: &StewardInfoDNA{
+			Fragments: []*commonpb.Fragment{{FragmentId: "cluster:fc-prod"}},
+		}}
+	}
+	active := steward("st-active", business.StewardStatusActive)
+	lost := steward("st-lost", business.StewardStatusLost)
+	dereg := steward("st-dereg", business.StewardStatusDeregistered)
+	revoked := steward("st-revoked", business.StewardStatusRevoked)
+	fleet := []StewardInfo{active, dereg, lost, revoked}
+	retired := []StewardInfo{dereg, revoked}
+	reachable := []StewardInfo{active, lost}
+	reachableIDs := []string{active.ID, lost.ID}
+	wantTargets := []interface{}{active.ID, lost.ID}
+
+	noRetired := func(t *testing.T, text string) {
+		t.Helper()
+		assert.NotContains(t, text, dereg.ID)
+		assert.NotContains(t, text, revoked.ID)
+	}
+	// confirmsTwo checks what the multi-host gate showed the operator.
+	confirmsTwo := func(t *testing.T, stderr string) {
+		t.Helper()
+		assert.Contains(t, stderr, "matched 2 stewards")
+		assert.Contains(t, stderr, "#"+active.ID)
+		assert.Contains(t, stderr, "#"+lost.ID)
+		noRetired(t, stderr)
+	}
+	keyedForTwo := func(t *testing.T, stdout string) {
+		t.Helper()
+		var entries []KeyedOutputEntry
+		require.NoError(t, json.Unmarshal([]byte(stdout), &entries), "stdout: %q", stdout)
+		require.Len(t, entries, 2)
+		assert.Equal(t, "#"+active.ID, entries[0].Key)
+		assert.Equal(t, "#"+lost.ID, entries[1].Key)
+	}
+	signedForTwo := func(t *testing.T, f *fleetRecorder, content, shell string) {
+		t.Helper()
+		body := f.body(t, "/api/v1/runs/command")
+		assert.Equal(t, wantTargets, body["targets"])
+		verifyOperatorSignature(t, body, []byte(content), shell, reachableIDs)
+	}
+	completedJobs := func() []map[string]interface{} {
+		jobs := []map[string]interface{}{}
+		for _, id := range reachableIDs {
+			jobs = append(jobs, map[string]interface{}{"job_id": "j-" + id, "device_id": id, "status": "completed"})
+		}
+		return jobs
+	}
+
+	// Each setup points one verb's globals at a recorder answering answer.
+	execVerb := func(t *testing.T, answer []StewardInfo) (*fleetRecorder, func() error) {
+		srv := newExecTestServer(t, "run-exec", nil, completedJobs(), nil)
+		t.Cleanup(srv.Close)
+		f := newFleetRecorder(t, answer, srv.Config.Handler)
+		saveExecGlobals(t)
+		stewardURL, stewardTLSInsecure, stewardYes = f.url, true, true
+		bundlePath = generateTestBundleWithRSA(t, t.TempDir())
+		stewardExecCommand, stewardExecShell, stewardExecTimeout = "hostname", "bash", 30*time.Second
+		runWaitPollInterval = time.Millisecond
+		return f, func() error { return runRunCommandSingle(stewardExecCmd, []string{"all"}) }
+	}
+	runCommandVerb := func(target string) func(*testing.T, []StewardInfo) (*fleetRecorder, func() error) {
+		return func(t *testing.T, answer []StewardInfo) (*fleetRecorder, func() error) {
+			srv := newExecTestServer(t, "run-cmd", nil, completedJobs(), nil)
+			t.Cleanup(srv.Close)
+			f := newFleetRecorder(t, answer, srv.Config.Handler)
+			saveExecGlobals(t)
+			stewardURL, stewardTLSInsecure, stewardYes = f.url, true, true
+			bundlePath = generateTestBundleWithRSA(t, t.TempDir())
+			stewardRunTarget, stewardRunShell, stewardRunWait = target, "bash", false
+			stewardRunParams, stewardRunCommandJSONOutput = nil, false
+			return f, func() error { return runRunCommand(stewardRunCommandCmd, []string{"echo hi"}) }
+		}
+	}
+	runScriptVerb := func(t *testing.T, answer []StewardInfo) (*fleetRecorder, func() error) {
+		c := newRunWorkflowController(t)
+		// The controller's envelope names the stewards its sign route resolves, and that
+		// route leaves out retired stewards as cfg does: here the two reachable ones.
+		c.matches = []map[string]any{{"id": active.ID}, {"id": lost.ID}}
+		f := newFleetRecorder(t, answer, http.HandlerFunc(c.serve))
+		useRunWorkflowController(t, c)
+		saveExecGlobals(t)
+		stewardURL, stewardYes, stewardRunScriptJSONOutput = f.url, true, true
+		return f, func() error { return runRunScript(stewardRunScriptCmd, nil) }
+	}
+	upgradeVerb := func(t *testing.T, answer []StewardInfo) (*fleetRecorder, func() error) {
+		srv := newUpgradeResolveDispatchServer(t, nil, "upgrade-1", len(reachable))
+		t.Cleanup(srv.Close)
+		f := newFleetRecorder(t, answer, srv.Config.Handler)
+		saveStewardUpgradeGlobals(t)
+		stewardURL, stewardTLSInsecure, stewardYes = f.url, true, true
+		stewardUpgradeVersion, stewardUpgradeWait, stewardUpgradeJSONOutput = "v0.5.12", false, true
+		return f, func() error { return runStewardUpgrade(stewardUpgradeCmd, []string{"all"}) }
+	}
+	actionVerb := func(command *cobra.Command, word string) func(*testing.T, []StewardInfo) (*fleetRecorder, func() error) {
+		return func(t *testing.T, answer []StewardInfo) (*fleetRecorder, func() error) {
+			ctl := &fakeActionController{t: t, results: map[string]string{active.ID: "ok", lost.ID: "ok"}}
+			f := newFleetRecorder(t, answer, http.HandlerFunc(ctl.handler))
+			saveExecGlobals(t)
+			origName, origPID, origImage := stewardActionName, stewardActionPID, stewardActionImage
+			origWhy, origJSON, origWait := stewardActionJustification, stewardActionJSON, stewardActionWaitTimeout
+			t.Cleanup(func() {
+				stewardActionName, stewardActionPID, stewardActionImage = origName, origPID, origImage
+				stewardActionJustification, stewardActionJSON, stewardActionWaitTimeout = origWhy, origJSON, origWait
+			})
+			stewardURL, stewardTLSInsecure, stewardYes = f.url, true, true
+			bundlePath = generateTestBundleWithRSA(t, t.TempDir())
+			stewardActionName, stewardActionPID, stewardActionImage = "spooler", 4120, "notepad.exe"
+			stewardActionJustification, stewardActionJSON, stewardActionWaitTimeout = "test", false, 5*time.Second
+			runWaitPollInterval = time.Millisecond
+			return f, func() error { return command.RunE(command, []string{"all", word}) }
+		}
+	}
+	// signedPerSteward checks one signed envelope and one submit per reachable steward.
+	signedPerSteward := func(spec stewardActionSpec) func(*testing.T, *fleetRecorder, string, string) {
+		return func(t *testing.T, f *fleetRecorder, _, stderr string) {
+			confirmsTwo(t, stderr)
+			var submits, want []string
+			for _, line := range f.sent() {
+				noRetired(t, line)
+				if strings.HasSuffix(line, "/actions") {
+					submits = append(submits, line)
+				}
+			}
+			for _, id := range reachableIDs {
+				want = append(want, "POST "+spec.path(id))
+				body := f.body(t, spec.path(id))
+				assert.Equal(t, []interface{}{id}, body["targets"])
+				verifyActionSignature(t, actionCall{Body: body}, spec.action(), id)
+			}
+			assert.Equal(t, want, submits)
+		}
+	}
+	promoteVerb := func(t *testing.T, answer []StewardInfo) (*fleetRecorder, func() error) {
+		f := newFleetRecorder(t, answer, promoteHandler(t, &promoteTestCapture{}, nil))
+		origURL, origInsecure, origCluster := workflowURL, workflowTLSInsecure, workflowPromoteHVRoleCluster
+		t.Cleanup(func() {
+			workflowURL, workflowTLSInsecure, workflowPromoteHVRoleCluster = origURL, origInsecure, origCluster
+		})
+		workflowURL, workflowTLSInsecure, workflowPromoteHVRoleCluster = f.url, true, ""
+		return f, func() error { return runWorkflowPromoteHVRole(workflowPromoteHVRoleCmd, []string{"MyVM", "all"}) }
+	}
+	promotes := func(id string) func(*testing.T, *fleetRecorder, string, string) {
+		return func(t *testing.T, f *fleetRecorder, _, _ string) {
+			body := f.body(t, "/api/v1/workflows/promote-hv-role/execute")
+			variables, ok := body["variables"].(map[string]interface{})
+			require.True(t, ok, "execute body must have variables")
+			assert.Equal(t, id, variables["steward_id"])
+		}
+	}
+
+	verbs := []struct {
+		name     string
+		selector string // as the zero-match error names it
+		answer   []StewardInfo
+		setup    func(*testing.T, []StewardInfo) (*fleetRecorder, func() error)
+		check    func(t *testing.T, f *fleetRecorder, stdout, stderr string)
+	}{
+		{"exec", "all", fleet, execVerb, func(t *testing.T, f *fleetRecorder, _, stderr string) {
+			confirmsTwo(t, stderr)
+			signedForTwo(t, f, "hostname", "bash")
+		}},
+		{"run-command with target", "all", fleet, runCommandVerb("all"), func(t *testing.T, f *fleetRecorder, _, stderr string) {
+			confirmsTwo(t, stderr)
+			signedForTwo(t, f, "echo hi", "bash")
+		}},
+		{"run-command without target", "all", fleet, runCommandVerb(""), func(t *testing.T, f *fleetRecorder, _, _ string) {
+			signedForTwo(t, f, "echo hi", "bash")
+		}},
+		{"run-script", "os:linux", fleet, runScriptVerb, func(t *testing.T, _ *fleetRecorder, stdout, stderr string) {
+			confirmsTwo(t, stderr)
+			keyedForTwo(t, stdout)
+		}},
+		{"upgrade", "all", fleet, upgradeVerb, func(t *testing.T, _ *fleetRecorder, stdout, stderr string) {
+			confirmsTwo(t, stderr)
+			keyedForTwo(t, stdout)
+		}},
+		{"service", "all", fleet, actionVerb(stewardServiceCmd, "restart"), signedPerSteward(
+			stewardActionSpec{Kind: stewardActionKindService, Word: "restart", Name: "spooler"})},
+		{"process", "all", fleet, actionVerb(stewardProcessCmd, "suspend"), signedPerSteward(
+			stewardActionSpec{Kind: stewardActionKindProcess, Word: "suspend", Name: "4120", Image: "notepad.exe"})},
+		{"promote-hv-role active", "all", []StewardInfo{dereg, active, revoked}, promoteVerb, promotes(active.ID)},
+		{"promote-hv-role lost", "all", []StewardInfo{dereg, lost, revoked}, promoteVerb, promotes(lost.ID)},
+	}
+
+	for _, v := range verbs {
+		t.Run(v.name, func(t *testing.T) {
+			f, run := v.setup(t, v.answer)
+			var stdout string
+			var err error
+			stderr := captureStderr(t, func() { stdout = captureStdout(t, func() { err = run() }) })
+			require.NoError(t, err)
+			noRetired(t, stdout+stderr)
+			v.check(t, f, stdout, stderr)
+		})
+		t.Run(v.name+" with only retired stewards", func(t *testing.T) {
+			f, run := v.setup(t, retired)
+			var err error
+			captureStderr(t, func() { captureStdout(t, func() { err = run() }) })
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), fmt.Sprintf("selector %q matched no stewards", v.selector))
+			sent := f.sent()
+			require.NotEmpty(t, sent)
+			assert.Equal(t, resolveRequest, sent[len(sent)-1], "nothing is sent after the resolve: %v", sent)
+		})
+	}
+
+	t.Run("exec with passkey", func(t *testing.T) {
+		ctl := newPasskeyExecEnv(t, reachable)
+		ctl.resolved = fleet
+		stewardYes = true
+
+		var err error
+		stderr := captureStderr(t, func() {
+			captureStdout(t, func() { err = runRunCommandSingle(stewardExecCmd, []string{"all"}) })
+		})
+		require.NoError(t, err)
+		confirmsTwo(t, stderr)
+		var body struct {
+			Targets []string `json:"targets"`
+			Content string   `json:"content"`
+		}
+		require.NoError(t, json.Unmarshal(ctl.dispatchBody, &body))
+		assert.Equal(t, reachableIDs, body.Targets)
+		assert.Equal(t, base64.StdEncoding.EncodeToString([]byte(passkeyExecCommand)), body.Content)
+	})
+
+	t.Run("promote-hv-role with two reachable stewards lists only those", func(t *testing.T) {
+		f, run := promoteVerb(t, fleet)
+		err := run()
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "matched 2 stewards")
+		assert.Contains(t, err.Error(), "#"+active.ID)
+		assert.Contains(t, err.Error(), "#"+lost.ID)
+		noRetired(t, err.Error())
+		assert.Equal(t, []string{resolveRequest}, f.sent())
+	})
+
+	t.Run("steward list still shows every steward", func(t *testing.T) {
+		f := newFleetRecorder(t, fleet, http.NotFoundHandler())
+		setStewardListFlags(t, f.url)
+		out := captureStdout(t, func() { require.NoError(t, runStewardList(stewardListCmd, []string{"all"})) })
+		for _, m := range fleet {
+			assert.Contains(t, out, m.ID)
+		}
+	})
+
+	t.Run("move still reaches a deregistered steward", func(t *testing.T) {
+		srv := newMoveMultiServer(t, nil, func(id string) (int, interface{}) {
+			return http.StatusOK, successMoveBody(id, "src-tenant", "dest-tenant")
+		})
+		t.Cleanup(srv.Close)
+		f := newFleetRecorder(t, []StewardInfo{dereg}, srv.Config.Handler)
+		setStewardMoveFlags(t, f.url, "dest-tenant", true, false)
+
+		captureStdout(t, func() { require.NoError(t, runStewardMove(stewardMoveCmd, []string{"all"})) })
+		assert.True(t, slices.Contains(f.sent(), "POST /api/v1/stewards/"+dereg.ID+"/move"), "sent: %v", f.sent())
+	})
 }

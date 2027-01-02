@@ -6,13 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
-	"crypto/x509"
-	"crypto/x509/pkix"
 	"encoding/json"
-	"encoding/pem"
-	"math/big"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -288,43 +282,14 @@ func (s *webLoginServer) signingCredential(w http.ResponseWriter, r *http.Reques
 		s.fail(w, http.StatusBadRequest, "invalid body")
 		return
 	}
-	block, _ := pem.Decode([]byte(body.PublicKeyPEM))
-	if block == nil {
-		s.fail(w, http.StatusBadRequest, "invalid public key")
-		return
-	}
-	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	certPEM, notAfter, err := issueTestSigningCertPEM(body.PublicKeyPEM)
 	if err != nil {
-		s.fail(w, http.StatusBadRequest, "invalid public key")
-		return
-	}
-	issuerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	if err != nil {
-		s.fail(w, http.StatusInternalServerError, "key generation failed")
-		return
-	}
-	now := time.Now()
-	issuer := &x509.Certificate{
-		SerialNumber: big.NewInt(1),
-		Subject:      pkix.Name{CommonName: "test signing issuer"},
-		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.Add(time.Hour),
-	}
-	leaf := &x509.Certificate{
-		SerialNumber: big.NewInt(42),
-		Subject:      pkix.Name{CommonName: "test operator"},
-		NotBefore:    now.Add(-time.Hour),
-		NotAfter:     now.Add(time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, leaf, issuer, pub, issuerKey)
-	if err != nil {
-		s.fail(w, http.StatusInternalServerError, "issuance failed")
+		s.fail(w, http.StatusBadRequest, "issuance failed")
 		return
 	}
 	s.reply(w, http.StatusCreated, map[string]any{"data": map[string]any{
-		"certificate_pem": string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})),
+		"certificate_pem": certPEM,
 		"serial_number":   "42",
-		"expires_at":      leaf.NotAfter.UTC().Format(time.RFC3339),
+		"expires_at":      notAfter.UTC().Format(time.RFC3339),
 	}})
 }

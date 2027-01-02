@@ -3,12 +3,15 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/gorilla/mux"
 
+	"github.com/cfgis/cfgms/features/tenant"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
@@ -110,9 +113,10 @@ func (s *Server) handleGetCommandRecord(w http.ResponseWriter, r *http.Request) 
 // records written while the steward lived in a previous tenant keep that
 // tenant_id but stay attached to the same steward_id, and CommandRecordResponse
 // exposes tenant_id and issued_by. So the read is also scoped by tenant —
-// stewardTenant plus its ancestors, the only tenants that can legitimately have
-// targeted the steward where it lives now — in the store query, and each returned
-// record is re-checked against that same chain below.
+// stewardTenant plus its ancestors in the tenant hierarchy, the only tenants that
+// can legitimately have targeted the steward where it lives now
+// (listStewardPendingDeliveries). A hierarchy that cannot be read is a 500, never a
+// list for the steward's own tenant alone.
 func (s *Server) handleListPendingDeliveries(w http.ResponseWriter, r *http.Request) {
 	if s.commandStore == nil {
 		s.respondError(w, http.StatusServiceUnavailable, "command store not available")
@@ -142,7 +146,8 @@ func (s *Server) handleListPendingDeliveries(w http.ResponseWriter, r *http.Requ
 	}
 
 	// A root caller subject to the ADR-025 boundary needs a crossing for a client
-	// tenant's steward, and below it sees only records whose owning tenant it can read.
+	// tenant's steward. Every caller sees only records whose owning tenant it can read:
+	// a client tenant's caller is not shown a push of its MSP, as on GET /commands/{id}.
 	readScope := s.tenantReadScope(r, "GET /api/v1/stewards/{id}/pending-deliveries")
 	if !s.authorizeRecordRead(w, r, stewardTenant, "GET /api/v1/stewards/{id}/pending-deliveries", func() {
 		s.respondError(w, http.StatusNotFound, "steward not found")
@@ -150,7 +155,7 @@ func (s *Server) handleListPendingDeliveries(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	records, err := s.commandStore.ListPendingDeliveries(r.Context(), stewardID, stewardTenant)
+	records, err := s.listStewardPendingDeliveries(r.Context(), stewardID, stewardTenant)
 	if err != nil {
 		s.logger.Error("Failed to list pending deliveries",
 			"steward_id", logging.SanitizeLogValue(stewardID), "error", logging.SanitizeLogValue(err.Error()))
@@ -158,32 +163,45 @@ func (s *Server) handleListPendingDeliveries(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	// Re-check every record against the steward's tenant chain. CommandStore is a
-	// pluggable seam, so the query-level filter is the first line of defence, not
-	// the only one: a record stamped with any other tenant (e.g. one written
-	// before the steward was moved) never reaches the response body.
-	allowedTenants := make(map[string]struct{}, 4)
-	for _, tenant := range business.TenantPathChain(stewardTenant) {
-		allowedTenants[tenant] = struct{}{}
-	}
-
 	out := make([]*CommandRecordResponse, 0, len(records))
 	for _, rec := range records {
-		if _, ok := allowedTenants[rec.TenantID]; !ok {
-			s.logger.Warn("Dropping pending delivery outside the steward's tenant chain",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"steward_tenant", logging.SanitizeLogValue(stewardTenant),
-				"record_tenant", logging.SanitizeLogValue(rec.TenantID))
-			continue
+		if readScope.Allows(rec.TenantID) {
+			out = append(out, commandRecordToResponse(rec))
 		}
-		if readScope.boundarySubject() && !readScope.Allows(rec.TenantID) {
-			continue
-		}
-		out = append(out, commandRecordToResponse(rec))
 	}
 
 	s.respondJSON(w, http.StatusOK, PendingDeliveriesResponse{
 		StewardID:  stewardID,
 		Deliveries: out,
 	})
+}
+
+// listStewardPendingDeliveries returns the pending deliveries of a steward whose
+// current tenant is stewardTenant, limited to records labelled with that tenant or
+// one of its ancestors.
+func (s *Server) listStewardPendingDeliveries(ctx context.Context, stewardID, stewardTenant string) ([]*business.CommandRecord, error) {
+	if s.tenantManager == nil {
+		return nil, errors.New("tenant hierarchy is not available")
+	}
+	chain, err := tenant.AncestorChain(ctx, s.tenantManager, stewardTenant)
+	if err != nil {
+		return nil, err
+	}
+	records, err := s.commandStore.ListPendingDeliveries(ctx, stewardID, chain)
+	if err != nil {
+		return nil, err
+	}
+	// CommandStore is a pluggable seam, so the query-level filter is the first line
+	// of defence, not the only one: a record labelled with any other tenant (e.g. one
+	// written before the steward was moved) never reaches the response body.
+	return slices.DeleteFunc(records, func(rec *business.CommandRecord) bool {
+		if slices.Contains(chain, rec.TenantID) {
+			return false
+		}
+		s.logger.Warn("Dropping pending delivery outside the steward's tenant chain",
+			"steward_id", logging.SanitizeLogValue(stewardID),
+			"steward_tenant", logging.SanitizeLogValue(stewardTenant),
+			"record_tenant", logging.SanitizeLogValue(rec.TenantID))
+		return true
+	}), nil
 }

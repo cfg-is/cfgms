@@ -4,6 +4,7 @@ package fleet
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -504,4 +505,126 @@ func TestMemoryQuery_TenantSubtree_DescendantSetDoesNotWidenOtherScopes(t *testi
 	})
 	require.NoError(t, err)
 	assert.Equal(t, []string{"s-client-1"}, resultIDs(results), "TenantID exact match is AND-combined")
+}
+
+// Issue #7477: a steward whose stored DNA cannot be read is never matched or ruled out by
+// DNA. Resolve names the ones whose DNA would decide.
+func TestMemoryQuery_Resolve_StewardWithUnreadDNA(t *testing.T) {
+	unread := testSteward("unread", "client-1", "active", map[string]string{"tags": "kiosk", "steward.version": "v1.2.3"})
+	unread.DNAUnread = true
+	q := newQuery(unread, testSteward("read", "client-1", "active", map[string]string{"os": "linux", "hostname": "h1"}))
+
+	for name, tc := range map[string]struct {
+		filter               Filter
+		selected, notDecided []string
+	}{
+		"no term needs the DNA":            {Filter{TenantID: "client-1"}, []string{"unread", "read"}, nil},
+		"named by ID":                      {Filter{IDs: []string{"unread"}}, []string{"unread"}, nil},
+		"controller tag":                   {Filter{Tags: []string{"kiosk"}}, []string{"unread"}, nil},
+		"the tags attribute":               {Filter{DNAAttributes: map[string]string{"tags": "kiosk"}}, nil, []string{"unread"}},
+		"version of the record":            {Filter{DNAAttributes: map[string]string{"steward.version": "v1.2.3"}}, []string{"unread"}, nil},
+		"os":                               {Filter{OS: "linux"}, []string{"read"}, []string{"unread"}},
+		"hostname":                         {Filter{Name: "h*"}, []string{"read"}, []string{"unread"}},
+		"a tag the DNA can hold":           {Filter{Tags: []string{"lab"}}, nil, []string{"unread"}},
+		"an attribute that must be absent": {Filter{DNAAttributes: map[string]string{"site": ""}}, []string{"read"}, []string{"unread"}},
+		"another tenant":                   {Filter{TenantID: "client-2", OS: "linux"}, nil, nil},
+		"another status":                   {Filter{Status: "lost", OS: "linux"}, nil, nil},
+		"another ID":                       {Filter{IDs: []string{"read"}, OS: "linux"}, []string{"read"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			selection, err := q.Resolve(context.Background(), tc.filter)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.selected, resultIDs(selection.Stewards))
+			assert.ElementsMatch(t, tc.notDecided, resultIDs(selection.Undecided))
+			for _, st := range selection.Undecided {
+				assert.True(t, st.DNAUnread)
+			}
+			searched, err := q.Search(context.Background(), tc.filter)
+			require.NoError(t, err)
+			assert.Equal(t, selection.Stewards, searched)
+			count, err := q.Count(context.Background(), tc.filter)
+			require.NoError(t, err)
+			assert.Equal(t, len(searched), count)
+		})
+	}
+}
+
+// Issue #7477: a steward whose controller tags cannot be read is undecided when its tags decide
+// the filter: the other terms match, and the tags of its DNA do not match already.
+func TestMemoryQuery_Resolve_StewardWithUnreadTags(t *testing.T) {
+	unread := testSteward("unread", "client-1", "active", map[string]string{"os": "linux", "tags": "dna-tag"})
+	unread.TagsUnread = true
+	both := testSteward("both", "client-1", "active", nil)
+	both.DNAUnread, both.TagsUnread = true, true
+	q := newQuery(unread, both, testSteward("read", "client-1", "active", map[string]string{"os": "linux", "tags": "web"}))
+
+	for name, tc := range map[string]struct {
+		filter               Filter
+		selected, notDecided []string
+	}{
+		"no term on a tag":             {Filter{OS: "linux"}, []string{"unread", "read"}, []string{"both"}},
+		"a tag":                        {Filter{Tags: []string{"web"}}, []string{"read"}, []string{"unread", "both"}},
+		"a tag of the DNA":             {Filter{Tags: []string{"dna-tag"}}, []string{"unread"}, []string{"both"}},
+		"a tag of the DNA and another": {Filter{Tags: []string{"dna-tag", "web"}}, nil, []string{"unread", "both"}},
+		"the tags attribute":           {Filter{DNAAttributes: map[string]string{"tags": "dna-tag"}}, nil, []string{"unread", "both"}},
+		"another term does not match":  {Filter{OS: "windows", Tags: []string{"web"}}, nil, []string{"both"}},
+		"another attribute does not":   {Filter{DNAAttributes: map[string]string{"tags": "web", "site": "x"}}, nil, []string{"both"}},
+		"another tenant":               {Filter{TenantID: "client-2", Tags: []string{"web"}}, nil, nil},
+		"another ID":                   {Filter{IDs: []string{"read"}, Tags: []string{"web"}}, []string{"read"}, nil},
+	} {
+		t.Run(name, func(t *testing.T) {
+			before := len(tc.filter.DNAAttributes)
+			selection, err := q.Resolve(context.Background(), tc.filter)
+			require.NoError(t, err)
+			assert.ElementsMatch(t, tc.selected, resultIDs(selection.Stewards))
+			assert.ElementsMatch(t, tc.notDecided, resultIDs(selection.Undecided))
+			for _, st := range selection.Undecided {
+				assert.True(t, st.TagsUnread)
+			}
+			assert.Len(t, tc.filter.DNAAttributes, before, "the filter of the caller is not changed")
+		})
+	}
+}
+
+// recordedProvider is a staticProvider that knows whether the records could be read.
+type recordedProvider struct {
+	staticProvider
+	err error
+}
+
+func (p *recordedProvider) GetStewardsWithRecordedTenant(context.Context) ([]StewardData, error) {
+	return p.stewards, p.err
+}
+
+func TestMemoryQuery_RecordedTenants(t *testing.T) {
+	steward := testSteward("s1", "tenant-a", "online", nil)
+	unread := errors.New("records could not be read")
+	filter := Filter{TenantID: "tenant-a", RecordedTenants: true}
+	for name, tc := range map[string]struct {
+		provider StewardProvider
+		want     error
+	}{
+		"read":                       {&recordedProvider{staticProvider: staticProvider{stewards: []StewardData{steward}}}, nil},
+		"not read":                   {&recordedProvider{staticProvider: staticProvider{stewards: []StewardData{steward}}, err: unread}, unread},
+		"a source without that read": {&staticProvider{stewards: []StewardData{steward}}, errNoRecordedTenants},
+	} {
+		t.Run(name, func(t *testing.T) {
+			query := NewMemoryQuery(tc.provider)
+			found, err := query.Search(context.Background(), filter)
+			require.ErrorIs(t, err, tc.want)
+			count, err := query.Count(context.Background(), filter)
+			require.ErrorIs(t, err, tc.want)
+			if tc.want == nil {
+				assert.Len(t, found, 1)
+				assert.Equal(t, 1, count)
+				return
+			}
+			assert.Empty(t, found)
+			assert.Zero(t, count)
+
+			found, err = query.Search(context.Background(), Filter{TenantID: "tenant-a"})
+			require.NoError(t, err, "a search that does not decide by tenant goes on")
+			assert.Len(t, found, 1)
+		})
+	}
 }

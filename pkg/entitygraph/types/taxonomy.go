@@ -102,13 +102,17 @@ func (tx *Taxonomy) EffectivePrecedenceOrder(desc *EntityTypeDescriptor) []Sourc
 	return DefaultPrecedenceOrder
 }
 
-// DefaultTaxonomy returns the canonical seed taxonomy (version 2).
+// DefaultTaxonomy returns the canonical seed taxonomy (version 4).
 // Seed entity kinds and edge kinds are per ADR-022 §1/§2.
 // Version 2 adds DNA fragment kinds per ADR-017/A1.2.
+// Version 3 adds the host:software kind.
+// Version 4 adds the host:firewall kind.
 func DefaultTaxonomy() *Taxonomy {
 	tx := &Taxonomy{
 		// Version 2: added DNA fragment kinds (ADR-017/A1.2) and host:* observe-only kinds.
-		Version:     2,
+		// Version 3: added the host:software kind.
+		// Version 4: added the host:firewall kind.
+		Version:     4,
 		entityTypes: make(map[string]*EntityTypeDescriptor),
 		edgeTypes:   make(map[string]*EdgeTypeDescriptor),
 	}
@@ -167,6 +171,8 @@ func DefaultTaxonomy() *Taxonomy {
 		{Kind: "host:memory", AuthorityClasses: []string{"host"}},
 		{Kind: "host:os", AuthorityClasses: []string{"host"}},
 		{Kind: "host:bios", AuthorityClasses: []string{"host"}},
+		{Kind: "host:software", AuthorityClasses: []string{"host"}},
+		{Kind: "host:firewall", AuthorityClasses: []string{"host"}},
 	}
 	for _, d := range hostObserveSeeds {
 		tx.entityTypes[d.Kind] = d

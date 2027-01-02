@@ -61,7 +61,10 @@ interface Props {
 
 type DialogKind = 'restore' | 'repair' | 'ban' | null
 
-/** A failure line shown inside a dialog; nothing changed on the steward in any of these. */
+/**
+ * A failure line shown inside a dialog. error and certificates_unknown carry the controller's own
+ * account of what is in force. The other cases are refusals that change nothing.
+ */
 function failureText(out: TamperOutcome<unknown>): string | null {
   switch (out.kind) {
     case 'cancelled':
@@ -73,7 +76,8 @@ function failureText(out: TamperOutcome<unknown>): string | null {
     case 'session_expired':
       return 'Your session ended. Sign in again, then retry. Nothing changed.'
     case 'error':
-      return `${out.message} Nothing changed.`
+    case 'certificates_unknown':
+      return out.message
     default:
       return null
   }
@@ -370,6 +374,8 @@ function BanDialog(props: DialogProps) {
     const out = await banSteward(steward.id)
     setBusy(false)
     if (out.kind === 'ok') return onDone('Banned. The certificate is revoked and the steward is refused from now on.')
+    // The ban is in force: close and re-read as for a success, with the controller's next step.
+    if (out.kind === 'certificates_unknown') return onDone(out.message)
     if (out.kind === 'conflict') return setConflict(out.message)
     setFailure(failureText(out))
   }

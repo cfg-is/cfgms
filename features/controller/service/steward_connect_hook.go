@@ -76,7 +76,7 @@ type onConnectHook interface {
 type ConnectHookSlot string
 
 // The on-connect hooks, by what they do. The first five never sign or send a
-// command; the last four do, and a command they send waits (bounded) for the
+// command; the last five do, and a command they send waits (bounded) for the
 // connection's capability declaration before it is signed.
 const (
 	SlotRegistry            ConnectHookSlot = "registry"
@@ -88,6 +88,7 @@ const (
 	SlotMigration           ConnectHookSlot = "migration"
 	SlotDrain               ConnectHookSlot = "drain"
 	SlotTransportAddress    ConnectHookSlot = "transport_address"
+	SlotAgentRemoval        ConnectHookSlot = "agent_removal"
 )
 
 // connectHookOrder is the order the chain runs its hooks in. The chain is
@@ -98,14 +99,14 @@ const (
 func connectHookOrder() []ConnectHookSlot {
 	return []ConnectHookSlot{
 		SlotRegistry, SlotCompletionReconcile, SlotRouting, SlotLockdown, SlotRepair,
-		SlotSigningRotation, SlotMigration, SlotDrain, SlotTransportAddress,
+		SlotSigningRotation, SlotMigration, SlotDrain, SlotTransportAddress, SlotAgentRemoval,
 	}
 }
 
 // signs reports whether the hook in the slot signs and sends a command.
 func (s ConnectHookSlot) signs() bool {
 	switch s {
-	case SlotSigningRotation, SlotMigration, SlotDrain, SlotTransportAddress:
+	case SlotSigningRotation, SlotMigration, SlotDrain, SlotTransportAddress, SlotAgentRemoval:
 		return true
 	}
 	return false
@@ -119,10 +120,11 @@ func (s ConnectHookSlot) signs() bool {
 // work and re-running it would repeat a side effect, not correct a signing form.
 // Each hook in the set is idempotent: the signing-cert push finds the same
 // fingerprint and writes nothing, the transport address handler returns nil for
-// an unchanged address, migration only enqueues, and the drain replays only rows
-// that are still pending.
+// an unchanged address, migration only enqueues, the drain replays only rows
+// that are still pending, and agent removal sends only a removal that is due,
+// which one held back until the declaration is.
 var lateReplaySlots = []ConnectHookSlot{
-	SlotSigningRotation, SlotMigration, SlotDrain, SlotTransportAddress,
+	SlotSigningRotation, SlotMigration, SlotDrain, SlotTransportAddress, SlotAgentRemoval,
 }
 
 // LateReplaySlots returns the slots re-run on a late declaration, in the order

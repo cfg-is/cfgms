@@ -40,6 +40,12 @@ type fragmentSpec struct {
 // first register it in pkg/entitygraph/types/taxonomy.go's DefaultTaxonomy(),
 // then add a spec below and document the change in the PR.
 //
+// host:software is not in this list: it holds a list rather than attribute
+// strings, and is built in software_inventory.go (shape in pkg/dna/software.go).
+// It carries the programs installed for the whole machine; store apps and
+// programs installed for one user are not included. host:firewall holds a list
+// too, and is built in firewall.go (shape in pkg/dna/firewall.go).
+//
 // Key-selection rationale per kind:
 //   - host:cpu: hardware identity and topology (model, vendor, arch, core counts,
 //     cache sizes). Excludes current-frequency keys (cpu_current_frequency_*) which
@@ -61,7 +67,9 @@ type fragmentSpec struct {
 //     when the host's role or domain membership changes, listed here so a
 //     role config selector (dna.<key>:<value>) can match them. Limitation:
 //     PartitionHostFactsFromOsquery builds host:os from osquery state, so
-//     these four keys are absent on the osquery source path. Also carries
+//     these four keys and boot_time are absent on the osquery source path.
+//     boot_time is the kernel's boot instant, cut to the whole minute; the
+//     Collector keeps it until a read differs by five minutes or more. Also carries
 //     every windows_feature.<Name> key (enabled Windows optional features) via
 //     the "windows_feature." prefix, since feature names are dynamic.
 //   - host:bios: BIOS, motherboard, and system hardware identity. Includes
@@ -157,6 +165,7 @@ var hostFactFragmentSpecs = []fragmentSpec{
 			// required-field presence check satisfiable for every steward,
 			// not only ones with a hostname module resource declared.
 			"hostname",
+			"boot_time",
 			// Linux /etc/os-release
 			"os_name",
 			"os_version",

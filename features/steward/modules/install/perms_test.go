@@ -106,3 +106,47 @@ func TestCheckSDDL(t *testing.T) {
 	assert.ErrorIs(t, checkSDDL("D:P(XA;OICI;FA;;;BU;(@User.x==1))"), ErrTreeNotProtected, "callback allow entry")
 	assert.ErrorIs(t, checkSDDL("D:P(Q;;FA;;;BU)"), ErrTreeNotProtected, "unknown ACE type fails closed")
 }
+
+// [REQUIRED TEST] an allow entry flagged inherit-only gives no right on the
+// object that carries it and is accepted; the same entry of the same account
+// without that flag is refused, also when it is inherited.
+func TestCheckSDDL_InheritOnlyAllowEntry(t *testing.T) {
+	const base = "O:BAD:AI(A;OICIID;FA;;;SY)(A;OICIID;FA;;;BA)(A;OICIID;0x1200a9;;;BU)"
+	for _, sid := range []string{"CO", "S-1-3-0", "BU", "S-1-5-32-545"} {
+		for _, rights := range []string{"GA", "FA", "0x1301bf"} {
+			for _, flags := range []string{"IO", "CIIO", "OICIIO", "OICIIOID"} {
+				ace := "(A;" + flags + ";" + rights + ";;;" + sid + ")"
+				assert.NoError(t, checkSDDL(base+ace), ace)
+			}
+			// "CIOI" holds the letters "IO" across two tokens, not the token IO.
+			for _, flags := range []string{"", "ID", "OICI", "OICIID", "CIOI", "CIIOI"} {
+				ace := "(A;" + flags + ";" + rights + ";;;" + sid + ")"
+				assert.ErrorIs(t, checkSDDL(base+ace), ErrTreeNotProtected, ace)
+			}
+		}
+	}
+
+	assert.ErrorIs(t, checkSDDL(base+"(A;OICIIO;GA;;;CO)(A;ID;FA;;;CO)"), ErrTreeNotProtected,
+		"an inherit-only entry does not hide an effective one")
+	assert.ErrorIs(t, checkSDDL(base+"(Q;OICIIO;GA;;;CO)"), ErrTreeNotProtected,
+		"an unknown ACE type is refused with any flags")
+}
+
+// A right that is not known to be read-only counts as write.
+func TestCheckSDDL_RightTokens(t *testing.T) {
+	users := func(rights string) string { return "D:P(A;OICI;FA;;;BA)(A;OICI;" + rights + ";;;BU)" }
+	for _, rights := range []string{"GR", "GX", "FR", "FX", "RC", "SW", "LO", "GRGX", "FRFX", "SWLORC"} {
+		assert.NoError(t, checkSDDL(users(rights)), rights)
+	}
+	for _, right := range []string{
+		"GA", "GW", "FA", "FW", "WD", "WO", "SD", "CC", "DC", "WP", "DT",
+		"LC", "RP", "CR", "KA", "KW", "KR", "KX", "QQ",
+	} {
+		assert.ErrorIs(t, checkSDDL(users(right)), ErrTreeNotProtected, right)
+		assert.ErrorIs(t, checkSDDL(users("GRGX"+right)), ErrTreeNotProtected, "GRGX"+right)
+	}
+
+	const volumeRoot = "O:BAD:PAI(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)" +
+		"(A;CI;LC;;;BU)(A;CIIO;DC;;;BU)(A;OICIIO;GA;;;CO)"
+	assert.ErrorIs(t, checkSDDL(volumeRoot), ErrTreeNotProtected, "the default permissions of a volume root")
+}

@@ -47,6 +47,13 @@ const (
 	ceremonyPrefixEnrollKey     = "webauthn-ceremony:enroll-key:"
 )
 
+// SealedNonceKeyPrefixes returns the key prefixes of the pending records that the shared
+// NonceStore keeps encrypted (run.NewSealedNonceStore): those bound to the content of a
+// request. The others hold no request content.
+func SealedNonceKeyPrefixes() []string {
+	return []string{ceremonyPrefixPayloadSign, ceremonyPrefixPresence, ceremonyPrefixPresenceToken}
+}
+
 // RateCounterStore key prefixes for the cluster-shared throttles and the per-client
 // passkey-login begin cap.
 const (

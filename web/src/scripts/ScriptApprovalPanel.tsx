@@ -132,6 +132,13 @@ function VersionRow({
             by {entry.approval.approved_by} at {entry.approval.approved_at}
           </span>
         )}
+        {entry.counts_for_run_now === false && (
+          <span className="mut" data-testid="approval-not-counting">
+            {' '}
+            Not counted for run now: {entry.run_now_reason || "its approver's tap no longer counts"}.
+            Another person can approve the version again to renew it.
+          </span>
+        )}
       </td>
       <td>
         <span className="mono2" style={hashStyle} data-testid="approval-hash">
@@ -139,7 +146,7 @@ function VersionRow({
         </span>
       </td>
       <td>
-        {entry.state === 'pending' && !hasPendingDiff && (
+        {(entry.state === 'pending' || entry.counts_for_run_now === false) && !hasPendingDiff && (
           <button
             type="button"
             className="cfg-btn"
@@ -194,8 +201,10 @@ export default function ScriptApprovalPanel({
     setNotice(null)
     const result = await action()
     setBusyKey(null)
-    if (result.ok) setNotice(result.note ? `${done} ${result.note}` : done)
-    else setActionError(result.error)
+    if (result.ok) {
+      const head = result.summary ?? done
+      setNotice(result.note ? `${head} ${result.note}` : head)
+    } else setActionError(result.error)
   }
 
   const visible = scriptId === null ? entries : entries.filter((e) => e.script_id === scriptId)

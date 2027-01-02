@@ -102,6 +102,19 @@ type Configurable interface {
 	Configure(config ConfigState) error
 }
 
+// DesiredStateNormalizer is implemented by modules that accept more than one
+// spelling of a value. The execution engine calls NormalizeDesired once per
+// resource run, before Configure and Get, so that Configure, every comparison and
+// Set see only the form that Get emits.
+//
+// The result adds no key the author did not declare; it may leave out a declared key
+// that has no meaning for the declared state. The input map is not changed. The module keeps no state from the call: one instance serves every
+// resource. An error means the module cannot use a declared value; it names the
+// field, and the resource fails before anything on the host is read or written.
+type DesiredStateNormalizer interface {
+	NormalizeDesired(config map[string]interface{}) (map[string]interface{}, error)
+}
+
 // Monitor interface for modules that support real-time monitoring (optional)
 type Monitor interface {
 	// Monitor watches for changes to a resource and triggers events
@@ -119,7 +132,11 @@ type ChangeEvent struct {
 	ResourceID string
 	Timestamp  int64
 	ChangeType ChangeType
-	Details    ConfigState
+
+	// Details is the state the monitor saw, or nil when the event only says that the
+	// resource changed. After an event without it the steward reads the resource
+	// several times, because the first read can come before the change shows.
+	Details ConfigState
 }
 
 // ChangeType represents the type of change that occurred

@@ -1872,3 +1872,72 @@ func TestHandleStartRollout_NoActor_Returns401(t *testing.T) {
 	require.Len(t, events, 1)
 	assert.Equal(t, scope.ID, events[0].UserID)
 }
+
+// Issue #7477: the ring of a steward with unread DNA is unknown. Its failed or rolled back
+// upgrade still counts in a ring health gate; without one it is left out and named.
+
+const (
+	unreadRolloutTenant  = "tenant-a"
+	unreadRolloutVersion = "v0.5.21"
+	unreadFailed         = "steward-unread-failed"
+	unreadOther          = "steward-unread-other"
+)
+
+func unreadSteward(id string) fleet.StewardData {
+	return fleet.StewardData{ID: id, TenantID: unreadRolloutTenant, Status: "online", DNAUnread: true}
+}
+
+// setupUnreadRollout stores an in-progress rollout over the stewards, with a terminal
+// upgrade record of the given status for unreadFailed.
+func setupUnreadRollout(t *testing.T, status business.UpgradeStatus, stewards ...fleet.StewardData) (*Server, *testRolloutStore, *business.RolloutRecord) {
+	t.Helper()
+	server, rolloutStore, upgradeStore := setupRolloutServer(t, unreadRolloutTenant, stewards)
+	seedFailedUpgradeRecords(t, upgradeStore, unreadRolloutTenant, unreadRolloutVersion, unreadFailed)
+	require.NoError(t, upgradeStore.UpdateUpgradeStatus(context.Background(), "upgrade-0", status, ""))
+	record := &business.RolloutRecord{
+		ID: "rollout-unread", TenantID: unreadRolloutTenant, TargetVersion: unreadRolloutVersion,
+		CurrentRing: "pre-release", RingsTotal: 2, Status: business.RolloutStatusInProgress,
+		StartedAt: time.Now().UTC(),
+	}
+	require.NoError(t, rolloutStore.CreateRollout(context.Background(), record))
+	return server, rolloutStore, record
+}
+
+func TestRollout_UnreadDNAWithAFailedUpgradeHaltsTheRing(t *testing.T) {
+	for _, status := range []business.UpgradeStatus{business.UpgradeStatusFailed, business.UpgradeStatusRolledBack} {
+		t.Run(string(status), func(t *testing.T) {
+			server, rolloutStore, record := setupUnreadRollout(t, status,
+				unreadSteward(unreadFailed), unreadSteward(unreadOther))
+
+			server.runRollout(context.Background(), record, server.cfg.DeploymentRings.Rings, make(chan struct{}))
+
+			stored, err := rolloutStore.GetRollout(context.Background(), record.ID)
+			require.NoError(t, err)
+			assert.Equal(t, business.RolloutStatusHalted, stored.Status)
+			assert.Contains(t, stored.Error, "failed=1, on_version=0")
+			assert.Equal(t, []string{unreadFailed}, stored.DeferredStewards)
+		})
+	}
+}
+
+func TestRollout_StatusCountsAndNamesStewardsWithUnreadDNA(t *testing.T) {
+	server, _, record := setupUnreadRollout(t, business.UpgradeStatusFailed,
+		unreadSteward(unreadFailed), unreadSteward(unreadOther))
+
+	onVersion, failed, pending, uncounted, err := server.queryRingHealthCounts(context.Background(), record.CurrentRing, unreadRolloutVersion, unreadRolloutTenant)
+	require.NoError(t, err)
+	assert.Equal(t, []int{0, 1, 0}, []int{onVersion, failed, pending})
+	require.Len(t, uncounted, 1)
+	assert.Equal(t, unreadOther, uncounted[0].ID)
+
+	rec := doGetRollout(server, unreadRolloutTenant, record.ID)
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var envelope struct {
+		Data rolloutStatusResponse `json:"data"`
+	}
+	require.NoError(t, json.NewDecoder(rec.Body).Decode(&envelope))
+	assert.Equal(t, 1, envelope.Data.FailedCount)
+	assert.Zero(t, envelope.Data.PendingCount)
+	assert.JSONEq(t, `{"count":1,"reason":"dna_unreadable","steward_ids":["`+unreadOther+`"]}`,
+		rec.Header().Get(stewardsUndecidedHeader))
+}

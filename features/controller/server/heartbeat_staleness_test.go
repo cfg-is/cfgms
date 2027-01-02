@@ -89,6 +89,9 @@ func TestHeartbeatOnStatusChange_PersistsLostStatus(t *testing.T) {
 		ID:       stewardID,
 		TenantID: "test-tenant",
 		Status:   business.StewardStatusRegistered,
+		// The callback judges the record by the real 60 s threshold, not by the short
+		// timeout of the service below.
+		LastHeartbeatAt: time.Now().Add(-2 * heartbeat.DefaultStewardOfflineTimeout),
 	}))
 
 	cp := &hbTestControlPlane{}
@@ -239,20 +242,27 @@ func TestMakeHeartbeatStatusChangeCallback_SanitizesErrorLogs(t *testing.T) {
 		assert.False(t, rec.containsAny("\r"), "raw carriage return from the store error reached the logger unsanitized")
 	})
 
-	t.Run("UpdateStewardStatus failure during loss", func(t *testing.T) {
-		store := &controlCharStewardStore{
-			StewardStore: newFlatFileStewardStore(t),
-			updErr:       errors.New(heartbeatCtrlCharPayload),
-		}
-		rec := &recordingLogger{}
-		callback := makeHeartbeatStatusChangeCallback(store, rec)
+	for name, store := range map[string]*controlCharStewardStore{
+		"GetSteward failure during loss":              {getErr: errors.New(heartbeatCtrlCharPayload)},
+		"TransitionStewardStatus failure during loss": {updErr: errors.New(heartbeatCtrlCharPayload)},
+	} {
+		t.Run(name, func(t *testing.T) {
+			const stewardID = "hb-ctrlchar-lost"
+			store.StewardStore = newFlatFileStewardStore(t)
+			require.NoError(t, store.RegisterSteward(ctx, &business.StewardRecord{
+				ID: stewardID, TenantID: "test-tenant", Status: business.StewardStatusActive,
+				LastHeartbeatAt: time.Now().Add(-time.Hour),
+			}))
+			rec := &recordingLogger{}
+			callback := makeHeartbeatStatusChangeCallback(store, rec)
 
-		callback("hb-ctrlchar-lost", false, heartbeat.StewardStatus{})
+			callback(stewardID, false, heartbeat.StewardStatus{})
 
-		assert.True(t, rec.containsAny("Injected"), "expected the sanitized error text to reach the logger")
-		assert.False(t, rec.containsAny("\n"), "raw newline from the store error reached the logger unsanitized")
-		assert.False(t, rec.containsAny("\r"), "raw carriage return from the store error reached the logger unsanitized")
-	})
+			assert.True(t, rec.containsAny("Injected"), "expected the sanitized error text to reach the logger")
+			assert.False(t, rec.containsAny("\n"), "raw newline from the store error reached the logger unsanitized")
+			assert.False(t, rec.containsAny("\r"), "raw carriage return from the store error reached the logger unsanitized")
+		})
+	}
 }
 
 // TestHeartbeatOnStatusChange_NoClobberRevoked is the controller-level
@@ -271,6 +281,7 @@ func TestHeartbeatOnStatusChange_NoClobberRevoked(t *testing.T) {
 		id := "hb-noclobber-" + string(terminal)
 		require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
 			ID: id, TenantID: "test-tenant", Status: business.StewardStatusActive,
+			LastHeartbeatAt: time.Now().Add(-time.Hour),
 		}))
 		require.NoError(t, st.UpdateStewardStatus(ctx, id, terminal))
 
@@ -282,9 +293,10 @@ func TestHeartbeatOnStatusChange_NoClobberRevoked(t *testing.T) {
 		assert.Equal(t, terminal, rec.Status, "heartbeat transitions must not overwrite %s", terminal)
 	}
 
-	// A live steward still goes lost on a missed heartbeat.
+	// An active steward still goes lost when its record is silent.
 	require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
 		ID: "hb-live", TenantID: "test-tenant", Status: business.StewardStatusActive,
+		LastHeartbeatAt: time.Now().Add(-time.Hour),
 	}))
 	callback("hb-live", false, heartbeat.StewardStatus{})
 	rec, err := st.GetSteward(ctx, "hb-live")
@@ -301,6 +313,7 @@ func TestHeartbeatOnStatusChange_TamperedSticks(t *testing.T) {
 	const stewardID = "hb-tampered-001"
 	require.NoError(t, st.RegisterSteward(ctx, &business.StewardRecord{
 		ID: stewardID, TenantID: "test-tenant", Status: business.StewardStatusTampered,
+		LastHeartbeatAt: time.Now().Add(-time.Hour),
 	}))
 
 	onStatusChange := makeHeartbeatStatusChangeCallback(st, logging.NewNoopLogger())

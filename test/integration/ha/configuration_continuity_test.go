@@ -5,9 +5,7 @@ package ha
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
-	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -16,20 +14,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// ConfigurationPushEvent represents a configuration push event
-type ConfigurationPushEvent struct {
-	EventID     string                 `json:"event_id"`
-	ConfigID    string                 `json:"config_id"`
-	TenantID    string                 `json:"tenant_id"`
-	StewardID   string                 `json:"steward_id"`
-	Status      string                 `json:"status"` // pending, in_progress, completed, failed
-	StartedAt   time.Time              `json:"started_at"`
-	CompletedAt *time.Time             `json:"completed_at,omitempty"`
-	Source      string                 `json:"source"`   // Which controller initiated
-	Failover    bool                   `json:"failover"` // Whether failover occurred during push
-	Data        map[string]interface{} `json:"data"`
-}
 
 // TestConfigurationPushContinuity tests configuration push continuity during controller failover
 func TestConfigurationPushContinuity(t *testing.T) {
@@ -74,23 +58,7 @@ func TestConfigurationPushContinuity(t *testing.T) {
 	t.Log("Waiting for cluster and steward initialization...")
 	require.Eventually(t, func() bool {
 		// Check controller cluster
-		leaderCount := 0
-		healthyControllers := 0
-
-		for _, url := range controllers {
-			if err := waitForHealthy(ctx, url, 10*time.Second); err != nil {
-				continue
-			}
-			healthyControllers++
-
-			instance, err := getControllerState(url)
-			if err != nil {
-				continue
-			}
-			if instance.IsLeader {
-				leaderCount++
-			}
-		}
+		seen := observeCluster(ctx, t, 10*time.Second, controllers)
 
 		// Check steward connections using docker helper
 		connectedStewards := 0
@@ -100,7 +68,7 @@ func TestConfigurationPushContinuity(t *testing.T) {
 			}
 		}
 
-		return healthyControllers == 3 && leaderCount == 1 && connectedStewards == 3
+		return seen.Healthy == 3 && len(seen.Leaders) == 1 && connectedStewards == 3
 	}, 5*time.Minute, 10*time.Second, "Cluster initialization failed")
 
 	t.Log("✓ Cluster and stewards operational")
@@ -126,49 +94,28 @@ func testLargeConfigurationPushWithFailover(t *testing.T, ctx context.Context, h
 	// Create a large configuration that will take time to push
 	largeConfig := createLargeTestConfiguration("large-config-failover-test")
 
-	// Find current leader
-	leaderURL := ""
-	var leaderService string
-	for i, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			leaderURL = url
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-	require.NotEmpty(t, leaderURL, "Could not find leader")
+	leader := requireLeader(t, controllers)
 
 	// Start configuration push in background
 	pushCompleted := make(chan error, 1)
 	pushStartTime := time.Now()
 
 	go func() {
-		err := pushLargeConfiguration(leaderURL, largeConfig)
+		err := pushConfiguration(leader.URL, largeConfig, largeConfigPushTimeout)
 		pushCompleted <- err
 	}()
 
 	// Wait for push to start, then trigger failover
 	time.Sleep(3 * time.Second)
-	t.Logf("Triggering failover during configuration push (leader: %s)", leaderService)
+	t.Logf("Triggering failover during configuration push (leader: %s)", leader.Name)
 
 	failoverTime := time.Now()
-	require.NoError(t, helper.RestartService(ctx, leaderService))
+	failOverLeader(ctx, t, helper, controllers, leader, 30*time.Second)
 
 	// Wait for failover to complete
 	require.Eventually(t, func() bool {
-		leaderCount := 0
-		for _, url := range controllers {
-			if url == leaderURL {
-				continue // Skip failed leader
-			}
-			instance, err := getControllerState(url)
-			if err == nil && instance.IsLeader {
-				leaderCount++
-			}
-		}
-		return leaderCount == 1
+		others := otherURLs(controllers, leader.URL) // Skip failed leader
+		return len(observeCluster(ctx, t, 5*time.Second, others).Leaders) == 1
 	}, 30*time.Second, 2*time.Second, "New leader not elected")
 
 	// Wait for configuration push to complete or timeout
@@ -223,19 +170,7 @@ func testMultipleConfigurationPushesWithFailover(t *testing.T, ctx context.Conte
 		createTestConfiguration("multi-config-3", "backup"),
 	}
 
-	// Find current leader
-	leaderURL := ""
-	var leaderService string
-	for i, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			leaderURL = url
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-	require.NotEmpty(t, leaderURL, "Could not find leader")
+	leader := requireLeader(t, controllers)
 
 	// Start multiple configuration pushes
 	pushResults := make(chan error, len(configs))
@@ -244,7 +179,7 @@ func testMultipleConfigurationPushesWithFailover(t *testing.T, ctx context.Conte
 		go func(configIndex int, cfg push.StewardConfiguration) {
 			// Stagger the pushes slightly
 			time.Sleep(time.Duration(configIndex) * 2 * time.Second)
-			err := pushConfigurationToStewards(leaderURL, cfg)
+			err := pushConfiguration(leader.URL, cfg, configPushTimeout)
 			pushResults <- err
 		}(i, config)
 	}
@@ -252,7 +187,7 @@ func testMultipleConfigurationPushesWithFailover(t *testing.T, ctx context.Conte
 	// Trigger failover while pushes are in progress
 	time.Sleep(5 * time.Second)
 	t.Logf("Triggering failover during multiple configuration pushes...")
-	require.NoError(t, helper.RestartService(ctx, leaderService))
+	failOverLeader(ctx, t, helper, controllers, leader, 30*time.Second)
 
 	// Collect push results
 	pushErrors := 0
@@ -281,7 +216,7 @@ func testMultipleConfigurationPushesWithFailover(t *testing.T, ctx context.Conte
 			if err != nil {
 				continue
 			}
-			t.Logf("Steward %s: connected=%v, controller=%s", steward, connected, controller)
+			pollLogf(t, "Steward %s: connected=%v, controller=%s", steward, connected, controller)
 			if connected {
 				connectedCount++
 			}
@@ -299,19 +234,11 @@ func testConfigurationRollbackDuringFailover(t *testing.T, ctx context.Context, 
 	// Apply initial configuration
 	initialConfig := createTestConfiguration("rollback-test-initial", "baseline")
 
-	leaderURL := ""
-	for _, url := range controllers {
-		instance, err := getControllerState(url)
-		if err == nil && instance.IsLeader {
-			leaderURL = url
-			break
-		}
-	}
-	require.NotEmpty(t, leaderURL, "Could not find leader")
+	leader := requireLeader(t, controllers)
 
 	// Apply initial configuration
 	t.Log("Applying initial configuration...")
-	require.NoError(t, pushConfigurationToStewards(leaderURL, initialConfig))
+	require.NoError(t, pushConfiguration(leader.URL, initialConfig, configPushTimeout))
 	time.Sleep(5 * time.Second)
 
 	// Apply new configuration that will be rolled back
@@ -322,23 +249,14 @@ func testConfigurationRollbackDuringFailover(t *testing.T, ctx context.Context, 
 	rollbackPushErr := make(chan error, 1)
 	go func() {
 		time.Sleep(2 * time.Second)
-		rollbackPushErr <- pushConfigurationToStewards(leaderURL, rollbackConfig)
+		rollbackPushErr <- pushConfiguration(leader.URL, rollbackConfig, configPushTimeout)
 	}()
 
 	// Trigger failover immediately after push starts
 	time.Sleep(1 * time.Second)
 
-	var leaderService string
-	for i, url := range controllers {
-		if url == leaderURL {
-			services := []string{"controller-east", "controller-central", "controller-west"}
-			leaderService = services[i]
-			break
-		}
-	}
-
 	t.Logf("Triggering failover to test rollback behavior...")
-	require.NoError(t, helper.RestartService(ctx, leaderService))
+	failOverLeader(ctx, t, helper, controllers, leader, 30*time.Second)
 
 	// Collect push result (may have failed due to failover — that is expected)
 	select {
@@ -388,7 +306,7 @@ func createLargeTestConfiguration(configID string) push.StewardConfiguration {
 	return push.StewardConfiguration{
 		ConfigID: configID,
 		Version:  "1.0.0",
-		TenantID: "test-tenant",
+		TenantID: haStewardTenant,
 		Policies: policies,
 		Modules:  []string{"file", "directory", "script", "monitoring", "security"},
 	}
@@ -399,7 +317,7 @@ func createTestConfiguration(configID string, category string) push.StewardConfi
 	return push.StewardConfiguration{
 		ConfigID: configID,
 		Version:  "1.0.0",
-		TenantID: "test-tenant",
+		TenantID: haStewardTenant,
 		Policies: map[string]interface{}{
 			category: map[string]interface{}{
 				"enabled": true,
@@ -408,39 +326,6 @@ func createTestConfiguration(configID string, category string) push.StewardConfi
 		},
 		Modules: []string{"file", "directory"},
 	}
-}
-
-// pushLargeConfiguration pushes a large configuration to the controller.
-// Uses a TLS-enabled client with the controller CA cert.
-func pushLargeConfiguration(controllerURL string, config push.StewardConfiguration) error {
-	client := buildTLSClient(containerNameForURL(controllerURL))
-	client.Timeout = 30 * time.Second
-
-	configJSON, err := json.Marshal(config)
-	if err != nil {
-		return fmt.Errorf("failed to marshal config: %w", err)
-	}
-
-	req, err := http.NewRequest(http.MethodPost,
-		fmt.Sprintf("%s/api/v1/config/push", controllerURL),
-		strings.NewReader(string(configJSON)))
-	if err != nil {
-		return fmt.Errorf("failed to build large push request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-API-Key", getAPIKeyForURL(controllerURL))
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return fmt.Errorf("large configuration push API call failed: %w", err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusAccepted {
-		return fmt.Errorf("large config push failed with status %d", resp.StatusCode)
-	}
-
-	return nil
 }
 
 // getConfigurationState gets the configuration state of a steward via Docker logs

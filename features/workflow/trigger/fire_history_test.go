@@ -353,7 +353,7 @@ func (s *failOnceStore) GetTrigger(ctx context.Context, id string) (*business.Tr
 	return s.TriggerStore.GetTrigger(ctx, id)
 }
 
-func (s *failOnceStore) UpdateTriggerState(ctx context.Context, id string, readAt time.Time, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
+func (s *failOnceStore) UpdateTriggerState(ctx context.Context, id string, readAt business.TriggerVersion, status string, payload []byte, newUpdatedAt time.Time) (bool, error) {
 	return s.TriggerStore.(business.TriggerStateUpdater).UpdateTriggerState(ctx, id, readAt, status, payload, newUpdatedAt)
 }
 

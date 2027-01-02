@@ -6,12 +6,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 	pkgtesting "github.com/cfgis/cfgms/pkg/testing"
 )
@@ -651,6 +655,65 @@ func TestDispatchedRequeuedOnTimeout(t *testing.T) {
 		"entry must be in queued state after timeout revert")
 }
 
+// TestRequeueStale_OverdueEntryExpires verifies that a timed-out dispatched entry
+// past its ExpiresAt expires instead of going back to queued.
+func TestRequeueStale_OverdueEntryExpires(t *testing.T) {
+	store := NewInMemoryQueueStore()
+	long := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, store.Enqueue(&QueueEntry{ExecutionID: "overdue", DeviceID: "device-001",
+		State: QueueStateDispatched, DispatchedAt: &long, ExpiresAt: time.Now().Add(-time.Minute)}))
+
+	n, err := store.RequeueStale(time.Hour)
+	require.NoError(t, err)
+	assert.Zero(t, n)
+	entry, err := store.Get("overdue")
+	require.NoError(t, err)
+	assert.Equal(t, QueueStateExpired, entry.State)
+}
+
+// failingMaintenanceStore is the real store whose CleanupExpired fails.
+type failingMaintenanceStore struct{ QueueStore }
+
+func (failingMaintenanceStore) CleanupExpired() (int, error) {
+	return 0, errors.New("cleanup refused by the store")
+}
+
+// TestPerformMaintenance_FailedStepIsLoggedAndDoesNotStopTheOther verifies that a
+// failed step leaves a log line and the other step still runs.
+func TestPerformMaintenance_FailedStepIsLoggedAndDoesNotStopTheOther(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, logging.InitializeGlobalLogging(&logging.LoggingConfig{
+		Provider: "file", Level: "DEBUG", ServiceName: "test", Component: "queue_test", BatchSize: 1,
+		Config: map[string]interface{}{"directory": dir, "max_file_size": 10 * 1024 * 1024, "max_files": 5},
+	}))
+	logging.InitializeGlobalLoggerFactory("test", "queue_test")
+	manager := logging.GetGlobalLoggingManager()
+	t.Cleanup(func() { _ = manager.Close() })
+
+	store := failingMaintenanceStore{NewInMemoryQueueStore()}
+	queue := NewExecutionQueue(NewExecutionMonitor(), time.Hour, store, nil, time.Hour)
+	defer queue.Stop()
+	long := time.Now().Add(-2 * time.Hour)
+	require.NoError(t, store.Enqueue(&QueueEntry{ExecutionID: "stale", DeviceID: "device-001",
+		State: QueueStateDispatched, DispatchedAt: &long, ExpiresAt: time.Now().Add(time.Hour)}))
+
+	queue.performMaintenance()
+
+	entry, err := store.Get("stale")
+	require.NoError(t, err)
+	assert.Equal(t, QueueStateQueued, entry.State)
+	require.NoError(t, manager.Flush(context.Background()))
+	files, err := filepath.Glob(filepath.Join(dir, "*"))
+	require.NoError(t, err)
+	var logged strings.Builder
+	for _, file := range files {
+		content, err := os.ReadFile(file) //nolint:gosec // a file of the test's own directory
+		require.NoError(t, err)
+		logged.Write(content)
+	}
+	assert.Contains(t, logged.String(), "cleanup refused by the store")
+}
+
 // TestRedispatchOnStewardReconnect verifies that when a steward reconnects
 // without having reported completion for a dispatched execution, the controller
 // re-dispatches it.
@@ -1032,4 +1095,92 @@ func TestPrepareExecution_TenantResolver(t *testing.T) {
 		assert.Empty(t, prepared.ScriptRef)
 		assert.Empty(t, prepared.SignatureValue)
 	})
+}
+
+// TestDedup_InlineCommandKeyCoversTextAndShell verifies that only an inline
+// command with the same text, shell and parameters is a duplicate, and that a
+// library script and a steward action keep the ComputeParamHash key.
+func TestDedup_InlineCommandKeyCoversTextAndShell(t *testing.T) {
+	queue := newTestQueue(NewExecutionMonitor(), time.Hour)
+	defer queue.Stop()
+
+	const device = "device-001"
+	const text = "echo distinctive-command-text-7178"
+	params := map[string]string{"key": "value"}
+	inline := func(id, content string, shell ShellType) *QueuedExecution {
+		return &QueuedExecution{
+			ExecutionID: id,
+			Shell:       shell,
+			Parameters:  params,
+			Metadata:    map[string]interface{}{"inline_script_content": content},
+		}
+	}
+
+	require.NoError(t, queue.QueueExecution(device, inline("inline-1", text, ShellBash)))
+	require.NoError(t, queue.QueueExecution(device, inline("inline-2", text+" other", ShellBash)), "different text")
+	require.NoError(t, queue.QueueExecution(device, inline("inline-3", text, ShellSh)), "different shell")
+	assert.Equal(t, 3, queue.GetQueueDepth(device))
+
+	err := queue.QueueExecution(device, inline("inline-4", text, ShellBash))
+	require.Error(t, err)
+	assert.True(t, errors.Is(err, ErrDuplicateExecution))
+	assert.NotContains(t, err.Error(), text)
+	assert.Equal(t, 3, queue.GetQueueDepth(device))
+
+	library := newQueuedExec("library-1", "script-lib")
+	library.Parameters = params
+	require.NoError(t, queue.QueueStepExecution(NewStepCapability(), device, library))
+	action := &StewardActionSpec{Verb: "service.stop", TargetKind: "service", TargetName: "spooler"}
+	require.NoError(t, queue.QueueExecution(device, &QueuedExecution{
+		ExecutionID: "action-1",
+		Kind:        QueueKindStewardAction,
+		Action:      action,
+		Parameters:  params,
+	}))
+
+	store := queue.store.(*InMemoryQueueStore)
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	assert.Equal(t, ComputeParamHash("script-lib", device, params, library.Kind, nil),
+		store.entries["library-1"].ParamHash)
+	assert.Equal(t, ComputeParamHash("", device, params, QueueKindStewardAction, action),
+		store.entries["action-1"].ParamHash)
+	assert.NotEqual(t, ComputeParamHash("", device, params, "", nil),
+		store.entries["inline-1"].ParamHash)
+}
+
+func TestExecutionQueue_ActiveExecution(t *testing.T) {
+	queue := newTestQueue(NewExecutionMonitor(), time.Hour)
+	defer queue.Stop()
+	require.NoError(t, queue.QueueExecution("device-a", &QueuedExecution{
+		ExecutionID: "exec-a", Shell: ShellBash, Metadata: map[string]interface{}{"job_id": "job-a"},
+	}))
+	requireActive := func(state QueueState) {
+		t.Helper()
+		qe, err := queue.ActiveExecution("device-a", "exec-a")
+		require.NoError(t, err)
+		require.NotNil(t, qe)
+		assert.Equal(t, state, qe.State)
+		assert.Equal(t, "job-a", qe.Metadata["job_id"])
+	}
+	requireActive(QueueStateQueued)
+	_, err := queue.DequeueForDevice("device-a")
+	require.NoError(t, err)
+	requireActive(QueueStateDispatched)
+
+	require.NoError(t, queue.AcknowledgeCompletion("exec-a", "device-a", QueueStateCompleted, &ExecutionResult{}))
+	for _, id := range [][2]string{{"device-a", "exec-a"}, {"device-b", "exec-a"}, {"device-a", "exec-unknown"}} {
+		qe, err := queue.ActiveExecution(id[0], id[1])
+		require.NoError(t, err)
+		assert.Nil(t, qe, "%v", id)
+	}
+}
+
+func TestExecutionQueue_ActiveExecutionOfAnotherDeviceIsNotReturned(t *testing.T) {
+	queue := newTestQueue(NewExecutionMonitor(), time.Hour)
+	defer queue.Stop()
+	require.NoError(t, queue.QueueExecution("device-a", &QueuedExecution{ExecutionID: "exec-a", Shell: ShellBash}))
+	qe, err := queue.ActiveExecution("device-b", "exec-a")
+	require.NoError(t, err)
+	assert.Nil(t, qe)
 }

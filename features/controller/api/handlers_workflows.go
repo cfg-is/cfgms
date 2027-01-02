@@ -19,6 +19,7 @@ import (
 	"github.com/cfgis/cfgms/features/workflow"
 	"github.com/cfgis/cfgms/features/workflow/trigger"
 	"github.com/cfgis/cfgms/pkg/audit"
+	"github.com/cfgis/cfgms/pkg/cache"
 	"github.com/cfgis/cfgms/pkg/ctxkeys"
 	"github.com/cfgis/cfgms/pkg/logging"
 	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -33,7 +34,13 @@ type WorkflowHandler struct {
 	triggerManager trigger.TriggerManager
 	triggerAPI     *trigger.APIHandler
 	logger         logging.Logger
-	fleetQuery     fleet.FleetQuery // Issue #609: fleet query for script dispatch targeting
+	// publicationStates keeps the publication states the workflow and trigger lists
+	// show, and the detail a refusal adds, for a short time. It never decides a start.
+	publicationStates *cache.Cache
+	// mayListWorkflowsFn reports whether a run's authority may list workflows in a
+	// tenant (SetWorkflowListCheck).
+	mayListWorkflowsFn func(ctx context.Context, origin business.RunOrigin, tenantID string) bool
+	fleetQuery         fleet.FleetQuery // Issue #609: fleet query for script dispatch targeting
 	// requirePermFn gates workflow routes by permission. When nil, routes are ungated (test use only).
 	// Wired from Server.requirePermission via SetRequirePermFn in SetWorkflowHandler (Issue #2725).
 	requirePermFn func(resourceType, action string) func(http.Handler) http.Handler
@@ -73,7 +80,11 @@ type WorkflowHandler struct {
 	// (script-run-<id>, Epic #6900) from the script library; it is never read from the
 	// workflow store (Server, wired in SetWorkflowHandler). While unset, a run of such a
 	// name is refused.
-	scriptRuns      scriptRunDeriver
+	scriptRuns scriptRunDeriver
+	// runSignatures verifies a person's run signature on a run now of a library
+	// script (Server, wired in SetWorkflowHandler). While unset a request that
+	// carries one is refused.
+	runSignatures   runSignatureVerifier
 	fanoutTargetsFn func(w http.ResponseWriter, r *http.Request, req fanoutTargetRequest) (fanoutTargetSet, fanoutTargetOutcome)
 	fanoutRecheckFn func(r *http.Request, own, target string) bool
 	// fanoutsStarting holds the caller tenants with a fan-out being started in this
@@ -93,6 +104,8 @@ func NewWorkflowHandler(
 		configStore:    configStore,
 		triggerManager: triggerManager,
 		logger:         logger,
+
+		publicationStates: workflow.NewPublicationStateStore(),
 	}
 	if triggerManager != nil {
 		h.triggerAPI = trigger.NewAPIHandler(triggerManager)
@@ -526,6 +539,10 @@ type workflowListItem struct {
 	TriggerCount        int                    `json:"trigger_count"`
 	EnabledTriggerCount int                    `json:"enabled_trigger_count"`
 	LastExecution       *workflowLastExecution `json:"last_execution"`
+	// PublicationState says whether the entry's publication verifies now, its bound
+	// versions included, and if not why (listPublicationState). It is absent for a version
+	// with no publication and for an entry an ancestor shares.
+	PublicationState *workflow.PublicationState `json:"publication_state,omitempty"`
 }
 
 // handleListWorkflows handles GET /api/v1/workflows
@@ -556,12 +573,14 @@ func (h *WorkflowHandler) handleListWorkflows(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	lookup := h.listPublicationLookup()
 	items := workflowListItems(rs, workflows, ownShares, func(entry workflow.InheritedWorkflow) workflowListItem {
 		name := entry.Workflow.Name
 		return workflowListItem{
 			TriggerCount:        triggerCounts[name],
 			EnabledTriggerCount: enabledCounts[name],
 			LastExecution:       lastRuns.of(entry),
+			PublicationState:    listPublicationState(r.Context(), rs, entry, lookup, h.publicationStates),
 		}
 	})
 
@@ -569,6 +588,69 @@ func (h *WorkflowHandler) handleListWorkflows(w http.ResponseWriter, r *http.Req
 		"workflows": items,
 		"count":     len(items),
 	})
+}
+
+// listPublicationLookup is the lookup one list answer checks publications with: the
+// handler's config store and its publication verifier remembered for that answer
+// (memoVerifier), so a version several entries bind is verified once. Its Verify is nil
+// while no verifier is wired.
+func (h *WorkflowHandler) listPublicationLookup() workflow.WorkflowBindingLookup {
+	lookup := workflow.WorkflowBindingLookup{ConfigStore: h.configStore}
+	if h.verifyPublicationFn != nil {
+		lookup.Verify = memoVerifier(h.verifyPublicationFn)
+	}
+	return lookup
+}
+
+// listPublicationState is the publication state of a list entry
+// (workflow.PublicationStateOf in the tenant that holds it): none for a version with no
+// publication or an entry an ancestor shares; with the called workflows' names for an
+// entry of the tenant the request acts in, without them for an entry an ancestor holds
+// (workflow.PublicationState.WithoutNames), as a refused start answers.
+func listPublicationState(ctx context.Context, rs workflowRunScope, entry workflow.InheritedWorkflow, lookup workflow.WorkflowBindingLookup, states *cache.Cache) *workflow.PublicationState {
+	if entry.Share != nil || entry.Workflow == nil || entry.Workflow.Publication == nil {
+		return nil
+	}
+	owner := entry.OwnerTenant
+	if owner == "" {
+		owner = rs.tenant
+	}
+	state := workflow.KeptPublicationState(states, publicationStateOfKind, owner, entry.Workflow, func() *workflow.PublicationState {
+		return workflow.PublicationStateOf(ctx, owner, entry.Workflow, lookup)
+	})
+	return publicationAnswer(state, false, owner == rs.tenant)
+}
+
+// Kinds of state the handler's publicationStates keep (workflow.KeptPublicationState): workflow.PublicationStateOf of a list
+// entry, and a trigger's pinned version as a fire finds it (pinnedVersionState).
+const (
+	publicationStateOfKind = "publication"
+	pinnedVersionStateKind = "pinned"
+)
+
+// memoVerifier is verify remembered for one answer: a version, named by its tenant, name,
+// version, current canonical content hash and Publication, is verified once. It is used
+// by one goroutine.
+func memoVerifier(verify workflow.CalledVersionVerifier) workflow.CalledVersionVerifier {
+	type key struct{ tenant, name, version, contentHash, nonce, signature string }
+	seen := map[key]error{}
+	return func(ctx context.Context, tenantID string, vw *workflow.VersionedWorkflow) error {
+		if vw == nil || vw.Publication == nil {
+			return verify(ctx, tenantID, vw)
+		}
+		hash, err := workflow.CanonicalWorkflowHash(vw)
+		if err != nil {
+			return verify(ctx, tenantID, vw)
+		}
+		p := vw.Publication
+		k := key{tenantID, vw.Name, vw.SemanticVersion.String(), hash, p.Nonce, p.Signature}
+		if err, ok := seen[k]; ok {
+			return err
+		}
+		err = verify(ctx, tenantID, vw)
+		seen[k] = err
+		return err
+	}
 }
 
 // workflowListItems builds the list rows: each entry's definition as the caller may see
@@ -585,12 +667,14 @@ func workflowListItems(rs workflowRunScope, workflows []workflow.InheritedWorkfl
 	items := make([]workflowListItem, 0, len(workflows))
 	for _, entry := range workflows {
 		wf := entry.Workflow
+		// summarize reads the definition as stored (its publication state hashes it), so
+		// it runs before the step IDs are assigned for the answer.
+		item := summarize(entry)
 		workflow.AssignStepIDs(wf.Steps)
 		origin := originOf(rs, entry, ownShares)
 		if entry.Share == nil && origin.OriginTenant == "" && sharedNames[wf.Name] {
 			origin.OriginTenant = entry.OwnerTenant
 		}
-		item := summarize(entry)
 		item.VersionedWorkflow = sharedDefinitionView(entry)
 		item.workflowOrigin = origin
 		items = append(items, item)
@@ -1020,6 +1104,14 @@ type ExecuteWorkflowRequest struct {
 	// (409 CONTENT_HASH_MISMATCH) unless the version the request resolves has exactly that
 	// content, so a client never runs content other than what it showed.
 	ContentHash string `json:"content_hash,omitempty"`
+	// RunSignature is the caller's signature over this run now of a library script
+	// (script-run-<id> only, Epic #6900), which every steward the run reaches
+	// verifies before the script starts. A person's run now of a library script
+	// requires it (requireRunSignature: it is that run's per-action proof, in place
+	// of a presence tap); an API key's carries none. The run is refused, with
+	// nothing started, unless it verifies as the caller's signature over exactly the
+	// run this request starts (admitRunSignature).
+	RunSignature *RunSignatureRequest `json:"run_signature,omitempty"`
 }
 
 // suppliedValues merges the request's variables and inputs into one map; an input
@@ -1036,7 +1128,7 @@ func (req ExecuteWorkflowRequest) suppliedValues() map[string]interface{} {
 }
 
 // handleExecuteWorkflow handles POST /api/v1/workflows/{id}/execute. The run acts in
-// the tenant the request resolves (runScopeForRequest) with the caller's permissions,
+// the tenant the request resolves (runScopeForRequest), where the caller may start it,
 // runs the version the request resolves (resolveWorkflow: a holder's latest version, or
 // the version an ancestor shares), and records who started it. A run with no acting
 // principal is refused, and so is a version that carries a Publication which no longer
@@ -1069,6 +1161,9 @@ func (h *WorkflowHandler) handleExecuteWorkflow(w http.ResponseWriter, r *http.R
 	}
 	run, ok := h.resolveManualRun(w, r, principal, rs, name, &req)
 	if !ok {
+		return
+	}
+	if !h.admitPersonRunSignature(w, r, principal, name, &run, &req) {
 		return
 	}
 	h.startManualRun(w, r, principal, run, req.suppliedValues())
@@ -1311,6 +1406,35 @@ func (h *WorkflowHandler) handleGetExecution(w http.ResponseWriter, r *http.Requ
 	h.sendJSON(w, http.StatusOK, found.execution)
 }
 
+// refuseCancel answers a cancel the engine did not do.
+func (h *WorkflowHandler) refuseCancel(w http.ResponseWriter, workflowName, execID string, cancelErr error) {
+	switch {
+	case errors.Is(cancelErr, workflow.ErrExecutionNotFound):
+		// A record read from the store has no live owner on this node: only the node
+		// running the execution can cancel it.
+		h.sendError(w, http.StatusNotFound, fmt.Sprintf("execution %q not found", execID))
+	case errors.Is(cancelErr, workflow.ErrExecutionEnded):
+		h.sendError(w, http.StatusConflict, "execution is already in a terminal state")
+	case errors.Is(cancelErr, business.ErrApprovalAlreadyDecided):
+		h.sendJSON(w, http.StatusConflict, map[string]interface{}{
+			"error": "the approval of the execution was decided or has expired; read the execution again",
+			"code":  "EXECUTION_NOT_WAITING",
+		})
+	default:
+		// Sequential-reassignment form required for CodeQL's ReplaceSanitizer to
+		// recognise these values as sanitized, as in lookupRouteExecution.
+		nameForLog := logging.SanitizeLogValue(workflowName)
+		nameForLog = strings.ReplaceAll(nameForLog, "\n", "_")
+		nameForLog = strings.ReplaceAll(nameForLog, "\r", "_")
+		execIDForLog := logging.SanitizeLogValue(execID)
+		execIDForLog = strings.ReplaceAll(execIDForLog, "\n", "_")
+		execIDForLog = strings.ReplaceAll(execIDForLog, "\r", "_")
+		h.logger.Error("Failed to cancel execution", "name", nameForLog, "exec_id", execIDForLog,
+			"error", logging.SanitizeLogValue(cancelErr.Error()))
+		h.sendError(w, http.StatusInternalServerError, "failed to cancel execution")
+	}
+}
+
 // handleCancelExecution handles POST /api/v1/workflows/{id}/executions/{exec_id}/cancel
 func (h *WorkflowHandler) handleCancelExecution(w http.ResponseWriter, r *http.Request) {
 	// Pre-check existence before acting. CancelExecution returns nil for already-terminal
@@ -1331,23 +1455,7 @@ func (h *WorkflowHandler) handleCancelExecution(w http.ResponseWriter, r *http.R
 	}
 
 	if cancelErr := h.engine.CancelExecution(execID); cancelErr != nil {
-		// A record read from the store has no live owner on this node: only the node
-		// running the execution can cancel it.
-		if errors.Is(cancelErr, workflow.ErrExecutionNotFound) {
-			h.sendError(w, http.StatusNotFound, fmt.Sprintf("execution %q not found", execID))
-			return
-		}
-		// Sequential-reassignment form required for CodeQL's ReplaceSanitizer to
-		// recognise these values as sanitized, as in lookupRouteExecution.
-		nameForLog := logging.SanitizeLogValue(execution.WorkflowName)
-		nameForLog = strings.ReplaceAll(nameForLog, "\n", "_")
-		nameForLog = strings.ReplaceAll(nameForLog, "\r", "_")
-		execIDForLog := logging.SanitizeLogValue(execID)
-		execIDForLog = strings.ReplaceAll(execIDForLog, "\n", "_")
-		execIDForLog = strings.ReplaceAll(execIDForLog, "\r", "_")
-		h.logger.Error("Failed to cancel execution", "name", nameForLog, "exec_id", execIDForLog,
-			"error", logging.SanitizeLogValue(cancelErr.Error()))
-		h.sendError(w, http.StatusInternalServerError, "failed to cancel execution")
+		h.refuseCancel(w, execution.WorkflowName, execID, cancelErr)
 		return
 	}
 
@@ -1490,20 +1598,47 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 	}
 
 	justification := strings.TrimSpace(req.Justification)
-	if err := store.DecideApproval(r.Context(), tenantID, approvalID, status, principalID, justification, time.Now()); err != nil {
+	at := time.Now().Truncate(time.Microsecond) // as every store keeps it
+	err = store.DecideApproval(r.Context(), tenantID, approvalID, status, principalID, justification, at)
+	// A caller who hangs up now does not keep a recorded decision out of the audit log.
+	recorded, done := context.WithTimeout(context.WithoutCancel(r.Context()), decisionRecordTimeout)
+	defer done()
+	if err != nil && !decisionLanded(recorded, store, rec, principalID, status, at) {
 		h.refuseDecision(w, err)
 		return
 	}
-	h.emitApprovalDecisionAudit(r.Context(), rec, req.Decision, principalID, justification)
+	h.emitApprovalDecisionAudit(recorded, rec, req.Decision, principalID, justification)
 
-	// The decision is durable. A resume that cannot start now is retried by engine
-	// recovery, so the caller is told the decision stands rather than that it failed.
-	resumed := true
-	var executionStatus string
+	h.resumeDecided(w, r, rec, req.Decision)
+}
+
+// decisionRecordTimeout bounds the read and the audit of a decision after its write.
+const decisionRecordTimeout = 10 * time.Second
+
+// decisionLanded reports whether a store holds a decision whose write answered an error. The
+// run then goes by that decision, so it is audited and answered as made.
+func decisionLanded(ctx context.Context, store business.ApprovalStore, rec *business.WorkflowApproval, principalID, status string, at time.Time) bool {
+	cur, err := store.GetApproval(ctx, rec.TenantID, rec.ApprovalID)
+	return err == nil && cur.Status == status && cur.DecidedBy == principalID && cur.DecidedAt.Equal(at)
+}
+
+// resumeDecided resumes the run of rec after its decision was recorded, and answers the
+// decision. The decision is durable: a resume that does not start now is not a failed
+// decision, and engine recovery tries it again while the run can be resumed. The run of an
+// approval that a controller of an earlier release left pending can be cancelled already:
+// nothing resumes then, and the answer is a 409 that says so.
+func (h *WorkflowHandler) resumeDecided(w http.ResponseWriter, r *http.Request, rec *business.WorkflowApproval, decision string) {
 	exec, err := h.engine.ResumeFromApproval(r.Context(), rec.TenantID, rec.ApprovalID)
+	if errors.Is(err, workflow.ErrRunOver) {
+		h.logger.Warn("Decision on the approval of a workflow run that is over; nothing is resumed",
+			"approval_id", logging.SanitizeLogValue(rec.ApprovalID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		h.sendError(w, http.StatusConflict, "the run of this approval was cancelled or has ended; nothing is resumed")
+		return
+	}
+	var executionStatus string
 	if err != nil {
-		resumed = false
-		h.logger.Warn("Approved workflow run could not be resumed; recovery will retry",
+		h.logger.Warn("Workflow run was not resumed with the decision; recovery tries again while it can be resumed",
 			"approval_id", logging.SanitizeLogValue(rec.ApprovalID),
 			"error", logging.SanitizeLogValue(err.Error()))
 	} else if exec != nil {
@@ -1511,9 +1646,9 @@ func (h *WorkflowHandler) handleDecideApproval(w http.ResponseWriter, r *http.Re
 	}
 	h.sendJSON(w, http.StatusOK, map[string]interface{}{
 		"approval_id":      rec.ApprovalID,
-		"decision":         req.Decision,
+		"decision":         decision,
 		"execution_id":     rec.ExecutionID,
-		"resumed":          resumed,
+		"resumed":          err == nil,
 		"execution_status": executionStatus,
 	})
 }
@@ -1615,9 +1750,16 @@ func (h *WorkflowHandler) sendJSON(w http.ResponseWriter, status int, data inter
 	}
 }
 
-// sendError writes a JSON error response.
+// sendError writes a JSON error response. A 503 (the request cannot be decided now)
+// carries the code SERVICE_UNAVAILABLE, as the permission gate's own 503 does.
 func (h *WorkflowHandler) sendError(w http.ResponseWriter, status int, message string) {
-	h.sendJSON(w, status, map[string]interface{}{
-		"error": message,
-	})
+	body := map[string]interface{}{"error": message}
+	if status == http.StatusServiceUnavailable {
+		body["code"] = errCodeServiceUnavailable
+	}
+	h.sendJSON(w, status, body)
 }
+
+// errCodeServiceUnavailable is the code of a 503 answer: the request cannot be
+// decided now (a store, the tenant tree or a verifier could not be read).
+const errCodeServiceUnavailable = "SERVICE_UNAVAILABLE"

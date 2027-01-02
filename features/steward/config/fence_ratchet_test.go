@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -189,6 +190,50 @@ func TestFenceRatchet_SaveNeverLowersPersistedTerm(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, ratchetSet, "ratchet-set flag must not be cleared by a Save")
 	assert.Equal(t, uint64(11), highestTermSeen)
+}
+
+// The commands of one term each call Save; only the first one writes the file.
+func TestFenceRatchet_SaveOfTheStoredTermWritesNothing(t *testing.T) {
+	dir := t.TempDir()
+	r := NewFenceRatchet(dir)
+	require.NoError(t, r.Save(true, 9))
+	past := time.Now().Add(-time.Hour)
+	require.NoError(t, os.Chtimes(r.filePath(), past, past))
+	before, err := os.Stat(r.filePath())
+	require.NoError(t, err)
+
+	require.NoError(t, r.Save(true, 9))
+	after, err := os.Stat(r.filePath())
+	require.NoError(t, err)
+	assert.Equal(t, before.ModTime(), after.ModTime(), "a write replaces the file by a new one")
+
+	require.NoError(t, r.Save(true, 10))
+	_, term, err := NewFenceRatchet(dir).Load()
+	require.NoError(t, err)
+	assert.Equal(t, uint64(10), term)
+}
+
+func TestFenceRatchet_SaveRestoresAFileThatWasRemovedOrDamaged(t *testing.T) {
+	for name, damage := range map[string]func(path string) error{
+		"removed": os.Remove,
+		"damaged": func(path string) error { return os.WriteFile(path, []byte("{"), 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			r := NewFenceRatchet(dir)
+			require.NoError(t, r.Save(true, 9))
+			require.NoError(t, damage(r.filePath()))
+
+			require.NoError(t, r.Save(true, 8), "a lower term changes nothing")
+			assert.False(t, r.fileHolds(fenceRatchetState{RatchetSet: true, HighestTermSeen: 8}))
+
+			require.NoError(t, r.Save(true, 9))
+			set, term, err := NewFenceRatchet(dir).Load()
+			require.NoError(t, err)
+			assert.True(t, set)
+			assert.Equal(t, uint64(9), term)
+		})
+	}
 }
 
 // TestFenceRatchet_SaveGuardSeedsFromDisk verifies the monotonic guard holds for a

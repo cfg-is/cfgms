@@ -56,16 +56,20 @@ describe('TenantDevicesPanel', () => {
       devices: [
         { steward_id: 's-1', hostname: 'host-1', status: 'compliant' },
         { steward_id: 's-2', hostname: '', status: 'critical' },
+        { steward_id: 's-3', hostname: 'host-3', status: 'warning' },
       ],
-      total: 2,
+      total: 3,
     })
     renderPanel()
     const rows = await screen.findAllByTestId('tenant-device-row')
-    expect(rows).toHaveLength(2)
+    expect(rows).toHaveLength(3)
     expect(screen.getByRole('link', { name: 'host-1' })).toHaveAttribute('href', '/stewards/s-1')
     expect(screen.getByRole('link', { name: 's-2' })).toHaveAttribute('href', '/stewards/s-2')
-    expect(screen.getByText('No drift')).toBeInTheDocument()
-    expect(screen.getByText('Critical')).toBeInTheDocument()
+    expect(rows[0]).toHaveTextContent('Compliant')
+    expect(rows[1]).toHaveTextContent('Critical')
+    // A failed last run gives a warning too, so no text here says drift.
+    expect(rows[2]).toHaveTextContent('Warning')
+    expect(screen.getByTestId('tenant-devices-panel')).not.toHaveTextContent(/drift/i)
     const url = String(fetchMock.mock.calls[0]![0])
     expect(url).toContain('/api/v1/compliance/tenants/root%2Fmsp-a%2Facme-corp/devices')
     expect(url).toContain('limit=50&offset=0')

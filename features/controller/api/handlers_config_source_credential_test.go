@@ -33,6 +33,7 @@ var ccRoutePut = m365Route{http.MethodPut, "/config-source/credential", "tenant"
 // so admission performs no real DNS lookup.
 func ccUsePublicResolver(t *testing.T) {
 	t.Helper()
+	requireSequential(t)
 	t.Cleanup(cfgpkg.UseHostResolverForTesting(ccPublicResolver{}))
 }
 
@@ -106,6 +107,7 @@ func TestConfigSourceCredential_StoresBoundSecret(t *testing.T) {
 	info := &cfgpkg.ConfigSourceInfo{Type: cfgpkg.ConfigSourceTypeGit, URL: repo, CredentialRef: body.Data.CredentialRef}
 	// Admission still answers a public address; the connect-time check reaches the
 	// loopback httptest server.
+	requireSequential(t)
 	restoreResolver := cfgpkg.UseHostResolverForTesting(ccLoopbackResolver{})
 	restoreLoopback := cfgpkg.AllowLoopbackForTesting()
 	v := cfgpkg.NewDefaultMountPointValidator(cfgpkg.WithInsecureSkipTLS(), cfgpkg.WithHostResolver(ccPublicResolver{}))

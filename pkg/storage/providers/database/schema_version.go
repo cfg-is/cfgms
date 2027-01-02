@@ -25,15 +25,27 @@ import (
 //
 //   - version is the highest SchemaVersion any node has applied. It only ever rises.
 //   - min_node_version is the contract floor: the lowest node SchemaVersion that may
-//     still use the database. It is raised only by a contract step (a later story),
-//     which removes schema that older nodes depend on.
+//     still use the database. It is raised only by a contract step (schema_contract.go),
+//     after which older nodes cannot use the database.
 //
 // A node refuses to start (sharedPool returns an error) when the recorded version is
 // below its MinToleratedSchemaVersion, or when min_node_version is above its own
 // SchemaVersion. A database with no recorded row counts as version 0.
 const (
-	// SchemaVersion is the schema version this build creates and expects.
-	SchemaVersion = 1
+	// SchemaVersion is the schema version this build creates and expects. It also
+	// rises, without a table change, when a build becomes able to read a new stored
+	// format, so that a later build can tell when every node reads it:
+	//
+	//   - 2: the execution queue reads sealed entries, and the script run store
+	//     encrypted command texts (features/controller/run)
+	//   - 3: both are written, once the contract step of this version has raised the
+	//     floor to 2
+	//   - 4: reads encrypted trigger configurations
+	//   - 5: writes encrypted trigger configurations, once the contract step of this
+	//     version has raised the floor to 4
+	//   - 6: reads encrypted nonce store entries, and writes them while every live node
+	//     is at 6 or later
+	SchemaVersion = 6
 
 	// MinToleratedSchemaVersion is the oldest recorded schema version this build
 	// still starts against. Version 0 is a database created before versions were

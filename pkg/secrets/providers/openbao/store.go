@@ -290,6 +290,10 @@ func (s *OpenBaoSecretStore) ListSecrets(ctx context.Context, filter *interfaces
 	if filter == nil {
 		filter = &interfaces.SecretFilter{}
 	}
+	if filter.IncludeUnreadable {
+		// The loop below leaves out a secret whose metadata cannot be fetched.
+		return nil, errors.New("listing unreadable secrets is not supported by the openbao provider")
+	}
 
 	tenantID := filter.TenantID
 	if err := validateNoPathTraversal(tenantID, "TenantID"); err != nil {
@@ -353,17 +357,8 @@ func (s *OpenBaoSecretStore) ListSecrets(ctx context.Context, filter *interfaces
 		}
 
 		// Apply metadata filter (AND logic).
-		if len(filter.Metadata) > 0 {
-			match := true
-			for fk, fv := range filter.Metadata {
-				if meta.Metadata[fk] != fv {
-					match = false
-					break
-				}
-			}
-			if !match {
-				continue
-			}
+		if !filter.MatchesMetadata(meta.Metadata) {
+			continue
 		}
 
 		// Skip expired secrets unless explicitly requested.

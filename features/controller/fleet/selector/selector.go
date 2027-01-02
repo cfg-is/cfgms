@@ -30,7 +30,14 @@ import (
 //	platform:<value>   — exact platform match
 //	arch:<value>       — exact architecture match
 //	tag:<value>        — tag must be present (repeatable)
-//	dna.<key>:<value>  — exact match on a selector-visible DNA attribute (repeatable)
+//	dna.<key>:<value>  — exact match on a selector-visible DNA attribute (repeatable
+//	                     with different keys)
+//
+// name (a bare hostname included), os, platform, arch and each dna.<key> take one
+// value. An expression that gives one of them more than once is a parse error that
+// names the term, also when the values are equal. A tenant path written with a space
+// before its separator is not a tenant path; its words read as bare hostnames, so
+// "client-1 / name:web-01" is refused by the same rule.
 //
 // dna.<key> matches only selector-visible attributes: the keys a steward
 // reports in its host:* DNA fragments, which are the keys listed in
@@ -216,32 +223,60 @@ func scanValue(expr string, i int, key string) (string, int, error) {
 	return expr[start:i], i, nil
 }
 
-// applyTerm merges a parsed key:value term into the filter.
+// applyTerm merges a parsed key:value term into the filter. A second value for a term
+// that takes one value is an error (errRepeatedTerm), never a replacement.
 func applyTerm(f *fleet.Filter, t term) error {
 	switch {
 	case t.key == "id":
 		f.IDs = append(f.IDs, strings.Split(t.value, ",")...)
 	case t.key == "name":
-		f.Name = t.value
+		return setOnce(&f.Name, t)
 	case t.key == "os":
-		f.OS = t.value
+		return setOnce(&f.OS, t)
 	case t.key == "platform":
-		f.Platform = t.value
+		return setOnce(&f.Platform, t)
 	case t.key == "arch":
-		f.Architecture = t.value
+		return setOnce(&f.Architecture, t)
 	case t.key == "tag":
 		f.Tags = append(f.Tags, t.value)
 	case strings.HasPrefix(t.key, "dna."):
-		attr := strings.TrimPrefix(t.key, "dna.")
-		if attr == "" {
-			return fmt.Errorf("empty DNA attribute key in selector (write dna.<key>:value)")
-		}
-		if f.DNAAttributes == nil {
-			f.DNAAttributes = make(map[string]string)
-		}
-		f.DNAAttributes[attr] = t.value
+		return applyDNATerm(f, t)
 	default:
 		return fmt.Errorf("unknown selector key %q: valid keys are id, name, os, platform, arch, tag, dna.<key>", t.key)
 	}
 	return nil
+}
+
+// setOnce sets dst, the filter field of a term that takes one value, to t's value. A
+// term's value is never empty, so a field that holds one was set by an earlier term.
+func setOnce(dst *string, t term) error {
+	if *dst != "" {
+		return errRepeatedTerm(t.key)
+	}
+	*dst = t.value
+	return nil
+}
+
+// applyDNATerm merges a dna.<key>:value term into the filter; each key takes one value.
+func applyDNATerm(f *fleet.Filter, t term) error {
+	attr := strings.TrimPrefix(t.key, "dna.")
+	if attr == "" {
+		return fmt.Errorf("empty DNA attribute key in selector (write dna.<key>:value)")
+	}
+	if _, set := f.DNAAttributes[attr]; set {
+		return errRepeatedTerm(t.key)
+	}
+	if f.DNAAttributes == nil {
+		f.DNAAttributes = make(map[string]string)
+	}
+	f.DNAAttributes[attr] = t.value
+	return nil
+}
+
+// errRepeatedTerm reports a selector that gives the single-value term key more than once.
+func errRepeatedTerm(key string) error {
+	if key == "name" {
+		return fmt.Errorf("selector term %q takes one value and is given more than once (a word without a key is a name term)", key)
+	}
+	return fmt.Errorf("selector term %q takes one value and is given more than once", key)
 }

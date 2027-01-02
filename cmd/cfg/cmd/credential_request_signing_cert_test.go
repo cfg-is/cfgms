@@ -6,11 +6,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
 	"errors"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -37,6 +41,12 @@ func setCredentialRequestSigningCertFlags(t *testing.T, url string) func() {
 	credDir := t.TempDir()
 	ownByCurrentUser(t, credDir)
 	overrideCredentialsDir(t, credDir)
+	// The certificate is always written to the credential's default path under the
+	// user config dir, so that dir is a temp dir too: no test writes the real one.
+	configDir := t.TempDir()
+	origConfigDir := userConfigDirFn
+	userConfigDirFn = func() (string, error) { return configDir, nil }
+	t.Cleanup(func() { userConfigDirFn = origConfigDir })
 	// No session: the key is stored under the legacy name and the developer's real OS
 	// keychain is never read.
 	overrideSessionStore(t, nil)
@@ -176,10 +186,15 @@ func TestCredentialRequestSigningCertCmd_HappyPath(t *testing.T) {
 		assert.Equal(t, os.FileMode(0600), encInfo.Mode().Perm(), "stored credential must be mode 0600")
 	}
 
-	// --- cert file written with the server's response ---
+	// --- cert written with the server's response, at the default path and the --cert-out copy ---
 	certBytes, err := os.ReadFile(certOut)
 	require.NoError(t, err)
 	assert.Equal(t, certPEM, string(certBytes))
+	ref, err := newSigningCredentialRef(signingCredentialName, "")
+	require.NoError(t, err)
+	defaultBytes, err := os.ReadFile(ref.CertPath)
+	require.NoError(t, err)
+	assert.Equal(t, certPEM, string(defaultBytes))
 
 	assert.Contains(t, output, "1234567890")
 	assert.Contains(t, output, signingCredentialName)
@@ -284,6 +299,10 @@ func TestCredentialRequestSigningCertCmd_ServerError(t *testing.T) {
 	// No credential material must be persisted on failure.
 	_, statErr := os.Stat(credentialRequestSigningCertCertOut)
 	assert.True(t, os.IsNotExist(statErr))
+	ref, err := newSigningCredentialRef(signingCredentialName, "")
+	require.NoError(t, err)
+	_, statErr = os.Stat(ref.CertPath)
+	assert.True(t, os.IsNotExist(statErr), "no certificate may be written at the default path on failure")
 	credDir, err := credentialsDirFn()
 	require.NoError(t, err)
 	_, statErr = os.Stat(filepath.Join(credDir, signingCredentialName+".enc"))
@@ -291,6 +310,9 @@ func TestCredentialRequestSigningCertCmd_ServerError(t *testing.T) {
 }
 
 func TestCredentialRequestSigningCertCmd_NoCredential(t *testing.T) {
+	// Temp config dir and an empty session store: the developer's real session and
+	// certificate are never reached.
+	newSigningTestEnv(t)
 	credDir := t.TempDir()
 	ownByCurrentUser(t, credDir)
 	overrideCredentialsDir(t, credDir)
@@ -324,10 +346,29 @@ func TestResolveSigningCredentialOutputPaths_Defaults(t *testing.T) {
 
 	ref, err := newSigningCredentialRef(signingCredentialName, "")
 	require.NoError(t, err)
-	keyPath, certPath, err := resolveSigningCredentialOutputPaths(ref)
+	keyPath, certCopyPath, err := resolveSigningCredentialOutputPaths(ref)
 	require.NoError(t, err)
 	assert.Empty(t, keyPath, "no cleartext key path may be defaulted without the export opt-in")
-	assert.Equal(t, filepath.Join(tmpDir, "cfgms", "signing-cert.pem"), certPath)
+	assert.Empty(t, certCopyPath, "without --cert-out the certificate is written to its default path only")
+	assert.Equal(t, filepath.Join(tmpDir, "cfgms", "signing-cert.pem"), ref.CertPath)
+}
+
+// TestResolveSigningCredentialOutputPaths_CertOutAtDefaultPath proves a --cert-out that
+// names the default path adds no second write.
+func TestResolveSigningCredentialOutputPaths_CertOutAtDefaultPath(t *testing.T) {
+	tmpDir := t.TempDir()
+	origFn := userConfigDirFn
+	userConfigDirFn = func() (string, error) { return tmpDir, nil }
+	defer func() { userConfigDirFn = origFn }()
+
+	ref, err := newSigningCredentialRef(signingCredentialName, "")
+	require.NoError(t, err)
+	sep := string(filepath.Separator)
+	setSigningCertOutputFlags(t, "", filepath.Join(tmpDir, "cfgms")+sep+"."+sep+"signing-cert.pem", false)
+
+	_, certCopyPath, err := resolveSigningCredentialOutputPaths(ref)
+	require.NoError(t, err)
+	assert.Empty(t, certCopyPath)
 }
 
 // TestResolveSigningCredentialOutputPaths_ExportDefaults covers --export-plaintext-key
@@ -342,19 +383,19 @@ func TestResolveSigningCredentialOutputPaths_ExportDefaults(t *testing.T) {
 
 	ref, err := newSigningCredentialRef("signing-key.conn-a", "conn-a")
 	require.NoError(t, err)
-	keyPath, certPath, err := resolveSigningCredentialOutputPaths(ref)
+	keyPath, certCopyPath, err := resolveSigningCredentialOutputPaths(ref)
 	require.NoError(t, err)
 	assert.Equal(t, filepath.Join(tmpDir, "cfgms", "signing-key.conn-a.pem"), keyPath)
-	assert.Equal(t, filepath.Join(tmpDir, "cfgms", "signing-cert.conn-a.pem"), certPath)
+	assert.Empty(t, certCopyPath)
 }
 
 func TestResolveSigningCredentialOutputPaths_ExplicitFlags(t *testing.T) {
 	setSigningCertOutputFlags(t, "/tmp/explicit-key.pem", "/tmp/explicit-cert.pem", true)
 
-	keyPath, certPath, err := resolveSigningCredentialOutputPaths(signingCredentialRef{KeyName: signingCredentialName})
+	keyPath, certCopyPath, err := resolveSigningCredentialOutputPaths(signingCredentialRef{KeyName: signingCredentialName})
 	require.NoError(t, err)
 	assert.Equal(t, "/tmp/explicit-key.pem", keyPath)
-	assert.Equal(t, "/tmp/explicit-cert.pem", certPath)
+	assert.Equal(t, "/tmp/explicit-cert.pem", certCopyPath)
 }
 
 // TestResolveSigningCredentialOutputPaths_KeyOutWithoutOptIn asserts --key-out is
@@ -642,4 +683,236 @@ func TestResolveSigningCredentialRef_StoreErrorTextIsEscaped(t *testing.T) {
 
 	_, err := resolveSigningCredentialRef()
 	assertStoreTextEscaped(t, err, fault)
+}
+
+// issueTestSigningCertPEM issues a certificate for publicKeyPEM from a fresh test issuer,
+// as the controller's issuance endpoint does, so the result pairs with the caller's key.
+func issueTestSigningCertPEM(publicKeyPEM string) (string, time.Time, error) {
+	block, _ := pem.Decode([]byte(publicKeyPEM))
+	if block == nil {
+		return "", time.Time{}, errors.New("invalid public key PEM")
+	}
+	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	issuerKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	now := time.Now()
+	issuer := &x509.Certificate{
+		SerialNumber: big.NewInt(1),
+		Subject:      pkix.Name{CommonName: "test signing issuer"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+	}
+	leaf := &x509.Certificate{
+		SerialNumber: big.NewInt(42),
+		Subject:      pkix.Name{CommonName: "test operator"},
+		NotBefore:    now.Add(-time.Hour),
+		NotAfter:     now.Add(time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, leaf, issuer, pub, issuerKey)
+	if err != nil {
+		return "", time.Time{}, err
+	}
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})), leaf.NotAfter, nil
+}
+
+// newIssuingSigningCertServer serves the signing-credential request endpoint with a real
+// certificate for the posted public key and records the last certificate it issued.
+func newIssuingSigningCertServer(t *testing.T) (*httptest.Server, func() string) {
+	t.Helper()
+	var mu sync.Mutex
+	var lastCert string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body signingCredentialRequestBody
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "invalid body", http.StatusBadRequest)
+			return
+		}
+		certPEM, notAfter, err := issueTestSigningCertPEM(body.PublicKeyPEM)
+		if err != nil {
+			http.Error(w, "issuance failed", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		lastCert = certPEM
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(map[string]any{"data": map[string]any{
+			"certificate_pem": certPEM,
+			"serial_number":   "42",
+			"expires_at":      notAfter.UTC().Format(time.RFC3339),
+		}})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return lastCert
+	}
+}
+
+// runRequestSigningCertForConnection runs request-signing-cert against an issuing test
+// server with a live session for conn-a and the given --cert-out, and returns the
+// output and the certificate the server issued.
+func runRequestSigningCertForConnection(t *testing.T, certOut string) (string, string) {
+	t.Helper()
+	srv, issuedCert := newIssuingSigningCertServer(t)
+	cleanup := setCredentialRequestSigningCertFlags(t, srv.URL)
+	t.Cleanup(cleanup)
+	env := newSigningTestEnv(t)
+	env.connect(t, "conn-a")
+	setSigningCertOutputFlags(t, "", certOut, false)
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runCredentialRequestSigningCert(credentialRequestSigningCertCmd, nil))
+	})
+	require.NotEmpty(t, issuedCert())
+	return output, issuedCert()
+}
+
+// TestCredentialRequestSigningCertCmd_CertOutStillLoadsForSigning is a [REQUIRED TEST]:
+// a credential issued with a --cert-out outside the config directory is loaded by the
+// signing commands with no further step, and both files hold the issued certificate.
+func TestCredentialRequestSigningCertCmd_CertOutStillLoadsForSigning(t *testing.T) {
+	certOut := filepath.Join(t.TempDir(), "elsewhere", "operator-signing-cert.pem")
+	output, issuedCert := runRequestSigningCertForConnection(t, certOut)
+
+	_, certPEM, err := loadSigningCredential()
+	require.NoError(t, err, "a signing command selecting the same credential must load it")
+	assert.Equal(t, issuedCert, string(certPEM))
+
+	copyPEM, err := os.ReadFile(certOut) // #nosec G304 -- test temp path
+	require.NoError(t, err)
+	assert.Equal(t, issuedCert, string(copyPEM))
+
+	ref, err := newSigningCredentialRef("signing-key.conn-a", "conn-a")
+	require.NoError(t, err)
+	assert.Contains(t, output, "Certificate: "+ref.CertPath)
+	assert.Contains(t, output, certOut)
+	assert.Contains(t, output, `It is chosen automatically while connection "conn-a" is active.`)
+}
+
+// TestCredentialRequestSigningCertCmd_OutputStatesRosterDelay is a [REQUIRED TEST]: the
+// success output says stewards accept the certificate within 5 minutes.
+func TestCredentialRequestSigningCertCmd_OutputStatesRosterDelay(t *testing.T) {
+	output, _ := runRequestSigningCertForConnection(t, "")
+	assert.Contains(t, output, "after their next signer roster refresh, up to 5 minutes from now")
+}
+
+// TestCredentialRequestSigningCertCmd_SigningCertEnvNamesOtherFile is a [REQUIRED TEST]:
+// with CFGMS_SIGNING_CERT naming a file the command did not write, the output names that
+// file and does not claim the new certificate is used automatically.
+func TestCredentialRequestSigningCertCmd_SigningCertEnvNamesOtherFile(t *testing.T) {
+	otherCert := filepath.Join(t.TempDir(), "pinned-signing-cert.pem")
+	srv, _ := newIssuingSigningCertServer(t)
+	cleanup := setCredentialRequestSigningCertFlags(t, srv.URL)
+	t.Cleanup(cleanup)
+	env := newSigningTestEnv(t)
+	env.connect(t, "conn-a")
+	setSigningCertOutputFlags(t, "", filepath.Join(t.TempDir(), "copy.pem"), false)
+	t.Setenv("CFGMS_SIGNING_CERT", otherCert)
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runCredentialRequestSigningCert(credentialRequestSigningCertCmd, nil))
+	})
+	assert.Contains(t, output, "CFGMS_SIGNING_CERT is set: signing commands read the certificate from "+otherCert)
+	assert.Contains(t, output, "will not use this certificate until CFGMS_SIGNING_CERT is unset or that file is updated")
+	assert.NotContains(t, output, "chosen automatically")
+	assert.Contains(t, output, "up to 5 minutes from now")
+}
+
+// TestCredentialRequestSigningCertCmd_SigningCertEnvAtCertOut proves no warning is
+// printed when CFGMS_SIGNING_CERT names the --cert-out copy the command just wrote.
+func TestCredentialRequestSigningCertCmd_SigningCertEnvAtCertOut(t *testing.T) {
+	certOut := filepath.Join(t.TempDir(), "copy.pem")
+	srv, issuedCert := newIssuingSigningCertServer(t)
+	cleanup := setCredentialRequestSigningCertFlags(t, srv.URL)
+	t.Cleanup(cleanup)
+	env := newSigningTestEnv(t)
+	env.connect(t, "conn-a")
+	setSigningCertOutputFlags(t, "", certOut, false)
+	t.Setenv("CFGMS_SIGNING_CERT", certOut)
+
+	output := captureStdout(t, func() {
+		require.NoError(t, runCredentialRequestSigningCert(credentialRequestSigningCertCmd, nil))
+	})
+	assert.NotContains(t, output, "CFGMS_SIGNING_CERT is set")
+	assert.Contains(t, output, "chosen automatically")
+
+	_, certPEM, err := loadSigningCredential()
+	require.NoError(t, err)
+	assert.Equal(t, issuedCert(), string(certPEM))
+}
+
+// TestCredentialRequestSigningCertCmd_HelpStatesCertOutAndRosterDelay proves the help
+// says the certificate is always written to its default path, --cert-out writes a copy,
+// and stewards accept a new certificate within 5 minutes.
+func TestCredentialRequestSigningCertCmd_HelpStatesCertOutAndRosterDelay(t *testing.T) {
+	long := strings.Join(strings.Fields(credentialRequestSigningCertCmd.Long), " ")
+	assert.Contains(t, long, "always written to the credential's default path")
+	assert.Contains(t, long, "--cert-out <path> writes an extra copy")
+	assert.Contains(t, long, "after their next signer roster refresh, up to 5 minutes after it is issued")
+
+	flag := credentialRequestSigningCertCmd.Flags().Lookup("cert-out")
+	require.NotNil(t, flag)
+	assert.Contains(t, flag.Usage, "also write a copy")
+	assert.Contains(t, flag.Usage, "always written to its default path")
+}
+
+// TestCredentialRequestSigningCertCmd_CertOutCopyFailureKeepsCredential proves a --cert-out
+// copy that cannot be written still leaves a usable credential at the default path, and
+// the output and the error say so.
+func TestCredentialRequestSigningCertCmd_CertOutCopyFailureKeepsCredential(t *testing.T) {
+	// A directory cannot be written as a file, so the copy fails after the default write.
+	certOut := t.TempDir()
+	srv, issuedCert := newIssuingSigningCertServer(t)
+	cleanup := setCredentialRequestSigningCertFlags(t, srv.URL)
+	t.Cleanup(cleanup)
+	env := newSigningTestEnv(t)
+	env.connect(t, "conn-a")
+	setSigningCertOutputFlags(t, "", certOut, false)
+
+	var runErr error
+	output := captureStdout(t, func() {
+		runErr = runCredentialRequestSigningCert(credentialRequestSigningCertCmd, nil)
+	})
+	require.Error(t, runErr)
+	ref, err := newSigningCredentialRef("signing-key.conn-a", "conn-a")
+	require.NoError(t, err)
+	assert.Contains(t, runErr.Error(), "certificate written to "+ref.CertPath)
+	assert.Contains(t, runErr.Error(), "--cert-out copy failed")
+
+	assert.Contains(t, output, "serial: 42")
+	assert.Contains(t, output, "Certificate: "+ref.CertPath)
+	assert.NotContains(t, output, "Certificate copy")
+	assert.Contains(t, output, "up to 5 minutes from now")
+
+	_, certPEM, err := loadSigningCredential()
+	require.NoError(t, err)
+	assert.Equal(t, issuedCert(), string(certPEM))
+}
+
+// TestSameFilePath covers the comparison that decides whether --cert-out and
+// CFGMS_SIGNING_CERT name the default certificate file.
+func TestSameFilePath(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "cert.pem")
+	require.NoError(t, os.WriteFile(file, []byte("x"), 0600))
+	link := filepath.Join(dir, "link.pem")
+	require.NoError(t, os.Link(file, link))
+	other := filepath.Join(dir, "other.pem")
+	require.NoError(t, os.WriteFile(other, []byte("x"), 0600))
+	sep := string(filepath.Separator)
+
+	assert.True(t, sameFilePath(file, link), "a second name of the same file")
+	assert.False(t, sameFilePath(file, other))
+	assert.True(t, sameFilePath(filepath.Join(dir, "missing.pem"), dir+sep+"."+sep+"missing.pem"),
+		"names of a file that does not exist are compared once cleaned")
+	assert.False(t, sameFilePath(filepath.Join(dir, "missing.pem"), file))
 }

@@ -21,8 +21,9 @@ was removed (Issue #3688), the only — CLI path to a signing credential: there 
 ```bash
 cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml
 
-cfg credential request-signing-cert \
-  --cert-out ~/.config/cfgms/signing-cert.pem
+# also write a copy of the issued certificate to ./signing-cert.pem
+cfg credential request-signing-cert --bundle /etc/cfgms/admin.bundle.yaml \
+  --cert-out ./signing-cert.pem
 
 # store under an explicit name instead of the active connection's default
 cfg credential request-signing-cert --signing-credential ops-laptop
@@ -53,9 +54,12 @@ account or from a web session of that same account), and that the account is ena
 and still holds `operator-payload:sign`; disabling the account or removing the grant takes
 effect on the next request, not at certificate expiry. The steward independently accepts
 the signature only when the controller's signed signer roster lists the certificate under
-an account that holds the grant and whose tenant covers the steward. A payload-signing
-certificate issued before the binding existed is refused everywhere; request a new
-credential with `cfg credential request-signing-cert`.
+an account that holds the grant and whose tenant covers the steward. A steward refreshes
+that roster every 5 minutes, so it accepts a newly issued certificate after its next
+roster refresh, up to 5 minutes after `cfg credential request-signing-cert` returns; until
+then it refuses a command signed with that certificate. The command's output says so.
+A payload-signing certificate issued before the binding existed is refused everywhere;
+request a new credential with `cfg credential request-signing-cert`.
 
 **Per-connection credentials:** a signing credential (key plus certificate) belongs to
 one controller connection, so an operator who works with more than one connection or
@@ -67,12 +71,28 @@ whether or not a `cfg connect` session is stored. Without an authenticator and w
 live session the key is stored
 in the credential store as `signing-key.<connection>` (the connection name `cfg
 connect` registered) and the certificate is written to
-`<user config dir>/cfgms/signing-cert.<connection>.pem`. `--signing-credential
+`<user config dir>/cfgms/signing-cert.<connection>.pem`. When the connection name
+begins with `authenticator.` or `_connection.` (in any letter case, for example a
+controller host `authenticator.acme-corp.example`), the key is stored as
+`signing-key._connection.<connection>` and the certificate as
+`signing-cert._connection.<connection>.pem`, so a connection and an authenticator never
+share a signing credential. A credential that such a connection stored earlier as
+`signing-key.<connection>` is not chosen for it; the error names `cfg credential
+request-signing-cert`, which creates the connection's own. An authenticator `<name>`
+loads whatever is stored as `signing-key.authenticator.<name>`; when a connection stored
+that entry earlier, run `cfg --authenticator <name> credential request-signing-cert` to
+replace it with the authenticator's own. `--signing-credential
 <name>` stores the key as `<name>` instead, with the certificate at
 `signing-cert.<name>.pem` (a `<name>` of the form `signing-key.<x>` uses
-`signing-cert.<x>.pem`, matching the derived form). `--cert-out` and
-`CFGMS_SIGNING_CERT` override only the certificate path. The command prints the
-selector to use. With a session stored and no `--signing-credential`, a request made
+`signing-cert.<x>.pem`, matching the derived form). The certificate is always written
+to that default path, which is the file signing commands read; `--cert-out <path>`
+writes an extra copy to `<path>` and does not change what signing commands read.
+`CFGMS_SIGNING_CERT`, when set, is the certificate file signing commands read instead
+of the default path. When it names a file the command did not write, the command says
+that signing commands read that file and will not use the new certificate until
+`CFGMS_SIGNING_CERT` is unset or that file is updated. The command prints the
+certificate paths it wrote and the selector to use.
+With a session stored and no `--signing-credential`, a request made
 with `--bundle` still stores the key as `signing-key.<connection>` of that session.
 The credential signs only for the bundle's account, not for the session's when the
 two differ, so use a bundle bound to the session's account.
@@ -85,7 +105,9 @@ operator envelope with this credential. The credential is resolved in this order
 2. `signing-key.authenticator.<name>` when an authenticator is selected
    (`--authenticator <name>` or `CFGMS_AUTHENTICATOR=<name>`); the stored `cfg connect`
    session and the legacy `signing-key` are not used then;
-3. `signing-key.<connection>` for the active session's connection;
+3. `signing-key.<connection>` for the active session's connection
+   (`signing-key._connection.<connection>` when the connection name begins with
+   `authenticator.` or `_connection.`);
 4. with no session (for example bundle-only use), the legacy `signing-key`.
 
 Key and certificate are loaded together and the certificate's public key must match
@@ -137,12 +159,14 @@ The confirming account is any account with a passkey, tenant-scoped accounts inc
 (see [Presence-protected actions](#presence-protected-actions)).
 
 **Where the private key is kept:** the generated key is stored encrypted at rest in
-the machine-bound credential store — `<user config dir>/cfgms/credentials/signing-key.<connection>.enc` (`signing-key.enc` for the legacy name, `signing-key.authenticator.<name>.enc` for an authenticator),
+the machine-bound credential store — `<user config dir>/cfgms/credentials/signing-key.<connection>.enc` (`signing-key.enc` for the legacy name, `signing-key.authenticator.<name>.enc` for an authenticator, `signing-key._connection.<connection>.enc` for a connection whose name begins with `authenticator.` or `_connection.`),
 the same store `cfg connect` uses for the admin bundle's private key — not as a
 cleartext PEM file. Mode 0600 alone is access control, not encryption at rest: it
 does not protect the key from another process running as the operator, from a
 backup, or from a cloud-synced config directory. Only the certificate, which
-carries no secret, is written to `--cert-out`.
+carries no secret, is written as a file: always at the credential's default path
+(see the `--cert-out` row below), and with `--cert-out <path>` also as a copy at
+`<path>`.
 
 A cleartext export is available for development interop, but only on explicit
 opt-in: `--key-out` without `--export-plaintext-key` is refused with an error
@@ -154,13 +178,33 @@ naming the exported path.
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--cert-out` | `<user config dir>/cfgms/signing-cert.authenticator.<name>.pem` under `--authenticator <name>`; else `<user config dir>/cfgms/signing-cert.<connection>.pem` (`signing-cert.pem` for the legacy `signing-key`) | Path to write the issued certificate PEM (mode 0600) |
-| `--signing-credential` | `signing-key.authenticator.<name>` under `--authenticator <name>`; else `signing-key.<active connection>`; `signing-key` with no session | Name the encrypted signing key is stored under; pass the same flag to the signing commands to select it. Replaces the removed `--credential-name` |
+| `--cert-out` | none; the default path is `<user config dir>/cfgms/signing-cert.authenticator.<name>.pem` under `--authenticator <name>`; else `<user config dir>/cfgms/signing-cert.<connection>.pem` (`signing-cert._connection.<connection>.pem` when the connection name begins with `authenticator.` or `_connection.`; `signing-cert.pem` for the legacy `signing-key`) | The certificate PEM is always written to the default path, which signing commands read; `--cert-out <path>` also writes a copy to `<path>`; a file the command creates gets mode 0600 |
+| `--signing-credential` | `signing-key.authenticator.<name>` under `--authenticator <name>`; else `signing-key.<active connection>` (`signing-key._connection.<active connection>` when the connection name begins with `authenticator.` or `_connection.`); `signing-key` with no session | Name the encrypted signing key is stored under; pass the same flag to the signing commands to select it. Replaces the removed `--credential-name` |
 | `--export-plaintext-key` | false | Also export the private key as a cleartext PEM (development only); required to use `--key-out` |
 | `--key-out` | `<user config dir>/cfgms/<signing credential name>.pem` | Path for the cleartext key export; ignored unless `--export-plaintext-key` is passed, and an error if passed without it |
 | `--url` | — | Controller REST API URL (env: `CFGMS_API_URL`). Use the controller's configured API listener address (`--listen-api-addr`, `CFGMS_HTTP_LISTEN_ADDR` or the config file; default port `9080`). Examples below write it as `https://<controller-api>`. |
 | `--tls-insecure` | false | Skip TLS certificate verification (development only, env: `CFGMS_TLS_INSECURE`) |
 | `--server-name` | — | Override the TLS server name used for certificate verification |
+
+### Reserved connection names
+
+The credential store holds three kinds of entry in one directory: the admin bundle of a
+connection under the connection's name, signing keys under `signing-key` and
+`signing-key.<name>`, and software authenticators under `authenticator.<name>`. `cfg
+connect --bundle` and `cfg credential enrol` therefore refuse a connection name that is
+`signing-key` or begins with `signing-key.` or `authenticator.`, in any letter case and
+whether it was given or derived from the `--url` host. A Windows short file name of such
+an entry (for example `AUTHEN~1`) is refused too. They refuse it before they store
+anything and before an enrolment token is spent:
+
+```
+connection name "authenticator.acme-corp.example" is reserved: cfg stores signing keys under signing-key and signing-key.<name>, and authenticators under authenticator.<name>; give the connection another name with --name <other>
+```
+
+A controller whose host name begins with `authenticator.` is used under another
+connection name: pass `--name <other>`. `cfg login` stores no admin bundle and accepts
+any of these names. A connection that is already stored under a reserved name still
+reconnects with `cfg connect <name>`.
 
 ### Credential store errors
 
@@ -294,7 +338,7 @@ at any verbosity.
 |------|---------|-------------|
 | `--token` | — | Enrolment token minted by an administrator (env: `CFGMS_ENROLMENT_TOKEN`); required |
 | `--url` | — | Controller HTTPS URL; required, and must be HTTPS for any non-loopback address (same rule as `cfg connect`) |
-| `--name` | derived from URL host | Connection name to register |
+| `--name` | derived from URL host | Connection name to register; see [Reserved connection names](#reserved-connection-names) |
 | `--hostname` | this machine's hostname | Display-only text sent with the request (shown to the administrator alongside the fingerprint) |
 | `--label` | — | Display-only label sent with the request |
 | `--platform` | — | Display-only platform sent with the request |
@@ -675,8 +719,9 @@ The waiting machine polls this endpoint. Every response is one of:
 | `200 {"status": "pending"}` | Correct secret, but no admin decision yet — keep polling |
 | `200 {"status": "denied"}` | The request was denied; it will never become collectible |
 | `200 {"status": "expired"}` | The request (and its collect secret) passed its one-hour lifetime before it was collected |
+| `403 FORBIDDEN` | The account has the ID of a controller cluster node as its name, so no certificate is issued. The request is untouched |
 | `410 Gone` | Already collected — by this machine's own earlier call, or by the winner of a concurrent race. There is never a second certificate for one request |
-| `503` | Not the authoritative node for minting; the request is untouched — retry |
+| `503` | Not the authoritative node for minting, or the cluster membership cannot be read; the request is untouched — retry |
 | `200` with a certificate body | Success (below) |
 
 A successful collection returns:
@@ -948,7 +993,7 @@ session token, even if one happens to be active.
 | `credential-request:list-orphaned` | none | Read-only; outside the elevated-assurance surface |
 | `credential-request:revoke-orphaned` | `AssuranceStrong` | Revokes a listed orphaned certificate (Issue #3725) |
 | — (none) | — | `POST /api/v1/credential-renewal` (Issue #3724) has no permission gate; the presented certificate is itself the authorization |
-| `osquery:list-catalog` | none | Read-only; lists osquery catalog ids and parameter schemas, never query text (Issue #5449) |
+| `osquery:list-catalog` | none | Read-only; gates `GET /api/v1/query/kinds`, which lists the fact kinds, operators and raw-query tables the caller may ask, never query text (Issue #5449, #6542) |
 
 ## cfg account — Account Lifecycle and Certificate Credentials (Issue #3582)
 
@@ -1056,8 +1101,8 @@ software-authenticator policy permits gives that proof, tenant-scoped accounts
 included: a root-scope operator with a passkey, the
 [root agent account](../security/SECURITY_CONFIGURATION.md#root-agent-accounts), or a
 tenant-scoped account that holds `account:create`. The tap adds no permission. A
-tenant-scoped account creates accounts only in its own tenant and grants only
-permissions it holds itself. Without `account:create` the controller answers
+tenant-scoped account creates accounts in its own tenant and the tenants below it,
+and grants only permissions it holds itself. Without `account:create` the controller answers
 `403 INSUFFICIENT_PERMISSIONS`. [Presence-protected actions](#presence-protected-actions)
 describes the presence steps for a session opened with `--authenticator`.
 
@@ -1314,8 +1359,14 @@ cfg role revoke 6f1c2d9e-role --account alice --justification "left the company"
 which needs `rbac:list-subject-roles`) and refuses, with nothing assigned, when the account
 already holds the role; then it calls `POST /api/v1/rbac/subjects/{account-id}/roles`, which
 needs `rbac:assign-role` and takes a presence tap (cfg shows where to approve it). The controller
-refuses a system role, a role outside the tenants you can reach and a role holding
-permissions you do not hold yourself, and cfg says which in one sentence.
+refuses a system role and a role outside the tenants you can reach, and cfg says which in one
+sentence. A role is assigned to accounts of its own tenant (`ROLE_TENANT_MISMATCH` otherwise;
+a root-scope account belongs to the root tenant). Two limits can refuse an assignment with
+`ESCALATION_BLOCKED`, counted per controller node: more than four assignments to one account
+within 2 minutes (and more than two high-privilege roles within 5 minutes), and, after an
+account was moved to another tenant, assignments in both tenants within 10 minutes. The exact
+rules are in the [REST API reference](../api/rest-api.md#accounts-and-rbac-roles). A role grants an account no permission; those come from the account's permission
+list.
 
 `revoke` first reads the account's roles (`rbac:list-subject-roles`) and refuses, with nothing revoked, when the role is not assigned to the account; then it
 calls `DELETE /api/v1/rbac/subjects/{account-id}/roles/{role-id}`, which needs
@@ -1544,6 +1595,149 @@ needs `account:update`). Until it is used, a deleted person's triggers keep runn
 
 See [Workflow Triggers: when the owner's access changes](workflows.md#when-the-owners-access-changes)
 and [REST API: what an account set up](../api/rest-api.md#what-an-account-set-up).
+
+## cfg query — Questions about the fleet
+
+A question names a kind of fact and filters, or it is a raw query in SQL. The controller picks
+the source of a kind of fact:
+*stored* facts come from the DNA and tags it holds, and no device is contacted; *live* facts
+are asked of the connected devices. A *mixed* kind is live on some platforms and stored on
+others: `software` asks Linux and macOS devices and reads the DNA of Windows devices, without
+contacting them; `firewall_state` asks macOS devices and reads the DNA of Windows devices. The Windows software list holds the programs installed for the whole machine only; the
+answer says so in a note under the first line. A question needs a role whose
+[query set](#cfg-query-set--query-sets) holds the kind. See
+[Questions about the fleet](../api/rest-api.md#questions-about-the-fleet) for the rules.
+
+```bash
+cfg query kinds
+cfg query os --selector all
+cfg query services --selector acme/all --where "status equals failed"
+cfg query os --device <device-id> --device <device-id>
+cfg query raw "SELECT name, version FROM os_version" --selector all
+cfg query raw - --selector acme/all < query.sql
+```
+
+`cfg query kinds` lists the kinds your roles allow in your own tenant, with their source, the
+platforms of each live and mixed kind, their columns and the operators. Then it says whether raw
+queries are allowed there. When they are, it lists the raw tables with their platforms and
+columns.
+
+`cfg query raw "<sql>"` sends one `SELECT` to the connected devices. It needs a query set with
+`allow_raw`, and it may read only the tables of such sets. It takes the same `--selector`,
+`--device`, `--within` and `--json` as `cfg query <kind>`, and prints and exits in the same way.
+The columns of a device come back sorted by name, not in the order of the `SELECT`. An account can run 2 raw
+queries at the same time on one controller node; the message of one more says so.
+It does not take `--where`: write the condition in the SQL. `-` in place of the SQL reads it from
+standard input; `--within -` cannot be used with it. When the controller refuses the query, `cfg`
+prints the reason. The page `/query` offers the same choice, **By kind** or **Raw query**, to an
+account whose sets allow both, and only the SQL field when they allow raw queries and no kind.
+
+`cfg query <kind>` takes exactly one of `--selector`, `--device` (repeatable) and `--within`.
+`--where "<column> <operator> <value>"` is repeatable; the value may be empty and may hold spaces, but not at its start.
+The operators are `equals`, `not_equals`, `contains`, `starts_with`, `greater` and `less`. The last two
+take a column of numbers or versions, and compare a version part by part: `1.10` is greater than `1.9`.
+In the kind `os` the numbers at the start decide for a version with more text: `13 (trixie)` is greater than `12`.
+The answer says how many rows it could not compare, for example a package version with letters, or
+`13 (trixie)` with `13`.
+
+To narrow in steps, save an answer with `--json` and ask only the devices that had rows:
+
+```bash
+cfg query services --selector acme/all --where "name equals sshd.service" --json > a.json
+cfg query processes --within a.json --where "name equals sshd"
+```
+
+`--within -` reads the answer from standard input. A saved answer of `cfg query raw --json` works
+with `--within` in the same way.
+
+The first line of the text output counts the devices by outcome and names the source and the time
+of the question. One table holds the rows of all devices; `AGE` is the age of the facts of the
+device when the question was asked, or `time unknown`. When the source of the answer is `mixed`,
+a `SOURCE` column after `AGE` says `live` or `stored` for the device of each row, and the lists
+of devices that answered in part or with no matching rows say it too. The page `/query` shows the
+same beside the name of the device, and in those two lists. Blocks after it list the devices that
+answered in part, answered with no matching rows, were not reached (with the time last seen and the reason),
+failed, have no data, cannot be asked on their platform, or that your roles do not allow you to
+ask. Every device of the answer is shown. When a role's question limit is reached, `cfg` says
+after how many seconds to try again.
+
+### Devices need the osquery module for live questions
+
+A device answers a live question, or a raw query, only when the `osquery` module of the publisher
+`cfgms` is installed on it. The steward installer does not carry this module. Without it the
+device is `failed` with "osquery is not installed on this device". Stored facts do not need it.
+The steps are those of every module that is not in the installer:
+
+1. A signed bundle is in the git repository `osquery` below the `cfgms` entry of
+   `module_sources`, with its version as the tag
+   ([publishing](../operations/module-publishing.md#2-publishing-a-module)).
+   `scripts/osquery-release` builds this bundle.
+2. The configuration of the device names the module and the version of that bundle:
+
+   ```yaml
+   required_modules:
+     - name: "cfgms/osquery"
+       version: "0.2.0"
+   ```
+
+3. The first upload of such a configuration fetches the bundle and is refused with
+   `REQUIRED_MODULE_NOT_APPROVED`. [Approve it](../operations/module-publishing.md#4-approving-a-module)
+   with `cfg module approve cfgms/osquery@0.2.0`, then upload the configuration again.
+
+The device installs the module when it applies the configuration, and answers live questions from
+then on, without a restart.
+
+"no connection of the device for live questions was found" has another cause than the module: the
+device is `not_reached`. It is off or cannot reach the controller, its steward is a version that
+cannot answer live questions, or its steward only reports a security refusal and takes no requests.
+In a cluster where [`internal_delivery_listen_addr`](../reference/config-schema.md) is not set on every
+node, it can also be connected to another node.
+Look at the last contact and the steward version of the device (`cfg steward status`).
+
+## cfg query-set — Query Sets
+
+A query set names what a role may ask devices for. The controller uses the set of a role for
+a [question about the fleet](../api/rest-api.md#questions-about-the-fleet). See
+[Query sets](../api/rest-api.md#query-sets) for the rules.
+
+```bash
+cfg query-set list
+cfg query-set show <set-id>
+cfg query-set kinds
+cfg query-set create --name helpdesk --fact-kind os,uptime --table uptime
+cfg query-set create --file set.yaml
+cfg query-set update <set-id> --fact-kind uptime,processes --table uptime,processes
+cfg query-set delete <set-id>
+cfg role set-query-set <role-id> --query-set <set-id> --justification "<text>"
+cfg role set-query-limit <role-id> --per-minute <n> --justification "<text>"
+cfg role assigned --account <username>
+```
+
+`cfg query-set create --help` lists the flags and the YAML file fields (`name`,
+`description`, `tenant_id`, `fact_kinds`, `tables`, `allow_raw`). `allow_raw` allows raw queries,
+for people and agent accounts alike; API keys and scripts may not write one. Create, update, delete and
+`cfg role set-query-set` each ask for a passkey tap, and automation cannot do them.
+`cfg query-set kinds` marks the tables that show command lines or script text, and lists the
+risky tables, with the platforms on which a query over them is refused, and the reason.
+`set-query-set` changes the query set
+alone, so a permission change made to the same role at the same time is kept.
+
+`cfg role set-query-limit` sets the questions one holder of the role may ask in a minute (1 to
+6000); it asks for a passkey tap too, and automation cannot do it. `POST /api/v1/query`
+and `POST /api/v1/query/raw` count the questions and enforce the limit.
+`cfg role assigned` shows the set and limit of each role. For the Tenant Agent role, and what
+to do for an existing tenant, see [Query limit](../api/rest-api.md#query-limit).
+
+### Query sets in the web console
+
+The **Query sets** page (`/query-sets`) lists the sets and shows the fact kinds and tables of
+each. It creates, changes, copies and deletes the sets of a tenant. A shipped set, and a set of
+a tenant above yours, can only be copied. In the form a fact kind brings the tables it needs, and
+removing it removes them again, except a table that another picked kind needs or that was picked
+before without a kind. The **Roles** tab of **Accounts** shows the query set and question limit of each role and
+changes them, with a justification. Each change asks for a passkey tap. The page offers a change
+only to a root-scope account, or to an account whose own permissions include it and that can
+read its own account record.
 
 ## Agent software authenticator
 

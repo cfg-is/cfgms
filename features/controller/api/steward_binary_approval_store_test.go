@@ -42,7 +42,8 @@ func newTestStewardBinaryApprovalStore(t *testing.T) (*StewardBinaryApprovalStor
 // wireTestStewardBinaryApprovalStore gives srv a durable approval store.
 func wireTestStewardBinaryApprovalStore(t *testing.T, srv *Server) *StewardBinaryApprovalStore {
 	t.Helper()
-	st, _ := newTestStewardBinaryApprovalStore(t)
+	st, err := NewStewardBinaryApprovalStore(storageOf(t, srv).GetConfigStore())
+	require.NoError(t, err)
 	srv.SetStewardBinaryApprovalStore(st)
 	return st
 }

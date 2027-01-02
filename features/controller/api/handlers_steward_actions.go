@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -66,9 +67,15 @@ var (
 // sign/finish proof. The action content is rebuilt from Action, Image and the path,
 // never taken from the client.
 type stewardActionRequest struct {
-	Action        string                 `json:"action"`
+	Action string `json:"action"`
+	Image  string `json:"image,omitempty"`
+	stewardProofRequest
+}
+
+// stewardProofRequest is what every operator-signed steward request carries: the
+// justification, the signed envelope coordinates and one proof.
+type stewardProofRequest struct {
 	Justification string                 `json:"justification"`
-	Image         string                 `json:"image,omitempty"`
 	Nonce         string                 `json:"nonce"`
 	ExpiresAt     string                 `json:"expires_at"`
 	Targets       []string               `json:"targets"`
@@ -140,7 +147,7 @@ func (s *Server) handlePrepareStewardAction(w http.ResponseWriter, r *http.Reque
 		s.writeErrorResponse(w, http.StatusBadRequest, "Invalid request body", "INVALID_REQUEST")
 		return
 	}
-	action, err := buildStewardAction(req.TargetKind, req.TargetName, req.Action, req.Image)
+	action, err := buildPreparedStewardAction(mux.Vars(r)["id"], req)
 	if err != nil {
 		s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_ACTION")
 		return
@@ -159,7 +166,7 @@ func (s *Server) handlePrepareStewardAction(w http.ResponseWriter, r *http.Reque
 // stewardActionProof selects the operator proof a steward action request carries and the
 // matching run command signature. It writes the refusal and returns false unless the request
 // carries exactly one proof.
-func (s *Server) stewardActionProof(w http.ResponseWriter, req *stewardActionRequest) (OperatorProof, *controllerrun.CommandSignature, bool) {
+func (s *Server) stewardActionProof(w http.ResponseWriter, req *stewardProofRequest) (OperatorProof, *controllerrun.CommandSignature, bool) {
 	var proof OperatorProof
 	switch {
 	case req.Signature != nil && req.WebAuthn != nil:
@@ -183,6 +190,113 @@ func (s *Server) stewardActionProof(w http.ResponseWriter, req *stewardActionReq
 		s.writeErrorResponse(w, http.StatusForbidden, "operator signature is required", "OPERATOR_SIGNATURE_REQUIRED")
 		return proof, nil, false
 	}
+}
+
+// signedStewardRequest is a stewardProofRequest that passed validation.
+type signedStewardRequest struct {
+	justification string
+	nonce         string
+	expiresAt     time.Time
+	targets       []string
+	proof         OperatorProof
+	signature     *controllerrun.CommandSignature
+}
+
+// checkStewardProofRequest validates the justification, the envelope window, the
+// targets and the single proof of a signed request for stewardID. It writes the
+// refusal and returns false.
+func (s *Server) checkStewardProofRequest(w http.ResponseWriter, req *stewardProofRequest, stewardID string) (signedStewardRequest, bool) {
+	signed := signedStewardRequest{nonce: req.Nonce, targets: req.Targets}
+	var ok bool
+	if signed.justification, ok = s.checkStewardJustification(w, req.Justification); !ok {
+		return signed, false
+	}
+	if signed.expiresAt, ok = s.checkStewardEnvelopeWindow(w, req); !ok {
+		return signed, false
+	}
+	if len(req.Targets) != 1 || req.Targets[0] != stewardID {
+		s.writeErrorResponse(w, http.StatusBadRequest, "targets must be exactly the addressed steward", "INVALID_TARGETS")
+		return signed, false
+	}
+	signed.proof, signed.signature, ok = s.stewardActionProof(w, req)
+	return signed, ok
+}
+
+func (s *Server) checkStewardJustification(w http.ResponseWriter, raw string) (string, bool) {
+	justification := strings.TrimSpace(raw)
+	if justification == "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, "justification is required", "MISSING_JUSTIFICATION")
+		return "", false
+	}
+	if len(justification) > stewardActionMaxJustification || strings.ContainsFunc(justification, unicode.IsControl) {
+		s.writeErrorResponse(w, http.StatusBadRequest, "justification is too long or contains control characters", "INVALID_JUSTIFICATION")
+		return "", false
+	}
+	return justification, true
+}
+
+func (s *Server) checkStewardEnvelopeWindow(w http.ResponseWriter, req *stewardProofRequest) (time.Time, bool) {
+	if req.Nonce == "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, "nonce is required", "MISSING_NONCE")
+		return time.Time{}, false
+	}
+	expiresAt, err := time.Parse(time.RFC3339, req.ExpiresAt)
+	if err != nil {
+		s.writeErrorResponse(w, http.StatusBadRequest, "expires_at must be RFC3339", "INVALID_EXPIRES_AT")
+		return time.Time{}, false
+	}
+	now := time.Now()
+	if !expiresAt.After(now) {
+		s.writeErrorResponse(w, http.StatusBadRequest, "operator envelope has expired", "ENVELOPE_EXPIRED")
+		return time.Time{}, false
+	}
+	if expiresAt.After(now.Add(operatorpayload.ActionEnvelopeMaxTTL)) {
+		s.writeErrorResponse(w, http.StatusBadRequest,
+			fmt.Sprintf("operator envelope expiry exceeds the %s maximum", operatorpayload.ActionEnvelopeMaxTTL), "ENVELOPE_TTL_EXCEEDED")
+		return time.Time{}, false
+	}
+	return expiresAt, true
+}
+
+// stewardSignedTarget names who signed what for which steward, as audited.
+type stewardSignedTarget struct {
+	tenantID    string
+	stewardID   string
+	principalID string
+	action      operatorpayload.Action
+}
+
+// admitSignedStewardRequest verifies the operator envelope over target.action and
+// counts the request against the principal's budget. It returns the signing
+// credential's id. A refusal is audited as denied, written and reported as false.
+func (s *Server) admitSignedStewardRequest(w http.ResponseWriter, r *http.Request, target stewardSignedTarget, signed signedStewardRequest) (string, bool) {
+	credentialID, err := s.verifyOperatorActionEnvelope(r.Context(), target.stewardID, target.action, signed.targets, signed.nonce, signed.expiresAt, signed.proof)
+	if err != nil {
+		s.logger.Warn("Steward action refused: operator envelope not verified",
+			"steward_id", logging.SanitizeLogValue(target.stewardID),
+			"principal_id", logging.SanitizeLogValue(target.principalID),
+			"error", logging.SanitizeLogValue(err.Error()))
+		reason := "operator envelope not verified"
+		if bindingReason := operatorCertBindingReason(err); bindingReason != "" {
+			reason = bindingReason
+		}
+		s.emitStewardActionAudit(r.Context(), target.tenantID, target.principalID, target.stewardID, target.action, signed.justification, credentialID, "",
+			business.AuditResultDenied, reason)
+		s.writeErrorResponse(w, http.StatusForbidden, "invalid operator signature", "INVALID_SIGNATURE")
+		return credentialID, false
+	}
+
+	// Fan-out bound (#3698): each request names one target, so the bound on signed
+	// targets per request would not limit a burst of single-target requests. Count
+	// accepted actions per principal instead; only a verified request counts.
+	bound := s.resolveMaxTargetsForTenant(r.Context(), target.tenantID)
+	if !s.admitStewardAction(r.Context(), target.principalID, bound) {
+		s.emitStewardActionAudit(r.Context(), target.tenantID, target.principalID, target.stewardID, target.action, signed.justification, credentialID, "",
+			business.AuditResultDenied, fmt.Sprintf("action budget of %d per %s exceeded", bound, stewardActionBudgetWindow))
+		s.writeErrorResponse(w, http.StatusTooManyRequests, "steward action budget exceeded", "ACTION_BUDGET_EXCEEDED")
+		return credentialID, false
+	}
+	return credentialID, true
 }
 
 // handlePostStewardAction handles the service and process action endpoints. The
@@ -220,40 +334,7 @@ func (s *Server) handlePostStewardAction(kind string) http.HandlerFunc {
 			s.writeErrorResponse(w, http.StatusBadRequest, err.Error(), "INVALID_ACTION")
 			return
 		}
-		justification := strings.TrimSpace(req.Justification)
-		if justification == "" {
-			s.writeErrorResponse(w, http.StatusBadRequest, "justification is required", "MISSING_JUSTIFICATION")
-			return
-		}
-		if len(justification) > stewardActionMaxJustification || strings.ContainsFunc(justification, unicode.IsControl) {
-			s.writeErrorResponse(w, http.StatusBadRequest, "justification is too long or contains control characters", "INVALID_JUSTIFICATION")
-			return
-		}
-		if req.Nonce == "" {
-			s.writeErrorResponse(w, http.StatusBadRequest, "nonce is required", "MISSING_NONCE")
-			return
-		}
-		expiresAt, err := time.Parse(time.RFC3339, req.ExpiresAt)
-		if err != nil {
-			s.writeErrorResponse(w, http.StatusBadRequest, "expires_at must be RFC3339", "INVALID_EXPIRES_AT")
-			return
-		}
-		now := time.Now()
-		if !expiresAt.After(now) {
-			s.writeErrorResponse(w, http.StatusBadRequest, "operator envelope has expired", "ENVELOPE_EXPIRED")
-			return
-		}
-		if expiresAt.After(now.Add(operatorpayload.ActionEnvelopeMaxTTL)) {
-			s.writeErrorResponse(w, http.StatusBadRequest,
-				fmt.Sprintf("operator envelope expiry exceeds the %s maximum", operatorpayload.ActionEnvelopeMaxTTL), "ENVELOPE_TTL_EXCEEDED")
-			return
-		}
-		if len(req.Targets) != 1 || req.Targets[0] != stewardID {
-			s.writeErrorResponse(w, http.StatusBadRequest, "targets must be exactly the addressed steward", "INVALID_TARGETS")
-			return
-		}
-
-		proof, commandSignature, ok := s.stewardActionProof(w, &req)
+		signed, ok := s.checkStewardProofRequest(w, &req.stewardProofRequest, stewardID)
 		if !ok {
 			return
 		}
@@ -265,40 +346,20 @@ func (s *Server) handlePostStewardAction(kind string) http.HandlerFunc {
 		}
 		stewardTenant := info.TenantID
 
-		credentialID, err := s.verifyOperatorActionEnvelope(r.Context(), stewardID, action, req.Targets, req.Nonce, expiresAt, proof)
-		if err != nil {
-			s.logger.Warn("Steward action refused: operator envelope not verified",
-				"steward_id", logging.SanitizeLogValue(stewardID),
-				"principal_id", logging.SanitizeLogValue(principal.ID),
-				"error", logging.SanitizeLogValue(err.Error()))
-			reason := "operator envelope not verified"
-			if bindingReason := operatorCertBindingReason(err); bindingReason != "" {
-				reason = bindingReason
-			}
-			s.emitStewardActionAudit(r.Context(), stewardTenant, principal.ID, stewardID, action, justification, credentialID, "",
-				business.AuditResultDenied, reason)
-			s.writeErrorResponse(w, http.StatusForbidden, "invalid operator signature", "INVALID_SIGNATURE")
+		target := stewardSignedTarget{tenantID: stewardTenant, stewardID: stewardID, principalID: principal.ID, action: action}
+		credentialID, ok := s.admitSignedStewardRequest(w, r, target, signed)
+		if !ok {
 			return
 		}
 
-		// Fan-out bound (#3698): each request names one target, so the bound on signed
-		// targets per request would not limit a burst of single-target requests. Count
-		// accepted actions per principal instead; only a verified request counts.
-		bound := s.resolveMaxTargetsForTenant(r.Context(), stewardTenant)
-		if !s.admitStewardAction(r.Context(), principal.ID, bound) {
-			s.emitStewardActionAudit(r.Context(), stewardTenant, principal.ID, stewardID, action, justification, credentialID, "",
-				business.AuditResultDenied, fmt.Sprintf("action budget of %d per %s exceeded", bound, stewardActionBudgetWindow))
-			s.writeErrorResponse(w, http.StatusTooManyRequests, "steward action budget exceeded", "ACTION_BUDGET_EXCEEDED")
-			return
-		}
-
-		if proof.WebAuthn != nil {
+		commandSignature := signed.signature
+		if signed.proof.WebAuthn != nil {
 			manifest, err := s.buildWebAuthnManifestForSteward(r.Context(), stewardID)
 			if err != nil {
 				s.logger.Error("Steward action not queued: WebAuthn manifest unavailable",
 					"steward_id", logging.SanitizeLogValue(stewardID),
 					"error", logging.SanitizeLogValue(err.Error()))
-				s.emitStewardActionAudit(r.Context(), stewardTenant, principal.ID, stewardID, action, justification, credentialID, "",
+				s.emitStewardActionAudit(r.Context(), stewardTenant, principal.ID, stewardID, action, signed.justification, credentialID, "",
 					business.AuditResultError, "webauthn manifest unavailable")
 				s.writeErrorResponse(w, http.StatusServiceUnavailable, "Operator credential manifest not available", "MANIFEST_UNAVAILABLE")
 				return
@@ -314,19 +375,19 @@ func (s *Server) handlePostStewardAction(kind string) http.HandlerFunc {
 			scriptmodule.StewardActionSpec{
 				Verb: action.Verb, TargetKind: action.TargetKind, TargetName: action.TargetName, Parameters: action.Parameters,
 			},
-			commandSignature, req.Targets, req.Nonce, expiresAt,
+			commandSignature, req.Targets, req.Nonce, signed.expiresAt,
 		)
 		if err != nil {
 			s.logger.Error("Failed to synthesize steward action run",
 				"steward_id", logging.SanitizeLogValue(stewardID),
 				"error", logging.SanitizeLogValue(err.Error()))
-			s.emitStewardActionAudit(r.Context(), stewardTenant, principal.ID, stewardID, action, justification, credentialID, "",
+			s.emitStewardActionAudit(r.Context(), stewardTenant, principal.ID, stewardID, action, signed.justification, credentialID, "",
 				business.AuditResultError, "failed to queue action")
 			s.writeErrorResponse(w, http.StatusInternalServerError, "Failed to create run", "INTERNAL_ERROR")
 			return
 		}
 
-		s.emitStewardActionAudit(r.Context(), stewardTenant, principal.ID, stewardID, action, justification, credentialID, runID,
+		s.emitStewardActionAudit(r.Context(), stewardTenant, principal.ID, stewardID, action, signed.justification, credentialID, runID,
 			business.AuditResultSuccess, "")
 		s.writeResponse(w, http.StatusAccepted, map[string]string{"run_id": runID})
 	}
@@ -375,39 +436,94 @@ func (s *Server) emitStewardActionAudit(ctx context.Context, tenantID, principal
 	}
 }
 
-// stewardActionBudgetRecord is the node-local fixed-window counter used when no
-// cluster-visible RateCounterStore is wired.
-type stewardActionBudgetRecord struct {
-	mu    sync.Mutex
-	start time.Time
-	count int
+// localRates holds the node-local fixed-window counters under the keys of the
+// rateCounterStore. The zero value is ready.
+type localRates struct {
+	mu     sync.Mutex
+	counts map[string]localRate
+	// swept is when the ended windows were last removed.
+	swept time.Time
+}
+
+// localRate is the count of one window.
+type localRate struct {
+	start, end time.Time
+	count      int
+}
+
+// localRatesSweep is the least time between two removals of the ended windows.
+const localRatesSweep = time.Minute
+
+// add adds amount to the count of key at now, and returns the count and the start of the
+// window. Ended windows are removed, those of other keys at most once in localRatesSweep.
+func (l *localRates) add(now time.Time, key string, window time.Duration, amount int) (int, time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.counts == nil {
+		l.counts = make(map[string]localRate)
+	}
+	if now.Sub(l.swept) >= localRatesSweep {
+		maps.DeleteFunc(l.counts, func(_ string, rate localRate) bool { return !now.Before(rate.end) })
+		l.swept = now
+	}
+	rate, ok := l.counts[key]
+	if !ok || !now.Before(rate.end) {
+		rate = localRate{start: now, end: now.Add(window)}
+	}
+	rate.count += min(amount, business.MaxRateCounterCount-rate.count)
+	l.counts[key] = rate
+	return rate.count, rate.start
 }
 
 // admitStewardAction counts one accepted action for principalID in the current fixed
-// window and reports whether it is within bound. With a cluster-visible
+// window and reports whether it is within bound.
+func (s *Server) admitStewardAction(ctx context.Context, principalID string, bound int) bool {
+	admitted, _ := s.admitInWindow(ctx, stewardActionBudgetKeyPrefix+principalID, stewardActionBudgetWindow, bound)
+	return admitted
+}
+
+// admitInWindow counts one event for key in the current fixed window. It reports whether
+// the count is within bound, and the time until the window ends. With a cluster-visible
 // s.rateCounterStore the count is shared across nodes; ErrRateCounterCapacityExhausted
 // denies (fail closed). Any other store error, or no store, falls back to a node-local
 // counter, as the sign throttle does, so the bound still holds on a single node.
-func (s *Server) admitStewardAction(ctx context.Context, principalID string, bound int) bool {
+func (s *Server) admitInWindow(ctx context.Context, key string, window time.Duration, bound int) (bool, time.Duration) {
 	if s.rateCounterStore != nil {
-		count, _, err := s.rateCounterStore.Increment(ctx, stewardActionBudgetKeyPrefix+principalID, stewardActionBudgetWindow)
+		count, remaining, err := s.rateCounterStore.Increment(ctx, key, window)
 		if err == nil {
-			return count <= bound
+			return count <= bound, remaining
 		}
 		if errors.Is(err, business.ErrRateCounterCapacityExhausted) {
-			return false
+			return false, remaining
 		}
-		s.logger.Warn("Steward action budget: shared counter unavailable; using node-local counter",
-			"error", logging.SanitizeLogValue(err.Error()))
+		s.logSharedCounterFailure(err)
 	}
-	raw, _ := s.stewardActionBudget.LoadOrStore(principalID, &stewardActionBudgetRecord{})
-	rec := raw.(*stewardActionBudgetRecord)
-	rec.mu.Lock()
-	defer rec.mu.Unlock()
-	now := time.Now()
-	if rec.start.IsZero() || now.Sub(rec.start) >= stewardActionBudgetWindow {
-		rec.start, rec.count = now, 0
+	count, start := s.addLocalRate(key, window, 1)
+	return count <= bound, window - time.Since(start)
+}
+
+// addInWindow adds amount to the count of key in the current fixed window and returns
+// the count and the start of the window. It is admitInWindow for a count that refuses
+// nothing: every error of the shared store, also a full store, falls back to the
+// node-local counter.
+func (s *Server) addInWindow(ctx context.Context, key string, window time.Duration, amount int) (int, time.Time) {
+	if s.rateCounterStore != nil {
+		count, start, err := s.rateCounterStore.AddWindow(ctx, key, window, amount)
+		if err == nil {
+			return count, start
+		}
+		s.logSharedCounterFailure(err)
 	}
-	rec.count++
-	return rec.count <= bound
+	return s.addLocalRate(key, window, amount)
+}
+
+func (s *Server) logSharedCounterFailure(err error) {
+	s.logger.Warn("Request budget: shared counter unavailable; using node-local counter",
+		"error", logging.SanitizeLogValue(err.Error()))
+}
+
+// addLocalRate adds amount to the node-local count of key, and returns the count and the
+// start of the window.
+func (s *Server) addLocalRate(key string, window time.Duration, amount int) (int, time.Time) {
+	return s.localRateCounts.add(time.Now(), key, window, amount)
 }

@@ -57,7 +57,17 @@ export default function UserMenu() {
   const [now, setNow] = useState(() => Date.now())
   const [open, setOpen] = useState(false)
   const [themeMode, setThemeMode] = useState<ThemeMode>(loadThemeMode)
+  const [signOutFailed, setSignOutFailed] = useState(false)
   const rootRef = useRef<HTMLDivElement>(null)
+
+  async function signOut() {
+    setSignOutFailed(false)
+    if (await logout()) return
+    setSignOutFailed(true)
+    // The menu may have been closed before the answer came; the operator must
+    // not leave believing the session is over.
+    setOpen(true)
+  }
 
   useEffect(() => {
     applyTheme(themeMode)
@@ -142,13 +152,18 @@ export default function UserMenu() {
             tabIndex={0}
             className="row"
             style={{ color: 'var(--state-crit)' }}
-            onClick={() => void logout()}
+            onClick={() => void signOut()}
             onKeyDown={(event) => {
-              if (event.key === 'Enter' || event.key === ' ') void logout()
+              if (event.key === 'Enter' || event.key === ' ') void signOut()
             }}
           >
             Sign out
           </div>
+          {signOutFailed && (
+            <div className="rtag-err" role="alert">
+              You are still signed in. Signing out did not work; try again.
+            </div>
+          )}
         </div>
       )}
     </div>

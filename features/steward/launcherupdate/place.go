@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 	"github.com/cfgis/cfgms/pkg/atomicfile"
 	"github.com/cfgis/cfgms/pkg/version"
 )
@@ -92,7 +93,7 @@ func Place(ctx context.Context, p Paths, req PlaceRequest, spawner GuardSpawner,
 	}
 	// Learn that no guard can run before anything is written.
 	if err := spawner.Preflight(req.StewardExe); err != nil {
-		return fmt.Errorf("launcherupdate: no launcher guard can run: %w", err)
+		return fmt.Errorf("%w: %w", ErrNoGuardCanRun, err)
 	}
 	staged, err := stageCandidate(p, req)
 	if err != nil {
@@ -220,7 +221,7 @@ func awaitRunningGuard(ctx context.Context, p Paths, spawner GuardSpawner, stewa
 // just before (ErrGuardRunning, and pending.json now records RestartedAt or
 // is gone) keeps it: Place returns nil as awaitRunningGuard would.
 func guardNotStarted(ctx context.Context, p Paths, prevSHA string, spawner GuardSpawner, spawnErr error) error {
-	cause := fmt.Errorf("launcherupdate: start launcher guard: %w", spawnErr)
+	cause := fmt.Errorf("%w: %w", ErrGuardStartFailed, spawnErr)
 	guardRunning := errors.Is(spawnErr, ErrGuardRunning)
 	if !guardRunning {
 		if err := withdrawGuard(ctx, spawner); err != nil {
@@ -317,14 +318,14 @@ func EnsureGuard(ctx context.Context, p Paths, spawner GuardSpawner, stewardExe 
 		return err
 	}
 	if err := spawner.Preflight(stewardExe); err != nil {
-		return fmt.Errorf("launcherupdate: no launcher guard can run: %w", err)
+		return fmt.Errorf("%w: %w", ErrNoGuardCanRun, err)
 	}
 	err = spawner.Spawn(ctx, stewardExe)
 	if errors.Is(err, ErrGuardRunning) {
 		err = awaitRunningGuard(ctx, p, spawner, stewardExe)
 	}
 	if err != nil && !errors.Is(err, ErrGuardRunning) {
-		return fmt.Errorf("launcherupdate: start launcher guard: %w", err)
+		return fmt.Errorf("%w: %w", ErrGuardStartFailed, err)
 	}
 	return nil
 }
@@ -537,7 +538,7 @@ func prepareStageDir(p Paths, version string) (string, error) {
 	}
 	// launchers\ gets its private ACL (Windows) before anything is created
 	// in it, so everything below inherits it.
-	if err := securePrivateDir(p.Dir()); err != nil {
+	if err := detachedjob.SecurePrivateDir(p.Dir()); err != nil {
 		return "", fmt.Errorf("launcherupdate: secure %s: %w", p.Dir(), err)
 	}
 	previous := filepath.Dir(p.PreviousPath())
@@ -547,7 +548,7 @@ func prepareStageDir(p Paths, version string) (string, error) {
 	// previous\ gets the private ACL and owner explicitly too (Windows): a
 	// directory takes its owner from the creating token, not from launchers\,
 	// and the guard trusts only a SYSTEM or Administrators owner.
-	if err := securePrivateDir(previous); err != nil {
+	if err := detachedjob.SecurePrivateDir(previous); err != nil {
 		return "", fmt.Errorf("launcherupdate: secure %s: %w", previous, err)
 	}
 	if err := checkTrustedDirs(p); err != nil {

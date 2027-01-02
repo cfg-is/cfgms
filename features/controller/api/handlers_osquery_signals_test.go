@@ -6,7 +6,6 @@ package api
 import (
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -17,31 +16,27 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	transportpb "github.com/cfgis/cfgms/api/proto/transport"
+	"github.com/cfgis/cfgms/features/controller/fleet"
 	"github.com/cfgis/cfgms/features/controller/health"
+	stewardosquery "github.com/cfgis/cfgms/features/controller/osquery"
 )
 
 // osquerySignalsServer returns a test server with a real health collector, the
-// given dispatcher and a fleet of the given steward IDs.
-func osquerySignalsServer(t *testing.T, disp stewardOsqueryDispatcher, withCollector bool, ids ...string) (*Server, *health.Collector) {
+// given dispatcher, a fleet of the given steward IDs and a person who may ask them.
+func osquerySignalsServer(t *testing.T, disp stewardOsqueryDispatcher, withCollector bool, ids ...string) (*Server, *Principal, *health.Collector) {
 	t.Helper()
-	server := setupTestServer(t)
+	devices := make([]fleet.StewardData, len(ids))
+	for i, id := range ids {
+		devices[i] = fqDevice(id, asMSPA, "linux")
+	}
+	server, person := fqServer(t, devices...)
 	var collector *health.Collector
 	if withCollector {
 		collector = health.NewCollector(nil, nil, nil, nil)
 		server.healthCollector = collector
 	}
 	server.SetOsqueryDispatcher(disp)
-	server.fleetQuery = fleetWithStewardIDs(ids...)
-	return server, collector
-}
-
-func postOsqueryQuery(t *testing.T, server *Server, body osqueryQueryRequest) *httptest.ResponseRecorder {
-	t.Helper()
-	req := makeOsqueryRequest(t, server, body, osqueryStrongPrincipal())
-	rec := httptest.NewRecorder()
-	server.requirePermission("osquery", "execute")(http.HandlerFunc(server.handleOsqueryQuery)).ServeHTTP(rec, req)
-	return rec
+	return server, person, collector
 }
 
 func osquerySignalText(t *testing.T, collector *health.Collector) string {
@@ -52,11 +47,10 @@ func osquerySignalText(t *testing.T, collector *health.Collector) string {
 }
 
 func TestOsqueryQuerySignalsOk(t *testing.T) {
-	disp := &stubOsqueryDispatcher{rows: []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}}}
-	server, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2")
+	disp := &stubOsqueryDispatcher{rows: []map[string]string{{"days": "1"}}}
+	server, person, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2")
 
-	rec := postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info", Selector: "all"})
-	require.Equal(t, http.StatusOK, rec.Code)
+	answered(t, postFleetQuery(t, server, person, uptimeOfAll()))
 
 	text := osquerySignalText(t, collector)
 	assert.Contains(t, text, `cfgms_osquery_queries_total{outcome="ok"} 1`)
@@ -67,21 +61,20 @@ func TestOsqueryQuerySignalsOk(t *testing.T) {
 	assert.Contains(t, text, "cfgms_osquery_query_duration_seconds_count 1")
 	assert.Contains(t, text, "cfgms_osquery_query_duration_seconds_bucket{le=\"+Inf\"} 1")
 
-	for _, forbidden := range []string{"host_info", "steward-1", "steward-2", "SELECT"} {
-		assert.NotContains(t, text, forbidden, "no catalog ID, query text or steward ID in the exposition")
+	for _, forbidden := range []string{"uptime", "steward-1", "steward-2", "SELECT"} {
+		assert.NotContains(t, text, forbidden, "no fact kind, query text or steward ID in the exposition")
 	}
 }
 
 func TestOsqueryQuerySignalsPartial(t *testing.T) {
 	disp := &partialOsqueryDispatcher{
 		failSteward: "steward-2",
-		failErr:     errors.New("steward not connected to osquery stream"),
-		rows:        []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}},
+		failErr:     stewardosquery.ErrStewardNotConnected,
+		rows:        []map[string]string{{"days": "1"}},
 	}
-	server, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2", "steward-3")
+	server, person, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2", "steward-3")
 
-	rec := postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info", Selector: "all"})
-	require.Equal(t, http.StatusOK, rec.Code)
+	answered(t, postFleetQuery(t, server, person, uptimeOfAll()))
 
 	text := osquerySignalText(t, collector)
 	assert.Contains(t, text, `cfgms_osquery_queries_total{outcome="partial"} 1`)
@@ -91,12 +84,26 @@ func TestOsqueryQuerySignalsPartial(t *testing.T) {
 	assert.NotContains(t, text, "steward-2")
 }
 
-func TestOsqueryQuerySignalsFailed(t *testing.T) {
-	disp := &stubOsqueryDispatcher{err: errors.New("steward not connected")}
-	server, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2")
+// A steward with a part of its rows did answer.
+func TestOsqueryQuerySignalsPartialStewardIsOK(t *testing.T) {
+	disp := newRoutedOsqueryDispatcher(nil, nil)
+	disp.partial = map[string]string{"steward-1": "the device cut the answer: row limit"}
+	server, person, collector := osquerySignalsServer(t, disp, true, "steward-1")
 
-	rec := postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info", Selector: "all"})
-	require.Equal(t, http.StatusOK, rec.Code)
+	got := answered(t, postFleetQuery(t, server, person, uptimeOfAll()))
+	assert.Equal(t, 1, got.Summary.Partial)
+
+	text := osquerySignalText(t, collector)
+	assert.Contains(t, text, `cfgms_osquery_queries_total{outcome="ok"} 1`)
+	assert.Contains(t, text, `cfgms_osquery_steward_results_total{result="steward_ok"} 1`)
+	assert.NotContains(t, text, `result="steward_failed"`)
+}
+
+func TestOsqueryQuerySignalsFailed(t *testing.T) {
+	disp := &stubOsqueryDispatcher{err: stewardosquery.ErrStewardNotConnected}
+	server, person, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2")
+
+	answered(t, postFleetQuery(t, server, person, uptimeOfAll()))
 
 	text := osquerySignalText(t, collector)
 	assert.Contains(t, text, `cfgms_osquery_queries_total{outcome="failed"} 1`)
@@ -104,23 +111,26 @@ func TestOsqueryQuerySignalsFailed(t *testing.T) {
 	assert.NotContains(t, text, `result="steward_ok"`)
 	assert.Contains(t, text, "cfgms_osquery_query_duration_seconds_count 1")
 
-	// A request rejected before dispatch records nothing further.
-	rec = postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "no_such_catalog_id", Selector: "all"})
-	require.Equal(t, http.StatusBadRequest, rec.Code)
-	rec = postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info"})
-	require.Equal(t, http.StatusBadRequest, rec.Code)
+	// A request that asks no device records nothing further: one that is refused, one
+	// that matches none and one that reads stored facts.
+	refusedWith(t, postFleetQuery(t, server, person, byIDs("passwords", []string{"steward-1"})),
+		http.StatusBadRequest, "INVALID_QUESTION")
+	answered(t, postFleetQuery(t, server, person, byIDs("uptime", []string{"no-such"})))
+	fqStored(t, server, nil, nil)
+	answered(t, postFleetQuery(t, server, person, byIDs("os", []string{"no-such"})))
+	answered(t, postFleetQuery(t, server, person, byIDs("os", []string{"steward-1"})))
 	text = osquerySignalText(t, collector)
 	assert.Contains(t, text, `cfgms_osquery_queries_total{outcome="failed"} 1`)
+	assert.NotContains(t, text, `outcome="ok"`)
 	assert.Contains(t, text, "cfgms_osquery_query_duration_seconds_count 1")
 }
 
 func TestOsqueryQuerySignalsNilCollector(t *testing.T) {
-	disp := &stubOsqueryDispatcher{rows: []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}}}
-	server, _ := osquerySignalsServer(t, disp, false, "steward-1")
+	disp := &stubOsqueryDispatcher{rows: []map[string]string{{"days": "1"}}}
+	server, person, _ := osquerySignalsServer(t, disp, false, "steward-1")
 	require.Nil(t, server.healthCollector)
 
-	rec := postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info", Selector: "all"})
-	require.Equal(t, http.StatusOK, rec.Code, "a nil health collector must not affect the request")
+	answered(t, postFleetQuery(t, server, person, uptimeOfAll()))
 	assert.Len(t, disp.calls, 1)
 }
 
@@ -153,11 +163,10 @@ func TestOsqueryQuerySignalsMatchDoc(t *testing.T) {
 	disp := &partialOsqueryDispatcher{
 		failSteward: "steward-2",
 		failErr:     errors.New("steward not connected to osquery stream"),
-		rows:        []*transportpb.OsqueryRow{{Columns: map[string]string{"hostname": "h"}}},
+		rows:        []map[string]string{{"days": "1"}},
 	}
-	server, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2")
-	rec := postOsqueryQuery(t, server, osqueryQueryRequest{CatalogID: "host_info", Selector: "all"})
-	require.Equal(t, http.StatusOK, rec.Code)
+	server, person, collector := osquerySignalsServer(t, disp, true, "steward-1", "steward-2")
+	answered(t, postFleetQuery(t, server, person, uptimeOfAll()))
 
 	text := osquerySignalText(t, collector)
 	b, err := os.ReadFile(filepath.FromSlash(signalDocPath))

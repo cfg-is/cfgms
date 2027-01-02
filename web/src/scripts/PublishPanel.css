@@ -1,0 +1,123 @@
+/* SPDX-License-Identifier: AGPL-3.0-only */
+/* Copyright 2026 Jordan Ritz */
+
+/* The publish form, on top of the push panel styles. Every rule stays below .publish-panel. */
+
+.publish-panel h2,
+.publish-panel p,
+.publish-panel dl,
+.publish-panel dd,
+.publish-panel ul {
+  margin: 0;
+}
+
+.publish-panel [data-testid='publish-review'],
+.publish-panel [data-testid='publish-result'] {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Fields of a row start on one line, whatever hints they have. */
+.publish-panel .cfg-push-row {
+  align-items: flex-start;
+}
+
+.publish-panel fieldset {
+  border: none;
+  margin: 0;
+  padding: 0;
+  min-width: 0;
+}
+
+.publish-panel .publish-platforms legend {
+  padding: 0;
+  margin-bottom: 4px;
+}
+
+.publish-panel .cfg-push-field select,
+.publish-panel .cfg-push-field textarea {
+  font: inherit;
+  font-size: var(--text-sm);
+  color: var(--text-primary);
+  background: var(--bg-surface);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 6px 8px;
+  width: 220px;
+  min-width: 0;
+}
+
+.publish-panel .cfg-push-field textarea {
+  display: block;
+  resize: vertical;
+}
+
+.publish-panel .cfg-push-field textarea.mono2 {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+.publish-panel .cfg-push-field input.wide,
+.publish-panel .cfg-push-field textarea.wide {
+  width: 340px;
+  max-width: 100%;
+}
+
+/* The script's own description takes the width of two wide fields. */
+.publish-panel .publish-fields > .cfg-push-field > textarea.wide {
+  width: 690px;
+}
+
+.publish-panel .cfg-push-field select,
+.publish-panel .cfg-push-field input {
+  align-self: flex-start;
+}
+
+.publish-panel .publish-check {
+  display: inline-flex;
+  align-items: center;
+  align-self: flex-start;
+  gap: 6px;
+  font-size: var(--text-sm);
+}
+
+.publish-panel .cfg-push-field input[type='checkbox'],
+.publish-panel .publish-check input {
+  width: auto;
+  margin: 0;
+  padding: 0;
+}
+
+/* A check box or button in a parameter row lines up with the inputs, below the labels. */
+.publish-panel .publish-parameter > .publish-check,
+.publish-panel .publish-parameter > button {
+  margin-top: 22px;
+}
+
+.publish-panel .publish-parameter {
+  padding: 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.publish-panel .publish-chosen {
+  align-self: center;
+  overflow-wrap: anywhere;
+}
+
+.publish-panel .publish-facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: 4px 16px;
+  align-items: baseline;
+}
+
+.publish-panel .publish-facts dd {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.publish-panel .publish-facts ul {
+  padding-left: 16px;
+}

@@ -391,6 +391,13 @@ func (ca *CA) ownCertificatePEM() []byte {
 	})
 }
 
+// IsSigningCA reports whether c is a certificate of this CA: it has the public key that
+// verifies the signatures of the certificates that this CA issues.
+func (ca *CA) IsSigningCA(c *x509.Certificate) bool {
+	return ca.initialized && c != nil && c.IsCA &&
+		bytes.Equal(c.RawSubjectPublicKeyInfo, ca.certificate.RawSubjectPublicKeyInfo)
+}
+
 // issuedCertIssuerChainPEM returns the value that belongs in IssuerChainPEM for a
 // certificate this CA signs: the chain from the signed certificate's direct issuer
 // (this CA) up to but not including the ultimate trust root. Empty when this CA is

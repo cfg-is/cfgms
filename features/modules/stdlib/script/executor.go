@@ -308,11 +308,18 @@ func (e *Executor) buildCommand(ctx context.Context, runAs *ExecutionUser) (*exe
 	}
 }
 
-// windowsStagingMu serializes securing a Windows staging base and creating a
-// script or a staging directory (NewStagingDir) in it, and removing an
-// admin-only one: EnsureAdminOnlyDir walks the whole tree below the base, and a
-// concurrent removal would race that walk. A directory shared with the
-// logged-in user is removed without it (sharedDirRemover).
+// windowsStagingMu serializes, within this process, securing a Windows staging
+// base and creating a script or a staging directory (NewStagingDir) in it, and
+// removing an admin-only one. It is not what keeps a removal from failing a
+// stage: other processes (the steward and the script module binary, or test
+// binaries sharing %ProgramData%\cfgms\script-staging) stage and remove in the
+// same admin-only base without it, so a stage never opens another run's entry.
+// The base is checked by itself (security.EnsureAdminOnlyStagingBase), and
+// only the run's own script or directory is checked below it
+// (security.CheckAdminOnlyTree). The lock still keeps this process's own
+// removals out of the full walk EnsureAdminOnlyStagingBase runs while the base
+// is first secured. A directory shared with the logged-in user is removed
+// without it (sharedDirRemover).
 var windowsStagingMu sync.Mutex
 
 // scriptStagingBase returns the directory this executor stages system-context
@@ -349,9 +356,11 @@ func (e *Executor) stageSharedScript(pattern string, runAs *ExecutionUser, mode 
 }
 
 // stageWindowsScript stages the script content. For the system context it
-// secures the staging base with security.EnsureAdminOnlyDir, so only SYSTEM and
-// Administrators can write it, and then stages the content in it; if the base
-// cannot be secured nothing is staged and an error is returned. For a
+// secures the staging base with security.EnsureAdminOnlyStagingBase, so only
+// SYSTEM and Administrators can write it, stages the content in a new file in
+// it and checks that file (security.CheckAdminOnlyTree); if the base cannot be
+// secured nothing is staged, if the file fails its check it is removed, and an
+// error is returned. Other runs' entries in the base are not opened. For a
 // logged_in_user script (runAs set) the content is staged in its own directory
 // of the user staging base, readable by runAs only (stageSharedScript).
 func (e *Executor) stageWindowsScript(pattern string, runAs *ExecutionUser) (string, func(), error) {
@@ -363,12 +372,16 @@ func (e *Executor) stageWindowsScript(pattern string, runAs *ExecutionUser) (str
 
 	windowsStagingMu.Lock()
 	defer windowsStagingMu.Unlock()
-	if err := security.EnsureAdminOnlyDir(base); err != nil {
+	if err := security.EnsureAdminOnlyStagingBase(base); err != nil {
 		return "", noop, fmt.Errorf("secure script staging directory: %w", err)
 	}
 	path, remove, err := writeTempScript(base, pattern, e.config.Content, 0)
 	if err != nil {
 		return "", noop, err
+	}
+	if err := security.CheckAdminOnlyTree(path); err != nil {
+		remove()
+		return "", noop, fmt.Errorf("secure staged script: %w", err)
 	}
 	cleanup := func() {
 		windowsStagingMu.Lock()

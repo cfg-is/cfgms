@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -154,6 +155,10 @@ type ScriptNode struct {
 	// paramBindings reads the admin DNA bindings of a library script's parameters in
 	// a tenant. Nil means no bindings.
 	paramBindings ParamBindingLookup
+	// operatorManifests builds the signed WebAuthn roster manifest a steward
+	// verifies a person's WebAuthn run signature against. Nil means a WebAuthn run
+	// signature is not recorded on the entries (a locked target then gets nothing).
+	operatorManifests OperatorManifestLookup
 	// runOrigin is the origin of the run (its run record, Epic #6900), set by the
 	// engine through the step executor. Every entry the step queues records it, so the
 	// dispatcher and the relay check it is still live.
@@ -188,6 +193,10 @@ type runStepOrigin struct {
 // bindings; an error refuses the step, since resolving against a partial binding
 // set could hand a device the wrong value.
 type ParamBindingLookup func(ctx context.Context, tenantID, scriptID string) (map[string]string, error)
+
+// OperatorManifestLookup builds the signed WebAuthn roster manifest (JSON) the
+// steward stewardID verifies an operator's WebAuthn assertion against.
+type OperatorManifestLookup func(ctx context.Context, stewardID string) (string, error)
 
 // NewScriptNode creates a new script execution node
 func NewScriptNode(id, name string, config *ScriptStepConfig, repository script.ScriptRepository, monitor *script.ExecutionMonitor) *ScriptNode {
@@ -235,7 +244,8 @@ func (n *ScriptNode) resolveDeviceIDs(ctx context.Context) ([]string, error) {
 }
 
 // searchDevices runs the fleet query for the configured targets, scoped to
-// n.tenantID, and returns the matching devices.
+// n.tenantID, and returns the matching devices a script can still reach: a
+// deregistered or revoked one is never a target (fleet.Reachable).
 func (n *ScriptNode) searchDevices(ctx context.Context) ([]fleet.StewardResult, error) {
 	switch {
 	case len(n.config.Devices) > 0:
@@ -246,7 +256,7 @@ func (n *ScriptNode) searchDevices(ctx context.Context) ([]fleet.StewardResult, 
 		if err != nil {
 			return nil, fmt.Errorf("fleet query failed: %w", err)
 		}
-		return results, nil
+		return fleet.OnlyReachable(results), nil
 
 	case n.config.DeviceFilter != nil:
 		if err := n.requireTenantAndFleet(); err != nil {
@@ -261,11 +271,12 @@ func (n *ScriptNode) searchDevices(ctx context.Context) ([]fleet.StewardResult, 
 			return nil, fmt.Errorf("device_filter tenant_id %q does not match the execution's authenticated tenant", filter.TenantID)
 		}
 		filter.TenantID = n.tenantID
-		results, err := n.fleetQuery.Search(ctx, filter)
+		selection, err := n.fleetQuery.Resolve(ctx, filter)
 		if err != nil {
 			return nil, fmt.Errorf("fleet query failed: %w", err)
 		}
-		return results, nil
+		reportUndecidedDevices(ctx, n.Name, selection.Undecided)
+		return fleet.OnlyReachable(selection.Stewards), nil
 
 	default:
 		return nil, fmt.Errorf("no devices or device_filter configured; refusing to execute with no resolvable target")
@@ -298,8 +309,22 @@ func (n *ScriptNode) SetTenantID(tenantID string) {
 	n.tenantID = tenantID
 }
 
-// Execute implements workflow.Node interface
+// Execute implements workflow.Node interface. When the targets left out devices whose
+// stored DNA or tags cannot be read, the output data lists them (outputUndecidedDevices).
 func (n *ScriptNode) Execute(ctx context.Context, input workflow.NodeInput) (workflow.NodeOutput, error) {
+	var undecided []string
+	output, err := n.execute(context.WithValue(ctx, undecidedCollectorKey{}, &undecided), input)
+	if len(undecided) > 0 {
+		if output.Data == nil {
+			output.Data = make(map[string]interface{}, 1)
+		}
+		output.Data[outputUndecidedDevices] = undecided
+	}
+	return output, err
+}
+
+// execute runs the step in the form its configuration asks for.
+func (n *ScriptNode) execute(ctx context.Context, input workflow.NodeInput) (workflow.NodeOutput, error) {
 	if n.restricted != nil {
 		return n.executeRestricted(ctx, input)
 	}
@@ -423,7 +448,9 @@ func (n *ScriptNode) queueStep(deviceID string, qe *script.QueuedExecution) erro
 // admin binding, then the parameter's own dna_path (both read from the device's
 // DNA attributes), then its default. A step naming no library script carries its
 // literals unchanged. A parameter that is required and has no value from any
-// source, or a failed binding lookup, is an error: the caller queues nothing.
+// source, a failed binding lookup, or a parameter whose value depends on DNA or tags
+// of a device that cannot be read (script.ResolveDeviceParams), is an error: the
+// caller queues nothing.
 // Values are never logged.
 func (n *ScriptNode) resolveDeviceParams(ctx context.Context, vs *script.VersionedScript, devices []fleet.StewardResult) (map[string]map[string]string, error) {
 	var meta *script.ScriptMetadata
@@ -436,7 +463,8 @@ func (n *ScriptNode) resolveDeviceParams(ctx context.Context, vs *script.Version
 	}
 	out := make(map[string]map[string]string, len(devices))
 	for _, d := range devices {
-		resolved, err := script.ResolveParams(meta, bindings, n.config.Parameters, d.DNAAttributes)
+		resolved, err := script.ResolveDeviceParams(meta, bindings, n.config.Parameters,
+			script.DeviceDNA{Attributes: d.DNAAttributes, Unread: d.DNAUnread, TagsUnread: d.TagsUnread})
 		if err != nil {
 			return nil, fmt.Errorf("device %q: %w; nothing was queued", d.ID, err)
 		}
@@ -933,8 +961,9 @@ func deviceInRunTenant(runTenant, deviceTenantID string) bool {
 
 // resolveRestrictedDevices resolves the step's targets through the fleet query
 // and verifies every returned device against the run tenant. A device outside it,
-// a filter that names a tenant subtree, or an explicit device the fleet does not
-// return for the run tenant refuses the whole step; nothing is silently dropped.
+// a filter that names a tenant subtree, or an explicit device that is not one of the
+// run tenant's reachable devices (searchDevices) refuses the whole step; no named
+// device is silently dropped.
 func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]fleet.StewardResult, error) {
 	if f := n.config.DeviceFilter; f != nil && (f.TenantSubtree != "" || len(f.TenantSubtreeIDs) > 0) {
 		return nil, fmt.Errorf("device_filter selects a tenant subtree; a restricted script step runs only in the run tenant")
@@ -947,7 +976,7 @@ func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]fleet.Stew
 	found := make(map[string]bool, len(results))
 	for _, r := range results {
 		if !deviceInRunTenant(n.tenantID, r.TenantID) {
-			return nil, fmt.Errorf("device %q is not in the run tenant; refusing the whole step", r.ID)
+			return nil, errors.New("a device that the targets match is not in the run tenant; refusing the whole step")
 		}
 		if !found[r.ID] {
 			found[r.ID] = true
@@ -956,7 +985,7 @@ func (n *ScriptNode) resolveRestrictedDevices(ctx context.Context) ([]fleet.Stew
 	}
 	for _, requested := range n.config.Devices {
 		if !found[requested] {
-			return nil, fmt.Errorf("device %q is not in the run tenant; refusing the whole step", requested)
+			return nil, fmt.Errorf("device %q is not a device of the run tenant, or is deregistered or revoked; refusing the whole step", requested)
 		}
 	}
 	return devices, nil
@@ -1353,15 +1382,16 @@ func (n *ScriptNode) SetResultWaitTimeout(d time.Duration) {
 
 // ScriptStepExecutor executes script workflow steps
 type ScriptStepExecutor struct {
-	runs             *controllerrun.Manager
-	paramBindings    ParamBindingLookup
-	repository       script.ScriptRepository
-	monitor          *script.ExecutionMonitor
-	fleetQuery       fleet.FleetQuery
-	executionQueue   *script.ExecutionQueue
-	executionTracker script.ExecutionTracker
-	approver         workflow.ScriptApprover
-	resultWait       time.Duration
+	runs              *controllerrun.Manager
+	paramBindings     ParamBindingLookup
+	operatorManifests OperatorManifestLookup
+	repository        script.ScriptRepository
+	monitor           *script.ExecutionMonitor
+	fleetQuery        fleet.FleetQuery
+	executionQueue    *script.ExecutionQueue
+	executionTracker  script.ExecutionTracker
+	approver          workflow.ScriptApprover
+	resultWait        time.Duration
 }
 
 // NewScriptStepExecutor creates a new script step executor
@@ -1419,6 +1449,7 @@ func (e *ScriptStepExecutor) ExecuteStep(ctx context.Context, step workflow.Step
 	// Create script node
 	node := NewScriptNode(step.Name, step.Name, config, e.repository, e.monitor)
 	node.SetParamBindingLookup(e.paramBindings)
+	node.operatorManifests = e.operatorManifests
 	node.SetFleetQuery(e.fleetQuery)
 	node.SetTenantID(tenantID)
 	node.SetExecutionQueue(e.executionQueue)
@@ -1466,6 +1497,12 @@ func (e *ScriptStepExecutor) ExecuteStep(ctx context.Context, step workflow.Step
 // created script nodes.
 func (e *ScriptStepExecutor) SetParamBindingLookup(l ParamBindingLookup) {
 	e.paramBindings = l
+}
+
+// SetOperatorManifestLookup sets how a run step builds the WebAuthn roster
+// manifest each target steward verifies a person's WebAuthn run signature against.
+func (e *ScriptStepExecutor) SetOperatorManifestLookup(l OperatorManifestLookup) {
+	e.operatorManifests = l
 }
 
 // SetRunManager sets the run manager a run step records its run in; without one a

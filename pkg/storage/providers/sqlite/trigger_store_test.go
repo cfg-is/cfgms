@@ -310,7 +310,7 @@ func TestSQLiteTriggerStore_StoreTriggerUpdatedAtAdvances(t *testing.T) {
 	read, err := store.GetTrigger(ctx, "adv-1")
 	require.NoError(t, err)
 	future := time.Now().UTC().Add(time.Hour)
-	ok, err := store.UpdateTriggerState(ctx, "adv-1", read.UpdatedAt, read.Status, read.ConfigPayload, future)
+	ok, err := store.UpdateTriggerState(ctx, "adv-1", business.TriggerVersion{UpdatedAt: read.UpdatedAt}, read.Status, read.ConfigPayload, future)
 	require.NoError(t, err)
 	require.True(t, ok)
 
@@ -381,7 +381,7 @@ func TestSQLiteTriggerStore_UpdateTriggerState(t *testing.T) {
 	read, err := store.GetTrigger(ctx, "cas-1")
 	require.NoError(t, err)
 
-	ok, err := store.UpdateTriggerState(ctx, "cas-1", read.UpdatedAt, "inactive", []byte(`{"v":2}`), time.Time{})
+	ok, err := store.UpdateTriggerState(ctx, "cas-1", business.TriggerVersion{UpdatedAt: read.UpdatedAt}, "inactive", []byte(`{"v":2}`), time.Time{})
 	require.NoError(t, err)
 	require.True(t, ok)
 	got, err := store.GetTrigger(ctx, "cas-1")
@@ -392,16 +392,19 @@ func TestSQLiteTriggerStore_UpdateTriggerState(t *testing.T) {
 	assert.Equal(t, read.BearerTokenRef, got.BearerTokenRef)
 	assert.Equal(t, read.HMACSecretRef, got.HMACSecretRef)
 
+	ok, err = store.UpdateTriggerState(ctx, "cas-1", business.TriggerVersion{UpdatedAt: read.UpdatedAt, ConfigPayload: read.ConfigPayload}, "paused", []byte(`{}`), time.Time{})
+	require.NoError(t, err)
+	assert.False(t, ok, "a payload changed since it was read is not replaced")
 	bumped := read.UpdatedAt.Add(time.Second)
-	ok, err = store.UpdateTriggerState(ctx, "cas-1", got.UpdatedAt, "active", []byte(`{}`), bumped)
+	ok, err = store.UpdateTriggerState(ctx, "cas-1", business.TriggerVersion{UpdatedAt: got.UpdatedAt, ConfigPayload: got.ConfigPayload}, "active", []byte(`{}`), bumped)
 	require.NoError(t, err)
 	require.True(t, ok)
-	ok, err = store.UpdateTriggerState(ctx, "cas-1", read.UpdatedAt, "active", []byte(`{}`), time.Time{})
+	ok, err = store.UpdateTriggerState(ctx, "cas-1", business.TriggerVersion{UpdatedAt: read.UpdatedAt}, "active", []byte(`{}`), time.Time{})
 	require.NoError(t, err)
 	assert.False(t, ok, "a record changed since it was read is not updated")
 
 	require.NoError(t, store.DeleteTrigger(ctx, "cas-1"))
-	ok, err = store.UpdateTriggerState(ctx, "cas-1", bumped, "active", []byte(`{}`), time.Time{})
+	ok, err = store.UpdateTriggerState(ctx, "cas-1", business.TriggerVersion{UpdatedAt: bumped}, "active", []byte(`{}`), time.Time{})
 	require.NoError(t, err)
 	assert.False(t, ok)
 	_, err = store.GetTrigger(ctx, "cas-1")
@@ -467,7 +470,7 @@ func TestSQLiteTriggerStore_StoreTriggerIfUnchangedAfterFutureStamp(t *testing.T
 	read, err := store.GetTrigger(ctx, "cond-2")
 	require.NoError(t, err)
 	future := time.Now().UTC().Add(time.Hour)
-	ok, err := store.UpdateTriggerState(ctx, "cond-2", read.UpdatedAt, read.Status, read.ConfigPayload, future)
+	ok, err := store.UpdateTriggerState(ctx, "cond-2", business.TriggerVersion{UpdatedAt: read.UpdatedAt}, read.Status, read.ConfigPayload, future)
 	require.NoError(t, err)
 	require.True(t, ok)
 
@@ -518,4 +521,85 @@ func TestSQLiteTriggerStore_InsertTriggerIsInsertOnly(t *testing.T) {
 	assert.Error(t, err)
 	_, err = store.InsertTrigger(ctx, &business.TriggerRecord{ID: "ins-2"})
 	assert.Error(t, err)
+}
+
+// TestSQLiteTriggerStore_ClaimScheduleDue: of many claims of one due time at once exactly one is
+// given, a later due time is claimed again, and a delete of the trigger removes the claim.
+func TestSQLiteTriggerStore_ClaimScheduleDue(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("sq-claim", "tenant-a")))
+	due := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	through := due.Add(1500 * time.Microsecond)
+
+	const nodes = 16
+	type answer struct {
+		claimed bool
+		through time.Time
+		err     error
+	}
+	answers := make(chan answer, nodes)
+	for range nodes {
+		go func() {
+			claimed, at, err := store.ClaimScheduleDue(ctx, "sq-claim", due, through)
+			answers <- answer{claimed, at, err}
+		}()
+	}
+	given := 0
+	for range nodes {
+		got := <-answers
+		require.NoError(t, got.err)
+		if got.claimed {
+			given++
+			continue
+		}
+		assert.True(t, through.Equal(got.through), "%s", got.through)
+	}
+	assert.Equal(t, 1, given)
+
+	claimed, at, err := store.ClaimScheduleDue(ctx, "sq-claim", through, through.Add(time.Hour))
+	require.NoError(t, err)
+	assert.False(t, claimed, "a claim through a due time covers it")
+	assert.True(t, through.Equal(at))
+	claimed, _, err = store.ClaimScheduleDue(ctx, "sq-claim", due.Add(24*time.Hour), due.Add(25*time.Hour))
+	require.NoError(t, err)
+	assert.True(t, claimed)
+
+	require.NoError(t, store.DeleteTrigger(ctx, "sq-claim"))
+	claimed, at, err = store.ClaimScheduleDue(ctx, "sq-claim", due, through)
+	require.NoError(t, err)
+	assert.False(t, claimed, "a deleted trigger gets no claim")
+	assert.True(t, through.Equal(at), "%s: no due time is left", at)
+	require.ErrorIs(t, store.DeleteTrigger(ctx, "sq-claim"), business.ErrTriggerNotFound)
+	require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("sq-claim", "tenant-a")))
+	claimed, _, err = store.ClaimScheduleDue(ctx, "sq-claim", due, through)
+	require.NoError(t, err)
+	assert.True(t, claimed, "the claim went with the trigger")
+
+	_, _, err = store.ClaimScheduleDue(ctx, "", due, through)
+	require.Error(t, err)
+}
+
+// TestSQLiteTriggerStore_ADeleteLeavesNoClaim: whichever of a claim and a delete at the same
+// time comes first, no claim is left: a new trigger with that ID can claim the same due time.
+func TestSQLiteTriggerStore_ADeleteLeavesNoClaim(t *testing.T) {
+	store := newTestTriggerStore(t)
+	ctx := context.Background()
+	due := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
+	for range 25 {
+		require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("sq-gone", "tenant-a")))
+		claimErr := make(chan error, 1)
+		go func() {
+			_, _, err := store.ClaimScheduleDue(ctx, "sq-gone", due, due)
+			claimErr <- err
+		}()
+		require.NoError(t, store.DeleteTrigger(ctx, "sq-gone"))
+		require.NoError(t, <-claimErr)
+
+		require.NoError(t, store.StoreTrigger(ctx, testTriggerRecord("sq-gone", "tenant-a")))
+		claimed, _, err := store.ClaimScheduleDue(ctx, "sq-gone", due, due)
+		require.NoError(t, err)
+		require.True(t, claimed)
+		require.NoError(t, store.DeleteTrigger(ctx, "sq-gone"))
+	}
 }

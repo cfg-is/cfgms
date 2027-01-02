@@ -6,7 +6,7 @@
  * permission expansion, create, edit, and delete.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { MemoryRouter } from 'react-router'
 import { AuthProvider } from '../auth/AuthContext.tsx'
 import RolesView from './RolesView.tsx'
@@ -513,6 +513,58 @@ describe('RolesView — edit role', () => {
     // A browser-supplied tenant would be a cross-tenant write vector: the edit
     // body carries none, and the server preserves the stored attribution.
     expect(puts[1]!.body).not.toHaveProperty('tenant_id')
+  })
+
+  it('[REQUIRED TEST] shows a stored permission the controller does not list, and unticking it leaves it out of the update', async () => {
+    const puts: RecordedRequest[] = []
+    fetchMock.mockImplementation((url: RequestInfo | URL, init?: RequestInit) => {
+      const u = String(url)
+      if (init?.method === 'PUT') {
+        puts.push(recordRequest(url, init))
+        return Promise.resolve(new Response(JSON.stringify({ data: makeRole() }), { status: 200 }))
+      }
+      if (u.includes('/rbac/permissions')) {
+        return Promise.resolve(makePermissionsResponse([makePermission({ id: 'steward.read', name: 'Read Stewards' })]))
+      }
+      return Promise.resolve(makeRolesResponse([makeRole({ permissions: ['steward.read', 'steward-read'] })]))
+    })
+    renderRolesView()
+    await waitFor(() => expect(screen.getByTestId('roles-table')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('role-row'))
+    fireEvent.click(screen.getByTestId('role-edit-btn'))
+
+    const row = await screen.findByTestId('unlisted-permission')
+    expect(row).toHaveTextContent('steward-read')
+    const box = within(row).getByRole('checkbox')
+    expect(box).toBeChecked()
+    fireEvent.click(box)
+    fillJustification()
+    fireEvent.click(screen.getByTestId('role-update-btn'))
+
+    await waitFor(() => expect(puts).toHaveLength(1))
+    expect(puts[0]!.body).toMatchObject({ permissions: ['steward.read'] })
+  })
+
+  it('shows the stored permissions as unlisted when the controller lists none', async () => {
+    setupRolesFetch([makeRole()], [])
+    renderRolesView()
+    await waitFor(() => expect(screen.getByTestId('roles-table')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('role-row'))
+    fireEvent.click(screen.getByTestId('role-edit-btn'))
+    expect(await screen.findAllByTestId('unlisted-permission')).toHaveLength(2)
+  })
+
+  it('calls no permission unlisted when the permission list cannot be read', async () => {
+    fetchMock.mockImplementation((url: RequestInfo | URL) =>
+      Promise.resolve(String(url).includes('/rbac/permissions')
+        ? new Response('{}', { status: 500 })
+        : makeRolesResponse([makeRole()])))
+    renderRolesView()
+    await waitFor(() => expect(screen.getByTestId('roles-table')).toBeInTheDocument())
+    fireEvent.click(screen.getByTestId('role-row'))
+    fireEvent.click(screen.getByTestId('role-edit-btn'))
+    expect(await screen.findByText('No permissions available')).toBeInTheDocument()
+    expect(screen.queryByTestId('unlisted-permission')).not.toBeInTheDocument()
   })
 
   it('blocks the update and issues no request when the justification is too short', async () => {

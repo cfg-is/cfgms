@@ -5,6 +5,7 @@ package api
 import (
 	"context"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,24 +40,12 @@ func (s *Server) handleListAuditEntries(w http.ResponseWriter, r *http.Request) 
 
 	requestedLimit := 50
 
-	filter := &business.AuditFilter{}
-
-	if since := r.URL.Query().Get("since"); since != "" {
-		if t, err := time.Parse(time.RFC3339, since); err == nil {
-			if filter.TimeRange == nil {
-				filter.TimeRange = &business.TimeRange{}
-			}
-			filter.TimeRange.Start = &t
-		}
+	timeRange, refusal := auditTimeRange(r.URL.RawQuery)
+	if refusal != "" {
+		s.writeErrorResponse(w, http.StatusBadRequest, refusal, "VALIDATION_ERROR")
+		return
 	}
-	if until := r.URL.Query().Get("until"); until != "" {
-		if t, err := time.Parse(time.RFC3339, until); err == nil {
-			if filter.TimeRange == nil {
-				filter.TimeRange = &business.TimeRange{}
-			}
-			filter.TimeRange.End = &t
-		}
-	}
+	filter := &business.AuditFilter{TimeRange: timeRange}
 
 	if limitStr := r.URL.Query().Get("limit"); limitStr != "" {
 		if l, err := strconv.Atoi(limitStr); err == nil {
@@ -140,6 +129,44 @@ func (s *Server) handleListAuditEntries(w http.ResponseWriter, r *http.Request) 
 		Entries: entries,
 		HasMore: hasMore,
 	})
+}
+
+// auditTimeRangeExample is the format example named in every refusal of a since or until value.
+const auditTimeRangeExample = "RFC 3339 timestamp (e.g. 2026-01-01T00:00:00Z)"
+
+// auditTimeRange reads the optional since and until bounds from the raw query. An
+// absent or empty value is no bound. Any other value must be given once and parse
+// as RFC 3339; otherwise the refusal message is returned, so the request is refused
+// instead of answered with entries outside the period asked for. The raw query is
+// parsed here, not through r.URL.Query(), because that drops a malformed pair (a
+// bad escape or a semicolon) silently and a dropped since or until reads as no
+// bound. Unlike markerTimeRange (handlers_markers.go) it refuses repeated values
+// and does not compare the two bounds.
+func auditTimeRange(rawQuery string) (*business.TimeRange, string) {
+	q, err := url.ParseQuery(rawQuery)
+	if err != nil {
+		return nil, "malformed query string: since and until must each be a single " + auditTimeRangeExample
+	}
+	var tr *business.TimeRange
+	for _, p := range []string{"since", "until"} {
+		values := q[p]
+		if len(values) == 0 || (len(values) == 1 && values[0] == "") {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, values[0])
+		if err != nil || len(values) > 1 {
+			return nil, p + " must be a single " + auditTimeRangeExample
+		}
+		if tr == nil {
+			tr = &business.TimeRange{}
+		}
+		if p == "since" {
+			tr.Start = &t
+		} else {
+			tr.End = &t
+		}
+	}
+	return tr, ""
 }
 
 // filterAuditByModule applies the post-query module prefix filter and never

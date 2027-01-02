@@ -339,7 +339,7 @@ func TestComposite_OsqueryQuery_NilHandler(t *testing.T) {
 func TestComposite_OsqueryQuery_WithHandler(t *testing.T) {
 	cp := newRecordingHandler()
 	logger := logging.NewNoopLogger()
-	osqueryHandler := stewardosquery.NewOsqueryHandler(logger, "/dev/null")
+	osqueryHandler := stewardosquery.NewOsqueryHandler(logger)
 	composite := newCompositeTransportServer(cp, logger)
 	composite.SetOsqueryHandler(osqueryHandler)
 

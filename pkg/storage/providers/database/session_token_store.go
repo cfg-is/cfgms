@@ -7,13 +7,15 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"sort"
 	"sync/atomic"
 	"time"
 
-	_ "github.com/lib/pq"
+	"github.com/lib/pq"
 
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/session"
+	"github.com/cfgis/cfgms/pkg/storage/providers/internal/sqlstore"
 )
 
 // DatabaseSessionTokenStore implements pkg/session.Store using PostgreSQL.
@@ -31,10 +33,23 @@ type DatabaseSessionTokenStore struct {
 	// proofPurgeInterval is the minimum gap between two purges (a test may shorten it).
 	lastProofPurge     atomic.Int64
 	proofPurgeInterval time.Duration
+
+	// lastSessionPurge is the unix time of this node's last purge of rows past their
+	// absolute expiry; sessionPurgeInterval is the minimum gap between two such purges and
+	// sessionPurgeBatch the most rows one purge removes (a test may lower both).
+	lastSessionPurge     atomic.Int64
+	sessionPurgeInterval time.Duration
+	sessionPurgeBatch    int
 }
 
-// defaultProofPurgeInterval bounds how often ReserveProofID sweeps expired proof IDs.
-const defaultProofPurgeInterval = 30 * time.Second
+const (
+	// defaultProofPurgeInterval bounds how often ReserveProofID sweeps expired proof IDs.
+	defaultProofPurgeInterval = 30 * time.Second
+	// defaultSessionPurgeInterval bounds how often Set and Rotate sweep rows past their
+	// absolute expiry, and defaultSessionPurgeBatch how many rows one sweep removes.
+	defaultSessionPurgeInterval = 30 * time.Second
+	defaultSessionPurgeBatch    = 1000
+)
 
 // Compile-time assertions.
 var (
@@ -53,7 +68,12 @@ type graceStamperDB interface {
 // config may contain the standard connection-pool keys used by the rest of this package:
 // "max_open_connections", "max_idle_connections", "connection_max_lifetime_minutes".
 func NewDatabaseSessionTokenStore(db *sql.DB, config map[string]interface{}) (*DatabaseSessionTokenStore, error) {
-	store := &DatabaseSessionTokenStore{db: db, proofPurgeInterval: defaultProofPurgeInterval}
+	store := &DatabaseSessionTokenStore{
+		db:                   db,
+		proofPurgeInterval:   defaultProofPurgeInterval,
+		sessionPurgeInterval: defaultSessionPurgeInterval,
+		sessionPurgeBatch:    defaultSessionPurgeBatch,
+	}
 	if err := store.initializeSchema(); err != nil {
 		return nil, fmt.Errorf("database: failed to initialise session token store schema: %w", err)
 	}
@@ -92,9 +112,14 @@ func (s *DatabaseSessionTokenStore) Close() error {
 // Set creates the Session under the given token hash (SHA-256 hex); it is used only
 // when a session is first issued. The raw token is never passed to this method;
 // session.Manager always passes the pre-hashed value. Writes to an existing session
-// must use Update so they cannot resurrect a revoked session.
+// must use Update so they cannot resurrect a revoked session. A successful Set may
+// purge rows past their absolute expiry (see purgeExpiredSessions).
 func (s *DatabaseSessionTokenStore) Set(ctx context.Context, tokenHash string, sess *session.Session) error {
-	return s.write(ctx, tokenHash, sess, false)
+	if err := s.write(ctx, tokenHash, sess, false); err != nil {
+		return err
+	}
+	s.maybePurgeExpiredSessions(ctx)
+	return nil
 }
 
 // Update writes to an existing session (activity sync, token rotation, elevation).
@@ -142,6 +167,7 @@ func (s *DatabaseSessionTokenStore) write(ctx context.Context, tokenHash string,
 // transaction-scoped advisory lock for the session ID, so it is serialized with a
 // concurrent Delete across all nodes; the guarded UPDATE of prevHash then matches only
 // while prevHash is the session's current token and the session still has that row.
+// A successful Rotate may purge rows past their absolute expiry after its commit.
 func (s *DatabaseSessionTokenStore) Rotate(ctx context.Context, prevHash, newHash string, sess *session.Session, prevExpiry time.Time) error {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -179,7 +205,11 @@ func (s *DatabaseSessionTokenStore) Rotate(ctx context.Context, prevHash, newHas
 	if err := writeRow(ctx, tx, newHash, sess, false); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	s.maybePurgeExpiredSessions(ctx)
+	return nil
 }
 
 // writeRow upserts one token-hash row inside tx. When requireLive is set the insert is
@@ -538,16 +568,9 @@ func (s *DatabaseSessionTokenStore) ReserveProofID(ctx context.Context, id strin
 	return n == 1, nil
 }
 
-// purgeProofIDs deletes expired proof IDs, at most once per proofPurgeInterval per
-// store: the compare-and-swap on lastProofPurge lets one caller win each interval.
+// purgeProofIDs deletes expired proof IDs, at most once per proofPurgeInterval per store.
 func (s *DatabaseSessionTokenStore) purgeProofIDs(ctx context.Context) {
-	now := time.Now().Unix()
-	last := s.lastProofPurge.Load()
-	interval := s.proofPurgeInterval
-	if interval <= 0 {
-		interval = defaultProofPurgeInterval
-	}
-	if now-last < int64(interval/time.Second) || !s.lastProofPurge.CompareAndSwap(last, now) {
+	if !sqlstore.PurgeDue(&s.lastProofPurge, s.proofPurgeInterval, defaultProofPurgeInterval, time.Now().Unix()) {
 		return
 	}
 	// Best-effort: a failed purge only leaves expired rows for the next one and must
@@ -556,4 +579,126 @@ func (s *DatabaseSessionTokenStore) purgeProofIDs(ctx context.Context) {
 		logging.ForComponent("storage_database").Warn("Failed to purge expired session proof ids",
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
+}
+
+// maybePurgeExpiredSessions runs purgeExpiredSessions at most once per
+// sessionPurgeInterval per store. It is best-effort: a failure is logged and leaves the
+// rows for a later purge, and never changes the result of the Set or Rotate that ran it.
+func (s *DatabaseSessionTokenStore) maybePurgeExpiredSessions(ctx context.Context) {
+	if !sqlstore.PurgeDue(&s.lastSessionPurge, s.sessionPurgeInterval, defaultSessionPurgeInterval, time.Now().Unix()) {
+		return
+	}
+	batch := s.sessionPurgeBatch
+	if batch <= 0 {
+		batch = defaultSessionPurgeBatch
+	}
+	if _, err := s.purgeExpiredSessions(ctx, batch); err != nil {
+		logging.ForComponent("storage_database").Warn("Failed to purge expired session tokens",
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// purgeExpiredSessions removes at most batch rows whose absolute expiry has passed and
+// returns how many it removed. All rows of a session share its absolute expiry, so they
+// all become removable together (a batch may still split them over two purges), and a
+// rotated-away row of a live session stays until then (Update keeps a row's
+// hash_expires_at on conflict, so removing it earlier would let a later Update write
+// that hash again as a current one).
+//
+// session_token_store forces row-level security and rls_delete matches only the tenant
+// in app.current_tenant, so the expired rows are read with no tenant context (rls_read
+// admits every row then) and deleted tenant by tenant, one short transaction each.
+func (s *DatabaseSessionTokenStore) purgeExpiredSessions(ctx context.Context, batch int) (int64, error) {
+	byTenant, err := s.expiredSessionRows(ctx, batch)
+	if err != nil {
+		return 0, err
+	}
+	tenants := make([]string, 0, len(byTenant))
+	for tenantID := range byTenant {
+		tenants = append(tenants, tenantID)
+	}
+	sort.Strings(tenants)
+	var total int64
+	var firstErr error
+	failed := 0
+	for _, tenantID := range tenants {
+		n, err := s.purgeTenantSessionRows(ctx, tenantID, byTenant[tenantID])
+		total += n
+		if err != nil {
+			failed++
+			if firstErr == nil {
+				firstErr = err
+			}
+		}
+	}
+	if firstErr != nil {
+		return total, fmt.Errorf("database: session token purge failed for %d of %d tenants, first: %w",
+			failed, len(tenants), firstErr)
+	}
+	return total, nil
+}
+
+// expiredSessionRows returns the token hashes of at most batch rows past their absolute
+// expiry, oldest first, keyed by tenant ID (an empty tenant ID is a key like any other).
+func (s *DatabaseSessionTokenStore) expiredSessionRows(ctx context.Context, batch int) (map[string][]string, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT token_hash, tenant_id FROM session_token_store
+		WHERE absolute_expires_at < NOW()
+		ORDER BY absolute_expires_at
+		LIMIT $1`, batch)
+	if err != nil {
+		return nil, fmt.Errorf("database: session token purge: select failed: %w", err)
+	}
+	defer func() { _ = rows.Close() }()
+	byTenant := make(map[string][]string)
+	for rows.Next() {
+		var tokenHash, tenantID string
+		if err := rows.Scan(&tokenHash, &tenantID); err != nil {
+			return nil, fmt.Errorf("database: session token purge: scan failed: %w", err)
+		}
+		byTenant[tenantID] = append(byTenant[tenantID], tokenHash)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("database: session token purge: select failed: %w", err)
+	}
+	return byTenant, nil
+}
+
+// purgeTenantSessionRows deletes those of hashes that belong to tenantID and are still
+// past their absolute expiry, in one transaction under that tenant's context. The purge
+// never waits, so it cannot deadlock with anything: a row whose session advisory lock is
+// held (an Update, Rotate or Delete of that session is running, see lockSession) or that
+// another transaction has locked (a second node's purge) is skipped and left for a later
+// purge. Taking the session lock keeps the purge serialized with Update, whose check for
+// a live row runs only after it holds that lock, so an Update cannot re-insert a row the
+// purge removed as a current one.
+func (s *DatabaseSessionTokenStore) purgeTenantSessionRows(ctx context.Context, tenantID string, hashes []string) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("database: session token purge: failed to begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := setTenantLocal(ctx, tx, tenantID); err != nil {
+		return 0, fmt.Errorf("database: session token purge: failed to set tenant context: %w", err)
+	}
+	result, err := tx.ExecContext(ctx, `
+		DELETE FROM session_token_store WHERE token_hash IN (
+			SELECT token_hash FROM session_token_store
+			WHERE tenant_id = $1 AND token_hash = ANY($2)
+			  AND CASE WHEN absolute_expires_at < NOW()
+			           THEN pg_try_advisory_xact_lock(hashtextextended(session_id, 0))
+			           ELSE FALSE END
+			FOR UPDATE SKIP LOCKED)`,
+		tenantID, pq.Array(hashes))
+	if err != nil {
+		return 0, fmt.Errorf("database: session token purge: delete failed: %w", err)
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("database: session token purge: rows affected: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("database: session token purge: commit failed: %w", err)
+	}
+	return n, nil
 }

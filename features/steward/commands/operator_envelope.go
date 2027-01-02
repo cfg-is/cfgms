@@ -38,7 +38,14 @@ import (
 //
 // Every failure wraps ErrUnauthenticatedCommand.
 func (h *Handler) verifyOperatorEnvelope(cmd *cpTypes.Command, content []byte, shell string) error {
-	proof, err := readOperatorProof(cmd)
+	return h.verifyOperatorEnvelopeWith(cmd, content, shell, inlineProofKeys)
+}
+
+// verifyOperatorEnvelopeWith is verifyOperatorEnvelope with the X.509 proof read
+// from the params keys names. A locked library run passes runProofKeys, because on
+// a library command the inline keys carry the publisher's script signature.
+func (h *Handler) verifyOperatorEnvelopeWith(cmd *cpTypes.Command, content []byte, shell string, keys x509ProofKeys) error {
+	proof, err := readOperatorProof(cmd, keys)
 	if err != nil {
 		return err
 	}
@@ -65,6 +72,46 @@ func (h *Handler) verifyOperatorEnvelope(cmd *cpTypes.Command, content []byte, s
 		return err
 	}
 	return h.checkEnvelopeBinding(envelope)
+}
+
+// HasX509OperatorProof reports whether signed is of a type that carries an operator
+// envelope and has an X.509 proof in it, so that HandleCommand checks an operator
+// certificate for revocation. It verifies nothing and changes nothing in signed.
+func HasX509OperatorProof(signed *cpTypes.SignedCommand) bool {
+	keys := inlineProofKeys
+	switch signed.Command.Type {
+	case cpTypes.CommandStewardAction, cpTypes.CommandOpenTerminal:
+	case cpTypes.CommandExecuteScript:
+		if wireParam(signed, "script_id") != "" {
+			keys = runProofKeys
+		}
+	default:
+		return false
+	}
+	return keys.allSet(func(key string) string { return wireParam(signed, key) })
+}
+
+// wireParam returns the string the controller sent for key (restoreRawStringParams), or
+// the param of a command built in process.
+func wireParam(signed *cpTypes.SignedCommand, key string) string {
+	if signed.RawParams != nil {
+		return signed.RawParams[key]
+	}
+	return stringParam(&signed.Command, key)
+}
+
+// PrecheckOrigin applies three checks of HandleCommand that record nothing: the
+// controller's signature, the steward ID and the age of the command. A caller that holds
+// a command before HandleCommand uses it, so that only a command of the controller for
+// this steward is held. Without a verifier no command passes.
+func (h *Handler) PrecheckOrigin(signed *cpTypes.SignedCommand) error {
+	if !h.HasVerifier() {
+		return fmt.Errorf("%w: no verifier is configured", ErrUnauthenticatedCommand)
+	}
+	if err := h.verifyCommandSignature(signed); err != nil {
+		return err
+	}
+	return h.checkAddressAndAge(&signed.Command)
 }
 
 // revocationStateUnknownReason is the Details["reason"] of the status event emitted when an
@@ -98,20 +145,45 @@ type operatorProof struct {
 	webauthnAuthDataB64, webauthnClientDataB64, webauthnSigB64, webauthnCredIDB64, webauthnManifestJSON string
 }
 
-// readOperatorProof extracts the X.509 or WebAuthn proof params; neither present
-// is an unauthenticated command.
-func readOperatorProof(cmd *cpTypes.Command) (*operatorProof, error) {
+// x509ProofKeys names the three params that carry an X.509 operator proof.
+type x509ProofKeys struct {
+	algorithm, value, publicKey string
+}
+
+// allSet reports whether param returns a value for each of the three.
+func (k x509ProofKeys) allSet(param func(key string) string) bool {
+	return param(k.algorithm) != "" && param(k.value) != "" && param(k.publicKey) != ""
+}
+
+// inlineProofKeys carry the X.509 proof of an inline script, a steward action and
+// a terminal.
+var inlineProofKeys = x509ProofKeys{
+	algorithm: "signature_algorithm", value: "signature_value", publicKey: "signature_public_key",
+}
+
+// runProofKeys carry the X.509 proof of a person's run signature on a library
+// script. They are distinct from inlineProofKeys because a library command already
+// carries the publisher's script signature under those keys, so a publisher
+// signature can never stand in for a person's run signature. The WebAuthn keys and
+// targets, nonce and expires_at are shared: a library command never carried them.
+var runProofKeys = x509ProofKeys{
+	algorithm: "run_signature_algorithm", value: "run_signature_value", publicKey: "run_signature_public_key",
+}
+
+// readOperatorProof extracts the X.509 proof (from the params keys names) or the
+// WebAuthn proof; neither present is an unauthenticated command.
+func readOperatorProof(cmd *cpTypes.Command, keys x509ProofKeys) (*operatorProof, error) {
 	p := &operatorProof{
-		sigAlgorithm:          stringParam(cmd, "signature_algorithm"),
-		sigValue:              stringParam(cmd, "signature_value"),
-		sigPublicKey:          stringParam(cmd, "signature_public_key"),
+		sigAlgorithm:          stringParam(cmd, keys.algorithm),
+		sigValue:              stringParam(cmd, keys.value),
+		sigPublicKey:          stringParam(cmd, keys.publicKey),
 		webauthnAuthDataB64:   stringParam(cmd, "webauthn_authenticator_data"),
 		webauthnClientDataB64: stringParam(cmd, "webauthn_client_data_json"),
 		webauthnSigB64:        stringParam(cmd, "webauthn_signature"),
 		webauthnCredIDB64:     stringParam(cmd, "webauthn_credential_id"),
 		webauthnManifestJSON:  stringParam(cmd, "webauthn_manifest"),
 	}
-	p.hasSig = hasX509Proof(cmd)
+	p.hasSig = hasX509ProofKeys(cmd, keys)
 	if !p.hasSig && !hasWebAuthnProof(cmd) {
 		return nil, ErrUnauthenticatedCommand
 	}
@@ -123,6 +195,7 @@ var operatorProofParamKeys = [...]string{
 	"webauthn_authenticator_data", "webauthn_client_data_json", "webauthn_signature",
 	"webauthn_credential_id", "webauthn_manifest",
 	"signature_algorithm", "signature_value", "signature_public_key",
+	"run_signature_algorithm", "run_signature_value", "run_signature_public_key",
 	"nonce", "expires_at",
 }
 
@@ -134,16 +207,23 @@ var operatorProofParamKeys = [...]string{
 // signature is computed over; both call sites run this after that check. A command
 // built in process has no RawParams and is left unchanged.
 func restoreOperatorProofParams(signed *cpTypes.SignedCommand) {
+	restoreRawStringParams(signed, operatorProofParamKeys[:])
+}
+
+// restoreRawStringParams sets each of keys that the controller sent in
+// signed.Command.Params to its undecoded wire string from signed.RawParams. A
+// command without RawParams is left unchanged.
+func restoreRawStringParams(signed *cpTypes.SignedCommand, keys []string) {
 	if signed.RawParams == nil {
 		return
 	}
-	for _, key := range operatorProofParamKeys {
+	for _, key := range keys {
 		raw, sent := signed.RawParams[key]
 		if !sent {
 			continue
 		}
 		if signed.Command.Params == nil {
-			signed.Command.Params = make(map[string]interface{}, len(operatorProofParamKeys))
+			signed.Command.Params = make(map[string]interface{}, len(keys))
 		}
 		signed.Command.Params[key] = raw
 	}

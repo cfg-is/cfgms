@@ -89,7 +89,9 @@ type restrictedState struct {
 	timer  *time.Timer
 
 	// started and deadline are the run's wall-time window: deadline is absolute, so a
-	// child run of the grant-bound run is bound by it after the run's timer stopped.
+	// nested run that inherits the binding is bound by it after the run's timer
+	// stopped. With the controller's ComposedWorkflowCheck a grant-bound run calls no
+	// other workflow, so only an engine without that check starts one.
 	started  time.Time
 	deadline time.Time
 

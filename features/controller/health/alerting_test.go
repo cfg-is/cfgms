@@ -431,3 +431,62 @@ func TestDefaultThresholds(t *testing.T) {
 		assert.Greater(t, threshold.Duration, time.Duration(0), "Threshold duration should be positive")
 	}
 }
+
+// TestAlertManager_MemoryUnavailableNotEvaluated checks that a memory_percent
+// threshold is not evaluated when host memory statistics could not be read:
+// the reported 0 is not a measurement, so a "<" threshold it would breach must
+// raise no alert. With memory available the same threshold does evaluate.
+func TestAlertManager_MemoryUnavailableNotEvaluated(t *testing.T) {
+	threshold := health.Threshold{
+		MetricName: "memory_percent",
+		Value:      50,
+		Operator:   "<",
+		Severity:   health.SeverityCritical,
+		Duration:   0, // alert on the first breaching evaluation
+	}
+
+	t.Run("unavailable", func(t *testing.T) {
+		manager := health.NewAlertManager([]health.Threshold{threshold}, health.SMTPConfig{})
+		require.NoError(t, manager.Start(context.Background()))
+		defer func() {
+			_ = manager.Stop()
+		}()
+
+		metrics := &health.ControllerMetrics{
+			Timestamp: time.Now(),
+			System: &health.SystemMetrics{
+				CPUPercent:        10,
+				MemoryUnavailable: true,
+				CollectedAt:       time.Now(),
+			},
+		}
+		require.NoError(t, manager.EvaluateMetrics(metrics))
+		require.NoError(t, manager.EvaluateMetrics(metrics))
+
+		assert.Empty(t, manager.GetActiveAlerts(), "unavailable memory must not breach a memory_percent threshold")
+		assert.Empty(t, manager.GetAlertHistory(time.Now().Add(-time.Hour), time.Now().Add(time.Hour)))
+	})
+
+	t.Run("available", func(t *testing.T) {
+		manager := health.NewAlertManager([]health.Threshold{threshold}, health.SMTPConfig{})
+		require.NoError(t, manager.Start(context.Background()))
+		defer func() {
+			_ = manager.Stop()
+		}()
+
+		metrics := &health.ControllerMetrics{
+			Timestamp: time.Now(),
+			System: &health.SystemMetrics{
+				CPUPercent:    10,
+				MemoryPercent: 20,
+				CollectedAt:   time.Now(),
+			},
+		}
+		require.NoError(t, manager.EvaluateMetrics(metrics))
+
+		alerts := manager.GetActiveAlerts()
+		require.Len(t, alerts, 1, "a measured memory_percent below the threshold must alert")
+		assert.Equal(t, "memory_percent", alerts[0].MetricName)
+		assert.InDelta(t, 20, alerts[0].CurrentValue, 0.001)
+	})
+}

@@ -222,6 +222,60 @@ describe('Login screen states (mockup: docs/design/mockups/login.html)', () => {
   })
 })
 
+describe('Login screen while the controller pauses changes', () => {
+  const pausedText =
+    'The controller cannot check sessions or accept sign-ins at the moment. If you were signed in, you may still be. Reload this page or try again in a moment.'
+
+  /** Answers 503 CHANGES_PAUSED on the one endpoint; the others work, without a session. */
+  function pauseEndpoint(path: string) {
+    vi.stubGlobal('navigator', {
+      credentials: { get: vi.fn().mockResolvedValue(makePublicKeyCredential()) },
+    })
+    mockPasskeyEndpoints(200)
+    const answerOthers = fetchMock.getMockImplementation()!
+    fetchMock.mockImplementation((input, init) => {
+      const url = String(input)
+      if (url.endsWith(path)) {
+        return Promise.resolve(jsonResponse(503, { error: { code: 'CHANGES_PAUSED' } }))
+      }
+      if (url.endsWith('/api/v1/web/session')) return Promise.resolve(jsonResponse(401))
+      return answerOthers(input, init)
+    })
+  }
+
+  async function expectPausedNotice() {
+    await waitFor(() => expect(screen.getByRole('alert')).toHaveTextContent(pausedText))
+    expect(screen.getByRole('textbox', { name: /username/i })).not.toHaveClass('is-invalid')
+    expect(screen.queryByText(/no passkey matched/i)).not.toBeInTheDocument()
+    expect(screen.queryByText(/session expired/i)).not.toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /sign in with a passkey/i })).toBeInTheDocument()
+  }
+
+  it('page reload: says that the session could not be checked', async () => {
+    pauseEndpoint('/api/v1/web/session')
+    renderLogin()
+    await expectPausedNotice()
+  })
+
+  it.each(['begin', 'finish'])('sign-in refused at %s: does not blame the passkey', async (step) => {
+    pauseEndpoint(`/api/v1/web/passkey/login/${step}`)
+    renderLogin()
+    fireEvent.click(screen.getByRole('button', { name: /sign in with a passkey/i }))
+    await expectPausedNotice()
+  })
+
+  it('the notice goes away when the next sign-in is answered otherwise', async () => {
+    pauseEndpoint('/api/v1/web/passkey/login/finish')
+    renderLogin()
+    fireEvent.click(screen.getByRole('button', { name: /sign in with a passkey/i }))
+    await expectPausedNotice()
+    mockPasskeyEndpoints(400)
+    fireEvent.click(screen.getByRole('button', { name: /sign in with a passkey/i }))
+    await waitFor(() => expect(screen.getByText(/no passkey matched/i)).toBeInTheDocument())
+    expect(screen.queryByText(pausedText)).not.toBeInTheDocument()
+  })
+})
+
 describe('Remember Username (UI preference — not auth data)', () => {
   it('remembers the username in localStorage when checkbox is checked', async () => {
     vi.stubGlobal('navigator', {

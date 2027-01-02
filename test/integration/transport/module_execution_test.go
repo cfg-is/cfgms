@@ -93,7 +93,7 @@ func (s *ModuleExecutionTestSuite) SetupSuite() {
 func (s *ModuleExecutionTestSuite) SetupTest() {
 	// Restart steward between tests to ensure clean state
 	s.T().Log("Restarting steward for clean test state...")
-	restartCmd := exec.Command("docker", "restart", "steward-standalone")
+	restartCmd := exec.Command("docker", "restart", "-t", "10", "steward-standalone")
 	if output, err := restartCmd.CombinedOutput(); err != nil {
 		s.T().Logf("Warning: Failed to restart steward: %v (output: %s)", err, output)
 	}

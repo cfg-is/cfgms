@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/cfgis/cfgms/features/controller/health"
+	"github.com/cfgis/cfgms/features/controller/service"
 	controlplaneTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	"github.com/cfgis/cfgms/pkg/logging"
 	"github.com/cfgis/cfgms/pkg/storage/interfaces/business"
@@ -44,7 +45,8 @@ var convergenceObservers sync.Map // *Server -> *convergenceObserver
 // The pushed version string does not round-trip to the steward (the steward
 // reports its own config service version), but the command id does: a push
 // delivery row is a sync_config command record with id <pushID>-<stewardID>, and
-// the steward's completion event carries that id.
+// the steward's completion event carries that id, or the id of a repeat of it
+// (service.DeliveryRow).
 type convergenceObserver struct {
 	logger logging.Logger
 	// store resolves the command store at observe time; it returns nil when the
@@ -77,18 +79,21 @@ func registerConvergenceSignals(s *Server) error {
 		return err
 	}
 	convergenceObservers.Store(s, &convergenceObserver{
-		logger: s.logger,
-		store: func() business.CommandStore {
-			if s.storageManager == nil {
-				return nil
-			}
-			return s.storageManager.GetCommandStore()
-		},
+		logger:  s.logger,
+		store:   s.commandStoreOrNil,
 		now:     time.Now,
 		seconds: seconds,
 		failed:  failed,
 	})
 	return nil
+}
+
+// commandStoreOrNil is the command store, or nil in a deployment that has none.
+func (s *Server) commandStoreOrNil() business.CommandStore {
+	if s.storageManager == nil {
+		return nil
+	}
+	return s.storageManager.GetCommandStore()
 }
 
 // observeConvergence hands a command completion or failure event to the
@@ -104,7 +109,9 @@ func (s *Server) observeConvergence(ctx context.Context, event *controlplaneType
 // records carrying a push_id (push delivery rows) are measured; any other or
 // unknown command id is ignored. The row is marked terminal first and recorded
 // only if that is the transition out of a non-terminal status, so a duplicate
-// event or an outbox redelivery, including after a restart, records nothing.
+// event or an outbox redelivery, including after a restart, records nothing. The one
+// exception is a failed row whose repeat completed: it becomes completed and its
+// convergence is recorded, after the failure already was.
 // The steward-supplied event timestamp is not used.
 func (o *convergenceObserver) observe(ctx context.Context, event *controlplaneTypes.Event) {
 	if event == nil || event.CommandID == "" {
@@ -123,7 +130,7 @@ func (o *convergenceObserver) observe(ctx context.Context, event *controlplaneTy
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	rec := o.openPushDelivery(ctx, store, event.CommandID)
+	rec := o.openPushDelivery(ctx, store, event, terminal)
 	if rec == nil || !o.markTerminal(ctx, store, rec.ID, terminal) {
 		return
 	}
@@ -142,23 +149,38 @@ func terminalStatusForEvent(t controlplaneTypes.EventType) (business.CommandStat
 	return "", false
 }
 
-// openPushDelivery returns the record for commandID when it is a push delivery
-// row still in a non-terminal status, and nil for anything else (an unknown
-// command, another command type, a row already terminal, a store error).
-func (o *convergenceObserver) openPushDelivery(ctx context.Context, store business.CommandStore, commandID string) *business.CommandRecord {
-	rec, err := store.GetCommandRecord(ctx, commandID)
+// openPushDelivery returns the push delivery row event reports on when it may still
+// take the status terminal, and nil for anything else (an unknown command, another
+// command type, a row already terminal, a store error, a row of another steward).
+// event.StewardID is the authenticated identity of the reporting steward.
+func (o *convergenceObserver) openPushDelivery(ctx context.Context, store business.CommandStore, event *controlplaneTypes.Event, terminal business.CommandStatus) *business.CommandRecord {
+	rec, err := service.DeliveryRow(ctx, store, event.CommandID)
 	if err != nil {
 		if !errors.Is(err, business.ErrCommandNotFound) {
 			o.logger.Warn("Convergence observer could not read command record",
-				"command_id", logging.SanitizeLogValue(commandID),
+				"command_id", logging.SanitizeLogValue(event.CommandID),
 				"error", logging.SanitizeLogValue(err.Error()))
 		}
 		return nil
 	}
-	if rec == nil || !isPushDelivery(rec) || isTerminalCommandStatus(rec.Status) {
+	if service.PushDeliveryID(rec) == "" || !mayBecome(rec.Status, terminal) {
+		return nil
+	}
+	if rec.StewardID != event.StewardID {
+		o.logger.Warn("Convergence observer dropped a report from a steward that does not own the record",
+			"command_id", logging.SanitizeLogValue(event.CommandID),
+			"event_steward_id", logging.SanitizeLogValue(event.StewardID),
+			"record_steward_id", logging.SanitizeLogValue(rec.StewardID))
 		return nil
 	}
 	return rec
+}
+
+// mayBecome reports whether a delivery row in status from may take the terminal status
+// to: every non-terminal row, and a failed one whose repeated send completed.
+func mayBecome(from, to business.CommandStatus) bool {
+	return !isTerminalCommandStatus(from) ||
+		(from == business.CommandStatusFailed && to == business.CommandStatusCompleted)
 }
 
 // markTerminal writes the terminal status and reports whether it was written.
@@ -191,16 +213,6 @@ func (o *convergenceObserver) record(rec *business.CommandRecord, terminal busin
 		o.logger.Warn("Convergence observer could not record signal",
 			"error", logging.SanitizeLogValue(err.Error()))
 	}
-}
-
-// isPushDelivery reports whether rec is a config push delivery row: a
-// sync_config command whose payload names the push it belongs to.
-func isPushDelivery(rec *business.CommandRecord) bool {
-	if rec.Type != string(controlplaneTypes.CommandSyncConfig) {
-		return false
-	}
-	pushID, _ := rec.Payload["push_id"].(string)
-	return pushID != ""
 }
 
 func isTerminalCommandStatus(status business.CommandStatus) bool {

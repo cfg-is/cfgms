@@ -59,7 +59,6 @@ type revokeFixture struct {
 
 func newRevokeFixture(t *testing.T) *revokeFixture {
 	t.Helper()
-	setTestSecretsEnv(t)
 	shared := t.TempDir()
 	rev, err := cert.NewFileRevocationStore(shared)
 	require.NoError(t, err)
@@ -100,34 +99,34 @@ func newRevokeFixture(t *testing.T) *revokeFixture {
 	server.SetSigningRetirementService(retire)
 
 	// Two rotations so the first rotated-out certificate is the cursor's rotating
-	// serial with its overlap window still open.
-	rootCtx := context.WithValue(ctx, ctxkeys.TenantScopeKey, ctxkeys.NewRootScope())
-	first, err := rotationSvc.Rotate(rootCtx, "setup", 30, true)
+	// serial with its overlap window still open. They repeat the store steps of
+	// rotateSigningCertificate in pkg/cert/manager.go, which makes an
+	// RSA-4096 key: here the keys are RSA-2048, and nothing is pushed to the steward.
+	original, err := mgrA.GetCurrentCertForPurpose(cert.PurposeSigning)
 	require.NoError(t, err)
-	second, err := rotationSvc.Rotate(rootCtx, "setup", 30, true)
+	_, err = cur.TransitionCursor(ctx, original.SerialNumber, 0, false)
 	require.NoError(t, err)
-	drain(ch)
+	rotate := func() *cert.Certificate {
+		next, err := mgrA.GenerateSigningCertificate(&cert.SigningCertConfig{
+			CommonName: "cfgms-config-signer", ValidityDays: 1095, KeySize: 2048,
+		})
+		require.NoError(t, err)
+		_, err = cur.TransitionCursor(ctx, next.SerialNumber, 30, true)
+		require.NoError(t, err)
+		return next
+	}
+	first, second := rotate(), rotate()
 
 	cursor, err := mgrA.GetSigningCursorState()
 	require.NoError(t, err)
-	require.Equal(t, first.NewSerial, cursor.RotatingSerial)
-	require.Equal(t, second.NewSerial, cursor.CurrentSerial)
+	require.Equal(t, first.SerialNumber, cursor.RotatingSerial)
+	require.Equal(t, second.SerialNumber, cursor.CurrentSerial)
 
 	return &revokeFixture{
 		server: server, mgrA: mgrA, mgrB: mgrB, audit: auditMgr,
-		rotated:  &cert.Certificate{SerialNumber: first.NewSerial},
-		current:  &cert.Certificate{SerialNumber: second.NewSerial},
+		rotated:  &cert.Certificate{SerialNumber: first.SerialNumber},
+		current:  &cert.Certificate{SerialNumber: second.SerialNumber},
 		stewards: map[string]chan *types.SignedCommand{"steward-1": ch},
-	}
-}
-
-func drain(ch chan *types.SignedCommand) {
-	for {
-		select {
-		case <-ch:
-		default:
-			return
-		}
 	}
 }
 
@@ -202,14 +201,12 @@ func TestHandleRevokeSigningCert_RejectsCurrentSerialAndMalformedSerial(t *testi
 // it cannot bypass the certificate:revoke route and its crossing boundary.
 func TestHandleRevokeSigningCert_RefusesAdminAndClientCertificateSerials(t *testing.T) {
 	f := newRevokeFixture(t)
-	admin, err := f.mgrA.GenerateClientCertificate(&cert.ClientCertConfig{
+	admin := issueTestClientCert(t, f.mgrA, &cert.ClientCertConfig{
 		CommonName: "operator-admin", Organization: "CFGMS", ValidityDays: 1, TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
-	client, err := f.mgrA.GenerateClientCertificate(&cert.ClientCertConfig{
+	client := issueTestClientCert(t, f.mgrA, &cert.ClientCertConfig{
 		CommonName: "steward-1", Organization: "CFGMS", ValidityDays: 1,
 	})
-	require.NoError(t, err)
 
 	for name, serial := range map[string]string{"admin": admin.SerialNumber, "client": client.SerialNumber} {
 		t.Run(name, func(t *testing.T) {
@@ -229,8 +226,7 @@ func TestHandleRevokeSigningCert_RefusesAdminAndClientCertificateSerials(t *test
 	entries, err := f.mgrB.ListRevoked()
 	require.NoError(t, err)
 	assert.Empty(t, entries)
-	// Pushes from the fixture's setup rotations may still be arriving; none may
-	// carry a retirement, because a refused revoke never reaches the fan-out.
+	// No push may carry a retirement, because a refused revoke never reaches the fan-out.
 	for {
 		select {
 		case sc := <-f.stewards["steward-1"]:
@@ -275,8 +271,7 @@ func TestHandleRevokeSigningCert_RecordsRetiresFansOutAndAudits(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, cursor.RetiredAt)
 
-	// The steward is told to retire exactly that serial, as a JSON array. Pushes
-	// from the fixture's setup rotations may still be in flight ahead of it.
+	// The steward is told to retire exactly that serial, as a JSON array.
 	var retire []string
 	var raw map[string]string
 	require.Eventually(t, func() bool {
@@ -315,13 +310,12 @@ func TestHandleRevokeSigningCert_RecordsRetiresFansOutAndAudits(t *testing.T) {
 
 func TestHandleRevokeSigningCert_RoutedThroughAdminCertificate(t *testing.T) {
 	f := newRevokeFixture(t)
-	issued, err := f.mgrA.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, f.mgrA, &cert.ClientCertConfig{
 		CommonName: "operator-admin", Organization: "CFGMS", ValidityDays: 1, TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	x509Cert, err := cert.ParseCertificateFromPEM(issued.CertificatePEM)
 	require.NoError(t, err)
-	bindTestAdminCert(t, x509Cert)
+	bindTestAdminCertOn(t, f.server, x509Cert)
 
 	req := httptest.NewRequest("POST", "/api/v1/certificates/signing/revoke",
 		bytes.NewBufferString(`{"serial":"`+f.rotated.SerialNumber+`","reason":"via router"}`))

@@ -38,10 +38,9 @@ func newFlaggedAgent(t *testing.T, username string) flaggedAgent {
 // mintAdminCert issues an admin-marked certificate from the server's certificate manager.
 func (f flaggedAgent) mintAdminCert(t *testing.T, commonName string) *x509.Certificate {
 	t.Helper()
-	issued, err := f.server.certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+	issued := issueTestClientCert(t, f.server.certManager, &cert.ClientCertConfig{
 		CommonName: commonName, ClientID: commonName, ValidityDays: 1, TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 	block, _ := pem.Decode(issued.CertificatePEM)
 	require.NotNil(t, block)
 	parsed, err := x509.ParseCertificate(block.Bytes)

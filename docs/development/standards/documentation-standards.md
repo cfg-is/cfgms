@@ -29,7 +29,9 @@ for product versus private-deployment information.
   where needed. Point to the canonical config instead of maintaining another
   complete copy.
 - **Architecture decisions:** preserve relevant rationale and accepted constraints.
-  Make status, amendments and decision-time context clear. Current operating
+  An ADR holds only the current truth: rewrite or remove outdated text in place, and
+  leave the earlier text to Git history (see the
+  [ADR guide](../../architecture/decisions/README.md)). Current operating
   behavior belongs in its runtime contract, not a parallel implementation diary.
 - **Agent instructions:** keep task entry points short and explicitly load the
   relevant contract. Preserve frontmatter, required headings and parser consumers

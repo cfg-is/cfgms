@@ -497,7 +497,7 @@ var candidateMethods = []string{http.MethodGet, http.MethodPost, http.MethodPut,
 // enumeration finds is fixed here or filed as a separate fix issue and noted
 // in the PR body. Issue #4270 closed the two gaps this enumeration originally
 // found here: GET /api/v1/modules is now registered
-// (features/controller/api/routes_modules.go), and cmd/cfg/cmd/module.go no
+// (features/controller/api/routes_module_approvals.go), and cmd/cfg/cmd/module.go no
 // longer builds ".../modules/{publisher}/{name}/{version}/approve" at all —
 // runModuleApprove now resolves an address via GET /api/v1/modules/approvals
 // and POSTs to the pre-existing .../modules/approvals/{address}/approve route,

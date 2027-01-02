@@ -138,6 +138,7 @@ func TestResolveAssurance_NoOverride(t *testing.T) {
 // TestResolveAssurance_TenantRaisesMin verifies that a tenant override with a
 // matching permissionID and MinOverride raises the effective Min.
 func TestResolveAssurance_TenantRaisesMin(t *testing.T) {
+	requireSequential(t)
 	apStore := newTestAssurancePolicyStore()
 	// certificate:provision global floor is AssuranceStrong (the max), so test with
 	// a synthetic low-floor permission injected temporarily into the global map.
@@ -198,6 +199,7 @@ func TestResolveAssurance_TenantAddsPresence(t *testing.T) {
 // TestResolveAssurance_ParentOverrideInherited verifies that a parent tenant's
 // override is inherited by a child tenant that has no override of its own.
 func TestResolveAssurance_ParentOverrideInherited(t *testing.T) {
+	requireSequential(t)
 	apStore := newTestAssurancePolicyStore()
 	const testPerm = "test-resolve:inherit"
 	permissionAssurance[testPerm] = Requirement{Min: session.AssuranceBasic}
@@ -228,6 +230,7 @@ func TestResolveAssurance_ParentOverrideInherited(t *testing.T) {
 // TestResolveAssurance_ChildCanFurtherTighten verifies that a child tenant can raise
 // Min beyond what a parent already set.
 func TestResolveAssurance_ChildCanFurtherTighten(t *testing.T) {
+	requireSequential(t)
 	apStore := newTestAssurancePolicyStore()
 	const testPerm = "test-resolve:further-tighten"
 	permissionAssurance[testPerm] = Requirement{Min: session.AssuranceBasic}
@@ -266,6 +269,7 @@ func TestResolveAssurance_ChildCanFurtherTighten(t *testing.T) {
 // TestResolveAssurance_SiblingTenantIndependent verifies that an override on one
 // sibling tenant does not affect a sibling that has no override.
 func TestResolveAssurance_SiblingTenantIndependent(t *testing.T) {
+	requireSequential(t)
 	apStore := newTestAssurancePolicyStore()
 	const testPerm = "test-resolve:sibling"
 	permissionAssurance[testPerm] = Requirement{Min: session.AssuranceBasic}

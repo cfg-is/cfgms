@@ -15,6 +15,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/cfgis/cfgms/features/steward/detachedjob"
 )
 
 // The TestRealLaunchd* tests register, run and remove the real guard
@@ -33,7 +35,7 @@ func requireRealLaunchd(t *testing.T) {
 	}
 	// A job the previous test booted out may still be unloading.
 	deadline := time.Now().Add(leftoverJobWait)
-	for !fileGone(guardPlistPath) || guardJobPrintCode() != launchctlNotFound {
+	for !fileGone(guardPlistPath) || guardJobPrintCode() != detachedjob.LaunchctlNotFound {
 		if time.Now().After(deadline) {
 			if !fileGone(guardPlistPath) {
 				t.Fatalf("%s already exists on this host; the test does not replace it", guardPlistPath)
@@ -47,7 +49,7 @@ func requireRealLaunchd(t *testing.T) {
 // realMechanismReport is launchd's view of the job label for a failure
 // message: `launchctl print system/<label>`.
 func realMechanismReport(label string) string {
-	out, err := launchctlRun(context.Background(), "print", "system/"+label)
+	out, err := detachedjob.RunLaunchctl(context.Background(), "print", "system/"+label)
 	return fmt.Sprintf("launchctl print system/%s (%v):\n%s", label, err, out)
 }
 
@@ -61,8 +63,8 @@ const leftoverJobWait = 10 * time.Second
 func waitLaunchdJobGone(t *testing.T, target string) {
 	t.Helper()
 	waitUntil(t, 30*time.Second, target+" to be unloaded", func() bool {
-		_, err := launchctlRun(context.Background(), "print", target)
-		return launchctlExitCode(err) == launchctlNotFound
+		_, err := detachedjob.RunLaunchctl(context.Background(), "print", target)
+		return detachedjob.LaunchctlExitCode(err) == detachedjob.LaunchctlNotFound
 	})
 }
 
@@ -88,11 +90,11 @@ func cleanRealLaunchdGuard(t *testing.T, root, exe string) launchdGuard {
 // guardJobPrintCode is the exit status of `launchctl print system/<guard
 // label>`: 0 while the job is loaded, 113 when it is not.
 func guardJobPrintCode() int {
-	_, err := launchctlRun(context.Background(), "print", guardTarget)
+	_, err := detachedjob.RunLaunchctl(context.Background(), "print", guardTarget)
 	if err == nil {
 		return 0
 	}
-	return launchctlExitCode(err)
+	return detachedjob.LaunchctlExitCode(err)
 }
 
 // TestNewServiceController_KickstartsStewardLabel: the production controller
@@ -136,7 +138,7 @@ func spawnLaunchdGuardAt(t *testing.T, root, exe string) launchdGuard {
 func requireLaunchdRegistrationGone(t *testing.T) {
 	t.Helper()
 	waitUntil(t, 30*time.Second, "the guard plist and job to be removed", func() bool {
-		return fileGone(guardPlistPath) && guardJobPrintCode() == launchctlNotFound
+		return fileGone(guardPlistPath) && guardJobPrintCode() == detachedjob.LaunchctlNotFound
 	})
 }
 
@@ -151,7 +153,7 @@ func TestRealLaunchdSpawn_RegistersAtFixedPathAndRunsAsRoot(t *testing.T) {
 	if run := guardRuns(exe)[0]; !strings.HasPrefix(run, "uid=0 ppid=1 ") {
 		t.Errorf("guard is not root under launchd (PID 1): %s", run)
 	}
-	want, err := guardPlist(guardLaunchdLabel, exe)
+	want, err := g.job(exe).Plist()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -181,8 +183,8 @@ func TestRealLaunchdFinishedGuardIsReplaced(t *testing.T) {
 	g, exe := spawnRealLaunchdGuard(t, guardModeExit)
 	waitUntil(t, 20*time.Second, "the guard to run", func() bool { return len(guardRuns(exe)) > 0 })
 	waitUntil(t, 20*time.Second, "the guard job to finish", func() bool {
-		out, err := launchctlRun(context.Background(), "print", guardTarget)
-		return err == nil && jobState(string(out)) == "not running"
+		out, err := detachedjob.RunLaunchctl(context.Background(), "print", guardTarget)
+		return err == nil && detachedjob.LaunchdJobState(string(out)) == "not running"
 	})
 	if err := g.Spawn(context.Background(), exe); err != nil {
 		t.Fatalf("spawn after a finished guard: %v", err)

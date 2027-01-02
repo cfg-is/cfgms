@@ -5,7 +5,9 @@ package workflow
 import (
 	"context"
 	"fmt"
+	"maps"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 )
@@ -94,7 +96,8 @@ func (e *WorkflowError) Error() string {
 	return strings.Join(parts, ", ")
 }
 
-// FullError returns a comprehensive error string with all debugging information
+// FullError returns a comprehensive error string for the log. It names the variables of
+// the run without their values.
 func (e *WorkflowError) FullError() string {
 	var builder strings.Builder
 
@@ -111,10 +114,8 @@ func (e *WorkflowError) FullError() string {
 	}
 
 	if len(e.VariableState) > 0 {
-		builder.WriteString("  Variable State:\n")
-		for k, v := range e.VariableState {
-			fmt.Fprintf(&builder, "    %s: %v\n", k, v)
-		}
+		names := slices.Sorted(maps.Keys(e.VariableState))
+		fmt.Fprintf(&builder, "  Variables: %s\n", strings.Join(names, ", "))
 	}
 
 	if len(e.Details) > 0 {

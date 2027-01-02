@@ -160,6 +160,25 @@ func TestStorageMigrate_FlatfileToDatabaseRoundTrip(t *testing.T) {
 	}
 }
 
+// TestStorageMigrate_DatabaseStewardKeepsTimes checks the times of a steward after
+// OSS → Postgres and after Postgres → OSS.
+func TestStorageMigrate_DatabaseStewardKeepsTimes(t *testing.T) {
+	ctx := context.Background()
+
+	src := newOSSManager(t)
+	want := seedStewardTimes(t, src)
+	pg := newDatabaseManager(t)
+	dst := newOSSManager(t)
+
+	_, err := migratestorage.NewStorageMigrator(src, pg).Run(ctx)
+	require.NoError(t, err, "OSS→Postgres migration must succeed")
+	assertStewardTimes(t, pg, want)
+
+	_, err = migratestorage.NewStorageMigrator(pg, dst).Run(ctx)
+	require.NoError(t, err, "Postgres→OSS migration must succeed")
+	assertStewardTimes(t, dst, want)
+}
+
 // TestStorageMigrate_DatabaseIdempotent verifies that running the Postgres
 // migration twice produces identical counts and no duplicate records.
 func TestStorageMigrate_DatabaseIdempotent(t *testing.T) {

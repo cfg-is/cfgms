@@ -31,7 +31,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/cfgis/cfgms/features/controller/config"
 	"github.com/cfgis/cfgms/features/controller/service"
 	"github.com/cfgis/cfgms/features/rbac"
 	"github.com/cfgis/cfgms/features/tenant"
@@ -121,7 +120,7 @@ func TestCrossOriginIsolationHeadersOnAllResponses(t *testing.T) {
 // A placeholder-only embedded SPA is selected before setupTestServer runs so that
 // newEmbeddedSPAHandler errors and the PathPrefix("/") catch-all is never registered —
 // reproducing the CI/DAST container, which has no frontend build (see
-// withDefaultEmbeddedSPA). With the default test SPA build in place, "/robots.txt"
+// TestMain). With the default test SPA build in place, "/robots.txt"
 // would match that catch-all instead of exercising NotFoundHandler at all.
 func TestRouterNotFoundHandlerSetsSecurityHeaders(t *testing.T) {
 	withEmbeddedSPA(t, testEmbeddedAssetsPlaceholderOnly())
@@ -516,12 +515,12 @@ func TestAuditAuthorizationDecision_SanitizesNestedConditionalVars(t *testing.T)
 //
 // ADR-025 Amendment 3: an admin certificate authenticates and confers nothing until it is
 // bound to an account, so the helper also binds the certificate's serial to a root-scope
-// administrator account in the secret store the test's server reads (bindTestAdminCert).
+// administrator account in srv's secret store (bindTestAdminCertOn).
 // Tests that need an UNBOUND admin certificate build one with makeAdminCertWithAttrs.
-func makeSelfSignedAdminCert(t *testing.T) *x509.Certificate {
+func makeSelfSignedAdminCert(t *testing.T, srv *Server) *x509.Certificate {
 	t.Helper()
 	adminCert := makeAdminTestCert(t, true)
-	bindTestAdminCert(t, adminCert)
+	bindTestAdminCertOn(t, srv, adminCert)
 	return adminCert
 }
 
@@ -549,24 +548,9 @@ func testAdminAccount(adminCert *x509.Certificate) *account {
 	}
 }
 
-// bindTestAdminCert persists a root-scope administrator account bound to adminCert's
-// serial through the same NewSecretStore the server under test is built on — the store is
-// resolved from the test's CFGMS_SECRETS_* environment (setTestSecretsEnv), exactly as
-// bootstrap-admin and first boot resolve it. It is a real account record found by the
-// server's own cert-serial lookup, not a switch that skips the binding rule. Use
-// bindTestAdminCertOn when the server is at hand: it does not depend on the environment
-// of the test that built the server.
-func bindTestAdminCert(t *testing.T, adminCert *x509.Certificate) {
-	t.Helper()
-	store, err := NewSecretStore(config.DefaultConfig())
-	require.NoError(t, err, "test admin account: open secret store")
-	defer func() { _ = store.Close() }()
-	require.NoError(t, store.StoreSecret(context.Background(), buildAccountSecretRequest(testAdminAccount(adminCert), "test")),
-		"test admin account: persist")
-}
-
 // bindTestAdminCertOn binds adminCert's serial to a root-scope administrator account in
-// srv's own secret store.
+// srv's own secret store. It is a real account record found by the server's own
+// cert-serial lookup, not a switch that skips the binding rule.
 func bindTestAdminCertOn(t *testing.T, srv *Server, adminCert *x509.Certificate) {
 	t.Helper()
 	require.NoError(t, srv.persistAccount(context.Background(), testAdminAccount(adminCert), "test"),
@@ -640,7 +624,7 @@ func requestWithTLSCert(method, path string, peerCert *x509.Certificate) *http.R
 // handler-level tests — through the in-process principal seam the relay uses, so the
 // handler under test is exercised through the real router and middleware chain. Tests of
 // the certificate authentication path itself (binding, unbound, disabled, revoked) do not
-// use this helper: they present a real certificate bound with bindTestAdminCert and assert
+// use this helper: they present a real certificate bound with bindTestAdminCertOn and assert
 // on the result.
 func makeAdminRequest(t *testing.T, method, path string, body io.Reader) *http.Request {
 	t.Helper()
@@ -692,7 +676,7 @@ func wrapWithAuth(s *Server, resourceType, action string, inner http.HandlerFunc
 // CFGMS admin extension is authenticated as an admin principal and passes requirePermission.
 func TestMTLSAuth_AdminMarker_Granted(t *testing.T) {
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	var capturedPrincipal *Principal
 	handler := wrapWithAuth(server, "steward", "read",
@@ -742,7 +726,7 @@ func TestMTLSAuth_NoMarker_FallsThrough(t *testing.T) {
 // an API-key header together returns 400 CONFLICTING_CREDENTIALS (H2/L5).
 func TestMTLSAuth_ConflictingCredentials_Rejected(t *testing.T) {
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 	apiKeyStr := NewTestKey(t, server, []string{"steward:read"})
 
 	handler := server.authenticationMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -762,7 +746,7 @@ func TestMTLSAuth_ConflictingCredentials_Rejected(t *testing.T) {
 // also returns 400 CONFLICTING_CREDENTIALS.
 func TestMTLSAuth_ConflictingCredentials_BearerToken(t *testing.T) {
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 	apiKeyStr := NewTestKey(t, server, []string{"steward:read"})
 
 	handler := server.authenticationMiddleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -913,7 +897,7 @@ func TestHasPermission_WildcardStringRejected(t *testing.T) {
 func TestMTLSAuth_AuditFields_CertAuth(t *testing.T) {
 	capLog := &auditCapturingLogger{}
 	server := setupTestServerWithLogger(t, capLog)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	handler := wrapWithAuth(server, "steward", "read",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -954,9 +938,7 @@ func TestMTLSAuth_AuditFields_APIKeyAuth(t *testing.T) {
 // so that extractAdminPrincipal can check the revocation list.
 func setupTestServerWithCertMgr(t *testing.T, certManager *cert.Manager) *Server {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 
 	storageManager := pkgtesting.SetupTestStorage(t)
@@ -1006,13 +988,12 @@ func setupTestServerWithCertMgr(t *testing.T, certManager *cert.Manager) *Server
 func issueCertAndBuildRequest(t *testing.T, method, path string, certManager *cert.Manager) (*http.Request, string) {
 	t.Helper()
 
-	issuedCert, err := certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+	issuedCert := issueTestClientCert(t, certManager, &cert.ClientCertConfig{
 		CommonName:       "test-admin-revoke",
 		Organization:     "CFGMS",
 		ValidityDays:     1,
 		TemplateModifier: cert.SetAdminMarker,
 	})
-	require.NoError(t, err)
 
 	certBlock, _ := pem.Decode(issuedCert.CertificatePEM)
 	require.NotNil(t, certBlock)
@@ -1055,7 +1036,7 @@ func TestExtractAdminPrincipal_ChecksRevocation(t *testing.T) {
 // revocation checking (graceful degradation).
 func TestExtractAdminPrincipal_NilCertManager_AllowsUnrevoked(t *testing.T) {
 	server := setupTestServer(t) // no certManager set
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	req := requestWithTLSCert(http.MethodGet, "/api/v1/test", adminCert)
 	principal := server.extractAdminPrincipal(req)
@@ -1091,7 +1072,7 @@ func TestAuthMiddleware_SetsUserIDKey_APIKey(t *testing.T) {
 // path writes the authenticated user ID under ctxkeys.UserIDKey.
 func TestAuthMiddleware_SetsUserIDKey_CertAuth(t *testing.T) {
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	var capturedUserID string
 	handler := server.authenticationMiddleware(
@@ -1118,7 +1099,7 @@ func TestAuthMiddleware_SetsUserIDKey_CertAuth(t *testing.T) {
 // genuine verified cert.
 func TestAuthMiddleware_SetsRootScope_CertAuth(t *testing.T) {
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	var capturedScope ctxkeys.TenantScope
 	handler := server.authenticationMiddleware(
@@ -1165,9 +1146,7 @@ func TestAuthMiddleware_APIKeyNeverRootScoped(t *testing.T) {
 // TenantIsolationEngine. Uses real CFGMS components — no mocks.
 func setupTestServerWithIsolationEngine(t *testing.T) *Server {
 	t.Helper()
-	setTestSecretsEnv(t)
-
-	cfg := config.DefaultConfig()
+	cfg := testConfig(t)
 	cfg.Certificate.EnableCertManagement = false
 
 	storageManager := pkgtesting.SetupTestStorage(t)
@@ -1850,7 +1829,7 @@ func TestWebSessionCookie_CoexistenceMatrix(t *testing.T) {
 	})
 
 	t.Run("cookie+mTLS → mTLS wins, no Set-Cookie", func(t *testing.T) {
-		adminCert := makeSelfSignedAdminCert(t)
+		adminCert := makeSelfSignedAdminCert(t, srv)
 		req := requestWithTLSCert(http.MethodGet, "/api/v1/stewards", adminCert)
 		req.AddCookie(webCookie)
 		rec := httptest.NewRecorder()
@@ -2233,6 +2212,7 @@ func storePresenceTokenForTest(t *testing.T, s *Server, tokenHash string, rec *p
 // with RequireUserPresence=true and removes it on test cleanup.
 func withPresencePermission(t *testing.T) {
 	t.Helper()
+	requireSequential(t)
 	const perm = "test:presence-required"
 	permissionAssurance[perm] = Requirement{
 		Min:                 session.AssuranceStrong,
@@ -2250,7 +2230,7 @@ func TestRequirePermission_UserPresence_NoToken(t *testing.T) {
 	withPresencePermission(t)
 
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t) // AssuranceStrong via mTLS
+	adminCert := makeSelfSignedAdminCert(t, server) // AssuranceStrong via mTLS
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -2285,7 +2265,7 @@ func TestRequirePermission_UserPresence_ValidTokenAdmitted(t *testing.T) {
 	withPresencePermission(t)
 
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t) // AssuranceStrong via mTLS
+	adminCert := makeSelfSignedAdminCert(t, server) // AssuranceStrong via mTLS
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -2320,7 +2300,7 @@ func TestRequirePermission_UserPresence_PrincipalMismatchRejected(t *testing.T) 
 	withPresencePermission(t)
 
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t) // principal.ID == "test-admin"
+	adminCert := makeSelfSignedAdminCert(t, server) // principal.ID == "test-admin"
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -2383,7 +2363,7 @@ func TestRequirePermission_UserPresence_ExpiredToken(t *testing.T) {
 	withPresencePermission(t)
 
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -2446,7 +2426,7 @@ const emptyBodyHashHex = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca49599
 func TestRequirePermission_UserPresence_ActionBinding_MatchAdmitted(t *testing.T) {
 	withPresencePermission(t)
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -2465,7 +2445,7 @@ func TestRequirePermission_UserPresence_ActionBinding_MatchAdmitted(t *testing.T
 func TestRequirePermission_UserPresence_ActionBinding_MethodMismatchRejected(t *testing.T) {
 	withPresencePermission(t)
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -2487,7 +2467,7 @@ func TestRequirePermission_UserPresence_ActionBinding_MethodMismatchRejected(t *
 func TestRequirePermission_UserPresence_ActionBinding_PathMismatchRejected(t *testing.T) {
 	withPresencePermission(t)
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -2508,7 +2488,7 @@ func TestRequirePermission_UserPresence_ActionBinding_PathMismatchRejected(t *te
 func TestRequirePermission_UserPresence_ActionBinding_BodyMismatchRejected(t *testing.T) {
 	withPresencePermission(t)
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -2529,7 +2509,7 @@ func TestRequirePermission_UserPresence_ActionBinding_BodyMismatchRejected(t *te
 func TestRequirePermission_UserPresence_ActionBinding_PermissionMismatchRejected(t *testing.T) {
 	withPresencePermission(t)
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -2553,7 +2533,7 @@ func TestRequirePermission_UserPresence_ActionBinding_PermissionMismatchRejected
 func TestRequirePermission_UserPresence_UnboundTokenRefused(t *testing.T) {
 	withPresencePermission(t)
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -2574,7 +2554,7 @@ func TestRequirePermission_UserPresence_UnboundTokenRefused(t *testing.T) {
 func TestRequirePermission_UserPresence_BoundTokenRefusedForOtherAction(t *testing.T) {
 	withPresencePermission(t)
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
@@ -3798,15 +3778,6 @@ func TestTenantSubtreeIDs(t *testing.T) {
 	assert.False(t, only.Contains("client-1"), "no tenant manager: descendants are not granted")
 }
 
-// TestSelectorPathWithinCaller pins the pure selector-path comparison, which is
-// string-based by design and not a tenant-ID check.
-func TestSelectorPathWithinCaller(t *testing.T) {
-	assert.True(t, selectorPathWithinCaller("msp-a", "msp-a"))
-	assert.True(t, selectorPathWithinCaller("msp-a", "msp-a/client-1"))
-	assert.False(t, selectorPathWithinCaller("msp-a", "msp-ab"))
-	assert.False(t, selectorPathWithinCaller("msp-a", "msp-b/client-1"))
-}
-
 // TestIsAuthorizedForTenant verifies the fail-closed ctxkeys.TenantScope helper
 // (Issue #4316) over real tenants: unset denies, root allows, a tenant scope allows
 // itself and its ParentID descendants and is refused siblings, shared-prefix
@@ -4543,7 +4514,7 @@ func TestCertificateAuthPath_UnchangedByAmendment4(t *testing.T) {
 
 	t.Run("unmarked admin certificate", func(t *testing.T) {
 		server := setupTestServer(t)
-		peerCert := makeSelfSignedAdminCert(t)
+		peerCert := makeSelfSignedAdminCert(t, server)
 		req := requestWithTLSCert(http.MethodGet, "/api/v1/test", peerCert)
 		p := server.extractAdminPrincipal(req)
 		require.NotNil(t, p)
@@ -4557,7 +4528,7 @@ func TestCertificateAuthPath_UnchangedByAmendment4(t *testing.T) {
 		certManager := newSharedTestCertManager(t)
 		server.certManager = certManager
 
-		issuedCert, err := certManager.GenerateClientCertificate(&cert.ClientCertConfig{
+		issuedCert := issueTestClientCert(t, certManager, &cert.ClientCertConfig{
 			CommonName:   "revoked-op",
 			Organization: "CFGMS",
 			ValidityDays: 1,
@@ -4566,7 +4537,6 @@ func TestCertificateAuthPath_UnchangedByAmendment4(t *testing.T) {
 				cert.SetRootScopeMarker(template)
 			},
 		})
-		require.NoError(t, err)
 		require.NoError(t, certManager.Revoke(issuedCert.SerialNumber))
 
 		certBlock, _ := pem.Decode(issuedCert.CertificatePEM)
@@ -4720,7 +4690,7 @@ func TestAuthenticationMiddleware_RenewReportsRevoked_Returns401(t *testing.T) {
 func TestRequirePermission_UserPresence_ActionBinding_QueryString(t *testing.T) {
 	withPresencePermission(t)
 	server := setupTestServer(t)
-	adminCert := makeSelfSignedAdminCert(t)
+	adminCert := makeSelfSignedAdminCert(t, server)
 	handler := wrapWithAuth(server, "test", "presence-required",
 		func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })
 	base := "/api/v1/test/presence-action"
@@ -4812,7 +4782,7 @@ func TestRequirePermission_AssurancePolicyReadError_FailsClosed(t *testing.T) {
 	server.assurancePolicyStore = failingPolicyStore{newTenantRaisedPolicyStore(t)}
 
 	handler, reached := assuranceFailClosedHandler(t, server)
-	req := requestWithTLSCert(http.MethodPost, "/api/v1/test/tenant-raised", makeSelfSignedAdminCert(t))
+	req := requestWithTLSCert(http.MethodPost, "/api/v1/test/tenant-raised", makeSelfSignedAdminCert(t, server))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 
@@ -4830,7 +4800,7 @@ func TestRequirePermission_TenantPathReadError_FailsClosed(t *testing.T) {
 	server.assurancePolicyStore = newTenantRaisedPolicyStore(t)
 
 	handler, reached := assuranceFailClosedHandler(t, server)
-	req := requestWithTLSCert(http.MethodPost, "/api/v1/test/tenant-raised", makeSelfSignedAdminCert(t))
+	req := requestWithTLSCert(http.MethodPost, "/api/v1/test/tenant-raised", makeSelfSignedAdminCert(t, server))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
 

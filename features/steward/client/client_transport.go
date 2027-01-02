@@ -25,6 +25,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,7 +60,7 @@ import (
 	grpcCP "github.com/cfgis/cfgms/pkg/controlplane/providers/grpc"
 	cpTypes "github.com/cfgis/cfgms/pkg/controlplane/types"
 	dataplaneInterfaces "github.com/cfgis/cfgms/pkg/dataplane/interfaces"
-	_ "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc" // Register gRPC data plane provider
+	grpcDP "github.com/cfgis/cfgms/pkg/dataplane/providers/grpc"
 	dpTypes "github.com/cfgis/cfgms/pkg/dataplane/types"
 	pkgdna "github.com/cfgis/cfgms/pkg/dna"
 	"github.com/cfgis/cfgms/pkg/logging"
@@ -79,7 +80,7 @@ import (
 // convergence-loop retry.
 var ErrCommandTermFenced = errors.New("command rejected: raft term fenced")
 
-// DNACollector is the interface used by the DNA refresh loop to re-collect
+// DNACollector is the interface used by the fact sender to read
 // system attributes on each tick. Production code wraps dna.Collector; tests
 // inject a stub returning deterministic attribute maps without real I/O.
 type DNACollector interface {
@@ -90,11 +91,34 @@ type DNACollector interface {
 	CollectFragments(ctx context.Context) []*commonpb.Fragment
 }
 
+// backgroundCollector is implemented by a DNACollector that reads its slow facts
+// in background runs.
+type backgroundCollector interface {
+	// BackgroundRuns returns how many background runs have ended, whether one is
+	// in progress, and a channel that is closed when the next one ends. A run
+	// that ended with the collector is not counted.
+	BackgroundRuns() (ended uint64, running bool, next <-chan struct{})
+
+	// StartBackgroundRun starts a background run when one is due now, and does not
+	// wait for it. The next one is counted from scheduled when the run was due
+	// then, and from now otherwise. The first run comes with the first collection,
+	// not from here.
+	StartBackgroundRun(scheduled time.Time)
+}
+
 // ObserveModuleLoader loads steward modules by name for the Tier-2 whole-domain
 // observe sweep (Issue #3104, ADR-024 Amendment 1 §3). Production code wraps
 // factory.ModuleFactory; tests inject a deterministic in-memory implementation.
 type ObserveModuleLoader interface {
 	LoadModule(name string) (modules.Module, error)
+	// StartUsedModule returns why the module name does not start, and nil when it
+	// runs or LoadModule was never called for it.
+	StartUsedModule(name string) error
+	// ReplaceModule runs swap, which replaces the installed files of the module
+	// name, while the loader runs no process of it.
+	ReplaceModule(ctx context.Context, name string, swap func() error) error
+	// Close stops every module process of the loader and starts none after it.
+	Close(ctx context.Context)
 }
 
 // FragmentCollector is an optional extension of DNACollector. When the wired
@@ -126,7 +150,7 @@ const (
 
 // revocationManifestRefreshInterval is how often setupCommandHandler's periodic
 // revocation-manifest refresh polls the controller (Issue #4400). Well below
-// dnaRefreshInterval's 30-minute default: a leaked operator certificate's exposure
+// the 30-minute default of the convergence interval: a leaked operator certificate's exposure
 // window is bounded by this interval (on top of however long the revocation itself
 // takes), so this is a security control's polling cadence, not a config-sync one.
 const revocationManifestRefreshInterval = 5 * time.Minute
@@ -199,6 +223,9 @@ type TransportClient struct {
 	// controllerHTTPSBaseURL is the controller HTTPS REST base for the desired_version
 	// self-fetch path (Issue #2833). Empty disables self-fetch (degrade safe).
 	controllerHTTPSBaseURL string
+	// connectReports tells the controller over HTTPS why a connection attempt
+	// failed (connect_report.go). Nil on a client not built by NewTransportClient.
+	connectReports *connectReporter
 
 	// Control plane provider (gRPC, Story #516)
 	controlPlane controlplaneInterfaces.ControlPlaneProvider
@@ -222,12 +249,26 @@ type TransportClient struct {
 	signingTrustGen            uint64
 	refetchConfigOnTrustChange bool
 
-	// signingTrustMu serializes the push_signing_cert read-compute-persist-apply
-	// sequence so concurrent pushes each start from the previous result and
-	// neither the identity file nor signingCertPEMs loses an update. It is
-	// separate from mu, which hot-path readers take, and is always acquired
-	// before mu.
+	// signingPushWaiters holds the commands that wait for a signing certificate push
+	// to end. signingPushWait overrides defaultSigningPushWait in tests; zero selects
+	// the default.
+	signingPushWaiters signingPushQueue
+	signingPushWait    time.Duration
+
+	// signingTrustMu serializes the read-compute-persist-apply sequence of
+	// push_signing_cert and ReplaceSigningCertificates, so concurrent updates
+	// each start from the previous result and neither the identity file nor
+	// signingCertPEMs loses an update. It is separate from mu, which hot-path
+	// readers take, and is always acquired before mu.
 	signingTrustMu sync.Mutex
+
+	// readmissionFetchPending is set while a goroutine of ReconnectReadmitted
+	// waits for the control connection before it fetches the configuration.
+	readmissionFetchPending atomic.Bool
+
+	// dataPlaneDialMu makes one re-dial of the data connection run at a time. It
+	// is acquired before mu.
+	dataPlaneDialMu sync.Mutex
 
 	// identityPersistFunc is called by the push-signing-cert handler to atomically
 	// persist updated signing cert PEMs before in-memory state is updated (Issue #1816).
@@ -250,8 +291,18 @@ type TransportClient struct {
 	// Command handler
 	commandHandler *commands.Handler
 
+	// manifestRefresher keeps the manifest of commandHandler's revocation verifier
+	// current. Nil when no manifest can be fetched and on a client built report-only.
+	// Guarded by mu.
+	manifestRefresher *operatorroster.ManifestRefresher
+	// manifestWaiters counts the commands in awaitRevocationManifest.
+	manifestWaiters atomic.Int32
+
 	// Configuration executor (unified engine — same as standalone mode)
 	configExecutor *execution.Executor
+	// retiredExecutors are replaced executors whose module processes are not
+	// stopped yet (retireExecutorLocked). Guarded by mu.
+	retiredExecutors map[*execution.Executor]struct{}
 
 	// moduleDNAStore is the process-stable module-DNA snapshot shared across every
 	// executor this client builds. InitializeConfigExecutor replaces configExecutor
@@ -262,6 +313,16 @@ type TransportClient struct {
 	// eventEmitter sends convergence observation events to the controller via LogStream.
 	// Initialised once by InitializeConfigExecutor; nil until then.
 	eventEmitter *EventEmitter
+
+	// osqueryStream answers live queries of the controller (osquery_stream.go).
+	// osqueryStopped is set for good by Disconnect and EnterReportOnly. Both are
+	// protected by mu. In tests osqueryRun replaces the runner of the installed
+	// osquery, and osqueryCheckParents the check of the folders above the work
+	// folder; both are nil in production.
+	osqueryStream       *osqueryStream
+	osqueryStopped      bool
+	osqueryRun          osqueryRunFunc
+	osqueryCheckParents func(path string) error
 
 	// Command authentication settings (Story #919)
 	// moduleTrustMode mirrors TransportConfig.ModuleTrustMode; see that field's doc
@@ -307,6 +368,39 @@ type TransportClient struct {
 	lastConfigYAML    []byte
 	lastConfigMu      sync.RWMutex
 	lastConfigVersion string
+	// lastConfigContentID is the identifier the controller sent with
+	// lastConfigYAML; a convergence tick names it to ask whether the
+	// configuration changed. Empty when the controller sent none.
+	lastConfigContentID string
+	// lastConfigSeq is the config fetch sequence number of lastConfigYAML; a
+	// convergence tick observes the config's launcher declaration with it, so
+	// the declaration of a newer accepted fetch wins.
+	lastConfigSeq uint64
+
+	// configApplyMu serializes config application: a config sync's store,
+	// apply, monitor start, launcher start and DNA publish, the drop of a
+	// removed configuration, and a convergence tick's apply and status
+	// publish. The steward version and launcher steps that follow run after it
+	// is released, and act only while configGen is unchanged. Taken through
+	// lockConfigApply, never with a command's context, after the config fetch
+	// and its signature check. Clients of one steward share it (hostApplyLock).
+	configApplyMu hostApplyLock
+	// configGen counts changes of the config in force (a config applied, a
+	// config removed). Written under configApplyMu.
+	configGen atomic.Uint64
+	// configFetchSeq numbers config fetches in the order they start; a fetch
+	// takes its number before GetConfiguration.
+	configFetchSeq atomic.Uint64
+	// configAppliedSeq is the number of the last fetch whose result (a config
+	// or the controller's "no configuration") was applied; a result of an
+	// older fetch is stale and discarded. Protected by configApplyMu.
+	configAppliedSeq uint64
+	// scheduledPullBound limits the pull a convergence tick makes, which the
+	// tick's own apply waits for.
+	scheduledPullBound time.Duration
+	// configApplyWaitHook, when set (tests only), is called when a config
+	// application finds configApplyMu held and starts waiting for it.
+	configApplyWaitHook func()
 
 	// Convergence loop control
 	convergenceStop  chan struct{}
@@ -322,7 +416,7 @@ type TransportClient struct {
 	connected bool
 
 	// disconnected guards the one-time close of heartbeatStop/convergenceStop/
-	// dnaRefreshStop in Disconnect. A pushed-upgrade graceful self-exit (Issue #2001)
+	// factSenderStop in Disconnect. A pushed-upgrade graceful self-exit (Issue #2001)
 	// adds a second shutdown trigger path (runCancel → runCtx.Done → Disconnect), so
 	// Disconnect can now legitimately be invoked more than once; closing an already-closed
 	// channel panics, so the close is gated on this flag under c.mu.
@@ -336,8 +430,7 @@ type TransportClient struct {
 	heartbeatInterval time.Duration
 	heartbeatStop     chan struct{}
 	// heartbeatJitter, when positive, replaces heartbeatJitterMax for this
-	// client. A test seam: it avoids rewriting the package variable while a
-	// heartbeat goroutine of an earlier client may still be reading it.
+	// client. A test seam.
 	heartbeatJitter time.Duration
 	// rng is the per-instance RNG for per-tick heartbeat jitter (epic #1664).
 	// Only accessed from the startHeartbeat goroutine; no mutex required.
@@ -364,6 +457,15 @@ type TransportClient struct {
 	lastPublishedDNA        map[string]string    // full DNA from the last PublishDNAUpdate call (used as config-apply fallback)
 	currentDNAFragments     []*commonpb.Fragment // fragments from last fragment-collection (Issue #2906)
 	currentDNAAggregateRoot string               // AggregateRoot of currentDNAFragments (Issue #2906)
+	moduleFragmentIDs       map[string]bool      // ids in currentDNAFragments that the last read of the executor gave
+	currentDNAHostOnly      bool                 // currentDNAFragments was collected as a report-only client
+
+	// dnaCollectMu makes each read of the collector and the store of its fragments
+	// one step. Without it, a collection that read the host before the slow facts
+	// arrived could be stored after one that has them. The observe sweep takes it
+	// only to store (storeSweptDNA). Taken before dnaMu; no network send runs
+	// under it.
+	dnaCollectMu sync.Mutex
 
 	// Bulk lane: per-object fragments are held apart from currentDNAFragments so
 	// the host aggregate root, the control-plane DNA event and full-sync
@@ -384,18 +486,21 @@ type TransportClient struct {
 	// still gets a bounded, working buffer rather than a nil one that discards.
 	driftDiffs driftdiff.Accumulator
 
-	// DNA refresh loop control (Issue #1915).
-	dnaRefreshInterval time.Duration
-	dnaRefreshStop     chan struct{}
-	// dnaCollector is the DNA collection implementation used by the refresh loop.
+	// The fact sender (fact_sender.go). runEnded holds one pending signal that a
+	// convergence run has ended, with the time of its tick. moduleChanged holds one
+	// that module state may have changed between two runs.
+	runEnded       chan time.Time
+	moduleChanged  chan struct{}
+	factSenderStop chan struct{}
+	factTiming     factTiming
+	// factSends is the history that the clients of this process share. Without one
+	// the senders of this client use ownFactSends, which is held by value so that a
+	// directly-constructed TransportClient has one too.
+	factSends    *FactSendHistory
+	ownFactSends FactSendHistory
+	// dnaCollector is the DNA collection implementation used by the fact sender.
 	// Injectable for testing; production code uses dna.NewCollector.
 	dnaCollector DNACollector
-	// dnaRefreshTick, when non-nil, receives one value after each fully-processed
-	// refresh-loop tick (collection + optional publish). It is a deterministic
-	// synchronization seam for tests: it is nil in production (the notify helper
-	// early-returns), so it adds no overhead and never blocks the loop. Tests use
-	// it to observe real ticks without wall-clock sleeps.
-	dnaRefreshTick chan struct{}
 
 	// Tier-2 whole-domain observe sweep (Issue #3104, ADR-024 Amendment 1 §3).
 	// observeSweepN is the cadence: run sweep every Nth convergence cycle.
@@ -407,14 +512,13 @@ type TransportClient struct {
 	// observeModuleLoader loads modules by name for the Tier-2 sweep.
 	// Nil = disabled. Injectable for testing. Protected by mu.
 	observeModuleLoader ObserveModuleLoader
-	// observeSweepTick, when non-nil, receives one value after each call to
-	// checkAndTriggerObserveSweep (whether or not a sweep fired). Nil in
-	// production; non-nil in tests for deterministic cadence synchronisation.
-	// Uses the same pattern as dnaRefreshTick.
-	observeSweepTick chan struct{}
+	// observeSweepDue is set by the convergence tick whose sweep has to be
+	// requested. The fact sender takes it with that run and asks for the sweep after
+	// the read and the send of the run.
+	observeSweepDue atomic.Bool
 	// observeSweepInFlight is the single-flight guard for handleObserveModules.
-	// Command handlers run one goroutine per command, and the cadence in
-	// checkAndTriggerObserveSweep keeps firing while a sweep is still running
+	// Command handlers run one goroutine per command, and the cadence of
+	// countObserveSweepTick keeps firing while a sweep is still running
 	// (a module Get slower than N convergence ticks yields two in-flight
 	// observe_modules commands with distinct IDs, which replay de-duplication
 	// does not catch). Overlapping sweeps would drive concurrent module loads
@@ -439,6 +543,10 @@ type TransportClient struct {
 	// upgradeAllowDowngrade permits installing a version ≤ the running version.
 	// From steward.cfg upgrade.allow_downgrade. Protected by mu. (Issue #1943)
 	upgradeAllowDowngrade bool
+	// localUpgradeAllowDowngrade is the steward.cfg value upgradeAllowDowngrade
+	// started from; it is in force again when the controller removes the
+	// steward's configuration. Set at construction only.
+	localUpgradeAllowDowngrade bool
 
 	// lastStagedVersion and lastStagedBinaryPath record the version and on-disk
 	// path of the binary most recently staged by handlePushStewardBinary.
@@ -476,9 +584,10 @@ type TransportClient struct {
 	launcherUpdatePathsOverride  *launcherupdate.Paths
 	launcherGuardSpawnerOverride launcherupdate.GuardSpawner
 
-	// dataPlaneProviderOverride, when set, replaces the registered gRPC data
-	// plane provider in Connect (TransportConfig.DataPlaneProvider).
-	dataPlaneProviderOverride dataplaneInterfaces.DataPlaneProvider
+	// dataPlane is this client's own data plane provider. No other client uses
+	// it, so starting and stopping it never touches the data connection of
+	// another client in the process.
+	dataPlane dataplaneInterfaces.DataPlaneProvider
 
 	// launcherPlaceMu serializes PlaceLauncher calls: one launcher placement
 	// at a time per steward process.
@@ -577,8 +686,12 @@ type TransportClient struct {
 	// report-only means a restart. The inbound callbacks and the drop counters
 	// are guarded by reportOnlyMu.
 	reportOnly       atomic.Bool
+	inventoryLoop    atomic.Bool // StartDNAInventoryLoop has started its loop
 	reportOnlyMu     sync.Mutex
 	tamperHandler    func(locked bool)
+	controllerLocked bool // a TamperState{locked: true} arrived
+	pullRefused      bool // report-only because of a refused pull, before any such lock
+	refusalLifted    bool // TamperState{locked: false} arrived after that
 	repairHandler    func(req cpTypes.RepairRequest)
 	lockedCmdHandler LockedCommandHandler
 	lockedTrust      *commands.LockedTrust
@@ -769,21 +882,20 @@ type TransportConfig struct {
 	LauncherUpdatePaths  *launcherupdate.Paths
 	LauncherGuardSpawner launcherupdate.GuardSpawner
 
-	// DataPlaneProvider, when set, is the gRPC data plane provider Connect uses
-	// instead of the process-wide registered one. A test that runs a controller
-	// and a steward in one process gives the steward its own instance, as a
-	// separate steward process has. Production deployments leave it nil.
+	// DataPlaneProvider, when set, is the data plane provider the client uses
+	// instead of a gRPC provider it creates for itself. The client starts and stops
+	// it, so it must not be shared with another client. A test sets it to observe
+	// the provider. Production deployments leave it nil.
 	DataPlaneProvider dataplaneInterfaces.DataPlaneProvider
 
-	// DNARefreshInterval is how often the connected steward re-collects and
-	// publishes DNA attribute deltas (Issue #1915). Defaults to 30 minutes.
-	DNARefreshInterval time.Duration
-
-	// DNACollector is the implementation used by the DNA refresh loop to collect
-	// system attributes. When nil, the refresh loop is disabled (no collection
-	// is attempted). Injectable for testing — production code passes a real
-	// dna.Collector via main.go after registration.
+	// DNACollector reads the facts of the device for the fact sender. When nil, no
+	// facts are read. Injectable for testing — production code passes a
+	// real dna.Collector via main.go after registration.
 	DNACollector DNACollector
+
+	// FactSends holds the sends that the limit of the fact sender counts. The clients
+	// of one steward process share it. When nil, the client counts only its own sends.
+	FactSends *FactSendHistory
 
 	// ObserveSweepN sets the Tier-2 observe sweep cadence: every Nth convergence
 	// cycle the steward publishes an EventObserveSweepRequest so the controller can
@@ -881,11 +993,6 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		heartbeatInterval = 20 * time.Second // epic #1664: 20s base + [0,10s) jitter
 	}
 
-	dnaRefreshInterval := cfg.DNARefreshInterval
-	if dnaRefreshInterval == 0 {
-		dnaRefreshInterval = 30 * time.Minute
-	}
-
 	// Per-instance RNG for per-tick heartbeat jitter (epic #1664).
 	rng := rand.New(rand.NewSource(time.Now().UnixNano())) //#nosec G404 -- non-crypto jitter
 
@@ -925,11 +1032,14 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		rng:                             rng,
 		heartbeatStop:                   make(chan struct{}),
 		convergenceStop:                 make(chan struct{}),
-		dnaRefreshStop:                  make(chan struct{}),
-		convergeInterval:                30 * time.Minute,
+		factSenderStop:                  make(chan struct{}),
+		convergeInterval:                defaultConvergeInterval,
+		scheduledPullBound:              defaultScheduledPullBound,
 		convergeIntervalCh:              make(chan struct{}, 1),
-		dnaRefreshInterval:              dnaRefreshInterval,
+		runEnded:                        make(chan time.Time, 1),
+		moduleChanged:                   make(chan struct{}, 1),
 		dnaCollector:                    cfg.DNACollector,
+		factSends:                       cfg.FactSends,
 		transportAddress:                cfg.ControllerURL,
 		controllerHTTPSBaseURL:          cfg.ControllerHTTPSBaseURL,
 		certPath:                        cfg.TLSCertPath,
@@ -956,10 +1066,11 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		termRatchetSet:                  ratchetSet,
 		highestTermSeen:                 highestTermSeen,
 		upgradeAllowDowngrade:           cfg.UpgradeAllowDowngrade,
+		localUpgradeAllowDowngrade:      cfg.UpgradeAllowDowngrade,
 		upgradePublisherTrustStore:      cfg.UpgradePublisherTrustStore,
 		launcherUpdatePathsOverride:     cfg.LauncherUpdatePaths,
 		launcherGuardSpawnerOverride:    cfg.LauncherGuardSpawner,
-		dataPlaneProviderOverride:       cfg.DataPlaneProvider,
+		dataPlane:                       dataPlaneProviderFor(cfg),
 		// Self-exit after a pushed-upgrade swap only when a launcher is supervising
 		// this process (it sets EnvStewardLauncherManaged=1 on its child). (Issue #2003)
 		launcherManaged:     os.Getenv(version.EnvStewardLauncherManaged) == "1",
@@ -968,7 +1079,9 @@ func NewTransportClient(cfg *TransportConfig) (*TransportClient, error) {
 		logger:              cfg.Logger,
 	}
 	c.applyReportOnlyConfig(cfg)
+	c.connectReports = newConnectReporter(c)
 
+	c.configApplyMu.share(cfg.CertStoreDir)
 	return c, nil
 }
 
@@ -1006,6 +1119,7 @@ func (c *TransportClient) InitializeConfigExecutor(tenantID string) error {
 		c.moduleDNAStore = execution.NewModuleDNASnapshot()
 	}
 	moduleDNAStore := c.moduleDNAStore
+	observeLoader := c.observeModuleLoader
 	c.mu.Unlock()
 
 	execCfg := &execution.ExecutorConfig{
@@ -1048,6 +1162,9 @@ func (c *TransportClient) InitializeConfigExecutor(tenantID string) error {
 	if emitter != nil {
 		execCfg.EventEmitter = emitter
 	}
+	if observeLoader != nil {
+		execCfg.ObserveLoader = observeLoader
+	}
 	executor, err := execution.NewExecutor(execCfg)
 	if err != nil {
 		return fmt.Errorf("failed to create config executor: %w", err)
@@ -1076,36 +1193,11 @@ func (c *TransportClient) InitializeConfigExecutor(tenantID string) error {
 			"field_count", len(rec.Fields))
 	})
 
-	c.mu.Lock()
-	outgoing := c.configExecutor
-	c.configExecutor = executor
-	if emitter != nil && c.eventEmitter == nil {
-		c.eventEmitter = emitter
+	if err := c.adoptExecutor(executor, emitter); err != nil {
+		return err
 	}
-	c.mu.Unlock()
-
-	// Stop any monitor engine running on the executor this call just replaced
-	// (Issue #3876). Without this, a monitor engine started on outgoing (e.g. by
-	// a prior syncConfigNow) is never told to stop: its fan-in and event-loop
-	// goroutines keep running against outgoing's own retained monitorEntries —
-	// invisible to and unstoppable by any config pushed to the NEW executor —
-	// dispatching targeted reconciles from stale desired state forever, with no
-	// recovery short of a steward service restart. StopMonitors is a no-op when
-	// no engine is running, so this is safe to call unconditionally.
-	if outgoing != nil {
-		outgoing.StopMonitors()
-	}
-
-	if emitter != nil {
-		// Start is idempotent — a no-op if setupCommandHandler already started this emitter.
-		// Uses context.Background() so the reconnect loop outlives any single request context.
-		// Disconnect() calls Close() to drain and stop.
-		emitter.Start(context.Background())
-		c.logger.Info("Configuration executor initialized with event emitter",
-			"tenant_id", tenantID, "steward_id", logging.RedactedID(stewardID))
-	} else {
-		c.logger.Info("Configuration executor initialized", "tenant_id", tenantID)
-	}
+	c.logger.Info("Configuration executor initialized", "tenant_id", tenantID,
+		"steward_id", logging.RedactedID(stewardID), "event_emitter", emitter != nil)
 	return nil
 }
 
@@ -1157,32 +1249,17 @@ func (c *TransportClient) Connect(ctx context.Context) error {
 		return err
 	}
 
-	// Setup command handler
-	cmdHandler, err := c.setupCommandHandler(ctx, stewardID)
-	if err != nil {
-		return fmt.Errorf("failed to setup command handler: %w", err)
-	}
-
-	c.mu.Lock()
-	c.commandHandler = cmdHandler
-	c.mu.Unlock()
-
-	// Subscribe to commands via gRPC control plane provider
-	c.logger.Info("Subscribing to commands", "steward_id", logging.RedactedID(stewardID))
-	if err := controlPlane.SubscribeCommands(ctx, stewardID, func(ctx context.Context, sc *cpTypes.SignedCommand) error {
-		err := c.receiveCommand(ctx, sc, cmdHandler.HandleCommand)
-		// Reached only when the dispatch did not panic (a panic unwinds to the
-		// provider's recover), so a completed command clears the panic reason.
-		c.healthReasonRegistry().ClearIfCode(componentCommandHandle, healthReasonCodePanic)
+	if err := c.subscribeCommands(ctx, controlPlane, stewardID); err != nil {
+		// The caller gets no client to disconnect, only this error.
+		c.closeDataPlane(ctx)
 		return err
-	}); err != nil {
-		return fmt.Errorf("failed to subscribe to commands: %w", err)
 	}
 
 	c.mu.Lock()
 	c.connected = true
 	c.mu.Unlock()
 
+	c.startOsqueryStream()
 	c.autoInitializeConfigExecutor()
 
 	// Drain any events queued during the offline period (Issue #419).
@@ -1209,6 +1286,39 @@ func (c *TransportClient) Connect(ctx context.Context) error {
 	go c.startHeartbeat()
 
 	c.logger.Info("Connected to controller successfully via gRPC transport")
+	return nil
+}
+
+// subscribeCommands sets up the command handler and subscribes it to the commands
+// that arrive on controlPlane.
+func (c *TransportClient) subscribeCommands(ctx context.Context, controlPlane controlplaneInterfaces.ControlPlaneProvider, stewardID string) error {
+	cmdHandler, err := c.setupCommandHandler(ctx, stewardID)
+	if err != nil {
+		return fmt.Errorf("failed to setup command handler: %w", err)
+	}
+
+	c.mu.Lock()
+	c.commandHandler = cmdHandler
+	c.mu.Unlock()
+
+	receive := func(ctx context.Context, sc *cpTypes.SignedCommand) error {
+		err := c.receiveCommand(ctx, sc, cmdHandler.HandleCommand)
+		// Reached only when the dispatch did not panic (a panic unwinds to the recover
+		// of the provider or of receiveBesideQueue), so a completed command clears the
+		// panic reason.
+		c.healthReasonRegistry().ClearIfCode(componentCommandHandle, healthReasonCodePanic)
+		return err
+	}
+	c.logger.Info("Subscribing to commands", "steward_id", logging.RedactedID(stewardID))
+	if err := controlPlane.SubscribeCommands(ctx, stewardID, func(ctx context.Context, sc *cpTypes.SignedCommand) error {
+		if c.needsRevocationManifest(sc) {
+			go c.receiveBesideQueue(ctx, sc, receive)
+			return nil
+		}
+		return receive(ctx, sc)
+	}); err != nil {
+		return fmt.Errorf("failed to subscribe to commands: %w", err)
+	}
 	return nil
 }
 
@@ -1287,6 +1397,8 @@ func (c *TransportClient) newControlPlaneProvider(ctx context.Context, stewardID
 
 	provider := grpcCP.New(grpcCP.ModeClient, grpcCP.WithHostAttributes(c.hostAttributes),
 		grpcCP.WithOnIdentityRejected(c.fireIdentityRejected),
+		// Why a connection attempt failed goes to the controller over HTTPS.
+		grpcCP.WithOnConnectFailure(c.connectReports.report),
 		// The first message of every stream, the first and each reconnect, is the
 		// capability declaration, derived from what this build handles. The
 		// controller never replies and nothing here waits for it, so an older
@@ -1335,13 +1447,196 @@ func (c *TransportClient) receiveCommand(
 	sc *cpTypes.SignedCommand,
 	dispatch func(context.Context, *cpTypes.SignedCommand) error,
 ) error {
-	if err := c.checkTermFence(sc); err != nil {
+	attempt := func() error {
+		if err := c.awaitRevocationManifest(ctx, sc); err != nil {
+			return err
+		}
+		return c.attemptCommand(ctx, sc, dispatch)
+	}
+	err := c.checkInStreamOrder(ctx, sc, attempt)
+	if err != nil {
+		// Before the report: a slow control channel must not hold up a later push.
+		sc.Position.EndPush()
 		c.reportRejection(ctx, sc, err)
+	}
+	return err
+}
+
+// checkInStreamOrder checks one command against the state that the signing certificate
+// pushes before it on the control stream leave behind. A push waits for them and is then
+// checked once. Any other command is checked at once, and one more time after them when
+// its signature did not verify.
+//
+// A command has no stream position when it was received in report-only, where no push is
+// accepted, or did not come from a control plane provider. retryAfterSigningPush orders
+// those by their first failed check.
+func (c *TransportClient) checkInStreamOrder(ctx context.Context, sc *cpTypes.SignedCommand, attempt func() error) error {
+	if sc.Position != nil {
+		return c.checkAtPosition(ctx, sc, attempt)
+	}
+	err := attempt()
+	var refused *commands.SignatureCheckError
+	if errors.As(err, &refused) {
+		return c.retryAfterSigningPush(ctx, sc, refused, attempt)
+	}
+	return err
+}
+
+// checkAtPosition checks a command that has a stream position. A waiting push holds no
+// term reservation, which would refuse other commands: the attempt after the wait
+// includes the term fence.
+func (c *TransportClient) checkAtPosition(ctx context.Context, sc *cpTypes.SignedCommand, attempt func() error) error {
+	isPush := sc.Command.Type == cpTypes.CommandPushSigningCert
+	if isPush {
+		c.awaitEarlierPushes(ctx, sc)
+	}
+	// Also for a command that did not wait itself: it can have been held behind one that did.
+	if c.dropsReceivedCommands(ctx) {
+		return fmt.Errorf("%w: the client stopped before the command was checked", commands.ErrUnauthenticatedCommand)
+	}
+	err := attempt()
+	var refused *commands.SignatureCheckError
+	if isPush || !errors.As(err, &refused) {
+		return err
+	}
+	return c.recheckAfterEarlierPushes(ctx, sc, refused, attempt)
+}
+
+// recheckAfterEarlierPushes gives a command that failed the signature check one more
+// attempt after the pushes that came before it. The attempt can only have another result
+// when one of them replaced the verifier since the failed check read it.
+func (c *TransportClient) recheckAfterEarlierPushes(
+	ctx context.Context,
+	sc *cpTypes.SignedCommand,
+	refused *commands.SignatureCheckError,
+	attempt func() error,
+) error {
+	c.awaitEarlierPushes(ctx, sc)
+	_, verifierChanged := refused.SigningPush()
+	if !verifierChanged || c.dropsReceivedCommands(ctx) {
+		return refused
+	}
+	return attempt()
+}
+
+// dropsReceivedCommands reports whether a command that was received before must no longer
+// run. The control plane drops commands from the moment the client is report-only, but
+// only on receipt.
+func (c *TransportClient) dropsReceivedCommands(ctx context.Context) bool {
+	return ctx.Err() != nil || c.reportOnly.Load()
+}
+
+// awaitEarlierPushes blocks until every push that came before sc on the control stream
+// has ended, the time limit is reached or ctx ends. It does not wait when
+// maxSigningPushWaiters commands do.
+func (c *TransportClient) awaitEarlierPushes(ctx context.Context, sc *cpTypes.SignedCommand) {
+	earlierEnded := sc.Position.EarlierPushesEnded()
+	select {
+	case <-earlierEnded:
+		return
+	default:
+	}
+	_, leave, ok := c.signingPushWaiters.join()
+	if !ok {
+		c.logger.Warn("Too many commands wait for signing certificate pushes; checking this one now",
+			"command_id", logging.SanitizeLogValue(sc.Command.ID))
+		return
+	}
+	defer leave()
+	c.logger.Info("Command waits for the signing certificate pushes that came before it",
+		"command_id", logging.SanitizeLogValue(sc.Command.ID),
+		"command_type", logging.SanitizeLogValue(string(sc.Command.Type)))
+
+	ctx, cancel := context.WithTimeout(ctx, c.signingPushWaitLimit())
+	defer cancel()
+	select {
+	case <-earlierEnded:
+	case <-ctx.Done():
+		c.logger.Warn("Signing certificate pushes that came before a command did not end while it waited",
+			"command_id", logging.SanitizeLogValue(sc.Command.ID))
+	}
+}
+
+func (c *TransportClient) signingPushWaitLimit() time.Duration {
+	if c.signingPushWait == 0 {
+		return defaultSigningPushWait
+	}
+	return c.signingPushWait
+}
+
+// maxManifestWaiters bounds the commands that wait for a revocation manifest at the
+// same time. A command over the bound is checked at once.
+const maxManifestWaiters = 32
+
+// needsRevocationManifest reports whether sc has an X.509 operator proof while the client
+// has no fresh revocation manifest, as on a new connection whose first fetch still runs.
+func (c *TransportClient) needsRevocationManifest(sc *cpTypes.SignedCommand) bool {
+	c.mu.RLock()
+	refresher := c.manifestRefresher
+	c.mu.RUnlock()
+	return refresher != nil && !refresher.Fresh() && commands.HasX509OperatorProof(sc)
+}
+
+// receiveBesideQueue receives a command that can wait for the revocation manifest. It
+// runs in its own goroutine: the control plane hands over the commands it held before
+// the subscription one after another, and the wait must not delay the ones behind it.
+func (c *TransportClient) receiveBesideQueue(ctx context.Context, sc *cpTypes.SignedCommand, receive func(context.Context, *cpTypes.SignedCommand) error) {
+	if err := recoverToError(c.logger, componentCommandHandle, c.recordComponentPanic, func() error { return receive(ctx, sc) }); err != nil {
+		c.logger.Error("command handler error",
+			"command_id", logging.SanitizeLogValue(sc.Command.ID),
+			"error", logging.SanitizeLogValue(err.Error()))
+	}
+}
+
+// awaitRevocationManifest holds a command that needs a revocation manifest until a fetch
+// has ended (ManifestRefresher.AwaitFresh). The dispatch then checks the certificate, and
+// refuses it when there is still no fresh manifest. The wait comes before the term
+// reservation and before the command ID is recorded, and only for a command of the
+// controller for this steward.
+func (c *TransportClient) awaitRevocationManifest(ctx context.Context, sc *cpTypes.SignedCommand) error {
+	if !c.needsRevocationManifest(sc) {
+		return nil
+	}
+	c.mu.RLock()
+	handler, refresher := c.commandHandler, c.manifestRefresher
+	c.mu.RUnlock()
+	if err := handler.PrecheckOrigin(sc); err != nil {
+		var badSignature *commands.SignatureCheckError
+		if errors.As(err, &badSignature) {
+			// Not left to the dispatch: a signing push that ends in between would let the
+			// command pass there without the wait. The caller checks it again after the push.
+			return err
+		}
+		return nil // The dispatch refuses it.
+	}
+	defer c.manifestWaiters.Add(-1)
+	if c.manifestWaiters.Add(1) > maxManifestWaiters {
+		c.logger.Warn("Too many commands wait for the revocation manifest; checking this one now",
+			"command_id", logging.SanitizeLogValue(sc.Command.ID))
+		return nil
+	}
+	c.logger.Info("Command waits for the revocation manifest",
+		"command_id", logging.SanitizeLogValue(sc.Command.ID),
+		"command_type", logging.SanitizeLogValue(string(sc.Command.Type)))
+	refresher.AwaitFresh(ctx)
+	if c.dropsReceivedCommands(ctx) || c.clientStopping() {
+		return fmt.Errorf("%w: the client stopped while the command waited for the revocation manifest", commands.ErrUnauthenticatedCommand)
+	}
+	return nil
+}
+
+// attemptCommand runs the fence check and the dispatch for one command, once. It
+// holds no term reservation when it returns.
+func (c *TransportClient) attemptCommand(
+	ctx context.Context,
+	sc *cpTypes.SignedCommand,
+	dispatch func(context.Context, *cpTypes.SignedCommand) error,
+) error {
+	if err := c.checkTermFence(sc); err != nil {
 		return err
 	}
 	if err := dispatch(ctx, sc); err != nil {
 		c.releaseTermFence(sc)
-		c.reportRejection(ctx, sc, err)
 		return err
 	}
 	// dispatch returned nil, so the command passed signature, steward ID,
@@ -1354,6 +1649,115 @@ func (c *TransportClient) receiveCommand(
 		c.releaseTermFence(sc)
 	}
 	return nil
+}
+
+const (
+	// defaultSigningPushWait bounds the time one command waits for signing
+	// certificate pushes to end. A push saves one small file and takes well under a
+	// second; the limit covers a slow disk and still reports the refusal soon.
+	defaultSigningPushWait = 10 * time.Second
+
+	// maxSigningPushWaiters bounds the commands that wait at the same time, so a
+	// flood of badly signed commands cannot hold goroutines. A controller sends a
+	// steward only a few commands within the time of one push.
+	maxSigningPushWaiters = 8
+)
+
+// retryAfterSigningPush gives a command without a stream position that failed the
+// signature check one more attempt when a signing certificate push can have changed the result. A command
+// signed with a certificate that is still being applied arrives as badly signed, and
+// the controller does not send a refused command again.
+//
+// Waiting commands get their attempt one at a time, in the order their first check
+// failed, and only while no push is in progress. A second push that waits here is
+// therefore applied before a command that waits behind it, signed with the
+// certificate that push carries, is checked.
+func (c *TransportClient) retryAfterSigningPush(
+	ctx context.Context,
+	sc *cpTypes.SignedCommand,
+	refused *commands.SignatureCheckError,
+	attempt func() error,
+) error {
+	lastAttempt := func() error {
+		// The control plane drops commands from the moment the client is
+		// report-only, but only on receipt; this one was received before.
+		if c.reportOnly.Load() {
+			return refused
+		}
+		return attempt()
+	}
+	inProgress, verifierChanged := refused.SigningPush()
+	if verifierChanged {
+		return lastAttempt()
+	}
+	if inProgress == nil {
+		return refused
+	}
+	turn, leave, ok := c.signingPushWaiters.join()
+	if !ok {
+		return refused
+	}
+	defer leave()
+	c.logger.Info("Command signature check failed while a signing certificate push is being applied; checking it again after the push",
+		"command_id", logging.SanitizeLogValue(sc.Command.ID))
+	if !c.awaitSigningPush(ctx, turn, refused) {
+		// One of several pushes can have been applied while another is still open.
+		_, verifierChanged = refused.SigningPush()
+		if ctx.Err() != nil || !verifierChanged {
+			return refused
+		}
+	}
+	return lastAttempt()
+}
+
+// awaitSigningPush blocks until it is the command's turn and no signing certificate
+// push is in progress. It reports false when the time limit or ctx ended the wait.
+func (c *TransportClient) awaitSigningPush(ctx context.Context, turn <-chan struct{}, refused *commands.SignatureCheckError) bool {
+	ctx, cancel := context.WithTimeout(ctx, c.signingPushWaitLimit())
+	defer cancel()
+
+	for next := turn; next != nil; next, _ = refused.SigningPush() {
+		select {
+		case <-next:
+		case <-ctx.Done():
+			return false
+		}
+	}
+	return ctx.Err() == nil
+}
+
+// signingPushQueue holds the waiting commands in the order they joined. The turn of the
+// first one has come. A command with a stream position joins only to be counted: its
+// position orders it, not its turn.
+type signingPushQueue struct {
+	mu    sync.Mutex
+	turns []chan struct{}
+}
+
+// join adds a command to the queue. turn is closed when its turn has come, and leave
+// removes it. It reports false when maxSigningPushWaiters commands already wait.
+func (q *signingPushQueue) join() (turn <-chan struct{}, leave func(), ok bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.turns) >= maxSigningPushWaiters {
+		return nil, nil, false
+	}
+	mine := make(chan struct{})
+	q.turns = append(q.turns, mine)
+	if len(q.turns) == 1 {
+		close(mine)
+	}
+	return mine, func() { q.remove(mine) }, true
+}
+
+func (q *signingPushQueue) remove(mine chan struct{}) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	i := slices.Index(q.turns, mine)
+	q.turns = slices.Delete(q.turns, i, i+1)
+	if i == 0 && len(q.turns) > 0 {
+		close(q.turns[0])
+	}
 }
 
 // Rejection reason codes carried in the rejection Response (Issue #4569). The
@@ -1650,28 +2054,25 @@ func (c *TransportClient) commandScriptEmitter(existingEmitter *EventEmitter, st
 // manifest endpoint (operatorroster.ManifestPath — see that constant's doc comment for
 // why this is a separate route from the admin-only, certificate:list-gated
 // GET /api/v1/certificates/revocation-manifest a steward certificate cannot reach).
-// Started in a goroutine bound to ctx — the same context Connect received from its
-// caller, which in production is the steward's process-lifetime run context (see
-// cmd/steward/main.go's registerAndConnect and runStewardInternal), never a
-// per-command context — so a slow or unreachable controller never blocks Connect
-// returning: execution availability must not depend on a controller round trip,
-// exactly the case this control exists for (a leaked operator credential coinciding
-// with an attacker blocking the connection). A fetch failure only logs; the
-// verifier keeps answering from whatever manifest, if any, it last verified
-// (RunPeriodicRefresh's contract) — and X.509 operator payloads are refused once that
-// manifest is older than operatorroster.ManifestMaxAge.
+// Started in a goroutine that ends with ctx or when the client disconnects. ctx is the
+// context Connect received from its caller, which in production is the steward's
+// process-lifetime run context (see cmd/steward/main.go's registerAndConnect and
+// runStewardInternal), never a per-command context — so a slow or unreachable
+// controller never blocks Connect returning: execution availability must not depend on
+// a controller round trip, exactly the case this control exists for (a leaked operator
+// credential coinciding with an attacker blocking the connection). A fetch failure only
+// logs; the verifier keeps answering from whatever manifest, if any, it last verified,
+// and X.509 operator payloads are refused once that manifest is older than
+// operatorroster.ManifestMaxAge. A command that carries one when no fresh manifest is
+// held waits for a fetch first (awaitRevocationManifest).
 func (c *TransportClient) startRevocationManifestRefresh(ctx context.Context, revocationVerifier *operatorroster.RevocationVerifier) {
-	moduleTrustMode := c.moduleTrustMode
-	if moduleTrustMode == "" {
-		moduleTrustMode = stewardtypes.ModuleTrustModeController
-	}
 	manifestURL, urlErr := operatorroster.BuildManifestURL(c.controllerHTTPSBaseURL)
 	if urlErr != nil {
 		c.logger.Warn("Revocation manifest fetch disabled: cannot build manifest URL",
 			"error", logging.SanitizeLogValue(urlErr.Error()))
 		return
 	}
-	httpClient, clientErr := c.buildHTTPClientForUpgrade()
+	httpClient, clientErr := c.buildControllerHTTPClient()
 	if clientErr != nil {
 		c.logger.Warn("Revocation manifest fetch disabled: cannot build mTLS HTTP client",
 			"error", logging.SanitizeLogValue(clientErr.Error()))
@@ -1682,11 +2083,19 @@ func (c *TransportClient) startRevocationManifestRefresh(ctx context.Context, re
 	// VerifyManifest's "unexpected manifest kind %q"), so an attacker-controlled or
 	// tampered response reaches this sink. Same rule as every other error logged in
 	// this file — never log a bare err.
-	go revocationVerifier.RunPeriodicRefresh(ctx, httpClient, manifestURL, moduleTrustMode,
-		revocationManifestRefreshInterval, func(err error) {
+	ctx, cancel := c.untilDisconnect(ctx)
+	refresher := operatorroster.NewManifestRefresher(ctx, revocationVerifier, httpClient, manifestURL, c.effectiveModuleTrustMode(),
+		func(err error) {
 			c.logger.Warn("Revocation manifest fetch failed; continuing on last verified manifest",
 				"error", logging.SanitizeLogValue(err.Error()))
 		})
+	c.mu.Lock()
+	c.manifestRefresher = refresher
+	c.mu.Unlock()
+	go func() {
+		defer cancel()
+		refresher.Run(revocationManifestRefreshInterval)
+	}()
 }
 
 // setupCommandHandler creates and configures the command handler with all command types.
@@ -2099,38 +2508,104 @@ func (c *TransportClient) storedHostFragments() []*commonpb.Fragment {
 // applies it. It is the shared implementation for the CommandSyncConfig handler and
 // the on-(re)connect pull triggered in Connect() (Issue #1720).
 //
+// Config applications are serialized (configApplyMu): a sync applies its
+// result (a config, or the controller's "no configuration") only after every
+// application in progress ended, and only when no fetch that started after it
+// had its result applied first; a stale result is discarded.
+//
 // commandID is used only for log correlation; pass "" when triggered outside of a
-// command context. modules filters which modules to sync; nil means all.
+// command context. modules is not used: the controller serves the configuration
+// as a whole.
 func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, modules []string) error {
-	// Retrieve configuration via gRPC data plane.
-	configData, version, err := c.GetConfiguration(ctx, modules)
+	// The fetch takes its number before it starts, so a result that arrives
+	// after the result of a later fetch was applied is recognized as stale.
+	seq := c.configFetchSeq.Add(1)
+	transfer, err := c.GetConfiguration(ctx, "")
 	if err != nil {
-		// The controller answers a steward with no configuration assigned yet with
-		// codes.NotFound: a normal state for a newly enrolled steward, not a fault.
-		if status.Code(err) == codes.NotFound {
-			c.logger.Info("No configuration assigned to this steward yet",
-				"command_id", logging.SanitizeLogValue(commandID))
-			return nil
-		}
-		c.logger.Error("Failed to retrieve configuration",
-			"command_id", logging.SanitizeLogValue(commandID),
-			"error", logging.SanitizeLogValue(err.Error()))
-		return fmt.Errorf("config retrieval failed: %w", err)
+		return c.handleConfigRetrievalError(commandID, seq, err)
 	}
-
-	c.logger.Info("Configuration retrieved",
-		"command_id", commandID,
-		"version", version,
-		"config_size", len(configData))
-
-	// Compute SHA-256 of the raw wire bytes for DNA delivery verification (Issue #1316).
-	configHash := fmt.Sprintf("%x", sha256.Sum256(configData))
-
-	goConfig, err := c.decodeVerifiedConfig(commandID, version, configData)
+	goConfig, err := c.decodeVerifiedConfig(commandID, transfer.Version, transfer.Data)
 	if err != nil {
 		return err
 	}
+	return c.applyPulledConfig(commandID, seq, transfer, goConfig)
+}
 
+// applyPulledConfig puts the verified configuration goConfig, delivered by
+// transfer to config fetch seq, in force, unless the result is stale, and
+// converges the steward version it declares.
+func (c *TransportClient) applyPulledConfig(commandID string, seq uint64, transfer *dpTypes.ConfigTransfer, goConfig *stewardconfig.StewardConfig) error {
+	c.logger.Info("Configuration retrieved",
+		"command_id", logging.SanitizeLogValue(commandID),
+		"version", logging.SanitizeLogValue(transfer.Version),
+		"config_size", len(transfer.Data))
+
+	// Compute SHA-256 of the raw wire bytes for DNA delivery verification (Issue #1316).
+	configHash := fmt.Sprintf("%x", sha256.Sum256(transfer.Data))
+
+	// The verified config is accepted: its launcher declaration is in force for
+	// a placement's re-check from now on, before the apply and before the wait
+	// for configApplyMu (ordered by fetch, a newer fetch's declaration wins).
+	newer := c.launcherConverge.observeFetched(seq, goConfig.Steward.Upgrade.DesiredLauncherVersion, goConfig.Steward.Upgrade.AllowLauncherDowngrade)
+
+	// The fetch and the signature check before this keep the caller's ctx and run
+	// beside other config applications; the application holds configApplyMu,
+	// which is waited for without that ctx.
+	fetch := fetchedConfig{seq: seq, newer: newer, contentID: transfer.ContentID}
+	gen, applied, err := c.applyFetchedConfigLocked(fetch, commandID, transfer.Version, configHash, goConfig)
+	if !applied {
+		return err
+	}
+
+	// Version auto-convergence on config delivery. syncConfigNow is the config-change
+	// entry point of the on-connect pull and the sync_config command, and a scheduled
+	// run that found a changed config ends here too. Without this call, a freshly
+	// delivered desired_version would not be acted on until the next scheduled
+	// convergence tick — up to converge_interval later. Running it here
+	// makes "declare desired_version -> steward self-fetches and swaps" converge as soon
+	// as the new config lands. Idempotent: a no-op when desired_version is absent, equals
+	// the running version, or is already staged. (Issue #2833) It runs after
+	// configApplyMu is released, so a config sync or removal arriving during the
+	// self-fetch is applied at once, and only while this config is still in force.
+	if c.configStillCurrent(gen) {
+		c.triggerVersionConvergence(context.Background(), goConfig.Steward.Upgrade.DesiredVersion, goConfig.Steward.Upgrade.AllowDowngrade)
+	}
+	return nil
+}
+
+// fetchedConfig identifies an accepted config fetch: its sequence number,
+// whether observeFetched found it newer than every fetch observed before, and
+// the content identifier the controller sent with the config.
+type fetchedConfig struct {
+	seq       uint64
+	newer     bool
+	contentID string
+}
+
+// applyFetchedConfigLocked applies the result of config fetch fetch holding
+// configApplyMu, unless the client is stopping or the result is stale. It
+// reports the generation of the config it put in force and whether it was
+// applied without error. A stale result is no error, a newer one was applied; a
+// client that is stopping or report-only is (lockConfigApply).
+func (c *TransportClient) applyFetchedConfigLocked(fetch fetchedConfig, commandID, version, configHash string, goConfig *stewardconfig.StewardConfig) (gen uint64, applied bool, err error) {
+	if err := c.lockConfigApply(); err != nil {
+		return 0, false, err
+	}
+	defer c.configApplyMu.Unlock()
+	if c.staleConfigFetch(fetch.seq, commandID, version) {
+		return 0, false, nil
+	}
+	if err := c.applyFetchedConfig(fetch, commandID, version, configHash, goConfig); err != nil {
+		return 0, false, err
+	}
+	return c.configGen.Load(), true, nil
+}
+
+// applyFetchedConfig applies a fetched and verified config: its steward
+// settings, the store for re-convergence, the executor apply, the module
+// monitors, the status and DNA publish, and the start of the launcher
+// convergence. The caller holds configApplyMu.
+func (c *TransportClient) applyFetchedConfig(fetch fetchedConfig, commandID, version, configHash string, goConfig *stewardconfig.StewardConfig) error {
 	// Apply configuration using executor.
 	c.mu.RLock()
 	executor := c.configExecutor
@@ -2138,51 +2613,19 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 	c.mu.RUnlock()
 
 	if executor == nil {
-		c.logger.Error("Configuration executor not initialized", "command_id", commandID)
+		c.logger.Error("Configuration executor not initialized", "command_id", logging.SanitizeLogValue(commandID))
 		return fmt.Errorf("configuration executor not available")
 	}
 
-	// Update convergence interval from the received cfg so the scheduled loop
-	// respects the controller-delivered converge_interval value.
-	newInterval := stewardconfig.GetConvergeInterval(*goConfig)
-	c.mu.Lock()
-	intervalChanged := c.convergeInterval != newInterval
-	c.convergeInterval = newInterval
-	c.mu.Unlock()
-	if intervalChanged {
-		// Wake the convergence loop so it resets its ticker to the new interval now,
-		// rather than after the next (stale) tick fires.
-		select {
-		case c.convergeIntervalCh <- struct{}{}:
-		default:
-		}
-	}
-
-	// Thread drift mode from the controller-delivered cfg into the executor.
-	// This is the only authorised source of DriftMode — local steward.cfg
-	// cannot set it (the local-file loading path clears the field).
-	executor.SetDriftMode(applyDriftModeDefault(goConfig.Steward.DriftMode))
-	executor.SetModuleDriftModes(goConfig.Steward.ModuleDriftModes)
-
-	// Let the executor pull required_modules that are not installed (Issue #4987).
-	// Built per sync from the current transport client, the configured
-	// module_trust.mode and additional_publishers. Without a transport client
-	// (not a gRPC control plane) the installer is cleared and nothing is pulled.
-	executor.SetModuleInstaller(c.newModuleInstaller())
-
-	// Thread allow_downgrade from the controller-delivered cfg so both
-	// handlePushStewardBinary and triggerVersionConvergence use the current value.
-	c.mu.Lock()
-	c.upgradeAllowDowngrade = goConfig.Steward.Upgrade.AllowDowngrade
-	c.mu.Unlock()
+	c.applyConfigSettings(executor, goConfig)
 
 	// Marshal to YAML for executor.
-	configYAML, err := yaml.Marshal(goConfig)
+	configYAML, err := modules.MarshalConfigYAML(goConfig)
 	if err != nil {
 		c.logger.Error("Failed to marshal config to YAML",
-			"command_id", commandID,
-			"version", version,
-			"error", err)
+			"command_id", logging.SanitizeLogValue(commandID),
+			"version", logging.SanitizeLogValue(version),
+			"error", logging.SanitizeLogValue(err.Error()))
 		return fmt.Errorf("failed to marshal config: %w", err)
 	}
 
@@ -2191,7 +2634,10 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 	c.lastConfigMu.Lock()
 	c.lastConfigYAML = configYAML
 	c.lastConfigVersion = version
+	c.lastConfigContentID = fetch.contentID
+	c.lastConfigSeq = fetch.seq
 	c.lastConfigMu.Unlock()
+	c.configGen.Add(1)
 
 	// From here on, ApplyConfiguration/StartMonitors and everything that depends on
 	// their result run under an independent background context rather than the
@@ -2210,51 +2656,116 @@ func (c *TransportClient) syncConfigNow(ctx context.Context, commandID string, m
 
 	report, err := executor.ApplyConfiguration(applyCtx, configYAML, version)
 	if err != nil {
-		c.logger.Error("Configuration application failed", "command_id", commandID, "error", err)
+		c.logger.Error("Configuration application failed", "command_id", logging.SanitizeLogValue(commandID), "error", logging.SanitizeLogValue(err.Error()))
 		if report != nil {
 			report.StewardID = sid
 			if pubErr := c.publishConfigStatus(report); pubErr != nil {
-				c.logger.Error("Failed to publish config status after error", "error", pubErr)
+				c.logger.Error("Failed to publish config status after error", "error", logging.SanitizeLogValue(pubErr.Error()))
 			}
 		}
 		return fmt.Errorf("config application failed: %w", err)
 	}
 
-	// Start module monitors for the new config's resources (Issue #2435).
-	// Full stop+restart — previous engine (from any prior config push) is closed first.
-	// TriggerConvergence re-applies the SAME config and must NOT restart monitors.
-	if startErr := executor.StartMonitors(applyCtx, goConfig.Resources); startErr != nil {
-		c.logger.Warn("Failed to start module monitors after config sync", "error", startErr)
-	}
+	c.restartMonitors(applyCtx, executor, configYAML)
 
 	// Publish configuration status report.
 	report.StewardID = sid
 	if err := c.publishConfigStatus(report); err != nil {
-		c.logger.Error("Failed to publish config status", "error", err)
+		c.logger.Error("Failed to publish config status", "error", logging.SanitizeLogValue(err.Error()))
 	}
 
 	c.logger.Info("Configuration sync completed",
-		"command_id", commandID,
-		"version", version,
+		"command_id", logging.SanitizeLogValue(commandID),
+		"version", logging.SanitizeLogValue(version),
 		"status", report.Status)
 
 	c.publishDNAAfterApply(applyCtx, configHash)
 
-	// Version auto-convergence on config delivery. syncConfigNow is the config-change
-	// entry point (on-connect pull + the sync_config command); the scheduled loop's
-	// TriggerConvergence is the only other caller of triggerVersionConvergence. Without
-	// this call, a freshly delivered desired_version would not be acted on until the
-	// next scheduled convergence tick — up to converge_interval later. Running it here
-	// makes "declare desired_version -> steward self-fetches and swaps" converge as soon
-	// as the new config lands. Idempotent: a no-op when desired_version is absent, equals
-	// the running version, or is already staged. (Issue #2833)
-	c.triggerVersionConvergence(applyCtx, goConfig.Steward.Upgrade.DesiredVersion, goConfig.Steward.Upgrade.AllowDowngrade)
 	// Launcher convergence on config delivery (ADR-013 Amendment 1): the
 	// steward places the declared launcher itself, in the background, so the
 	// apply neither waits for nor fails because of the launcher.
-	c.startLauncherConvergence(goConfig.Steward.Upgrade.DesiredLauncherVersion, goConfig.Steward.Upgrade.AllowLauncherDowngrade)
+	c.startLauncherConvergence(fetch.newer, goConfig.Steward.Upgrade.DesiredLauncherVersion, goConfig.Steward.Upgrade.AllowLauncherDowngrade)
 
 	return nil
+}
+
+// restartMonitors starts the module monitors for the resources of a new config
+// (Issue #2435), after a full stop of the ones a previous config started. A run
+// that re-applies the config in force must not call it. A client that became
+// report-only during the apply gets no monitors: EnterReportOnly stopped them.
+//
+// configYAML is what ApplyConfiguration got, so the run that a monitor event
+// starts passes a module the same values and types as the normal run. When it
+// cannot be read, the monitors are stopped and none start.
+func (c *TransportClient) restartMonitors(ctx context.Context, executor *execution.Executor, configYAML []byte) {
+	if c.reportOnly.Load() {
+		return
+	}
+	var cfg stewardconfig.StewardConfig
+	if err := yaml.Unmarshal(configYAML, &cfg); err != nil {
+		c.logger.Warn("Failed to read the config for the module monitors", "error", logging.SanitizeLogValue(err.Error()))
+		executor.StopMonitors()
+		return
+	}
+	if err := executor.StartMonitors(ctx, cfg.Resources); err != nil {
+		c.logger.Warn("Failed to start module monitors after config sync", "error", logging.SanitizeLogValue(err.Error()))
+	}
+	// The switch can fall between the check above and the start.
+	if c.reportOnly.Load() {
+		executor.StopMonitors()
+	}
+}
+
+// applyConfigSettings puts the steward settings of a delivered config in force:
+// the convergence interval, the drift modes, the module installer and the
+// steward binary downgrade authorization.
+func (c *TransportClient) applyConfigSettings(executor *execution.Executor, goConfig *stewardconfig.StewardConfig) {
+	// Update convergence interval from the received cfg so the scheduled loop
+	// respects the controller-delivered converge_interval value.
+	c.setConvergeInterval(stewardconfig.GetConvergeInterval(*goConfig))
+
+	// Thread drift mode from the controller-delivered cfg into the executor.
+	// This is the only authorised source of DriftMode — local steward.cfg
+	// cannot set it (the local-file loading path clears the field).
+	executor.SetDriftMode(applyDriftModeDefault(goConfig.Steward.DriftMode))
+	executor.SetModuleDriftModes(goConfig.Steward.ModuleDriftModes)
+
+	// Let the executor pull required_modules that are not installed (Issue #4987).
+	// Built per sync from the current transport client, the configured
+	// module_trust.mode and additional_publishers. Without a transport client
+	// (not a gRPC control plane) the installer is cleared and nothing is pulled.
+	executor.SetModuleInstaller(c.newModuleInstaller(executor))
+
+	// Thread allow_downgrade from the controller-delivered cfg so both
+	// handlePushStewardBinary and triggerVersionConvergence use the current value.
+	c.mu.Lock()
+	c.upgradeAllowDowngrade = goConfig.Steward.Upgrade.AllowDowngrade
+	c.mu.Unlock()
+}
+
+// setConvergeInterval sets the interval of the scheduled convergence loop and,
+// when it changed, wakes the loop so it resets its ticker to the new interval
+// now rather than after the next (stale) tick fires.
+//
+// A report-only client converges nothing and keeps the default interval: its loop
+// is only the clock of the fact sender.
+func (c *TransportClient) setConvergeInterval(interval time.Duration) {
+	c.mu.Lock()
+	// Read under the lock: EnterReportOnly sets the default after it has set the
+	// flag, so no other interval is stored after that.
+	if c.reportOnly.Load() {
+		interval = defaultConvergeInterval
+	}
+	changed := c.convergeInterval != interval
+	c.convergeInterval = interval
+	c.mu.Unlock()
+	if !changed {
+		return
+	}
+	select {
+	case c.convergeIntervalCh <- struct{}{}:
+	default:
+	}
 }
 
 // decodeVerifiedConfig decodes the SignedConfig wire bytes of a config sync,
@@ -2267,7 +2778,7 @@ func (c *TransportClient) decodeVerifiedConfig(commandID, version string, config
 	if err := proto.Unmarshal(configData, &signedProtoConfig); err != nil {
 		c.logger.Error("Failed to unmarshal protobuf configuration",
 			"command_id", logging.SanitizeLogValue(commandID),
-			"version", version,
+			"version", logging.SanitizeLogValue(version),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, fmt.Errorf("failed to unmarshal protobuf config: %w", err)
 	}
@@ -2281,7 +2792,7 @@ func (c *TransportClient) decodeVerifiedConfig(commandID, version string, config
 	if signedProtoConfig.Signature == nil {
 		c.logger.Error("Configuration is not signed",
 			"command_id", logging.SanitizeLogValue(commandID),
-			"version", version)
+			"version", logging.SanitizeLogValue(version))
 		return nil, fmt.Errorf("configuration signature verification failed: missing signature")
 	}
 
@@ -2289,21 +2800,21 @@ func (c *TransportClient) decodeVerifiedConfig(commandID, version string, config
 	if err != nil {
 		c.logger.Error("Configuration signature verification failed",
 			"command_id", logging.SanitizeLogValue(commandID),
-			"version", version,
+			"version", logging.SanitizeLogValue(version),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, fmt.Errorf("configuration signature verification failed: %w", err)
 	}
 
 	c.logger.Info("Configuration signature verified",
 		"command_id", logging.SanitizeLogValue(commandID),
-		"version", version)
+		"version", logging.SanitizeLogValue(version))
 
 	// Convert protobuf to Go struct.
 	goConfig, err := stewardconfig.FromProto(unsignedProtoConfig)
 	if err != nil {
 		c.logger.Error("Failed to convert protobuf to Go struct",
 			"command_id", logging.SanitizeLogValue(commandID),
-			"version", version,
+			"version", logging.SanitizeLogValue(version),
 			"error", logging.SanitizeLogValue(err.Error()))
 		return nil, fmt.Errorf("failed to convert protobuf config: %w", err)
 	}
@@ -2316,47 +2827,78 @@ func (c *TransportClient) decodeVerifiedConfig(commandID, version string, config
 // plus the module state the apply just captured) and stores the fragments as
 // the current host set before publishing: the event then carries the
 // post-apply fragments, and the aggregate root the next heartbeat reports
-// covers that same set. Same order as runDNARefreshTick.
+// covers that same set. Same order as collectAndPublishDNA. When ctx or the
+// connection has ended by the end of the collection, nothing is stored or published.
 func (c *TransportClient) publishDNAAfterApply(ctx context.Context, configHash string) {
 	c.mu.RLock()
 	collector := c.dnaCollector
 	c.mu.RUnlock()
-	currentDNA := c.dnaAttrsAfterApply(ctx, collector)
-	if collector != nil {
-		if frags := collector.CollectFragments(ctx); len(frags) > 0 {
-			c.setCurrentHostDNAFragments(frags)
-		}
+	currentDNA, err := c.collectDNAAfterApply(ctx, collector)
+	if err == nil {
+		currentDNA["config_hash"] = configHash
+		err = c.PublishDNAUpdate(ctx, currentDNA, configHash, "")
 	}
-	currentDNA["config_hash"] = configHash
-	if pubErr := c.PublishDNAUpdate(ctx, currentDNA, configHash, ""); pubErr != nil {
-		c.logger.Info("DNA update after config apply skipped", "error", logging.SanitizeLogValue(pubErr.Error()))
+	if err != nil {
+		c.logger.Info("DNA update after config apply skipped", "error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
-// GetConfiguration retrieves configuration from the controller via gRPC data plane.
-// Story #516: Uses DataPlaneSession.ReceiveConfig() over gRPC instead of raw QUIC streams.
-func (c *TransportClient) GetConfiguration(ctx context.Context, modules []string) ([]byte, string, error) {
+// collectDNAAfterApply stores the DNA of the host as it is after an apply and
+// returns the attributes to publish. When no attributes can be collected, these
+// are the attributes of the last publish.
+func (c *TransportClient) collectDNAAfterApply(ctx context.Context, collector DNACollector) (map[string]string, error) {
+	c.dnaCollectMu.Lock()
+	defer c.dnaCollectMu.Unlock()
+	collector, reportOnly := c.linkCollector(collector)
+	var attrs map[string]string
+	var frags []*commonpb.Fragment
+	if collector != nil {
+		var err error
+		if attrs, err = collector.CollectAttributes(ctx); err != nil {
+			attrs = nil
+			c.logger.Info("Composite DNA collect after config apply failed; using cached snapshot",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+		frags = collector.CollectFragments(ctx)
+	}
+	if err := c.storeCollectedDNA(ctx, attrs, frags, reportOnly); err != nil {
+		return nil, err
+	}
+	if len(attrs) > 0 {
+		return attrs, nil
+	}
+	c.dnaMu.RLock()
+	defer c.dnaMu.RUnlock()
+	if c.lastPublishedDNA == nil {
+		return make(map[string]string), nil
+	}
+	return copyStringMap(c.lastPublishedDNA), nil
+}
+
+// GetConfiguration retrieves the configuration from the controller via the gRPC
+// data plane and verifies the signature of the transfer. A non-empty
+// heldContentID names the configuration the steward holds: when the controller
+// would serve that same one, nothing is transferred and the error is
+// ErrConfigUnchanged.
+func (c *TransportClient) GetConfiguration(ctx context.Context, heldContentID string) (*dpTypes.ConfigTransfer, error) {
 	if c.reportOnly.Load() {
-		return nil, "", ErrReportOnly
+		return nil, ErrReportOnly
 	}
 	c.logger.Info("Requesting configuration via gRPC data plane")
 
-	c.mu.RLock()
-	session := c.dataPlaneSession
-	c.mu.RUnlock()
-
+	session := c.currentDataPlaneSession()
 	if session == nil || session.IsClosed() {
-		return nil, "", fmt.Errorf("data plane session not available")
+		return nil, fmt.Errorf("data plane session not available")
 	}
 
-	transfer, err := session.ReceiveConfig(ctx)
+	transfer, err := receiveConfig(ctx, session, heldContentID)
 	if err != nil {
 		c.HandleLockedDown(err)
-		return nil, "", fmt.Errorf("failed to receive configuration: %w", err)
+		return nil, fmt.Errorf("failed to receive configuration: %w", err)
 	}
 
 	if len(transfer.Signature) == 0 {
-		return nil, "", status.Error(codes.DataLoss, "config signature missing")
+		return nil, status.Error(codes.DataLoss, "config signature missing")
 	}
 	// Read the trust generation before building the verifier: a push that lands
 	// in between then shows up as a changed generation, never as a missed one.
@@ -2365,25 +2907,34 @@ func (c *TransportClient) GetConfiguration(ctx context.Context, modules []string
 	c.mu.RUnlock()
 	verifier := c.buildVerifierOnDemand()
 	if verifier == nil {
-		return nil, "", status.Error(codes.FailedPrecondition, "config signature verifier unavailable")
+		return nil, status.Error(codes.FailedPrecondition, "config signature verifier unavailable")
 	}
 	var sig signature.ConfigSignature
 	if err := json.Unmarshal(transfer.Signature, &sig); err != nil {
-		return nil, "", status.Error(codes.DataLoss, "config signature verification failed")
+		return nil, status.Error(codes.DataLoss, "config signature verification failed")
 	}
 	if err := verifier.Verify(transfer.Data, &sig); err != nil {
 		c.logger.Error("Config transfer signature verification failed",
-			"version", transfer.Version,
-			"error", err)
+			"version", logging.SanitizeLogValue(transfer.Version),
+			"error", logging.SanitizeLogValue(err.Error()))
 		c.refetchConfigWhenTrusted(trustGen)
-		return nil, "", status.Error(codes.DataLoss, "config signature verification failed")
+		return nil, status.Error(codes.DataLoss, "config signature verification failed")
 	}
 
 	c.logger.Info("Configuration received",
-		"version", transfer.Version,
+		"version", logging.SanitizeLogValue(transfer.Version),
 		"data_size", len(transfer.Data))
 
-	return transfer.Data, transfer.Version, nil
+	return transfer, nil
+}
+
+// receiveConfig asks the peer of session for the configuration, or for a
+// different one than heldContentID names when that is not empty.
+func receiveConfig(ctx context.Context, session dataplaneInterfaces.DataPlaneSession, heldContentID string) (*dpTypes.ConfigTransfer, error) {
+	if heldContentID == "" {
+		return session.ReceiveConfig(ctx)
+	}
+	return session.ReceiveConfigIfChanged(ctx, heldContentID)
 }
 
 // SendHeartbeat sends a heartbeat to the controller via the gRPC control plane provider.
@@ -2426,6 +2977,7 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 
 	launcherVersion, launcherSHA256 := c.launcherIdentity()
 	launcherChangeState, launcherChangeVersion := c.launcherChange()
+	launcherDeclared, launcherPlacementState, launcherPlacementError := c.launcherPlacement()
 
 	heartbeat := &cpTypes.Heartbeat{
 		StewardID:        stewardID,
@@ -2445,6 +2997,10 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 
 		LauncherChangeState:   launcherChangeState,
 		LauncherChangeVersion: launcherChangeVersion,
+
+		LauncherDeclaredVersion: launcherDeclared,
+		LauncherPlacementState:  launcherPlacementState,
+		LauncherPlacementError:  launcherPlacementError,
 	}
 
 	if err := cp.SendHeartbeat(ctx, heartbeat); err != nil {
@@ -2466,38 +3022,34 @@ func (c *TransportClient) SendHeartbeat(ctx context.Context, status string, metr
 // on every delta publish. A non-empty configHash (config was applied) always
 // triggers a publish regardless of fragment delta.
 // If the controller is unreachable the event is queued locally and delivered on reconnect (Issue #419).
+//
+// After an error nothing counts as published, so the next call sends again. A
+// report-only client sends only what it collected as one; for an older set the error
+// is errBecameReportOnly.
 func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[string]string, configHash, syncFingerprint string) error {
 	// Always inject the running binary version so the controller fleet view is
-	// always current. Copy to avoid mutating the caller's map. (Issue #2260)
-	enriched := c.enrichDNAAttrs(dnaAttrs)
-	dnaAttrs = enriched
+	// always current. Copies, so the caller's map stays as it is. (Issue #2260)
+	_, err := c.publishDNAUpdate(ctx, c.enrichDNAAttrs(dnaAttrs), configHash, syncFingerprint)
+	return err
+}
 
-	// Always update local DNA state first so the hash is available for heartbeats
-	// even when the control plane is temporarily unavailable. currentDNAAttrs and
-	// currentDNAHash track the freshest collected state; lastPublishedDNA is kept
-	// for the config-apply fallback at syncConfigNow. Fragment delta drives the
-	// periodic publish decision; lastPublishedFragments tracks what was last sent.
-	// A non-empty configHash means config was applied — that always triggers a
-	// publish regardless of fragment delta. (Issue #3330)
-	c.dnaMu.Lock()
-	currentFrags := make([]*commonpb.Fragment, len(c.currentDNAFragments))
-	copy(currentFrags, c.currentDNAFragments)
-	fragDelta := computeFragmentDelta(c.lastPublishedFragments, currentFrags)
-	newHash := dna.ComputeHash(dnaAttrs)
-	c.lastPublishedDNA = copyStringMap(dnaAttrs)
-	c.currentDNAAttrs = copyStringMap(dnaAttrs)
-	c.currentDNAHash = newHash
-	if len(fragDelta) > 0 {
-		c.lastPublishedFragments = currentFrags
-	}
-	c.dnaMu.Unlock()
+// publishDNAUpdate is PublishDNAUpdate for enriched attributes that also reports
+// whether there was something to send. That is true for a send that failed too. With
+// nil attributes the stored ones stay.
+func (c *TransportClient) publishDNAUpdate(ctx context.Context, dnaAttrs map[string]string, configHash, syncFingerprint string) (sent bool, err error) {
+	defer func() {
+		if err != nil {
+			c.forgetPublishedFragments()
+		}
+	}()
+	step := c.takePublishStep(dnaAttrs)
 
-	// Skip periodic-refresh publishes when no fragment changed.
+	// A read that changed no fragment publishes nothing.
 	// Config-apply publishes (configHash != "") always proceed so the controller
 	// records the applied config hash even when DNA fragments are stable.
-	if len(fragDelta) == 0 && configHash == "" {
+	if step.changed == 0 && configHash == "" {
 		c.logger.Debug("No DNA fragment changes detected, skipping control plane publish")
-		return nil
+		return false, nil
 	}
 
 	c.mu.RLock()
@@ -2506,30 +3058,30 @@ func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[str
 	c.mu.RUnlock()
 
 	if stewardID == "" {
-		return fmt.Errorf("not registered")
+		return true, fmt.Errorf("not registered")
 	}
 
 	details := map[string]interface{}{
-		"dna_hash":         newHash,
+		"dna_hash":         step.hash,
 		"config_hash":      configHash,
 		"sync_fingerprint": syncFingerprint,
 		"is_delta":         true,
-		"total_count":      len(currentFrags),
+		"total_count":      len(step.fragments),
 	}
 
 	// Only include the fragment payload when there are fragments to send.
 	// Config-apply events with no current fragments omit "dna" so the controller
 	// does not process an empty fragment set. (Issue #3330)
-	if len(currentFrags) > 0 {
-		dnaPayload, err := marshalFragmentsToJSONString(currentFrags)
+	if len(step.fragments) > 0 {
+		dnaPayload, err := marshalFragmentsToJSONString(step.fragments)
 		if err != nil {
-			return fmt.Errorf("failed to marshal fragment payload: %w", err)
+			return true, fmt.Errorf("failed to marshal fragment payload: %w", err)
 		}
 		details["dna"] = dnaPayload
 	}
 
 	event := &cpTypes.Event{
-		ID:        fmt.Sprintf("evt_dna_%d", time.Now().UnixNano()),
+		ID:        newEventID("dna", time.Now()),
 		Type:      cpTypes.EventDNAChanged,
 		StewardID: stewardID,
 		TenantID:  tenantID,
@@ -2537,33 +3089,70 @@ func (c *TransportClient) PublishDNAUpdate(ctx context.Context, dnaAttrs map[str
 		Details:   details,
 	}
 
-	if err := c.publishEventWithQueue(ctx, event); err != nil {
-		return fmt.Errorf("failed to publish DNA fragment update: %w", err)
+	if err := c.publishDNAEvent(ctx, event, step.hostOnly || len(step.fragments) == 0); err != nil {
+		return true, fmt.Errorf("failed to publish DNA fragment update: %w", err)
 	}
 
 	c.logger.Info("Published DNA fragment update",
-		"changed_count", len(fragDelta),
-		"total_count", len(currentFrags),
-		"dna_hash", newHash)
-	return nil
+		"changed_count", step.changed,
+		"total_count", len(step.fragments),
+		"dna_hash", step.hash)
+	return true, nil
 }
 
-// publishConfigStatus publishes a config status report as an event (internal helper).
+// dnaPublishStep is what one publish decides on: the fragments to send and how many
+// of them differ from what was last published.
+type dnaPublishStep struct {
+	fragments []*commonpb.Fragment
+	hostOnly  bool
+	changed   int
+	hash      string
+}
+
+// takePublishStep stores the attributes, also when nothing is sent after it, so the
+// hash is there for heartbeats while the control plane is unavailable. currentDNAAttrs
+// and currentDNAHash hold the newest collected state; lastPublishedDNA is kept for the
+// config-apply fallback at syncConfigNow. Changed fragments count as published from
+// here on; publishDNAUpdate takes that back after an error. With nil attributes the
+// stored ones stay.
+func (c *TransportClient) takePublishStep(dnaAttrs map[string]string) dnaPublishStep {
+	c.dnaMu.Lock()
+	defer c.dnaMu.Unlock()
+	fragments := make([]*commonpb.Fragment, len(c.currentDNAFragments))
+	copy(fragments, c.currentDNAFragments)
+	changed := len(computeFragmentDelta(c.lastPublishedFragments, fragments))
+	if changed > 0 {
+		c.lastPublishedFragments = fragments
+	}
+	if dnaAttrs == nil {
+		dnaAttrs = c.currentDNAAttrs
+	}
+	c.lastPublishedDNA = copyStringMap(dnaAttrs)
+	c.currentDNAAttrs = copyStringMap(dnaAttrs)
+	c.currentDNAHash = dna.ComputeHash(dnaAttrs)
+	return dnaPublishStep{fragments: fragments, hostOnly: c.currentDNAHostOnly, changed: changed, hash: c.currentDNAHash}
+}
+
+// publishDNAEvent sends event, or queues it. From a report-only client only an event
+// without module state may leave (hostOnly).
+func (c *TransportClient) publishDNAEvent(ctx context.Context, event *cpTypes.Event, hostOnly bool) error {
+	if c.reportOnly.Load() && !hostOnly {
+		return errBecameReportOnly
+	}
+	return c.publishEventWithQueue(ctx, event)
+}
+
+func (c *TransportClient) forgetPublishedFragments() {
+	c.dnaMu.Lock()
+	defer c.dnaMu.Unlock()
+	c.lastPublishedFragments = nil
+}
+
+// publishConfigStatus reports the result of a run of the configuration in force to
+// the controller. The caller holds configApplyMu, so that configuration is the one
+// the run applied. If the controller is unreachable the report is queued locally and
+// delivered on reconnect (Issue #419).
 func (c *TransportClient) publishConfigStatus(report *cpTypes.ConfigStatusReport) error {
-	ctx := context.Background()
-	return c.ReportConfigurationStatus(ctx, report.ConfigVersion, report.Status, report.Message, report.Modules, report.ApplyOutcomes)
-}
-
-// ReportConfigurationStatus reports detailed configuration execution status to the controller.
-// If the controller is unreachable the report is queued locally and delivered on reconnect (Issue #419).
-func (c *TransportClient) ReportConfigurationStatus(
-	ctx context.Context,
-	configVersion string,
-	overallStatus string,
-	message string,
-	moduleStatuses map[string]cpTypes.ModuleStatus,
-	applyOutcomes []cpTypes.ApplyOutcomeRecord,
-) error {
 	c.mu.RLock()
 	stewardID := c.stewardID
 	tenantID := c.tenantID
@@ -2573,30 +3162,35 @@ func (c *TransportClient) ReportConfigurationStatus(
 		return fmt.Errorf("not registered")
 	}
 
+	c.lastConfigMu.RLock()
+	configID := c.lastConfigContentID
+	c.lastConfigMu.RUnlock()
+
 	event := &cpTypes.Event{
-		ID:        fmt.Sprintf("evt_cfg_%d", time.Now().UnixNano()),
+		ID:        newEventID("cfg", time.Now()),
 		Type:      cpTypes.EventConfigApplied,
 		StewardID: stewardID,
 		TenantID:  tenantID,
 		Timestamp: time.Now(),
 		Details: map[string]interface{}{
-			"config_version": configVersion,
-			"status":         overallStatus,
-			"message":        message,
-			"modules":        moduleStatuses,
-			"apply_outcomes": applyOutcomes,
+			"config_version": report.ConfigVersion,
+			"config_id":      configID,
+			"status":         report.Status,
+			"message":        report.Message,
+			"modules":        report.Modules,
+			"apply_outcomes": report.ApplyOutcomes,
 		},
 	}
 
-	if err := c.publishEventWithQueue(ctx, event); err != nil {
+	if err := c.publishEventWithQueue(context.Background(), event); err != nil {
 		return fmt.Errorf("failed to publish config status: %w", err)
 	}
 
 	c.logger.Info("Published configuration status report",
-		"config_version", configVersion,
-		"status", overallStatus,
-		"modules", len(moduleStatuses),
-		"apply_outcomes", len(applyOutcomes))
+		"config_version", report.ConfigVersion,
+		"status", report.Status,
+		"modules", len(report.Modules),
+		"apply_outcomes", len(report.ApplyOutcomes))
 
 	return nil
 }
@@ -2620,26 +3214,35 @@ func applyDriftModeDefault(mode stewardconfig.DriftMode) stewardconfig.DriftMode
 	return mode
 }
 
-// StartConvergenceLoop starts a background goroutine that re-converges against
-// the last-received cfg on a schedule driven by the cfg's converge_interval field.
+// StartConvergenceLoop starts a background goroutine that converges on a schedule
+// driven by the cfg's converge_interval field.
 //
 // The initial interval defaults to 30 minutes and is updated automatically
 // whenever a sync_config command delivers a cfg with a different converge_interval
 // value. The ticker is reset when the interval changes so that the new value
 // takes effect on the next tick.
 //
-// On each tick the loop calls TriggerConvergence, which re-applies the last
-// verified cfg using the unified execution engine. If no cfg has been received
-// yet the tick is skipped silently and the loop waits for the next interval.
+// On each tick the loop calls TriggerConvergence, which asks the controller for a
+// changed cfg and applies that, or else re-applies the last verified cfg, using
+// the unified execution engine.
+//
+// The end of each tick, whatever came of its run, is the clock of the fact sender
+// (fact_sender.go), which this also starts. The loop never waits for a read.
 //
 // The loop stops when ctx is cancelled or Disconnect is called.
+//
+// A client that is report-only by now converges nothing. It gets the inventory loop
+// of a report-only link, unless that one runs already.
 func (c *TransportClient) StartConvergenceLoop(ctx context.Context) {
 	if c.reportOnly.Load() {
+		c.ensureDNAInventoryLoop(ctx)
 		return
 	}
 	c.mu.RLock()
 	interval := c.convergeInterval
 	c.mu.RUnlock()
+
+	c.startFactSender(ctx)
 
 	c.logger.Info("Starting scheduled convergence loop", "interval", interval)
 	go func() {
@@ -2664,6 +3267,7 @@ func (c *TransportClient) StartConvergenceLoop(ctx context.Context) {
 					c.logger.Info("Convergence interval updated", "interval", interval)
 				}
 			case <-ticker.C:
+				ticked := time.Now()
 				// Re-read the interval on every tick as a fallback in case an
 				// interval-change signal was missed.
 				c.mu.RLock()
@@ -2677,35 +3281,70 @@ func (c *TransportClient) StartConvergenceLoop(ctx context.Context) {
 				c.guard(componentConvergence, func() {
 					c.logger.Info("Scheduled convergence triggered", "interval", interval)
 					if err := c.TriggerConvergence(ctx); err != nil {
-						c.logger.Warn("Scheduled convergence failed", "error", err)
+						c.logConfigSyncFailure(c.logger.Warn, "Scheduled convergence failed", err)
 					}
 					// Tier-2 cadence: run whole-domain observe sweep every Nth cycle.
 					// The counter increments regardless of convergence success so the
 					// cadence is wall-clock-based, not config-dependent.
-					c.checkAndTriggerObserveSweep(ctx)
+					c.countObserveSweepTick()
 				})
+				// Outside the guard, so also after a run that panicked.
+				c.signalRunEnded(ticked)
 			}
 		}
 	}()
 }
 
-// TriggerConvergence re-applies the last configuration received from the controller.
+// TriggerConvergence runs one convergence: it asks the controller for a changed
+// configuration and applies that one, or else re-applies the last configuration
+// received from the controller.
 //
-// This is called both by the scheduled convergence loop and can be used directly
-// for immediate convergence outside the normal schedule (e.g. after reconnecting).
-// Returns nil without error if no cfg has been received yet.
+// The scheduled convergence loop calls it on each tick. Returns nil without error
+// if there is no cfg to apply. A failed pull does not fail the run: the last
+// configuration stays in force and is applied.
 func (c *TransportClient) TriggerConvergence(ctx context.Context) error {
 	if c.reportOnly.Load() {
 		return nil
 	}
+	if ended, err := c.pullScheduledConfig(ctx); ended {
+		return err
+	}
+	run, err := c.convergeLastConfig(ctx)
+	if err != nil || !run.applied {
+		return err
+	}
+	c.convergeVersionsOfConfig(ctx, run.gen, run.upgrade)
+	return nil
+}
+
+// convergenceRun is what the locked part of a convergence tick leaves to the
+// rest of the tick: the generation and the upgrade declarations of the config
+// it applied.
+type convergenceRun struct {
+	applied bool
+	gen     uint64
+	upgrade stewardconfig.UpgradeConfig
+}
+
+// convergeLastConfig is the locked part of a convergence run against the last
+// stored config: the apply, its status publish and the observation of its
+// launcher declaration, holding configApplyMu so no config sync or removal is
+// applied meanwhile.
+func (c *TransportClient) convergeLastConfig(ctx context.Context) (convergenceRun, error) {
+	if c.lockConfigApply() != nil {
+		return convergenceRun{}, nil
+	}
+	defer c.configApplyMu.Unlock()
+
 	c.lastConfigMu.RLock()
 	lastCfg := c.lastConfigYAML
 	lastVersion := c.lastConfigVersion
+	lastSeq := c.lastConfigSeq
 	c.lastConfigMu.RUnlock()
 
 	if len(lastCfg) == 0 {
 		c.logger.Info("No configuration available yet, skipping convergence run")
-		return nil
+		return convergenceRun{}, nil
 	}
 
 	c.mu.RLock()
@@ -2714,38 +3353,62 @@ func (c *TransportClient) TriggerConvergence(ctx context.Context) error {
 	c.mu.RUnlock()
 
 	if executor == nil {
-		return fmt.Errorf("configuration executor not available")
+		return convergenceRun{}, fmt.Errorf("configuration executor not available")
 	}
 
-	c.logger.Info("Running convergence against last-received cfg", "version", lastVersion)
+	c.logger.Info("Running convergence against last-received cfg", "version", logging.SanitizeLogValue(lastVersion))
 
 	report, err := executor.ApplyConfiguration(ctx, lastCfg, lastVersion)
 	if err != nil {
-		return fmt.Errorf("convergence failed: %w", err)
+		return convergenceRun{}, fmt.Errorf("convergence failed: %w", err)
 	}
+	c.publishConvergenceStatus(report, sid, lastVersion)
 
-	if report != nil {
-		report.StewardID = sid
-		if pubErr := c.publishConfigStatus(report); pubErr != nil {
-			c.logger.Warn("Failed to publish convergence status", "error", pubErr)
-		}
-		c.logger.Info("Convergence run completed", "version", lastVersion, "status", report.Status)
-	} else {
-		c.logger.Info("Convergence run completed", "version", lastVersion)
+	var parsedCfg stewardconfig.StewardConfig
+	if err := yaml.Unmarshal(lastCfg, &parsedCfg); err != nil {
+		return convergenceRun{}, nil
 	}
+	upgrade := parsedCfg.Steward.Upgrade
+	// Observed with the stored config's fetch: ignored when a newer fetch (a
+	// halt waiting for this tick, say) was already accepted.
+	c.launcherConverge.observeFetched(lastSeq, upgrade.DesiredLauncherVersion, upgrade.AllowLauncherDowngrade)
+	return convergenceRun{applied: true, gen: c.configGen.Load(), upgrade: upgrade}, nil
+}
 
+// publishConvergenceStatus publishes the report of a convergence run's apply
+// (nil when the executor returned none) and logs the end of the run.
+func (c *TransportClient) publishConvergenceStatus(report *cpTypes.ConfigStatusReport, sid, lastVersion string) {
+	if report == nil {
+		c.logger.Info("Convergence run completed", "version", logging.SanitizeLogValue(lastVersion))
+		return
+	}
+	report.StewardID = sid
+	if pubErr := c.publishConfigStatus(report); pubErr != nil {
+		c.logger.Warn("Failed to publish convergence status", "error", logging.SanitizeLogValue(pubErr.Error()))
+	}
+	c.logger.Info("Convergence run completed", "version", logging.SanitizeLogValue(lastVersion), "status", report.Status)
+}
+
+// convergeVersionsOfConfig runs the steward version and launcher convergence
+// of a convergence tick for the config of generation gen the tick applied. It
+// runs without configApplyMu, so a config sync or removal arriving meanwhile
+// is applied at once: each step acts only while that config is still in force,
+// and a launcher placement re-checks its declaration before it places.
+func (c *TransportClient) convergeVersionsOfConfig(ctx context.Context, gen uint64, upgrade stewardconfig.UpgradeConfig) {
+	if !c.configStillCurrent(gen) {
+		return
+	}
 	// Version auto-convergence: when desired_version is set and differs from
 	// the running binary, retry the launcher swap for the already-staged binary.
 	// Errors are non-fatal — the next convergence tick will retry. (Issue #2260)
-	var parsedCfg stewardconfig.StewardConfig
-	if unmarshalErr := yaml.Unmarshal(lastCfg, &parsedCfg); unmarshalErr == nil {
-		c.triggerVersionConvergence(ctx, parsedCfg.Steward.Upgrade.DesiredVersion, parsedCfg.Steward.Upgrade.AllowDowngrade)
-		// Launcher convergence on each tick, so a steward that was offline
-		// when the launcher version was declared converges when it is back.
-		c.triggerLauncherConvergence(ctx, parsedCfg.Steward.Upgrade.DesiredLauncherVersion, parsedCfg.Steward.Upgrade.AllowLauncherDowngrade)
+	c.triggerVersionConvergence(ctx, upgrade.DesiredVersion, upgrade.AllowDowngrade)
+	if !c.configStillCurrent(gen) {
+		return
 	}
-
-	return nil
+	// Launcher convergence on each tick, so a steward that was offline when the
+	// launcher version was declared converges when it is back. The tick
+	// observed the declaration under configApplyMu.
+	c.convergeLauncher(ctx, upgrade.DesiredLauncherVersion, upgrade.AllowLauncherDowngrade)
 }
 
 // logSelfFetchFailure logs why version convergence could not self-fetch the
@@ -2855,30 +3518,6 @@ func (c *TransportClient) triggerVersionConvergence(ctx context.Context, desired
 	}
 }
 
-// dnaAttrsAfterApply returns the attribute map syncConfigNow publishes after a
-// successful apply: a fresh composite collect, stored as the current snapshot,
-// or a copy of the last published snapshot when the collect fails or is empty.
-func (c *TransportClient) dnaAttrsAfterApply(ctx context.Context, collector DNACollector) map[string]string {
-	if collector != nil {
-		attrs, err := collector.CollectAttributes(ctx)
-		if err == nil && len(attrs) > 0 {
-			c.setCurrentDNAFromAttrs(attrs)
-			return attrs
-		}
-		if err != nil {
-			c.logger.Info("Composite DNA collect after config apply failed; using cached snapshot",
-				"error", logging.SanitizeLogValue(err.Error()))
-		}
-	}
-	c.dnaMu.RLock()
-	cached := copyStringMap(c.lastPublishedDNA)
-	c.dnaMu.RUnlock()
-	if cached == nil {
-		cached = make(map[string]string)
-	}
-	return cached
-}
-
 // setCurrentDNAFromAttrs enriches raw collected attributes with the running
 // steward version, then atomically updates currentDNAAttrs and currentDNAHash
 // under dnaMu. It does not touch lastPublishedDNA, so heartbeat hash and
@@ -2911,6 +3550,8 @@ func (c *TransportClient) RefreshCurrentDNA(ctx context.Context) error {
 		return nil
 	}
 
+	c.dnaCollectMu.Lock()
+	defer c.dnaCollectMu.Unlock()
 	attrs, err := collector.CollectAttributes(ctx)
 	if err != nil {
 		return fmt.Errorf("DNA collection failed: %w", err)
@@ -2971,9 +3612,9 @@ func (c *TransportClient) setCurrentDNAFragments(fragments []*commonpb.Fragment)
 	c.storeDNAFragments(fragments, false)
 }
 
-// setCurrentHostDNAFragments is setCurrentDNAFragments for the collector refresh
-// paths: the collector only produces host fragments, so the bulk lane built by
-// the last observe sweep is left untouched instead of being wiped every refresh.
+// setCurrentHostDNAFragments is setCurrentDNAFragments for the reads of the
+// collector: the collector produces no bulk fragments, so the bulk lane built by
+// the last observe sweep is left untouched instead of being wiped at every read.
 func (c *TransportClient) setCurrentHostDNAFragments(fragments []*commonpb.Fragment) {
 	c.storeDNAFragments(fragments, true)
 }
@@ -3000,8 +3641,10 @@ func (c *TransportClient) storeDNAFragments(fragments []*commonpb.Fragment, keep
 	c.dnaMu.Lock()
 	defer c.dnaMu.Unlock()
 	c.currentDNAFragments = host
+	c.currentDNAHostOnly = false
 	c.currentDNAAggregateRoot = root
 	if keepBulk {
+		c.moduleFragmentIDs = moduleFragmentIDsOf(host)
 		return
 	}
 	byID := make(map[string]*commonpb.Fragment, len(bulk))
@@ -3013,12 +3656,94 @@ func (c *TransportClient) storeDNAFragments(fragments []*commonpb.Fragment, keep
 	c.currentBulkRoot = pkgdna.BulkRoot(manifestOf(bulk))
 }
 
+// moduleFragmentIDsOf returns the ids of the fragments of a collector read that came
+// from the executor: all except the host facts.
+func moduleFragmentIDsOf(fragments []*commonpb.Fragment) map[string]bool {
+	ids := make(map[string]bool)
+	for _, f := range fragments {
+		if id := f.GetFragmentId(); !strings.HasPrefix(id, hostFactFragmentPrefix) {
+			ids[id] = true
+		}
+	}
+	return ids
+}
+
+// hostFactFragmentPrefix starts the id of every fragment of the host-fact collector.
+const hostFactFragmentPrefix = "host:"
+
+// publishModuleChange reads the module fragments of the executor from memory, puts
+// them in the stored set and publishes the set when it differs from the last
+// publish. It reads no host fact and starts no process. Before the first full read
+// there is no set to change, and that read has the module fragments itself. sent is
+// as in publishDNAUpdate.
+func (c *TransportClient) publishModuleChange(ctx context.Context) (sent bool, err error) {
+	if !c.refreshModuleFragments(ctx) {
+		return false, nil
+	}
+	return c.publishDNAUpdate(ctx, nil, "", "")
+}
+
+// refreshModuleFragments replaces the fragments of the last executor read by those
+// of a read now, and drops the ones that are gone. Host facts, fragments of an
+// observe sweep and the bulk lane stay. It reports false when it stored nothing.
+func (c *TransportClient) refreshModuleFragments(ctx context.Context) bool {
+	c.dnaCollectMu.Lock()
+	defer c.dnaCollectMu.Unlock()
+	executor := c.GetConfigExecutor()
+	if executor == nil || c.reportOnly.Load() {
+		return false
+	}
+	fresh := executor.CollectModuleFragments(ctx)
+	if c.dnaPublishEnded(ctx) || c.GetConfigExecutor() != executor {
+		return false
+	}
+
+	c.dnaMu.Lock()
+	defer c.dnaMu.Unlock()
+	if len(c.currentDNAFragments) == 0 {
+		return false
+	}
+	next, ids := c.withModuleFragments(fresh)
+	root, err := pkgdna.AggregateRoot(manifestOf(next))
+	if err != nil {
+		c.logger.Warn("Module fragments not stored; the next convergence run reads them again",
+			"error", logging.SanitizeLogValue(err.Error()))
+		return false
+	}
+	c.currentDNAFragments = next
+	c.currentDNAAggregateRoot = root
+	c.moduleFragmentIDs = ids
+	return true
+}
+
+// withModuleFragments returns the stored set with fresh in the place of the
+// fragments of the last executor read, and the ids of fresh. Caller holds dnaMu.
+func (c *TransportClient) withModuleFragments(fresh []*commonpb.Fragment) ([]*commonpb.Fragment, map[string]bool) {
+	next := make([]*commonpb.Fragment, 0, len(c.currentDNAFragments)+len(fresh))
+	ids := make(map[string]bool, len(fresh))
+	for _, f := range fresh {
+		if id := f.GetFragmentId(); !c.isBulkFragmentID(id) && !strings.HasPrefix(id, hostFactFragmentPrefix) {
+			ids[id] = true
+			next = append(next, f)
+		}
+	}
+	for _, f := range c.currentDNAFragments {
+		if id := f.GetFragmentId(); !ids[id] && !c.moduleFragmentIDs[id] {
+			next = append(next, f)
+		}
+	}
+	return next, ids
+}
+
 // PublishCurrentDNA collects the FULL composite DNA (hardware facts + module
 // state) via the wired collector and publishes it. Every DNA publish must be
 // composite: PublishDNAUpdate delta-compresses against the last publish, so a
 // host-only publish would REMOVE previously-published module keys (cluster:*,
 // vm:*) — the clobber that made module DNA flicker in and out (#2520). Use this
 // for one-shot startup/selector publishes instead of a raw host-only collector.
+//
+// When ctx or the connection ends during the collection, nothing is stored or
+// published and the error is errDNAPublishEnded.
 func (c *TransportClient) PublishCurrentDNA(ctx context.Context) error {
 	c.mu.RLock()
 	collector := c.dnaCollector
@@ -3026,134 +3751,85 @@ func (c *TransportClient) PublishCurrentDNA(ctx context.Context) error {
 	if collector == nil {
 		return nil
 	}
-	attrs, err := collector.CollectAttributes(ctx)
+	_, err := c.collectAndPublishDNA(ctx, collector)
+	return err
+}
+
+// errDNAPublishEnded reports a DNA publish given up because its context or its
+// connection ended.
+var errDNAPublishEnded = errors.New("DNA publish ended with its connection")
+
+// errBecameReportOnly reports DNA that is dropped because the client became
+// report-only meanwhile: it can hold module state, which must not leave the host.
+var errBecameReportOnly = errors.New("client became report-only before this DNA was sent")
+
+// collectAndPublishDNA collects from collector, makes the result the current
+// snapshot and publishes it. sent is as in publishDNAUpdate.
+func (c *TransportClient) collectAndPublishDNA(ctx context.Context, collector DNACollector) (sent bool, err error) {
+	attrs, err := c.collectCurrentDNA(ctx, collector)
 	if err != nil {
-		return err
-	}
-	// Collect fragments alongside attrs so a hardware-facts-only steward (empty
-	// attrs) still updates its partial-sync state (Issue #3332).
-	frags := collector.CollectFragments(ctx)
-	if len(attrs) == 0 && len(frags) == 0 {
-		return nil
-	}
-	// Fragments are recorded whenever they are present, not only on the
-	// attrs-empty path: a steward with managed resources has BOTH a non-empty
-	// attribute map and host:* fragments, and returning early after the publish
-	// would leave currentDNAFragments/currentDNAAggregateRoot stale for the
-	// sync_dna partial-sync path. Same ordering as runDNARefreshTick.
-	if len(frags) > 0 {
-		c.setCurrentHostDNAFragments(frags)
+		return false, err
 	}
 	if len(attrs) == 0 {
-		// Nothing attribute-based to publish; the fragment state is updated above.
-		return nil
+		// Nothing attribute-based to publish; the fragment state is updated.
+		return false, nil
 	}
-	c.setCurrentDNAFromAttrs(attrs)
-	return c.PublishDNAUpdate(ctx, attrs, "", "")
+	return c.publishDNAUpdate(ctx, c.enrichDNAAttrs(attrs), "", "")
 }
 
-// StartDNARefreshLoop starts a background goroutine that re-collects system DNA
-// attributes on the configured interval and publishes delta updates to the
-// controller when at least one attribute value has changed.
-//
-// If no DNACollector was provided, the loop exits immediately after logging a
-// warning. The loop exits cleanly when ctx is cancelled or Disconnect is called.
-// The existing 15-second graceful disconnect window applies — the loop does not
-// block shutdown. (Issue #1915)
-//
-// It returns a channel that is closed when the loop goroutine has fully exited.
-// When no collector is configured the returned channel is already closed (no
-// goroutine is spawned). Production callers may ignore the return value; tests
-// use it to confirm loop shutdown deterministically instead of sleeping.
-func (c *TransportClient) StartDNARefreshLoop(ctx context.Context) <-chan struct{} {
-	c.mu.RLock()
-	interval := c.dnaRefreshInterval
-	collector := c.dnaCollector
-	tick := c.dnaRefreshTick
-	c.mu.RUnlock()
-
-	done := make(chan struct{})
-
-	if collector == nil {
-		c.logger.Warn("DNA refresh loop started without a collector; DNA will not be refreshed periodically")
-		close(done)
-		return done
-	}
-
-	c.logger.Info("Starting DNA refresh loop", "interval", interval)
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-c.dnaRefreshStop:
-				return
-			case <-ticker.C:
-				// Re-read collector on each tick so tests can inject a new
-				// implementation after the loop has started.
-				c.guard(componentDNARefresh, func() {
-					c.mu.RLock()
-					currentCollector := c.dnaCollector
-					c.mu.RUnlock()
-					if currentCollector != nil {
-						c.runDNARefreshTick(ctx, currentCollector)
-					}
-				})
-				// Signal that this tick has been fully processed so tests can
-				// synchronize without wall-clock sleeps. No-op in production.
-				c.notifyDNARefreshTick(ctx, tick)
-			}
-		}
-	}()
-	return done
-}
-
-// runDNARefreshTick performs a single collect-and-publish cycle for the DNA
-// refresh loop. Collection or publish errors are logged and swallowed so a
-// transient failure never terminates the loop.
-func (c *TransportClient) runDNARefreshTick(ctx context.Context, collector DNACollector) {
+// collectCurrentDNA collects attributes and fragments from collector and stores
+// them as the current snapshot, so heartbeats carry a truthful hash also when no
+// publish follows. The fragments are stored whenever there are any: a
+// hardware-facts-only steward has no attributes and still needs its partial-sync
+// state (Issue #3332). It returns the attributes.
+func (c *TransportClient) collectCurrentDNA(ctx context.Context, collector DNACollector) (map[string]string, error) {
+	c.dnaCollectMu.Lock()
+	defer c.dnaCollectMu.Unlock()
+	collector, reportOnly := c.linkCollector(collector)
 	attrs, err := collector.CollectAttributes(ctx)
 	if err != nil {
-		c.logger.Warn("DNA refresh collection failed", "error", err)
-		return
+		return nil, err
 	}
-	// Collect fragments alongside attrs so a hardware-facts-only steward (empty
-	// attrs) still updates its partial-sync state on each tick (Issue #3332).
-	frags := collector.CollectFragments(ctx)
-	if len(attrs) == 0 && len(frags) == 0 {
-		return
+	if err := c.storeCollectedDNA(ctx, attrs, collector.CollectFragments(ctx), reportOnly); err != nil {
+		return nil, err
 	}
-	// Update currentDNAFragments BEFORE PublishDNAUpdate so the fragment delta
-	// computed inside PublishDNAUpdate reflects this tick's collected state, not
-	// the previous tick's. (Issue #3330)
-	if len(frags) > 0 {
-		c.setCurrentHostDNAFragments(frags)
-	}
-	if len(attrs) > 0 {
-		// Always refresh the current snapshot so heartbeats carry a truthful hash
-		// even when no delta is published. (Issue #2521)
-		c.setCurrentDNAFromAttrs(attrs)
-		if err := c.PublishDNAUpdate(ctx, attrs, "", ""); err != nil {
-			c.logger.Warn("DNA refresh publish failed", "error", err)
-		}
-	}
+	return attrs, nil
 }
 
-// notifyDNARefreshTick delivers a per-tick completion signal on the optional
-// dnaRefreshTick channel. The send is guarded by ctx.Done and dnaRefreshStop so
-// the loop never deadlocks at shutdown even if no receiver is waiting. When the
-// channel is nil (production) it returns immediately.
-func (c *TransportClient) notifyDNARefreshTick(ctx context.Context, tick chan struct{}) {
-	if tick == nil {
-		return
+// storeCollectedDNA makes a collection the current snapshot. When ctx or the
+// connection has ended it stores nothing and returns errDNAPublishEnded: a
+// collection cut short by ctx can lack facts, and no publish may follow. The
+// caller holds dnaCollectMu. reportOnly is what linkCollector returned before the
+// collection; when the client became report-only since, the error is
+// errBecameReportOnly.
+func (c *TransportClient) storeCollectedDNA(ctx context.Context, attrs map[string]string, frags []*commonpb.Fragment, reportOnly bool) error {
+	if c.reportOnly.Load() != reportOnly {
+		return errBecameReportOnly
 	}
+	if c.dnaPublishEnded(ctx) {
+		return errDNAPublishEnded
+	}
+	if len(frags) > 0 {
+		c.setCurrentHostDNAFragments(frags)
+		c.dnaMu.Lock()
+		c.currentDNAHostOnly = reportOnly
+		c.dnaMu.Unlock()
+	}
+	if len(attrs) > 0 {
+		c.setCurrentDNAFromAttrs(attrs)
+	}
+	return nil
+}
+
+// dnaPublishEnded reports whether ctx or the connection has ended.
+func (c *TransportClient) dnaPublishEnded(ctx context.Context) bool {
 	select {
-	case tick <- struct{}{}:
 	case <-ctx.Done():
-	case <-c.dnaRefreshStop:
+		return true
+	case <-c.factSenderStop:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -3190,7 +3866,12 @@ func (c *TransportClient) SetShutdownFunc(runCtx context.Context, fn func()) {
 // Disconnect closes all gRPC connections to the controller. The first call
 // then runs the SetOnDisconnect hook, if one is set, without holding c.mu.
 func (c *TransportClient) Disconnect(ctx context.Context) error {
-	if hook := c.disconnectLocked(ctx); hook != nil {
+	// Before c.mu is taken: a report in progress reads the client under it.
+	c.connectReports.stop()
+	hook := c.disconnectLocked(ctx)
+	// After c.mu is released: it waits for running module calls.
+	c.closeModuleProcesses(ctx)
+	if hook != nil {
 		hook()
 	}
 	return nil
@@ -3219,6 +3900,9 @@ func (c *TransportClient) SetOnDisconnect(fn func()) {
 func (c *TransportClient) disconnectLocked(ctx context.Context) func() {
 	c.logger.Info("Disconnecting from controller")
 
+	// Before c.mu is taken: it waits for the kill of a running query.
+	c.stopOsqueryStream(ctx)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
@@ -3232,11 +3916,11 @@ func (c *TransportClient) disconnectLocked(ctx context.Context) func() {
 	if !c.disconnected {
 		c.disconnected = true
 		hook, c.onDisconnect = c.onDisconnect, nil
-		// Stop heartbeat, convergence, and DNA refresh loops.
+		// Stop the heartbeat, the convergence loop and the fact sender.
 		close(c.heartbeatStop)
 		close(c.convergenceStop)
-		if c.dnaRefreshStop != nil {
-			close(c.dnaRefreshStop)
+		if c.factSenderStop != nil {
+			close(c.factSenderStop)
 		}
 	}
 
@@ -3247,17 +3931,13 @@ func (c *TransportClient) disconnectLocked(ctx context.Context) func() {
 	}
 
 	// Drain and stop the event emitter before closing the gRPC connection so
-	// buffered convergence events are flushed to the controller first.
+	// buffered convergence events are flushed to the controller first. The wait is
+	// bounded: the steward opens its next connection only after this one is closed.
 	if c.eventEmitter != nil {
-		c.eventEmitter.Close()
+		c.eventEmitter.Close(ctx)
 	}
 
-	// Close data plane session
-	if c.dataPlaneSession != nil {
-		if err := c.dataPlaneSession.Close(ctx); err != nil {
-			c.logger.Warn("Failed to close data plane session", "error", err)
-		}
-	}
+	c.closeDataPlaneLocked(ctx)
 
 	// Stop control plane provider
 	if c.controlPlane != nil {
@@ -3276,11 +3956,6 @@ func (c *TransportClient) disconnectLocked(ctx context.Context) func() {
 // transportAddress over tlsConfig and opens the data plane session Connect keeps.
 func (c *TransportClient) connectDataPlane(ctx context.Context, transportAddress, stewardID string, tlsConfig *tls.Config) error {
 	c.logger.Info("Initializing gRPC data plane provider", "addr", transportAddress)
-	dpProvider := c.dataPlaneProvider()
-	if dpProvider == nil {
-		return fmt.Errorf("gRPC data plane provider not registered")
-	}
-
 	dpCfg := map[string]interface{}{
 		"mode":        "client",
 		"server_addr": transportAddress,
@@ -3291,17 +3966,17 @@ func (c *TransportClient) connectDataPlane(ctx context.Context, transportAddress
 	}
 	dpCfg["tls_config"] = tlsConfig
 
-	if err := dpProvider.Initialize(ctx, dpCfg); err != nil {
+	if err := c.dataPlane.Initialize(ctx, dpCfg); err != nil {
 		return fmt.Errorf("failed to initialize gRPC data plane provider: %w", err)
 	}
 
-	if err := dpProvider.Start(ctx); err != nil {
+	if err := c.dataPlane.Start(ctx); err != nil {
 		return fmt.Errorf("failed to start gRPC data plane provider: %w", err)
 	}
 
-	session, err := dpProvider.Connect(ctx, "")
+	session, err := c.dataPlane.Connect(ctx, "")
 	if err != nil {
-		return fmt.Errorf("failed to establish data plane session: %w", err)
+		return errors.Join(fmt.Errorf("failed to establish data plane session: %w", err), c.dataPlane.Stop(ctx))
 	}
 
 	c.mu.Lock()
@@ -3312,13 +3987,38 @@ func (c *TransportClient) connectDataPlane(ctx context.Context, transportAddress
 	return nil
 }
 
-// dataPlaneProvider returns the data plane provider Connect uses: the
-// configured one, else the process-wide registered gRPC provider.
-func (c *TransportClient) dataPlaneProvider() dataplaneInterfaces.DataPlaneProvider {
-	if c.dataPlaneProviderOverride != nil {
-		return c.dataPlaneProviderOverride
+// dataPlaneProviderFor returns the data plane provider of a client built from
+// cfg: the configured one, else a new gRPC provider.
+func dataPlaneProviderFor(cfg *TransportConfig) dataplaneInterfaces.DataPlaneProvider {
+	if cfg.DataPlaneProvider != nil {
+		return cfg.DataPlaneProvider
 	}
-	return dataplaneInterfaces.GetProvider("grpc")
+	return grpcDP.New()
+}
+
+// closeDataPlane is closeDataPlaneLocked for a caller that does not hold c.mu.
+func (c *TransportClient) closeDataPlane(ctx context.Context) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.closeDataPlaneLocked(ctx)
+}
+
+// closeDataPlaneLocked closes the data plane session and stops the provider, which
+// closes its connection to the controller. It does nothing when no data plane was
+// started. The caller holds c.mu.
+func (c *TransportClient) closeDataPlaneLocked(ctx context.Context) {
+	if c.dataPlaneSession != nil {
+		if err := c.dataPlaneSession.Close(ctx); err != nil {
+			c.logger.Warn("Failed to close data plane session",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
+	if c.dataPlane != nil {
+		if err := c.dataPlane.Stop(ctx); err != nil {
+			c.logger.Warn("Failed to stop data plane provider",
+				"error", logging.SanitizeLogValue(err.Error()))
+		}
+	}
 }
 
 // IsConnected returns whether the client is connected.
@@ -3370,6 +4070,200 @@ func (c *TransportClient) ReconnectWithNewCredentials(ctx context.Context) error
 		return fmt.Errorf("reconnect with new credentials: %w", err)
 	}
 	return nil
+}
+
+// controlStreamPoll is how often waitControlStream looks at the control connection.
+const controlStreamPoll = 250 * time.Millisecond
+
+// ReconnectReadmitted brings a re-admitted client back on its new client
+// certificate. It first renews the data connection, which would otherwise keep
+// presenting the certificate the controller refuses, then the control connection,
+// and fetches the configuration when the control connection is up. An error
+// means that the client is not back; the caller may call it again. A report-only
+// client gets its control connection only. Calls must not overlap, and ctx must live
+// as long as the client: the wait for the control connection ends with it.
+func (c *TransportClient) ReconnectReadmitted(ctx context.Context) error {
+	if err := c.redialDataPlane(ctx); err != nil && !errors.Is(err, ErrReportOnly) {
+		return fmt.Errorf("renew data connection: %w", err)
+	}
+	if err := c.ReconnectWithNewCredentials(ctx); err != nil {
+		return err
+	}
+	// A goroutine that still waits from an earlier call fetches for this one too.
+	if c.readmissionFetchPending.CompareAndSwap(false, true) {
+		go c.guard(componentConfigRefetch, func() { c.fetchAfterReadmission(ctx) })
+	}
+	return nil
+}
+
+// fetchAfterReadmission waits for the control connection and fetches the
+// configuration. When ctx ends before the connection is up it does nothing; the
+// end of ctx does not cut a started fetch short.
+func (c *TransportClient) fetchAfterReadmission(ctx context.Context) {
+	up := c.waitControlStream(ctx)
+	// Cleared before the fetch: a re-admission from here on renews the data
+	// connection under it and has to fetch again.
+	c.readmissionFetchPending.Store(false)
+	if !up {
+		return
+	}
+	if err := c.syncConfigInBackground(ctx, "readmission"); err != nil {
+		c.logConfigSyncFailure(c.logger.Warn, "Configuration fetch after re-admission failed", err)
+	}
+}
+
+// backgroundFetchAttempts is how often syncConfigInBackground fetches when the
+// controller gives no answer.
+const backgroundFetchAttempts = 3
+
+// syncConfigInBackground is syncConfigNow for a sync that no command waits for,
+// so nobody else would ask again. A fetch that got no answer is repeated, up to
+// backgroundFetchAttempts in all, on the data connection that is current then.
+// ctx ends the repeats, not a fetch or an apply in progress.
+func (c *TransportClient) syncConfigInBackground(ctx context.Context, trigger string) error {
+	for attempt := 1; ; attempt++ {
+		session := c.currentDataPlaneSession()
+		// #nosec G118 -- the sync outlives its caller; the fetch and each module
+		// operation have their own bound.
+		err := c.syncConfigNow(context.Background(), trigger, nil)
+		if err == nil || attempt == backgroundFetchAttempts || !errors.Is(err, dataplaneInterfaces.ErrConfigNoAnswer) ||
+			!c.prepareRefetch(ctx, session, err) {
+			return err
+		}
+	}
+}
+
+// prepareRefetch gets the client ready to repeat a fetch that got no answer on
+// session. A connection that was never established is renewed: every fetch on it
+// would wait for the same dial. One that is up is kept, since other transfers use
+// it. Then it waits a random time, so stewards that lost their answers together do
+// not ask again together. It reports false when the client must not fetch again.
+func (c *TransportClient) prepareRefetch(ctx context.Context, session dataplaneInterfaces.DataPlaneSession, fetchErr error) bool {
+	if errors.Is(fetchErr, dataplaneInterfaces.ErrConfigNotConnected) {
+		// Before the wait, in which a slow dial could still succeed and other
+		// transfers start on the connection. The next fetch dials the new one.
+		if err := c.renewDataPlane(ctx, session); err != nil {
+			c.logger.Warn("Data connection not renewed after a fetch without an answer",
+				"error", logging.SanitizeLogValue(err.Error()))
+			return false
+		}
+	}
+	c.logger.Info("Configuration fetch got no answer; fetching again shortly")
+	pause := time.NewTimer(500*time.Millisecond + time.Duration(rand.Int63n(int64(time.Second)))) //#nosec G404 -- non-crypto jitter
+	defer pause.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-c.heartbeatStop:
+		return false
+	case <-pause.C:
+		return true
+	}
+}
+
+// renewDataPlane re-dials the data connection unless session is no longer the
+// current one: then a later re-admission renewed it already.
+func (c *TransportClient) renewDataPlane(ctx context.Context, session dataplaneInterfaces.DataPlaneSession) error {
+	c.dataPlaneDialMu.Lock()
+	defer c.dataPlaneDialMu.Unlock()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if c.currentDataPlaneSession() != session {
+		return nil
+	}
+	return c.redialDataPlaneLocked(ctx)
+}
+
+// waitControlStream blocks until the control connection is up and reports true,
+// or false when ctx ends, the client disconnects or it enters report-only first.
+// It must see the connection up twice in a row: a refusal arrives only on the first
+// receive, so a stream that just opened can still be refused.
+func (c *TransportClient) waitControlStream(ctx context.Context) bool {
+	ticker := time.NewTicker(controlStreamPoll)
+	defer ticker.Stop()
+	seenUp := false
+	for ctx.Err() == nil && c.dataPlaneRefusal() == nil {
+		up := c.ControlStreamConnected()
+		if up && seenUp {
+			return true
+		}
+		seenUp = up
+		select {
+		case <-ctx.Done():
+			return false
+		case <-c.heartbeatStop:
+			return false
+		case <-ticker.C:
+		}
+	}
+	return false
+}
+
+// errClientDisconnected refuses a new data connection after Disconnect.
+var errClientDisconnected = errors.New("client is disconnected")
+
+// dataPlaneRefusal says why this client must not hold a data connection:
+// ErrReportOnly, errClientDisconnected, or nil when it may.
+func (c *TransportClient) dataPlaneRefusal() error {
+	if c.reportOnly.Load() {
+		return ErrReportOnly
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.disconnected {
+		return errClientDisconnected
+	}
+	return nil
+}
+
+// redialDataPlane replaces the data connection with a new one to the same
+// address. The new handshake loads the newest client certificate from the
+// certificate manager. A report-only or disconnected client is refused, also
+// when it becomes one during the re-dial.
+func (c *TransportClient) redialDataPlane(ctx context.Context) error {
+	c.dataPlaneDialMu.Lock()
+	defer c.dataPlaneDialMu.Unlock()
+	return c.redialDataPlaneLocked(ctx)
+}
+
+// redialDataPlaneLocked is redialDataPlane for a caller that holds dataPlaneDialMu.
+func (c *TransportClient) redialDataPlaneLocked(ctx context.Context) error {
+	if err := c.dataPlaneRefusal(); err != nil {
+		return err
+	}
+	tlsConfig, err := c.createTLSConfig()
+	if err != nil {
+		return fmt.Errorf("create TLS config: %w", err)
+	}
+	c.mu.RLock()
+	transportAddress, stewardID := c.transportAddress, c.stewardID
+	c.mu.RUnlock()
+	if err := c.dataPlane.Stop(ctx); err != nil {
+		return fmt.Errorf("stop data plane provider: %w", err)
+	}
+	if err := c.connectDataPlane(ctx, transportAddress, stewardID, tlsConfig); err != nil {
+		return err
+	}
+	if err := c.dataPlaneRefusal(); err != nil {
+		c.dropDataPlaneSession()
+		return errors.Join(err, c.dataPlane.Stop(ctx))
+	}
+	return nil
+}
+
+// currentDataPlaneSession returns the data plane session, nil when there is none.
+func (c *TransportClient) currentDataPlaneSession() dataplaneInterfaces.DataPlaneSession {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.dataPlaneSession
+}
+
+// dropDataPlaneSession forgets the data plane session.
+func (c *TransportClient) dropDataPlaneSession() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dataPlaneSession = nil
 }
 
 // SetIdentityRejectedHandler registers fn to be told, once per rejection episode,
@@ -3534,7 +4428,7 @@ func (c *TransportClient) PublishUpgradeLifecycleEvent(ctx context.Context, even
 	}
 
 	return c.publishEventWithQueue(ctx, &cpTypes.Event{
-		ID:        fmt.Sprintf("evt_upg_lc_%d", time.Now().UnixNano()),
+		ID:        newEventID("upg_lc", time.Now()),
 		Type:      et,
 		StewardID: sid,
 		TenantID:  tid,
@@ -3883,32 +4777,11 @@ func (c *TransportClient) handlePushSigningCert(_ context.Context, cmd *cpTypes.
 		return fmt.Errorf("push_signing_cert: decode cert_pem: %w", err)
 	}
 
-	// Parse and validate the cert.
-	x509Cert, err := cert.ParseCertificateFromPEM(pemBytes)
-	if err != nil {
-		return fmt.Errorf("push_signing_cert: parse cert: %w", err)
-	}
-	if time.Now().After(x509Cert.NotAfter) {
-		return fmt.Errorf("push_signing_cert: pushed cert is expired (NotAfter=%s)", x509Cert.NotAfter.Format(time.RFC3339))
-	}
-	hasCodeSigning := false
-	for _, eku := range x509Cert.ExtKeyUsage {
-		if eku == x509.ExtKeyUsageCodeSigning {
-			hasCodeSigning = true
-			break
-		}
-	}
-	if !hasCodeSigning {
-		return fmt.Errorf("push_signing_cert: cert missing ExtKeyUsageCodeSigning")
-	}
-
 	// The pushed certificate must chain to the CA roots this steward pins, in
 	// addition to arriving in a command signed by a trusted key. Applies even
 	// when no trust set exists yet (no command-signature check in that case).
-	c.mu.RLock()
-	caPEM := c.caCertPEM
-	c.mu.RUnlock()
-	if err := verifyPushedSigningCertChain(pemBytes, x509Cert, caPEM, time.Now()); err != nil {
+	x509Cert, err := checkSigningCert(pemBytes, c.pinnedCAPEM(), time.Now())
+	if err != nil {
 		return fmt.Errorf("push_signing_cert: %w", err)
 	}
 
@@ -3938,39 +4811,15 @@ func (c *TransportClient) handlePushSigningCert(_ context.Context, cmd *cpTypes.
 	copy(existing, c.signingCertPEMs)
 	c.mu.RUnlock()
 
-	// Persist only the leaf; any chain carried in the bundle is verification input.
-	leafPEM := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: x509Cert.Raw}))
-	newPEMs, err := nextSigningCertPEMs(existing, leafPEM, x509Cert, retireOld, retireSerials)
+	newPEMs, err := nextSigningCertPEMs(existing, signingLeafPEM(x509Cert), x509Cert, retireOld, retireSerials)
 	if err != nil {
 		return err
 	}
 
-	// Persist BEFORE updating in-memory state (persist-before-ack).
 	// If persist fails, return error — controller will retry.
-	if c.identityPersistFunc != nil {
-		if err := c.identityPersistFunc(newPEMs, overlapExpiresAt); err != nil {
-			return fmt.Errorf("push_signing_cert: persist identity: %w", err)
-		}
-	}
-
-	// Update in-memory state under lock only after successful persistence.
-	c.mu.Lock()
-	c.signingCertPEMs = newPEMs
-	c.overlapExpiresAt = overlapExpiresAt
-	c.signingTrustGen++
-	refetchConfig := c.refetchConfigOnTrustChange
-	c.refetchConfigOnTrustChange = false
-	c.mu.Unlock()
-
-	// Refresh the command handler's verifier so subsequent commands signed with the
-	// newly pushed cert are accepted without reconnecting. Without this, the handler's
-	// verifier remains a snapshot from connection time and rejects commands signed by
-	// the new cert even after the steward's trust set has been updated (Issue #1844).
-	c.mu.RLock()
-	handler := c.commandHandler
-	c.mu.RUnlock()
-	if handler != nil {
-		handler.UpdateVerifier(c.buildVerifierOnDemand())
+	refetchConfig, err := c.applySigningTrustLocked(newPEMs, overlapExpiresAt)
+	if err != nil {
+		return fmt.Errorf("push_signing_cert: %w", err)
 	}
 
 	// Resolve the applied cert's serial for the log. Prefer the controller-supplied
@@ -3982,23 +4831,131 @@ func (c *TransportClient) handlePushSigningCert(_ context.Context, cmd *cpTypes.
 		appliedSerial = x509Cert.SerialNumber.String()
 	}
 
-	trustSerials := make([]string, 0, len(newPEMs))
-	for _, p := range newPEMs {
-		if parsed, perr := cert.ParseCertificateFromPEM([]byte(p)); perr == nil {
-			trustSerials = append(trustSerials, parsed.SerialNumber.String())
-		}
-	}
-
 	c.logger.Info("Signing cert push applied",
 		"command_id", cmd.ID,
 		"serial", appliedSerial,
 		"cert_count", len(newPEMs),
-		"trust_serials", strings.Join(trustSerials, ","),
+		"trust_serials", strings.Join(signingCertSerials(newPEMs), ","),
 		"retire_old", retireOld)
 
 	if refetchConfig {
 		c.startConfigRefetch()
 	}
+	return nil
+}
+
+// checkSigningCert parses the leaf of bundlePEM and accepts it as a signing
+// certificate only when it is unexpired, carries the CodeSigning usage and
+// chains to a root in caPEM, the controller CA this steward pins. Further
+// certificates in the bundle are candidate intermediates. Errors never include
+// certificate bytes.
+func checkSigningCert(bundlePEM []byte, caPEM string, now time.Time) (*x509.Certificate, error) {
+	leaf, err := cert.ParseCertificateFromPEM(bundlePEM)
+	if err != nil {
+		return nil, fmt.Errorf("parse cert: %w", err)
+	}
+	if now.After(leaf.NotAfter) {
+		return nil, fmt.Errorf("pushed cert is expired (NotAfter=%s)", leaf.NotAfter.Format(time.RFC3339))
+	}
+	if !slices.Contains(leaf.ExtKeyUsage, x509.ExtKeyUsageCodeSigning) {
+		return nil, fmt.Errorf("cert missing ExtKeyUsageCodeSigning")
+	}
+	if err := verifyPushedSigningCertChain(bundlePEM, leaf, caPEM, now); err != nil {
+		return nil, err
+	}
+	return leaf, nil
+}
+
+// CheckedSigningCertificate applies the check of ReplaceSigningCertificates to
+// bundlePEM and returns its leaf in stored form. It is for a steward that is
+// re-admitted at process start, before it has a client.
+func CheckedSigningCertificate(bundlePEM, caPEM string) (string, error) {
+	leaf, err := checkSigningCert([]byte(bundlePEM), caPEM, time.Now())
+	if err != nil {
+		return "", err
+	}
+	return signingLeafPEM(leaf), nil
+}
+
+// pinnedCAPEM returns the controller CA this steward pins.
+func (c *TransportClient) pinnedCAPEM() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.caCertPEM
+}
+
+// signingLeafPEM is the form a signing certificate is stored in: the leaf alone,
+// because a chain carried beside it is verification input only.
+func signingLeafPEM(leaf *x509.Certificate) string {
+	return string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw}))
+}
+
+// signingCertSerials lists the serials of the certificates in pems that parse.
+func signingCertSerials(pems []string) []string {
+	serials := make([]string, 0, len(pems))
+	for _, p := range pems {
+		if parsed, err := cert.ParseCertificateFromPEM([]byte(p)); err == nil {
+			serials = append(serials, parsed.SerialNumber.String())
+		}
+	}
+	return serials
+}
+
+// applySigningTrustLocked makes pems the signing trust set with the given overlap
+// deadline (nil clears it). It persists the set first, so a failed save changes
+// nothing, then puts it in force in memory and in the command handler, which
+// otherwise keeps the verifier it was built with at connect (Issue #1844). It
+// reports whether an earlier configuration transfer was refused under the old
+// set and is due to be fetched again. The caller holds signingTrustMu.
+func (c *TransportClient) applySigningTrustLocked(pems []string, overlapExpiresAt *time.Time) (refetchConfig bool, err error) {
+	if c.identityPersistFunc != nil {
+		if err := c.identityPersistFunc(pems, overlapExpiresAt); err != nil {
+			return false, fmt.Errorf("persist identity: %w", err)
+		}
+	}
+
+	c.mu.Lock()
+	c.signingCertPEMs = pems
+	c.overlapExpiresAt = overlapExpiresAt
+	c.signingTrustGen++
+	refetchConfig = c.refetchConfigOnTrustChange
+	c.refetchConfigOnTrustChange = false
+	handler := c.commandHandler
+	c.mu.Unlock()
+
+	if handler != nil {
+		handler.UpdateVerifier(c.buildVerifierOnDemand())
+	}
+	return refetchConfig, nil
+}
+
+// ReplaceSigningCertificates makes the leaf of bundlePEM the only signing
+// certificate this steward trusts, in the stored identity and in memory, and
+// clears an overlap deadline. It is for the response of an approved re-admission,
+// which reaches the steward over its authenticated HTTPS connection to the
+// controller. Unlike a push, that response is not signed by a certificate the
+// steward already trusts: a steward that holds only old ones could never accept
+// it. The certificate itself passes the same check as a pushed one. On an error
+// the previous set is unchanged. A report-only steward refuses it, as it refuses
+// a push.
+//
+// It starts no configuration fetch: at this point the controller still refuses
+// the old client certificate. ReconnectReadmitted starts it.
+func (c *TransportClient) ReplaceSigningCertificates(bundlePEM string) error {
+	leaf, err := checkSigningCert([]byte(bundlePEM), c.pinnedCAPEM(), time.Now())
+	if err != nil {
+		return fmt.Errorf("replace signing certificates: %w", err)
+	}
+
+	c.signingTrustMu.Lock()
+	defer c.signingTrustMu.Unlock()
+	if c.reportOnly.Load() {
+		return fmt.Errorf("replace signing certificates: %w", ErrReportOnly)
+	}
+	if _, err := c.applySigningTrustLocked([]string{signingLeafPEM(leaf)}, nil); err != nil {
+		return fmt.Errorf("replace signing certificates: %w", err)
+	}
+	c.logger.Info("Signing certificates replaced after re-admission", "serial", leaf.SerialNumber.String())
 	return nil
 }
 
@@ -4023,11 +4980,12 @@ func (c *TransportClient) refetchConfigWhenTrusted(gen uint64) {
 // startOnConnectSync pulls and applies the stored config in a background
 // goroutine, recovering a panic as an "on_connect_sync" health reason.
 func (c *TransportClient) startOnConnectSync() {
-	// #nosec G118 -- on-connect sync intentionally survives Connect's caller;
-	// every module operation is bounded by its declared ModuleCallTimeoutSec.
+	// #nosec G118 -- on-connect sync intentionally survives Connect's caller; a
+	// disconnect ends its repeats, and every module operation is bounded by its
+	// declared ModuleCallTimeoutSec.
 	go c.guard(componentOnConnectSync, func() {
-		if err := c.syncConfigNow(context.Background(), "on-connect", nil); err != nil {
-			c.logger.Info("On-connect config sync skipped", "error", err)
+		if err := c.syncConfigInBackground(context.Background(), "on-connect"); err != nil {
+			c.logConfigSyncFailure(c.logger.Info, "On-connect config sync skipped", err)
 		}
 	})
 }
@@ -4040,8 +4998,8 @@ func (c *TransportClient) startConfigRefetch() {
 	// command that triggered it; each module operation is bounded by its declared
 	// ModuleCallTimeoutSec.
 	go c.guard(componentConfigRefetch, func() {
-		if err := c.syncConfigNow(context.Background(), "signing-trust-change", nil); err != nil {
-			c.logger.Info("Configuration re-fetch after signing-cert trust change failed", "error", err)
+		if err := c.syncConfigInBackground(context.Background(), "signing-trust-change"); err != nil {
+			c.logConfigSyncFailure(c.logger.Info, "Configuration re-fetch after signing-cert trust change failed", err)
 		}
 	})
 }
@@ -4201,13 +5159,24 @@ func (c *TransportClient) publishEventWithQueue(ctx context.Context, event *cpTy
 	return fmt.Errorf("control plane unavailable and no offline queue configured")
 }
 
+// hasQueuedEvents reports whether the offline queue holds events.
+func (c *TransportClient) hasQueuedEvents() bool {
+	c.mu.RLock()
+	q := c.offlineQueue
+	c.mu.RUnlock()
+	return q != nil && q.Len() > 0
+}
+
 // drainOfflineQueue delivers all queued events to the controller in order.
 // Called immediately after a successful Connect() to resync reports that
 // accumulated during any offline period (Issue #419).
+//
+// It stops when the client becomes report-only: the queue can hold module state.
 func (c *TransportClient) drainOfflineQueue(ctx context.Context) {
 	c.mu.RLock()
 	q := c.offlineQueue
 	cp := c.controlPlane
+	reportOnly := c.reportOnly.Load()
 	c.mu.RUnlock()
 
 	if q == nil || q.Len() == 0 {
@@ -4218,6 +5187,9 @@ func (c *TransportClient) drainOfflineQueue(ctx context.Context) {
 	c.logger.Info("Draining offline event queue after reconnect", "depth", depth)
 
 	delivered := q.Drain(func(event *cpTypes.Event) error {
+		if c.reportOnly.Load() != reportOnly {
+			return errBecameReportOnly
+		}
 		return cp.PublishEvent(ctx, event)
 	})
 
@@ -4225,8 +5197,8 @@ func (c *TransportClient) drainOfflineQueue(ctx context.Context) {
 		"delivered", delivered, "remaining", q.Len())
 }
 
-// heartbeatJitterMax bounds the uniform per-tick heartbeat jitter. Tests shorten it.
-var heartbeatJitterMax = 10 * time.Second
+// heartbeatJitterMax bounds the uniform per-tick heartbeat jitter.
+const heartbeatJitterMax = 10 * time.Second
 
 // startHeartbeat starts the periodic heartbeat goroutine.
 // Each tick fires after base + uniform jitter in [0, 10 s) so the effective
@@ -4367,69 +5339,44 @@ func copyStringMap(m map[string]string) map[string]string {
 // Tier-2 whole-domain observe sweep (Issue #3104, ADR-024 Amendment 1 §3)
 // ---------------------------------------------------------------------------
 
-// checkAndTriggerObserveSweep is called by StartConvergenceLoop on each
-// convergence tick. It increments the Tier-2 counter; when the counter reaches
-// observeSweepN it fires a whole-domain observe sweep request and resets the
-// counter. N=0 disables the sweep.
-//
-// This method always signals observeSweepTick on completion so that tests can
-// synchronize with the cadence counter without using wall-clock sleeps — the
-// same pattern as notifyDNARefreshTick.
-func (c *TransportClient) checkAndTriggerObserveSweep(ctx context.Context) {
+// countObserveSweepTick is called by StartConvergenceLoop after each convergence
+// run that did not panic. It increments the Tier-2 counter; when the counter reaches observeSweepN it
+// marks a whole-domain observe sweep as due and resets the counter. N=0 disables
+// the sweep. The fact sender requests a sweep that is due (factSender.afterRun).
+func (c *TransportClient) countObserveSweepTick() {
 	c.mu.Lock()
-	n := c.observeSweepN
-	if n <= 0 {
-		c.mu.Unlock()
-		c.notifyObserveSweepTick(ctx)
+	defer c.mu.Unlock()
+	if c.observeSweepN <= 0 {
 		return
 	}
 	c.observeSweepCounter++
-	fire := c.observeSweepCounter >= n
-	if fire {
+	if c.observeSweepCounter >= c.observeSweepN {
 		c.observeSweepCounter = 0
-	}
-	c.mu.Unlock()
-
-	if fire {
-		c.triggerObserveSweep(ctx)
-	}
-	c.notifyObserveSweepTick(ctx)
-}
-
-// notifyObserveSweepTick signals observeSweepTick after each
-// checkAndTriggerObserveSweep call. Nil in production; non-nil in tests.
-// The send is guarded by ctx.Done so an un-drained channel never blocks.
-func (c *TransportClient) notifyObserveSweepTick(ctx context.Context) {
-	c.mu.RLock()
-	tick := c.observeSweepTick
-	c.mu.RUnlock()
-	if tick == nil {
-		return
-	}
-	select {
-	case tick <- struct{}{}:
-	case <-ctx.Done():
+		c.observeSweepDue.Store(true)
 	}
 }
 
-// observeSweepEventSeq is a monotonically increasing counter appended to
-// Tier-2 observe sweep event IDs. time.Now().UnixNano() alone can collide
-// when checkAndTriggerObserveSweep fires in tight succession under coarse
-// clock resolution (observed on Windows CI runners); the offline queue
-// de-duplicates events by ID, so a collision silently drops the later event.
-// The counter guarantees uniqueness independent of clock resolution.
-var observeSweepEventSeq atomic.Int64
+// eventSeq numbers the event IDs that newEventID makes in this process.
+var eventSeq atomic.Int64
 
-// newObserveSweepEventID builds a collision-resistant ID for a Tier-2 observe
-// sweep event from a nanosecond timestamp and a monotonic sequence number.
-func newObserveSweepEventID(nowUnixNano, seq int64) string {
-	return fmt.Sprintf("evt_obs_%d_%d", nowUnixNano, seq)
+// newEventID returns the ID of an event of the given kind made at the given time.
+// The offline queue drops an event whose ID it already holds, and two events can
+// be made within one tick of a coarse clock (seen on Windows CI runners). The
+// sequence number keeps their IDs apart, so the later event is not lost.
+func newEventID(kind string, at time.Time) string {
+	return fmt.Sprintf("evt_%s_%d_%d", kind, at.UnixNano(), eventSeq.Add(1))
 }
 
 // triggerObserveSweep publishes an EventObserveSweepRequest carrying the current
 // baseline DNA to the controller. The controller resolves the observe-module set
 // and responds with CommandObserveModules. (Issue #3104, ADR-024 Amendment 1 §3)
+//
+// A report-only client requests none: the baseline can hold module state, and the
+// command that answers is dropped.
 func (c *TransportClient) triggerObserveSweep(ctx context.Context) {
+	if c.reportOnly.Load() {
+		return
+	}
 	c.mu.RLock()
 	sid := c.stewardID
 	tid := c.tenantID
@@ -4446,12 +5393,12 @@ func (c *TransportClient) triggerObserveSweep(ctx context.Context) {
 
 	dnaJSON, err := json.Marshal(attrs)
 	if err != nil {
-		c.logger.Warn("Tier-2 observe sweep: failed to marshal baseline DNA", "error", err)
+		c.logger.Warn("Tier-2 observe sweep: failed to marshal baseline DNA", "error", logging.SanitizeLogValue(err.Error()))
 		return
 	}
 
 	event := &cpTypes.Event{
-		ID:        newObserveSweepEventID(time.Now().UnixNano(), observeSweepEventSeq.Add(1)),
+		ID:        newEventID("obs", time.Now()),
 		Type:      cpTypes.EventObserveSweepRequest,
 		StewardID: sid,
 		TenantID:  tid,
@@ -4462,7 +5409,7 @@ func (c *TransportClient) triggerObserveSweep(ctx context.Context) {
 	}
 
 	if err := c.publishEventWithQueue(ctx, event); err != nil {
-		c.logger.Warn("Tier-2 observe sweep: failed to publish sweep request", "error", err)
+		c.logger.Warn("Tier-2 observe sweep: failed to publish sweep request", "error", logging.SanitizeLogValue(err.Error()))
 	}
 }
 
@@ -4506,15 +5453,7 @@ func (c *TransportClient) handleObserveModules(ctx context.Context, cmd *cpTypes
 			sweepBulkKinds[spec.Kind] = true
 		}
 	}
-	c.dnaMu.RLock()
-	retiring := false
-	for kind := range c.bulkKinds {
-		if !sweepBulkKinds[kind] {
-			retiring = true
-			break
-		}
-	}
-	c.dnaMu.RUnlock()
+	retiring := c.holdsOtherBulkKind(sweepBulkKinds)
 
 	if len(specs) == 0 && !retiring {
 		return nil
@@ -4555,6 +5494,7 @@ func (c *TransportClient) handleObserveModules(ctx context.Context, cmd *cpTypes
 	c.dnaMu.RLock()
 	hostFactFragments := make([]*commonpb.Fragment, 0, len(c.currentDNAFragments)+len(c.currentBulkFragments))
 	hostFactFragments = append(hostFactFragments, c.currentDNAFragments...)
+	taken := c.moduleFragmentHashes()
 	retiredFragments := 0
 	for _, f := range c.currentBulkFragments {
 		kind, _, _ := strings.Cut(f.GetFragmentId(), ":")
@@ -4579,10 +5519,7 @@ func (c *TransportClient) handleObserveModules(ctx context.Context, cmd *cpTypes
 	// which the heartbeat loop carries to the controller; the controller detects
 	// the change and issues CommandSyncDNA to pull the merged fragment set. The
 	// bulk kinds are installed first so the split sees this sweep's kinds.
-	c.dnaMu.Lock()
-	c.bulkKinds = sweepBulkKinds
-	c.dnaMu.Unlock()
-	c.setCurrentDNAFragments(merged)
+	c.storeSweptDNA(merged, taken, sweepBulkKinds)
 
 	if retiredFragments > 0 {
 		c.logger.Info("Tier-2 observe sweep retired per-object fragments",
@@ -4593,6 +5530,62 @@ func (c *TransportClient) handleObserveModules(ctx context.Context, cmd *cpTypes
 		"total_fragments", len(merged))
 
 	return nil
+}
+
+// holdsOtherBulkKind reports whether a per-object kind is held that kinds lacks.
+func (c *TransportClient) holdsOtherBulkKind(kinds map[string]bool) bool {
+	c.dnaMu.RLock()
+	defer c.dnaMu.RUnlock()
+	for kind := range c.bulkKinds {
+		if !kinds[kind] {
+			return true
+		}
+	}
+	return false
+}
+
+// storeSweptDNA stores the fragments of an observe sweep and its bulk kinds. The
+// sweep took its copy of the stored set before it called the modules. taken holds the
+// executor fragments of that copy (moduleFragmentHashes): those that the sweep left as
+// they were are replaced by the ones stored since, and those it left out stay out.
+func (c *TransportClient) storeSweptDNA(merged []*commonpb.Fragment, taken map[string]string, bulkKinds map[string]bool) {
+	c.dnaCollectMu.Lock()
+	defer c.dnaCollectMu.Unlock()
+	c.dnaMu.Lock()
+	c.bulkKinds = bulkKinds
+	settled := make(map[string]bool, len(merged)+len(taken)) // ids the sweep decided on
+	for id := range taken {
+		settled[id] = true
+	}
+	next := make([]*commonpb.Fragment, 0, len(merged))
+	for _, f := range merged {
+		id := f.GetFragmentId()
+		if taken[id] == f.GetFragmentHash() {
+			delete(settled, id)
+			continue
+		}
+		settled[id] = true
+		next = append(next, f)
+	}
+	for _, f := range c.currentDNAFragments {
+		if id := f.GetFragmentId(); c.moduleFragmentIDs[id] && !settled[id] {
+			next = append(next, f)
+		}
+	}
+	c.dnaMu.Unlock()
+	c.setCurrentDNAFragments(next)
+}
+
+// moduleFragmentHashes returns the ids and hashes of the stored executor fragments.
+// Caller holds dnaMu.
+func (c *TransportClient) moduleFragmentHashes() map[string]string {
+	hashes := make(map[string]string, len(c.moduleFragmentIDs))
+	for _, f := range c.currentDNAFragments {
+		if id := f.GetFragmentId(); c.moduleFragmentIDs[id] {
+			hashes[id] = f.GetFragmentHash()
+		}
+	}
+	return hashes
 }
 
 // parseObserveModuleSpecs converts the "modules" param from a CommandObserveModules
@@ -4684,10 +5677,10 @@ func (c *TransportClient) encodeDriftDiffs() [][]byte {
 	return out
 }
 
-// newModuleInstaller builds the required-module installer from the control-plane
-// transport client and the configured module_trust settings. It returns nil
-// when no transport client is available.
-func (c *TransportClient) newModuleInstaller() execution.ModuleInstaller {
+// newModuleInstaller builds the required-module installer of executor from the
+// control-plane transport client and the configured module_trust settings. It
+// returns nil when no transport client is available.
+func (c *TransportClient) newModuleInstaller(executor *execution.Executor) execution.ModuleInstaller {
 	c.mu.RLock()
 	cp := c.controlPlane
 	c.mu.RUnlock()
@@ -4699,17 +5692,23 @@ func (c *TransportClient) newModuleInstaller() execution.ModuleInstaller {
 	if tc == nil {
 		return nil
 	}
-	mode := c.moduleTrustMode
-	if mode == "" {
-		mode = stewardtypes.ModuleTrustModeController
-	}
 	return &install.Installer{
-		Mode:                     mode,
+		Mode:                     c.effectiveModuleTrustMode(),
 		AdditionalPublisherNames: c.moduleTrustAdditionalPublishers,
 		Enforcer:                 trust.NewStewardTrustEnforcer(),
 		Client:                   lockdownWatchingClient{inner: tc, onErr: c.HandleLockedDown},
 		Logger:                   c.logger,
+		Replace:                  c.moduleReplacer(executor),
 	}
+}
+
+// effectiveModuleTrustMode returns the configured module_trust.mode, or the
+// default when none is configured.
+func (c *TransportClient) effectiveModuleTrustMode() stewardtypes.ModuleTrustMode {
+	if c.moduleTrustMode == "" {
+		return stewardtypes.ModuleTrustModeController
+	}
+	return c.moduleTrustMode
 }
 
 // parseBucketNumbers normalises the buckets param of a bulk=manifest SYNC_DNA

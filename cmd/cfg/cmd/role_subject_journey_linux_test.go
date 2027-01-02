@@ -50,14 +50,7 @@ func startRoleJourney(t *testing.T) *roleJourney {
 	id, _ := c.accountGet(t, roleJourneyPerson)["id"].(string)
 	require.NotEmpty(t, id, "the account has an ID")
 
-	// Account creation does not create the account's RBAC subject, so the subject role
-	// routes answer SUBJECT_NOT_FOUND for every account created through the API. That is a
-	// controller defect, tracked as a separate fix; until it lands the test creates the
-	// subject by hand with the controller's RBAC manager.
 	ctx := rbac.WithSensitiveOperationJustification(context.Background(), "journey test creates a tenant role")
-	require.NoError(t, c.ctrl.GetRBACManager().CreateSubject(ctx, &common.Subject{
-		Id: id, Type: common.SubjectType_SUBJECT_TYPE_USER, DisplayName: roleJourneyPerson, TenantId: journeyTenant, IsActive: true,
-	}))
 	require.NoError(t, c.ctrl.GetRBACManager().CreateRole(ctx, &common.Role{
 		Id: roleJourneyRole, Name: "Journey readers", Description: "reads workflows",
 		PermissionIds: []string{"workflow:list"}, TenantId: journeyTenant,
@@ -132,6 +125,8 @@ func TestRoleSubjectJourney_AssignListRevokeKeepsSetUp(t *testing.T) {
 	assert.Contains(t, stdout, roleJourneyRole)
 	assert.Contains(t, stdout, "Journey readers")
 	assert.Contains(t, stdout, journeyTenant)
+	assert.Regexp(t, `(?m)^ID +NAME +TENANT +QUERY SET +LIMIT/MIN +DESCRIPTION$`, stdout)
+	assert.Regexp(t, roleJourneyRole+`.*minimal-technician +60 +reads workflows`, stdout)
 
 	t.Run("a role the account already holds is refused with nothing assigned", func(t *testing.T) {
 		tapsBefore := len(c.tapped())
@@ -235,11 +230,9 @@ func TestRoleSubjectJourney_Refusals(t *testing.T) {
 		}
 	})
 
-	t.Run("an account the controller holds no RBAC subject for", func(t *testing.T) {
-		_, _, err := c.runRole(t, "assigned", "--account", journeyAdmin)
-		require.Error(t, err)
-		assert.Equal(t, "failed to list the account's roles: the controller holds no RBAC subject for this account "+
-			"in a tenant you can reach", err.Error())
+	t.Run("an account that never got a role has none", func(t *testing.T) {
+		_, stderr, err := c.runRole(t, "assigned", "--account", journeyAdmin)
+		require.NoError(t, err, stderr)
 	})
 
 	t.Run("a role outside the tenants the caller reaches", func(t *testing.T) {

@@ -59,11 +59,13 @@ This produces `bin/controller`, `bin/cfgms-steward`, and `bin/cfg`.
 
 > **Controller URL**: `make build` bakes `localhost:9080` into the steward binary — the
 > correct default for the controller-steward running on the same node. For remote stewards
-> deployed to other machines, you can either rebuild with
-> `make build-steward STEWARD_CONTROLLER_URL=https://<IP>:9080` (compile-baked trust) or
-> pass `--controller-url https://<IP>:9080 --controller-ca ca.crt` to `install.sh` at
-> install time (install-pinned trust, ADR-013 §3). Both are equally secure for a single
-> self-hosted controller.
+> deployed to other machines, pass
+> `--controller-url https://<IP>:9080 --controller-ca ca.crt` to `install.sh` at install
+> time (install-pinned trust, ADR-013 §3). You can instead rebuild with
+> `make build-steward STEWARD_CONTROLLER_URL=https://<IP>:9080` and omit
+> `--controller-url`. That build carries the URL but not the controller CA certificate, so
+> still pass `--controller-ca ca.crt`, unless the host already has that certificate at
+> `/etc/cfgms/controller-ca.crt` or in its system trust store.
 
 **Controller root CA fingerprint (optional build input).** The steward binary can carry the
 controller root CA fingerprint, set only at build time and never overridable from the data

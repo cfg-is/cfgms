@@ -399,8 +399,7 @@ func (s *Steward) runConvergence(ctx context.Context) {
 	s.logger.Info("Convergence run completed",
 		"total", report.TotalResources,
 		"successful", report.SuccessfulCount,
-		"failed", report.FailedCount,
-		"skipped", report.SkippedCount)
+		"failed", report.FailedCount)
 
 	for _, err := range report.Errors {
 		s.logger.Error("Convergence error", "error", err)

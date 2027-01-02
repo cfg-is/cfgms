@@ -12,6 +12,7 @@ import (
 
 	"github.com/cfgis/cfgms/features/controller/fleet"
 	scriptmodule "github.com/cfgis/cfgms/features/modules/stdlib/script"
+	business "github.com/cfgis/cfgms/pkg/storage/interfaces/business"
 )
 
 // workflowStep is a complete script step of a workflow execution on rollbackDevices.
@@ -403,4 +404,80 @@ func TestStartScriptStep_DeduplicateStoreFailureRollsBackAndKeepsTheOtherRunsEnt
 	rec1, err := manager.GetRun(ctx, run1)
 	require.NoError(t, err)
 	assert.Equal(t, RunStatusRunning, rec1.Status)
+}
+
+// A person's signed run now records the kind of its signature, passkey for a
+// WebAuthn proof and certificate for an X.509 proof, and reads back the person as
+// its signer. A run without a person's signature, or with one but no person as
+// its operator principal, records none.
+func TestStartScriptStep_RecordsTheSignatureKindOfAPersonsSignedRun(t *testing.T) {
+	x509 := &scriptmodule.PersonRunSignature{RunSignature: business.RunSignature{
+		ScriptID: "s1", Algorithm: "ecdsa-sha256", Value: "sig", PublicKey: "pem"}}
+	webAuthn := &scriptmodule.PersonRunSignature{RunSignature: business.RunSignature{
+		ScriptID: "s1", WebAuthnAuthenticatorData: "ad", WebAuthnClientDataJSON: "cd",
+		WebAuthnSignature: "sg", WebAuthnCredentialID: "id"}}
+	for name, tc := range map[string]struct {
+		principal string
+		sig       *scriptmodule.PersonRunSignature
+		wantKind  string
+		wantBy    string
+	}{
+		"certificate":           {"alice", x509, business.RunSignatureKindCertificate, "alice"},
+		"passkey":               {"alice", webAuthn, business.RunSignatureKindPasskey, "alice"},
+		"unsigned":              {"", nil, "", ""},
+		"no operator principal": {"", x509, "", ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			manager := newTestSynthesisManager(t)
+			step := workflowStep()
+			step.OperatorPrincipal = tc.principal
+			step.PersonRun = tc.sig
+			runID, err := StartScriptStep(ctx, manager, newTestExecutionQueue(), step)
+			require.NoError(t, err)
+
+			rec, err := manager.GetRun(ctx, runID)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantKind, rec.SignatureKind)
+			assert.Equal(t, tc.wantBy, rec.SignedBy())
+
+			b, err := toBusinessRun(rec)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantKind, b.SignatureKind, "the shared store is given the kind")
+			assert.Equal(t, tc.wantKind, fromBusinessRun(b).SignatureKind, "the shared store's run reads back the kind")
+		})
+	}
+}
+
+// Issue #7477: a parameter whose DNA source cannot be read for one device, its stored DNA or
+// its tags, refuses the step before any run, job or queue entry is created.
+func TestStartScriptStep_ParameterFromUnreadDNAOrTagsQueuesNothing(t *testing.T) {
+	for name, tc := range map[string]struct {
+		dnaPath string
+		mark    func(*fleet.StewardResult)
+	}{
+		"DNA":  {"network.site_code", func(d *fleet.StewardResult) { d.DNAUnread = true }},
+		"tags": {"tags", func(d *fleet.StewardResult) { d.TagsUnread = true }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			manager := newTestSynthesisManager(t)
+			queue := newTestExecutionQueue()
+			step := workflowStep()
+			tc.mark(&step.Devices[len(step.Devices)-1])
+			step.ScriptMeta = &scriptmodule.ScriptMetadata{Parameters: []scriptmodule.ScriptParameter{
+				{Name: "site", Type: "string", DNAPath: tc.dnaPath, Default: "default-site"},
+			}}
+
+			_, err := StartScriptStep(context.Background(), manager, queue, step)
+
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), name+" of the device, which cannot be read")
+			runs, err := manager.store.ListRuns(step.TenantID, 10, 0)
+			require.NoError(t, err)
+			assert.Empty(t, runs)
+			for _, device := range step.Devices {
+				assert.Zero(t, queue.GetQueueDepth(device.ID), device.ID)
+			}
+		})
+	}
 }

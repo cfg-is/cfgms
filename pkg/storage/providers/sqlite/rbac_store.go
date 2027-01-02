@@ -122,14 +122,19 @@ func (s *SQLiteRBACStore) DeletePermission(ctx context.Context, id string) error
 // ---- Roles ------------------------------------------------------------------
 
 func (s *SQLiteRBACStore) StoreRole(ctx context.Context, role *common.Role) error {
+	return storeRole(ctx, s.db, role)
+}
+
+// roleExecutor is a *sql.DB or a *sql.Tx.
+type roleExecutor interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func storeRole(ctx context.Context, db roleExecutor, role *common.Role) error {
 	if role == nil {
 		return fmt.Errorf("role cannot be nil")
 	}
-	permIDs, err := marshalJSONSlice(role.PermissionIds)
-	if err != nil {
-		return err
-	}
-	childIDs, err := marshalJSONSlice(role.ChildRoleIds)
+	permIDs, childIDs, err := roleColumns(role)
 	if err != nil {
 		return err
 	}
@@ -138,11 +143,11 @@ func (s *SQLiteRBACStore) StoreRole(ctx context.Context, role *common.Role) erro
 	if createdAt == 0 {
 		createdAt = now
 	}
-	_, err = s.db.ExecContext(ctx, `
+	_, err = db.ExecContext(ctx, `
 		INSERT INTO rbac_roles
 			(id, name, description, permission_ids, is_system_role, tenant_id,
-			 parent_role_id, child_role_ids, inheritance_type, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?)
+			 parent_role_id, child_role_ids, inheritance_type, created_at, updated_at, query_set_id, query_limit)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?, COALESCE(NULLIF(?, ''), ?), COALESCE(NULLIF(?, 0), ?))
 		ON CONFLICT(id) DO UPDATE SET
 			name             = excluded.name,
 			description      = excluded.description,
@@ -152,21 +157,39 @@ func (s *SQLiteRBACStore) StoreRole(ctx context.Context, role *common.Role) erro
 			parent_role_id   = excluded.parent_role_id,
 			child_role_ids   = excluded.child_role_ids,
 			inheritance_type = excluded.inheritance_type,
-			updated_at       = excluded.updated_at`,
+			updated_at       = excluded.updated_at,
+			query_set_id     = COALESCE(NULLIF(?, ''), rbac_roles.query_set_id),
+			query_limit      = COALESCE(NULLIF(?, 0), rbac_roles.query_limit)`,
 		role.Id, role.Name, role.Description, permIDs,
 		boolToInt(role.IsSystemRole), role.TenantId,
 		role.ParentRoleId, childIDs, int32(role.InheritanceType),
 		createdAt, now,
+		role.QuerySetId, business.DefaultQuerySetID, role.QueryLimit, business.DefaultQueryLimit,
+		role.QuerySetId, role.QueryLimit,
 	)
 	return wrapErr(err, "store role")
 }
 
+// roleColumns checks the query limit of a role that is written whole and returns
+// its permission IDs and child role IDs as they are stored.
+func roleColumns(role *common.Role) (permIDs, childIDs string, err error) {
+	if err := business.CheckNamedQueryLimit(role.QueryLimit); err != nil {
+		return "", "", err
+	}
+	if permIDs, err = marshalJSONSlice(role.PermissionIds); err != nil {
+		return "", "", err
+	}
+	childIDs, err = marshalJSONSlice(role.ChildRoleIds)
+	return permIDs, childIDs, err
+}
+
+const selectRoleSQL = `
+	SELECT id, name, description, permission_ids, is_system_role, tenant_id,
+	       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at, query_set_id, query_limit
+	FROM rbac_roles WHERE id = ?`
+
 func (s *SQLiteRBACStore) GetRole(ctx context.Context, id string) (*common.Role, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, name, description, permission_ids, is_system_role, tenant_id,
-		       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at
-		FROM rbac_roles WHERE id = ?`, id)
-	return scanRole(row)
+	return scanRole(s.db.QueryRowContext(ctx, selectRoleSQL, id))
 }
 
 func (s *SQLiteRBACStore) ListRoles(ctx context.Context, tenantID string) ([]*common.Role, error) {
@@ -177,12 +200,12 @@ func (s *SQLiteRBACStore) ListRoles(ctx context.Context, tenantID string) ([]*co
 	if tenantID == "" {
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, name, description, permission_ids, is_system_role, tenant_id,
-			       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at
+			       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at, query_set_id, query_limit
 			FROM rbac_roles ORDER BY name`)
 	} else {
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, name, description, permission_ids, is_system_role, tenant_id,
-			       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at
+			       parent_role_id, child_role_ids, inheritance_type, created_at, updated_at, query_set_id, query_limit
 			FROM rbac_roles WHERE tenant_id = ? OR is_system_role = 1 ORDER BY name`, tenantID)
 	}
 	if err != nil {
@@ -192,7 +215,7 @@ func (s *SQLiteRBACStore) ListRoles(ctx context.Context, tenantID string) ([]*co
 
 	var roles []*common.Role
 	for rows.Next() {
-		r, err := scanRoleRow(rows)
+		r, err := scanRole(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -203,6 +226,71 @@ func (s *SQLiteRBACStore) ListRoles(ctx context.Context, tenantID string) ([]*co
 
 func (s *SQLiteRBACStore) UpdateRole(ctx context.Context, role *common.Role) error {
 	return s.StoreRole(ctx, role)
+}
+
+// SetRoleQuerySet implements business.RBACStore.
+func (s *SQLiteRBACStore) SetRoleQuerySet(ctx context.Context, roleID, previous, next string) error {
+	return s.setRoleQuerySet(ctx, roleID, previous, next, nil)
+}
+
+// UpdateRoleAndQuerySet implements business.RBACStore.
+func (s *SQLiteRBACStore) UpdateRoleAndQuerySet(ctx context.Context, role *common.Role, previous string) error {
+	if role == nil {
+		return fmt.Errorf("role cannot be nil")
+	}
+	return s.setRoleQuerySet(ctx, role.Id, previous, role.QuerySetId, role)
+}
+
+// setRoleQuerySet changes the set of a role that holds previous and, when role is
+// not nil, writes the rest of the role in the same transaction.
+func (s *SQLiteRBACStore) setRoleQuerySet(ctx context.Context, roleID, previous, next string, role *common.Role) error {
+	if next == "" {
+		return fmt.Errorf("query set ID cannot be empty")
+	}
+	return s.compareAndSetRole(ctx,
+		`UPDATE rbac_roles SET query_set_id = ?, updated_at = ? WHERE id = ? AND query_set_id = ?`,
+		roleID, previous, next, business.ErrRoleQuerySetChanged, role)
+}
+
+// SetRoleQueryLimit implements business.RBACStore.
+func (s *SQLiteRBACStore) SetRoleQueryLimit(ctx context.Context, roleID string, previous, next int32) error {
+	if !business.ValidQueryLimit(next) {
+		return fmt.Errorf("query limit %d is not between 1 and %d", next, business.MaxQueryLimit)
+	}
+	return s.compareAndSetRole(ctx,
+		`UPDATE rbac_roles SET query_limit = ?, updated_at = ? WHERE id = ? AND query_limit = ?`,
+		roleID, previous, next, business.ErrRoleQueryLimitChanged, nil)
+}
+
+// compareAndSetRole runs update, which sets one column of a role that holds
+// previous, and, when role is not nil, writes the rest of the role in the same
+// transaction. changed is the error for a role that does not hold previous.
+func (s *SQLiteRBACStore) compareAndSetRole(ctx context.Context, update, roleID string, previous, next any, changed error, role *common.Role) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return wrapErr(err, "begin role change tx")
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, update, next, time.Now().UTC().UnixNano(), roleID, previous)
+	if err != nil {
+		return wrapErr(err, "change role")
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return wrapErr(err, "change role")
+	}
+	if n == 0 {
+		if _, err := scanRole(tx.QueryRowContext(ctx, selectRoleSQL, roleID)); err != nil {
+			return err
+		}
+		return changed
+	}
+	if role != nil {
+		if err := storeRole(ctx, tx, role); err != nil {
+			return err
+		}
+	}
+	return wrapErr(tx.Commit(), "commit role change")
 }
 
 func (s *SQLiteRBACStore) DeleteRole(ctx context.Context, id string) error {
@@ -479,8 +567,8 @@ func (s *SQLiteRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.Ro
 	stmt, err := tx.PrepareContext(ctx, `
 			INSERT INTO rbac_roles
 				(id, name, description, permission_ids, is_system_role, tenant_id,
-				 parent_role_id, child_role_ids, inheritance_type, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?)
+				 parent_role_id, child_role_ids, inheritance_type, created_at, updated_at, query_set_id, query_limit)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?, COALESCE(NULLIF(?, ''), ?), COALESCE(NULLIF(?, 0), ?))
 			ON CONFLICT(id) DO UPDATE SET
 				name             = excluded.name,
 				description      = excluded.description,
@@ -501,11 +589,7 @@ func (s *SQLiteRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.Ro
 		if r == nil {
 			continue
 		}
-		permIDs, err := marshalJSONSlice(r.PermissionIds)
-		if err != nil {
-			return err
-		}
-		childIDs, err := marshalJSONSlice(r.ChildRoleIds)
+		permIDs, childIDs, err := roleColumns(r)
 		if err != nil {
 			return err
 		}
@@ -517,7 +601,8 @@ func (s *SQLiteRBACStore) StoreBulkRoles(ctx context.Context, roles []*common.Ro
 			r.Id, r.Name, r.Description, permIDs,
 			boolToInt(r.IsSystemRole), r.TenantId,
 			r.ParentRoleId, childIDs, int32(r.InheritanceType),
-			createdAt, now); err != nil {
+			createdAt, now, r.QuerySetId, business.DefaultQuerySetID,
+			r.QueryLimit, business.DefaultQueryLimit); err != nil {
 			return wrapErr(err, "bulk store role")
 		}
 	}
@@ -623,7 +708,7 @@ func (s *SQLiteRBACStore) GetSubjectAssignments(ctx context.Context, subjectID, 
 
 // ---- scan helpers -----------------------------------------------------------
 
-func scanRole(row *sql.Row) (*common.Role, error) {
+func scanRole(row interface{ Scan(dest ...any) error }) (*common.Role, error) {
 	r := &common.Role{}
 	var permIDsStr, childIDsStr string
 	var isSystem int
@@ -632,7 +717,7 @@ func scanRole(row *sql.Row) (*common.Role, error) {
 	err := row.Scan(
 		&r.Id, &r.Name, &r.Description, &permIDsStr,
 		&isSystem, &r.TenantId, &r.ParentRoleId, &childIDsStr,
-		&inheritType, &r.CreatedAt, &r.UpdatedAt,
+		&inheritType, &r.CreatedAt, &r.UpdatedAt, &r.QuerySetId, &r.QueryLimit,
 	)
 	if err == sql.ErrNoRows {
 		return nil, fmt.Errorf("role not found")
@@ -640,6 +725,7 @@ func scanRole(row *sql.Row) (*common.Role, error) {
 	if err != nil {
 		return nil, wrapErr(err, "scan role")
 	}
+	r.CreatedAt, r.UpdatedAt = unixSeconds(r.CreatedAt), unixSeconds(r.UpdatedAt)
 	r.IsSystemRole = isSystem != 0
 	r.InheritanceType = common.RoleInheritanceType(inheritType)
 	r.PermissionIds, _ = unmarshalJSONSlice(permIDsStr)
@@ -647,24 +733,14 @@ func scanRole(row *sql.Row) (*common.Role, error) {
 	return r, nil
 }
 
-func scanRoleRow(rows *sql.Rows) (*common.Role, error) {
-	r := &common.Role{}
-	var permIDsStr, childIDsStr string
-	var isSystem int
-	var inheritType int32
-
-	if err := rows.Scan(
-		&r.Id, &r.Name, &r.Description, &permIDsStr,
-		&isSystem, &r.TenantId, &r.ParentRoleId, &childIDsStr,
-		&inheritType, &r.CreatedAt, &r.UpdatedAt,
-	); err != nil {
-		return nil, wrapErr(err, "scan role row")
+// unixSeconds is a stored role time in seconds, the unit of common.Role. The columns
+// hold nanoseconds where this store set the time and seconds where its caller did.
+func unixSeconds(stored int64) int64 {
+	const latestSeconds = 253402300799 // the end of year 9999
+	if stored > latestSeconds {
+		return stored / int64(time.Second)
 	}
-	r.IsSystemRole = isSystem != 0
-	r.InheritanceType = common.RoleInheritanceType(inheritType)
-	r.PermissionIds, _ = unmarshalJSONSlice(permIDsStr)
-	r.ChildRoleIds, _ = unmarshalJSONSlice(childIDsStr)
-	return r, nil
+	return stored
 }
 
 func scanSubject(row *sql.Row) (*common.Subject, error) {

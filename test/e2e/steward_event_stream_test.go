@@ -385,7 +385,7 @@ func newStreamEnv(t *testing.T) *streamEnv {
 		BufferDepth:  64,
 	})
 	emitter.Start(ctx)
-	t.Cleanup(func() { emitter.Close() })
+	t.Cleanup(func() { emitter.Close(context.Background()) })
 
 	// ── 6. Issue admin mTLS cert for HTTP API queries ─────────────────────────
 	adminCert, err := certMgr.GenerateClientCertificate(&cert.ClientCertConfig{

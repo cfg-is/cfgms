@@ -71,20 +71,11 @@ cfg steward exec "id:$STEWARD" \
 # → Name: cfgms-role-net   SwitchType: Internal
 ```
 
-> **Timing (important):** a tag change updates the *resolved* config immediately
-> (step 2), but the steward converges against the **last config version it was
-> handed** and only pulls a fresh config when that **version bumps**. A tag or
-> role change does **not** currently bump the steward's config version, so a
-> freshly-tagged host keeps converging its cached config and will not pick up the
-> role resource until the version next changes — e.g. any `cfg config upload` to
-> that steward (even re-uploading its unchanged device config), which forces a
-> re-pull whose fresh resolve now includes the injected resource. A steward
-> restart / reconnect alone is **not** sufficient (it re-applies the same cached
-> version). Prompt tag-driven convergence — bumping the effective version and/or
-> pushing on a role/tag change — is the DNA-currency concern tracked by epic
-> #2520; this story's scope is the cascade *delivery*, which is immediate and
-> correct. Verified live on the validation lab 2026-07-15: tagging HV-HOST-01 then bumping its
-> config version converged `cfgms-role-net` (internal) on the host.
+> **Timing:** a tag change updates the *resolved* config immediately (step 2) and
+> sends the tagged steward a `sync_config`, which makes it fetch and apply the new
+> config at once. A steward that misses the command fetches it at its next scheduled
+> convergence run, within one `converge_interval`. The config version shown for the
+> steward counts changes of its device config only, so it stays the same.
 
 ## 4. Untag — the resource leaves the resolved config
 

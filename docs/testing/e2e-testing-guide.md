@@ -11,7 +11,7 @@ name does not prove that a test is infrastructure-free or that it contacts a liv
 | Local standalone resources | `test/integration/standalone/` and its current tests/fixtures |
 | Control/data transport, registration, config and DNA | `test/integration/transport/` |
 | Controller integration | `test/integration/controller/` |
-| Multi-controller behavior | [HA suite](../../test/integration/ha/README.md), `test/integration/cluster/` and `test/e2e/ha/` |
+| Multi-controller behavior | [HA suite](../../test/integration/ha/README.md) with `make test-integration-ha` (Docker, or rootless podman with `CFGMS_TEST_CONTAINER_ENGINE=podman`; 60 minute limit), `test/integration/cluster/` and `test/e2e/ha/` |
 | Steward binary upgrades | [Fleet E2E](e2e-fleet.md), `test/e2e/fleet/` |
 | Hyper-V lifecycle/provisioning | Native Windows `test/e2e/hyperv/` and [live-validation index](README.md#hyper-v-live-validation) |
 | Microsoft 365 | [Credential/live testing](../../features/workflow/modules/m365/TESTING.md) |

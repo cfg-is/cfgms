@@ -246,7 +246,7 @@ func TestTriggerManagerImpl_CreateTrigger(t *testing.T) {
 				WorkflowName: "test-workflow",
 			},
 			expectError: true,
-			errorMsg:    "schedule configuration is required for schedule triggers",
+			errorMsg:    "the trigger has no schedule",
 		},
 		{
 			name: "trigger with empty workflow name",
@@ -431,7 +431,7 @@ func TestTriggerManagerImpl_UpdateTrigger(t *testing.T) {
 				},
 			},
 			expectError: true,
-			errorMsg:    "cron expression is required",
+			errorMsg:    "the cron expression is missing",
 			verify: func(t *testing.T) {
 				// Rejected update must leave the previously stored trigger intact.
 				assert.Equal(t, "Daily Backup Updated", h.manager.triggers["schedule-1"].Name)

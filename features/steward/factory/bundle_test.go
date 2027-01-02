@@ -25,7 +25,6 @@ import (
 	"gopkg.in/yaml.v3"
 
 	featuremodules "github.com/cfgis/cfgms/features/modules"
-	"github.com/cfgis/cfgms/features/modules/adapter"
 	"github.com/cfgis/cfgms/features/steward/config"
 	"github.com/cfgis/cfgms/features/steward/discovery"
 	"github.com/cfgis/cfgms/features/steward/modules/install"
@@ -211,8 +210,8 @@ func TestLoadModule_BundleBranch_LoadsInstalledBundle_WhenNoBuiltinMatches(t *te
 	require.NoError(t, err)
 	require.NotNil(t, instance)
 
-	_, isBundleClient := instance.(*adapter.Client)
-	assert.True(t, isBundleClient, "a bundle-loaded module must be wrapped in adapter.Client")
+	require.NoError(t, instance.Set(context.Background(), "res-1", &fakeConfigState{}),
+		"a bundle-loaded module is served by its process")
 
 	f.mu.RLock()
 	_, tracked := f.bundleHandles["widget"]
@@ -242,8 +241,8 @@ func TestLoadModule_BuiltinWinsOverBundle_WhenBothExist(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, instance)
 
-	_, isBundleClient := instance.(*adapter.Client)
-	assert.False(t, isBundleClient, "a built-in must win over a same-named installed bundle")
+	_, isBundleModule := instance.(*bundleModule)
+	assert.False(t, isBundleModule, "a built-in must win over a same-named installed bundle")
 
 	f.mu.RLock()
 	_, tracked := f.bundleHandles["file"]
@@ -585,6 +584,19 @@ func TestLoadModule_RefusesExtraFileNextToBinary(t *testing.T) {
 	require.Error(t, loadWidget(t, installRoot))
 }
 
+// makeWritableByOthers gives non-administrators write access to dir.
+func makeWritableByOthers(t *testing.T, dir string) {
+	t.Helper()
+	if goruntime.GOOS == "windows" {
+		// Grant Users (S-1-5-32-545) write on the directory.
+		out, err := exec.Command("icacls", dir, "/grant", "*S-1-5-32-545:(OI)(CI)W").CombinedOutput()
+		require.NoError(t, err, string(out))
+		return
+	}
+	// #nosec G302 -- deliberately unsafe mode under test.
+	require.NoError(t, os.Chmod(dir, 0o777))
+}
+
 func TestLoadModule_RefusesTreeWritableByOthers(t *testing.T) {
 	for _, target := range []string{"root", "module"} {
 		t.Run(target, func(t *testing.T) {
@@ -594,18 +606,9 @@ func TestLoadModule_RefusesTreeWritableByOthers(t *testing.T) {
 			if target == "module" {
 				dir = moduleRoot
 			}
-			if goruntime.GOOS == "windows" {
-				// Grant Users (S-1-5-32-545) write on the directory.
-				out, err := exec.Command("icacls", dir, "/grant", "*S-1-5-32-545:(OI)(CI)W").CombinedOutput()
-				require.NoError(t, err, string(out))
-			} else {
-				// #nosec G302 -- deliberately unsafe mode under test.
-				require.NoError(t, os.Chmod(dir, 0o777))
-			}
+			makeWritableByOthers(t, dir)
 
-			// LoadModule folds every errBundleModuleNotAvailable refusal into its
-			// ordinary "not found" error.
-			require.Error(t, loadWidget(t, installRoot))
+			require.ErrorIs(t, loadWidget(t, installRoot), install.ErrTreeNotProtected)
 		})
 	}
 }
